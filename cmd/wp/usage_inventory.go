@@ -324,14 +324,19 @@ func dropEnvAssignments(cmd string) string {
 	return cmd
 }
 
-// hookName is the program of a hook command, and the script it runs.
+// plainPathRE is a word that is only a path: no URL, query, credentials or
+// assignment that could carry a secret into the name.
+var plainPathRE = lazyre.New(`^[A-Za-z0-9_./~+-]+$`)
+
+// hookName is the program of a hook command, and the script it runs. Only
+// words that are plain paths are kept: the inventory is uploaded unredacted.
 func hookName(cmd string) string {
 	words := strings.Fields(dropEnvAssignments(cmd))
-	if len(words) == 0 {
+	if len(words) == 0 || !plainPathRE.MatchString(words[0]) {
 		return ""
 	}
 	name := filepath.Base(words[0])
-	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && !envNameRE.MatchString(words[1]) && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
+	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && plainPathRE.MatchString(words[1]) && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
 		name += " " + filepath.Base(words[1])
 	}
 	return name

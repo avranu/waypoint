@@ -371,22 +371,30 @@ var (
 	hookRE    = lazyre.New(`hook error: \[([^\]]{1,300})\]`)
 )
 
-// lacksMeta says the file now comes with a workspace or title (from
-// Antigravity's summaries database) that no read of it had.
-func (s *usageFileState) lacksMeta(f usageFile) bool {
-	return f.Cwd != "" && s.Cwd == "" || f.Main && f.Title != "" && s.Title == ""
+// metaOutdated says Antigravity's summaries database now gives the main
+// file's session a workspace or title that differs from the last one sent,
+// whether it was missing then or has changed since.
+func (s *usageFileState) metaOutdated(f usageFile) bool {
+	return f.Main && (f.Cwd != "" && f.Cwd != s.Cwd || f.Title != "" && f.Title != s.Title)
 }
 
-// addLateMeta reports the session again, for metadata that turned up after the
-// last of the transcript was read.
+// applyMeta takes the file's workspace and title over the state's: they come
+// from the summaries database, which knows better than an earlier read. A new
+// workspace leaves the repository to be looked up again.
+func (s *usageFileState) applyMeta(f usageFile) {
+	if f.Cwd != "" && f.Cwd != s.Cwd {
+		s.Cwd, s.Repo = f.Cwd, ""
+	}
+	if f.Main && f.Title != "" {
+		s.Title = f.Title
+	}
+}
+
+// addLateMeta reports the session again, for metadata that turned up or
+// changed after the last of the transcript was read.
 func (out *usageParsed) addLateMeta(repoOf func(string) string) {
 	st, f := &out.State, out.File
-	if st.Cwd == "" {
-		st.Cwd = f.Cwd
-	}
-	if f.Main && st.Title == "" {
-		st.Title = f.Title
-	}
+	st.applyMeta(f)
 	if st.Repo == "" && st.Cwd != "" && repoOf != nil {
 		st.Repo = repoOf(st.Cwd)
 	}
@@ -423,7 +431,7 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	out := &usageParsed{File: f, From: st.Off, State: st, LedgerOnly: ledgerOnly, RiskyOnly: riskyOnly, CLIOnly: cliOnly, TraceOnly: traceOnly}
 	if st.Off >= size {
 		out.To = st.Off
-		if st.Off > 0 && st.lacksMeta(f) {
+		if st.Off > 0 && st.metaOutdated(f) {
 			out.addLateMeta(repoOf)
 		}
 		return out, nil
@@ -432,12 +440,7 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 		return nil, err
 	}
 	p := newUsageParser(f, &out.State)
-	if f.Cwd != "" && out.State.Cwd == "" {
-		out.State.Cwd = f.Cwd
-	}
-	if f.Title != "" && out.State.Title == "" {
-		out.State.Title = f.Title
-	}
+	out.State.applyMeta(f)
 	br := bufio.NewReaderSize(io.LimitReader(fh, size-st.Off), 1<<20)
 	var long []byte
 	consumed := int64(0)

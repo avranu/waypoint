@@ -99,7 +99,7 @@ func TestUsageLateMetadata(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Cwd, f.Title = "/work/repo", "Fix it"
-	if !first.State.lacksMeta(f) {
+	if !first.State.metaOutdated(f) {
 		t.Fatal("metadata that turned up later isn't noticed")
 	}
 	next, err := readUsageFile(f, first.State, func(string) string { return "Robin/repo" }, false)
@@ -109,8 +109,26 @@ func TestUsageLateMetadata(t *testing.T) {
 	if s := next.Chunk.Sessions; len(s) != 1 || s[0].Cwd != "/work/repo" || s[0].Repo != "Robin/repo" || s[0].Title != "Fix it" || len(next.Chunk.Messages) != 0 {
 		t.Fatalf("chunk = %+v", next.Chunk)
 	}
-	if next.State.lacksMeta(f) || chunkID("m", next) == chunkID("m", first) {
+	if next.State.metaOutdated(f) || chunkID("m", next) == chunkID("m", first) {
 		t.Error("the late metadata would be sent again, or under the first chunk's id")
+	}
+	f.Cwd, f.Title = "/work/other", "Fix it properly"
+	if !next.State.metaOutdated(f) {
+		t.Fatal("a renamed conversation or moved workspace isn't noticed")
+	}
+	again, err := readUsageFile(f, next.State, func(string) string { return "Robin/other" }, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := again.Chunk.Sessions; len(s) != 1 || s[0].Cwd != "/work/other" || s[0].Repo != "Robin/other" || s[0].Title != "Fix it properly" {
+		t.Fatalf("changed metadata chunk = %+v", again.Chunk)
+	}
+	if again.State.metaOutdated(f) || chunkID("m", again) == chunkID("m", next) {
+		t.Error("the changed metadata would be sent again, or under the earlier chunk's id")
+	}
+	sub := usageFile{Path: path, Session: "c1", Harness: "antigravity", Cwd: "/work/sub"}
+	if again.State.metaOutdated(sub) {
+		t.Error("a subagent's workspace would send its parent's session again")
 	}
 }
 
@@ -135,6 +153,10 @@ func TestHookNameDropsEnvAssignments(t *testing.T) {
 		`TOKEN="open wp hook`:                                          "",
 		"env TOKEN=a.secret wp":                                        "env",
 		"/usr/local/bin/wp hook antigravity-event":                     "wp",
+		"curl https://hooks.example.test/x?token=s3cret.v":             "curl",
+		"node user:pass@host/hook.js":                                  "node",
+		"https://user:pass@example.test/run.sh go":                     "",
+		"python3 ~/.agents/check.py":                                   "python3 check.py",
 	} {
 		if got := hookName(cmd); got != want {
 			t.Errorf("hookName(%q) = %q, want %q", cmd, got, want)
