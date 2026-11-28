@@ -21,6 +21,7 @@ type PR struct {
 	ID     int64
 	Number int
 	Place  int      // its place in the merge line, -1 for none
+	Fixed  bool     // immutable (fork/outside/too large): keep its numbers in taken without moving them
 	Adds   []string // the numbered files it adds (paths)
 }
 
@@ -95,7 +96,12 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 				top = max(top, n)
 			}
 		}
-		slices.SortFunc(adds[pr.ID], func(a, b add) int { return strings.Compare(a.path, b.path) })
+		slices.SortFunc(adds[pr.ID], func(a, b add) int {
+			if a.n != b.n {
+				return a.n - b.n
+			}
+			return strings.Compare(a.path, b.path)
+		})
 	}
 	order := slices.Clone(prs)
 	slices.SortStableFunc(order, func(a, b PR) int {
@@ -113,6 +119,17 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 	lineMax, lineBy := 0, 0
 	for _, pr := range order {
 		fs := adds[pr.ID]
+		if pr.Fixed {
+			for _, f := range fs {
+				if _, ok := taken[f.n]; !ok {
+					taken[f.n] = pr.Number
+				}
+				if pr.Place >= 0 && f.n > lineMax {
+					lineMax, lineBy = f.n, pr.Number
+				}
+			}
+			continue
+		}
 		moved, blocked := false, false
 		var final []int
 		for _, f := range fs {

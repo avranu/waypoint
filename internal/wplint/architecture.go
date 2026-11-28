@@ -33,6 +33,9 @@ func runAPIDB(pass *analysis.Pass) (any, error) {
 			if p == "database/sql" || inPkg(p, "internal/db") {
 				r.report(imp.Pos(), "internal/api must not import %s: go through core.Service, which checks access", p)
 			}
+			if underPkg(p, "internal/core") && !inPkg(p, "internal/core") {
+				r.report(imp.Pos(), "internal/api must not import %s directly: go through internal/core, which holds the checked facade (WP-ADR151)", p)
+			}
 		}
 		ast.Inspect(f, func(n ast.Node) bool {
 			sel, ok := n.(*ast.SelectorExpr)

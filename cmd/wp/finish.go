@@ -266,38 +266,62 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			return true, nil
 		}
 	}
-	if len(keys) == 1 && commitsAllName(base, branch, keys[0]) {
-		closed, err := c.taskClosed(keys[0])
-		if err != nil {
-			return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", keys[0], err)
-		}
-		if !closed {
-			return true, nil
+	if matched, ok := commitsAllNameAny(base, branch, keys); ok {
+		for _, k := range matched {
+			closed, err := c.taskClosed(k)
+			if err != nil {
+				return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", k, err)
+			}
+			if !closed {
+				return true, nil
+			}
 		}
 	}
 	return c.prOpenFrom(f, branch), nil
 }
 
 // commitsAllName says whether every commit this branch would ship, not one
-// it was stacked on, says in its subject that it is key's. The whole branch
-// goes in one pull request armed under key, so one matching commit among
-// others isn't enough, and a body or a merge's subject ("Merge branch
-// 'wp-200-fix'") only mentions a task.
+// it was stacked on, says in its subject that it is key's.
 func commitsAllName(base, branch, key string) bool {
+	_, ok := commitsAllNameAny(base, branch, []string{key})
+	return ok
+}
+
+// commitsAllNameAny says whether every commit this branch would ship, not one
+// it was stacked on, names at least one of keys in its subject, and returns
+// the subset of keys actually named by those commits. The whole branch goes in
+// one pull request armed under keys, so one matching commit among unrelated
+// ones isn't enough, and a body or merge subject only mentions a task.
+func commitsAllNameAny(base, branch string, keys []string) ([]string, bool) {
+	if len(keys) == 0 {
+		return nil, false
+	}
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
 	if not := stackedOn(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
 	if err != nil || strings.TrimSpace(out) == "" {
-		return false
+		return nil, false
 	}
+	seen := map[string]bool{}
+	var matched []string
 	for _, subject := range strings.Split(strings.TrimSpace(out), "\n") {
-		if !namesKey(subject, key) {
-			return false
+		commitMatched := false
+		for _, k := range keys {
+			if namesKey(subject, k) {
+				commitMatched = true
+				if !seen[k] {
+					seen[k] = true
+					matched = append(matched, k)
+				}
+			}
+		}
+		if !commitMatched {
+			return nil, false
 		}
 	}
-	return true
+	return matched, true
 }
 
 // commitsOverBranch says whether the commits here all name key while the

@@ -2104,7 +2104,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 func babysitPrompt(pr *PullRequest, b *Babysit, round *BabysitRound, t *PRTodo, prev *BabysitRound) string {
 	n := round.N
 	var p strings.Builder
-	fmt.Fprintf(&p, "Babysitter for PR %d %s, round %d. This is branch %s at %s. Deal with the work below, then end.\n", pr.Number, promptPRTitle(pr.Title), n, pr.HeadRef, short(pr.HeadSHA))
+	fmt.Fprintf(&p, "Babysitter for PR %d %s, round %d. This is branch %s at %s. Deal with the work below, then end.\n", pr.Number, promptPRTitle(pr.Title), n, quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA))
 	p.WriteString(`Whether the code is right is yours to judge. Run the checks for what you change (AGENTS.md, CLAUDE.md or the Makefile), installing tools the way CI does.
 When the repository has a .waypoint/pre-push, run ` + "`sh .waypoint/pre-push`" + ` on your commits before you end and fix what it reports: it is what CI's lint would refuse, and the runner runs it again before it pushes.
 Commit each piece of work as soon as it is done, a merge of the base first when there is a conflict. Waypoint pushes your commits when you end; if your time runs out first (an hour, waits for a test slot included) it pushes the commits you had made and anything uncommitted is lost. Changes to CI configuration, lockfiles or secrets are held back, not pushed with the rest: a merge conflict there settled by keeping both sides' lines is the merge's own and goes; any other change there waits for a check or a person.

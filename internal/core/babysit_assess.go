@@ -1171,7 +1171,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 	var p strings.Builder
 	// why is Waypoint's account, but it quotes check names, how a round
 	// ended and what it waited for: fenced, as the rounds are below.
-	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), oneLine(pr.HeadRef), short(pr.HeadSHA), untrusted(why))
+	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA), untrusted(why))
 	fmt.Fprintf(&p, "Assess what is really wrong and fix it properly, with evidence: reproduce failures and run the tests that cover your change. "+
 		"You may redo what earlier rounds did, or rebuild the change from %s, in new commits (the push isn't forced). "+
 		"A review comment that is wrong or belongs in later work: `wp pr ack ID --reject -m WHY` (file the later work with `wp new`); an audit finding that is wrong: `wp audit mark ID rejected -m WHY`, "+

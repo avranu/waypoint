@@ -242,7 +242,7 @@ func loginFrom(t *testing.T, ts *httptest.Server, ip, password string) int {
 func TestLoginLockoutIsPerAddress(t *testing.T) {
 	// Raise the per-minute address limit so the account-and-address count of
 	// 30 is what stops address A.
-	ts := loginServer(t, func(s *Server) { s.limiter = newRateLimiter(1000, time.Minute) })
+	ts := loginServer(t, func(s *Server) { s.loginAddrLimiter = newRateLimiter(1000, time.Minute) })
 	for n := 0; n < 30; n++ {
 		if code := loginFrom(t, ts, "198.51.100.7", "wrong password"); code != 400 {
 			t.Fatalf("guess %d: %d", n, code)
