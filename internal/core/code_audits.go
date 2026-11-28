@@ -96,12 +96,7 @@ var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CL
 // the gateway gives Grok an audit is an edit of this function (WP-ADR155).
 // A Waypoint with no gateway asks Cursor on the runner alone.
 func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
-	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
-		chain := make([]AgentModel, 0, len(cursorAuditChain)+1)
-		chain = append(chain, cursorAuditChain...)
-		return append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
-	}
-	return slices.Clone(cursorAuditChain)
+	return s.resolvedAuditChain(ctx)
 }
 
 // auditRunnerWait is how long a model that isn't its chain's last waits for
@@ -2594,8 +2589,7 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest}
-	cursor := auditModelNames(cursorAuditChain)
-	if slices.Equal(a.Models, cursor) || slices.Equal(a.Models, append(cursor, auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))) {
+	if s.isDefaultAuditModels(ctx, a.Models) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
@@ -2760,7 +2754,7 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		}
 		for _, r := range refs {
 			if actor.IsAgent() {
-				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state); err != nil {
+				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err
 				}
 			}
@@ -2802,14 +2796,18 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 }
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been
-// asked, the marks it read are what it checked. An agent may still mark a
-// finding of that round fixed (it did the work after all), but not undo a
-// mark into rejected or open: the loop would then see a round of
-// rejections whose check passed (WP-1320). What the check disputes is the
+// asked, the marks it read are what it checked. While that review round is
+// still open, an agent may still mark a finding fixed (it did the work after
+// all), mark a previously unmarked open finding, or hand a medium or low
+// finding off to an open follow-up issue (confirmed --issue KEY), but may not
+// undo an already-checked mark into rejected or open: the loop would then see
+// a round of rejections whose check passed (WP-1320). Once the review round
+// has ended (e.g. its audit carried onto a pull request), PR babysitting and
+// weighRejections govern verdicts there. What the check disputes is the
 // check's own finding, which is not held to this.
-func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, n int, state string) error {
-	var key, was string
-	err := t.QueryRowContext(ctx, `SELECT a.request_key, f.state FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &was)
+func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, n int, state string, hasIssue bool) error {
+	var key, was, sev string
+	err := t.QueryRowContext(ctx, `SELECT a.request_key, f.state, f.severity FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &was, &sev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -2819,8 +2817,17 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || state == was || state == "fixed" {
+	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || state == was || state == "fixed" || was == "open" {
 		return nil
+	}
+	if state == "confirmed" && hasIssue && sev != "critical" && sev != "high" {
+		return nil
+	}
+	var roundState string
+	if err := t.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, round).Scan(&roundState); err == nil && roundState != RoundPending && roundState != RoundRunning {
+		return nil
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return err
 	}
 	var check int64
 	if err := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&check); errors.Is(err, sql.ErrNoRows) {
@@ -2828,7 +2835,7 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	} else if err != nil {
 		return err
 	}
-	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed now. What the check disputes is the check's own finding to mark", audit, n, check)
+	return invalid("finding %d.%d is part of an open review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or confirmed --issue KEY for medium/low) now. What the check disputes is the check's own finding to mark", audit, n, check)
 }
 
 // readRange takes what the runner read from a job's result: the commits the

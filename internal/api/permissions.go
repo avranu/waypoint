@@ -610,6 +610,8 @@ var routePermissions = map[string]core.Permission{
 	"PUT /api/v1/admin/review-note":              core.PermAdmin,
 	"GET /api/v1/admin/ship-reply":               core.PermAdmin,
 	"PUT /api/v1/admin/ship-reply":               core.PermAdmin,
+	"GET /api/v1/admin/audit-models":             core.PermAdmin,
+	"PUT /api/v1/admin/audit-models":             core.PermAdmin,
 	"GET /api/v1/admin/pr-bodies":                core.PermAdmin,
 	"PUT /api/v1/admin/pr-bodies":                core.PermAdmin,
 	"PUT /api/v1/admin/autopilot-text":           core.PermAdmin,

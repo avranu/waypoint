@@ -1,0 +1,255 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"slices"
+	"strings"
+)
+
+const auditModelsSettingKey = "audit_models"
+
+var claudeSonnetAuditModel = AgentModel{CLI: "claude", Model: "sonnet"}
+
+// AuditModelSettings controls which models Waypoint tries for adversarial
+// audits (PR audits, footprint checks, pre-PR review rounds in auto mode, and
+// wp audit without --model) when nobody names a model explicitly.
+type AuditModelSettings struct {
+	// AllowClaudeSonnet inserts claude/sonnet (via a runner's Claude Code
+	// subscription) ahead of gateway/audit when Models is empty, so adversarial
+	// reviews fall back to Claude Code instead of waiting on a slow gateway.
+	AllowClaudeSonnet bool `json:"allow_claude_sonnet"`
+	// ClaudeSonnetFirst puts claude/sonnet first in the chain (ahead of Cursor
+	// and gateway/audit) when Models is empty, useful during weeks with spare
+	// Claude subscription quota.
+	ClaudeSonnetFirst bool `json:"claude_sonnet_first"`
+	// Models, when non-empty, replaces the default fallback order with an
+	// explicit list of cli/model entries.
+	Models []string `json:"models,omitempty"`
+	// Effective is the resolved order defaultAuditChain uses right now.
+	Effective []string `json:"effective"`
+	// Default is the built-in chain when no override is configured.
+	Default []string `json:"default"`
+	// Custom is true when any toggle or custom model chain is active.
+	Custom bool `json:"custom"`
+}
+
+// AuditModelSettingsInput updates AuditModelSettings. Nil fields stay as they
+// are; Reset clears everything back to the built-in default.
+type AuditModelSettingsInput struct {
+	AllowClaudeSonnet *bool     `json:"allow_claude_sonnet,omitempty"`
+	ClaudeSonnetFirst *bool     `json:"claude_sonnet_first,omitempty"`
+	Models            *[]string `json:"models,omitempty"`
+	Reset             bool      `json:"reset,omitempty"`
+}
+
+type storedAuditModels struct {
+	AllowClaudeSonnet bool     `json:"allow_claude_sonnet,omitempty"`
+	ClaudeSonnetFirst bool     `json:"claude_sonnet_first,omitempty"`
+	Models            []string `json:"models,omitempty"`
+}
+
+func (s *Service) readAuditModelSettings(ctx context.Context) (storedAuditModels, error) {
+	var raw string
+	err := s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, auditModelsSettingKey).Scan(&raw)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedAuditModels{}, nil
+	}
+	if err != nil {
+		return storedAuditModels{}, err
+	}
+	var st storedAuditModels
+	if err := json.Unmarshal([]byte(raw), &st); err != nil {
+		return storedAuditModels{}, err
+	}
+	return st, nil
+}
+
+func (s *Service) builtInAuditChain(ctx context.Context) []AgentModel {
+	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
+		chain := make([]AgentModel, 0, len(cursorAuditChain)+1)
+		chain = append(chain, cursorAuditChain...)
+		return append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
+	}
+	return slices.Clone(cursorAuditChain)
+}
+
+func (s *Service) resolveAuditChain(ctx context.Context, st storedAuditModels) []AgentModel {
+	if len(st.Models) > 0 {
+		var out []AgentModel
+		for _, v := range st.Models {
+			m, err := parseAuditModel(v)
+			if err != nil {
+				continue
+			}
+			out = append(out, m)
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	base := s.builtInAuditChain(ctx)
+	if st.ClaudeSonnetFirst {
+		out := make([]AgentModel, 0, len(base)+1)
+		out = append(out, claudeSonnetAuditModel)
+		return append(out, base...)
+	}
+	if st.AllowClaudeSonnet {
+		out := make([]AgentModel, 0, len(base)+1)
+		inserted := false
+		for _, m := range base {
+			if m.CLI == GatewayCLI && !inserted {
+				out = append(out, claudeSonnetAuditModel)
+				inserted = true
+			}
+			out = append(out, m)
+		}
+		if !inserted {
+			out = append(out, claudeSonnetAuditModel)
+		}
+		return out
+	}
+	return base
+}
+
+func (s *Service) resolvedAuditChain(ctx context.Context) []AgentModel {
+	st, err := s.readAuditModelSettings(ctx)
+	if err != nil {
+		s.log.WarnContext(ctx, "read audit model settings", "err", err)
+		return s.builtInAuditChain(ctx)
+	}
+	return s.resolveAuditChain(ctx, st)
+}
+
+func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
+	if len(models) == 0 {
+		return true
+	}
+	cursor := auditModelNames(cursorAuditChain)
+	withGW := append(slices.Clone(cursor), auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))
+	if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
+		return true
+	}
+	return slices.Equal(models, auditModelNames(s.resolvedAuditChain(ctx)))
+}
+
+func (s *Service) auditModelSettingsView(ctx context.Context, st storedAuditModels) *AuditModelSettings {
+	def := auditModelNames(s.builtInAuditChain(ctx))
+	eff := auditModelNames(s.resolveAuditChain(ctx, st))
+	custom := len(st.Models) > 0 || st.AllowClaudeSonnet || st.ClaudeSonnetFirst
+	return &AuditModelSettings{
+		AllowClaudeSonnet: st.AllowClaudeSonnet,
+		ClaudeSonnetFirst: st.ClaudeSonnetFirst,
+		Models:            slices.Clone(st.Models),
+		Effective:         eff,
+		Default:           def,
+		Custom:            custom,
+	}
+}
+
+// GetAuditModelSettings shows the server-wide adversarial audit model chain
+// settings to an admin.
+func (s *Service) GetAuditModelSettings(ctx context.Context, actor *Actor) (*AuditModelSettings, error) {
+	if !actor.IsAdmin() {
+		return nil, forbidden("only admins can see the adversarial audit model settings")
+	}
+	st, err := s.readAuditModelSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return s.auditModelSettingsView(ctx, st), nil
+}
+
+// SetAuditModelSettings updates the server-wide adversarial audit model chain
+// (admins, people only).
+func (s *Service) SetAuditModelSettings(ctx context.Context, actor *Actor, in AuditModelSettingsInput) (*AuditModelSettings, error) {
+	if !actor.IsAdmin() {
+		return nil, forbidden("only admins can change the adversarial audit models")
+	}
+	if err := actor.RequireHuman("changing the adversarial audit models"); err != nil {
+		return nil, err
+	}
+	before, err := s.readAuditModelSettings(ctx)
+	if err != nil {
+		return nil, err
+	}
+	next := before
+	if in.Reset {
+		next = storedAuditModels{}
+	} else {
+		if in.AllowClaudeSonnet != nil {
+			next.AllowClaudeSonnet = *in.AllowClaudeSonnet
+			if !next.AllowClaudeSonnet {
+				next.ClaudeSonnetFirst = false
+			}
+		}
+		if in.ClaudeSonnetFirst != nil {
+			next.ClaudeSonnetFirst = *in.ClaudeSonnetFirst
+			if next.ClaudeSonnetFirst {
+				next.AllowClaudeSonnet = true
+			}
+		}
+		if in.Models != nil {
+			var parsed []string
+			for _, raw := range *in.Models {
+				v := strings.TrimSpace(raw)
+				if v == "" {
+					continue
+				}
+				m, err := parseAuditModel(v)
+				if err != nil {
+					return nil, err
+				}
+				if m.CLI == GatewayCLI {
+					if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
+						return nil, invalid("%s can't run: %s", auditModelName(m), why)
+					}
+				}
+				name := auditModelName(m)
+				if !slices.Contains(parsed, name) {
+					parsed = append(parsed, name)
+				}
+			}
+			if len(parsed) > auditMaxModels {
+				return nil, invalid("an audit can try at most %d models", auditMaxModels)
+			}
+			next.Models = parsed
+		}
+	}
+	isDefault := !next.AllowClaudeSonnet && !next.ClaudeSonnetFirst && len(next.Models) == 0
+	raw, err := json.Marshal(next)
+	if err != nil {
+		return nil, err
+	}
+	changed := before.AllowClaudeSonnet != next.AllowClaudeSonnet ||
+		before.ClaudeSonnetFirst != next.ClaudeSonnetFirst ||
+		!slices.Equal(before.Models, next.Models)
+	err = s.write(ctx, actor, func(t *tx) error {
+		var werr error
+		if isDefault {
+			_, werr = t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, auditModelsSettingKey)
+		} else {
+			_, werr = t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?)
+				ON CONFLICT(key) DO UPDATE SET value = excluded.value`, auditModelsSettingKey, string(raw))
+		}
+		if werr != nil {
+			return werr
+		}
+		if changed {
+			eff := auditModelNames(s.resolveAuditChain(ctx, next))
+			detail := "set chain to " + strings.Join(eff, " → ")
+			if isDefault {
+				detail = "reset to default (" + strings.Join(eff, " → ") + ")"
+			}
+			t.audit(AuditEntry{Action: "settings.audit_models", Category: AuditSettings, TargetType: "setting",
+				Target: "Adversarial audit models", URL: "/admin?tab=ai", Detail: detail})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.auditModelSettingsView(ctx, next), nil
+}
