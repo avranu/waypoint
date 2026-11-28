@@ -438,3 +438,66 @@ func TestEarlyRoundWaitsForRunningReview(t *testing.T) {
 		t.Fatalf("no round once the review ended: %s %q", b.State, b.Wait)
 	}
 }
+
+// A live session working on the branch holds the early round, as it holds
+// the round after CI (WP-1420); the round goes once the session ends.
+func TestEarlyRoundWaitsForLiveSession(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.threads = []ReviewThread{{ID: "T1", Path: "app/export.go", Line: 4, Comments: []ThreadComment{
+		{ID: "501", Author: "alice", Body: "This loop never ends when rows is empty.", SHA: bsPR.HeadSHA, At: be.clockNow().Add(-time.Minute)}}}}
+	pr := be.open()
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, state, started_at, last_seen_at)
+		VALUES (?, 'devbox', 'live-1', 'claude', 'anthropic/claude-code', 'Fixing PR 7', ?, ?, 'working', ?, ?)`,
+		be.admin.User.ID, pr.Repo, pr.HeadRef, now, now); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.setCI(CommitCheck{Name: "ci / test", State: CheckPending})
+	be.step()
+	if b := be.babysit(); len(be.jobs()) != 0 || !strings.Contains(b.Wait, liveSessionWaitPrefix) {
+		t.Fatalf("round beside a live session: %d jobs, %s %q", len(be.jobs()), b.State, b.Wait)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET ended_at = ? WHERE cli_id = 'live-1'`, now); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	if b := be.babysit(); len(be.jobs()) != 1 {
+		t.Fatalf("no round once the session ended: %s %q", b.State, b.Wait)
+	}
+}
+
+// Nitpicks waived while the checks run, before every failure is known, are
+// not lost: when a check then fails, its round carries them.
+func TestEarlyNitpickWaiverRidesALaterFailure(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	j := withScoring(t, be.s, be.llm, "cosmetic")
+	be.sg.threads = []ReviewThread{{ID: "T1", Path: "app/export.go", Line: 3, Comments: []ThreadComment{
+		{ID: "701", Author: "coderabbitai[bot]", Body: "_🔵 Trivial_\n\nConsider naming this `rowCount`.", SHA: bsPR.HeadSHA, At: be.clockNow()}}}}
+	pr := be.open()
+	if nitpickHoldout(pr.ID) {
+		t.Fatalf("pull request %d falls in the holdout, so this test checks nothing past it", pr.ID)
+	}
+	be.start(pr)
+	be.setCI(CommitCheck{Name: "ci / test", State: CheckPending})
+	be.step()
+	if len(j.asked()) != 1 || len(be.jobs()) != 0 {
+		t.Fatalf("while the checks ran: asked %d times, %d jobs", len(j.asked()), len(be.jobs()))
+	}
+	var arm string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT arm FROM nitpick_decisions WHERE pr_id = ?`, pr.ID).Scan(&arm); err != nil || arm != NitpickWaived {
+		t.Fatalf("decision %q, %v", arm, err)
+	}
+	be.setCI(CommitCheck{Name: "ci / test", State: CheckFailed})
+	be.step()
+	jobs := be.jobs()
+	if len(jobs) != 1 {
+		b := be.babysit()
+		t.Fatalf("no round for the failure: %s %q", b.State, b.Wait)
+	}
+	if p := be.jobInput(jobs[0]).Prompt; !strings.Contains(p, "rowCount") {
+		t.Errorf("the failure's round lacks the waived nitpick:\n%s", p)
+	}
+}
