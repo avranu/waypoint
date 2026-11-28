@@ -70,3 +70,19 @@ func TestQuotaGuardStoredCheckResetsAreItsWindows(t *testing.T) {
 		t.Errorf("resets %+v: want only the one inside the window, at +4h from 99", rs)
 	}
 }
+
+// A rise of 30 or more at the newest reading counts until a reading after it
+// says it was a stray one, so the week's points do not lag the latest high
+// reading (audit c7323). A fall at the newest reading is still not a reset.
+func TestQuotaResetsInNewestRiseCounts(t *testing.T) {
+	at := func(i int, p float64) quotaSample { return quotaSample{at: int64(i) * 3600_000, pct: p} }
+	if got := pointsUsed([]quotaSample{at(1, 10), at(2, 12), at(3, 50)}); got != 50 {
+		t.Errorf("a rise to 50 at the newest reading: points %v, want 50", got)
+	}
+	if got := pointsUsed([]quotaSample{at(1, 10), at(2, 12), at(3, 50), at(4, 13), at(5, 14)}); got != 14 {
+		t.Errorf("a stray 50 with low readings after it: points %v, want 14", got)
+	}
+	if got := pointsUsed([]quotaSample{at(1, 80), at(2, 81), at(3, 5)}); got != 81 {
+		t.Errorf("a fall at the newest reading: points %v, want 81", got)
+	}
+}

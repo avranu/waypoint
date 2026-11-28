@@ -17,9 +17,10 @@ import (
 // readings stood 12 and 53 points under their neighbours and one 99 above a
 // reset. No replay over all stored readings has counted misses (WP-1902).
 // A reset is confirmed by the one reading after it when that is all there
-// is, so the pace is right from the second reading on; the answer is
+// is, so the pace is right from the second reading on; a rise at the newest
+// reading counts until a reading after it says otherwise. The answer is
 // provisional, because the week is read again at every check and later
-// readings that come back up undo it.
+// readings that disagree undo it.
 const (
 	quotaResetDrop     = 30.0 // a fall of at least this many points
 	quotaResetConfirm  = 3    // the readings after it looked at
@@ -65,7 +66,13 @@ func quotaResetsIn(in []quotaSample) (kept []quotaSample, resets []quotaReset, s
 				}
 				continue
 			case s.pct-prev >= quotaOutlierRise:
-				if stays(after, func(p float64) bool { return p > s.pct-quotaResetStayBand }) {
+				// The newest reading has none after it to check it by. A rise
+				// is kept until one comes: leaving it out would hold the
+				// week's points under the latest reading (audit c7323), while
+				// keeping a stray one only over-counts until the next check
+				// reads the week again. An unconfirmed fall stays left out
+				// for the same reason: the higher level is the safe side.
+				if len(after) == 0 || stays(after, func(p float64) bool { return p > s.pct-quotaResetStayBand }) {
 					kept = append(kept, s)
 					prev = s.pct
 				}
