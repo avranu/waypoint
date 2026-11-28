@@ -250,10 +250,13 @@ func legacyNote(r *legacyRoute) string {
 
 func isHelpFlag(a string) bool { return a == "-h" || a == "--help" || a == "-help" }
 
-// flagIs reports whether arg is --name, -name or --name=VALUE.
+// flagIs reports whether arg is --name, -name, -name=VALUE or --name=VALUE.
 func flagIs(arg, name string) bool {
-	a := strings.TrimLeft(arg, "-")
-	return len(a) < len(arg) && (a == name || strings.HasPrefix(a, name+"="))
+	a, ok := strings.CutPrefix(arg, "--")
+	if !ok {
+		a, ok = strings.CutPrefix(arg, "-")
+	}
+	return ok && (a == name || strings.HasPrefix(a, name+"="))
 }
 
 // takeFlag removes --name VALUE (or --name=VALUE) from args. With optional,

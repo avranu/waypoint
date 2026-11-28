@@ -227,10 +227,45 @@ func TestFromTranscriptsTakesNoValue(t *testing.T) {
 		{"--since 3d -from-transcripts=true", "--since 3d", true},
 		{"--from-transcripts=false KEY", "KEY", false},
 		{"KEY -- --from-transcripts", "KEY -- --from-transcripts", false},
+		{"---from-transcripts", "---from-transcripts", false},
 	} {
 		rest, on, err := takeBool(strings.Fields(tc.args), "from-transcripts")
 		if err != nil || on != tc.on || strings.Join(rest, " ") != tc.rest {
 			t.Errorf("takeBool(%q) = %q, %v, %v", tc.args, rest, on, err)
+		}
+	}
+	var out, errb bytes.Buffer
+	if code := run([]string{"record", "usage", "---from-transcripts"}, &out, &errb); code != 2 {
+		t.Errorf("wp record usage ---from-transcripts: code %d, stdout %q, stderr %q", code, out.String(), errb.String())
+	}
+}
+
+func TestFlagIs(t *testing.T) {
+	for _, tc := range []struct {
+		arg  string
+		name string
+		want bool
+	}{
+		{"-foo", "foo", true},
+		{"--foo", "foo", true},
+		{"-foo=bar", "foo", true},
+		{"--foo=bar", "foo", true},
+		{"--foo=", "foo", true},
+		{"---foo", "foo", false},
+		{"---foo=bar", "foo", false},
+		{"----foo", "foo", false},
+		{"---from-transcripts", "from-transcripts", false},
+		{"---from-transcripts=true", "from-transcripts", false},
+		{"--from-transcripts", "from-transcripts", true},
+		{"-from-transcripts", "from-transcripts", true},
+		{"foo", "foo", false},
+		{"--foobar", "foo", false},
+		{"--", "foo", false},
+		{"-", "foo", false},
+		{"", "foo", false},
+	} {
+		if got := flagIs(tc.arg, tc.name); got != tc.want {
+			t.Errorf("flagIs(%q, %q) = %v, want %v", tc.arg, tc.name, got, tc.want)
 		}
 	}
 }
