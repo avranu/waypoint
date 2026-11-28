@@ -232,9 +232,9 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		log = slog.Default()
 	}
 	s := &Service{
-		db:   d,
-		cfg:  cfg,
-		http: cfg.Egress.client(15 * time.Second),
+		db:          d,
+		cfg:         cfg,
+		http:        cfg.Egress.client(15 * time.Second),
 		Hub:         NewHub(),
 		prSyncDelay: prSyncDelay,
 	}
