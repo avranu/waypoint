@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -133,12 +134,12 @@ func TestUsageLateMetadata(t *testing.T) {
 }
 
 func TestAntigravityStatusNeedsModelRows(t *testing.T) {
-	for _, line := range []string{"Usage: agy models [options]", "Something went wrong"} {
+	for _, line := range []string{"Usage: agy models [options]", "Something went wrong", "Fetching available models...", "Not signed in", "--json  print as json"} {
 		if agyModelRE.MatchString(line) {
 			t.Errorf("%q counted as a model", line)
 		}
 	}
-	for _, line := range []string{"gemini-4-neon-high  Gemini 4 Neon (High)", "Claude Sonnet 5.5 (Medium)", "gpt-oss-120b-medium"} {
+	for _, line := range []string{"gemini-4-neon-high  Gemini 4 Neon (High)", "Claude Sonnet 5.5 (Medium)", "gpt-oss-120b-medium", "● gemini-3-pro-high Gemini 3", "│ claude-sonnet-5-5 │", "* llama-4-scout-high  Llama 4"} {
 		if !agyModelRE.MatchString(line) {
 			t.Errorf("%q not counted as a model", line)
 		}
@@ -169,5 +170,62 @@ func TestSnapshotOfAntigravityLeavesOutClaude(t *testing.T) {
 	var inv map[string]any
 	if err := json.Unmarshal(sn.Inventory, &inv); err != nil || len(inv) != 0 || sn.Missing["inventory"] == "" || *sn.Harness != "antigravity" {
 		t.Errorf("snapshot = %s, missing %v (%v)", sn.Inventory, sn.Missing, err)
+	}
+}
+
+func TestAntigravityHooksJSONNull(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := installAntigravityHooks(path, hookInstallOpts{exe: "/opt/bin/wp"})
+	if err != nil || !res.changed {
+		t.Fatalf("install over null: %+v, %v", res, err)
+	}
+	b, _ := os.ReadFile(path)
+	if !strings.Contains(string(b), agyHookEvent) {
+		t.Errorf("hooks.json = %s", b)
+	}
+}
+
+func TestAntigravitySessionIDMatchesUsage(t *testing.T) {
+	for _, raw := range []string{"conv.7", strings.Repeat("a", 110), strings.Repeat("b", 140), "c1d2e3f4-0000-4000-8000-123456789abc"} {
+		getenv := func(k string) string { return map[string]string{"ANTIGRAVITY_CONVERSATION_ID": raw}[k] }
+		if id, _ := harnessSessionID(getenv, "/w"); id != sanitizeTranscriptSession(raw) {
+			t.Errorf("%q: hook-side %q, usage-side %q", raw, id, sanitizeTranscriptSession(raw))
+		}
+	}
+}
+
+func TestBurnAntigravityRewrittenStepLastWins(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	small := `{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","created_at":"2026-11-28T03:00:00Z","input_tokens":10,"output_tokens":1}` + "\n"
+	big := `{"step_index":1,"type":"PLANNER_RESPONSE","model":"gemini-4-neon-high","created_at":"2026-11-28T03:00:05Z","input_tokens":100000,"output_tokens":1000}` + "\n"
+	if err := os.WriteFile(path, []byte(small), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tree := newBurnTree()
+	tree.update([]burnFile{{path: path, id: "main"}}, burnFallbackPrices)
+	first := tree.totals()
+	if err := os.WriteFile(path, []byte(small+big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tree.update([]burnFile{{path: path, id: "main"}}, burnFallbackPrices)
+
+	whole := newBurnTree()
+	if err := os.WriteFile(path, []byte(big), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	whole.update([]burnFile{{path: path, id: "main"}}, burnFallbackPrices)
+	got, want := tree.totals(), whole.totals()
+	if got.Calls != 1 || got.Cost <= first.Cost || math.Abs(got.Cost-want.Cost) > 1e-9 || got.CtxSum != want.CtxSum {
+		t.Errorf("rewritten step: %+v, want %+v", got, want)
+	}
+	var minutes float64
+	for _, c := range tree.Minutes {
+		minutes += c
+	}
+	if math.Abs(minutes-want.Cost) > 1e-9 {
+		t.Errorf("minutes add to %v, want %v", minutes, want.Cost)
 	}
 }

@@ -154,8 +154,10 @@ func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile
 			}
 			seenConv[convID] = true
 			cm := meta[convID]
-			// Use the raw conversation ID (no "agy-" prefix) so usage_sessions.session
-			// joins cleanly with agent_sessions.cli_id reported by hooks.
+			// Use the conversation ID (no "agy-" prefix) so usage_sessions.session
+			// joins with agent_sessions.cli_id: hooks report agy's id as is,
+			// and wp commands clean it the same way (harnessSessionID); agy's
+			// ids are UUIDs, which cleaning leaves alone.
 			sessID := sanitizeTranscriptSession(convID)
 			kind := "main"
 			isMain := true

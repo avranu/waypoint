@@ -151,9 +151,20 @@ type burnTree struct {
 	Offsets map[string]int64      `json:"offsets"` // by file name: bytes already read
 	Agents  map[string]*burnAgent `json:"agents"`  // by agent id; "main" for the session itself
 	Minutes map[int64]float64     `json:"minutes"` // cost by minute (unix/60), for the recent rate
+	// AgySteps is what each Antigravity step was counted at: agy rewrites a
+	// step's line as its tokens grow, and the last line is the step's cost.
+	AgySteps map[string]burnStep `json:"agy_steps,omitempty"`
 
 	bounded bool
 	budget  int64
+}
+
+// burnStep is one counted Antigravity step, so a rewrite can replace it.
+type burnStep struct {
+	Ctx  int64   `json:"ctx"`
+	Cost float64 `json:"cost"`
+	CR   float64 `json:"cr"`
+	TS   int64   `json:"ts,omitempty"`
 }
 
 func newBurnTree() *burnTree {
@@ -234,7 +245,8 @@ func (t *burnTree) agent(f burnFile) *burnAgent {
 
 var burnUsageMark = []byte(`"usage"`)
 
-// read parses one file from its offset; the first line of a message id wins.
+// read parses one file from its offset; the first line of a Claude message
+// id wins, the last line of an Antigravity step.
 func (t *burnTree) read(f burnFile, prices []burnPrice) bool {
 	fh, err := os.Open(f.path) // #nosec G304 -- a Claude Code transcript
 	if err != nil {
@@ -305,15 +317,29 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 		return
 	}
 	id := fmt.Sprintf("%s:agy-step-%d", fileID, agy.StepIndex)
-	if t.Seen[id] {
-		return
-	}
-	t.Seen[id] = true
 	p := burnPriceFor(prices, model)
 	cr := float64(agy.CacheReadTokens) * p.CacheRead / 1e6
 	cost := float64(agy.InputTokens)*p.Input/1e6 + float64(outTok)*p.Output/1e6 + cr
 	ctx := agy.InputTokens + agy.CacheReadTokens
-	t.recordBurn(a, model, ctx, cost, cr, parseTS(agy.CreatedAt))
+	ts := parseTS(agy.CreatedAt)
+	if t.AgySteps == nil {
+		t.AgySteps = map[string]burnStep{}
+	}
+	if prev, ok := t.AgySteps[id]; ok {
+		// A rewritten step: take out what it was counted at, count it anew.
+		a.Calls--
+		a.CtxSum -= prev.Ctx
+		a.Cost -= prev.Cost
+		a.CostCR -= prev.CR
+		if prev.TS > 0 {
+			t.Minutes[prev.TS/60000] -= prev.Cost
+		}
+	} else if t.Seen[id] {
+		return // counted before steps were kept, at a cost that is gone
+	}
+	t.Seen[id] = true
+	t.AgySteps[id] = burnStep{Ctx: ctx, Cost: cost, CR: cr, TS: ts}
+	t.recordBurn(a, model, ctx, cost, cr, ts)
 }
 
 func (t *burnTree) recordBurn(a *burnAgent, model string, ctx int64, cost, cr float64, ts int64) {

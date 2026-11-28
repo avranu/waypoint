@@ -137,10 +137,11 @@ func harnessSessionID(getenv func(string) string, cwd string) (id, cliName strin
 	if cliName == "" || cliName == "claude" {
 		return "", ""
 	}
-	// agy's hooks and transcripts name a session by the raw conversation id.
+	// agy's hooks and transcripts name a session by the conversation id:
+	// cleaned the way usage sync cleans it, so the three agree.
 	if cliName == "antigravity" {
-		if s := cleanSessionID(getenv("ANTIGRAVITY_CONVERSATION_ID")); s != "" {
-			return s[:min(len(s), 96)], cliName
+		if raw := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
+			return sanitizeTranscriptSession(raw), cliName
 		}
 	}
 	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {

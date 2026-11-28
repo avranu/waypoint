@@ -189,8 +189,11 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 	return out
 }
 
-// agyModelRE is the start of a row of `agy models`: a model's id or name.
-var agyModelRE = lazyre.New(`(?i)^(gemini|claude|gpt)[- ]`)
+// agyModelRE is the start of a row of `agy models`, after any bullet or
+// table glyph: a model family's id or name ("gemini-3-pro", "Claude Sonnet"),
+// or another model's id ("llama-4-scout-high"), lowercase words joined by
+// - or . at least three long, which prose and usage lines aren't.
+var agyModelRE = lazyre.New(`^[^A-Za-z0-9]*(?:(?i:gemini|claude|gpt)[- ]|[a-z][a-z0-9]*(?:[-.][a-z0-9]+){2,}(?:\s|$))`)
 
 // antigravityStatus asks agy for its available models: exit 0 with model rows
 // proves the Google subscription is signed in; a non-zero exit or auth error

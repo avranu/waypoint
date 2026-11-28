@@ -231,9 +231,11 @@ func settingsHooks(p, raw string) []AgentComponent {
 				Matcher string `json:"matcher"`
 				Type    string `json:"type"`
 				Command string `json:"command"`
+				Prompt  string `json:"prompt"`
 				Hooks   []struct {
 					Type    string `json:"type"`
 					Command string `json:"command"`
+					Prompt  string `json:"prompt"`
 				} `json:"hooks"`
 			}
 			if json.Unmarshal(body, &items) != nil {
@@ -242,12 +244,12 @@ func settingsHooks(p, raw string) []AgentComponent {
 			for _, it := range items {
 				if len(it.Hooks) > 0 {
 					for _, h := range it.Hooks {
-						if h.Command != "" {
-							add(ev, it.Matcher, h.Type, h.Command, "")
+						if h.Command != "" || h.Prompt != "" {
+							add(ev, it.Matcher, h.Type, h.Command, h.Prompt)
 						}
 					}
-				} else if it.Command != "" {
-					add(ev, it.Matcher, it.Type, it.Command, "")
+				} else if it.Command != "" || it.Prompt != "" {
+					add(ev, it.Matcher, it.Type, it.Command, it.Prompt)
 				}
 			}
 		}

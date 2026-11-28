@@ -77,3 +77,14 @@ func TestAntigravityHookGroupNamedHooks(t *testing.T) {
 		t.Fatalf("settingsHooks = %+v", got)
 	}
 }
+
+func TestAntigravityPromptHooksListed(t *testing.T) {
+	raw := `{"g":{"SessionStart":[{"type":"prompt","prompt":"Check the work"}],"Stop":[{"matcher":"*","hooks":[{"type":"prompt","prompt":"Sum up"}]}]}}`
+	got := map[string]string{}
+	for _, c := range settingsHooks(".gemini/config/hooks.json", raw) {
+		got[c.Name] = c.Detail
+	}
+	if got["SessionStart · prompt"] != "Check the work" || got["Stop · prompt"] != "Sum up" || len(got) != 2 {
+		t.Errorf("hooks = %v", got)
+	}
+}

@@ -143,6 +143,9 @@ func installAntigravityHooks(path string, o hookInstallOpts) (hookInstallResult,
 			if err := json.Unmarshal(raw, &root); err != nil {
 				return res, fmt.Errorf("%s isn't valid JSON, so it was left alone: %w", path, err)
 			}
+			if root == nil { // the file holds a bare null
+				root = map[string]any{}
+			}
 		}
 	}
 	existing, present := root[agyHookKey]
@@ -550,7 +553,7 @@ func hookAntigravitySync(c *cli, stdin io.Reader, stdout io.Writer) {
 	}
 	payload, _ := json.Marshal(map[string]string{
 		"session_id":      a.ConversationID,
-		"transcript_path": a.TranscriptPath,
+		"transcript_path": canonicalAntigravityUsagePath(a.TranscriptPath),
 	})
 	cmd := exec.Command(exe, "usage", "sync", "--hook") // #nosec G204 -- our own binary
 	cmd.SysProcAttr = detachedProc()

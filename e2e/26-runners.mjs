@@ -141,17 +141,14 @@ async function run(width, scheme, first, last) {
   ok(true, `${tag} it is online`);
   ok((await row.getByText("e2e", { exact: true }).count()) === 1, `${tag} its label shows`);
   ok((await row.getByText(work).count()) === 1, `${tag} its allowed folder shows`);
+  // Each CLI reads "Name [version] · state": the state after a name is its own.
+  const cliState = async (name) =>
+    (await row.innerText()).match(new RegExp(`${name}[^·]*·\\s*(signed in|signed out|sign-in unknown)`))?.[1];
   await row.getByText("Claude Code").waitFor();
-  ok((await row.innerText()).includes("signed in"), `${tag} claude is signed in`);
+  ok((await cliState("Claude Code")) === "signed in", `${tag} claude is signed in`);
   await row.getByText("Antigravity", { exact: true }).waitFor();
-  ok(
-    /Antigravity[\s\S]*signed in/.test(await row.innerText()),
-    `${tag} antigravity is signed in`,
-  );
-  ok(
-    /Codex[\s\S]*signed out/.test(await row.innerText()),
-    `${tag} codex is signed out, with a hint on hover`,
-  );
+  ok((await cliState("Antigravity")) === "signed in", `${tag} antigravity is signed in`);
+  ok((await cliState("Codex")) === "signed out", `${tag} codex is signed out, with a hint on hover`);
   ok((await row.getByRole("button", { name: /Run a command/ }).count()) === 1, `${tag} a command can be run`);
   if (process.platform === "linux") {
     const cap = row.getByTestId("runner-capacity");
