@@ -268,7 +268,8 @@ func (b *builder) zero(r Reading) {
 	b.highAt = r.At
 }
 
-// LinesFrom splits readings, oldest first, into windows. Readings of one
+// LinesFrom splits readings, oldest first, into windows, returned in the
+// order the windows end whatever order they were heard in. Readings of one
 // window can name its end a little apart; one more than an hour later is the
 // next window, and a stale one naming an earlier window is left out, unless
 // nothing has named the later one in Fresh and the earlier is still to
@@ -287,15 +288,13 @@ func LinesFrom(readings []Reading, length time.Duration) []*Line {
 				return r.Reset >= x.line.Reset-hour && r.Reset <= x.line.Reset+hour
 			})
 			if idx >= 0 {
+				// Resumed where it was: lines stay in window order.
 				b = builders[idx]
-				if idx != len(builders)-1 {
-					builders = append(append(builders[:idx], builders[idx+1:]...), b)
-					lines = append(append(lines[:idx], lines[idx+1:]...), b.line)
-				}
 			} else {
 				b = newBuilder(r.Reset, r.At, length)
-				builders = append(builders, b)
-				lines = append(lines, b.line)
+				at, _ := slices.BinarySearchFunc(builders, r.Reset, func(x *builder, t int64) int { return cmp.Compare(x.line.Reset, t) })
+				builders = slices.Insert(builders, at, b)
+				lines = slices.Insert(lines, at, b.line)
 			}
 		}
 		b.add(r)

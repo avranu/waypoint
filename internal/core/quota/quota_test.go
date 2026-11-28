@@ -109,6 +109,24 @@ func TestQuotaLinesWindows(t *testing.T) {
 		t.Errorf("resumed line reset=%v last=%.0f used=%.0f resets=%d, want reset=%v last=10 used=60 resets=1",
 			time.UnixMilli(cur.Reset), cur.Last().Pct, cur.Used(), len(cur.Resets()), late)
 	}
+	if got[0].Reset != early.UnixMilli() {
+		t.Errorf("first line ends %v, want %v", time.UnixMilli(got[0].Reset), early)
+	}
+
+	// The later window heard first and the earlier only after a Fresh
+	// silence still come back earlier first, so Rate reads from its start
+	// (c7348).
+	rs3 := []Reading{
+		{At: base.UnixMilli(), Reset: late.UnixMilli(), Pct: 5, Session: "a"},
+		{At: base.Add(8 * time.Hour).UnixMilli(), Reset: early.UnixMilli(), Pct: 15, Session: "b"},
+	}
+	got = LinesFrom(rs3, Week)
+	if len(got) != 2 || got[0].Reset != early.UnixMilli() || got[1].Reset != late.UnixMilli() {
+		t.Fatalf("lines not in window order: %+v", got)
+	}
+	if _, span := Rate(got, base.Add(9*time.Hour).UnixMilli(), 24*time.Hour); span != time.Duration(base.Add(9*time.Hour).UnixMilli()-got[0].Start)*time.Millisecond {
+		t.Errorf("span %v does not start at the earlier window", span)
+	}
 }
 
 // A reading timed just before its window began still counts.
