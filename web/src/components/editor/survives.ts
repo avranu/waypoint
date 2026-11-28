@@ -8,10 +8,17 @@ import { schemaExtensions } from './schema'
 function hasDefinitions(md: string): boolean {
   let fence = ''
   for (const line of md.split('\n')) {
-    const f = /^ {0,3}(`{3,}|~{3,})/.exec(line)
+    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (f) {
-      if (!fence) fence = f[1]
-      else if (f[1][0] === fence[0] && f[1].length >= fence.length) fence = ''
+      if (!fence) {
+        if (f[1][0] === '`' && f[2].includes('`')) {
+          if (/^ {0,3}\[[^\]]+\]:/.test(line)) return true
+          continue
+        }
+        fence = f[1]
+      } else if (f[1][0] === fence[0] && f[1].length >= fence.length && /^[ \t]*$/.test(f[2])) {
+        fence = ''
+      }
       continue
     }
     if (!fence && /^ {0,3}\[[^\]]+\]:/.test(line)) return true

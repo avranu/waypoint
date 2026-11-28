@@ -455,7 +455,19 @@ export function RichTextInput({
       last.current = md
       props.current.onValueChange(md)
     },
-    onTransaction: ({ editor: ed }) => detect(ed),
+    onTransaction: ({ editor: ed, transaction }) => {
+      detect(ed)
+      if (transaction.docChanged) {
+        setLinking((cur) => {
+          if (!cur) return cur
+          const maxPos = ed.state.doc.content.size
+          const from = Math.min(transaction.mapping.map(cur.from, 1), maxPos)
+          const to = Math.min(Math.max(from, transaction.mapping.map(cur.to, -1)), maxPos)
+          if (from === cur.from && to === cur.to) return cur
+          return { ...cur, from, to }
+        })
+      }
+    },
   })
   editorRef.current = editor
 
@@ -475,6 +487,7 @@ export function RichTextInput({
   useEffect(() => {
     if (value === last.current) return
     last.current = value
+    setLinking(null)
     const { from } = editor.state.selection
     editor
       .chain()
@@ -667,7 +680,8 @@ export function RichTextInput({
   const [anchorAt, setAnchorAt] = useState({ top: 0, left: 0 })
   useLayoutEffect(() => {
     if (!linking || !box.current) return
-    const r = editor.view.coordsAtPos(linking.from)
+    const pos = Math.min(linking.from, editor.state.doc.content.size)
+    const r = editor.view.coordsAtPos(pos)
     const b = box.current.getBoundingClientRect()
     setAnchorAt({ top: r.bottom - b.top, left: r.left - b.left })
   }, [linking, editor])
@@ -746,7 +760,9 @@ export function RichTextInput({
             anchor={anchor}
             onClose={closeLink}
             onApply={(href, text) => {
-              const { from, to } = linking
+              const maxPos = editor.state.doc.content.size
+              const from = Math.min(linking.from, maxPos)
+              const to = Math.min(Math.max(from, linking.to), maxPos)
               const c = editor.chain().focus()
               const link = editor.schema.marks.link
               if (from === to) {

@@ -455,7 +455,7 @@ for (const [width, scheme] of looks([
   );
   await page.reload();
   await page
-    .getByRole("img")
+    .locator('img[src*="esc.png"]')
     .first()
     .waitFor({ timeout: 8000 })
     .catch(() => {});
