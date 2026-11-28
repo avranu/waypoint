@@ -237,7 +237,7 @@ func TestRerunPullRequestRefusesClosedNoTokenAndStrangers(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Someone with no role on the project can't see the pull request.
-	if err := ask(&Actor{User: &User{ID: 99999}}); !errors.Is(err, ErrNotFound) {
+	if err := ask(be.user("stranger", false)); !errors.Is(err, ErrNotFound) {
 		t.Errorf("stranger: %v, want not found", err)
 	}
 	// An agent of another family may not merge, so may not re-run, another's.
@@ -587,73 +587,6 @@ func TestRerunPullRequestReleaseFails(t *testing.T) {
 	_, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
 	if err == nil || IsInvalid(err) || !errors.Is(err, ErrUnavailable) || !strings.Contains(err.Error(), "nothing failed") || !strings.Contains(err.Error(), "couldn't give back") || !strings.Contains(err.Error(), "1 of 2") {
 		t.Fatalf("release failed: %v", err)
-	}
-}
-
-// 1870.31: once the head's checks go pending and settle after a re-run, the
-// history says how, once per re-run.
-func TestRerunOutcomeInHistory(t *testing.T) {
-	be := newBabysitEnv(t)
-	pr := be.open()
-	failed := CommitCheck{Name: "ci / backend", State: CheckFailed, URL: "https://ci.example.com/run/1"}
-	be.checks(pr.HeadSHA, failed)
-	if got := be.rerunOutcomes(pr); len(got) != 0 {
-		t.Fatalf("before any re-run: %q", got)
-	}
-	be.s.Forges = &rerunForge{shipForge: be.sg, failed: []string{"backend"}}
-	settle := func(to CommitCheck) {
-		t.Helper()
-		be.sg.setChecks(pr.HeadSHA, CommitCheck{Name: "ci / backend", State: CheckPending, URL: to.URL})
-		be.s.refreshPRChecks(be.ctx, pr.ID)
-		be.sg.setChecks(pr.HeadSHA, to)
-		be.s.refreshPRChecks(be.ctx, pr.ID)
-		be.s.refreshPRChecks(be.ctx, pr.ID) // settled again, not told again
-	}
-	if _, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	settle(failed)
-	if got := be.rerunOutcomes(pr); len(got) != 1 || !strings.Contains(got[0], "after re-run 1 of 2") || !strings.Contains(got[0], "failed again: ci / backend") {
-		t.Fatalf("outcomes %q", got)
-	}
-	if _, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, ""); err != nil {
-		t.Fatal(err)
-	}
-	settle(CommitCheck{Name: "ci / backend", State: CheckSuccess, URL: "https://ci.example.com/run/2"})
-	if got := be.rerunOutcomes(pr); len(got) != 2 || !strings.Contains(got[1], "after re-run 2 of 2") || !strings.Contains(got[1], "every check passed") {
-		t.Fatalf("outcomes %q", got)
-	}
-}
-
-// rerunOutcomes is the pull request's re-run outcomes, oldest first.
-func (be *bsEnv) rerunOutcomes(pr *PullRequest) []string {
-	be.t.Helper()
-	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT body FROM pr_events WHERE pr_id = ? AND kind = 'ci_rerun_result' ORDER BY id`, pr.ID)
-	if err != nil {
-		be.t.Fatal(err)
-	}
-	defer rows.Close()
-	var out []string
-	for rows.Next() {
-		var b string
-		if err := rows.Scan(&b); err != nil {
-			be.t.Fatal(err)
-		}
-		out = append(out, b)
-	}
-	return out
-}
-
-// A head that settles with no re-run recorded on it gets no outcome.
-func TestRerunOutcomeNeedsARerun(t *testing.T) {
-	be := newBabysitEnv(t)
-	pr := be.open()
-	err := be.s.write(be.ctx, SystemActor(), func(tx *tx) error {
-		return be.s.noteRerunOutcome(be.ctx, tx, pr.ID, pr.Repo, pr.Number, pr.HeadSHA, 1, CIPassed, nil, be.s.nowMS())
-	})
-	var n int
-	if qerr := be.s.db.R.QueryRow(`SELECT count(*) FROM pr_events WHERE kind = 'ci_rerun_result'`).Scan(&n); err != nil || qerr != nil || n != 0 {
-		t.Fatalf("%d outcomes, %v %v", n, err, qerr)
 	}
 }
 

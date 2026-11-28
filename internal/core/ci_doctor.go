@@ -566,8 +566,11 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 			defer inner.Done()
 			t.step(s, ctx, "jobs", "the unreliable and slow jobs", bud.Jobs, func(c context.Context) error {
 				window := now.Add(-2 * ciHistoryWindow)
-				doctorJobs(d, b, snap, s.selfStoppedJobs(c, window), s.conflictedStacks(c, window), s.commitHeads(c, window), now, visibleIn(c))
-				return nil
+				self, err1 := s.selfStoppedJobsErr(c, window)
+				conf, err2 := s.conflictedStacksErr(c, window)
+				heads, err3 := s.commitHeadsErr(c, window)
+				doctorJobs(d, b, snap, self, conf, heads, now, visibleIn(c))
+				return firstErr(err1, err2, err3)
 			})
 			t.step(s, ctx, "tests", "the failing tests of the unreliable jobs", bud.Tests, func(c context.Context) error {
 				s.doctorTests(c, d, hist)
@@ -1265,12 +1268,20 @@ func StepWords(step string) string {
 // as Waypoint read them on heads seen since then, or on the kept jobs that
 // ended since then (WP-513). Keyed by selfStoppedKey.
 func (s *Service) selfStoppedJobs(ctx context.Context, since time.Time) map[string]bool {
+	out, err := s.selfStoppedJobsErr(ctx, since)
+	if err != nil {
+		s.log.WarnContext(ctx, "ci doctor: self-stopped jobs", "err", err)
+	}
+	return out
+}
+
+func (s *Service) selfStoppedJobsErr(ctx context.Context, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
 	s.stepFailedJobs(ctx, since, out)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT h.forge_id, h.repo, h.sha, c.name FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE c.description = ? AND h.seen_at >= ?`, failedThenStopped, since.UnixMilli())
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1280,16 +1291,24 @@ func (s *Service) selfStoppedJobs(ctx context.Context, since time.Time) map[stri
 			out[selfStoppedKey(forge, repo, sha, checkJobName(name))] = true
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // conflictedStacks are the stack run commits of the window whose heads
 // didn't merge onto the ones before them (WP-535), by stackConflictKey.
 func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[string]bool {
+	out, err := s.conflictedStacksErr(ctx, since)
+	if err != nil {
+		s.log.WarnContext(ctx, "ci doctor: conflicted stacks", "err", err)
+	}
+	return out
+}
+
+func (s *Service) conflictedStacksErr(ctx context.Context, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, commit_sha FROM queue_stacks WHERE state = ? AND commit_sha != '' AND created_at >= ?`, stackConflict, since.UnixMilli())
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1299,7 +1318,7 @@ func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[str
 			out[stackConflictKey(forge, repo, sha)] = true
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // commitHeads lists, by stackConflictKey, the pull requests whose heads
@@ -1307,6 +1326,14 @@ func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[str
 // it has, and those its events name), and a merge queue stack's or batch's
 // heads, front first.
 func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][]int {
+	out, err := s.commitHeadsErr(ctx, since)
+	if err != nil {
+		s.log.WarnContext(ctx, "ci doctor: commit heads", "err", err)
+	}
+	return out
+}
+
+func (s *Service) commitHeadsErr(ctx context.Context, since time.Time) (map[string][]int, error) {
 	out := map[string][]int{}
 	add := func(forge int64, repo, sha string, n int) {
 		if sha == "" || n <= 0 {
@@ -1320,7 +1347,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, heads FROM queue_stacks WHERE commit_sha != '' AND created_at >= ?`, since.UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "ci doctor: stack heads", "err", err)
-		return out
+		return out, err
 	}
 	for rows.Next() {
 		var forge int64
@@ -1332,6 +1359,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 			}
 		}
 	}
+	rowsErr := rows.Err()
 	rows.Close()
 	rows, err = s.db.R.QueryContext(ctx, `SELECT p.forge_id, p.repo, p.number, p.head_sha FROM pull_requests p
 		WHERE p.head_sha != '' AND (p.state IN ('open', 'draft') OR p.updated_at >= ?)
@@ -1340,7 +1368,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 		since.UnixMilli(), since.UnixMilli(), since.UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "ci doctor: pull request heads", "err", err)
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1351,7 +1379,19 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 			add(forge, repo, sha, n)
 		}
 	}
-	return out
+	if rowsErr != nil {
+		return out, rowsErr
+	}
+	return out, rows.Err()
+}
+
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // doctorTestReads bounds the job logs one doctor call reads from the forge.

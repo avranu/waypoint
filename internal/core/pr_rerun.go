@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"crypto/rand"
-	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -204,26 +203,4 @@ func (s *Service) releaseManualRerun(ctx context.Context, headID int64) error {
 		_, err := t.ExecContext(ctx, `UPDATE ci_heads SET manual_reruns = MAX(manual_reruns - 1, 0) WHERE id = ?`, headID)
 		return err
 	})
-}
-
-// noteRerunOutcome writes in a pull request's history how its head's checks
-// ended after its latest re-run by wp pr rerun, once per re-run: whether a
-// re-run turns a failure into a pass is counted from these (WP-1661). Only a
-// head that went pending and settled after the re-run was recorded is told.
-func (s *Service) noteRerunOutcome(ctx context.Context, t *tx, prID int64, repo string, number int, sha string, count int, state string, failed []string, at int64) error {
-	var one int
-	err := t.QueryRowContext(ctx, `SELECT 1 FROM pr_events WHERE pr_id = ? AND kind = 'ci_rerun' AND sha = ? LIMIT 1`, prID, sha).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	body := fmt.Sprintf("after re-run %d of %d on %s, every check passed", count, maxManualReruns, short(sha))
-	if state == CIFailed {
-		body = fmt.Sprintf("after re-run %d of %d on %s, failed again: %s", count, maxManualReruns, short(sha), kernel.Excerpt(strings.Join(failed, ", "), 300))
-	}
-	s.log.InfoContext(ctx, "pr rerun outcome", "pr", prID, "head", short(sha), "count", count, "state", state)
-	return s.savePREvents(ctx, t, &PullRequest{ID: prID, Repo: repo, Number: number}, []prEventRow{{kind: "ci_rerun_result", sha: sha, bot: true,
-		body: body, extID: fmt.Sprintf("rerun-result:%s:%d", sha, count), at: at}}, 0, false)
 }

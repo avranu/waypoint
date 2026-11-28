@@ -608,10 +608,10 @@ func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData
 		}()
 	}
 	wg.Wait()
+	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return gone[r.ID] })
 	if d.err != nil {
 		return
 	}
-	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return gone[r.ID] })
 	var running []ActionTask
 	err = call(func() (err error) {
 		running, err = cl.ActionTasks(ctx, f, repo, []string{"running"}, 1, 50)
