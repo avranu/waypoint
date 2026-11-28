@@ -1133,7 +1133,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 	if pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		s.promoteFixing(ctx, pr)
 		patch := map[string]any{"head_sha": pr.HeadSHA}
-		if strings.HasPrefix(b.Wait, liveSessionWaitPrefix) {
+		if isLiveSessionWait(b.Wait) {
 			// A new push resets the per-head live-session deferral budget (WP-2021).
 			patch["wait"] = ""
 			patch["wait_at"] = int64(0)
@@ -1231,7 +1231,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		}
 		wait := "checks running on " + short(pr.HeadSHA)
 		if held == roundHeld {
-			wait += "; a round for its review work is held: " + why
+			wait += earlyRoundHeldSep + why
 		}
 		s.setState(ctx, b, pr, BabysitWatching, wait)
 		return
@@ -1476,7 +1476,12 @@ const (
 	liveSessionFresh      = 5 * time.Minute
 	liveSessionDeferMax   = 20 * time.Minute
 	liveSessionWaitPrefix = "waiting for live session "
+	earlyRoundHeldSep     = "; a round for its review work is held: "
 )
+
+func isLiveSessionWait(wait string) bool {
+	return strings.HasPrefix(wait, liveSessionWaitPrefix) || strings.Contains(wait, earlyRoundHeldSep+liveSessionWaitPrefix)
+}
 
 // liveSessionOnPR reports whether an active live agent session is currently
 // working on this PR's branch, linked task or PR claim, so the babysitter
@@ -1484,7 +1489,7 @@ const (
 // WP-1982, WP-2021). Bounded by liveSessionDeferMax on the same head so an
 // abandoned or stuck session never wedges a PR.
 func (s *Service) liveSessionOnPR(ctx context.Context, b *Babysit, pr *PullRequest) (who string, deferring bool) {
-	if b.State == BabysitWatching && strings.HasPrefix(b.Wait, liveSessionWaitPrefix) && sameSHA(b.HeadSHA, pr.HeadSHA) && !b.WaitSince.IsZero() && s.now().Sub(b.WaitSince) >= liveSessionDeferMax {
+	if b.State == BabysitWatching && isLiveSessionWait(b.Wait) && sameSHA(b.HeadSHA, pr.HeadSHA) && !b.WaitSince.IsZero() && s.now().Sub(b.WaitSince) >= liveSessionDeferMax {
 		return "", false
 	}
 	now := s.now()
@@ -2365,7 +2370,7 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
-		(strings.HasPrefix(b.Wait, liveSessionWaitPrefix) && strings.HasPrefix(wait, liveSessionWaitPrefix))) {
+		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait))) {
 		since = b.WaitSince
 	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {

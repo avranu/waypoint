@@ -459,12 +459,62 @@ func TestEarlyRoundWaitsForLiveSession(t *testing.T) {
 	if b := be.babysit(); len(be.jobs()) != 0 || !strings.Contains(b.Wait, liveSessionWaitPrefix) {
 		t.Fatalf("round beside a live session: %d jobs, %s %q", len(be.jobs()), b.State, b.Wait)
 	}
+	for _, c := range be.comments() {
+		if c.Verdict != VerdictNew {
+			t.Errorf("comment %s marked %s while early round deferred to live session", c.Ref, c.Verdict)
+		}
+	}
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET ended_at = ? WHERE cli_id = 'live-1'`, now); err != nil {
 		t.Fatal(err)
 	}
 	be.step()
 	if b := be.babysit(); len(be.jobs()) != 1 {
 		t.Fatalf("no round once the session ended: %s %q", b.State, b.Wait)
+	}
+}
+
+// Early-round live-session deferral respects liveSessionDeferMax on the same
+// head and preserves WaitSince across repeat deferrals (WP-2021).
+func TestEarlyRoundLiveSessionDeferBound(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	be.sg.threads = []ReviewThread{{ID: "T1", Path: "app/export.go", Line: 4, Comments: []ThreadComment{
+		{ID: "501", Author: "alice", Body: "This loop never ends when rows is empty.", SHA: bsPR.HeadSHA, At: be.clockNow().Add(-time.Minute)}}}}
+	pr := be.open()
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, title, repo, branch, state, started_at, last_seen_at)
+		VALUES (?, 'devbox', 'live-bound', 'claude', 'anthropic/claude-code', 'Fixing PR 7', ?, ?, 'working', ?, ?)`,
+		be.admin.User.ID, pr.Repo, pr.HeadRef, now, now); err != nil {
+		t.Fatal(err)
+	}
+	be.start(pr)
+	be.setCI(CommitCheck{Name: "ci / test", State: CheckPending})
+	be.step()
+	b := be.babysit()
+	if len(be.jobs()) != 0 || !strings.Contains(b.Wait, liveSessionWaitPrefix) {
+		t.Fatalf("expected early round to defer: %d jobs, %s %q", len(be.jobs()), b.State, b.Wait)
+	}
+	mid := be.s.now().Add(12 * time.Minute)
+	be.setClock(mid)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET title = 'Still fixing PR 7', last_seen_at = ? WHERE cli_id = 'live-bound'`, mid.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.runnerOnline()
+	be.step()
+	bMid := be.babysit()
+	if len(be.jobs()) != 0 || !bMid.WaitSince.Equal(b.WaitSince) {
+		t.Fatalf("mid-window defer: %d jobs, wait=%q waitSince=%v want %v", len(be.jobs()), bMid.Wait, bMid.WaitSince, b.WaitSince)
+	}
+	later := b.WaitSince.Add(liveSessionDeferMax + time.Minute)
+	be.setClock(later)
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET last_seen_at = ? WHERE cli_id = 'live-bound'`, later.UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	be.runnerOnline()
+	be.step()
+	if len(be.jobs()) != 1 {
+		bLater := be.babysit()
+		t.Fatalf("expected early round after defer bound: %d jobs, %s %q", len(be.jobs()), bLater.State, bLater.Wait)
 	}
 }
 
