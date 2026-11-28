@@ -19,6 +19,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -221,10 +222,10 @@ func mirrorPrivate(in []string) (string, error) {
 
 // CreateForge connects a forge (admin only, since it holds a token).
 func (s *Service) CreateForge(ctx context.Context, actor *Actor, in ForgeInput) (*Forge, error) {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	if !actor.isAdmin() {
+	if !actor.IsAdmin() {
 		return nil, ErrForbidden
 	}
 	kind := deref(in.Kind)
@@ -264,7 +265,7 @@ func (s *Service) CreateForge(ctx context.Context, actor *Actor, in ForgeInput) 
 		return nil, err
 	}
 	res, err := s.db.W.ExecContext(ctx, `INSERT INTO forges(kind, name, base_url, token, webhook_secret, auto_projects, created_by, created_at, bot_token, mirror_private, mirror_account) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
-		kind, name, base, deref(in.Token), secret, boolInt(auto), nullUser(actor.id()), s.nowMS(), strings.TrimSpace(deref(in.BotToken)), mirror, account)
+		kind, name, base, deref(in.Token), secret, boolInt(auto), nullUser(actor.ID()), s.nowMS(), strings.TrimSpace(deref(in.BotToken)), mirror, account)
 	if err != nil {
 		return nil, err
 	}
@@ -283,10 +284,10 @@ func validForgeURL(base string) error {
 }
 
 func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in ForgeInput) (*Forge, error) {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
-	if !actor.isAdmin() {
+	if !actor.IsAdmin() {
 		return nil, ErrForbidden
 	}
 	cur, err := s.forgeByID(ctx, id)
@@ -387,7 +388,7 @@ func (s *Service) UpdateForge(ctx context.Context, actor *Actor, id int64, in Fo
 // ForgeSecret reveals a forge's webhook secret to an admin (to paste into
 // the forge's webhook settings).
 func (s *Service) ForgeSecret(ctx context.Context, actor *Actor, id int64) (string, error) {
-	if !actor.isAdmin() {
+	if !actor.IsAdmin() {
 		return "", ErrForbidden
 	}
 	f, err := s.forgeByID(ctx, id)
@@ -399,10 +400,10 @@ func (s *Service) ForgeSecret(ctx context.Context, actor *Actor, id int64) (stri
 
 // DeleteForge removes a forge connection.
 func (s *Service) DeleteForge(ctx context.Context, actor *Actor, id int64) error {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return err
 	}
-	if !actor.isAdmin() {
+	if !actor.IsAdmin() {
 		return ErrForbidden
 	}
 	f, err := s.forgeByID(ctx, id)
@@ -443,7 +444,7 @@ func (s *Service) DeleteForge(ctx context.Context, actor *Actor, id int64) error
 		t.audit(AuditEntry{Action: "forge.delete", Category: AuditSettings, TargetType: "forge", TargetID: id,
 			Target: f.Name, Detail: "disconnected " + kindLabel(f.Kind) + " at " + f.BaseURL})
 		for _, j := range jobs {
-			t.emit(&Event{Kind: EvRepoHook, repoHook: j})
+			t.emit(withHint(&Event{Kind: EvRepoHook}, j))
 		}
 		return nil
 	})
@@ -488,7 +489,7 @@ type ProjectRepo struct {
 
 var (
 	repoRE   = lazyre.New(`^[\w.-]+/[\w.-]+$`)
-	nestedRE = lazyre.New(`^[\w.-]+(/[\w.-]+)+$`)
+	nestedRE = kernel.NestedRepoRE
 )
 
 // validRepoFor accepts owner/name (group/subgroup/…/name on GitLab); "."
@@ -559,7 +560,7 @@ func (s *Service) ListProjectRepos(ctx context.Context, actor *Actor, projectRef
 // AddProjectRepo attaches a repo; with syncIssues its issues are imported
 // and kept in sync both ways.
 func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef string, forgeID int64, repo string, syncIssues bool) (*ProjectRepo, error) {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
 	p, err := s.projectByRef(ctx, s.db.R, projectRef)
@@ -593,7 +594,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 		if err := t.QueryRowContext(ctx, `SELECT id FROM project_repos WHERE project_id = ? AND forge_id = ? AND repo = ?`, p.ID, f.ID, repo).Scan(&id); err != nil {
 			return err
 		}
-		t.emit(&Event{Kind: EvRepoHook, ProjectID: p.ID, repoHook: &repoHookJob{install: id}})
+		t.emit(withHint(&Event{Kind: EvRepoHook, ProjectID: p.ID}, &repoHookJob{install: id}))
 		t.emit(&Event{Kind: EvRepoAttached, ProjectID: p.ID, New: repo, Data: map[string]any{"repo": repo, "forge": f.Name}})
 		detail := "attached from " + f.Name
 		if syncIssues {
@@ -665,7 +666,7 @@ func (s *Service) UpdateProjectRepo(ctx context.Context, actor *Actor, projectRe
 // projects remember that, so the repo isn't attached again on the next
 // discovery.
 func (s *Service) RemoveProjectRepo(ctx context.Context, actor *Actor, projectRef string, id int64) error {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return err
 	}
 	p, err := s.projectByRef(ctx, s.db.R, projectRef)
@@ -682,7 +683,7 @@ func (s *Service) RemoveProjectRepo(ctx context.Context, actor *Actor, projectRe
 			return notFound("project repo")
 		}
 		if f, err := s.forgeByID(ctx, forgeID); err == nil && hookID != "" {
-			t.emit(&Event{Kind: EvRepoHook, ProjectID: p.ID, repoHook: &repoHookJob{remove: f, repo: repo, hookID: hookID}})
+			t.emit(withHint(&Event{Kind: EvRepoHook, ProjectID: p.ID}, &repoHookJob{remove: f, repo: repo, hookID: hookID}))
 		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM project_repos WHERE id = ?`, id); err != nil {
 			return err
@@ -808,7 +809,7 @@ func (s *Service) AddLink(ctx context.Context, actor *Actor, issueRef, rawURL, t
 		res, err := t.ExecContext(ctx, `INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at, created_agent, via) VALUES (?,?,?,?,?,?,?,?,?,?,'added')
 			ON CONFLICT(issue_id, url) DO UPDATE SET title = CASE WHEN excluded.title != '' THEN excluded.title ELSE title END,
 				created_agent = CASE WHEN created_agent = '' THEN excluded.created_agent ELSE created_agent END, via = 'added'`,
-			i.ID, l.Provider, l.Kind, l.URL, l.Repo, nullInt(l.Number), l.Title, l.State, s.nowMS(), actor.agentName())
+			i.ID, l.Provider, l.Kind, l.URL, l.Repo, nullInt(l.Number), l.Title, l.State, s.nowMS(), actor.AgentName())
 		if err != nil {
 			return err
 		}
@@ -860,7 +861,7 @@ func (s *Service) RemoveLink(ctx context.Context, actor *Actor, issueRef string,
 				by = actor.User.ID
 			}
 			if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO issue_unlinks(issue_id, url, user_id, agent, created_at) VALUES (?,?,?,?,?)`,
-				i.ID, linkURL, by, actor.agentName(), s.nowMS()); err != nil {
+				i.ID, linkURL, by, actor.AgentName(), s.nowMS()); err != nil {
 				return err
 			}
 		}
@@ -875,12 +876,22 @@ func (s *Service) RemoveLink(ctx context.Context, actor *Actor, issueRef string,
 		if others > 0 {
 			return nil
 		}
+		// A status deleted since, or one of a project the issue has left, can't
+		// be restored: the link still goes. A failed read keeps the link, so
+		// removing it again can still put the issue back.
 		back, err := s.statusByID(ctx, t, from.Int64)
-		if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			s.log.InfoContext(ctx, "unlink: earlier status is gone", "issue", i.ID, "status", from.Int64)
 			return nil
+		} else if err != nil {
+			return err
 		}
 		var pid int64
-		if err := t.QueryRowContext(ctx, `SELECT project_id FROM statuses WHERE id = ?`, back.ID).Scan(&pid); err != nil || pid != i.ProjectID {
+		if err := t.QueryRowContext(ctx, `SELECT project_id FROM statuses WHERE id = ?`, back.ID).Scan(&pid); err != nil {
+			return fmt.Errorf("earlier status project: %w", err)
+		}
+		if pid != i.ProjectID {
+			s.log.InfoContext(ctx, "unlink: earlier status is another project's", "issue", i.ID, "status", back.ID)
 			return nil
 		}
 		var sets []string
@@ -1391,8 +1402,6 @@ func parseGitHubHook(event string, body []byte) (*forgeEvent, error) {
 	return ev, nil
 }
 
-func ptr[T any](v T) *T { return &v }
-
 // importForgeIssue creates or updates the Waypoint issue mirroring a forge
 // issue in every project syncing that repo. Imports of one forge issue (and
 // of its twins on mirror forges, which share owner/name and number) run one
@@ -1422,7 +1431,7 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 	sys.User.DisplayName = f.Name
 	outside, agent := s.forgeWriter(ctx, s.db.R, f, item.Author)
 	writer := *sys
-	writer.textAgent = agent
+	writer.TextAgent = agent
 	for _, pid := range projects {
 		var issueID int64
 		err := s.db.R.QueryRowContext(ctx, `SELECT el.issue_id FROM external_links el JOIN issues i ON i.id = el.issue_id
@@ -1496,11 +1505,11 @@ func (s *Service) importForgeIssue(ctx context.Context, f *Forge, repo string, i
 			p.Status = &st
 		}
 		if p.Title != nil || p.Description != nil || p.Status != nil {
-			writer.forgeSync = true
+			writer.ForgeSync = true
 			if _, err := s.UpdateIssue(ctx, &writer, itoa64(issueID), p); err != nil {
 				return err
 			}
-			writer.forgeSync = false
+			writer.ForgeSync = false
 			if p.Status != nil {
 				s.pushStateToMirrors(ctx, issueID, pid, closed, item.URL)
 			}
@@ -1525,7 +1534,7 @@ func (s *Service) hideConfidential(ctx context.Context, sys *Actor, f *Forge, is
 	title := fmt.Sprintf("Confidential %s issue #%d", kindLabel(f.Kind), item.Number)
 	desc := "This issue was made confidential on " + kindLabel(f.Kind) + ", so its text and comments are no longer copied here."
 	a := *sys
-	a.forgeSync = true
+	a.ForgeSync = true
 	if _, err := s.UpdateIssue(ctx, &a, itoa64(issueID), IssuePatch{Title: &title, Description: &desc}); err != nil {
 		return err
 	}
@@ -1550,6 +1559,64 @@ func (s *Service) hideConfidential(ctx context.Context, sys *Actor, f *Forge, is
 		}
 		return nil
 	})
+}
+
+// repoMiss is one repo's run of 404s from the periodic sync.
+type repoMiss struct {
+	streak int
+	next   time.Time
+}
+
+const (
+	repoMissBackoffBase = 30 * time.Minute
+	repoMissBackoffMax  = 6 * time.Hour
+)
+
+// repoMissBackoff is the wait after streak 404s in a row: 30 minutes, doubled
+// each time, up to six hours.
+func repoMissBackoff(streak int) time.Duration {
+	d := repoMissBackoffBase
+	for i := 1; i < streak && d < repoMissBackoffMax; i++ {
+		d *= 2
+	}
+	return min(d, repoMissBackoffMax)
+}
+
+// syncWaiting says whether the periodic sync leaves this repo for later,
+// because its last try answered 404.
+func (s *Service) syncWaiting(id int64) bool {
+	s.syncMissMu.Lock()
+	defer s.syncMissMu.Unlock()
+	m, ok := s.syncMiss[id]
+	return ok && s.now().Before(m.next)
+}
+
+func (s *Service) clearRepoMissing(id int64) {
+	s.syncMissMu.Lock()
+	delete(s.syncMiss, id)
+	s.syncMissMu.Unlock()
+}
+
+// noteRepoMissing counts a 404 for the repo and backs its next try off. The
+// first of a run is logged at Warn, the rest at Debug. The repo stays
+// attached: detaching it is a person's decision.
+func (s *Service) noteRepoMissing(ctx context.Context, id int64, repo string, err error) {
+	s.syncMissMu.Lock()
+	if s.syncMiss == nil {
+		s.syncMiss = map[int64]repoMiss{}
+	}
+	m := s.syncMiss[id]
+	m.streak++
+	wait := repoMissBackoff(m.streak)
+	m.next = s.now().Add(wait)
+	s.syncMiss[id] = m
+	s.syncMissMu.Unlock()
+	if m.streak == 1 {
+		s.log.WarnContext(ctx, "repo sync: the forge says the repo was not found; it may have moved or lost access, and is tried again less often until it answers",
+			"repo", repo, "id", id, "retry_in", wait.String(), "err", err)
+		return
+	}
+	s.log.DebugContext(ctx, "repo sync: repo still not found", "repo", repo, "id", id, "streak", m.streak, "retry_in", wait.String())
 }
 
 // SyncRepo pulls issues updated since the last sync for one project repo.
@@ -1591,6 +1658,9 @@ func (s *Service) SyncRepo(ctx context.Context, repoID int64) error {
 	if len(failed) > 0 {
 		return fmt.Errorf("%d of %d issues failed to sync: %w", len(failed), len(items), errors.Join(failed...))
 	}
+	// The forge answered for this repo, from any caller (a webhook or a person's
+	// sync as well as the periodic one), so the periodic sync stops waiting.
+	s.clearRepoMissing(repoID)
 	_, err = s.db.W.ExecContext(ctx, `UPDATE project_repos SET last_synced_at = ? WHERE id = ?`, started, repoID)
 	return err
 }
@@ -1633,8 +1703,19 @@ func (s *Service) SyncAllRepos(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.SyncRepo(ctx, r.id); err != nil && ctx.Err() == nil {
+		if s.syncWaiting(r.id) {
+			continue
+		}
+		err := s.SyncRepo(ctx, r.id)
+		if ctx.Err() != nil {
+			continue
+		}
+		if isStatus(err, http.StatusNotFound) {
+			s.noteRepoMissing(ctx, r.id, r.repo, err)
+		} else if err != nil {
 			s.log.WarnContext(ctx, "repo sync failed", "repo", r.repo, "id", r.id, "err", err)
+		} else {
+			s.clearRepoMissing(r.id)
 		}
 	}
 	var issues []int64

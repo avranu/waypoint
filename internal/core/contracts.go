@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
 // Shared names for WP-D16 to WP-D21, so the parts built in parallel agree.
@@ -26,10 +28,10 @@ const (
 	// is posted to them. Data: user (id).
 	EvAgentsResumed = "agents.resumed"
 
-	// An account was deleted. Data: user (id). Seen by admins only; what
-	// belongs to the account outside the database goes in dispatch (the
-	// transcript archive's files, WP-1466).
-	EvUserDeleted = "user.deleted"
+	// An account was deleted (declared in users). Data: user (id). Seen by
+	// admins only; what belongs to the account outside the database goes in
+	// dispatch (the transcript archive's files, WP-1466).
+	EvUserDeleted = users.EvUserDeleted
 
 	// Requests (WP-D16). Data: request (id), code (R-12), kind, state, session.
 	EvRequestCreated = "request.created"
@@ -240,6 +242,13 @@ type AgentJob struct {
 	// starts from: the runner puts the diff from it to Base in the prompt,
 	// so the model reads the change and has the whole checkout around it.
 	DiffFrom string `json:"diff_from,omitempty"`
+	// DiffOver, for an audit that follows an earlier one (WP-1938), is the
+	// head that was audited; the runner puts the change since it in the
+	// prompt, then OverPrompt, when it can make that range, and the whole
+	// change as without it when it can't. Both are ignored by a runner that
+	// doesn't know them.
+	DiffOver   string `json:"diff_over,omitempty"`
+	OverPrompt string `json:"over_prompt,omitempty"`
 	// DiffSince, for an audit of recent changes (unix seconds): the change
 	// starts at Base's last first-parent commit before then (WP-548).
 	DiffSince int64 `json:"diff_since,omitempty"`

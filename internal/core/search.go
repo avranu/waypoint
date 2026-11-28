@@ -73,11 +73,11 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 	c.with = `WITH RECURSIVE shared(id, depth) AS (
 		SELECT issue_id, 0 FROM issue_shares WHERE user_id = ?
 		UNION ALL SELECT x.id, sh.depth + 1 FROM issues x JOIN shared sh ON x.parent_id = sh.id WHERE sh.depth < 50)`
-	c.jargs = append(c.jargs, actor.id())
-	switch member, margs := actor.memberProjects(RoleViewer); {
-	case actor.scope != nil:
+	c.jargs = append(c.jargs, actor.ID())
+	switch member, margs := actor.MemberProjects(RoleViewer); {
+	case actor.Scope != nil:
 		c.add(`i.project_id IN `+member, margs...)
-	case !actor.isAdmin():
+	case !actor.IsAdmin():
 		c.add(`(i.project_id IN `+member+` OR i.id IN (SELECT id FROM shared))`, margs...)
 	}
 	if actor.HidesDrafts() {
@@ -607,7 +607,7 @@ func (s *Service) isCond(actor *Actor, v, today, key string) (string, []any, err
 	case "active", "started", "in_progress", "wip":
 		return "st.category = 'in_progress'", nil, nil
 	case "mine":
-		return "EXISTS (SELECT 1 FROM issue_assignees x WHERE x.issue_id = i.id AND x.user_id = ?)", []any{actor.id()}, nil
+		return "EXISTS (SELECT 1 FROM issue_assignees x WHERE x.issue_id = i.id AND x.user_id = ?)", []any{actor.ID()}, nil
 	case "unassigned":
 		return "NOT EXISTS (SELECT 1 FROM issue_assignees x WHERE x.issue_id = i.id)", nil, nil
 	case "assigned", "assignee", "assignees":
@@ -626,7 +626,7 @@ func (s *Service) isCond(actor *Actor, v, today, key string) (string, []any, err
 	case "superseded", "replaced":
 		return "EXISTS (SELECT 1 FROM issue_relations r WHERE r.target_id = i.id AND r.kind = 'supersedes')", nil, nil
 	case "watching", "watched":
-		return "EXISTS (SELECT 1 FROM issue_watchers x WHERE x.issue_id = i.id AND x.user_id = ?)", []any{actor.id()}, nil
+		return "EXISTS (SELECT 1 FROM issue_watchers x WHERE x.issue_id = i.id AND x.user_id = ?)", []any{actor.ID()}, nil
 	case "shared":
 		return "EXISTS (SELECT 1 FROM issue_shares x WHERE x.issue_id = i.id)", nil, nil
 	case "points", "estimate", "estimated":
@@ -807,9 +807,13 @@ type BoardColumn struct {
 
 // Board is a project's kanban board.
 type Board struct {
-	Mode    string        `json:"mode"`
-	Sprint  *Sprint       `json:"sprint"`
-	Columns []BoardColumn `json:"columns"`
+	Mode string `json:"mode"`
+	// ManualOrder is true when the cards are listed in manual rank, so a
+	// drop position says where the card's rank goes; under any other order:
+	// term it says nothing about rank.
+	ManualOrder bool          `json:"manual_order"`
+	Sprint      *Sprint       `json:"sprint"`
+	Columns     []BoardColumn `json:"columns"`
 }
 
 // GetBoard returns the board: in sprint mode the active sprint's issues, in
@@ -825,6 +829,7 @@ func (s *Service) GetBoard(ctx context.Context, actor *Actor, projectRef, filter
 	if err != nil {
 		return nil, invalid("%s", err.Error())
 	}
+	b.ManualOrder = q.ManualOrder()
 	c, err := s.compileQuery(ctx, actor, q, p.ID)
 	if err != nil {
 		return nil, err
@@ -901,10 +906,11 @@ type SprintIssues struct {
 
 // Backlog is the planning view.
 type Backlog struct {
-	Mode    string         `json:"mode"`
-	Sprints []SprintIssues `json:"sprints"`
-	Backlog []*Issue       `json:"backlog"`
-	Epics   []*Issue       `json:"epics"`
+	Mode        string         `json:"mode"`
+	ManualOrder bool           `json:"manual_order"`
+	Sprints     []SprintIssues `json:"sprints"`
+	Backlog     []*Issue       `json:"backlog"`
+	Epics       []*Issue       `json:"epics"`
 }
 
 // GetBacklog returns planned sprints and the unscheduled backlog. In kanban
@@ -918,7 +924,7 @@ func (s *Service) GetBacklog(ctx context.Context, actor *Actor, projectRef, filt
 	if err != nil {
 		return nil, invalid("%s", err.Error())
 	}
-	out := &Backlog{Mode: p.Settings.Mode, Sprints: []SprintIssues{}}
+	out := &Backlog{Mode: p.Settings.Mode, ManualOrder: q.ManualOrder(), Sprints: []SprintIssues{}}
 	run := func(extra string, args ...any) ([]*Issue, error) {
 		c, err := s.compileQuery(ctx, actor, q, p.ID)
 		if err != nil {
