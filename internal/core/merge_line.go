@@ -643,8 +643,8 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
 		switch st.State {
 		case stackPassed, stackReady:
-			if s.now().Sub(st.CreatedAt) >= stackRunCeiling {
-				ls.polls[st.ID] = candPoll{state: candLost, reason: endLost, note: "passed candidate did not finish merging within ceiling"}
+			if s.now().Sub(st.CreatedAt) >= stackMergeCeiling {
+				ls.polls[st.ID] = candPoll{state: candLost, reason: endLost, note: "it passed but hadn't merged " + fmtMinutes(stackMergeCeiling) + " after it was made"}
 				c.State = candLost
 			} else {
 				c.State = candPassed
