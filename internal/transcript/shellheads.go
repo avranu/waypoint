@@ -152,11 +152,16 @@ func HeadOf(words []string) string {
 	if !ok {
 		if strings.HasPrefix(name, "python") {
 			for i := 1; i+1 < len(words); i++ {
-				if words[i] == "-m" && subcmdRE.MatchString(words[i+1]) {
-					return "python -m " + words[i+1]
-				}
-				if !strings.HasPrefix(words[i], "-") {
-					break
+				switch w := words[i]; {
+				case w == "-m":
+					if subcmdRE.MatchString(words[i+1]) {
+						return "python -m " + words[i+1]
+					}
+					return "python"
+				case interpreterValueFlags[w]:
+					i++ // python -W ignore -m pytest: the option's value
+				case w == "-c" || w == "-" || !strings.HasPrefix(w, "-"):
+					return "python" // a command, stdin or a script: no module
 				}
 			}
 			return "python"

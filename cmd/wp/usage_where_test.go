@@ -669,6 +669,8 @@ func TestWhereCommandClasses(t *testing.T) {
 		{bash("b", "npm run typecheck"), whTests, 0},
 		{bash("b", "cargo test"), whTests, 0},
 		{bash("b", "npx vitest run"), whTests, 0},
+		{bash("b", "npx -p jest-cli jest"), whTests, 0},
+		{bash("b", "npx --package jest-cli -y jest"), whTests, 0},
 		{bash("b", "go test ./... 2>&1 | tail -20"), whTests, 0},
 		{bash("b", "go run ./cmd/server"), whOther, 0},
 		{bash("b", "go mod tidy"), whOther, 0},

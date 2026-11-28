@@ -126,6 +126,13 @@ func TestHeadOfSubcommandFlags(t *testing.T) {
 		{[]string{"docker", "compose", "-f", "compose.yml", "--profile", "dev", "ps"}, "docker compose ps"},
 		{[]string{"docker", "compose", "--verbose", "down"}, "docker compose down"},
 		{[]string{"kubectl", "rollout", "-n", "prod", "status", "deploy/api"}, "kubectl rollout status"},
+		// An option's value is not where python's options end (c7357).
+		{[]string{"python", "-m", "pytest"}, "python -m pytest"},
+		{[]string{"python3", "-W", "ignore", "-m", "pytest"}, "python -m pytest"},
+		{[]string{"python3", "-X", "dev", "-m", "pytest", "-q"}, "python -m pytest"},
+		{[]string{"python3", "-Wignore", "-m", "pytest"}, "python -m pytest"},
+		{[]string{"python3", "-c", "-m", "x"}, "python"},
+		{[]string{"python3", "build.py", "-m", "x"}, "python"},
 	} {
 		if got := HeadOf(c.words); got != c.want {
 			t.Errorf("HeadOf(%v) = %q, want %q", c.words, got, c.want)

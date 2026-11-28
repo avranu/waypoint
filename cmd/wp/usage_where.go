@@ -373,7 +373,12 @@ func whIsTest(cm traceCommand) bool {
 	case "npm", "pnpm", "yarn", "bun", "deno":
 		return sub == "t" || whTestHeads[sub] || slices.ContainsFunc(whScriptPrefixes, func(p string) bool { return strings.HasPrefix(sub, p) })
 	case "npx", "bunx":
-		for _, w := range cm.Words[1:] {
+		for i := 1; i < len(cm.Words); i++ {
+			w := cm.Words[i]
+			if w == "-p" || w == "--package" {
+				i++ // npx -p @jest/core jest: the package, not the tool run
+				continue
+			}
 			if !strings.HasPrefix(w, "-") {
 				tool, _, _ := strings.Cut(path.Base(w), "@")
 				return whTestHeads[tool]
