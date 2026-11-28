@@ -17,6 +17,8 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
 
@@ -803,7 +805,8 @@ func TestRatesOfAYoungProject(t *testing.T) {
 		all = append(all, flowIssue{created: at, resolved: at}, flowIssue{created: at, resolved: at})
 	}
 	all = append(all, flowIssue{created: now.UnixMilli()}, flowIssue{created: now.UnixMilli()})
-	s := &Service{now: func() time.Time { return now }}
+	s := &Service{k: kernel.New(nil, nil)}
+	s.k.SetClock(func() time.Time { return now })
 	fc := s.forecast(all, func(flowIssue) bool { return true }, ProjectSettings{VelocityWeeks: 6}, time.UTC)
 	// Two weeks old: the two weeks of work and the fewest kept before them.
 	if len(fc.WeeklyThroughput) != forecastMinWeeks || fc.AveragePerWeek != 1 {
@@ -1324,13 +1327,13 @@ func TestHiddenHelpPrefs(t *testing.T) {
 	if got, _ := e.s.UserByID(e.ctx, e.admin.User.ID); got == nil || len(got.Prefs.DismissedWarnings) != 1 {
 		t.Errorf("dismissed warnings not stored: %+v", got)
 	}
-	tooMany := UserPrefs{DismissedWarnings: make([]string, maxDismissedWarnings+1)}
+	tooMany := UserPrefs{DismissedWarnings: make([]string, users.MaxDismissedWarnings+1)}
 	for i := range tooMany.DismissedWarnings {
 		tooMany.DismissedWarnings[i] = "w"
 	}
 	tooMany.DismissedWarnings[0] = "oldest"
 	if u, err := e.s.UpdateUser(e.ctx, e.admin, e.admin.User.ID, UserPatch{Prefs: &tooMany}); err != nil ||
-		len(u.Prefs.DismissedWarnings) != maxDismissedWarnings || u.Prefs.DismissedWarnings[0] == "oldest" {
+		len(u.Prefs.DismissedWarnings) != users.MaxDismissedWarnings || u.Prefs.DismissedWarnings[0] == "oldest" {
 		t.Errorf("over-cap dismissed warnings should drop the oldest: %v", err)
 	}
 	long := UserPrefs{HiddenHelp: []string{strings.Repeat("x", 65)}}
@@ -1357,7 +1360,7 @@ func TestProjectOrderPrefs(t *testing.T) {
 		"unknown sort": {ProjectSort: "alphabetical"},
 		"duplicate id": {ProjectOrder: []int64{1, 2, 1}},
 		"bad id":       {ProjectOrder: []int64{0}},
-		"too many":     {ProjectOrder: make([]int64, maxProjectOrder+1)},
+		"too many":     {ProjectOrder: make([]int64, users.MaxProjectOrder+1)},
 	} {
 		if save(p) == nil {
 			t.Errorf("%s was saved", name)
@@ -1440,5 +1443,26 @@ func TestFindProjects(t *testing.T) {
 	}
 	if ps, _ := e.s.FindProjects(e.ctx, e.admin, "ROBIN/harbor", true); len(ps) != 1 || ps[0].Name != "Tools" {
 		t.Errorf("repo-only: %v", ps)
+	}
+}
+
+func TestBoardManualOrder(t *testing.T) {
+	e := newEnv(t)
+	p, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{Name: str("Order"), Key: str("ORD")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]bool{
+		"": true, "label:x": true, "order:rank": true,
+		"order:-rank": false, "order:-priority": false, "sort:priority": false, "order:rank,priority": false,
+	} {
+		b, err := e.s.GetBoard(e.ctx, e.admin, p.Key, q)
+		if err != nil || b.ManualOrder != want {
+			t.Errorf("board %q: manual order = %v, %v; want %v", q, b != nil && b.ManualOrder, err, want)
+		}
+		bl, err := e.s.GetBacklog(e.ctx, e.admin, p.Key, q)
+		if err != nil || bl.ManualOrder != want {
+			t.Errorf("backlog %q: manual order = %v, %v; want %v", q, bl != nil && bl.ManualOrder, err, want)
+		}
 	}
 }

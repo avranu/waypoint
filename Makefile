@@ -8,7 +8,7 @@ GOVULNCHECK_VERSION ?= v1.9.0
 ACTIONLINT_VERSION ?= v1.7.12
 KUBECONFORM_VERSION ?= v0.8.0
 
-.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
+.PHONY: e2e e2e-webkit all build web server cli cross-check test test-all lint golint wplint wplint-code wplint-repo coremap sast vuln check check-all prepush prepush-go prepush-ops prepush-web tools ci-image ops-lint dev docker deploy deploy-remote rollback-remote deploy-status restart-remote need-deploy-host release-dry-run clean help
 
 all: build
 
@@ -48,9 +48,11 @@ WPTEST = wp test -h >/dev/null 2>&1
 test: ## tests of what changed against the base (wp test); test-all is the whole tree
 	@if $(WPTEST); then wp test; else echo "make test: wp is missing or too old for wp test; running test-all (the whole tree)" >&2; $(MAKE) --no-print-directory test-all; fi
 
+# internal/core is one test binary here: 10-17m on 8 CPUs, and past 30m at a
+# load of 22-50 (WP-1857).
 test-all: ## the whole tree: backend tests + frontend typecheck (CI runs this on the pull request; about 20 minutes or more)
 	go vet $(GOPKGS)
-	$(TESTSUM) go test -count=1 -timeout 30m -cover $(GOPKGS)
+	$(TESTSUM) go test -count=1 -timeout 60m -cover $(GOPKGS)
 	cd web && $(WEBDEPS) && npm run typecheck
 
 tools: ## install pinned Go QA binaries
@@ -80,6 +82,9 @@ wplint-repo: ## the migration and e2e-wait checks against origin/main
 
 wplint-code: ## Waypoint's own analyzers over cmd and internal (WPLINTPKGS narrows)
 	$(SLOT) go run ./cmd/wplint $(WPLINTPKGS)
+
+coremap: ## map the references between internal/core's file groups (CORE_ARGS="-group pr" or "-edge 'pr>issues'"; see internal/coremap/doc.go)
+	$(SLOT) go run ./cmd/coremap $(CORE_ARGS)
 
 cross-check: ## build wp for windows/amd64 and darwin/arm64 (no output)
 	@CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp & p1=$$!; \
