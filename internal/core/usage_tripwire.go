@@ -40,8 +40,10 @@ func (s *Service) checkQuotaJump(ctx context.Context, t *tx, uid, at int64, rese
 	rise, lowAt := 0.0, at
 	for _, back := range []time.Duration{24 * time.Hour, quotaWeek} {
 		lines, err := quotaLines(ctx, t, uid, "seven_day", at-back.Milliseconds(), at+1)
+		// The alert is best effort: a failed read skips it rather than
+		// failing the reading being stored.
 		if err != nil || len(lines) == 0 {
-			return err
+			return nil
 		}
 		l := lines[len(lines)-1]
 		if max(l.Reset-resetsAt, resetsAt-l.Reset) > time.Hour.Milliseconds() {
