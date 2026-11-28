@@ -213,22 +213,25 @@ type CIPoint struct {
 
 // ciBoardCache keeps what was read, shared by everyone looking.
 type ciBoardCache struct {
-	mu       sync.Mutex
-	at       time.Time
-	snap     *ciSnapshot
-	history  map[string]*ciHistory
-	runners  map[int64]ciRunners
-	stall    map[string]ciStall
-	tests    map[string][]string
-	building *ciBuild
+	mu         sync.Mutex
+	at         time.Time
+	retryAfter time.Time
+	staleWhy   error // why the last read failed, while snap stands in for it
+	snap       *ciSnapshot
+	history    map[string]*ciHistory
+	runners    map[int64]ciRunners
+	stall      map[string]ciStall
+	tests      map[string][]string
+	building   *ciBuild
 }
 
 // ciBuild is a snapshot being read: the readers wait on done for snap and
-// err (WP-1851).
+// err, or staleWhy when snap is an earlier read standing in (WP-1851).
 type ciBuild struct {
-	done chan struct{}
-	snap *ciSnapshot
-	err  error
+	done     chan struct{}
+	snap     *ciSnapshot
+	err      error
+	staleWhy error
 }
 
 type ciRunners struct {
@@ -309,60 +312,100 @@ func (s *Service) CIBoard(ctx context.Context, actor *Actor) (*CIBoard, error) {
 	return s.layoutCIBoard(ctx, actor, snap), nil
 }
 
-// ciSnapshot returns a snapshot no older than ciBoardFresh; one read builds
-// it while the others wait. The read goes on in the background when its
+// ciReadTimeout bounds one readCI rebuild so CIDoctor and CIBoard stay well
+// inside the CLI's 60s HTTP timeout even when Forgejo is slow (N25).
+// ciReadRetry backs off after a failed/timed-out rebuild when a prior snapshot
+// exists so concurrent or back-to-back callers don't trigger a 25s rebuild storm.
+var (
+	ciReadTimeout = 25 * time.Second
+	ciReadRetry   = 15 * time.Second
+)
+
+// ciSnapshot returns a snapshot no older than ciBoardFresh, or the last one
+// read when a rebuild fails; see ciSnapshotRead.
+func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+	snap, _, err := s.ciSnapshotRead(ctx)
+	return snap, err
+}
+
+// ciSnapshotRead returns a snapshot no older than ciBoardFresh; one read
+// builds it while the others wait. The read goes on in the background when its
 // caller's context ends first (the caller gets that error), so a viewer who
 // leaves or a deadline doesn't throw away what the others wait for, and a
 // slow forge can't hold a caller past its own time (WP-1851). Callers waiting
-// on a shared read get its error rather than each retrying: a retry per waiter
-// against a failing forge would multiply minute-long reads, and the next
-// caller starts a new read.
-func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+// on a shared read get its result rather than each retrying. If a rebuild fails
+// or times out and a prior snapshot is available, the prior snapshot is
+// returned (with a retry backoff) and staleWhy says why, so diagnostics
+// degrade gracefully and can say that what they show is old. A cancelled
+// caller context always returns ctx.Err() so downstream layout never sees a
+// dead context with err == nil.
+func (s *Service) ciSnapshotRead(ctx context.Context) (snap *ciSnapshot, staleWhy, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	c := &s.ciBoard
-	for {
-		c.mu.Lock()
-		if c.snap != nil && s.now().Sub(c.at) < ciBoardFresh {
-			snap := c.snap
-			c.mu.Unlock()
-			return snap, nil
-		}
-		b := c.building
-		if b == nil {
-			b = &ciBuild{done: make(chan struct{})}
-			c.building = b
-			go s.buildCISnapshot(context.WithoutCancel(ctx), b)
-		}
+	c.mu.Lock()
+	now := s.now()
+	if c.snap != nil && (now.Sub(c.at) < ciBoardFresh || now.Before(c.retryAfter)) {
+		snap, why := c.snap, c.staleWhy
 		c.mu.Unlock()
-		select {
-		case <-b.done:
-			return b.snap, b.err
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		return snap, why, nil
+	}
+	b := c.building
+	if b == nil {
+		b = &ciBuild{done: make(chan struct{})}
+		c.building = b
+		go s.buildCISnapshot(context.WithoutCancel(ctx), b)
+	}
+	c.mu.Unlock()
+	select {
+	case <-b.done:
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
 		}
+		return b.snap, b.staleWhy, b.err
+	case <-ctx.Done():
+		return nil, nil, ctx.Err()
 	}
 }
 
-// buildCISnapshot reads the snapshot for b, within a minute.
+// buildCISnapshot reads the snapshot for b, within ciReadTimeout.
 func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
 	c := &s.ciBoard
 	start := time.Now()
-	rctx, cancel := context.WithTimeout(ctx, time.Minute)
-	snap, err := s.readCI(rctx)
-	cancel()
+	var snap *ciSnapshot
+	var err error
+	completed := false
+	defer func() {
+		if !completed && err == nil {
+			err = errors.New("ci snapshot build panicked")
+		}
+		if ms := time.Since(start).Milliseconds(); ms >= 5000 || err != nil {
+			s.log.InfoContext(ctx, "ci snapshot read", "ms", ms, "err", err)
+		}
+		c.mu.Lock()
+		if err == nil && snap != nil {
+			c.snap, c.at, c.retryAfter, c.staleWhy = snap, s.now(), time.Time{}, nil
+			b.snap = snap
+		} else if c.snap != nil {
+			c.retryAfter, c.staleWhy = s.now().Add(ciReadRetry), err
+			b.snap, b.staleWhy = c.snap, err
+		} else {
+			b.err = err
+		}
+		if c.building == b {
+			c.building = nil
+		}
+		close(b.done)
+		c.mu.Unlock()
+	}()
+	rctx, cancel := context.WithTimeout(ctx, ciReadTimeout)
+	defer cancel()
+	snap, err = s.readCI(rctx)
 	if err == nil {
 		s.notePoolSaturation(snap) // WP-509
 	}
-	c.mu.Lock()
-	if err == nil {
-		c.snap, c.at = snap, s.now()
-	}
-	b.snap, b.err = snap, err
-	c.building = nil
-	c.mu.Unlock()
-	close(b.done)
-	if ms := time.Since(start).Milliseconds(); ms >= 5000 || err != nil {
-		s.log.Info("ci snapshot read", "ms", ms, "err", err)
-	}
+	completed = true
 }
 
 // staleCISnapshot is the last snapshot read, however old, and its age; nil
@@ -480,6 +523,9 @@ func (s *Service) readCI(ctx context.Context) (*ciSnapshot, error) {
 		snap.runners[id] = s.ciForgeRunners(ctx, cl, f)
 	}
 	wg.Wait()
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	s.ciPullRequests(ctx, snap)
 	s.noteCITasks(ctx, snap)
 	return snap, nil
@@ -490,17 +536,19 @@ func (s *Service) ciForgeRunners(ctx context.Context, cl ForgeActions, f *Forge)
 	c.mu.Lock()
 	r, ok := c.runners[f.ID]
 	c.mu.Unlock()
-	if ok && s.now().Sub(r.at) < ciHistoryFresh {
+	if ok && r.err == nil && s.now().Sub(r.at) < ciHistoryFresh {
 		return r
 	}
 	list, err := cl.ActionRunners(ctx, f)
 	r = ciRunners{at: s.now(), list: list, err: err}
-	c.mu.Lock()
-	if c.runners == nil {
-		c.runners = map[int64]ciRunners{}
+	if err == nil {
+		c.mu.Lock()
+		if c.runners == nil {
+			c.runners = map[int64]ciRunners{}
+		}
+		c.runners[f.ID] = r
+		c.mu.Unlock()
 	}
-	c.runners[f.ID] = r
-	c.mu.Unlock()
 	return r
 }
 
@@ -509,7 +557,11 @@ func (s *Service) ciForgeRunners(ctx context.Context, cl ForgeActions, f *Forge)
 func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData, sem chan struct{}) {
 	f, repo := d.ref.forge, d.ref.repo
 	call := func(fn func() error) error {
-		sem <- struct{}{}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
 		defer func() { <-sem }()
 		return fn()
 	}
@@ -766,7 +818,7 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 			from = d.hist.whole
 		}
 	}
-	b := &CIBoard{GeneratedAt: now, Summary: CISummary{Since: from}, CanEditPool: actor.isAdmin() && !actor.IsAgent(),
+	b := &CIBoard{GeneratedAt: now, Summary: CISummary{Since: from}, CanEditPool: actor.IsAdmin() && !actor.IsAgent(),
 		Alerts: []CIAlert{}, Runs: []CIRun{}, Running: []CIJob{}, Queued: []CIJob{}, Recent: []CIJob{}, Stats: []CIJobStats{}, Repos: []CIRepo{}}
 	seen := map[int64]bool{}
 	visible := func(ps []ciProject) (string, bool) {
@@ -1370,7 +1422,7 @@ func (s *Service) ciPools(ctx context.Context) (map[int64][]CIPoolRunner, error)
 // (admins, and their agents); none clears it. Hosts that report replace
 // their entries (reportedPool).
 func (s *Service) SetCIPool(ctx context.Context, actor *Actor, forgeID int64, runners []CIPoolRunner) error {
-	if !actor.isAdmin() {
+	if !actor.IsAdmin() {
 		return forbidden("only admins can set the CI runner pool")
 	}
 	f, err := s.forgeByID(ctx, forgeID)

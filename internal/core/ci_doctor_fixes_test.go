@@ -82,6 +82,40 @@ func TestCIDoctorStaleSnapshotKeepsNow(t *testing.T) {
 	}
 }
 
+// WP-1851: a read that fails on its own time, within the doctor's, hands back
+// the last read: the doctor still says its forge data is old, also while the
+// next read is backed off.
+func TestCIDoctorFailedReadSaysStale(t *testing.T) {
+	restoreDoctorBudgets(t)
+	be := newBabysitEnvOn(t, "forgejo")
+	be.runnerOnline()
+	pr := be.open()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_style = 'merge' WHERE id = ?`, be.s.nowMS(), be.admin.User.ID, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Forges = &actionsForge{shipForge: be.sg}
+	if first, err := be.s.CIDoctor(be.ctx, be.admin); err != nil || len(first.Missing) != 0 {
+		t.Fatalf("first read: %v", err)
+	}
+	be.setClock(be.clockNow().Add(5 * time.Hour))
+	was := ciReadTimeout
+	ciReadTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { ciReadTimeout = was })
+	be.s.Forges = &slowRuns{actionsForge: &actionsForge{shipForge: be.sg}, delay: 5 * time.Second}
+	for _, call := range []string{"the failed read", "the backed-off call"} {
+		d, err := be.s.CIDoctor(be.ctx, be.admin)
+		if err != nil {
+			t.Fatalf("%s: %v", call, err)
+		}
+		if len(d.Missing) != 1 || !strings.Contains(d.Missing[0], "from the last read") || !d.forgeUnread {
+			t.Fatalf("%s: missing %q, unread %v, want the last read named", call, d.Missing, d.forgeUnread)
+		}
+		if !d.GeneratedAt.Equal(be.clockNow()) {
+			t.Errorf("%s: generated at %s, want now %s", call, d.GeneratedAt, be.clockNow())
+		}
+	}
+}
+
 // WP-1851: a partial doctor still tells the admins of a silent host, tells
 // none of its own findings, and forgets nothing it told before.
 func TestSweepCIHealthPartialTellsHostsKeepsKeys(t *testing.T) {
