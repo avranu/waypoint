@@ -221,7 +221,7 @@ func TestTaskUsageReviewRoundsAuditsAndPRs(t *testing.T) {
 			tokens = `{"input": 5000, "output": ` // malformed: not counted
 		}
 		if _, err := f.s.db.W.ExecContext(f.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key, tokens) VALUES (?, ?, 'acme/web', 'pr', ?, 0, ?, ?)`,
-			f.p.ID, f.forge("github", "", false).ID, f.me.id(), key, tokens); err != nil {
+			f.p.ID, f.forge("github", "", false).ID, f.me.ID(), key, tokens); err != nil {
 			t.Fatal(err)
 		}
 	}

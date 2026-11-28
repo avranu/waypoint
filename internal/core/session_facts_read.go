@@ -276,7 +276,7 @@ func (s *Service) SessionFacts(ctx context.Context, actor *Actor, q FactsQuery) 
 	if actor == nil {
 		return nil, ErrUnauthorized
 	}
-	if err := actor.refuseAutomationTranscripts("reading session facts"); err != nil {
+	if err := refuseAutomationTranscripts(actor, "reading session facts"); err != nil {
 		return nil, err
 	}
 	// usageWho needs usage.read, refuses a runner job's scoped token and an
@@ -293,7 +293,7 @@ func (s *Service) SessionFacts(ctx context.Context, actor *Actor, q FactsQuery) 
 		return nil, err
 	}
 	if actor.Automation != nil {
-		if err := actor.requirePersonDirect("reading session facts"); err != nil {
+		if err := actor.RequirePersonDirect("reading session facts"); err != nil {
 			return nil, err
 		}
 	}
@@ -301,13 +301,13 @@ func (s *Service) SessionFacts(ctx context.Context, actor *Actor, q FactsQuery) 
 	// not anyone else's: decided on the resolved ids, so a differently-cased
 	// name or an alias cannot dodge it.
 	if everyone || len(uids) != 1 || uids[0] != actor.User.ID {
-		if err := actor.requirePersonDirect("reading another person's session facts"); err != nil {
+		if err := actor.RequirePersonDirect("reading another person's session facts"); err != nil {
 			return nil, forbidden("%v; read your own person's sessions by leaving out --user", err)
 		}
 	}
 	// The facts hold command heads (the repeated calls' targets) and search
 	// queries, so they need the permission raw transcripts do.
-	if err := actor.need(PermTranscriptsRead); err != nil {
+	if err := actor.Need(PermTranscriptsRead); err != nil {
 		return nil, err
 	}
 	q.Session, q.Task = strings.TrimSpace(q.Session), strings.TrimSpace(q.Task)
@@ -430,7 +430,7 @@ func (s *Service) factsStatus(ctx context.Context, scopes []factScope, st *Facts
 	rows, err := s.db.R.QueryContext(ctx, `SELECT MAX(p.to_off), f.user_id IS NOT NULL, f.parser_version, f.derived_to, f.error IS NOT NULL, f.unknown, f.ignored
 		FROM transcript_pieces p
 		LEFT JOIN session_fact_files f ON f.user_id = p.user_id AND f.machine = p.machine AND f.session = p.session AND f.file = p.file AND f.gen = p.gen
-		WHERE `+w+`
+		WHERE `+w+` AND `+claudeTranscriptWhereSQL+`
 		GROUP BY p.user_id, p.machine, p.session, p.file, p.gen`, args...)
 	if err != nil {
 		return err

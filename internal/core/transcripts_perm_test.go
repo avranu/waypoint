@@ -5,6 +5,8 @@ import (
 	"errors"
 	"strings"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
 // Audit 1218.2 ruled that no agent reads raw transcripts; WP-1587 replaced it
@@ -42,7 +44,7 @@ func TestTranscriptsNeedTheirOwnPermission(t *testing.T) {
 		}
 	}
 	refused("usage.read only", token(PermUsageRead))
-	refused("read only preset", token(permissionPresets[1].Permissions...))
+	refused("read only preset", token(users.PermissionPresets[1].Permissions...))
 
 	ok := token(PermUsageRead, PermTranscriptsRead)
 	if got, err := read(ok, ""); err != nil || got != l {
@@ -61,9 +63,9 @@ func TestTranscriptsNeedTheirOwnPermission(t *testing.T) {
 	}
 	// An automation never reads them, own person's or not.
 	auto := *jo
-	auto.Automation = &Automation{}
+	auto.Automation = &AutomationRef{}
 	autoTok := *ok
-	autoTok.Automation = &Automation{}
+	autoTok.Automation = &AutomationRef{}
 	for name, a := range map[string]*Actor{"automation": &auto, "automation with the permission": &autoTok} {
 		got, err := read(a, "")
 		if !errors.Is(err, ErrForbidden) || got != "" || !strings.Contains(err.Error(), "automation") {
@@ -84,7 +86,7 @@ func TestFactsNeedTranscriptsPermission(t *testing.T) {
 		c.Permissions = permissionSet(ps)
 		return c
 	}
-	for name, a := range map[string]*Actor{"usage.read only": token(PermUsageRead), "read preset": token(permissionPresets[1].Permissions...)} {
+	for name, a := range map[string]*Actor{"usage.read only": token(PermUsageRead), "read preset": token(users.PermissionPresets[1].Permissions...)} {
 		f, err := e.s.SessionFacts(e.ctx, a, FactsQuery{Session: "s1"})
 		var pe *PermissionError
 		if !errors.As(err, &pe) || pe.Permission != PermTranscriptsRead || f != nil {
@@ -95,7 +97,7 @@ func TestFactsNeedTranscriptsPermission(t *testing.T) {
 		t.Errorf("with the permission: %v", err)
 	}
 	auto := *jo
-	auto.Automation = &Automation{}
+	auto.Automation = &AutomationRef{}
 	if f, err := e.s.SessionFacts(e.ctx, &auto, FactsQuery{Session: "s1"}); !errors.Is(err, ErrForbidden) || f != nil || !strings.Contains(err.Error(), "automation") {
 		t.Errorf("automation: %v %v", err, f)
 	}

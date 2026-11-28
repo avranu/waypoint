@@ -118,10 +118,10 @@ func transcriptWriter(actor *Actor) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return 0, err
 	}
-	if actor.RunnerJob != 0 || actor.scope != nil {
+	if actor.RunnerJob != 0 || actor.Scope != nil {
 		return 0, ErrTranscriptJob
 	}
 	return uid, nil
@@ -632,7 +632,7 @@ type TranscriptFile struct {
 
 // refuseAutomationTranscripts: an automation never reads raw transcripts or
 // the session facts derived from them, its person's or anyone's (audit 1907.4).
-func (a *Actor) refuseAutomationTranscripts(what string) error {
+func refuseAutomationTranscripts(a *Actor, what string) error {
 	if a != nil && a.Automation != nil {
 		return forbidden("%s is not for automations: an automation never reads raw transcripts or session facts, even its person's", what)
 	}
@@ -683,7 +683,7 @@ func (s *Service) transcriptPieces(ctx context.Context, actor *Actor, q Transcri
 	if actor == nil {
 		return nil, ErrUnauthorized
 	}
-	if err := actor.refuseAutomationTranscripts("reading transcripts"); err != nil {
+	if err := refuseAutomationTranscripts(actor, "reading transcripts"); err != nil {
 		return nil, err
 	}
 	// usageWho needs usage.read, refuses a runner job's scoped token and an
@@ -699,11 +699,11 @@ func (s *Service) transcriptPieces(ctx context.Context, actor *Actor, q Transcri
 	// but not anyone else's: decided on the resolved ids, so a differently-cased
 	// name or an alias cannot dodge it.
 	if everyone || len(uids) != 1 || uids[0] != actor.User.ID {
-		if err := actor.requirePersonDirect("reading another person's transcript"); err != nil {
+		if err := actor.RequirePersonDirect("reading another person's transcript"); err != nil {
 			return nil, forbidden("%v; read your own person's transcripts by leaving out --user", err)
 		}
 	}
-	if err := actor.need(PermTranscriptsRead); err != nil {
+	if err := actor.Need(PermTranscriptsRead); err != nil {
 		return nil, err
 	}
 	where, args := []string{"p.session = ?"}, []any{q.Session}
