@@ -77,6 +77,7 @@ const tipMemoMaxAge = 20 * time.Second
 // base it just changed.
 type tipMemo struct {
 	gen *atomic.Uint64
+	now func() time.Time // the Service clock
 	mu  sync.Mutex
 	m   map[string]tipRead
 }
@@ -89,8 +90,8 @@ type tipRead struct {
 
 type tipMemoKey struct{}
 
-func withTipMemo(ctx context.Context, gen *atomic.Uint64) context.Context {
-	return context.WithValue(ctx, tipMemoKey{}, &tipMemo{gen: gen, m: map[string]tipRead{}})
+func withTipMemo(ctx context.Context, gen *atomic.Uint64, now func() time.Time) context.Context {
+	return context.WithValue(ctx, tipMemoKey{}, &tipMemo{gen: gen, now: now, m: map[string]tipRead{}})
 }
 
 func tipMemoOf(ctx context.Context) *tipMemo {
@@ -102,7 +103,7 @@ func (m *tipMemo) get(key string) (string, bool) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	r, ok := m.m[key]
-	if !ok || r.gen != m.gen.Load() || time.Since(r.at) > tipMemoMaxAge {
+	if !ok || r.gen != m.gen.Load() || m.now().Sub(r.at) > tipMemoMaxAge {
 		return "", false
 	}
 	return r.tip, true
@@ -113,5 +114,5 @@ func (m *tipMemo) get(key string) (string, bool) {
 func (m *tipMemo) put(key, tip string, gen uint64) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	m.m[key] = tipRead{tip: tip, gen: gen, at: time.Now()}
+	m.m[key] = tipRead{tip: tip, gen: gen, at: m.now()}
 }

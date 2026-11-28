@@ -56,10 +56,17 @@ func TestForgeRoute(t *testing.T) {
 		{"/api/v4/projects/acme%2Fweb/pipelines/9/retry", "/projects/{id}/pipelines/{n}/retry"},
 		{"/api/v4/projects?search=web", "/projects"},
 		{"/api/v4/projects/acme%2Fweb/statuses/" + sha, "/projects/{id}/statuses/{sha}"},
+		{"/api/v1/repos/acme/web/git/ref/heads/main", "/repos/{repo}/git/ref/{ref}"},
+		{"/api/v1/orgs/acme/members/alice", "/orgs/{org}/{x}/{x}"},
+		{"/api/v1/repos/acme/web/collaborators/alice", "/repos/{repo}/{x}/{x}"},
+		{"/api/v1/repos/acme/web/branch_protections/main", "/repos/{repo}/branch_protections/{x}"},
+		{"/api/v1/repos/acme/web/hooks/7/tests", "/repos/{repo}/hooks/{n}/tests"},
+		{"/api/v4/projects/acme%2Fweb/hooks/7/test/push_events", "/projects/{id}/hooks/{n}/test/push_events"},
+		{"/api/v3/repositories/42", "/repositories/{n}"},
 		{"/graphql", "graphql"},
 		{"/api/graphql", "graphql"},
 	}
-	leak := regexp.MustCompile(`[0-9]|acme|web|feat|main|wp-1980`)
+	leak := regexp.MustCompile(`[0-9]|acme|alice|web|feat|main|wp-1980`)
 	for _, c := range cases {
 		got := forgeRoute(c.path)
 		if got != c.want {
@@ -201,6 +208,15 @@ func TestForgeSourcesBounded(t *testing.T) {
 		}
 		if strings.HasPrefix(src, "api ") && strings.Count(strings.SplitN(src, "{", 2)[0], "/") > 0 && !strings.Contains(src, "/api/") {
 			t.Errorf("source %q is not a route pattern", src)
+		}
+	}
+}
+
+// The status class, with the forge's "not there" and "slow down" apart.
+func TestForgeCodeLabel(t *testing.T) {
+	for status, want := range map[int]string{200: "2xx", 304: "3xx", 403: "4xx", 404: "404", 429: "429", 500: "5xx", 503: "5xx", 0: "error", 600: "error"} {
+		if got := forgeCodeLabel(status); got != want {
+			t.Errorf("forgeCodeLabel(%d) = %q, want %q", status, got, want)
 		}
 	}
 }

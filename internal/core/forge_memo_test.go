@@ -110,19 +110,21 @@ func TestBaseTipIsReadOncePerSweep(t *testing.T) {
 		a.reply["GET /repos/me/app/compare/"+h+"..."+memoA] = map[string]any{"total_commits": 0}
 	}
 	var gen atomic.Uint64
+	at := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return at }
 	read := func(ctx context.Context, head string) {
 		t.Helper()
 		if tip, behind, err := c.BehindBase(ctx, f, "me/app", "main", head); err != nil || tip != memoA || behind {
 			t.Fatalf("BehindBase = %q %v %v", tip, behind, err)
 		}
 	}
-	sweep := withTipMemo(context.Background(), &gen)
+	sweep := withTipMemo(context.Background(), &gen, clock)
 	read(sweep, memoB)
 	read(sweep, memoC)
 	if got := branchCalls(a); got != 1 {
 		t.Fatalf("branch reads in one sweep = %d, want 1", got)
 	}
-	read(withTipMemo(context.Background(), &gen), memoB)
+	read(withTipMemo(context.Background(), &gen, clock), memoB)
 	if got := branchCalls(a); got != 2 {
 		t.Fatalf("branch reads after a second sweep = %d, want 2", got)
 	}
@@ -135,6 +137,16 @@ func TestBaseTipIsReadOncePerSweep(t *testing.T) {
 	read(context.Background(), memoB)
 	if got := branchCalls(a); got != 5 {
 		t.Fatalf("branch reads outside a sweep = %d, want 5", got)
+	}
+	at = at.Add(tipMemoMaxAge) // the tip read after the merge, just young enough
+	read(sweep, memoB)
+	if got := branchCalls(a); got != 5 {
+		t.Fatalf("branch reads at the memo's age limit = %d, want 5", got)
+	}
+	at = at.Add(time.Second)
+	read(sweep, memoB)
+	if got := branchCalls(a); got != 6 {
+		t.Fatalf("branch reads in a slow sweep = %d, want 6", got)
 	}
 }
 
@@ -183,14 +195,21 @@ func TestCheckArmedMergesSweepsWithTipMemo(t *testing.T) {
 	// The merge itself reads the base afresh, whatever its caller remembers:
 	// a push from outside doesn't drop the sweep's tips.
 	pr := se.pr(5)
-	_, _ = se.s.mergeNow(withTipMemo(se.ctx, &se.s.baseGen), se.admin, pr, MergeInput{armed: true}, "armed") // refused or not
+	_, _ = se.s.mergeNow(withTipMemo(se.ctx, &se.s.baseGen, se.s.now), se.admin, pr, MergeInput{armed: true}, "armed") // refused or not
 	se.s.Wait()
 	if spy.merges.Load() == 0 || spy.mergeSaw.Load() != 0 {
 		t.Fatalf("the merge read the pull request %d times, %d under a tip memo", spy.merges.Load(), spy.mergeSaw.Load())
 	}
-	g := se.s.baseGen.Load()
-	se.s.noteMerging(se.pr(5))
-	if se.s.baseGen.Load() == g {
-		t.Fatal("noting a merge didn't drop the sweep's tips")
+	merging := se.pr(5)
+	for name, note := range map[string]func(){
+		"merging":    func() { se.s.noteMerging(merging) },
+		"merged":     func() { se.s.noteMerged(merging, memoA) },
+		"not merged": func() { se.s.noteNotMerged(merging) },
+	} {
+		g := se.s.baseGen.Load()
+		note()
+		if se.s.baseGen.Load() == g {
+			t.Errorf("noting %q didn't drop the sweep's tips", name)
+		}
 	}
 }

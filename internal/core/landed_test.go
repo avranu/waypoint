@@ -281,7 +281,7 @@ func TestMergedBranchesAreSwept(t *testing.T) {
 		bs = append(bs, ForgeBranch{Name: name, SHA: sha, Protected: name == "protected-b"})
 		lf.times[sha] = now.Add(-age)
 		if name != "stale" && name != "wip" {
-			lf.landed("main", sha)
+			lf.landed("aaaaaaaa000", sha) // main's tip
 		}
 	}
 	lf.setBranches(bs...)

@@ -434,6 +434,7 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	}
 	var held []heldFix
 	overtaken := false
+	var unapply func()
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if overtaken = s.reviewsOvertaken(pr.ID, seq); overtaken {
 			return nil
@@ -546,9 +547,12 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "comments", Data: map[string]any{"pr_id": pr.ID}})
 		}
-		s.noteReviewsApplied(pr.ID, seq)
+		unapply = s.noteReviewsApplied(pr.ID, seq)
 		return nil
 	})
+	if err != nil && unapply != nil {
+		unapply() // the commit failed
+	}
 	if err != nil || overtaken {
 		return 0, err
 	}

@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"slices"
 	"testing"
 	"time"
 )
@@ -135,4 +136,28 @@ func TestCIRepoHistoryIncrementalUnfinished(t *testing.T) {
 		t.Errorf("pass read pages %v, want 1 and 2", pages)
 	}
 	x.same("unfinished", h)
+}
+
+// Only finished tasks older than the ones just read, and no older than keep,
+// are carried on from the last read.
+func TestCICarryTasksCutoff(t *testing.T) {
+	now := time.Date(2026, 11, 27, 12, 0, 0, 0, time.UTC)
+	keep := now.Add(-ciHistoryWindow - ciTaskLongest)
+	task := func(id int64, status string, created time.Time) ActionTask {
+		return ActionTask{ID: id, Status: status, Created: created}
+	}
+	read := []ActionTask{task(10, "success", now)}
+	prev := []ActionTask{
+		task(10, "success", now),                   // read again
+		task(9, "running", now.Add(-time.Minute)),  // unfinished
+		task(8, "success", keep),                   // at the cutoff
+		task(7, "success", keep.Add(-time.Second)), // past it
+	}
+	var got []int64
+	for _, x := range ciCarryTasks(read, prev, keep) {
+		got = append(got, x.ID)
+	}
+	if want := []int64{10, 8}; !slices.Equal(got, want) {
+		t.Errorf("carried %v, want %v", got, want)
+	}
 }

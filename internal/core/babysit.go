@@ -880,7 +880,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	if stood > 0 {
 		s.log.WarnContext(ctx, "babysit sweep took over from one that finished no step", "for", stood.Round(time.Second).String(), "in", cmp(in, "none: it was between steps"))
 	}
-	ctx = withTipMemo(ctx, &s.baseGen) // a base shared by many is read once
+	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedTroubled(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(b.synced_at, 0), coalesce(p.repo, ''), coalesce(p.number, 0)
 		FROM babysits b LEFT JOIN pull_requests p ON p.id = b.pr_id WHERE b.ended_at IS NULL ORDER BY b.updated_at LIMIT 200`)

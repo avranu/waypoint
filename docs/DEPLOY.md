@@ -746,7 +746,8 @@ tokens never qualify):
   arguments (`wp server log --grep 'slow (statement|write)'`). What Waypoint
   asks the forges is counted in
   `waypoint_forge_requests_total{kind,method,route,code,source}` (route a template
-  like `/repos/{repo}/pulls/{n}`; code the status class `1xx` to `5xx` with
+  like `/repos/{repo}/pulls/{n}`, where `{x}` is a segment it doesn't
+  know; code the status class `1xx` to `5xx` with
   `404` and `429` kept apart, or `error` when no answer came; source the
   scheduled job, `webhook`, `review sync`, a named background step, or
   `api METHOD /route` that led to the request (`api MCP` for the MCP

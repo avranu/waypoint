@@ -175,7 +175,9 @@ func (s *Service) planBranches(ctx context.Context, f *Forge, repo string) (*Rem
 			if n, ok := mergedHeads[b.Name+"@"+strings.ToLower(b.SHA)]; ok {
 				by = fmt.Sprintf("pull request #%d merged this very commit", n)
 			} else if defTip != "" && (b.SHA == defTip || func() bool {
-				n, err := cl.Ahead(ctx, f, repo, def, b.SHA)
+				// by commit, not by name: a branch named like a commit id
+				// would be taken for one and its comparison remembered
+				n, err := cl.Ahead(ctx, f, repo, defTip, b.SHA)
 				if err != nil {
 					if readFault(err) && !isStatus(err, http.StatusNotFound) && !errors.Is(err, ErrNotFound) {
 						s.log.WarnContext(ctx, "read whether a branch is ahead of the default branch", "repo", repo, "branch", b.Name, "err", err)

@@ -80,15 +80,14 @@ func forgeCodeLabel(status int) string {
 }
 
 var (
-	hexRe    = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
-	numRe    = regexp.MustCompile(`^[0-9]+(\.[A-Za-z]+)?$`)
-	digitsRe = regexp.MustCompile(`[0-9]`)
+	hexRe = regexp.MustCompile(`^(?:[0-9a-fA-F]{40}|[0-9a-fA-F]{64})$`)
+	numRe = regexp.MustCompile(`^[0-9]+(\.[A-Za-z]+)?$`)
 )
 
 // forgeRestPlaceholder names what the rest of a path after a segment is.
 var forgeRestPlaceholder = map[string]string{
 	"branches": "{branch}", "compare": "{range}", "contents": "{path}",
-	"raw": "{path}", "files": "{path}", "refs": "{ref}",
+	"raw": "{path}", "files": "{path}", "refs": "{ref}", "ref": "{ref}",
 }
 
 // forgeOneSegPlaceholder names the single segment after a segment.
@@ -97,8 +96,28 @@ var forgeOneSegPlaceholder = map[string]string{
 	"users": "{user}", "orgs": "{org}", "groups": "{group}",
 }
 
+// forgeRouteWords are the fixed segments of the API paths Waypoint asks for.
+// Any other segment no rule above names reads as {x}, so a name in a position
+// the placeholders don't cover can't reach the label; add a new route's words
+// here.
+var forgeRouteWords = map[string]bool{
+	"actions": true, "admin": true, "award_emoji": true, "blobs": true, "branch_protections": true,
+	"branches": true, "bridges": true, "cancel": true, "check-runs": true, "comments": true,
+	"commits": true, "compare": true, "contents": true, "diffs": true, "discussions": true,
+	"files": true, "git": true, "groups": true, "hooks": true, "issues": true, "jobs": true,
+	"labels": true, "logs": true, "merge": true, "merge_requests": true, "notes": true, "orgs": true,
+	"pings": true, "pipelines": true, "projects": true, "pulls": true, "push_events": true,
+	"raw": true, "reactions": true, "ref": true, "refs": true, "replies": true, "repos": true,
+	"repositories": true, "repository": true, "requested_reviewers": true, "rerun": true,
+	"rerun-failed-jobs": true, "retry": true, "reviews": true, "runners": true, "runs": true,
+	"status": true, "statuses": true, "tasks": true, "test": true, "tests": true, "trace": true,
+	"tree": true, "trees": true, "update": true, "update-branch": true, "user": true, "users": true,
+	"version": true,
+}
+
 // forgeRoute is a low-cardinality template of an API path (escaped, query
-// already dropped): no repository, branch, file path, sha or number survives.
+// already dropped): no repository, user, branch, file path, sha or number
+// survives.
 func forgeRoute(path string) string {
 	if i := strings.Index(path, "?"); i >= 0 {
 		path = path[:i]
@@ -142,10 +161,10 @@ func forgeRoute(path string) string {
 				ext = s[j:]
 			}
 			out = append(out, "{n}"+ext)
-		case digitsRe.MatchString(s):
-			out = append(out, "{x}")
-		default:
+		case forgeRouteWords[s]:
 			out = append(out, s)
+		default:
+			out = append(out, "{x}")
 		}
 	}
 	return "/" + strings.Join(out, "/")

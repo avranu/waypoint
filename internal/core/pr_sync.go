@@ -83,7 +83,8 @@ func (s *Service) runPRSync(prID int64, st *prSyncState) {
 			s.checkPR(ctx, prID, "review or comment")
 		}
 		if want&syncBabysit != 0 {
-			s.babysitStep(ctx, prID, true)
+			// counted apart from the gate check's requests
+			s.babysitStep(withForgeSource(ctx, "babysit step"), prID, true)
 		}
 		// what the run started in the background outlives it and keeps its
 		// context: it reads for itself
@@ -148,14 +149,24 @@ func (s *Service) reviewsOvertaken(prID int64, seq uint64) bool {
 }
 
 // noteReviewsApplied is called inside the write that records read seq, so no
-// older one can be recorded after it.
-func (s *Service) noteReviewsApplied(prID int64, seq uint64) {
+// older one can be recorded after it. undo takes the note back, for a write
+// that then failed: it recorded nothing, so an older read still may.
+func (s *Service) noteReviewsApplied(prID int64, seq uint64) (undo func()) {
 	s.prSyncMu.Lock()
 	defer s.prSyncMu.Unlock()
 	if s.prApplied == nil {
 		s.prApplied = map[int64]uint64{}
 	}
+	prev := s.prApplied[prID]
 	s.prApplied[prID] = seq
+	return func() {
+		s.prSyncMu.Lock()
+		defer s.prSyncMu.Unlock()
+		// a later write's note stands
+		if s.prApplied[prID] == seq {
+			s.prApplied[prID] = prev
+		}
+	}
 }
 
 // noteReviewsRead forgets the news that read seq, now recorded, began after.

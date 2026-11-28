@@ -244,3 +244,26 @@ func TestMergeReadsUnreadReviewNews(t *testing.T) {
 	e.release <- time.Time{}
 	e.s.Wait()
 }
+
+// A write that failed to commit recorded nothing: an older read isn't held
+// back by it.
+func TestFailedReviewWriteUnnotesItsRead(t *testing.T) {
+	e := newSyncEnv(t)
+	pr := e.pr(5)
+	e.thread("901")
+	for _, q := range []string{
+		`CREATE TABLE t_commit_fails(u INTEGER REFERENCES users(id) DEFERRABLE INITIALLY DEFERRED)`,
+		`CREATE TRIGGER t_commit_fails AFTER INSERT ON review_comments BEGIN INSERT INTO t_commit_fails VALUES (999999); END`,
+	} {
+		if _, err := e.s.db.W.ExecContext(e.ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	older := e.s.prSeq.Add(1)
+	if _, err := e.s.syncReviewComments(e.ctx, pr); err == nil {
+		t.Fatal("want the commit to fail")
+	}
+	if e.s.reviewsOvertaken(pr.ID, older) {
+		t.Error("a read that recorded nothing overtook an older one")
+	}
+}
