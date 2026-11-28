@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -337,7 +338,7 @@ func (s *Service) recordGoalDismissal(ctx context.Context, t *tx, actor *Actor, 
 		VALUES (?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT (src_type, src_id, goal_id) DO UPDATE SET link_score = excluded.link_score, link_basis = excluded.link_basis,
 			link_by = excluded.link_by, link_agent = excluded.link_agent, link_created_at = excluded.link_created_at
-		WHERE goal_dismissals.link_created_at IS NULL AND excluded.link_created_at IS NOT NULL`, typ, id, goal, nullUser(actor.id()), s.nowMS(), score, basis, by, agent, at)
+		WHERE goal_dismissals.link_created_at IS NULL AND excluded.link_created_at IS NOT NULL`, typ, id, goal, nullUser(actor.ID()), s.nowMS(), score, basis, by, agent, at)
 	return err
 }
 
@@ -347,18 +348,22 @@ func linkBasis(basis, agent string, by int64, confirmed bool) string {
 	return basisNames[storedBasis(basis, agent, by, confirmed)]
 }
 
-// goalTech are technologies a goal names when it says how rather than what.
+// goalTech are unambiguous technologies a goal names when it says how rather
+// than what. Common English words (e.g. "express", "rest", "react", "spring",
+// "swift", "rails", "node", "rust", "ruby", "vault", "helm") are intentionally
+// left out to avoid false positives; explicit "use X" phrases are still caught
+// by goalUseRE when X is capitalized.
 var goalTech = map[string]string{}
 
 func init() {
-	for _, w := range strings.Fields(`Django Flask Rails Laravel Spring Express Next.js Nuxt React Vue Svelte Angular jQuery Tailwind Bootstrap
+	for _, w := range strings.Fields(`Django Laravel Next.js Nuxt Vue Svelte jQuery
 		Postgres PostgreSQL MySQL MariaDB SQLite MongoDB Redis Memcached Kafka RabbitMQ NATS Elasticsearch OpenSearch ClickHouse DynamoDB Cassandra
-		Docker Kubernetes k8s k3s Helm Terraform Ansible Nomad Consul Vault Nginx Caddy Traefik Apache HAProxy Cloudflare AWS GCP Azure Lambda S3 EC2
-		Python Golang Rust Java Kotlin Swift TypeScript JavaScript Node Node.js Deno Bun Ruby PHP Elixir Haskell Scala C++ C#
-		GraphQL gRPC REST WebSocket WebSockets Protobuf JSON YAML TOML OAuth OIDC JWT SAML LDAP
-		Playwright Cypress Jest Vitest Pytest Webpack Vite esbuild npm pnpm yarn pip Poetry
-		Forgejo Gitea GitHub GitLab Jenkins CircleCI Grafana Prometheus Loki Sentry Datadog
-		OpenAI Anthropic Claude GPT Gemini Llama Ollama LangChain htmx Electron Flutter`) {
+		Docker Kubernetes k8s k3s Terraform Ansible Nginx Traefik Apache HAProxy Cloudflare AWS GCP Azure S3 EC2
+		Python Golang Java Kotlin TypeScript JavaScript Node.js Deno PHP Haskell Scala C++ C#
+		GraphQL gRPC WebSocket WebSockets Protobuf JSON YAML TOML OAuth OIDC JWT SAML LDAP
+		Playwright Vitest Pytest Webpack Vite esbuild npm pnpm yarn pip
+		Forgejo Gitea GitHub GitLab Jenkins CircleCI Grafana Prometheus Loki Datadog
+		OpenAI Anthropic Claude GPT Gemini Ollama LangChain htmx`) {
 		goalTech[strings.ToLower(w)] = w
 	}
 }
@@ -577,7 +582,7 @@ func (s *Service) ListGoals(ctx context.Context, actor *Actor, project string) (
 	}
 	out := &GoalsOverview{Project: p.Key, ProjectName: p.Name, Goals: []*GoalView{}, Links: []GoalLink{}, Untraced: []UntracedItem{},
 		Unapproved: []KItem{}, Totals: map[string]int{}, Ask: []string{}, Words: groundingWords,
-		CanEdit: role >= RoleEditor && !actor.ReadOnly, CanApprove: role >= RoleEditor && !actor.ReadOnly && actor.actsAsPerson()}
+		CanEdit: role >= RoleEditor && !actor.ReadOnly, CanApprove: role >= RoleEditor && !actor.ReadOnly && actor.ActsAsPerson()}
 	notes, err := s.ListDesign(ctx, actor, DesignQuery{Project: p.Key, Kind: "goal", Limit: 1000})
 	if err != nil {
 		return nil, err
@@ -598,7 +603,7 @@ func (s *Service) ListGoals(ctx context.Context, actor *Actor, project string) (
 	if err != nil {
 		return nil, err
 	}
-	if actor.actsAsPerson() {
+	if actor.ActsAsPerson() {
 		s.recordMeaningShown(ctx, shown)
 	}
 	subtree, err := s.projectSubtree(ctx, p.ID)
@@ -1453,7 +1458,7 @@ func (tr *tracer) commit(ctx context.Context, q TraceQuery) (*ItemTrace, error) 
 // ConfirmGoalLink makes an agent's link or Waypoint's guess the person's
 // own: it counts as a person's link from then on.
 func (s *Service) ConfirmGoalLink(ctx context.Context, actor *Actor, id int64) (*Link, error) {
-	if err := actor.requirePersonDirect("confirming a link"); err != nil {
+	if err := actor.RequirePersonDirect("confirming a link"); err != nil {
 		return nil, err
 	}
 	var src KItem
@@ -1471,7 +1476,7 @@ func (s *Service) ConfirmGoalLink(ctx context.Context, actor *Actor, id int64) (
 		if _, err := s.canEditSource(ctx, t, actor, src.Type, src.ID); err != nil {
 			return err
 		}
-		_, err := t.ExecContext(ctx, `UPDATE knowledge_links SET confirmed_by = ?, confirmed_at = ? WHERE id = ? AND confirmed_by IS NULL`, actor.id(), s.nowMS(), id)
+		_, err := t.ExecContext(ctx, `UPDATE knowledge_links SET confirmed_by = ?, confirmed_at = ? WHERE id = ? AND confirmed_by IS NULL`, actor.ID(), s.nowMS(), id)
 		return err
 	})
 	if err != nil {
@@ -1484,7 +1489,7 @@ func (s *Service) ConfirmGoalLink(ctx context.Context, actor *Actor, id int64) (
 // DismissGoalLink removes an agent's link or Waypoint's guess to a goal and
 // keeps the no, so Waypoint never guesses it again.
 func (s *Service) DismissGoalLink(ctx context.Context, actor *Actor, id int64) error {
-	if err := actor.requirePersonDirect("dismissing a link"); err != nil {
+	if err := actor.RequirePersonDirect("dismissing a link"); err != nil {
 		return err
 	}
 	var src KItem
@@ -1533,7 +1538,7 @@ func (s *Service) DismissGoalLink(ctx context.Context, actor *Actor, id int64) e
 // DismissGoalMatch says an item doesn't serve a goal Waypoint offered for
 // it, without a link to remove.
 func (s *Service) DismissGoalMatch(ctx context.Context, actor *Actor, item LinkEnd, goal int64) error {
-	if err := actor.requirePersonDirect("dismissing a suggestion"); err != nil {
+	if err := actor.RequirePersonDirect("dismissing a suggestion"); err != nil {
 		return err
 	}
 	var src KItem
@@ -1563,7 +1568,7 @@ func (s *Service) DismissGoalMatch(ctx context.Context, actor *Actor, item LinkE
 // agent's) and only leaves the waiting list. It returns how many it
 // acknowledged; links already confirmed, acknowledged or gone are skipped.
 func (s *Service) AcknowledgeGoalLinks(ctx context.Context, actor *Actor, ids []int64) (int, error) {
-	if err := actor.requirePersonDirect("acknowledging links"); err != nil {
+	if err := actor.RequirePersonDirect("acknowledging links"); err != nil {
 		return 0, err
 	}
 	if len(ids) == 0 || len(ids) > 500 {
@@ -1584,7 +1589,7 @@ func (s *Service) AcknowledgeGoalLinks(ctx context.Context, actor *Actor, ids []
 			if _, err := s.canEditSource(ctx, t, actor, src.Type, src.ID); err != nil {
 				continue
 			}
-			if _, err := t.ExecContext(ctx, `UPDATE knowledge_links SET acknowledged_by = ?, acknowledged_at = ? WHERE id = ?`, actor.id(), s.nowMS(), id); err != nil {
+			if _, err := t.ExecContext(ctx, `UPDATE knowledge_links SET acknowledged_by = ?, acknowledged_at = ? WHERE id = ?`, actor.ID(), s.nowMS(), id); err != nil {
 				return err
 			}
 			n++
@@ -1690,6 +1695,18 @@ func (s *Service) issueGoal(ctx context.Context, q queryer, actor *Actor, issueI
 	return nil
 }
 
+// outsideTitleInPrompt stands for the title of a linked issue whose text
+// came from outside and no person has released: a model's prompt never
+// carries it (WP-281, WP-1788).
+const outsideTitleInPrompt = "(title not shown: written from outside, not yet approved)"
+
+// quoteTitle puts a title in double quotes it can't end early: its own
+// double quotes become single ones. Go's %q would escape them as \", and a
+// reader that doesn't take a backslash as an escape sees the quote end there.
+func quoteTitle(s string) string {
+	return `"` + strings.ReplaceAll(s, `"`, `'`) + `"`
+}
+
 // reviewIntent is what the pull request's tasks are for (WP-382): each
 // task, the goal it traces to and how firmly, and the factors of its
 // provenance risk, so a reviewer can tell work no one asked for. "" with no
@@ -1707,15 +1724,23 @@ func (s *Service) reviewIntent(ctx context.Context, prID int64) string {
 			continue
 		}
 		seen[l.issue.ID] = true
-		fmt.Fprintf(&b, "- %s %s", l.issue.Key, excerpt(l.issue.Title, 160))
 		var project int64
-		_ = s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, l.issue.ID).Scan(&project)
+		var outside bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT project_id, outside FROM issues WHERE id = ?`, l.issue.ID).Scan(&project, &outside); err != nil {
+			outside = true
+		}
+		// Quoted, so a title can't pass for the goal or risk clause after it.
+		title := quoteTitle(kernel.Excerpt(oneLine(l.issue.Title), 160))
+		if outside {
+			title = outsideTitleInPrompt
+		}
+		fmt.Fprintf(&b, "- %s %s", l.issue.Key, title)
 		switch g := s.issueGoal(ctx, s.db.R, sys, l.issue.ID, project); {
 		case g == nil:
 		case g.Pending:
 			b.WriteString("; not traced to a goal yet")
 		case g.Goal != nil:
-			fmt.Fprintf(&b, "; serves goal %q, %s", excerpt(g.Goal.Title, 160), GroundingWords(g.Grounding))
+			fmt.Fprintf(&b, "; serves goal %s, %s", quoteTitle(kernel.Excerpt(oneLine(g.Goal.Title), 160)), GroundingWords(g.Grounding))
 		default:
 			b.WriteString("; " + GroundingWords(g.Grounding))
 		}

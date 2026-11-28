@@ -318,14 +318,14 @@ func (s *Service) sessionForFollowUp(ctx context.Context, actor *Actor, id int64
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
 	}
-	if err := actor.requireHuman("follow-ups"); err != nil {
+	if err := actor.RequireHuman("follow-ups"); err != nil {
 		return nil, err
 	}
 	x, err := s.sessionByID(ctx, s.db.R, actor, id)
 	if err != nil {
 		return nil, err
 	}
-	if x.userID != actor.id() {
+	if x.userID != actor.ID() {
 		return nil, forbidden("only the session's person can queue steps on it")
 	}
 	return x, nil
@@ -391,10 +391,10 @@ func heldReason(x *AgentSession) string {
 // SaveFollowUp queues steps on a session (replacing what was queued) and
 // arms them. A session that already finished runs them now.
 func (s *Service) SaveFollowUp(ctx context.Context, actor *Actor, sessionID int64, in FollowUpInput) (*FollowUp, error) {
-	if err := actor.need(PermSessionsStart); err != nil {
+	if err := actor.Need(PermSessionsStart); err != nil {
 		return nil, err
 	}
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
 	x, err := s.sessionForFollowUp(ctx, actor, sessionID)
@@ -417,11 +417,11 @@ func (s *Service) SaveFollowUp(ctx context.Context, actor *Actor, sessionID int6
 	err = s.write(ctx, actor, func(t *tx) error {
 		if a == nil {
 			_, err := t.ExecContext(ctx, `INSERT INTO automations(project_id, session_id, name, enabled, rule, position, created_by, saved_by, created_at, updated_at, rule_agent)
-				VALUES (?,?,?,1,?,0,?,?,?,?,?)`, nullInt(ptrInt(x.projectID)), x.ID, name, ruleJSON(rule), actor.id(), actor.id(), now, now, ruleAgentOf(actor))
+				VALUES (?,?,?,1,?,0,?,?,?,?,?)`, nullInt(ptrInt(x.projectID)), x.ID, name, ruleJSON(rule), actor.ID(), actor.ID(), now, now, ruleAgentOf(actor))
 			return err
 		}
 		_, err := t.ExecContext(ctx, `UPDATE automations SET name = ?, enabled = 1, rule = ?, saved_by = ?, rule_agent = ?, updated_at = ? WHERE id = ?`,
-			name, ruleJSON(rule), actor.id(), ruleAgentOf(actor), now, a.ID)
+			name, ruleJSON(rule), actor.ID(), ruleAgentOf(actor), now, a.ID)
 		return err
 	})
 	if err != nil {
@@ -440,10 +440,10 @@ func (s *Service) SaveFollowUp(ctx context.Context, actor *Actor, sessionID int6
 
 // RunFollowUpNow runs a session's follow-up at once, whatever the agent is doing.
 func (s *Service) RunFollowUpNow(ctx context.Context, actor *Actor, sessionID int64) (*FollowUp, error) {
-	if err := actor.need(PermSessionsStart); err != nil {
+	if err := actor.Need(PermSessionsStart); err != nil {
 		return nil, err
 	}
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
 	x, err := s.sessionForFollowUp(ctx, actor, sessionID)
@@ -466,7 +466,7 @@ func (s *Service) RunFollowUpNow(ctx context.Context, actor *Actor, sessionID in
 
 // ClearFollowUp removes a session's follow-up, cancelling its run.
 func (s *Service) ClearFollowUp(ctx context.Context, actor *Actor, sessionID int64) error {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return err
 	}
 	x, err := s.sessionForFollowUp(ctx, actor, sessionID)
@@ -507,7 +507,7 @@ func (s *Service) followUpBriefs(ctx context.Context, actor *Actor, list []*Agen
 	var own []int64
 	byID := map[int64]*AgentSession{}
 	for _, x := range list {
-		if x.userID == actor.id() {
+		if x.userID == actor.ID() {
 			own = append(own, x.ID)
 			byID[x.ID] = x
 		}
@@ -758,6 +758,10 @@ func MessagesText(list []*SessionMessage) string {
 			parts = append(parts, "Waypoint, the check of your marks on the adversarial review's findings:\n\n"+m.Body)
 			continue
 		}
+		if strings.HasPrefix(m.stepKey, "ci:") {
+			parts = append(parts, "Waypoint, the checks of your pull request failed (the change is yours, so the fix is yours):\n\n"+m.Body)
+			continue
+		}
 		if strings.HasPrefix(m.stepKey, "deferred:") {
 			parts = append(parts, m.Body)
 			continue
@@ -870,7 +874,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
 	}
-	id := s.SessionForHeader(ctx, actor.id(), cliID, machine)
+	id := s.SessionForHeader(ctx, actor.ID(), cliID, machine)
 	if id == 0 {
 		return nil, notFound("session")
 	}
@@ -882,7 +886,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 	defer deadline.Stop()
 	res := &HookResult{Session: id}
 	for {
-		if p, err := s.sessionPause(ctx, actor.id(), pausedAgent(actor)); err != nil {
+		if p, err := s.sessionPause(ctx, actor.ID(), pausedAgent(actor)); err != nil {
 			return nil, err
 		} else if p != nil {
 			return res, nil
@@ -928,7 +932,7 @@ func (s *Service) linkSpawned(ctx context.Context, t *tx, actor *Actor, x *Agent
 		WHERE j.id = ? AND j.owner_id = ? AND j.kind = ? AND j.created_at > ? AND j.state IN ('running','done')
 		AND r.name = ? COLLATE NOCASE
 		AND NOT EXISTS (SELECT 1 FROM agent_sessions WHERE spawned_by_job = j.id)`,
-		job, actor.id(), JobSession, s.nowMS()-time.Hour.Milliseconds(), x.Machine).Scan(&n); err != nil || n == 0 {
+		job, actor.ID(), JobSession, s.nowMS()-time.Hour.Milliseconds(), x.Machine).Scan(&n); err != nil || n == 0 {
 		return 0
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET spawned_by_job = ? WHERE id = ?`, job, x.ID); err != nil {
@@ -989,7 +993,7 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 }
 
 // stepKeySource is what a message's step key says it is news of: the kind
-// ("shipped", "audit", "check") and that row's id. messageTask reads nothing
+// ("shipped", "audit", "check", "ci") and that row's id. messageTask reads nothing
 // else of the key, which is what lets shipWaits.holder keep one answer per
 // source.
 func stepKeySource(stepKey string) (kind, id string) {
@@ -1005,10 +1009,15 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	kind, id := stepKeySource(stepKey)
 	n, err := strconv.ParseInt(id, 10, 64)
 	switch kind {
-	case "shipped":
+	case "shipped", "review":
 		bound = true
 		if err == nil {
 			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, n).Scan(&task)
+		}
+	case "ci":
+		bound = true
+		if err == nil {
+			task = prTaskID(ctx, q, n)
 		}
 	case "audit", "check":
 		bound = true
@@ -1026,6 +1035,13 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	return task, bound
 }
 
+// prTaskID is the task a pull request is linked to (0: none).
+func prTaskID(ctx context.Context, q queryer, pr int64) (task int64) {
+	_ = q.QueryRowContext(ctx, `SELECT el.issue_id FROM pull_requests p
+		JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE p.id = ? LIMIT 1`, pr).Scan(&task)
+	return task
+}
+
 // expireOrphanNews drops the news of a task that stayed with a session that
 // ended, once orphanMessageAge has passed since the session ended (the age
 // moveOrphanMessages goes by) with no session of that task to take it: it is
@@ -1035,7 +1051,7 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 func (s *Service) expireOrphanNews(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued' AND x.ended_at IS NOT NULL AND x.ended_at < ?
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)
 		return

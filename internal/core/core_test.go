@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
 
@@ -45,18 +46,25 @@ func (e *env) setClock(t time.Time) {
 
 func newEnv(t *testing.T) *env {
 	t.Helper()
-	ctx := context.Background()
-	d, err := db.OpenFresh(ctx, filepath.Join(t.TempDir(), "test.db"))
+	d, err := db.OpenFresh(context.Background(), filepath.Join(t.TempDir(), "test.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	e := envOn(t, d, time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC))
+	e.admin = e.user("robin", true)
+	return e
+}
+
+// envOn is a Service on d with the test's clock at clock, and no admin
+// yet: what newEnv and an env started from a snapshot have in common.
+func envOn(t *testing.T, d *db.DB, clock time.Time) *env {
+	t.Helper()
 	t.Cleanup(func() { d.Close() })
 	s := New(d, Config{BaseURL: "https://wp.test"}, nil)
 	s.prSyncDelay = 0
 	s.StartHub()
-	e := &env{t: t, s: s, ctx: ctx, clock: time.Date(2026, 10, 5, 12, 0, 0, 0, time.UTC)}
+	e := &env{t: t, s: s, ctx: context.Background(), clock: clock}
 	s.SetClock(e.clockNow)
-	e.admin = e.user("robin", true)
 	t.Cleanup(s.Wait)
 	return e
 }
@@ -1297,13 +1305,13 @@ func TestHiddenHelpPrefs(t *testing.T) {
 	if got, _ := e.s.UserByID(e.ctx, e.admin.User.ID); got == nil || len(got.Prefs.DismissedWarnings) != 1 {
 		t.Errorf("dismissed warnings not stored: %+v", got)
 	}
-	tooMany := UserPrefs{DismissedWarnings: make([]string, maxDismissedWarnings+1)}
+	tooMany := UserPrefs{DismissedWarnings: make([]string, users.MaxDismissedWarnings+1)}
 	for i := range tooMany.DismissedWarnings {
 		tooMany.DismissedWarnings[i] = "w"
 	}
 	tooMany.DismissedWarnings[0] = "oldest"
 	if u, err := e.s.UpdateUser(e.ctx, e.admin, e.admin.User.ID, UserPatch{Prefs: &tooMany}); err != nil ||
-		len(u.Prefs.DismissedWarnings) != maxDismissedWarnings || u.Prefs.DismissedWarnings[0] == "oldest" {
+		len(u.Prefs.DismissedWarnings) != users.MaxDismissedWarnings || u.Prefs.DismissedWarnings[0] == "oldest" {
 		t.Errorf("over-cap dismissed warnings should drop the oldest: %v", err)
 	}
 	long := UserPrefs{HiddenHelp: []string{strings.Repeat("x", 65)}}
@@ -1330,7 +1338,7 @@ func TestProjectOrderPrefs(t *testing.T) {
 		"unknown sort": {ProjectSort: "alphabetical"},
 		"duplicate id": {ProjectOrder: []int64{1, 2, 1}},
 		"bad id":       {ProjectOrder: []int64{0}},
-		"too many":     {ProjectOrder: make([]int64, maxProjectOrder+1)},
+		"too many":     {ProjectOrder: make([]int64, users.MaxProjectOrder+1)},
 	} {
 		if save(p) == nil {
 			t.Errorf("%s was saved", name)
@@ -1413,5 +1421,26 @@ func TestFindProjects(t *testing.T) {
 	}
 	if ps, _ := e.s.FindProjects(e.ctx, e.admin, "ROBIN/harbor", true); len(ps) != 1 || ps[0].Name != "Tools" {
 		t.Errorf("repo-only: %v", ps)
+	}
+}
+
+func TestBoardManualOrder(t *testing.T) {
+	e := newEnv(t)
+	p, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{Name: str("Order"), Key: str("ORD")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for q, want := range map[string]bool{
+		"": true, "label:x": true, "order:rank": true,
+		"order:-rank": false, "order:-priority": false, "sort:priority": false, "order:rank,priority": false,
+	} {
+		b, err := e.s.GetBoard(e.ctx, e.admin, p.Key, q)
+		if err != nil || b.ManualOrder != want {
+			t.Errorf("board %q: manual order = %v, %v; want %v", q, b != nil && b.ManualOrder, err, want)
+		}
+		bl, err := e.s.GetBacklog(e.ctx, e.admin, p.Key, q)
+		if err != nil || bl.ManualOrder != want {
+			t.Errorf("backlog %q: manual order = %v, %v; want %v", q, bl != nil && bl.ManualOrder, err, want)
+		}
 	}
 }

@@ -180,15 +180,6 @@ func (s *Service) WaitPullRequest(ctx context.Context, actor *Actor, prID int64,
 	}
 }
 
-// sameSHA: one is the other, or its abbreviation.
-func sameSHA(a, b string) bool {
-	if a == "" || b == "" {
-		return false
-	}
-	a, b = strings.ToLower(a), strings.ToLower(b)
-	return strings.HasPrefix(a, b) || strings.HasPrefix(b, a)
-}
-
 // prWaitRefresh reads the pull request from the forge for a wait, at most
 // every prWaitReadEvery.
 func (s *Service) prWaitRefresh(ctx context.Context, pr *PullRequest) {
@@ -528,10 +519,9 @@ func (s *Service) auditGoingExceptFootprint(ctx context.Context, prID int64) (in
 	now := s.nowMS()
 	var id int64
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-		WHERE a.pr_id = ? AND a.purpose != ? AND a.status IN ('queued','running')
-		AND ((j.state = 'running' AND j.started_at > ?) OR (coalesce(j.state, 'queued') = 'queued' AND a.created_at > ?))
+		WHERE a.pr_id = ? AND a.purpose != ? AND a.status IN ('queued','running') AND `+auditHoldingSQL+`
 		ORDER BY a.id DESC LIMIT 1`,
-		prID, AuditFootprint, now-auditWaitMax.Milliseconds(), now-auditQueueWait.Milliseconds()).Scan(&id)
+		append([]any{prID, AuditFootprint}, auditHoldingArgs(now)...)...).Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
