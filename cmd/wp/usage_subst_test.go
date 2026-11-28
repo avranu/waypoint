@@ -23,6 +23,7 @@ func TestClassifyTraceBashSubstitution(t *testing.T) {
 		{"git commit heredoc", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"", trOther},
 		{"gh pr create heredoc", "gh pr create --body \"$(cat <<EOF\nbody\nEOF\n)\"", trOther},
 		{"sed -i in a substitution", "echo $(sed -i s/a/b/ main.go)", trEdit},
+		{"grep in a substitution under cat", "cat $(grep -l foo main.go)", trRead},
 	} {
 		got, _, _ := classifyTraceBash(substCmds(c.cmd, main), main)
 		if got != c.want {
@@ -43,19 +44,14 @@ func TestWhereSubstitutionClasses(t *testing.T) {
 		{"git commit heredoc", "git commit -m \"$(cat <<'EOF'\nmsg\nEOF\n)\"", []string{whGit}},
 		{"gh pr create heredoc", "gh pr create --body \"$(cat <<EOF\nbody\nEOF\n)\"", []string{whOther}},
 		{"sed -i in a substitution", "echo $(sed -i s/a/b/ main.go)", []string{whShellEdit}},
-		{"tar -C elsewhere", "tar -xzf a.tgz -C " + plain, nil},
-		{"unzip -d elsewhere", "unzip x.zip -d " + plain, nil},
-		{"find elsewhere -exec sed", "find " + plain + " -name '*.go' -exec sed -i s/a/b/ {} +", nil},
+		{"tar -C elsewhere", "tar -xzf a.tgz -C " + plain, []string{whScratch}},
+		{"unzip -d elsewhere", "unzip x.zip -d " + plain, []string{whScratch}},
+		{"find elsewhere -exec sed", "find " + plain + " -name '*.go' -exec sed -i s/a/b/ {} +", []string{whSearch}},
 		{"tar in the checkout", "tar -xzf a.tgz", []string{whShellEdit}},
 	} {
 		in, _ := json.Marshal(map[string]string{"command": c.cmd})
 		classes, _, _ := sc.whBlockClasses("Bash", in, main)
-		for _, k := range classes {
-			if k == whShellEdit && c.want == nil {
-				t.Errorf("%s: classed as shell edit: %v", c.name, classes)
-			}
-		}
-		if c.want != nil && strings.Join(classes, ",") != strings.Join(c.want, ",") {
+		if strings.Join(classes, ",") != strings.Join(c.want, ",") {
 			t.Errorf("%s: classes %v, want %v", c.name, classes, c.want)
 		}
 	}

@@ -14,9 +14,9 @@ import (
 	trscript "git.jmann.me/claude/waypoint/internal/transcript"
 )
 
-// usageTraceVersion: a file read before traces (0) is read again, from the
-// start, for its trace rows alone.
-const usageTraceVersion = 1
+// usageTraceVersion: a file read with an older trace version is read again,
+// from the start, for its trace rows alone (v2: shell writes as edits + Roots).
+const usageTraceVersion = 2
 
 // usageTraceRow is what is uploaded (the server's core.UsageTrace).
 type usageTraceRow struct {
@@ -495,10 +495,15 @@ func classifyTraceBash(cmds []traceCommand, cwd string) (class string, paths []t
 	}
 	ps := traceWordPaths(cmds, cwd)
 	var grep, locate bool
-	for i, c := range cmds {
-		if i >= 6 {
+	seen := 0
+	for _, c := range cmds {
+		if c.Sub {
+			continue
+		}
+		if seen >= 6 {
 			break
 		}
+		seen++
 		grep = grep || traceGrepH[c.Head]
 		locate = locate || traceLocateH[c.Head]
 	}

@@ -176,8 +176,30 @@ func HeadOf(words []string) string {
 		case subcmdRE.MatchString(a):
 			sub := a
 			if name == "docker" && sub == "compose" || name == "kubectl" && sub == "rollout" {
-				for _, b := range rest[i+1:] {
-					if !strings.HasPrefix(b, "-") && subcmdRE.MatchString(b) {
+				subFlags := map[string]bool{
+					"-f": true, "--file": true, "-p": true, "--project-name": true,
+					"--env-file": true, "--profile": true, "--project-directory": true,
+					"--ansi": true, "--progress": true,
+				}
+				if name == "kubectl" {
+					subFlags = map[string]bool{
+						"-n": true, "--namespace": true, "-f": true, "--filename": true,
+						"--context": true, "--kubeconfig": true, "-l": true, "--selector": true,
+					}
+				}
+				tail := rest[i+1:]
+				for j := 0; j < len(tail); j++ {
+					b := tail[j]
+					if b == "--" {
+						break
+					}
+					if strings.HasPrefix(b, "-") {
+						if subFlags[b] {
+							j++
+						}
+						continue
+					}
+					if subcmdRE.MatchString(b) {
 						sub += " " + b
 					}
 					break

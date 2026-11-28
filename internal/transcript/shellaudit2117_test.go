@@ -115,3 +115,20 @@ func TestShellEditFiles(t *testing.T) {
 		t.Errorf("ls: %q %v", files, known)
 	}
 }
+
+func TestHeadOfSubcommandFlags(t *testing.T) {
+	for _, c := range []struct {
+		words []string
+		want  string
+	}{
+		{[]string{"docker", "compose", "up"}, "docker compose up"},
+		{[]string{"docker", "compose", "-p", "x", "up"}, "docker compose up"},
+		{[]string{"docker", "compose", "-f", "compose.yml", "--profile", "dev", "ps"}, "docker compose ps"},
+		{[]string{"docker", "compose", "--verbose", "down"}, "docker compose down"},
+		{[]string{"kubectl", "rollout", "-n", "prod", "status", "deploy/api"}, "kubectl rollout status"},
+	} {
+		if got := HeadOf(c.words); got != c.want {
+			t.Errorf("HeadOf(%v) = %q, want %q", c.words, got, c.want)
+		}
+	}
+}
