@@ -22,7 +22,9 @@ var CoreLayers = &analysis.Analyzer{
 }
 
 // coreOrder lists the domains under internal/core from the bottom up: each
-// may import those before it. The order matches internal/coremap/groups.txt.
+// may import those before it. Those with a line in internal/coremap/groups.txt
+// are in its relative order; the others' places are kept here alone
+// (TestCoreOrderMatchesCoremapGroups).
 var coreOrder = []string{"numbering", "strength", "udiff", "meaning", "users", "email"}
 
 // coreDomain is the domain of a package path under internal/core ("pr" for

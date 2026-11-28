@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -227,10 +228,11 @@ func cmdFinish(c *cli, args []string) error {
 // codeToShip says whether the checkout here holds code for this finish to
 // ship: staged changes, commits no remote has, or a branch with commits of
 // its own beyond the base that has a pull request open, is named for the
-// task, has only commits whose subjects name the one open task being finished
-// (WP-665), or (with no task held) is simply the branch being worked on. Any
-// other branch with no pull request open is left alone: its work may have
-// merged already (squashed), or be another's. The error is a task whose
+// task, has only commits whose subjects name the tasks being finished, each
+// named by one and at least one of them open (WP-665), or (with no task held)
+// is simply the branch being worked on. Any other branch with no pull request
+// open is left alone: its work may have merged already (squashed), or be
+// another's. The error is a task whose
 // commits decide it but which can't be read: open, its commits would ship;
 // finished, they have landed. Either guess does harm (a pull request for
 // merged work, or a task finished with its commits left behind), so neither
@@ -266,7 +268,10 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			return true, nil
 		}
 	}
-	if matched, ok := commitsAllNameAny(base, branch, keys); ok {
+	// Every key must be some commit's: the pull request is armed under all of
+	// them, and one with no commit here has nothing in it to ship.
+	matched, ok := commitsAllNameAny(base, branch, keys)
+	if ok && !slices.ContainsFunc(keys, func(k string) bool { return !slices.Contains(matched, k) }) {
 		for _, k := range matched {
 			closed, err := c.taskClosed(k)
 			if err != nil {
@@ -289,9 +294,9 @@ func commitsAllName(base, branch, key string) bool {
 
 // commitsAllNameAny says whether every commit this branch would ship, not one
 // it was stacked on, names at least one of keys in its subject, and returns
-// the subset of keys actually named by those commits. The whole branch goes in
-// one pull request armed under keys, so one matching commit among unrelated
-// ones isn't enough, and a body or merge subject only mentions a task.
+// the subset of keys actually named by those commits. One matching commit among
+// unrelated ones isn't enough, and a body or merge subject only mentions a
+// task.
 func commitsAllNameAny(base, branch string, keys []string) ([]string, bool) {
 	if len(keys) == 0 {
 		return nil, false

@@ -39,6 +39,24 @@ func TestStateCorruptSavedAsideAndUnreadableRefused(t *testing.T) {
 	if !bytes.Equal(bad, corrupt) {
 		t.Fatalf("state.json.bad = %q, want %q", bad, corrupt)
 	}
+	// A second corruption keeps the first copy and saves its own beside it.
+	second := []byte(`{"update": 3}`)
+	if err := os.WriteFile(path, second, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.updateState(func(*State) {}); err != nil {
+		t.Fatalf("updateState on a second corrupt file: %v", err)
+	}
+	if bad, err = os.ReadFile(path + ".bad"); err != nil || !bytes.Equal(bad, corrupt) {
+		t.Fatalf("first state.json.bad was replaced: %q, %v", bad, err)
+	}
+	later, err := filepath.Glob(path + ".bad.*")
+	if err != nil || len(later) != 1 {
+		t.Fatalf("want one later backup, got %v, %v", later, err)
+	}
+	if got, err := os.ReadFile(later[0]); err != nil || !bytes.Equal(got, second) {
+		t.Fatalf("later backup = %q, %v, want %q", got, err, second)
+	}
 
 	// Non-JSON error (directory at state.json): updateState must return error without mutating.
 	dir2 := t.TempDir()

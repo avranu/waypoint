@@ -68,10 +68,11 @@ func withNumber(p string, n int) (string, bool) {
 }
 
 // Plan says which files to rename. base lists the numbered files on
-// the base's tip. Pull requests are taken in the merge line's order, then by
-// number. A file breaks the rule when its number is not above the base's
-// highest, is one an earlier pull request adds, or (in the line) is not above
-// the highest a line member ahead adds. It and the pull request's later files
+// the base's tip. Pull requests are taken in the merge line's order, then those
+// outside it, the Fixed ones first, each group by number. A file breaks the
+// rule when its number is not above the base's highest, is one an earlier pull
+// request adds, or (in the line) is not above the highest a line member ahead
+// adds. It and the pull request's later files
 // move to numbers above everything on the base and in open pull requests, so a
 // rename never makes a pull request outside the line break the rule. A file
 // whose new number would not fit its width is not moved, nor are the pull
@@ -111,6 +112,12 @@ func Plan(base []string, prs []PR) (moves []Move, stuck []string) {
 		case a.Place >= 0:
 			return -1
 		case b.Place >= 0:
+			return 1
+		case a.Fixed != b.Fixed:
+			// One that can't move claims its numbers before any that can.
+			if a.Fixed {
+				return -1
+			}
 			return 1
 		}
 		return a.Number - b.Number

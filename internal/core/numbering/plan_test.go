@@ -82,6 +82,12 @@ func TestPlanRenumber(t *testing.T) {
 		{"immutable fork PR keeps its number in taken so later PRs move past it", base,
 			[]PR{{ID: 1, Number: 10, Place: -1, Fixed: true, Adds: mf("0004_fork.sql")}, rpr(2, 11, -1, "0004_mine.sql")},
 			[]string{"2:0004_mine.sql>0005_mine.sql"}},
+		{"a pull request numbered before an immutable one still moves past it", base,
+			[]PR{rpr(2, 5, -1, "0004_mine.sql"), {ID: 1, Number: 10, Place: -1, Fixed: true, Adds: mf("0004_fork.sql")}},
+			[]string{"2:0004_mine.sql>0005_mine.sql"}},
+		{"an immutable pull request outside the line does not move a line member", base,
+			[]PR{rpr(2, 11, 0, "0004_mine.sql"), {ID: 1, Number: 10, Place: -1, Fixed: true, Adds: mf("0004_fork.sql")}},
+			nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			moves, _ := Plan(tc.base, tc.prs)

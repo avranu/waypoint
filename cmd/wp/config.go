@@ -441,9 +441,10 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 	return writeJSON(path, s)
 }
 
-// setBadStateAside saves a corrupt state.json as state.json.bad atomically
-// before a fresh state replaces it, so outbox records, sessions and claims
-// aren't silently lost (WP-2023).
+// setBadStateAside saves a corrupt state.json as state.json.bad before a fresh
+// state replaces it, so outbox records, sessions and claims aren't silently
+// lost (WP-2023). An earlier state.json.bad is never replaced: the later copy
+// keeps a name of its own, state.json.bad.*.
 func setBadStateAside(path string) error {
 	b, err := os.ReadFile(path) // #nosec G304 -- our own state file
 	if err != nil {
@@ -469,7 +470,11 @@ func setBadStateAside(path string) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
-	if err := os.Rename(tmpName, filepath.Join(dir, "state.json.bad")); err != nil { // #nosec G703 -- backup beside our own state.json
+	bad := filepath.Join(dir, "state.json.bad")
+	if _, err := os.Lstat(bad); !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- backup beside our own state.json
+		return nil
+	}
+	if err := os.Rename(tmpName, bad); err != nil { // #nosec G703 -- backup beside our own state.json
 		_ = os.Remove(tmpName)
 		return err
 	}
