@@ -275,6 +275,7 @@ func (b *builder) zero(r Reading) {
 // come.
 func LinesFrom(readings []Reading, length time.Duration) []*Line {
 	var lines []*Line
+	var builders []*builder
 	var b *builder
 	hour := time.Hour.Milliseconds()
 	for _, r := range readings {
@@ -282,8 +283,20 @@ func LinesFrom(readings []Reading, length time.Duration) []*Line {
 		case b != nil && r.Reset < b.line.Reset-hour && (r.Reset <= r.At || r.At-b.line.SeenAt < Fresh.Milliseconds()):
 			continue
 		case b == nil || r.Reset > b.line.Reset+hour || r.Reset < b.line.Reset-hour:
-			b = newBuilder(r.Reset, r.At, length)
-			lines = append(lines, b.line)
+			idx := slices.IndexFunc(builders, func(x *builder) bool {
+				return r.Reset >= x.line.Reset-hour && r.Reset <= x.line.Reset+hour
+			})
+			if idx >= 0 {
+				b = builders[idx]
+				if idx != len(builders)-1 {
+					builders = append(append(builders[:idx], builders[idx+1:]...), b)
+					lines = append(append(lines[:idx], lines[idx+1:]...), b.line)
+				}
+			} else {
+				b = newBuilder(r.Reset, r.At, length)
+				builders = append(builders, b)
+				lines = append(lines, b.line)
+			}
 		}
 		b.add(r)
 	}

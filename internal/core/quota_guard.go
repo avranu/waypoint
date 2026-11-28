@@ -494,10 +494,13 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h 
 	now := msTime(h)
 	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
-	for _, f := range five {
-		if h < f.Start || h >= f.Reset {
-			continue
+	var f *quota.Line
+	for _, x := range five {
+		if h >= x.Start && h < x.Reset {
+			f = x
 		}
+	}
+	if f != nil {
 		if k, ok := f.Seen(h); ok && h-k.At < quota.Fresh.Milliseconds() {
 			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
 				return GuardPhaseOver, p, e

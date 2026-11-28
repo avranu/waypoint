@@ -87,6 +87,28 @@ func TestQuotaLinesWindows(t *testing.T) {
 	if len(lines) != 2 || lines[1].Last().Pct != 3 || len(lines[1].Resets()) != 0 {
 		t.Fatalf("lines %+v", lines)
 	}
+
+	// An earlier still-open window appearing after Fresh silence switches the
+	// builder, but when the later window resumes it continues its existing line
+	// rather than starting a second line from zero (c7314).
+	early := time.Date(2026, 11, 25, 17, 0, 0, 0, time.UTC)
+	late := early.Add(48 * time.Hour)
+	base := early.Add(-48 * time.Hour)
+	rs2 := []Reading{
+		{At: base.UnixMilli(), Reset: late.UnixMilli(), Pct: 50, Session: "a"},
+		{At: base.Add(time.Hour).UnixMilli(), Reset: late.UnixMilli(), Pct: 5, Session: "a"},
+		{At: base.Add(8 * time.Hour).UnixMilli(), Reset: early.UnixMilli(), Pct: 15, Session: "b"},
+		{At: base.Add(9 * time.Hour).UnixMilli(), Reset: late.UnixMilli(), Pct: 10, Session: "a"},
+	}
+	got := LinesFrom(rs2, Week)
+	if len(got) != 2 {
+		t.Fatalf("got %d lines, want 2: %+v", len(got), got)
+	}
+	cur := got[len(got)-1]
+	if cur.Reset != late.UnixMilli() || cur.Last().Pct != 10 || cur.Used() != 60 || len(cur.Resets()) != 1 {
+		t.Errorf("resumed line reset=%v last=%.0f used=%.0f resets=%d, want reset=%v last=10 used=60 resets=1",
+			time.UnixMilli(cur.Reset), cur.Last().Pct, cur.Used(), len(cur.Resets()), late)
+	}
 }
 
 // A reading timed just before its window began still counts.
