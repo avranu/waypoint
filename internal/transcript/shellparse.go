@@ -120,7 +120,8 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	var outer []*ShellGroup
 	flush := func(nextPipe bool) bool {
 		added := false
-		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 {
+		// A command of only an input redirect is kept too: $(< F) reads F.
+		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
 			cur.PipeIn, cur.AndIn, cur.Group = pipe, and, grp
 			out = append(out, cur)
 			pipe, and, added = nextPipe, false, true

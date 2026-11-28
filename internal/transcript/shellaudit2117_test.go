@@ -169,3 +169,13 @@ func TestParseShellAnsiNumericEscapes(t *testing.T) {
 		t.Errorf("the redirect to $'\\x2fr\\x2fx.go' is a write: %v %v", wrote, known)
 	}
 }
+
+// A command of only an input redirect is kept, with the file it reads:
+// $(< F) is how bash reads F (c7358).
+func TestParseShellInputOnly(t *testing.T) {
+	cmds := ParseShell(`x=$(< /r/a.go); < /r/b.go`)
+	if len(cmds) != 2 || len(cmds[0].Subs) != 1 || len(cmds[0].Subs[0]) != 1 || !reflect.DeepEqual(cmds[0].Subs[0][0].Ins, []string{"/r/a.go"}) ||
+		!reflect.DeepEqual(cmds[1].Ins, []string{"/r/b.go"}) {
+		t.Fatalf("got %+v", cmds)
+	}
+}
