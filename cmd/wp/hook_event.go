@@ -720,7 +720,10 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 		text := c.withTidyHint(res.Text, in)
 		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
 		if in.Source == "resume" {
-			if text = strings.TrimSpace(text); text != "" {
+			// The server sends a resumed session only the instructions it
+			// hasn't had yet (deliverInstructions), so they go through; the
+			// kit is already in the restored context.
+			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
 				_, _ = stdout.Write(hookContext("SessionStart", truncateUTF8(text, maxSessionContext)))
 			}
 		} else {

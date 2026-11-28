@@ -217,20 +217,24 @@ func (s guardSite) resolve(dir, raw string) string {
 	return realPath(raw)
 }
 
-// isTempPath reports whether p is inside a scratch/temp directory that isn't
-// also the parent of the session's own repository (so tests whose fixtures
-// live under t.TempDir() keep sibling repos foreign).
+// isTempPath reports whether p is scratch work under a temp directory
+// ($TMPDIR, /tmp, /var/tmp, $CLAUDE_CODE_TMPDIR) that isn't also the parent
+// of the session's own repository (so tests whose fixtures live under
+// t.TempDir() keep sibling repos foreign). A repository there counts only
+// when its git directory is there too: a worktree of a repository kept
+// elsewhere is still someone else's.
 func (s guardSite) isTempPath(p string) bool {
-	for _, t := range guardTempDirs() {
-		rt := realPath(t)
-		if within(rt, p) && (!s.has || !within(rt, s.repo.root)) {
-			return true
-		}
-	}
+	dirs := guardTempDirs()
 	if td := strings.TrimSpace(os.Getenv("CLAUDE_CODE_TMPDIR")); td != "" {
-		if within(realPath(td), p) {
-			return true
+		dirs = append(dirs, td)
+	}
+	for _, t := range dirs {
+		rt := realPath(t)
+		if !within(rt, p) || s.has && within(rt, s.repo.root) {
+			continue
 		}
+		r, ok := findRepo(p)
+		return !ok || within(rt, r.common)
 	}
 	return false
 }

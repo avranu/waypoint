@@ -284,16 +284,39 @@ func (g *guard) assignHit(w string) *guardHit {
 
 // fetchSettingsVar: a variable that makes curl, wget, httpie or xh read
 // settings from elsewhere (a body, a method, more addresses) or send
-// everything through a proxy (WP-749 review). App-specific *_PROXY variables
-// like WAYPOINT_TRUST_PROXY are not HTTP client proxy settings.
+// everything through a proxy (WP-749 review), including a package manager's
+// own proxy settings (npm_config_https_proxy, CARGO_HTTP_PROXY, YARN_PROXY).
+// Other app-specific *_PROXY variables, like WAYPOINT_TRUST_PROXY, are not
+// proxy settings for a fetch. no_proxy only narrows.
 func fetchSettingsVar(name string) bool {
-	switch strings.ToLower(name) {
-	case "curl_home", "wgetrc", "httpie_config_dir", "xh_config_dir",
-		"http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "socks_proxy", "rsync_proxy", "grpc_proxy":
+	l := strings.ToLower(name)
+	switch l {
+	case "curl_home", "wgetrc", "httpie_config_dir", "xh_config_dir":
 		return true
+	}
+	if strings.HasSuffix(l, "no_proxy") || strings.HasSuffix(l, "noproxy") {
+		return false
+	}
+	for _, s := range proxySchemeVars {
+		if l == s || strings.HasSuffix(l, "_"+s) {
+			return true
+		}
+	}
+	for _, pre := range pkgProxyPrefixes {
+		if strings.HasPrefix(l, pre) && strings.HasSuffix(l, "proxy") {
+			return true
+		}
 	}
 	return false
 }
+
+// proxySchemeVars are the proxy variables HTTP and download clients read,
+// bare or behind a tool's prefix (GIT_HTTP_PROXY, CARGO_HTTP_PROXY).
+var proxySchemeVars = []string{"http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "socks_proxy", "socks5_proxy", "rsync_proxy", "grpc_proxy"}
+
+// pkgProxyPrefixes are package managers whose settings come from
+// environment variables, so their PROXY settings route installs.
+var pkgProxyPrefixes = []string{"npm_config_", "yarn_", "pnpm_", "bun_", "pip_", "uv_", "poetry_", "cargo_", "bundle_", "gem_", "composer_"}
 
 // fetchHomeHit: HOME or XDG_CONFIG_HOME set for a fetch, or exported, which
 // moves where it reads its settings from (fetchSettingsVar).

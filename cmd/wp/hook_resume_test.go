@@ -76,4 +76,10 @@ func TestSessionStartResumeSkipsDuplicateHint(t *testing.T) {
 	if !strings.Contains(got, "Decision arrived") || strings.Contains(got, "wp syntax") {
 		t.Fatalf("resume should emit dynamic text only without duplicating sessionHint, got %q", got)
 	}
+	// The server sends a resumed session only instructions it hasn't had
+	// and records them as delivered, so the hook must pass them on.
+	reply = `{"instructions":"New standing rule"}`
+	if got := call("resume"); !strings.Contains(got, "New standing rule") || strings.Contains(got, "wp syntax") {
+		t.Fatalf("resume should pass on new instructions without the kit, got %q", got)
+	}
 }
