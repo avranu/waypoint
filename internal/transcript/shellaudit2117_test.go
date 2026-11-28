@@ -139,3 +139,33 @@ func TestHeadOfSubcommandFlags(t *testing.T) {
 		}
 	}
 }
+
+// $'…' decodes numeric escapes as bash does, so $'\x72m' is the command rm
+// and $'\x2fr\x2fx.go' the path it names (c7321).
+func TestParseShellAnsiNumericEscapes(t *testing.T) {
+	for in, want := range map[string]string{
+		`$'\x72m'`:        "rm",
+		`$'\162\155'`:     "rm",
+		`$'rm'`:      "rm",
+		`$'\U00000072m'`:  "rm",
+		`$'\x2fetc\x2fx'`: "/etc/x",
+		`$'\xg'`:          `\xg`,
+		`$'\q'`:           `\q`,
+		`$'é'`:       "é",
+		`$'\cA'`:          "\x01",
+		`$'a\0b'`:         "a",
+		`$'a\x00b\x41'`:   "a",
+		`$'\1012'`:        "A2",
+	} {
+		cmds := ParseShell("echo " + in)
+		if len(cmds) != 1 || len(cmds[0].Words) != 2 || cmds[0].Words[1] != want {
+			t.Errorf("%s: got %+v, want %q", in, cmds, want)
+		}
+	}
+	if cmds := ParseShell(`$'\x72m' -rf x`); len(cmds) != 1 || cmds[0].Words[0] != "rm" {
+		t.Errorf("command name: %+v", cmds)
+	}
+	if wrote, known := (&ShellSession{}).Edit(`echo hi > $'\x2fr\x2fx.go'`, "/r"); !wrote || !known {
+		t.Errorf("the redirect to $'\\x2fr\\x2fx.go' is a write: %v %v", wrote, known)
+	}
+}

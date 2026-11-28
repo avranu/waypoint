@@ -475,8 +475,12 @@ func (p *shellParser) dquote(b *strings.Builder, cur *ShellCmd) {
 func isFunsub(c byte) bool { return c == ' ' || c == '\t' || c == '\n' || c == '|' }
 
 // ansiQuote reads the rest of a $'…' word: a backslash escapes the next
-// character, \' included, so the quote ends only at an unescaped '.
+// character, \' included, so the quote ends only at an unescaped '. The
+// escapes are decoded as bash decodes them, numeric ones too ($'\x72m' is
+// rm, $'\057etc' is /etc), so the command name and the paths read are the
+// ones bash runs. A NUL ends the word's value, as it does in bash.
 func (p *shellParser) ansiQuote(b *strings.Builder) {
+	cut := false // after a NUL: the rest is read, not kept
 	for p.i < len(p.s) {
 		c := p.s[p.i]
 		switch {
@@ -484,18 +488,83 @@ func (p *shellParser) ansiQuote(b *strings.Builder) {
 			p.i++
 			return
 		case c == '\\' && p.i+1 < len(p.s):
-			if r, ok := ansiEscapes[p.s[p.i+1]]; ok {
-				b.WriteByte(r)
-			} else {
-				b.WriteByte(c)
-				b.WriteByte(p.s[p.i+1])
+			v, n := ansiEscape(p.s[p.i+1:])
+			p.i += 1 + n
+			if cut {
+				continue
 			}
-			p.i += 2
+			if i := strings.IndexByte(v, 0); i >= 0 {
+				v, cut = v[:i], true
+			}
+			b.WriteString(v)
 		default:
-			b.WriteByte(c)
+			if !cut {
+				b.WriteByte(c)
+			}
 			p.i++
 		}
 	}
+}
+
+// ansiEscape decodes the escape after a backslash in $'…': its value and how
+// many bytes of e it took. \NNN is octal (1 to 3 digits), \xHH hex (1 or 2),
+// \uHHHH and \UHHHHHHHH a character (1 to 4 or 8 hex digits), \cX a control
+// character. One it does not know keeps its backslash, as bash keeps it.
+func ansiEscape(e string) (string, int) {
+	digits := func(from, most, base int) (int, int) {
+		v, n := 0, 0
+		for n < most && from+n < len(e) {
+			d := hexDigit(e[from+n])
+			if d < 0 || d >= base {
+				break
+			}
+			v, n = v*base+d, n+1
+		}
+		return v, n
+	}
+	switch c := e[0]; {
+	case c >= '0' && c <= '7':
+		v, n := digits(0, 3, 8)
+		return string([]byte{byte(v)}), n
+	case c == 'x':
+		if v, n := digits(1, 2, 16); n > 0 {
+			return string([]byte{byte(v)}), 1 + n
+		}
+	case c == 'u' || c == 'U':
+		most := 4
+		if c == 'U' {
+			most = 8
+		}
+		if v, n := digits(1, most, 16); n > 0 {
+			if v < 0x80 {
+				return string([]byte{byte(v)}), 1 + n
+			}
+			return string(rune(v)), 1 + n
+		}
+	case c == 'c' && len(e) > 1:
+		if e[1] == '\\' && len(e) > 2 && e[2] == '\\' {
+			return "\x1c", 3
+		}
+		return string([]byte{e[1] & 0x1f}), 2
+	default:
+		if r, ok := ansiEscapes[c]; ok {
+			return string([]byte{r}), 1
+		}
+	}
+	return "\\" + e[:1], 1
+}
+
+// hexDigit is a hex digit's value, -1 for any other byte.
+func hexDigit(c byte) int {
+	switch {
+	case c >= '0' && c <= '9':
+		return int(c - '0')
+	case c >= 'a' && c <= 'f':
+		return int(c-'a') + 10
+	case c >= 'A' && c <= 'F':
+		return int(c-'A') + 10
+	}
+	return -1
 }
 
 var ansiEscapes = map[byte]byte{'n': '\n', 't': '\t', 'r': '\r', 'a': '\a', 'b': '\b', 'f': '\f', 'v': '\v', 'e': 0x1b, 'E': 0x1b, '\\': '\\', '\'': '\'', '"': '"', '?': '?'}
