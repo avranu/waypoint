@@ -239,6 +239,74 @@ func TestOtherSessionPausedRunTakesTheTaskWhileItHoldsTheClaim(t *testing.T) {
 	}
 }
 
+// pauseOpenRuns pauses the task's open runs the way AgentPause does, with the
+// claim still held by the task's agent.
+func (e *loopEnv) pauseOpenRuns() {
+	e.t.Helper()
+	now := e.clockNow().UnixMilli()
+	e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE issue_id = ? AND ended_at IS NULL`, now, e.task.ID)
+	e.exec(`UPDATE issues SET claimed_by = ?, claimed_until = ? WHERE id = ?`, e.taskAgent(), now+time.Hour.Milliseconds(), e.task.ID)
+}
+
+// The round's own session pausing its renewed run, with the claim still its
+// agent's, still holds the task (holdsTask): its paused run carries the round,
+// which is neither released behind it nor Taken. Once the claim lapses the
+// paused run holds nothing and the round is released.
+func TestRoundSessionPausedRunCarriesTheRoundWhileItHoldsTheClaim(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.fixedRound()
+	e.expireRun(r1)
+	e.openRun(e.task.ID, e.session)
+	e.pauseOpenRuns()
+	in := e.factsOf(r1)
+	if in.Taken || !in.RunOpen {
+		t.Fatalf("Taken = %v, RunOpen = %v: want the session's paused run with the claim to carry the round", in.Taken, in.RunOpen)
+	}
+	if out := decideRound(in); out.Do == doReleaseAfterRunEnded || out.Do == doNothing {
+		t.Fatalf("decideRound = %+v: want the round carried, not released or left", out)
+	}
+	e.exec(`UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ?`, e.task.ID)
+	if in := e.factsOf(r1); in.Taken || in.RunOpen {
+		t.Fatalf("Taken = %v, RunOpen = %v: want a paused run whose claim lapsed to carry nothing", in.Taken, in.RunOpen)
+	}
+}
+
+// A pending round whose session paused its renewed run while holding the
+// claim is not ended as if its run had ended.
+func TestPendingRoundOfAPausedSessionIsNotSkipped(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r := e.review("Merge loses an update")
+	e.expireRun(r)
+	e.openRun(e.task.ID, e.session)
+	e.pauseOpenRuns()
+	in := e.factsOf(r)
+	if !in.RunOpen {
+		t.Fatal("RunOpen = false: want the session's paused run with the claim to carry the pending round")
+	}
+	if out, ok := endOf(in); ok && out.To == RoundSkipped {
+		t.Fatalf("endOf = %+v: want the pending round kept while its session holds the task", out)
+	}
+}
+
+// Another session's open run, followed by the round's session's paused run
+// with the claim: whoever took the task last holds it, so the round's session
+// carries the round rather than it being neither carried nor Taken.
+func TestRoundSessionPausedAfterAnotherHolderCarriesTheRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.fixedRound()
+	e.expireRun(r1)
+	e.openRun(e.task.ID, e.session)
+	e.pauseOpenRuns()
+	e.exec(`UPDATE agent_runs SET outcome = 'expired' WHERE issue_id = ? AND outcome = 'paused'`, e.task.ID)
+	e.openRunAs(e.task.ID, e.otherSession(), "other-agent")
+	e.openRun(e.task.ID, e.session)
+	e.exec(`UPDATE agent_runs SET ended_at = ?, outcome = 'paused' WHERE id = (SELECT max(id) FROM agent_runs WHERE issue_id = ?)`, e.clockNow().UnixMilli(), e.task.ID)
+	in := e.factsOf(r1)
+	if in.Taken || !in.RunOpen {
+		t.Fatalf("Taken = %v, RunOpen = %v: want the session's later paused run to carry the round", in.Taken, in.RunOpen)
+	}
+}
+
 // The same agent taking the task again with no session (a caller that named
 // none) is the round's holder still, not another (WP-1828): its run carries
 // the round. Another agent's run with no session is another holder.
