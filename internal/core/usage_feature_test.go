@@ -695,6 +695,28 @@ func TestUsageForTaskShellUnknownAndCountedCalls(t *testing.T) {
 	}
 }
 
+// A refused call never ran, so one the client could not read is still known to
+// have written nothing: counted, as session facts say (audit 2221.1). A
+// script's is the same.
+func TestUsageForTaskRefusedUnreadableCallIsCounted(t *testing.T) {
+	f := newFeatureEnv(t)
+	i := f.task(-10, "v0.80.0", "v0.79.0", 500)
+	f.ingest(f.me, "tools", "m1", UsageChunk{Tools: []UsageToolRow{
+		{Hour: f.hour(-10), Session: "s1", Repo: "acme/web", Kind: "builtin", Tool: "Bash", Calls: 3, Refusals: 1},
+		{Hour: f.hour(-10), Session: "s1", Repo: "acme/web", Kind: "shell_unknown", Tool: "Bash", Calls: 3, Refusals: 1},
+		{Hour: f.hour(-10), Session: "s1", Repo: "acme/web", Model: "<synthetic>", Kind: "builtin", Tool: "Bash", Calls: 2, Refusals: 1},
+		{Hour: f.hour(-10), Session: "s1", Repo: "acme/web", Model: "<synthetic>", Kind: "shell_unknown", Tool: "Bash", Calls: 2, Refusals: 1},
+	}})
+	o, err := f.s.UsageForTask(f.ctx, f.me, UsageQuery{}, i.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o.ShellEdits != 0 || o.ShellEditsCounted != 1 || o.ShellEditsUncounted != 2 || o.ScriptShellEdits != 0 || o.ScriptShellUncounted != 1 {
+		t.Errorf("shell edits %d, counted %d, uncounted %d, script shell edits %d, script uncounted %d; want 0, 1, 2, 0, 1",
+			o.ShellEdits, o.ShellEditsCounted, o.ShellEditsUncounted, o.ScriptShellEdits, o.ScriptShellUncounted)
+	}
+}
+
 // An hour with only a shell_unknown row is uncounted whole.
 func TestUsageForTaskOnlyUnknownRowIsUncounted(t *testing.T) {
 	f := newFeatureEnv(t)

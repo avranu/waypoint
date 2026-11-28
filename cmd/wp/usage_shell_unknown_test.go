@@ -172,3 +172,36 @@ func TestUsageParseUndecodableBashIsUnknownOnBothSides(t *testing.T) {
 		}
 	}
 }
+
+// A refused call never ran: the server's fact is "no write" even for a command
+// neither side could read, and the client uploads the refusal on its
+// shell_unknown row, which the task figure counts as read (audit 2221.1).
+func TestUsageParseRefusedUndecodableBash(t *testing.T) {
+	tr := `{"type":"assistant","timestamp":"2026-10-05T10:00:01.000Z","cwd":"/work/app","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2},"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":42}}]}}` + "\n" +
+		`{"type":"user","timestamp":"2026-10-05T10:00:02.000Z","cwd":"/work/app","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","is_error":true,"content":"Permission for this action has been denied."}]}}` + "\n"
+	sub := t.TempDir()
+	p := filepath.Join(sub, "projects", "-work-app", "sess1.jsonl")
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, []byte(tr), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var unknown, refused int64
+	for _, r := range parseMain(t, sub, usageFileState{}).Chunk.Tools {
+		if r.Kind == trscript.ShellUnknownKind {
+			unknown += r.Calls
+			refused += r.Refusals
+		}
+	}
+	if unknown != 1 || refused != 1 {
+		t.Errorf("client: unknown %d, refused %d, want 1 and 1", unknown, refused)
+	}
+	res, err := trscript.Parse(strings.NewReader(tr), "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.ToolCalls) != 1 || res.ToolCalls[0].ShellWrite == nil || *res.ToolCalls[0].ShellWrite {
+		t.Errorf("server: want one call that wrote nothing, got %+v", res.ToolCalls)
+	}
+}

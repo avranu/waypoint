@@ -130,7 +130,9 @@ type ToolCall struct {
 	ByScript bool
 	// ShellWrite (Bash only): the command wrote a file of the work, by the
 	// recogniser in ShellSession.Edit; false too for a call that was refused
-	// (it never ran); nil for other tools and for a command too long to read.
+	// (it never ran, so even a command that could not be read wrote nothing);
+	// nil for other tools and for any other command that was not read (too
+	// long, or not decodable).
 	ShellWrite *bool
 	// ShellFiles (Bash only): the files of the work the command wrote, as
 	// ShellSession.EditFiles lists them; "dir/*" for a write naming none.

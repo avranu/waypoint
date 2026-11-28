@@ -394,13 +394,14 @@ type TaskUsage struct {
 	Edits       int64             `json:"edits"` // calls of the editing tools that did not fail
 	// ShellEdits counts Bash calls that wrote the work (redirects, sed -i,
 	// formatters, scripts that write). It is only known for the calls the
-	// client read (uploaded as shell_edit or shell_none);
+	// client read (uploaded as shell_edit or shell_none) and those refused;
 	// ShellEditsUncounted is the other Bash calls (not read whole, or
 	// synced by a client too old to read them), so ShellEdits is then a floor.
 	ShellEdits          int64 `json:"shell_edits"`
 	ShellEditsUncounted int64 `json:"shell_edits_uncounted"`
-	// ShellEditsCounted is the Bash calls the client read; with it above 0
-	// a zero ShellEdits is "0+".
+	// ShellEditsCounted is the Bash calls the client read, and the refused
+	// ones it could not (they wrote nothing); with it above 0 a zero
+	// ShellEdits beside uncounted calls is "0+".
 	ShellEditsCounted int64 `json:"shell_edits_counted"`
 	// ScriptEdits and ScriptShellEdits are the edit-tool calls and writing
 	// Bash calls a REPL script ran (model <synthetic>), not the model: they
@@ -646,7 +647,14 @@ func (s *Service) taskToolsInto(ctx context.Context, sc *usageScope, attr *taskA
 		switch kind {
 		case transcript.ShellUnknownKind:
 			// One of the hour's Bash calls (builtin Bash has it too) that the
-			// client could not read: uncounted, by not being among the read.
+			// client could not read: uncounted, by not being among the read. A
+			// refused one never ran, so it is known to have written nothing,
+			// as session facts say (audit 2221.1).
+			if byScript {
+				scriptRead[k] += inCalls
+			} else {
+				read[k] += inCalls
+			}
 			continue
 		case transcript.ShellNoneKind:
 			if byScript {
@@ -688,9 +696,10 @@ func (s *Service) taskToolsInto(ctx context.Context, sc *usageScope, attr *taskA
 		return err
 	}
 	for k, n := range bash {
-		// Every call the client read has a shell_edit or shell_none row; the
-		// rest of the hour's Bash calls were not read (shell_unknown) or came
-		// from a client that did not read them, and are uncounted.
+		// Every call the client read has a shell_edit or shell_none row, and
+		// a refused one needs no reading; the rest of the hour's Bash calls
+		// were not read (shell_unknown) or came from a client that did not
+		// read them, and are uncounted.
 		r := min(read[k], n)
 		o.ShellEditsCounted += r
 		o.ShellEditsUncounted += n - r
