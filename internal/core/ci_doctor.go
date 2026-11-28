@@ -366,9 +366,14 @@ type CIWorkPR struct {
 // step of it (WP-1851). The client waits a minute: the answer comes before
 // that, with what was read and a line for what wasn't, because the doctor is
 // asked while CI is busy and the forge slow, which is when a failed answer
-// helps least. A variable so the tests can shorten it.
-var ciDoctorBudgets = struct{ Whole, Snapshot, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts time.Duration }{
-	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Lines: 15 * time.Second, Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
+// helps least. Every read has a step's budget, so none runs to the whole's;
+// the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
+// Whole. A variable so the tests can shorten it.
+var ciDoctorBudgets = struct {
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts time.Duration
+}{
+	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
+	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
 	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second,
 }
 
@@ -448,18 +453,23 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 				t.missing = append(t.missing, fmt.Sprintf("the forge's runs and jobs are from the last read, %s ago (%s)", ShortDuration(age), why))
 			} else {
 				snap = &ciSnapshot{at: s.now(), runners: map[int64]ciRunners{}, prs: map[string]CIPRRef{}}
-				if pools, perr := s.ciPools(ctx); perr != nil {
-					s.log.WarnContext(ctx, "ci doctor: read the pools", "err", perr)
-				} else {
-					snap.pools = pools
-				}
 				t.missing = append(t.missing, fmt.Sprintf("the forge's runs and jobs, so the pool, the main branches and the job timings (%s)", why))
+				// Its own budget: the snapshot's has ended (WP-1851).
+				t.step(s, ctx, "pools", "the runner pools", bud.Pools, func(c context.Context) error {
+					pools, err := s.ciPools(c)
+					if err == nil {
+						snap.pools = pools
+					}
+					return err
+				})
 			}
 		}
 	}
-	start := time.Now()
-	b := s.layoutCIBoard(ctx, actor, snap)
-	t.ms["layout"] = time.Since(start).Milliseconds()
+	var b *CIBoard // its role reads have a budget too; cut short, it hides the repos it didn't read
+	t.step(s, ctx, "layout", "which repos of the pool you may see", bud.Layout, func(c context.Context) error {
+		b = s.layoutCIBoard(c, actor, snap)
+		return nil
+	})
 	now := b.GeneratedAt
 	if stale { // the database steps read rows of now, not of the last read
 		now = s.now()
@@ -1294,16 +1304,8 @@ func (s *Service) selfStoppedJobsErr(ctx context.Context, since time.Time) (map[
 	return out, rows.Err()
 }
 
-// conflictedStacks are the stack run commits of the window whose heads
+// conflictedStacksErr are the stack run commits of the window whose heads
 // didn't merge onto the ones before them (WP-535), by stackConflictKey.
-func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[string]bool {
-	out, err := s.conflictedStacksErr(ctx, since)
-	if err != nil {
-		s.log.WarnContext(ctx, "ci doctor: conflicted stacks", "err", err)
-	}
-	return out
-}
-
 func (s *Service) conflictedStacksErr(ctx context.Context, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, commit_sha FROM queue_stacks WHERE state = ? AND commit_sha != '' AND created_at >= ?`, stackConflict, since.UnixMilli())

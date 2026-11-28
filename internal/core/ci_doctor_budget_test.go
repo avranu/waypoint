@@ -145,3 +145,24 @@ func TestCIDoctorRoleReadFailureIsMissing(t *testing.T) {
 		t.Fatalf("missing %q, verdict %q", d.Missing, d.Verdict)
 	}
 }
+
+// c7346: when the forge read fails with no earlier read to stand in, the
+// pools read and the board's layout have budgets of their own, not the
+// whole's, and a read they cut short is named in Missing.
+func TestCIDoctorPoolsAndLayoutHaveBudgets(t *testing.T) {
+	restoreDoctorBudgets(t)
+	ciDoctorBudgets.Snapshot = 300 * time.Millisecond
+	ciDoctorBudgets.Pools = time.Nanosecond
+	ciDoctorBudgets.Layout = time.Nanosecond
+	be := newBabysitEnvOn(t, "forgejo")
+	be.s.Forges = &slowRuns{actionsForge: &actionsForge{shipForge: be.sg}, delay: 5 * time.Second}
+	d, err := be.s.CIDoctor(be.ctx, be.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"the forge's runs and jobs", "the runner pools (not read in time)", "which repos of the pool you may see (not read in time)"} {
+		if !slices.ContainsFunc(d.Missing, func(m string) bool { return strings.Contains(m, want) }) {
+			t.Errorf("missing %q, want %q named", d.Missing, want)
+		}
+	}
+}
