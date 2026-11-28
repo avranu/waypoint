@@ -15,8 +15,9 @@ import (
 // rerunForge re-runs two failed jobs (WP-1661).
 type rerunForge struct {
 	core.ForgeClient
-	calls []string
-	err   error // RerunJobs answers it with the jobs it re-ran
+	calls  []string
+	err    error // RerunJobs answers it with the jobs it re-ran
+	active int   // runs it reports as still going
 }
 
 func (f *rerunForge) GetItem(ctx context.Context, fg *core.Forge, repo string, n int, pr bool) (*core.ForgeItem, error) {
@@ -34,7 +35,7 @@ func (f *rerunForge) RerunJobs(ctx context.Context, fg *core.Forge, repo, sha, o
 	if only != "" {
 		jobs = []string{only}
 	}
-	return &core.RerunResult{Jobs: jobs, RunURL: "https://git.example.com/robin/waypoint/actions/runs/9"}, f.err
+	return &core.RerunResult{Jobs: jobs, Active: f.active, RunURL: "https://git.example.com/robin/waypoint/actions/runs/9"}, f.err
 }
 
 // rerunEnv is a pull request (robin/waypoint#3) on a forge with a token, for
@@ -57,6 +58,19 @@ func rerunEnv(t *testing.T) (*env, *rerunForge) {
 	t.Setenv("WAYPOINT_TOKEN", person)
 	gitRepo(t, "git@git.example.com:robin/waypoint.git")
 	return e, fg
+}
+
+// Runs still going are said, and so is a head with no re-run left for them.
+func TestCLIPRRerunStillGoing(t *testing.T) {
+	e, fg := rerunEnv(t)
+	fg.active = 1
+	const going = "1 run still going, not re-run: what fails there can be re-run once it ends"
+	if out := e.wp("pr", "rerun", "3"); !strings.Contains(out, going) || strings.Contains(out, "no re-runs left") {
+		t.Errorf("first:\n%s", out)
+	}
+	if out := e.wp("pr", "rerun", "3"); !strings.Contains(out, going+", but this head has no re-runs left") {
+		t.Errorf("second:\n%s", out)
+	}
 }
 
 // The refused rest of a partial re-run is said, with where to read what is

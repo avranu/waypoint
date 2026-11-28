@@ -38,6 +38,8 @@ type PRRerun struct {
 	// Partial is why not all went again, when some did: the forge refused
 	// the rest, or the head had more runs than are read.
 	Partial string `json:"partial,omitempty"`
+	// Active counts the head's runs still going, which weren't re-run.
+	Active int `json:"active,omitempty"`
 	// Unrecorded: the jobs went again, but Waypoint couldn't write it in the
 	// pull request's activity and history.
 	Unrecorded bool `json:"unrecorded,omitempty"`
@@ -155,7 +157,7 @@ func (s *Service) RerunPullRequest(ctx context.Context, actor *Actor, prID int64
 		s.log.WarnContext(ctx, "record a re-run", "pr", pr.ID, "detail", detail, "err", werr)
 	}
 	s.refreshPRChecks(rec, pr.ID) // the checks show pending at once
-	return &PRRerun{Jobs: res.Jobs, Runs: res.Runs, RunURL: res.RunURL, Head: pr.HeadSHA, Count: count, Max: maxManualReruns, Partial: partial, Unrecorded: werr != nil}, nil
+	return &PRRerun{Jobs: res.Jobs, Runs: res.Runs, RunURL: res.RunURL, Head: pr.HeadSHA, Count: count, Max: maxManualReruns, Partial: partial, Active: res.Active, Unrecorded: werr != nil}, nil
 }
 
 // rerunHistory is a re-run's line in the pull request's history: what went

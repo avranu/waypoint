@@ -37,6 +37,8 @@ type prRerunResult struct {
 	Max    int      `json:"max"`
 	// Partial is why not all of the failed jobs went again.
 	Partial string `json:"partial"`
+	// Active counts the head's runs still going, which weren't re-run.
+	Active int `json:"active"`
 	// Unrecorded: the jobs went again but Waypoint couldn't record it.
 	Unrecorded bool `json:"unrecorded"`
 }
@@ -81,6 +83,12 @@ func cmdPRRerun(c *cli, args []string) error {
 			}
 			if r.Partial != "" {
 				fmt.Fprintf(&b, "\nnot all went again: %s; `wp pr log %d` shows what is still failed", r.Partial, d.Number)
+			}
+			if r.Active > 0 {
+				fmt.Fprintf(&b, "\n%d run%s still going, not re-run: what fails there can be re-run once it ends", r.Active, plural(r.Active))
+				if r.Count >= r.Max {
+					b.WriteString(", but this head has no re-runs left")
+				}
 			}
 			if r.Unrecorded {
 				b.WriteString("\nthe jobs went again, but Waypoint couldn't record it in the pull request's activity and history")

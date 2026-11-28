@@ -22,7 +22,7 @@ type rerunForge struct {
 	calls  [][2]string
 	noRun  bool   // CanRetryChecks says no
 	err    error  // RerunJobs answers it, with the jobs it re-ran
-	active int    // unfinished runs it reports, with nothing re-run
+	active int    // unfinished runs it reports; with no failed jobs, nothing re-run
 	cancel func() // called as RerunJobs starts: the caller goes away
 }
 
@@ -40,7 +40,7 @@ func (g *rerunForge) RerunJobs(ctx context.Context, f *Forge, repo, sha, only st
 	if err := ctx.Err(); err != nil { // as a real client would
 		return nil, err
 	}
-	if g.active > 0 {
+	if g.active > 0 && len(g.failed) == 0 {
 		return &RerunResult{Active: g.active}, nil
 	}
 	var jobs []string
@@ -52,7 +52,7 @@ func (g *rerunForge) RerunJobs(ctx context.Context, f *Forge, repo, sha, only st
 	if only != "" && len(jobs) == 0 && len(g.failed) > 0 {
 		return &RerunResult{}, &RerunNoMatch{Job: only, Failed: g.failed}
 	}
-	return &RerunResult{Jobs: jobs, RunURL: "https://git.example.com/me/app/actions/runs/9"}, g.err
+	return &RerunResult{Jobs: jobs, Active: g.active, RunURL: "https://git.example.com/me/app/actions/runs/9"}, g.err
 }
 
 // manualReruns is what the heads have spent of their re-runs.
@@ -178,6 +178,18 @@ func TestRerunPullRequestRunsStillGoing(t *testing.T) {
 	}
 	if got := be.manualReruns(); got != 0 {
 		t.Errorf("manual_reruns %d, want 0", got)
+	}
+}
+
+// When some jobs go again while other runs are still going, the answer counts
+// those, so the caller knows they weren't re-run.
+func TestRerunPullRequestSaysRunsStillGoing(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	be.s.Forges = &rerunForge{shipForge: be.sg, failed: []string{"backend"}, active: 2}
+	r, err := be.s.RerunPullRequest(be.ctx, be.agent, pr.ID, "")
+	if err != nil || r.Active != 2 || len(r.Jobs) != 1 || be.manualReruns() != 1 {
+		t.Fatalf("some still going: %+v %v", r, err)
 	}
 }
 

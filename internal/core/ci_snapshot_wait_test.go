@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"runtime"
 	"testing"
 	"time"
 )
@@ -12,7 +13,7 @@ import (
 func holdReads(t *testing.T, be *bsEnv) (release func()) {
 	t.Helper()
 	be.s.db.R.SetMaxOpenConns(1)
-	t.Cleanup(func() { be.s.db.R.SetMaxOpenConns(4) })
+	t.Cleanup(func() { be.s.db.R.SetMaxOpenConns(max(4, runtime.NumCPU())) })
 	conn, err := be.s.db.R.Conn(be.ctx)
 	if err != nil {
 		t.Fatal(err)

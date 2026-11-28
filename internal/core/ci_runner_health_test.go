@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -389,7 +390,7 @@ func TestFaultHostsWithOneReader(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.s.db.R.SetMaxOpenConns(1)
-	defer be.s.db.R.SetMaxOpenConns(4)
+	defer be.s.db.R.SetMaxOpenConns(max(4, runtime.NumCPU()))
 	ctx, cancel := context.WithTimeout(be.ctx, 5*time.Second)
 	defer cancel()
 	faults := be.s.headRunnerFaults(ctx, be.pr(7))

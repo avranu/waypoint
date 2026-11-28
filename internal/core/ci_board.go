@@ -324,7 +324,10 @@ var (
 // ciSnapshot returns a snapshot no older than ciBoardFresh, or the last one
 // read when a rebuild fails; see ciSnapshotRead.
 func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
-	snap, _, err := s.ciSnapshotRead(ctx)
+	snap, staleWhy, err := s.ciSnapshotRead(ctx)
+	if staleWhy != nil { // the build logged it; the caller asked for any read
+		s.log.DebugContext(ctx, "ci snapshot: an earlier read stands in", "err", staleWhy)
+	}
 	return snap, err
 }
 
