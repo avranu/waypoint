@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"time"
@@ -54,13 +55,6 @@ func (s *Service) kickRuns() {
 // automate runs the automations an event triggers, for events that are not
 // otherwise dispatched (knowledge, timers).
 func (s *Service) automate(ctx context.Context, actor *Actor, e *Event) {
-	depth := 0
-	if actor != nil {
-		depth = actor.depth
-	}
-	if depth >= maxAutomationDepth {
-		return
-	}
 	if e.At.IsZero() {
 		e.At = s.now().UTC()
 	}
@@ -74,7 +68,10 @@ func (s *Service) runAutomations(ctx context.Context, actor *Actor, e *Event) {
 	if e.Kind == EvProjectUpdated {
 		return
 	}
-	s.matchWaits(ctx, e)
+	limited := actor != nil && actor.Depth >= maxAutomationDepth
+	if !limited {
+		s.matchWaits(ctx, e)
+	}
 	if !isTriggerEvent(e.Kind) {
 		return
 	}
@@ -96,13 +93,22 @@ func (s *Service) runAutomations(ctx context.Context, actor *Actor, e *Event) {
 	counts := strings.HasPrefix(e.Kind, "issue.")
 	for _, a := range list {
 		if counts && a.Rule.Trigger.Event == "count_crossed" {
-			s.scheduleCountCheck(a)
+			if !limited {
+				s.scheduleCountCheck(a)
+			}
 			continue
 		}
 		if !a.Rule.Trigger.matches(e) {
 			continue
 		}
 		if actor != nil && actor.Automation != nil && actor.Automation.ID == a.ID {
+			continue
+		}
+		if limited {
+			// Said only for an automation that would have run: the limit
+			// stops chains of automations that trigger each other.
+			s.log.WarnContext(ctx, "automation skipped: depth limit reached",
+				"automation", a.Name, "automation_id", a.ID, "event", e.Kind, "depth", actor.Depth, "limit", maxAutomationDepth, "actor", actorLabel(actor))
 			continue
 		}
 		if d := triggerDef(a.Rule.Trigger.Event); d != nil && d.Watch != nil {
@@ -154,18 +160,18 @@ func (s *Service) startRun(ctx context.Context, actor *Actor, a *Automation, e *
 	var perms PermissionSet
 	if actor != nil && actor.User != nil {
 		user = actor.User
-		depth = actor.depth
-		budget = actor.budget
+		depth = actor.Depth
+		budget = actor.Budget
 		perms = actor.Permissions
 	}
 	if budget == nil {
 		n := automationBudget
 		budget = &n
 		if actor != nil {
-			actor.budget = budget
+			actor.Budget = budget
 		}
 	}
-	auto := &Actor{User: user, Automation: a, depth: depth + 1, budget: budget, Permissions: perms}
+	auto := &Actor{User: user, Automation: a.ref(), Depth: depth + 1, Budget: budget, Permissions: perms}
 	via := cmp(o.Via, "event")
 	run := &AutomationRun{
 		AutomationID: a.ID, Automation: a.Name, ProjectID: a.ProjectID, Status: RunRunning, Via: via, Trigger: a.Rule.Trigger.Event,
@@ -336,7 +342,7 @@ func (s *Service) runFinished(ctx context.Context, a *Automation, run *Automatio
 		s.Hub.Publish(e)
 		return
 	}
-	s.dispatch(ctx, &Actor{User: SystemActor().User, Automation: a, depth: run.depth}, []*Event{e})
+	s.dispatch(ctx, &Actor{User: SystemActor().User, Automation: a.ref(), Depth: run.depth}, []*Event{e})
 }
 
 const automationWorkers = 4
@@ -465,7 +471,7 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 		e = &Event{Kind: EvManual, ProjectID: run.ProjectID}
 	}
 	x := &execution{s: s, run: run, a: a, rule: rule, ev: e, durable: true, budget: &n,
-		actor: &Actor{User: user, Automation: a, depth: run.depth, budget: &n, Permissions: permissionSet(run.permissions)},
+		actor: &Actor{User: user, Automation: a.ref(), Depth: run.depth, Budget: &n, Permissions: permissionSet(run.permissions)},
 		trig:  s.triggerView(a, e, run.Via, cmp(runBy(run), eventBy(e)), user.Ref()),
 		steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{}}
 	steps, err := s.runSteps(ctx, run.ID)
@@ -840,4 +846,18 @@ func (s *Service) adminAutomations(ctx context.Context, enabledOnly bool) ([]*Au
 		out = append(out, a)
 	}
 	return out, rows.Err()
+}
+
+// actorLabel names who an event came from, for a log line: the automation
+// whose run caused it, else the user.
+func actorLabel(a *Actor) string {
+	switch {
+	case a == nil:
+		return "none"
+	case a.Automation != nil:
+		return fmt.Sprintf("automation %q (#%d)", a.Automation.Name, a.Automation.ID)
+	case a.User != nil:
+		return fmt.Sprintf("user #%d", a.User.ID)
+	}
+	return "none"
 }

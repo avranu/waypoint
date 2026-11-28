@@ -311,17 +311,18 @@ func loadRelGraph(ctx context.Context, q queryer) (*relGraph, error) {
 		return nil, err
 	}
 	var notes []struct {
-		id, parent, issue int64
-		approved          bool
+		id, parent, issue  int64
+		approved, byPerson bool
 	}
 	if err := each(`SELECT id, coalesce(project_id, 0), kind, number, title, status, approved_at IS NOT NULL, coalesce(parent_id, 0),
-		CASE WHEN requested_by IS NOT NULL THEN coalesce(requested_issue_id, 0) ELSE 0 END
+		CASE WHEN requested_by IS NOT NULL THEN coalesce(requested_issue_id, 0) ELSE 0 END,
+		CASE WHEN parent_at IS NULL THEN approved_at IS NOT NULL OR requested_by IS NOT NULL ELSE parent_by IS NOT NULL END
 		FROM design_notes WHERE status != 'retired'`, func(r *sql.Rows) error {
 		var n gnodeRec
 		var num sql.NullInt64
-		var approved bool
+		var approved, byPerson bool
 		var parent, issue int64
-		if err := r.Scan(&n.id, &n.project, &n.kind, &num, &n.title, &n.state, &approved, &parent, &issue); err != nil {
+		if err := r.Scan(&n.id, &n.project, &n.kind, &num, &n.title, &n.state, &approved, &parent, &issue, &byPerson); err != nil {
 			return err
 		}
 		if !approved {
@@ -335,9 +336,9 @@ func loadRelGraph(ctx context.Context, q queryer) (*relGraph, error) {
 		n.url = "/design/" + itoa64(n.id)
 		g.addNode(n)
 		notes = append(notes, struct {
-			id, parent, issue int64
-			approved          bool
-		}{n.id, parent, issue, approved})
+			id, parent, issue  int64
+			approved, byPerson bool
+		}{n.id, parent, issue, approved, byPerson})
 		return nil
 	}); err != nil {
 		return nil, err
@@ -345,7 +346,7 @@ func loadRelGraph(ctx context.Context, q queryer) (*relGraph, error) {
 	for _, n := range notes {
 		a, _ := g.node(KDesign, n.id)
 		b := basisAgent
-		if n.approved {
+		if n.byPerson {
 			b = basisPerson
 		}
 		if p, ok := g.node(KDesign, n.parent); ok {
@@ -497,7 +498,9 @@ func loadRelGraph(ctx context.Context, q queryer) (*relGraph, error) {
 	}); err != nil {
 		return nil, err
 	}
-	if err := each(`SELECT issue_id, item_url, repo, coalesce(number, 0), title, state, max(own), group_concat(DISTINCT verb)
+	// "Its text says": only trusted text's verbs (an outside row has no
+	// excerpt), as on the pull request page (WP-1785).
+	if err := each(`SELECT issue_id, item_url, repo, coalesce(number, 0), title, state, max(own), group_concat(DISTINCT CASE WHEN excerpt != '' THEN verb END)
 		FROM forge_mentions WHERE item_kind = 'pull' AND gone_at IS NULL GROUP BY issue_id, item_url ORDER BY min(id)`, func(r *sql.Rows) error {
 		var u pullUse
 		var issue int64
@@ -738,11 +741,11 @@ func (s *Service) newWalk(ctx context.Context, actor *Actor, guesses bool) (*gra
 // visible: the actor may read the node.
 func (w *graphWalk) visible(n int32) bool {
 	r := &w.g.nodes[n]
-	if r.typ == KSession && r.user == w.actor.id() && w.actor.scope == nil {
+	if r.typ == KSession && r.user == w.actor.ID() && w.actor.Scope == nil {
 		return true
 	}
 	if r.project == 0 {
-		return r.typ != KSession || w.actor.isAdmin()
+		return r.typ != KSession || w.actor.IsAdmin()
 	}
 	ok, seen := w.roles[r.project]
 	if !seen {
@@ -1182,7 +1185,7 @@ func (s *Service) Neighbourhood(ctx context.Context, actor *Actor, q GraphQuery)
 	q.Limit = min(q.Limit, 500)
 	r := w.walk(src, q.Hops, -1, graphMaxVisited)
 	view := &GraphView{Center: w.graphNode(src), Nodes: []GraphHit{}, Edges: []GraphEdge{}, Guesses: q.Guesses}
-	if actor.isAdmin() {
+	if actor.IsAdmin() {
 		view.Size = &GraphSize{Nodes: len(w.g.nodes), Edges: len(w.g.edges), Built: w.g.built}
 	}
 	shown := map[int32]bool{src: true}

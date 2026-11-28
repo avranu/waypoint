@@ -120,10 +120,23 @@ func TestCompactReport(t *testing.T) {
 		t.Errorf("windows that should be empty: %+v", rep.Follows)
 	}
 	text := compactText(rep)
-	for _, want := range []string{"2 compactions in 1 of 1 sessions", "manual     1  100k", "after a manual compaction", "1 (50.0%)"} {
+	for _, want := range []string{"2 compactions in 1 of 1 sessions", "manual     1  100k", "after a manual compaction", "1 (50.0%)", "by context before compaction", "context before 80-160k"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("text lacks %q:\n%s", want, text)
 		}
+	}
+	if len(rep.Bands) != 1 || rep.Bands[0].Point != "80k_160k" || rep.Bands[0].N != 1 {
+		t.Errorf("bands = %+v, want 1 compaction in 80k_160k", rep.Bands)
+	}
+	if len(rep.Events) != 2 {
+		t.Fatalf("events = %+v, want 2 raw compaction events", rep.Events)
+	}
+	ev0, ev1 := rep.Events[0], rep.Events[1]
+	if ev0.Trigger != "manual" || ev0.Before != 100010 || ev0.After != 50010 || ev0.SeenBefore != 1 || ev0.TokensAgain != 1000 || ev0.ToolErrors != 1 || !ev0.ReachedEdit {
+		t.Errorf("events[0] = %+v", ev0)
+	}
+	if ev1.Trigger != "auto" || ev1.Before != 51010 || ev1.CallsAfter != 0 {
+		t.Errorf("events[1] = %+v", ev1)
 	}
 }
 
@@ -480,5 +493,38 @@ func TestCompactReadErrorIsNotTheEnd(t *testing.T) {
 	ev, err := readCompactFile(t.TempDir())
 	if err == nil || ev != nil {
 		t.Errorf("a failed read: %d events, error %v", len(ev), err)
+	}
+}
+
+func TestCompactSyntheticRecordsAreToolsNotCalls(t *testing.T) {
+	root := t.TempDir()
+	s := &cmpTranscript{at: time.Now().Add(-time.Hour)}
+	s.prompt("go")
+	s.call(1000, 0, "Read", map[string]any{"file_path": "/r/a.go"}, "x", false)
+	s.add(time.Second, map[string]any{"type": "assistant", "isVirtual": true, "message": map[string]any{"id": "", "model": "<synthetic>",
+		"usage":   map[string]any{"input_tokens": 0, "output_tokens": 0},
+		"content": []any{map[string]any{"type": "tool_use", "id": "repl_1", "name": "Bash", "input": map[string]any{"command": "sed -i s/a/b/ x.go"}}}}})
+	s.write(t, root, "virt")
+	ev, err := readCompactFile(filepath.Join(root, "projects", "-r", "virt.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls, tools, edits := 0, 0, 0
+	for _, e := range ev {
+		switch e.kind {
+		case 'c':
+			calls++
+		case 't':
+			tools++
+			if e.edit {
+				edits++
+				if e.ts == 0 {
+					t.Error("the virtual tool event has no time")
+				}
+			}
+		}
+	}
+	if calls != 1 || tools != 2 || edits != 1 {
+		t.Errorf("calls %d tools %d edits %d, want 1, 2, 1", calls, tools, edits)
 	}
 }
