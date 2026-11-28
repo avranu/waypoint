@@ -646,7 +646,7 @@ func TestAckJobProblemAccess(t *testing.T) {
 		"no admin":         sam,
 		"an agent's shell": {User: e.admin.User, AgentEnv: "claude-code"},
 		"a session":        {User: e.admin.User, Session: 7},
-		"an automation":    {User: e.admin.User, Automation: &Automation{}},
+		"an automation":    {User: e.admin.User, Automation: &AutomationRef{}},
 		"the system":       SystemActor(),
 	} {
 		if _, err := e.s.AckJobProblem(e.ctx, a, p.ID, "fine"); !errors.Is(err, ErrForbidden) {
@@ -878,13 +878,13 @@ func TestScheduleIsSound(t *testing.T) {
 		"forge rechecks", "pull requests", "resume babysits", "forge sync", "armed heads", "CI history", "CI health", "review gates",
 		"pending checks", "system resources", "armed merges", "babysits", "audits", "objectives", "request conditions", "hold conditions", "safety screens",
 		"quota guard watch", "autopilot", "warm caches", "work logs", "PR descriptions", "fan-outs", "log secrets",
-		"session facts", "front rounds", "deferred offers", "stale babysits", "merge lines", "batched news",
+		"session facts", "front rounds", "deferred offers", "stale babysits", "merge lines", "renumber", "batched news",
 	} {
 		if _, ok := at[name]; !ok {
 			t.Errorf("no job %q", name)
 		}
 	}
-	if len(at) != 70 {
+	if len(at) != 71 {
 		t.Errorf("%d jobs: one was added or removed; name it above", len(at))
 	}
 	if _, ok := at[healthWatchdogName]; ok {

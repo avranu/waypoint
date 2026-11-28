@@ -111,6 +111,17 @@ const FeatureRequestLane = "request_lane"
 // never holds (LaneMessage, WP-886).
 const FeatureMessageLane = "message_lane"
 
+// FeatureAgentLane: the runner's wp runs agent jobs (JobAgent) in a lane of
+// their own, ceilinged by --max-agents, and counts one toward its heavy limit
+// only while a command of it holds a test slot (LaneAgent, WP-1915).
+const FeatureAgentLane = "agent_lane"
+
+// FeatureLightLane: the runner's wp runs reviews and audits in a lane of
+// their own, ceilinged at LightLaneSlots and stopped only by short memory,
+// beside its heavy jobs rather than sharing --max-jobs and the load governor
+// with them (LaneLight, WP-1943).
+const FeatureLightLane = "light_lane"
+
 // FeatureGatewayAudit: the runner's wp runs an audit whose model is the
 // LLM gateway's (GatewayCLI): it sends its checkout through Waypoint to an
 // agent task there, and needs no CLI of its own for it (WP-617). A wp from
@@ -134,7 +145,7 @@ const FeatureTaskKickoff = "task_kickoff"
 // as before WP-1618.
 const FeatureWorkClock = "work_clock"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective}
+var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -296,7 +307,7 @@ func (r *RunnerRegistration) clean() error {
 // runnerActor checks that a person (not an agent, not a read-only token) is
 // acting: runners run commands on a machine, so an agent can't be one.
 func runnerActor(a *Actor) error {
-	if err := a.canWrite(); err != nil {
+	if err := a.CanWrite(); err != nil {
 		return err
 	}
 	if a.User.ID == 0 || a.Automation != nil {
@@ -355,7 +366,7 @@ func (s *Service) runnerByID(ctx context.Context, q queryer, id int64) (*Runner,
 // RegisterRunner records the machine the caller's `wp runner` runs on (the
 // same name for the same person is the same runner) and marks it online.
 func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRegistration) (*Runner, error) {
-	if err := actor.need(PermRunnersHost); err != nil {
+	if err := actor.Need(PermRunnersHost); err != nil {
 		return nil, err
 	}
 	if err := runnerActor(actor); err != nil {
@@ -419,7 +430,7 @@ func (s *Service) ListRunners(ctx context.Context, actor *Actor, all bool) ([]*R
 	}
 	q, args := ` WHERE r.owner_id = ?`, []any{actor.User.ID}
 	if all {
-		if !actor.isAdmin() {
+		if !actor.IsAdmin() {
 			return nil, ErrForbidden
 		}
 		q, args = ``, nil
@@ -450,7 +461,7 @@ func (s *Service) GetRunner(ctx context.Context, actor *Actor, id int64) (*Runne
 	if err != nil {
 		return nil, err
 	}
-	if r.Owner.ID != actor.User.ID && !actor.isAdmin() {
+	if r.Owner.ID != actor.User.ID && !actor.IsAdmin() {
 		return nil, notFound("runner")
 	}
 	return r, nil
@@ -459,7 +470,7 @@ func (s *Service) GetRunner(ctx context.Context, actor *Actor, id int64) (*Runne
 // DeleteRunner removes a runner. What was waiting for it is cancelled and
 // what it was running fails; finished jobs keep their record.
 func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) error {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return err
 	}
 	if actor.IsAgent() || actor.Automation != nil {
@@ -524,7 +535,7 @@ type RunnerPoll struct {
 	// Wait is how many seconds to hold the poll (at most 30; tests use less).
 	Wait *float64 `json:"wait"`
 	// Lanes are the kinds of job it takes now (LaneHeavy, LaneLight,
-	// LaneRequest, LaneMessage, LaneGateway); nil (an older runner): any
+	// LaneRequest, LaneMessage, LaneGateway, LaneAgent); nil (an older runner): any
 	// (WP-366, WP-503).
 	Lanes []string `json:"lanes"`
 	// Capacity is how busy its machine is and what it takes because of it.
@@ -577,7 +588,7 @@ func launchesSession(kind string) bool {
 // Poll holds up to 30 seconds for a job this runner may take. It is also
 // the heartbeat: a runner that polled in the last 90 seconds is online.
 func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (*RunnerWork, error) {
-	if err := actor.need(PermRunnersHost); err != nil {
+	if err := actor.Need(PermRunnersHost); err != nil {
 		return nil, err
 	}
 	if err := runnerActor(actor); err != nil {
@@ -952,10 +963,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 	if err != nil || len(ids) == 0 {
 		return nil, err
 	}
+	s.settleCandidateAuditSiblings(ctx, ids)
 	signer := s.sandboxSigner(ctx, r)
 	var claim *RunnerClaim
-	var claimSource string
-	var claimSID int64
 	err = s.write(ctx, actor, func(t *tx) error {
 		for _, id := range ids {
 			var c RunnerClaim
@@ -972,6 +982,15 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 				return err
 			}
 			c.Input = json.RawMessage(input)
+			if c.Kind == JobAudit && source == auditSource {
+				updated, strippedPanel := s.applyPriorPanelQ(ctx, t, c.ID, c.Input, sid)
+				if strippedPanel {
+					if _, err := t.ExecContext(ctx, `UPDATE runner_jobs SET input = ? WHERE id = ?`, string(updated), c.ID); err != nil {
+						return err
+					}
+				}
+				c.Input = updated
+			}
 			if !slices.Contains(r.Features, FeatureWorkClock) {
 				var in struct {
 					WorkTimeout int `json:"work_timeout"`
@@ -1010,64 +1029,90 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 			if c.Kind == JobSandboxDrill && source == sandboxDrillSource {
 				c.Sessions = s.drillSessions(ctx, t, signer, r, &c, sid)
 			}
-			claim, claimSource, claimSID = &c, source, sid
+			claim = &c
 			t.emit(jobUpdated(&c, "running", r.ID, r.Owner.ID, 0))
 			return nil
 		}
 		return nil
 	})
-	if err == nil && claim != nil && claim.Kind == JobAudit && claimSource == auditSource {
-		claim.Input = s.withPriorPanel(ctx, claim.Input, claimSID)
-	}
 	return claim, err
 }
 
-// withPriorPanel returns an audit job's input with the round's earlier
-// panel runs set (priorPanel), read now, when a runner takes the job: a job
-// that waited in the queue takes what finished meanwhile (WP-1481). Every
-// field of the input is kept, those this version doesn't know too; the
-// input is returned as it is when it has no panel, nothing finished, or it
-// can't be read. Two audits of one round that run at the same time still
-// both run the panel: a sibling that hasn't finished has recorded nothing
-// to take (WP-1544).
+// settleCandidateAuditSiblings settles any finished sibling audits for queued
+// candidate audit jobs before claimRunnerJob enters its single-writer tx.
+func (s *Service) settleCandidateAuditSiblings(ctx context.Context, ids []int64) {
+	for _, id := range ids {
+		var kind, source string
+		var sid int64
+		if s.db.R.QueryRowContext(ctx, `SELECT kind, source, source_id FROM runner_jobs WHERE id = ?`, id).Scan(&kind, &source, &sid) == nil &&
+			kind == JobAudit && source == auditSource && sid != 0 {
+			s.settleRoundSiblings(ctx, sid)
+		}
+	}
+}
+
+// withPriorPanel returns an audit job's input with prior panel runs attached
+// (or stripped when a sibling panel is running). Used by tests; claimRunnerJob
+// calls applyPriorPanelQ directly inside its write transaction.
 func (s *Service) withPriorPanel(ctx context.Context, input json.RawMessage, auditID int64) json.RawMessage {
+	s.settleRoundSiblings(ctx, auditID)
+	out, _ := s.applyPriorPanelQ(ctx, s.db.R, 0, input, auditID)
+	return out
+}
+
+// applyPriorPanelQ computes the panel payload for a newly claimed audit job
+// using queryer q so claimRunnerJob can run it atomically inside its
+// single-writer transaction and persist runner_jobs.input in SQLite (WP-1481,
+// WP-1544, WP-2021).
+func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, input json.RawMessage, auditID int64) (json.RawMessage, bool) {
 	var in map[string]json.RawMessage
 	if json.Unmarshal(input, &in) != nil {
-		return input
+		return input, false
 	}
 	var h map[string]json.RawMessage
 	if json.Unmarshal(in["helpers"], &h) != nil || h == nil {
-		return input
+		return input, false
 	}
 	var panel []json.RawMessage
 	if json.Unmarshal(h["panel"], &panel) != nil || len(panel) == 0 {
-		return input
+		return input, false
 	}
-	s.settleRoundSiblings(ctx, auditID)
 	prior := s.priorPanel(ctx, auditID)
+	strippedPanel := false
 	if len(prior) == 0 {
-		if _, stale := h["prior"]; !stale {
-			return input
+		busy, err := s.roundPanelSiblingRunningQ(ctx, q, auditID, jobID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read whether a sibling panel is running", "audit", auditID, "err", err)
 		}
-		delete(h, "prior")
+		if busy {
+			delete(h, "panel")
+			delete(h, "prior")
+			strippedPanel = true
+			s.log.InfoContext(ctx, "sibling panel already running; skipping duplicate panel at claim", "audit", auditID)
+		} else {
+			if _, stale := h["prior"]; !stale {
+				return input, false
+			}
+			delete(h, "prior")
+		}
 	} else {
 		pb, err := json.Marshal(prior)
 		if err != nil {
-			return input
+			return input, false
 		}
 		h["prior"] = pb
 		s.log.InfoContext(ctx, "prior panel runs attached at claim", "audit", auditID, "runs", len(prior))
 	}
 	hb, err := json.Marshal(h)
 	if err != nil {
-		return input
+		return input, false
 	}
 	in["helpers"] = hb
 	out, err := json.Marshal(in)
 	if err != nil {
-		return input
+		return input, false
 	}
-	return out
+	return out, strippedPanel
 }
 
 func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event {

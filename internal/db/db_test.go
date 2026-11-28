@@ -49,6 +49,39 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	}
 }
 
+func TestOpenTwiceSkipsAppliedMigrations(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "reopen.db")
+	d, err := Open(ctx, path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var count1 int
+	if err := d.R.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count1); err != nil || count1 == 0 {
+		t.Fatalf("initial migrations: %d %v", count1, err)
+	}
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'REOP', 'Reopen', 0, 0)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	d2, err := Open(ctx, path)
+	if err != nil {
+		t.Fatalf("re-open failed: %v", err)
+	}
+	defer d2.Close()
+	var count2 int
+	if err := d2.R.QueryRowContext(ctx, `SELECT count(*) FROM schema_migrations`).Scan(&count2); err != nil || count2 != count1 {
+		t.Fatalf("migrations after reopen = %d, want %d (err=%v)", count2, count1, err)
+	}
+	var key string
+	if err := d2.R.QueryRowContext(ctx, `SELECT key FROM projects WHERE id = 1`).Scan(&key); err != nil || key != "REOP" {
+		t.Fatalf("row after reopen = %q %v", key, err)
+	}
+}
+
 func TestRebuildMigrationKeepsDependants(t *testing.T) {
 	ctx := context.Background()
 	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "rebuild.db"))
@@ -170,28 +203,8 @@ func TestDefaultTagsBackfill(t *testing.T) {
 // were on.
 func TestAttachmentsAnywhereMigration(t *testing.T) {
 	ctx := context.Background()
-	w, err := sql.Open("sqlite", dsn(filepath.Join(t.TempDir(), "old.db"), false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	w.SetMaxOpenConns(1)
-	if _, err := w.ExecContext(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT (unixepoch()))`); err != nil {
-		t.Fatal(err)
-	}
-	names, _ := fs.Glob(migrations, "migrations/*.sql")
-	sort.Strings(names)
 	const target = "0027_attachments_anywhere.sql"
-	for _, n := range names {
-		base := strings.TrimPrefix(n, "migrations/")
-		if base >= target {
-			continue
-		}
-		body, _ := migrations.ReadFile(n)
-		if err := apply(ctx, w, base, string(body)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	w, _ := migrateBefore(ctx, t, target)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := w.ExecContext(ctx, q, args...); err != nil {
@@ -256,28 +269,8 @@ func TestAttachmentsAnywhereMigration(t *testing.T) {
 // and leaves delegated ones alone; new rows default to Anyone (”).
 func TestIssueAnyoneMigration(t *testing.T) {
 	ctx := context.Background()
-	w, err := sql.Open("sqlite", dsn(filepath.Join(t.TempDir(), "old.db"), false))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer w.Close()
-	w.SetMaxOpenConns(1)
-	if _, err := w.ExecContext(ctx, `CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at INTEGER NOT NULL DEFAULT (unixepoch()))`); err != nil {
-		t.Fatal(err)
-	}
-	names, _ := fs.Glob(migrations, "migrations/*.sql")
-	sort.Strings(names)
 	const target = "0041_issue_anyone.sql"
-	for _, n := range names {
-		base := strings.TrimPrefix(n, "migrations/")
-		if base >= target {
-			continue
-		}
-		body, _ := migrations.ReadFile(n)
-		if err := apply(ctx, w, base, string(body)); err != nil {
-			t.Fatal(err)
-		}
-	}
+	w, _ := migrateBefore(ctx, t, target)
 	exec := func(q string, args ...any) {
 		t.Helper()
 		if _, err := w.ExecContext(ctx, q, args...); err != nil {
