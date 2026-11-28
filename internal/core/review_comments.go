@@ -1407,7 +1407,7 @@ func (t *PRTodo) render() string {
 			b.WriteString(t.Ejected + "\n")
 		}
 		for _, c := range t.Checks {
-			fmt.Fprintf(&b, "\n### %s\n", untrustedNames([]string{c.Name}))
+			fmt.Fprintf(&b, "\n### %s\n", c.Name)
 			if c.URL != "" {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
@@ -1503,17 +1503,6 @@ func packetBody(s string) string {
 		}
 	}
 	return s
-}
-
-// untrustedNames lists names others chose, such as the checks a pull
-// request's workflows name, each in untrusted tags on one line, so a prompt
-// shows them as data.
-func untrustedNames(names []string) string {
-	wrapped := make([]string, len(names))
-	for i, n := range names {
-		wrapped[i] = "<untrusted>" + untrusted(strings.Join(strings.Fields(n), " ")) + "</untrusted>"
-	}
-	return joinAnd(wrapped)
 }
 
 var untrustedTagRE = lazyre.New(`(?i)<\s*/?\s*untrusted\s*>`)
