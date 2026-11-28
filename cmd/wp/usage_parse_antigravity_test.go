@@ -74,7 +74,7 @@ func TestAntigravityTranscriptParseAndDiscovery(t *testing.T) {
 
 	parsed, err := readUsageFile(f, usageFileState{}, func(cwd string) string {
 		if cwd == "/work/waypoint" {
-			return "Jess/waypoint"
+			return "Robin/waypoint"
 		}
 		return ""
 	}, true)
@@ -91,10 +91,10 @@ func TestAntigravityTranscriptParseAndDiscovery(t *testing.T) {
 		t.Errorf("messageIDs = %v, want [%s:step-1]", parsed.messageIDs, convID)
 	}
 	m := parsed.Chunk.Messages[0]
-	if m.Model != "gemini-4-neon-high" || m.Input != 1000 || m.Output != 150 || m.CR != 500 || m.Repo != "Jess/waypoint" {
+	if m.Model != "gemini-4-neon-high" || m.Input != 1000 || m.Output != 150 || m.CR != 500 || m.Repo != "Robin/waypoint" {
 		t.Errorf("message row = %+v", m)
 	}
-	if len(parsed.Chunk.Sessions) != 1 || parsed.Chunk.Sessions[0].Session != convID || parsed.Chunk.Sessions[0].Title != "Fix Antigravity sync" || parsed.Chunk.Sessions[0].Repo != "Jess/waypoint" {
+	if len(parsed.Chunk.Sessions) != 1 || parsed.Chunk.Sessions[0].Session != convID || parsed.Chunk.Sessions[0].Title != "Fix Antigravity sync" || parsed.Chunk.Sessions[0].Repo != "Robin/waypoint" {
 		t.Errorf("sessions = %+v", parsed.Chunk.Sessions)
 	}
 	// Verify tool normalization and deduplication across repeated step_index updates.
