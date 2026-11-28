@@ -537,7 +537,7 @@ jobs:
   # internal/cilint/repo_test.go checks), or tests would silently not run.
   # A full run is six heavy jobs (3 backend shards, 2 e2e shards and lint)
   # for the heavy hosts' eleven slots, leaving room for two runs to overlap
-  # without saturating the slower host (ibeji) and avoiding redundant per-shard
+  # without saturating the slower host and avoiding redundant per-shard
   # compiles.
   #
   # The heavy jobs run in Waypoint's own job image (WP-402,
