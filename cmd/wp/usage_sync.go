@@ -437,7 +437,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			defer wg.Done()
 			for f := range jobs {
 				prev := prevs[f.Path]
-				if fi, err := os.Stat(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size() && prev.Size == fi.Size() && !prev.outdated() {
+				if fi, err := os.Stat(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size() && prev.Size == fi.Size() && !prev.outdated() && !prev.lacksMeta(f) {
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off}
 					continue
 				}
@@ -661,6 +661,9 @@ func chunkID(machine string, p *usageParsed) string {
 	}
 	if p.TraceOnly {
 		key += fmt.Sprintf("|trace%d", usageTraceVersion)
+	}
+	if p.MetaOnly {
+		key += "|meta|" + p.State.Cwd + "|" + p.State.Title
 	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:12])

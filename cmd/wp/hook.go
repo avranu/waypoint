@@ -705,6 +705,15 @@ type transcriptUsage struct {
 // tokens: cache reads are re-reads of the same context on every turn and
 // would swamp the real cost.
 func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since time.Time) (transcriptUsage, error) {
+	// A file shorter than what was read was rewritten: read it again from the
+	// start; seen keeps what was counted from counting twice.
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return transcriptUsage{offset: offset}, err
+	}
+	if end < offset {
+		offset = 0
+	}
 	u := transcriptUsage{offset: offset}
 	known := map[string]bool{}
 	for _, id := range seen {
@@ -737,7 +746,7 @@ func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since tim
 					if n := agy.InputTokens + agy.CacheReadTokens; n > 0 {
 						u.context = n
 					}
-					if (agy.InputTokens+agy.OutputTokens+agy.ThinkingTokens) > 0 && (ts.IsZero() || !ts.Before(since)) {
+					if (agy.InputTokens+agy.OutputTokens+agy.ThinkingTokens) > 0 && !ts.Before(since) {
 						id := fmt.Sprintf("agy-step-%d", agy.StepIndex)
 						if !known[id] {
 							if _, ok := latest[id]; !ok {

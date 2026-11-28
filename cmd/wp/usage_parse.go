@@ -277,6 +277,8 @@ type usageParsed struct {
 	RiskyOnly  bool
 	CLIOnly    bool
 	TraceOnly  bool
+	// MetaOnly: nothing new was read, only the session's metadata changed.
+	MetaOnly bool
 
 	messageIDs []string
 }
@@ -369,6 +371,29 @@ var (
 	hookRE    = lazyre.New(`hook error: \[([^\]]{1,300})\]`)
 )
 
+// lacksMeta says the file now comes with a workspace or title (from
+// Antigravity's summaries database) that no read of it had.
+func (s *usageFileState) lacksMeta(f usageFile) bool {
+	return f.Cwd != "" && s.Cwd == "" || f.Main && f.Title != "" && s.Title == ""
+}
+
+// addLateMeta reports the session again, for metadata that turned up after the
+// last of the transcript was read.
+func (out *usageParsed) addLateMeta(repoOf func(string) string) {
+	st, f := &out.State, out.File
+	if st.Cwd == "" {
+		st.Cwd = f.Cwd
+	}
+	if f.Main && st.Title == "" {
+		st.Title = f.Title
+	}
+	if st.Repo == "" && st.Cwd != "" && repoOf != nil {
+		st.Repo = repoOf(st.Cwd)
+	}
+	out.Chunk.Sessions = []usageSessionRow{{Session: f.Session, Cwd: st.Cwd, Repo: st.Repo, Title: st.Title}}
+	out.MetaOnly, out.Changed = true, true
+}
+
 // readUsageFile reads the new part of a transcript.
 func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) string, wantIDs bool) (*usageParsed, error) {
 	fh, err := os.Open(f.Path) // #nosec G304 -- a transcript Claude Code wrote
@@ -398,6 +423,9 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	out := &usageParsed{File: f, From: st.Off, State: st, LedgerOnly: ledgerOnly, RiskyOnly: riskyOnly, CLIOnly: cliOnly, TraceOnly: traceOnly}
 	if st.Off >= size {
 		out.To = st.Off
+		if st.Off > 0 && st.lacksMeta(f) {
+			out.addLateMeta(repoOf)
+		}
 		return out, nil
 	}
 	if _, err := fh.Seek(st.Off, io.SeekStart); err != nil {

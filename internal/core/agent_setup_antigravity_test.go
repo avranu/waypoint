@@ -49,7 +49,7 @@ func TestAgentSetupAntigravityFiles(t *testing.T) {
 	if !strings.Contains(red, "wp hook antigravity-event") || !strings.Contains(red, "check-auth") {
 		t.Errorf("redactAntigravityHooks wiped SessionStart or auth-gate:\n%s", red)
 	}
-	comps := settingsHooks(red)
+	comps := settingsHooks(".agents/hooks.json", red)
 	if len(comps) != 3 {
 		t.Fatalf("settingsHooks(antigravity) = %+v", comps)
 	}
@@ -68,5 +68,12 @@ func TestAgentSetupAntigravityFiles(t *testing.T) {
 	}
 	if seen["Stop · should-not-appear"] {
 		t.Errorf("disabled hook group should be skipped: %+v", comps)
+	}
+}
+
+func TestAntigravityHookGroupNamedHooks(t *testing.T) {
+	raw := `{"hooks":{"enabled":true,"SessionStart":[{"type":"command","command":"wp hook antigravity-event"}]}}`
+	if got := settingsHooks(".gemini/config/hooks.json", raw); len(got) != 1 || got[0].Name != "SessionStart · wp hook antigravity-event" {
+		t.Fatalf("settingsHooks = %+v", got)
 	}
 }

@@ -393,10 +393,11 @@ func (s *Service) repoChecks(ctx context.Context, r setupRepo, ar *AgentRepo, ki
 	if ar.Head != "" {
 		_, hasC := files["CLAUDE.md"]
 		_, hasA := files["AGENTS.md"]
-		if hasC || hasA {
+		_, hasG := files["GEMINI.md"]
+		if hasC || hasA || hasG {
 			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkOK})
 		} else {
-			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkFail, Note: "no CLAUDE.md or AGENTS.md at the root: agents start without the repo's rules"})
+			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkFail, Note: "no CLAUDE.md, AGENTS.md or GEMINI.md at the root: agents start without the repo's rules"})
 		}
 	}
 	note := ""

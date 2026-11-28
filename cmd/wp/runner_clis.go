@@ -189,6 +189,9 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 	return out
 }
 
+// agyModelRE is the start of a row of `agy models`: a model's id or name.
+var agyModelRE = lazyre.New(`(?i)^(gemini|claude|gpt)[- ]`)
+
 // antigravityStatus asks agy for its available models: exit 0 with model rows
 // proves the Google subscription is signed in; a non-zero exit or auth error
 // means signed out.
@@ -198,7 +201,7 @@ func antigravityStatus(ctx context.Context, path string) (*bool, string) {
 		return nil, probeUnfinished
 	}
 	low := strings.ToLower(o)
-	if code != 0 || strings.Contains(low, "not logged in") || strings.Contains(low, "not authenticated") || strings.Contains(low, "login required") || strings.Contains(low, "unauthenticated") {
+	if code != 0 || strings.Contains(low, "not logged in") || strings.Contains(low, "not authenticated") || strings.Contains(low, "login required") || strings.Contains(low, "unauthenticated") || strings.Contains(low, "authentication required") {
 		return boolp(false), cmpStr(statusLine(o), "Not signed in")
 	}
 	models := 0
@@ -208,11 +211,7 @@ func antigravityStatus(ctx context.Context, path string) (*bool, string) {
 		if idx := strings.LastIndex(line, "\r"); idx >= 0 {
 			line = strings.TrimSpace(line[idx+1:])
 		}
-		if line == "" || strings.Contains(line, "Fetching available models") {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) >= 2 {
+		if agyModelRE.MatchString(line) {
 			models++
 		}
 	}

@@ -548,7 +548,7 @@ func detectHarness(getenv func(string) string) string {
 	switch {
 	case getenv("CLAUDECODE") != "":
 		return "claude"
-	case getenv("ANTIGRAVITY_AGENT") != "":
+	case getenv("ANTIGRAVITY_AGENT") != "" || getenv("ANTIGRAVITY_CONVERSATION_ID") != "":
 		return "antigravity"
 	case getenv("GEMINI_CLI") != "":
 		return "gemini-cli"

@@ -2048,6 +2048,15 @@ func authorAgent(ctx context.Context, t *tx, actor *Actor) string {
 	case strings.Contains(model, "/"):
 		return model
 	}
+	// Antigravity also runs other companies' models.
+	if a == "google/antigravity" {
+		switch low := strings.ToLower(model); {
+		case strings.HasPrefix(low, "claude-"):
+			return "anthropic/" + model
+		case strings.HasPrefix(low, "gpt-"):
+			return "openai/" + model
+		}
+	}
 	if p, _, ok := strings.Cut(a, "/"); ok {
 		return p + "/" + model
 	}

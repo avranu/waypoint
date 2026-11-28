@@ -87,15 +87,24 @@ func firstWorkspacePath(raw string) string {
 		return ""
 	}
 	for _, u := range uris {
-		if strings.HasPrefix(u, "file://") {
-			if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
-				return parsed.Path
-			}
-			return strings.TrimPrefix(u, "file://")
+		if p := workspacePath(u); p != "" {
+			return p
 		}
-		if filepath.IsAbs(u) {
-			return u
+	}
+	return ""
+}
+
+// workspacePath is the local path a workspace entry names, a file:// URI or an
+// absolute path; "" for anything else.
+func workspacePath(u string) string {
+	if strings.HasPrefix(u, "file://") {
+		if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
+			return parsed.Path
 		}
+		return strings.TrimPrefix(u, "file://")
+	}
+	if filepath.IsAbs(u) {
+		return u
 	}
 	return ""
 }
@@ -132,10 +141,12 @@ func discoverAntigravityUsageFiles(home string, since time.Duration) []usageFile
 			for _, name := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
 				p := filepath.Join(logsDir, name)
 				if fi, err := os.Lstat(p); err == nil && fi.Mode().IsRegular() && fi.Size() > 0 {
+					// A stale compact file doesn't hide a full one written
+					// within since; usageSync keeps to a sibling it tracks.
 					if cut.IsZero() || fi.ModTime().After(cut) {
 						chosen = p
+						break
 					}
-					break
 				}
 			}
 			if chosen == "" {

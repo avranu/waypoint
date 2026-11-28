@@ -245,7 +245,13 @@ type antigravityHookInput struct {
 func (a antigravityHookInput) toHookEventInput() hookEventInput {
 	cwd := a.Cwd
 	if cwd == "" && len(a.WorkspacePaths) > 0 {
-		cwd = a.WorkspacePaths[0]
+		cwd = workspacePath(a.WorkspacePaths[0])
+	}
+	// One file per conversation, whichever sibling the event names, so the
+	// read offsets always belong to the same file.
+	transcript := a.TranscriptPath
+	if transcript != "" {
+		transcript = canonicalAntigravityUsagePath(transcript)
 	}
 	event := a.HookEventName
 	if event == "PreInvocation" {
@@ -257,7 +263,7 @@ func (a antigravityHookInput) toHookEventInput() hookEventInput {
 	}
 	in := hookEventInput{
 		SessionID:      a.ConversationID,
-		TranscriptPath: a.TranscriptPath,
+		TranscriptPath: transcript,
 		Cwd:            cwd,
 		HookEventName:  event,
 		Model:          model,
@@ -307,8 +313,9 @@ func decodeAgyGuardInput(stdin io.Reader, a *antigravityHookInput) error {
 
 // isNewAgyPrompt returns true once per turn per distinct user input so
 // PreInvocation (which fires before every model call in a tool loop) only emits
-// UserPromptSubmit / resume when a new turn begins. Stop clears the marker so
-// repeating an identical prompt (e.g. "continue") on the next turn still fires.
+// UserPromptSubmit / resume when a new turn begins. A Stop that ends the turn
+// clears the marker so repeating an identical prompt (e.g. "continue") on the
+// next turn still fires.
 func (c *cli) isNewAgyPrompt(convID, prompt string) bool {
 	if c.dir == "" || convID == "" || strings.TrimSpace(prompt) == "" {
 		return false
@@ -395,9 +402,6 @@ func hookAntigravityEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts b
 		_, _ = stdout.Write([]byte("{}\n"))
 		return
 	}
-	if a.HookEventName == "Stop" {
-		c.clearAgyPrompt(a.ConversationID)
-	}
 	if a.HookEventName == "PreInvocation" && !c.isNewAgyPrompt(a.ConversationID, a.LastUserInput) {
 		_, _ = stdout.Write([]byte("{}\n"))
 		return
@@ -413,7 +417,20 @@ func hookAntigravityEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts b
 		})
 		hookClaudeResume(c, bytes.NewReader(inBytes))
 	}
-	_, _ = stdout.Write(translateClaudeToAgyReply(a.HookEventName, buf.Bytes()))
+	reply := translateClaudeToAgyReply(a.HookEventName, buf.Bytes())
+	// A Stop answered "continue" goes on with the same turn.
+	if a.HookEventName == "Stop" && !agyReplyContinues(reply) {
+		c.clearAgyPrompt(a.ConversationID)
+	}
+	_, _ = stdout.Write(reply)
+}
+
+// agyReplyContinues says whether a Stop reply keeps the agent going.
+func agyReplyContinues(reply []byte) bool {
+	var r struct {
+		Decision string `json:"decision"`
+	}
+	return json.Unmarshal(reply, &r) == nil && r.Decision == "continue"
 }
 
 func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {

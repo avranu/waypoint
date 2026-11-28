@@ -134,7 +134,7 @@ func componentsOf(files map[string]string, kinds map[string]string) []AgentCompo
 			dir := path.Base(path.Dir(p))
 			out = append(out, AgentComponent{Kind: "skill", Name: cmp(fm["name"], dir), Detail: fm["description"], Path: p})
 		case fileSettings:
-			for _, h := range settingsHooks(body) {
+			for _, h := range settingsHooks(p, body) {
 				h.Path = p
 				out = append(out, h)
 			}
@@ -165,7 +165,7 @@ func sortComponents(cs []AgentComponent) {
 
 // settingsHooks lists a settings.json's (or Antigravity hooks.json's) hooks,
 // one per event, matcher and command: "PreToolUse Bash · wp hook claude".
-func settingsHooks(raw string) []AgentComponent {
+func settingsHooks(p, raw string) []AgentComponent {
 	var sf struct {
 		Hooks map[string][]struct {
 			Matcher string `json:"matcher"`
@@ -177,7 +177,7 @@ func settingsHooks(raw string) []AgentComponent {
 		} `json:"hooks"`
 	}
 	out := []AgentComponent{}
-	if raw == "" || json.Unmarshal([]byte(raw), &sf) != nil {
+	if raw == "" {
 		return out
 	}
 	seen := map[string]bool{}
@@ -197,7 +197,11 @@ func settingsHooks(raw string) []AgentComponent {
 		seen[name] = true
 		out = append(out, AgentComponent{Kind: "hook", Name: name, Detail: excerpt(cmp(cmd, prompt), 300)})
 	}
-	if len(sf.Hooks) > 0 {
+	// The path picks the format: a hook group of agy's may be named "hooks".
+	if !isAntigravityHooksPath(p) {
+		if json.Unmarshal([]byte(raw), &sf) != nil {
+			return out
+		}
 		for ev, groups := range sf.Hooks {
 			for _, g := range groups {
 				for _, h := range g.Hooks {

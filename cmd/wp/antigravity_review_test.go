@@ -1,0 +1,151 @@
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestAntigravityConversationOnlyShell(t *testing.T) {
+	getenv := func(k string) string { return map[string]string{"ANTIGRAVITY_CONVERSATION_ID": "conv-7"}[k] }
+	if h := detectHarness(getenv); h != "antigravity" {
+		t.Errorf("detectHarness = %q", h)
+	}
+	if id, h := harnessSessionID(getenv, "/work/x"); id != "conv-7" || h != "antigravity" {
+		t.Errorf("harnessSessionID = %q, %q; want the hooks' conversation id", id, h)
+	}
+}
+
+func TestAntigravityStopKeepsPromptMarkerWhenContinuing(t *testing.T) {
+	if !agyReplyContinues(translateClaudeToAgyReply("Stop", stopOutput("queued message", ""))) {
+		t.Error("a blocking Stop continues the turn")
+	}
+	if agyReplyContinues(translateClaudeToAgyReply("Stop", nil)) {
+		t.Error("an empty Stop reply ends the turn")
+	}
+}
+
+func TestAntigravityWorkspaceURIAndCanonicalTranscript(t *testing.T) {
+	dir := t.TempDir()
+	compact := filepath.Join(dir, "transcript.jsonl")
+	if err := os.WriteFile(compact, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in := antigravityHookInput{
+		ConversationID: "c", WorkspacePaths: []string{"file:///work/my%20repo"},
+		TranscriptPath: filepath.Join(dir, "transcript_full.jsonl"),
+	}.toHookEventInput()
+	if in.Cwd != "/work/my repo" || in.TranscriptPath != compact {
+		t.Errorf("cwd %q, transcript %q", in.Cwd, in.TranscriptPath)
+	}
+}
+
+func TestReadTranscriptUsageRewrittenAndUndated(t *testing.T) {
+	line := `{"step_index":9,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:00Z","input_tokens":10,"output_tokens":2}` + "\n"
+	u, err := readTranscriptUsage(strings.NewReader(line), int64(len(line))+100, []string{"agy-step-1"}, time.Time{})
+	if err != nil || u.input != 10 || u.offset != int64(len(line)) {
+		t.Errorf("rewritten file: %+v, %v", u, err)
+	}
+	u, err = readTranscriptUsage(strings.NewReader(line), int64(len(line))+100, []string{"agy-step-9"}, time.Time{})
+	if err != nil || u.input != 0 {
+		t.Errorf("a counted step counted again: %+v, %v", u, err)
+	}
+	undated := []byte(`{"step_index":1,"type":"PLANNER_RESPONSE","input_tokens":10,"output_tokens":2}` + "\n")
+	u, err = readTranscriptUsage(bytes.NewReader(undated), 0, nil, time.Now())
+	if err != nil || u.input != 0 {
+		t.Errorf("undated line charged to a claim: %+v, %v", u, err)
+	}
+	u, err = readTranscriptUsage(bytes.NewReader(undated), 0, nil, time.Time{})
+	if err != nil || u.input != 10 {
+		t.Errorf("undated line left out of session totals: %+v, %v", u, err)
+	}
+}
+
+func TestAntigravityDiscoveryWithStaleCompactFile(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
+	logs := filepath.Join(home, ".gemini", "antigravity-cli", "brain", "c1", ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, n := range []string{"transcript.jsonl", "transcript_full.jsonl"} {
+		if err := os.WriteFile(filepath.Join(logs, n), []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := time.Now().Add(-72 * time.Hour)
+	if err := os.Chtimes(filepath.Join(logs, "transcript.jsonl"), old, old); err != nil {
+		t.Fatal(err)
+	}
+	got := discoverAntigravityUsageFiles(home, 24*time.Hour)
+	if len(got) != 1 || filepath.Base(got[0].Path) != "transcript_full.jsonl" {
+		t.Fatalf("files = %+v", got)
+	}
+}
+
+func TestUsageLateMetadata(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	if err := os.WriteFile(path, []byte(`{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-28T03:00:00Z"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f := usageFile{Path: path, Session: "c1", Harness: "antigravity", Main: true}
+	first, err := readUsageFile(f, usageFileState{}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.Cwd, f.Title = "/work/repo", "Fix it"
+	if !first.State.lacksMeta(f) {
+		t.Fatal("metadata that turned up later isn't noticed")
+	}
+	next, err := readUsageFile(f, first.State, func(string) string { return "Robin/repo" }, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := next.Chunk.Sessions; len(s) != 1 || s[0].Cwd != "/work/repo" || s[0].Repo != "Robin/repo" || s[0].Title != "Fix it" || len(next.Chunk.Messages) != 0 {
+		t.Fatalf("chunk = %+v", next.Chunk)
+	}
+	if next.State.lacksMeta(f) || chunkID("m", next) == chunkID("m", first) {
+		t.Error("the late metadata would be sent again, or under the first chunk's id")
+	}
+}
+
+func TestAntigravityStatusNeedsModelRows(t *testing.T) {
+	for _, line := range []string{"Usage: agy models [options]", "Something went wrong"} {
+		if agyModelRE.MatchString(line) {
+			t.Errorf("%q counted as a model", line)
+		}
+	}
+	for _, line := range []string{"gemini-4-neon-high  Gemini 4 Neon (High)", "Claude Sonnet 5.5 (Medium)", "gpt-oss-120b-medium"} {
+		if !agyModelRE.MatchString(line) {
+			t.Errorf("%q not counted as a model", line)
+		}
+	}
+}
+
+func TestHookNameDropsEnvAssignments(t *testing.T) {
+	for cmd, want := range map[string]string{
+		"API_TOKEN=secret123 /usr/local/bin/wp hook antigravity-event": "wp",
+		`A="two words" B='x y' /opt/run.sh`:                            "run.sh",
+		"TOKEN=$(echo secret) wp hook":                                 "",
+		`TOKEN="open wp hook`:                                          "",
+		"env TOKEN=a.secret wp":                                        "env",
+		"/usr/local/bin/wp hook antigravity-event":                     "wp",
+	} {
+		if got := hookName(cmd); got != want {
+			t.Errorf("hookName(%q) = %q, want %q", cmd, got, want)
+		}
+	}
+}
+
+func TestSnapshotOfAntigravityLeavesOutClaude(t *testing.T) {
+	sn := buildSnapshot(hookEventInput{Harness: "antigravity", HookEventName: "SessionStart", Cwd: t.TempDir()}, gitFacts{})
+	var inv map[string]any
+	if err := json.Unmarshal(sn.Inventory, &inv); err != nil || len(inv) != 0 || sn.Missing["inventory"] == "" || *sn.Harness != "antigravity" {
+		t.Errorf("snapshot = %s, missing %v (%v)", sn.Inventory, sn.Missing, err)
+	}
+}

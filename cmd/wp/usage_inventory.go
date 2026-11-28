@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type usageInventoryItem struct {
@@ -303,14 +305,33 @@ func collectAntigravityInventory(b *inventoryBuilder, cfgDir string) {
 	}
 }
 
+var (
+	envNameRE = lazyre.New(`^\s*[A-Za-z_][A-Za-z0-9_]*\+?=`)
+	envWordRE = lazyre.New(`^\s*[A-Za-z_][A-Za-z0-9_]*\+?=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])*(?:\s+|$)`)
+)
+
+// dropEnvAssignments removes the VAR=value words a command starts with, whose
+// values can be secrets. One whose end can't be told (an open quote, a command
+// substitution) leaves "".
+func dropEnvAssignments(cmd string) string {
+	for envNameRE.MatchString(cmd) {
+		w := envWordRE.FindString(cmd)
+		if w == "" || strings.Contains(w, "$(") || strings.Contains(w, "`") {
+			return ""
+		}
+		cmd = cmd[len(w):]
+	}
+	return cmd
+}
+
 // hookName is the program of a hook command, and the script it runs.
 func hookName(cmd string) string {
-	words := strings.Fields(cmd)
+	words := strings.Fields(dropEnvAssignments(cmd))
 	if len(words) == 0 {
 		return ""
 	}
 	name := filepath.Base(words[0])
-	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
+	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && !envNameRE.MatchString(words[1]) && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
 		name += " " + filepath.Base(words[1])
 	}
 	return name
