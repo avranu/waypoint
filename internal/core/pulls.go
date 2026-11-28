@@ -407,7 +407,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			return err
 		}
 		if ended && fp.State == "merged" && attached != 0 {
-			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: "merged", quiet: true, stackParent: pr.ID, Data: map[string]any{"pr_id": pr.ID}})
+			t.emit(withHint(&Event{Kind: EvPRActivity, ProjectID: attached, New: "merged", Quiet: true, Data: map[string]any{"pr_id": pr.ID}}, stackParentHint(pr.ID)))
 		}
 		if pr.Outside {
 			return nil
@@ -836,7 +836,7 @@ func (s *Service) cancelRun(ctx context.Context, actor *Actor, r *BotRun) (*BotR
 	if r.Status != "queued" && r.Status != "running" {
 		return nil, invalid("this run has already finished")
 	}
-	if actor.writesAsAgent() && r.Kind == "review" && sameSHA(r.HeadSHA, r.PR.HeadSHA) && (r.PR.State == "open" || r.PR.State == "draft") {
+	if actor.WritesAsAgent() && r.Kind == "review" && sameSHA(r.HeadSHA, r.PR.HeadSHA) && (r.PR.State == "open" || r.PR.State == "draft") {
 		return nil, forbidden("agents can't cancel the review of a pull request's head: a cancelled review counts as done, so it would merge unreviewed; a person can cancel it")
 	}
 	ended, err := s.endBotRun(ctx, r.ID, "cancelled", "Cancelled by "+actor.User.DisplayName+".", "", nil, "")
@@ -926,8 +926,15 @@ func (s *Service) finishRun(ctx context.Context, id int64, status, summary, errT
 // endBotRun is finishRun, saying whether it ended the run: false when the run
 // had finished already.
 func (s *Service) endBotRun(ctx context.Context, id int64, status, summary, errText string, log []ModelAttempt, reviewURL string) (bool, error) {
-	sets := `status = ?, summary = ?, error = ?, finished_at = ?`
-	args := []any{status, summary, errText, s.nowMS()}
+	return s.endBotRunCoverage(ctx, id, status, summary, errText, log, reviewURL, 0, false)
+}
+
+// endBotRunCoverage records how a run ended together with its diff coverage
+// (how many files were dropped unreviewed and whether any file diff was cut;
+// WP-1434, WP-2021).
+func (s *Service) endBotRunCoverage(ctx context.Context, id int64, status, summary, errText string, log []ModelAttempt, reviewURL string, droppedFiles int, diffCut bool) (bool, error) {
+	sets := `status = ?, summary = ?, error = ?, finished_at = ?, dropped_files = ?, diff_cut = ?`
+	args := []any{status, summary, errText, s.nowMS(), droppedFiles, boolInt(diffCut)}
 	if log != nil {
 		lb, _ := json.Marshal(log)
 		sets += `, log = ?`
@@ -1169,9 +1176,11 @@ func anyNoBar(answers []reviewerAnswer) bool {
 
 // botResult is what a run did.
 type botResult struct {
-	summary   string
-	reviewURL string
-	log       []ModelAttempt
+	summary      string
+	reviewURL    string
+	log          []ModelAttempt
+	droppedFiles int
+	diffCut      bool
 }
 
 // carryOut does one run and records the outcome; failures are retried a
@@ -1203,7 +1212,7 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	var wait *aiWaitError
 	switch {
 	case err == nil:
-		err = s.finishRun(done, r.ID, "done", res.summary, "", res.log, res.reviewURL)
+		_, err = s.endBotRunCoverage(done, r.ID, "done", res.summary, "", res.log, res.reviewURL, res.droppedFiles, res.diffCut)
 	case errors.As(err, &wait) && wait.why == "quota":
 		s.log.WarnContext(ctx, "bot run waits for the AI key's daily limit to reset", "run", r.ID, "until", wait.until)
 		lb, _ := json.Marshal(res.log)
@@ -1397,7 +1406,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, fp)
 	if errors.Is(err, errDiffTooLarge) {
-		return res, &errSkip{"the diff is too large to review"}
+		return res, &errSkip{diffTooLargeSummary}
 	} else if err != nil {
 		return res, err
 	}
@@ -1684,19 +1693,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			s.noteReviewedHead(context.WithoutCancel(ctx), pr.ID, ruleID(r.AutomationID), fp.HeadSHA, udiff.ChangeHash(diff), res.summary, cur.contentHeadSHA(), since)
 		}
 	}
+	res.droppedFiles = len(o.dropped)
+	res.diffCut = o.cut
 	return res, nil
 }
 
 // signedOffSummary starts the summary of a run that signed its head off; the
 // gate reads it (WP-234).
 const signedOffSummary = "No issues found"
-
-func short(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
-}
 
 // privatePaths are the paths a mirror keeps off the forge it copies a repo
 // to: the forge's own list (Admin → Forges) and, on Forgejo, the `private`

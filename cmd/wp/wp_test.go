@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -34,7 +35,7 @@ func TestMain(m *testing.M) {
 	processAge = func() time.Duration { return 0 }
 	snapshotProc = func() (string, int) { return "", 0 }
 	snapshotBudget = time.Minute
-	for _, k := range []string{"CLAUDECODE", "CLAUDE_PID", "GEMINI_CLI", "OPENCODE", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "WAYPOINT_AGENT", noWorktreeEnv} {
+	for _, k := range []string{"CLAUDECODE", "CLAUDE_PID", "ANTIGRAVITY_AGENT", "T3CODE_THREAD_ID", "GEMINI_CLI", "GEMINI_SESSION_ID", "OPENCODE", "OPENCODE_SESSION_ID", "CODEX_SANDBOX", "CODEX_SANDBOX_NETWORK_DISABLED", "CODEX_THREAD_ID", "WAYPOINT_AGENT", noWorktreeEnv} {
 		_ = os.Unsetenv(k)
 	}
 	for _, k := range []string{"WAYPOINT_SERVER", "WAYPOINT_TOKEN"} {
@@ -886,10 +887,13 @@ func TestHelpReference(t *testing.T) {
 			if c.hidden {
 				continue
 			}
+			if top && !slices.Contains(groups, c.group) {
+				t.Errorf("wp %s: group %q is not in groups (invisible in wp help)", c.path(), c.group)
+			}
 			if c.summary == "" {
 				t.Errorf("wp %s: needs a summary", c.path())
 			}
-			if top && c.args != "" && len(c.examples) == 0 {
+			if len(c.examples) == 0 {
 				t.Errorf("wp %s: needs examples", c.path())
 			}
 			check(c.subs, false)
