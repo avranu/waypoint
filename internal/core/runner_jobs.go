@@ -230,6 +230,12 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			if in.DiffSince < 0 || (in.DiffSince > 0 && in.DiffFrom != "") {
 				return n, "", nil, invalid("diff_since is a time (unix seconds), instead of diff_from")
 			}
+			if in.DiffOver != "" && (!gitRefRE.MatchString(in.DiffOver) || in.DiffFrom == "" || len(in.OverPrompt) > 16<<10) {
+				return n, "", nil, invalid("diff_over %q isn't a branch, tag or commit, or comes without diff_from, or its over_prompt is over 16 KB", in.DiffOver)
+			}
+			if in.DiffOver == "" {
+				in.OverPrompt = ""
+			}
 			var err error
 			if in.DiffPaths, err = cleanAuditPaths(in.DiffPaths); err != nil {
 				return n, "", nil, err
@@ -239,6 +245,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			}
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude, in.GatewayExclude, in.GatewayWeakest = "", 0, nil, nil, nil, ""
+			in.DiffOver, in.OverPrompt = "", ""
 			in.GatewayPriority, in.GatewayPaid, in.GatewayArm = "", "", ""
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 		}
@@ -499,10 +506,10 @@ func scanJob(row jobScanner, extra ...any) (*RunnerJobInfo, error) {
 // queue one at all, because what runs on a machine is a person's decision.
 // ErrNoRunner means that person has no runner (with the label).
 func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobInput) (*RunnerJob, error) {
-	if err := a.need(PermRunnersRun); err != nil {
+	if err := a.Need(PermRunnersRun); err != nil {
 		return nil, err
 	}
-	if err := a.canWrite(); err != nil {
+	if err := a.CanWrite(); err != nil {
 		return nil, err
 	}
 	if a.IsAgent() && a.Automation == nil {
@@ -534,14 +541,14 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 		owner, candidates = r.Owner.ID, []*Runner{r}
 	}
 	if owner == 0 {
-		owner = a.id()
+		owner = a.ID()
 	}
 	if owner == 0 {
 		return nil, invalid("say whose runner the job is for")
 	}
 	switch {
 	case a.Automation != nil:
-		if automationRunnerOwner(a.Automation) != owner {
+		if a.Automation.RunnerOwner() != owner {
 			return nil, fmt.Errorf("an automation runs jobs only on the runners of the person who last saved it: %w", ErrForbidden)
 		}
 	case a.User.ID != 0 && owner != a.User.ID:
@@ -667,7 +674,7 @@ func jobAccess(a *Actor, owner int64, creator *UserRef) (full, ok bool) {
 	if a.User.ID == owner || (creator != nil && creator.ID == a.User.ID) {
 		return true, true
 	}
-	return false, a.isAdmin()
+	return false, a.IsAdmin()
 }
 
 func (j *RunnerJobInfo) redact() {
@@ -755,7 +762,7 @@ func (s *Service) ListRunnerJobs(ctx context.Context, actor *Actor, f RunnerJobF
 	var where []string
 	var args []any
 	if f.All {
-		if !actor.isAdmin() {
+		if !actor.IsAdmin() {
 			return nil, ErrForbidden
 		}
 	} else {
@@ -946,13 +953,44 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 		return "", invalid("result must be JSON")
 	}
 	state := in.State
+	savedHelpers := false
 	err := s.write(ctx, actor, func(t *tx) error {
-		_, cur, _, cancel, _, err := s.runnerJobFor(ctx, t, actor, id)
+		_, cur, _, cancel, kind, err := s.runnerJobFor(ctx, t, actor, id)
 		if err != nil {
 			return err
 		}
 		if cur != "running" {
 			state = cur
+			// When Waypoint cancels or expires a running audit job before
+			// the runner reports back, still preserve completed Haiku helper
+			// runs so retries and sibling audits can reuse them (WP-1358, WP-2021).
+			// Gate atomically on an empty runner_jobs.result so retries or
+			// previously settled jobs are idempotent and never double-insert.
+			if (cur == "cancelled" || cur == "expired") && kind == JobAudit && len(in.Result) > 0 {
+				var source string
+				var sid int64
+				var project sql.NullInt64
+				if err := t.QueryRowContext(ctx, `SELECT source, source_id, project_id FROM runner_jobs WHERE id = ?`, id).Scan(&source, &sid, &project); err == nil && source == auditSource && sid != 0 {
+					var m map[string]any
+					if json.Unmarshal(in.Result, &m) == nil {
+						if runs := helperRunsOf(m); len(runs) > 0 {
+							res, err := t.ExecContext(ctx, `UPDATE runner_jobs SET result = ?
+								WHERE id = ? AND state IN ('cancelled', 'expired') AND (result IS NULL OR result = '' OR result = '{}')`,
+								string(in.Result), id)
+							if err != nil {
+								return err
+							}
+							if n, _ := res.RowsAffected(); n > 0 {
+								if err := s.insertHelperRuns(ctx, t, sid, runs, false, s.nowMS()); err != nil {
+									return err
+								}
+								savedHelpers = true
+								t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: project.Int64})
+							}
+						}
+					}
+				}
+			}
 			return nil
 		}
 		if cancel && state == "failed" {
@@ -966,6 +1004,9 @@ func (s *Service) FinishRunnerJob(ctx context.Context, actor *Actor, id int64, i
 		}
 		return t.finishRunnerJob(ctx, id, state, in.ExitCode, in.Result, msg)
 	})
+	if err == nil && savedHelpers {
+		s.kickRunners()
+	}
 	return state, err
 }
 
@@ -1016,7 +1057,7 @@ func (t *tx) finishRunnerJob(ctx context.Context, id int64, state string, exit *
 // the runner has gone). Only people can: the job's creator or its runner's
 // owner.
 func (s *Service) CancelRunnerJob(ctx context.Context, actor *Actor, id int64) (*RunnerJobInfo, error) {
-	if err := actor.canWrite(); err != nil {
+	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
 	if actor.IsAgent() || actor.Automation != nil {

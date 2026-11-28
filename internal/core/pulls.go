@@ -407,7 +407,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			return err
 		}
 		if ended && fp.State == "merged" && attached != 0 {
-			t.emit(&Event{Kind: EvPRActivity, ProjectID: attached, New: "merged", quiet: true, stackParent: pr.ID, Data: map[string]any{"pr_id": pr.ID}})
+			t.emit(withHint(&Event{Kind: EvPRActivity, ProjectID: attached, New: "merged", Quiet: true, Data: map[string]any{"pr_id": pr.ID}}, stackParentHint(pr.ID)))
 		}
 		if pr.Outside {
 			return nil
@@ -786,7 +786,7 @@ func (s *Service) ListBotRunsFiltered(ctx context.Context, actor *Actor, project
 }
 
 func (s *Service) runFindings(ctx context.Context, runID int64) ([]BotFinding, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+findingCols+` FROM bot_findings f WHERE f.run_id = ? ORDER BY f.id`, runID)
+	rows, err := s.db.R.QueryContext(ctx, runFindingsSQL, runID)
 	if err != nil {
 		return nil, err
 	}
@@ -836,7 +836,7 @@ func (s *Service) cancelRun(ctx context.Context, actor *Actor, r *BotRun) (*BotR
 	if r.Status != "queued" && r.Status != "running" {
 		return nil, invalid("this run has already finished")
 	}
-	if actor.writesAsAgent() && r.Kind == "review" && sameSHA(r.HeadSHA, r.PR.HeadSHA) && (r.PR.State == "open" || r.PR.State == "draft") {
+	if actor.WritesAsAgent() && r.Kind == "review" && sameSHA(r.HeadSHA, r.PR.HeadSHA) && (r.PR.State == "open" || r.PR.State == "draft") {
 		return nil, forbidden("agents can't cancel the review of a pull request's head: a cancelled review counts as done, so it would merge unreviewed; a person can cancel it")
 	}
 	ended, err := s.endBotRun(ctx, r.ID, "cancelled", "Cancelled by "+actor.User.DisplayName+".", "", nil, "")
@@ -926,8 +926,15 @@ func (s *Service) finishRun(ctx context.Context, id int64, status, summary, errT
 // endBotRun is finishRun, saying whether it ended the run: false when the run
 // had finished already.
 func (s *Service) endBotRun(ctx context.Context, id int64, status, summary, errText string, log []ModelAttempt, reviewURL string) (bool, error) {
-	sets := `status = ?, summary = ?, error = ?, finished_at = ?`
-	args := []any{status, summary, errText, s.nowMS()}
+	return s.endBotRunCoverage(ctx, id, status, summary, errText, log, reviewURL, 0, false)
+}
+
+// endBotRunCoverage records how a run ended together with its diff coverage
+// (how many files were dropped unreviewed and whether any file diff was cut;
+// WP-1434, WP-2021).
+func (s *Service) endBotRunCoverage(ctx context.Context, id int64, status, summary, errText string, log []ModelAttempt, reviewURL string, droppedFiles int, diffCut bool) (bool, error) {
+	sets := `status = ?, summary = ?, error = ?, finished_at = ?, dropped_files = ?, diff_cut = ?`
+	args := []any{status, summary, errText, s.nowMS(), droppedFiles, boolInt(diffCut)}
 	if log != nil {
 		lb, _ := json.Marshal(log)
 		sets += `, log = ?`
@@ -1084,10 +1091,19 @@ type errProvidersDown struct {
 
 func (e *errProvidersDown) Error() string {
 	if e.noBar {
-		return providersDownText + noBarText() + "; not retrying, ask for a review again later"
+		return providersDownText + noBarText() + downGaveUp
 	}
 	return providersDownText + "is unavailable (rate limited, down or timing out); not retrying, ask for a review again later"
 }
+
+// downWaitText turns the text of a run whose models were all unavailable
+// into the one it shows while it waits for its next attempt (WP-1916).
+func downWaitText(text string, at time.Time, next int) string {
+	text = strings.TrimSuffix(text, downGaveUp)
+	return fmt.Sprintf("%s; trying again at %s UTC (attempt %d of %d)", text, at.UTC().Format("15:04"), next, botMaxAttempts)
+}
+
+const downGaveUp = "; not retrying, ask for a review again later"
 
 // noBarText: what a run's error says when no model at the minimum answered.
 func noBarText() string {
@@ -1105,9 +1121,9 @@ func runErrorText(err error, log []ModelAttempt) string {
 	sum := attemptSummary(log)
 	switch {
 	case sum != "" && errors.As(err, &down) && down.noBar:
-		return providersDownText + noBarText() + ": " + sum + "; not retrying, ask for a review again later"
+		return providersDownText + noBarText() + ": " + sum + downGaveUp
 	case sum != "" && errors.As(err, &down):
-		return providersDownText + "was unavailable: " + sum + "; not retrying, ask for a review again later"
+		return providersDownText + "was unavailable: " + sum + downGaveUp
 	case errors.As(err, &down):
 		return down.Error()
 	case sum != "" && (errors.Is(err, errAllModelsFailed) || strings.HasPrefix(err.Error(), "every model failed")):
@@ -1160,9 +1176,11 @@ func anyNoBar(answers []reviewerAnswer) bool {
 
 // botResult is what a run did.
 type botResult struct {
-	summary   string
-	reviewURL string
-	log       []ModelAttempt
+	summary      string
+	reviewURL    string
+	log          []ModelAttempt
+	droppedFiles int
+	diffCut      bool
 }
 
 // carryOut does one run and records the outcome; failures are retried a
@@ -1194,7 +1212,7 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	var wait *aiWaitError
 	switch {
 	case err == nil:
-		err = s.finishRun(done, r.ID, "done", res.summary, "", res.log, res.reviewURL)
+		_, err = s.endBotRunCoverage(done, r.ID, "done", res.summary, "", res.log, res.reviewURL, res.droppedFiles, res.diffCut)
 	case errors.As(err, &wait) && wait.why == "quota":
 		s.log.WarnContext(ctx, "bot run waits for the AI key's daily limit to reset", "run", r.ID, "until", wait.until)
 		lb, _ := json.Marshal(res.log)
@@ -1210,6 +1228,20 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 		return
 	case s.bgCtx.Err() != nil:
 		return
+	case errors.As(err, &down) && !down.noBar && r.Attempts < botMaxAttempts:
+		at := s.now().Add(botRetryAfter * time.Duration(r.Attempts))
+		s.log.WarnContext(ctx, "bot run failed; every model unavailable, will retry", "run", r.ID, "attempt", r.Attempts)
+		lb, _ := json.Marshal(res.log)
+		_, err = s.db.W.ExecContext(done, `UPDATE bot_runs SET status = 'queued', error = ?, log = ?, not_before = ? WHERE id = ? AND status = 'running'`,
+			downWaitText(runErrorText(err, res.log), at, r.Attempts+1), string(lb), at.UnixMilli(), r.ID)
+		if err == nil {
+			// The gate may have passed while the run sat queued past the
+			// review wait; waiting to run again holds it (computeGate).
+			if gerr := s.evalGate(done, r.PR.ID); gerr != nil {
+				s.log.WarnContext(ctx, "review gate", "pull request", r.PR.ID, "err", gerr)
+				s.markGatePending(done, r.PR.ID)
+			}
+		}
 	case errors.As(err, &down):
 		s.log.WarnContext(ctx, "bot run failed; every model unavailable", "run", r.ID)
 		s.botFailedReaction(done, r)
@@ -1299,7 +1331,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if err != nil {
 		return res, err
 	}
-	fp.Body = s.approvedBody(ctx, f, pr, fp)
+	// Only a title and description a Waypoint person wrote, or ones
+	// approved, are read (WP-281).
+	fp.Title, fp.Body = s.approvedTitle(ctx, f, pr, fp), s.approvedBody(ctx, f, pr, fp)
 	if fp.State == "closed" || fp.State == "merged" {
 		return res, &errSkip{"the pull request was " + fp.State}
 	}
@@ -1372,7 +1406,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, fp)
 	if errors.Is(err, errDiffTooLarge) {
-		return res, &errSkip{"the diff is too large to review"}
+		return res, &errSkip{diffTooLargeSummary}
 	} else if err != nil {
 		return res, err
 	}
@@ -1659,19 +1693,14 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			s.noteReviewedHead(context.WithoutCancel(ctx), pr.ID, ruleID(r.AutomationID), fp.HeadSHA, udiff.ChangeHash(diff), res.summary, cur.contentHeadSHA(), since)
 		}
 	}
+	res.droppedFiles = len(o.dropped)
+	res.diffCut = o.cut
 	return res, nil
 }
 
 // signedOffSummary starts the summary of a run that signed its head off; the
 // gate reads it (WP-234).
 const signedOffSummary = "No issues found"
-
-func short(sha string) string {
-	if len(sha) > 7 {
-		return sha[:7]
-	}
-	return sha
-}
 
 // privatePaths are the paths a mirror keeps off the forge it copies a repo
 // to: the forge's own list (Admin → Forges) and, on Forgejo, the `private`

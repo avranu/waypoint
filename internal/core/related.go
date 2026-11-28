@@ -162,7 +162,7 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 	if len(out.Suggestions) > maxRelationSuggestions {
 		out.Suggestions = out.Suggestions[:maxRelationSuggestions]
 	}
-	if actor.actsAsPerson() && !actor.ReadOnly && len(out.Suggestions) > 0 {
+	if actor.ActsAsPerson() && !actor.ReadOnly && len(out.Suggestions) > 0 {
 		if role, err := s.issueRole(ctx, s.db.R, actor, i); err == nil && role >= RoleEditor {
 			s.noteShown(ctx, actor, idx, i, src, concept, out.Suggestions, probs)
 		}
@@ -304,7 +304,7 @@ func (s *Service) syncNamedRelations(ctx context.Context, t *tx, actor *Actor, i
 // web or their terminal. A system write or a person's account carrying an
 // agent's or a forge's text isn't.
 func writesOwnText(a *Actor) bool {
-	return a.actsAsPerson() && a.User.ID != 0 && createdByPerson(a)
+	return a.ActsAsPerson() && a.User.ID != 0 && createdByPerson(a)
 }
 
 // textNames: i's title or description names the issue id.
@@ -376,10 +376,12 @@ type coMention struct {
 // forge issue as this one (WP-379). When the item is this issue's own work
 // and its text says it depends on or blocks the other, that's a stated
 // dependency (high); otherwise working on the same thing is a hint
-// (medium, never linked by itself). Items naming many issues (a release,
+// (medium, never linked by itself). Only trusted text states one: an
+// outside row has no excerpt, and its "depends on" stays a hint, since a
+// high one is added unasked (WP-1785). Items naming many issues (a release,
 // a sweep) say little and are left out.
 func (s *Service) forgeCoMentions(ctx context.Context, issueID int64) []coMention {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT o.issue_id, max(me.own), group_concat(DISTINCT o.verb), coalesce(nullif(me.title, ''), me.repo), coalesce(me.number, 0), me.item_kind
+	rows, err := s.db.R.QueryContext(ctx, `SELECT o.issue_id, max(me.own), coalesce(group_concat(DISTINCT CASE WHEN o.excerpt != '' THEN o.verb END), ''), coalesce(nullif(me.title, ''), me.repo), coalesce(me.number, 0), me.item_kind
 		FROM forge_mentions me
 		JOIN forge_mentions o ON o.item_url = me.item_url AND o.issue_id != me.issue_id AND o.gone_at IS NULL
 		WHERE me.issue_id = ? AND me.gone_at IS NULL
