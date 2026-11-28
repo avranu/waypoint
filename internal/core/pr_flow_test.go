@@ -83,6 +83,27 @@ func TestPRFlowSpanBounds(t *testing.T) {
 	}
 }
 
+// A pull request the forge says merged before it opened counts as no time,
+// not as negative time pulling the percentiles below zero.
+func TestPRFlowMergedBeforeOpened(t *testing.T) {
+	se, pr, t0 := timelineEnv(t)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, opened_at = ? WHERE id = ?`, t0, t0+60*60000, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	f, err := se.s.PRFlow(se.ctx, se.admin, se.p.Key, PRFlowInput{Repo: "me/app"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if f.Merged != 1 || f.OpenedToMerged == nil || f.OpenedToMerged.P50 != 0 || f.OpenedToMerged.P90 != 0 {
+		t.Fatalf("merged %d, opened to merged %+v", f.Merged, f.OpenedToMerged)
+	}
+	for _, d := range f.Daily {
+		if d.P50S < 0 {
+			t.Errorf("day %s: p50 %v", d.Day, d.P50S)
+		}
+	}
+}
+
 func TestBabysitKeepsEachWaitAndEndsRounds(t *testing.T) {
 	be, job := timeoutRound(t)
 	var n int

@@ -161,9 +161,12 @@ func (s *Service) PRFlow(ctx context.Context, actor *Actor, projectKey string, i
 		if err != nil {
 			return nil, err
 		}
-		lives = append(lives, float64(h.End-h.Opened)/1000)
+		// Merged before it was opened (the forge's clocks) counts as no time,
+		// as PRTimeline's opened to merged does.
+		life := float64(max(h.End-h.Opened, 0)) / 1000
+		lives = append(lives, life)
 		day := msTime(h.End).Format("2006-01-02")
-		byDay[day] = append(byDay[day], float64(h.End-h.Opened)/1000)
+		byDay[day] = append(byDay[day], life)
 		agg.add(pr.id, classifyFlow(h), true)
 		watch.heads += 1 + len(tl.Pushes)
 		watch.rounds += rounds
