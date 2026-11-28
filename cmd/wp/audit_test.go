@@ -434,6 +434,26 @@ func TestCLIAuditModels(t *testing.T) {
 		t.Fatalf("custom output:\n%s", out)
 	}
 
+	// Turning Sonnet off replaces a custom chain too, rather than doing nothing.
+	out = e.wp("audit", "models", "--claude-sonnet", "off")
+	if !strings.Contains(out, "(default)") || strings.Contains(out, "claude/sonnet") {
+		t.Fatalf("off after custom output:\n%s", out)
+	}
+
+	e.wp("audit", "models", "--model", "claude/sonnet")
+	for _, args := range [][]string{
+		{"--reset", "--model", "cursor/grok-4.7-high"},
+		{"--reset", "--claude-sonnet", "first"},
+		{"--claude-sonnet", "first", "--model", "cursor/grok-4.7-high"},
+	} {
+		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 || !strings.Contains(out, "give one of") {
+			t.Fatalf("%v: code=%d out=%s", args, code, out)
+		}
+	}
+	if out = e.wp("audit", "models"); !strings.Contains(out, "(custom)") {
+		t.Fatalf("a refused command changed the chain:\n%s", out)
+	}
+
 	out = e.wp("audit", "models", "--reset")
 	if !strings.Contains(out, "(default)") {
 		t.Fatalf("reset output:\n%s", out)

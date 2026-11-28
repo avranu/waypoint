@@ -51,9 +51,9 @@ type storedAuditModels struct {
 	Models            []string `json:"models,omitempty"`
 }
 
-func (s *Service) readAuditModelSettings(ctx context.Context) (storedAuditModels, error) {
+func readAuditModelSettings(ctx context.Context, q queryer) (storedAuditModels, error) {
 	var raw string
-	err := s.db.R.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, auditModelsSettingKey).Scan(&raw)
+	err := q.QueryRowContext(ctx, `SELECT value FROM server_settings WHERE key = ?`, auditModelsSettingKey).Scan(&raw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storedAuditModels{}, nil
 	}
@@ -76,6 +76,10 @@ func (s *Service) builtInAuditChain(ctx context.Context) []AgentModel {
 	return slices.Clone(cursorAuditChain)
 }
 
+// resolveAuditChain is the order the settings give right now. A custom chain
+// loses a gateway entry saved while a gateway ran agent tasks once none does,
+// which would otherwise refuse every default audit; with nothing left, the
+// order is the one without a custom chain.
 func (s *Service) resolveAuditChain(ctx context.Context, st storedAuditModels) []AgentModel {
 	if len(st.Models) > 0 {
 		var out []AgentModel
@@ -83,6 +87,11 @@ func (s *Service) resolveAuditChain(ctx context.Context, st storedAuditModels) [
 			m, err := parseAuditModel(v)
 			if err != nil {
 				continue
+			}
+			if m.CLI == GatewayCLI {
+				if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
+					continue
+				}
 			}
 			out = append(out, m)
 		}
@@ -115,7 +124,7 @@ func (s *Service) resolveAuditChain(ctx context.Context, st storedAuditModels) [
 }
 
 func (s *Service) resolvedAuditChain(ctx context.Context) []AgentModel {
-	st, err := s.readAuditModelSettings(ctx)
+	st, err := readAuditModelSettings(ctx, s.db.R)
 	if err != nil {
 		s.log.WarnContext(ctx, "read audit model settings", "err", err)
 		return s.builtInAuditChain(ctx)
@@ -155,11 +164,64 @@ func (s *Service) GetAuditModelSettings(ctx context.Context, actor *Actor) (*Aud
 	if !actor.IsAdmin() {
 		return nil, forbidden("only admins can see the adversarial audit model settings")
 	}
-	st, err := s.readAuditModelSettings(ctx)
+	st, err := readAuditModelSettings(ctx, s.db.R)
 	if err != nil {
 		return nil, err
 	}
 	return s.auditModelSettingsView(ctx, st), nil
+}
+
+// apply is the settings after in; models is in.Models as parseAuditModelChain
+// read it.
+func (st storedAuditModels) apply(in AuditModelSettingsInput, models []string) storedAuditModels {
+	if in.Reset {
+		return storedAuditModels{}
+	}
+	if in.AllowClaudeSonnet != nil {
+		st.AllowClaudeSonnet = *in.AllowClaudeSonnet
+		if !st.AllowClaudeSonnet {
+			st.ClaudeSonnetFirst = false
+		}
+	}
+	if in.ClaudeSonnetFirst != nil {
+		st.ClaudeSonnetFirst = *in.ClaudeSonnetFirst
+		if st.ClaudeSonnetFirst {
+			st.AllowClaudeSonnet = true
+		}
+	}
+	if in.Models != nil {
+		st.Models = models
+	}
+	return st
+}
+
+// parseAuditModelChain reads a custom chain as it is saved: each entry once,
+// blanks dropped, and only models that can run now.
+func (s *Service) parseAuditModelChain(ctx context.Context, list []string) ([]string, error) {
+	var parsed []string
+	for _, raw := range list {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		m, err := parseAuditModel(v)
+		if err != nil {
+			return nil, err
+		}
+		if m.CLI == GatewayCLI {
+			if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
+				return nil, invalid("%s can't run: %s", auditModelName(m), why)
+			}
+		}
+		name := auditModelName(m)
+		if !slices.Contains(parsed, name) {
+			parsed = append(parsed, name)
+		}
+	}
+	if len(parsed) > auditMaxModels {
+		return nil, invalid("an audit can try at most %d models", auditMaxModels)
+	}
+	return parsed, nil
 }
 
 // SetAuditModelSettings updates the server-wide adversarial audit model chain
@@ -171,73 +233,38 @@ func (s *Service) SetAuditModelSettings(ctx context.Context, actor *Actor, in Au
 	if err := actor.RequireHuman("changing the adversarial audit models"); err != nil {
 		return nil, err
 	}
-	before, err := s.readAuditModelSettings(ctx)
-	if err != nil {
-		return nil, err
-	}
-	next := before
-	if in.Reset {
-		next = storedAuditModels{}
-	} else {
-		if in.AllowClaudeSonnet != nil {
-			next.AllowClaudeSonnet = *in.AllowClaudeSonnet
-			if !next.AllowClaudeSonnet {
-				next.ClaudeSonnetFirst = false
-			}
-		}
-		if in.ClaudeSonnetFirst != nil {
-			next.ClaudeSonnetFirst = *in.ClaudeSonnetFirst
-			if next.ClaudeSonnetFirst {
-				next.AllowClaudeSonnet = true
-			}
-		}
-		if in.Models != nil {
-			var parsed []string
-			for _, raw := range *in.Models {
-				v := strings.TrimSpace(raw)
-				if v == "" {
-					continue
-				}
-				m, err := parseAuditModel(v)
-				if err != nil {
-					return nil, err
-				}
-				if m.CLI == GatewayCLI {
-					if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
-						return nil, invalid("%s can't run: %s", auditModelName(m), why)
-					}
-				}
-				name := auditModelName(m)
-				if !slices.Contains(parsed, name) {
-					parsed = append(parsed, name)
-				}
-			}
-			if len(parsed) > auditMaxModels {
-				return nil, invalid("an audit can try at most %d models", auditMaxModels)
-			}
-			next.Models = parsed
+	var models []string
+	if in.Models != nil && !in.Reset {
+		var err error
+		if models, err = s.parseAuditModelChain(ctx, *in.Models); err != nil {
+			return nil, err
 		}
 	}
-	isDefault := !next.AllowClaudeSonnet && !next.ClaudeSonnetFirst && len(next.Models) == 0
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return nil, err
-	}
-	changed := before.AllowClaudeSonnet != next.AllowClaudeSonnet ||
-		before.ClaudeSonnetFirst != next.ClaudeSonnetFirst ||
-		!slices.Equal(before.Models, next.Models)
-	err = s.write(ctx, actor, func(t *tx) error {
-		var werr error
+	var next storedAuditModels
+	// Read on the writing transaction: two saves at once each change what the
+	// other left, instead of the second overwriting the first.
+	err := s.write(ctx, actor, func(t *tx) error {
+		before, err := readAuditModelSettings(ctx, t)
+		if err != nil {
+			return err
+		}
+		next = before.apply(in, models)
+		isDefault := !next.AllowClaudeSonnet && !next.ClaudeSonnetFirst && len(next.Models) == 0
 		if isDefault {
-			_, werr = t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, auditModelsSettingKey)
+			_, err = t.ExecContext(ctx, `DELETE FROM server_settings WHERE key = ?`, auditModelsSettingKey)
 		} else {
-			_, werr = t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?)
+			var raw []byte
+			if raw, err = json.Marshal(next); err != nil {
+				return err
+			}
+			_, err = t.ExecContext(ctx, `INSERT INTO server_settings(key, value) VALUES (?, ?)
 				ON CONFLICT(key) DO UPDATE SET value = excluded.value`, auditModelsSettingKey, string(raw))
 		}
-		if werr != nil {
-			return werr
+		if err != nil {
+			return err
 		}
-		if changed {
+		if before.AllowClaudeSonnet != next.AllowClaudeSonnet || before.ClaudeSonnetFirst != next.ClaudeSonnetFirst ||
+			!slices.Equal(before.Models, next.Models) {
 			eff := auditModelNames(s.resolveAuditChain(ctx, next))
 			detail := "set chain to " + strings.Join(eff, " → ")
 			if isDefault {

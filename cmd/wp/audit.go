@@ -78,7 +78,7 @@ replaces the report until that check starts.`,
 		{name: "fix", args: "ID...", summary: "make a task for Claude to check and fix the findings still to do (open or confirmed)", examples: []string{"wp audit fix 12"}, run: auditAct("fix")},
 		{name: "rerun", args: "ID...", summary: "run the same audit again (a PR's at its head now)", examples: []string{"wp audit rerun 12"}, run: auditAct("rerun")},
 		{name: "cancel", args: "ID...", summary: "stop an audit that hasn't ended", examples: []string{"wp audit cancel 12"}, run: auditAct("cancel")},
-		{name: "models", args: "[--claude-sonnet fallback|first|off] [--model M ...] [--reset]", summary: "show or change the default model chain for adversarial audits (admins, people only)",
+		{name: "models", args: "[--claude-sonnet fallback|first|off | --model M ... | --reset]", summary: "show or change the default model chain for adversarial audits (admins, people only)",
 			about: `Shows or updates the server-wide fallback order for adversarial audits
 (PR audits, footprint checks, auto-mode review rounds, and wp audit without --model).
 
@@ -86,7 +86,9 @@ replaces the report until that check starts.`,
   --claude-sonnet first      try claude/sonnet first (ahead of Cursor and gateway)
   --claude-sonnet off        turn off the Claude Code Sonnet toggles
   --model M                  set an explicit ordered fallback chain (repeatable)
-  --reset                    restore the built-in default chain`,
+  --reset                    restore the built-in default chain
+
+--claude-sonnet replaces a custom chain. Give one of the three flags at a time.`,
 			examples: []string{"wp audit models", "wp audit models --claude-sonnet first", "wp audit models --claude-sonnet fallback", "wp audit models --model claude/sonnet --model gateway/audit", "wp audit models --reset"}, run: auditModels},
 	}
 }
@@ -999,9 +1001,9 @@ func auditAct(what string) func(c *cli, args []string) error {
 
 func auditModels(c *cli, args []string) error {
 	fs := c.flags()
-	claudeSonnet := fs.String("claude-sonnet", "", "fallback|first|off")
+	claudeSonnet := fs.String("claude-sonnet", "", "try claude/sonnet in `MODE`: fallback, first or off")
 	var models multiFlag
-	fs.Var(&models, "model", "explicit cli/model chain entry (repeatable)")
+	fs.Var(&models, "model", "an explicit chain entry, `CLI/MODEL` (repeatable)")
 	reset := fs.Bool("reset", false, "restore the built-in default chain")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -1010,38 +1012,40 @@ func auditModels(c *cli, args []string) error {
 	if len(pos) > 0 {
 		return c.usage("unexpected arguments: %s", strings.Join(pos, " "))
 	}
-	writing := *reset || strings.TrimSpace(*claudeSonnet) != "" || len(models) > 0
+	sonnet := strings.ToLower(strings.TrimSpace(*claudeSonnet))
+	given := 0
+	for _, g := range []bool{*reset, sonnet != "", len(models) > 0} {
+		if g {
+			given++
+		}
+	}
+	if given > 1 {
+		return c.usage("give one of --claude-sonnet, --model or --reset")
+	}
+	writing := given > 0
 	var raw []byte
 	if !writing {
 		raw, err = c.call("GET", "/api/v1/admin/audit-models", nil)
 	} else {
 		body := map[string]any{}
-		if *reset {
+		switch {
+		case *reset:
 			body["reset"] = true
-		} else {
-			switch strings.ToLower(strings.TrimSpace(*claudeSonnet)) {
-			case "":
+		case len(models) > 0:
+			body["models"] = []string(models)
+		default:
+			switch sonnet {
 			case "fallback", "on", "true":
-				body["allow_claude_sonnet"] = true
-				body["claude_sonnet_first"] = false
-				if len(models) == 0 {
-					body["models"] = []string{}
-				}
+				body["allow_claude_sonnet"], body["claude_sonnet_first"] = true, false
 			case "first":
-				body["allow_claude_sonnet"] = true
-				body["claude_sonnet_first"] = true
-				if len(models) == 0 {
-					body["models"] = []string{}
-				}
+				body["allow_claude_sonnet"], body["claude_sonnet_first"] = true, true
 			case "off", "false":
-				body["allow_claude_sonnet"] = false
-				body["claude_sonnet_first"] = false
+				body["allow_claude_sonnet"], body["claude_sonnet_first"] = false, false
 			default:
 				return c.usage("--claude-sonnet must be fallback, first, or off")
 			}
-			if len(models) > 0 {
-				body["models"] = []string(models)
-			}
+			// The toggles do nothing under a custom chain: clear it.
+			body["models"] = []string{}
 		}
 		raw, err = c.call("PUT", "/api/v1/admin/audit-models", body)
 	}

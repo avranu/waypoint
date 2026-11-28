@@ -2796,18 +2796,20 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 }
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been
-// asked, the marks it read are what it checked. While that review round is
-// still open, an agent may still mark a finding fixed (it did the work after
-// all), mark a previously unmarked open finding, or hand a medium or low
-// finding off to an open follow-up issue (confirmed --issue KEY), but may not
-// undo an already-checked mark into rejected or open: the loop would then see
-// a round of rejections whose check passed (WP-1320). Once the review round
-// has ended (e.g. its audit carried onto a pull request), PR babysitting and
-// weighRejections govern verdicts there. What the check disputes is the
-// check's own finding, which is not held to this.
+// asked, the marks it read are what it checked. An agent may still mark a
+// finding of that round fixed (it did the work after all), confirm one that
+// is open (it stays to do), or hand a medium or low one off to a follow-up
+// issue (confirmed --issue KEY), but not move one into rejected or open: the
+// loop would then see a round of rejections whose check passed (WP-1320).
+// An audit carried onto its pull request is not held to this: babysitting and
+// weighRejections govern verdicts there. The round's state can't say that, as
+// a round is done once its report is in, before its marks are checked. What
+// the check disputes is the check's own finding, which is not held to this
+// either.
 func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, n int, state string, hasIssue bool) error {
 	var key, was, sev string
-	err := t.QueryRowContext(ctx, `SELECT a.request_key, f.state, f.severity FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &was, &sev)
+	var carried bool
+	err := t.QueryRowContext(ctx, `SELECT a.request_key, a.purpose = '' AND a.pr_id IS NOT NULL, f.state, f.severity FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &carried, &was, &sev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -2817,17 +2819,14 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || state == was || state == "fixed" || was == "open" {
+	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || carried {
+		return nil
+	}
+	if state == was || state == "fixed" || (was == "open" && state == "confirmed") {
 		return nil
 	}
 	if state == "confirmed" && hasIssue && sev != "critical" && sev != "high" {
 		return nil
-	}
-	var roundState string
-	if err := t.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, round).Scan(&roundState); err == nil && roundState != RoundPending && roundState != RoundRunning {
-		return nil
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return err
 	}
 	var check int64
 	if err := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&check); errors.Is(err, sql.ErrNoRows) {
@@ -2835,7 +2834,7 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	} else if err != nil {
 		return err
 	}
-	return invalid("finding %d.%d is part of an open review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or confirmed --issue KEY for medium/low) now. What the check disputes is the check's own finding to mark", audit, n, check)
+	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or, a medium or low one, confirmed --issue KEY) now. What the check disputes is the check's own finding to mark", audit, n, check)
 }
 
 // readRange takes what the runner read from a job's result: the commits the
