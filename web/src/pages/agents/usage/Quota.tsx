@@ -102,8 +102,10 @@ function Gauge({ w }: { w: QuotaWindow }) {
       </p>
       {!stale && w.even > 0 && w.even < 100 && w.status !== 'too_early' && (
         <p className="mt-0.5 text-xs text-subtle">
-          Spread evenly{w.resets.length > 0 && ` since the reset ${weekdayTime(w.paced_from)}`} it
-          would be {Math.round(w.even)}% by now (the tick).
+          Spread evenly
+          {w.resets.length > 0 &&
+            ` from ${weekdayTime(w.paced_from)}, the first reading after the reset,`}{' '}
+          it would be {Math.round(w.even)}% by now (the tick).
         </p>
       )}
     </div>
