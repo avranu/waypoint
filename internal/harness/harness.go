@@ -218,6 +218,26 @@ type Adapter interface {
 	Install(path string, opts InstallOpts) (InstallResult, error)
 }
 
+// kindEventer is an Adapter whose installed routes each carry one event, so
+// the event can be told from --kind when a payload omits its name.
+type kindEventer interface {
+	EventForKind(kind string) string
+}
+
+// FillEventFromKind names ev's event from the hook's --kind when the payload
+// left it out and the adapter routes one event per kind.
+func FillEventFromKind(a Adapter, ev *Event, kind string) {
+	if ev.Event != "" {
+		return
+	}
+	if ke, ok := a.(kindEventer); ok {
+		ev.Event = ke.EventForKind(kind)
+		if ev.RawEvent == "" {
+			ev.RawEvent = ev.Event
+		}
+	}
+}
+
 // EnvSpec describes a harness recognized from shell environment variables,
 // even when it does not yet have a full hook Adapter (e.g. OpenCode, Cursor).
 type EnvSpec struct {

@@ -49,11 +49,11 @@ func TestAntigravityHookLifecycle(t *testing.T) {
 	const convID = "conv-agy-1001"
 
 	// 1. SessionStart registers session with CLI="antigravity" and returns injectSteps.
+	//    The documented SessionStart input carries no hookEventName; --kind names it.
 	out := runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
 		"conversationId": convID,
 		"cwd":            cwd,
 		"modelName":      "gemini-4-neon",
-		"hookEventName":  "SessionStart",
 	}, false)
 	if !strings.Contains(out, `"injectSteps"`) || !strings.Contains(out, "wp ask") {
 		t.Fatalf("SessionStart output = %s", out)

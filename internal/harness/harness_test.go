@@ -507,3 +507,28 @@ func TestExtractPatchPathsUnifiedHeaders(t *testing.T) {
 		t.Fatalf("paths = %q, want %q", got, want)
 	}
 }
+
+func TestAntigravityEventFromKind(t *testing.T) {
+	a := ByName("antigravity")
+	ev, err := a.Decode([]byte(`{"conversationId":"c1","fullyIdle":false}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	FillEventFromKind(a, &ev, KindStop)
+	if ev.Event != EventStop || ev.RawEvent != EventStop {
+		t.Fatalf("event = %q raw %q, want Stop", ev.Event, ev.RawEvent)
+	}
+	if len(ev.BackgroundTasks) == 0 {
+		t.Fatal("a Stop without hookEventName lost fullyIdle=false")
+	}
+	ev = Event{Event: EventPreToolUse}
+	FillEventFromKind(a, &ev, KindStop)
+	if ev.Event != EventPreToolUse {
+		t.Fatalf("a named event was overwritten: %q", ev.Event)
+	}
+	ev = Event{}
+	FillEventFromKind(ByName("gemini"), &ev, KindEvent)
+	if ev.Event != "" {
+		t.Fatalf("gemini routes several events per kind; got %q", ev.Event)
+	}
+}

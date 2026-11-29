@@ -138,6 +138,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		return
 	}
+	harness.FillEventFromKind(adapter, &ev, kind)
 	in := hookEventInputFrom(ev)
 	caps := adapter.Caps()
 	if c.agent == "" {

@@ -128,12 +128,32 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 		ev.ToolUseID = w.ToolCall.ID
 		ev.ToolName, ev.ToolInput = NormalizeTool("antigravity", w.ToolCall.Name, w.ToolCall.Args)
 	}
-	if w.HookEventName == EventStop && w.FullyIdle != nil && !*w.FullyIdle {
+	// fullyIdle belongs to Stop; a payload without hookEventName is still one.
+	if (w.HookEventName == EventStop || w.HookEventName == "") && w.FullyIdle != nil && !*w.FullyIdle {
 		// Signal to Waypoint that background tasks are still running so the
 		// session is not treated as idle/finished prematurely.
 		ev.BackgroundTasks = json.RawMessage(`[{"type":"background","status":"running","description":"background task"}]`)
 	}
 	return ev, nil
+}
+
+// EventForKind: the event each installed route carries, for payloads that
+// leave hookEventName out (Antigravity's documented SessionStart input has
+// none). Every route in antigravityWaypointEntry is one event.
+func (antigravityAdapter) EventForKind(kind string) string {
+	switch kind {
+	case KindEvent:
+		return EventSessionStart
+	case KindPreInvocation:
+		return EventPreInvocation
+	case KindPreTool:
+		return EventPreToolUse
+	case KindPostTool:
+		return EventPostToolUse
+	case KindStop:
+		return EventStop
+	}
+	return ""
 }
 
 func (antigravityAdapter) Encode(r Reply) []byte {
