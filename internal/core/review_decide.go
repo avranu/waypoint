@@ -380,7 +380,7 @@ func decideEnded(in roundIn) roundOut {
 	case in.Newer:
 		return left("a newer round carries the task")
 	case in.Taken:
-		return left("another session holds the task")
+		return left(takenWhy)
 	case in.ShipSpent:
 		return roundOut{Do: doEnd, To: RoundFailed, Why: "Waypoint gave up opening its pull request"}
 	case in.SinceEnd > strandedShipWindow:
@@ -415,10 +415,8 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	in.SinceStart = time.Duration(max(now-started, 0)) * time.Millisecond
 	in.SinceChange = time.Duration(max(now-nonzero(r.ended.Int64, started), 0)) * time.Millisecond
 	in.Read = r.readState
-	if r.runID.Valid {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agent_runs WHERE id = ? AND ended_at IS NULL)`, r.runID.Int64).Scan(&in.RunOpen); err != nil {
-			return in, err
-		}
+	if in.RunOpen, err = roundRunOpen(ctx, s.db.R, id); err != nil {
+		return in, err
 	}
 	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0)`, id).Scan(&in.Superseded); err != nil {
 		return in, err
@@ -560,23 +558,163 @@ func (s *Service) reviewFacts(ctx context.Context, id int64, in *roundIn) error 
 	return nil
 }
 
-// endedFacts reads what leaves a round alone once its run has ended
-// (roundIn: Resolved ... SinceEnd).
+// sameHolder is true of a run, aliased as given, of round w's holder: the
+// round's own run, or a run on its task of the round's session. Where the run
+// or the round has no session to compare, it is a run of the agent the
+// round's run was, opened by the same token's user (the claim path opens a
+// run with no session for a caller that names none, and a sessionless caller
+// names its agent unchecked, so the name alone says nothing of who holds it).
+func sameHolder(o string) string {
+	return `(` + o + `.id IS w.run_id OR (` + o + `.issue_id = w.issue_id AND (
+		(w.session_id IS NOT NULL AND ` + o + `.session_id IS w.session_id)
+		OR ((w.session_id IS NULL OR ` + o + `.session_id IS NULL) AND EXISTS (SELECT 1 FROM agent_runs ra WHERE ra.id = w.run_id
+			AND ra.agent IS ` + o + `.agent AND ra.user_id IS NOT NULL AND ra.user_id IS ` + o + `.user_id)))))`
+}
+
+// holdsTask is true of a run, aliased as given, that holds its task: open,
+// or paused (its session idle, waiting for its person) as its agent's latest
+// run there while that agent still has the task's claim. holdingRun reads a
+// paused run as holding the task too; expireRuns clears the claim when it
+// lapses, and then the paused run holds nothing.
+func holdsTask(o string) string {
+	return `(` + o + `.ended_at IS NULL OR (` + o + `.outcome = 'paused'
+		AND ` + o + `.id = (SELECT max(pl.id) FROM agent_runs pl WHERE pl.issue_id = ` + o + `.issue_id AND pl.agent = ` + o + `.agent)
+		AND EXISTS (SELECT 1 FROM issues pc WHERE pc.id = ` + o + `.issue_id AND pc.claimed_by = ` + o + `.agent)))`
+}
+
+// newestHolding is true of a run, aliased as given, that no later run
+// holding round w's task (holdsTask) follows: whoever took the task last
+// holds it.
+func newestHolding(o string) string {
+	return `NOT EXISTS (SELECT 1 FROM agent_runs nx WHERE nx.issue_id = w.issue_id AND nx.id > ` + o + `.id AND ` + holdsTask("nx") + `)`
+}
+
+// carriesRound is true of a run, aliased as given, that carries round w: one
+// of its holder's (sameHolder) that holds the task (holdsTask: open, or
+// paused while its agent has the claim), with no other holder's run holding
+// the task since. A session that took the task again after its claim expired
+// carries the round in its new run (WP-1828), and a session paused on its
+// task carries it until its claim lapses; another session that took the task
+// after it holds the task, and the round waits on that one (takenRun).
+// Holding is read by holdsTask here as in takenRun, so a round is never both
+// carried and Taken, nor neither while one of its runs holds the task.
+func carriesRound(o string) string {
+	return holdsTask(o) + ` AND ` + sameHolder(o) + ` AND NOT EXISTS (SELECT 1 FROM agent_runs tk
+		WHERE tk.issue_id = w.issue_id AND tk.id > ` + o + `.id AND ` + holdsTask("tk") + ` AND NOT ` + sameHolder("tk") + `)`
+}
+
+// roundRunOpen: a run carries the round (carriesRound: open, or paused with
+// its agent's claim): the round waits on its marks and ships by the
+// session's ship, and is not released behind a session still holding it. The round keeps its own run_id:
+// a later run carries it rather than the round moving onto the new run.
+func roundRunOpen(ctx context.Context, q queryer, round int64) (open bool, err error) {
+	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN agent_runs o ON `+carriesRound("o")+`
+		WHERE w.id = ? AND w.run_id IS NOT NULL)`, round).Scan(&open)
+	return open, err
+}
+
+// takenRun is the run o that makes round w Taken: the newest run holding
+// its task (holdsTask: open, or another session's paused one whose agent
+// still has the claim), when it isn't the round's holder's (sameHolder).
+var takenRun = `o.issue_id = w.issue_id AND ` + holdsTask("o") + ` AND NOT ` + sameHolder("o") + ` AND ` + newestHolding("o")
+
+// movedOnAt is when round w's session first started a run on another task
+// after the run that carries the round (its newest open one, else the
+// round's own); 0 if it hasn't. endedFacts, shipSettledRounds and
+// reviveHeldRounds all read a session's move through it.
+var movedOnAt = `coalesce((SELECT min(mv.started_at) FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.issue_id != w.issue_id
+	AND mv.id > coalesce((SELECT max(h.id) FROM agent_runs h WHERE h.issue_id = w.issue_id AND ` + carriesRound("h") + `), w.run_id)), 0)`
+
+// heldRunEnd is when the last of round w's holder's later runs on its task
+// ended (sameHolder): a session that took the task again and let that claim
+// lapse too. The round's window counts from there, not from its first run's
+// end (shipSettledRounds filters by the same time).
+var heldRunEnd = `coalesce((SELECT max(o.ended_at) FROM agent_runs o WHERE o.issue_id = w.issue_id AND o.id > w.run_id AND ` + sameHolder("o") + `), 0)`
+
+// takenWhy is decideEnded's reason for a Taken round.
+const takenWhy = "another session holds the task"
+
+// noteTaken records on round id that Waypoint left it because another holder
+// has its task (takenRun): the holder's run and when, in its before_pr, and a
+// log line. It writes once per holder, so the sweep reading the round again
+// doesn't repeat it. Every place that leaves a round Taken calls it
+// (advanceRound, shipSettledRounds, shipNewsNow), so none leaves it unrecorded.
+func (s *Service) noteTaken(ctx context.Context, id int64) {
+	ctx = context.WithoutCancel(ctx)
+	var run int64
+	var sess sql.NullInt64
+	var agent, key string
+	var noted bool
+	err := s.db.R.QueryRowContext(ctx, `SELECT o.id, o.session_id, o.agent, p.key || '-' || i.number,
+			w.before_pr = '' OR coalesce(json_extract(w.before_pr, '$.taken_by'), 0) = o.id
+		FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+		JOIN agent_runs o ON `+takenRun+` WHERE w.id = ? ORDER BY o.id DESC LIMIT 1`, id).Scan(&run, &sess, &agent, &key, &noted)
+	if err != nil {
+		if !errors.Is(err, sql.ErrNoRows) { // no row: the holder left since the decision
+			s.log.WarnContext(ctx, "review round: read who holds its task", "round", id, "err", err)
+		}
+		return
+	}
+	if noted { // a ship's answer polls this: no write once the holder is on record
+		return
+	}
+	n, err := s.writeRows(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.taken_by', ?, '$.taken_at', ?)
+		WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.taken_by'), 0) != ?`, run, s.nowMS(), id, run)
+	if err != nil {
+		s.log.WarnContext(ctx, "review round: record that another session holds its task", "round", id, "task", key, "run", run, "err", err)
+		return
+	}
+	if n > 0 {
+		s.log.InfoContext(ctx, "review round left: "+takenWhy, "round", id, "task", key, "run", run, "session", sess.Int64, "agent", agent)
+	}
+}
+
+// takenText is what a ship is told of a Taken round: who holds the task, and
+// what the caller can do about it.
+func (s *Service) takenText(ctx context.Context, r *roundRow) string {
+	var cwd, machine, agent, key string
+	var seen int64
+	var sess sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT o.session_id, o.agent, coalesce(x.cwd, ''), coalesce(x.machine, ''), coalesce(x.last_seen_at, 0), p.key || '-' || i.number
+		FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+		JOIN agent_runs o ON `+takenRun+` LEFT JOIN agent_sessions x ON x.id = o.session_id
+		WHERE w.id = ? ORDER BY o.id DESC LIMIT 1`, r.id).Scan(&sess, &agent, &cwd, &machine, &seen, &key)
+	var who, whose string
+	switch {
+	case err != nil:
+		// The holder left between the decision and this read: the next ask says what Waypoint does.
+		return fmt.Sprintf("Waypoint's review round for this task is over (%s): %s.", r.state, takenWhy)
+	case !sess.Valid:
+		who, whose = "a run of "+agent+" with no session holds it", "That run's own"
+	default:
+		who, whose = sessionHoldsText("another session", cwd, machine, seen, s.nowMS()), "That session's own"
+	}
+	return fmt.Sprintf("Waypoint's review round for this task is over (%s): %s, so Waypoint opens no pull request for this round. %s `wp ship %s` ships the task. To ship it from this session instead, run `wp ship %s --review`: it starts a new review round.",
+		r.state, who, whose, key, key)
+}
+
+// endedFacts reads what decides a round with no end of its own once its run
+// has ended (roundIn: Resolved ... SinceEnd), and whether its session moved
+// on to another task. roundInOf reads it for every round before a pull
+// request, whether its run is open or not.
 func (s *Service) endedFacts(ctx context.Context, r *roundRow, in *roundIn) error {
 	now := s.nowMS()
-	var updated, runEnd, sessEnd, moved int64
+	var updated, runEnd, sessEnd, moved, heldEnd int64
 	err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, coalesce((SELECT ended_at FROM agent_runs WHERE id = w.run_id), 0),
 			coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
-			coalesce((SELECT min(o.started_at) FROM agent_runs o WHERE o.session_id = w.session_id AND o.id > w.run_id AND o.issue_id != w.issue_id), 0),
+			`+movedOnAt+`,
+			`+heldRunEnd+`,
 			i.resolved_at IS NOT NULL,
 			EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'),
 			w.id != (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id),
-			EXISTS (SELECT 1 FROM agent_runs o WHERE o.issue_id = w.issue_id AND o.id != coalesce(w.run_id, 0) AND o.ended_at IS NULL)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
+			EXISTS (SELECT 1 FROM agent_runs o WHERE `+takenRun+`)
+		FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
 	if err != nil {
 		return err
 	}
-	in.SinceEnd = time.Duration(max(now-max(updated, runEnd, sessEnd, moved), 0)) * time.Millisecond
+	in.SinceEnd = time.Duration(max(now-max(updated, runEnd, sessEnd, moved, heldEnd), 0)) * time.Millisecond
+	// A ship that has been failing counts its window from its first try:
+	// the end of the run says nothing of how long Waypoint has kept at it.
 	if bp := roundBeforePR(ctx, s.db.R, r.id); bp != nil && bp.ShipFirst != 0 && bp.ShipStop == "" {
 		in.SinceEnd = time.Duration(max(now-bp.ShipFirst, 0)) * time.Millisecond
 		in.ShipSpent = in.SinceEnd >= shipGiveUp
@@ -620,6 +758,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return roundOut{}, err
 	}
 	out := decideRound(in)
+	if out.Do == doNothing && out.Settled == takenWhy {
+		s.noteTaken(ctx, id)
+	}
 	r, _ := roundByID(ctx, s.db.R, id)
 	if !in.Unshipped && out.Do != doEnd {
 		return roundOut{Do: doNothing}, nil
