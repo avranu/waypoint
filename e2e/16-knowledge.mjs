@@ -45,6 +45,15 @@ async function run(width, scheme) {
   const shot = (name) =>
     page.screenshot({ path: `${out}/${name}-${width}-${scheme}.png` });
   const settle = () => page.waitForTimeout(400);
+  // The live update of a delete can arrive before its answer, while the page
+  // still shows what is gone; hold the answer so that order happens every run.
+  const lateDeleteAnswer = (url) =>
+    page.route(url, async (route) => {
+      if (route.request().method() !== "DELETE") return route.continue();
+      const response = await route.fetch();
+      await new Promise((r) => setTimeout(r, 600));
+      await route.fulfill({ response });
+    });
 
   await page.goto(base + "/login");
   await page.getByLabel("Username or email").fill("robin");
@@ -290,6 +299,7 @@ async function run(width, scheme) {
   );
   await page.getByRole("button", { name: "Term actions" }).click();
   await page.getByRole("menuitem", { name: "Delete…" }).click();
+  await lateDeleteAnswer(`**/api/v1/glossary/${e.id}`);
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await page.waitForURL(new RegExp(`/p/${repo}/glossary$`));
   ok(
@@ -336,6 +346,7 @@ async function run(width, scheme) {
   await page.getByRole("button", { name: "Note actions" }).click();
   await page.getByRole("menuitem", { name: "Delete…" }).click();
   await page.getByText("Retiring keeps the record").waitFor();
+  await lateDeleteAnswer(`**/api/v1/design/${proposed.id}`);
   await page.getByRole("button", { name: "Delete", exact: true }).click();
   await page.waitForURL(new RegExp(`/p/${repo}/design$`));
   ok(

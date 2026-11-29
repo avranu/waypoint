@@ -19,6 +19,12 @@ export function startLive(qc: QueryClient): () => void {
   }
 
   const flush = () => {
+    // A delete's own event can arrive before the page has left what it
+    // deleted; refetching then asks for it and gets 404. Wait the delete out.
+    if (qc.isMutating({ mutationKey: ['delete'] })) {
+      timer = window.setTimeout(flush, 120)
+      return
+    }
     timer = undefined
     const keys = pending
     pending = new Set()
