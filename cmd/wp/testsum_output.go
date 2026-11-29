@@ -2,7 +2,6 @@ package main
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -35,11 +34,10 @@ func testOutDir() (string, error) {
 	return filepath.Join(d, "waypoint", "testout"), nil
 }
 
-// saveTestOutput writes what the command printed (a go -json stream as the
-// text go test prints) to a new 0600 file and returns its path and line
-// count. The output is kept as the command wrote it: nothing in testsum
-// redacts output, so the file holds what the terminal would have shown. ok
-// is false when it can't be written.
+// saveTestOutput writes what the command printed (a go -json stream decoded
+// via plainOutput and redacted via redactKept so secrets are never written
+// unredacted to disk) to a new 0600 file and returns its path and line count.
+// ok is false when it can't be written.
 func saveTestOutput(data []byte) (path string, lines int, ok bool) {
 	dir, err := testOutDir()
 	if err != nil || os.MkdirAll(dir, 0o700) != nil {
@@ -49,7 +47,7 @@ func saveTestOutput(data []byte) (path string, lines int, ok bool) {
 	if err != nil {
 		return "", 0, false
 	}
-	text := plainTestOutput(data)
+	text := []byte(redactKept(string(plainOutput(data))))
 	_, werr := f.Write(text)
 	if cerr := f.Close(); werr != nil || cerr != nil {
 		_ = os.Remove(f.Name())
@@ -86,32 +84,21 @@ func pruneTestOutput(dir string, now time.Time) {
 	}
 }
 
-// plainTestOutput turns a go test -json stream back into the text go test
-// prints; anything else is returned as it is.
-func plainTestOutput(data []byte) []byte {
-	if detectTestFormat(data) != "go" || !bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) {
-		return data
-	}
-	var out bytes.Buffer
-	for _, l := range bytes.Split(data, []byte("\n")) {
-		var ev goEvent
-		if len(l) > 0 && l[0] == '{' && json.Unmarshal(l, &ev) == nil {
-			out.WriteString(ev.Output)
-		} else if len(l) > 0 {
-			out.Write(l)
-			out.WriteByte('\n')
-		}
-	}
-	return out.Bytes()
-}
-
 // renderSaving is render, and when it cuts lines it keeps data in a file and
 // names it in the cut line.
 func (r *testResult) renderSaving(data []byte) string {
-	return r.renderCut(func() string {
+	out, _ := r.renderSavingFlag(data)
+	return out
+}
+
+func (r *testResult) renderSavingFlag(data []byte) (string, bool) {
+	saved := false
+	out := r.renderCut(func() string {
 		if p, n, ok := saveTestOutput(data); ok {
+			saved = true
 			return fmt.Sprintf("Full output: %s (%d lines)", p, n)
 		}
 		return ""
 	})
+	return out, saved
 }

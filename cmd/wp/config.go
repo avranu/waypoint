@@ -420,17 +420,66 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 		return err
 	}
 	defer unlock()
+	path := filepath.Join(c.dir, "state.json")
 	var s State
-	if err := readJSON(filepath.Join(c.dir, "state.json"), &s); err != nil {
+	if err := readJSON(path, &s); err != nil && !errors.Is(err, os.ErrNotExist) {
 		if mustRead {
 			return err
+		}
+		var syn *json.SyntaxError
+		var typ *json.UnmarshalTypeError
+		if !errors.As(err, &syn) && !errors.As(err, &typ) {
+			return err
+		}
+		if berr := setBadStateAside(path); berr != nil {
+			return berr
 		}
 		s = State{}
 	}
 	change(&s)
 	s.pruneGoneClaims()
 	c.state = s
-	return writeJSON(filepath.Join(c.dir, "state.json"), s)
+	return writeJSON(path, s)
+}
+
+// setBadStateAside saves a corrupt state.json as state.json.bad before a fresh
+// state replaces it, so outbox records, sessions and claims aren't silently
+// lost (WP-2023). An earlier state.json.bad is never replaced: the later copy
+// keeps a name of its own, state.json.bad.*.
+func setBadStateAside(path string) error {
+	b, err := os.ReadFile(path) // #nosec G304 -- our own state file
+	if err != nil {
+		return err
+	}
+	dir := filepath.Dir(path)
+	tmp, err := os.CreateTemp(dir, "state.json.bad.*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	if _, err := tmp.Write(b); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return err
+	}
+	bad := filepath.Join(dir, "state.json.bad")
+	if _, err := os.Lstat(bad); !errors.Is(err, os.ErrNotExist) { // #nosec G703 -- backup beside our own state.json
+		return nil
+	}
+	if err := os.Rename(tmpName, bad); err != nil { // #nosec G703 -- backup beside our own state.json
+		_ = os.Remove(tmpName)
+		return err
+	}
+	return nil
 }
 
 // lockFile takes an exclusive lock by creating path (works on every OS).

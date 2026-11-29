@@ -700,13 +700,13 @@ func (s *Service) warmSessionStart(ctx context.Context, t *tx, x *AgentSession, 
 		return false, err
 	}
 	if ev.Source == "compact" && state == warmReview {
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET context_tokens = 0, warm_at = ? WHERE id = ?`, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET context_tokens = 0, warm_at = ?, stopped_at = coalesce(stopped_at, ?) WHERE id = ?`, at, at, x.ID); err != nil {
 			return true, err
 		}
 		return true, s.sessionTimeline(ctx, t, x.ID, at, "autopilot", "", 0, "", "", "Compacted it before the adversarial review", x.projectID, map[string]any{"decision": warmReview})
 	}
 	if ev.Source == "compact" && (state == warmCompacting || state == warmCompacted) {
-		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET warm_state = ?, warm_at = ?, context_tokens = 0 WHERE id = ?`, warmCompacted, at, x.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE agent_sessions SET warm_state = ?, warm_at = ?, stopped_at = coalesce(stopped_at, ?), context_tokens = 0 WHERE id = ?`, warmCompacted, at, at, x.ID); err != nil {
 			return true, err
 		}
 		return true, s.sessionTimeline(ctx, t, x.ID, at, "cache", "", 0, "", "", "Compacted it; its prompt cache now cools", x.projectID, map[string]any{"decision": warmCompacted})

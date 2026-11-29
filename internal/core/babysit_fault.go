@@ -81,7 +81,12 @@ func (s *Service) uncountFaultedRound(ctx context.Context, b *Babysit, jobID int
 		return false
 	}
 	var tries int
-	_ = s.db.R.QueryRowContext(ctx, `SELECT fault_tries FROM babysits WHERE id = ?`, b.ID).Scan(&tries)
+	if err := s.db.R.QueryRowContext(ctx, `SELECT fault_tries FROM babysits WHERE id = ?`, b.ID).Scan(&tries); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read babysit fault count", "babysit", b.ID, "err", err)
+		}
+		return false
+	}
 	limit := faultsUncounted
 	if kind == roundFaultLost {
 		limit = faultsToTell
