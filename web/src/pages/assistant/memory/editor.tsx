@@ -8,7 +8,7 @@ import { MarkdownField } from '@/components/editor/MarkdownField'
 
 // Hermes splits a memory file at a line holding only §; the editor would fold
 // that line into the item or quote above it.
-const keepsEntries = (md: string) => !/^§$/m.test(md)
+const keepsEntries = (md: string) => !/^§\r?$/m.test(md)
 
 /**
  * Formatted text (or its markdown source) for a memory file, persona or

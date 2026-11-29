@@ -7,7 +7,7 @@ import { schemaExtensions } from './schema'
 /** A link reference or footnote definition, which renders as nothing and so would be dropped unseen. */
 function hasDefinitions(md: string): boolean {
   let fence = ''
-  for (const line of md.split('\n')) {
+  for (const line of md.split(/\r?\n/)) {
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (f) {
       if (!fence) {
