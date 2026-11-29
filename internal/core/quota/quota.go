@@ -30,8 +30,12 @@ const (
 	// level between them, to count as a reset when no session saw its own
 	// reading fall.
 	resetHold = 15 * time.Minute
-	// holdGap: lower readings this far apart don't go on from one another.
+	// holdGap: lower readings this far apart don't go on from one another,
+	// unless they keep rising: see risesToReset.
 	holdGap = time.Hour
+	// risesToReset: lower readings that rose this many times running, however
+	// far apart, show a reset where the quota was read only now and then.
+	risesToReset = 2
 	// leap: points a reading must be above what is known to be used since a
 	// reset to read as one from before it.
 	leap = 2 * resetDrop
@@ -201,14 +205,14 @@ func (b *builder) add(r Reading) {
 	b.heard[r.Session] = report{r.Pct, since, b.resets}
 	level := l.Last().Pct
 	if r.Pct <= level-resetDrop {
-		if n := len(b.pending); n > 0 && r.At-b.pending[n-1].At > holdGap.Milliseconds() {
+		if n := len(b.pending); n > 0 && r.At-b.pending[n-1].At > holdGap.Milliseconds() && r.Pct <= b.pending[n-1].Pct {
 			b.pending = nil
 		}
 		switch {
 		case known && prev.pct-r.Pct >= resetDrop:
 			b.zero(r)
 		case repeat && since <= b.roseAt: // heard before the level got there
-		case len(b.pending) > 0 && r.At-b.pending[0].At >= resetHold.Milliseconds():
+		case b.confirms(r):
 			b.zero(r)
 		default:
 			b.pending = append(b.pending, r)
@@ -223,6 +227,21 @@ func (b *builder) add(r Reading) {
 	b.pending = nil
 	b.highAt = r.At
 	b.push(r.At, r.Pct)
+}
+
+// confirms says whether r and the lower readings pending show a reset: they
+// went on, none more than holdGap after the one before, for resetHold, or
+// sparse ones rose risesToReset times running, which a stale reading
+// repeated does not.
+func (b *builder) confirms(r Reading) bool {
+	since := append(b.pending[:len(b.pending):len(b.pending)], r)
+	held, rising := true, true
+	for i := 1; i < len(since); i++ {
+		held = held && since[i].At-since[i-1].At <= holdGap.Milliseconds()
+		rising = rising && since[i].Pct > since[i-1].Pct
+	}
+	return len(since) > 1 && held && r.At-since[0].At >= resetHold.Milliseconds() ||
+		len(since) > risesToReset && rising
 }
 
 func (b *builder) push(at int64, pct float64) {

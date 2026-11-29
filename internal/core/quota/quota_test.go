@@ -63,6 +63,10 @@ func TestQuotaLineResets(t *testing.T) {
 			70.0, 97.0, "a", 72.0, 4.0, "a", 72.8, 4.0, "a", 73.2, 30.0, "c",
 		}, 30, 127, 1},
 		{"two low readings hours apart", []any{70.0, 90.0, "a", 71.0, 20.0, "b", 77.0, 30.0, "c"}, 90, 90, 0},
+		{"low readings hours apart that keep rising", []any{
+			70.0, 90.0, "", 71.0, 20.0, "", 77.0, 30.0, "", 83.0, 38.0, "", 89.0, 45.0, "",
+		}, 45, 135, 1},
+		{"a low reading repeated hours apart", []any{70.0, 90.0, "a", 71.0, 20.0, "b", 77.0, 20.0, "c", 83.0, 20.0, "d"}, 90, 90, 0},
 		{"two resets", []any{20.0, 50.0, "a", 21.0, 2.0, "a", 60.0, 40.0, "a", 61.0, 1.0, "a"}, 1, 91, 2},
 	} {
 		lines := LinesFrom(quotaAt(reset, tc.readings...), Week)
