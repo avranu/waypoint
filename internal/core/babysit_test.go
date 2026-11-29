@@ -1026,3 +1026,62 @@ func TestBabysitLateCommentRound(t *testing.T) {
 		t.Fatalf("after round 3 left it: %+v", b)
 	}
 }
+
+// Agents — including runner-job agents with project edit access — can start a
+// babysit that isn't running, and calling StartBabysit on a stalled, resting,
+// parked or rate-limited babysit resumes it.
+func TestBabysitResumeStalledAndRunnerJob(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	pr := be.open()
+
+	// A runner-job agent scoped to the project can start a babysit that isn't running.
+	jobAgent := &Actor{
+		User:        be.admin.User,
+		Agent:       "openai/codex",
+		RunnerJob:   42,
+		Scope:       map[int64]int{be.p.ID: RoleEditor},
+		Permissions: permissionSet(jobTokenPermissions),
+	}
+	b, err := be.s.StartBabysit(be.ctx, jobAgent, pr.ID, BabysitInput{Via: "cli"})
+	if err != nil || !b.Active {
+		t.Fatalf("runner job starting babysit: %+v %v", b, err)
+	}
+	be.s.Wait()
+
+	// Simulate a parked/resting babysit with a rate-limit backoff and failed merge note.
+	roundsJSON, _ := json.Marshal([]BabysitRound{{
+		N:         1,
+		SHA:       pr.HeadSHA,
+		Parked:    "CI kept flaking",
+		ParkSHA:   pr.HeadSHA,
+		RestUntil: be.s.now().Add(2 * time.Hour),
+	}})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, limited_until = ?, limited_tries = 2 WHERE id = ?`,
+		BabysitResting, restWait+"CI kept flaking", string(roundsJSON), be.s.now().Add(time.Hour).UnixMilli(), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_note = ? WHERE id = ?`, mergeFailedNote+"try again", pr.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Another agent calling StartBabysit resumes it cleanly.
+	other := agentActorFor(be.admin, "anthropic/claude-opus-5-5")
+	resumed, err := be.s.StartBabysit(be.ctx, other, pr.ID, BabysitInput{Via: "cli"})
+	if err != nil {
+		t.Fatalf("resume stalled babysit: %v", err)
+	}
+	if resumed.ID != b.ID || resumed.State != BabysitWatching {
+		t.Errorf("resumed = %+v, want id=%d state=watching", resumed, b.ID)
+	}
+	if r := lastRound(resumed); r == nil || !strings.Contains(r.Reply, "Resumed by") {
+		t.Errorf("parked round reply = %+v, want resume note", r)
+	}
+	if parkedOn(resumed, pr.HeadSHA) {
+		t.Error("babysit still parked on head after resume")
+	}
+	if cur := be.pr(7); cur.armedNote != "" {
+		t.Errorf("armed_note = %q, want cleared after resume", cur.armedNote)
+	}
+	be.s.Wait()
+}

@@ -485,6 +485,18 @@ func agentFamily(identity string) string {
 	return fam
 }
 
+// mayEditPRIn says whether the actor may adjust a pull request (reorder it,
+// disarm it, toggle ci-urgent, re-run failed checks, edit its title, body or
+// base) and returns the first project that has its repo and gives them editor
+// rights. Any editor — including any agent, regardless of who opened the pull
+// request — may; unapproved pull requests from outside stay hidden from agents.
+func (s *Service) mayEditPRIn(ctx context.Context, actor *Actor, pr *PullRequest) (int64, error) {
+	if actor == nil || actor.User == nil {
+		return 0, ErrUnauthorized
+	}
+	return s.prAuthority(ctx, actor, pr, RoleEditor)
+}
+
 // mayMerge says whether the actor may merge or arm a pull request: editors
 // of a project that has its repo, and agents only for pull requests they
 // wrote.
@@ -496,10 +508,7 @@ func (s *Service) mayMerge(ctx context.Context, actor *Actor, pr *PullRequest) e
 // mayMergeIn is mayMerge and also says which project lets the actor merge:
 // the first that has the repo and gives them editor rights (WP-999).
 func (s *Service) mayMergeIn(ctx context.Context, actor *Actor, pr *PullRequest) (int64, error) {
-	if actor == nil || actor.User == nil {
-		return 0, ErrUnauthorized
-	}
-	pid, err := s.prAuthority(ctx, actor, pr, RoleEditor)
+	pid, err := s.mayEditPRIn(ctx, actor, pr)
 	if err != nil {
 		return 0, err
 	}
@@ -592,8 +601,9 @@ func (s *Service) refuseDiagnoseMerge(ctx context.Context, pr *PullRequest) erro
 }
 
 // MergePR merges a pull request that is ready, or with WhenReady arms it to
-// merge when it becomes ready (at once if it already is). Agents may use it
-// on their own pull requests. Merges are audited.
+// merge when it becomes ready (at once if it already is). Any editor (agents
+// included) may arm a pull request to merge when ready; agents merge
+// immediately only the pull requests they wrote. Merges are audited.
 func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in MergeInput) (res *MergeResult, err error) {
 	if err := actor.Need(PermPullsMerge); err != nil {
 		return nil, err
@@ -602,7 +612,11 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mayMerge(ctx, actor, pr); err != nil {
+	if in.WhenReady {
+		if _, err := s.mayEditPRIn(ctx, actor, pr); err != nil {
+			return nil, err
+		}
+	} else if err := s.mayMerge(ctx, actor, pr); err != nil {
 		return nil, err
 	}
 	if !validMergeStyle(in.Style) {
@@ -681,21 +695,21 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	return &MergeResult{Merged: true, SHA: sha}, nil
 }
 
-// DisarmMerge takes merge-when-ready off a pull request.
+// DisarmMerge takes merge-when-ready off a pull request. Any editor of a
+// project that has its repo (including any agent) may disarm it.
 func (s *Service) DisarmMerge(ctx context.Context, actor *Actor, prID int64) error {
-	if err := actor.Need(PermPullsMerge); err != nil {
+	if !actor.Allows(PermPullsWrite) && !actor.Allows(PermPullsMerge) {
+		err := &PermissionError{Permission: PermPullsWrite}
+		s.RecordRefusal(ctx, actor, PermPullsWrite, "DELETE /api/v1/pulls/{id}/merge")
 		return err
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return err
 	}
-	if err := s.mayMerge(ctx, actor, pr); err != nil {
+	projectID, err := s.mayEditPRIn(ctx, actor, pr)
+	if err != nil {
 		return err
-	}
-	projectID, rerr := s.prAuthority(ctx, actor, pr, RoleViewer)
-	if readFault(rerr) && !missingOrDenied(rerr) {
-		s.log.WarnContext(ctx, "read the project of a pull request whose merge is taken off", "pr", pr.ID, "err", rerr)
 	}
 	defer forgeLocks.lock(fmt.Sprintf("merge:%d", pr.ID))()
 	return s.write(ctx, actor, func(t *tx) error {
@@ -722,6 +736,8 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 		agent := actor.AgentName()
 		if agent == "" && actor.Automation != nil {
 			agent = automationAgentPrefix + actor.Automation.Name
+		} else if agent == "" && actor.IsAgent() {
+			agent = "agent"
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = coalesce(armed_at, ?), armed_by = ?, armed_agent = ?, armed_style = ?, armed_note = '', arm_declined = 0 WHERE id = ?`,
 			s.nowMS(), nullUser(actor.User.ID), agent, style, pr.ID); err != nil {
@@ -861,7 +877,7 @@ func (s *Service) maybeAutoMerge(ctx context.Context, prID int64) {
 			agent = ""
 		}
 		actor = &Actor{User: u, Agent: agent}
-		if err := s.mayMerge(ctx, actor, pr); err != nil {
+		if _, err := s.mayEditPRIn(ctx, actor, pr); err != nil {
 			if !errors.Is(err, ErrForbidden) && !errors.Is(err, ErrUnauthorized) && !errors.Is(err, ErrNotFound) {
 				s.armedMergeUnread(ctx, pr, "read whether the person who armed a pull request may merge it", "whether "+u.DisplayName+" may merge it couldn't be read", err)
 				return

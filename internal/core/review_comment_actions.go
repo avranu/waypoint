@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -31,6 +32,59 @@ func (s *Service) ListReviewComments(ctx context.Context, actor *Actor, prID int
 		s.log.WarnContext(ctx, "read review comments", "pr", pr.ID, "err", err)
 	}
 	return s.reviewComments(ctx, s.db.R, pr.ID)
+}
+
+// CommentOnPullRequest posts a top-level conversation comment on a pull
+// request on the forge, as Waypoint's bot, and records it in the audit log.
+// Any editor of a project that has the pull request's repo (including any
+// agent) may comment.
+func (s *Service) CommentOnPullRequest(ctx context.Context, actor *Actor, prID int64, body string) (*ForgeComment, error) {
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return nil, err
+	}
+	body = strings.TrimSpace(body)
+	if body == "" {
+		return nil, invalid("say something (a comment)")
+	}
+	if len(body) > maxCommentLen {
+		return nil, invalid("comment is too long")
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return nil, err
+	}
+	projectID, err := s.mayEditPRIn(ctx, actor, pr)
+	if err != nil {
+		return nil, err
+	}
+	prc, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return nil, invalid("this forge client can't comment on pull requests")
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return nil, err
+	}
+	bot := botForge(f)
+	if bot.token == "" {
+		return nil, invalid("the forge has no API token; add one in Admin → Forges")
+	}
+	c, err := prc.PostPRComment(ctx, bot, pr.Repo, pr.Number, body)
+	if err != nil {
+		return nil, fmt.Errorf("comment on %s#%d: %w", pr.Repo, pr.Number, err)
+	}
+	if c == nil {
+		c = &ForgeComment{Body: body}
+	}
+	if err := s.write(ctx, actor, func(t *tx) error {
+		t.audit(AuditEntry{Action: "pr.comment", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(c.URL, pr.URL), Detail: excerpt(body, 200), About: pr.Agent})
+		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "commented", Data: map[string]any{"pr_id": pr.ID}})
+		return nil
+	}); err != nil {
+		s.log.WarnContext(ctx, "record a pull request comment", "pr", pr.ID, "err", err)
+	}
+	return c, nil
 }
 
 // ReplyToReviewComment answers a comment on the forge (in its thread where

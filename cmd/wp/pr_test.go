@@ -90,8 +90,39 @@ func TestCLIPullRequests(t *testing.T) {
 	if out, code := e.run("pr", "show", "abc"); code != 2 || !strings.Contains(out, "isn't a pull request number") {
 		t.Errorf("bad number: %d %s", code, out)
 	}
-	if out, code := e.run("pr", "merge", "3", "--when-ready"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
-		t.Errorf("an agent armed a person's pull request: %d %s", code, out)
+	// Immediate merge still requires matching the PR's author family.
+	if out, code := e.run("pr", "merge", "3"); code == 0 || !strings.Contains(out, "agents merge only the pull requests they wrote") {
+		t.Errorf("an agent immediately merged a person's pull request: %d %s", code, out)
+	}
+	// An agent can reorder, disarm, arm (--when-ready), link/unlink, and comment
+	// on pull requests it didn't author.
+	if out := e.wp("pr", "after", "4", "--pr", "3"); !strings.Contains(out, "robin/waypoint#3 merges after #4.") {
+		t.Errorf("pr after on another's PR:\n%s", out)
+	}
+	if out := e.wp("pr", "after", "4", "--pr", "3", "--off"); !strings.Contains(out, "robin/waypoint#3 no longer waits for #4.") {
+		t.Errorf("pr after --off on another's PR:\n%s", out)
+	}
+	if out := e.wp("pr", "merge", "3", "--disarm"); !strings.Contains(out, "no longer merges when ready") {
+		t.Errorf("disarm another's PR:\n%s", out)
+	}
+	if out := e.wp("pr", "merge", "3", "--when-ready"); !strings.Contains(out, "robin/waypoint#3 will merge when it is ready.") {
+		t.Errorf("arm another's PR:\n%s", out)
+	}
+	if out := e.wp("pr", "merge", "3", "--disarm"); !strings.Contains(out, "no longer merges when ready") {
+		t.Errorf("disarm #3 again:\n%s", out)
+	}
+	is, err := e.svc.CreateIssue(ctx, me, core.IssueInput{Project: p.Key, Title: "Track PR #3"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out := e.wp("pr", "link", "3", is.Key); !strings.Contains(out, "Linked robin/waypoint#3 to "+is.Key) {
+		t.Errorf("pr link on another's PR:\n%s", out)
+	}
+	if out := e.wp("pr", "unlink", "3", is.Key); !strings.Contains(out, "Unlinked robin/waypoint#3 from "+is.Key) {
+		t.Errorf("pr unlink on another's PR:\n%s", out)
+	}
+	if out, code := e.run("pr", "comment", "3", "-m", "Reordered behind #4"); code == 0 || !strings.Contains(out, "no API token") {
+		t.Errorf("pr comment reaches forge check without author refusal: %d %s", code, out)
 	}
 	out = e.wp("pr", "merge", "4", "--when-ready", "--style", "squash")
 	if !strings.Contains(out, "robin/waypoint#4 will merge when it is ready.") || !strings.Contains(out, "Waiting for:") {
@@ -108,8 +139,8 @@ func TestCLIPullRequests(t *testing.T) {
 		t.Errorf("disarm:\n%s", out)
 	}
 	out, code := e.run("pr", "merge", "3,", "4", "--when-ready")
-	if code != 1 || !strings.Contains(out, "agents merge only the pull requests they wrote") || !strings.Contains(out, "robin/waypoint#4 will merge when it is ready.") {
-		t.Errorf("arm two, one a person's: %d %s", code, out)
+	if code != 0 || !strings.Contains(out, "robin/waypoint#3 will merge when it is ready.") || !strings.Contains(out, "robin/waypoint#4 will merge when it is ready.") {
+		t.Errorf("arm two including a person's: %d %s", code, out)
 	}
 	if out, code := e.run("pr", "merge", "3", "4", "--title", "One"); code != 2 || !strings.Contains(out, "one merge commit's") {
 		t.Errorf("one title for two merges: %d %s", code, out)

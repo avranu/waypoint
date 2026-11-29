@@ -1057,7 +1057,7 @@ steers or clears one in effect.
     POST /pulls/{id}/check           read its threads and checks from the forge now, re-evaluate the gate;
                                      returns the detail (editors; what "@waypoint check" does)
     POST /pulls/{id}/rerun[?job=NAME] re-run the failed and cancelled jobs of the head's runs, without a push
-                                     (whoever may merge it; at most twice per head; job: only that failed job,
+                                     (editors, agents too; at most twice per head; job: only that failed job,
                                      Forgejo only; blank is refused) → {jobs[], runs, run_url, head, count, max,
                                      partial, unrecorded}
     GET /pulls/{id}/readiness        {ready, reasons[], only_waiting, checking}: open, not a draft, mergeable, every
@@ -1072,8 +1072,9 @@ steers or clears one in effect.
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
-                                     reasons[], sha}. Editors; agents only for pull requests they wrote. Audited
-    DELETE /pulls/{id}/merge         take merge-when-ready off
+                                     reasons[], sha}. Editors (agents too) may arm with when_ready; agents
+                                     merge immediately only pull requests they wrote. Audited
+    DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
                                      forge) has merged, or drop that (WP-912; wp pr after) → the detail, with
@@ -1110,8 +1111,10 @@ steers or clears one in effect.
     POST /pulls/{id}/babysit {model, via}
                                      start babysitting it (editors, agents too; wp ship does): Waypoint watches it until it merges
                                      and hands each round of failed checks, conflicts and review comments to a fresh Claude Code
-                                     session on the starter's runner (model default sonnet). Starting one that is going returns it
+                                     session on the starter's runner (model default sonnet). Starting one that is stalled, resting,
+                                     parked or rate-limited resumes it; starting one that is running returns it
     DELETE /pulls/{id}/babysit       stop it (and a round's job in progress); clears one that gave up
+    POST /pulls/{id}/comments {body} post a conversation comment on the pull request on the forge (editors, agents too)
     GET /pulls/{id}/todo             the work packet: {checks[] (failed, with excerpts), conflict, rebase, comments[] (not dealt
                                      with, each with code: ±4 lines at the head), text}. Reads the review comments from the forge
     POST /review-comments/ack {ids, verdict, note}

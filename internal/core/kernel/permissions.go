@@ -159,7 +159,7 @@ var PermissionGroups = []PermissionGroup{
 		{PermPullsRead, "See pull requests", "Pull requests, their checks, readiness and branches, and code audits and their findings.", RiskSafe},
 		{PermEnvironmentsRead, "See environments", "Environments and deployments.", RiskSafe},
 		{PermAutomationsRead, "See automations", "Automations, bots and their runs.", RiskSafe},
-		{PermPullsWrite, "Open pull requests", "Open pull requests, re-check them (which runs a review job on a runner), dismiss and reopen findings.", RiskDangerous},
+		{PermPullsWrite, "Open and adjust pull requests", "Open, edit and comment on pull requests, reorder merges, toggle ci-urgent, disarm merges, re-run failed CI jobs, re-check them (which runs a review job on a runner), dismiss and reopen findings.", RiskDangerous},
 		{PermAuditsRun, "Ask for audits", "Ask a model to audit a repository, branch or pull request from your runner's checkout (the one the gateway picks by default), mark its findings, and have Claude check and fix them.", RiskCareful},
 		{PermAIUse, "Use AI helpers", "Estimates, titles, sub-task suggestions and related issues, including the automatic ones on new issues; spends AI credit and may run a context script on your runner.", RiskCareful},
 		{PermPullsMerge, "Merge pull requests", "Arm and disarm merges.", RiskDangerous},
