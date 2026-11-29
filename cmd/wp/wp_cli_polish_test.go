@@ -22,8 +22,9 @@ func TestWP2011HelpVisibilityAndHiddenSubs(t *testing.T) {
 		t.Fatalf("wp help: %d %s", code, out.String())
 	}
 	help := out.String()
-	// Previously orphaned commands under "Agent work" must appear in wp help.
-	for _, want := range []string{"  server ", "  ai ", "  objective ", "  experiment "} {
+	// Previously orphaned commands under "Agent work" must appear in wp help
+	// (ai moved under wp report ai in WP-1971).
+	for _, want := range []string{"  server ", "  report ", "  objective ", "  experiment "} {
 		if !strings.Contains(help, want) {
 			t.Errorf("wp help missing %q", want)
 		}

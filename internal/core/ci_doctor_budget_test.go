@@ -37,6 +37,7 @@ func TestCIDoctorSlowForgePartial(t *testing.T) {
 	restoreDoctorBudgets(t)
 	ciDoctorBudgets.Snapshot = 300 * time.Millisecond
 	be := newBabysitEnvOn(t, "forgejo")
+	be.s.bg.Wait() // background work (the repo hook install) reads Forges
 	be.s.Forges = &slowRuns{actionsForge: &actionsForge{shipForge: be.sg}, delay: 5 * time.Second}
 
 	start := time.Now()
@@ -83,6 +84,7 @@ func TestCIDoctorStepOutOfTime(t *testing.T) {
 		t.Fatal(err)
 	}
 	be.setClock(be.clockNow().Add(time.Hour)) // past the board's cached reads
+	be.s.bg.Wait()                            // background work (the repo hook install) reads Forges
 	be.s.Forges = &runsForge{actionsForge: &actionsForge{shipForge: be.sg}, runs: []ActionRun{{
 		ID: 1, Index: 1, WorkflowID: "ci.yml", PrettyRef: "main", Event: "push", Status: "success",
 		CommitSHA: "abc1234", Created: be.clockNow().Add(-time.Hour),
@@ -155,6 +157,7 @@ func TestCIDoctorPoolsAndLayoutHaveBudgets(t *testing.T) {
 	ciDoctorBudgets.Pools = time.Nanosecond
 	ciDoctorBudgets.Layout = time.Nanosecond
 	be := newBabysitEnvOn(t, "forgejo")
+	be.s.bg.Wait() // background work (the repo hook install) reads Forges
 	be.s.Forges = &slowRuns{actionsForge: &actionsForge{shipForge: be.sg}, delay: 5 * time.Second}
 	d, err := be.s.CIDoctor(be.ctx, be.admin)
 	if err != nil {

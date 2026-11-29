@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -174,15 +175,22 @@ func (s *Service) auditedBefore(ctx context.Context, pr *PullRequest) (string, e
 	if err != nil {
 		return "", err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT ref FROM code_audits WHERE pr_id = ? AND purpose = '' AND status = ? AND target = 'pr' ORDER BY id DESC`, pr.ID, AuditDone)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT ref, attempts FROM code_audits WHERE pr_id = ? AND purpose = '' AND status = ? AND target = 'pr' AND paths = '[]' AND exclude = '[]' AND min_severity = '' AND focus = '[]' AND max_findings = 0 ORDER BY id DESC`, pr.ID, AuditDone)
 	if err != nil {
 		return "", err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var ref string
-		if err := rows.Scan(&ref); err != nil {
+		var ref, attemptsJSON string
+		if err := rows.Scan(&ref, &attemptsJSON); err != nil {
 			return "", err
+		}
+		var a CodeAudit
+		if attemptsJSON != "" {
+			_ = json.Unmarshal([]byte(attemptsJSON), &a.Attempts)
+		}
+		if a.readNothing() {
+			continue
 		}
 		if shaRE.MatchString(ref) && !slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
 			return ref, nil

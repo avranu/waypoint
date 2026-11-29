@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"slices"
 	"strings"
 )
 
@@ -227,10 +228,11 @@ func cmdFinish(c *cli, args []string) error {
 // codeToShip says whether the checkout here holds code for this finish to
 // ship: staged changes, commits no remote has, or a branch with commits of
 // its own beyond the base that has a pull request open, is named for the
-// task, has only commits whose subjects name the one open task being finished
-// (WP-665), or (with no task held) is simply the branch being worked on. Any
-// other branch with no pull request open is left alone: its work may have
-// merged already (squashed), or be another's. The error is a task whose
+// task, has only commits whose subjects name the tasks being finished, each
+// named by one and at least one of them open (WP-665), or (with no task held)
+// is simply the branch being worked on. Any other branch with no pull request
+// open is left alone: its work may have merged already (squashed), or be
+// another's. The error is a task whose
 // commits decide it but which can't be read: open, its commits would ship;
 // finished, they have landed. Either guess does harm (a pull request for
 // merged work, or a task finished with its commits left behind), so neither
@@ -266,38 +268,65 @@ func (c *cli) codeToShip(f prOpenFlags, keys []string) (bool, error) {
 			return true, nil
 		}
 	}
-	if len(keys) == 1 && commitsAllName(base, branch, keys[0]) {
-		closed, err := c.taskClosed(keys[0])
-		if err != nil {
-			return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", keys[0], err)
-		}
-		if !closed {
-			return true, nil
+	// Every key must be some commit's: the pull request is armed under all of
+	// them, and one with no commit here has nothing in it to ship.
+	matched, ok := commitsAllNameAny(base, branch, keys)
+	if ok && !slices.ContainsFunc(keys, func(k string) bool { return !slices.Contains(matched, k) }) {
+		for _, k := range matched {
+			closed, err := c.taskClosed(k)
+			if err != nil {
+				return false, fmt.Errorf("can't tell whether %s is finished, so nothing was shipped or finished (%w); run this again, or --no-ship finishes it without its commits", k, err)
+			}
+			if !closed {
+				return true, nil
+			}
 		}
 	}
 	return c.prOpenFrom(f, branch), nil
 }
 
 // commitsAllName says whether every commit this branch would ship, not one
-// it was stacked on, says in its subject that it is key's. The whole branch
-// goes in one pull request armed under key, so one matching commit among
-// others isn't enough, and a body or a merge's subject ("Merge branch
-// 'wp-200-fix'") only mentions a task.
+// it was stacked on, says in its subject that it is key's.
 func commitsAllName(base, branch, key string) bool {
+	_, ok := commitsAllNameAny(base, branch, []string{key})
+	return ok
+}
+
+// commitsAllNameAny says whether every commit this branch would ship, not one
+// it was stacked on, names at least one of keys in its subject, and returns
+// the subset of keys actually named by those commits. One matching commit among
+// unrelated ones isn't enough, and a body or merge subject only mentions a
+// task.
+func commitsAllNameAny(base, branch string, keys []string) ([]string, bool) {
+	if len(keys) == 0 {
+		return nil, false
+	}
 	args := []string{"log", "--no-merges", "--format=%s", base + "..HEAD"}
 	if not := stackedOn(base, branch); len(not) > 0 {
 		args = append(append(args, "--not"), not...)
 	}
 	out, err := localGit(args...)
 	if err != nil || strings.TrimSpace(out) == "" {
-		return false
+		return nil, false
 	}
+	seen := map[string]bool{}
+	var matched []string
 	for _, subject := range strings.Split(strings.TrimSpace(out), "\n") {
-		if !namesKey(subject, key) {
-			return false
+		commitMatched := false
+		for _, k := range keys {
+			if namesKey(subject, k) {
+				commitMatched = true
+				if !seen[k] {
+					seen[k] = true
+					matched = append(matched, k)
+				}
+			}
+		}
+		if !commitMatched {
+			return nil, false
 		}
 	}
-	return true
+	return matched, true
 }
 
 // commitsOverBranch says whether the commits here all name key while the

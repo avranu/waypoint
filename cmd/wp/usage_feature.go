@@ -22,22 +22,8 @@ when they disagree; unknown when part of it wasn't recorded (runs or sessions
 from before recording began, dev builds). Runs are those of the person and
 repo asked about. Only had and before are compared. Medians, with a Mann-Whitney p-value; fewer than five
 on a side is too few to say.`,
-	examples: []string{"wp usage feature WP-192", "wp usage feature v0.80.0 --window 14"},
+	examples: []string{"wp report feature WP-192", "wp report feature v0.80.0 --window 14"},
 	run:      cmdUsageFeature,
-}
-
-var usageTaskCmd = &command{
-	name: "task", args: "KEY [--user NAME]",
-	summary: "what one task used, and what its agents had",
-	about: `One task's tokens, cost, tool calls, edits, time and merged pull requests,
-each run's versions (server, wp, session start, kit, Claude Code, hooks), its
-experiment arms (admins), and the tools, skills and commands it used.`,
-	examples: []string{"wp usage task WP-192"},
-	run:      cmdUsageTask,
-}
-
-func init() {
-	usageCmd.subs = append(usageCmd.subs, usageFeatureCmd, usageTaskCmd)
 }
 
 type featureSide struct {

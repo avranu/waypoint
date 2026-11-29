@@ -24,6 +24,8 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"testing"
 	"time"
 	"unicode/utf8"
 
@@ -62,9 +64,9 @@ type Hooks struct {
 	// reaches no project.
 	JobScope func(ctx context.Context, jobID int64, u *kernel.User) (map[int64]int, error)
 	// BeforeDelete runs in the transaction that deletes an account, before the
-	// row goes: by is who deletes it. It is not called when no one (actor id
-	// 0) deletes. It is not an event because it must run before the account's
-	// memberships go with the row.
+	// row goes: by is who deletes it, 0 for the system actor, and an error
+	// refuses the delete. It is not an event because it must run before the
+	// account's memberships go with the row.
 	BeforeDelete func(ctx context.Context, t *kernel.Tx, userID, by int64) error
 }
 
@@ -228,18 +230,26 @@ func validatePassword(p string) error {
 }
 
 // The cost is the OWASP minimum for argon2id. argonTime and argonMemory are
-// variables only so the core tests can hash cheaply (main_test.go): they are
-// unexported and nothing outside a _test.go file assigns them (WP-1874).
+// atomics so tests can hash cheaply without data races (WP-1874).
+// SetPasswordCostForTesting panics if called outside a Go test binary.
 var (
-	argonTime   uint32 = 2
-	argonMemory uint32 = 19 * 1024
+	argonTime   atomic.Uint32
+	argonMemory atomic.Uint32
 )
 
+func init() {
+	argonTime.Store(2)
+	argonMemory.Store(19 * 1024)
+}
+
 // SetPasswordCostForTesting sets the argon2id time and memory parameters and
-// returns the previous values. Only tests call it (WP-1874).
+// returns the previous values. Only tests may call it (WP-1874).
 func SetPasswordCostForTesting(timeCost, memoryKB uint32) (prevTime, prevMemory uint32) {
-	prevTime, prevMemory = argonTime, argonMemory
-	argonTime, argonMemory = timeCost, memoryKB
+	if !testing.Testing() {
+		panic("users.SetPasswordCostForTesting called outside tests")
+	}
+	prevTime = argonTime.Swap(timeCost)
+	prevMemory = argonMemory.Swap(memoryKB)
 	return prevTime, prevMemory
 }
 
@@ -252,9 +262,10 @@ const (
 func HashPassword(pw string) string {
 	salt := make([]byte, 16)
 	rand.Read(salt)
-	key := argon2.IDKey([]byte(pw), salt, argonTime, argonMemory, argonThreads, argonKeyLen)
+	t, m := argonTime.Load(), argonMemory.Load()
+	key := argon2.IDKey([]byte(pw), salt, t, m, argonThreads, argonKeyLen)
 	b64 := base64.RawStdEncoding
-	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", argonMemory, argonTime, argonThreads, b64.EncodeToString(salt), b64.EncodeToString(key))
+	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", m, t, argonThreads, b64.EncodeToString(salt), b64.EncodeToString(key))
 }
 
 // CheckPassword verifies pw against a PHC string from HashPassword.
@@ -376,7 +387,7 @@ func (s *Store) SignedInFrom(ctx context.Context, userID int64, ip string) (bool
 func CanonicalIP(ip string) string {
 	ip = strings.TrimSpace(ip)
 	if a, err := netip.ParseAddr(ip); err == nil {
-		return a.Unmap().String()
+		return a.Unmap().WithZone("").String()
 	}
 	return ip
 }
@@ -1254,7 +1265,7 @@ func (s *Service) DeleteUser(ctx context.Context, actor *kernel.Actor, id int64)
 		return kernel.Invalid("you cannot delete yourself")
 	}
 	return s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		if actor.ID() != 0 && s.st.hooks.BeforeDelete != nil {
+		if s.st.hooks.BeforeDelete != nil {
 			if err := s.st.hooks.BeforeDelete(ctx, t, id, actor.ID()); err != nil {
 				return err
 			}

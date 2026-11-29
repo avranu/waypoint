@@ -593,7 +593,7 @@ func (l *jobLedger) jobsRunning() []JobStatus {
 func (l *jobLedger) lastTook(name string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if st := l.jobs[name]; st != nil && st.ended {
+	if st := l.jobs[name]; st != nil && !st.lastEnd.IsZero() {
 		return time.Duration(st.lastMS) * time.Millisecond
 	}
 	return 0
