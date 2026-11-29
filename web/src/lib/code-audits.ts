@@ -325,3 +325,22 @@ export function sinceText(spec?: string, at?: string): string {
   if (!d || Number.isNaN(d.getTime())) return spec ?? ''
   return `since ${d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' })}`
 }
+
+export interface AuditModelSettings {
+  allow_claude_sonnet: boolean
+  claude_sonnet_first: boolean
+  models?: string[]
+  effective: string[]
+  default: string[]
+  custom: boolean
+}
+
+export interface AuditModelSettingsInput {
+  allow_claude_sonnet?: boolean
+  claude_sonnet_first?: boolean
+  models?: string[]
+  reset?: boolean
+}
+
+export const saveAuditModelSettings = (input: AuditModelSettingsInput) =>
+  api.put<AuditModelSettings>('/admin/audit-models', input)

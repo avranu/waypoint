@@ -14,6 +14,8 @@ func (s *Server) codeAuditRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/audits", a(s.listAudits))
 	mux.HandleFunc("POST /api/v1/audits", a(s.requestAudit))
 	mux.HandleFunc("GET /api/v1/audits/defaults", a(s.auditDefaults))
+	mux.HandleFunc("GET /api/v1/admin/audit-models", a(s.getAuditModels))
+	mux.HandleFunc("PUT /api/v1/admin/audit-models", a(s.setAuditModels))
 	mux.HandleFunc("GET /api/v1/audits/nitpicks", a(s.openNitpicks))
 	mux.HandleFunc("POST /api/v1/audits/findings", a(s.markAuditFindings))
 	mux.HandleFunc("GET /api/v1/audits/{id}", a(s.getAudit))
@@ -49,6 +51,18 @@ func (s *Server) openNitpicks(w http.ResponseWriter, r *http.Request) (any, erro
 
 func (s *Server) auditDefaults(w http.ResponseWriter, r *http.Request) (any, error) {
 	return s.svc.AuditDefaults(r.Context()), nil
+}
+
+func (s *Server) getAuditModels(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.GetAuditModelSettings(r.Context(), actorFrom(r))
+}
+
+func (s *Server) setAuditModels(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in core.AuditModelSettingsInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SetAuditModelSettings(r.Context(), actorFrom(r), in)
 }
 
 func (s *Server) getAudit(w http.ResponseWriter, r *http.Request) (any, error) {

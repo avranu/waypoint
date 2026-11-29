@@ -265,9 +265,10 @@ func newSetupEnv(t *testing.T) *setupEnv {
 	_ = os.WriteFile(filepath.Join(proj, "s.jsonl"), []byte(`{"cwd":"`+app+`"}`+"\n"), 0o600)
 
 	swapHookExe(t, "/usr/local/bin/wp")
-	oldSvc, oldClaude, oldAnswers, oldRun, oldWait := serviceExe, claudeInstalled, openAnswers, sysRun, onlineWait
+	oldSvc, oldClaude, oldAgy, oldAnswers, oldRun, oldWait := serviceExe, claudeInstalled, antigravityInstalled, openAnswers, sysRun, onlineWait
 	serviceExe = func() (string, error) { return "/usr/local/bin/wp", nil }
 	claudeInstalled = func() bool { return true }
+	antigravityInstalled = func() bool { return false }
 	openAnswers = func() io.ReadCloser {
 		if s.noTTY {
 			return nil
@@ -284,7 +285,7 @@ func newSetupEnv(t *testing.T) *setupEnv {
 	}
 	onlineWait = 0
 	t.Cleanup(func() {
-		serviceExe, claudeInstalled, openAnswers, sysRun, onlineWait = oldSvc, oldClaude, oldAnswers, oldRun, oldWait
+		serviceExe, claudeInstalled, antigravityInstalled, openAnswers, sysRun, onlineWait = oldSvc, oldClaude, oldAgy, oldAnswers, oldRun, oldWait
 	})
 	return s
 }
@@ -603,5 +604,25 @@ func TestAgentCLISummary(t *testing.T) {
 	}
 	if got := strings.Join(agentCLISummary(nil), "\n"); !strings.Contains(got, "none found") || !strings.Contains(got, "cursor.com/install") {
 		t.Errorf("nothing found =\n%s", got)
+	}
+}
+
+func TestSetupGoesOnPastABadAntigravityHooksFile(t *testing.T) {
+	s := newSetupEnv(t)
+	antigravityInstalled = func() bool { return true }
+	agy := filepath.Join(s.home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(agy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agy, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.answers = "\n"
+	out := s.wp("setup")
+	if !strings.Contains(out, "Antigravity      skipped:") || !strings.Contains(out, "install the hooks in ~/.claude/settings.json") || !strings.Contains(out, "Done.") {
+		t.Errorf("setup output:\n%s", out)
+	}
+	if got, _ := os.ReadFile(agy); string(got) != "{not json" {
+		t.Errorf("agy's file changed: %s", got)
 	}
 }

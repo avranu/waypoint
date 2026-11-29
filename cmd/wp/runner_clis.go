@@ -4,11 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -23,9 +25,9 @@ type runnerCLI struct {
 }
 
 // cliBinaries maps the server's names for the CLIs to their programs.
-var cliBinaries = map[string]string{"claude": "claude", "codex": "codex", "opencode": "opencode", "cursor": "cursor-agent"}
+var cliBinaries = map[string]string{"claude": "claude", "codex": "codex", "opencode": "opencode", "cursor": "cursor-agent", "antigravity": "agy"}
 
-var cliOrder = []string{"claude", "codex", "opencode", "cursor"}
+var cliOrder = []string{"claude", "codex", "opencode", "cursor", "antigravity"}
 
 var (
 	ansiRE    = lazyre.New(`\x1b\[[0-9;?]*[A-Za-z]`)
@@ -180,10 +182,64 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 			} else {
 				c.Detail = "no saved credentials (free models only)"
 			}
+		case "antigravity":
+			c.SignedIn, c.Detail = antigravityStatus(ctx, path)
 		}
 		out = append(out, c)
 	}
 	return out
+}
+
+// agyModelIDRE is a model's id, the first column of a row of `agy models`
+// ("gemini-4-neon-high", "gemini-pro-orchestrator"): lowercase words joined
+// by - or .
+var agyModelIDRE = lazyre.New(`^[a-z][a-z0-9]*(?:[-.][a-z0-9]+)+$`)
+
+// agyModelRow says a line of `agy models` lists a model. After any bullet or
+// table glyph its first word is a model id, and either the id has a version
+// number in it or a display name follows ("gemini-pro-orchestrator\t
+// Orchestrator (Carbon)"): error words joined by dashes ("not-signed-in")
+// have neither.
+func agyModelRow(line string) bool {
+	line = strings.TrimLeftFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	words := strings.Fields(line)
+	if len(words) == 0 || !agyModelIDRE.MatchString(words[0]) {
+		return false
+	}
+	return strings.ContainsAny(words[0], "0123456789") || len(words) > 1 && unicode.IsUpper([]rune(words[1])[0])
+}
+
+// agySignedOutPhrases are what agy says when it has no sign-in; dashes and
+// underscores are read as spaces ("not-signed-in").
+var agySignedOutPhrases = []string{"not logged in", "not signed in", "please sign in", "sign in to", "not authenticated", "login required", "unauthenticated", "authentication required"}
+
+// antigravityStatus asks agy for its available models: exit 0 with model rows
+// proves the Google subscription is signed in; a non-zero exit or auth error
+// means signed out, and anything else is unknown.
+func antigravityStatus(ctx context.Context, path string) (*bool, string) {
+	o, code := cliProbe(ctx, path, "models")
+	if code == probeKilled {
+		return nil, probeUnfinished
+	}
+	low := strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(o))
+	if code != 0 || slices.ContainsFunc(agySignedOutPhrases, func(p string) bool { return strings.Contains(low, p) }) {
+		return boolp(false), cmpStr(statusLine(o), "Not signed in")
+	}
+	models := 0
+	for _, line := range strings.Split(o, "\n") {
+		line = strings.TrimSpace(line)
+		// Strip spinner fragments ("Fetching available models...") emitted before the table.
+		if idx := strings.LastIndex(line, "\r"); idx >= 0 {
+			line = strings.TrimSpace(line[idx+1:])
+		}
+		if agyModelRow(line) {
+			models++
+		}
+	}
+	if models > 0 {
+		return boolp(true), fmt.Sprintf("%d models available", models)
+	}
+	return nil, statusLine(o)
 }
 
 // cursorStatus asks cursor-agent whether it is signed in and, when it is,
