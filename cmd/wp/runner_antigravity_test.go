@@ -37,8 +37,21 @@ func TestAntigravityDriver(t *testing.T) {
 	if !slices.Contains(d.args, "--mode") || !slices.Contains(d.args, "plan") || !slices.Contains(d.args, "--sandbox") {
 		t.Errorf("read mode args: %v", d.args)
 	}
-	if !slices.Contains(d.args, "--print=-leading-dash prompt") {
-		t.Errorf("prompt not attached via --print=: %v", d.args)
+	// The prompt goes in on stdin, never in the arguments every user can read.
+	for _, a := range d.args {
+		if strings.Contains(a, "leading-dash") {
+			t.Errorf("prompt in the arguments: %v", d.args)
+		}
+	}
+	if !slices.Contains(d.args, "--input-format") {
+		t.Errorf("args missing --input-format: %v", d.args)
+	}
+	var msg struct {
+		Event   string `json:"event"`
+		Message struct{ Role, Content string }
+	}
+	if err := json.Unmarshal([]byte(d.stdin), &msg); err != nil || msg.Event != "user" || msg.Message.Role != "user" || msg.Message.Content != "-leading-dash prompt" || !strings.HasSuffix(d.stdin, "\n") {
+		t.Errorf("stdin = %q (%v)", d.stdin, err)
 	}
 	out := newLogSink()
 	lines := []string{
@@ -75,8 +88,8 @@ func TestAntigravityDriverErrorAndSizeLimit(t *testing.T) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := antigravityDriver(agentJob{CLI: "antigravity"}, strings.Repeat("a", 101<<10), work); err == nil {
-		t.Error("expected error for oversized prompt")
+	if d, err := antigravityDriver(agentJob{CLI: "antigravity"}, strings.Repeat("a", 101<<10), work); err != nil || len(d.stdin) < 101<<10 {
+		t.Errorf("a long prompt goes in on stdin: %v", err)
 	}
 	d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "edit_run"}, "hi", work)
 	if err != nil {

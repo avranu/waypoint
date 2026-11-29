@@ -777,11 +777,16 @@ type antigravityResult struct {
 	} `json:"usage"`
 }
 
+// antigravityDriver runs agy in print mode. The prompt goes in on stdin, as
+// one stream-json user message, not as --print's argument: a process's
+// arguments are readable by every user of the machine, and a job's prompt
+// carries issue and pull-request text.
 func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
-	if len(prompt) > 100<<10 {
-		return nil, errors.New("this prompt is too long for agy, which takes it as an argument (limit 100 KB)")
+	msg, err := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"role": "user", "content": prompt}})
+	if err != nil {
+		return nil, err
 	}
-	args := []string{"--output-format", "stream-json"}
+	args := []string{"--output-format", "stream-json", "--input-format", "stream-json"}
 	if in.Model != "" {
 		args = append(args, "--model", in.Model)
 	}
@@ -803,10 +808,9 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	default:
 		args = append(args, "--mode", "accept-edits")
 	}
-	args = append(args, "--print="+prompt)
 
 	var res *antigravityResult
-	d := &cliDriver{args: args, isStream: true, calls: &callClock{}, env: map[string]string{runnerJobEnv: "1"}}
+	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: map[string]string{runnerJobEnv: "1"}}
 	d.line = func(line []byte, out *logSink) {
 		var ev antigravityStreamEvent
 		if json.Unmarshal(line, &ev) != nil {
