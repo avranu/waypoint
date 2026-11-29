@@ -1085,6 +1085,33 @@ func TestGuardPaths(t *testing.T) {
 			t.Errorf("write into worktree of another repo in %s = %+v", d, h)
 		}
 	}
+	// A scratch directory inside a repository is that repository's (audit
+	// 2377.1); a repository made in it is still scratch.
+	dotfiles := filepath.Join(root, "dotfiles")
+	writeFile(t, filepath.Join(dotfiles, ".git", "config"), "")
+	for _, env := range []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR"} {
+		t.Setenv(env, filepath.Join(dotfiles, env))
+		d := filepath.Join(dotfiles, env)
+		if env == "CLAUDE_CONFIG_DIR" {
+			d = filepath.Join(d, "jobs", "624af4ff", "tmp")
+		}
+		x := filepath.Join(d, "x")
+		for _, cmd := range []string{"git -C " + x + " reset --hard", "echo x > " + filepath.Join(x, "a.go")} {
+			if h := g.bashHit(cmd); h == nil || h.rule != ruleRepo {
+				t.Errorf("%s, in a scratch dir inside a repository = %+v, want %q", cmd, h, ruleRepo)
+			}
+		}
+		if h := g.pathHit(filepath.Join(x, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("Write in a scratch dir inside a repository (%s) = %+v", env, h)
+		}
+		made := filepath.Join(d, "made")
+		writeFile(t, filepath.Join(made, ".git", "config"), "")
+		if h := g.bashHit("git -C " + made + " commit -m x"); h != nil {
+			t.Errorf("repository made in a scratch dir inside a repository (%s): %+v", env, h)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_CODE_TMPDIR", claudeTmp)
 	// Beside the session's own repository in a temp directory, another
 	// repository is foreign to both.
 	outer := &guard{site: g.site}

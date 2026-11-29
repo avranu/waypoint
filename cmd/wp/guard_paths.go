@@ -245,7 +245,9 @@ func scratchDir(p string) string {
 // command or the Write and Edit tools change it. That is a path in a scratch
 // directory (scratchDir) outside any repository, or in a repository made
 // there: one whose git directory is there too. A worktree there of a
-// repository kept elsewhere is still that repository's. When the scratch
+// repository kept elsewhere is still that repository's, and so is all of a
+// scratch directory that lies inside one (a repository at $HOME holds the
+// jobs' tmp directories). When the scratch
 // directory also holds the session's own repository (tests whose fixtures
 // live under t.TempDir()), a repository beside it is not scratch either.
 func (s guardSite) scratch(p string) bool {
@@ -254,7 +256,7 @@ func (s guardSite) scratch(p string) bool {
 		return false
 	}
 	r, ok := findRepo(p)
-	if !ok || !within(d, r.root) {
+	if !ok {
 		return true
 	}
 	return within(d, r.common) && (!s.has || !within(d, s.repo.root))
