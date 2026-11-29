@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -403,6 +404,14 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			}
 		}
 	}
+	// Naming both siblings, or one file twice, leaves two entries on one
+	// path; each would be parsed from the same state and counted again.
+	seen := map[string]bool{}
+	files = slices.DeleteFunc(files, func(f usageFile) bool {
+		dup := seen[f.Path]
+		seen[f.Path] = true
+		return dup
+	})
 	if !o.OnlyFiles {
 		files = append(files, outdatedTranscripts(root, &st, files)...)
 	}

@@ -492,8 +492,15 @@ func TestAntigravityReadJobNeedsTheGuard(t *testing.T) {
 		t.Errorf("read job: %v, env %v", err, d.env)
 	}
 	// The real check, before and after the hooks are installed.
-	hooks := filepath.Join(t.TempDir(), "hooks.json")
-	t.Setenv("WP_ANTIGRAVITY_HOOKS", hooks)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	hooks := filepath.Join(home, ".gemini", "config", "hooks.json")
+	// A file agy never reads can't stand in for the one it does.
+	other := filepath.Join(t.TempDir(), "hooks.json")
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", other)
+	if _, err := installAntigravityHooks(other, hookInstallOpts{exe: hookExe()}); err != nil {
+		t.Fatal(err)
+	}
 	if err := old(); err == nil {
 		t.Error("the guard check passed with no hooks installed")
 	}
@@ -502,5 +509,36 @@ func TestAntigravityReadJobNeedsTheGuard(t *testing.T) {
 	}
 	if err := old(); err != nil {
 		t.Errorf("installed hooks: %v", err)
+	}
+}
+
+func TestAntigravityBothSiblingsNamedCountOnce(t *testing.T) {
+	logs := filepath.Join(t.TempDir(), "brain", "c1", ".system_generated", "logs")
+	if err := os.MkdirAll(logs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	line := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:00Z","model":"gemini-4-neon-high","input_tokens":10,"output_tokens":2,"tool_calls":[{"name":"view_file","args":{}}]}` + "\n"
+	compact, full := filepath.Join(logs, "transcript.jsonl"), filepath.Join(logs, "transcript_full.jsonl")
+	for _, p := range []string{compact, full} {
+		if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// With nothing tracked yet, and with an earlier sync tracking either one.
+	for _, tracked := range []string{"", compact, full} {
+		c := &cli{dir: t.TempDir()}
+		if tracked != "" {
+			st := usageState{Files: map[string]*usageFileState{tracked: {}}}
+			if err := writeJSON(filepath.Join(c.dir, usageStateFile), st); err != nil {
+				t.Fatal(err)
+			}
+		}
+		res, err := usageSync(c, usageSyncOptions{DryRun: true, OnlyFiles: true, NoArchive: true, Dir: t.TempDir(), Files: []string{full, compact}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Files != 1 || res.Tokens.Input != 10 || res.ToolCalls != 1 {
+			t.Errorf("tracked %q: %d files, input %d, %d calls", tracked, res.Files, res.Tokens.Input, res.ToolCalls)
+		}
 	}
 }

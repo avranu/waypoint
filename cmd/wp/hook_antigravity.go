@@ -46,10 +46,9 @@ var antigravityInstalled = func() bool {
 	return false
 }
 
+// antigravityHooksPath is the hooks file agy enforces. Nothing points wp at
+// another one: a read job's guard check must read what agy reads.
 func antigravityHooksPath() (string, error) {
-	if p := os.Getenv("WP_ANTIGRAVITY_HOOKS"); p != "" {
-		return p, nil
-	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
