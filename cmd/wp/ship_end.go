@@ -455,10 +455,15 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	}
 	c.shipSession(in.SessionID, func(e *shipEnd) { e.Stopped = time.Now() })
 	c.keepSummary(end.Key, "")
+	// endBackgroundSession runs `claude stop`; another harness's session
+	// can't be ended that way.
+	isClaude := cmpStr(in.Harness, "claude") == "claude"
 	if over, spent := c.fanoutSessionOver(in.SessionID); over {
-		endBackgroundSession(in.SessionID)
+		if isClaude {
+			endBackgroundSession(in.SessionID)
+		}
 		fanoutEnded("budget", in.TranscriptPath, spent)
-	} else if res.End {
+	} else if res.End && isClaude {
 		endBackgroundSession(in.SessionID)
 	}
 	return promptStop(joinParts(end.Text, res.Note)), ""
