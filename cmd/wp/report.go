@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"flag"
 	"fmt"
 	"io"
@@ -261,8 +262,19 @@ func flagIs(arg, name string) bool {
 
 // takeFlag removes --name VALUE (or --name=VALUE) from args. With optional,
 // the value may be left out (a following word that starts with a dash, or
-// none, is not taken for it).
+// none, is not taken for it). Given twice it is refused, not last-wins: the
+// command it goes to would otherwise read the second without a word.
 func takeFlag(args []string, name string, optional bool) (rest []string, val string, found bool, err error) {
+	rest, val, found, err = takeFirstFlag(args, name, optional)
+	if err == nil && found {
+		if _, _, again, _ := takeFirstFlag(rest, name, true); again {
+			return args, "", true, fmt.Errorf("--%s is given twice; give one", name)
+		}
+	}
+	return rest, val, found, err
+}
+
+func takeFirstFlag(args []string, name string, optional bool) (rest []string, val string, found bool, err error) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--" {
@@ -500,17 +512,50 @@ func editDistance(a, b string) int {
 // acceptWindow lets a report that takes --since take --days N (as --since
 // Nd), and one that takes --days take --since Nd, so no one has to know
 // which a report was written with. A report's own default window stays.
+// Both at once, in either order, is refused: one window would silently
+// replace the other.
 func acceptWindow(fs *flag.FlagSet, w io.Writer) {
+	// given is the first of the two flags seen; the report's own flag is
+	// wrapped so the second is refused whichever order they come in.
+	var given string
+	guard := func(name string) error {
+		if given != "" && given != name {
+			return errors.New("--since and --days both set the window; give one")
+		}
+		given = name
+		return nil
+	}
+	wrap := func(name string) {
+		f := fs.Lookup(name)
+		f.Value = &guardedValue{Value: f.Value, before: func() error { return guard(name) }}
+	}
+	// set stores the shim's value in the report's own flag (marking it set)
+	// without counting as a second window.
+	set := func(name, v string) error {
+		f := fs.Lookup(name)
+		g := f.Value.(*guardedValue)
+		f.Value = g.Value
+		defer func() { f.Value = g }()
+		return fs.Set(name, v)
+	}
 	switch {
 	case fs.Lookup("since") != nil && fs.Lookup("days") == nil:
+		wrap("since")
 		fs.Func("days", "(hidden) N days back: --since Nd", func(v string) error {
+			if err := guard("days"); err != nil {
+				return err
+			}
 			if n, err := strconv.ParseFloat(v, 64); err != nil || !(n > 0) {
 				return fmt.Errorf("--days is a number of days above 0, not %q", v)
 			}
-			return fs.Set("since", v+"d")
+			return set("since", v+"d")
 		})
 	case fs.Lookup("days") != nil && fs.Lookup("since") == nil:
+		wrap("days")
 		fs.Func("since", "(hidden) how far back: 7d, 12h, 4w: --days N", func(v string) error {
+			if err := guard("since"); err != nil {
+				return err
+			}
 			d, err := parseSince(v)
 			if err != nil {
 				return err
@@ -523,7 +568,20 @@ func acceptWindow(fs *flag.FlagSet, w io.Writer) {
 				}
 				_, _ = fmt.Fprintf(w, "wp: this report counts whole days: --since %s is read as the last %d day%s\n", v, days, plural)
 			}
-			return fs.Set("days", strconv.Itoa(days))
+			return set("days", strconv.Itoa(days))
 		})
 	}
+}
+
+// guardedValue is a flag value that calls before ahead of every Set.
+type guardedValue struct {
+	flag.Value
+	before func() error
+}
+
+func (g *guardedValue) Set(v string) error {
+	if err := g.before(); err != nil {
+		return err
+	}
+	return g.Value.Set(v)
 }

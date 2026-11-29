@@ -488,11 +488,61 @@ func TestWindowAcceptsDaysAndSince(t *testing.T) {
 			t.Errorf("--days %s was taken", v)
 		}
 	}
+	// both windows at once, either order, on either kind of report, is refused
+	for _, words := range [][]string{{"report", "usage"}, {"report", "behavior", "stalled"}} {
+		for _, args := range [][]string{{"--since", "3d", "--days", "5"}, {"--days", "5", "--since", "3d"}, {"--days=5", "--since=3d"}} {
+			c.cur, _ = resolveWords(words)
+			fs = c.flags()
+			if words[1] == "usage" {
+				fs.String("since", "", "")
+			} else {
+				fs.Int("days", 28, "")
+			}
+			if _, err := c.parse(fs, args); err == nil || !strings.Contains(err.Error(), "give one") {
+				t.Errorf("%v %v: %v, want refused", words, args, err)
+			}
+		}
+	}
+	// the same flag twice is still the flag package's last-wins
+	c.cur, _ = resolveWords([]string{"report", "usage"})
+	fs = c.flags()
+	since = fs.String("since", "", "")
+	if _, err := c.parse(fs, []string{"--days", "3", "--days", "4"}); err != nil || *since != "4d" {
+		t.Errorf("--days 3 --days 4: %q, %v", *since, err)
+	}
 	c.cur, _ = resolveWords([]string{"report", "behavior", "stalled"})
 	// the default stays
 	fs = c.flags()
 	days := fs.Int("days", 28, "")
 	if _, err := c.parse(fs, nil); err != nil || *days != 28 {
 		t.Errorf("default window changed: %d", *days)
+	}
+}
+
+// A flag cmdReportUsage takes out itself is refused when given twice, so
+// the command it runs never reads one of two values without a word.
+func TestTakeFlagRefusesRepeat(t *testing.T) {
+	for _, tc := range []struct {
+		args, name string
+		optional   bool
+		val        string
+		wantErr    bool
+	}{
+		{"--session a --since 3d", "session", true, "a", false},
+		{"--session a --session b", "session", true, "", true},
+		{"--session=a -session b", "session", true, "", true},
+		{"--session --session b", "session", true, "", true},
+		{"--task A --task=B", "task", false, "", true},
+		{"--task A -- --task B", "task", false, "A", false},
+	} {
+		_, val, found, err := takeFlag(strings.Fields(tc.args), tc.name, tc.optional)
+		if !found || (err != nil) != tc.wantErr || (!tc.wantErr && val != tc.val) {
+			t.Errorf("takeFlag(%q) = %q, %v, %v", tc.args, val, found, err)
+		}
+	}
+	reportEnv(t)
+	var out, errb bytes.Buffer
+	if code := run([]string{"report", "usage", "--session", "a", "--session", "b"}, &out, &errb); code != 2 || !strings.Contains(errb.String(), "twice") {
+		t.Errorf("report usage --session twice: code %d, %q", code, errb.String())
 	}
 }
