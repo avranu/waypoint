@@ -264,8 +264,14 @@ func (a antigravityHookInput) toHookEventInput() hookEventInput {
 	if strings.EqualFold(model, "auto") {
 		model = ""
 	}
+	// The session's id, cleaned the way harnessSessionID and usage sync
+	// clean it, so the session, its wp commands and its usage join.
+	sess := ""
+	if strings.TrimSpace(a.ConversationID) != "" {
+		sess = sanitizeTranscriptSession(strings.TrimSpace(a.ConversationID))
+	}
 	in := hookEventInput{
-		SessionID:      a.ConversationID,
+		SessionID:      sess,
 		TranscriptPath: transcript,
 		Cwd:            cwd,
 		HookEventName:  event,
@@ -552,7 +558,7 @@ func hookAntigravitySync(c *cli, stdin io.Reader, stdout io.Writer) {
 		return
 	}
 	payload, _ := json.Marshal(map[string]string{
-		"session_id":      a.ConversationID,
+		"session_id":      sanitizeTranscriptSession(strings.TrimSpace(a.ConversationID)),
 		"transcript_path": canonicalAntigravityUsagePath(a.TranscriptPath),
 	})
 	cmd := exec.Command(exe, "usage", "sync", "--hook") // #nosec G204 -- our own binary

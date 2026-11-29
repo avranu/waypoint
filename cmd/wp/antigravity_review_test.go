@@ -189,10 +189,13 @@ func TestAntigravityHooksJSONNull(t *testing.T) {
 }
 
 func TestAntigravitySessionIDMatchesUsage(t *testing.T) {
-	for _, raw := range []string{"conv.7", strings.Repeat("a", 110), strings.Repeat("b", 140), "c1d2e3f4-0000-4000-8000-123456789abc"} {
+	for _, raw := range []string{"conv.7", "conv 7/ü", "!!!", strings.Repeat("a", 110), strings.Repeat("b", 140), "c1d2e3f4-0000-4000-8000-123456789abc"} {
 		getenv := func(k string) string { return map[string]string{"ANTIGRAVITY_CONVERSATION_ID": raw}[k] }
 		if id, _ := harnessSessionID(getenv, "/w"); id != sanitizeTranscriptSession(raw) {
 			t.Errorf("%q: hook-side %q, usage-side %q", raw, id, sanitizeTranscriptSession(raw))
+		}
+		if ev := (antigravityHookInput{ConversationID: raw, HookEventName: "Stop"}).toHookEventInput(); ev.SessionID != sanitizeTranscriptSession(raw) {
+			t.Errorf("%q: hook event %q, usage-side %q", raw, ev.SessionID, sanitizeTranscriptSession(raw))
 		}
 	}
 }
