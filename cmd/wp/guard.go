@@ -218,9 +218,6 @@ func (g *guard) pathHit(raw string) *guardHit {
 	if p == "" {
 		return nil
 	}
-	if g.site.loosensGuardVia(g.site.cwd, raw) {
-		return g.keep(hit(ruleGuard, "changing agent settings, hooks or skills", p))
-	}
 	return g.keep(g.fileHit(p))
 }
 

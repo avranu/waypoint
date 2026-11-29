@@ -1463,11 +1463,6 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 		if p == "" || strings.HasPrefix(p, "/dev/") {
 			continue
 		}
-		if g.site.loosensGuardVia(g.dir, t) {
-			if h := g.keep(hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)); h != nil {
-				return h
-			}
-		}
 		if h := g.keep(g.writeHit(p)); h != nil {
 			return h
 		}
