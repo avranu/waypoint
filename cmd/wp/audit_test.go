@@ -397,3 +397,76 @@ func TestAuditViewTriesAndLeftOut(t *testing.T) {
 		t.Errorf("the error twice:\n%s", out)
 	}
 }
+
+func TestCLIAuditModels(t *testing.T) {
+	e := newEnv(t)
+	me := e.login()
+
+	// Agent token from e.login() can read but cannot modify audit models.
+	out := e.wp("audit", "models")
+	if !strings.Contains(out, "(default)") || !strings.Contains(out, "cursor/grok-4.7-high") {
+		t.Fatalf("default output:\n%s", out)
+	}
+	if out, code := e.run("audit", "models", "--claude-sonnet", "first"); code == 0 || !strings.Contains(out, "not agents") {
+		t.Fatalf("agent should be refused: code=%d out=%s", code, out)
+	}
+
+	// Switch to a human admin token for writes.
+	humanTok, _, err := e.svc.CreateToken(context.Background(), me, core.TokenSpec{Name: "human"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("WAYPOINT_TOKEN", humanTok)
+	t.Setenv("WAYPOINT_AGENT", "none")
+
+	out = e.wp("audit", "models", "--claude-sonnet", "first")
+	if !strings.Contains(out, "(claude/sonnet first)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-high") {
+		t.Fatalf("first output:\n%s", out)
+	}
+
+	out = e.wp("audit", "models", "--claude-sonnet", "fallback")
+	if !strings.Contains(out, "(claude/sonnet fallback)") || !strings.Contains(out, "cursor/grok-4.7-medium -> claude/sonnet") {
+		t.Fatalf("fallback output:\n%s", out)
+	}
+
+	out = e.wp("audit", "models", "--model", "claude/sonnet", "--model", "cursor/grok-4.7-high")
+	if !strings.Contains(out, "(custom)") || !strings.Contains(out, "claude/sonnet -> cursor/grok-4.7-high") {
+		t.Fatalf("custom output:\n%s", out)
+	}
+
+	// Turning Sonnet off replaces a custom chain too, rather than doing nothing.
+	out = e.wp("audit", "models", "--claude-sonnet", "off")
+	if !strings.Contains(out, "(default)") || strings.Contains(out, "claude/sonnet") {
+		t.Fatalf("off after custom output:\n%s", out)
+	}
+
+	e.wp("audit", "models", "--model", "claude/sonnet")
+	for _, args := range [][]string{
+		{"--reset", "--model", "cursor/grok-4.7-high"},
+		{"--reset", "--claude-sonnet", "first"},
+		{"--claude-sonnet", "first", "--model", "cursor/grok-4.7-high"},
+		{"--claude-sonnet", "", "--model", "cursor/grok-4.7-high"},
+	} {
+		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 || !strings.Contains(out, "give one of") {
+			t.Fatalf("%v: code=%d out=%s", args, code, out)
+		}
+	}
+	// A blank value is refused, not taken for the flag left out.
+	for _, args := range [][]string{{"--model", ""}, {"--model", " "}, {"--claude-sonnet", ""}} {
+		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 {
+			t.Fatalf("%q: code=%d out=%s", args, code, out)
+		}
+	}
+	if out = e.wp("audit", "models"); !strings.Contains(out, "(custom)") {
+		t.Fatalf("a refused command changed the chain:\n%s", out)
+	}
+
+	out = e.wp("audit", "models", "--reset")
+	if !strings.Contains(out, "(default)") {
+		t.Fatalf("reset output:\n%s", out)
+	}
+
+	if out, code := e.run("audit", "models", "--claude-sonnet", "bogus"); code != 2 || !strings.Contains(out, "fallback, first, or off") {
+		t.Fatalf("invalid flag: code=%d out=%s", code, out)
+	}
+}
