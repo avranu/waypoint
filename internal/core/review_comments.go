@@ -1284,13 +1284,18 @@ func (s *Service) assessorPacket(ctx context.Context, pr *PullRequest) (*PRTodo,
 func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, all bool, listed func(*PRReviewComment) bool) (*PRTodo, error) {
 	t := &PRTodo{PRID: pr.ID, Repo: pr.Repo, Number: pr.Number, URL: pr.URL, HeadRef: pr.HeadRef, BaseRef: pr.BaseRef, HeadSHA: pr.HeadSHA,
 		Checks: []CheckLog{}, Comments: []TodoComment{}, Findings: []TodoFinding{}}
-	if pr.ciSHA == pr.HeadSHA && pr.CIState == CIFailed {
+	failedCI := pr.ciSHA == pr.HeadSHA && pr.CIState == CIFailed
+	// While the head's CI still runs, the checks failed so far are in it
+	// too: an early round carries them (WP-ADR163).
+	if failedCI || pr.ciSHA != pr.HeadSHA || pr.CIState == "" || pr.CIState == CIPending {
 		logs, err := s.PRCheckLogs(ctx, actor, pr.ID, "", false)
 		if err != nil {
 			s.log.WarnContext(ctx, "read failed checks' logs", "pr", pr.ID, "err", err)
 		} else {
 			t.Checks = logs.Checks
 		}
+	}
+	if failedCI {
 		t.Ejected = s.candEjectText(ctx, pr)
 	}
 	if s.packetConflict(pr) {

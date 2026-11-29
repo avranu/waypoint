@@ -439,7 +439,7 @@ func (s *Service) frontGivesWay(ctx context.Context, p *PullRequest, why string)
 // lineDrop takes p out of the line: it has work or waiting to do first, and
 // joins again when it is settled.
 func (s *Service) lineDrop(ctx context.Context, ref lineRef, p *PullRequest, why string) {
-	s.leaveQueue(ctx, p)
+	s.leaveQueueWhy(ctx, p, why)
 	p.QueuedAt = nil
 	s.log.InfoContext(ctx, "pull request left the line", "repo", ref.repo, "base", ref.base, "pr", p.Number, "head", short(p.HeadSHA), "why", excerpt(why, 120))
 	s.nudgeBabysit(p.ID, false)
@@ -643,7 +643,12 @@ func (s *Service) lineCands(ctx context.Context, ls *lineState) error {
 		c := lineCand{ID: st.ID, Base: st.BaseSHA, Heads: st.Heads, Merged: m, Reran: st.RerunAt != 0}
 		switch st.State {
 		case stackPassed, stackReady:
-			c.State = candPassed
+			if s.now().Sub(st.CreatedAt) >= stackMergeCeiling {
+				ls.polls[st.ID] = candPoll{state: candLost, reason: endLost, note: "it passed but hadn't merged " + fmtMinutes(stackMergeCeiling) + " after it was made"}
+				c.State = candLost
+			} else {
+				c.State = candPassed
+			}
 		default:
 			p := s.pollCand(ctx, ls.f, st)
 			ls.polls[st.ID] = p
@@ -1010,15 +1015,17 @@ func (s *Service) lineStep(ctx context.Context, ref lineRef) {
 		}
 		return
 	}
-	// A member's branch moves, so nothing is started on a head that is about
-	// to change: the push's event steps the line again (WP-1815).
-	if !ls.snap.TipStale && s.renumberPass(ctx, ls.ref, ls.tip, ls.order) {
-		return
-	}
+	// A member's branch in the front batch window moved, so don't start new
+	// candidates on a head that is about to change; existing candidates can
+	// still merge or end cleanly (WP-1815).
+	moved := !ls.snap.TipStale && s.renumberPass(ctx, ls.ref, ls.tip, ls.order)
 	acts := planLine(ls.snap)
 	for _, a := range acts {
 		if ctx.Err() != nil {
 			return
+		}
+		if moved && (a.Kind == lineStart || a.Kind == lineUpdate || (a.Kind == lineMerge && a.Cand == 0)) {
+			continue
 		}
 		if err := s.lineAct(ctx, ls, a); err != nil {
 			break
@@ -1234,7 +1241,7 @@ func (s *Service) lineMergeAct(ctx context.Context, ls *lineState, a lineAction)
 		}
 		// The candidate is ready from its first merge on; each head after it
 		// is still a draft until its own turn (WP-1994).
-		draft := pr.WipAuto && (pr.ReadyAt == nil || !sameSHA(pr.readySHA, pr.HeadSHA))
+		draft := pr.WipAuto && (pr.State == "draft" || pr.ReadyAt == nil || !sameSHA(pr.readySHA, pr.HeadSHA))
 		if st.State != stackReady || draft {
 			if pr.WipAuto {
 				if err := s.candMarkReady(ctx, ls.f, pr, st); err != nil {
@@ -1526,7 +1533,13 @@ func (s *Service) joinLine(ctx context.Context, pr *PullRequest) {
 		return
 	}
 	at := s.now()
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET queued_at = coalesce(queued_at, ?) WHERE id = ?`, at.UnixMilli(), pr.ID); err != nil {
+	// One transaction: a leave can't come between the place and its span.
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET queued_at = coalesce(queued_at, ?) WHERE id = ?`, at.UnixMilli(), pr.ID); err != nil {
+			return err
+		}
+		return openLineSpan(ctx, t, pr.ID, at)
+	}); err != nil {
 		s.log.WarnContext(ctx, "join the merge line", "pr", pr.ID, "err", err)
 		return
 	}

@@ -1,7 +1,7 @@
 package wplint
 
 import (
-	"go/ast"
+	"go/token"
 	"go/types"
 	"strings"
 
@@ -11,8 +11,8 @@ import (
 // DomainActor keeps a domain's Service reachable only through core: core's
 // Service embeds each domain's, so an exported method on it is callable from
 // the API, and every such method takes the *kernel.Actor whose access it
-// checks. An exported field would be promoted the same way, past any check
-// (WP-ADR151 section 2).
+// checks. An exported field (direct or promoted from an embedded struct) would
+// be promoted the same way, past any check (WP-ADR151 section 2).
 var DomainActor = &analysis.Analyzer{
 	Name: "domainactor",
 	Doc:  "in a package under internal/core other than core and kernel, an exported method of Service takes a *kernel.Actor and Service has no exported field (WP-ADR151)",
@@ -20,37 +20,125 @@ var DomainActor = &analysis.Analyzer{
 }
 
 func runDomainActor(pass *analysis.Pass) (any, error) {
+	r := newReporter(pass)
+	if inPkg(pass.Pkg.Path(), "internal/core") {
+		if obj, ok := pass.Pkg.Scope().Lookup("Service").(*types.TypeName); ok {
+			if st, ok := obj.Type().Underlying().(*types.Struct); ok {
+				checkCoreServiceEmbeds(pass, r, st, map[*types.Struct]bool{})
+			}
+		}
+		return nil, nil
+	}
 	d := coreDomain(pass.Pkg.Path())
 	if d == "" || d == "kernel" {
 		return nil, nil
 	}
-	r := newReporter(pass)
-	if obj, ok := pass.Pkg.Scope().Lookup("Service").(*types.TypeName); ok {
-		if st, ok := obj.Type().Underlying().(*types.Struct); ok {
-			for i := 0; i < st.NumFields(); i++ {
-				if f := st.Field(i); f.Exported() && !isTestPos(pass, f) {
-					r.report(f.Pos(), "Service.%s is exported, and core.Service embeds Service, so the API could read it past every access check: unexport it (WP-ADR151)", f.Name())
+	if obj, ok := pass.Pkg.Scope().Lookup("Service").(*types.TypeName); ok && !isTestPos(pass, obj) {
+		checkDomainServiceType(pass, r, obj.Type(), obj.Pos(), "Service")
+	}
+	return nil, nil
+}
+
+func checkCoreServiceEmbeds(pass *analysis.Pass, r *reporter, st *types.Struct, seen map[*types.Struct]bool) {
+	if seen[st] {
+		return
+	}
+	seen[st] = true
+	for i := 0; i < st.NumFields(); i++ {
+		f := st.Field(i)
+		if !f.Embedded() || (f.Pkg() == pass.Pkg && isTestPos(pass, f)) {
+			continue
+		}
+		if named := embeddedCoreDomainNamed(f.Type()); named != nil {
+			// A domain type named "Service" is checked inside its own package
+			// at exact declaration positions (respecting local //wplint:ignore).
+			if named.Obj().Name() != "Service" {
+				checkDomainServiceType(pass, r, named, f.Pos(), f.Name())
+			}
+			continue
+		}
+		// Traverse unexported core-local embedded wrappers that might embed a domain type.
+		ft := types.Unalias(f.Type())
+		if p, ok := ft.(*types.Pointer); ok {
+			ft = types.Unalias(p.Elem())
+		}
+		if n, ok := ft.(*types.Named); ok && n.Obj().Pkg() == pass.Pkg {
+			if est, ok := n.Underlying().(*types.Struct); ok {
+				checkCoreServiceEmbeds(pass, r, est, seen)
+			}
+		}
+	}
+}
+
+func embeddedCoreDomainNamed(t types.Type) *types.Named {
+	t = types.Unalias(t)
+	if p, ok := t.(*types.Pointer); ok {
+		t = types.Unalias(p.Elem())
+	}
+	n, ok := t.(*types.Named)
+	if !ok || n.Obj().Pkg() == nil {
+		return nil
+	}
+	d := coreDomain(n.Obj().Pkg().Path())
+	if d == "" || d == "kernel" {
+		return nil
+	}
+	return n
+}
+
+func checkDomainServiceType(pass *analysis.Pass, r *reporter, t types.Type, fallbackPos token.Pos, label string) {
+	seen := map[*types.Struct]bool{}
+	var walkFields func(st *types.Struct)
+	walkFields = func(st *types.Struct) {
+		if seen[st] {
+			return
+		}
+		seen[st] = true
+		for i := 0; i < st.NumFields(); i++ {
+			f := st.Field(i)
+			if f.Pkg() == pass.Pkg && isTestPos(pass, f) {
+				continue
+			}
+			if f.Exported() {
+				pos := fallbackPos
+				if f.Pkg() == pass.Pkg && f.Pos().IsValid() {
+					pos = f.Pos()
+				}
+				r.report(pos, "%s.%s is exported, and core.Service embeds Service, so the API could read it past every access check: unexport it (WP-ADR151)", label, f.Name())
+				continue
+			}
+			if f.Embedded() {
+				ft := types.Unalias(f.Type())
+				if p, ok := ft.(*types.Pointer); ok {
+					ft = types.Unalias(p.Elem())
+				}
+				if est, ok := ft.Underlying().(*types.Struct); ok {
+					walkFields(est)
 				}
 			}
 		}
 	}
-	for _, f := range pass.Files {
-		if isTestFile(pass, f) {
+	if st, ok := t.Underlying().(*types.Struct); ok {
+		walkFields(st)
+	}
+	mset := types.NewMethodSet(types.NewPointer(t))
+	for i := 0; i < mset.Len(); i++ {
+		fn, ok := mset.At(i).Obj().(*types.Func)
+		if !ok || !fn.Exported() {
 			continue
 		}
-		for _, decl := range f.Decls {
-			fd, ok := decl.(*ast.FuncDecl)
-			if !ok || fd.Recv == nil || !fd.Name.IsExported() {
-				continue
-			}
-			fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
-			if !ok || recvName(fn) != "Service" || takesActor(fn) {
-				continue
-			}
-			r.report(fd.Name.Pos(), "exported Service.%s has no *kernel.Actor parameter, and core.Service embeds Service, so the API can call it with no access check: take the actor, or unexport it (WP-ADR151)", fd.Name.Name)
+		if fn.Pkg() == pass.Pkg && isTestPos(pass, fn) {
+			continue
 		}
+		if takesActor(fn) {
+			continue
+		}
+		pos := fallbackPos
+		if fn.Pkg() == pass.Pkg && fn.Pos().IsValid() {
+			pos = fn.Pos()
+		}
+		r.report(pos, "exported %s.%s has no *kernel.Actor parameter, and core.Service embeds Service, so the API can call it with no access check: take the actor, or unexport it (WP-ADR151)", label, fn.Name())
 	}
-	return nil, nil
 }
 
 func takesActor(fn *types.Func) bool {

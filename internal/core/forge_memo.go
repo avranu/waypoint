@@ -54,6 +54,19 @@ func aheadKey(f *Forge, repo, base, head string) (key string, ok bool) {
 	return fmt.Sprintf("%d/%s/%s/%s", f.ID, strings.ToLower(repo), strings.ToLower(base), strings.ToLower(head)), true
 }
 
+type byNameKey struct{}
+
+// byName marks a context whose comparisons may name a branch: a branch can be
+// named like a full commit id, so its answer is never remembered (WP-1980).
+func byName(ctx context.Context) context.Context {
+	return context.WithValue(ctx, byNameKey{}, true)
+}
+
+func comparesByName(ctx context.Context) bool {
+	on, _ := ctx.Value(byNameKey{}).(bool)
+	return on
+}
+
 func fullCommitID(s string) bool {
 	if len(s) != 40 && len(s) != 64 {
 		return false

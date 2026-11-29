@@ -73,6 +73,7 @@ func (c *httpForgeClient) Branches(ctx context.Context, f *Forge, repo string) (
 
 func (c *httpForgeClient) Ahead(ctx context.Context, f *Forge, repo, base, head string) (int, error) {
 	key, immutable := aheadKey(f, repo, base, head)
+	immutable = immutable && !comparesByName(ctx)
 	if immutable {
 		if n, ok := c.ahead.get(key); ok {
 			return n, nil

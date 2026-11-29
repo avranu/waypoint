@@ -380,7 +380,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	about := parkSubject(failed, conflict, comments, findings)
 	roundFailed := failed
 	failed = parkLifts(failed, conflict, comments, findings)
-	s.leaveQueue(ctx, pr)
+	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
 	if r == nil {
@@ -633,13 +633,10 @@ func (s *Service) rerunParkedChecks(ctx context.Context, b *Babysit, pr *PullReq
 	s.keepFailedEvidence(ctx, f, pr.Repo, pr.HeadSHA)
 	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "re-run a resting pull request's checks", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
-		}
-		return false
+	if err != nil && (readFault(err) || n > 0) {
+		s.log.WarnContext(ctx, "re-run a resting pull request's checks", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "rerun", n, "err", err)
 	}
-	return n > 0
+	return n > 0 // a forge that stopped part way has still taken the first n
 }
 
 // restReply is what Waypoint tells the assessor's round after a rest: what
@@ -1172,7 +1169,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 	var p strings.Builder
 	// why is Waypoint's account, but it quotes check names, how a round
 	// ended and what it waited for: fenced, as the rounds are below.
-	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), oneLine(pr.HeadRef), short(pr.HeadSHA), untrusted(why))
+	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA), untrusted(why))
 	fmt.Fprintf(&p, "Assess what is really wrong and fix it properly, with evidence: reproduce failures and run the tests that cover your change. "+
 		"You may redo what earlier rounds did, or rebuild the change from %s, in new commits (the push isn't forced). "+
 		"A review comment that is wrong or belongs in later work: `wp pr ack ID --reject -m WHY` (file the later work with `wp new`); an audit finding that is wrong: `wp audit mark ID rejected -m WHY`, "+
@@ -1187,6 +1184,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
+	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
 	// Parked carries the assessor's own words and Reply a person's (or, for
 	// a rest, check names from the forge): fenced, as writeAllRounds does.

@@ -86,6 +86,16 @@ func TestAheadErrorsAndMovingRefsAreNotRemembered(t *testing.T) {
 	if got := compareCalls(a) - before; got != 6 {
 		t.Fatalf("branch or short-id compares: %d calls, want 6 (never remembered)", got)
 	}
+	// a base branch named like a commit id, compared by name, is asked each time
+	before = compareCalls(a)
+	for range 2 {
+		if n, err := c.Ahead(byName(ctx), f, "me/app", memoA, memoB); err != nil || n != 1 {
+			t.Fatalf("by name: %d %v", n, err)
+		}
+	}
+	if got := compareCalls(a) - before; got != 2 {
+		t.Fatalf("compares by a hex-named branch: %d calls, want 2 (never remembered)", got)
+	}
 }
 
 func TestAheadMemoIsBounded(t *testing.T) {

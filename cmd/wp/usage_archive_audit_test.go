@@ -600,8 +600,11 @@ func TestArchiveUploadHasADeadline(t *testing.T) {
 	oldLimit, oldFloor := archivePassLimit, archiveUploadFloor
 	archivePassLimit, archiveUploadFloor = 200*time.Millisecond, 200*time.Millisecond
 	t.Cleanup(func() { archivePassLimit, archiveUploadFloor = oldLimit, oldFloor })
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done) })
 	tap.onPiece = func(_ int, w http.ResponseWriter, r *http.Request) bool {
 		select {
+		case <-done:
 		case <-r.Context().Done():
 		case <-time.After(20 * time.Second):
 		}
@@ -758,7 +761,7 @@ func TestArchiveTextNamesTheUnit(t *testing.T) {
 	}
 }
 
-// `wp usage transcript --file` writes the stored file; an agent's marker and
+// `wp transcript --file` writes the stored file; an agent's marker and
 // the session headers reach the server as for any other call.
 func TestUsageTranscriptFileCommand(t *testing.T) {
 	e := newEnv(t)

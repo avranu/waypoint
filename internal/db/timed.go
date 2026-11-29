@@ -104,11 +104,22 @@ func (sp *span) begin() {
 	sp.n = runtime.Callers(2, sp.pcs[:])
 }
 
+func (sp *span) startOnly() {
+	sp.start = time.Now()
+}
+
+func (sp *span) capture() {
+	sp.n = runtime.Callers(2, sp.pcs[:])
+}
+
 // finish records the call if it was slow enough to log or to count.
 func (m *monitor) finish(sp *span, pool string, tx bool, query string, first time.Time) {
 	d := time.Since(sp.start)
 	if d < min(m.floor, m.threshold) {
 		return
+	}
+	if sp.n == 0 {
+		sp.n = runtime.Callers(2, sp.pcs[:])
 	}
 	caller := callerOf(sp.pcs[:sp.n])
 	kind := pool
@@ -288,7 +299,7 @@ func (c *timedConn) PrepareContext(ctx context.Context, q string) (driver.Stmt, 
 
 func (c *timedConn) ExecContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Result, error) {
 	var sp span
-	sp.begin()
+	sp.startOnly()
 	r, err := c.Conn.(driver.ExecerContext).ExecContext(ctx, q, args)
 	if err != driver.ErrSkip {
 		c.mon.finish(&sp, c.pool, false, q, time.Time{})
@@ -298,7 +309,7 @@ func (c *timedConn) ExecContext(ctx context.Context, q string, args []driver.Nam
 
 func (c *timedConn) QueryContext(ctx context.Context, q string, args []driver.NamedValue) (driver.Rows, error) {
 	var sp span
-	sp.begin()
+	sp.startOnly()
 	r, err := c.Conn.(driver.QueryerContext).QueryContext(ctx, q, args)
 	if err != nil {
 		if err != driver.ErrSkip {
@@ -306,6 +317,7 @@ func (c *timedConn) QueryContext(ctx context.Context, q string, args []driver.Na
 		}
 		return r, err
 	}
+	sp.capture()
 	return &timedRows{Rows: r, c: c, sp: sp, query: q}, nil
 }
 
@@ -327,7 +339,7 @@ type timedStmt struct {
 
 func (s *timedStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (driver.Result, error) {
 	var sp span
-	sp.begin()
+	sp.startOnly()
 	r, err := s.Stmt.(driver.StmtExecContext).ExecContext(ctx, args)
 	s.c.mon.finish(&sp, s.c.pool, false, s.query, time.Time{})
 	return r, err
@@ -335,12 +347,13 @@ func (s *timedStmt) ExecContext(ctx context.Context, args []driver.NamedValue) (
 
 func (s *timedStmt) QueryContext(ctx context.Context, args []driver.NamedValue) (driver.Rows, error) {
 	var sp span
-	sp.begin()
+	sp.startOnly()
 	r, err := s.Stmt.(driver.StmtQueryContext).QueryContext(ctx, args)
 	if err != nil {
 		s.c.mon.finish(&sp, s.c.pool, false, s.query, time.Time{})
 		return r, err
 	}
+	sp.capture()
 	return &timedRows{Rows: r, c: s.c, sp: sp, query: s.query}, nil
 }
 

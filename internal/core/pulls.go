@@ -346,6 +346,9 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				arm_declined = CASE WHEN arm_declined = 2 AND excluded.state = 'open' AND ((head_sha != '' AND excluded.head_sha NOT IN ('', head_sha)) OR state != 'open')
 					THEN 0 ELSE arm_declined END,
 				state = excluded.state, labels = excluded.labels, updated_at = excluded.updated_at,
+				ready_at = CASE WHEN excluded.state = 'draft' AND state != 'draft' THEN NULL ELSE ready_at END,
+				ready_sha = CASE WHEN excluded.state = 'draft' AND state != 'draft' AND (ready_cand != 0 OR ready_status_id = 0) THEN '' ELSE ready_sha END,
+				ready_cand = CASE WHEN excluded.state = 'draft' AND state != 'draft' THEN 0 ELSE ready_cand END,
 				opened_at = coalesce(?, opened_at),
 				merged_at = CASE WHEN ? THEN NULL ELSE coalesce(excluded.merged_at, merged_at) END,
 				closed_at = CASE WHEN ? THEN NULL ELSE coalesce(excluded.closed_at, closed_at) END,
@@ -364,6 +367,15 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		pr, err := s.prByNumber(ctx, t, f.ID, repo, fp.Number)
 		if err != nil || pr == nil {
 			return cmpErr(err, notFound("pull request"))
+		}
+		switch {
+		case fp.State == "merged":
+			err = closeLineSpan(ctx, t, pr.ID, s.now(), "merged")
+		case old != nil && fp.BaseRef != "" && old.BaseRef != "" && fp.BaseRef != old.BaseRef:
+			err = closeLineSpan(ctx, t, pr.ID, s.now(), "base changed")
+		}
+		if err != nil {
+			return err
 		}
 		if carry != nil && old != nil && old.HeadSHA == carry.from && pr.HeadSHA == fp.HeadSHA {
 			if err := s.applyCarry(ctx, t, pr.ID, pr.HeadSHA, carry); err != nil {

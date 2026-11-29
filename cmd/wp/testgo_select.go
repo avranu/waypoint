@@ -120,7 +120,7 @@ func selectGoTestsIn(root string, changed, heavy []string, match func(dir string
 			continue
 		}
 		switch {
-		case inTestdata(p) && !strings.HasSuffix(p, ".go"):
+		case inTestdata(p):
 			if dir, ok := testdataOwner(root, p); ok && (match == nil || match(dir)) {
 				add(dir)
 				data[dir] = append(data[dir], p)

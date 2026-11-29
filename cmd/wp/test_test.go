@@ -17,6 +17,10 @@ func scopedRepo(t *testing.T) string {
 	t.Helper()
 	slotEnv(t)
 	t.Setenv(slotHeldEnv, "")
+	t.Setenv("WP_TEST_CHANGED", "")
+	t.Setenv("WP_TEST_BASE", "")
+	t.Setenv("WP_TEST_ALL", "")
+	t.Setenv("WP_TEST_NO_TEST", "")
 	root := tempRepo(t)
 	gitDo(t, "checkout", "-q", "-b", "work")
 	return root

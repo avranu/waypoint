@@ -67,6 +67,29 @@ func (s *Service) deletesMergedBranches(ctx context.Context, forgeID int64, repo
 	return on > 0 && off == 0
 }
 
+// defaultTip is the commit the default branch points at: from the listing, or,
+// when the listing stopped at maxForgeBranches before reaching it, read on its
+// own. "" when the forge can't say, which only keeps branches.
+func (s *Service) defaultTip(ctx context.Context, f *Forge, repo, def string, branches []ForgeBranch) string {
+	for _, b := range branches {
+		if b.Name == def {
+			return b.SHA
+		}
+	}
+	kr, ok := s.Forges.(ForgeKitReader)
+	if !ok {
+		return ""
+	}
+	tip, err := kr.BranchHead(ctx, f, repo, def)
+	if err != nil {
+		if readFault(err) && !isStatus(err, http.StatusNotFound) && !errors.Is(err, ErrNotFound) {
+			s.log.WarnContext(ctx, "read the default branch's commit", "repo", repo, "branch", def, "err", err)
+		}
+		return ""
+	}
+	return tip
+}
+
 // planBranches judges each branch of a repo on the forge.
 func (s *Service) planBranches(ctx context.Context, f *Forge, repo string) (*RemoteBranches, error) {
 	cl, ok := s.Forges.(ForgeBranches)
@@ -135,12 +158,7 @@ func (s *Service) planBranches(ctx context.Context, f *Forge, repo string) (*Rem
 	}
 	rows.Close()
 
-	defTip := ""
-	for _, b := range branches {
-		if b.Name == def {
-			defTip = b.SHA
-		}
-	}
+	defTip := s.defaultTip(ctx, f, repo, def, branches)
 	sort.Slice(branches, func(i, j int) bool { return branches[i].Name < branches[j].Name })
 	lookups := 0
 	idle := func(b ForgeBranch) (time.Duration, bool) {

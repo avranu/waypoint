@@ -263,10 +263,11 @@ func (c *cli) testsumReport(data []byte, format string, cmdFailed int, rec *test
 		}
 		return nil, fmt.Errorf("no test results found in the %s output", f)
 	}
-	_, _ = fmt.Fprint(c.out, res.renderSaving(data))
+	rendered, saved := res.renderSavingFlag(data)
+	_, _ = fmt.Fprint(c.out, rendered)
 	rec.finish(res, cmdFailed)
 	if res.Failed > 0 || len(res.Failures) > 0 {
-		if cmdFailed != 0 {
+		if cmdFailed != 0 && !saved {
 			// None of the output is shown, so all of it is kept.
 			_, _ = fmt.Fprint(c.out, keptOutput(data, 0))
 		}
