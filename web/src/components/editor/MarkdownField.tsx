@@ -159,6 +159,7 @@ export function MarkdownField({
         onValueChange={onValueChange}
         issueKey={issueKey}
         attachTo={attachTo}
+        deferUploads={deferUploads}
         placeholder={placeholder}
         aria-label={label}
         onKeyDown={onKeyDown}

@@ -21,15 +21,24 @@ type Props = Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | '
   issueKey?: string
   /** Same for anything files attach to: page:12, design:3 (wins over issueKey). */
   attachTo?: string
+  /**
+   * For a form with no target yet (a new issue): a pasted or dropped file goes
+   * in as a link to the address this returns (see deferredFiles).
+   */
+  deferUploads?: (file: File) => string
   autoGrow?: boolean
 }
 
+/** A markdown link label: brackets and backslashes escaped, one line. */
+const labelText = (name: string) => name.replace(/[\\[\]]/g, '\\$&').replace(/\s+/g, ' ')
+
 export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function MarkdownInput(
-  { value, onValueChange, issueKey, attachTo, onKeyDown, className, ...rest },
+  { value, onValueChange, issueKey, attachTo, deferUploads, onKeyDown, className, ...rest },
   outerRef,
 ) {
   const qc = useQueryClient()
   const target = attachTo ?? (issueKey ? issueTarget(issueKey) : undefined)
+  const takesFiles = !!(target || deferUploads)
   const ref = useRef<HTMLTextAreaElement | null>(null)
   const latest = useRef(value)
   latest.current = value
@@ -78,12 +87,23 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
   }
 
   const upload = (files: File[]) => {
-    if (!target || !files.length) return
+    if (!files.length) return
+    const v0 = latest.current
+    const at = ref.current?.selectionStart ?? v0.length
+    const lead = at > 0 && !v0.slice(0, at).endsWith('\n') ? '\n' : ''
+    if (!target) {
+      if (!deferUploads) return
+      const tokens = files.map((f) => {
+        const url = deferUploads(f)
+        const name = labelText(f.name || 'pasted file')
+        const media = f.type.startsWith('image/') || f.type.startsWith('video/')
+        return `${media ? '!' : ''}[${name}](${url})`
+      })
+      insertAtCaret(lead + tokens.join('\n') + '\n')
+      return
+    }
     const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image'))
     const placeholders = held.map((h) => h.text)
-    const v = latest.current
-    const caret = ref.current?.selectionStart ?? v.length
-    const lead = caret > 0 && !v.slice(0, caret).endsWith('\n') ? '\n' : ''
     insertAtCaret(lead + placeholders.join('\n') + '\n')
     files.forEach((f, i) => {
       uploadAttachment(target, f).then(
@@ -105,13 +125,13 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     <div
       className="relative"
       onDragOver={(e) => {
-        if (!target || !e.dataTransfer.types.includes('Files')) return
+        if (!takesFiles || !e.dataTransfer.types.includes('Files')) return
         e.preventDefault()
         setDragging(true)
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
-        if (!target || !e.dataTransfer.files.length) return
+        if (!takesFiles || !e.dataTransfer.files.length) return
         e.preventDefault()
         setDragging(false)
         ref.current?.focus()
@@ -135,7 +155,7 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
         onBlur={() => setTimeout(() => setMention(null), 150)}
         onPaste={(e) => {
           const files = [...e.clipboardData.files]
-          if (!target || !files.length) return
+          if (!takesFiles || !files.length) return
           e.preventDefault()
           upload(files)
         }}

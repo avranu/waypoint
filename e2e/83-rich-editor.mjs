@@ -638,6 +638,43 @@ for (const [width, scheme] of looks([
       `${tag} an edit made while a new issue's file uploads is kept: ${JSON.stringify(after)}`,
     );
     await page.unrouteAll({ behavior: "ignoreErrors" });
+
+    // The same dialog shown as markdown: a pasted file waits for the issue too.
+    await page.goto(`${base}/p/RICH/backlog`);
+    await page.getByLabel("Add to backlog").waitFor();
+    await page.locator("body").press("c");
+    const mdDialog = page.getByRole("dialog");
+    await mdDialog.getByLabel("Issue title").fill(`Files as markdown ${tag}`);
+    const mdRich = mdDialog.locator('[contenteditable="true"][aria-label="Description"]');
+    await toolbarOf(mdRich).getByRole("button", { name: "Edit as markdown" }).click();
+    const area = mdDialog.locator("textarea[aria-label=Description]");
+    await area.fill("typed first");
+    await area.evaluate((el, b64) => {
+      el.setSelectionRange(el.value.length, el.value.length);
+      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+      const dt = new DataTransfer();
+      dt.items.add(new File([bytes], "md.png", { type: "image/png" }));
+      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    }, PNG);
+    await page.waitForFunction(() =>
+      /!\[md\.png\]\(blob:/.test(document.querySelector("[role=dialog] textarea[aria-label=Description]")?.value ?? ""),
+    );
+    const mdMade = page.waitForResponse(
+      (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/v1/issues",
+    );
+    await mdDialog.getByRole("button", { name: "Create issue" }).click();
+    const mdRes = await mdMade;
+    const mdBody = mdRes.request().postDataJSON();
+    ok(
+      !JSON.stringify(mdBody).includes("blob:"),
+      `${tag} the create request holds no blob: address: ${JSON.stringify(mdBody.description)}`,
+    );
+    const mdAfter = await waitDesc((await mdRes.json()).key, (d) => link("md.png").test(d));
+    ok(
+      mdAfter.startsWith("typed first\n") && link("md.png").test(mdAfter) && !mdAfter.includes("blob:"),
+      `${tag} a file pasted into the New issue dialog's markdown box lands on the new issue: ${JSON.stringify(mdAfter)}`,
+    );
+    await page.evaluate(() => localStorage.setItem("wp.editor.mode", "rich"));
   }
 
   const tools = [
