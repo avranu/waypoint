@@ -43,16 +43,11 @@ const sweep = (kind, piece) =>
     return `${lead} ${piece} mk${kind}${i}x then enough words after it to fill the end of the line and a bit more.`;
   }).join("\n\n");
 
-for (const [width, scheme] of looks(
-  [
-    [1280, "light"],
-    [390, "dark"],
-  ],
-  [0, 1],
-)) {
+async function runLook([width, scheme]) {
   const tag = `w${width}`;
   const height = width < 500 ? 844 : 800;
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
+  try {
   const page = await login(ctx);
   page.on("pageerror", (e) => fail(`${tag} pageerror: ${e.message}`));
   const make = async (title, description) =>
@@ -498,7 +493,22 @@ for (const [width, scheme] of looks(
     const got = await waitDesc(i.key, want);
     ok(got === want, `${tag} click after a piece at the end, type, Enter, type: ${JSON.stringify(got)}`);
   }
-  await ctx.close();
+  } finally {
+    await ctx.close();
+  }
+}
+
+const selectedLooks = looks(
+  [
+    [1280, "light"],
+    [390, "dark"],
+  ],
+  [0, 1],
+);
+if (process.env.RICH_TYPING_BROWSER && process.env.RICH_TYPING_BROWSER !== "chromium") {
+  for (const look of selectedLooks) await runLook(look);
+} else {
+  await Promise.all(selectedLooks.map(runLook));
 }
 
 await browser.close();

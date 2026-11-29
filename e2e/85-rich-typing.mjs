@@ -86,16 +86,11 @@ const longDescription = (ref) => {
   return parts.join("\n");
 };
 
-for (const [width, scheme] of looks(
-  [
-    [1280, "light"],
-    [390, "dark"],
-  ],
-  [0, 1],
-)) {
+async function runLook([width, scheme]) {
   const tag = `w${width}`;
   const height = width < 500 ? 844 : 800;
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
+  try {
   const page = await login(ctx);
   page.on("pageerror", (e) => fail(`${tag} pageerror: ${e.message}`));
   const make = async (title, description) =>
@@ -1118,7 +1113,22 @@ for (const [width, scheme] of looks(
     await page.screenshot({ path: `${out}/rich-long-scrolled-${tag}.png` });
     await page.keyboard.press("Escape");
   }
-  await ctx.close();
+  } finally {
+    await ctx.close();
+  }
+}
+
+const selectedLooks = looks(
+  [
+    [1280, "light"],
+    [390, "dark"],
+  ],
+  [0, 1],
+);
+if (process.env.RICH_TYPING_BROWSER && process.env.RICH_TYPING_BROWSER !== "chromium") {
+  for (const look of selectedLooks) await runLook(look);
+} else {
+  await Promise.all(selectedLooks.map(runLook));
 }
 
 await browser.close();

@@ -4,19 +4,19 @@ cd "$(dirname "$0")/../.."
 
 declare -A seconds=(
   [cmd/waypoint]=5
-  [internal/api]=110
+  [internal/api]=200
   [internal/cilint]=35
-  [internal/codeindex]=80
+  [internal/codeindex]=60
   [internal/core/email]=5
   [internal/core/kernel]=5
   [internal/core/kernel/kerneltest]=5
   [internal/core/meaning]=5
   [internal/core/numbering]=5
   [internal/core/strength]=5
-  [internal/core/udiff]=45
-  [internal/core/users]=10
-  [internal/coremap]=5
-  [internal/db]=50
+  [internal/core/udiff]=10
+  [internal/core/users]=15
+  [internal/coremap]=15
+  [internal/db]=105
   [internal/depage]=5
   [internal/hermes]=5
   [internal/hermes/hermestest]=5
@@ -25,7 +25,7 @@ declare -A seconds=(
   [internal/sandbox/pushgate]=40
   [internal/sandbox/sandboxd]=15
   [internal/tracing]=5
-  [internal/wplint]=60
+  [internal/wplint]=105
   [internal/wql]=5
   [web]=10
 )
@@ -118,7 +118,7 @@ echo "shard $((shard + 1)) of $shards: ${summary}packages: ${mine[*]:-none}"
 [ -z "${DRY_RUN:-}" ] || exit 0
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-pids=()
+# shellcheck disable=SC2329 # invoked by pool_run helpers below
 flags() {
   if [ -n "${EVIDENCE:-}" ]; then
     echo -json "-coverprofile=$tmp/$1.cov"
@@ -211,36 +211,77 @@ status=0
 core_build_pid=
 core_build_status=0
 core_build_waited=0
-core_lanes=${CORE_LANES:-3}
-wp_lanes=${WP_LANES:-2}
+core_lanes=${CORE_LANES:-9}
+wp_lanes=${WP_LANES:-4}
+# Cap concurrent test processes to the container's CPUs (3 on heavy CI slots)
+# so -race binaries don't oversubscribe cores and thrash cache/memory bandwidth.
+default_workers=$(nproc 2>/dev/null || echo 3)
+if [ "$default_workers" -lt 2 ]; then default_workers=2; fi
+if [ "$default_workers" -gt 4 ]; then default_workers=4; fi
+max_workers=${GOTEST_WORKERS:-$default_workers}
 
-fan_out_binary() {
-  local pkg_dir=$1 bin=$2 prefix=$3 lanes=$4
+pool_pids=()
+pool_wait_one() {
+  local pid="" rc=0
+  if wait -n -p pid "${pool_pids[@]}"; then rc=0; else rc=$?; fi
+  if [ "$rc" -ne 0 ]; then status=1; fi
+  local next=() p
+  for p in "${pool_pids[@]}"; do
+    if [ "$p" != "$pid" ]; then next+=("$p"); fi
+  done
+  pool_pids=("${next[@]}")
+}
+pool_run() {
+  while [ "${#pool_pids[@]}" -ge "$max_workers" ]; do
+    pool_wait_one
+  done
+  "$@" &
+  pool_pids+=($!)
+}
+pool_drain() {
+  while [ "${#pool_pids[@]}" -gt 0 ]; do
+    pool_wait_one
+  done
+}
+
+# shellcheck disable=SC2329 # invoked indirectly via pool_run
+run_chunk() {
+  local pkg_dir=$1 bin=$2 pat=$3 out=$4 cov=$5 fail_mark=$6 c_rc=0
+  if [ -n "${EVIDENCE:-}" ]; then
+    (cd "$pkg_dir" && go tool test2json -p "$mod/$pkg_dir" -t "$bin" -test.paniconexit0 -test.v=test2json "-test.coverprofile=$cov" ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
+  else
+    (cd "$pkg_dir" && "$bin" -test.paniconexit0 ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
+  fi
+  if [ "$c_rc" -ne 0 ]; then
+    : >"$fail_mark"
+  fi
+  return "$c_rc"
+}
+
+enqueue_binary_chunks() {
+  local pkg_dir=$1 bin=$2 prefix=$3 chunks=$4
   shift 4
   local -a weighted=("$@")
   local -a sub_run=()
   while read -r lane tname; do
     sub_run[lane]+="${sub_run[lane]:+|}$tname"
   done < <(
-    printf '%s\n' "${weighted[@]}" | awk -v n="$lanes" '
+    printf '%s\n' "${weighted[@]}" | awk -v n="$chunks" '
       { best = 0; for (i = 1; i < n; i++) if (load[i] < load[best]) best = i
         load[best] += $1; print best, $2 }'
   )
-  local t0 lane_pids=() lane_status=0
-  t0=$(date +%s%3N)
+  local lane
   for lane in "${!sub_run[@]}"; do
-    if [ -n "${EVIDENCE:-}" ]; then
-      (cd "$pkg_dir" && go tool test2json -p "$mod/$pkg_dir" -t "$bin" -test.paniconexit0 -test.v=test2json "-test.coverprofile=$tmp/$prefix-$lane.cov" ${run_flags[@]+"${run_flags[@]}"} -test.run="^(${sub_run[$lane]})\$") >"$tmp/$prefix-$lane.out" 2>&1 &
-    else
-      (cd "$pkg_dir" && "$bin" -test.paniconexit0 ${run_flags[@]+"${run_flags[@]}"} -test.run="^(${sub_run[$lane]})\$") >"$tmp/$prefix-$lane.out" 2>&1 &
-    fi
-    lane_pids+=($!)
+    pool_run run_chunk "$pkg_dir" "$bin" "^(${sub_run[$lane]})\$" "$tmp/$prefix-$lane.out" "$tmp/$prefix-$lane.cov" "$tmp/$prefix.fail"
   done
-  for pid in "${lane_pids[@]}"; do wait "$pid" || lane_status=1; done
+}
+
+write_pkg_summary() {
+  local pkg_dir=$1 prefix=$2 t0=$3
   local ms sec pkg_line
   ms=$(($(date +%s%3N) - t0))
   sec=$(awk -v ms="$ms" 'BEGIN { printf "%.3f", ms / 1000 }')
-  if [ "$lane_status" -eq 0 ]; then
+  if [ ! -f "$tmp/$prefix.fail" ]; then
     pkg_line="ok  \t$mod/$pkg_dir\t${sec}s"
   else
     pkg_line="FAIL\t$mod/$pkg_dir\t${sec}s"
@@ -250,18 +291,13 @@ fan_out_binary() {
   else
     printf '%b\n' "$pkg_line" >"$tmp/$prefix-pkg.out"
   fi
-  return "$lane_status"
 }
 
-# Start compiling the test-augmented internal/core binary immediately so it
-# overlaps with cmd/wp and rest. Under -race, wait for it before launching
-# cmd/wp and rest: the -race compile of internal/core takes ~4 GB and
-# overlapping it with cmd/wp and internal/wplint (~5 GB) OOM-kills the
-# compiler on CI runners. When both cmd/wp and a rest package (e.g.
-# internal/api or cmd/waypoint) import plain internal/core, pre-warm plain
-# internal/core once into GOCACHE before launching both so they don't duplicate
-# that compile concurrently.
-if [ -n "${run[internal/core]:-}" ] && [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; then
+# Start compiling the test-augmented internal/core binary immediately. Under
+# -race, wait for it before compiling cmd/wp and rest: the -race compile of
+# internal/core takes ~4 GB and overlapping it with cmd/wp and internal/wplint
+# (~5 GB) OOM-kills the compiler on CI runners.
+if [ -n "${run[internal/core]:-}" ] && { { [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; } || [ "$has_race" -eq 1 ]; }; then
   go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/core.test" ./internal/core >"$tmp/core-build.out" 2>&1 &
   core_build_pid=$!
   if [ "$has_race" -eq 1 ]; then
@@ -275,51 +311,85 @@ if [ -n "${run[cmd/wp]:-}" ] && [ ${#mine[@]} -gt 0 ] &&
   go build ${plain_build_flags[@]+"${plain_build_flags[@]}"} ./internal/core >/dev/null 2>&1 || true
 fi
 
-if [ -n "${run[cmd/wp]:-}" ]; then
-  if [ "$wp_lanes" -gt 1 ] && [ "${#wp_weighted[@]}" -gt 1 ]; then
-    (
-      if go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/wp.test" ./cmd/wp >"$tmp/wp-build.out" 2>&1; then
-        fan_out_binary "cmd/wp" "$tmp/wp.test" "cmd-wp" "$wp_lanes" "${wp_weighted[@]}"
-      else
-        cat "$tmp/wp-build.out" >&2
-        printf 'FAIL\t%s/cmd/wp [build failed]\n' "$mod" >"$tmp/cmd-wp-pkg.out"
-        exit 1
-      fi
-    ) &
-    pids+=($!)
+wp_built=0
+wp_t0=0
+if [ -n "${run[cmd/wp]:-}" ] && [ "$wp_lanes" -gt 1 ] && [ "${#wp_weighted[@]}" -gt 1 ]; then
+  wp_t0=$(date +%s%3N)
+  if go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/wp.test" ./cmd/wp >"$tmp/wp-build.out" 2>&1; then
+    wp_built=1
   else
-    # shellcheck disable=SC2046 # flags prints separate words
-    go test "$@" $(flags cmd-wp) -run "^(${run[cmd/wp]})\$" ./cmd/wp >"$tmp/cmd-wp.out" 2>&1 &
-    pids+=($!)
+    cat "$tmp/wp-build.out" >&2
+    printf 'FAIL\t%s/cmd/wp [build failed]\n' "$mod" >"$tmp/cmd-wp-pkg.out"
+    status=1
   fi
 fi
 
-if [ ${#mine[@]} -gt 0 ]; then
+# shellcheck disable=SC2329 # invoked indirectly via pool_run
+run_rest() {
+  # -p 1 bounds rest to a single worker slot so it never oversubscribes the
+  # pool alongside core.test and wp.test chunks.
   # shellcheck disable=SC2046
-  go test "$@" $(flags rest) "${mine[@]}" >"$tmp/rest.out" 2>&1 &
-  pids+=($!)
+  go test -p 1 "$@" $(flags rest) "${mine[@]}" >"$tmp/rest.out" 2>&1
+}
+
+if [ ${#mine[@]} -gt 0 ]; then
+  pool_run run_rest "$@"
 fi
 
+# shellcheck disable=SC2329 # invoked indirectly via pool_run
+run_core_plain() {
+  # shellcheck disable=SC2046
+  go test "$@" $(flags internal-core) -run "^(${run[internal/core]})\$" ./internal/core >"$tmp/internal-core.out" 2>&1
+}
+
+core_ran=0
+core_t0=0
 if [ -n "${run[internal/core]:-}" ]; then
   if [ -n "$core_build_pid" ]; then
     if [ "$core_build_waited" -eq 0 ]; then
       wait "$core_build_pid" || core_build_status=$?
     fi
     if [ "$core_build_status" -eq 0 ]; then
-      fan_out_binary "internal/core" "$tmp/core.test" "internal-core" "$core_lanes" "${core_weighted[@]}" || status=1
+      chunks=$core_lanes
+      if [ "${#core_weighted[@]}" -lt "$chunks" ]; then chunks=${#core_weighted[@]}; fi
+      if [ "$chunks" -lt 1 ]; then chunks=1; fi
+      core_t0=$(date +%s%3N)
+      core_ran=1
+      enqueue_binary_chunks "internal/core" "$tmp/core.test" "internal-core" "$chunks" "${core_weighted[@]}"
     else
       cat "$tmp/core-build.out" >&2
       printf 'FAIL\t%s/internal/core [build failed]\n' "$mod" >"$tmp/internal-core-pkg.out"
       status=1
     fi
   else
-    # shellcheck disable=SC2046
-    go test "$@" $(flags internal-core) -run "^(${run[internal/core]})\$" ./internal/core >"$tmp/internal-core.out" 2>&1 &
-    pids+=($!)
+    pool_run run_core_plain "$@"
   fi
 fi
 
-for pid in "${pids[@]}"; do wait "$pid" || status=1; done
+# shellcheck disable=SC2329 # invoked indirectly via pool_run
+run_wp_plain() {
+  # shellcheck disable=SC2046
+  go test "$@" $(flags cmd-wp) -run "^(${run[cmd/wp]})\$" ./cmd/wp >"$tmp/cmd-wp.out" 2>&1
+}
+
+if [ -n "${run[cmd/wp]:-}" ]; then
+  if [ "$wp_built" -eq 1 ]; then
+    chunks=$wp_lanes
+    if [ "${#wp_weighted[@]}" -lt "$chunks" ]; then chunks=${#wp_weighted[@]}; fi
+    if [ "$chunks" -lt 1 ]; then chunks=1; fi
+    enqueue_binary_chunks "cmd/wp" "$tmp/wp.test" "cmd-wp" "$chunks" "${wp_weighted[@]}"
+  elif [ "$wp_lanes" -le 1 ] || [ "${#wp_weighted[@]}" -le 1 ]; then
+    pool_run run_wp_plain "$@"
+  fi
+fi
+
+pool_drain
+if [ "$core_ran" -eq 1 ]; then
+  write_pkg_summary "internal/core" "internal-core" "$core_t0"
+fi
+if [ "$wp_built" -eq 1 ]; then
+  write_pkg_summary "cmd/wp" "cmd-wp" "$wp_t0"
+fi
 if [ -n "${EVIDENCE:-}" ]; then
   args=(-shard "$((shard + 1))/$shards")
   for f in "$tmp"/*.cov; do

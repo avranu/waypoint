@@ -239,18 +239,56 @@ func (s *Service) mergeAfterOnce(ctx context.Context, q queryer, pr *PullRequest
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	// Resolve the pull request's linked issues and any blocking pull requests
+	// through indexed UNION branches (url vs repo+number) instead of an OR
+	// join with correlated forge subqueries, which caused SQLite to full-scan
+	// pull_requests and external_links on every babysit/merge-line check.
 	// #nosec G202 -- the joined SQL is fixed text; values are bound
-	rows, err = q.QueryContext(ctx, `SELECT o.id, o.repo, o.number, o.url, o.state, bp.key || '-' || bi.number, ap.key || '-' || ai.number,
-			`+mergeWaitApart+`, bi.project_id, ai.project_id
-		FROM external_links el
-		JOIN issue_relations r ON r.kind = 'blocks' AND r.target_id = el.issue_id
-		JOIN issues ai ON ai.id = el.issue_id JOIN projects ap ON ap.id = ai.project_id
-		JOIN issues bi ON bi.id = r.source_id JOIN projects bp ON bp.id = bi.project_id JOIN statuses bs ON bs.id = bi.status_id
-		JOIN external_links bl ON bl.issue_id = bi.id AND bl.kind = 'pull'
-		JOIN pull_requests o ON `+linkedPR("o", "bl")+`
-		WHERE el.kind = 'pull' AND `+linksPR("el")+`
-		  AND bs.category != ? AND o.id != ?
-		ORDER BY o.id, bi.id, ai.id`, append(apartArgs, pr.URL, pr.Repo, pr.Number, pr.ForgeID, pr.ForgeID, CatCanceled, pr.ID)...)
+	rows, err = q.QueryContext(ctx, `WITH pr_forge(kind, prefix) AS (
+			SELECT kind, rtrim(base_url, '/') || '/%' FROM forges WHERE id = ?
+		),
+		pr_issues(issue_id) AS (
+			SELECT el.issue_id FROM external_links el
+			WHERE el.kind = 'pull' AND el.url = ?
+			UNION
+			SELECT el.issue_id FROM external_links el, pr_forge pf
+			WHERE el.kind = 'pull' AND el.number = ? AND el.repo = ? COLLATE NOCASE
+			  AND el.provider = pf.kind AND el.url LIKE pf.prefix
+		),
+		blocker_links AS (
+			SELECT DISTINCT r.source_id AS bi_id, pi.issue_id AS ai_id,
+				bp.key || '-' || bi.number AS blocker_key,
+				ap.key || '-' || ai.number AS blocked_key,
+				bi.project_id AS bi_project_id,
+				ai.project_id AS ai_project_id,
+				bl.url AS bl_url, bl.repo AS bl_repo, bl.number AS bl_number, bl.provider AS bl_provider
+			FROM pr_issues pi
+			JOIN issue_relations r ON r.kind = 'blocks' AND r.target_id = pi.issue_id
+			JOIN issues ai ON ai.id = pi.issue_id JOIN projects ap ON ap.id = ai.project_id
+			JOIN issues bi ON bi.id = r.source_id JOIN projects bp ON bp.id = bi.project_id
+			JOIN statuses bs ON bs.id = bi.status_id
+			JOIN external_links bl ON bl.issue_id = bi.id AND bl.kind = 'pull'
+			WHERE bs.category != ?
+		),
+		matched AS (
+			SELECT o.id, o.repo, o.number, o.url, o.state, b.blocker_key, b.blocked_key,
+				b.bi_project_id, b.ai_project_id, b.bi_id, b.ai_id, o.forge_id
+			FROM blocker_links b
+			CROSS JOIN pull_requests o ON o.url = b.bl_url
+			WHERE o.id != ?
+			UNION
+			SELECT o.id, o.repo, o.number, o.url, o.state, b.blocker_key, b.blocked_key,
+				b.bi_project_id, b.ai_project_id, b.bi_id, b.ai_id, o.forge_id
+			FROM blocker_links b
+			CROSS JOIN pull_requests o ON o.repo = b.bl_repo COLLATE NOCASE AND o.number = b.bl_number
+			JOIN forges f ON f.id = o.forge_id
+			WHERE o.id != ? AND b.bl_provider = f.kind AND b.bl_url LIKE rtrim(f.base_url, '/') || '/%'
+		)
+		SELECT o.id, o.repo, o.number, o.url, o.state, o.blocker_key, o.blocked_key,
+			`+mergeWaitApart+`, o.bi_project_id, o.ai_project_id
+		FROM matched o
+		ORDER BY o.id, o.bi_id, o.ai_id`,
+		append([]any{pr.ForgeID, pr.URL, pr.Number, pr.Repo, CatCanceled, pr.ID, pr.ID}, apartArgs...)...)
 	if err != nil {
 		return nil, err
 	}
@@ -336,27 +374,6 @@ func (s *Service) withStackWait(ctx context.Context, q queryer, pr *PullRequest,
 	}
 	w.Why = w.said()
 	return append(out, w), nil
-}
-
-// linkedPR is the SQL join condition for "pull request p is the one link l
-// names": its URL, or its repo and number on its forge.
-func linkedPR(p, l string) string {
-	return fmt.Sprintf(`(%[1]s.url = %[2]s.url OR (%[1]s.repo = %[2]s.repo COLLATE NOCASE AND %[1]s.number = %[2]s.number
-			AND %[3]s))`, p, l, linkOnForge(l, p+".forge_id"))
-}
-
-// linksPR is the SQL condition for "link l names the pull request whose
-// url, repo, number, forge_id and forge_id again are bound", as linkedPR.
-func linksPR(l string) string {
-	return fmt.Sprintf(`(%[1]s.url = ? OR (%[1]s.repo = ? COLLATE NOCASE AND %[1]s.number = ? AND %[2]s))`, l, linkOnForge(l, "?"))
-}
-
-// linkOnForge is the SQL condition for "link l is to the forge whose id is
-// forge": one of its kind, at its address (two forges of a kind can each
-// have an owner/repo#N).
-func linkOnForge(l, forge string) string {
-	return fmt.Sprintf(`%[1]s.provider = (SELECT kind FROM forges WHERE id = %[2]s)
-			AND %[1]s.url LIKE (SELECT rtrim(base_url, '/') || '/%%' FROM forges WHERE id = %[2]s)`, l, forge)
 }
 
 // mergeAfterUnread is mergeWaitReasons' answer when it couldn't read them.
@@ -501,17 +518,40 @@ func (s *Service) SetPRMergeAfter(ctx context.Context, actor *Actor, prID int64,
 // pr, which merged or closed: they may merge now. Without it they would
 // wait for the babysitting sweep.
 func (s *Service) nudgeMergeWaiters(ctx context.Context, pr *PullRequest) {
-	// #nosec G202 -- the joined SQL is fixed text; values are bound
-	s.lookAgainAt(ctx, "find the pull requests that merge after one", `SELECT pr_id FROM pr_merge_after WHERE after_id = ?
+	s.lookAgainAt(ctx, "find the pull requests that merge after one", `WITH pr_forge(kind, prefix) AS (
+			SELECT kind, rtrim(base_url, '/') || '/%' FROM forges WHERE id = ?
+		),
+		pr_issues(issue_id) AS (
+			SELECT bl.issue_id FROM external_links bl
+			WHERE bl.kind = 'pull' AND bl.url = ?
+			UNION
+			SELECT bl.issue_id FROM external_links bl, pr_forge pf
+			WHERE bl.kind = 'pull' AND bl.number = ? AND bl.repo = ? COLLATE NOCASE
+			  AND bl.provider = pf.kind AND bl.url LIKE pf.prefix
+		),
+		waiting_links AS (
+			SELECT DISTINCT el.url, el.repo, el.number, el.provider
+			FROM pr_issues pi
+			JOIN issue_relations r ON r.kind = 'blocks' AND r.source_id = pi.issue_id
+			JOIN external_links el ON el.issue_id = r.target_id AND el.kind = 'pull'
+		)
+		SELECT pr_id FROM pr_merge_after WHERE after_id = ?
 		UNION
 		SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND ? != '' AND state IN ('open','draft') AND id != ?
 		UNION
-		SELECT w.id FROM external_links bl
-		JOIN issue_relations r ON r.kind = 'blocks' AND r.source_id = bl.issue_id
-		JOIN external_links el ON el.issue_id = r.target_id AND el.kind = 'pull'
-		JOIN pull_requests w ON `+linkedPR("w", "el")+`
-		WHERE bl.kind = 'pull' AND `+linksPR("bl")+`
-		  AND w.id != ? AND w.state IN ('open','draft')`, pr.ID, pr.ForgeID, pr.Repo, pr.HeadRef, pr.HeadRef, pr.ID, pr.URL, pr.Repo, pr.Number, pr.ForgeID, pr.ForgeID, pr.ID)
+		SELECT w.id FROM waiting_links wl
+		CROSS JOIN pull_requests w ON w.url = wl.url
+		WHERE w.id != ? AND w.state IN ('open','draft')
+		UNION
+		SELECT w.id FROM waiting_links wl
+		CROSS JOIN pull_requests w ON w.repo = wl.repo COLLATE NOCASE AND w.number = wl.number
+		JOIN forges f ON f.id = w.forge_id
+		WHERE w.id != ? AND w.state IN ('open','draft')
+		  AND wl.provider = f.kind AND wl.url LIKE rtrim(f.base_url, '/') || '/%'`,
+		pr.ForgeID, pr.URL, pr.Number, pr.Repo,
+		pr.ID,
+		pr.ForgeID, pr.Repo, pr.HeadRef, pr.HeadRef, pr.ID,
+		pr.ID, pr.ID)
 }
 
 // onMergeOrderEvent looks again at once at the pull requests a task change
@@ -527,12 +567,23 @@ func (s *Service) onMergeOrderEvent(ctx context.Context, e *Event) {
 	default:
 		return
 	}
-	s.lookAgainAt(ctx, "find the pull requests a task change may let merge", `SELECT b.pr_id FROM babysits b JOIN pull_requests w ON w.id = b.pr_id
+	s.lookAgainAt(ctx, "find the pull requests a task change may let merge", `WITH rel_links AS (
+			SELECT DISTINCT el.url, el.repo, el.number, el.provider
+			FROM external_links el
+			WHERE el.kind = 'pull' AND el.issue_id IN (SELECT ? UNION SELECT target_id FROM issue_relations WHERE source_id = ? AND kind = 'blocks')
+		)
+		SELECT b.pr_id FROM babysits b JOIN pull_requests w ON w.id = b.pr_id
 			WHERE b.ended_at IS NULL AND b.wait LIKE '%`+mergeWaitPrefix+`%' AND w.state IN ('open','draft')
 		UNION
-		SELECT w.id FROM external_links el JOIN pull_requests w ON `+linkedPR("w", "el")+`
-		WHERE el.kind = 'pull' AND el.issue_id IN (SELECT ? UNION SELECT target_id FROM issue_relations WHERE source_id = ? AND kind = 'blocks')
-		  AND w.state IN ('open','draft') AND w.armed_at IS NOT NULL`, e.IssueID, e.IssueID)
+		SELECT w.id FROM rel_links rl
+		CROSS JOIN pull_requests w ON w.url = rl.url
+		WHERE w.state IN ('open','draft') AND w.armed_at IS NOT NULL
+		UNION
+		SELECT w.id FROM rel_links rl
+		CROSS JOIN pull_requests w ON w.repo = rl.repo COLLATE NOCASE AND w.number = rl.number
+		JOIN forges f ON f.id = w.forge_id
+		WHERE w.state IN ('open','draft') AND w.armed_at IS NOT NULL
+		  AND rl.provider = f.kind AND rl.url LIKE rtrim(f.base_url, '/') || '/%'`, e.IssueID, e.IssueID)
 }
 
 // lookAgainAt looks again at once at the pull requests query lists: their

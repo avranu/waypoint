@@ -66,6 +66,9 @@ func newReporter(pass *analysis.Pass) *reporter {
 	for _, f := range pass.Files {
 		for _, group := range f.Comments {
 			for _, c := range group.List {
+				if !strings.Contains(c.Text, "wplint:ignore") {
+					continue
+				}
 				m := ignoreRE.FindStringSubmatch(c.Text)
 				if m == nil || m[1] != pass.Analyzer.Name {
 					continue
@@ -182,8 +185,21 @@ func constString(pass *analysis.Pass, e ast.Expr) (string, bool) {
 
 // funcDecls maps each function declared in the package to its declaration.
 func funcDecls(pass *analysis.Pass) map[*types.Func]*ast.FuncDecl {
+	return funcDeclsFiltered(pass, false)
+}
+
+// nonTestFuncDecls maps each non-test function declared in the package to its
+// declaration, skipping *_test.go files up front.
+func nonTestFuncDecls(pass *analysis.Pass) map[*types.Func]*ast.FuncDecl {
+	return funcDeclsFiltered(pass, true)
+}
+
+func funcDeclsFiltered(pass *analysis.Pass, skipTests bool) map[*types.Func]*ast.FuncDecl {
 	decls := map[*types.Func]*ast.FuncDecl{}
 	for _, f := range pass.Files {
+		if skipTests && isTestFile(pass, f) {
+			continue
+		}
 		for _, d := range f.Decls {
 			if fd, ok := d.(*ast.FuncDecl); ok && fd.Body != nil {
 				if fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func); ok {

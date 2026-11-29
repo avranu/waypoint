@@ -64,13 +64,20 @@ func (s *Service) sessionPlaces(ctx context.Context, userID int64, need jobNeeds
 	if err != nil || len(runners) == 0 {
 		return out, err
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.key, x.machine, x.cwd FROM agent_sessions x
-		JOIN (SELECT id AS sid, project_id AS pid FROM agent_sessions WHERE user_id = ? AND project_id IS NOT NULL
-			UNION SELECT r.session_id, i.project_id FROM agent_runs r JOIN agent_sessions y ON y.id = r.session_id JOIN issues i ON i.id = r.issue_id
-			WHERE y.user_id = ?) sp ON sp.sid = x.id
-		JOIN projects p ON p.id = sp.pid
-		WHERE x.user_id = ? AND x.worktree = 0 AND x.cwd != ''
-		GROUP BY p.key, x.machine, x.cwd ORDER BY max(x.last_seen_at) DESC LIMIT 500`, userID, userID, userID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.key, s.machine, s.cwd
+		FROM (
+			SELECT project_id AS pid, machine, cwd, last_seen_at
+			FROM agent_sessions
+			WHERE user_id = ? AND worktree = 0 AND cwd != '' AND project_id IS NOT NULL
+			UNION ALL
+			SELECT i.project_id AS pid, y.machine, y.cwd, y.last_seen_at
+			FROM agent_sessions y
+			JOIN agent_runs r ON r.session_id = y.id
+			JOIN issues i ON i.id = r.issue_id
+			WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != ''
+		) s
+		JOIN projects p ON p.id = s.pid
+		GROUP BY p.key, s.machine, s.cwd ORDER BY max(s.last_seen_at) DESC LIMIT 500`, userID, userID)
 	if err != nil {
 		return nil, err
 	}

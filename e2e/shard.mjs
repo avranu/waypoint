@@ -72,4 +72,6 @@ for (const it of items) {
   if (i === index) mine.push(...it.names);
 }
 console.error(`shard ${index + 1}/${count}: ${mine.length} suites, about ${load[index]}s plus signup (${load.join(" ")})`);
-for (const n of mine.sort()) console.log(n + ".mjs");
+// Print heaviest-first (the order items were dealt) so parallel lanes start
+// the slowest suites at t=0 instead of straggling at the end of a shard.
+for (const n of mine) console.log(n + ".mjs");

@@ -53,16 +53,11 @@ async function login(ctx) {
   await ctx.close();
 }
 
-for (const [width, scheme] of looks(
-  [
-    [1280, "light"],
-    [390, "dark"],
-  ],
-  [0, 1],
-)) {
+async function runLook([width, scheme]) {
   const tag = `w${width}`;
   const height = width < 500 ? 844 : 800;
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
+  try {
   // Tasks open on Summary by default (WP-780); ensure standalone runs without
   // guard.mjs also land directly on the Details tab.
   await ctx.addInitScript(() => {
@@ -577,7 +572,22 @@ for (const [width, scheme] of looks(
     await type("b");
   }, null, (h) => /a<br>b|<p>a<\/p><p>b<\/p>/.test(h));
 
-  await ctx.close();
+  } finally {
+    await ctx.close();
+  }
+}
+
+const selectedLooks = looks(
+  [
+    [1280, "light"],
+    [390, "dark"],
+  ],
+  [0, 1],
+);
+if (process.env.RICH_TYPING_BROWSER && process.env.RICH_TYPING_BROWSER !== "chromium") {
+  for (const look of selectedLooks) await runLook(look);
+} else {
+  await Promise.all(selectedLooks.map(runLook));
 }
 
 await browser.close();

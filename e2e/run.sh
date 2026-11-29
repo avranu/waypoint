@@ -70,11 +70,19 @@ if [ "${1:-}" = --shard ]; then
   ports+="$seed_port "
   E2E_LANE=seed DIR="$DIR/seed" PORT=$seed_port ./run.sh 01-signup-flow.mjs 2>&1 | sed -u "s/^/[seed] /"
 
-  for j in $(seq 1 "$lanes"); do
-    list=$(node shard.mjs "$(((i - 1) * lanes + j))/$((n * lanes))") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
-    mapfile -t picked <<<"$list"
-    [ -n "$list" ] || picked=()
-    [ ${#picked[@]} -gt 0 ] || { echo "[lane $j] no suites"; continue; }
+  # Deal suites across the N shards directly (heaviest-first, balanced between
+  # shards) and let the shard's lanes pull dynamically from a shared work queue
+  # via atomic mkdir claims. This prevents one shard from getting all of the
+  # heaviest suites and eliminates idle straggler lanes at the tail of a shard.
+  list=$(node shard.mjs "$i/$n") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
+  mapfile -t picked <<<"$list"
+  [ -n "$list" ] || picked=()
+  [ ${#picked[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
+  queue_dir="$DIR/queue"
+  mkdir -p "$queue_dir"
+  active_lanes=$lanes
+  if [ "${#picked[@]}" -lt "$active_lanes" ]; then active_lanes=${#picked[@]}; fi
+  for j in $(seq 1 "$active_lanes"); do
     port=$(free_port)
     while [[ $ports == *" $port "* ]]; do port=$(free_port); done
     ports+="$port "
@@ -83,10 +91,9 @@ if [ "${1:-}" = --shard ]; then
     for ext in -wal -shm; do
       [ -f "$DIR/seed/wp.db$ext" ] && cp "$DIR/seed/wp.db$ext" "$DIR/lane$j/wp.db$ext" || true
     done
-    (E2E_LANE=$j E2E_SEEDED=1 DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
+    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
     pids+=($!)
   done
-  [ ${#pids[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
   fail=0
   for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
   cat "$DIR"/seed/timings.txt "$DIR"/lane*/timings.txt >"$DIR/timings.txt" 2>/dev/null || true
@@ -99,11 +106,18 @@ trap './server.sh stop' EXIT
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
 fail=0
-for f in [0-9]*.mjs; do
+if [ -n "${E2E_QUEUE_DIR:-}" ]; then
+  suites=("$@")
+else
+  suites=([0-9]*.mjs)
+fi
+for f in "${suites[@]}"; do
   if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
     continue
   fi
-  if [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
+  if [ -n "${E2E_QUEUE_DIR:-}" ]; then
+    mkdir "$E2E_QUEUE_DIR/$f" 2>/dev/null || continue
+  elif [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
     match=0; for p in "$@"; do [[ $f == "$p"* ]] && match=1; done
     [ $match = 1 ] || continue
   fi
