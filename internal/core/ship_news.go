@@ -443,6 +443,9 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 	switch out := decideRound(in); {
 	case out.Do == doSettle || out.Do == doHold:
 		return ended(out.Why)
+	case out.Do == doNothing && out.Settled == takenWhy:
+		s.noteTaken(ctx, r.id)
+		return &ShipNews{Outcome: ShipNewsEnded, Text: s.takenText(ctx, r)}, nil
 	case out.Do == doNothing:
 		return ended(out.Settled)
 	case out.Do == doEnd && out.Told != "":

@@ -578,7 +578,6 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 			}
 		}
 		a.PRNumber = fp.Number
-		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(fp.Title, 160))
 		a.PostComment = in.Comment == nil || *in.Comment
 		if known == nil {
 			var rerr error
@@ -598,10 +597,14 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 		// The title and description as a person approved them when the
 		// author is from outside (WP-281, WP-1788), as the review reads them;
 		// the title in quotes it can't end, the description in the wrapper.
+		// When the PR is not yet in pull_requests, fail closed for outside authors.
 		title, body := fp.Title, fp.Body
 		if known != nil {
 			title, body = s.approvedTitle(ctx, repo.Forge, known, fp), s.approvedBody(ctx, repo.Forge, known, fp)
+		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(fp.Author, fp.Body)) {
+			title, body = outsideTitleInPrompt, ""
 		}
+		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(title, 160))
 		prContext = fmt.Sprintf("This is pull request %s#%d, %s, by %s, at its %s %s. Its description, as its author wrote it:\n\n<untrusted>\n%s\n</untrusted>",
 			repo.Repo, fp.Number, promptPRTitle(title), cmp(fp.Author, "someone"), map[bool]string{true: "merge commit", false: "head"}[fp.State == "merged" && fp.MergeSHA != ""],
 			short(cmp(fp.MergeSHA, cmp(in.head, fp.HeadSHA))), untrusted(excerpt(cmp(strings.TrimSpace(body), "(none)"), 4000)))
@@ -2694,7 +2697,8 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if utf8.RuneCountInString(note) > MaxFindingNote {
 		return nil, invalid("a note is at most %d characters", MaxFindingNote)
 	}
-	if state == "rejected" && note == "" && actor.IsAgent() {
+	asAgent := actor != nil && (actor.IsAgent() || actor.AgentEnv != "" || actor.Session != 0 || actor.Automation != nil)
+	if state == "rejected" && note == "" && asAgent {
 		return nil, invalid("say why the finding is wrong or not worth fixing (a note)")
 	}
 	evidence := strings.TrimSpace(in.Evidence)
@@ -2741,26 +2745,30 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		}
 	}
 	var by any
-	if actor.User != nil && actor.User.ID != 0 && !actor.IsAgent() {
+	if actor.User != nil && actor.User.ID != 0 && !asAgent {
 		by = actor.User.ID
+	}
+	decidedAgent := actor.AgentName()
+	if decidedAgent == "" && asAgent {
+		decidedAgent = actor.CreditAgent()
 	}
 	err := s.write(ctx, actor, func(t *tx) error {
 		var records map[ref]rejectionRecord
-		if state == "rejected" && actor.IsAgent() {
+		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, refs); err != nil {
 				return err
 			}
 		}
 		for _, r := range refs {
-			if actor.IsAgent() {
+			if asAgent {
 				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err
 				}
 			}
 			res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, issue_id = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 'confirmed' THEN NULL ELSE issue_id END,
 				decided_by = ?, decided_agent = ?, decided_at = ?, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,
-				state, note, note, issueID, issueID, state, by, actor.AgentName(), s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
+				state, note, note, issueID, issueID, state, by, decidedAgent, s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
 			if err != nil {
 				return err
 			}

@@ -488,6 +488,26 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 		_, err = s.recordPR(ctx, f, repo, fp, false)
 		return err
 	}
+	// An already-approved outside PR whose title or description changed (missed
+	// edit webhook) must be re-screened through recordPR rather than overwriting
+	// pull_requests.title. Only re-screen when the approved title/body actually
+	// changed, and only return early if it became held (so approved PRs still
+	// run autoArm, maybeAutoMerge, and scheduleMergeRecheck below).
+	if !settled && !old.Outside && s.prVoice(ctx, f).authorOutside(ctx, s.db.R, cmp(fp.Author, old.forgeAuthor), old.Author) {
+		changed := excerpt(stripWIP(fp.Title), 300) != old.Title
+		if !changed && fp.Body != "" {
+			var okHash string
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'approved'`, old.ID).Scan(&okHash); qerr != nil || okHash != textHash(fp.Body) {
+				changed = true
+			}
+		}
+		if changed {
+			pr, rerr := s.recordPR(ctx, f, repo, fp, false)
+			if rerr != nil || pr.Outside {
+				return rerr
+			}
+		}
+	}
 	_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET title = CASE WHEN outside = 1 THEN title ELSE ? END, opened_at = coalesce(?, opened_at), merged_at = coalesce(?, merged_at),
 		closed_at = coalesce(?, closed_at), merged_by = CASE WHEN ? != '' THEN ? ELSE merged_by END,
 		merge_sha = CASE WHEN ? != '' THEN ? ELSE merge_sha END,
