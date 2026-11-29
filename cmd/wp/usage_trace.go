@@ -323,7 +323,6 @@ func traceFile(p, cwd string) (f tracePath, work bool) {
 
 type traceInput struct {
 	Command      string `json:"command"`
-	Content      string `json:"content"`
 	FilePath     string `json:"file_path"`
 	NotebookPath string `json:"notebook_path"`
 	Path         string `json:"path"`
@@ -405,7 +404,7 @@ func classifyTraceCall(name string, input json.RawMessage, cwd string, at, ctx i
 			}
 		}
 		if name == "Write" {
-			mem.Keep(trscript.ShellAt(in.FilePath, cwd), in.Content)
+			mem.KeepWriteInput(input, cwd)
 		}
 	case "Agent", "Task":
 		tc.Class, tc.Scan = trDelegated, true

@@ -126,24 +126,34 @@ func TestUsageParseShellEditsAgreeWithTheServer(t *testing.T) {
 		if err := os.WriteFile(p, []byte(c.tr), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		var client int64
+		var client, clientUnknown int64
 		for _, r := range parseMain(t, sub, usageFileState{}).Chunk.Tools {
-			if r.Kind == trscript.ShellEditKind {
+			switch r.Kind {
+			case trscript.ShellEditKind:
 				client += r.Calls
+			case trscript.ShellUnknownKind:
+				clientUnknown += r.Calls
 			}
 		}
 		res, err := trscript.Parse(strings.NewReader(c.tr), "main")
 		if err != nil {
 			t.Fatal(err)
 		}
-		var server int64
+		var server, serverUnknown int64
 		for _, tc := range res.ToolCalls {
-			if tc.ShellWrite != nil && *tc.ShellWrite {
+			switch {
+			case tc.Tool != "Bash":
+			case tc.ShellWrite == nil:
+				serverUnknown++
+			case *tc.ShellWrite:
 				server++
 			}
 		}
 		if client != server || server != c.want {
 			t.Errorf("%s: shell edits client %d, server %d, want %d", c.name, client, server, c.want)
+		}
+		if clientUnknown != serverUnknown {
+			t.Errorf("%s: unknown shell calls client %d, server %d", c.name, clientUnknown, serverUnknown)
 		}
 	}
 }

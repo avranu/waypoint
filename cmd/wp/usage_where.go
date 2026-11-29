@@ -18,7 +18,6 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
-	trscript "git.jmann.me/claude/waypoint/internal/transcript"
 )
 
 var usageWhereCmd = &command{
@@ -494,7 +493,7 @@ func (sc *whScan) whBlockClasses(name string, input json.RawMessage, cwd string)
 	case "Edit", "Write", "MultiEdit", "NotebookEdit":
 		if _, work := traceFile(usageOr(in.FilePath, in.NotebookPath), cwd); !work {
 			if name == "Write" {
-				sc.mem.Keep(trscript.ShellAt(in.FilePath, cwd), in.Content)
+				sc.mem.KeepWriteInput(input, cwd)
 			}
 			return one(whScratch)
 		}
