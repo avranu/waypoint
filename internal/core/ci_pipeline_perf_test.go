@@ -7,7 +7,7 @@ import (
 )
 
 // TestCIPipelineQueryPlans guards the query plans of the hot database queries
-// measured in production (WP-1768, migration 0228_ci_pipeline_indexes.sql):
+// measured in production (WP-1768, migration 0230_ci_pipeline_indexes.sql):
 // none of them may regress to full table scans on large tables, either on an
 // empty database or after ANALYZE on populated tables. Every case executes the
 // exact production SQL constant or builder so edits to production queries are
