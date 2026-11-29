@@ -1,5 +1,5 @@
 import { type Editor, Extension, markInputRule, Node, wrappingInputRule } from '@tiptap/core'
-import { InputRule } from '@tiptap/core'
+import { InputRule, PasteRule } from '@tiptap/core'
 import { Fragment, type Node as PMNode } from '@tiptap/pm/model'
 import { closeHistory } from '@tiptap/pm/history'
 import { Plugin, TextSelection } from '@tiptap/pm/state'
@@ -173,7 +173,26 @@ export function schemaExtensions({ blob }: { blob: boolean }) {
     }),
     // Text typed right after a link is not part of it (Tiptap makes an
     // autolinking mark inclusive).
-    Link.extend({ inclusive: () => false }).configure({
+    Link.extend({
+      inclusive: () => false,
+      // A pasted address becomes a link, but text that came in linked keeps
+      // its own: Tiptap's rule would relink "https://a.com/" followed by
+      // "more" to https://a.com/more, or a link labelled with an address to
+      // that address instead of where it goes.
+      addPasteRules() {
+        const type = this.type
+        return (this.parent?.() ?? []).map(
+          (r) =>
+            new PasteRule({
+              find: r.find,
+              handler: (props) =>
+                props.state.doc.rangeHasMark(props.range.from, props.range.to, type)
+                  ? null
+                  : r.handler(props),
+            }),
+        )
+      },
+    }).configure({
       openOnClick: false,
       autolink: true,
       linkOnPaste: true,

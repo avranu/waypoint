@@ -154,19 +154,33 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     '<table><tbody><tr><th>h</th></tr><tr><td><a href="/x?a|b">l</a> <img src="/i|.png" alt="p|q"> <a href="/y|z"></a> <a href="https://e.com/a|b">https://e.com/a|b</a></td></tr></tbody></table>',
     "| h |\n| --- |\n| [l](/x?a\\|b) ![p\\|q](/i\\|.png) <https://e.com/a\\|b> |",
   );
-  // Links whose address is a refused one (a space) lose the link, keep the text; links
-  // are made by the editor's autolinking, so a link followed by letters is one link.
+  // Links whose address is a refused one (a space) lose the link, keep the text. A
+  // pasted link keeps where it goes: letters after it stay out of it, and an address
+  // in its label doesn't replace its own.
   await writes(
     "Autolinks",
     '<p>see <a href="https://example.com/a_b">https://example.com/a_b</a>. (<a href="https://example.com/">https://example.com/</a>)</p>' +
       '<p><em><a href="https://example.com/">https://example.com/</a></em></p>' +
       '<p><a href="https://example.com/">https://example.com/</a>more</p>' +
+      '<p><a href="https://example.com/real">https://example.com/shown</a> <a href="https://example.com/long">see example.com</a></p>' +
       '<p><a href="/issue/a b">/issue/a b</a> <a href="mailto:a@example.com">mailto:a@example.com</a> <a href="https://example.com/"></a></p>',
     "see https://example.com/a_b. (https://example.com/)\n\n" +
       "[*https://example.com/*](https://example.com/)\n\n" +
-      "https://example.com/more\n\n" +
+      "<https://example.com/>more\n\n" +
+      "[https://example.com/shown](https://example.com/real) [see example.com](https://example.com/long)\n\n" +
       "/issue/a b <mailto:a@example.com>",
   );
+  {
+    // A pasted bare address still becomes a link.
+    await open("Pasted address");
+    await richBox.waitFor();
+    await pasteText(richBox, null, { html: "<p>at https://example.com/x now</p>" });
+    ok(
+      (await richBox.locator('a[href="https://example.com/x"]').count()) === 1,
+      `${tag} a pasted bare address becomes a link`,
+    );
+    await settleClose();
+  }
   {
     // A link to an address with a space is held, and saved with the space
     // encoded (a serializer normalisation: the same link).
