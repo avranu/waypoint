@@ -510,7 +510,8 @@ func (p *shellParser) ansiQuote(b *strings.Builder) {
 // ansiEscape decodes the escape after a backslash in $'…': its value and how
 // many bytes of e it took. \NNN is octal (1 to 3 digits), \xHH hex (1 or 2),
 // \uHHHH and \UHHHHHHHH a character (1 to 4 or 8 hex digits), \cX a control
-// character. One it does not know keeps its backslash, as bash keeps it.
+// character (\c? is DEL). One it does not know keeps its backslash, as bash
+// keeps it. TestAnsiQuoteMatchesBash checks these against bash itself.
 func ansiEscape(e string) (string, int) {
 	digits := func(from, most, base int) (int, int) {
 		v, n := 0, 0
@@ -537,14 +538,14 @@ func ansiEscape(e string) (string, int) {
 			most = 8
 		}
 		if v, n := digits(1, most, 16); n > 0 {
-			if v < 0x80 {
-				return string([]byte{byte(v)}), 1 + n
-			}
-			return string(rune(v)), 1 + n
+			return bashUTF8(v), 1 + n
 		}
 	case c == 'c' && len(e) > 1:
-		if e[1] == '\\' && len(e) > 2 && e[2] == '\\' {
+		switch {
+		case e[1] == '\\' && len(e) > 2 && e[2] == '\\':
 			return "\x1c", 3
+		case e[1] == '?':
+			return "\x7f", 2
 		}
 		return string([]byte{e[1] & 0x1f}), 2
 	default:
@@ -553,6 +554,36 @@ func ansiEscape(e string) (string, int) {
 		}
 	}
 	return "\\" + e[:1], 1
+}
+
+// bashUTF8 is the bytes bash writes for \u and \U: UTF-8 as first defined,
+// up to six bytes, so a surrogate or a value past U+10FFFF is encoded too
+// (not replaced, as Go's encoder does), and one past 0x7FFFFFFF is nothing.
+func bashUTF8(v int) string {
+	switch {
+	case v < 0x80:
+		return string([]byte{byte(v)})
+	case v > 0x7fffffff:
+		return ""
+	}
+	n, lead := 2, byte(0xc0)
+	for _, l := range []struct {
+		max  int
+		lead byte
+	}{{0x800, 0xc0}, {0x10000, 0xe0}, {0x200000, 0xf0}, {0x4000000, 0xf8}, {0x80000000, 0xfc}} {
+		if v < l.max {
+			lead = l.lead
+			break
+		}
+		n++
+	}
+	b := make([]byte, n)
+	for i := n - 1; i > 0; i-- {
+		b[i] = 0x80 | byte(v&0x3f)
+		v >>= 6
+	}
+	b[0] = lead | byte(v)
+	return string(b)
 }
 
 // hexDigit is a hex digit's value, -1 for any other byte.
