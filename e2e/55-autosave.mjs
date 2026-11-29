@@ -126,10 +126,22 @@ for (const [width, scheme] of looks([
     (await markdownOf(box)) === `Half a thought ${tag}`,
     `${tag} a comment draft survives a refresh`,
   );
+  // The comment is posted, then the box it was typed in is emptied. Its text is
+  // read as text (a textarea's value, the editor's textContent): the editor's
+  // prompt is a ::before, which neither holds.
+  const posted = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith("/comments") &&
+      r.ok(),
+  );
   await page.getByRole("button", { name: "Comment", exact: true }).click();
+  await posted;
   await page.waitForFunction(() => {
-    const boxes = [...document.querySelectorAll('[aria-label=Comment]')];
-    return boxes.length > 0 && boxes.every((n) => (n.value ?? n.innerText).trim() === "");
+    const boxes = [
+      ...document.querySelectorAll('textarea[aria-label=Comment], [contenteditable=true][aria-label=Comment]'),
+    ].filter((n) => n.getClientRects().length > 0);
+    return boxes.length === 1 && (boxes[0].tagName === "TEXTAREA" ? boxes[0].value : boxes[0].textContent) === "";
   });
   await page.reload();
   await box.waitFor();
