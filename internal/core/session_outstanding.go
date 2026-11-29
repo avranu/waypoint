@@ -112,47 +112,58 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 		if todo := s.roundTodo(ctx, a); len(todo) > 0 {
 			out.Audit, out.todo = id, todo
-			for _, f := range todo {
+			shown := outstandingShownCount(todo)
+			for _, f := range todo[:shown] {
 				out.Findings = append(out.Findings, f.ID)
 			}
 			break
 		}
 	}
 	fresh := 0
-	err = s.write(ctx, actor, func(t *tx) error {
+	if via == OutstandingAtWait {
 		for _, it := range out.Findings {
-			// Printed at the wait counts at a Stop; the wait's own record doesn't
-			// hide a finding the Stop named.
-			seenVia := via
-			if via == OutstandingAtStop {
-				seenVia = ""
-			}
-			told, err := s.sessionTold(ctx, t, actor.Session, outstandingKind, seenVia, it)
+			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, via, it)
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if told {
-				continue
+			if !told {
+				fresh++
 			}
-			if via != OutstandingAtWait {
+		}
+	} else {
+		err = s.write(ctx, actor, func(t *tx) error {
+			for _, it := range out.Findings {
+				// Printed at the wait counts at a Stop; the wait's own record doesn't
+				// hide a finding the Stop named.
+				seenVia := via
+				if via == OutstandingAtStop {
+					seenVia = ""
+				}
+				told, err := s.sessionTold(ctx, t, actor.Session, outstandingKind, seenVia, it)
+				if err != nil {
+					return err
+				}
+				if told {
+					continue
+				}
 				if err := s.sessionTimeline(ctx, t, actor.Session, s.nowMS(), outstandingKind, via, 0, it, "", "named while a run was going", sql.NullInt64{}, nil); err != nil {
 					return err
 				}
+				fresh++
 			}
-			fresh++
-		}
-		if fresh == 0 && via == OutstandingAtStop {
+			if fresh == 0 && via == OutstandingAtStop {
+				return nil
+			}
+			if via == OutstandingAtStop {
+				var err error
+				out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true)
+				return err
+			}
 			return nil
+		})
+		if err != nil {
+			return nil, err
 		}
-		if via == OutstandingAtStop {
-			var err error
-			out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true)
-			return err
-		}
-		return nil
-	})
-	if err != nil {
-		return nil, err
 	}
 	if fresh == 0 {
 		out.Audit, out.Findings, out.todo = 0, nil, nil
@@ -187,9 +198,9 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 
 // sessionTold says whether the session has a session_events row of kind and
 // label (refType "": any), the mark of something told to it once.
-func (s *Service) sessionTold(ctx context.Context, t *tx, session int64, kind, refType, label string) (bool, error) {
+func (s *Service) sessionTold(ctx context.Context, q queryer, session int64, kind, refType, label string) (bool, error) {
 	var told bool
-	err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ? AND kind = ? AND (? = '' OR ref_type = ?) AND label = ?)`,
+	err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM session_events WHERE session_id = ? AND kind = ? AND (? = '' OR ref_type = ?) AND label = ?)`,
 		session, kind, refType, refType, label).Scan(&told)
 	return told, err
 }
@@ -216,6 +227,30 @@ func fitDecisions(list []*Request, room int) []*Request {
 	return fit
 }
 
+func outstandingFindingLine(f CodeAuditFinding) string {
+	line := fmt.Sprintf("%s [%s] %s", f.ID, f.Severity, untrusted(f.Title))
+	if f.Path != "" {
+		line += fmt.Sprintf(" (%s%s)", untrusted(f.Path), lineSuffix(f.Line))
+	}
+	return line
+}
+
+// outstandingShownCount is how many findings from todo fit within the 30-item
+// and outstandingFindingsRoom limits (at least 1 when todo is non-empty,
+// clamping an oversized first line so shown is never 0).
+func outstandingShownCount(todo []CodeAuditFinding) int {
+	n := min(len(todo), 30)
+	shown, size := 0, 0
+	for _, f := range todo[:n] {
+		line := outstandingFindingLine(f)
+		if size += len(line) + 1; size > outstandingFindingsRoom && shown > 0 {
+			break
+		}
+		shown++
+	}
+	return shown
+}
+
 // outstandingLines names the findings still to do, which the session has in
 // full from its round's prompt, says how to mark them, and gives the
 // decisions in full.
@@ -225,17 +260,13 @@ func outstandingLines(o *SessionOutstanding) string {
 		fmt.Fprintf(&b, "- %s still to do in your review round's audit #%d, in full in the round's prompt. Record each verdict: %s.\n",
 			plural1(n, "finding"), o.Audit, markHint("ID", "why"))
 		b.WriteString("<untrusted>\n")
-		shown, size := 0, 0
-		for _, f := range o.todo[:min(n, 30)] {
-			line := fmt.Sprintf("%s [%s] %s", f.ID, f.Severity, untrusted(f.Title))
-			if f.Path != "" {
-				line += fmt.Sprintf(" (%s%s)", untrusted(f.Path), lineSuffix(f.Line))
-			}
-			if size += len(line) + 1; size > outstandingFindingsRoom {
-				break
+		shown := outstandingShownCount(o.todo)
+		for i, f := range o.todo[:shown] {
+			line := outstandingFindingLine(f)
+			if i == 0 && len(line) > outstandingFindingsRoom {
+				line = excerpt(line, outstandingFindingsRoom)
 			}
 			b.WriteString(line + "\n")
-			shown++
 		}
 		b.WriteString("</untrusted>\n")
 		if n > shown {

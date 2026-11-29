@@ -133,7 +133,8 @@ func (s *Service) landPR(ctx context.Context, f *Forge, pr *PullRequest) (bool, 
 	if fp.HeadSHA == "" || fp.BaseRef == "" {
 		return false, nil
 	}
-	in, work, err := s.headLanded(ctx, f, cl, pr.Repo, fp.BaseRef, fp.HeadSHA)
+	// the base by name, so its compares aren't remembered
+	in, work, err := s.headLanded(byName(ctx), f, cl, pr.Repo, fp.BaseRef, fp.HeadSHA)
 	if err != nil {
 		return false, err
 	}

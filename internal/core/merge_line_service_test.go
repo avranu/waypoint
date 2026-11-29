@@ -950,6 +950,33 @@ func TestLineCandidateIsLostAtTheCeiling(t *testing.T) {
 	}
 }
 
+// A candidate that passed late in its run still has time to merge: it is
+// dropped only at the merge ceiling.
+func TestLinePassedCandidateIsLostAtTheMergeCeiling(t *testing.T) {
+	for _, state := range []string{stackPassed, stackReady} {
+		t.Run(state, func(t *testing.T) {
+			se, st, _ := quietEnv(t)
+			if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE queue_stacks SET state = ? WHERE id = ?`, state, st.ID); err != nil {
+				t.Fatal(err)
+			}
+			made := st.CreatedAt
+			for _, at := range []struct {
+				age  time.Duration
+				want string
+			}{{stackRunCeiling + time.Minute, candPassed}, {stackMergeCeiling, candLost}} {
+				se.setClock(made.Add(at.age))
+				ls, err := se.s.lineGather(se.ctx, lineOf(se.pr(7)))
+				if err != nil {
+					t.Fatal(err)
+				}
+				if len(ls.snap.Cands) != 1 || ls.snap.Cands[0].State != at.want {
+					t.Errorf("at %s: %+v, want %s", at.age, ls.snap.Cands, at.want)
+				}
+			}
+		})
+	}
+}
+
 // Checks that can't be read don't end a candidate at the run limit (it may be
 // moving), only at the ceiling.
 func TestLineCandidateWithUnreadableChecksIsLostAtTheCeiling(t *testing.T) {

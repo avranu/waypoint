@@ -315,7 +315,7 @@ func (s *Service) renumberInputs(ctx context.Context, rt *renumberTools, ref lin
 		if !ok {
 			return nil, nil, false
 		}
-		rp := numbering.PR{ID: p.ID, Number: p.Number, Place: -1}
+		rp := numbering.PR{ID: p.ID, Number: p.Number, Place: -1, Fixed: renumberSkip(p) != ""}
 		if i, ok := place[p.ID]; ok {
 			rp.Place = i
 		}
@@ -380,7 +380,7 @@ func (s *Service) renumberCarryAll(ctx context.Context, rt *renumberTools, byID 
 		if retry {
 			complete = false
 		}
-		if committed && slices.ContainsFunc(in, func(p numbering.PR) bool { return p.ID == id && p.Place >= 0 }) {
+		if committed && slices.ContainsFunc(in, func(p numbering.PR) bool { return p.ID == id && p.Place >= 0 && p.Place < batchMaxDepth }) {
 			moved = true
 		}
 	}
@@ -437,6 +437,14 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 			s.log.InfoContext(ctx, "renumber: left a pull request alone", "repo", pr.Repo, "number", pr.Number, "why", why)
 		}
 		return false, false
+	}
+	// Never push onto a branch riding a live merge-line candidate (WP-ADR152)
+	// or while a babysit round is active on it.
+	if s.inCandidate(ctx, pr.ID) {
+		return false, true
+	}
+	if running, err := s.roundRunning(ctx, pr.ID); err != nil || running {
+		return false, true
 	}
 	fail := func(what string, err error) (bool, bool) {
 		if err == nil {

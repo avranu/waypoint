@@ -31,8 +31,8 @@ All configuration is environment variables.
 | `WAYPOINT_LOG_FORMAT` | `json` | `text` for humans |
 | `WAYPOINT_LOG_DIR` | `logs/` next to the database (Docker image: `/data/logs`) | the server log's day files, read by `wp server log` across restarts and deploys: one JSON line a record, secrets blanked, mode 0600, gzipped once the day is over, at most 512 MB in all; `off` keeps the log in memory only |
 | `WAYPOINT_LOG_DAYS` | `30` | how many days of log files to keep |
-| `WAYPOINT_TRANSCRIPT_DIR` | `transcripts/` next to the database (Docker image: `/data/transcripts`) | the transcript archive `wp usage sync` uploads (WP-1466): one gzipped file per piece, about a third of the raw size of the sessions on the machines that sync (one busy machine on 2026-11-21, by `find ~/.claude/projects -name '*.jsonl' -mtime -30`, sub-agent files included: 3,314 files were 6.6 GB raw and 2.0 GB through `gzip -6`, and the last 7 days alone were 3.0 GB raw; that is before redaction and gzipped as one stream, so take it as a rough size, not a forecast); the daily DB backup does not include it; `off` keeps no archive: an upload and a read are answered `501` (`this server keeps no transcript archive ...`), which is a setting and not logged as a failed request, and `wp usage sync` takes it to mean this server keeps no archive (nothing is held or counted as failed) |
-| `WAYPOINT_TRANSCRIPT_MAX_MB` | none (0 or unset: no cap) | the most the transcript archive may hold, in MB. When storing a piece would pass it, the server refuses with `507` (`the transcript archive is full: ...`) and counts the refusal (`refused` in `wp usage machines` counts refused upload attempts, not files); `wp usage sync` treats that as held (the file stays pending, the pass stops quietly with that reason, nothing is dropped) and tries again next time (a machine's hook passes wait an hour after a `507` before trying again; a manual `wp usage sync` always tries). The cap refuses, it never deletes: see "Backups and restore" |
+| `WAYPOINT_TRANSCRIPT_DIR` | `transcripts/` next to the database (Docker image: `/data/transcripts`) | the transcript archive `wp record usage --from-transcripts` uploads (WP-1466): one gzipped file per piece, about a third of the raw size of the sessions on the machines that sync (one busy machine on 2026-11-21, by `find ~/.claude/projects -name '*.jsonl' -mtime -30`, sub-agent files included: 3,314 files were 6.6 GB raw and 2.0 GB through `gzip -6`, and the last 7 days alone were 3.0 GB raw; that is before redaction and gzipped as one stream, so take it as a rough size, not a forecast); the daily DB backup does not include it; `off` keeps no archive: an upload and a read are answered `501` (`this server keeps no transcript archive ...`), which is a setting and not logged as a failed request, and `wp record usage --from-transcripts` takes it to mean this server keeps no archive (nothing is held or counted as failed) |
+| `WAYPOINT_TRANSCRIPT_MAX_MB` | none (0 or unset: no cap) | the most the transcript archive may hold, in MB. When storing a piece would pass it, the server refuses with `507` (`the transcript archive is full: ...`) and counts the refusal (`refused` in `wp report usage machines` counts refused upload attempts, not files); `wp record usage --from-transcripts` treats that as held (the file stays pending, the pass stops quietly with that reason, nothing is dropped) and tries again next time (a machine's hook passes wait an hour after a `507` before trying again; a manual `wp record usage --from-transcripts` always tries). The cap refuses, it never deletes: see "Backups and restore" |
 | `WAYPOINT_DEV_PROXY` | none | proxy the web app to a Vite dev server |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` (or `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT`) | none | turns on OpenTelemetry traces, sent over OTLP/HTTP (e.g. `http://tempo:4318`). The other standard variables apply: `OTEL_EXPORTER_OTLP_HEADERS`, `OTEL_SERVICE_NAME` (default `waypoint`), `OTEL_RESOURCE_ATTRIBUTES`, `OTEL_TRACES_SAMPLER`/`_ARG` (default `parentbased_always_on`); `OTEL_SDK_DISABLED=true` turns them off again. See Observability |
 
@@ -439,7 +439,7 @@ gh run list -R avranu/waypoint -w github-ci -e push -s completed --created ">=$(
   done | jq -rs 'def p50: if length == 0 then "-" else sort[(length - 1) / 2 | floor] / 6 | round / 10 end;
       group_by(.name)[] | map(select(.time)) as $done
       | "\(.[0].name): \($done | length) finished, \($done | map(select(.conclusion == "failure")) | length) failed, \(length - ($done | length)) cancelled, p50 wait \($done | map(.wait) | p50) min, p50 time when green \($done | map(select(.conclusion == "success").time) | p50) min"'
-wp ci history --days 7   # ours, under "Full-tier jobs": lint, e2e shard N, backend shard N
+wp report ci history --days 7   # ours, under "Full-tier jobs": lint, e2e shard N, backend shard N
 ```
 
 Read the two with these in mind:
@@ -561,7 +561,7 @@ user's account removes that account's archived transcripts from the disk (the
 `user.delete` audit entry says so, and `user.transcripts.remove_failed` says
 when the files could not be removed). `WAYPOINT_TRANSCRIPT_MAX_MB` only makes
 the server refuse new pieces once the archive is that large (the uploading
-machines keep the files pending and say so in `wp usage machines`); it does not
+machines keep the files pending and say so in `wp report usage machines`); it does not
 prune. Whatever the cap, the server also refuses (`507`, "the server's disk is
 nearly full") a piece that would leave less free space on the archive's disk
 than the free-disk limit of the admin Automations page (1024 MB unless changed;
@@ -578,8 +578,8 @@ piece is an error); the remedy for a full archive is to raise the cap. The archi
 (System limits, "Transcript archive larger than (MB)" alerts like disk,
 database and memory do) and in `GET /admin/system`; a machine's
 opt-out (`WP_USAGE_ARCHIVE=off`), drops and slow or cut-short passes are in
-`wp usage machines` and the "transcript archive" line of `wp server status`.
-The drop reasons `wp usage machines` lists are `upload_failed`, `refused` (a
+`wp report usage machines` and the "transcript archive" line of `wp server status`.
+The drop reasons `wp report usage machines` lists are `upload_failed`, `refused` (a
 file the server refuses for good; the machine retries it daily),
 `line_too_large` and `redaction_failed` (a line replaced by a stub),
 `deleted_unsent` (a transcript deleted from the machine with bytes the server
@@ -587,12 +587,12 @@ never got), `unreadable_file`, `out_of_sync` and `state_reset`. The "dropped"
 total of `wp server status` and the collector notice count the ones that need
 someone to act: `line_too_large`, `redaction_failed`, `refused` and
 `deleted_unsent`; the others the next pass settles. The pass times are the
-machine's hook passes only (a manual `wp usage sync` backfill is not timed
+machine's hook passes only (a manual `wp record usage --from-transcripts` backfill is not timed
 there), and the last one can be up to 12 hours old. A hook pass is bounded:
 the hour counts' uploads together get 10 seconds from its start and its status
-post ends inside the hook's 30. A manual `wp usage sync` that is not `--all`
+post ends inside the hook's 30. A manual `wp record usage --from-transcripts` that is not `--all`
 says how many transcripts older than its 30-day window were never uploaded;
-`wp usage sync --all` archives them.
+`wp record usage --from-transcripts --all` archives them.
 
 Restore (compose):
 
@@ -749,11 +749,21 @@ tokens never qualify):
   transaction over `WAYPOINT_SLOW_STATEMENT` (a Go duration, default `1s`,
   `0` turns the timing off; read at start) is logged as `slow statement:` or
   `slow write transaction:` with its caller and the statement without its
-  arguments (`wp server log --grep 'slow (statement|write)'`).
+  arguments (`wp server log --grep 'slow (statement|write)'`). What Waypoint
+  asks the forges is counted in
+  `waypoint_forge_requests_total{kind,method,route,code,source}` (route a template
+  like `/repos/{repo}/pulls/{n}`, where `{x}` is a segment it doesn't
+  know; code the status class `1xx` to `5xx` with
+  `404` and `429` kept apart, or `error` when no answer came; source the
+  scheduled job, `webhook`, `review sync`, a named background step, or
+  `api METHOD /route` that led to the request (`api MCP` for the MCP
+  endpoint, `api` when no route matched), `other` when none was named) and
+  `waypoint_forge_request_duration_seconds`. Who asks for one route:
+  `wp server metrics --grep 'waypoint_forge_requests_total.*pulls/\{n\}"'`.
 - `wp server profile [--kind goroutine|cpu|heap] [--seconds 10] [-o FILE]`:
   what the server is doing now. A goroutine dump prints as text; a CPU
   (at most 60 s, one at a time) or heap profile is a file for `go tool pprof`.
-- `wp ai usage [--since 24h] [--by task|model|outcome|status|hour|day|provider]
+- `wp report ai [--since 24h] [--by task|model|outcome|status|hour|day|provider]
   [--task NAME]`: every request Waypoint sent an AI provider (table
   `ai_calls`, kept 30 days): requests, failures, rate limits, tokens and
   latency per group.
@@ -796,11 +806,11 @@ Any proxy works. Requirements:
 - The transcript archive (`POST /api/v1/usage/transcript`, WP-1466) sends
   pieces of up to 8 MiB raw, and a piece may be up to 24 MiB compressed (the
   server's cap), so give that route its own larger limit (below). When a
-  proxy answers 413 to a piece, `wp usage sync` halves its piece size and
+  proxy answers 413 to a piece, `wp record usage --from-transcripts` halves its piece size and
   goes on, keeps the smaller size for a day, and so still archives through a
   smaller limit, in more requests. Only a single line too large for the
   proxy holds its file (counted as a refused upload, tried again once a day,
-  and `wp usage machines` names the likely cause).
+  and `wp report usage machines` names the likely cause).
 - Whether any of this needs a change depends on the proxy: nginx refuses
   bodies over 1 MB unless `client_max_body_size` says otherwise, while Caddy
   has no limit unless the site sets `request_body max_size`. A response's

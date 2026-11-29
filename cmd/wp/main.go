@@ -39,6 +39,7 @@ type command struct {
 	subs     []*command
 	group    string
 	hidden   bool
+	window   bool // takes --since or --days, either (acceptWindow)
 	parent   *command
 }
 
@@ -65,17 +66,18 @@ func (cmd *command) sub(name string) *command {
 var commands []*command
 
 // groups orders the headings of `wp help`.
-var groups = []string{"Start here", "Tasks", "Code and CI", "Knowledge", "Issues", "Projects and time", "Pages", "Setup", "Hooks"}
+var groups = []string{"Start here", "Tasks", "Reports", "Code and CI", "Knowledge", "Issues", "Projects and time", "Pages", "Setup", "Hooks"}
 
 func init() {
 	commands = []*command{
 		contextCmd,
 		runnerCmd,
-		nextCmd, batchCmd, startCmd, shipCmd, shotCmd, previewCmd, releaseCmd, declineCmd, claimsCmd, pauseCmd, resumeCmd, usageCmd, queueCmd, agentsCmd, autopilotCmd, followupCmd, activityCmd,
+		nextCmd, batchCmd, startCmd, shipCmd, shotCmd, previewCmd, releaseCmd, declineCmd, claimsCmd, pauseCmd, resumeCmd, quotaGuardCmd, usageTranscriptCmd, queueCmd, agentsCmd, autopilotCmd, followupCmd,
+		reportCmd, recordCmd,
 		specCmd, defineCmd, searchCmd, briefCmd, prepCmd, codeCmd, glossaryCmd, instructionCmd, designCmd, reviewCmd, riskCmd, goalsCmd, traceCmd, graphCmd, unlinkCmd,
-		prCmd, tidyCmd, worktreeCmd, unshippedCmd, slotCmd, testsumCmd, testCmd, benchCmd, burnCmd, fanoutCmd, ciCmd, codeqlCmd, auditCmd, mistakesCmd, escapesCmd, serverCmd, aiCmd, experimentCmd, objectiveCmd,
+		prCmd, tidyCmd, worktreeCmd, unshippedCmd, slotCmd, testsumCmd, testCmd, benchCmd, fanoutCmd, ciCmd, codeqlCmd, auditCmd, escapesCmd, serverCmd, experimentCmd, objectiveCmd,
 		lsCmd, showCmd, newCmd, editCmd, publishCmd, draftCmd, holdCmd, mvCmd, assignCmd, unassignCmd, commentCmd, worklogCmd, attachCmd, filesCmd, linkCmd, relateCmd, rmCmd, openCmd,
-		projectCmd, envCmd, timerCmd, logCmd, automationCmd,
+		projectCmd, envCmd, timerCmd, automationCmd,
 		pageCmd,
 		requestCmd, askCmd,
 		setupCmd, authCmd, configCmd, doctorCmd, guardLogCmd, hookCmd, kitCmd, sandboxCmd, statuslineCmd, updateCmd, versionCmd, helpCmd,
@@ -115,11 +117,10 @@ func run(args []string, stdout, stderr io.Writer) int {
 	if args[0] == "--version" {
 		args[0] = "version"
 	}
-	if (args[0] == "issue" || args[0] == "issues" || args[0] == "task" || args[0] == "tasks") && (len(args) == 1 || findCommand(args[1]) != nil) {
-		args = args[1:]
-		if len(args) == 0 {
-			args = []string{"ls"}
-		}
+	args, r := commandWords(args)
+	if r != nil {
+		// Printed only if help is: a -h that is a flag's value asks for none.
+		c.legacy = legacyNote(r)
 	}
 	cmd := findCommand(args[0])
 	if cmd == nil {
@@ -183,7 +184,7 @@ var aliases = map[string]string{
 	"list": "ls", "view": "show", "get": "show", "cat": "show",
 	"create": "new", "add": "new", "update": "edit", "set": "edit", "move": "mv", "status": "mv", "transition": "mv",
 	"delete": "rm", "remove": "rm", "del": "rm", "take": "next", "claim": "next", "pickup": "next", "finish": "done", "complete": "done",
-	"projects": "project", "pages": "page", "login": "auth", "whoami": "context", "where": "context", "time": "log",
+	"projects": "project", "pages": "page", "login": "auth", "whoami": "context", "where": "context",
 }
 
 func findCommand(name string) *command {
@@ -196,6 +197,30 @@ func findCommand(name string) *command {
 		}
 	}
 	return nil
+}
+
+// commandWords turns the words of a wp line into the ones that run: a
+// leading task or issue prefix dropped (bare, it is ls), an old name made the
+// new one. r is the old name's route, nil when there is none. Both run and
+// the transcripts' reading of wp lines (parseWPInvocation) go through it.
+func commandWords(args []string) (words []string, r *legacyRoute) {
+	if len(args) > 0 && (args[0] == "issue" || args[0] == "issues" || args[0] == "task" || args[0] == "tasks") && (len(args) == 1 || isCommandStart(args[1:])) {
+		args = args[1:]
+		if len(args) == 0 {
+			args = []string{"ls"}
+		}
+	}
+	if nargs, r := rewriteLegacy(args); r != nil {
+		return nargs, r
+	}
+	return args, nil
+}
+
+// isCommandStart reports whether words begin a command, by its name now or
+// an old one.
+func isCommandStart(words []string) bool {
+	_, r := rewriteLegacy(words)
+	return r != nil || findCommand(words[0]) != nil
 }
 
 // findPath finds a command from words like ["page", "new"].
@@ -308,6 +333,13 @@ func cmdHelp(c *cli, args []string) error {
 		c.print(wql.Help)
 		return nil
 	}
+	if nargs, r := rewriteLegacy(pos); r != nil {
+		c.println(legacyNote(r))
+		pos = nargs
+		if i := slices.IndexFunc(pos, func(w string) bool { return strings.HasPrefix(w, "-") }); i >= 0 {
+			pos = pos[:i]
+		}
+	}
 	cmd := findPath(pos)
 	if cmd == nil {
 		return c.usage("no command %q", strings.Join(pos, " "))
@@ -323,7 +355,14 @@ func (c *cli) showHelp(cmd *command) error {
 		return nil
 	}
 	c.cur = cmd
-	if err := cmd.run(c, []string{"-h"}); err != nil && !errors.Is(err, errHelpShown) {
+	err := cmd.run(c, []string{"-h"})
+	if len(cmd.subs) > 0 && errors.As(err, new(usageError)) {
+		// A parent that only lists what it holds: its help, as wp CMD -h
+		// gives it (dispatch).
+		c.commandHelp(cmd, nil)
+		return nil
+	}
+	if err != nil && !errors.Is(err, errHelpShown) {
 		return err
 	}
 	return nil
@@ -371,6 +410,10 @@ func (c *cli) fullReference() {
 
 // commandHelp prints a command's help; fs (when it has flags) lists them.
 func (c *cli) commandHelp(cmd *command, fs *flag.FlagSet) {
+	if c.legacy != "" {
+		c.println(c.legacy)
+		c.legacy = ""
+	}
 	c.println(strings.TrimSpace("wp " + cmd.path() + " " + cmd.args))
 	fmt.Fprintf(c.out, "  %s\n", cmd.summary)
 	if len(cmd.aliases) > 0 {

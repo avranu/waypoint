@@ -186,7 +186,7 @@ func TestSettingsHooks(t *testing.T) {
 			t.Errorf("hookCommandName(%q) = %q, want %q", cmd, got, want)
 		}
 	}
-	hs := settingsHooks(`{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"wp hook claude"},{"type":"command","command":"/usr/bin/wp hook claude"}]}],
+	hs := settingsHooks(".claude/settings.json", `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[{"type":"command","command":"wp hook claude"},{"type":"command","command":"/usr/bin/wp hook claude"}]}],
 		"Stop":[{"hooks":[{"type":"prompt","prompt":"Check the work"}]}],"SessionStart":[{"matcher":"*","hooks":[{"type":"command","command":"wp hook claude"}]}]}}`)
 	var names []string
 	for _, h := range hs {
@@ -196,7 +196,7 @@ func TestSettingsHooks(t *testing.T) {
 	if !slices.Equal(names, []string{"PreToolUse Bash · wp hook claude", "SessionStart · wp hook claude", "Stop · prompt"}) {
 		t.Fatalf("hooks: %v", names)
 	}
-	if len(settingsHooks("{oops")) != 0 {
+	if len(settingsHooks(".claude/settings.json", "{oops")) != 0 {
 		t.Fatal("hooks from broken JSON")
 	}
 }

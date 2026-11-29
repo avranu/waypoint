@@ -62,6 +62,7 @@ func envOn(t *testing.T, d *db.DB, clock time.Time) *env {
 	t.Helper()
 	t.Cleanup(func() { d.Close() })
 	s := New(d, Config{BaseURL: "https://wp.test"}, nil)
+	s.prSyncDelay = 0
 	s.StartHub()
 	e := &env{t: t, s: s, ctx: context.Background(), clock: clock}
 	s.SetClock(e.clockNow)

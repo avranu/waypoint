@@ -230,7 +230,7 @@ func saLine(a *saAgent, b []byte, ln int, byID map[string]*saCall, events *[]saE
 }
 
 var (
-	saTestRe  = regexp.MustCompile(`\bgo (-C \S+ )?test\b|\bwp testsum\b|\bmake (check|test)\b|\bnpm (run )?test\b|\bpytest\b`)
+	saTestRe  = regexp.MustCompile(`\bgo (-C \S+ )?test\b|\bwp (test|testsum)\b|\bmake (check|test)\b|\bnpm (run )?test\b|\bpytest\b`)
 	saWaitRe  = regexp.MustCompile(`\bsleep\b|\buntil\b|\bwhile\b|\bpgrep\b|\bwp (pr|request) wait\b`)
 	saWhileRd = regexp.MustCompile(`\bwhile\s+(IFS=|read\b)`)
 	saTreeRe  = regexp.MustCompile(`\bgit (checkout|apply|commit|stash|reset|restore)\b|\bsed -i|\bpatch\b|\bmv |\bcp |\brm |\btee `)
