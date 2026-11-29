@@ -217,31 +217,52 @@ func (s guardSite) resolve(dir, raw string) string {
 	return realPath(raw)
 }
 
-// isTempPath reports whether p is scratch work under a temp directory
-// ($TMPDIR, /tmp, /var/tmp, $CLAUDE_CODE_TMPDIR) that isn't also the parent
-// of the session's own repository (so tests whose fixtures live under
-// t.TempDir() keep sibling repos foreign). A repository there counts only
-// when its git directory is there too: a worktree of a repository kept
-// elsewhere is still someone else's.
-func (s guardSite) isTempPath(p string) bool {
+// scratchDir is the scratch directory p is in, or "": $TMPDIR, /tmp,
+// /var/tmp (guardTempDirs), $CLAUDE_CODE_TMPDIR, or a Claude Code job's own
+// ~/.claude/jobs/ID/tmp.
+func scratchDir(p string) string {
 	dirs := guardTempDirs()
 	if td := strings.TrimSpace(os.Getenv("CLAUDE_CODE_TMPDIR")); td != "" {
 		dirs = append(dirs, td)
 	}
 	for _, t := range dirs {
-		rt := realPath(t)
-		if !within(rt, p) || s.has && within(rt, s.repo.root) {
-			continue
+		if rt := realPath(t); within(rt, p) {
+			return rt
 		}
-		r, ok := findRepo(p)
-		return !ok || within(rt, r.common)
 	}
-	return false
+	if ch := claudeHome(); ch != "" {
+		jobs := realPath(filepath.Join(ch, "jobs"))
+		if rel, ok := strings.CutPrefix(p, jobs+"/"); ok {
+			if parts := strings.SplitN(rel, "/", 3); len(parts) == 3 && parts[1] == "tmp" {
+				return filepath.Join(jobs, parts[0], "tmp")
+			}
+		}
+	}
+	return ""
+}
+
+// scratch: p is scratch work, which any session may change, whether a
+// command or the Write and Edit tools change it. That is a path in a scratch
+// directory (scratchDir) outside any repository, or in a repository made
+// there: one whose git directory is there too. A worktree there of a
+// repository kept elsewhere is still that repository's. When the scratch
+// directory also holds the session's own repository (tests whose fixtures
+// live under t.TempDir()), a repository beside it is not scratch either.
+func (s guardSite) scratch(p string) bool {
+	d := scratchDir(p)
+	if d == "" {
+		return false
+	}
+	r, ok := findRepo(p)
+	if !ok || !within(d, r.root) {
+		return true
+	}
+	return within(d, r.common) && !(s.has && within(d, s.repo.root))
 }
 
 // foreign: p is inside a repository other than the session's.
 func (s guardSite) foreign(p string) bool {
-	if within(s.repo.root, p) || s.isTempPath(p) {
+	if within(s.repo.root, p) || s.scratch(p) {
 		return false
 	}
 	r, ok := findRepo(p)
@@ -273,24 +294,13 @@ func (s guardSite) confined(p string) bool {
 	} else if within(s.cwd, p) {
 		return true
 	}
-	for _, t := range guardTempDirs() {
-		if within(realPath(t), p) {
-			return true
-		}
-	}
-	if td := strings.TrimSpace(os.Getenv("CLAUDE_CODE_TMPDIR")); td != "" && within(realPath(td), p) {
+	if s.scratch(p) {
 		return true
 	}
 	if ch := claudeHome(); ch != "" {
 		if rel, ok := strings.CutPrefix(p, realPath(filepath.Join(ch, "projects"))+"/"); ok {
 			parts := strings.Split(rel, "/")
 			if len(parts) >= 3 && parts[1] == "memory" {
-				return true
-			}
-		}
-		if rel, ok := strings.CutPrefix(p, realPath(filepath.Join(ch, "jobs"))+"/"); ok {
-			parts := strings.Split(rel, "/")
-			if len(parts) >= 3 && parts[1] == "tmp" {
 				return true
 			}
 		}

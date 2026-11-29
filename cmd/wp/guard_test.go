@@ -1056,6 +1056,46 @@ func TestGuardPaths(t *testing.T) {
 	if h := g.bashHit("echo x > " + filepath.Join(sibWt, "a.go")); h == nil || h.rule != ruleRepo {
 		t.Errorf("write into temp worktree of another repo = %+v, want %q", h, ruleRepo)
 	}
+	// The Write and Edit tools judge scratch as commands do (audit 2346.2):
+	// a repository made in a temp directory is scratch, a worktree there of
+	// one kept elsewhere is not.
+	if h := g.pathHit(filepath.Join(sibWt, "a.go")); h == nil || h.rule != ruleRepo || !h.ask {
+		t.Errorf("Write into temp worktree of another repo = %+v, want %q", h, ruleRepo)
+	}
+	if h := g.pathHit(filepath.Join(scratchRepo, "a.go")); h != nil {
+		t.Errorf("Write into temp scratchpad git repo refused: %+v", h)
+	}
+	// A Claude Code job's tmp directory and $CLAUDE_CODE_TMPDIR are scratch
+	// for commands too.
+	for _, d := range []string{filepath.Dir(jobTmp), claudeTmp} {
+		r := filepath.Join(d, "repo")
+		writeFile(t, filepath.Join(r, ".git", "config"), "")
+		if h := g.bashHit("git -C " + r + " commit -m x"); h != nil {
+			t.Errorf("git repo in %s refused: %+v", d, h)
+		}
+		if h := g.bashHit("echo x > " + filepath.Join(r, "a.go")); h != nil {
+			t.Errorf("write into git repo in %s refused: %+v", d, h)
+		}
+		w := filepath.Join(d, "sib-wt")
+		writeFile(t, filepath.Join(w, ".git"), "gitdir: "+sibGitdir+"\n")
+		if h := g.pathHit(filepath.Join(w, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("Write into worktree of another repo in %s = %+v", d, h)
+		}
+		if h := g.bashHit("echo x > " + filepath.Join(w, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("write into worktree of another repo in %s = %+v", d, h)
+		}
+	}
+	// Beside the session's own repository in a temp directory, another
+	// repository is foreign to both.
+	outer := &guard{site: g.site}
+	outer.dir = outer.site.cwd
+	guardTempDirs = func() []string { return []string{root} }
+	if h := outer.pathHit(filepath.Join(sib, "a.go")); h == nil || h.rule != ruleRepo {
+		t.Errorf("Write into a repository beside the session's in a temp dir = %+v", h)
+	}
+	if h := outer.pathHit(filepath.Join(root, "notes.txt")); h != nil {
+		t.Errorf("Write to a plain file in the temp dir holding the repo: %+v", h)
+	}
 }
 
 func TestGuardRepoReading(t *testing.T) {
