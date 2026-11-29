@@ -655,7 +655,7 @@ jobs:
     needs: current
     if: ${{ !cancelled() && !(github.event.label && github.event.label.name != 'ci-urgent') && github.event_name != 'schedule' && !(github.event.action == 'edited' && startsWith(github.event.pull_request.title, 'WIP:')) && (github.event_name != 'push' || needs.current.outputs.run == 'true') && needs.current.outputs.tested != 'true' && !(startsWith(github.ref, 'refs/heads/wp-queue/') && needs.current.result == 'failure') }}
     runs-on: ${{ contains(github.event.pull_request.labels.*.name, 'ci-urgent') && 'forgejo-ci-urgent' || 'forgejo-ci-heavy' }}
-    timeout-minutes: 30
+    timeout-minutes: 40
     container:
       image: git.jmann.me/claude/waypoint-ci:01f88b8a84a7@sha256:09b09acc434ef9e1e20713fc4b0109715eaab94937b828634ef2b345433e458c
     steps:
@@ -897,12 +897,11 @@ jobs:
           p_cross=$!
           bg_pids+=("$p_cross")
 
-          p_sast=
-          if [ "$FULL" = true ]; then
-            make sast >"$tmp/sast.log" 2>&1 &
-            p_sast=$!
-            bg_pids+=("$p_sast")
-          fi
+          # Run gosec on draft PRs too (not just FULL=true) so SAST findings like
+          # G115 fail on the PR itself instead of slipping into merge-line stacks.
+          make sast >"$tmp/sast.log" 2>&1 &
+          p_sast=$!
+          bg_pids+=("$p_sast")
 
           declare -A status=()
           wait "$p_wplint" && status[wplint]=0 || status[wplint]=$?

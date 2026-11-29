@@ -148,7 +148,11 @@ func TestSpendLeftLeavesRoom(t *testing.T) {
 	if !p.PersonActive || p.Target != 90 || p.Start || p.Wants || !strings.Contains(p.Why, "leaves you 10 points") {
 		t.Fatalf("active, 8 h left: %+v", p)
 	}
-	a.setClock(a.clockNow().Add(time.Minute))
+	// The same week, 50 minutes before its reset.
+	a.setClock(a.clockNow().Add(8*time.Hour - 50*time.Minute))
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET typed_at = ? WHERE id = ?`, a.clockNow().UnixMilli(), a.session); err != nil {
+		t.Fatal(err)
+	}
 	a.weekAt(95, 1, 50*time.Minute)
 	p = a.plan()
 	if p.Target != 100 || !p.Start {
@@ -268,8 +272,8 @@ func TestSpendLeftSlopeAfterIdle(t *testing.T) {
 	}
 }
 
-// A reset inside the slope's hour is not read across: the rate comes from
-// the readings after it, not from a fall of 88 points.
+// A reset inside the slope's hour is not read as a fall of 88 points: the 4
+// used since it count over the 40 minutes since the last reading before it.
 func TestSpendLeftSlopeAfterReset(t *testing.T) {
 	a := newSweepEnv(t)
 	a.spendOn(AutopilotLimits{})
@@ -285,8 +289,8 @@ func TestSpendLeftSlopeAfterReset(t *testing.T) {
 		}
 	}
 	p := a.plan()
-	if p.PerHour == nil || *p.PerHour < 3.9 || *p.PerHour > 4.1 {
-		t.Fatalf("plan = %+v, per hour %v, want about 4 from the readings after the reset", p, valueOf(p.PerHour))
+	if p.PerHour == nil || *p.PerHour < 5.9 || *p.PerHour > 6.1 {
+		t.Fatalf("plan = %+v, per hour %v, want about 6, the use since the reset", p, valueOf(p.PerHour))
 	}
 }
 

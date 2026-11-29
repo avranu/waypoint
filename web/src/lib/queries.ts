@@ -68,6 +68,7 @@ import type { KitCheckout, KitInfo, KitSource } from './kit'
 import type { AgentFileContent, AgentSetup } from './agent-setup'
 import type { EmailSettings } from './email'
 import type { ShipReply } from './ship-reply'
+import type { AuditModelSettings } from './code-audits'
 import type { AutopilotText } from './autopilot-text'
 import type { StallPolicies } from './stalled-jobs'
 import type { SandboxChange, SandboxKey, SandboxMachine, SandboxPolicy } from './sandbox'
@@ -361,6 +362,12 @@ export const q = {
     queryOptions({
       queryKey: ['admin', 'ship-reply'],
       queryFn: () => api.get<ShipReply>('/admin/ship-reply'),
+    }),
+  /** Admins: server-wide fallback order for adversarial audits. */
+  auditModels: () =>
+    queryOptions({
+      queryKey: ['admin', 'audit-models'],
+      queryFn: () => api.get<AuditModelSettings>('/admin/audit-models'),
     }),
   /** Autopilot's wording for every project (WP-308). */
   autopilotText: () =>

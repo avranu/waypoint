@@ -42,9 +42,10 @@ func TestKitReport(t *testing.T) {
 	cfg := filepath.Join(home, ".claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
 	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(cfg, "settings.json"))
-	oldInstalled := claudeInstalled
+	oldInstalled, oldAgy := claudeInstalled, antigravityInstalled
 	claudeInstalled = func() bool { return false }
-	t.Cleanup(func() { claudeInstalled = oldInstalled })
+	antigravityInstalled = func() bool { return false }
+	t.Cleanup(func() { claudeInstalled, antigravityInstalled = oldInstalled, oldAgy })
 
 	write := func(rel, body string) {
 		p := filepath.Join(home, rel)
@@ -154,6 +155,27 @@ func TestKitReport(t *testing.T) {
 	c.maybeReportMachine()
 	if len(started) != 1 {
 		t.Fatalf("a throwaway build reported: %v", started)
+	}
+}
+
+func TestRedactAntigravityHooks(t *testing.T) {
+	raw := `{"waypoint":{"SessionStart":[{"type":"command","command":"API_TOKEN=sk-123 wp hook antigravity-event"}]},"auth-gate":{"PreToolUse":[{"type":"command","command":"./check","headers":{"Authorization":"Bearer tok"}}]}}`
+	got := redactAntigravityHooks(raw)
+	if strings.Contains(got, "sk-123") || strings.Contains(got, "Bearer tok") {
+		t.Fatalf("leaked secret:\n%s", got)
+	}
+	if !strings.Contains(got, "wp hook antigravity-event") || !strings.Contains(got, "./check") {
+		t.Fatalf("destroyed SessionStart or auth-gate hooks:\n%s", got)
+	}
+	// Objects beside the hook groups, and secret-named values inside one.
+	got = redactAntigravityHooks(`{"env":{"API_KEY":"sk-env"},"headers":{"X-Token":"sk-head"},"credentials":{"API_KEY":"sk-cred"},"session-tracker":{"api_key":"sk-grp","SessionStart":[{"type":"command","command":"./track"}]}}`)
+	for _, leak := range []string{"sk-env", "sk-head", "sk-cred", "sk-grp"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("leaked %s:\n%s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "./track") {
+		t.Errorf("a group named like a secret lost its hooks:\n%s", got)
 	}
 }
 

@@ -41,7 +41,7 @@ const srv = http.createServer((req, res) => {
       return req.method === "GET" ? send(200, []) : send(201, { id: 1 });
     }
     if (rest.startsWith("branches?")) return send(200, branches.map((b) => ({ name: b.name, protected: false, commit: { sha: b.sha } })));
-    const cmp = rest.match(/^compare\/main\.\.\.(.+)\?/);
+    const cmp = rest.match(/^compare\/(?:main|a0)\.\.\.(.+)\?/);
     if (cmp) return send(200, { ahead_by: cmp[1] === "b1" || cmp[1] === "a0" ? 0 : 2 });
     const c = rest.match(/^git\/commits\/(.+)$/);
     if (c) {

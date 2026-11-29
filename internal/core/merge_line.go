@@ -1198,6 +1198,7 @@ func (s *Service) candRerun(ctx context.Context, ls *lineState, a lineAction) {
 		asked := err == nil
 		n := 0
 		if err == nil && can {
+			s.noteCIActive(ls.f.ID, st.Repo)
 			n, err = cl.RetryChecks(ctx, ls.f, st.Repo, st.CommitSHA)
 		}
 		if err != nil {
@@ -1478,7 +1479,7 @@ func (s *Service) lineRunKey(ref lineRef) string {
 
 // lineChangedAsync is lineChanged in the background.
 func (s *Service) lineChangedAsync(ref lineRef) {
-	s.goBG(func() { s.lineChanged(context.Background(), ref) })
+	s.goBG(func() { s.lineChanged(withForgeSource(context.Background(), "merge line"), ref) })
 }
 
 // sweepLines has every line with a member or a live candidate look again,

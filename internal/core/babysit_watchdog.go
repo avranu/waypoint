@@ -29,6 +29,13 @@ const (
 	// checksUnreadWait starts the wait of one whose checks were never read
 	// ("checks haven't been read yet", "checks haven't reported yet").
 	checksUnreadWait = "checks haven't"
+	// joinLineWait and joinLineChecksError match a babysit held at the merge
+	// line join gate because its head has no passed checks yet (e.g. CINone
+	// when the forge dropped a push trigger).
+	joinLineWait        = "waiting to join the merge line for "
+	joinLineChecksError = ": its checks haven't passed on its head"
+	// noCIRunWait starts the wait of a babysit whose head never got a CI run.
+	noCIRunWait = "no CI run started on "
 	// readyUpdatesAtOnce is how many ready, unarmed pull requests of one base
 	// run checks at once on being brought up to date: one repository's full
 	// suite can take two hours, and every update starts one.
@@ -62,17 +69,94 @@ func (s *Service) reviveStaleBabysits(ctx context.Context) {
 // reviveStale does what is due for one pull request's resting babysit.
 func (s *Service) reviveStale(ctx context.Context, prID int64) {
 	if s.reviveRound(ctx, prID) {
-		s.refreshStaleChecks(ctx, prID)
+		if s.refreshStaleChecks(ctx, prID) {
+			s.checkMissingCIRun(ctx, prID)
+		}
 	}
 }
 
 // refreshStaleChecks reads a pull request's checks again, once an hour.
-func (s *Service) refreshStaleChecks(ctx context.Context, prID int64) {
+// Reports whether a refresh ran.
+func (s *Service) refreshStaleChecks(ctx context.Context, prID int64) bool {
 	if at, ok := s.staleChecksRead.Load(prID); ok && s.now().Sub(at.(time.Time)) < babysitChecksStale {
-		return
+		return false
 	}
 	s.staleChecksRead.Store(prID, s.now())
 	s.refreshPRChecks(ctx, prID)
+	return true
+}
+
+func watchingStaleChecks(wait string) bool {
+	return strings.HasPrefix(wait, checksWait) || strings.HasPrefix(wait, checksUnreadWait) ||
+		(strings.HasPrefix(wait, joinLineWait) && strings.HasSuffix(wait, joinLineChecksError))
+}
+
+// checkMissingCIRun catches a pull request stuck at the merge-line join gate
+// with no CI checks (CINone) after a fresh read from the forge: when the repo
+// expects CI and the forge has no Actions run at all on the head, move the
+// babysit to needs_person and alert its owner instead of waiting silently.
+func (s *Service) checkMissingCIRun(ctx context.Context, prID int64) {
+	unlock, ok := s.babysitLocks.tryLock(prID)
+	if !ok {
+		return
+	}
+	defer unlock()
+	b, err := s.activeBabysit(ctx, s.db.R, prID)
+	if err != nil || b == nil || b.JobID != 0 || b.State != BabysitWatching {
+		return
+	}
+	if !strings.HasPrefix(b.Wait, joinLineWait) || !strings.HasSuffix(b.Wait, joinLineChecksError) {
+		return
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return
+	}
+	if !sameSHA(pr.ciSHA, pr.HeadSHA) || pr.CIState != CINone {
+		return
+	}
+	idle := s.now().Sub(b.WaitSince)
+	if idle < babysitChecksStale || !s.repoExpectsCI(ctx, pr) {
+		return
+	}
+	al, ok := s.Forges.(interface {
+		ActionRunsAt(context.Context, *Forge, string, string) ([]ActionRun, error)
+	})
+	if !ok {
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	runs, err := al.ActionRunsAt(ctx, f, pr.Repo, pr.HeadSHA)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read CI runs for a pull request with no checks", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA), "err", err)
+		}
+		return
+	}
+	if len(runs) > 0 {
+		return
+	}
+	why := fmt.Sprintf("%s%s in %s (the forge may have dropped the push trigger; push a commit or reopen to start CI)", noCIRunWait, short(pr.HeadSHA), fmtMinutes(idle))
+	s.log.WarnContext(ctx, "babysit head has no CI run", "repo", pr.Repo, "number", pr.Number, "head", short(pr.HeadSHA), "idle", idle.Round(time.Minute))
+	s.setState(ctx, b, pr, BabysitNeedsPerson, why)
+	s.babysitTell(ctx, b, pr, "nocirun@"+pr.HeadSHA, fmt.Sprintf("%s#%d: %s (%s).", pr.Repo, pr.Number, why, pr.URL))
+}
+
+// repoExpectsCI reports whether pr's repo has required checks or has ever
+// reported a non-empty CI head, so repos without CI don't false-alarm.
+func (s *Service) repoExpectsCI(ctx context.Context, pr *PullRequest) bool {
+	if pol, attached, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo); err == nil && attached && len(pol.RequiredChecks) > 0 {
+		return true
+	}
+	var seen bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND state != ? LIMIT 1)`,
+		pr.ForgeID, pr.Repo, CINone).Scan(&seen); err != nil {
+		return false
+	}
+	return seen
 }
 
 // reviveRound hands a stale needs_person babysit to the assessor, or files
@@ -98,7 +182,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 	idle := s.now().Sub(b.WaitSince)
 	s.noticeRest(ctx, b, pr, idle)
 	if b.State == BabysitWatching {
-		return (strings.HasPrefix(b.Wait, checksWait) || strings.HasPrefix(b.Wait, checksUnreadWait)) && idle >= babysitChecksStale
+		return watchingStaleChecks(b.Wait) && idle >= babysitChecksStale
 	}
 	if b.State != BabysitNeedsPerson || idle < babysitStaleAfter || parkedOn(b, pr.HeadSHA) {
 		return false

@@ -44,7 +44,7 @@ func TestAutopilotMeterAfterAllowanceReset(t *testing.T) {
 	if pauseReason(why) != PauseWeek || !strings.Contains(why, "since the allowance reset at Nov 9 12:12 UTC") {
 		t.Errorf("paused %q, want ahead of the from-reset pace and saying since when", why)
 	}
-	weekStart := quotaEven(0, g.reset, at.UnixMilli())
+	weekStart := 100 * (1 - float64(time.UnixMilli(g.reset).Sub(at))/float64(quotaWeek))
 	if 40-weekStart > 15 {
 		t.Fatalf("test setup: the week-start pace %.1f is behind too, so the test shows nothing", weekStart)
 	}
