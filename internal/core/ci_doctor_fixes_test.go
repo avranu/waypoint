@@ -28,6 +28,9 @@ func TestCIDoctorMainsFollowLineBases(t *testing.T) {
 	if _, err := be.s.UpdateForge(be.ctx, be.admin, be.f.ID, ForgeInput{Token: ptr("tok")}); err != nil {
 		t.Fatal(err)
 	}
+	// The token starts a webhook install in the background, which reads
+	// Forges: let it end before they are swapped below.
+	be.s.Wait()
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, be.p.ID, be.f.ID, pr.Repo); err != nil {
 		t.Fatal(err)
 	}
