@@ -75,15 +75,15 @@ export function MarkdownField({
     if (readMode() === 'rich') preloadEditor()
   }, [])
 
-  // Decided once, when the text is first seen: a text the editor can't keep
-  // opens as markdown with a note; after that the person's switches rule.
-  const first = useRef(value)
+  // Decided when the box first shows (nothing can be typed before then, so
+  // the text is all the caller's): a text the editor can't keep opens as
+  // markdown with a note; after that the person's switches rule.
   const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: string | null } | null>(null)
   const opening =
     readMode() === 'md'
       ? { mode: 'md' as const, note: null }
       : mod
-        ? holds(mod, first.current)
+        ? holds(mod, value)
           ? { mode: 'rich' as const, note: null }
           : { mode: 'md' as const, note: CANT_KEEP }
         : failed
@@ -94,6 +94,21 @@ export function MarkdownField({
   const shown = picked ?? settled.current
   const latest = useRef(value)
   latest.current = value
+
+  // A value that didn't come from this box (text loaded after it opened, a
+  // draft restored) is judged too, before the formatted editor is given it:
+  // one it can't keep switches the box to markdown.
+  const own = useRef<string | null>(null)
+  const change = (v: string) => {
+    own.current = v
+    onValueChange(v)
+  }
+  const [judged, setJudged] = useState(value)
+  if (value !== judged) {
+    setJudged(value)
+    if (value !== own.current && shown?.mode === 'rich' && mod && !holds(mod, value))
+      setPicked({ mode: 'md', note: CANT_KEEP })
+  }
 
   const toRich = async () => {
     const m = mod ?? (await tryLoadEditor())
@@ -133,7 +148,7 @@ export function MarkdownField({
         <mod.RichTextInput
           look="field"
           value={value}
-          onValueChange={onValueChange}
+          onValueChange={change}
           issueKey={issueKey}
           attachTo={attachTo}
           deferUploads={deferUploads}
@@ -156,7 +171,7 @@ export function MarkdownField({
         id={id}
         autoFocus={autoFocus}
         value={value}
-        onValueChange={onValueChange}
+        onValueChange={change}
         issueKey={issueKey}
         attachTo={attachTo}
         deferUploads={deferUploads}
