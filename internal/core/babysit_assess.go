@@ -380,7 +380,7 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	about := parkSubject(failed, conflict, comments, findings)
 	roundFailed := failed
 	failed = parkLifts(failed, conflict, comments, findings)
-	s.leaveQueue(ctx, pr)
+	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
 	if r == nil {
@@ -1183,6 +1183,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
+	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
 	// Parked carries the assessor's own words and Reply a person's (or, for
 	// a rest, check names from the forge): fenced, as writeAllRounds does.

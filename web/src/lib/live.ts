@@ -3,6 +3,10 @@ import type { Project, WEvent } from './types'
 import { toast } from '@/components/ui/toast'
 import { api } from './api'
 
+// Long enough for a slow delete, short enough that one that hangs, or pauses
+// offline, doesn't stop live updates.
+const DELETE_WAIT_MS = 10_000
+
 export function startLive(qc: QueryClient): () => void {
   let es: EventSource | null = null
   let pending = new Set<string>()
@@ -19,6 +23,16 @@ export function startLive(qc: QueryClient): () => void {
   }
 
   const flush = () => {
+    // A delete's own event can arrive before the page has left what it
+    // deleted; refetching then asks for it and gets 404. Wait the delete out.
+    const deleting = qc.isMutating({
+      mutationKey: ['delete'],
+      predicate: (m) => Date.now() - m.state.submittedAt < DELETE_WAIT_MS,
+    })
+    if (deleting) {
+      timer = window.setTimeout(flush, 120)
+      return
+    }
     timer = undefined
     const keys = pending
     pending = new Set()
@@ -286,6 +300,7 @@ export function startLive(qc: QueryClient): () => void {
 
   return () => {
     closed = true
+    window.clearTimeout(timer)
     window.clearTimeout(retry)
     es?.close()
     document.removeEventListener('visibilitychange', onVisible)
