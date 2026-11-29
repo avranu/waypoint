@@ -20,7 +20,7 @@ import (
 // model is asked; and from a reviewer whose record doesn't back its claims,
 // only risky fixes get one (WP-1001).
 func TestReviewAgainBeforePR(t *testing.T) {
-	const trusted, untrusted = "claude-haiku-5-5", "gateway/unorouter/gemini-3.6-flash:free"
+	const trusted, untrusted = "claude-sonnet-5-5", "gateway/unorouter/gemini-3.6-flash:free"
 	type record struct {
 		n       int
 		state   string

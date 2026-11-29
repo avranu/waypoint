@@ -49,6 +49,19 @@ func (t *ReviewThread) root() ThreadComment {
 	return t.Comments[0]
 }
 
+// ThreadReply is one inline reply to post in a batch (WP-2090).
+type ThreadReply struct {
+	Thread ReviewThread
+	Body   string
+}
+
+// ForgeBatchReplies is the optional part of a ForgeClient that posts multiple
+// inline thread replies in one forge review where the forge has no per-thread
+// reply API (Forgejo: one review per commit_id instead of N separate reviews).
+type ForgeBatchReplies interface {
+	ReplyToThreads(ctx context.Context, f *Forge, repo string, pr *ForgePR, replies []ThreadReply) ([]string, error)
+}
+
 // ForgeThreads is the optional part of a ForgeClient that reads and answers
 // review threads (httpForgeClient implements it for GitHub, Forgejo and
 // GitLab).
@@ -145,6 +158,79 @@ func (c *httpForgeClient) ReplyToThread(ctx context.Context, f *Forge, repo stri
 		return strconv.FormatInt(cs[len(cs)-1].ID, 10), nil
 	}
 	return "", nil
+}
+
+// ReplyToThreads posts multiple inline thread replies in one batch (WP-2090).
+// On GitHub/GitLab it uses each thread's native reply endpoint; on Forgejo it
+// batches replies sharing a commit_id into a single COMMENT review instead of
+// creating N separate 1-comment reviews on the PR timeline.
+func (c *httpForgeClient) ReplyToThreads(ctx context.Context, f *Forge, repo string, pr *ForgePR, replies []ThreadReply) ([]string, error) {
+	ids := make([]string, len(replies))
+	if len(replies) == 0 {
+		return ids, nil
+	}
+	if f.Kind == "github" || f.Kind == "gitlab" {
+		var firstErr error
+		for i, r := range replies {
+			id, err := c.ReplyToThread(ctx, f, repo, pr, r.Thread, r.Body)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			ids[i] = cmp(id, "posted")
+		}
+		return ids, firstErr
+	}
+	// Forgejo: group valid replies by commit_id preserving input order.
+	type batchGroup struct {
+		commitID string
+		indices  []int
+		comments []map[string]any
+	}
+	var groups []*batchGroup
+	byCommit := map[string]*batchGroup{}
+	for i, r := range replies {
+		if r.Thread.Path == "" || r.Thread.Line <= 0 {
+			continue
+		}
+		cid := cmp(r.Thread.root().SHA, pr.HeadSHA)
+		g := byCommit[cid]
+		if g == nil {
+			g = &batchGroup{commitID: cid}
+			byCommit[cid] = g
+			groups = append(groups, g)
+		}
+		g.indices = append(g.indices, i)
+		g.comments = append(g.comments, map[string]any{
+			"path": r.Thread.Path, "new_position": r.Thread.Line, "old_position": 0, "body": r.Body,
+		})
+	}
+	var firstErr error
+	for _, g := range groups {
+		var res struct {
+			ID int64 `json:"id"`
+		}
+		err := c.do(ctx, f, http.MethodPost, fmt.Sprintf("/repos/%s/pulls/%d/reviews", repo, pr.Number), map[string]any{
+			"commit_id": g.commitID, "event": "COMMENT", "comments": g.comments,
+		}, &res)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		cs, cerr := c.fgReviewComments(ctx, f, repo, pr.Number, res.ID)
+		for pos, idx := range g.indices {
+			if cerr == nil && pos < len(cs) {
+				ids[idx] = strconv.FormatInt(cs[pos].ID, 10)
+			} else {
+				ids[idx] = "posted"
+			}
+		}
+	}
+	return ids, firstErr
 }
 
 func (c *httpForgeClient) ResolveThread(ctx context.Context, f *Forge, repo string, pr *ForgePR, th ReviewThread) error {

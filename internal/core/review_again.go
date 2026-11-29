@@ -1442,6 +1442,11 @@ func (s *Service) againReport(ctx context.Context, ivis string, iargs []any, sin
 	return out, agree, nil
 }
 
+// againTrustFloor is the precision lower bound a pre-PR review round's auditor
+// needs to justify a second pre-PR round (WP-ADR132), separate from the higher
+// trustFloor used to skip the PR bot verifier (WP-2086).
+const againTrustFloor = 0.45
+
 // againTrust is whether the model that wrote an audit has a record that
 // backs another round on its findings' claims. Its record is how sessions
 // marked the findings of its earlier review rounds' audits (fixed or
@@ -1495,7 +1500,7 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 		return false, err
 	}
 	if judged >= armExploreUnder {
-		return betaQuantile(1-armBenchQ, 1+held, 1+didnt) >= trustFloor, nil
+		return betaQuantile(1-armBenchQ, 1+held, 1+didnt) >= againTrustFloor, nil
 	}
 	return rt.trusts(name), nil
 }

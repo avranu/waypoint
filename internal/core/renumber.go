@@ -553,7 +553,9 @@ func addedMentions(diff, name string) bool {
 	return false
 }
 
-// recordRenumber says in the pull request's history why its branch moved.
+// recordRenumber says in the pull request's history why its branch moved, and
+// carries reviews/audits if the forge's push webhook already arrived before
+// this row was written (WP-2088).
 func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body string) {
 	if pr.ArmedAt != nil {
 		s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
@@ -566,6 +568,20 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		if err := s.savePREvents(ctx, t, pr, []prEventRow{row}, project, false); err != nil {
 			return err
+		}
+		// If the push webhook beat recordRenumber, carry contentHeadSHA/contentSince
+		// retroactively so audits and review waits don't reset.
+		var curHead, curCarried string
+		if err := t.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&curHead, &curCarried); err == nil && sameSHA(curHead, sha) && curCarried == "" {
+			contentSHA := pr.contentHeadSHA()
+			contentAt := pr.UpdatedAt.UnixMilli()
+			if ct := pr.contentSince(); ct != nil {
+				contentAt = ct.UnixMilli()
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET carried_sha = ?, carried_from_sha = ?, carried_at = ? WHERE id = ?`,
+				sha, contentSHA, contentAt, pr.ID); err != nil {
+				return err
+			}
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: project, New: row.kind, Data: map[string]any{"pr_id": pr.ID}})
 		return nil

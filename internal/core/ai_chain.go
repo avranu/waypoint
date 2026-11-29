@@ -309,7 +309,11 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			continue
 		}
 		if cm.CLI != "" {
-			used, a, err := s.runnerAttempt(ctx, cm, system, prompt, schema, out, perCall)
+			runSys := system
+			if tc := llmToolsOf(ctx); tc != nil && tc.runnerSystem != "" {
+				runSys = tc.runnerSystem
+			}
+			used, a, err := s.runnerAttempt(ctx, cm, runSys, prompt, schema, out, perCall)
 			attempts = append(attempts, a)
 			if err == nil {
 				return used, i + 1, attempts, nil
@@ -383,7 +387,10 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		var raw json.RawMessage
 		var served string
-		if len(fallbacks) > 0 {
+		tc := llmToolsOf(ctx)
+		if tl, ok := s.LLM.(ToolLLM); ok && tc != nil && len(tc.tools) > 0 && p.Kind == "openai" {
+			raw, served, err = tl.CompleteWithTools(cctx, p, model, fallbacks, cmp(tc.toolSystem, system), prompt, schema, tc.tools, tc.exec)
+		} else if len(fallbacks) > 0 {
 			raw, served, err = gw.CompleteWithFallbacks(cctx, p, model, fallbacks, system, prompt, schema)
 		} else {
 			raw, served, err = s.LLM.Complete(cctx, p, model, system, prompt, schema)

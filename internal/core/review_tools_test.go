@@ -1,0 +1,137 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync/atomic"
+	"testing"
+)
+
+type fakeDirForge struct {
+	ForgePRs
+	dirs map[string][]string
+}
+
+func (f *fakeDirForge) DirAt(_ context.Context, _ *Forge, _, dir, _ string) ([]string, error) {
+	return f.dirs[dir], nil
+}
+
+func (f *fakeDirForge) FileAt(ctx context.Context, fg *Forge, repo, p, ref string) (string, error) {
+	return f.ForgePRs.FileAt(ctx, fg, repo, p, ref)
+}
+
+func TestRepoToolsReadListFindAndDiff(t *testing.T) {
+	re := newReviewEnv(t)
+	re.fg.files = map[string]string{
+		"internal/core/quota_guard.go": "package core\n\nfunc weekEvenAt() float64 { return quotaEven(0) }\n",
+		"internal/core/quota_reset.go": "package core\n\n// quotaEven treats 0 as week start.\nfunc quotaEven(from int64) float64 { return 0 }\n",
+	}
+	df := &fakeDirForge{
+		ForgePRs: re.fg,
+		dirs: map[string][]string{
+			"internal/core": {"internal/core/quota_guard.go", "internal/core/quota_reset.go"},
+		},
+	}
+	hf := newHeadFiles(re.ctx, re.fg, re.f, "me/app", "1111111aaaa")
+	files := []fileDiff{{path: "internal/core/quota_guard.go", text: "@@ -1,3 +1,3 @@\n package core\n-func weekEvenAt() float64 { return 1 }\n+func weekEvenAt() float64 { return quotaEven(0) }\n"}}
+	rt := newRepoTools(hf, df, re.f, "me/app", "1111111aaaa", files)
+
+	// Path traversal is rejected.
+	if got := rt.exec(re.ctx, "read_file", json.RawMessage(`{"path":"../etc/passwd"}`)); !strings.Contains(got, "Invalid") {
+		t.Errorf("traversal should fail: %s", got)
+	}
+	// find_in_dir locates sibling definition outside the diff.
+	found := rt.exec(re.ctx, "find_in_dir", json.RawMessage(`{"dir":"internal/core","query":"func quotaEven"}`))
+	if !strings.Contains(found, "internal/core/quota_reset.go:4| func quotaEven") {
+		t.Errorf("find_in_dir = %q", found)
+	}
+	// read_file reads numbered lines from that sibling file.
+	body := rt.exec(re.ctx, "read_file", json.RawMessage(`{"path":"internal/core/quota_reset.go","start_line":3,"end_line":4}`))
+	if !strings.Contains(body, "3| // quotaEven treats 0 as week start.") || !strings.Contains(body, "4| func quotaEven") {
+		t.Errorf("read_file = %q", body)
+	}
+	// list_dir lists files in the directory.
+	ls := rt.exec(re.ctx, "list_dir", json.RawMessage(`{"path":"internal/core"}`))
+	if !strings.Contains(ls, "internal/core/quota_reset.go") {
+		t.Errorf("list_dir = %q", ls)
+	}
+	// get_pr_diff lists changed files and returns annotated diffs.
+	diffList := rt.exec(re.ctx, "get_pr_diff", json.RawMessage(`{"path":""}`))
+	if !strings.Contains(diffList, "internal/core/quota_guard.go") {
+		t.Errorf("get_pr_diff list = %q", diffList)
+	}
+	diffFile := rt.exec(re.ctx, "get_pr_diff", json.RawMessage(`{"path":"internal/core/quota_guard.go"}`))
+	if !strings.Contains(diffFile, "+ 2| func weekEvenAt()") {
+		t.Errorf("get_pr_diff file = %q", diffFile)
+	}
+}
+
+func TestCompleteWithToolsStreamLoopAndFallback(t *testing.T) {
+	var turns atomic.Int32
+	var sawToolResult atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			t.Errorf("decode request: %v", err)
+			http.Error(w, "bad", 400)
+			return
+		}
+		n := turns.Add(1)
+		// First call: reject tools + response_format with 400 to exercise fallback to tools-only.
+		if n == 1 {
+			if _, hasRF := req["response_format"]; !hasRF {
+				t.Errorf("turn 1 expected response_format")
+			}
+			http.Error(w, `{"error":{"message":"cannot combine tools with response_format"}}`, http.StatusBadRequest)
+			return
+		}
+		// Second call: stream a tool call for find_in_dir.
+		if n == 2 {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set(servedModelHeader, "test/model-1")
+			fmt.Fprintln(w, `data: {"model":"test/model-1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"tc1","function":{"name":"find_in_dir","arguments":"{\"dir\":\"internal/core\","}}]}}]}`)
+			fmt.Fprintln(w, `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"query\":\"quotaEven\"}"}}]}}]}`)
+			fmt.Fprintln(w, `data: [DONE]`)
+			return
+		}
+		// Third call: verify tool result arrived, return final JSON findings.
+		msgs, _ := req["messages"].([]any)
+		for _, m := range msgs {
+			mm, _ := m.(map[string]any)
+			if mm["role"] == "tool" && strings.Contains(fmt.Sprint(mm["content"]), "quota_reset.go:4") {
+				sawToolResult.Store(true)
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(servedModelHeader, "test/model-1")
+		_, _ = w.Write([]byte(`{"model":"test/model-1","choices":[{"message":{"content":"{\"findings\":[]}"}}]}`))
+	}))
+	defer srv.Close()
+
+	llm := &httpLLM{http: srv.Client()}
+	p := &AIProvider{Kind: "openai", BaseURL: srv.URL}
+	tools := []ToolDef{{Name: "find_in_dir", Description: "search", Parameters: map[string]any{"type": "object"}}}
+	exec := func(_ context.Context, name string, args json.RawMessage) string {
+		if name == "find_in_dir" && strings.Contains(string(args), "quotaEven") {
+			return "internal/core/quota_reset.go:4| func quotaEven(from int64) float64"
+		}
+		return "no match"
+	}
+	raw, served, err := llm.CompleteWithTools(context.Background(), p, "review", nil, reviewSystemWithTools, "diff", reviewSchema, tools, exec)
+	if err != nil {
+		t.Fatalf("CompleteWithTools: %v", err)
+	}
+	if served != "test/model-1" {
+		t.Errorf("served = %q, want test/model-1", served)
+	}
+	if !sawToolResult.Load() {
+		t.Errorf("model did not receive tool output on follow-up turn")
+	}
+	if string(raw) != `{"findings":[]}` {
+		t.Errorf("raw = %s", raw)
+	}
+}

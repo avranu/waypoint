@@ -6,20 +6,19 @@ import (
 )
 
 // trustFloor is the lower bound a model's precision must reach to be
-// trusted, at the bench quantile's mirror (10%). It sits between the models
-// that review well (Haiku 5.5 at 58-64% over hundreds of findings) and those
-// that don't (Gemini 3 Flash at 39%, the rest lower).
-const trustFloor = 0.45
+// trusted without a verifier on medium/low findings, at the bench quantile's
+// mirror (10%). Raised from 0.45 to 0.75 (WP-2086): fast models around 58%
+// precision (~40% false positives) still need a verifier.
+const trustFloor = 0.75
 
 // trustedReviewerSeeds are trusted until measured, matched as prefixes of
 // the normalized model name, so a reasoning level or a tier keeps the trust.
+// Limited to frontier models (WP-2086); fast/mid-tier models must earn trust
+// through measured precision.
 var trustedReviewerSeeds = []string{
-	"claude-haiku-5-5",
 	"claude-sonnet-5-5",
 	"claude-opus-5-5",
 	"grok-4.7",
-	"muse-spark-1.3",
-	"deepseek-4.1-flash",
 }
 
 // seedSpellings are the other names providers give a seeded model.
@@ -134,6 +133,9 @@ func (s *Service) markTrusted(ctx context.Context, found []Finding) []Finding {
 		return found
 	}
 	for n := range found {
+		if severityRank(found[n].Severity) <= severityRank("high") {
+			continue // always verify critical/high findings (WP-2086)
+		}
 		if trust.trusts(found[n].Model) {
 			found[n].Verify = VerifyTrusted
 		}

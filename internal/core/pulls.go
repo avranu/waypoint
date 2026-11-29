@@ -1450,7 +1450,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			s.log.WarnContext(ctx, "pr findings failed", "pr", pr.ID, "err", rerr)
 		}
 	}
-	conversation := reviewConversation(earlier, sr.threads)
 	paths := make([]string, len(files))
 	for i, fd := range files {
 		paths[i] = fd.path
@@ -1470,6 +1469,19 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	rec := &runRecord{set: true, arm: arms[0].key(), strategy: arms[0].strategy.name, promptVersion: arms[0].strategy.promptVersion()}
 	defer func() { s.saveRunRecord(context.WithoutCancel(ctx), r.ID, rec) }()
 	hf := newHeadFiles(ctx, cl, f, pr.Repo, fp.HeadSHA)
+	rt := newRepoTools(hf, cl, f, pr.Repo, fp.HeadSHA, files)
+	reviewToolCfg := &llmToolConfig{
+		tools:        rt.defs(),
+		exec:         rt.exec,
+		toolSystem:   reviewSystemWithTools,
+		runnerSystem: reviewSystemRunner,
+	}
+	verifyToolCfg := &llmToolConfig{
+		tools:        rt.defs(),
+		exec:         rt.exec,
+		toolSystem:   verifyNewSystemWithTools,
+		runnerSystem: verifyNewSystemRunner,
+	}
 	budget := s.reviewFileBudget(ctx).Chars
 	var noEvidence []droppedFinding
 	show := opts.MaxFindings
@@ -1488,11 +1500,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	answered := 0
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
+		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
 		prompts := make([]string, len(chains))
 		for i := range chains {
 			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 		}
-		answers := s.reviewChunk(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), chains, prompts)
+		answers := s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
 		reviewed := false
 		for i, a := range answers {
 			res.log = append(res.log, a.log...)
@@ -1545,6 +1558,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			if providersDown(answers) {
 				return res, &errProvidersDown{noBar: anyNoBar(answers)}
 			}
+			o.failedChunks++
 			for _, fd := range ch.files {
 				o.dropped = append(o.dropped, fd.path)
 			}
@@ -1571,7 +1585,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	case len(found) > 0 && !arms[0].verify:
 		found = markVerify(found, VerifySkipped)
 	case len(found) > 0 && arms[0].verify:
-		v := s.verifyNewIn(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), vchain, hf, pr.Repo, fp.HeadSHA, found, files)
+		v := s.verifyNewIn(withLLMTools(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), verifyToolCfg), vchain, hf, pr.Repo, fp.HeadSHA, found, files)
 		res.log = append(res.log, v.log...)
 		rec.verified = len(v.models) > 0
 		if ctx.Err() != nil {

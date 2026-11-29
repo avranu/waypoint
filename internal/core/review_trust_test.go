@@ -8,13 +8,15 @@ import (
 	"testing"
 )
 
-// A trusted reviewer's findings cost no verifier call, say so, and count for
-// neither arm.
+const loginMediumFinding = `{"findings":[{"file":"app/login.go","line":5,"severity":"medium","claim":"The nil check is inverted.","suggestion":"","evidence":"if user != nil {"}]}`
+
+// A trusted reviewer's medium/low findings cost no verifier call, say so, and
+// count for neither arm; critical/high findings are always verified (WP-2086).
 func TestTrustedReviewerSkipsVerifier(t *testing.T) {
 	re := newReviewEnv(t)
 	re.s.trustSeeds = []string{"muse-spark-1.3"}
 	re.asGateway(t)
-	re.llm.answers[museModel] = loginFinding
+	re.llm.answers[museModel] = loginMediumFinding
 	re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"drop","reason":"no","line":0,"severity":"","claim":""}]}`
 	run := re.review(t)
 	if run.Arm != "diff+files/verify" || len(run.Findings) != 1 || run.Findings[0].Verify != VerifyTrusted {
@@ -40,13 +42,30 @@ func TestTrustedReviewerSkipsVerifier(t *testing.T) {
 	}
 }
 
-// On an arm without a verifier a trusted reviewer's findings are still
-// marked trusted, or that arm would look good on their account.
+// High and critical findings are always sent to the verifier even when raised
+// by a trusted reviewer (WP-2086).
+func TestTrustedReviewerStillVerifiesHighAndCritical(t *testing.T) {
+	re := newReviewEnv(t)
+	re.s.trustSeeds = []string{"muse-spark-1.3"}
+	re.asGateway(t)
+	re.llm.answers[museModel] = loginFinding // severity: high
+	re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 || run.Findings[0].Verify != VerifyKept {
+		t.Fatalf("high finding should be verified, got %+v", run.Findings)
+	}
+	if !slices.Contains(re.llm.calls, mimoModel) {
+		t.Errorf("verifier was not called for high finding: %v", re.llm.calls)
+	}
+}
+
+// On an arm without a verifier a trusted reviewer's medium/low findings are
+// still marked trusted, or that arm would look good on their account.
 func TestTrustedReviewerOnNoVerifierArm(t *testing.T) {
 	re := newReviewEnv(t)
 	re.s.trustSeeds = []string{"muse-spark-1.3"}
 	re.pinArm(t, "diff/none")
-	re.llm.answers[museModel] = loginFinding
+	re.llm.answers[museModel] = loginMediumFinding
 	run := re.review(t)
 	if len(run.Findings) != 1 || run.Findings[0].Verify != VerifyTrusted {
 		t.Fatalf("run = %+v", run)
@@ -64,7 +83,7 @@ func TestTrustedCountIsWhatWasKept(t *testing.T) {
 	re.s.trustSeeds = []string{"muse-spark-1.3"}
 	var fs []string
 	for n := range 12 {
-		fs = append(fs, fmt.Sprintf(`{"file":"app/login.go","line":%d,"severity":"high","claim":"Problem number %d.","suggestion":"","evidence":""}`, n+1, n))
+		fs = append(fs, fmt.Sprintf(`{"file":"app/login.go","line":%d,"severity":"medium","claim":"Problem number %d.","suggestion":"","evidence":""}`, n+1, n))
 	}
 	re.llm.answers[museModel] = `{"findings":[` + strings.Join(fs, ",") + `]}`
 	run := re.review(t)
@@ -75,15 +94,17 @@ func TestTrustedCountIsWhatWasKept(t *testing.T) {
 }
 
 // Who wrote the finding decides, not who agreed with it: the claim posted is
-// the writer's.
+// the writer's. High/critical findings stay un-trusted so the verifier checks them.
 func TestMarkTrustedGoesByTheWriter(t *testing.T) {
 	re := newReviewEnv(t)
 	re.s.trustSeeds = []string{"muse-spark-1.3"}
 	found := re.s.markTrusted(re.ctx, []Finding{
-		{Claim: "written by the other", Model: "groq/kimi-k3", Models: []string{"groq/kimi-k3", museModel}},
-		{Claim: "written by the trusted", Model: museModel, Models: []string{museModel, "groq/kimi-k3"}},
+		{Severity: "medium", Claim: "written by the other", Model: "groq/kimi-k3", Models: []string{"groq/kimi-k3", museModel}},
+		{Severity: "medium", Claim: "written by the trusted", Model: museModel, Models: []string{museModel, "groq/kimi-k3"}},
+		{Severity: "high", Claim: "high from trusted", Model: museModel},
+		{Severity: "critical", Claim: "critical from trusted", Model: museModel},
 	})
-	if found[0].Verify == VerifyTrusted || found[1].Verify != VerifyTrusted {
+	if found[0].Verify == VerifyTrusted || found[1].Verify != VerifyTrusted || found[2].Verify == VerifyTrusted || found[3].Verify == VerifyTrusted {
 		t.Errorf("found = %+v", found)
 	}
 }
@@ -105,14 +126,14 @@ func TestMarkTrustedWithoutRecords(t *testing.T) {
 func TestSeedNames(t *testing.T) {
 	trust := reviewerTrust{seeds: trustedReviewerSeeds, measured: map[string]bool{}}
 	for model, want := range map[string]bool{
-		"claude-subscription/claude-haiku-5-5":           true,
+		"claude-subscription/claude-haiku-5-5":           false, // fast model must earn trust by precision (WP-2086)
 		"claude-opus-5-5-20260401":                       true,
 		"cursor/grok-4.7-high":                           true,
-		"deepseek/deepseek-v4.1-flash":                   true,
-		"claude haiku (runner)":                          true,
+		"deepseek/deepseek-v4.1-flash":                   false,
+		"claude haiku (runner)":                          false,
 		"claude sonnet (runner)":                         true,
 		"claude claude-opus-5-5 (runner)":                true,
-		"opencode opencode/muse-spark-1.3-free (runner)": true,
+		"opencode opencode/muse-spark-1.3-free (runner)": false,
 		"claude (runner)":                                false,
 		"claude some-other-model (runner)":               false,
 		"cursor/grok-4.70":                               false,
@@ -123,7 +144,7 @@ func TestSeedNames(t *testing.T) {
 			t.Errorf("trusts(%q) = %v, want %v", model, got, want)
 		}
 	}
-	if m, _ := trust.recordOf("claude haiku (runner)"); m != "claude-haiku-5-5" {
+	if m, _ := trust.recordOf("claude sonnet (runner)"); m != "claude-sonnet-5-5" {
 		t.Errorf("a runner's findings count under %q", m)
 	}
 }
@@ -153,7 +174,8 @@ func TestReviewerTrustFollowsFindings(t *testing.T) {
 			}
 		}
 	}
-	add("anthropic/claude-haiku-5-5", FindingDismissed, VerifyTrusted, 20, now)
+	add("anthropic/claude-haiku-5-5", FindingFixed, VerifyKept, 12, now)
+	add("anthropic/claude-haiku-5-5", FindingDismissed, VerifyTrusted, 8, now) // 60% precision: below 0.75 floor
 	add("groq/kimi-k3", FindingFixed, VerifyKept, 20, now)
 	add("zai/glm-5", FindingFixed, VerifySkipped, 20, now)
 	add("zai/glm-5", FindingDismissed, VerifyDropped, 2, now)
@@ -188,7 +210,7 @@ func TestReviewerTrustFollowsFindings(t *testing.T) {
 		"anthropic/claude-sonnet-5-5":          false,
 		"deepseek/deepseek-v4.1-flash":         false,
 		"deepseek-4.1-flash":                   false,
-		museModel:                              true,
+		museModel:                              false,
 		mimoModel:                              false,
 		"":                                     false,
 	} {

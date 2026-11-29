@@ -1475,6 +1475,15 @@ func (p *runnerProc) followUp(ctx context.Context, run *jobRun, work, bare strin
 		b.WriteString(", leaving out " + strings.Join(in.DiffExclude, ", "))
 	}
 	b.WriteString(". The whole repository is in the checkout: read and search any of it.\n\n")
+	fmt.Fprintf(&b, "IMPORTANT: %s was an earlier UNMERGED commit on this pull request — it has never merged to the base branch or deployed to production. Do NOT treat files, migrations, schemas, or APIs renamed or changed between %s and %s as already-deployed state; judge backward compatibility and migration safety against the base branch (%s/change.diff), not against %s.\n\n", short(in.DiffOver), short(start), short(head), auditChangeDir, short(in.DiffOver))
+	if logOut, err := p.git(ctx, bare, "log", "--format=- %h %s", "--no-merges", head, "^"+in.DiffOver, "^"+from); err == nil {
+		if subjects := strings.TrimSpace(logOut); subjects != "" {
+			if len(subjects) > 2000 {
+				subjects = subjects[:2000] + "\n… (more commits)"
+			}
+			fmt.Fprintf(&b, "Branch commits since %s:\n%s\n\n", short(in.DiffOver), subjects)
+		}
+	}
 	fmt.Fprintf(&b, "The whole change from the base is at %s/change.diff and this diff at %s/since.diff in the checkout. Those are copies for reading: report findings at the repository's own files and lines. Lockfiles, generated, vendored, dist, minified, source map, SVG, snapshot and encrypted secret files are left out of the diffs; read them in the checkout if the change needs it.\n\n", auditChangeDir, auditChangeDir)
 	b.WriteString(diffBlocks(stat, diff, auditDiffMax, "since.diff"))
 	fmt.Fprintf(run.out, "Put the change since the audit at %s (%d commit%s) in the prompt in place of the whole change\n", short(in.DiffOver), r.commits, map[bool]string{true: "", false: "s"}[r.commits == 1])

@@ -621,20 +621,22 @@ func orMS(a, b int64) int64 {
 // verifyFixes marks fixed comments verified (❤️) once a second reviewer
 // checked the fix: Waypoint's review found its finding fixed on the new
 // head; the bot that made the comment reviewed a later head and didn't
-// raise it again; or the person who made it approved since.
+// raise it again; or the person who made it approved since. Verified comments
+// that still lack any reply are answered in a single batched review on Forgejo
+// (WP-2090).
 func (s *Service) verifyFixes(ctx context.Context, pr *PullRequest) {
 	list, err := s.reviewComments(ctx, s.db.R, pr.ID)
 	if err != nil {
 		return
 	}
-	owed := verifiedRepliesPerSync
+	var needReply []*PRReviewComment
 	for _, rc := range list {
 		if rc.Gone {
 			continue
 		}
 		if rc.Verdict == VerdictVerified {
-			if owed > 0 && s.answerVerified(ctx, pr, rc) {
-				owed--
+			if len(needReply) < verifiedRepliesPerSync && !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
+				needReply = append(needReply, rc)
 			}
 			continue
 		}
@@ -655,10 +657,11 @@ func (s *Service) verifyFixes(ctx context.Context, pr *PullRequest) {
 			s.log.WarnContext(ctx, "mark a review comment verified", "pr", pr.ID, "comment", rc.Ref, "err", err)
 			continue
 		}
-		if owed > 0 && s.answerVerified(ctx, pr, rc) {
-			owed--
+		if len(needReply) < verifiedRepliesPerSync && !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
+			needReply = append(needReply, rc)
 		}
 	}
+	s.answerVerifiedBatch(ctx, pr, needReply)
 }
 
 // verifiedRepliesPerSync caps the replies one sync posts, so a pull request
@@ -670,17 +673,103 @@ const verifiedRepliesPerSync = 5
 // as ignored (WP-750).
 const verifiedReply = "Fixed and checked: a later review of the fix didn't raise this again."
 
-// answerVerified replies to a verified comment that has no reply yet, on an
-// open pull request, and reports whether it posted one.
-func (s *Service) answerVerified(ctx context.Context, pr *PullRequest, rc *PRReviewComment) bool {
-	if rc.Replied || rc.Resolved || rc.Kind == "finding" || (pr.State != "open" && pr.State != "draft") {
-		return false
+// answerVerifiedBatch replies to verified comments that have no reply yet on an
+// open pull request, skipping threads that already have a Waypoint reply and
+// batching inline replies into a single Forgejo review (WP-2090).
+func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list []*PRReviewComment) {
+	if len(list) == 0 || (pr.State != "open" && pr.State != "draft") {
+		return
 	}
-	if err := s.postReply(ctx, pr, rc, verifiedReply, rcBy{kind: "babysitter", name: "waypoint"}, s.roundOf(ctx, pr.ID)); err != nil {
-		s.log.WarnContext(ctx, "reply to a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
-		return false
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
 	}
-	return true
+	bot := botForge(f)
+	var threads []ReviewThread
+	if th, ok := s.Forges.(ForgeThreads); ok {
+		if ts, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
+			threads = ts
+		}
+	}
+	findThread := func(rc *PRReviewComment) (ReviewThread, bool) {
+		for _, t := range threads {
+			if t.ID == rc.threadID || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID == rc.extID }) {
+				return t, true
+			}
+		}
+		return ReviewThread{}, false
+	}
+
+	var inlineRCs []*PRReviewComment
+	var inlineBatch []ThreadReply
+	var rest []*PRReviewComment
+	for _, rc := range list {
+		if rc.Replied || rc.Resolved || rc.Kind == "finding" {
+			continue
+		}
+		if rc.Kind == "inline" {
+			if t, ok := findThread(rc); ok {
+				if threadHasWaypointReply(t) {
+					_, _ = s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id)
+					rc.Replied = true
+					continue
+				}
+				if _, ok := s.Forges.(ForgeBatchReplies); ok && t.Path != "" && t.Line > 0 {
+					body := verifiedReply
+					if rc.relayID != "" {
+						body = relayMarker(rc.relayID, "reply", "") + body
+					}
+					inlineRCs = append(inlineRCs, rc)
+					inlineBatch = append(inlineBatch, ThreadReply{Thread: t, Body: body + "\n<!-- waypoint-reply -->"})
+					continue
+				}
+			}
+		}
+		rest = append(rest, rc)
+	}
+
+	by := rcBy{kind: "babysitter", name: "waypoint"}
+	round := s.roundOf(ctx, pr.ID)
+	if len(inlineBatch) > 0 {
+		br := s.Forges.(ForgeBatchReplies)
+		ids, rerr := br.ReplyToThreads(ctx, bot, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}, inlineBatch)
+		if rerr != nil {
+			s.log.WarnContext(ctx, "batch reply to verified review comments", "pr", pr.ID, "err", rerr)
+		}
+		for i, rc := range inlineRCs {
+			if i >= len(ids) || ids[i] == "" {
+				continue
+			}
+			if err := s.recordPostedReply(ctx, pr, rc, ids[i], verifiedReply, by, round); err != nil {
+				s.log.WarnContext(ctx, "record a batched reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+			}
+		}
+	}
+	for _, rc := range rest {
+		if err := s.postReply(ctx, pr, rc, verifiedReply, by, round); err != nil {
+			s.log.WarnContext(ctx, "reply to a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+		}
+	}
+}
+
+// recordPostedReply records a reply that was already sent to the forge (used by
+// batched Forgejo replies, WP-2090).
+func (s *Service) recordPostedReply(ctx context.Context, pr *PullRequest, rc *PRReviewComment, replyID, body string, by rcBy, round int) error {
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		var user any
+		if by.userID != 0 {
+			user = by.userID
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ?`, replyID, rc.id); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, user_id, round, note, created_at)
+			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
+			return err
+		}
+		rc.Replied = true
+		return nil
+	})
 }
 
 // checkedAgain says whether the author of a fixed comment checked the fix:
@@ -783,6 +872,10 @@ func (s *Service) recordVerdict(ctx context.Context, t *tx, id, prID int64, to, 
 // forge allows). A rejected or dismissed Waypoint finding is dismissed, so
 // it stops blocking the review gate.
 func (s *Service) markComment(ctx context.Context, pr *PullRequest, rc *PRReviewComment, to, note, fixSHA string, by rcBy, round int) error {
+	return s.markCommentWithReply(ctx, pr, rc, to, note, fixSHA, "", by, round)
+}
+
+func (s *Service) markCommentWithReply(ctx context.Context, pr *PullRequest, rc *PRReviewComment, to, note, fixSHA, preReplyID string, by rcBy, round int) error {
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return err
@@ -790,12 +883,14 @@ func (s *Service) markComment(ctx context.Context, pr *PullRequest, rc *PRReview
 	bot := botForge(f)
 	text := note
 	emoji := verdictEmoji[to]
-	replyID := ""
+	replyID := preReplyID
 	sha := cmp(cmp(fixSHA, rc.FixSHA), pr.HeadSHA)
-	if body := verdictReply(rc, to, text, sha, sha); body != "" {
-		replyID = s.replyToComment(ctx, f, bot, pr, rc, body)
-		if replyID == "" && rc.relayID != "" {
-			return invalid("the forge didn't take the verdict reply on %s; try again", rc.Ref)
+	if replyID == "" {
+		if body := verdictReply(rc, to, text, sha, sha); body != "" {
+			replyID = s.replyToComment(ctx, f, bot, pr, rc, body)
+			if replyID == "" && rc.relayID != "" {
+				return invalid("the forge didn't take the verdict reply on %s; try again", rc.Ref)
+			}
 		}
 	}
 	posted := ""
@@ -1080,6 +1175,84 @@ func (s *Service) roundOf(ctx context.Context, prID int64) int {
 	return n
 }
 
+// preBatchVerdictReplies posts multiple inline verdict replies on the same PR
+// in a single Forgejo review (ReplyToThreads) and returns a map of comment id
+// -> posted reply id (WP-2090). When fewer than 2 inline replies apply or the
+// forge does not implement ForgeBatchReplies, it returns nil and markComment
+// replies individually as usual.
+func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
+	pr     *PullRequest
+	rc     *PRReviewComment
+	to     string
+	note   string
+	fixSHA string
+}) map[int64]string {
+	br, ok := s.Forges.(ForgeBatchReplies)
+	th, ok2 := s.Forges.(ForgeThreads)
+	if !ok || !ok2 || len(items) < 2 {
+		return nil
+	}
+	type entry struct {
+		rc   *PRReviewComment
+		body string
+	}
+	byPR := map[int64][]entry{}
+	prByID := map[int64]*PullRequest{}
+	for _, it := range items {
+		if it.rc.Kind != "inline" {
+			continue
+		}
+		sha := cmp(cmp(it.fixSHA, it.rc.FixSHA), it.pr.HeadSHA)
+		body := verdictReply(it.rc, it.to, it.note, sha, sha)
+		if body == "" {
+			continue
+		}
+		byPR[it.pr.ID] = append(byPR[it.pr.ID], entry{rc: it.rc, body: body + "\n<!-- waypoint-reply -->"})
+		prByID[it.pr.ID] = it.pr
+	}
+	out := map[int64]string{}
+	for prID, group := range byPR {
+		if len(group) < 2 {
+			continue
+		}
+		pr := prByID[prID]
+		f, err := s.forgeByID(ctx, pr.ForgeID)
+		if err != nil {
+			continue
+		}
+		threads, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number)
+		if err != nil {
+			continue
+		}
+		var batch []ThreadReply
+		var rcs []*PRReviewComment
+		for _, e := range group {
+			for _, t := range threads {
+				if t.ID == e.rc.threadID || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID == e.rc.extID }) {
+					if t.Path != "" && t.Line > 0 {
+						batch = append(batch, ThreadReply{Thread: t, Body: e.body})
+						rcs = append(rcs, e.rc)
+					}
+					break
+				}
+			}
+		}
+		if len(batch) < 2 {
+			continue
+		}
+		ids, rerr := br.ReplyToThreads(ctx, botForge(f), pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}, batch)
+		if rerr != nil {
+			s.log.WarnContext(ctx, "batch verdict replies", "pr", pr.ID, "err", rerr)
+		}
+		for i, rc := range rcs {
+			if i < len(ids) && ids[i] != "" {
+				out[rc.id] = ids[i]
+			}
+		}
+	}
+	return out
+}
+
 // AckReviewComments records a verdict on review comments (`wp pr ack`):
 // accepted 👍, rejected 👎 (with a reply saying why), partly accepted or
 // needing a person 😕 (with a reply), or deferred 👀: a follow-up task is
@@ -1111,9 +1284,26 @@ func (s *Service) AckReviewComments(ctx context.Context, actor *Actor, in AckInp
 		return list, nil
 	}
 	by := rcByActor(actor)
+	var batchIn []struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
+	for _, rc := range list {
+		batchIn = append(batchIn, struct {
+			pr     *PullRequest
+			rc     *PRReviewComment
+			to     string
+			note   string
+			fixSHA string
+		}{pr: prs[rc.prID], rc: rc, to: in.Verdict, note: in.Note})
+	}
+	replied := s.preBatchVerdictReplies(ctx, batchIn)
 	for _, rc := range list {
 		pr := prs[rc.prID]
-		if err := s.markComment(ctx, pr, rc, in.Verdict, in.Note, "", by, s.roundOf(ctx, pr.ID)); err != nil {
+		if err := s.markCommentWithReply(ctx, pr, rc, in.Verdict, in.Note, "", replied[rc.id], by, s.roundOf(ctx, pr.ID)); err != nil {
 			return nil, err
 		}
 	}
@@ -1136,13 +1326,30 @@ func (s *Service) FixedReviewComments(ctx context.Context, actor *Actor, in Fixe
 		return nil, invalid("sha %q isn't a commit id", in.SHA)
 	}
 	by := rcByActor(actor)
+	var batchIn []struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
 	for _, rc := range list {
 		pr := prs[rc.prID]
 		to := VerdictFixed
 		if in.SHA != "" && !sameSHA(in.SHA, pr.HeadSHA) {
 			to = VerdictFixing
 		}
-		if err := s.markComment(ctx, pr, rc, to, in.Note, in.SHA, by, s.roundOf(ctx, pr.ID)); err != nil {
+		batchIn = append(batchIn, struct {
+			pr     *PullRequest
+			rc     *PRReviewComment
+			to     string
+			note   string
+			fixSHA string
+		}{pr: pr, rc: rc, to: to, note: in.Note, fixSHA: in.SHA})
+	}
+	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	for _, it := range batchIn {
+		if err := s.markCommentWithReply(ctx, it.pr, it.rc, it.to, it.note, it.fixSHA, replied[it.rc.id], by, s.roundOf(ctx, it.pr.ID)); err != nil {
 			return nil, err
 		}
 	}
@@ -1178,6 +1385,13 @@ func (s *Service) promoteFixing(ctx context.Context, pr *PullRequest) {
 	if err != nil {
 		return
 	}
+	var batchIn []struct {
+		pr     *PullRequest
+		rc     *PRReviewComment
+		to     string
+		note   string
+		fixSHA string
+	}
 	for _, rc := range list {
 		if rc.Verdict != VerdictFixing || rc.Gone || rc.FixSHA == "" {
 			continue
@@ -1185,8 +1399,20 @@ func (s *Service) promoteFixing(ctx context.Context, pr *PullRequest) {
 		var note string
 		_ = s.db.R.QueryRowContext(ctx, `SELECT note FROM review_comment_events WHERE comment_id = ? AND verdict = ? ORDER BY id DESC LIMIT 1`,
 			rc.id, VerdictFixing).Scan(&note)
-		if err := s.markComment(ctx, pr, rc, VerdictFixed, note, rc.FixSHA, rcBy{kind: "babysitter", name: "waypoint"}, s.roundOf(ctx, pr.ID)); err != nil {
-			s.log.WarnContext(ctx, "mark a review comment fixed", "pr", pr.ID, "comment", rc.Ref, "err", err)
+		batchIn = append(batchIn, struct {
+			pr     *PullRequest
+			rc     *PRReviewComment
+			to     string
+			note   string
+			fixSHA string
+		}{pr: pr, rc: rc, to: VerdictFixed, note: note, fixSHA: rc.FixSHA})
+	}
+	replied := s.preBatchVerdictReplies(ctx, batchIn)
+	by := rcBy{kind: "babysitter", name: "waypoint"}
+	round := s.roundOf(ctx, pr.ID)
+	for _, it := range batchIn {
+		if err := s.markCommentWithReply(ctx, pr, it.rc, VerdictFixed, it.note, it.fixSHA, replied[it.rc.id], by, round); err != nil {
+			s.log.WarnContext(ctx, "mark a review comment fixed", "pr", pr.ID, "comment", it.rc.Ref, "err", err)
 		}
 	}
 }

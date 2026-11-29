@@ -176,11 +176,13 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		s.log.ErrorContext(ctx, "record the checks of earlier findings", "run", r.ID, "err", err)
 		return verifyOutcome{log: out.log}
 	}
+	var toClose []findingThreadClose
 	for _, v := range verdicts {
 		if v.to == FindingFixed {
 			v.f.State = v.to
-			s.closeFindingThread(ctx, pr, v.f, fmt.Sprintf("Fixed in `%s`.", short(head)), true)
+			toClose = append(toClose, findingThreadClose{finding: v.f, msg: fmt.Sprintf("Fixed in `%s`.", short(head)), resolve: true})
 		}
 	}
+	s.closeFindingThreads(ctx, pr, toClose)
 	return out
 }

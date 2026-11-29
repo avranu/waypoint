@@ -79,6 +79,9 @@ func TestFollowUpLinear(t *testing.T) {
 	if !strings.Contains(section, auditChangeDir+"/since.diff") || strings.Contains(section, "## The change under audit") {
 		t.Errorf("section names no since.diff, or still has the whole change:\n%s", section)
 	}
+	if !strings.Contains(section, "earlier UNMERGED commit") || !strings.Contains(section, "write f3.txt") {
+		t.Errorf("section missing unmerged-head notice or commit subject:\n%s", section)
+	}
 	if since := r.read(auditChangeDir + "/since.diff"); !strings.Contains(since, "f3.txt") || strings.Contains(since, "f1.txt") {
 		t.Errorf("since.diff:\n%s", since)
 	}
