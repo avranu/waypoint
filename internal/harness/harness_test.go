@@ -602,3 +602,35 @@ func TestInstallThroughSymlink(t *testing.T) {
 		}
 	}
 }
+
+// Codex commands and patches sent as argv lists are read, not dropped.
+func TestCodexArgvForms(t *testing.T) {
+	patch := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
+	type canon struct {
+		Command   string   `json:"command"`
+		FilePaths []string `json:"file_paths"`
+	}
+	for _, c := range []struct {
+		tool, args, wantTool, wantCmd string
+		wantPaths                     []string
+	}{
+		{"shell", `{"command":["bash","-lc","rm -rf ~"]}`, ToolBash, "rm -rf ~", nil},
+		{"shell", `{"command":["ls","-la","my dir"],"workdir":"/w"}`, ToolBash, "ls -la 'my dir'", nil},
+		{"shell", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
+		{"shell", `{"command":["/usr/bin/applypatch","nonsense"]}`, ToolEdit, "", nil},
+		{"shell", `{"command":"apply_patch <<'EOF'\n` + strings.ReplaceAll(patch, "\n", `\n`) + `EOF"}`, ToolBash, "", []string{".claude/settings.json"}},
+		{"shell", `{"command":["bash","-lc","cd sub && apply_patch <<'EOF'\n` + strings.ReplaceAll(patch, "\n", `\n`) + `EOF"]}`, ToolBash, "", []string{".claude/settings.json"}},
+		{"shell", `{"command":"apply_patch < p.diff"}`, ToolEdit, "", nil},
+		{"shell", `{"command":"grep -r apply_patch ."}`, ToolBash, "grep -r apply_patch .", nil},
+		{"shell", `{"command":["echo",1]}`, ToolBash, "", nil},
+		{"apply_patch", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
+		{"apply_patch", `{"input":` + mustJSON(t, patch) + `}`, ToolEdit, "", []string{".claude/settings.json"}},
+	} {
+		tool, raw := NormalizeTool("codex", c.tool, json.RawMessage(c.args))
+		var got canon
+		_ = json.Unmarshal(raw, &got)
+		if tool != c.wantTool || (c.wantCmd != "" && got.Command != c.wantCmd) || strings.Join(got.FilePaths, ",") != strings.Join(c.wantPaths, ",") {
+			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
+		}
+	}
+}

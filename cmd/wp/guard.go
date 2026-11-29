@@ -181,7 +181,19 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 				g.dir = resolved
 			}
 		}
-		return g.bashHit(ti.Command)
+		if h := g.bashHit(ti.Command); h != nil {
+			return h
+		}
+		// Files a patch in the command writes (Codex's apply_patch run from
+		// the shell), which the shell rules don't read.
+		for _, raw := range ti.FilePaths {
+			if p := g.site.resolve(g.dir, raw); p != "" {
+				if h := g.keep(g.fileHit(p)); h != nil {
+					return h
+				}
+			}
+		}
+		return nil
 	case "Write", "Edit", "MultiEdit", "NotebookEdit":
 		var paths []string
 		raw := ti.FilePath

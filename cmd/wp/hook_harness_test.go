@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -555,5 +556,61 @@ func TestHarnessGuardBypassesAndContinuations(t *testing.T) {
 	}, false)
 	if cCdx.loadState().Unattended["cx-cont"].IsZero() {
 		t.Fatalf("codex Stop continuation cleared unattended flag!")
+	}
+}
+
+// Codex shell calls sent as argv, and apply_patch run from the shell, are
+// judged by what they do: the command, and the files the patch names.
+func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
+	_, repo := guardTestSite(t)
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	oldTmp := guardTempDirs
+	guardTempDirs = func() []string { return nil }
+	t.Cleanup(func() { guardTempDirs = oldTmp })
+	t.Setenv("WP_GUARD", "deny")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+
+	protected := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
+	ordinary := "*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch\n"
+	heredoc := func(p string) string { return "apply_patch <<'EOF'\n" + p + "EOF" }
+	for i, c := range []struct {
+		tool  string
+		input map[string]any
+		deny  bool
+	}{
+		{"shell", map[string]any{"command": []string{"bash", "-lc", "echo '{}' > .claude/settings.json"}}, true},
+		{"shell", map[string]any{"command": []string{"apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": heredoc(protected)}, true},
+		{"shell", map[string]any{"command": []string{"bash", "-lc", "cd sub && " + heredoc(protected)}, "workdir": repo}, true},
+		{"apply_patch", map[string]any{"command": []string{"apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": []string{"ls", "-la"}}, false},
+		{"shell", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
+		{"shell", map[string]any{"command": heredoc(ordinary), "workdir": filepath.Join(repo, "sub")}, false},
+		{"apply_patch", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
+	} {
+		sid := fmt.Sprintf("cx-argv-%d", i)
+		c2, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = c2.updateState(func(s *State) {
+			if s.Unattended == nil {
+				s.Unattended = map[string]time.Time{}
+			}
+			s.Unattended[sid] = time.Now()
+		})
+		out := runHarnessHook(t, c2, "codex", harness.KindPreTool, map[string]any{
+			"session_id":      sid,
+			"cwd":             repo,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       c.tool,
+			"tool_input":      c.input,
+		}, false)
+		if got := strings.Contains(out, `"permissionDecision":"deny"`); got != c.deny {
+			t.Errorf("%s %v: deny = %v, want %v: %s", c.tool, c.input, got, c.deny, out)
+		}
 	}
 }

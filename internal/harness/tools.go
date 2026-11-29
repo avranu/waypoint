@@ -2,6 +2,8 @@ package harness
 
 import (
 	"encoding/json"
+	"path"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -263,8 +265,24 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 	switch strings.ToLower(strings.TrimSpace(rawTool)) {
 	case "bash", "shell", "shell_command", "exec_command":
 		out := map[string]any{}
-		if cmd := firstString(args, "command", "cmd"); cmd != "" {
+		cmd, argv := codexShellCommand(args)
+		if len(argv) > 0 && isApplyPatch(argv[0]) {
+			// Codex's own patch tool, run as a command: an edit of the
+			// files the patch names.
+			return codexPatchEdit(strings.Join(argv[1:], "\n"), nil, rawArgs)
+		}
+		if cmd != "" {
 			out["command"] = cmd
+			if reApplyPatchCall.MatchString(cmd) {
+				// The guard doesn't read a patch fed to apply_patch, so it
+				// is given the paths the patch names; none it can read
+				// makes it an edit with no path, which it refuses.
+				paths := ExtractPatchPaths(cmd)
+				if len(paths) == 0 {
+					return codexPatchEdit("", nil, rawArgs)
+				}
+				out["file_paths"] = paths
+			}
 		}
 		if cwd := firstString(args, "workdir", "cwd", "working_directory"); cwd != "" {
 			out["cwd"] = cwd
@@ -292,19 +310,20 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 		}
 		return ToolEdit, marshalCanonical(out, rawArgs)
 	case "apply_patch":
-		out := map[string]any{}
 		var paths []string
 		if p := firstString(args, "file_path", "path"); p != "" {
 			paths = append(paths, p)
 		}
-		if patch := firstString(args, "command", "input", "patch"); patch != "" {
-			paths = appendUniquePaths(paths, ExtractPatchPaths(patch)...)
+		var patch []string
+		for _, k := range []string{"command", "input", "patch"} {
+			switch v := args[k].(type) {
+			case string:
+				patch = append(patch, v)
+			case []any: // argv, ["apply_patch", "*** Begin Patch…"]
+				patch = append(patch, stringList(v)...)
+			}
 		}
-		if len(paths) > 0 {
-			out["file_path"] = paths[0]
-			out["file_paths"] = paths
-		}
-		return ToolEdit, marshalCanonical(out, rawArgs)
+		return codexPatchEdit(strings.Join(patch, "\n"), paths, rawArgs)
 	case "agent", "spawn_agent":
 		out := map[string]any{}
 		if t := firstString(args, "subagent_type", "agent_type", "type"); t != "" {
@@ -324,6 +343,79 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 		return rawTool, rawArgs
 	}
 }
+
+// codexPatchEdit is an Edit of the paths given and those patch names; with
+// none, an Edit with no path, which the guard refuses for another harness.
+func codexPatchEdit(patch string, paths []string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	paths = appendUniquePaths(paths, ExtractPatchPaths(patch)...)
+	if len(paths) == 0 {
+		return ToolEdit, json.RawMessage(`{}`)
+	}
+	return ToolEdit, marshalCanonical(map[string]any{"file_path": paths[0], "file_paths": paths}, rawArgs)
+}
+
+// codexShellCommand is a Codex shell call's command as one shell string,
+// from a string or an argv list (["bash", "-lc", "…"] gives the script);
+// argv is the list when it was one.
+func codexShellCommand(args map[string]any) (cmd string, argv []string) {
+	if s := firstString(args, "command", "cmd"); s != "" {
+		return s, nil
+	}
+	for _, k := range []string{"command", "cmd"} {
+		if v, ok := args[k].([]any); ok {
+			argv = stringList(v)
+			break
+		}
+	}
+	if len(argv) == 0 {
+		return "", nil
+	}
+	switch path.Base(argv[0]) {
+	case "sh", "bash", "zsh", "dash", "ksh":
+		if len(argv) == 3 && (argv[1] == "-c" || argv[1] == "-lc") {
+			return argv[2], argv
+		}
+	}
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellQuote(a)
+	}
+	return strings.Join(quoted, " "), argv
+}
+
+// stringList is v when every element is a string; nil otherwise, so a
+// list the guard can't read whole isn't read in part.
+func stringList(v []any) []string {
+	out := make([]string, 0, len(v))
+	for _, x := range v {
+		s, ok := x.(string)
+		if !ok {
+			return nil
+		}
+		out = append(out, s)
+	}
+	return out
+}
+
+// shellQuote is s as one POSIX shell word.
+func shellQuote(s string) string {
+	if s != "" && strings.IndexFunc(s, func(r rune) bool {
+		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+:@%,=", r))
+	}) < 0 {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// isApplyPatch: name is Codex's patch command.
+func isApplyPatch(name string) bool {
+	b := path.Base(name)
+	return b == "apply_patch" || b == "applypatch"
+}
+
+// reApplyPatchCall: a shell script runs apply_patch as a command (at its
+// start or after a separator), as Codex does with a heredoc.
+var reApplyPatchCall = regexp.MustCompile(`(?m)(?:^|[;&|(])\s*(?:\S*/)?(?:apply_patch|applypatch)(?:\s|<|$)`)
 
 // ExtractPatchPaths parses file paths referenced by Codex's apply_patch format
 // (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`)
