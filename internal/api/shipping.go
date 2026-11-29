@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -18,9 +19,11 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	a := s.authed
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/{number}", a(s.findPull))
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/{number}/timeline", a(s.pullTimeline))
+	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/flow", a(s.pullFlow))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls", a(s.openPull))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls/tasks", a(s.checkShipTasks))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/check", a(s.checkPull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/rerun", a(s.rerunPull))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/readiness", a(s.pullReadiness))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/failed-checks", a(s.failedChecks))
 	mux.HandleFunc("GET /api/v1/pulls/{id}/logs", a(s.pullLogs))
@@ -59,6 +62,12 @@ func (s *Server) pullTimeline(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, fmt.Errorf("%w: number must be a number", errBadRequest)
 	}
 	return s.svc.PRTimeline(r.Context(), actorFrom(r), r.PathValue("key"), r.URL.Query().Get("repo"), n)
+}
+
+// pullFlow is wp pr flow: where merged pull requests' open time went,
+// ?repo=OWNER/NAME, ?days=N (WP-1910).
+func (s *Server) pullFlow(w http.ResponseWriter, r *http.Request) (any, error) {
+	return s.svc.PRFlow(r.Context(), actorFrom(r), r.PathValue("key"), core.PRFlowInput{Repo: r.URL.Query().Get("repo"), Days: queryInt(r, "days", 0)})
 }
 
 // openPullBody is the request of wp pr open and wp ship.
@@ -155,6 +164,21 @@ func (s *Server) checkPull(w http.ResponseWriter, r *http.Request) (any, error) 
 		return nil, err
 	}
 	return s.svc.CheckPullRequest(r.Context(), actorFrom(r), id)
+}
+
+// rerunPull re-runs the failed jobs of the run that counts for each workflow
+// on the head (one count for all), or with ?job= only that one, without a
+// push (WP-1661).
+func (s *Server) rerunPull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	job := strings.TrimSpace(r.URL.Query().Get("job"))
+	if job == "" && r.URL.Query().Has("job") { // not "every failed job"
+		return nil, &core.InvalidError{Msg: "job is blank: give a failed job's name, or leave it out to re-run every failed job"}
+	}
+	return s.svc.RerunPullRequest(r.Context(), actorFrom(r), id, job)
 }
 
 func (s *Server) pullReadiness(w http.ResponseWriter, r *http.Request) (any, error) {
