@@ -173,6 +173,11 @@ type usageFileState struct {
 	Branch  string                    `json:"branch,omitempty"`
 	Version string                    `json:"version,omitempty"`
 	Title   string                    `json:"title,omitempty"`
+	// AgyNext: one past the highest Antigravity step read. AgyFloor: the
+	// steps below it were counted under the conversation's other transcript
+	// file, which is gone; only those still in Last are read again.
+	AgyNext  int `json:"an,omitempty"`
+	AgyFloor int `json:"af,omitempty"`
 }
 
 type usageSeenMsg struct {
@@ -182,7 +187,21 @@ type usageSeenMsg struct {
 	CW5 int64  `json:"w,omitempty"`
 	CW1 int64  `json:"x,omitempty"`
 	CR  int64  `json:"r,omitempty"`
+	// Calls is how many of an Antigravity step's tool calls were counted: agy
+	// rewrites a step as it adds calls. Absent for other harnesses' messages
+	// and in state from before it was kept.
+	Calls *int `json:"c,omitempty"`
 }
+
+// hasTokens says the message has tokens counted.
+func (m usageSeenMsg) hasTokens() bool {
+	return m.In != 0 || m.Out != 0 || m.CW5 != 0 || m.CW1 != 0 || m.CR != 0
+}
+
+// callsOnly says the message is an Antigravity step kept only for its tool
+// calls: its tokens are still to be counted. Any other harness's message,
+// tokens or none, was counted when it was kept.
+func (m usageSeenMsg) callsOnly() bool { return m.Calls != nil && !m.hasTokens() }
 
 type usageToolKey struct {
 	Kind   string `json:"k"`
@@ -227,6 +246,9 @@ type usageFile struct {
 	Session string
 	Kind    string // main, the subagent's type, or a non-Claude harness kind
 	FileKey string // optional archive file key override (e.g. antigravity/transcript_full.jsonl)
+	Harness string // "" or "claude" for Claude Code, "antigravity" for Antigravity
+	Cwd     string // optional pre-resolved workspace cwd (e.g. from conversation_summaries.db)
+	Title   string // optional pre-resolved session title
 	Main    bool
 }
 
@@ -274,6 +296,8 @@ type usageParsed struct {
 	RiskyOnly  bool
 	CLIOnly    bool
 	TraceOnly  bool
+	// MetaOnly: nothing new was read, only the session's metadata changed.
+	MetaOnly bool
 
 	messageIDs []string
 }
@@ -366,6 +390,37 @@ var (
 	hookRE    = lazyre.New(`hook error: \[([^\]]{1,300})\]`)
 )
 
+// metaOutdated says Antigravity's summaries database now gives the main
+// file's session a workspace or title that differs from the last one sent,
+// whether it was missing then or has changed since.
+func (s *usageFileState) metaOutdated(f usageFile) bool {
+	return f.Main && (f.Cwd != "" && f.Cwd != s.Cwd || f.Title != "" && f.Title != s.Title)
+}
+
+// applyMeta takes the file's workspace and title over the state's: they come
+// from the summaries database, which knows better than an earlier read. A new
+// workspace leaves the repository to be looked up again.
+func (s *usageFileState) applyMeta(f usageFile) {
+	if f.Cwd != "" && f.Cwd != s.Cwd {
+		s.Cwd, s.Repo = f.Cwd, ""
+	}
+	if f.Main && f.Title != "" {
+		s.Title = f.Title
+	}
+}
+
+// addLateMeta reports the session again, for metadata that turned up or
+// changed after the last of the transcript was read.
+func (out *usageParsed) addLateMeta(repoOf func(string) string) {
+	st, f := &out.State, out.File
+	st.applyMeta(f)
+	if st.Repo == "" && st.Cwd != "" && repoOf != nil {
+		st.Repo = repoOf(st.Cwd)
+	}
+	out.Chunk.Sessions = []usageSessionRow{{Session: f.Session, Cwd: st.Cwd, Repo: st.Repo, Title: st.Title}}
+	out.MetaOnly, out.Changed = true, true
+}
+
 // readUsageFile reads the new part of a transcript.
 func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) string, wantIDs bool) (*usageParsed, error) {
 	fh, err := os.Open(f.Path) // #nosec G304 -- a transcript Claude Code wrote
@@ -395,12 +450,16 @@ func readUsageFile(f usageFile, st usageFileState, repoOf func(cwd string) strin
 	out := &usageParsed{File: f, From: st.Off, State: st, LedgerOnly: ledgerOnly, RiskyOnly: riskyOnly, CLIOnly: cliOnly, TraceOnly: traceOnly}
 	if st.Off >= size {
 		out.To = st.Off
+		if st.Off > 0 && st.metaOutdated(f) {
+			out.addLateMeta(repoOf)
+		}
 		return out, nil
 	}
 	if _, err := fh.Seek(st.Off, io.SeekStart); err != nil {
 		return nil, err
 	}
 	p := newUsageParser(f, &out.State)
+	out.State.applyMeta(f)
 	br := bufio.NewReaderSize(io.LimitReader(fh, size-st.Off), 1<<20)
 	var long []byte
 	consumed := int64(0)
@@ -460,6 +519,8 @@ type usageParser struct {
 	order        []string
 	calls        map[string]*usageOpenCall
 	done         map[string]bool
+	agyCalls     map[string]int // by Antigravity step: tool calls counted
+	agyCallOrder []string       // agyCalls' steps, as first read
 	tools        map[toolAccKey]*usageToolRow
 	refs         []usageRefusalRow
 	risky        []usageRiskyRow
@@ -478,7 +539,7 @@ type toolAccKey struct {
 }
 
 func newUsageParser(f usageFile, st *usageFileState) *usageParser {
-	p := &usageParser{f: f, st: st, msgs: map[string]*usageMsg{}, calls: map[string]*usageOpenCall{}, done: map[string]bool{},
+	p := &usageParser{f: f, st: st, msgs: map[string]*usageMsg{}, calls: map[string]*usageOpenCall{}, done: map[string]bool{}, agyCalls: map[string]int{},
 		tools: map[toolAccKey]*usageToolRow{}, cli: map[usageCLIKey]int64{}}
 	return p
 }
@@ -497,6 +558,10 @@ func (p *usageParser) skip(kind string) {
 func (p *usageParser) line(b []byte) {
 	b = bytes.TrimRight(b, "\r\n")
 	if len(b) == 0 {
+		return
+	}
+	if p.f.Harness == "antigravity" {
+		p.parseAntigravityLine(b)
 		return
 	}
 	p.stats.Lines++
@@ -967,6 +1032,8 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 	for _, id := range p.order {
 		m := p.msgs[id]
 		prev, seen := counted[id]
+		// A step kept only for its tool calls had no tokens counted.
+		seen = seen && !prev.callsOnly()
 		d := usageSeenMsg{In: max(m.u.In-prev.In, 0), Out: max(m.u.Out-prev.Out, 0), CW5: max(m.u.CW5-prev.CW5, 0), CW1: max(m.u.CW1-prev.CW1, 0), CR: max(m.u.CR-prev.CR, 0)}
 		if seen {
 			m.u.In, m.u.Out, m.u.CW5, m.u.CW1, m.u.CR = max(m.u.In, prev.In), max(m.u.Out, prev.Out), max(m.u.CW5, prev.CW5), max(m.u.CW1, prev.CW1), max(m.u.CR, prev.CR)
@@ -1007,9 +1074,26 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 	})
 	var merged []usageSeenMsg
 	for _, m := range st.Last {
-		if _, inRun := p.msgs[m.ID]; !inRun {
+		_, inRun := p.msgs[m.ID]
+		_, callsInRun := p.agyCalls[m.ID]
+		if !inRun && !callsInRun {
 			merged = append(merged, m)
 		}
+	}
+	// An agy step read without tokens this time keeps what was counted of it
+	// before, with its calls: a later rewrite with tokens or more calls then
+	// counts only what it adds. One with neither has nothing to keep.
+	for _, id := range p.agyCallOrder {
+		if _, inRun := p.msgs[id]; inRun {
+			continue
+		}
+		n := p.agyCalls[id]
+		m := counted[id]
+		if n == 0 && !m.hasTokens() {
+			continue
+		}
+		m.ID, m.Calls = id, &n
+		merged = append(merged, m)
 	}
 	for _, id := range p.order {
 		merged = append(merged, p.msgs[id].u)
