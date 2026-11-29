@@ -284,6 +284,19 @@ func registerActions() {
 		Run: func(c *StepCtx) error {
 			return fmt.Errorf("a repeat is run by the engine")
 		}})
+	registerAction(ActionDef{Name: "parallel", Label: "Run in parallel", Group: "Flow", Phrase: "run these steps in parallel",
+		Doc: "Run the child steps concurrently up to `max_concurrency` (1–8) and join before moving to the next step",
+		Params: []ParamDef{
+			{Name: "max_concurrency", Label: "Max concurrent", Type: PNumber, Default: 4, Min: f64(1), Max: f64(8)},
+		},
+		Outputs: []OutputDef{
+			{Name: "Branches", Type: "number"},
+			{Name: "Succeeded", Type: "number"},
+			{Name: "Failed", Type: "number"},
+		},
+		Run: func(c *StepCtx) error {
+			return fmt.Errorf("a parallel block is run by the engine")
+		}})
 }
 
 var maxRepeatF = f64(maxRepeat)

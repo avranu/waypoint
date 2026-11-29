@@ -305,8 +305,9 @@ type AuditHelpers struct {
 
 // PanelCheck is one of the panel's checks: its name and what it asks.
 type PanelCheck struct {
-	Name string `json:"name"`
-	Ask  string `json:"ask"`
+	Name  string `json:"name"`
+	Ask   string `json:"ask"`
+	Model string `json:"model,omitempty"`
 }
 
 // RunnerJob is a job's state as other parts see it.

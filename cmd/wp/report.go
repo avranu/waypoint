@@ -115,7 +115,7 @@ var quotaGuardCmd = &command{
 // behavior lists them.
 func init() {
 	reportCICmd.subs = takeSubs(ciCmd, "history", "line", "tests", "coverage", "suppressions")
-	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd}
+	reportQualityCmd.subs = []*command{mistakesCmd, qualityEscapesCmd, qualityReviewsCmd, qualityTriageCmd, qualityStakesCmd, qualityPipelineCmd}
 	envCmd.subs = slices.DeleteFunc(envCmd.subs, func(s *command) bool { return s == envDeployCmd })
 	logCmd.name = "time"
 	reportCmd.subs = []*command{reportUsageCmd, reportBehaviorCmd, reportAICmd, reportCICmd, activityCmd, reportQualityCmd,

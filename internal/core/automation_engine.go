@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode"
 	"unicode/utf8"
@@ -103,9 +104,26 @@ func stepFinished(status string) bool {
 }
 
 // parked is returned by a step that must wait: the run goes to sleep.
-type parked struct{ waitID int64 }
+// waitIDs carries all active waits when a parallel block parks on multiple branches.
+type parked struct {
+	waitID  int64
+	waitIDs []int64
+}
 
 func (p *parked) Error() string { return "waiting" }
+
+func (p *parked) allWaitIDs() []int64 {
+	var out []int64
+	if p.waitID > 0 {
+		out = append(out, p.waitID)
+	}
+	for _, id := range p.waitIDs {
+		if id > 0 && id != p.waitID {
+			out = append(out, id)
+		}
+	}
+	return out
+}
 
 var (
 	errIssueGone = errors.New("the issue was deleted")
@@ -139,6 +157,7 @@ type execution struct {
 	budget  *int
 	trig    *tplTrigger
 
+	mu    sync.Mutex
 	steps map[string]map[string]any
 	prev  map[string]any
 	rows  map[string]*RunStep
@@ -164,10 +183,12 @@ func stepRecord(row *RunStep) map[string]any {
 
 func (x *execution) adopt(id string, row *RunStep) {
 	rec := stepRecord(row)
+	x.mu.Lock()
 	x.steps[id] = rec
 	if row.Status != "skipped" {
 		x.prev = rec
 	}
+	x.mu.Unlock()
 }
 
 func (x *execution) save(row *RunStep) {
@@ -184,7 +205,14 @@ func (x *execution) data(ctx context.Context) (tplData, error) {
 	if err != nil {
 		return d, err
 	}
-	d.Trigger, d.Steps, d.Previous, d.Inputs = x.trig, x.steps, x.prev, x.run.Inputs
+	x.mu.Lock()
+	stepsSnap := make(map[string]map[string]any, len(x.steps))
+	for k, v := range x.steps {
+		stepsSnap[k] = maps.Clone(v)
+	}
+	prevSnap := maps.Clone(x.prev)
+	x.mu.Unlock()
+	d.Trigger, d.Steps, d.Previous, d.Inputs = x.trig, stepsSnap, prevSnap, x.run.Inputs
 	if d.Inputs == nil {
 		d.Inputs = map[string]any{}
 	}
@@ -208,7 +236,9 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 		return errCancelled
 	}
 	key := rowKey(id, iter)
+	x.mu.Lock()
 	row := x.rows[key]
+	x.mu.Unlock()
 	if row != nil && stepFinished(row.Status) {
 		x.adopt(id, row)
 		if row.Status == "failed" && st.OnError != "continue" {
@@ -219,6 +249,9 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 	if st.Type == "repeat" {
 		return x.repeat(ctx, st, id, pos, row)
 	}
+	if st.Type == "parallel" {
+		return x.parallel(ctx, st, id, pos, row)
+	}
 	def := actionDef(st.Type)
 	fresh := row == nil
 	if fresh {
@@ -226,8 +259,10 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 		if def != nil {
 			row.Long = def.Long
 		}
+		x.mu.Lock()
 		x.rows[key] = row
 		x.order = append(x.order, row)
+		x.mu.Unlock()
 	}
 	fail := func(err error) error {
 		now := x.s.now().UTC()
@@ -269,10 +304,15 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 	if fresh && !x.dry {
 		if x.budget != nil {
 			cost := max(1, len(st.Titles))
-			if *x.budget < cost {
+			x.mu.Lock()
+			ok := *x.budget >= cost
+			if ok {
+				*x.budget -= cost
+			}
+			x.mu.Unlock()
+			if !ok {
 				return budgetError{}
 			}
-			*x.budget -= cost
 		}
 		if def.Long {
 			if n, err := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour)); err != nil {
@@ -416,6 +456,119 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 		row.Status = "would_run"
 	}
 	row.Outputs = map[string]any{"Iterations": iterations, "Exhausted": until != "" && !met}
+	x.save(row)
+	x.adopt(id, row)
+	return nil
+}
+
+// parallel runs child steps concurrently up to max_concurrency (1..8), joins
+// deterministically, preserves non-colliding step positions, and aggregates all
+// parked waits so multi-branch wakeups are never lost (WP-2077, audit H15).
+func (x *execution) parallel(ctx context.Context, st Action, id string, pos int, row *RunStep) error {
+	if row == nil {
+		row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: "parallel", Label: "Run in parallel", Status: "running"}
+		now := x.s.now().UTC()
+		row.StartedAt = &now
+		if st.OnlyIf != "" {
+			data, err := x.data(ctx)
+			if err == nil {
+				var ok bool
+				if ok, err = renderOnlyIf(st.OnlyIf, data); err == nil && !ok {
+					row.Status, row.Log, row.FinishedAt = "skipped", "only if was false", &now
+					x.mu.Lock()
+					x.rows[rowKey(id, 1)] = row
+					x.order = append(x.order, row)
+					x.mu.Unlock()
+					x.save(row)
+					x.adopt(id, row)
+					return nil
+				}
+			}
+			if err != nil {
+				row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
+				x.mu.Lock()
+				x.rows[rowKey(id, 1)] = row
+				x.order = append(x.order, row)
+				x.mu.Unlock()
+				x.save(row)
+				x.adopt(id, row)
+				return fmt.Errorf("parallel: only if: %w", err)
+			}
+		}
+		x.mu.Lock()
+		x.rows[rowKey(id, 1)] = row
+		x.order = append(x.order, row)
+		x.mu.Unlock()
+		x.save(row)
+	}
+	params := paramMap(&st, nil)
+	maxConc := 4
+	if f, ok := anyFloat(params["max_concurrency"]); ok && f >= 1 {
+		maxConc = min(int(f), 8)
+	}
+	row.Inputs = map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
+
+	errs := make([]error, len(st.Steps))
+	sem := make(chan struct{}, maxConc)
+	var wg sync.WaitGroup
+	for ci, child := range st.Steps {
+		wg.Add(1)
+		childID := stepID(child, ci, id)
+		childPos := (pos+1)*100 + ci + 1
+		go func(idx int, c Action, cid string, cpos int) {
+			defer wg.Done()
+			select {
+			case sem <- struct{}{}:
+				defer func() { <-sem }()
+			case <-ctx.Done():
+				errs[idx] = errCancelled
+				return
+			}
+			errs[idx] = x.step(ctx, c, cid, 1, cpos)
+		}(ci, child, childID, childPos)
+	}
+	wg.Wait()
+
+	var waitIDs []int64
+	var firstErr error
+	okCount, failCount := 0, 0
+	for _, err := range errs {
+		if err == nil {
+			okCount++
+			continue
+		}
+		var p *parked
+		if errors.As(err, &p) {
+			waitIDs = append(waitIDs, p.allWaitIDs()...)
+			continue
+		}
+		failCount++
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		now := x.s.now().UTC()
+		row.Status, row.Error, row.FinishedAt = "failed", excerpt(firstErr.Error(), 500), &now
+		row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
+		x.save(row)
+		x.adopt(id, row)
+		if st.OnError == "continue" {
+			return nil
+		}
+		return fmt.Errorf("parallel: %w", firstErr)
+	}
+	if len(waitIDs) > 0 {
+		row.Status = "waiting"
+		x.save(row)
+		return &parked{waitID: waitIDs[0], waitIDs: waitIDs}
+	}
+	done := x.s.now().UTC()
+	row.Status, row.FinishedAt = "succeeded", &done
+	if x.dry {
+		row.Status = "would_run"
+	}
+	row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
 	x.save(row)
 	x.adopt(id, row)
 	return nil

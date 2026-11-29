@@ -1,0 +1,400 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"slices"
+	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+var pipelineCmd = &command{
+	name: "pipeline", group: "Tasks", args: "SUBCOMMAND [FLAGS]",
+	summary: "inspect and customize 3-tier quality pipelines and check efficacy",
+	about: `Manage Waypoint's sparse 3-tier quality pipeline configuration:
+system defaults -> user account opt-in defaults -> project overrides ->
+per-repo overrides, plus server-derived check efficacy metrics.`,
+	examples: []string{
+		"wp pipeline defaults --expanded=true",
+		"wp pipeline show",
+		"wp pipeline show --repo owner/app",
+		"wp pipeline export --repo owner/app > override.json",
+		"wp pipeline import -f override.json --repo owner/app",
+		"wp pipeline efficacy --days 30",
+	},
+	subs: []*command{
+		{
+			name: "defaults", args: "[--expanded=true|false]",
+			summary: "show or update your account-wide quality pipeline defaults",
+			run:     cmdPipelineDefaults,
+		},
+		{
+			name: "show", args: "[--repo OWNER/NAME] [--json]",
+			summary: "show the resolved 3-tier quality pipeline and provenance",
+			run:     cmdPipelineShow,
+		},
+		{
+			name: "export", args: "[--repo OWNER/NAME]",
+			summary: "print the sparse JSON override for lossless import",
+			run:     cmdPipelineExport,
+		},
+		{
+			name: "import", args: "-f FILE [--repo OWNER/NAME] [--version N]",
+			summary: "save a sparse JSON override (accepts export or show --json)",
+			run:     cmdPipelineImport,
+		},
+		{
+			name: "reset", args: "[--repo OWNER/NAME]",
+			summary: "remove the override for this project or repository scope",
+			run:     cmdPipelineReset,
+		},
+		{
+			name: "runs", args: "[--issue KEY] [--check NAME] [--limit N]",
+			summary: "list server-derived quality check runs",
+			run:     cmdPipelineRuns,
+		},
+		{
+			name: "efficacy", args: "[--repo OWNER/NAME] [--days 30]",
+			summary: "show check confirmation rate, settled precision, priors, and alarms",
+			run:     cmdQualityPipelineReport,
+		},
+	},
+}
+
+var qualityPipelineCmd = &command{
+	name: "pipeline", args: "[--repo OWNER/NAME] [--days 30]",
+	summary: "quality pipeline efficacy scorecard by check and model",
+	run:     cmdQualityPipelineReport,
+}
+
+func (c *cli) pipelineProject(sf scopeFlags) (string, error) {
+	sc, err := c.scopeFor(sf)
+	if err != nil {
+		return "", err
+	}
+	return sc.home()
+}
+
+func (c *cli) emitIndentedJSON(v any) error {
+	enc := json.NewEncoder(c.out)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
+func cmdPipelineDefaults(c *cli, args []string) error {
+	fs := c.flags()
+	expanded := fs.String("expanded", "", "set account-wide expanded checks opt-in (true|false)")
+	version := fs.Int("version", -1, "expected version for compare-and-swap")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	var ud core.UserPipelineDefaults
+	if strings.TrimSpace(*expanded) != "" {
+		var val bool
+		switch strings.ToLower(strings.TrimSpace(*expanded)) {
+		case "true", "1", "on", "yes":
+			val = true
+		case "false", "0", "off", "no":
+			val = false
+		default:
+			return c.usage("--expanded must be true or false")
+		}
+		in := core.SaveUserPipelineDefaultsInput{ExpandedChecks: &val}
+		if *version >= 0 {
+			v := *version
+			in.ExpectedVersion = &v
+		}
+		if err := c.do("PATCH", "/api/v1/me/pipeline-defaults", in, &ud); err != nil {
+			return err
+		}
+	} else {
+		if err := c.do("GET", "/api/v1/me/pipeline-defaults", nil, &ud); err != nil {
+			return err
+		}
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(ud)
+	}
+	state := "off (opt-in)"
+	if ud.ExpandedChecks {
+		state = "on (applies to all your repos unless a repo opts out)"
+	}
+	_, _ = fmt.Fprintf(c.out, "User quality pipeline defaults (v%d): expanded_checks=%s\n", ud.Version, state)
+	return nil
+}
+
+func cmdPipelineShow(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository slug (owner/name)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if *repo != "" {
+		path += "?repo=" + url.QueryEscape(*repo)
+	}
+	var res core.ResolvedPipeline
+	if err := c.do("GET", path, nil, &res); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(res)
+	}
+	_, _ = fmt.Fprintf(c.out, "Quality Pipeline [%s] scope=%s source=%s v%d\n", proj, cmpStr(res.Repo, "project"), res.Source, res.Version)
+	_, _ = fmt.Fprintf(c.out, "Expanded checks: %v (from %s)\n", res.Effective.ExpandedChecks, res.Provenance.ExpandedChecks)
+	if len(res.RepoOverrides) > 0 {
+		_, _ = fmt.Fprintf(c.out, "Repo overrides: %s\n", strings.Join(res.RepoOverrides, ", "))
+	}
+	_, _ = fmt.Fprintln(c.out, "\nChecks:")
+	names := make([]string, 0, len(res.Effective.Checks))
+	for id := range res.Effective.Checks {
+		names = append(names, id)
+	}
+	slices.Sort(names)
+	for _, id := range names {
+		chk := res.Effective.Checks[id]
+		src := res.Provenance.Checks[id]
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s)\n", onOff(chk.Enabled), id, chk.Model, src)
+	}
+	return nil
+}
+
+func cmdPipelineExport(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository slug (owner/name)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if *repo != "" {
+		path += "?repo=" + url.QueryEscape(*repo)
+	}
+	var res core.ResolvedPipeline
+	if err := c.do("GET", path, nil, &res); err != nil {
+		return err
+	}
+	ov := res.ProjectOverride
+	if res.Repo != "" {
+		ov = res.RepoOverride
+	}
+	return c.emitIndentedJSON(ov)
+}
+
+// decodePipelineOverride accepts either a sparse PipelineConfigOverride JSON,
+// a SavePipelineOverrideInput wrapper, or the output of `wp pipeline show --json`
+// so piping show/export into import is always lossless (audit H16).
+func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOverride, *int, error) {
+	var probe map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &probe); err != nil {
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: %w", err)
+	}
+	// Case 1: SavePipelineOverrideInput {"overrides": {...}, "expected_version": N}
+	if _, hasOv := probe["overrides"]; hasOv {
+		var in core.SavePipelineOverrideInput
+		if err := json.Unmarshal(raw, &in); err != nil {
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: %w", err)
+		}
+		return in.Overrides, in.ExpectedVersion, nil
+	}
+	// Case 2: ResolvedPipeline from `wp pipeline show --json`
+	if _, hasEff := probe["effective"]; hasEff {
+		var res core.ResolvedPipeline
+		if err := json.Unmarshal(raw, &res); err != nil {
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid resolved pipeline JSON: %w", err)
+		}
+		if isRepoScope {
+			return res.RepoOverride, nil, nil
+		}
+		return res.ProjectOverride, nil, nil
+	}
+	// Case 3: direct sparse PipelineConfigOverride
+	var ov core.PipelineConfigOverride
+	if err := json.Unmarshal(raw, &ov); err != nil {
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid sparse override JSON: %w", err)
+	}
+	return ov, nil, nil
+}
+
+func cmdPipelineImport(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	file := fs.String("f", "", "JSON sparse override file (- for stdin)")
+	repo := fs.String("repo", "", "repository slug (owner/name)")
+	version := fs.Int("version", -1, "expected version for compare-and-swap")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	if *file == "" {
+		return c.usage("-f FILE is required")
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	var raw []byte
+	if *file == "-" {
+		raw, err = io.ReadAll(os.Stdin)
+	} else {
+		raw, err = os.ReadFile(*file)
+	}
+	if err != nil {
+		return err
+	}
+	ov, embeddedVer, err := decodePipelineOverride(raw, strings.TrimSpace(*repo) != "")
+	if err != nil {
+		return err
+	}
+	in := core.SavePipelineOverrideInput{Overrides: ov, ExpectedVersion: embeddedVer}
+	if *version >= 0 {
+		v := *version
+		in.ExpectedVersion = &v
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if *repo != "" {
+		path += "?repo=" + url.QueryEscape(*repo)
+	}
+	var res core.ResolvedPipeline
+	if err := c.do("PUT", path, in, &res); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(res)
+	}
+	_, _ = fmt.Fprintf(c.out, "Saved quality pipeline override for %s (%s) v%d: %s\n",
+		proj, cmpStr(res.Repo, "project"), res.Version, res.Effective.FormatSummary())
+	return nil
+}
+
+func cmdPipelineReset(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository slug (owner/name)")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if *repo != "" {
+		path += "?repo=" + url.QueryEscape(*repo)
+	}
+	var res core.ResolvedPipeline
+	if err := c.do("DELETE", path, nil, &res); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(res)
+	}
+	_, _ = fmt.Fprintf(c.out, "Reset quality pipeline override for %s (%s); now inheriting from %s\n",
+		proj, cmpStr(*repo, "project"), res.Source)
+	return nil
+}
+
+func cmdPipelineRuns(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	issue := fs.String("issue", "", "filter by issue key")
+	phase := fs.String("phase", "", "filter by phase")
+	check := fs.String("check", "", "filter by check name")
+	limit := fs.Int("limit", 30, "max rows")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	if *issue != "" {
+		q.Set("issue", *issue)
+	}
+	if *phase != "" {
+		q.Set("phase", *phase)
+	}
+	if *check != "" {
+		q.Set("check", *check)
+	}
+	q.Set("limit", fmt.Sprintf("%d", *limit))
+	var runs []core.PipelineCheckRunRecord
+	if err := c.do("GET", fmt.Sprintf("/api/v1/projects/%s/pipeline/runs?%s", url.PathEscape(proj), q.Encode()), nil, &runs); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(runs)
+	}
+	if len(runs) == 0 {
+		_, _ = fmt.Fprintln(c.out, "No quality check runs recorded.")
+		return nil
+	}
+	for _, r := range runs {
+		_, _ = fmt.Fprintf(c.out, "%-8s %-10s %-16s %-8s model=%-12s findings=%d confirmed=%d fixed=%d rej=%d %dms\n",
+			cmpStr(r.IssueKey, "-"), r.Phase, r.CheckName, r.Verdict, cmpStr(r.Model, "default"),
+			r.FindingsCount, r.ConfirmedCount, r.FixedCount, r.RejectedCount, r.DurationMS)
+	}
+	return nil
+}
+
+func cmdQualityPipelineReport(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	days := fs.Int("days", 30, "lookback window in days")
+	repo := fs.String("repo", "", "repository slug")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	q := url.Values{}
+	q.Set("days", fmt.Sprintf("%d", *days))
+	if *repo != "" {
+		q.Set("repo", *repo)
+	}
+	var rep core.PipelineEfficacyReport
+	if err := c.do("GET", fmt.Sprintf("/api/v1/projects/%s/pipeline/efficacy?%s", url.PathEscape(proj), q.Encode()), nil, &rep); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(rep)
+	}
+	_, _ = fmt.Fprintf(c.out, "Quality Pipeline Efficacy (%s, %dd): %d runs, $%.4f total\n", proj, rep.Days, rep.TotalRuns, rep.TotalCostUSD)
+	if len(rep.ByCheck) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nBy Check & Model:")
+		for _, ch := range rep.ByCheck {
+			_, _ = fmt.Fprintf(c.out, "  %-16s %-12s runs=%-4d conf=%3.0f%% settled=%3.0f%% (fixed=%d rej=%d) prior=%.2f cost=$%.3f\n",
+				ch.CheckName, cmpStr(ch.Model, "default"), ch.Runs, ch.ConfirmationRate*100, ch.SettledPrecision*100,
+				ch.Fixed, ch.Rejected, ch.PriorWeight, ch.TotalCostUSD)
+		}
+	}
+	if len(rep.Alarms) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nActive Efficacy Alarms:")
+		for _, a := range rep.Alarms {
+			_, _ = fmt.Fprintf(c.out, "  [%s] %s: %s\n", strings.ToUpper(a.Severity), a.Target, a.Message)
+		}
+	}
+	return nil
+}
+
+func onOff(b bool) string {
+	if b {
+		return "ON "
+	}
+	return "OFF"
+}

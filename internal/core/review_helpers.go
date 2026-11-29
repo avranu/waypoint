@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -141,11 +142,53 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 	if err != nil {
 		return nil, err
 	}
+	var projectID, userID int64
+	var sessRepo string
+	if review.issueID > 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, review.issueID).Scan(&projectID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("read issue project for helpers: %w", err)
+		}
+	}
+	if review.sessionID.Valid && review.sessionID.Int64 > 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT user_id, coalesce(repo, '') FROM agent_sessions WHERE id = ?`, review.sessionID.Int64).Scan(&userID, &sessRepo); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("read session user for helpers: %w", err)
+		}
+	}
+	var repo string
+	if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil {
+		repo = bp.Repo
+	}
+	if repo == "" {
+		repo = sessRepo
+	}
+	cfg := pipeline.SystemDefaults()
+	if s.pipelines != nil && projectID > 0 {
+		resolved, err := s.pipelines.Resolve(ctx, userID, projectID, repo)
+		if err != nil {
+			return nil, fmt.Errorf("resolve quality pipeline: %w", err)
+		}
+		cfg = resolved.Effective
+	}
+
 	h := &AuditHelpers{Verify: true, CLI: helperCLI, Model: helperModel}
 	for _, c := range panelChecks {
-		if c.every || !once {
-			h.Panel = append(h.Panel, PanelCheck{Name: c.name, Ask: c.ask + s.foundLeads(ctx, c.name, review) + panelRules})
+		if !c.every && once {
+			continue
 		}
+		var modelOverride string
+		if cc, ok := cfg.Checks[c.name]; ok {
+			if !cc.Enabled {
+				continue
+			}
+			if cc.Model != "" && cc.Model != helperModel {
+				modelOverride = cc.Model
+			}
+		}
+		h.Panel = append(h.Panel, PanelCheck{
+			Name:  c.name,
+			Ask:   c.ask + s.foundLeads(ctx, c.name, review) + panelRules,
+			Model: modelOverride,
+		})
 	}
 	h.Panel = s.panelOrder(ctx, h.Panel, review.id)
 	h.Context = s.helperContext(ctx, review, roundContext)
@@ -578,6 +621,7 @@ type AuditHelperRun struct {
 	To     string `json:"to,omitempty"`
 	Reused bool   `json:"reused,omitempty"`
 	Row    int64  `json:"row,omitempty"`
+	Model  string `json:"model,omitempty"`
 }
 
 // PanelLead is one problem a panel check raised. Why is set only on one that
@@ -645,6 +689,7 @@ func helperRunsOf(result map[string]any) []AuditHelperRun {
 			r.Error = fmt.Sprintf("The record keeps %d problems of each kind: %d that became findings and %d cut past that weren't kept. %s", helperLeadsKeep, lostHanded, lostCut, r.Error)
 		}
 		r.Error = excerpt(strings.TrimSpace(r.Error), 500)
+		r.Model = excerpt(strings.TrimSpace(r.Model), 80)
 		out = append(out, r)
 	}
 	return out
@@ -778,6 +823,10 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
 				s.log.WarnContext(ctx, "a reused helper run that isn't a run of this round's reviewer audits; ignored", "audit", auditID, "row", r.Row, "check", r.Check, "round", round)
+			} else if answered && s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+				if err := s.mirrorHelperCheckRun(ctx, t, auditID, r, at); err != nil {
+					return err
+				}
 			}
 			continue
 		}
@@ -786,8 +835,66 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, at); err != nil {
 			return err
 		}
+		if answered && s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+			if err := s.mirrorHelperCheckRun(ctx, t, auditID, r, at); err != nil {
+				return err
+			}
+		}
 	}
 	return nil
+}
+
+// mirrorHelperCheckRun records one answered panel check run into
+// quality_check_runs inside insertHelperRuns's transaction so efficacy metrics
+// are 100% server-derived (WP-2077, audit H13).
+func (s *Service) mirrorHelperCheckRun(ctx context.Context, t *tx, auditID int64, r AuditHelperRun, at int64) error {
+	var projectID int64
+	var repo string
+	if err := t.QueryRowContext(ctx, `SELECT project_id, coalesce(repo, '') FROM code_audits WHERE id = ?`, auditID).Scan(&projectID, &repo); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	var issueID *int64
+	var wlIssue sql.NullInt64
+	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE kind = 'review' AND audit_id = ? LIMIT 1`, auditID).Scan(&wlIssue); err == nil && wlIssue.Valid && wlIssue.Int64 > 0 {
+		v := wlIssue.Int64
+		issueID = &v
+	}
+	verdict := pipeline.VerdictPass
+	switch r.State {
+	case "failed", "stopped":
+		verdict = pipeline.VerdictError
+	case "skipped":
+		verdict = pipeline.VerdictSkipped
+	default:
+		if len(r.Leads) > 0 {
+			verdict = pipeline.VerdictFail
+		}
+	}
+	model := r.Model
+	if model == "" {
+		model = helperModel
+	}
+	aid := auditID
+	return s.pipelines.RecordCheckRunTx(ctx, t, pipeline.CheckRunRecord{
+		ProjectID:      projectID,
+		Repo:           repo,
+		IssueID:        issueID,
+		AuditID:        &aid,
+		Phase:          pipeline.PhasePreShip,
+		Category:       pipeline.CategoryLLMCheck,
+		CheckName:      r.Check,
+		Model:          model,
+		Verdict:        verdict,
+		FindingsCount:  len(r.Leads) + len(r.Cut),
+		ConfirmedCount: len(r.Leads),
+		CostUSD:        max(r.CostUSD, 0),
+		DurationMS:     max(r.MS, 0),
+		Summary:        r.Error,
+		CreatedAt:      time.UnixMilli(at).UTC(),
+	})
 }
 
 // cutJoined begins the why of a lead the runner's combine cut because it is

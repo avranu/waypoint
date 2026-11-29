@@ -1,0 +1,665 @@
+package pipeline
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+)
+
+// RoleChecker is supplied by package core to avoid circular domain dependencies
+// while enforcing project role access checks on every Service method (WP-ADR151).
+type RoleChecker struct {
+	ProjectIDByKey func(ctx context.Context, key string) (int64, error)
+	RequireRead    func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	RequireOwner   func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+}
+
+// Store provides low-level persistence for quality pipeline configuration and
+// server-derived check efficacy runs. Held unexported on core.Service.
+type Store struct {
+	k *kernel.Kernel
+}
+
+// Service is the actor-checked domain facade embedded in core.Service (WP-ADR151).
+type Service struct {
+	st    *Store
+	roles RoleChecker
+}
+
+// New constructs the pipeline Store and actor-checked Service.
+func New(k *kernel.Kernel, roles RoleChecker) (*Store, *Service) {
+	st := &Store{k: k}
+	return st, &Service{st: st, roles: roles}
+}
+
+// --- Actor-checked Service methods ---
+
+// PipelineCatalog returns the built-in quality check catalog.
+func (s *Service) PipelineCatalog(_ context.Context, actor *kernel.Actor) ([]CheckMeta, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	return KnownChecks(), nil
+}
+
+// GetUserPipelineDefaults returns the signed-in user's account-wide opt-in
+// defaults that apply to all of their projects and repos unless overridden.
+func (s *Service) GetUserPipelineDefaults(ctx context.Context, actor *kernel.Actor) (*UserDefaults, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	return s.st.GetUserDefaults(ctx, actor.ID())
+}
+
+// SaveUserPipelineDefaults updates the signed-in user's account-wide defaults.
+// Requires direct human action (not an agent shell or token) and supports CAS
+// versioning via ExpectedVersion.
+func (s *Service) SaveUserPipelineDefaults(ctx context.Context, actor *kernel.Actor, in SaveUserDefaultsInput) (*UserDefaults, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	if err := actor.RequirePersonDirect("changing quality pipeline defaults"); err != nil {
+		return nil, err
+	}
+	return s.st.SaveUserDefaults(ctx, actor, in)
+}
+
+// GetPipeline resolves the 3-tier quality pipeline for a project (and optional
+// repo) from SystemDefaults -> UserDefaults(actor) -> ProjectOverride -> RepoOverride.
+func (s *Service) GetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string) (*ResolvedPipeline, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	pid, err := s.roles.ProjectIDByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+}
+
+// SavePipeline saves a sparse override at project scope (repo == "") or
+// per-repo scope (repo != "") with CAS version checking and direct-human auth.
+func (s *Service) SavePipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string, in SaveOverrideInput) (*ResolvedPipeline, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	if err := actor.RequirePersonDirect("changing quality pipeline settings"); err != nil {
+		return nil, err
+	}
+	pid, err := s.roles.ProjectIDByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.roles.RequireOwner(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	if err := s.st.SaveOverride(ctx, actor, pid, repo, in); err != nil {
+		return nil, err
+	}
+	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+}
+
+// ResetPipeline removes the sparse override for the specified scope only
+// (repo != "" deletes only that repo's override; repo == "" deletes only the
+// project override, leaving individual repo overrides intact).
+func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string) (*ResolvedPipeline, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	if err := actor.RequirePersonDirect("resetting quality pipeline settings"); err != nil {
+		return nil, err
+	}
+	pid, err := s.roles.ProjectIDByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.roles.RequireOwner(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	if err := s.st.ResetOverride(ctx, actor, pid, repo); err != nil {
+		return nil, err
+	}
+	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+}
+
+// ListCheckRuns returns recent server-derived check runs for a project.
+func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projectKey string, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	pid, err := s.roles.ProjectIDByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	return s.st.ListCheckRuns(ctx, pid, issueID, phase, checkName, limit)
+}
+
+// PipelineEfficacy returns server-derived check precision, cost, latency,
+// Bayesian priors, and active efficacy alarms for a project (or one repo).
+func (s *Service) PipelineEfficacy(ctx context.Context, actor *kernel.Actor, projectKey, repo string, days int) (*EfficacyReport, error) {
+	if actor == nil || actor.User == nil {
+		return nil, kernel.ErrUnauthorized
+	}
+	pid, err := s.roles.ProjectIDByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
+		return nil, err
+	}
+	return s.st.Efficacy(ctx, pid, repo, days)
+}
+
+// --- Store persistence ---
+
+// GetUserDefaults reads a user's account-wide defaults (zero-value if unset).
+func (st *Store) GetUserDefaults(ctx context.Context, userID int64) (*UserDefaults, error) {
+	out := &UserDefaults{UserID: userID}
+	if userID <= 0 {
+		return out, nil
+	}
+	var expanded int
+	var raw string
+	var ver int
+	var updatedMS int64
+	err := st.k.DB.R.QueryRowContext(ctx,
+		`SELECT expanded_checks, overrides_json, version, updated_at FROM user_pipeline_defaults WHERE user_id = ?`,
+		userID).Scan(&expanded, &raw, &ver, &updatedMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	out.ExpandedChecks = expanded != 0
+	out.Version = ver
+	if updatedMS > 0 {
+		ts := time.UnixMilli(updatedMS).UTC()
+		out.UpdatedAt = &ts
+	}
+	if raw != "" && raw != "{}" {
+		if err := json.Unmarshal([]byte(raw), &out.Overrides); err != nil {
+			return nil, fmt.Errorf("decode user pipeline defaults: %w", err)
+		}
+	}
+	return out, nil
+}
+
+// SaveUserDefaults writes a user's account-wide defaults with optional CAS.
+func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in SaveUserDefaultsInput) (*UserDefaults, error) {
+	if in.Overrides != nil {
+		if err := ValidateOverride(*in.Overrides); err != nil {
+			return nil, err
+		}
+	}
+	now := st.k.NowMS()
+	userID := actor.ID()
+	err := st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curExpanded int
+		var curRaw string
+		var curVer int
+		err := t.QueryRowContext(ctx,
+			`SELECT expanded_checks, overrides_json, version FROM user_pipeline_defaults WHERE user_id = ?`,
+			userID).Scan(&curExpanded, &curRaw, &curVer)
+		exists := true
+		if errors.Is(err, sql.ErrNoRows) {
+			exists = false
+			curVer = 0
+		} else if err != nil {
+			return err
+		}
+		if in.ExpectedVersion != nil && *in.ExpectedVersion != curVer {
+			return fmt.Errorf("user pipeline defaults changed concurrently (expected v%d, current v%d): %w",
+				*in.ExpectedVersion, curVer, kernel.ErrConflict)
+		}
+
+		nextExpanded := curExpanded != 0
+		if in.ExpandedChecks != nil {
+			nextExpanded = *in.ExpandedChecks
+		}
+		var nextOv ConfigOverride
+		if curRaw != "" && curRaw != "{}" {
+			if err := json.Unmarshal([]byte(curRaw), &nextOv); err != nil {
+				return fmt.Errorf("decode existing user pipeline defaults: %w", err)
+			}
+		}
+		if in.Overrides != nil {
+			nextOv = CleanOverride(*in.Overrides)
+		}
+		ovBytes, err := json.Marshal(nextOv)
+		if err != nil {
+			return err
+		}
+		expInt := 0
+		if nextExpanded {
+			expInt = 1
+		}
+		nextVer := curVer + 1
+		if !exists {
+			if _, err := t.ExecContext(ctx,
+				`INSERT INTO user_pipeline_defaults(user_id, expanded_checks, overrides_json, version, updated_at) VALUES (?, ?, ?, ?, ?)`,
+				userID, expInt, string(ovBytes), nextVer, now); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx,
+				`UPDATE user_pipeline_defaults SET expanded_checks = ?, overrides_json = ?, version = ?, updated_at = ? WHERE user_id = ?`,
+				expInt, string(ovBytes), nextVer, now, userID); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:  "pipeline.user_defaults",
+			Field: "expanded_checks",
+			New:   fmt.Sprintf("%v", nextExpanded),
+			Data:  map[string]any{"user_id": userID, "version": nextVer},
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return st.GetUserDefaults(ctx, userID)
+}
+
+// Resolve computes the effective 3-tier pipeline for (userID, projectID, repo).
+// Never swallows database errors.
+func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo string) (*ResolvedPipeline, error) {
+	normRepo := NormalizeRepo(repo)
+	userDef, err := st.GetUserDefaults(ctx, userID)
+	if err != nil {
+		return nil, err
+	}
+
+	projOv, projVer, projUpd, hasProj, err := st.readScopeRow(ctx, projectID, "")
+	if err != nil {
+		return nil, err
+	}
+	var repoOv ConfigOverride
+	var repoVer int
+	var repoUpd *time.Time
+	var hasRepo bool
+	if normRepo != "" {
+		repoOv, repoVer, repoUpd, hasRepo, err = st.readScopeRow(ctx, projectID, normRepo)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	eff, prov := Merge(*userDef, projOv, repoOv)
+	repoList, err := st.listRepoOverrides(ctx, projectID)
+	if err != nil {
+		return nil, err
+	}
+
+	source := SourceSystem
+	if userDef.ExpandedChecks || !userDef.Overrides.IsEmpty() {
+		source = SourceUser
+	}
+	if hasProj && !projOv.IsEmpty() {
+		source = SourceProject
+	}
+	if normRepo != "" && hasRepo && !repoOv.IsEmpty() {
+		source = SourceRepo
+	}
+
+	activeVer := projVer
+	activeUpd := projUpd
+	if normRepo != "" {
+		activeVer = repoVer
+		activeUpd = repoUpd
+	}
+
+	return &ResolvedPipeline{
+		ProjectID:       projectID,
+		Repo:            normRepo,
+		Source:          source,
+		Version:         activeVer,
+		Effective:       eff,
+		UserDefaults:    *userDef,
+		ProjectOverride: projOv,
+		RepoOverride:    repoOv,
+		Provenance:      prov,
+		RepoOverrides:   repoList,
+		Catalog:         KnownChecks(),
+		UpdatedAt:       activeUpd,
+	}, nil
+}
+
+func (st *Store) readScopeRow(ctx context.Context, projectID int64, normRepo string) (ConfigOverride, int, *time.Time, bool, error) {
+	var raw string
+	var ver int
+	var updatedMS int64
+	err := st.k.DB.R.QueryRowContext(ctx,
+		`SELECT overrides_json, version, updated_at FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+		projectID, normRepo).Scan(&raw, &ver, &updatedMS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ConfigOverride{}, 0, nil, false, nil
+	}
+	if err != nil {
+		return ConfigOverride{}, 0, nil, false, err
+	}
+	var ov ConfigOverride
+	if raw != "" && raw != "{}" {
+		if err := json.Unmarshal([]byte(raw), &ov); err != nil {
+			return ConfigOverride{}, 0, nil, false, fmt.Errorf("decode quality_pipelines (%d/%s): %w", projectID, normRepo, err)
+		}
+	}
+	var ts *time.Time
+	if updatedMS > 0 {
+		t := time.UnixMilli(updatedMS).UTC()
+		ts = &t
+	}
+	return ov, ver, ts, true, nil
+}
+
+func (st *Store) listRepoOverrides(ctx context.Context, projectID int64) ([]string, error) {
+	rows, err := st.k.DB.R.QueryContext(ctx,
+		`SELECT repo FROM quality_pipelines WHERE project_id = ? AND repo != '' ORDER BY repo ASC`,
+		projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []string{}
+	for rows.Next() {
+		var r string
+		if err := rows.Scan(&r); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SaveOverride persists a validated sparse override for (projectID, repo) using
+// compare-and-swap versioning when ExpectedVersion is provided.
+func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string, in SaveOverrideInput) error {
+	if err := ValidateOverride(in.Overrides); err != nil {
+		return err
+	}
+	normRepo := NormalizeRepo(repo)
+	cleaned := CleanOverride(in.Overrides)
+	raw, err := json.Marshal(cleaned)
+	if err != nil {
+		return err
+	}
+	now := st.k.NowMS()
+	var updatedBy any
+	if actor != nil && actor.User != nil {
+		updatedBy = actor.ID()
+	}
+	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curVer int
+		err := t.QueryRowContext(ctx,
+			`SELECT version FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer)
+		exists := true
+		if errors.Is(err, sql.ErrNoRows) {
+			exists = false
+			curVer = 0
+		} else if err != nil {
+			return err
+		}
+		if in.ExpectedVersion != nil && *in.ExpectedVersion != curVer {
+			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
+				normRepo, *in.ExpectedVersion, curVer, kernel.ErrConflict)
+		}
+		nextVer := curVer + 1
+		if !exists {
+			if _, err := t.ExecContext(ctx,
+				`INSERT INTO quality_pipelines(project_id, repo, overrides_json, version, updated_by, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+				projectID, normRepo, string(raw), nextVer, updatedBy, now, now); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx,
+				`UPDATE quality_pipelines SET overrides_json = ?, version = ?, updated_by = ?, updated_at = ? WHERE project_id = ? AND repo = ?`,
+				string(raw), nextVer, updatedBy, now, projectID, normRepo); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:      "pipeline.updated",
+			ProjectID: projectID,
+			Field:     "overrides",
+			New:       normRepo,
+			Data:      map[string]any{"repo": normRepo, "version": nextVer},
+		})
+		return nil
+	})
+}
+
+// ResetOverride removes the override row for (projectID, normRepo) only.
+func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string) error {
+	normRepo := NormalizeRepo(repo)
+	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		if _, err := t.ExecContext(ctx,
+			`DELETE FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo); err != nil {
+			return err
+		}
+		t.Emit(&kernel.Event{
+			Kind:      "pipeline.reset",
+			ProjectID: projectID,
+			Field:     "overrides",
+			New:       normRepo,
+			Data:      map[string]any{"repo": normRepo},
+		})
+		return nil
+	})
+}
+
+// RecordCheckRunTx inserts one server-derived check run inside an existing
+// write transaction (e.g. insertHelperRuns). Never called directly by untrusted clients.
+func (st *Store) RecordCheckRunTx(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, rec CheckRunRecord) error {
+	now := st.k.NowMS()
+	if !rec.CreatedAt.IsZero() {
+		now = rec.CreatedAt.UnixMilli()
+	}
+	_, err := exec.ExecContext(ctx, `INSERT INTO quality_check_runs(
+		project_id, repo, issue_id, audit_id, phase, category, check_name, model,
+		verdict, findings_count, confirmed_count, fixed_count, rejected_count,
+		cost_usd, duration_ms, summary, created_at
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		rec.ProjectID, NormalizeRepo(rec.Repo), nullInt64Ptr(rec.IssueID), nullInt64Ptr(rec.AuditID),
+		rec.Phase, rec.Category, rec.CheckName, rec.Model,
+		rec.Verdict, rec.FindingsCount, rec.ConfirmedCount, rec.FixedCount, rec.RejectedCount,
+		rec.CostUSD, rec.DurationMS, clip(rec.Summary, 1000), now)
+	return err
+}
+
+// SyncAuditMarksTx updates fixed_count and rejected_count on quality_check_runs
+// for auditID inside MarkAuditFindings's write transaction so efficacy metrics
+// reflect real author verdicts immediately (audit H13).
+func (st *Store) SyncAuditMarksTx(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, auditID int64, byCheck map[string]AuditCheckMarkCounts) error {
+	if auditID <= 0 {
+		return nil
+	}
+	// Reset counts for this audit first so re-marking a finding (e.g. rejected -> fixed)
+	// never leaves stale counts behind.
+	if _, err := exec.ExecContext(ctx,
+		`UPDATE quality_check_runs SET fixed_count = 0, rejected_count = 0 WHERE audit_id = ?`,
+		auditID); err != nil {
+		return err
+	}
+	for checkName, cnt := range byCheck {
+		if _, err := exec.ExecContext(ctx,
+			`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ? WHERE audit_id = ? AND check_name = ?`,
+			cnt.Fixed, cnt.Rejected, auditID, checkName); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ListCheckRuns queries recent server-derived check runs using static SQL.
+func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	const query = `SELECT q.id, q.project_id, q.repo, q.issue_id,
+		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
+		q.audit_id, q.phase, q.category, q.check_name, q.model, q.verdict,
+		q.findings_count, q.confirmed_count, q.fixed_count, q.rejected_count,
+		q.cost_usd, q.duration_ms, q.summary, q.created_at
+		FROM quality_check_runs q
+		LEFT JOIN issues i ON i.id = q.issue_id
+		LEFT JOIN projects p ON p.id = i.project_id
+		WHERE q.project_id = ?
+		  AND (? = 0 OR q.issue_id = ?)
+		  AND (? = '' OR q.phase = ?)
+		  AND (? = '' OR q.check_name = ?)
+		ORDER BY q.created_at DESC, q.id DESC LIMIT ?`
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, checkName, checkName, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := []CheckRunRecord{}
+	for rows.Next() {
+		var r CheckRunRecord
+		var iid, aid sql.NullInt64
+		var created int64
+		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Repo, &iid, &r.IssueKey,
+			&aid, &r.Phase, &r.Category, &r.CheckName, &r.Model, &r.Verdict,
+			&r.FindingsCount, &r.ConfirmedCount, &r.FixedCount, &r.RejectedCount,
+			&r.CostUSD, &r.DurationMS, &r.Summary, &created); err != nil {
+			return nil, err
+		}
+		if iid.Valid {
+			v := iid.Int64
+			r.IssueID = &v
+		}
+		if aid.Valid {
+			v := aid.Int64
+			r.AuditID = &v
+		}
+		r.CreatedAt = time.UnixMilli(created).UTC()
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// Efficacy computes per-check confirmation rate, author-settled precision,
+// Bayesian prior weight, latency, cost, and automatic alarms.
+func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, days int) (*EfficacyReport, error) {
+	if days <= 0 || days > 365 {
+		days = 30
+	}
+	normRepo := NormalizeRepo(repo)
+	since := st.k.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+	rep := &EfficacyReport{
+		Days:    days,
+		Repo:    normRepo,
+		ByCheck: []CheckEfficacyStat{},
+		Alarms:  []EfficacyAlarm{},
+	}
+
+	const query = `SELECT check_name, phase, category, model,
+		count(*),
+		sum(CASE WHEN verdict = 'pass' THEN 1 ELSE 0 END),
+		sum(CASE WHEN verdict = 'warn' THEN 1 ELSE 0 END),
+		sum(CASE WHEN verdict = 'fail' THEN 1 ELSE 0 END),
+		sum(CASE WHEN verdict = 'skipped' THEN 1 ELSE 0 END),
+		sum(CASE WHEN verdict = 'error' THEN 1 ELSE 0 END),
+		sum(findings_count), sum(confirmed_count), sum(fixed_count), sum(rejected_count),
+		avg(duration_ms), sum(cost_usd)
+		FROM quality_check_runs
+		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
+		GROUP BY check_name, phase, category, model
+		ORDER BY count(*) DESC, check_name ASC`
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	for rows.Next() {
+		var c CheckEfficacyStat
+		if err := rows.Scan(&c.CheckName, &c.Phase, &c.Category, &c.Model,
+			&c.Runs, &c.Passed, &c.Warned, &c.Failed, &c.Skipped, &c.Errors,
+			&c.Findings, &c.Confirmed, &c.Fixed, &c.Rejected, &c.AvgMS, &c.TotalCostUSD); err != nil {
+			return nil, err
+		}
+		if c.Findings > 0 {
+			c.ConfirmationRate = round3(float64(c.Confirmed) / float64(c.Findings))
+		}
+		settled := c.Fixed + c.Rejected
+		if settled > 0 {
+			c.SettledPrecision = round3(float64(c.Fixed) / float64(settled))
+			c.PriorWeight = round3(float64(1+c.Fixed) / float64(2+settled))
+		} else if c.Findings > 0 {
+			c.PriorWeight = round3(float64(1+c.Confirmed) / float64(2+c.Findings))
+		} else {
+			c.PriorWeight = 0.5
+		}
+
+		rep.TotalRuns += c.Runs
+		rep.TotalCostUSD += c.TotalCostUSD
+		rep.ByCheck = append(rep.ByCheck, c)
+
+		if c.Runs >= 10 && c.Errors*2 > c.Runs {
+			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+				Severity: "high",
+				Kind:     "check_errors",
+				Target:   c.CheckName,
+				Message:  fmt.Sprintf("Check %q errored in %d/%d runs (%.0f%%)", c.CheckName, c.Errors, c.Runs, float64(c.Errors)*100/float64(c.Runs)),
+			})
+		}
+		if settled >= 10 && c.SettledPrecision < 0.30 {
+			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+				Severity: "medium",
+				Kind:     "low_precision",
+				Target:   c.CheckName,
+				Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, cmpStr(c.Model, "default"), c.SettledPrecision*100, c.Fixed, settled),
+			})
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	rep.TotalCostUSD = math.Round(rep.TotalCostUSD*10000) / 10000
+	return rep, nil
+}
+
+func round3(v float64) float64 {
+	return math.Round(v*1000) / 1000
+}
+
+func nullInt64Ptr(p *int64) any {
+	if p == nil || *p == 0 {
+		return nil
+	}
+	return *p
+}
+
+func cmpStr(a, b string) string {
+	if a != "" {
+		return a
+	}
+	return b
+}
+
+func clip(s string, maxLen int) string {
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}

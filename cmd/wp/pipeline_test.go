@@ -1,0 +1,171 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
+	f := false
+	sonnet := "sonnet"
+
+	// 1. Direct sparse override
+	rawSparse, _ := json.Marshal(core.PipelineConfigOverride{
+		ExpandedChecks: &f,
+		Checks:         map[string]core.PipelineCheckOverride{"tests": {Model: &sonnet}},
+	})
+	ov, ver, err := decodePipelineOverride(rawSparse, true)
+	if err != nil || ver != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
+		t.Fatalf("direct sparse decode failed: ov=%+v ver=%v err=%v", ov, ver, err)
+	}
+
+	// 2. Output of `wp pipeline show --json` piped into `wp pipeline import`
+	rawResolved, _ := json.Marshal(core.ResolvedPipeline{
+		Repo: "org/app",
+		Effective: core.PipelineConfig{
+			ExpandedChecks: false,
+		},
+		RepoOverride: core.PipelineConfigOverride{
+			ExpandedChecks: &f,
+			Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &sonnet}},
+		},
+	})
+	ov2, _, err := decodePipelineOverride(rawResolved, true)
+	if err != nil || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
+		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
+	}
+}
+
+func TestPipelineCLICommandsEndToEnd(t *testing.T) {
+	var savedExpanded *bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "PATCH" && r.URL.Path == "/api/v1/me/pipeline-defaults":
+			var in core.SaveUserPipelineDefaultsInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			savedExpanded = in.ExpandedChecks
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: *in.ExpandedChecks, Version: 1})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
+				ProjectID: 1,
+				Repo:      r.URL.Query().Get("repo"),
+				Source:    "user",
+				Version:   0,
+				Effective: core.PipelineConfig{
+					ExpandedChecks: true,
+					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
+				},
+				Provenance: core.PipelineLayerProvenance{
+					ExpandedChecks: "user",
+					Checks:         map[string]string{"tests": "system"},
+				},
+			})
+		case r.Method == "PUT" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			var in core.SavePipelineOverrideInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
+				ProjectID: 1,
+				Repo:      r.URL.Query().Get("repo"),
+				Source:    "repo",
+				Version:   1,
+				Effective: core.PipelineConfig{ExpandedChecks: false, Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "sonnet"}}},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/efficacy":
+			_ = json.NewEncoder(w).Encode(core.PipelineEfficacyReport{
+				Days:         30,
+				TotalRuns:    4,
+				TotalCostUSD: 0.025,
+				ByCheck: []core.PipelineCheckEfficacyStat{{
+					CheckName: "tests", Model: "haiku", Runs: 4, ConfirmationRate: 0.75, SettledPrecision: 0.8, Fixed: 4, Rejected: 1, PriorWeight: 0.71, TotalCostUSD: 0.025,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"pipeline", "defaults", "--expanded=true"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline defaults: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if savedExpanded == nil || !*savedExpanded {
+		t.Fatalf("expected expanded=true sent to server")
+	}
+
+	out.Reset()
+	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") {
+		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	ovFile := filepath.Join(cfgDir, "ov.json")
+	_ = os.WriteFile(ovFile, []byte(`{"expanded_checks":false,"checks":{"tests":{"model":"sonnet"}}}`), 0o600)
+	out.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", ovFile}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Saved quality pipeline override") {
+		t.Fatalf("pipeline import: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"report", "quality", "pipeline", "-p", "WP"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "settled= 80%") {
+		t.Fatalf("report quality pipeline: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+}
+
+func TestHelperPanelHonorsModelOverrideAndRejectsFlagInjection(t *testing.T) {
+	checks := []panelCheck{
+		{Name: "design", Ask: "check design", Model: "sonnet"},
+		{Name: "tests", Ask: "check tests", Model: "--bad-flag"},
+	}
+	var mu sync.Mutex
+	var seenModels []string
+	env := &helperEnv{
+		h: &auditHelpers{Model: "haiku", Panel: checks},
+		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			mu.Lock()
+			seenModels = append(seenModels, "default:haiku")
+			mu.Unlock()
+			return json.RawMessage(`{"leads":[]}`), 0.001, nil
+		},
+		execModel: func(_ context.Context, model, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			mu.Lock()
+			seenModels = append(seenModels, "override:"+model)
+			mu.Unlock()
+			return json.RawMessage(`{"leads":[]}`), 0.005, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if len(pj.runs) != 2 {
+		t.Fatalf("expected 2 runs, got %d", len(pj.runs))
+	}
+	if pj.runs[0].Model != "sonnet" {
+		t.Fatalf("expected design run to use overridden model sonnet, got %q", pj.runs[0].Model)
+	}
+	if pj.runs[1].Model != "haiku" {
+		t.Fatalf("expected flag-like model override to fall back to default haiku, got %q", pj.runs[1].Model)
+	}
+	joined := strings.Join(seenModels, ",")
+	if !strings.Contains(joined, "override:sonnet") || !strings.Contains(joined, "default:haiku") {
+		t.Fatalf("unexpected model execution routing: %v", seenModels)
+	}
+}

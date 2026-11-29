@@ -183,7 +183,7 @@ function StepRow({
       const na = defaultAction(nd)
       for (const k of ['id', 'only_if', 'on_error', 'retries', 'retry_delay'] as const)
         if (s.a[k] !== undefined) na[k] = s.a[k] as never
-      return { ...s, a: na, kids: type === 'repeat' ? s.kids : [] }
+      return { ...s, a: na, kids: type === 'repeat' || type === 'parallel' ? s.kids : [] }
     })
   }
   return (
@@ -258,8 +258,17 @@ function StepRow({
         </p>
       )}
       <StepOptions step={step} />
-      {a.type === 'repeat' && (
-        <div className="mt-2 space-y-2 border-l-2 border-line pl-2 sm:ml-16 sm:pl-3">
+      {(a.type === 'repeat' || a.type === 'parallel') && (
+        <div
+          className={`mt-2 space-y-2 border-l-2 pl-2 sm:ml-16 sm:pl-3 ${
+            a.type === 'parallel' ? 'border-accent/50' : 'border-line'
+          }`}
+        >
+          {a.type === 'parallel' && (
+            <div className="text-[11px] font-medium text-accent">
+              Parallel branches (run concurrently and join before the next step)
+            </div>
+          )}
           {step.kids.length > 0 && <StepList list={step.kids} parent={step} />}
           <AddStep
             first={step.kids.length === 0}
@@ -287,7 +296,9 @@ function actionOptions(
   nested: boolean,
 ) {
   const ok = (d: ActionDef) =>
-    d.name === current || ((d.needs !== 'pr' || !!trigger?.pr) && !(nested && d.name === 'repeat'))
+    d.name === current ||
+    ((d.needs !== 'pr' || !!trigger?.pr) &&
+      !(nested && (d.name === 'repeat' || d.name === 'parallel')))
   return (
     <>
       {cat.action_groups.map((g) => {
@@ -525,7 +536,7 @@ export function AddStep({
   const items = cat.actions.filter(
     (d) =>
       (d.needs !== 'pr' || pr) &&
-      !(nested && d.name === 'repeat') &&
+      !(nested && (d.name === 'repeat' || d.name === 'parallel')) &&
       (!filter ||
         (d.label + ' ' + d.name + ' ' + (d.doc ?? ''))
           .toLowerCase()

@@ -36,8 +36,9 @@ type auditHelpers struct {
 }
 
 type panelCheck struct {
-	Name string `json:"name"`
-	Ask  string `json:"ask"`
+	Name  string `json:"name"`
+	Ask   string `json:"ask"`
+	Model string `json:"model,omitempty"`
 }
 
 // helperRun is how one helper went (core.AuditHelperRun).
@@ -61,6 +62,7 @@ type helperRun struct {
 	To     string `json:"to,omitempty"`
 	Reused bool   `json:"reused,omitempty"`
 	Row    int64  `json:"row,omitempty"`
+	Model  string `json:"model,omitempty"`
 }
 
 // panelLead is a problem a check raised (core.PanelLead). Why is set only on
@@ -159,16 +161,17 @@ const combineSchema = `{"type":"object","required":["findings","same"],"properti
 
 // helperEnv runs one job's helpers.
 type helperEnv struct {
-	run    *jobRun
-	h      *auditHelpers
-	work   string
-	bin    string
-	skip   string
-	runs   []helperRun
-	pj     *panelJob
-	noJoin atomic.Bool
-	exec   func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
-	p      *runnerProc
+	run       *jobRun
+	h         *auditHelpers
+	work      string
+	bin       string
+	skip      string
+	runs      []helperRun
+	pj        *panelJob
+	noJoin    atomic.Bool
+	exec      func(ctx context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
+	execModel func(ctx context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error)
+	p         *runnerProc
 }
 
 // newHelpers gets a job's helpers ready: they run only on Claude Code, and
@@ -177,6 +180,7 @@ type helperEnv struct {
 func (p *runnerProc) newHelpers(run *jobRun, h *auditHelpers, work string) *helperEnv {
 	e := &helperEnv{run: run, h: h, work: work, p: p}
 	e.exec = e.haikuRun
+	e.execModel = e.haikuRunModel
 	switch {
 	case h.CLI != "claude":
 		e.skip = fmt.Sprintf("helpers run on claude, not %q", h.CLI)
@@ -311,8 +315,19 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 	e.fan(len(checks), func(i int) {
 		c := checks[i]
 		start := time.Now()
-		out, cost, err := e.exec(stage, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
-		r := helperRun{Check: c.Name, CostUSD: cost}
+		model := e.h.Model
+		if m := strings.TrimSpace(c.Model); m != "" && !strings.HasPrefix(m, "-") {
+			model = m
+		}
+		var out json.RawMessage
+		var cost float64
+		var err error
+		if model != e.h.Model && e.execModel != nil {
+			out, cost, err = e.execModel(stage, model, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
+		} else {
+			out, cost, err = e.exec(stage, base+"## Your question\n\n"+c.Ask+"\n", panelLeadSchema, helperPanelEach)
+		}
+		r := helperRun{Check: c.Name, Model: model, CostUSD: cost}
 		if err == nil {
 			var got struct {
 				Leads []rawLead `json:"leads"`
@@ -1123,9 +1138,16 @@ var errHelperStopped = errors.New("stopped: the job was cancelled")
 // the checkout, answering JSON to schema. It returns the answer and its
 // cost.
 func (e *helperEnv) haikuRun(parent context.Context, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+	return e.haikuRunModel(parent, e.h.Model, prompt, schema, limit)
+}
+
+func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
+	if strings.TrimSpace(model) == "" || strings.HasPrefix(strings.TrimSpace(model), "-") {
+		model = e.h.Model
+	}
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
-	drv, err := claudeDriver(agentJob{CLI: "claude", Model: e.h.Model, ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
+	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
 	if err != nil {
 		return nil, 0, err
 	}

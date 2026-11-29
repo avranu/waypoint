@@ -21,6 +21,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
@@ -67,10 +68,14 @@ type emailService = email.Service
 // usersService is the users domain's operations, embedded the same way.
 type usersService = users.Service
 
+// pipelineService is the quality pipeline domain's operations, embedded the same way.
+type pipelineService = pipeline.Service
+
 // Service is the domain API.
 type Service struct {
 	*emailService
 	*usersService
+	*pipelineService
 
 	db       *db.DB
 	cfg      Config
@@ -79,9 +84,10 @@ type Service struct {
 	pushHTTP *http.Client
 	Hub      *Hub
 
-	k      *kernel.Kernel
-	mailer *email.Mailer // no access checks: automation sends through it
-	users  *users.Store  // no access checks: sign-in, and what other domains need
+	k         *kernel.Kernel
+	mailer    *email.Mailer   // no access checks: automation sends through it
+	users     *users.Store    // no access checks: sign-in, and what other domains need
+	pipelines *pipeline.Store // no access checks: review rounds & efficacy sync
 
 	afterTranscriptFile func()
 
@@ -251,6 +257,21 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
+		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
+			p, err := s.projectByKey(ctx, key)
+			if err != nil {
+				return 0, err
+			}
+			return p.ID, nil
+		},
+		RequireRead: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleViewer)
+		},
+		RequireOwner: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleOwner)
+		},
+	})
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)
 	s.k.OnEmit(stampEvent)

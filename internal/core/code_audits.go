@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 const (
@@ -2780,6 +2781,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			}
 		}
 		for id, a := range audits {
+			if s.pipelines != nil {
+				if err := s.syncAuditCheckRunMarks(ctx, t, id); err != nil {
+					return err
+				}
+			}
 			t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Field: "findings", Old: a.Status, New: a.Status, Data: map[string]any{"audit": id}})
 		}
 		return nil
@@ -2801,6 +2807,44 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	}
 	slices.SortFunc(out, func(x, y CodeAuditFinding) int { return strings.Compare(x.ID, y.ID) })
 	return out, nil
+}
+
+// syncAuditCheckRunMarks recomputes author-settled fixed/rejected counts per
+// panel check for auditID inside MarkAuditFindings's write transaction so
+// quality_check_runs efficacy stays accurate immediately (WP-2077, audit H13).
+func (s *Service) syncAuditCheckRunMarks(ctx context.Context, t *tx, auditID int64) error {
+	rows, err := t.QueryContext(ctx, `SELECT state, coalesce(lead, ''), issue_id IS NOT NULL FROM code_audit_findings WHERE audit_id = ?`, auditID)
+	if err != nil {
+		return err
+	}
+	byCheck := map[string]pipeline.AuditCheckMarkCounts{}
+	for rows.Next() {
+		var st, lead string
+		var hasIssue bool
+		if err := rows.Scan(&st, &lead, &hasIssue); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		if lead == "" {
+			continue
+		}
+		for _, chk := range PanelChecksOf(lead) {
+			c := byCheck[chk]
+			switch {
+			case st == "fixed" || (st == "confirmed" && hasIssue):
+				c.Fixed++
+			case st == "rejected":
+				c.Rejected++
+			}
+			byCheck[chk] = c
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	return s.pipelines.SyncAuditMarksTx(ctx, t, auditID, byCheck)
 }
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been

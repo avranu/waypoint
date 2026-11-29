@@ -82,6 +82,14 @@ import type {
   ReviewModelOptions,
   TaskSummaryPage,
 } from './autopilot'
+import type {
+  PipelineCheckRunRecord,
+  PipelineEfficacyReport,
+  ResolvedPipeline,
+  SavePipelineOverrideInput,
+  SaveUserPipelineDefaultsInput,
+  UserPipelineDefaults,
+} from './pipeline'
 
 const MIN = 60_000
 
@@ -546,6 +554,46 @@ export const q = {
     queryOptions({
       queryKey: ['invites'],
       queryFn: () => api.get<PendingInvite[]>('/admin/invites'),
+    }),
+  userPipelineDefaults: () =>
+    queryOptions({
+      queryKey: ['userPipelineDefaults'],
+      queryFn: () => api.get<UserPipelineDefaults>('/me/pipeline-defaults'),
+    }),
+  pipeline: (projectKey: string, repo = '') =>
+    queryOptions({
+      queryKey: ['pipeline', projectKey, repo],
+      queryFn: () =>
+        api.get<ResolvedPipeline>(
+          `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+        ),
+    }),
+  pipelineRuns: (
+    projectKey: string,
+    opts?: { issue?: string; phase?: string; check?: string; limit?: number },
+  ) =>
+    queryOptions({
+      queryKey: ['pipelineRuns', projectKey, opts ?? {}],
+      queryFn: () =>
+        api.get<PipelineCheckRunRecord[]>(
+          `/projects/${enc(projectKey)}/pipeline/runs${qs({
+            issue: opts?.issue || undefined,
+            phase: opts?.phase || undefined,
+            check: opts?.check || undefined,
+            limit: opts?.limit,
+          })}`,
+        ),
+    }),
+  pipelineEfficacy: (projectKey: string, repo = '', days = 30) =>
+    queryOptions({
+      queryKey: ['pipelineEfficacy', projectKey, repo, days],
+      queryFn: () =>
+        api.get<PipelineEfficacyReport>(
+          `/projects/${enc(projectKey)}/pipeline/efficacy${qs({
+            repo: repo || undefined,
+            days,
+          })}`,
+        ),
     }),
 }
 
@@ -1227,5 +1275,44 @@ export function useStopExperiment() {
     mutationFn: (v: { key: string; reason: string }) =>
       api.post<unknown>(`/experiments/${enc(v.key)}/stop`, { reason: v.reason }),
     onSettled: () => qc.invalidateQueries({ queryKey: ['experiments'] }),
+  })
+}
+
+export function useSaveUserPipelineDefaults() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (input: SaveUserPipelineDefaultsInput) =>
+      api.patch<UserPipelineDefaults>('/me/pipeline-defaults', input),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['userPipelineDefaults'] })
+      qc.invalidateQueries({ queryKey: ['pipeline'] })
+    },
+  })
+}
+
+export function useSavePipeline(projectKey: string, repo = '') {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (input: SavePipelineOverrideInput) =>
+      api.put<ResolvedPipeline>(
+        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+        input,
+      ),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
+    },
+  })
+}
+
+export function useResetPipeline(projectKey: string, repo = '') {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: () =>
+      api.del<ResolvedPipeline>(
+        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+      ),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
+    },
   })
 }
