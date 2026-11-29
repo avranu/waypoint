@@ -439,7 +439,6 @@ function EntryView({ entry: e }: { entry: GlossaryEntry }) {
     },
   })
   const del = useMutation({
-    mutationKey: ['delete', 'glossary', e.id],
     mutationFn: () => glossaryApi.remove(e.id),
     onSuccess: async () => {
       toast(`Deleted “${e.term}”`)

@@ -690,7 +690,6 @@ function NoteView({ note: n }: { note: DesignNote }) {
     },
   })
   const del = useMutation({
-    mutationKey: ['delete', 'design', n.id],
     mutationFn: () => designApi.remove(n.id),
     onSuccess: async () => {
       toast(`Deleted “${n.title}”`)
