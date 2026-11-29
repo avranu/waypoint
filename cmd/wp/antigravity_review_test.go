@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -409,6 +410,8 @@ func TestAntigravityReadJobGuard(t *testing.T) {
 		"replace_file_content": edit,
 		"run_command":          {"CommandLine": "ls"},
 		"mcp_github_create":    {},
+		"invoke_subagent":      {"TypeName": "coder"},
+		"delete_file":          {"Path": "a.go"},
 	} {
 		if got := decide(tool, args); got != "deny" {
 			t.Errorf("read job: %s %q, want deny", tool, got)
@@ -416,6 +419,18 @@ func TestAntigravityReadJobGuard(t *testing.T) {
 	}
 	if got := decide("view_file", map[string]any{"AbsolutePath": filepath.Join(cwd, "a.go")}); got == "deny" {
 		t.Errorf("read job: reading denied")
+	}
+	var out bytes.Buffer
+	hookAntigravityGuard(c, strings.NewReader(`{"conversationId":"conv-read-1","hookEventName":"PreToolUse"}`), &out)
+	if !strings.Contains(out.String(), `"deny"`) {
+		t.Errorf("read job: a call with no tool not denied: %s", out.String())
+	}
+	// The denials only count if the hook is called for every tool.
+	for _, g := range antigravityHookSpec("wp", false)["PreToolUse"].([]any) {
+		gm := g.(map[string]any)
+		if strings.Contains(fmt.Sprint(gm["hooks"]), agyHookGuard) && gm["matcher"] != "*" {
+			t.Errorf("the guard hook's matcher is %v, want every tool", gm["matcher"])
+		}
 	}
 }
 

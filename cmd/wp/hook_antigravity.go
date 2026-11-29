@@ -11,19 +11,21 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
 
 const (
-	agyHookKey     = "waypoint"
-	agyHookEvent   = "hook antigravity-event"
-	agyHookGuard   = "hook antigravity-guard"
-	agyHookNudge   = "hook antigravity-nudge"
-	agyHookBurn    = "hook antigravity-burn"
-	agyHookReport  = "hook antigravity-report"
-	agyHookResume  = "hook antigravity-resume"
-	agyHookSync    = "hook antigravity-sync"
+	agyHookKey    = "waypoint"
+	agyHookEvent  = "hook antigravity-event"
+	agyHookGuard  = "hook antigravity-guard"
+	agyHookNudge  = "hook antigravity-nudge"
+	agyHookBurn   = "hook antigravity-burn"
+	agyHookReport = "hook antigravity-report"
+	agyHookResume = "hook antigravity-resume"
+	agyHookSync   = "hook antigravity-sync"
+	// agyPreToolMask is the tools the guard checks for every session.
 	agyPreToolMask = "run_command|read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|notebook_edit"
 )
 
@@ -75,7 +77,9 @@ func antigravityHookSpec(exe string, noPrompts bool) map[string]any {
 		},
 		"PreToolUse": []any{
 			map[string]any{
-				"matcher": agyPreToolMask,
+				// Every tool: a read job's refusals have to reach MCP
+				// tools, subagents and tools agy adds later too.
+				"matcher": "*",
 				"hooks": []any{
 					h(cmd(agyHookGuard, false), hookGuardTimeout),
 				},
@@ -445,16 +449,27 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 		_, _ = stdout.Write(translateClaudeToAgyReply("PreToolUse", buf.Bytes()))
 		return
 	}
+	readOnly := os.Getenv(runnerReadOnlyEnv) != ""
 	if a.ToolCall == nil {
+		if readOnly {
+			_, _ = stdout.Write([]byte(`{"decision":"deny","reason":"This is a read-only job, and this call names no tool."}` + "\n"))
+			return
+		}
 		_, _ = stdout.Write([]byte("{}\n"))
 		return
 	}
-	if os.Getenv(runnerReadOnlyEnv) != "" {
+	if readOnly {
 		if name, _ := normalizeAntigravityTool(a.ToolCall.Name, a.ToolCall.Args); !readJobTool(name) {
 			b, _ := json.Marshal(map[string]string{"decision": "deny", "reason": "This is a read-only job: only reading and searching files is allowed, not " + a.ToolCall.Name + "."})
 			_, _ = stdout.Write(append(b, '\n'))
 			return
 		}
+	}
+	// The hook runs on every tool for read jobs; the rest of the guard is
+	// for the tools it has always watched.
+	if !slices.Contains(strings.Split(agyPreToolMask, "|"), a.ToolCall.Name) {
+		_, _ = stdout.Write([]byte("{}\n"))
+		return
 	}
 	in := a.toHookEventInput()
 	inBytes, _ := json.Marshal(in)
