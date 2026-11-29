@@ -316,12 +316,15 @@ func TestWhereLimitIncidentsSplit(t *testing.T) {
 	opus := weeklyOff(reset)
 	opus["rateLimitType"] = "seven_day_opus"
 	w.limitErr("2026-11-24T10:00:06Z", "e4", "You've hit your Opus limit", opus)
+	// With no success since, the weekly limit again continues its incident,
+	// though the Opus one came between (c7402).
+	w.limitErr("2026-11-24T10:00:07Z", "e5", "You've hit your weekly limit", weeklyOff(reset))
 	r, _ := whLimitRun(t, &w)
 	var got []string
 	for _, in := range r.Limits.Incidents {
 		got = append(got, fmt.Sprintf("%s/%d", in.Type, in.Records))
 	}
-	if strings.Join(got, " ") != "seven_day/2 seven_day/1 seven_day_opus/1" {
+	if strings.Join(got, " ") != "seven_day/2 seven_day/2 seven_day_opus/1" {
 		t.Fatalf("incidents %v", got)
 	}
 }

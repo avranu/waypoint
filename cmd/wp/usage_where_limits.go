@@ -29,9 +29,18 @@ func (sc *whScan) limitIncidents() whLimits {
 		return nil
 	}
 	sort.SliceStable(sc.limits, func(i, j int) bool { return sc.limits[i].ts < sc.limits[j].ts })
-	var cur *whIncident
+	// A record continues the incident of its type and reset when no call
+	// succeeded since that incident's last record, whatever other limits came
+	// between (five-hour, seven-day, five-hour again is two incidents).
+	type incidentKey struct {
+		kind   string
+		resets int64
+	}
+	open := map[incidentKey]int{}
 	for _, e := range sc.limits {
-		if cur != nil && cur.Type == e.kind && cur.last.resets == e.resets {
+		k := incidentKey{e.kind, e.resets}
+		if i, ok := open[k]; ok {
+			cur := &out.Incidents[i]
 			if n := next(cur.last.ts); n == nil || n.ts > e.ts {
 				cur.Records++
 				cur.last = e
@@ -39,7 +48,7 @@ func (sc *whScan) limitIncidents() whLimits {
 			}
 		}
 		out.Incidents = append(out.Incidents, whIncident{Time: time.UnixMilli(e.ts).UTC().Format(time.RFC3339), Session: e.session, Type: e.kind, Records: 1, Text: e.text, startMS: e.ts, last: e})
-		cur = &out.Incidents[len(out.Incidents)-1]
+		open[k] = len(out.Incidents) - 1
 	}
 	for i := range out.Incidents {
 		in := &out.Incidents[i]
