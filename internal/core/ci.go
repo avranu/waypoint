@@ -324,13 +324,15 @@ func (s *Service) refreshPRChecks(ctx context.Context, prID int64) {
 const liveHeadSQL = `EXISTS (SELECT 1 FROM pull_requests p WHERE p.forge_id = h.forge_id AND p.repo = h.repo COLLATE NOCASE
 	AND p.head_sha = h.sha AND p.state IN ('open','draft'))`
 
+const pollCISQL = `SELECT h.forge_id, h.repo, h.sha FROM ci_heads h WHERE h.state = 'pending' AND (
+			(h.seen_at > ? AND h.checked_at < ?)
+			OR (h.checked_at < CASE WHEN h.seen_at > ? THEN ? ELSE ? END AND ` + liveHeadSQL + `)
+		) ORDER BY h.checked_at LIMIT 50`
+
 // PollCI reads the heads whose checks are still pending, once a minute.
 func (s *Service) PollCI(ctx context.Context) {
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT h.forge_id, h.repo, h.sha FROM ci_heads h WHERE h.state = 'pending' AND (
-			(h.seen_at > ? AND h.checked_at < ?)
-			OR (h.checked_at < CASE WHEN h.seen_at > ? THEN ? ELSE ? END AND `+liveHeadSQL+`)
-		) ORDER BY h.checked_at LIMIT 50`,
+	rows, err := s.db.R.QueryContext(ctx, pollCISQL,
 		now-ciPollWindow.Milliseconds(), now-ciPollEvery.Milliseconds()+5000,
 		now-ciPollSlowWindow.Milliseconds(), now-ciPollSlowEvery.Milliseconds()+5000, now-ciPollStaleEvery.Milliseconds()+5000)
 	if err != nil {

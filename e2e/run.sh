@@ -97,6 +97,15 @@ if [ "${1:-}" = --shard ]; then
   fail=0
   for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
   cat "$DIR"/seed/timings.txt "$DIR"/lane*/timings.txt >"$DIR/timings.txt" 2>/dev/null || true
+  for item in "${picked[@]}"; do
+    read -r -a group <<<"$item"
+    for f in "${group[@]}"; do
+      if ! grep -qx "[0-9][0-9]* ${f%.mjs}" "$DIR/timings.txt"; then
+        echo "MISSING: $f never ran in shard $i/$n" >&2
+        fail=1
+      fi
+    done
+  done
   [ ! -s "$DIR/timings.txt" ] || echo "total $(awk '{s+=$1} END {print s}' "$DIR/timings.txt")s over $(wc -l <"$DIR/timings.txt") suites in ${#pids[@]} lanes"
   exit $fail
 fi
@@ -106,21 +115,8 @@ trap './server.sh stop' EXIT
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
 fail=0
-if [ -n "${E2E_QUEUE_DIR:-}" ]; then
-  suites=("$@")
-else
-  suites=([0-9]*.mjs)
-fi
-for f in "${suites[@]}"; do
-  if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
-    continue
-  fi
-  if [ -n "${E2E_QUEUE_DIR:-}" ]; then
-    mkdir "$E2E_QUEUE_DIR/$f" 2>/dev/null || continue
-  elif [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
-    match=0; for p in "$@"; do [[ $f == "$p"* ]] && match=1; done
-    [ $match = 1 ] || continue
-  fi
+run_suite() {
+  local f=$1 args=() start
   echo "== $f"
   case $f in
   01-*) args=("$base" "$invite" "$DIR/${f%.mjs}") ;;
@@ -135,6 +131,38 @@ for f in "${suites[@]}"; do
   fi
   echo "$((SECONDS - start)) ${f%.mjs}" >>"$DIR/timings.txt"
   echo "-- $f took $((SECONDS - start))s"
-done
+}
+if [ -n "${E2E_QUEUE_DIR:-}" ]; then
+  # Each positional arg is one queue item: a single suite or a space-separated
+  # `together` group that must execute sequentially on one lane's database.
+  for item in "$@"; do
+    claim_key=${item// /+}
+    if ! mkdir "$E2E_QUEUE_DIR/$claim_key" 2>/dev/null; then
+      if [ -d "$E2E_QUEUE_DIR/$claim_key" ]; then
+        continue
+      fi
+      echo "FATAL: cannot claim queue item $claim_key in $E2E_QUEUE_DIR" >&2
+      exit 2
+    fi
+    read -r -a group <<<"$item"
+    for f in "${group[@]}"; do
+      if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
+        continue
+      fi
+      run_suite "$f"
+    done
+  done
+else
+  for f in [0-9]*.mjs; do
+    if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
+      continue
+    fi
+    if [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
+      match=0; for p in "$@"; do [[ $f == "$p"* ]] && match=1; done
+      [ $match = 1 ] || continue
+    fi
+    run_suite "$f"
+  done
+fi
 [ ! -f "$DIR/timings.txt" ] || echo "total $(awk '{s+=$1} END {print s}' "$DIR/timings.txt")s over $(wc -l <"$DIR/timings.txt") suites"
 exit $fail

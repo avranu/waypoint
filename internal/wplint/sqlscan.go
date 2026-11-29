@@ -507,15 +507,29 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 	if !underPkg(pass.Pkg.Path(), "internal/core") {
 		return nil, nil
 	}
-	decls := funcDecls(pass)
 	var mapDecl *ast.FuncDecl
 	hasTests := false
+	nonTest := map[*types.Func]*ast.FuncDecl{}
 	for _, f := range pass.Files {
-		hasTests = hasTests || isTestFile(pass, f)
-	}
-	for fn, fd := range decls {
-		if fn.Name() == "llmSchemas" {
-			mapDecl = fd
+		testFile := isTestFile(pass, f)
+		if testFile {
+			hasTests = true
+		}
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			if fn.Name() == "llmSchemas" {
+				mapDecl = fd
+			}
+			if !testFile {
+				nonTest[fn] = fd
+			}
 		}
 	}
 	if !hasTests {
@@ -547,7 +561,6 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 		sinkIdxs[s.fn] = append(sinkIdxs[s.fn], s.idx)
 		return true
 	}
-	nonTest := nonTestFuncDecls(pass)
 	for fn, fd := range nonTest {
 		if fn.Name() == "runChain" || fn.Name() == "runChainAt" {
 			if i := paramIndex(fd, "schema"); i >= 0 {

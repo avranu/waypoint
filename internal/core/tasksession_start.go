@@ -56,15 +56,7 @@ func (s *Service) TaskSessionPlaces(ctx context.Context, a *Actor) ([]*TaskSessi
 	return s.sessionPlaces(ctx, a.User.ID, jobNeeds{kind: JobSession, cli: "claude", feature: FeatureTaskKickoff})
 }
 
-// sessionPlaces is TaskSessionPlaces for a user, for jobs that need what
-// need says (its directory is filled in for each checkout).
-func (s *Service) sessionPlaces(ctx context.Context, userID int64, need jobNeeds) ([]*TaskSessionPlace, error) {
-	out := []*TaskSessionPlace{}
-	runners, err := s.ownerRunners(ctx, userID)
-	if err != nil || len(runners) == 0 {
-		return out, err
-	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.key, s.machine, s.cwd
+const sessionPlacesSQL = `SELECT p.key, s.machine, s.cwd
 		FROM (
 			SELECT project_id AS pid, machine, cwd, last_seen_at
 			FROM agent_sessions
@@ -77,7 +69,17 @@ func (s *Service) sessionPlaces(ctx context.Context, userID int64, need jobNeeds
 			WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != ''
 		) s
 		JOIN projects p ON p.id = s.pid
-		GROUP BY p.key, s.machine, s.cwd ORDER BY max(s.last_seen_at) DESC LIMIT 500`, userID, userID)
+		GROUP BY p.key, s.machine, s.cwd ORDER BY max(s.last_seen_at) DESC LIMIT 500`
+
+// sessionPlaces is TaskSessionPlaces for a user, for jobs that need what
+// need says (its directory is filled in for each checkout).
+func (s *Service) sessionPlaces(ctx context.Context, userID int64, need jobNeeds) ([]*TaskSessionPlace, error) {
+	out := []*TaskSessionPlace{}
+	runners, err := s.ownerRunners(ctx, userID)
+	if err != nil || len(runners) == 0 {
+		return out, err
+	}
+	rows, err := s.db.R.QueryContext(ctx, sessionPlacesSQL, userID, userID)
 	if err != nil {
 		return nil, err
 	}

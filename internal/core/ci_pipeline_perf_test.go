@@ -7,12 +7,124 @@ import (
 )
 
 // TestCIPipelineQueryPlans guards the query plans of the hot database queries
-// measured in production (WP-1768, migration 0227_ci_pipeline_indexes.sql):
-// none of them may regress to full table scans on large tables.
+// measured in production (WP-1768, migration 0228_ci_pipeline_indexes.sql):
+// none of them may regress to full table scans on large tables, either on an
+// empty database or after ANALYZE on populated tables. Every case executes the
+// exact production SQL constant or builder so edits to production queries are
+// caught immediately.
 func TestCIPipelineQueryPlans(t *testing.T) {
 	e := newEnv(t)
+	p := e.project(e.admin, "P", "kanban")
+	now := e.s.nowMS()
 
-	explain := func(t *testing.T, query string, args ...any) string {
+	exec := func(q string, args ...any) {
+		t.Helper()
+		if _, err := e.s.db.W.ExecContext(e.ctx, q, args...); err != nil {
+			t.Fatalf("exec %q: %v", q, err)
+		}
+	}
+
+	res, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO forges (name, kind, base_url, token, created_at) VALUES ('f1', 'forgejo', 'https://git.example', 'tok', ?)`, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forgeID, _ := res.LastInsertId()
+	res, err = e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO runners (owner_id, name, created_at) VALUES (?, 'r1', ?)`, e.admin.User.ID, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runnerID, _ := res.LastInsertId()
+
+	cancelsQ, cancelsArgs := cancelsForSQL(runnerID, []int64{10, 20}, now-60000)
+
+	cases := []struct {
+		name      string
+		query     string
+		args      []any
+		wantIndex []string
+		forbid    []string
+	}{
+		{
+			name:      "mergeAfterOnce",
+			query:     mergeAfterTaskSQL,
+			args:      []any{forgeID, "https://git.example/a/b/pulls/1", 1, "a/b", CatCanceled, 1, 1, forgeID, "a/b", forgeID, "a/b"},
+			wantIndex: []string{"external_links_url", "external_links_number", "pull_requests_url", "pull_requests_repo_number"},
+			forbid:    []string{"SCAN el", "SCAN bl", "SCAN pr", "SCAN pull_requests"},
+		},
+		{
+			name:      "nudgeMergeWaiters",
+			query:     nudgeMergeWaitersSQL,
+			args:      []any{forgeID, "https://git.example/a/b/pulls/1", 1, "a/b", 1, forgeID, "a/b", "feat", "feat", 1, 1, 1},
+			wantIndex: []string{"external_links_url", "external_links_number", "pull_requests_open_base_ref", "pull_requests_url", "pull_requests_repo_number"},
+			forbid:    []string{"SCAN bl", "SCAN el", "SCAN w", "SCAN pull_requests"},
+		},
+		{
+			name:      "onMergeOrderEvent",
+			query:     onMergeOrderEventSQL,
+			args:      []any{1, 1},
+			wantIndex: []string{"babysits_active", "pull_requests_url", "pull_requests_repo_number"},
+			forbid:    []string{"SCAN el", "SCAN w", "SCAN pull_requests"},
+		},
+		{
+			name:      "followUpGoing",
+			query:     followUpGoingSQL,
+			args:      []any{"pr-audit:1:abc"},
+			wantIndex: []string{"code_audits_request_key"},
+			forbid:    []string{"SCAN code_audits"},
+		},
+		{
+			name:      "cancelsFor",
+			query:     cancelsQ,
+			args:      cancelsArgs,
+			wantIndex: []string{"runner_jobs_running_runner"},
+			forbid:    []string{"SCAN runner_jobs", "runner_jobs_runner"},
+		},
+		{
+			name:      "runnerBusyWith",
+			query:     runnerBusyWithSQL,
+			args:      []any{runnerID},
+			wantIndex: []string{"runner_jobs_running_runner"},
+			forbid:    []string{"SCAN runner_jobs", "runner_jobs_runner"},
+		},
+		{
+			name:      "testMistakes",
+			query:     testMistakesSQL,
+			args:      []any{p.ID, now - 86400000},
+			wantIndex: []string{"ci_test_runs_default_fail"},
+			forbid:    []string{"SCAN ci_test_runs", "SCAN r"},
+		},
+		{
+			name:      "ciTestsOfSummary",
+			query:     ciTestsSummarySQL,
+			args:      append([]any{forgeID, "a/b", now - 86400000}, pkgArgs("")...),
+			wantIndex: []string{"ci_test_runs_test_at"},
+			forbid:    []string{"SCAN r", "SCAN ci_test_runs"},
+		},
+		{
+			name:      "pollCILiveHead",
+			query:     pollCISQL,
+			args:      []any{now - 1000, now - 500, now - 2000, now - 1000, now - 1500},
+			wantIndex: []string{"ci_heads_pending", "pull_requests_open_head"},
+			forbid:    []string{"SCAN p", "SCAN pull_requests"},
+		},
+		{
+			name:      "closeStaleRequests",
+			query:     closeStaleRequestsSQL,
+			wantIndex: []string{"requests_open_stale", "pull_requests_repo_number", "pull_requests_merged_head_ref"},
+			forbid:    []string{"SCAN r", "SCAN pr", "SCAN l", "SCAN x"},
+		},
+		{
+			name:      "sessionPlaces",
+			query:     sessionPlacesSQL,
+			args:      []any{e.admin.User.ID, e.admin.User.ID},
+			wantIndex: []string{"agent_sessions_nonworktree"},
+			forbid:    []string{"SCAN agent_sessions", "SCAN y"},
+		},
+	}
+
+	explain := func(t *testing.T, query string, args ...any) []string {
 		t.Helper()
 		rows, err := e.s.db.R.QueryContext(e.ctx, "EXPLAIN QUERY PLAN "+query, args...)
 		if err != nil {
@@ -31,174 +143,90 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 		if err := rows.Err(); err != nil {
 			t.Fatalf("plan rows: %v", err)
 		}
-		return strings.Join(lines, "\n")
+		return lines
 	}
 
-	cases := []struct {
-		name      string
-		query     string
-		args      []any
-		wantIndex []string
-		forbid    []string
-	}{
-		{
-			name: "mergeAfterOnce",
-			query: `WITH pr_forge(kind, prefix) AS (
-					SELECT kind, rtrim(base_url, '/') || '/%' FROM forges WHERE id = ?
-				),
-				pr_issues(issue_id) AS (
-					SELECT el.issue_id FROM external_links el
-					WHERE el.kind = 'pull' AND el.url = ?
-					UNION
-					SELECT el.issue_id FROM external_links el, pr_forge pf
-					WHERE el.kind = 'pull' AND el.number = ? AND el.repo = ? COLLATE NOCASE
-					  AND el.provider = pf.kind AND el.url LIKE pf.prefix
-				),
-				blocker_links AS (
-					SELECT DISTINCT r.source_id AS bi_id, pi.issue_id AS ai_id,
-						bp.key || '-' || bi.number AS blocker_key,
-						ap.key || '-' || ai.number AS blocked_key,
-						bi.project_id AS bi_project_id,
-						ai.project_id AS ai_project_id,
-						bl.url AS bl_url, bl.repo AS bl_repo, bl.number AS bl_number, bl.provider AS bl_provider
-					FROM pr_issues pi
-					JOIN issue_relations r ON r.kind = 'blocks' AND r.target_id = pi.issue_id
-					JOIN issues ai ON ai.id = pi.issue_id JOIN projects ap ON ap.id = ai.project_id
-					JOIN issues bi ON bi.id = r.source_id JOIN projects bp ON bp.id = bi.project_id
-					JOIN statuses bs ON bs.id = bi.status_id
-					JOIN external_links bl ON bl.issue_id = bi.id AND bl.kind = 'pull'
-					WHERE bs.category != ?
-				),
-				matched AS (
-					SELECT o.id, o.repo, o.number, o.url, o.state, b.blocker_key, b.blocked_key,
-						b.bi_project_id, b.ai_project_id, b.bi_id, b.ai_id, o.forge_id
-					FROM blocker_links b
-					CROSS JOIN pull_requests o ON o.url = b.bl_url
-					WHERE o.id != ?
-					UNION
-					SELECT o.id, o.repo, o.number, o.url, o.state, b.blocker_key, b.blocked_key,
-						b.bi_project_id, b.ai_project_id, b.bi_id, b.ai_id, o.forge_id
-					FROM blocker_links b
-					CROSS JOIN pull_requests o ON o.repo = b.bl_repo COLLATE NOCASE AND o.number = b.bl_number
-					JOIN forges f ON f.id = o.forge_id
-					WHERE o.id != ? AND b.bl_provider = f.kind AND b.bl_url LIKE rtrim(f.base_url, '/') || '/%'
-				)
-				SELECT m.id FROM matched m ORDER BY m.id, m.bi_id, m.ai_id`,
-			args:      []any{1, "https://git.example/a/b/pulls/1", 1, "a/b", CatCanceled, 1, 1},
-			wantIndex: []string{"external_links_url", "external_links_number", "pull_requests_url", "pull_requests_repo_number"},
-			forbid:    []string{"SCAN el", "SCAN bl", "SCAN o"},
-		},
-		{
-			name:      "followUpGoing",
-			query:     `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`,
-			args:      []any{"pr-audit:1:abc"},
-			wantIndex: []string{"code_audits_request_key"},
-			forbid:    []string{"SCAN code_audits"},
-		},
-		{
-			name:      "cancelsFor",
-			query:     `SELECT id FROM runner_jobs WHERE runner_id = ? AND state = 'running' AND cancel_requested = 1`,
-			args:      []any{1},
-			wantIndex: []string{"runner_jobs_running_runner"},
-			forbid:    []string{"SCAN runner_jobs", "runner_jobs_runner"},
-		},
-		{
-			name:      "runnerBusyWith",
-			query:     `SELECT kind, source, cli FROM runner_jobs WHERE runner_id = ? AND state = 'running' ORDER BY started_at, id`,
-			args:      []any{1},
-			wantIndex: []string{"runner_jobs_running_runner"},
-			forbid:    []string{"SCAN runner_jobs", "runner_jobs_runner"},
-		},
-		{
-			name: "testMistakes",
-			query: `SELECT t.id, t.package, t.name, r.outcome, r.sha, r.at
-				FROM project_repos pr JOIN ci_tests t ON t.forge_id = pr.forge_id AND t.repo = pr.repo COLLATE NOCASE
-				JOIN ci_test_runs r ON r.test_id = t.id
-				WHERE pr.project_id = ? AND r.on_default = 1 AND r.outcome IN ('pass', 'fail')
-				  AND r.test_id IN (SELECT test_id FROM ci_test_runs WHERE on_default = 1 AND outcome = 'fail' AND at >= ?)
-				ORDER BY t.id, r.at, r.sha`,
-			args:      []any{1, int64(0)},
-			wantIndex: []string{"ci_test_runs_default_fail"},
-			forbid:    []string{"SCAN ci_test_runs"},
-		},
-		{
-			name: "ciTestsOfSummary",
-			query: `SELECT min(r.at), count(DISTINCT r.task_id), count(DISTINCT r.test_id), count(*)
-				FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id
-				WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`,
-			args:      append([]any{1, "a/b", int64(0)}, pkgArgs("")...),
-			wantIndex: []string{"ci_test_runs_test_at"},
-			forbid:    []string{"SCAN r", "SCAN ci_test_runs"},
-		},
-		{
-			name: "pollCILiveHead",
-			query: `SELECT h.forge_id, h.repo, h.sha FROM ci_heads h WHERE h.state = 'pending' AND (
-					(h.seen_at > ? AND h.checked_at < ?)
-					OR (h.checked_at < CASE WHEN h.seen_at > ? THEN ? ELSE ? END AND ` + liveHeadSQL + `)
-				) ORDER BY h.checked_at LIMIT 50`,
-			args:      []any{int64(1), int64(2), int64(3), int64(4), int64(5)},
-			wantIndex: []string{"ci_heads_pending", "pull_requests_open_head"},
-			forbid:    []string{"SCAN p", "SCAN pull_requests"},
-		},
-		{
-			name: "closeStaleRequests",
-			query: `SELECT id, repo, number FROM (
-				SELECT r.id, pr.repo, pr.number
-				FROM requests r
-				JOIN external_links l ON l.issue_id = r.issue_id AND l.kind = 'pull'
-				JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
-				WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.issue_id IS NOT NULL
-				  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
-				UNION
-				SELECT r.id, pr.repo, pr.number
-				FROM requests r
-				JOIN agent_sessions x ON x.id = r.session_id
-				JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
-				WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
-				  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
-				  AND x.branch != pr.base_ref
-			) ORDER BY id LIMIT 200`,
-			wantIndex: []string{"requests_open_stale", "pull_requests_repo_number", "pull_requests_merged_head_ref"},
-			forbid:    []string{"SCAN r", "SCAN pr", "SCAN l", "SCAN x"},
-		},
-		{
-			name: "sessionPlaces",
-			query: `SELECT p.key, s.machine, s.cwd
-				FROM (
-					SELECT project_id AS pid, machine, cwd, last_seen_at
-					FROM agent_sessions
-					WHERE user_id = ? AND worktree = 0 AND cwd != '' AND project_id IS NOT NULL
-					UNION ALL
-					SELECT i.project_id AS pid, y.machine, y.cwd, y.last_seen_at
-					FROM agent_sessions y
-					JOIN agent_runs r ON r.session_id = y.id
-					JOIN issues i ON i.id = r.issue_id
-					WHERE y.user_id = ? AND y.worktree = 0 AND y.cwd != ''
-				) s
-				JOIN projects p ON p.id = s.pid
-				GROUP BY p.key, s.machine, s.cwd ORDER BY max(s.last_seen_at) DESC LIMIT 500`,
-			args:      []any{1, 1},
-			wantIndex: []string{"agent_sessions_nonworktree"},
-			forbid:    []string{"SCAN agent_sessions", "SCAN y"},
-		},
+	hasForbidden := func(lines []string, bad string) bool {
+		for _, line := range lines {
+			if strings.HasPrefix(bad, "SCAN ") {
+				if line == bad || strings.HasPrefix(line, bad+" ") {
+					return true
+				}
+			} else if strings.Contains(line, bad) {
+				return true
+			}
+		}
+		return false
 	}
 
-	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			plan := explain(t, tc.query, tc.args...)
-			t.Logf("plan:\n%s", plan)
-			for _, want := range tc.wantIndex {
-				if !strings.Contains(plan, want) {
-					t.Errorf("plan missing expected index %q:\n%s", want, plan)
+	checkAll := func(t *testing.T) {
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				lines := explain(t, tc.query, tc.args...)
+				plan := strings.Join(lines, "\n")
+				t.Logf("plan:\n%s", plan)
+				for _, want := range tc.wantIndex {
+					if !strings.Contains(plan, want) {
+						t.Errorf("plan missing expected index %q:\n%s", want, plan)
+					}
 				}
-			}
-			for _, bad := range tc.forbid {
-				if strings.Contains(plan, bad) {
-					t.Errorf("plan contains forbidden scan %q:\n%s", bad, plan)
+				for _, bad := range tc.forbid {
+					if hasForbidden(lines, bad) {
+						t.Errorf("plan contains forbidden scan %q:\n%s", bad, plan)
+					}
 				}
-			}
-		})
+			})
+		}
 	}
+
+	t.Run("without_analyze", checkAll)
+
+	// Populate realistic table shapes and run ANALYZE so SQLite's cost-based
+	// planner exercises sqlite_stat1 selectivity estimates on every index.
+	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "seed"})
+	exec(`INSERT INTO project_repos (project_id, forge_id, repo, created_at) VALUES (?, ?, 'a/b', ?)`, p.ID, forgeID, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO pull_requests (forge_id, repo, number, url, title, state, head_ref, base_ref, head_sha, merged_at, created_at, updated_at)
+		SELECT ?, 'a/b', i, 'https://git.example/a/b/pulls/' || i, 'pr',
+		       CASE WHEN i <= 20 THEN 'open' ELSE 'merged' END,
+		       'feat-' || i, CASE WHEN i <= 5 THEN 'feat' ELSE 'main' END, 'sha-' || i,
+		       CASE WHEN i > 20 THEN ? ELSE NULL END, ?, ? FROM n`, forgeID, now, now, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO external_links (issue_id, provider, kind, url, repo, number, created_at)
+		SELECT ?, 'forgejo', 'pull', 'https://git.example/a/b/pulls/' || i, 'a/b', i, ? FROM n`, iss.ID, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO code_audits (project_id, forge_id, repo, target, owner_id, request_key, created_at)
+		SELECT ?, ?, 'a/b', 'pr', ?, CASE WHEN i % 2 = 0 THEN 'pr-audit:' || i || ':abc' ELSE '' END, ? FROM n`,
+		p.ID, forgeID, e.admin.User.ID, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO runner_jobs (owner_id, kind, state, runner_id, timeout, created_at, started_at, finished_at)
+		SELECT ?, 'command', CASE WHEN i <= 2 THEN 'running' ELSE 'done' END, ?, 60, ?, ?, ? FROM n`,
+		e.admin.User.ID, runnerID, now, now, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 200)
+		INSERT INTO ci_tests (forge_id, repo, package, name)
+		SELECT ?, 'a/b', 'pkg/' || (i % 10), 'Test' || i FROM n`, forgeID)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 2000)
+		INSERT INTO ci_test_runs (test_id, task_id, sha, on_default, outcome, ms, at)
+		SELECT 1 + (i % 200), i, 'sha-' || (i % 50), 1,
+		       CASE WHEN i <= 10 THEN 'fail' ELSE 'pass' END, 10, ? - i * 1000 FROM n`, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO ci_heads (forge_id, repo, sha, state, seen_at, checked_at)
+		SELECT ?, 'a/b', 'sha-' || i, CASE WHEN i <= 10 THEN 'pending' ELSE 'passed' END, ?, ? FROM n`, forgeID, now, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO agent_sessions (user_id, machine, cli_id, cwd, repo, branch, worktree, project_id, started_at, last_seen_at)
+		SELECT ?, 'm1', 'cli-' || i, '/repo', 'a/b', 'feat-' || i,
+		       CASE WHEN i <= 20 THEN 0 ELSE 1 END, ?, ?, ? FROM n`, e.admin.User.ID, p.ID, now, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 500)
+		INSERT INTO requests (project_id, number, user_id, session_id, issue_id, kind, title, state, created_at, updated_at)
+		SELECT ?, i, ?, 1, ?, CASE WHEN i % 4 = 0 THEN 'question' ELSE 'action' END, 'req',
+		       CASE WHEN i <= 5 THEN 'open' ELSE 'answered' END, ?, ? FROM n`, p.ID, e.admin.User.ID, iss.ID, now-5000, now)
+	exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 50)
+		INSERT INTO babysits (pr_id, owner_id, wait, created_at, updated_at, ended_at)
+		SELECT i, ?, CASE WHEN i <= 3 THEN 'merge after #1' ELSE '' END, ?, ?,
+		       CASE WHEN i <= 5 THEN NULL ELSE ? END FROM n`, e.admin.User.ID, now, now, now)
+	exec(`ANALYZE`)
+
+	t.Run("with_analyze", checkAll)
 }
 
 // TestMergeAfterOnceIndexedSemantics verifies the CTE rewrite of mergeAfterOnce

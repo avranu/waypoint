@@ -117,7 +117,35 @@ echo "shard $((shard + 1)) of $shards: ${summary}packages: ${mine[*]:-none}"
 
 [ -z "${DRY_RUN:-}" ] || exit 0
 tmp=$(mktemp -d)
-trap 'rm -rf "$tmp"' EXIT
+pool_pids=()
+core_build_pid=
+wp_build_pid=
+# shellcheck disable=SC2329 # invoked by trap EXIT
+cleanup() {
+  local alive=0 p
+  local all=("${pool_pids[@]}")
+  if [ -n "${core_build_pid:-}" ]; then all+=("$core_build_pid"); fi
+  if [ -n "${wp_build_pid:-}" ]; then all+=("$wp_build_pid"); fi
+  for p in "${all[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then
+      alive=1
+      kill -TERM "$p" 2>/dev/null || true
+    fi
+  done
+  if [ "$alive" -eq 1 ]; then
+    sleep 0.2
+    for p in "${all[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        kill -KILL "$p" 2>/dev/null || true
+      fi
+    done
+    wait "${all[@]}" 2>/dev/null || true
+  fi
+  rm -rf "$tmp"
+}
+trap 'exit 143' TERM
+trap 'exit 130' INT
+trap cleanup EXIT
 # shellcheck disable=SC2329 # invoked by pool_run helpers below
 flags() {
   if [ -n "${EVIDENCE:-}" ]; then
@@ -208,27 +236,62 @@ if [ "$has_timeout" -eq 0 ]; then
 fi
 
 status=0
-core_build_pid=
 core_build_status=0
 core_build_waited=0
+wp_build_status=0
 core_lanes=${CORE_LANES:-9}
 wp_lanes=${WP_LANES:-4}
-# Cap concurrent test processes to the container's CPUs (3 on heavy CI slots)
-# so -race binaries don't oversubscribe cores and thrash cache/memory bandwidth.
-default_workers=$(nproc 2>/dev/null || echo 3)
+# Cap concurrent test processes to the container's CPU quota (3 on heavy CI
+# slots) so -race binaries don't oversubscribe cores and thrash cache/memory.
+detect_cpus() {
+  local quota period
+  if [ -r /sys/fs/cgroup/cpu.max ]; then
+    read -r quota period </sys/fs/cgroup/cpu.max || true
+    if [[ "${quota:-}" =~ ^[0-9]+$ && "${period:-}" =~ ^[0-9]+$ && "$period" -gt 0 ]]; then
+      echo $(((quota + period - 1) / period))
+      return
+    fi
+  elif [ -r /sys/fs/cgroup/cpu/cpu.cfs_quota_us ] && [ -r /sys/fs/cgroup/cpu/cpu.cfs_period_us ]; then
+    quota=$(cat /sys/fs/cgroup/cpu/cpu.cfs_quota_us 2>/dev/null || true)
+    period=$(cat /sys/fs/cgroup/cpu/cpu.cfs_period_us 2>/dev/null || true)
+    if [[ "${quota:-}" =~ ^[0-9]+$ && "${period:-}" =~ ^[0-9]+$ && "$quota" -gt 0 && "$period" -gt 0 ]]; then
+      echo $(((quota + period - 1) / period))
+      return
+    fi
+  fi
+  nproc 2>/dev/null || echo 3
+}
+default_workers=$(detect_cpus)
 if [ "$default_workers" -lt 2 ]; then default_workers=2; fi
 if [ "$default_workers" -gt 4 ]; then default_workers=4; fi
 max_workers=${GOTEST_WORKERS:-$default_workers}
+if ! [[ "$max_workers" =~ ^[0-9]+$ ]] || [ "$max_workers" -lt 1 ]; then
+  echo "GOTEST_WORKERS must be a positive integer, got: $max_workers" >&2
+  exit 2
+fi
 
-pool_pids=()
 pool_wait_one() {
   local pid="" rc=0
   if wait -n -p pid "${pool_pids[@]}"; then rc=0; else rc=$?; fi
   if [ "$rc" -ne 0 ]; then status=1; fi
   local next=() p
-  for p in "${pool_pids[@]}"; do
-    if [ "$p" != "$pid" ]; then next+=("$p"); fi
-  done
+  if [ -n "$pid" ]; then
+    for p in "${pool_pids[@]}"; do
+      if [ "$p" != "$pid" ]; then next+=("$p"); fi
+    done
+  else
+    for p in "${pool_pids[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then
+        next+=("$p")
+      else
+        wait "$p" || status=1
+      fi
+    done
+    if [ "${#next[@]}" -eq "${#pool_pids[@]}" ] && [ "${#pool_pids[@]}" -gt 0 ]; then
+      wait "${pool_pids[0]}" || status=1
+      next=("${pool_pids[@]:1}")
+    fi
+  fi
   pool_pids=("${next[@]}")
 }
 pool_run() {
@@ -246,14 +309,14 @@ pool_drain() {
 
 # shellcheck disable=SC2329 # invoked indirectly via pool_run
 run_chunk() {
-  local pkg_dir=$1 bin=$2 pat=$3 out=$4 cov=$5 fail_mark=$6 c_rc=0
+  local pkg_dir=$1 bin=$2 pat=$3 out=$4 cov=$5 ok_mark=$6 c_rc=0
   if [ -n "${EVIDENCE:-}" ]; then
     (cd "$pkg_dir" && go tool test2json -p "$mod/$pkg_dir" -t "$bin" -test.paniconexit0 -test.v=test2json "-test.coverprofile=$cov" ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
   else
     (cd "$pkg_dir" && "$bin" -test.paniconexit0 ${run_flags[@]+"${run_flags[@]}"} -test.run="$pat") >"$out" 2>&1 || c_rc=$?
   fi
-  if [ "$c_rc" -ne 0 ]; then
-    : >"$fail_mark"
+  if [ "$c_rc" -eq 0 ]; then
+    date +%s%3N >"$ok_mark"
   fi
   return "$c_rc"
 }
@@ -270,18 +333,38 @@ enqueue_binary_chunks() {
       { best = 0; for (i = 1; i < n; i++) if (load[i] < load[best]) best = i
         load[best] += $1; print best, $2 }'
   )
+  : >"$tmp/$prefix.lanes"
   local lane
   for lane in "${!sub_run[@]}"; do
-    pool_run run_chunk "$pkg_dir" "$bin" "^(${sub_run[$lane]})\$" "$tmp/$prefix-$lane.out" "$tmp/$prefix-$lane.cov" "$tmp/$prefix.fail"
+    echo "$lane" >>"$tmp/$prefix.lanes"
+    pool_run run_chunk "$pkg_dir" "$bin" "^(${sub_run[$lane]})\$" "$tmp/$prefix-$lane.out" "$tmp/$prefix-$lane.cov" "$tmp/$prefix-$lane.ok"
   done
 }
 
 write_pkg_summary() {
   local pkg_dir=$1 prefix=$2 t0=$3
-  local ms sec pkg_line
-  ms=$(($(date +%s%3N) - t0))
+  local all_ok=1 max_end=0 lane end_ms ms sec pkg_line
+  if [ ! -s "$tmp/$prefix.lanes" ]; then
+    all_ok=0
+  else
+    while read -r lane; do
+      if [ ! -s "$tmp/$prefix-$lane.ok" ]; then
+        all_ok=0
+      else
+        end_ms=$(cat "$tmp/$prefix-$lane.ok")
+        if [[ "$end_ms" =~ ^[0-9]+$ ]] && [ "$end_ms" -gt "$max_end" ]; then
+          max_end=$end_ms
+        fi
+      fi
+    done <"$tmp/$prefix.lanes"
+  fi
+  if [ "$all_ok" -eq 0 ] || [ "$max_end" -lt "$t0" ]; then
+    max_end=$(date +%s%3N)
+  fi
+  ms=$((max_end - t0))
+  if [ "$ms" -lt 0 ]; then ms=0; fi
   sec=$(awk -v ms="$ms" 'BEGIN { printf "%.3f", ms / 1000 }')
-  if [ ! -f "$tmp/$prefix.fail" ]; then
+  if [ "$all_ok" -eq 1 ]; then
     pkg_line="ok  \t$mod/$pkg_dir\t${sec}s"
   else
     pkg_line="FAIL\t$mod/$pkg_dir\t${sec}s"
@@ -311,17 +394,11 @@ if [ -n "${run[cmd/wp]:-}" ] && [ ${#mine[@]} -gt 0 ] &&
   go build ${plain_build_flags[@]+"${plain_build_flags[@]}"} ./internal/core >/dev/null 2>&1 || true
 fi
 
-wp_built=0
-wp_t0=0
+# Compile cmd/wp in the background once internal/core's -race compile has
+# finished so it overlaps with run_rest and internal/core test execution.
 if [ -n "${run[cmd/wp]:-}" ] && [ "$wp_lanes" -gt 1 ] && [ "${#wp_weighted[@]}" -gt 1 ]; then
-  wp_t0=$(date +%s%3N)
-  if go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/wp.test" ./cmd/wp >"$tmp/wp-build.out" 2>&1; then
-    wp_built=1
-  else
-    cat "$tmp/wp-build.out" >&2
-    printf 'FAIL\t%s/cmd/wp [build failed]\n' "$mod" >"$tmp/cmd-wp-pkg.out"
-    status=1
-  fi
+  go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/wp.test" ./cmd/wp >"$tmp/wp-build.out" 2>&1 &
+  wp_build_pid=$!
 fi
 
 # shellcheck disable=SC2329 # invoked indirectly via pool_run
@@ -372,13 +449,24 @@ run_wp_plain() {
   go test "$@" $(flags cmd-wp) -run "^(${run[cmd/wp]})\$" ./cmd/wp >"$tmp/cmd-wp.out" 2>&1
 }
 
+wp_ran=0
+wp_t0=0
 if [ -n "${run[cmd/wp]:-}" ]; then
-  if [ "$wp_built" -eq 1 ]; then
-    chunks=$wp_lanes
-    if [ "${#wp_weighted[@]}" -lt "$chunks" ]; then chunks=${#wp_weighted[@]}; fi
-    if [ "$chunks" -lt 1 ]; then chunks=1; fi
-    enqueue_binary_chunks "cmd/wp" "$tmp/wp.test" "cmd-wp" "$chunks" "${wp_weighted[@]}"
-  elif [ "$wp_lanes" -le 1 ] || [ "${#wp_weighted[@]}" -le 1 ]; then
+  if [ -n "$wp_build_pid" ]; then
+    wait "$wp_build_pid" || wp_build_status=$?
+    if [ "$wp_build_status" -eq 0 ]; then
+      chunks=$wp_lanes
+      if [ "${#wp_weighted[@]}" -lt "$chunks" ]; then chunks=${#wp_weighted[@]}; fi
+      if [ "$chunks" -lt 1 ]; then chunks=1; fi
+      wp_t0=$(date +%s%3N)
+      wp_ran=1
+      enqueue_binary_chunks "cmd/wp" "$tmp/wp.test" "cmd-wp" "$chunks" "${wp_weighted[@]}"
+    else
+      cat "$tmp/wp-build.out" >&2
+      printf 'FAIL\t%s/cmd/wp [build failed]\n' "$mod" >"$tmp/cmd-wp-pkg.out"
+      status=1
+    fi
+  else
     pool_run run_wp_plain "$@"
   fi
 fi
@@ -387,7 +475,7 @@ pool_drain
 if [ "$core_ran" -eq 1 ]; then
   write_pkg_summary "internal/core" "internal-core" "$core_t0"
 fi
-if [ "$wp_built" -eq 1 ]; then
+if [ "$wp_ran" -eq 1 ]; then
   write_pkg_summary "cmd/wp" "cmd-wp" "$wp_t0"
 fi
 if [ -n "${EVIDENCE:-}" ]; then

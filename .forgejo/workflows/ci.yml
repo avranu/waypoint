@@ -565,6 +565,7 @@ jobs:
         shard: [1, 2, 3]
     env:
       SHARDS: 3
+      GOTEST_WORKERS: 3
       WP_DB_TEMPLATE_DIR: /tmp/waypoint-db-template
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -890,9 +891,8 @@ jobs:
             go build -o "$init_bin" ./cmd/wp
             WP_INIT_BIN="$init_bin" go test -count=1 -run '^TestInitStaysCheap$' ./cmd/wp
             if [ "$FULL" = true ]; then
-              CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp & p1=$!
-              CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp & p2=$!
-              rc_x=0; wait "$p1" || rc_x=1; wait "$p2" || rc_x=1; exit "$rc_x"
+              CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/wp
+              CGO_ENABLED=0 GOOS=darwin GOARCH=arm64 go build -o /dev/null ./cmd/wp
             fi
           ) >"$tmp/cross.log" 2>&1 &
           p_cross=$!
@@ -1026,21 +1026,94 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}
         run: |
-          # Overlap web build + make server with e2e npm ci and (when this shard
-          # runs 26-runners.mjs) make cli so all three finish together.
-          (cd web && npm ci --no-audit --no-fund && npm run build:vite && cd .. && make server) &
+          tmp=$(mktemp -d)
+          dumped=0
+          bg_pids=()
+          # shellcheck disable=SC2329 # invoked by cleanup (trap EXIT)
+          kill_tree() {
+            local sig=$1 pid=$2 child
+            for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+              kill_tree "$sig" "$child"
+            done
+            kill "-$sig" "$pid" 2>/dev/null || true
+          }
+          # shellcheck disable=SC2329 # invoked by trap EXIT
+          cleanup() {
+            local alive=0 pid
+            for pid in "${bg_pids[@]}"; do
+              if kill -0 "$pid" 2>/dev/null; then
+                alive=1
+                kill_tree TERM "$pid"
+              fi
+            done
+            if [ "$alive" -eq 1 ]; then
+              sleep 1
+              for pid in "${bg_pids[@]}"; do
+                if kill -0 "$pid" 2>/dev/null; then
+                  kill_tree KILL "$pid"
+                fi
+              done
+              wait "${bg_pids[@]}" 2>/dev/null || true
+            fi
+            if [ "$dumped" -eq 0 ]; then
+              for f in "$tmp"/*.log; do
+                [ -s "$f" ] || continue
+                echo "=== partial $(basename "$f" .log) ==="
+                cat "$f"
+              done
+            fi
+            rm -rf "$tmp"
+          }
+          trap 'exit 143' TERM
+          trap 'exit 130' INT
+          trap cleanup EXIT
+
+          # Install web deps first so web and e2e npm ci never race on ~/.npm,
+          # then overlap vite+server build with e2e npm ci and (when this shard
+          # runs 26-runners.mjs) make cli.
+          (cd web && npm ci --no-audit --no-fund)
+
+          (set -euo pipefail; cd web && npm run build:vite && cd .. && make server) >"$tmp/server.log" 2>&1 &
           p_srv=$!
-          (cd e2e && npm ci --no-audit --no-fund) &
+          bg_pids+=("$p_srv")
+
+          (set -euo pipefail; cd e2e && npm ci --no-audit --no-fund) >"$tmp/e2e-npm.log" 2>&1 &
           p_e2e=$!
+          bg_pids+=("$p_e2e")
+
           p_cli=
-          if node e2e/shard.mjs "$SHARD/$SHARDS" 2>/dev/null | grep -qx '26-runners.mjs'; then
-            WP_TARGETS="$(go env GOOS)/$(go env GOARCH)" make cli &
+          if node e2e/shard.mjs "$SHARD/$SHARDS" 2>/dev/null | grep -qw '26-runners.mjs'; then
+            WP_TARGETS="$(go env GOOS)/$(go env GOARCH)" make cli >"$tmp/cli.log" 2>&1 &
             p_cli=$!
+            bg_pids+=("$p_cli")
           fi
+
+          declare -A status=()
+          wait "$p_srv" && status[server]=0 || status[server]=$?
+          wait "$p_e2e" && status[e2e-npm]=0 || status[e2e-npm]=$?
+          if [ -n "$p_cli" ]; then
+            wait "$p_cli" && status[cli]=0 || status[cli]=$?
+          fi
+
           rc=0
-          wait "$p_srv" || rc=1
-          wait "$p_e2e" || rc=1
-          if [ -n "$p_cli" ]; then wait "$p_cli" || rc=1; fi
+          for name in server e2e-npm cli; do
+            [ -n "${status[$name]+x}" ] || continue
+            if [ "${status[$name]}" -eq 0 ] && [ -s "$tmp/$name.log" ]; then
+              echo "::group::$name"
+              cat "$tmp/$name.log"
+              echo "::endgroup::"
+            fi
+          done
+          for name in server e2e-npm cli; do
+            [ -n "${status[$name]+x}" ] || continue
+            if [ "${status[$name]}" -ne 0 ]; then
+              rc=1
+              echo "=== $name failed (exit ${status[$name]}) ==="
+              if [ -s "$tmp/$name.log" ]; then cat "$tmp/$name.log"; fi
+              echo "::error title=$name::failed (exit ${status[$name]})"
+            fi
+          done
+          dumped=1
           exit "$rc"
       - id: image
         if: steps.tier.outputs.code == 'true'

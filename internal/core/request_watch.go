@@ -543,8 +543,7 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 // Only questions, permissions and file changes go moot that way: an action
 // or a command is something a person does outside the code (set a key on a
 // server, run a migration), and a merge says nothing about whether it's done.
-func (s *Service) closeStaleRequests(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, repo, number FROM (
+const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
 		SELECT r.id, pr.repo, pr.number
 		FROM requests r
 		JOIN external_links l ON l.issue_id = r.issue_id AND l.kind = 'pull'
@@ -559,7 +558,10 @@ func (s *Service) closeStaleRequests(ctx context.Context) {
 		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
 		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
 		  AND x.branch != pr.base_ref
-	) ORDER BY id LIMIT 200`)
+	) ORDER BY id LIMIT 200`
+
+func (s *Service) closeStaleRequests(ctx context.Context) {
+	rows, err := s.db.R.QueryContext(ctx, closeStaleRequestsSQL)
 	if err != nil {
 		s.log.WarnContext(ctx, "find stale requests", "err", err)
 		return
