@@ -124,6 +124,15 @@ func claudeHome() string {
 	return ""
 }
 
+// loosensGuardVia: raw, as written from dir, names a file that would loosen
+// the guard. resolve follows links, so a protected name such as
+// ~/.gemini/settings.json linked into the repository would otherwise pass
+// as the repository file it points to.
+func (s guardSite) loosensGuardVia(dir, raw string) bool {
+	p := s.absolute(dir, raw)
+	return p != "" && loosensGuard(p)
+}
+
 // loosensGuard: p is a file that would loosen the guard: any harness's
 // settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
@@ -181,6 +190,15 @@ func newGuardSite(cwd string) guardSite {
 // resolve is raw as an absolute, cleaned, link-resolved path, from dir; ""
 // when it can't be known (it holds a substitution or an unknown variable).
 func (s guardSite) resolve(dir, raw string) string {
+	if p := s.absolute(dir, raw); p != "" {
+		return realPath(p)
+	}
+	return ""
+}
+
+// absolute is raw as an absolute, cleaned path from dir, links left as
+// written; "" as for resolve.
+func (s guardSite) absolute(dir, raw string) string {
 	switch {
 	case strings.Contains(raw, subPlaceholder):
 		return ""
@@ -197,7 +215,7 @@ func (s guardSite) resolve(dir, raw string) string {
 	if !filepath.IsAbs(raw) {
 		raw = filepath.Join(dir, raw)
 	}
-	return realPath(raw)
+	return filepath.Clean(raw)
 }
 
 // foreign: p is inside a repository other than the session's.

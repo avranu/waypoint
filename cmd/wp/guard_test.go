@@ -1297,3 +1297,32 @@ func TestGuardUnreadableForeignCall(t *testing.T) {
 		t.Errorf("an unguarded tool was refused: %+v", h)
 	}
 }
+
+// A protected config linked into the repository is still protected under its
+// own name: following the link must not turn it into an ordinary repo file.
+func TestGuardProtectedConfigThroughLink(t *testing.T) {
+	g, repo := guardTestSite(t)
+	home := os.Getenv("HOME")
+	t.Setenv("WP_GEMINI_SETTINGS", "")
+	target := filepath.Join(repo, "gemini-config.json")
+	writeFile(t, target, "{}")
+	link := filepath.Join(home, ".gemini", "settings.json")
+	if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, link); err != nil {
+		t.Skip(err)
+	}
+	if h := g.pathHit(link); h == nil || h.rule != ruleGuard {
+		t.Errorf("edit through the link: %+v", h)
+	}
+	if h := g.pathHit("~/.gemini/settings.json"); h == nil || h.rule != ruleGuard {
+		t.Errorf("edit through ~: %+v", h)
+	}
+	if h := g.bashHit(`echo '{}' > ~/.gemini/settings.json`); h == nil || h.rule != ruleGuard {
+		t.Errorf("shell write through the link: %+v", h)
+	}
+	if h := g.pathHit(filepath.Join(repo, "other.json")); h != nil {
+		t.Errorf("ordinary repo file: %+v", h)
+	}
+}
