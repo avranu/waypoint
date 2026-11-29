@@ -113,15 +113,18 @@ function asWritten(text: string) {
   return htmlToMarkdown(p.outerHTML)
 }
 
+// Where text starts in the document, though marks split it into several
+// text nodes; -1 if no one textblock holds it.
 function findText(editor: Editor, text: string): number {
   let at = -1
   editor.state.doc.descendants((node, pos) => {
     if (at >= 0) return false
-    if (node.isText) {
-      const i = node.text!.indexOf(text)
-      if (i >= 0) at = pos + i
-    }
-    return true
+    if (!node.isTextblock) return true
+    // Each inline leaf (a piece, an image, a line break) is one position and
+    // one character here, so an index is an offset into the block.
+    const i = node.textBetween(0, node.content.size, undefined, '￼').indexOf(text)
+    if (i >= 0) at = pos + 1 + i
+    return false
   })
   return at
 }
@@ -291,8 +294,12 @@ export function RichTextInput({
     const finish = (i: number, markdown: string | null) => {
       const ph = placeholders[i]
       const cur = editorRef.current
-      const at = mounted.current && cur && !cur.isDestroyed ? findText(cur, ph) : -1
-      if (cur && at >= 0) {
+      // While the editor is open its document is the text: the value only
+      // follows it, and a change made to the value alone would be written over
+      // by the next edit.
+      if (mounted.current && cur && !cur.isDestroyed) {
+        const at = findText(cur, ph)
+        if (at < 0) return false
         const tr = cur.state.tr
         if (markdown === null) tr.delete(at, at + ph.length)
         else tr.replaceRange(at, at + ph.length, markdownSlice(cur.schema, markdown))
