@@ -202,13 +202,10 @@ func antigravityUsageFileOfPath(p string) (usageFile, bool) {
 	if !ok || (hf.Kind != "antigravity" && hf.Kind != "antigravity_compact") {
 		return usageFile{}, false
 	}
-	slash := filepath.ToSlash(p)
-	idx := strings.Index(slash, "/brain/")
-	if idx < 0 {
+	brainDir, convID, ok := antigravityConvOfPath(p)
+	if !ok {
 		return usageFile{}, false
 	}
-	brainDir := filepath.FromSlash(slash[:idx+len("/brain")])
-	convID, _, _ := strings.Cut(slash[idx+len("/brain/"):], "/")
 	cm := loadAntigravityConvMeta(brainDir)[convID]
 	sessID := sanitizeTranscriptSession(convID)
 	kind := "main"

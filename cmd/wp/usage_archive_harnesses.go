@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -251,21 +252,36 @@ func discoverCodexTranscripts(home string) []usageFile {
 	return out
 }
 
+// antigravityConvOfPath splits an Antigravity transcript path,
+// <brain>/<conversation>/.system_generated/logs/<file>, into its brain
+// directory and conversation id. It counts back from the last
+// .system_generated/logs, so a directory named brain higher up (a home or
+// app-data directory) isn't taken for the brain.
+func antigravityConvOfPath(p string) (brainDir, convID string, ok bool) {
+	const logs = "/.system_generated/logs/"
+	slash := filepath.ToSlash(p)
+	i := strings.LastIndex(slash, logs)
+	if i < 0 || strings.Contains(slash[i+len(logs):], "/") {
+		return "", "", false
+	}
+	conv := slash[:i]
+	j := strings.LastIndex(conv, "/")
+	if j < 0 || j == len(conv)-1 || path.Base(conv[:j]) != "brain" {
+		return "", "", false
+	}
+	return filepath.FromSlash(conv[:j]), conv[j+1:], true
+}
+
 // harnessFileOfPath reconstructs a non-Claude usageFile from a path stored in
 // usage-archive.json when saved metadata is absent (legacy state files).
 func harnessFileOfPath(p string) (usageFile, bool) {
 	slash := filepath.ToSlash(p)
-	if i := strings.LastIndex(slash, "/brain/"); i >= 0 && strings.Contains(slash[i:], "/.system_generated/logs/") {
-		rest := slash[i+len("/brain/"):]
-		convID, _, ok := strings.Cut(rest, "/")
-		if ok && convID != "" {
-			base := filepath.Base(p)
-			switch base {
-			case "transcript_full.jsonl":
-				return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity", FileKey: "antigravity/transcript_full.jsonl"}, true
-			case "transcript.jsonl":
-				return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity_compact", FileKey: "antigravity/transcript.jsonl"}, true
-			}
+	if _, convID, ok := antigravityConvOfPath(p); ok {
+		switch filepath.Base(p) {
+		case "transcript_full.jsonl":
+			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity", FileKey: "antigravity/transcript_full.jsonl"}, true
+		case "transcript.jsonl":
+			return usageFile{Path: p, Session: sanitizeTranscriptSession("agy-" + convID), Kind: "antigravity_compact", FileKey: "antigravity/transcript.jsonl"}, true
 		}
 	}
 	if strings.HasSuffix(slash, ".jsonl") {

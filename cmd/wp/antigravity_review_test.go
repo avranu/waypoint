@@ -229,3 +229,25 @@ func TestBurnAntigravityRewrittenStepLastWins(t *testing.T) {
 		t.Errorf("minutes add to %v, want %v", minutes, want.Cost)
 	}
 }
+
+func TestAntigravityPathUnderADirectoryNamedBrain(t *testing.T) {
+	const conv = "c1d2e3f4-0000-4000-8000-123456789abc"
+	for _, root := range []string{"/srv/brain/brain", "/home/brain/.gemini/antigravity-cli/brain", "/brain"} {
+		p := root + "/" + conv + "/.system_generated/logs/transcript_full.jsonl"
+		f, ok := antigravityUsageFileOfPath(p)
+		if !ok || f.Session != sanitizeTranscriptSession(conv) {
+			t.Errorf("%s: %+v, %v", p, f, ok)
+		}
+		if brain, id, ok := antigravityConvOfPath(p); !ok || brain != filepath.FromSlash(root) || id != conv {
+			t.Errorf("%s: brain %q, conversation %q", p, brain, id)
+		}
+		if h, ok := harnessFileOfPath(p); !ok || h.Session != sanitizeTranscriptSession("agy-"+conv) {
+			t.Errorf("%s: %+v", p, h)
+		}
+	}
+	for _, p := range []string{"/srv/brain/x/.system_generated/logs/sub/transcript.jsonl", "/srv/notbrain/" + conv + "/.system_generated/logs/transcript.jsonl"} {
+		if _, _, ok := antigravityConvOfPath(p); ok {
+			t.Errorf("%s taken for a transcript", p)
+		}
+	}
+}
