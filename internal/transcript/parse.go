@@ -757,7 +757,10 @@ func (p *parser) results(blocks []block, r *rec, ts *int64, n int) {
 		if ts != nil && t.At != nil && *ts >= *t.At {
 			t.DurationMS = ptr(*ts - *t.At)
 		}
-		rejected := r.PermissionDecision != nil && r.PermissionDecision.Decision == "reject"
+		// The decision is the record's, so it is one result's only when the
+		// record holds one, as toolUseResult is (tr above); with more, which
+		// call was refused is not known, and the result's own text decides.
+		rejected := n == 1 && r.PermissionDecision != nil && r.PermissionDecision.Decision == "reject"
 		if t.Tool == "Bash" && (rejected || bl.IsError && LooksRefused(text)) {
 			t.ShellWrite, t.ShellFiles = ptr(false), nil // it never ran
 		}

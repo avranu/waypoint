@@ -276,6 +276,18 @@ func TestParserRefusedBashDidNotWrite(t *testing.T) {
 	if c := r2.ToolCalls[0]; c.ShellWrite == nil || *c.ShellWrite {
 		t.Errorf("a call the record marks rejected never ran: shell write %v", c.ShellWrite)
 	}
+	// A record holding several results does not say which its decision is
+	// for: the call that ran still wrote, the refused one is known by its text
+	// (c7405).
+	r3 := parse(t, "main",
+		withCwd(assistant("m1", 1, m{"output_tokens": 1}, toolUse("b5", "Bash", cmd), toolUse("b6", "Bash", cmd)), "/r"),
+		j(m{"type": "user", "uuid": "r-b5", "timestamp": ts(2), "permissionDecision": m{"decision": "reject"},
+			"message": m{"content": []m{{"type": "tool_result", "tool_use_id": "b5", "is_error": false, "content": "ok"},
+				{"type": "tool_result", "tool_use_id": "b6", "is_error": true, "content": "Permission for this action has been denied."}}}}),
+	)
+	if got := map[string]*bool{r3.ToolCalls[0].ToolUseID: r3.ToolCalls[0].ShellWrite, r3.ToolCalls[1].ToolUseID: r3.ToolCalls[1].ShellWrite}; got["b5"] == nil || !*got["b5"] || got["b6"] == nil || *got["b6"] {
+		t.Errorf("two results, one decision: b5 %v b6 %v, want true and false", got["b5"], got["b6"])
+	}
 	got := map[string]bool{}
 	for _, c := range r.ToolCalls {
 		got[c.ToolUseID] = c.ShellWrite != nil && *c.ShellWrite
