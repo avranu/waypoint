@@ -532,3 +532,30 @@ func TestAntigravityEventFromKind(t *testing.T) {
 		t.Fatalf("gemini routes several events per kind; got %q", ev.Event)
 	}
 }
+
+func TestNoPromptsOptionNotFromPath(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	a := ByName("antigravity")
+	exe := "/opt/wp--no-prompts-build/wp"
+	if _, err := a.Install(path, InstallOpts{Exe: exe}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Install(path, InstallOpts{Exe: exe, KeepNoPrompts: true, DryRun: true})
+	if err != nil || res.NoPrompts {
+		t.Fatalf("path text read as --no-prompts: %+v %v", res, err)
+	}
+	if _, err := a.Install(path, InstallOpts{Exe: exe, NoPrompts: true}); err != nil {
+		t.Fatal(err)
+	}
+	res, err = a.Install(path, InstallOpts{Exe: exe, KeepNoPrompts: true, DryRun: true})
+	if err != nil || !res.NoPrompts {
+		t.Fatalf("--no-prompts not kept: %+v %v", res, err)
+	}
+}
+
+func TestClaudePreToolKeepsSystemMessage(t *testing.T) {
+	out := string(ByName("claude").Encode(Reply{Event: EventPreToolUse, SystemMessage: "banner"}))
+	if !strings.Contains(out, `"systemMessage":"banner"`) {
+		t.Fatalf("PreToolUse reply = %s", out)
+	}
+}

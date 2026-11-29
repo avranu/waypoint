@@ -328,7 +328,7 @@ func scanGroupedHooks(hooks map[string]any, marker string, wantNoPrompts, keepNo
 				cmd, _ := hm["command"].(string)
 				if strings.Contains(cmd, marker) {
 					present = true
-					if keepNoPrompts && strings.Contains(cmd, "--no-prompts") {
+					if keepNoPrompts && hasNoPromptsOption(cmd) {
 						noPrompts = true
 					}
 				}

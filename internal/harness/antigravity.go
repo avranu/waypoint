@@ -274,9 +274,27 @@ func antigravityWaypointEntry(exe string, noPrompts bool) map[string]any {
 	}
 }
 
+// antigravityHasNoPrompts: a hook command in entry ends with the
+// --no-prompts option wp appends (not merely a path that contains it).
 func antigravityHasNoPrompts(entry any) bool {
-	b, err := json.Marshal(entry)
-	return err == nil && strings.Contains(string(b), "--no-prompts")
+	switch v := entry.(type) {
+	case map[string]any:
+		if c, ok := v["command"].(string); ok && hasNoPromptsOption(c) {
+			return true
+		}
+		for _, x := range v {
+			if antigravityHasNoPrompts(x) {
+				return true
+			}
+		}
+	case []any:
+		for _, x := range v {
+			if antigravityHasNoPrompts(x) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult, error) {

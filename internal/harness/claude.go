@@ -164,7 +164,11 @@ func (claudeAdapter) Encode(r Reply) []byte {
 		if r.Context != "" {
 			o["additionalContext"] = r.Context
 		}
-		b, _ := json.Marshal(map[string]any{"hookSpecificOutput": o})
+		out := map[string]any{"hookSpecificOutput": o}
+		if r.SystemMessage != "" {
+			out["systemMessage"] = r.SystemMessage
+		}
+		b, _ := json.Marshal(out)
 		return append(b, '\n')
 	default:
 		if r.Context == "" {

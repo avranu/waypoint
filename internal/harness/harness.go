@@ -621,6 +621,13 @@ func writeJSONFile(path string, v any, prev []byte) error {
 	return nil
 }
 
+// hasNoPromptsOption: cmd, a hook command wp wrote, ends with the
+// --no-prompts option it appends; an executable path holding the text
+// doesn't count.
+func hasNoPromptsOption(cmd string) bool {
+	return strings.HasSuffix(strings.TrimSpace(cmd), " --no-prompts")
+}
+
 // fileHolds: path's content is exactly prev, or path is missing and prev is nil.
 func fileHolds(path string, prev []byte) bool {
 	cur, err := os.ReadFile(path) // #nosec G304 -- the harness config Install just read
