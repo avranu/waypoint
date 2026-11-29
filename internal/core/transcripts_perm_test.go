@@ -11,7 +11,7 @@ import (
 
 // Audit 1218.2 ruled that no agent reads raw transcripts; WP-1587 replaced it
 // on the owner's decision (an agent in the person's shell or session must be
-// able to run `wp usage transcript` and `wp usage facts`). What guards it now
+// able to run `wp transcript` and `wp report behavior facts`). What guards it now
 // (audit 1907.4): the transcripts.read permission for a token, which no
 // preset grants; an automation never; another person's stay person-only.
 func TestTranscriptsNeedTheirOwnPermission(t *testing.T) {

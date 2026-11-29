@@ -173,7 +173,7 @@ var PermissionGroups = []PermissionGroup{
 		{PermUsageRead, "See usage", "Token usage, costs and prices.", RiskSafe},
 		{PermTranscriptsRead, "Read session transcripts", "The raw transcripts of your own coding-agent sessions and the facts derived from them: every command, file and tool result they hold.", RiskCareful},
 		{PermAuditRead, "Read the audit log", "Who changed access, settings and secrets.", RiskCareful},
-		{PermServerRead, "Read server diagnostics", "The server's status, recent log (secrets blanked), metrics, profiles (goroutine dumps, CPU and heap; a CPU profile samples the running server) and AI request counts, as wp server and wp ai usage show them (admins' tokens).", RiskCareful},
+		{PermServerRead, "Read server diagnostics", "The server's status, recent log (secrets blanked), metrics, profiles (goroutine dumps, CPU and heap; a CPU profile samples the running server) and AI request counts, as wp server and wp report ai show them (admins' tokens).", RiskCareful},
 		{PermForgesManage, "Manage forges", "Forge connections and their secrets.", RiskDangerous},
 		{PermAdmin, "Administer Waypoint", "Users, invites, global webhooks, system limits (admins only).", RiskDangerous},
 	}},

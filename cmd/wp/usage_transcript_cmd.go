@@ -24,12 +24,8 @@ that file's JSONL to stdout, every line whole, in the order it was written.
 Your own person's sessions, also from an agent; an admin (a person, not an
 agent) can read anyone's with --user. Redaction removes
 credentials of known shapes, not everything private: treat the text as private.`,
-	examples: []string{"wp usage transcript 0b1c…", "wp usage transcript 0b1c… --file main > session.jsonl"},
+	examples: []string{"wp transcript 0b1c…", "wp transcript 0b1c… --file main > session.jsonl"},
 	run:      cmdUsageTranscript,
-}
-
-func init() {
-	usageCmd.subs = append(usageCmd.subs, usageTranscriptCmd)
 }
 
 func cmdUsageTranscript(c *cli, args []string) error {

@@ -48,17 +48,20 @@ type Config struct {
 
 // Server is the HTTP front end.
 type Server struct {
-	done            chan struct{}
-	doneOnce        sync.Once
-	svc             *core.Service
-	cfg             Config
-	log             *slog.Logger
-	limiter         *rateLimiter // per client address
-	userLimiter     *rateLimiter // failed logins per account, from any address
-	userAddrLimiter *rateLimiter // failed logins per account and address
-	jobLimiter      *rateLimiter
-	static          *staticFiles
-	abandonedAfter  time.Duration
+	done                   chan struct{}
+	doneOnce               sync.Once
+	svc                    *core.Service
+	cfg                    Config
+	log                    *slog.Logger
+	limiter                *rateLimiter // per client address (links, device auth)
+	loginAddrLimiter       *rateLimiter // failed logins per client address (isolated from links/device)
+	userLimiter            *rateLimiter // failed logins per real account, from any address
+	userAddrLimiter        *rateLimiter // failed logins per real account and address
+	unknownUserLimiter     *rateLimiter // failed logins for unknown usernames (LRU-evicting; no enum oracle)
+	unknownUserAddrLimiter *rateLimiter // failed logins for unknown username + address
+	jobLimiter             *rateLimiter
+	static                 *staticFiles
+	abandonedAfter         time.Duration
 }
 
 // defaultAbandonedAfter is Server.abandonedAfter unless a test shortens it.
@@ -69,8 +72,14 @@ const statusClientClosed = 499
 
 // New builds a Server.
 func New(svc *core.Service, cfg Config, log *slog.Logger) *Server {
-	return &Server{done: make(chan struct{}), svc: svc, cfg: cfg, log: log, limiter: newRateLimiter(10, time.Minute), userLimiter: newRateLimiter(300, 10*time.Minute), userAddrLimiter: newRateLimiter(30, 10*time.Minute),
-		jobLimiter: newRateLimiter(core.JobTokenRateLimit, time.Minute), static: newStaticFiles(), abandonedAfter: defaultAbandonedAfter}
+	return &Server{done: make(chan struct{}), svc: svc, cfg: cfg, log: log,
+		limiter:                newRateLimiter(10, time.Minute),
+		loginAddrLimiter:       newRateLimiter(10, time.Minute),
+		userLimiter:            newRateLimiter(300, 10*time.Minute),
+		userAddrLimiter:        newRateLimiter(30, 10*time.Minute),
+		unknownUserLimiter:     newEvictingRateLimiter(300, 10*time.Minute),
+		unknownUserAddrLimiter: newEvictingRateLimiter(30, 10*time.Minute),
+		jobLimiter:             newRateLimiter(core.JobTokenRateLimit, time.Minute), static: newStaticFiles(), abandonedAfter: defaultAbandonedAfter}
 }
 
 var (
@@ -717,9 +726,17 @@ func (s *Server) loginAccount(ctx context.Context, login string) (loginAcct, err
 // A refusal here counts against ip's own limit, so an address that keeps
 // sending attempts its account count refuses soon hits that limit, which
 // refuses before any database lookup.
+func (s *Server) loginUserLimiters(acct loginAcct) (perUser, perUserAddr *rateLimiter) {
+	if acct.id == 0 {
+		return s.unknownUserLimiter, s.unknownUserAddrLimiter
+	}
+	return s.userLimiter, s.userAddrLimiter
+}
+
 func (s *Server) loginBlocked(ctx context.Context, acct loginAcct, ip string) (bool, error) {
-	blocked := s.userAddrLimiter.blocked("login-user:" + acct.key + "|" + ip)
-	if !blocked && s.userLimiter.blocked("login-user:"+acct.key) {
+	uLim, uaLim := s.loginUserLimiters(acct)
+	blocked := uaLim.blocked("login-user:" + acct.key + "|" + ip)
+	if !blocked && uLim.blocked("login-user:"+acct.key) {
 		spared, err := s.svc.SignedInFrom(ctx, acct.id, ip)
 		if err != nil {
 			return false, fmt.Errorf("checking for a session from this address: %w", err)
@@ -727,30 +744,36 @@ func (s *Server) loginBlocked(ctx context.Context, acct loginAcct, ip string) (b
 		blocked = !spared
 	}
 	if blocked {
-		s.limiter.hit("login:" + ip)
+		s.loginAddrLimiter.hit("login:" + ip)
 	}
 	return blocked, nil
 }
 
 // loginAddrBlocked reports whether ip has used up its password attempts,
 // from memory alone, so a locked-out address costs no database lookup.
-func (s *Server) loginAddrBlocked(ip string) bool { return s.limiter.blocked("login:" + ip) }
+func (s *Server) loginAddrBlocked(ip string) bool { return s.loginAddrLimiter.blocked("login:" + ip) }
 
 func (s *Server) loginFailed(acct loginAcct, ip string) {
-	s.limiter.hit("login:" + ip)
-	s.userLimiter.hit("login-user:" + acct.key)
-	s.userAddrLimiter.hit("login-user:" + acct.key + "|" + ip)
+	s.loginAddrLimiter.hit("login:" + ip)
+	uLim, uaLim := s.loginUserLimiters(acct)
+	uLim.hit("login-user:" + acct.key)
+	uaLim.hit("login-user:" + acct.key + "|" + ip)
 }
 
 type rateLimiter struct {
-	mu     sync.Mutex
-	limit  int
-	window time.Duration
-	hits   map[string][]time.Time
+	mu          sync.Mutex
+	limit       int
+	window      time.Duration
+	evictOldest bool
+	hits        map[string][]time.Time
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
 	return &rateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}}
+}
+
+func newEvictingRateLimiter(limit int, window time.Duration) *rateLimiter {
+	return &rateLimiter{limit: limit, window: window, evictOldest: true, hits: map[string][]time.Time{}}
 }
 
 // allow records an attempt and reports whether it is within the limit,
@@ -765,10 +788,23 @@ func (l *rateLimiter) allow(key string) bool {
 }
 
 // blocked reports whether key has used up its attempts, without counting one.
+// When a non-evicting table is saturated with live entries and key is not
+// tracked, it fails closed rather than silently disabling sign-in lockout.
 func (l *rateLimiter) blocked(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return len(l.recent(key, time.Now())) >= l.limit
+	now := time.Now()
+	h := l.recent(key, now)
+	if len(h) >= l.limit {
+		return true
+	}
+	if len(h) == 0 && len(l.hits) >= maxLimiterKeys && !l.evictOldest {
+		l.pruneExpiredLocked(now)
+		if len(l.hits) >= maxLimiterKeys {
+			return true
+		}
+	}
+	return false
 }
 
 // hit counts an attempt. It returns false if the table is full of live
@@ -783,17 +819,42 @@ func (l *rateLimiter) hitLocked(key string) bool {
 	now := time.Now()
 	h := l.recent(key, now)
 	if len(h) == 0 && len(l.hits) >= maxLimiterKeys {
-		for k := range l.hits {
-			if len(l.recent(k, now)) == 0 {
-				delete(l.hits, k)
-			}
-		}
+		l.pruneExpiredLocked(now)
 		if len(l.hits) >= maxLimiterKeys {
-			return false
+			if !l.evictOldest {
+				return false
+			}
+			l.dropOldestLocked()
 		}
 	}
 	l.hits[key] = append(h, now)
 	return true
+}
+
+func (l *rateLimiter) pruneExpiredLocked(now time.Time) {
+	for k := range l.hits {
+		if len(l.recent(k, now)) == 0 {
+			delete(l.hits, k)
+		}
+	}
+}
+
+func (l *rateLimiter) dropOldestLocked() {
+	var oldestKey string
+	var oldestTime time.Time
+	for k, ts := range l.hits {
+		if len(ts) == 0 {
+			delete(l.hits, k)
+			return
+		}
+		last := ts[len(ts)-1]
+		if oldestKey == "" || last.Before(oldestTime) {
+			oldestKey, oldestTime = k, last
+		}
+	}
+	if oldestKey != "" {
+		delete(l.hits, oldestKey)
+	}
 }
 
 // recent drops expired attempts for key and returns the rest.

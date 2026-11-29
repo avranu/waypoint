@@ -663,7 +663,7 @@ type transcriptPiece struct {
 //
 // Audit 1218.2 ruled that no agent reads raw transcripts. WP-1587 replaced
 // that rule on the owner's decision: an agent in the person's shell or session
-// must be able to run `wp usage transcript` and `wp usage facts`. The rule now:
+// must be able to run `wp transcript` and `wp report behavior facts`. The rule now:
 // your own person's, by an actor with the transcripts.read permission (the
 // person's own login, also inside an agent's shell or session, has every
 // permission; a token needs it granted, and no preset grants it, so usage.read

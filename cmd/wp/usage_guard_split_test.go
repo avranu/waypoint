@@ -44,7 +44,7 @@ func TestGuardSplitText(t *testing.T) {
 		"cli, machine unknown: $0.50",
 		"runner jobs: $1.00",
 		"remainder: $0.50",
-		"this machine (runner1): $6.00 on the server; compare `wp usage where --since 2026-11-24T03:00:00Z --until 2026-11-25T03:00:00Z`",
+		"this machine (runner1): $6.00 on the server; compare `wp report usage --since 2026-11-24T03:00:00Z --until 2026-11-25T03:00:00Z`",
 		"cli, runner1 $2.00 · runner jobs $1.00",
 	} {
 		if !strings.Contains(out, want) {

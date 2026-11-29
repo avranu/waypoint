@@ -96,7 +96,7 @@ func TestNoTaskText(t *testing.T) {
 func TestCLIUsageTaskNone(t *testing.T) {
 	e := newEnv(t)
 	e.login()
-	out := e.wp("usage", "task", "--none", "--days", "7")
+	out := e.wp("report", "usage", "--no-task", "--days", "7")
 	if !strings.Contains(out, "Spend, last 7 days") || !strings.Contains(out, "on no task $0.00") {
 		t.Errorf("text: %s", out)
 	}
@@ -104,13 +104,20 @@ func TestCLIUsageTaskNone(t *testing.T) {
 	if err := json.Unmarshal([]byte(e.wp("usage", "task", "--none", "--json")), &r); err != nil || r.Days != 30 {
 		t.Errorf("json: %+v, %v", r, err)
 	}
+	// The old name still runs it.
+	if out := e.wp("usage", "task", "--none", "--days", "7"); !strings.Contains(out, "Spend, last 7 days") {
+		t.Errorf("old name: %s", out)
+	}
+	if out, code := e.run("report", "usage", "--no-task", "--task", "WP-1"); code == 0 || !strings.Contains(out, "leave out --task and --session") {
+		t.Errorf("--task with --no-task: %d %s", code, out)
+	}
 	if out, code := e.run("usage", "task", "--none", "WP-1"); code == 0 || !strings.Contains(out, "leave out the task WP-1") {
 		t.Errorf("a task with --none: %d %s", code, out)
 	}
-	if out, code := e.run("usage", "task", "--days", "7"); code == 0 || !strings.Contains(out, "wp usage task --none --days 7") {
+	if out, code := e.run("usage", "task", "--days", "7"); code == 0 || !strings.Contains(out, "wp report usage --no-task --days 7") {
 		t.Errorf("--days alone: %d %s", code, out)
 	}
-	if out, code := e.run("usage", "task", "--none", "--days", "-7"); code == 0 || !strings.Contains(out, "wp usage task --none --days 7") {
+	if out, code := e.run("usage", "task", "--none", "--days", "-7"); code == 0 || !strings.Contains(out, "wp report usage --no-task --days 7") {
 		t.Errorf("a negative --days: %d %s", code, out)
 	}
 }

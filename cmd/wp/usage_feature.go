@@ -22,33 +22,8 @@ when they disagree; unknown when part of it wasn't recorded (runs or sessions
 from before recording began, dev builds). Runs are those of the person and
 repo asked about. Only had and before are compared. Medians, with a Mann-Whitney p-value; fewer than five
 on a side is too few to say.`,
-	examples: []string{"wp usage feature WP-192", "wp usage feature v0.80.0 --window 14"},
+	examples: []string{"wp report feature WP-192", "wp report feature v0.80.0 --window 14"},
 	run:      cmdUsageFeature,
-}
-
-var usageTaskCmd = &command{
-	name: "task", args: "KEY [--user NAME] | --none [--days N] [--user NAME]",
-	summary: "what one task used, and what its agents had; or the spend no task has",
-	about: `One task's tokens, cost, tool calls, edits, time and merged pull requests,
-each run's versions (server, wp, session start, kit, Claude Code, hooks), its
-experiment arms (admins), and the tools, skills and commands it used. Also its
-review rounds (found, fixed, rejected where counted), the tokens its review
-audits used, and each pull request's state and merge time.
-
-Spend in the task's session after its run ended, that no other task claimed
-(a --skip-review ship ends the run; later review rounds follow), is printed
-apart from the cost and is not in it.
-
---none instead splits the spend of the last --days (30) that no task has into
-carry-over (hours after a run ended in a session that had one, by the task it
-follows) and sessions that never had a run, with the same totals as the
-Trends tab. Without --user it is your own spend.`,
-	examples: []string{"wp usage task WP-192", "wp usage task --none --days 7"},
-	run:      cmdUsageTask,
-}
-
-func init() {
-	usageCmd.subs = append(usageCmd.subs, usageFeatureCmd, usageTaskCmd)
 }
 
 type featureSide struct {
@@ -233,25 +208,25 @@ func cmdUsageTask(c *cli, args []string) error {
 	fs := c.flags()
 	user := fs.String("user", "", "admins: another person's (`NAME`, or all)")
 	none := fs.Bool("none", false, "the spend no task has, instead of one task's")
-	days := fs.Int("days", 0, "with --none: how many days back (default 30)")
+	days := fs.Int("days", 0, "with --no-task: how many days back (default 30)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if *days < 0 {
-		return c.usage("--days is a number of days back, 1 or more: wp usage task --none --days 7")
+		return c.usage("--days is a number of days back, 1 or more: wp report usage --no-task --days 7")
 	}
 	if *none {
 		if len(pos) != 0 {
-			return c.usage("--none is for all spend: leave out the task %s", pos[0])
+			return c.usage("--no-task is for all spend: leave out the task %s", pos[0])
 		}
 		return cmdUsageNoTask(c, *user, *days)
 	}
 	if *days != 0 {
-		return c.usage("--days goes with --none: wp usage task --none --days %d", *days)
+		return c.usage("--days goes with --no-task: wp report usage --no-task --days %d", *days)
 	}
 	if len(pos) != 1 {
-		return c.usage("say which task, or --none: wp usage task WP-192, wp usage task --none")
+		return c.usage("say which task: wp report usage --task WP-192 (or --no-task for the spend no task has)")
 	}
 	path := "/api/v1/usage/task/" + url.PathEscape(pos[0])
 	if *user != "" {
@@ -329,7 +304,7 @@ func taskEditsText(r *taskUsageReport) string {
 }
 
 // scriptEditsText says the edits REPL scripts ran, which the figures before
-// it leave out (as wp usage facts does); "" without any.
+// it leave out (as wp report behavior facts does); "" without any.
 func scriptEditsText(edits, shell, uncounted int64) string {
 	switch {
 	case edits == 0 && shell == 0 && uncounted == 0:

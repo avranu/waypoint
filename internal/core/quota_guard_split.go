@@ -14,7 +14,7 @@ const (
 
 // Sources of a part of the guard's dollars.
 const (
-	GuardSourceCLI    = "cli"    // a Claude Code session, as `wp usage sync` reported its hours
+	GuardSourceCLI    = "cli"    // a Claude Code session, as `wp record usage --from-transcripts` reported its hours
 	GuardSourceRunner = "runner" // a runner job's own cost
 )
 

@@ -1,7 +1,7 @@
 package transcript
 
 // The shell-write recogniser (WP-1883): which files a Bash command line
-// writes, as the line spells them. The client's trace and `wp usage where`
+// writes, as the line spells them. The client's trace and `wp report usage`
 // and the server's session facts all read commands with it, so the parser and
 // the list of what writes (sed -i, tee, redirects, formatters, scripts) are
 // shared. What differs is where a written path counts as "the work": the
