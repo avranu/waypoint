@@ -305,18 +305,21 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 }
 
 // refreshPRChecks reads the checks on a pull request's head now.
-func (s *Service) refreshPRChecks(ctx context.Context, prID int64) {
+// Reports whether the forge read succeeded.
+func (s *Service) refreshPRChecks(ctx context.Context, prID int64) bool {
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil || pr.HeadSHA == "" {
-		return
+		return false
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return
+		return false
 	}
 	if err := s.refreshHead(ctx, f, pr.Repo, pr.HeadSHA); err != nil {
 		s.log.Debug("read checks", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return false
 	}
+	return true
 }
 
 // liveHeadSQL: the ci_heads row h is the current head of an open or draft

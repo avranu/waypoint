@@ -1359,14 +1359,17 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		}
 		return
 	}
+	if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") && missingCIHead(pr) && !rd.Ready {
+		return
+	}
 	switch {
 	case queueable(pr, rd.Reasons):
 		if why := s.lineLeft(ctx, pr); why != "" {
-			if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") {
-				return
-			}
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
+		}
+		if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
+			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base"))
 		}
 		s.joinLine(ctx, pr)
 		s.lineChanged(ctx, lineOf(pr))

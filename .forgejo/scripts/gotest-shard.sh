@@ -189,8 +189,13 @@ for idx in "${!argv[@]}"; do
     has_cover=1
     build_flags+=("$arg")
     ;;
-  -race | -race=true)
+  -race | -race=1 | -race=t | -race=T | -race=true | -race=TRUE | -race=True)
     has_race=1
+    build_flags+=("$arg")
+    plain_build_flags+=("$arg")
+    ;;
+  -race=0 | -race=f | -race=F | -race=false | -race=FALSE | -race=False)
+    has_race=0
     build_flags+=("$arg")
     plain_build_flags+=("$arg")
     ;;
@@ -261,7 +266,7 @@ fan_out_binary() {
 # internal/api or cmd/waypoint) import plain internal/core, pre-warm plain
 # internal/core once into GOCACHE before launching both so they don't duplicate
 # that compile concurrently.
-if [ -n "${run[internal/core]:-}" ] && [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; then
+if [ -n "${run[internal/core]:-}" ] && { { [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; } || [ "$has_race" -eq 1 ]; }; then
   go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/core.test" ./internal/core >"$tmp/core-build.out" 2>&1 &
   core_build_pid=$!
   if [ "$has_race" -eq 1 ]; then
@@ -306,7 +311,10 @@ if [ -n "${run[internal/core]:-}" ]; then
       wait "$core_build_pid" || core_build_status=$?
     fi
     if [ "$core_build_status" -eq 0 ]; then
-      fan_out_binary "internal/core" "$tmp/core.test" "internal-core" "$core_lanes" "${core_weighted[@]}" || status=1
+      lanes=$core_lanes
+      if [ "${#core_weighted[@]}" -lt "$lanes" ]; then lanes=${#core_weighted[@]}; fi
+      if [ "$lanes" -lt 1 ]; then lanes=1; fi
+      fan_out_binary "internal/core" "$tmp/core.test" "internal-core" "$lanes" "${core_weighted[@]}" || status=1
     else
       cat "$tmp/core-build.out" >&2
       printf 'FAIL\t%s/internal/core [build failed]\n' "$mod" >"$tmp/internal-core-pkg.out"
