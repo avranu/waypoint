@@ -174,3 +174,35 @@ func TestQuotaGuardJobCostBeyondItsHours(t *testing.T) {
 		}
 	})
 }
+
+// Two runner jobs that ran one CLI session (the second resumed it) count
+// once together: the larger of their cost_usd and the session's priced
+// hours, not the first job's cost_usd on top of the hours (c7373).
+func TestQuotaGuardJobsSharingASession(t *testing.T) {
+	g := newGuardEnv(t)
+	g.lay(50)
+	job := func(cost float64, at time.Duration) {
+		g.exec(`INSERT INTO runner_jobs(owner_id, kind, title, cli, input, state, timeout, source, result, created_at, started_at, finished_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
+			g.me.User.ID, JobAgent, "agent job", "claude", "{}", "done", 600, "babysit",
+			fmt.Sprintf(`{"session_id":"resumed","tokens":{"cost_usd":%v}}`, cost), g.h(at), g.h(at), g.h(at+30*time.Minute))
+	}
+	job(1, 13*time.Hour)
+	job(1.5, 14*time.Hour)
+	g.usedOn("runner2", "resumed", 13*time.Hour, 50_000) // $1
+	g.usedOn("runner2", "resumed", 14*time.Hour, 50_000) // $1
+	c := g.check()
+	base, auto := 7.5, 5.5 // what lay alone costs, and the part of it that is automation
+	if c.CostUSD != base+2.5 || c.AutomationUSD != auto+2.5 {
+		t.Errorf("cost %v automation %v, want %v and %v", c.CostUSD, c.AutomationUSD, base+2.5, auto+2.5)
+	}
+	if err := g.s.guardSplitInto(g.ctx, g.me.User.ID, c); err != nil {
+		t.Fatal(err)
+	}
+	sum := 0.0
+	for _, p := range c.Split.Parts {
+		sum += p.CostUSD
+	}
+	if round2(sum) != c.CostUSD || c.Split.RemainderUSD != 0 {
+		t.Errorf("parts %+v sum %v remainder %v of %v", c.Split.Parts, sum, c.Split.RemainderUSD, c.CostUSD)
+	}
+}

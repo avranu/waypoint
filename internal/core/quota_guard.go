@@ -737,24 +737,33 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	if err != nil {
 		return nil, err
 	}
-	bySess := map[string]int64{} // CLI session id -> the runner job that ran it
+	// CLI session id -> the runner jobs that ran it, oldest first: a resumed
+	// session is run by more than one job.
+	bySess := map[string][]guardJob{}
 	for _, j := range jobs {
 		if j.session != "" {
-			bySess[j.session] = j.id
+			bySess[j.session] = append(bySess[j.session], j)
 		}
 	}
-	// A job counts as the larger of its cost_usd and its session's priced
-	// hours: the hours carry what they can, and what they do not cover (a model
-	// with no price, hours not uploaded yet) is added from cost_usd below. They
-	// are the session's hours anywhere, not the range this call reads, so the
-	// check and the split decide it alike.
+	for _, list := range bySess {
+		sort.SliceStable(list, func(a, b int) bool { return list[a].start < list[b].start })
+	}
+	// A session's jobs count as the larger of their cost_usd and the
+	// session's priced hours: the hours carry what they can, and what they do
+	// not cover (a model with no price, hours not uploaded yet) is added from
+	// cost_usd below. sessCost is the part of each job's cost_usd the hours
+	// cover, the oldest job's first, so jobs sharing a session do not each
+	// subtract (or fail to subtract) the same hours. They are the session's
+	// hours anywhere, not the range this call reads, so the check and the
+	// split decide it alike.
 	sessCost := map[int64]float64{}
-	for sess, id := range bySess {
+	for sess, list := range bySess {
 		mrows, err := s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 			FROM usage_hours WHERE user_id = ? AND session = ? GROUP BY model`, uid, sess)
 		if err != nil {
 			return nil, err
 		}
+		hours := 0.0
 		for mrows.Next() {
 			var model string
 			var in, outT, cw5, cw1, cr int64
@@ -763,7 +772,7 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 				return nil, err
 			}
 			if p, ok := book.find(model); ok {
-				sessCost[id] += p.Cost(in, outT, cw5, cw1, cr)
+				hours += p.Cost(in, outT, cw5, cw1, cr)
 			}
 		}
 		if err := mrows.Close(); err != nil {
@@ -772,6 +781,22 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 		if err := mrows.Err(); err != nil {
 			return nil, err
 		}
+		for _, j := range list {
+			covered := min(max(j.cost, 0), hours)
+			sessCost[j.id] = covered
+			hours -= covered
+		}
+	}
+	// jobOf is the job a session's hour is counted under: the last of its
+	// jobs started by the end of that hour, else its first.
+	jobOf := func(list []guardJob, hour int64) int64 {
+		id := list[0].id
+		for _, j := range list {
+			if j.start < hour+time.Hour.Milliseconds() {
+				id = j.id
+			}
+		}
+		return id
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -801,7 +826,8 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			continue
 		}
 		get(hour).cost += cost
-		if id, ok := bySess[session]; ok {
+		if list, ok := bySess[session]; ok {
+			id := jobOf(list, hour)
 			// A runner job's session reports its hours like any other, and
 			// the job's own cost_usd is the same dollars: count them once,
 			// here, as the job's, and leave the session out of the CLI part
