@@ -10,7 +10,7 @@ import {
 } from '@/lib/code-audits'
 import { Button } from '@/components/ui/button'
 import { Field, Textarea } from '@/components/ui/input'
-import { Badge, Section, Skeleton } from '@/components/ui/misc'
+import { Badge, LoadError, Section, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 
 type Mode = 'default' | 'fallback' | 'first' | 'custom'
@@ -68,6 +68,9 @@ export function AuditModelsSection() {
   })
 
   const data = settings.data
+  // A save in flight clears the draft when it lands: hold the controls until
+  // then, so nothing typed meanwhile is lost.
+  const busy = save.isPending
   const serverMode = data ? modeOf(data) : 'default'
   const mode = draftMode ?? serverMode
   const modelsText = draftModels ?? (data?.models?.join('\n') || data?.effective.join('\n') || '')
@@ -122,7 +125,19 @@ export function AuditModelsSection() {
         <div className="p-4">
           <Skeleton className="h-28" />
         </div>
-      ) : !data ? null : (
+      ) : !data ? (
+        <div className="px-4 pb-3 text-center">
+          <LoadError error={settings.error} what="The audit model settings" />
+          <Button
+            type="button"
+            size="sm"
+            onClick={() => settings.refetch()}
+            loading={settings.isFetching}
+          >
+            Retry
+          </Button>
+        </div>
+      ) : (
         <form
           className="space-y-3 px-4 py-3"
           onSubmit={(e) => {
@@ -138,9 +153,10 @@ export function AuditModelsSection() {
                   key={m.id}
                   type="button"
                   aria-pressed={active}
+                  disabled={busy}
                   onClick={() => setDraftMode(m.id)}
                   className={
-                    'rounded-lg border px-3 py-2 text-left transition-colors ' +
+                    'rounded-lg border px-3 py-2 text-left transition-colors disabled:opacity-60 ' +
                     (active
                       ? 'border-accent bg-accent-soft text-fg'
                       : 'border-line bg-panel text-fg hover:bg-hover')
@@ -170,6 +186,7 @@ export function AuditModelsSection() {
                 value={modelsText}
                 rows={4}
                 autoGrow
+                disabled={busy}
                 className="font-mono text-xs"
                 onChange={(e) => setDraftModels(e.target.value)}
                 placeholder={data.default.join('\n')}
@@ -216,6 +233,7 @@ export function AuditModelsSection() {
                 size="sm"
                 variant="ghost"
                 icon={<RotateCcw className="size-3.5" />}
+                disabled={busy}
                 onClick={() => {
                   if (changed) {
                     setDraftMode(null)

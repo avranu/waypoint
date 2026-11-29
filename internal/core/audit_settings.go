@@ -196,13 +196,14 @@ func (st storedAuditModels) apply(in AuditModelSettingsInput, models []string) s
 }
 
 // parseAuditModelChain reads a custom chain as it is saved: each entry once,
-// blanks dropped, and only models that can run now.
+// and only models that can run now. An empty list clears the chain; a blank
+// entry is refused, as dropping it would turn a list of blanks into a clear.
 func (s *Service) parseAuditModelChain(ctx context.Context, list []string) ([]string, error) {
 	var parsed []string
 	for _, raw := range list {
 		v := strings.TrimSpace(raw)
 		if v == "" {
-			continue
+			return nil, invalid("an audit model can't be blank (an empty list restores the order without a custom chain)")
 		}
 		m, err := parseAuditModel(v)
 		if err != nil {

@@ -445,9 +445,16 @@ func TestCLIAuditModels(t *testing.T) {
 		{"--reset", "--model", "cursor/grok-4.7-high"},
 		{"--reset", "--claude-sonnet", "first"},
 		{"--claude-sonnet", "first", "--model", "cursor/grok-4.7-high"},
+		{"--claude-sonnet", "", "--model", "cursor/grok-4.7-high"},
 	} {
 		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 || !strings.Contains(out, "give one of") {
 			t.Fatalf("%v: code=%d out=%s", args, code, out)
+		}
+	}
+	// A blank value is refused, not taken for the flag left out.
+	for _, args := range [][]string{{"--model", ""}, {"--model", " "}, {"--claude-sonnet", ""}} {
+		if out, code := e.run(append([]string{"audit", "models"}, args...)...); code != 2 {
+			t.Fatalf("%q: code=%d out=%s", args, code, out)
 		}
 	}
 	if out = e.wp("audit", "models"); !strings.Contains(out, "(custom)") {

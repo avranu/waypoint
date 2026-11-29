@@ -1417,8 +1417,8 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
     GET|PUT /admin/ship-reply {"reply"}   the template wp ship gives an agent for its last
                                     message; {task} {pr} {url} ("" restores the default)
     GET|PUT /admin/audit-models {"allow_claude_sonnet","claude_sonnet_first","models","reset"}
-                                    default model fallback order for adversarial audits (admins,
-                                    people only): turn on Claude Code Sonnet fallback/first or
+                                    default model fallback order for adversarial audits (admins;
+                                    PUT people only): turn on Claude Code Sonnet fallback/first or
                                     set an explicit cli/model chain without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N

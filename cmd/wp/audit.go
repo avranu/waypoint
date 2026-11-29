@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -78,7 +79,7 @@ replaces the report until that check starts.`,
 		{name: "fix", args: "ID...", summary: "make a task for Claude to check and fix the findings still to do (open or confirmed)", examples: []string{"wp audit fix 12"}, run: auditAct("fix")},
 		{name: "rerun", args: "ID...", summary: "run the same audit again (a PR's at its head now)", examples: []string{"wp audit rerun 12"}, run: auditAct("rerun")},
 		{name: "cancel", args: "ID...", summary: "stop an audit that hasn't ended", examples: []string{"wp audit cancel 12"}, run: auditAct("cancel")},
-		{name: "models", args: "[--claude-sonnet fallback|first|off | --model M ... | --reset]", summary: "show or change the default model chain for adversarial audits (admins, people only)",
+		{name: "models", args: "[--claude-sonnet fallback|first|off | --model M ... | --reset]", summary: "show or change the default model chain for adversarial audits (admins; changing it, people only)",
 			about: `Shows or updates the server-wide fallback order for adversarial audits
 (PR audits, footprint checks, auto-mode review rounds, and wp audit without --model).
 
@@ -1013,14 +1014,24 @@ func auditModels(c *cli, args []string) error {
 		return c.usage("unexpected arguments: %s", strings.Join(pos, " "))
 	}
 	sonnet := strings.ToLower(strings.TrimSpace(*claudeSonnet))
+	// A flag given counts, blank or not: a blank value is refused rather
+	// than read as the flag left out.
 	given := 0
-	for _, g := range []bool{*reset, sonnet != "", len(models) > 0} {
-		if g {
+	if *reset {
+		given++
+	}
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "claude-sonnet" || f.Name == "model" {
 			given++
 		}
-	}
+	})
 	if given > 1 {
 		return c.usage("give one of --claude-sonnet, --model or --reset")
+	}
+	for _, m := range models {
+		if strings.TrimSpace(m) == "" {
+			return c.usage("--model can't be blank")
+		}
 	}
 	writing := given > 0
 	var raw []byte

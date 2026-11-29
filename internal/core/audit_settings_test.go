@@ -114,6 +114,32 @@ func TestAuditModelSettingsPlacesClaudeSonnetBeforeGateway(t *testing.T) {
 	}
 }
 
+// A chain of blank entries is refused, not saved as a clear that throws the
+// custom chain away; an empty list still clears it.
+func TestAuditModelSettingsBlankEntries(t *testing.T) {
+	e := newEnv(t)
+	chain := []string{"cursor/grok-4.7-high"}
+	if _, err := e.s.SetAuditModelSettings(e.ctx, e.admin, AuditModelSettingsInput{Models: &chain}); err != nil {
+		t.Fatal(err)
+	}
+	for _, list := range [][]string{{""}, {" "}, {"claude/sonnet", " "}} {
+		if _, err := e.s.SetAuditModelSettings(e.ctx, e.admin, AuditModelSettingsInput{Models: &list}); !IsInvalid(err) {
+			t.Errorf("%q: err = %v, want invalid", list, err)
+		}
+	}
+	got, err := e.s.GetAuditModelSettings(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(got.Models, chain) {
+		t.Fatalf("a refused save changed the chain: %v", got.Models)
+	}
+	empty := []string{}
+	if got, err = e.s.SetAuditModelSettings(e.ctx, e.admin, AuditModelSettingsInput{Models: &empty}); err != nil || got.Custom {
+		t.Fatalf("empty list: %+v, %v", got, err)
+	}
+}
+
 // A custom chain saved with the gateway in it keeps working once no gateway
 // runs agent tasks: the entry is passed over, and a chain of nothing else
 // falls back to the built-in one.
