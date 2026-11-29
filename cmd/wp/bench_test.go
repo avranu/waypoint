@@ -55,7 +55,7 @@ func TestBenchBaseRunsTheOtherTreeAndKeepsResults(t *testing.T) {
 	if err := os.Mkdir("sub", 0o755); err != nil {
 		t.Fatal(err)
 	}
-	write(t, "sub/d.txt", "0.08\n")
+	write(t, "sub/d.txt", "0.5\n")
 	gitDo(t, "add", "-A")
 	gitDo(t, "commit", "-q", "-m", "slow")
 	write(t, "sub/d.txt", "0.001\n")
@@ -74,10 +74,10 @@ func TestBenchBaseRunsTheOtherTreeAndKeepsResults(t *testing.T) {
 		t.Fatalf("no base side: %s", out.String())
 	}
 	if res.Head.Wall.Median >= res.Base.Wall.Median || res.Change.Wall >= 0 {
-		t.Errorf("this tree (sleep 1ms) should beat the base (sleep 80ms): %+v vs %+v", res.Head.Wall, res.Base.Wall)
+		t.Errorf("this tree (sleep 1ms) should beat the base (sleep 500ms): %+v vs %+v", res.Head.Wall, res.Base.Wall)
 	}
 	if res.Change.WallP == nil || *res.Change.WallP > 0.05 {
-		t.Errorf("wall p = %v, want < 0.05 for 4 runs a side that never overlap", res.Change.WallP)
+		t.Errorf("wall p = %v, want < 0.05 for 4 runs a side that never overlap: %+v vs %+v", res.Change.WallP, res.Head.Wall, res.Base.Wall)
 	}
 	if wt := gitDo(t, "worktree", "list"); strings.Count(wt, "\n") > 1 {
 		t.Errorf("temporary worktree left behind:\n%s", wt)

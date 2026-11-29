@@ -4,13 +4,16 @@ import (
 	stdcmp "cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -51,11 +54,16 @@ type CIDoctor struct {
 	Pool        CIDoctorPool  `json:"pool"`
 	Lines       []CILine      `json:"lines"` // longest to drain first
 	Mains       []CIMain      `json:"mains"`
-	Jobs        []CIDoctorJob `json:"jobs"`    // unreliable, then each repo's slowest full-tier jobs
-	CIWork      []CIWorkPR    `json:"ci_work"` // armed pull requests that work on CI
+	Jobs        []CIDoctorJob `json:"jobs"` // unreliable, then each repo's slowest full-tier jobs
+	// Missing: parts of the answer the doctor couldn't read in time (WP-1851).
+	Missing []string   `json:"missing,omitempty"`
+	CIWork  []CIWorkPR `json:"ci_work"` // armed pull requests that work on CI
 	// UrgentLane: how a fix can cut the line, only where CI is stuck
 	// (WP-544)
 	UrgentLane []CIUrgentLane `json:"urgent_lane,omitempty"`
+	// forgeUnread: the forge's runs and jobs weren't read this time, so
+	// what the pool's numbers say is old or empty.
+	forgeUnread bool
 }
 
 // CIUrgentLane tells how to put a fix for stuck CI on the urgent lane. The
@@ -354,55 +362,188 @@ type CIWorkPR struct {
 	Urgent   bool   `json:"urgent,omitempty"` // labelled ci-urgent
 }
 
-// CIDoctor reads the CI board and the merge lines and says what's wrong.
+// ciDoctorBudgets is the time the doctor gives the whole answer and each
+// step of it (WP-1851). The client waits a minute: the answer comes before
+// that, with what was read and a line for what wasn't, because the doctor is
+// asked while CI is busy and the forge slow, which is when a failed answer
+// helps least. Every read has a step's budget, so none runs to the whole's;
+// the longest chain (snapshot, pools, layout, lines, jobs, tests) fits in
+// Whole. A variable so the tests can shorten it.
+var ciDoctorBudgets = struct {
+	Whole, Snapshot, Pools, Layout, Lines, Mains, Jobs, Tests, Limits, CIWork, Runners, Timeouts time.Duration
+}{
+	Whole: 50 * time.Second, Snapshot: 20 * time.Second, Pools: 2 * time.Second, Layout: 3 * time.Second, Lines: 10 * time.Second,
+	Mains: 5 * time.Second, Jobs: 5 * time.Second, Tests: 10 * time.Second,
+	Limits: 10 * time.Second, CIWork: 10 * time.Second, Runners: 10 * time.Second, Timeouts: 10 * time.Second,
+}
+
+// doctorSteps times the doctor's steps and keeps what each couldn't read.
+type doctorSteps struct {
+	mu      sync.Mutex
+	ms      map[string]int64
+	missing []string
+}
+
+// step runs fn within budget (and the whole's time), and says in missing what
+// it couldn't read when it ran out of time or failed. fn gets a context that
+// ends with the budget: what it had computed by then stays. A step that
+// returns nil after its budget ended still counts as missing, because the
+// steps swallow read errors, so lateness is the only sign a read was cut short.
+func (t *doctorSteps) step(s *Service, ctx context.Context, name, what string, budget time.Duration, fn func(ctx context.Context) error) {
+	sctx, cancel := context.WithTimeout(ctx, budget)
+	start := time.Now()
+	err := fn(sctx)
+	late := sctx.Err() != nil
+	cancel()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.ms[name] = time.Since(start).Milliseconds()
+	switch {
+	case late || doctorLate(err):
+		t.missing = append(t.missing, what+" (not read in time)")
+	case err != nil:
+		s.log.WarnContext(ctx, "ci doctor: a step failed", "step", name, "err", err)
+		t.missing = append(t.missing, what+" ("+doctorWhy(err)+")")
+	}
+}
+
+// doctorLate: a read ended because its time ran out.
+func doctorLate(err error) bool {
+	return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)
+}
+
+// doctorWhy is why a doctor read is missing: late, or how it failed.
+func doctorWhy(err error) string {
+	if doctorLate(err) {
+		return "not read in time"
+	}
+	return "failed: " + kernel.Excerpt(err.Error(), 120)
+}
+
+// CIDoctor reads the CI board and the merge lines and says what's wrong. The
+// steps after the snapshot read the database, and run side by side; each has
+// its own time, and one that runs out leaves its part out and says so in
+// Missing and in a finding, rather than failing the answer (WP-1851).
 func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error) {
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
-	snap, err := s.ciSnapshot(ctx)
-	if err != nil {
-		return nil, err
+	ctx, cancelAll := context.WithTimeout(ctx, ciDoctorBudgets.Whole)
+	defer cancelAll()
+	bud := ciDoctorBudgets
+	t := &doctorSteps{ms: map[string]int64{}}
+	began := time.Now()
+
+	var snap *ciSnapshot
+	stale, unread := false, false
+	{
+		sctx, cancel := context.WithTimeout(ctx, bud.Snapshot)
+		start := time.Now()
+		var staleWhy, err error
+		snap, staleWhy, err = s.ciSnapshotRead(sctx)
+		cancel()
+		t.ms["snapshot"] = time.Since(start).Milliseconds()
+		// The read failed, or this caller's time ran out before it ended.
+		if failed := stdcmp.Or(err, staleWhy); failed != nil {
+			unread = true
+			why := doctorWhy(failed)
+			var age time.Duration
+			if snap, age = s.staleCISnapshot(); snap != nil {
+				stale = true
+				t.missing = append(t.missing, fmt.Sprintf("the forge's runs and jobs are from the last read, %s ago (%s)", ShortDuration(age), why))
+			} else {
+				snap = &ciSnapshot{at: s.now(), runners: map[int64]ciRunners{}, prs: map[string]CIPRRef{}}
+				t.missing = append(t.missing, fmt.Sprintf("the forge's runs and jobs, so the pool, the main branches and the job timings (%s)", why))
+				// Its own budget: the snapshot's has ended (WP-1851).
+				t.step(s, ctx, "pools", "the runner pools", bud.Pools, func(c context.Context) error {
+					pools, err := s.ciPools(c)
+					if err == nil {
+						snap.pools = pools
+					}
+					return err
+				})
+			}
+		}
 	}
-	b := s.layoutCIBoard(ctx, actor, snap)
+	var b *CIBoard // its role reads have a budget too; cut short, it hides the repos it didn't read
+	t.step(s, ctx, "layout", "which repos of the pool you may see", bud.Layout, func(c context.Context) error {
+		b = s.layoutCIBoard(c, actor, snap)
+		return nil
+	})
 	now := b.GeneratedAt
-	d := &CIDoctor{GeneratedAt: now, Findings: []CIFinding{}, Lines: []CILine{}, Mains: []CIMain{}, Jobs: []CIDoctorJob{}, CIWork: []CIWorkPR{}}
+	if stale { // the database steps read rows of now, not of the last read
+		now = s.now()
+	}
+	d := &CIDoctor{GeneratedAt: now, Findings: []CIFinding{}, Lines: []CILine{}, Mains: []CIMain{}, Jobs: []CIDoctorJob{}, CIWork: []CIWorkPR{}, forgeUnread: unread}
 	d.Pool = doctorPool(b, now)
 
+	var seenMu sync.Mutex
 	seen := map[int64]bool{}
 	type repoVisEntry struct {
 		key string
 		ok  bool
 	}
-	repoVis := map[string]repoVisEntry{}
-	visible := func(forgeID int64, repo string) (string, bool) {
-		rk := ciRepoKey(forgeID, repo)
-		if v, known := repoVis[rk]; known {
-			return v.key, v.ok
-		}
-		ids, err := s.projectsOfRepo(ctx, forgeID, repo)
-		if err != nil {
-			return "", false
-		}
-		for _, id := range ids {
-			ok, known := seen[id]
-			if !known {
-				rerr := s.requireProjectRole(ctx, s.db.R, actor, id, RoleViewer)
-				if rerr != nil && ctx.Err() != nil {
-					return "", false
-				}
-				ok = rerr == nil
-				seen[id] = ok
+	repoVis := map[string]repoVisEntry{} // under seenMu
+	// visibleIn is visible within a step's context: its reads end with the
+	// step's budget.
+	var roleErr error // a role read that failed, not cut short
+	visibleIn := func(c context.Context) func(int64, string) (string, bool) {
+		return func(forgeID int64, repo string) (string, bool) {
+			rk := ciRepoKey(forgeID, repo)
+			seenMu.Lock()
+			v, cached := repoVis[rk]
+			seenMu.Unlock()
+			if cached {
+				return v.key, v.ok
 			}
-			if ok {
-				if p, err := s.projectByID(ctx, s.db.R, id); err == nil {
-					repoVis[rk] = repoVisEntry{key: p.Key, ok: true}
-					return p.Key, true
-				}
+			keep := func(v repoVisEntry) (string, bool) {
+				seenMu.Lock()
+				repoVis[rk] = v
+				seenMu.Unlock()
+				return v.key, v.ok
+			}
+			ids, err := s.projectsOfRepo(c, forgeID, repo)
+			if err != nil {
 				return "", false
 			}
+			answered := true // every read gave an answer, so a "no" can be kept
+			for _, id := range ids {
+				seenMu.Lock()
+				ok, known := seen[id]
+				seenMu.Unlock()
+				if !known {
+					err := s.requireProjectRole(c, s.db.R, actor, id, RoleViewer)
+					ok = err == nil
+					// A failed read isn't a "no" for the other steps: only
+					// an answer is kept, and a failure is said in Missing.
+					if ok || kernel.MissingOrDenied(err) {
+						seenMu.Lock()
+						seen[id] = ok
+						seenMu.Unlock()
+					} else {
+						answered = false
+						if c.Err() == nil {
+							seenMu.Lock()
+							if roleErr == nil {
+								roleErr = err
+							}
+							seenMu.Unlock()
+						}
+					}
+				}
+				if ok {
+					p, err := s.projectByID(c, s.db.R, id)
+					if err == nil {
+						return keep(repoVisEntry{key: p.Key, ok: true})
+					}
+					answered = false
+				}
+			}
+			if answered {
+				return keep(repoVisEntry{})
+			}
+			return "", false
 		}
-		repoVis[rk] = repoVisEntry{}
-		return "", false
 	}
 	hist := map[string]*ciRepoData{}
 	for _, r := range snap.repos {
@@ -411,23 +552,98 @@ func (s *Service) CIDoctor(ctx context.Context, actor *Actor) (*CIDoctor, error)
 		}
 	}
 
-	if err := s.doctorLines(ctx, d, now, visible, hist); err != nil {
-		return nil, err
+	var wg sync.WaitGroup
+	side := func(fn func()) {
+		wg.Add(1)
+		go func() { defer wg.Done(); fn() }()
 	}
-	window := now.Add(-2 * ciHistoryWindow)
-	doctorJobs(d, b, snap, s.selfStoppedJobs(ctx, window), s.conflictedStacks(ctx, window), s.commitHeads(ctx, window), now, visible)
-	s.doctorTests(ctx, d, hist)
-	doctorMains(d, snap, now, visible)
-	s.doctorLimits(ctx, d, snap, visible)
-	if err := s.doctorCIWork(ctx, actor, d, now); err != nil {
-		s.log.WarnContext(ctx, "ci doctor: CI work", "err", err)
+	var limits CIDoctor
+	var runnerFindings []CIFinding
+	side(func() { // lines first: the jobs, the CI work and the mains read them
+		t.step(s, ctx, "lines", "the merge lines", bud.Lines, func(c context.Context) error {
+			return s.doctorLines(c, d, now, visibleIn(c), hist)
+		})
+		var inner sync.WaitGroup
+		inner.Add(3)
+		go func() { // after the lines: their bases say which branches to show
+			defer inner.Done()
+			t.step(s, ctx, "mains", "the main branches", bud.Mains, func(c context.Context) error {
+				doctorMains(d, snap, now, visibleIn(c))
+				return nil
+			})
+		}()
+		go func() {
+			defer inner.Done()
+			t.step(s, ctx, "jobs", "the unreliable and slow jobs", bud.Jobs, func(c context.Context) error {
+				window := now.Add(-2 * ciHistoryWindow)
+				self, err1 := s.selfStoppedJobsErr(c, window)
+				conf, err2 := s.conflictedStacksErr(c, window)
+				heads, err3 := s.commitHeadsErr(c, window)
+				doctorJobs(d, b, snap, self, conf, heads, now, visibleIn(c))
+				return firstErr(err1, err2, err3)
+			})
+			t.step(s, ctx, "tests", "the failing tests of the unreliable jobs", bud.Tests, func(c context.Context) error {
+				s.doctorTests(c, d, hist)
+				return nil
+			})
+		}()
+		go func() {
+			defer inner.Done()
+			t.step(s, ctx, "ci_work", "the armed pull requests that work on CI", bud.CIWork, func(c context.Context) error {
+				return s.doctorCIWork(c, actor, d, now)
+			})
+		}()
+		inner.Wait()
+	})
+	side(func() {
+		t.step(s, ctx, "limits", "the jobs' time limits", bud.Limits, func(c context.Context) error {
+			return s.doctorLimits(c, &limits, snap, visibleIn(c)) // WP-922
+		})
+	})
+	var timeoutFindings []CIFinding
+	shown := func(c context.Context) func(int64, string) bool {
+		visible := visibleIn(c)
+		return func(forgeID int64, repo string) bool {
+			_, ok := visible(forgeID, repo)
+			return ok
+		}
 	}
-	doctorFindings(d, b, now, s.doctorRunnerFindings(ctx, d.Pool, now, func(forgeID int64, repo string) bool {
-		_, ok := visible(forgeID, repo)
-		return ok
-	})...)
+	side(func() {
+		t.step(s, ctx, "runners", "the hosts' runs", bud.Runners, func(c context.Context) error {
+			var err error
+			runnerFindings, err = s.doctorRunnerFindings(c, d.Pool, now, shown(c))
+			return err
+		})
+	})
+	side(func() {
+		t.step(s, ctx, "timeouts", "the jobs that ran out of time", bud.Timeouts, func(c context.Context) error {
+			var err error
+			timeoutFindings, err = s.timeLimitFindings(c, now, shown(c))
+			return err
+		})
+	})
+	wg.Wait()
+	d.Findings = append(d.Findings, limits.Findings...)
+
+	if roleErr != nil {
+		s.log.WarnContext(ctx, "ci doctor: read a project role", "err", roleErr)
+		t.missing = append(t.missing, "what you may see of some repos ("+doctorWhy(roleErr)+")")
+	}
+	slices.Sort(t.missing)
+	d.Missing = t.missing
+	extra := append(timeoutFindings, runnerFindings...)
+	if len(t.missing) > 0 {
+		extra = append(extra, CIFinding{Level: "warn", Kind: "doctor_partial", Title: "The doctor could not read all of CI: " + strings.Join(t.missing, "; "),
+			Detail: "What follows is what was read; what is missing is not reported as fine.", Next: "wp ci doctor, again in a minute"})
+	}
+	doctorFindings(d, b, now, extra...)
 	doctorBottleneck(d)
 	doctorUrgentLane(d)
+	steps := make([]any, 0, 2*len(t.ms)+4)
+	for _, k := range slices.Sorted(maps.Keys(t.ms)) {
+		steps = append(steps, k+"_ms", t.ms[k])
+	}
+	s.log.InfoContext(ctx, "ci doctor", append(steps, "total_ms", time.Since(began).Milliseconds(), "missing", len(t.missing))...)
 	return d, nil
 }
 
@@ -1062,12 +1278,20 @@ func StepWords(step string) string {
 // as Waypoint read them on heads seen since then, or on the kept jobs that
 // ended since then (WP-513). Keyed by selfStoppedKey.
 func (s *Service) selfStoppedJobs(ctx context.Context, since time.Time) map[string]bool {
+	out, err := s.selfStoppedJobsErr(ctx, since)
+	if err != nil {
+		s.log.WarnContext(ctx, "ci doctor: self-stopped jobs", "err", err)
+	}
+	return out
+}
+
+func (s *Service) selfStoppedJobsErr(ctx context.Context, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
 	s.stepFailedJobs(ctx, since, out)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT h.forge_id, h.repo, h.sha, c.name FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE c.description = ? AND h.seen_at >= ?`, failedThenStopped, since.UnixMilli())
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1077,16 +1301,16 @@ func (s *Service) selfStoppedJobs(ctx context.Context, since time.Time) map[stri
 			out[selfStoppedKey(forge, repo, sha, checkJobName(name))] = true
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
-// conflictedStacks are the stack run commits of the window whose heads
+// conflictedStacksErr are the stack run commits of the window whose heads
 // didn't merge onto the ones before them (WP-535), by stackConflictKey.
-func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[string]bool {
+func (s *Service) conflictedStacksErr(ctx context.Context, since time.Time) (map[string]bool, error) {
 	out := map[string]bool{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT forge_id, repo, commit_sha FROM queue_stacks WHERE state = ? AND commit_sha != '' AND created_at >= ?`, stackConflict, since.UnixMilli())
 	if err != nil {
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1096,7 +1320,7 @@ func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[str
 			out[stackConflictKey(forge, repo, sha)] = true
 		}
 	}
-	return out
+	return out, rows.Err()
 }
 
 // commitHeads lists, by stackConflictKey, the pull requests whose heads
@@ -1104,6 +1328,14 @@ func (s *Service) conflictedStacks(ctx context.Context, since time.Time) map[str
 // it has, and those its events name), and a merge queue stack's or batch's
 // heads, front first.
 func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][]int {
+	out, err := s.commitHeadsErr(ctx, since)
+	if err != nil {
+		s.log.WarnContext(ctx, "ci doctor: commit heads", "err", err)
+	}
+	return out
+}
+
+func (s *Service) commitHeadsErr(ctx context.Context, since time.Time) (map[string][]int, error) {
 	out := map[string][]int{}
 	add := func(forge int64, repo, sha string, n int) {
 		if sha == "" || n <= 0 {
@@ -1117,7 +1349,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 	rows, err := s.db.R.QueryContext(ctx, `SELECT forge_id, repo, commit_sha, heads FROM queue_stacks WHERE commit_sha != '' AND created_at >= ?`, since.UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "ci doctor: stack heads", "err", err)
-		return out
+		return out, err
 	}
 	for rows.Next() {
 		var forge int64
@@ -1129,6 +1361,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 			}
 		}
 	}
+	rowsErr := rows.Err()
 	rows.Close()
 	rows, err = s.db.R.QueryContext(ctx, `SELECT p.forge_id, p.repo, p.number, p.head_sha FROM pull_requests p
 		WHERE p.head_sha != '' AND (p.state IN ('open', 'draft') OR p.updated_at >= ?)
@@ -1137,7 +1370,7 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 		since.UnixMilli(), since.UnixMilli(), since.UnixMilli())
 	if err != nil {
 		s.log.WarnContext(ctx, "ci doctor: pull request heads", "err", err)
-		return out
+		return out, err
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -1148,7 +1381,19 @@ func (s *Service) commitHeads(ctx context.Context, since time.Time) map[string][
 			add(forge, repo, sha, n)
 		}
 	}
-	return out
+	if rowsErr != nil {
+		return out, rowsErr
+	}
+	return out, rows.Err()
+}
+
+func firstErr(errs ...error) error {
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // doctorTestReads bounds the job logs one doctor call reads from the forge.
