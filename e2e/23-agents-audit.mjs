@@ -284,7 +284,11 @@ async function run(width, scheme) {
     page.waitForEvent("download"),
     page.getByRole("link", { name: "Export CSV" }).click(),
   ]);
-  const csv = fs.readFileSync(await download.path(), "utf8");
+  // saveAs, not path(): the browser may be the shard's shared server (run.sh),
+  // and path() throws on a connected browser.
+  const file = path.join(out, `audit-${width}-${scheme}.csv`);
+  await download.saveAs(file);
+  const csv = fs.readFileSync(file, "utf8");
   ok(
     csv.startsWith("time (UTC),person,") &&
       csv.includes("pr.merged") &&

@@ -216,6 +216,7 @@ type ciBoardCache struct {
 	mu         sync.Mutex
 	at         time.Time
 	retryAfter time.Time
+	staleWhy   error // why the last read failed, while snap stands in for it
 	snap       *ciSnapshot
 	history    map[string]*ciHistory
 	runners    map[int64]ciRunners
@@ -224,10 +225,13 @@ type ciBoardCache struct {
 	building   *ciBuild
 }
 
+// ciBuild is a snapshot being read: the readers wait on done for snap and
+// err, or staleWhy when snap is an earlier read standing in (WP-1851).
 type ciBuild struct {
-	done chan struct{}
-	snap *ciSnapshot
-	err  error
+	done     chan struct{}
+	snap     *ciSnapshot
+	err      error
+	staleWhy error
 }
 
 type ciRunners struct {
@@ -317,73 +321,106 @@ var (
 	ciReadRetry   = 15 * time.Second
 )
 
-// ciSnapshot returns a snapshot no older than ciBoardFresh; one reader
-// builds it while the others wait. If a rebuild fails or times out and a prior
-// snapshot is available, the prior snapshot is returned (with a retry backoff)
-// so diagnostics degrade gracefully instead of timing out callers. A cancelled
+// ciSnapshot returns a snapshot no older than ciBoardFresh, or the last one
+// read when a rebuild fails; see ciSnapshotRead.
+func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+	snap, staleWhy, err := s.ciSnapshotRead(ctx)
+	if staleWhy != nil { // the build logged it; the caller asked for any read
+		s.log.DebugContext(ctx, "ci snapshot: an earlier read stands in", "err", staleWhy)
+	}
+	return snap, err
+}
+
+// ciSnapshotRead returns a snapshot no older than ciBoardFresh; one read
+// builds it while the others wait. The read goes on in the background when its
+// caller's context ends first (the caller gets that error), so a viewer who
+// leaves or a deadline doesn't throw away what the others wait for, and a
+// slow forge can't hold a caller past its own time (WP-1851). Callers waiting
+// on a shared read get its result rather than each retrying. If a rebuild fails
+// or times out and a prior snapshot is available, the prior snapshot is
+// returned (with a retry backoff) and staleWhy says why, so diagnostics
+// degrade gracefully and can say that what they show is old. A cancelled
 // caller context always returns ctx.Err() so downstream layout never sees a
 // dead context with err == nil.
-func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+func (s *Service) ciSnapshotRead(ctx context.Context) (snap *ciSnapshot, staleWhy, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c := &s.ciBoard
 	c.mu.Lock()
 	now := s.now()
 	if c.snap != nil && (now.Sub(c.at) < ciBoardFresh || now.Before(c.retryAfter)) {
-		snap := c.snap
+		snap, why := c.snap, c.staleWhy
 		c.mu.Unlock()
-		return snap, nil
+		return snap, why, nil
 	}
 	b := c.building
 	if b == nil {
 		b = &ciBuild{done: make(chan struct{})}
 		c.building = b
-		c.mu.Unlock()
-		go func() {
-			var snap *ciSnapshot
-			var err error
-			completed := false
-			defer func() {
-				if !completed && err == nil {
-					err = errors.New("ci snapshot build panicked")
-				}
-				c.mu.Lock()
-				if err == nil && snap != nil {
-					c.snap, c.at, c.retryAfter = snap, s.now(), time.Time{}
-					b.snap = snap
-				} else if c.snap != nil {
-					c.retryAfter = s.now().Add(ciReadRetry)
-					b.snap = c.snap
-				} else {
-					b.err = err
-				}
-				if c.building == b {
-					c.building = nil
-				}
-				close(b.done)
-				c.mu.Unlock()
-			}()
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ciReadTimeout)
-			defer cancel()
-			snap, err = s.readCI(rctx)
-			if err == nil {
-				s.notePoolSaturation(snap)
-			}
-			completed = true
-		}()
-	} else {
-		c.mu.Unlock()
+		go s.buildCISnapshot(context.WithoutCancel(ctx), b)
 	}
+	c.mu.Unlock()
 	select {
 	case <-b.done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return b.snap, b.err
+		return b.snap, b.staleWhy, b.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
+}
+
+// buildCISnapshot reads the snapshot for b, within ciReadTimeout.
+func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
+	c := &s.ciBoard
+	start := time.Now()
+	var snap *ciSnapshot
+	var err error
+	completed := false
+	defer func() {
+		if !completed && err == nil {
+			err = errors.New("ci snapshot build panicked")
+		}
+		if ms := time.Since(start).Milliseconds(); ms >= 5000 || err != nil {
+			s.log.InfoContext(ctx, "ci snapshot read", "ms", ms, "err", err)
+		}
+		c.mu.Lock()
+		if err == nil && snap != nil {
+			c.snap, c.at, c.retryAfter, c.staleWhy = snap, s.now(), time.Time{}, nil
+			b.snap = snap
+		} else if c.snap != nil {
+			c.retryAfter, c.staleWhy = s.now().Add(ciReadRetry), err
+			b.snap, b.staleWhy = c.snap, err
+		} else {
+			b.err = err
+		}
+		if c.building == b {
+			c.building = nil
+		}
+		close(b.done)
+		c.mu.Unlock()
+	}()
+	rctx, cancel := context.WithTimeout(ctx, ciReadTimeout)
+	defer cancel()
+	snap, err = s.readCI(rctx)
+	if err == nil {
+		s.notePoolSaturation(snap) // WP-509
+	}
+	completed = true
+}
+
+// staleCISnapshot is the last snapshot read, however old, and its age; nil
+// when none was read yet.
+func (s *Service) staleCISnapshot() (*ciSnapshot, time.Duration) {
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.snap == nil {
+		return nil, 0
+	}
+	return c.snap, s.now().Sub(c.at)
 }
 
 // ciVisibleRepos are the CI repos actor can see (a project of theirs
@@ -545,20 +582,36 @@ func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData
 	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return !ciPending(r.Status) })
 	d.jobs = map[int64][]ActionJob{}
 	gone := map[int64]bool{}
+	// Each active run needs its own job list. They are read side by side,
+	// ciReadParallel at a time (the semaphore), not one after the other
+	// (WP-1851).
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for _, r := range d.active {
-		var jobs []ActionJob
-		err := call(func() (err error) { jobs, err = cl.ActionJobs(ctx, f, repo, r.ID); return err })
-		if noActions(err) {
-			gone[r.ID] = true
-			continue
-		}
-		if err != nil {
-			d.err = err
-			return
-		}
-		d.jobs[r.ID] = jobs
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var jobs []ActionJob
+			err := call(func() (err error) { jobs, err = cl.ActionJobs(ctx, f, repo, r.ID); return err })
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case noActions(err):
+				gone[r.ID] = true // deleted since the list was read: nothing to show (WP-236)
+			case err != nil:
+				if d.err == nil {
+					d.err = err
+				}
+			default:
+				d.jobs[r.ID] = jobs
+			}
+		}()
 	}
+	wg.Wait()
 	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return gone[r.ID] })
+	if d.err != nil {
+		return
+	}
 	var running []ActionTask
 	err = call(func() (err error) {
 		running, err = cl.ActionTasks(ctx, f, repo, []string{"running"}, 1, 50)

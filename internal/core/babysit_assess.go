@@ -632,13 +632,10 @@ func (s *Service) rerunParkedChecks(ctx context.Context, b *Babysit, pr *PullReq
 	}
 	s.keepFailedEvidence(ctx, f, pr.Repo, pr.HeadSHA)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "re-run a resting pull request's checks", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
-		}
-		return false
+	if err != nil && (readFault(err) || n > 0) {
+		s.log.WarnContext(ctx, "re-run a resting pull request's checks", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "rerun", n, "err", err)
 	}
-	return n > 0
+	return n > 0 // a forge that stopped part way has still taken the first n
 }
 
 // restReply is what Waypoint tells the assessor's round after a rest: what
@@ -1186,6 +1183,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
+	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)
 	// Parked carries the assessor's own words and Reply a person's (or, for
 	// a rest, check names from the forge): fenced, as writeAllRounds does.
