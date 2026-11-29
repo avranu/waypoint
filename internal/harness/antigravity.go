@@ -279,6 +279,9 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 			}
 		}
 	}
+	if doc == nil { // the file holds a bare null
+		doc = map[string]any{}
+	}
 
 	existing, present := doc[antigravityHookKey]
 	res.Present = present

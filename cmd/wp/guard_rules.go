@@ -562,14 +562,15 @@ func (g *guard) chdir(args []string) {
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run the session hook by hand, which could clear autopilot's mark.
+// run a session hook by hand (claude-event, or the other harnesses' `run`),
+// which could clear autopilot's mark.
 func wpHit(args []string) *guardHit {
 	if len(args) > 0 && args[0] == "hook" {
 		for _, a := range args[1:] {
 			if a == "--uninstall" || a == "-uninstall" {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
-			if a == strings.TrimPrefix(hookEvent, "hook ") {
+			if a == strings.TrimPrefix(hookEvent, "hook ") || a == "run" {
 				return hit(ruleGuard, stateWhy, "wp hook", a)
 			}
 		}

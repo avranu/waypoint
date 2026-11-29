@@ -92,16 +92,14 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 	case "manage_task":
 		action := strings.ToLower(strings.TrimSpace(firstString(args, "Action", "action")))
 		if action == "send_input" {
-			if input := firstString(args, "Input", "input"); input != "" {
-				return ToolBash, marshalCanonical(map[string]any{"command": input}, rawArgs)
-			}
+			return antigravityInput(args, rawArgs)
 		}
 		return rawTool, rawArgs
 	case "send_command_input":
-		if input := firstString(args, "Input", "input"); input != "" {
-			return ToolBash, marshalCanonical(map[string]any{"command": input}, rawArgs)
+		if stop, _ := firstBool(args, "Terminate", "terminate"); stop && firstString(args, "Input", "input") == "" {
+			return rawTool, rawArgs
 		}
-		return rawTool, rawArgs
+		return antigravityInput(args, rawArgs)
 	case "read_file", "view_file":
 		out := map[string]any{}
 		if p := firstString(args, "Path", "AbsolutePath", "file_path", "path"); p != "" {
@@ -163,6 +161,17 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 	default:
 		return rawTool, rawArgs
 	}
+}
+
+// antigravityInput is text typed into a running command, judged as a shell
+// call. With no input under a known key it stays one, with no command, so the
+// guard refuses what it can't read.
+func antigravityInput(args map[string]any, rawArgs json.RawMessage) (string, json.RawMessage) {
+	out := map[string]any{}
+	if input := firstString(args, "Input", "input"); input != "" {
+		out["command"] = input
+	}
+	return ToolBash, marshalCanonical(out, rawArgs)
 }
 
 // normalizeAntigravityQuestions translates Antigravity's ask_question schema

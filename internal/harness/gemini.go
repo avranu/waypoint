@@ -241,6 +241,9 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 			}
 		}
 	}
+	if doc == nil { // the file holds a bare null
+		doc = map[string]any{}
+	}
 
 	var hooks map[string]any
 	if spec.wrapHooks {

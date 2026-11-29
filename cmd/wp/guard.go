@@ -144,7 +144,16 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 		FilePaths    []string `json:"file_paths"`
 		NotebookPath string   `json:"notebook_path"`
 	}
+	// Another harness's call is normalized into these keys: when they can't be
+	// read, the guard doesn't know what the call does, so it refuses it.
+	foreign := in.Harness != "" && in.Harness != "claude"
 	if len(in.ToolInput) > 0 && json.Unmarshal(in.ToolInput, &ti) != nil {
+		switch in.ToolName {
+		case "Bash", "Write", "Edit", "MultiEdit", "NotebookEdit":
+			if foreign {
+				return hit(ruleGuard, "a call whose arguments the guard can't read", in.ToolName)
+			}
+		}
 		return nil
 	}
 	cwd := in.Cwd
@@ -162,6 +171,9 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 	switch in.ToolName {
 	case "Bash":
 		if ti.Command == "" {
+			if foreign {
+				return hit(ruleGuard, "a shell call whose command the guard can't read", in.ToolName)
+			}
 			return nil
 		}
 		if ti.Cwd != "" {
@@ -185,7 +197,7 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 			}
 		}
 		if len(paths) == 0 {
-			if in.Harness != "" && in.Harness != "claude" {
+			if foreign {
 				return hit(ruleGuard, "an edit or write whose file path the guard can't read", in.ToolName)
 			}
 			return nil

@@ -425,3 +425,30 @@ func TestIsProtectedConfigPath(t *testing.T) {
 		}
 	}
 }
+
+// A settings file holding a bare null is rewritten, not a panic on a nil map.
+func TestInstallOverNullFile(t *testing.T) {
+	for _, name := range []string{"antigravity", "gemini-cli", "codex"} {
+		path := filepath.Join(t.TempDir(), "hooks.json")
+		if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		res, err := ByName(name).Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+		if err != nil || !res.Changed {
+			t.Errorf("%s install over null = %+v (%v)", name, res, err)
+		}
+	}
+}
+
+func TestAntigravityInputStaysAShellCall(t *testing.T) {
+	for _, c := range []struct{ tool, args, want string }{
+		{"manage_task", `{"Action":"send_input","Text":"rm -rf /"}`, ToolBash},
+		{"send_command_input", `{"Text":"rm -rf /"}`, ToolBash},
+		{"send_command_input", `{"Terminate":true}`, "send_command_input"},
+		{"manage_task", `{"Action":"status"}`, "manage_task"},
+	} {
+		if got, _ := NormalizeTool("antigravity", c.tool, json.RawMessage(c.args)); got != c.want {
+			t.Errorf("%s %s = %s, want %s", c.tool, c.args, got, c.want)
+		}
+	}
+}
