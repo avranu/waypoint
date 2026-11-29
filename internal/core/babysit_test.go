@@ -1028,9 +1028,9 @@ func TestBabysitLateCommentRound(t *testing.T) {
 }
 
 // Agents — including runner-job agents with project edit access — can start a
-// babysit that isn't running, and calling StartBabysit on a stalled, resting,
-// parked or rate-limited babysit resumes it.
-func TestBabysitResumeStalledAndRunnerJob(t *testing.T) {
+// babysit that isn't running, and calling StartBabysit on a resting, parked or
+// rate-limited babysit resumes it.
+func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
 	pr := be.open()
@@ -1069,7 +1069,7 @@ func TestBabysitResumeStalledAndRunnerJob(t *testing.T) {
 	other := agentActorFor(be.admin, "anthropic/claude-opus-5-5")
 	resumed, err := be.s.StartBabysit(be.ctx, other, pr.ID, BabysitInput{Via: "cli"})
 	if err != nil {
-		t.Fatalf("resume stalled babysit: %v", err)
+		t.Fatalf("resume resting babysit: %v", err)
 	}
 	if resumed.ID != b.ID || resumed.State != BabysitWatching {
 		t.Errorf("resumed = %+v, want id=%d state=watching", resumed, b.ID)
@@ -1082,6 +1082,21 @@ func TestBabysitResumeStalledAndRunnerJob(t *testing.T) {
 	}
 	if cur := be.pr(7); cur.armedNote != "" {
 		t.Errorf("armed_note = %q, want cleared after resume", cur.armedNote)
+	}
+	be.s.Wait()
+
+	// One parked for a person's answer, with no rest or backoff, resumes too.
+	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Parked: "which way?", ParkSHA: pr.HeadSHA}})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = ?, rounds = ?, job_id = NULL, limited_until = 0 WHERE id = ?`,
+		BabysitNeedsPerson, parkWait+"which way?", string(roundsJSON), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	resumed, err = be.s.StartBabysit(be.ctx, other, pr.ID, BabysitInput{Via: "cli"})
+	if err != nil {
+		t.Fatalf("resume parked babysit: %v", err)
+	}
+	if resumed.State != BabysitWatching || resumed.Wait != "resumed" || parkedOn(resumed, pr.HeadSHA) {
+		t.Errorf("resumed parked = state %q wait %q rounds %+v", resumed.State, resumed.Wait, resumed.Rounds)
 	}
 	be.s.Wait()
 }

@@ -284,10 +284,13 @@ func (s *Service) babysitBlocks(ctx context.Context, prID int64) bool {
 
 // StartBabysit starts babysitting a pull request (`wp pr babysit`, `wp
 // ship`, the web's Start): an editor of a project its repo is attached to,
-// a person or an agent. Starting one that is stalled, resting, parked or
-// waiting on a rate limit resumes it; starting one that is running returns
-// it (with a new model, if one is given). The rounds run on the starter's
-// runners; an agent's session is told when it ends or needs it.
+// a person or an agent. Starting one that is resting, waiting on a person
+// (parked included) or backing off after a rate limit or runner fault
+// resumes it, unless an automation starts it; starting one that is running
+// returns it (with a new model, if one is given). One whose rounds stopped
+// making progress is still running: its next round is the assessor's. The
+// rounds run on the starter's runners; an agent's session is told when it
+// ends or needs it.
 func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in BabysitInput) (*Babysit, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
