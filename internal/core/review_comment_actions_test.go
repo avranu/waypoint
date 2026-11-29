@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strings"
 	"testing"
@@ -185,6 +186,37 @@ func TestCommentOnPullRequest(t *testing.T) {
 		t.Errorf("viewer: %v, want forbidden", err)
 	}
 	if n := se.auditCount("pr.comment", "Reordered behind #613"); n != 1 {
+		t.Errorf("audit count = %d, want 1", n)
+	}
+}
+
+// cancelingForge ends the caller's context as soon as it takes a comment.
+type cancelingForge struct {
+	*prForge
+	cancel context.CancelFunc
+}
+
+func (c cancelingForge) PostPRComment(ctx context.Context, f *Forge, repo string, n int, body string) (*ForgeComment, error) {
+	defer c.cancel()
+	return c.prForge.PostPRComment(ctx, f, repo, n, body)
+}
+
+// A comment the forge took is audited though the caller has gone away.
+func TestCommentOnPullRequestAuditsAfterCancel(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	pr := ForgePR{Number: 9, Title: "By Codex", Author: "robin", HeadRef: "c", HeadSHA: "9999999aaaa", State: "open"}
+	se.fg.setPR(se.f, "me/app", pr, sampleDiff)
+	se.pullHook("opened", pr)
+	se.s.Wait()
+	id := se.pr(9).ID
+
+	ctx, cancel := context.WithCancel(se.ctx)
+	defer cancel()
+	se.s.Forges = cancelingForge{prForge: se.fg, cancel: cancel}
+	if _, err := se.s.CommentOnPullRequest(ctx, se.admin, id, "Posted as the caller left."); err != nil {
+		t.Fatal(err)
+	}
+	if n := se.auditCount("pr.comment", "Posted as the caller left."); n != 1 {
 		t.Errorf("audit count = %d, want 1", n)
 	}
 }

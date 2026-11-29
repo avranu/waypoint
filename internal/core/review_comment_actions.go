@@ -76,7 +76,10 @@ func (s *Service) CommentOnPullRequest(ctx context.Context, actor *Actor, prID i
 	if c == nil {
 		c = &ForgeComment{Body: body}
 	}
-	if err := s.write(ctx, actor, func(t *tx) error {
+	// The comment is on the forge now: a caller that has gone away must not
+	// lose its record. A failed record is only logged, because an error here
+	// would have the caller post the comment again.
+	if err := s.write(context.WithoutCancel(ctx), actor, func(t *tx) error {
 		t.audit(AuditEntry{Action: "pr.comment", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
 			Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: cmp(c.URL, pr.URL), Detail: excerpt(body, 200), About: pr.Agent})
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "commented", Data: map[string]any{"pr_id": pr.ID}})
