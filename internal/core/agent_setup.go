@@ -212,11 +212,17 @@ func settingsHooks(p, raw string) []AgentComponent {
 		return out
 	}
 	// Antigravity hooks.json: top-level hook name -> event -> flat handlers or matcher groups.
-	var agy map[string]map[string]json.RawMessage
-	if json.Unmarshal([]byte(raw), &agy) != nil {
+	// Each hook group on its own: a value beside them that isn't one (a
+	// "version": 1) doesn't hide the rest.
+	var groups map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &groups) != nil {
 		return out
 	}
-	for _, events := range agy {
+	for _, rawGroup := range groups {
+		var events map[string]json.RawMessage
+		if json.Unmarshal(rawGroup, &events) != nil {
+			continue
+		}
 		if rawEnabled, ok := events["enabled"]; ok {
 			var enabled bool
 			if json.Unmarshal(rawEnabled, &enabled) == nil && !enabled {

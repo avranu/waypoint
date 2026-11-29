@@ -225,7 +225,9 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		}
 		res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), noPrompts: f.noPrompts, keepNoPrompts: true, dryRun: true})
 		if err != nil {
-			return nil, err
+			// agy's own file being unreadable skips its step, not the rest.
+			p.agyHooksSkip = err.Error() + "; fix it and run wp setup again"
+			break
 		}
 		p.agyHooks, p.agyHooksPath, p.agyNoPrompts = true, res.path, res.noPrompts
 		switch {
@@ -322,6 +324,8 @@ func (c *cli) printPlan(p *setupPlan) {
 			}
 			c.println("  Antigravity      " + verb + " the hooks in " + tildePath(p.agyHooksPath, home) + " (sessions, guards, usage; " + prompts + ")")
 		}
+	} else if p.agyHooksSkip != "" && p.agyHooksSkip != "--no-hooks" {
+		c.println("  Antigravity      skipped: " + p.agyHooksSkip)
 	}
 	if !p.runner {
 		c.println("  runner           skipped: " + p.runnerSkip)

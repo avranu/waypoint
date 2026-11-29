@@ -606,3 +606,23 @@ func TestAgentCLISummary(t *testing.T) {
 		t.Errorf("nothing found =\n%s", got)
 	}
 }
+
+func TestSetupGoesOnPastABadAntigravityHooksFile(t *testing.T) {
+	s := newSetupEnv(t)
+	antigravityInstalled = func() bool { return true }
+	agy := filepath.Join(s.home, ".gemini", "config", "hooks.json")
+	if err := os.MkdirAll(filepath.Dir(agy), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(agy, []byte("{not json"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s.answers = "\n"
+	out := s.wp("setup")
+	if !strings.Contains(out, "Antigravity      skipped:") || !strings.Contains(out, "install the hooks in ~/.claude/settings.json") || !strings.Contains(out, "Done.") {
+		t.Errorf("setup output:\n%s", out)
+	}
+	if got, _ := os.ReadFile(agy); string(got) != "{not json" {
+		t.Errorf("agy's file changed: %s", got)
+	}
+}

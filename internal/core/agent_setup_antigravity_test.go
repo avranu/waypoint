@@ -97,3 +97,10 @@ func TestAntigravityPromptHooksListed(t *testing.T) {
 		t.Errorf("hooks = %v", got)
 	}
 }
+
+func TestAntigravityHooksBesideAScalar(t *testing.T) {
+	raw := `{"version":1,"hooks":{"SessionStart":[{"type":"command","command":"wp hook antigravity-event"}]}}`
+	if got := settingsHooks(".gemini/config/hooks.json", raw); len(got) != 1 || got[0].Name != "SessionStart · wp hook antigravity-event" {
+		t.Fatalf("settingsHooks = %+v", got)
+	}
+}

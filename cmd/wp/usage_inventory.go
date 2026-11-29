@@ -257,7 +257,7 @@ func collectHooks(b *inventoryBuilder, settings map[string]any, scope string) {
 				if cmd == "" {
 					continue
 				}
-				b.add("hook", event+": "+hookName(cmd), scope, "")
+				b.add("hook", hookItem(event, cmd), scope, "")
 			}
 		}
 	}
@@ -294,11 +294,11 @@ func collectAntigravityInventory(b *inventoryBuilder, cfgDir string) {
 					if inner, ok := im["hooks"].([]any); ok {
 						for _, h := range inner {
 							if cmd, _ := asMap(h)["command"].(string); cmd != "" {
-								b.add("hook", ev+": "+hookName(cmd), "antigravity", "")
+								b.add("hook", hookItem(ev, cmd), "antigravity", "")
 							}
 						}
 					} else if cmd, _ := im["command"].(string); cmd != "" {
-						b.add("hook", ev+": "+hookName(cmd), "antigravity", "")
+						b.add("hook", hookItem(ev, cmd), "antigravity", "")
 					}
 				}
 			}
@@ -344,6 +344,16 @@ func plainPath(w string) (string, bool) {
 	}
 	w = strings.ReplaceAll(w, "\\", "/")
 	return w, plainPathRE.MatchString(w)
+}
+
+// hookItem names a hook in the inventory: its event and program, or a
+// placeholder when the program isn't a plain path that can be shown.
+func hookItem(event, cmd string) string {
+	name := hookName(cmd)
+	if name == "" {
+		name = "(command not shown)"
+	}
+	return event + ": " + name
 }
 
 // hookName is the program of a hook command, and the script it runs. Only

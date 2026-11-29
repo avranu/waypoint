@@ -582,3 +582,12 @@ func TestAntigravityMovedTranscriptCountsOnlyNewSteps(t *testing.T) {
 		t.Errorf("moved file counted %d messages, %d input; want 1 new step and step 9's 5 more: %+v", n, in, next.Chunk.Messages)
 	}
 }
+
+func TestHookItemOfUnshownCommand(t *testing.T) {
+	if got := hookItem("Stop", "TOKEN=$(echo secret) wp hook"); got != "Stop: (command not shown)" {
+		t.Errorf("hookItem = %q", got)
+	}
+	if got := hookItem("Stop", "/usr/local/bin/wp hook antigravity-event"); got != "Stop: wp" {
+		t.Errorf("hookItem = %q", got)
+	}
+}
