@@ -90,3 +90,26 @@ func TestFactsFilesChangedCountShellWrites(t *testing.T) {
 			c.ShellEdits, c.Edits, c.FilesChanged, c.ShellFilesUnnamed)
 	}
 }
+
+// A path holding a newline is not stored as two files: the write names no
+// file it can store, so the count is a floor (audit 2324.2).
+func TestFactsShellFileWithANewline(t *testing.T) {
+	e := transcriptEnv(t)
+	jo := e.user("jo", false)
+	e.putFile(jo, "s1", "main", 0, fPrompt("a", 1, "human")+
+		fCwd(fAssistant("m1", 2, 10,
+			fTool("b1", "Bash", fm{"command": "printf x > \"/r/a\nb.go\""}),
+			fTool("b2", "Bash", fm{"command": "printf x > \"/r/c\nd.go\" && echo y > /r/e.go"})), "/r")+
+		fResultText("b1", 2, false, "")+fResultText("b2", 2, false, ""))
+	e.quiet()
+	if run := e.derive(); run.Derived != 1 || run.Failed != 0 {
+		t.Fatalf("derive: %+v", run)
+	}
+	f, err := e.s.SessionFacts(e.ctx, jo, FactsQuery{Session: "s1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c := f.Changes; c.ShellEdits != 2 || c.FilesChanged != 1 || c.ShellFilesUnnamed != 1 {
+		t.Errorf("shell edits %d, files changed %d, unnamed %d: want 2, 1 (/r/e.go), 1", c.ShellEdits, c.FilesChanged, c.ShellFilesUnnamed)
+	}
+}

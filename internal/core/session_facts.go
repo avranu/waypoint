@@ -492,11 +492,19 @@ func (s *Service) factsCountsOf(ctx context.Context, query, prefix string) (map[
 }
 
 // shellFilesCol is fact_tool_calls.shell_files: the files one per line, NULL
-// for none.
+// for none. A path holding a newline (a quoted word can) would read back as
+// two, so it is left out: a write naming only such files names none, and the
+// files changed are a floor (audit 2324.2).
 func shellFilesCol(files []string) *string {
-	if len(files) == 0 {
+	kept := make([]string, 0, len(files))
+	for _, f := range files {
+		if !strings.Contains(f, "\n") {
+			kept = append(kept, f)
+		}
+	}
+	if len(kept) == 0 {
 		return nil
 	}
-	v := strings.Join(files, "\n")
+	v := strings.Join(kept, "\n")
 	return &v
 }
