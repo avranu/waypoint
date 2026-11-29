@@ -25,7 +25,7 @@ var jobTokenPermissions = []Permission{
 const JobTokenRateLimit = 600
 
 // jobAgentVendor is the vendor part of the agent identity of a CLI's jobs.
-var jobAgentVendor = map[string]string{"claude": "anthropic", "codex": "openai", "cursor": "cursor", "opencode": "opencode"}
+var jobAgentVendor = map[string]string{"claude": "anthropic", "codex": "openai", "cursor": "cursor", "opencode": "opencode", "antigravity": "google"}
 
 // jobTokenAgent says whether a job gets its own token and, if so, the agent
 // it acts as. Only jobs whose agent can run commands, and so run wp, get
@@ -56,8 +56,9 @@ func jobTokenAgent(kind string, input json.RawMessage) (string, bool) {
 
 // jobAgentID is the agent identity of a CLI running a model:
 // anthropic/claude-opus-5-5, opencode/muse-spark-1.3 (opencode's models
-// already name their provider), or the vendor and the CLI when no model is
-// named.
+// already name their provider), the maker of a model Antigravity runs
+// (anthropic/claude-sonnet-5-5-medium), or the vendor and the CLI when no
+// model is named (google/antigravity).
 func jobAgentID(cli, model string) string {
 	vendor := jobAgentVendor[cli]
 	if vendor == "" {
@@ -72,6 +73,8 @@ func jobAgentID(cli, model string) string {
 		}
 	case strings.Contains(model, "/"):
 		return excerpt(model, 100)
+	case cli == "antigravity":
+		return excerpt(antigravityModelAgent(model), 100)
 	}
 	return excerpt(vendor+"/"+model, 100)
 }

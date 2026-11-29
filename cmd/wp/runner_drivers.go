@@ -34,6 +34,8 @@ func (p *runnerProc) buildDriver(ctx context.Context, in agentJob, path, work st
 		return p.opencodeDriver(ctx, in, prompt, path, work), nil
 	case "cursor":
 		return cursorDriver(in, prompt, work)
+	case "antigravity":
+		return antigravityDriver(in, prompt, work)
 	}
 	return nil, fmt.Errorf("unknown CLI %q", in.CLI)
 }
@@ -744,6 +746,156 @@ func lockCursorTools(work string) error {
 		return err
 	}
 	return f.Close()
+}
+
+type antigravityStreamEvent struct {
+	Event          string `json:"event"`
+	ConversationID string `json:"conversation_id"`
+	StepUpdate     *struct {
+		ConversationID string `json:"conversation_id"`
+		StepIndex      int    `json:"step_index"`
+		State          string `json:"state"`
+		StepType       string `json:"step_type"`
+		TextDelta      string `json:"text_delta"`
+		ToolName       string `json:"tool_name"`
+		Error          string `json:"error"`
+	} `json:"step_update"`
+	Result *antigravityResult `json:"result"`
+}
+
+type antigravityResult struct {
+	ConversationID   string          `json:"conversation_id"`
+	Status           string          `json:"status"`
+	Response         string          `json:"response"`
+	Error            string          `json:"error"`
+	StructuredOutput json.RawMessage `json:"structured_output"`
+	Usage            struct {
+		Input     int64 `json:"input_tokens"`
+		Output    int64 `json:"output_tokens"`
+		Thinking  int64 `json:"thinking_tokens"`
+		CacheRead int64 `json:"cache_read_tokens"`
+		Total     int64 `json:"total_tokens"`
+	} `json:"usage"`
+}
+
+// agyReadGuard says why wp's guard hook might not be in agy's hooks.json as
+// this wp installs it: a read job's only stop on writes and commands (tests
+// swap it).
+var agyReadGuard = func() error {
+	path, err := antigravityHooksPath()
+	if err != nil {
+		return err
+	}
+	res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+	switch {
+	case err != nil:
+		return err
+	case res.changed:
+		return errors.New("wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
+	}
+	return nil
+}
+
+// antigravityDriver runs agy in print mode. The prompt goes in on stdin, as
+// one stream-json user message, not as --print's argument: a process's
+// arguments are readable by every user of the machine, and a job's prompt
+// carries issue and pull-request text.
+func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
+	msg, err := json.Marshal(map[string]any{"event": "user", "message": map[string]string{"role": "user", "content": prompt}})
+	if err != nil {
+		return nil, err
+	}
+	args := []string{"--output-format", "stream-json", "--input-format", "stream-json"}
+	if in.Model != "" {
+		args = append(args, "--model", in.Model)
+	}
+	if in.Effort != "" {
+		args = append(args, "--effort", in.Effort)
+	}
+	if in.JSONSchema != "" {
+		f := filepath.Join(work, "..", filepath.Base(work)+".schema.json")
+		if err := os.WriteFile(f, []byte(in.JSONSchema), 0o600); err != nil {
+			return nil, err
+		}
+		args = append(args, "--json-schema", f)
+	}
+	env := map[string]string{runnerJobEnv: "1"}
+	switch in.perm() {
+	case "read":
+		// Plan mode only asks the model to plan, and the sandbox only
+		// boxes commands in: the user's allow rules still let it write.
+		// wp's guard hook refuses every tool but reading for the job.
+		if err := agyReadGuard(); err != nil {
+			return nil, fmt.Errorf("antigravity can't run a read-only job here: %w", err)
+		}
+		args = append(args, "--mode", "plan", "--sandbox")
+		env[runnerReadOnlyEnv] = "1"
+	case "edit_run":
+		args = append(args, "--mode", "auto")
+	default:
+		args = append(args, "--mode", "accept-edits")
+	}
+
+	var res *antigravityResult
+	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: env}
+	d.line = func(line []byte, out *logSink) {
+		var ev antigravityStreamEvent
+		if json.Unmarshal(line, &ev) != nil {
+			fmt.Fprintf(out, "%s\n", line)
+			return
+		}
+		if ev.ConversationID != "" {
+			d.sessionID = ev.ConversationID
+		}
+		switch ev.Event {
+		case "step_update":
+			u := ev.StepUpdate
+			if u == nil {
+				return
+			}
+			if u.ConversationID != "" {
+				d.sessionID = u.ConversationID
+			}
+			if u.TextDelta != "" {
+				fmt.Fprintf(out, "%s", u.TextDelta)
+			}
+			if u.ToolName != "" && u.State == "ACTIVE" {
+				fmt.Fprintf(out, "→ %s\n", u.ToolName)
+				d.calls.begin(strconv.Itoa(u.StepIndex), u.ToolName)
+			} else if u.ToolName != "" && u.State == "DONE" {
+				d.calls.end(strconv.Itoa(u.StepIndex))
+			}
+			if u.Error != "" {
+				fmt.Fprintf(out, "error: %s\n", u.Error)
+			}
+		case "result":
+			if ev.Result != nil {
+				res = ev.Result
+				if res.ConversationID != "" {
+					d.sessionID = res.ConversationID
+				}
+			}
+		}
+	}
+	d.finish = func([]byte) (string, json.RawMessage, tokenUse, error) {
+		if res == nil {
+			return "", nil, tokenUse{}, errors.New("antigravity ended without an answer")
+		}
+		u := res.Usage
+		t := tokenUse{Input: u.Input, Output: agyOutputTokens(u.Input, u.CacheRead, u.Output, u.Thinking, u.Total), CacheRead: u.CacheRead}
+		if res.Error != "" || (res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS")) {
+			return res.Response, nil, t, fmt.Errorf("antigravity reported an error: %s", excerpt(orStr(res.Error, orStr(res.Response, res.Status)), 300))
+		}
+		structured := res.StructuredOutput
+		if string(structured) == "null" {
+			structured = nil
+		}
+		if structured == nil && in.JSONSchema != "" {
+			structured = jsonAnswer(res.Response)
+		}
+		return res.Response, structured, t, nil
+	}
+	return d, nil
 }
 
 var _ = exec.LookPath

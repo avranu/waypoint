@@ -190,16 +190,28 @@ func buildSnapshot(in hookEventInput, g gitFacts) *hookSnapshot {
 	b := &snapshotBuilder{in: in, git: g, deadline: start.Add(snapshotBudget), src: map[string]string{}, miss: map[string]string{}, inv: map[string]any{}}
 	b.cfgDir, b.cfgWhy = userConfigDir()
 	hookSrc := "hook:" + in.HookEventName
-	b.sn.Harness, b.src["harness"] = sp("claude"), "constant: the hook is installed for Claude Code"
-	b.findClaude()
-	b.fromEnvironment()
-	b.fromPayload(hookSrc)
-	b.fromArgv()
-	b.fromGit()
-	b.settings()
-	b.instructionFiles()
-	b.memory()
-	b.skills()
+	if in.Harness != "" && in.Harness != "claude" {
+		b.sn.Harness, b.src["harness"] = sp(in.Harness), "constant: the hook is installed for "+in.Harness
+	} else {
+		b.sn.Harness, b.src["harness"] = sp("claude"), "constant: the hook is installed for Claude Code"
+	}
+	if *b.sn.Harness == "claude" {
+		b.findClaude()
+		b.fromEnvironment()
+		b.fromPayload(hookSrc)
+		b.fromArgv()
+		b.fromGit()
+		b.settings()
+		b.instructionFiles()
+		b.memory()
+		b.skills()
+	} else {
+		// The other collectors read Claude Code's process and files.
+		b.sn.WPVersion, b.src["wp_version"] = sp(version), "wp:build"
+		b.fromPayload(hookSrc)
+		b.fromGit()
+		b.missing("inventory", "settings, instruction files, memory and skills are read for Claude Code only")
+	}
 	if b.expired() {
 		b.missing("budget", "the hook's "+snapshotBudget.String()+" budget ran out; later parts were skipped")
 	}
