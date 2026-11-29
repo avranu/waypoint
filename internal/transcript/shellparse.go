@@ -580,10 +580,10 @@ func ansiEscape(e string) (string, int) {
 	switch c := e[0]; {
 	case c >= '0' && c <= '7':
 		v, n := digits(0, 3, 8)
-		return string([]byte{byte(v)}), n
+		return string([]byte{byte(v & 0xff)}), n // bash keeps \NNN's low byte
 	case c == 'x':
 		if v, n := digits(1, 2, 16); n > 0 {
-			return string([]byte{byte(v)}), 1 + n
+			return string([]byte{byte(v & 0xff)}), 1 + n
 		}
 	case c == 'u' || c == 'U':
 		most := 4
@@ -615,7 +615,7 @@ func ansiEscape(e string) (string, int) {
 func bashUTF8(v int) string {
 	switch {
 	case v < 0x80:
-		return string([]byte{byte(v)})
+		return string([]byte{byte(v & 0x7f)})
 	case v > 0x7fffffff:
 		return ""
 	}
@@ -635,7 +635,7 @@ func bashUTF8(v int) string {
 		b[i] = 0x80 | byte(v&0x3f)
 		v >>= 6
 	}
-	b[0] = lead | byte(v)
+	b[0] = lead | byte(v&0x7f) // what is left of v fits under lead's bits
 	return string(b)
 }
 
