@@ -754,7 +754,7 @@ func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since tim
 							}
 							latest[id] = usage{
 								Input:     agy.InputTokens,
-								Output:    agy.OutputTokens + agy.ThinkingTokens,
+								Output:    agy.out(),
 								CacheRead: agy.CacheReadTokens,
 							}
 						}

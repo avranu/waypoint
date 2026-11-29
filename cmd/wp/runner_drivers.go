@@ -774,6 +774,7 @@ type antigravityResult struct {
 		Output    int64 `json:"output_tokens"`
 		Thinking  int64 `json:"thinking_tokens"`
 		CacheRead int64 `json:"cache_read_tokens"`
+		Total     int64 `json:"total_tokens"`
 	} `json:"usage"`
 }
 
@@ -854,7 +855,8 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		if res == nil {
 			return "", nil, tokenUse{}, errors.New("antigravity ended without an answer")
 		}
-		t := tokenUse{Input: res.Usage.Input, Output: res.Usage.Output + res.Usage.Thinking, CacheRead: res.Usage.CacheRead}
+		u := res.Usage
+		t := tokenUse{Input: u.Input, Output: agyOutputTokens(u.Input, u.CacheRead, u.Output, u.Thinking, u.Total), CacheRead: u.CacheRead}
 		if res.Error != "" || (res.Status != "" && !strings.EqualFold(res.Status, "SUCCESS")) {
 			return res.Response, nil, t, fmt.Errorf("antigravity reported an error: %s", excerpt(orStr(res.Error, orStr(res.Response, res.Status)), 300))
 		}

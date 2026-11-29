@@ -327,3 +327,23 @@ func TestAntigravityRewrittenStepCountsNewToolCalls(t *testing.T) {
 		t.Errorf("a step from older state counted %d calls again", legacy.Stats.Calls)
 	}
 }
+
+func TestAgyOutputTokensByTotal(t *testing.T) {
+	for _, c := range []struct {
+		in, cr, out, th, total, want int64
+	}{
+		{10418, 0, 589, 551, 11007, 589},   // the total has thinking inside output
+		{9418, 1000, 589, 551, 11007, 589}, // the same, cache reads in the total
+		{9867, 0, 589, 551, 11007, 1140},   // the total counts thinking apart
+		{1000, 500, 20, 30, 0, 50},         // no total: apart, as Gemini reports it
+		{1000, 0, 20, 0, 1020, 20},
+	} {
+		if got := agyOutputTokens(c.in, c.cr, c.out, c.th, c.total); got != c.want {
+			t.Errorf("%+v: %d", c, got)
+		}
+	}
+	line := agyTranscriptLine{InputTokens: 10418, OutputTokens: 589, ThinkingTokens: 551, TotalTokens: 11007}
+	if line.out() != 589 {
+		t.Errorf("transcript line out = %d", line.out())
+	}
+}

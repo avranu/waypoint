@@ -28,11 +28,29 @@ type agyTranscriptLine struct {
 	CacheReadTokens int64  `json:"cache_read_tokens"`
 	OutputTokens    int64  `json:"output_tokens"`
 	ThinkingTokens  int64  `json:"thinking_tokens"`
+	TotalTokens     int64  `json:"total_tokens"`
 	ToolCalls       []struct {
 		Name string         `json:"name"`
 		Args map[string]any `json:"args"`
 	} `json:"tool_calls"`
 	Error string `json:"error"`
+}
+
+// agyOutputTokens is a step's output, thinking included. Gemini's API counts
+// thoughts apart from the answer, and agy's output_tokens may or may not have
+// them in: when agy gives a total, the sum that makes it says which; without
+// one, thinking is taken to be apart, as Gemini reports it.
+func agyOutputTokens(in, cacheRead, out, thinking, total int64) int64 {
+	if thinking > 0 && total > 0 && total != in+out+thinking && total != in+cacheRead+out+thinking &&
+		(total == in+out || total == in+cacheRead+out) {
+		return out
+	}
+	return out + thinking
+}
+
+// out is the line's output, thinking included.
+func (l agyTranscriptLine) out() int64 {
+	return agyOutputTokens(l.InputTokens, l.CacheReadTokens, l.OutputTokens, l.ThinkingTokens, l.TotalTokens)
 }
 
 // agyConvMeta holds metadata from Antigravity's conversation_summaries.db for
@@ -316,7 +334,7 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 			u := usageSeenMsg{
 				ID:  id,
 				In:  l.InputTokens,
-				Out: l.OutputTokens + l.ThinkingTokens,
+				Out: l.out(),
 				CR:  l.CacheReadTokens,
 			}
 			cur := p.msgs[id]

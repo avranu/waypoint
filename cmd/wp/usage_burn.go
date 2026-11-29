@@ -312,7 +312,7 @@ func (t *burnTree) add(fileID string, a *burnAgent, line []byte, prices []burnPr
 		return
 	}
 	model := cleanModel(agy.Model)
-	outTok := agy.OutputTokens + agy.ThinkingTokens
+	outTok := agy.out()
 	if model == "" || strings.HasPrefix(model, "<") || agy.InputTokens+outTok+agy.CacheReadTokens == 0 {
 		return
 	}
