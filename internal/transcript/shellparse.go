@@ -463,6 +463,59 @@ func (p *shellParser) dquote(b *strings.Builder, cur *ShellCmd) {
 			p.i += 3
 			cur.Subs = append(cur.Subs, p.list('}'))
 			b.WriteString(ShellSubPlaceholder)
+		case c == '$' && p.peek(1) == '{':
+			b.WriteString("${")
+			p.i += 2
+			p.braced(b, cur)
+		default:
+			b.WriteByte(c)
+			p.i++
+		}
+	}
+}
+
+// braced reads the rest of a ${…} inside "...", to its closing brace (p.i is
+// past the ${). A " in it opens a quote of its own, as bash reads
+// "${X:-"a b"}": the string does not end there. A ' in it is a character.
+func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
+	depth := 1
+	for p.i < len(p.s) {
+		c := p.s[p.i]
+		switch {
+		case c == '}':
+			b.WriteByte(c)
+			p.i++
+			if depth--; depth == 0 {
+				return
+			}
+		case c == '"':
+			p.i++
+			p.dquote(b, cur)
+		case c == '\\' && p.i+1 < len(p.s):
+			n := p.s[p.i+1]
+			if n == '"' || n == '\\' || n == '$' || n == '`' || n == '}' {
+				b.WriteByte(n)
+			} else if n != '\n' {
+				b.WriteByte(c)
+				b.WriteByte(n)
+			}
+			p.i += 2
+		case c == '$' && p.peek(1) == '(':
+			p.i += 2
+			cur.Subs = append(cur.Subs, p.list(')'))
+			b.WriteString(ShellSubPlaceholder)
+		case c == '`' && p.end != '`':
+			p.i++
+			cur.Subs = append(cur.Subs, p.list('`'))
+			b.WriteString(ShellSubPlaceholder)
+		case c == '$' && p.peek(1) == '{' && isFunsub(p.peek(2)):
+			p.i += 3
+			cur.Subs = append(cur.Subs, p.list('}'))
+			b.WriteString(ShellSubPlaceholder)
+		case c == '$' && p.peek(1) == '{':
+			depth++
+			b.WriteString("${")
+			p.i += 2
 		default:
 			b.WriteByte(c)
 			p.i++

@@ -69,3 +69,23 @@ func TestAnsiQuoteMatchesBash(t *testing.T) {
 		}
 	}
 }
+
+// A " inside a ${…} inside "..." opens a quote of its own, as bash reads it,
+// so the string goes on past it to the closing " (c7403).
+func TestParseShellQuoteInBracedExpansion(t *testing.T) {
+	for in, want := range map[string]string{
+		`rm -rf "${X:-"/"}" c`:        `${X:-/}`,
+		`echo "${X:-"a b"}" c`:        `${X:-a b}`,
+		`echo "${X:-\}}" c`:           `${X:-}}`,
+		`echo "${X:-${Y:-"q r"}}" c`:  `${X:-${Y:-q r}}`,
+		`echo "${X:-'a b'}" c`:        `${X:-'a b'}`,
+		`echo "${X:+"a\"b"}" c`:       `${X:+a"b}`,
+		`echo "x${X:-"$(id)"}y" c`:    `x${X:-` + ShellSubPlaceholder + `}y`,
+		`echo "${X}" "${Y:-"a;b"}" c`: `${Y:-a;b}`,
+	} {
+		cmds := ParseShell(in)
+		if len(cmds) != 1 || len(cmds[0].Words) < 3 || cmds[0].Words[len(cmds[0].Words)-2] != want || cmds[0].Words[len(cmds[0].Words)-1] != "c" {
+			t.Errorf("%s: got %+v, want the word %q before c", in, cmds, want)
+		}
+	}
+}
