@@ -1362,6 +1362,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 	switch {
 	case queueable(pr, rd.Reasons):
 		if why := s.lineLeft(ctx, pr); why != "" {
+			if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") {
+				return
+			}
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
 		}

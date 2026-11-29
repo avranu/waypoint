@@ -408,6 +408,9 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	if rest {
 		r.RestedAt = s.now()
 		r.RestUntil = r.RestedAt.Add(restLength(b))
+		if until, ok := waitingUntil(r.Waiting, r.RestedAt); ok && until.After(r.RestUntil) {
+			r.RestUntil = until
+		}
 	}
 	raw, _ := json.Marshal(b.Rounds)
 	rounds := string(raw)
@@ -588,14 +591,59 @@ func (s *Service) parkAnswer(ctx context.Context, b *Babysit, r *BabysitRound) s
 	return strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{answer, note}, func(x string) bool { return strings.TrimSpace(x) == "" }), "\n\n"))
 }
 
+// waitingUntilMax caps how far ahead a timestamp in an assessor's Waiting
+// line may push a rest, so a typo or far-future date cannot park a pull
+// request indefinitely (dep-age's 7-day gate fits with room to spare).
+const waitingUntilMax = 14 * 24 * time.Hour
+
+// waitingUTCRE matches UTC timestamps in the form dep-age and Waypoint print:
+// "2026-12-01 14:30 UTC" (or RFC3339 "2026-12-01T14:30:00Z").
+var waitingUTCRE = lazyre.New(`\b(\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}(?::\d{2})?(?:\s*UTC|Z))\b`)
+
+// waitingUntil returns the latest future UTC timestamp named in waiting within
+// waitingUntilMax of now. A rest over a dated gate (such as dep-age's
+// "old enough from 2026-12-01 14:30 UTC") sleeps until that gate opens instead
+// of waking every few hours to re-run lint and burn assessor rounds.
+func waitingUntil(waiting string, now time.Time) (time.Time, bool) {
+	if waiting == "" {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	capAt := now.Add(waitingUntilMax)
+	for _, m := range waitingUTCRE.FindAllStringSubmatch(waiting, -1) {
+		raw := strings.Join(strings.Fields(m[1]), " ")
+		var t time.Time
+		var err error
+		for _, layout := range []string{"2006-01-02 15:04 UTC", "2006-01-02 15:04:05 UTC", "2006-01-02T15:04Z", time.RFC3339} {
+			if t, err = time.Parse(layout, raw); err == nil {
+				break
+			}
+		}
+		if err != nil || !t.After(now) || t.After(capAt) {
+			continue
+		}
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	if latest.IsZero() {
+		return time.Time{}, false
+	}
+	return latest.UTC(), true
+}
+
 // restChange says what changed outside a resting pull request that makes
 // trying again worth it before its time ("" when nothing has): a check the
 // assessor's round left failing, waiting for something outside the pull
 // request, has since passed on another head of the repository. It is
 // evidence only for the first rest over those checks: when the same rest
-// follows, it was wrong once already.
+// follows, it was wrong once already. A rest waiting on an explicit future
+// UTC timestamp (such as dep-age) does not wake early when other PRs pass.
 func (s *Service) restChange(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
 	if n, _ := sameRests(b); r.Waiting == "" || n > 0 {
+		return ""
+	}
+	if _, dated := waitingUntil(r.Waiting, r.RestedAt); dated {
 		return ""
 	}
 	for _, name := range r.ParkedChecks {
