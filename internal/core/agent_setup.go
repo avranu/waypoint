@@ -414,7 +414,8 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 			for k, val := range t {
 				_, isMap := val.(map[string]any)
 				switch {
-				case under == "hooksRoot" && isMap:
+				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
+					// A hook group; an env or headers object beside them is masked.
 					t[k] = walk(val, "hooks")
 				case k == "env" || under == "env" || k == "headers":
 					if m, ok := val.(map[string]any); ok {
@@ -432,7 +433,9 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 					t[k] = redactSetupURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
-				case under != "hooks" && secretKeyRE.MatchString(k):
+				// Under hooks, event names ("SessionStart") hold lists of
+				// handlers; anything else with a secret's name is masked.
+				case (under != "hooks" || !isArr(val)) && secretKeyRE.MatchString(k):
 					if !isMap {
 						t[k] = redacted
 						continue

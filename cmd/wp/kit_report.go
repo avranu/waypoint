@@ -333,7 +333,8 @@ func redactJSONRoot(raw, startUnder string) string {
 			for k, val := range t {
 				m, isMap := val.(map[string]any)
 				switch {
-				case under == "hooksRoot" && isMap:
+				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
+					// A hook group; an env or headers object beside them is masked.
 					t[k] = walk(val, "hooks")
 				case k == "env" || k == "headers" || under == "env":
 					if isMap {
@@ -351,7 +352,9 @@ func redactJSONRoot(raw, startUnder string) string {
 					t[k] = redactURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
-				case under != "hooks" && secretKeyCLI.MatchString(k):
+				// Under hooks, event names ("SessionStart") hold lists of
+				// handlers; anything else with a secret's name is masked.
+				case (under != "hooks" || !isArr(val)) && secretKeyCLI.MatchString(k):
 					if isMap {
 						t[k] = walk(val, "env")
 					} else {

@@ -167,6 +167,16 @@ func TestRedactAntigravityHooks(t *testing.T) {
 	if !strings.Contains(got, "wp hook antigravity-event") || !strings.Contains(got, "./check") {
 		t.Fatalf("destroyed SessionStart or auth-gate hooks:\n%s", got)
 	}
+	// Objects beside the hook groups, and secret-named values inside one.
+	got = redactAntigravityHooks(`{"env":{"API_KEY":"sk-env"},"headers":{"X-Token":"sk-head"},"credentials":{"API_KEY":"sk-cred"},"session-tracker":{"api_key":"sk-grp","SessionStart":[{"type":"command","command":"./track"}]}}`)
+	for _, leak := range []string{"sk-env", "sk-head", "sk-cred", "sk-grp"} {
+		if strings.Contains(got, leak) {
+			t.Errorf("leaked %s:\n%s", leak, got)
+		}
+	}
+	if !strings.Contains(got, "./track") {
+		t.Errorf("a group named like a secret lost its hooks:\n%s", got)
+	}
 }
 
 func TestRedactJSON(t *testing.T) {

@@ -49,6 +49,15 @@ func TestAgentSetupAntigravityFiles(t *testing.T) {
 	if !strings.Contains(red, "wp hook antigravity-event") || !strings.Contains(red, "check-auth") {
 		t.Errorf("redactAntigravityHooks wiped SessionStart or auth-gate:\n%s", red)
 	}
+	beside, ok := redactAntigravityHooks(`{"env":{"API_KEY":"sk-env"},"headers":{"X-Token":"sk-head"},"credentials":{"API_KEY":"sk-cred"},"session-tracker":{"api_key":"sk-grp","SessionStart":[{"type":"command","command":"./track"}]}}`)
+	for _, leak := range []string{"sk-env", "sk-head", "sk-cred", "sk-grp"} {
+		if !ok || strings.Contains(beside, leak) {
+			t.Errorf("redactAntigravityHooks leaked %s:\n%s", leak, beside)
+		}
+	}
+	if !strings.Contains(beside, "./track") {
+		t.Errorf("a group named like a secret lost its hooks:\n%s", beside)
+	}
 	comps := settingsHooks(".agents/hooks.json", red)
 	if len(comps) != 3 {
 		t.Fatalf("settingsHooks(antigravity) = %+v", comps)
