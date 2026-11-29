@@ -186,8 +186,8 @@ func TestQuotaGuardWindowBeforeLaterReset(t *testing.T) {
 	reset := time.UnixMilli(g.reset)
 	start := reset.Add(-quotaWeek)
 	want := 100 * float64(g.from.Add(24*time.Hour).Sub(start)) / float64(quotaWeek)
-	if c.WeekEven != nil && math.Abs(*c.WeekEven-want) > 0.1 {
-		t.Errorf("window even %v, want %.1f", *c.WeekEven, want)
+	if c.WeekEven == nil || math.Abs(*c.WeekEven-want) > 0.1 {
+		t.Errorf("window even %v, want %.1f", valueOf(c.WeekEven), want)
 	}
 	for i, h := range c.Hours {
 		if h.Phase == GuardPhaseOver {
