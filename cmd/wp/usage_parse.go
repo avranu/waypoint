@@ -188,6 +188,12 @@ type usageSeenMsg struct {
 	Calls *int `json:"c,omitempty"`
 }
 
+// hasTokens says the message's tokens were counted: an Antigravity step kept
+// only for its tool calls has none.
+func (m usageSeenMsg) hasTokens() bool {
+	return m.In != 0 || m.Out != 0 || m.CW5 != 0 || m.CW1 != 0 || m.CR != 0
+}
+
 type usageToolKey struct {
 	Kind   string `json:"k"`
 	Tool   string `json:"t,omitempty"`
@@ -505,6 +511,7 @@ type usageParser struct {
 	calls        map[string]*usageOpenCall
 	done         map[string]bool
 	agyCalls     map[string]int // by Antigravity step: tool calls counted
+	agyCallOrder []string       // agyCalls' steps, as first read
 	tools        map[toolAccKey]*usageToolRow
 	refs         []usageRefusalRow
 	risky        []usageRiskyRow
@@ -1016,6 +1023,8 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 	for _, id := range p.order {
 		m := p.msgs[id]
 		prev, seen := counted[id]
+		// A step kept only for its tool calls had no tokens counted.
+		seen = seen && prev.hasTokens()
 		d := usageSeenMsg{In: max(m.u.In-prev.In, 0), Out: max(m.u.Out-prev.Out, 0), CW5: max(m.u.CW5-prev.CW5, 0), CW1: max(m.u.CW1-prev.CW1, 0), CR: max(m.u.CR-prev.CR, 0)}
 		if seen {
 			m.u.In, m.u.Out, m.u.CW5, m.u.CW1, m.u.CR = max(m.u.In, prev.In), max(m.u.Out, prev.Out), max(m.u.CW5, prev.CW5), max(m.u.CW1, prev.CW1), max(m.u.CR, prev.CR)
@@ -1056,8 +1065,18 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 	})
 	var merged []usageSeenMsg
 	for _, m := range st.Last {
-		if _, inRun := p.msgs[m.ID]; !inRun {
+		_, inRun := p.msgs[m.ID]
+		_, callsInRun := p.agyCalls[m.ID]
+		if !inRun && !callsInRun {
 			merged = append(merged, m)
+		}
+	}
+	// An agy step with tool calls but no tokens yet is kept for its calls,
+	// so a rewrite of it in a later read counts only the calls it adds.
+	for _, id := range p.agyCallOrder {
+		if _, inRun := p.msgs[id]; !inRun && p.agyCalls[id] > 0 {
+			n := p.agyCalls[id]
+			merged = append(merged, usageSeenMsg{ID: id, Calls: &n})
 		}
 	}
 	for _, id := range p.order {

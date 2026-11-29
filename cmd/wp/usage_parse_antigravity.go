@@ -364,6 +364,9 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 			}
 		}
 		n := max(counted, len(l.ToolCalls))
+		if _, ok := p.agyCalls[id]; !ok {
+			p.agyCallOrder = append(p.agyCallOrder, id)
+		}
 		p.agyCalls[id] = n
 		if cur := p.msgs[id]; cur != nil {
 			cur.u.Calls = &n

@@ -347,3 +347,41 @@ func TestAgyOutputTokensByTotal(t *testing.T) {
 		t.Errorf("transcript line out = %d", line.out())
 	}
 }
+
+func TestAntigravityTokenlessStepCallsCountOnce(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	f := usageFile{Path: path, Session: "c1", Harness: "antigravity", Kind: "main", Main: true}
+	head := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-28T03:00:00Z","content":"` + strings.Repeat("x", 300) + `"}` + "\n"
+	one := `{"name":"view_file","args":{"AbsolutePath":"\"/w/a.go\""}}`
+	two := one + `,{"name":"run_command","args":{"CommandLine":"\"go test ./...\""}}`
+	// Mid-step: calls listed, no model or tokens yet.
+	bare := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:00Z","tool_calls":[` + one + `]}` + "\n"
+	done := `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:01Z","model":"gemini-4-neon-high","input_tokens":10,"output_tokens":5,"tool_calls":[` + two + `]}` + "\n"
+	read := func(content string, st usageFileState) *usageParsed {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(head+content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := readUsageFile(f, st, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	first := read(bare, usageFileState{})
+	if first.Stats.Calls != 1 {
+		t.Fatalf("first read counted %d calls", first.Stats.Calls)
+	}
+	next := read(bare+done, first.State)
+	if next.Stats.Calls != 1 {
+		t.Errorf("the step's later line counted %d calls, want only the new one", next.Stats.Calls)
+	}
+	var in, n int64
+	for _, m := range next.Chunk.Messages {
+		in += m.Input
+		n += m.N
+	}
+	if in != 10 || n != 1 {
+		t.Errorf("the step's tokens: input %d in %d messages, want 10 in 1", in, n)
+	}
+}
