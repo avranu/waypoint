@@ -133,6 +133,14 @@ func TestHeadOfSubcommandFlags(t *testing.T) {
 		{[]string{"python3", "-Wignore", "-m", "pytest"}, "python -m pytest"},
 		{[]string{"python3", "-c", "-m", "x"}, "python"},
 		{[]string{"python3", "build.py", "-m", "x"}, "python"},
+		// Attached and clustered options, as python reads them (c7371).
+		{[]string{"python3", "-mpytest", "-q"}, "python -m pytest"},
+		{[]string{"python3", "-Im", "pytest"}, "python -m pytest"},
+		{[]string{"python3", "-B", "-m", "pytest"}, "python -m pytest"},
+		{[]string{"python3", "-m"}, "python"},
+		{[]string{"python3", "-Bc", "import x", "-m", "y"}, "python"},
+		{[]string{"python3", "-cimport x", "-m", "y"}, "python"},
+		{[]string{"python3", "--", "-m", "y"}, "python"},
 	} {
 		if got := HeadOf(c.words); got != c.want {
 			t.Errorf("HeadOf(%v) = %q, want %q", c.words, got, c.want)
@@ -177,5 +185,61 @@ func TestParseShellInputOnly(t *testing.T) {
 	if len(cmds) != 2 || len(cmds[0].Subs) != 1 || len(cmds[0].Subs[0]) != 1 || !reflect.DeepEqual(cmds[0].Subs[0][0].Ins, []string{"/r/a.go"}) ||
 		!reflect.DeepEqual(cmds[1].Ins, []string{"/r/b.go"}) {
 		t.Fatalf("got %+v", cmds)
+	}
+}
+
+// The script finders read an interpreter's options as it does: a short
+// option's value attached or in the next word, letters clustered (c7371).
+func TestInterpreterOptionsAttachedAndClustered(t *testing.T) {
+	for _, c := range []struct {
+		words  []string
+		inline string
+		file   string
+	}{
+		{[]string{"python3", "-cprint(1)"}, "print(1)", ""},
+		{[]string{"python3", "-Bc", "print(1)"}, "print(1)", ""},
+		{[]string{"python3", "-uc", "open('a','w')"}, "open('a','w')", ""},
+		{[]string{"python3", "-Wignore", "-c", "x"}, "x", ""},
+		{[]string{"python3", "-W", "ignore", "edit.py"}, "", "edit.py"},
+		{[]string{"python3", "-X", "utf8", "edit.py"}, "", "edit.py"},
+		{[]string{"python3", "-Xutf8", "edit.py"}, "", "edit.py"},
+		{[]string{"python3", "-mpytest", "edit.py"}, "", ""},
+		{[]string{"python3", "-Im", "json.tool", "edit.py"}, "", ""},
+		{[]string{"python3", "-B", "edit.py", "-c", "x"}, "", "edit.py"},
+		{[]string{"node", "-pe", "1"}, "1", ""},
+		{[]string{"node", "--eval=fs.writeFileSync('a','')"}, "fs.writeFileSync('a','')", ""},
+		{[]string{"node", "--eval", "x"}, "x", ""},
+		{[]string{"node", "--require=tsx", "edit.js"}, "", "edit.js"},
+		{[]string{"node", "--require", "tsx", "edit.js"}, "", "edit.js"},
+		{[]string{"ruby", "-rjson", "-e", "x"}, "x", ""},
+		{[]string{"ruby", "-ne", "x"}, "x", ""},
+		{[]string{"bun", "run", "edit.ts"}, "", "edit.ts"},
+	} {
+		if got := InlineScript(c.words, ""); got != c.inline {
+			t.Errorf("InlineScript(%q) = %q, want %q", c.words, got, c.inline)
+		}
+		if got := ScriptFile(c.words); got != c.file {
+			t.Errorf("ScriptFile(%q) = %q, want %q", c.words, got, c.file)
+		}
+	}
+	for _, c := range []struct {
+		words []string
+		want  string
+	}{
+		{[]string{"python3", "-"}, "e.py"},
+		{[]string{"python3", "-B", "-"}, "e.py"},
+		{[]string{"python3", "-Wignore"}, "e.py"},
+		{[]string{"python3", "-W", "ignore"}, "e.py"},
+		{[]string{"python3", "-cx"}, ""},
+		{[]string{"python3", "-Bc", "x"}, ""},
+		{[]string{"python3", "-mpytest"}, ""},
+		{[]string{"python3", "data.py"}, ""},
+	} {
+		if got := StdinScript(c.words, []string{"e.py"}); got != c.want {
+			t.Errorf("StdinScript(%q) = %q, want %q", c.words, got, c.want)
+		}
+	}
+	if wrote, known := (&ShellSession{}).Edit(`python3 -c"open('/r/a.go','w').write('x')"`, "/r"); !wrote || !known {
+		t.Errorf("python3 -c\"…\" writes /r/a.go: %v %v", wrote, known)
 	}
 }

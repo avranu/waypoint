@@ -558,29 +558,88 @@ func InlineScript(words []string, heredoc string) string {
 	// Options come first and end at the first word that is not one (a script
 	// file, a module): what follows is that program's own (python3 build.py
 	// -e X), as ran() reads it.
-	for j := i + 1; j < len(words); j++ {
-		w := words[j]
-		switch {
-		case w == "-c" || w == "-e":
-			if j+1 < len(words) {
-				return words[j+1]
-			}
+	for j := i + 1; j < len(words); {
+		kind, code, next := interpreterOpt(words, j)
+		switch kind {
+		case optCode:
+			return code
+		case optModule, optStdin, optEnd:
 			return ""
-		case w == "-m" || w == "-" || w == "--":
-			return ""
-		case interpreterValueFlags[w]:
-			j++
-		case strings.HasPrefix(w, "-") || w == "run":
-		default:
-			if traceScriptFileRE.MatchString(w) {
-				return ""
-			}
-			// Not a script file: taken as the value of an option this
-			// reading does not know (node --max-old-space-size 100 -e X), so
-			// a -e after it is not passed over.
+		case optOther:
+			j = next
+			continue
 		}
+		if traceScriptFileRE.MatchString(words[j]) {
+			return ""
+		}
+		// Not a script file (bun run, deno run): taken as the value of an
+		// option this reading does not know (node --max-old-space-size 100
+		// -e X), so a -e after it is not passed over.
+		j++
 	}
 	return ""
+}
+
+// The kinds of word interpreterOpt reads.
+const (
+	optNone   = iota // no option: a script file, a subcommand (bun run)
+	optCode          // the code to run: -c, -e, --eval
+	optModule        // the module to run: -m
+	optStdin         // -: the script is on the input
+	optEnd           // --: the options end
+	optOther         // any other option, with its value if it takes one
+)
+
+// interpreterOpt reads the interpreter option at words[j] as python, ruby
+// and node read theirs: short options cluster (python -Bc CODE, -Im pytest,
+// node -pe CODE), and the one of them that takes a value takes the rest of
+// the word or else the next word (-cCODE, -mpytest, -Wignore, -X dev). It
+// says what the word is, the code or module it names, and the word after it
+// and its value. HeadOf, InlineScript, ScriptFile and StdinScript all read
+// options here, so they agree on where they end.
+func interpreterOpt(words []string, j int) (kind int, val string, next int) {
+	w := words[j]
+	value := func(attached string) (string, int) {
+		if attached != "" || j+1 >= len(words) {
+			return attached, j + 1
+		}
+		return words[j+1], j + 2
+	}
+	switch {
+	case w == "-":
+		return optStdin, "", j + 1
+	case w == "--":
+		return optEnd, "", j + 1
+	case strings.HasPrefix(w, "--"):
+		name, v, attached := strings.Cut(w, "=")
+		switch {
+		case name == "--eval" && attached:
+			return optCode, v, j + 1
+		case name == "--eval":
+			v, next = value("")
+			return optCode, v, next
+		case !attached && interpreterValueFlags[name]:
+			_, next = value("")
+			return optOther, "", next
+		}
+		return optOther, "", j + 1
+	case strings.HasPrefix(w, "-"):
+		for k := 1; k < len(w); k++ {
+			switch l := w[k]; {
+			case l == 'c' || l == 'e':
+				v, next := value(w[k+1:])
+				return optCode, v, next
+			case l == 'm':
+				v, next := value(w[k+1:])
+				return optModule, v, next
+			case interpreterValueFlags["-"+string(l)]:
+				_, next = value(w[k+1:])
+				return optOther, "", next
+			}
+		}
+		return optOther, "", j + 1
+	}
+	return optNone, "", j
 }
 
 // interpreterValueFlags are interpreter options whose next word is a value,
@@ -626,23 +685,23 @@ func ScriptFile(words []string) string {
 	if i < 0 {
 		return ""
 	}
-	for j := i + 1; j < len(words); j++ {
-		w := words[j]
-		switch {
-		case w == "-c" || w == "-e" || w == "-m" || w == "-":
+	for j := i + 1; j < len(words); {
+		kind, _, next := interpreterOpt(words, j)
+		switch kind {
+		case optCode, optModule, optStdin:
 			return ""
-		case interpreterValueFlags[w]:
-			j++ // python3 -X utf8 edit.py: the option's value, not the script
-		case strings.HasPrefix(w, "-") || w == "run":
-		default:
-			if traceScriptFileRE.MatchString(w) {
-				return w
-			}
-			if strings.HasPrefix(words[j-1], "-") {
-				continue // taken as the value of an option not listed (node --title build edit.js)
-			}
+		case optEnd, optOther:
+			j = next // python3 -X utf8 edit.py: the option's value, not the script
+			continue
+		}
+		w := words[j]
+		if traceScriptFileRE.MatchString(w) {
+			return w
+		}
+		if w != "run" && !strings.HasPrefix(words[j-1], "-") {
 			return ""
 		}
+		j++ // taken as the value of an option not listed (node --title build edit.js)
 	}
 	return ""
 }
@@ -656,19 +715,17 @@ func StdinScript(words, ins []string) string {
 	if i < 0 || len(ins) == 0 {
 		return ""
 	}
-	for j := i + 1; j < len(words); j++ {
-		w := words[j]
-		switch {
-		case w == "-":
+	for j := i + 1; j < len(words); {
+		kind, _, next := interpreterOpt(words, j)
+		switch kind {
+		case optStdin:
 			return ins[len(ins)-1]
-		case w == "-c" || w == "-e" || w == "-m":
+		case optCode, optModule:
 			return ""
-		case interpreterValueFlags[w]:
-			j++
-		case strings.HasPrefix(w, "-"):
-		default:
+		case optNone:
 			return "" // a file or a subcommand of its own: the input is its data
 		}
+		j = next
 	}
 	return ins[len(ins)-1]
 }

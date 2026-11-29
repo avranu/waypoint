@@ -151,18 +151,22 @@ func HeadOf(words []string) string {
 	flags, ok := SubcommandTools[strings.TrimSuffix(name, ".exe")]
 	if !ok {
 		if strings.HasPrefix(name, "python") {
-			for i := 1; i+1 < len(words); i++ {
-				switch w := words[i]; {
-				case w == "-m":
-					if subcmdRE.MatchString(words[i+1]) {
-						return "python -m " + words[i+1]
+			// The options as python reads them (interpreterOpt): -m pytest,
+			// -mpytest, -Im pytest, -W ignore -m pytest. A command, stdin or a
+			// script runs no module.
+			for i := 1; i < len(words); {
+				kind, mod, next := interpreterOpt(words, i)
+				switch kind {
+				case optModule:
+					if subcmdRE.MatchString(mod) {
+						return "python -m " + mod
 					}
 					return "python"
-				case interpreterValueFlags[w]:
-					i++ // python -W ignore -m pytest: the option's value
-				case w == "-c" || w == "-" || !strings.HasPrefix(w, "-"):
-					return "python" // a command, stdin or a script: no module
+				case optOther:
+					i = next
+					continue
 				}
+				return "python"
 			}
 			return "python"
 		}
