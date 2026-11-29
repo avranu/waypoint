@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"strconv"
 	"strings"
 )
 
@@ -347,7 +348,8 @@ func ExtractPatchPaths(patch string) []string {
 		"*** Delete File:",
 		"*** Move to:",
 	}
-	for _, line := range strings.Split(patch, "\n") {
+	lines := strings.Split(patch, "\n")
+	for i, line := range lines {
 		trimmed := strings.TrimSpace(line)
 		matched := false
 		for _, pref := range prefixes {
@@ -360,18 +362,36 @@ func ExtractPatchPaths(patch string) []string {
 		if matched {
 			continue
 		}
-		// Fallback for unified diffs inside apply_patch or patch payloads.
-		if rest, ok := strings.CutPrefix(trimmed, "+++ "); ok {
-			rest = strings.SplitN(rest, "\t", 2)[0]
-			rest = strings.TrimPrefix(rest, "b/")
-			add(rest)
-		} else if rest, ok := strings.CutPrefix(trimmed, "--- "); ok {
-			rest = strings.SplitN(rest, "\t", 2)[0]
-			rest = strings.TrimPrefix(rest, "a/")
-			add(rest)
+		// Fallback for unified diffs inside apply_patch or patch payloads: a
+		// header is a "--- " line directly followed by a "+++ " line, so a hunk
+		// line that merely starts with "-- " or "++ " is not read as a path.
+		if i+1 >= len(lines) {
+			continue
+		}
+		oldPath, ok1 := strings.CutPrefix(strings.TrimRight(line, "\r"), "--- ")
+		newPath, ok2 := strings.CutPrefix(strings.TrimRight(lines[i+1], "\r"), "+++ ")
+		if ok1 && ok2 {
+			add(unifiedDiffPath(oldPath, "a/"))
+			add(unifiedDiffPath(newPath, "b/"))
 		}
 	}
 	return out
+}
+
+// unifiedDiffPath is the path in a unified-diff header after "--- " or
+// "+++ ": the timestamp dropped, a quoted name unquoted, then the side
+// prefix removed.
+func unifiedDiffPath(rest, side string) string {
+	rest = strings.SplitN(rest, "\t", 2)[0]
+	rest = strings.TrimSpace(rest)
+	if strings.HasPrefix(rest, `"`) {
+		if u, err := strconv.Unquote(rest); err == nil {
+			rest = u
+		} else {
+			rest = strings.Trim(rest, `"`)
+		}
+	}
+	return strings.TrimPrefix(rest, side)
 }
 
 func appendUniquePaths(dst []string, more ...string) []string {

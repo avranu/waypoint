@@ -485,3 +485,25 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestExtractPatchPathsUnifiedHeaders(t *testing.T) {
+	patch := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Update File: db/schema.sql",
+		"@@",
+		"--- old comment",
+		"-- kept",
+		"+++ new heading",
+		"*** End Patch",
+		"--- \"a/reports/q 1.txt\"",
+		"+++ \"b/reports/q 1.txt\"",
+		"@@ -1 +1 @@",
+		"--- /dev/null\t2026-01-01",
+		"+++ b/new.go\t2026-01-01",
+	}, "\n")
+	got := ExtractPatchPaths(patch)
+	want := []string{"db/schema.sql", "reports/q 1.txt", "new.go"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("paths = %q, want %q", got, want)
+	}
+}
