@@ -327,3 +327,90 @@ func TestOldParkKeepsItsAnswer(t *testing.T) {
 		t.Errorf("its request = %s", got.State)
 	}
 }
+
+func TestWaitingUntilParsesFutureUTC(t *testing.T) {
+	now := time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)
+	cases := []struct {
+		name    string
+		waiting string
+		want    time.Time
+		ok      bool
+	}{
+		{
+			name:    "dep-age with past and future dates picks latest future",
+			waiting: "`ci / lint` passes once `prosemirror-view` 1.44.0 is 7 days old, at 2026-12-01 14:30 UTC (Tiptap 3.35.0 at 2026-11-27 11:17 UTC); rerun lint then.",
+			want:    time.Date(2026, 12, 1, 14, 30, 0, 0, time.UTC),
+			ok:      true,
+		},
+		{
+			name:    "RFC3339 future timestamp",
+			waiting: "gate opens at 2026-12-02T08:15:00Z",
+			want:    time.Date(2026, 12, 2, 8, 15, 0, 0, time.UTC),
+			ok:      true,
+		},
+		{
+			name:    "only past timestamp ignored",
+			waiting: "expired at 2026-11-28 10:00 UTC",
+			ok:      false,
+		},
+		{
+			name:    "beyond max cap ignored",
+			waiting: "wait until 2027-01-15 00:00 UTC",
+			ok:      false,
+		},
+		{
+			name:    "no timestamp",
+			waiting: "the CI image has to be rebuilt",
+			ok:      false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := waitingUntil(tc.waiting, now)
+			if ok != tc.ok || !got.Equal(tc.want) {
+				t.Errorf("waitingUntil(%q) = (%v, %v), want (%v, %v)", tc.waiting, got, ok, tc.want, tc.ok)
+			}
+		})
+	}
+}
+
+// A rest whose Waiting line names a future UTC timestamp (such as dep-age's
+// "old enough from 2026-12-01 14:30 UTC") sleeps until that timestamp and does
+// not wake early just because another PR passed the check.
+func TestRestRespectsDatedWaitAndDoesNotWakeEarly(t *testing.T) {
+	be := newBabysitEnv(t)
+	b := toAssessorOnFailingCheck(t, be)
+	target := be.clockNow().UTC().Truncate(time.Minute).Add(72 * time.Hour)
+	waitMsg := "ci / test passes once dep@1.0 is 7 days old, at " + target.Format("2006-01-02 15:04 UTC")
+	be.finishWith(b.JobID, false, "The dependency is too new.\n\n**Wait:** "+waitMsg)
+
+	r := lastRound(be.babysit())
+	if !resting(r) || !r.RestUntil.Equal(target) {
+		t.Fatalf("RestUntil = %v, want %v (round: %+v)", r.RestUntil, target, r)
+	}
+
+	// Another head passing ci / test must not end a dated wait early.
+	be.setClock(be.clockNow().Add(10 * time.Minute))
+	pr := be.pr(7)
+	id, err := be.s.trackHead(be.ctx, pr.ForgeID, pr.Repo, "otherhead999")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO ci_checks(head_id, name, state, updated_at) VALUES (?, 'ci / test', ?, ?)`, id, CheckSuccess, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	retried := len(be.retries())
+	be.runnerOnline()
+	be.step()
+	if r = lastRound(be.babysit()); len(be.retries()) != retried || !r.RerunAt.IsZero() {
+		t.Fatalf("dated wait woke early on another head passing: retries %v %+v", be.retries(), r)
+	}
+
+	// Once the timestamp passes, the check is re-run.
+	be.setClock(target.Add(time.Minute))
+	be.runnerOnline()
+	be.step()
+	if r = lastRound(be.babysit()); len(be.retries()) != retried+1 || r.RerunAt.IsZero() {
+		t.Fatalf("dated wait did not re-run after target time: retries %v %+v", be.retries(), r)
+	}
+}
