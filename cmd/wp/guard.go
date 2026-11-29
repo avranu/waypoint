@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/sandbox"
 )
 
@@ -137,9 +138,11 @@ func (c *cli) contained() bool {
 // guardCheck judges one tool call; nil lets it through.
 func (c *cli) guardCheck(in hookEventInput) *guardHit {
 	var ti struct {
-		Command      string `json:"command"`
-		FilePath     string `json:"file_path"`
-		NotebookPath string `json:"notebook_path"`
+		Command      string   `json:"command"`
+		Cwd          string   `json:"cwd"`
+		FilePath     string   `json:"file_path"`
+		FilePaths    []string `json:"file_paths"`
+		NotebookPath string   `json:"notebook_path"`
 	}
 	if len(in.ToolInput) > 0 && json.Unmarshal(in.ToolInput, &ti) != nil {
 		return nil
@@ -161,16 +164,38 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 		if ti.Command == "" {
 			return nil
 		}
+		if ti.Cwd != "" {
+			if resolved := g.site.resolve(g.site.cwd, ti.Cwd); resolved != "" {
+				g.dir = resolved
+			}
+		}
 		return g.bashHit(ti.Command)
 	case "Write", "Edit", "MultiEdit", "NotebookEdit":
+		var paths []string
 		raw := ti.FilePath
 		if in.ToolName == "NotebookEdit" {
 			raw = ti.NotebookPath
 		}
-		if raw == "" {
+		if raw != "" {
+			paths = append(paths, raw)
+		}
+		for _, p := range ti.FilePaths {
+			if p != "" && p != raw {
+				paths = append(paths, p)
+			}
+		}
+		if len(paths) == 0 {
+			if in.Harness != "" && in.Harness != "claude" {
+				return hit(ruleGuard, "an edit or write whose file path the guard can't read", in.ToolName)
+			}
 			return nil
 		}
-		return g.pathHit(raw)
+		for _, p := range paths {
+			if h := g.pathHit(p); h != nil {
+				return h
+			}
+		}
+		return nil
 	}
 	return nil
 }
@@ -188,7 +213,7 @@ func (g *guard) pathHit(raw string) *guardHit {
 func (g *guard) fileHit(p string) *guardHit {
 	switch {
 	case loosensGuard(p):
-		return hit(ruleGuard, "changing Claude Code's settings, hooks or skills", p)
+		return hit(ruleGuard, "changing agent settings, hooks or skills", p)
 	case isWaypointState(p):
 		return hit(ruleGuard, stateWhy, p)
 	case isHostPath(p):
@@ -201,18 +226,11 @@ func (g *guard) fileHit(p string) *guardHit {
 	return nil
 }
 
-// hookClaudeGuard handles one PreToolUse event; never fails. First the
-// nudge refusals (hookRefusal, WP-1411), in every session whatever the guard
-// mode: they live here because this hook's timeout is 10 s and the nudge's
-// is 2 s, and Claude Code lets the call through when a hook is cancelled.
-// Then, silent unless the session is unattended (and the mode isn't off), the
-// guard's own refusals.
-func hookClaudeGuard(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if err := decodeGuardInput(stdin, &in); err != nil {
-		c.refuseUnreadable(stdout, err)
-		return
-	}
+// evalHookGuard evaluates one PreToolUse event against nudge refusals and the
+// unattended-session guard, returning a canonical harness.Reply and an optional
+// postWrite callback for logging/counters (so stdout is written before any
+// state lock wait; refuse.go).
+func evalHookGuard(c *cli, in hookEventInput) (harness.Reply, func()) {
 	mode := guardMode()
 	if kind, text := c.hookRefusalFor(in); kind != "" {
 		var h *guardHit
@@ -223,27 +241,78 @@ func hookClaudeGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 		if h != nil {
 			problems = append(problems, h.message())
 		}
-		_, _ = stdout.Write(gateOutput("deny", problems))
-		if h != nil {
-			c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout))
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: strings.Join(problems, " ")}, func() {
+			if h != nil {
+				c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout))
+			}
+			c.countNudge(kind, hookCountWait(hookGuardTimeout))
 		}
-		c.countNudge(kind, hookCountWait(hookGuardTimeout))
-		return
 	}
 	if mode == "off" || !c.guardActive(in.SessionID) {
 		c.claimWait(in)
-		return
+		return harness.Reply{}, nil
 	}
 	h := c.guardCheck(in)
 	if h == nil {
 		c.claimWait(in)
-		return
+		return harness.Reply{}, nil
 	}
-	_, _ = stdout.Write(guardOutput(mode, h))
 	if mode != "deny" {
 		c.claimWait(in)
 	}
-	c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout))
+	post := func() { c.logGuard(in, mode, h, hookCountWait(hookGuardTimeout)) }
+	if mode == "deny" {
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: h.message()}, post
+	}
+	return harness.Reply{Event: harness.EventPreToolUse, Context: h.message()}, post
+}
+
+// evalGuardUnreadable returns a refusal Reply and postWrite callback when a
+// PreToolUse payload could not be decoded and an unattended session is active.
+func (c *cli) evalGuardUnreadable(why error) (harness.Reply, func()) {
+	mode := guardMode()
+	if mode == "off" {
+		return harness.Reply{}, nil
+	}
+	active := c.guardActive("")
+	for id := range c.state.Unattended {
+		active = active || c.state.autopilotDriven(id)
+	}
+	if !active {
+		return harness.Reply{}, nil
+	}
+	h := hit(ruleGuard, "a call the guard can't read ("+why.Error()+")", "")
+	post := func() {
+		c.logGuard(hookEventInput{}, mode, h, hookCountWait(hookGuardTimeout))
+		c.countNudge("guard_unreadable", hookCountWait(hookGuardTimeout))
+	}
+	if mode == "deny" {
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: h.message()}, post
+	}
+	return harness.Reply{Event: harness.EventPreToolUse, Context: h.message()}, post
+}
+
+// hookClaudeGuard handles one PreToolUse event; never fails. First the
+// nudge refusals (hookRefusal, WP-1411), in every session whatever the guard
+// mode: they live here because this hook's timeout is 10 s and the nudge's
+// is 2 s, and Claude Code lets the call through when a hook is cancelled.
+// Then, silent unless the session is unattended (and the mode isn't off), the
+// guard's own refusals.
+func hookClaudeGuard(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if err := decodeGuardInput(stdin, &in); err != nil {
+		rep, post := c.evalGuardUnreadable(err)
+		writeClaudeReply(stdout, rep)
+		if post != nil {
+			post()
+		}
+		return
+	}
+	rep, post := evalHookGuard(c, in)
+	writeClaudeReply(stdout, rep)
+	if post != nil {
+		post()
+	}
 }
 
 // guardInputMax is the most of a call the guard reads: a Write of a whole
@@ -266,28 +335,6 @@ func decodeGuardInput(stdin io.Reader, in *hookEventInput) error {
 		return fmt.Errorf("it isn't JSON: %w", err)
 	}
 	return nil
-}
-
-// refuseUnreadable answers a call the guard couldn't read. Which session it
-// is can't be known, so the guard counts as active when the environment says
-// so or any session autopilot drives is marked here; a person's own session
-// is let through, as the guard is silent there.
-func (c *cli) refuseUnreadable(stdout io.Writer, why error) {
-	mode := guardMode()
-	if mode == "off" {
-		return
-	}
-	active := c.guardActive("")
-	for id := range c.state.Unattended {
-		active = active || c.state.autopilotDriven(id)
-	}
-	if !active {
-		return
-	}
-	h := hit(ruleGuard, "a call the guard can't read ("+why.Error()+")", "")
-	_, _ = stdout.Write(guardOutput(mode, h))
-	c.logGuard(hookEventInput{}, mode, h, hookCountWait(hookGuardTimeout))
-	c.countNudge("guard_unreadable", hookCountWait(hookGuardTimeout))
 }
 
 const (

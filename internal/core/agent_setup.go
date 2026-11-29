@@ -45,32 +45,39 @@ func agentFileKind(p string) string {
 		}
 	}
 	switch base := path.Base(p); {
-	case base == "CLAUDE.md" || base == "AGENTS.md":
+	case base == "CLAUDE.md" || base == "AGENTS.md" || base == "GEMINI.md":
 		return fileInstructions
 	case p == ".mcp.json":
 		return fileMCP
-	case p == ".claude/settings.json":
+	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
 		return fileSettings
 	case strings.HasPrefix(p, ".claude/agents/") && strings.HasSuffix(p, ".md"):
 		return fileAgent
 	case strings.HasPrefix(p, ".claude/commands/") && strings.HasSuffix(p, ".md"):
 		return fileCommand
-	case strings.HasPrefix(p, ".claude/skills/") && base == "SKILL.md" && len(segs) == 4:
+	case (strings.HasPrefix(p, ".claude/skills/") || strings.HasPrefix(p, ".agents/skills/")) && base == "SKILL.md" && len(segs) == 4:
 		return fileSkill
-	case strings.HasPrefix(p, ".claude/hooks/") && len(segs) == 3:
+	case strings.HasPrefix(p, ".agents/rules/") && strings.HasSuffix(p, ".md"):
+		return fileInstructions
+	case (strings.HasPrefix(p, ".claude/hooks/") || strings.HasPrefix(p, ".agents/hooks/")) && len(segs) == 3:
 		return fileHookScript
 	}
 	return ""
 }
 
 // machineFileKind says what kind of agent file a path in a machine's home
-// folder is (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, …); "" when it isn't one.
+// folder is (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/config/hooks.json, …); "" when it isn't one.
 func machineFileKind(p string) string {
 	switch p {
-	case ".claude/CLAUDE.md", ".codex/AGENTS.md":
+	case ".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md":
 		return fileInstructions
 	case ".claude.json":
 		return fileMCP
+	case ".gemini/config/hooks.json", ".gemini/settings.json", ".codex/hooks.json":
+		return fileSettings
+	}
+	if strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3 {
+		return fileHookScript
 	}
 	return agentFileKind(p)
 }
@@ -152,41 +159,94 @@ func sortComponents(cs []AgentComponent) {
 	})
 }
 
-// settingsHooks lists a settings.json's hooks, one per event, matcher and
-// command: "PreToolUse Bash · wp hook claude".
+// settingsHooks lists a settings.json or hooks.json's hooks, one per event,
+// matcher and command: "PreToolUse Bash · wp hook claude". Supports both
+// {"hooks": {"Event": [...]}} (Claude Code, Gemini CLI, Codex) and
+// Antigravity's named-group hooks.json format ({"name": {"PreToolUse": [...]}}).
 func settingsHooks(raw string) []AgentComponent {
+	type hookEntry struct {
+		Type    string `json:"type"`
+		Command string `json:"command"`
+		Prompt  string `json:"prompt"`
+	}
+	type hookGroup struct {
+		Matcher string      `json:"matcher"`
+		Hooks   []hookEntry `json:"hooks"`
+	}
 	var sf struct {
-		Hooks map[string][]struct {
-			Matcher string `json:"matcher"`
-			Hooks   []struct {
-				Type    string `json:"type"`
-				Command string `json:"command"`
-				Prompt  string `json:"prompt"`
-			} `json:"hooks"`
-		} `json:"hooks"`
+		Hooks map[string][]hookGroup `json:"hooks"`
 	}
 	out := []AgentComponent{}
 	if raw == "" || json.Unmarshal([]byte(raw), &sf) != nil {
 		return out
 	}
 	seen := map[string]bool{}
+	add := func(ev, matcher string, h hookEntry) {
+		what := hookCommandName(h.Command)
+		if h.Type == "prompt" || (h.Command == "" && h.Prompt != "") {
+			what = "prompt"
+		}
+		name := ev
+		if matcher != "" && matcher != "*" {
+			name += " " + matcher
+		}
+		name += " · " + what
+		if seen[name] {
+			return
+		}
+		seen[name] = true
+		out = append(out, AgentComponent{Kind: "hook", Name: name, Detail: excerpt(cmp(h.Command, h.Prompt), 300)})
+	}
 	for ev, groups := range sf.Hooks {
 		for _, g := range groups {
 			for _, h := range g.Hooks {
-				what := hookCommandName(h.Command)
-				if h.Type == "prompt" || (h.Command == "" && h.Prompt != "") {
-					what = "prompt"
+				add(ev, g.Matcher, h)
+			}
+		}
+	}
+	if len(out) > 0 {
+		return out
+	}
+	// Antigravity hooks.json: top-level keys are hook names mapping to
+	// event arrays (flat for SessionStart/PreInvocation/Stop, grouped for
+	// PreToolUse/PostToolUse).
+	var top map[string]map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &top) != nil {
+		return out
+	}
+	for _, spec := range top {
+		if enabledRaw, ok := spec["enabled"]; ok {
+			var enabled bool
+			if json.Unmarshal(enabledRaw, &enabled) == nil && !enabled {
+				continue
+			}
+		}
+		for ev, evRaw := range spec {
+			if ev == "enabled" {
+				continue
+			}
+			var groups []hookGroup
+			if json.Unmarshal(evRaw, &groups) == nil {
+				matchedGroup := false
+				for _, g := range groups {
+					if len(g.Hooks) > 0 {
+						matchedGroup = true
+						for _, h := range g.Hooks {
+							add(ev, g.Matcher, h)
+						}
+					}
 				}
-				name := ev
-				if g.Matcher != "" && g.Matcher != "*" {
-					name += " " + g.Matcher
-				}
-				name += " · " + what
-				if seen[name] {
+				if matchedGroup {
 					continue
 				}
-				seen[name] = true
-				out = append(out, AgentComponent{Kind: "hook", Name: name, Detail: excerpt(cmp(h.Command, h.Prompt), 300)})
+			}
+			var flat []hookEntry
+			if json.Unmarshal(evRaw, &flat) == nil {
+				for _, h := range flat {
+					if h.Command != "" || h.Prompt != "" {
+						add(ev, "", h)
+					}
+				}
 			}
 		}
 	}
@@ -350,9 +410,7 @@ func redactSettings(raw string) (string, bool) {
 					t[k] = redacted
 				case k == "command" && isStr(val):
 					t[k] = redactCommand(val.(string))
-				case k == "command" && isStr(val):
-					t[k] = redactCommand(val.(string))
-				case k == "url" && isStr(val):
+				case isSetupURLKey(k) && isStr(val):
 					t[k] = redactSetupURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
@@ -469,6 +527,13 @@ func redactSetupURL(s string) string {
 
 func isStr(v any) bool { _, ok := v.(string); return ok }
 func isArr(v any) bool { _, ok := v.([]any); return ok }
+func isSetupURLKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "url", "httpurl", "serverurl", "sseurl", "endpoint":
+		return true
+	}
+	return false
+}
 
 // mcpOnly keeps the MCP servers of a ~/.claude.json, by name only: the
 // rest of it is Claude Code's own state, and servers carry keys.

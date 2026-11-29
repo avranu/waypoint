@@ -13,6 +13,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 var followupCmd = &command{
@@ -133,26 +135,9 @@ func (c *cli) thisSession() string {
 // non-Claude coding agent shells that don't run Claude Code's SessionStart
 // hook (WP-2021).
 func harnessSessionID(getenv func(string) string, cwd string) (id, cliName string) {
-	cliName = detectHarness(getenv)
-	if cliName == "" || cliName == "claude" {
-		return "", ""
-	}
-	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
-		if raw := strings.TrimSpace(getenv(k)); raw != "" {
-			var clean strings.Builder
-			for _, r := range raw {
-				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-					clean.WriteRune(r)
-				}
-			}
-			if s := clean.String(); s != "" {
-				out := cliName + "-" + s
-				if len(out) > 96 {
-					out = out[:96]
-				}
-				return out, cliName
-			}
-		}
+	id, cliName = harness.DetectEnvSessionID(getenv)
+	if id != "" || cliName == "" {
+		return id, cliName
 	}
 	if cwd == "" {
 		return "", ""

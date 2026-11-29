@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -194,12 +195,52 @@ func (c *cli) machineReport() machineReport {
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
+		add(".codex/hooks.json", filepath.Join(home, ".codex", "hooks.json"))
+		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
+		add(".gemini/config/hooks.json", filepath.Join(home, ".gemini", "config", "hooks.json"))
+		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
 	}
 	r.Checks = append(r.Checks, hooksCheck())
+	for _, a := range harness.NonClaude() {
+		if !harnessInstalledFn(a) {
+			continue
+		}
+		r.Checks = append(r.Checks, harnessHooksCheck(a, home))
+	}
 	if k, ok := c.kitMarketplaceCheck(); ok {
 		r.Checks = append(r.Checks, k)
 	}
 	return r
+}
+
+func harnessHooksCheck(a harness.Adapter, home string) machineCheck {
+	ch := machineCheck{Key: "hooks_" + a.Name(), Label: "wp " + a.Label() + " hooks installed"}
+	path := a.ConfigPath(home, os.Getenv)
+	if path == "" {
+		ch.State, ch.Note = "warn", "could not find config path"
+		return ch
+	}
+	res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
+	switch {
+	case err != nil:
+		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
+	case !res.Changed:
+		ch.State = "ok"
+		if a.Caps().RequiresHookTrust {
+			ch.Note = "confirm hooks are approved in " + a.Label() + " (/hooks)"
+		}
+	case res.Present:
+		ch.State, ch.Note = "warn", "an older set: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
+	default:
+		ch.State, ch.Note = "warn", "not installed: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
+	}
+	return ch
 }
 
 // hooksCheck: are wp's Claude Code hooks installed here, and current?
@@ -286,7 +327,7 @@ func redactJSON(raw string) string {
 					t[k] = "•••"
 				case k == "command" && isStr(val):
 					t[k] = redactCommand(val.(string))
-				case k == "url" && isStr(val):
+				case isURLKey(k) && isStr(val):
 					t[k] = redactURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
@@ -402,6 +443,13 @@ func redactURL(s string) string {
 
 func isStr(v any) bool { _, ok := v.(string); return ok }
 func isArr(v any) bool { _, ok := v.([]any); return ok }
+func isURLKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "url", "httpurl", "serverurl", "sseurl", "endpoint":
+		return true
+	}
+	return false
+}
 
 // mcpNamesOnly keeps ~/.claude.json's MCP server names: the rest is Claude
 // Code's own state, and servers carry keys.

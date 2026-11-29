@@ -1,0 +1,610 @@
+// Package harness defines the abstraction layer between coding-agent harnesses
+// (Claude Code, Antigravity, Gemini CLI, Codex, OpenCode, Cursor) and
+// Waypoint's hook, setup, and guard logic.
+//
+// Each harness differs in how it detects itself, names tools, formats hook
+// payloads/responses, and stores hook configuration on disk. Policy code in
+// cmd/wp and internal/core operates on canonical Event, Reply, and tool names;
+// each harness adapter translates at the boundary.
+package harness
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+)
+
+// Canonical Waypoint hook event names (matching internal/core.HookEvent.Event).
+const (
+	EventSessionStart       = "SessionStart"
+	EventUserPromptSubmit   = "UserPromptSubmit"
+	EventPreInvocation      = "PreInvocation"
+	EventPreToolUse         = "PreToolUse"
+	EventPostToolUse        = "PostToolUse"
+	EventStop               = "Stop"
+	EventSessionEnd         = "SessionEnd"
+	EventNotification       = "Notification"
+	EventPermissionDenied   = "PermissionDenied"
+	EventSubagentStart      = "SubagentStart"
+	EventSubagentStop       = "SubagentStop"
+	EventPostCompact        = "PostCompact"
+	EventConfigChange       = "ConfigChange"
+	EventInstructionsLoaded = "InstructionsLoaded"
+	EventPostModelSwitch    = "PostModelSwitch"
+)
+
+// Canonical tool names used by Waypoint's guard, nudge, gate, and event rules.
+const (
+	ToolBash            = "Bash"
+	ToolRead            = "Read"
+	ToolEdit            = "Edit"
+	ToolWrite           = "Write"
+	ToolMultiEdit       = "MultiEdit"
+	ToolNotebookEdit    = "NotebookEdit"
+	ToolAgent           = "Agent"
+	ToolTask            = "Task"
+	ToolAskUserQuestion = "AskUserQuestion"
+	ToolMonitor         = "Monitor"
+)
+
+// HookKind names the logical Waypoint hook handler invoked by `wp hook run`.
+const (
+	KindEvent         = "event"
+	KindPreInvocation = "pre-invocation"
+	KindPreTool       = "pre-tool"
+	KindPostTool      = "post-tool"
+	KindStop          = "stop"
+	KindSessionEnd    = "session-end"
+)
+
+// Capabilities describes what a harness's hook runtime natively supports so
+// Waypoint's dispatcher adapts cleanly without harness-name conditionals.
+type Capabilities struct {
+	// Hooks reports whether Waypoint can install lifecycle hooks for this harness.
+	Hooks bool
+	// AsyncHooks reports whether the harness natively runs hooks with async: true.
+	// When false, background work (usage sync, pause pull) is detached by wp.
+	AsyncHooks bool
+	// PreToolContext reports whether PreToolUse stdout can inject advisory
+	// context for the model without overriding permission decisions.
+	PreToolContext bool
+	// PostToolContext reports whether PostToolUse stdout can inject context
+	// for the model directly.
+	PostToolContext bool
+	// DeferredContextHook reports whether the harness has a PreInvocation hook
+	// that flushes deferred advisory notes before the next model call.
+	DeferredContextHook bool
+	// StatusLine reports whether the harness has a statusLine command hook.
+	StatusLine bool
+	// SlashCommandFiles reports whether custom slash commands need command
+	// markdown files installed beside the settings file.
+	SlashCommandFiles bool
+	// RequiresHookTrust reports whether the harness requires explicit user
+	// approval (e.g. Codex /hooks) when hook commands are added or modified,
+	// meaning Waypoint must not silently rewrite hooks on background refresh.
+	RequiresHookTrust bool
+}
+
+// Event is a canonical hook invocation decoded from a harness's stdin JSON.
+type Event struct {
+	Harness         string // canonical harness name: claude, antigravity, gemini-cli, codex
+	Event           string // canonical event name (EventSessionStart, ...)
+	RawEvent        string // wire event name as sent by the harness
+	SessionID       string
+	TranscriptPath  string
+	Cwd             string
+	Source          string
+	Model           string
+	Prompt          string
+	SessionTitle    string
+	NotifType       string
+	Message         string
+	StopHookActive  bool
+	LastMessage     string
+	ToolName        string          // canonical tool name (ToolBash, ToolRead, ...)
+	RawToolName     string          // original harness tool name
+	ToolInput       json.RawMessage // canonicalized tool_input JSON
+	ToolUseID       string
+	ToolResponse    json.RawMessage
+	ToolError       string
+	Reason          string
+	AgentID         string
+	AgentType       string
+	AgentTranscript string
+	PermissionMode  string
+	EffortRaw       json.RawMessage
+	Trigger         string
+	FilePath        string
+	MemoryType      string
+	LoadReason      string
+	FromModel       string
+	ToModel         string
+	RequestedModel  string
+	BackgroundTasks json.RawMessage
+	SessionCrons    json.RawMessage
+
+	// Harness-specific lifecycle metadata used by the dispatcher.
+	InvocationNum   int   // Antigravity PreInvocation: step counter within turn
+	InitialNumSteps int   // Antigravity PreInvocation: step count at start of turn
+	FullyIdle       *bool // Antigravity Stop: false while background tasks run
+}
+
+// EffortLevel extracts effort.level from EffortRaw when present.
+func (e Event) EffortLevel() string {
+	var v struct {
+		Level string `json:"level"`
+	}
+	if json.Unmarshal(e.EffortRaw, &v) != nil {
+		return ""
+	}
+	return v.Level
+}
+
+// EffortPresent reports whether EffortRaw carries a non-null JSON value.
+func (e Event) EffortPresent() bool {
+	raw := strings.TrimSpace(string(e.EffortRaw))
+	return raw != "" && raw != "null"
+}
+
+// Reply is a canonical hook response produced by Waypoint's policy handlers
+// and encoded into the harness's wire format by an Adapter.
+type Reply struct {
+	Event         string // canonical event being answered
+	RawEvent      string // original wire event name (optional; used by Gemini CLI)
+	Decision      string // "", "allow", "deny", "continue" (for Stop: keep going)
+	Reason        string // explanation for deny/allow/continue
+	Context       string // additional context injected for the model
+	SystemMessage string // banner/note shown to the user
+	StopTurn      bool   // stop the turn before calling the model (/wp, quota guard)
+	StopReason    string // message shown to the user when StopTurn is true
+}
+
+// Empty reports whether Reply carries no directive or output.
+func (r Reply) Empty() bool {
+	return r.Decision == "" && r.Reason == "" && r.Context == "" && r.SystemMessage == "" && !r.StopTurn && r.StopReason == ""
+}
+
+// InstallOpts configures installing, updating, or uninstalling a harness's hooks.
+type InstallOpts struct {
+	Exe             string
+	NoPrompts       bool
+	Uninstall       bool
+	KeepNoPrompts   bool
+	OnlyIfInstalled bool
+	DryRun          bool
+}
+
+// InstallResult reports what a hook install/check operation did.
+type InstallResult struct {
+	Path      string
+	Changed   bool
+	Present   bool
+	NoPrompts bool
+	Backup    string
+	Notes     []string
+}
+
+// Adapter translates between one coding-agent harness's wire/config protocol
+// and Waypoint's canonical hook model.
+type Adapter interface {
+	// Name is the short CLI harness identifier (e.g. "claude", "antigravity", "gemini-cli", "codex").
+	Name() string
+	// Aliases are accepted CLI spellings for this harness (e.g. "gemini" for "gemini-cli").
+	Aliases() []string
+	// Label is the human-facing name shown in setup/doctor output.
+	Label() string
+	// AgentIdentity is the provider/harness string for X-Waypoint-Agent (e.g. "google/antigravity").
+	AgentIdentity() string
+	// Caps reports the harness's hook runtime capabilities.
+	Caps() Capabilities
+	// SchemaVersion bumps whenever this harness's installed hook definition changes.
+	SchemaVersion() int
+	// ConfigPath returns the user-level hook config file path.
+	ConfigPath(home string, getenv func(string) string) string
+	// Installed reports whether this harness appears installed on the machine.
+	Installed(home string, getenv func(string) string, lookPath func(string) (string, error)) bool
+	// Decode parses one wire hook payload from stdin into a canonical Event.
+	Decode(raw []byte) (Event, error)
+	// Encode serializes a canonical Reply into the harness's stdout JSON (nil for silence).
+	Encode(reply Reply) []byte
+	// Install adds, updates, or removes Waypoint's hooks in the config file at path.
+	Install(path string, opts InstallOpts) (InstallResult, error)
+}
+
+// EnvSpec describes a harness recognized from shell environment variables,
+// even when it does not yet have a full hook Adapter (e.g. OpenCode, Cursor).
+type EnvSpec struct {
+	Name          string
+	Label         string
+	AgentIdentity string
+	Detect        func(getenv func(string) string) bool
+}
+
+var (
+	adapters = []Adapter{
+		claudeAdapter{},
+		antigravityAdapter{},
+		geminiAdapter{},
+		codexAdapter{},
+	}
+
+	envSpecs = []EnvSpec{
+		{
+			Name:          "claude",
+			Label:         "Claude Code",
+			AgentIdentity: "anthropic/claude-code",
+			Detect:        func(g func(string) string) bool { return g("CLAUDECODE") != "" },
+		},
+		{
+			Name:          "antigravity",
+			Label:         "Antigravity",
+			AgentIdentity: "google/antigravity",
+			Detect:        func(g func(string) string) bool { return g("ANTIGRAVITY_AGENT") != "" },
+		},
+		{
+			Name:          "gemini-cli",
+			Label:         "Gemini CLI",
+			AgentIdentity: "google/gemini-cli",
+			Detect:        func(g func(string) string) bool { return g("GEMINI_CLI") != "" },
+		},
+		{
+			Name:          "opencode",
+			Label:         "opencode",
+			AgentIdentity: "opencode",
+			Detect:        func(g func(string) string) bool { return g("OPENCODE") != "" },
+		},
+		{
+			Name:          "codex",
+			Label:         "Codex",
+			AgentIdentity: "openai/codex",
+			Detect: func(g func(string) string) bool {
+				return g("CODEX_SANDBOX") != "" || g("CODEX_SANDBOX_NETWORK_DISABLED") != ""
+			},
+		},
+	}
+
+	agentByCLI = map[string]string{
+		"claude":      "anthropic/claude-code",
+		"antigravity": "google/antigravity",
+		"gemini":      "google/gemini-cli",
+		"gemini-cli":  "google/gemini-cli",
+		"codex":       "openai/codex",
+		"opencode":    "opencode",
+		"cursor":      "cursor",
+	}
+)
+
+// All returns every registered hook Adapter in display order.
+func All() []Adapter {
+	out := make([]Adapter, len(adapters))
+	copy(out, adapters)
+	return out
+}
+
+// NonClaude returns every registered hook Adapter other than Claude Code.
+func NonClaude() []Adapter {
+	var out []Adapter
+	for _, a := range adapters {
+		if a.Name() != "claude" {
+			out = append(out, a)
+		}
+	}
+	return out
+}
+
+// ByName looks up a hook Adapter by canonical name or alias (case-insensitive).
+func ByName(name string) Adapter {
+	n := strings.ToLower(strings.TrimSpace(name))
+	for _, a := range adapters {
+		if a.Name() == n {
+			return a
+		}
+		for _, al := range a.Aliases() {
+			if al == n {
+				return a
+			}
+		}
+	}
+	return nil
+}
+
+// Detect identifies the coding-agent harness running the current shell from
+// environment variables. Returns nil when not inside a recognized agent shell.
+func Detect(getenv func(string) string) *EnvSpec {
+	if getenv == nil {
+		return nil
+	}
+	for i := range envSpecs {
+		if envSpecs[i].Detect(getenv) {
+			s := envSpecs[i]
+			return &s
+		}
+	}
+	return nil
+}
+
+// DetectAgent returns the X-Waypoint-Agent identity for the current shell, or "".
+func DetectAgent(getenv func(string) string) string {
+	if s := Detect(getenv); s != nil {
+		return s.AgentIdentity
+	}
+	return ""
+}
+
+// DetectCLI returns the short harness CLI name for the current shell, or "".
+func DetectCLI(getenv func(string) string) string {
+	if s := Detect(getenv); s != nil {
+		return s.Name
+	}
+	return ""
+}
+
+// AgentForCLI maps a short harness CLI name (e.g. "claude", "antigravity",
+// "gemini-cli", "gemini", "codex", "opencode") to its agent identity string.
+func AgentForCLI(cli string) string {
+	return agentByCLI[strings.ToLower(strings.TrimSpace(cli))]
+}
+
+// DetectEnvSessionID extracts a native or wrapper session ID from environment
+// variables for non-Claude harnesses. When a harness exports its own native
+// session/conversation ID that matches what its hooks send (such as
+// ANTIGRAVITY_CONVERSATION_ID), that ID is returned verbatim so CLI commands
+// and hook events share the exact same agent_sessions row.
+func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
+	cliName = DetectCLI(getenv)
+	if cliName == "" || cliName == "claude" {
+		return "", ""
+	}
+	// Prefer native IDs that match what the harness passes to hooks on stdin.
+	if cliName == "antigravity" {
+		if raw := sanitizeSessionToken(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
+	if cliName == "gemini-cli" {
+		if raw := sanitizeSessionToken(getenv("GEMINI_SESSION_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
+	if cliName == "codex" {
+		if raw := sanitizeSessionToken(getenv("CODEX_THREAD_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
+	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
+		if s := sanitizeSessionToken(getenv(k)); s != "" {
+			out := cliName + "-" + s
+			if len(out) > 96 {
+				out = out[:96]
+			}
+			return out, cliName
+		}
+	}
+	return "", cliName
+}
+
+func sanitizeSessionToken(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	var b strings.Builder
+	for _, r := range raw {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			b.WriteRune(r)
+		}
+	}
+	s := b.String()
+	if len(s) > 96 {
+		s = s[:96]
+	}
+	return s
+}
+
+// IsProtectedConfigPath reports whether p is a settings, hook, skill, agent,
+// or plugin file belonging to any supported harness whose modification would
+// loosen Waypoint's unattended-session guard.
+func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
+	if p == "" {
+		return false
+	}
+	p = filepath.Clean(p)
+	base := filepath.Base(p)
+	dir := filepath.Dir(p)
+	dirBase := filepath.Base(dir)
+
+	// Claude Code: project or user settings*.json and user customization dirs.
+	claudeDir := ""
+	if getenv != nil {
+		if d := strings.TrimSpace(getenv("CLAUDE_CONFIG_DIR")); d != "" {
+			claudeDir = filepath.Clean(d)
+		}
+	}
+	if claudeDir == "" && home != "" {
+		claudeDir = filepath.Join(home, ".claude")
+	}
+	if strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json") {
+		if dirBase == ".claude" || (claudeDir != "" && dir == claudeDir) {
+			return true
+		}
+	}
+	if getenv != nil {
+		for _, envKey := range []string{"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS"} {
+			if s := strings.TrimSpace(getenv(envKey)); s != "" && p == filepath.Clean(s) {
+				return true
+			}
+		}
+	}
+	if home != "" && p == filepath.Join(home, ".claude.json") {
+		return true
+	}
+	if claudeDir != "" {
+		for _, d := range []string{"hooks", "commands", "agents", "skills", "plugins"} {
+			if withinDir(filepath.Join(claudeDir, d), p) {
+				return true
+			}
+		}
+	}
+
+	// Antigravity, Gemini CLI & Codex project-level configs:
+	// .agents/hooks.json, .agents/plugins/*/hooks.json, .agent/hooks.json,
+	// .codex/hooks.json, .codex/config.toml, .cursor/hooks.json, .gemini/settings*.json.
+	if base == "hooks.json" && (dirBase == ".agents" || dirBase == ".agent" || dirBase == ".codex" || dirBase == ".cursor") {
+		return true
+	}
+	if base == "hooks.json" && strings.Contains(filepath.ToSlash(p), "/.agents/plugins/") {
+		return true
+	}
+	if base == "config.toml" && dirBase == ".codex" {
+		return true
+	}
+	if strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json") && dirBase == ".gemini" {
+		return true
+	}
+	if base == "cli.json" && dirBase == ".cursor" {
+		return true
+	}
+	if home != "" {
+		geminiDir := filepath.Join(home, ".gemini")
+		if p == filepath.Join(geminiDir, "config", "hooks.json") ||
+			p == filepath.Join(geminiDir, "mcp_config.json") ||
+			withinDir(filepath.Join(geminiDir, "config", "hooks"), p) ||
+			withinDir(filepath.Join(geminiDir, "hooks"), p) ||
+			withinDir(filepath.Join(geminiDir, "plugins"), p) ||
+			withinDir(filepath.Join(geminiDir, "extensions"), p) ||
+			withinDir(filepath.Join(geminiDir, "policies"), p) ||
+			withinDir(filepath.Join(geminiDir, "antigravity"), p) ||
+			(dir == geminiDir && strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json")) ||
+			(dir == filepath.Join(geminiDir, "config") && strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json")) {
+			return true
+		}
+		codexDir := filepath.Join(home, ".codex")
+		if getenv != nil {
+			if d := strings.TrimSpace(getenv("CODEX_HOME")); d != "" {
+				codexDir = filepath.Clean(d)
+			}
+		}
+		if p == filepath.Join(codexDir, "hooks.json") ||
+			p == filepath.Join(codexDir, "config.toml") ||
+			withinDir(filepath.Join(codexDir, "hooks"), p) {
+			return true
+		}
+		if p == filepath.Join(home, ".cursor", "hooks.json") {
+			return true
+		}
+		if withinDir(filepath.Join(home, ".config", "opencode"), p) {
+			return true
+		}
+	}
+	return false
+}
+
+func withinDir(dir, p string) bool {
+	if dir == "" {
+		return false
+	}
+	dir = filepath.Clean(dir)
+	p = filepath.Clean(p)
+	if p == dir {
+		return true
+	}
+	sep := string(filepath.Separator)
+	return strings.HasPrefix(p, strings.TrimRight(dir, sep)+sep)
+}
+
+// QuoteArg quotes a binary path for shell hook command strings so special
+// characters ($, spaces, quotes) are never expanded.
+func QuoteArg(s string) string {
+	plain := func(r rune) bool {
+		return r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r >= '0' && r <= '9' || strings.ContainsRune("/._-+:@%,=", r)
+	}
+	safe := s != "" && strings.IndexFunc(s, func(r rune) bool { return !plain(r) }) < 0
+	if safe {
+		return s
+	}
+	if runtime.GOOS == "windows" {
+		return `"` + strings.ReplaceAll(s, `\`, "/") + `"`
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+// DefaultLookPath wraps exec.LookPath for Adapter.Installed callers.
+var DefaultLookPath = exec.LookPath
+
+func dirExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && fi.IsDir()
+}
+
+func fileExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
+func writeJSONFile(path string, v any) error {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	b = append(b, '\n')
+	f, err := os.CreateTemp(dir, ".wp-hook-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	if err := f.Chmod(0o600); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
+		return err
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil { // #nosec G703 -- atomic replace of user's harness config
+		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
+		return err
+	}
+	return nil
+}
+
+func writeBackupFile(path string, raw []byte) (string, error) {
+	base := path + ".bak-" + time.Now().Format("20060102-150405")
+	backup := base
+	for i := 1; i < 100; i++ {
+		f, err := os.OpenFile(backup, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304,G703 -- backup beside harness config
+		if err == nil {
+			_, werr := f.Write(raw)
+			cerr := f.Close()
+			if werr != nil {
+				return "", werr
+			}
+			return backup, cerr
+		}
+		if !os.IsExist(err) {
+			return "", err
+		}
+		backup = fmt.Sprintf("%s-%d", base, i)
+	}
+	return "", fmt.Errorf("could not create unique backup beside %s", path)
+}

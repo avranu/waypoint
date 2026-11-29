@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // guardRepo is a repository found from a directory: its top-level and the git
@@ -122,30 +124,11 @@ func claudeHome() string {
 	return ""
 }
 
-// loosensGuard: p is a file that would loosen the guard: any Claude Code
-// settings file, the user's settings, or the hooks, commands, agents, skills
-// and plugins of the user's Claude Code.
+// loosensGuard: p is a file that would loosen the guard: any harness's
+// settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
-	base := filepath.Base(p)
-	if strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json") {
-		if filepath.Base(filepath.Dir(p)) == ".claude" || filepath.Dir(p) == claudeHome() {
-			return true
-		}
-	}
-	if s := os.Getenv("WP_CLAUDE_SETTINGS"); s != "" && p == filepath.Clean(s) {
-		return true
-	}
-	if h, err := os.UserHomeDir(); err == nil && p == filepath.Join(h, ".claude.json") {
-		return true
-	}
-	if ch := claudeHome(); ch != "" {
-		for _, d := range []string{"hooks", "commands", "agents", "skills", "plugins"} {
-			if within(filepath.Join(ch, d), p) {
-				return true
-			}
-		}
-	}
-	return false
+	home, _ := os.UserHomeDir()
+	return harness.IsProtectedConfigPath(p, home, os.Getenv)
 }
 
 // isWaypointState: the CLI's state files: state.json holds the mark autopilot

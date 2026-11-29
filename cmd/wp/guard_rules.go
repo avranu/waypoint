@@ -1475,7 +1475,7 @@ func (g *guard) writeHit(p string) *guardHit {
 	case reDaemonJSON.MatchString(p):
 		return hit(ruleHost, "touching the Docker daemon's configuration", "write", p)
 	case loosensGuard(p):
-		return hit(ruleGuard, "changing Claude Code's settings, hooks or skills", "write", p)
+		return hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)
 	case isWaypointState(p):
 		return hit(ruleGuard, stateWhy, "write", p)
 	case isHostPath(p):

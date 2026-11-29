@@ -1,0 +1,380 @@
+package harness
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// NormalizeTool maps a harness-specific tool name and input object to
+// Waypoint's canonical tool name and canonical tool_input JSON so guard,
+// nudge, gate, screenshot, and refusal rules stay harness-agnostic.
+func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	switch harnessName {
+	case "claude", "":
+		return rawTool, rawArgs
+	case "antigravity":
+		return normalizeAntigravityTool(rawTool, rawArgs)
+	case "gemini-cli":
+		return normalizeGeminiTool(rawTool, rawArgs)
+	case "codex":
+		return normalizeCodexTool(rawTool, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+func decodeMap(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstInt(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		if f, ok := m[k].(float64); ok {
+			return int(f), true
+		}
+	}
+	return 0, false
+}
+
+func firstBool(m map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		if b, ok := m[k].(bool); ok {
+			return b, true
+		}
+	}
+	return false, false
+}
+
+func marshalCanonical(m map[string]any, fallback json.RawMessage) json.RawMessage {
+	if len(m) == 0 {
+		return fallback
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return fallback
+	}
+	return b
+}
+
+func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "run_command", "run_shell_command":
+		out := map[string]any{}
+		if cmd := firstString(args, "CommandLine", "command", "Command"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "Cwd", "cwd", "WorkingDirectory", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if daemon, ok := firstBool(args, "IsDaemon"); ok && daemon {
+			out["run_in_background"] = true
+		} else if waitMS, ok := firstInt(args, "WaitMsBeforeAsync"); ok && waitMS > 0 && waitMS <= 500 {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "manage_task":
+		action := strings.ToLower(strings.TrimSpace(firstString(args, "Action", "action")))
+		if action == "send_input" {
+			if input := firstString(args, "Input", "input"); input != "" {
+				return ToolBash, marshalCanonical(map[string]any{"command": input}, rawArgs)
+			}
+		}
+		return rawTool, rawArgs
+	case "send_command_input":
+		if input := firstString(args, "Input", "input"); input != "" {
+			return ToolBash, marshalCanonical(map[string]any{"command": input}, rawArgs)
+		}
+		return rawTool, rawArgs
+	case "read_file", "view_file":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "AbsolutePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if start, ok := firstInt(args, "StartLine"); ok && start > 0 {
+			out["offset"] = start
+			if end, ok2 := firstInt(args, "EndLine"); ok2 && end >= start {
+				out["limit"] = end - start + 1
+			}
+		} else if end, ok := firstInt(args, "EndLine"); ok && end > 0 {
+			out["limit"] = end
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "edit_file", "replace_file_content", "multi_replace_file_content":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "write_file", "write_to_file":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "invoke_subagent":
+		out := map[string]any{
+			"run_in_background": true,
+		}
+		src := args
+		// Antigravity supports both top-level fields and a Subagents[] array.
+		if firstString(src, "TypeName", "subagent_type", "Prompt", "prompt") == "" {
+			if list, ok := args["Subagents"].([]any); ok && len(list) > 0 {
+				if first, ok := list[0].(map[string]any); ok {
+					src = first
+				}
+			} else if list, ok := args["subagents"].([]any); ok && len(list) > 0 {
+				if first, ok := list[0].(map[string]any); ok {
+					src = first
+				}
+			}
+		}
+		if t := firstString(src, "TypeName", "type_name", "subagent_type", "AgentType"); t != "" {
+			out["subagent_type"] = t
+		}
+		if m := firstString(src, "Model", "model"); m != "" {
+			out["model"] = m
+		}
+		if d := firstString(src, "Role", "role", "description", "Description"); d != "" {
+			out["description"] = d
+		}
+		if p := firstString(src, "Prompt", "prompt"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
+	case "ask_question":
+		return ToolAskUserQuestion, normalizeAntigravityQuestions(rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+// normalizeAntigravityQuestions translates Antigravity's ask_question schema
+// (is_multi_select + string[] options) into Waypoint's canonical
+// AskUserQuestion schema (multiSelect + {label}[] options).
+func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
+	var in struct {
+		Questions []struct {
+			Question      string   `json:"question"`
+			IsMultiSelect bool     `json:"is_multi_select"`
+			Options       []string `json:"options"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal(rawArgs, &in); err != nil || len(in.Questions) == 0 {
+		return rawArgs
+	}
+	type canonOpt struct {
+		Label string `json:"label"`
+	}
+	type canonQ struct {
+		Question    string     `json:"question"`
+		MultiSelect bool       `json:"multiSelect,omitempty"`
+		Options     []canonOpt `json:"options,omitempty"`
+	}
+	out := struct {
+		Questions []canonQ `json:"questions"`
+	}{Questions: make([]canonQ, 0, len(in.Questions))}
+	for _, q := range in.Questions {
+		cq := canonQ{Question: q.Question, MultiSelect: q.IsMultiSelect}
+		for _, opt := range q.Options {
+			cq.Options = append(cq.Options, canonOpt{Label: opt})
+		}
+		out.Questions = append(out.Questions, cq)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return rawArgs
+	}
+	return b
+}
+
+func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "run_shell_command", "shell", "bash":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "CommandLine"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "dir_path", "directory", "cwd", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "is_background", "run_in_background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read_file", "read":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		if off, ok := firstInt(args, "offset"); ok {
+			out["offset"] = off
+		}
+		if lim, ok := firstInt(args, "limit"); ok {
+			out["limit"] = lim
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "write_file", "write":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "replace", "edit_file", "edit":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "bash", "shell", "shell_command", "exec_command":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "cmd"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "workdir", "cwd", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "run_in_background", "is_background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read", "read_file":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "write", "write_file":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "edit", "edit_file":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "apply_patch":
+		out := map[string]any{}
+		var paths []string
+		if p := firstString(args, "file_path", "path"); p != "" {
+			paths = append(paths, p)
+		}
+		if patch := firstString(args, "command", "input", "patch"); patch != "" {
+			paths = appendUniquePaths(paths, ExtractPatchPaths(patch)...)
+		}
+		if len(paths) > 0 {
+			out["file_path"] = paths[0]
+			out["file_paths"] = paths
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "agent", "spawn_agent":
+		out := map[string]any{}
+		if t := firstString(args, "subagent_type", "agent_type", "type"); t != "" {
+			out["subagent_type"] = t
+		}
+		if m := firstString(args, "model"); m != "" {
+			out["model"] = m
+		}
+		if d := firstString(args, "description", "role"); d != "" {
+			out["description"] = d
+		}
+		if p := firstString(args, "prompt", "message", "task"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+// ExtractPatchPaths parses file paths referenced by Codex's apply_patch format
+// (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`)
+// as well as standard unified diff headers (`+++ b/...`, `--- a/...`).
+func ExtractPatchPaths(patch string) []string {
+	var out []string
+	seen := map[string]bool{}
+	add := func(raw string) {
+		p := strings.TrimSpace(raw)
+		p = strings.Trim(p, `"'`)
+		if p == "" || p == "/dev/null" {
+			return
+		}
+		if !seen[p] {
+			seen[p] = true
+			out = append(out, p)
+		}
+	}
+	prefixes := []string{
+		"*** Add File:",
+		"*** Update File:",
+		"*** Delete File:",
+		"*** Move to:",
+	}
+	for _, line := range strings.Split(patch, "\n") {
+		trimmed := strings.TrimSpace(line)
+		matched := false
+		for _, pref := range prefixes {
+			if rest, ok := strings.CutPrefix(trimmed, pref); ok {
+				add(rest)
+				matched = true
+				break
+			}
+		}
+		if matched {
+			continue
+		}
+		// Fallback for unified diffs inside apply_patch or patch payloads.
+		if rest, ok := strings.CutPrefix(trimmed, "+++ "); ok {
+			rest = strings.SplitN(rest, "\t", 2)[0]
+			rest = strings.TrimPrefix(rest, "b/")
+			add(rest)
+		} else if rest, ok := strings.CutPrefix(trimmed, "--- "); ok {
+			rest = strings.SplitN(rest, "\t", 2)[0]
+			rest = strings.TrimPrefix(rest, "a/")
+			add(rest)
+		}
+	}
+	return out
+}
+
+func appendUniquePaths(dst []string, more ...string) []string {
+	seen := make(map[string]bool, len(dst))
+	for _, p := range dst {
+		seen[p] = true
+	}
+	for _, p := range more {
+		if p != "" && !seen[p] {
+			seen[p] = true
+			dst = append(dst, p)
+		}
+	}
+	return dst
+}

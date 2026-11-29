@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 type machineServer struct {
@@ -43,8 +45,13 @@ func TestKitReport(t *testing.T) {
 	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
 	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(cfg, "settings.json"))
 	oldInstalled := claudeInstalled
+	oldHarnessInstalled := harnessInstalledFn
 	claudeInstalled = func() bool { return false }
-	t.Cleanup(func() { claudeInstalled = oldInstalled })
+	harnessInstalledFn = func(harness.Adapter) bool { return false }
+	t.Cleanup(func() {
+		claudeInstalled = oldInstalled
+		harnessInstalledFn = oldHarnessInstalled
+	})
 
 	write := func(rel, body string) {
 		p := filepath.Join(home, rel)
@@ -211,5 +218,84 @@ func TestRedactCommandHeadersAndKeyFlags(t *testing.T) {
 		if got := redactCommand(in); strings.Contains(got, "sekrit") {
 			t.Errorf("redactCommand(%q) = %q", in, got)
 		}
+	}
+}
+
+func TestKitReportMultiHarness(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(home, ".claude", "settings.json"))
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", "")
+	t.Setenv("WP_GEMINI_SETTINGS", "")
+	t.Setenv("WP_CODEX_HOOKS", "")
+	oldInstalled := claudeInstalled
+	oldHarnessInstalled := harnessInstalledFn
+	claudeInstalled = func() bool { return false }
+	harnessInstalledFn = func(a harness.Adapter) bool { return a.Name() == "antigravity" }
+	t.Cleanup(func() {
+		claudeInstalled = oldInstalled
+		harnessInstalledFn = oldHarnessInstalled
+	})
+
+	write := func(rel, body string) {
+		p := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(".gemini/GEMINI.md", "# Gemini\n")
+	write(".gemini/config/hooks.json", `{"other":{"hooks":{"SessionStart":[{"type":"command","command":"API_KEY=sekrit echo hi"}]}}}`)
+	write(".gemini/settings.json", `{"env":{"GEMINI_API_KEY":"sekrit-key"},"mcpServers":{"m":{"httpUrl":"https://mcp.example/hook/secret-path?token=tok1","serverUrl":"https://s.example/?apiKey=tok2"}},"hooks":{}}`)
+	write(".codex/hooks.json", `{"hooks":{}}`)
+
+	var out bytes.Buffer
+	c, err := newCLI(&out, &out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := c.machineReport()
+	byPath := map[string]string{}
+	for _, f := range r.Files {
+		byPath[f.Path] = f.Content
+	}
+	for _, p := range []string{".gemini/GEMINI.md", ".gemini/config/hooks.json", ".gemini/settings.json", ".codex/hooks.json"} {
+		if _, ok := byPath[p]; !ok {
+			t.Errorf("missing %s in machineReport files: %+v", p, r.Files)
+		}
+	}
+	for _, secret := range []string{"sekrit-key", "secret-path", "tok1", "tok2"} {
+		if strings.Contains(byPath[".gemini/settings.json"], secret) {
+			t.Errorf("secret %q leaked in .gemini/settings.json: %s", secret, byPath[".gemini/settings.json"])
+		}
+	}
+	if strings.Contains(byPath[".gemini/config/hooks.json"], "sekrit") {
+		t.Errorf("secret leaked in .gemini/config/hooks.json: %s", byPath[".gemini/config/hooks.json"])
+	}
+	foundWarn := false
+	for _, ch := range r.Checks {
+		if ch.Key == "hooks_antigravity" && ch.State == "warn" {
+			foundWarn = true
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected hooks_antigravity=warn before install: %+v", r.Checks)
+	}
+	if err := hookInstallHarnessCmd(c, "antigravity", nil); err != nil {
+		t.Fatal(err)
+	}
+	r2 := c.machineReport()
+	foundOK := false
+	for _, ch := range r2.Checks {
+		if ch.Key == "hooks_antigravity" && ch.State == "ok" {
+			foundOK = true
+		}
+	}
+	if !foundOK {
+		t.Fatalf("expected hooks_antigravity=ok after install: %+v", r2.Checks)
 	}
 }

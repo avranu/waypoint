@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -595,18 +596,20 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	}
 }
 
-// hookClaudeBurn is the PostToolUse hook: local only, never blocks.
-func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil {
-		return
-	}
+// evalHookBurn evaluates one PostToolUse event for burn-rate alerts, CI lint
+// feedback, /wp btw/exe notes, and wp ship turn-end checks, returning a
+// canonical Reply plus an optional postWrite callback for background cleanup.
+func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 	burn, stop := c.burnText(&in)
 	if stop != "" {
-		_, _ = stdout.Write(promptStop(stop))
-		endBackgroundSession(in.SessionID)
-		fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
-		return
+		var post func()
+		if in.Harness == "" || in.Harness == "claude" {
+			post = func() {
+				endBackgroundSession(in.SessionID)
+				fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
+			}
+		}
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post
 	}
 	text := strings.TrimSpace(c.hookCILint(&in) + "\n" + burn)
 	if in.AgentID == "" {
@@ -616,10 +619,13 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 		if id := bashBackground(in.ToolResponse); id != "" {
 			c.noteShipBackground(in.SessionID, id)
 		} else if text == "" {
-			stop, more := c.shipStop(in, "")
-			if stop != nil {
-				_, _ = stdout.Write(stop)
-				return
+			stopBytes, more := c.shipStop(in, "")
+			if stopBytes != nil {
+				var sr struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal(stopBytes, &sr)
+				return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil
 			}
 			text = more
 		}
@@ -627,7 +633,21 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 		c.dropUnusedShipEnd(in.SessionID)
 	}
 	if text != "" {
-		_, _ = stdout.Write(hookContext("PostToolUse", text))
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, nil
+	}
+	return harness.Reply{}, nil
+}
+
+// hookClaudeBurn is the PostToolUse hook: local only, never blocks.
+func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil {
+		return
+	}
+	rep, post := evalHookBurn(c, in)
+	writeClaudeReply(stdout, rep)
+	if post != nil {
+		post()
 	}
 }
 
@@ -635,6 +655,9 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // fast, or a fan-out package's session reached its budget; stop, when it
 // must stop now.
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
+	if in.Harness != "" && in.Harness != "claude" {
+		return "", ""
+	}
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
 	if in.SessionID == "" || !filepath.IsAbs(in.TranscriptPath) {
 		return "", ""

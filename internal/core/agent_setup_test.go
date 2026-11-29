@@ -44,23 +44,51 @@ func TestAgentFileKinds(t *testing.T) {
 		".venv/lib/python/site/AGENTS.md":   "",
 		"third_party/thing/CLAUDE.md":       "",
 		"tools/third_party_notes/CLAUDE.md": fileInstructions,
+		"GEMINI.md":                         fileInstructions,
+		".agents/hooks.json":                fileSettings,
+		".agents/hooks/guard.sh":            fileHookScript,
+		".agents/skills/deploy/SKILL.md":    fileSkill,
+		".agents/rules/style.md":            fileInstructions,
+		".gemini/settings.json":             fileSettings,
+		".codex/hooks.json":                 fileSettings,
 	} {
 		if got := agentFileKind(p); got != want {
 			t.Errorf("agentFileKind(%q) = %q, want %q", p, got, want)
 		}
 	}
 	for p, want := range map[string]string{
-		".claude/CLAUDE.md":       fileInstructions,
-		".codex/AGENTS.md":        fileInstructions,
-		".claude.json":            fileMCP,
-		".claude/settings.json":   fileSettings,
-		".claude/agents/x.md":     fileAgent,
-		".bashrc":                 "",
-		".claude/projects/x.json": "",
+		".claude/CLAUDE.md":                 fileInstructions,
+		".codex/AGENTS.md":                  fileInstructions,
+		".codex/hooks.json":                 fileSettings,
+		".gemini/GEMINI.md":                 fileInstructions,
+		".gemini/config/hooks.json":         fileSettings,
+		".gemini/config/hooks/pre_guard.py": fileHookScript,
+		".gemini/settings.json":             fileSettings,
+		".claude.json":                      fileMCP,
+		".claude/settings.json":             fileSettings,
+		".claude/agents/x.md":               fileAgent,
+		".bashrc":                           "",
+		".claude/projects/x.json":           "",
 	} {
 		if got := machineFileKind(p); got != want {
 			t.Errorf("machineFileKind(%q) = %q, want %q", p, got, want)
 		}
+	}
+	// settingsHooks also parses Antigravity's named-group hooks.json format.
+	agyHooks := `{
+		"waypoint": {
+			"enabled": true,
+			"SessionStart": [{"type": "command", "command": "/usr/local/bin/wp hook run --harness antigravity --kind event"}],
+			"PreToolUse": [{"matcher": "run_command", "hooks": [{"type": "command", "command": "/usr/local/bin/wp hook run --harness antigravity --kind pre-tool"}]}]
+		},
+		"disabled-one": {
+			"enabled": false,
+			"Stop": [{"type": "command", "command": "echo nope"}]
+		}
+	}`
+	gotHooks := settingsHooks(agyHooks)
+	if len(gotHooks) != 2 {
+		t.Fatalf("settingsHooks(antigravity) = %+v, want 2 entries", gotHooks)
 	}
 	tree := []string{"z/y/x/CLAUDE.md", "CLAUDE.md", ".claude/agents/a.md", "README.md", "node_modules/p/CLAUDE.md"}
 	if got := pickAgentFiles(tree); !slices.Equal(got, []string{".claude/agents/a.md", "CLAUDE.md", "z/y/x/CLAUDE.md"}) {

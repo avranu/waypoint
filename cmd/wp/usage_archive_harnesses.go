@@ -152,8 +152,10 @@ func discoverHarnessTranscripts(since time.Duration) []usageFile {
 
 func discoverAntigravityTranscripts(home string) []usageFile {
 	var roots []string
-	if dir := strings.TrimSpace(os.Getenv("ANTIGRAVITY_APPDATA_DIR")); dir != "" {
-		roots = append(roots, filepath.Join(dir, "brain"))
+	for _, envKey := range []string{"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_APPDATA_DIR"} {
+		if dir := strings.TrimSpace(os.Getenv(envKey)); dir != "" {
+			roots = append(roots, filepath.Join(dir, "brain"))
+		}
 	}
 	if matches, err := filepath.Glob(filepath.Join(home, ".t3", "userdata", "providers", "antigravity", "*", "antigravity-acp", "brain")); err == nil {
 		roots = append(roots, matches...)

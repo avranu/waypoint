@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -137,28 +138,16 @@ func remoteHost(remote string) string {
 // nudgeOutput is the PreToolUse reply: the note as context, no decision.
 func nudgeOutput(text string) []byte { return preToolReply("", "", text) }
 
-// nudgeReply is nudgeOutput, with "allow" for a picture the session may look
-// at unasked (WP-1137); never a refusal.
-func nudgeReply(text string, allow bool) []byte {
-	if !allow {
-		return nudgeOutput(text)
-	}
-	return preToolReply("allow", "a picture from this project's checkouts or scratchpads, a task's attachments, or wp shot (WP-1137)", text)
-}
-
 // preToolReply is a PreToolUse hook's reply: a decision ("allow", "deny" or
 // none) with its reason, and context for the agent, each left out when "".
+// Delegates to the production Claude adapter so unit tests exercise the live encoder.
 func preToolReply(decision, reason, context string) []byte {
-	o := map[string]string{"hookEventName": "PreToolUse"}
-	if decision != "" {
-		o["permissionDecision"] = decision
-		o["permissionDecisionReason"] = reason
-	}
-	if context != "" {
-		o["additionalContext"] = context
-	}
-	b, _ := json.Marshal(map[string]any{"hookSpecificOutput": o})
-	return append(b, '\n')
+	return harness.ByName("claude").Encode(harness.Reply{
+		Event:    harness.EventPreToolUse,
+		Decision: decision,
+		Reason:   reason,
+		Context:  context,
+	})
 }
 
 // picturePermit: a Read the session may make unasked (WP-1137). Not in a
@@ -180,14 +169,12 @@ type nudgeStat struct {
 	Last  time.Time `json:"last"`
 }
 
-// hookClaudeNudge handles one PreToolUse(Bash|Read) event. Silent unless the
-// call matches a rule or reads a picture the session may look at unasked
-// (WP-1137); never fails and never refuses (WP-1411): a call the guard hook
-// refuses (hookRefusal) gets no note here.
-func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil || (in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor") {
-		return
+// evalHookNudge evaluates one PreToolUse(Bash|Read|Monitor) event and returns
+// a canonical harness.Reply (never a refusal) plus an optional postWrite
+// callback so nudge counters run after stdout is flushed.
+func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
+	if in.ToolName != "Bash" && in.ToolName != "Read" && in.ToolName != "Monitor" {
+		return harness.Reply{}, nil
 	}
 	var ti struct {
 		Command  string  `json:"command"`
@@ -197,7 +184,7 @@ func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
 		Timeout  float64 `json:"timeout"`
 	}
 	if json.Unmarshal(in.ToolInput, &ti) != nil || (ti.Command == "" && ti.FilePath == "") {
-		return
+		return harness.Reply{}, nil
 	}
 	cwd := in.Cwd
 	if cwd == "" {
@@ -205,10 +192,11 @@ func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
 	}
 	if in.ToolName == "Monitor" {
 		if in.AgentID != "" && c.tellOnce(noteMonitor, in.SessionID, in.AgentID, hookCountWait(hookNudgeTimeout)) {
-			_, _ = stdout.Write(nudgeOutput(noteMonitorText(c.callerOf(in.SessionID, in.AgentID))))
-			c.countNudge(noteMonitor, hookCountWait(hookNudgeTimeout))
+			return harness.Reply{Event: harness.EventPreToolUse, Context: noteMonitorText(c.callerOf(in.SessionID, in.AgentID))}, func() {
+				c.countNudge(noteMonitor, hookCountWait(hookNudgeTimeout))
+			}
 		}
-		return
+		return harness.Reply{}, nil
 	}
 	var r *nudgeRule
 	type taskResult struct {
@@ -262,12 +250,33 @@ func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
 	if !ti.Bg && c.chainNudge(&in, cwd, chainStep(in.ToolName, ti.Command, ti.FilePath), canTell) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}
+	const picReason = "a picture from this project's checkouts or scratchpads, a task's attachments, or wp shot (WP-1137)"
 	if r == nil {
 		if allow {
-			_, _ = stdout.Write(nudgeReply("", true))
+			return harness.Reply{Event: harness.EventPreToolUse, Decision: "allow", Reason: picReason}, nil
 		}
+		return harness.Reply{}, nil
+	}
+	kind := r.kind
+	rep := harness.Reply{Event: harness.EventPreToolUse, Context: r.text}
+	if allow {
+		rep.Decision, rep.Reason = "allow", picReason
+	}
+	return rep, func() { c.countNudge(kind, hookCountWait(hookNudgeTimeout)) }
+}
+
+// hookClaudeNudge handles one PreToolUse(Bash|Read) event. Silent unless the
+// call matches a rule or reads a picture the session may look at unasked
+// (WP-1137); never fails and never refuses (WP-1411): a call the guard hook
+// refuses (hookRefusal) gets no note here.
+func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {
 		return
 	}
-	_, _ = stdout.Write(nudgeReply(r.text, allow))
-	c.countNudge(r.kind, hookCountWait(hookNudgeTimeout))
+	rep, post := evalHookNudge(c, in)
+	writeClaudeReply(stdout, rep)
+	if post != nil {
+		post()
+	}
 }

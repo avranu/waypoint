@@ -11,6 +11,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 const (
@@ -206,16 +208,14 @@ func (c *cli) trackSubagent(in hookEventInput) {
 	})
 }
 
-// hookClaudeGate handles one PreToolUse(Agent|Task) event. Never fails; it
-// speaks only when a check fails or its person paused sessions.
-func hookClaudeGate(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil || (in.ToolName != "Agent" && in.ToolName != "Task") {
-		return
+// evalHookGate evaluates one PreToolUse(Agent|Task) event and returns a
+// canonical harness.Reply.
+func evalHookGate(c *cli, in hookEventInput) harness.Reply {
+	if in.ToolName != "Agent" && in.ToolName != "Task" {
+		return harness.Reply{}
 	}
 	if p := c.activePause(); p != nil {
-		_, _ = stdout.Write(gateOutput("deny", []string{pauseGateText(p)}))
-		return
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: pauseGateText(p)}
 	}
 	mode := gateMode()
 	var ti struct {
@@ -225,17 +225,17 @@ func hookClaudeGate(c *cli, stdin io.Reader, stdout io.Writer) {
 	}
 	if len(in.ToolInput) > 0 {
 		if err := json.Unmarshal(in.ToolInput, &ti); err != nil {
-			return
+			return harness.Reply{}
 		}
 	}
 	fork := ti.Type == "fork"
 	if mode == "off" && !fork {
-		return
+		return harness.Reply{}
 	}
 	f := gateFacts{nested: in.AgentID != "", agent: ti.Type}
 	parent := in.Model
-	if in.TranscriptPath != "" {
-		if fh, err := os.Open(in.TranscriptPath); err == nil { // #nosec G304 -- the hook's own transcript, named by Claude Code
+	if in.TranscriptPath != "" && (in.Harness == "" || in.Harness == "claude") {
+		if fh, err := os.Open(in.TranscriptPath); err == nil { // #nosec G304 -- the hook's own transcript, named by the harness
 			var m string
 			f.context, m = transcriptTail(fh)
 			if m != "" {
@@ -261,15 +261,14 @@ func hookClaudeGate(c *cli, stdin io.Reader, stdout io.Writer) {
 		mode = "deny"
 	}
 	if mode == "deny" && len(problems) > 0 {
-		_, _ = stdout.Write(gateOutput(mode, problems))
-		return
+		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: strings.Join(problems, " ")}
 	}
 	notes := problems
 	if limit := subagentLimit(); in.SessionID != "" {
 		r := c.waitForSlot(in.SessionID, reservation{ID: in.ToolUseID, Mode: startMode(ti.Bg), Parent: in.AgentID, Type: ti.Type, Model: eff}, limit)
 		switch {
 		case r.abandoned:
-			return
+			return harness.Reply{}
 		case r.blocked:
 			notes = append(notes, queueBlockedText(limit))
 		case r.timedOut:
@@ -280,8 +279,19 @@ func hookClaudeGate(c *cli, stdin io.Reader, stdout io.Writer) {
 		notes = append(notes, noteAgentWaitText(c.callerOf(in.SessionID, in.AgentID)))
 	}
 	if len(notes) > 0 {
-		_, _ = stdout.Write(gateOutput("warn", notes))
+		return harness.Reply{Event: harness.EventPreToolUse, Context: strings.Join(notes, " ")}
 	}
+	return harness.Reply{}
+}
+
+// hookClaudeGate handles one PreToolUse(Agent|Task) event. Never fails; it
+// speaks only when a check fails or its person paused sessions.
+func hookClaudeGate(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {
+		return
+	}
+	writeClaudeReply(stdout, evalHookGate(c, in))
 }
 
 func isModel(m, family string) bool { return strings.Contains(strings.ToLower(m), family) }

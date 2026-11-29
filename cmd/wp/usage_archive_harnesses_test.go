@@ -83,6 +83,7 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	t.Cleanup(func() {
 		harnessHomeFn, archiveHarnessesForce = oldHome, oldForce
 	})
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", "")
 	t.Setenv("ANTIGRAVITY_APPDATA_DIR", "")
 	t.Setenv("CODEX_HOME", "")
 	t.Setenv("XDG_DATA_HOME", "")
@@ -163,5 +164,25 @@ func TestArchiveNonClaudeHarnesses(t *testing.T) {
 	recovered := archiveFileFromState(customFile, &archiveFileState{Session: "codex-saved", Kind: "codex", FileKey: "codex/main.jsonl"})
 	if recovered.Session != "codex-saved" || recovered.Kind != "codex" || recovered.FileKey != "codex/main.jsonl" {
 		t.Fatalf("archiveFileOfPath with state = %+v", recovered)
+	}
+
+	// Live Antigravity/T3 Code exports ANTIGRAVITY_APP_DATA_DIR (with underscores).
+	appDataDir := filepath.Join(home, "agy_appdata")
+	appDataLogs := filepath.Join(appDataDir, "brain", "conv-env", ".system_generated", "logs")
+	if err := os.MkdirAll(appDataLogs, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(appDataLogs, "transcript_full.jsonl"), []byte(`{"step":1}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("ANTIGRAVITY_APP_DATA_DIR", appDataDir)
+	foundEnv := false
+	for _, f := range discoverHarnessTranscripts(0) {
+		if f.Session == "agy-conv-env" && f.Kind == "antigravity" {
+			foundEnv = true
+		}
+	}
+	if !foundEnv {
+		t.Fatalf("discoverHarnessTranscripts missed ANTIGRAVITY_APP_DATA_DIR")
 	}
 }

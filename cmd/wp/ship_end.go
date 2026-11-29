@@ -429,7 +429,7 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	if end == nil {
 		return nil, ""
 	}
-	ev := sessionEvent{Event: "Stop", At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: "claude", Cwd: in.Cwd,
+	ev := sessionEvent{Event: "Stop", At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cmpStr(in.Harness, "claude"), Cwd: in.Cwd,
 		Task: taskBinding(), Reason: shipStopReason, LastMessage: end.Text}
 	if filepath.IsAbs(in.Cwd) {
 		ev.Repo, ev.Branch, ev.Worktree = gitInfo(in.Cwd)

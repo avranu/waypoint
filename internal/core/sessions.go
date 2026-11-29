@@ -11,6 +11,8 @@ import (
 	"sync"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // Session states. The stored state is what the last hook said; reading it
@@ -1187,15 +1189,6 @@ func (s *Service) CountUnregisteredWrite(ctx context.Context, userID int64, mach
 	}
 }
 
-// agentOfCLI is the agent identity of a coding agent's CLI, as the hook names
-// it (cli on the hook event); "" for one it does not know.
-var agentOfCLI = map[string]string{
-	"claude":   "anthropic/claude-code",
-	"gemini":   "google/gemini-cli",
-	"codex":    "openai/codex",
-	"opencode": "opencode",
-}
-
 // agentLabel is the one place that decides the agent a session, and the
 // pauses that match it, are labelled with (WP-1470): the identity the request
 // carries (an agent token's own, else the CLI's X-Waypoint-Agent header),
@@ -1204,14 +1197,14 @@ var agentOfCLI = map[string]string{
 // is anthropic/claude-code, so with no identity and no cli that is still the
 // answer: pausedAgent has no cli to pass (pauses are matched from the actor
 // alone), so a pause for a session of another CLI with no identity is matched
-// as Claude Code. A Gemini session that says it is gemini is not recorded as
-// Claude Code.
+// as Claude Code. A Gemini or Antigravity session that names its CLI is not
+// recorded as Claude Code.
 func agentLabel(actor *Actor, cli string) string {
 	if a := actor.AgentName(); a != "" {
 		return a
 	}
 	name := strings.ToLower(cmp(strings.TrimSpace(cli), "claude"))
-	return cmp(agentOfCLI[name], name)
+	return cmp(harness.AgentForCLI(name), name)
 }
 
 // touchSession registers the session (or updates its place and last-seen

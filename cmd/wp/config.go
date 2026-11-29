@@ -18,6 +18,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // Config is what `wp` remembers between runs, in the user's config dir
@@ -44,11 +46,29 @@ type State struct {
 	DropsOut *dropReport            `json:"drops_out,omitempty"`
 	Cwds     map[string]*cwdSession `json:"cwds,omitempty"`
 	// The Claude Code hooks installed, so a hook can bring an older set up
-	// to date; the runner service's settings, which wp setup keeps; and the
-	// last automatic look for a new wp.
-	Hooks  *hooksInstalled  `json:"hooks,omitempty"`
-	Runner *runnerInstalled `json:"runner,omitempty"`
-	Update *updateCheck     `json:"update,omitempty"`
+	// to date; per-harness hook installs for non-Claude harnesses; the runner
+	// service's settings, which wp setup keeps; and the last automatic look
+	// for a new wp.
+	Hooks        *hooksInstalled            `json:"hooks,omitempty"`
+	HarnessHooks map[string]*hooksInstalled `json:"harness_hooks,omitempty"`
+	// DeferredNotes holds advisory hook messages (nudges, burn, CI lint, wait)
+	// queued by PreToolUse/PostToolUse for harnesses whose tool hooks cannot
+	// inject context directly (Antigravity, Gemini CLI BeforeTool); flushed on
+	// the next PreInvocation, AfterTool, or prompt hook.
+	DeferredNotes map[string][]string `json:"deferred_notes,omitempty"`
+	// DeferredStops holds a pending turn-stop reason (e.g. from wp ship) for
+	// harnesses whose PostToolUse hook cannot terminate a turn directly.
+	DeferredStops map[string]string `json:"deferred_stops,omitempty"`
+	// HarnessPrompts remembers the last prompt digest (step count + sha256,
+	// never raw prompt text) reported per session so PreInvocation fires
+	// UserPromptSubmit once per turn.
+	HarnessPrompts map[string]string `json:"harness_prompts,omitempty"`
+	// HarnessContinuation records the sha256 digest of a Stop continuation
+	// reason per session so the resulting continuation is not mistaken for a
+	// person typing a new prompt.
+	HarnessContinuation map[string]string `json:"harness_continuation,omitempty"`
+	Runner              *runnerInstalled  `json:"runner,omitempty"`
+	Update              *updateCheck      `json:"update,omitempty"`
 	// How many times each nudge was shown (WP-47), and the SessionStart
 	// tidy hint's daily count by repo (WP-136).
 	Nudges map[string]*nudgeStat `json:"nudges,omitempty"`
@@ -528,36 +548,12 @@ func (c *cli) agentHeader() string {
 
 // detectAgent recognises the shells coding agents run commands in.
 func detectAgent(getenv func(string) string) string {
-	switch {
-	case getenv("CLAUDECODE") != "":
-		return "anthropic/claude-code"
-	case getenv("ANTIGRAVITY_AGENT") != "":
-		return "google/antigravity"
-	case getenv("GEMINI_CLI") != "":
-		return "google/gemini-cli"
-	case getenv("OPENCODE") != "":
-		return "opencode"
-	case getenv("CODEX_SANDBOX") != "" || getenv("CODEX_SANDBOX_NETWORK_DISABLED") != "":
-		return "openai/codex"
-	}
-	return ""
+	return harness.DetectAgent(getenv)
 }
 
 // detectHarness returns the short harness CLI name for a coding agent shell.
 func detectHarness(getenv func(string) string) string {
-	switch {
-	case getenv("CLAUDECODE") != "":
-		return "claude"
-	case getenv("ANTIGRAVITY_AGENT") != "":
-		return "antigravity"
-	case getenv("GEMINI_CLI") != "":
-		return "gemini-cli"
-	case getenv("OPENCODE") != "":
-		return "opencode"
-	case getenv("CODEX_SANDBOX") != "" || getenv("CODEX_SANDBOX_NETWORK_DISABLED") != "":
-		return "codex"
-	}
-	return ""
+	return harness.DetectCLI(getenv)
 }
 
 var configCmd = &command{

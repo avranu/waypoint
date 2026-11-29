@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 var doctorCmd = &command{
@@ -258,23 +260,57 @@ func (c *cli) checkKit(add addCheck) {
 func (c *cli) checkHooks(add addCheck) {
 	if !claudeInstalled() {
 		add(checkInfo, "hooks", "Claude Code isn't installed here")
-		return
+	} else {
+		path, err := claudeSettingsPath()
+		if err != nil {
+			add(checkWarn, "hooks", "%v", err)
+		} else {
+			res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+			switch {
+			case err != nil:
+				add(checkWarn, "hooks", "%v", err)
+			case !res.changed:
+				add(checkOK, "hooks", "up to date in %s", res.path)
+			case res.present:
+				add(checkWarn, "hooks", "out of date in %s: wp hook claude", res.path)
+			default:
+				add(checkWarn, "hooks", "not installed in %s: wp hook claude", res.path)
+			}
+		}
 	}
-	path, err := claudeSettingsPath()
-	if err != nil {
-		add(checkWarn, "hooks", "%v", err)
-		return
-	}
-	res, err := installClaudeHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
-	switch {
-	case err != nil:
-		add(checkWarn, "hooks", "%v", err)
-	case !res.changed:
-		add(checkOK, "hooks", "up to date in %s", res.path)
-	case res.present:
-		add(checkWarn, "hooks", "out of date in %s: wp hook claude", res.path)
-	default:
-		add(checkWarn, "hooks", "not installed in %s: wp hook claude", res.path)
+	home, _ := os.UserHomeDir()
+	for _, a := range harness.NonClaude() {
+		if !harnessInstalledFn(a) {
+			continue
+		}
+		path := a.ConfigPath(home, os.Getenv)
+		if path == "" {
+			continue
+		}
+		res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
+		label := a.Name() + " hooks"
+		switch {
+		case err != nil:
+			add(checkWarn, label, "%v", err)
+		case !res.Changed:
+			if a.Caps().RequiresHookTrust {
+				add(checkOK, label, "installed in %s (approve with /hooks in %s if edited)", res.Path, a.Label())
+			} else {
+				add(checkOK, label, "up to date in %s", res.Path)
+			}
+		case res.Present:
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "out of date in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+			} else {
+				add(checkWarn, label, "out of date in %s: wp hook %s", res.Path, a.Name())
+			}
+		default:
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "not installed in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+			} else {
+				add(checkWarn, label, "not installed in %s: wp hook %s", res.Path, a.Name())
+			}
+		}
 	}
 }
 
