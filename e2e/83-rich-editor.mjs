@@ -383,6 +383,8 @@ for (const [width, scheme] of looks([
             new File([bytes], n, { type: "image/png" }),
           );
         el.dispatchEvent(ev);
+        // The box's text as the paste left it, before any upload can finish.
+        return el.textContent;
       },
       [PNG, name],
     );
@@ -397,9 +399,9 @@ for (const [width, scheme] of looks([
   const up = await make("Upload", "pic");
   await openRich(up.key, "pic");
   await slow(500);
-  await pastePng("shot.png");
+  const pasted = await pastePng("shot.png");
   ok(
-    (await richBox.textContent()).includes("Uploading shot.png"),
+    pasted.includes("Uploading shot.png"),
     `${tag} a pasted file shows a placeholder`,
   );
   const upd = await waitDesc(up.key, (d) => link("shot.png").test(d));
