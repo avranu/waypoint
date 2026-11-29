@@ -188,11 +188,15 @@ type usageSeenMsg struct {
 	Calls *int `json:"c,omitempty"`
 }
 
-// hasTokens says the message's tokens were counted: an Antigravity step kept
-// only for its tool calls has none.
+// hasTokens says the message has tokens counted.
 func (m usageSeenMsg) hasTokens() bool {
 	return m.In != 0 || m.Out != 0 || m.CW5 != 0 || m.CW1 != 0 || m.CR != 0
 }
+
+// callsOnly says the message is an Antigravity step kept only for its tool
+// calls: its tokens are still to be counted. Any other harness's message,
+// tokens or none, was counted when it was kept.
+func (m usageSeenMsg) callsOnly() bool { return m.Calls != nil && !m.hasTokens() }
 
 type usageToolKey struct {
 	Kind   string `json:"k"`
@@ -1024,7 +1028,7 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 		m := p.msgs[id]
 		prev, seen := counted[id]
 		// A step kept only for its tool calls had no tokens counted.
-		seen = seen && prev.hasTokens()
+		seen = seen && !prev.callsOnly()
 		d := usageSeenMsg{In: max(m.u.In-prev.In, 0), Out: max(m.u.Out-prev.Out, 0), CW5: max(m.u.CW5-prev.CW5, 0), CW1: max(m.u.CW1-prev.CW1, 0), CR: max(m.u.CR-prev.CR, 0)}
 		if seen {
 			m.u.In, m.u.Out, m.u.CW5, m.u.CW1, m.u.CR = max(m.u.In, prev.In), max(m.u.Out, prev.Out), max(m.u.CW5, prev.CW5), max(m.u.CW1, prev.CW1), max(m.u.CR, prev.CR)
@@ -1071,13 +1075,20 @@ func (p *usageParser) finish(out *usageParsed, repoOf func(string) string) {
 			merged = append(merged, m)
 		}
 	}
-	// An agy step with tool calls but no tokens yet is kept for its calls,
-	// so a rewrite of it in a later read counts only the calls it adds.
+	// An agy step read without tokens this time keeps what was counted of it
+	// before, with its calls: a later rewrite with tokens or more calls then
+	// counts only what it adds. One with neither has nothing to keep.
 	for _, id := range p.agyCallOrder {
-		if _, inRun := p.msgs[id]; !inRun && p.agyCalls[id] > 0 {
-			n := p.agyCalls[id]
-			merged = append(merged, usageSeenMsg{ID: id, Calls: &n})
+		if _, inRun := p.msgs[id]; inRun {
+			continue
 		}
+		n := p.agyCalls[id]
+		m := counted[id]
+		if n == 0 && !m.hasTokens() {
+			continue
+		}
+		m.ID, m.Calls = id, &n
+		merged = append(merged, m)
 	}
 	for _, id := range p.order {
 		merged = append(merged, p.msgs[id].u)
