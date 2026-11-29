@@ -311,6 +311,11 @@ func recordRequests(t *testing.T) func() string {
 }
 
 func TestOutboxDropsAreCountedAndReported(t *testing.T) {
+	// The first send must arrive: a slow one is retried later by design, and
+	// the counts below would not be on the server yet.
+	old := hookHTTPTimeout
+	hookHTTPTimeout = time.Minute
+	t.Cleanup(func() { hookHTTPTimeout = old })
 	s := newSessionEnv(t)
 	s.asAgent()
 	up := os.Getenv("WAYPOINT_SERVER")
