@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
@@ -792,6 +793,28 @@ func TestForecast(t *testing.T) {
 	}
 	if first := cfd[0]; len(first.Counts) != 0 {
 		t.Errorf("cfd before anything existed = %+v", first)
+	}
+}
+
+// Weeks before a project had work don't count as weeks nothing got done.
+func TestRatesOfAYoungProject(t *testing.T) {
+	week := 7 * 24 * time.Hour
+	now := time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) // a Wednesday
+	var all []flowIssue
+	for _, ago := range []time.Duration{week, 2 * week} {
+		at := now.Add(-ago).UnixMilli()
+		all = append(all, flowIssue{created: at, resolved: at}, flowIssue{created: at, resolved: at})
+	}
+	all = append(all, flowIssue{created: now.UnixMilli()}, flowIssue{created: now.UnixMilli()})
+	s := &Service{k: kernel.New(nil, nil)}
+	s.k.SetClock(func() time.Time { return now })
+	fc := s.forecast(all, func(flowIssue) bool { return true }, ProjectSettings{VelocityWeeks: 6}, time.UTC)
+	// Two weeks old: the two weeks of work and the fewest kept before them.
+	if len(fc.WeeklyThroughput) != forecastMinWeeks || fc.AveragePerWeek != 1 {
+		t.Errorf("forecast %+v", fc)
+	}
+	if p := dashPace(all, now); p.Span4 != 2 || p.SpanPrev4 != 0 {
+		t.Errorf("spans %v %v, want 2 0", p.Span4, p.SpanPrev4)
 	}
 }
 
