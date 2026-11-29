@@ -92,6 +92,9 @@ func TestUsageParseShellEditsAgreeWithTheServer(t *testing.T) {
 		w, _ := json.Marshal(cwd)
 		return `{"type":"assistant","timestamp":"2026-10-05T10:00:` + sec + `.000Z","cwd":` + string(w) + `,"message":{"id":"m` + id + `","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2},"content":[{"type":"tool_use","id":"t` + id + `","name":"Bash","input":{"command":` + string(c) + `}}]}}` + "\n"
 	}
+	write := func(id, sec, content string) string {
+		return `{"type":"assistant","timestamp":"2026-10-05T10:00:` + sec + `.000Z","cwd":"/work/app","message":{"id":"w` + id + `","model":"claude-opus-5-5","usage":{"input_tokens":1,"output_tokens":2},"content":[{"type":"tool_use","id":"tw` + id + `","name":"Write","input":{"file_path":"/work/app/e.py","content":` + content + `}}]}}` + "\n"
+	}
 	for _, c := range []struct {
 		name, tr string
 		want     int64
@@ -107,6 +110,13 @@ func TestUsageParseShellEditsAgreeWithTheServer(t *testing.T) {
 				line("1", "01", "/work/app", "echo x > /work/other/a.go"), 0},
 		{"a relative write and a scratch one",
 			line("1", "01", "/work/app", "echo x > c.go") + line("2", "02", "/work/app", "echo x > /tmp/d.txt"), 1},
+		// c7406: a script saved again with content that is no text is one whose
+		// writes are not known, on both sides, not the earlier text kept by one.
+		{"a script rewritten with content that is no text",
+			write("1", "01", `"open('/work/app/a.go','w').write('x')"`) + write("2", "02", `[{"type":"text"}]`) +
+				line("3", "03", "/work/app", "python3 /work/app/e.py"), 0},
+		{"a script saved with text", write("1", "01", `"open('/work/app/a.go','w').write('x')"`) +
+			line("3", "03", "/work/app", "python3 /work/app/e.py"), 1},
 	} {
 		sub := filepath.Join(dir, c.name)
 		p := filepath.Join(sub, "projects", "-work-app", "sess1.jsonl")

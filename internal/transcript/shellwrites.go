@@ -13,6 +13,8 @@ package transcript
 // cmd/wp/usage_trace.go.
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path"
 	"regexp"
@@ -77,19 +79,50 @@ func (m *ShellScripts) Keep(at, body string) {
 	if m == nil || !traceScriptFileRE.MatchString(at) {
 		return
 	}
+	ps, sure, unf := traceScriptWrites(body, false)
+	ps = slices.DeleteFunc(ps, func(p string) bool { return len(p) > shellMaxValue })
+	if len(ps) > traceMaxScriptPaths {
+		ps, unf = ps[:traceMaxScriptPaths], true // the rest of what it writes is not kept
+	}
+	m.put(ShellScript{At: at, Writes: ps, Unsure: !sure, Unfollowed: unf})
+}
+
+// KeepWriteInput notes the script a Write tool call saved, from the call's
+// input as recorded: the file under file_path, relative to cwd, holds the
+// text under content. Content that is not text (no string) is a script whose
+// writes are not known, not one that writes nothing: ok is false then. The
+// server's parser and the client's both keep Writes here, so they agree.
+func (m *ShellScripts) KeepWriteInput(input json.RawMessage, cwd string) (ok bool) {
+	var in struct {
+		FilePath string          `json:"file_path"`
+		Content  json.RawMessage `json:"content"`
+	}
+	if json.Unmarshal(input, &in) != nil {
+		return false
+	}
+	at := ShellAt(in.FilePath, cwd)
+	var body string
+	if raw := bytes.TrimSpace(in.Content); len(raw) > 0 && json.Unmarshal(raw, &body) != nil {
+		if m != nil && traceScriptFileRE.MatchString(at) {
+			m.put(ShellScript{At: at, Unfollowed: true})
+		}
+		return false
+	}
+	m.Keep(at, body)
+	return true
+}
+
+// put replaces the script at s.At with s; one that writes nothing and has
+// nothing unread is only forgotten.
+func (m *ShellScripts) put(s ShellScript) {
 	for i := range *m {
-		if (*m)[i].At == at {
+		if (*m)[i].At == s.At {
 			*m = append((*m)[:i:i], (*m)[i+1:]...)
 			break
 		}
 	}
-	ps, sure, unf := traceScriptWrites(body, false)
-	ps = slices.DeleteFunc(ps, func(p string) bool { return len(p) > shellMaxValue })
-	if len(ps) == 0 && !unf {
+	if len(s.Writes) == 0 && !s.Unfollowed {
 		return
-	}
-	if len(ps) > traceMaxScriptPaths {
-		ps, unf = ps[:traceMaxScriptPaths], true // the rest of what it writes is not kept
 	}
 	if len(*m) >= ShellMaxScripts {
 		// The oldest is forgotten to make room, and a mark that one was takes
@@ -97,7 +130,7 @@ func (m *ShellScripts) Keep(at, body string) {
 		// (Its place and the mark's, or the old mark's, make two.)
 		*m = append(ShellScripts{{At: shellForgot}}, (*m)[2:]...)
 	}
-	*m = append(*m, ShellScript{At: at, Writes: ps, Unsure: !sure, Unfollowed: unf})
+	*m = append(*m, s)
 }
 
 // shellForgot is the place of the mark that a kept script was forgotten.
