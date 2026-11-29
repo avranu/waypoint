@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -328,16 +329,39 @@ func dropEnvAssignments(cmd string) string {
 // assignment that could carry a secret into the name.
 var plainPathRE = lazyre.New(`^[A-Za-z0-9_./~+-]+$`)
 
+// pathVarRE is a variable a path starts from ("$HOME", "${DIR}", quoted or
+// not), and a Windows drive: neither holds the value of anything.
+var pathVarRE = lazyre.New(`^(?:"?\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})"?|[A-Za-z]:)`)
+
+// plainPath is the path a word names, if it names only a path: quotes
+// around it, and a variable or drive it starts from, are taken off.
+func plainPath(w string) (string, bool) {
+	if len(w) >= 2 && (w[0] == '\'' || w[0] == '"') && w[len(w)-1] == w[0] && !strings.ContainsRune(w[1:len(w)-1], rune(w[0])) {
+		w = w[1 : len(w)-1]
+	}
+	if v := pathVarRE.FindString(w); v != "" && len(w) > len(v) && strings.ContainsAny(w[len(v):len(v)+1], "/\\") {
+		w = w[len(v):]
+	}
+	w = strings.ReplaceAll(w, "\\", "/")
+	return w, plainPathRE.MatchString(w)
+}
+
 // hookName is the program of a hook command, and the script it runs. Only
 // words that are plain paths are kept: the inventory is uploaded unredacted.
 func hookName(cmd string) string {
 	words := strings.Fields(dropEnvAssignments(cmd))
-	if len(words) == 0 || !plainPathRE.MatchString(words[0]) {
+	if len(words) == 0 {
 		return ""
 	}
-	name := filepath.Base(words[0])
-	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && plainPathRE.MatchString(words[1]) && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
-		name += " " + filepath.Base(words[1])
+	prog, ok := plainPath(words[0])
+	if !ok {
+		return ""
+	}
+	name := path.Base(prog)
+	if len(words) > 1 && !strings.HasPrefix(words[1], "-") {
+		if arg, ok := plainPath(words[1]); ok && strings.ContainsAny(arg, "/.") {
+			name += " " + path.Base(arg)
+		}
 	}
 	return name
 }

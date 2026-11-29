@@ -188,6 +188,13 @@ func TestHookNameDropsEnvAssignments(t *testing.T) {
 		"node user:pass@host/hook.js":                                  "node",
 		"https://user:pass@example.test/run.sh go":                     "",
 		"python3 ~/.agents/check.py":                                   "python3 check.py",
+		`'/opt/tools/wp' hook antigravity-guard`:                       "wp",
+		`"C:/Program-Files/wp.exe" hook antigravity-guard`:             "wp.exe",
+		`"$CLAUDE_PROJECT_DIR"/.claude/hooks/lint.sh`:                  "lint.sh",
+		"${HOME}/bin/check run.py":                                     "check run.py",
+		"$TOKEN":                                                       "",
+		`"Bearer:abc.def" x`:                                           "",
+		`sh "token=abc.def"`:                                           "sh",
 	} {
 		if got := hookName(cmd); got != want {
 			t.Errorf("hookName(%q) = %q, want %q", cmd, got, want)
