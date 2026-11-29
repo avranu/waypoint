@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -469,6 +470,11 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	}
 	if name == "" {
 		return nil
+	}
+	if harness.IsApplyPatch(name) {
+		if h := g.patchHit(c, name, args); h != nil {
+			return h
+		}
 	}
 	if shellNames[name] && c.heredoc != "" {
 		if h := g.child(parseShell(c.heredoc), depth+1); h != nil {
@@ -1464,6 +1470,34 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 			continue
 		}
 		if h := g.keep(g.writeHit(p)); h != nil {
+			return h
+		}
+	}
+	return nil
+}
+
+// patchHit checks the files a patch fed to apply_patch (Codex's patch
+// command) names: the patch is its argument, or else a heredoc. One the guard
+// can't read (a file, a pipe, a variable) is refused.
+func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
+	patch := ""
+	switch {
+	case len(args) > 0:
+		patch = args[0]
+	case !c.redirIn:
+		patch = c.heredoc
+	}
+	unread := hit(ruleGuard, "a patch the guard can't read", name)
+	paths := harness.ExtractPatchPaths(patch)
+	if len(paths) == 0 {
+		return unread
+	}
+	for _, raw := range paths {
+		p := g.site.resolve(g.dir, raw)
+		if p == "" || strings.Contains(raw, "`") {
+			return unread
+		}
+		if h := g.keep(g.fileHit(p)); h != nil {
 			return h
 		}
 	}

@@ -9,6 +9,7 @@ type guardCmd struct {
 	subs    [][]*guardCmd
 	redirs  []string
 	heredoc string
+	redirIn bool // stdin redirected from other than a heredoc
 	pipeIn  bool
 	andIn   bool
 
@@ -192,6 +193,7 @@ func (p *guardParser) redirect(cur *guardCmd) {
 		p.i++
 		if p.peek(0) == '<' {
 			p.i++
+			cur.redirIn = true
 			p.skipSpaces()
 			p.word(cur)
 			return
@@ -206,12 +208,14 @@ func (p *guardParser) redirect(cur *guardCmd) {
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
+		cur.redirIn = true
 		p.skipSpaces()
 		p.word(cur)
 		return
 	}
 	p.skipSpaces()
 	w, _ := p.word(cur)
+	cur.redirIn = cur.redirIn || c == '<'
 	if c == '<' || w == "" || (amp && (isDigits(w) || w == "-")) {
 		return
 	}

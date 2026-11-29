@@ -575,7 +575,24 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 
 	protected := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
 	ordinary := "*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch\n"
+	relative := "*** Begin Patch\n*** Add File: settings.json\n+{}\n*** End Patch\n"
 	heredoc := func(p string) string { return "apply_patch <<'EOF'\n" + p + "EOF" }
+	// The other harnesses' shell tools are judged the same way.
+	for _, h := range []struct{ name, tool, key string }{
+		{"antigravity", "run_command", "CommandLine"},
+		{"gemini-cli", "run_shell_command", "command"},
+	} {
+		for _, cmd := range []string{heredoc(protected), "env " + heredoc(protected)} {
+			tool, raw := harness.NormalizeTool(h.name, h.tool, mustRaw(t, map[string]any{h.key: cmd}))
+			c, err := newCLI(io.Discard, io.Discard)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := c.guardCheck(hookEventInput{Harness: h.name, Cwd: repo, ToolName: tool, ToolInput: raw}); got == nil {
+				t.Errorf("%s %q: allowed", h.name, cmd)
+			}
+		}
+	}
 	for i, c := range []struct {
 		tool  string
 		input map[string]any
@@ -586,6 +603,23 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": heredoc(protected)}, true},
 		{"shell", map[string]any{"command": []string{"bash", "-lc", "cd sub && " + heredoc(protected)}, "workdir": repo}, true},
 		{"apply_patch", map[string]any{"command": []string{"apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": "env " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "FOO=1 timeout 10 nice -n 5 " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "command '/usr/bin/apply_patch' <<'EOF'\n" + protected + "EOF"}, true},
+		{"shell", map[string]any{"command": []string{"env", "apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": []string{"nohup", "applypatch", protected}}, true},
+		{"shell", map[string]any{"command": []string{"apply_patch", relative}, "workdir": filepath.Join(repo, ".claude")}, true},
+		{"shell", map[string]any{"command": "cd .claude && apply_patch <<'EOF'\n" + relative + "EOF"}, true},
+		{"shell", map[string]any{"command": "apply_patch < p.diff"}, true},
+		{"shell", map[string]any{"command": heredoc(ordinary) + "\napply_patch < p.diff"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<'EOF' < p.diff\n" + ordinary + "EOF"}, true},
+		{"shell", map[string]any{"command": "cat p.diff | xargs -0 apply_patch"}, true},
+		{"shell", map[string]any{"command": `apply_patch "$PATCH"`}, true},
+		{"shell", map[string]any{"command": "apply_patch <<EOF\n*** Begin Patch\n*** Add File: $DIR/settings.json\n+{}\n*** End Patch\nEOF"}, true},
+		{"shell", map[string]any{"command": heredoc(ordinary) + " && " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "env " + heredoc(ordinary)}, false},
+		{"shell", map[string]any{"command": "grep -r apply_patch ."}, false},
+		{"shell", map[string]any{"command": "command -v apply_patch"}, false},
 		{"shell", map[string]any{"command": []string{"ls", "-la"}}, false},
 		{"shell", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
 		{"shell", map[string]any{"command": heredoc(ordinary), "workdir": filepath.Join(repo, "sub")}, false},
@@ -613,4 +647,13 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 			t.Errorf("%s %v: deny = %v, want %v: %s", c.tool, c.input, got, c.deny, out)
 		}
 	}
+}
+
+func mustRaw(t *testing.T, v any) json.RawMessage {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }

@@ -3,7 +3,6 @@ package harness
 import (
 	"encoding/json"
 	"path"
-	"regexp"
 	"strconv"
 	"strings"
 )
@@ -266,25 +265,16 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 	case "bash", "shell", "shell_command", "exec_command":
 		out := map[string]any{}
 		cmd, argv := codexShellCommand(args)
-		if len(argv) > 0 && isApplyPatch(argv[0]) {
+		cwd := firstString(args, "workdir", "cwd", "working_directory")
+		if len(argv) > 0 && IsApplyPatch(argv[0]) {
 			// Codex's own patch tool, run as a command: an edit of the
 			// files the patch names.
-			return codexPatchEdit(strings.Join(argv[1:], "\n"), nil, rawArgs)
+			return codexPatchEdit(strings.Join(argv[1:], "\n"), nil, cwd, rawArgs)
 		}
 		if cmd != "" {
 			out["command"] = cmd
-			if reApplyPatchCall.MatchString(cmd) {
-				// The guard doesn't read a patch fed to apply_patch, so it
-				// is given the paths the patch names; none it can read
-				// makes it an edit with no path, which it refuses.
-				paths := ExtractPatchPaths(cmd)
-				if len(paths) == 0 {
-					return codexPatchEdit("", nil, rawArgs)
-				}
-				out["file_paths"] = paths
-			}
 		}
-		if cwd := firstString(args, "workdir", "cwd", "working_directory"); cwd != "" {
+		if cwd != "" {
 			out["cwd"] = cwd
 		}
 		if bg, ok := firstBool(args, "run_in_background", "is_background"); ok && bg {
@@ -323,7 +313,8 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 				patch = append(patch, stringList(v)...)
 			}
 		}
-		return codexPatchEdit(strings.Join(patch, "\n"), paths, rawArgs)
+		cwd := firstString(args, "workdir", "cwd", "working_directory")
+		return codexPatchEdit(strings.Join(patch, "\n"), paths, cwd, rawArgs)
 	case "agent", "spawn_agent":
 		out := map[string]any{}
 		if t := firstString(args, "subagent_type", "agent_type", "type"); t != "" {
@@ -344,10 +335,16 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 	}
 }
 
-// codexPatchEdit is an Edit of the paths given and those patch names; with
-// none, an Edit with no path, which the guard refuses for another harness.
-func codexPatchEdit(patch string, paths []string, rawArgs json.RawMessage) (string, json.RawMessage) {
+// codexPatchEdit is an Edit of the paths given and those patch names, the
+// relative ones under cwd when the call has one; with none, an Edit with no
+// path, which the guard refuses for another harness.
+func codexPatchEdit(patch string, paths []string, cwd string, rawArgs json.RawMessage) (string, json.RawMessage) {
 	paths = appendUniquePaths(paths, ExtractPatchPaths(patch)...)
+	for i, p := range paths {
+		if cwd != "" && !path.IsAbs(p) {
+			paths[i] = path.Join(cwd, p)
+		}
+	}
 	if len(paths) == 0 {
 		return ToolEdit, json.RawMessage(`{}`)
 	}
@@ -408,15 +405,11 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// isApplyPatch: name is Codex's patch command.
-func isApplyPatch(name string) bool {
+// IsApplyPatch: name is Codex's patch command.
+func IsApplyPatch(name string) bool {
 	b := path.Base(name)
 	return b == "apply_patch" || b == "applypatch"
 }
-
-// reApplyPatchCall: a shell script runs apply_patch as a command (at its
-// start or after a separator), as Codex does with a heredoc.
-var reApplyPatchCall = regexp.MustCompile(`(?m)(?:^|[;&|(])\s*(?:\S*/)?(?:apply_patch|applypatch)(?:\s|<|$)`)
 
 // ExtractPatchPaths parses file paths referenced by Codex's apply_patch format
 // (`*** Add File:`, `*** Update File:`, `*** Delete File:`, `*** Move to:`)
