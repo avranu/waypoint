@@ -749,7 +749,17 @@ tokens never qualify):
   transaction over `WAYPOINT_SLOW_STATEMENT` (a Go duration, default `1s`,
   `0` turns the timing off; read at start) is logged as `slow statement:` or
   `slow write transaction:` with its caller and the statement without its
-  arguments (`wp server log --grep 'slow (statement|write)'`).
+  arguments (`wp server log --grep 'slow (statement|write)'`). What Waypoint
+  asks the forges is counted in
+  `waypoint_forge_requests_total{kind,method,route,code,source}` (route a template
+  like `/repos/{repo}/pulls/{n}`, where `{x}` is a segment it doesn't
+  know; code the status class `1xx` to `5xx` with
+  `404` and `429` kept apart, or `error` when no answer came; source the
+  scheduled job, `webhook`, `review sync`, a named background step, or
+  `api METHOD /route` that led to the request (`api MCP` for the MCP
+  endpoint, `api` when no route matched), `other` when none was named) and
+  `waypoint_forge_request_duration_seconds`. Who asks for one route:
+  `wp server metrics --grep 'waypoint_forge_requests_total.*pulls/\{n\}"'`.
 - `wp server profile [--kind goroutine|cpu|heap] [--seconds 10] [-o FILE]`:
   what the server is doing now. A goroutine dump prints as text; a CPU
   (at most 60 s, one at a time) or heap profile is a file for `go tool pprof`.

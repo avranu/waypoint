@@ -591,12 +591,16 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
 		return
 	}
+	if isReviewNews(e) {
+		s.requestPRSync(id, syncBabysit)
+		return
+	}
 	s.nudgeBabysit(id, e.Kind != EvPRCI && e.Kind != EvPRReviewGate)
 }
 
 // nudgeBabysit runs a babysit step for a pull request in the background.
 func (s *Service) nudgeBabysit(prID int64, sync bool) {
-	s.goBG(func() { s.babysitStep(context.Background(), prID, sync) })
+	s.goBG(func() { s.babysitStep(withForgeSource(context.Background(), "babysit step"), prID, sync) })
 }
 
 func (s *Service) nudgeBabysits(prs map[int64]*PullRequest) {
@@ -625,7 +629,7 @@ func (s *Service) babysitJobFinished(ctx context.Context, e *Event) {
 		return
 	}
 	s.goBG(func() {
-		bg := context.Background()
+		bg := withForgeSource(context.Background(), "babysit step")
 		unlock := s.babysitLocks.lock(prID)
 		s.recordRoundOutcome(bg, bid, jobID)
 		unlock()
@@ -885,6 +889,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	if stood > 0 {
 		s.log.WarnContext(ctx, "babysit sweep took over from one that finished no step", "for", stood.Round(time.Second).String(), "in", cmp(in, "none: it was between steps"))
 	}
+	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedTroubled(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(b.synced_at, 0), coalesce(p.repo, ''), coalesce(p.number, 0)
 		FROM babysits b LEFT JOIN pull_requests p ON p.id = b.pr_id WHERE b.ended_at IS NULL ORDER BY b.updated_at LIMIT 200`)
@@ -1130,6 +1135,15 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 			s.babysitTell(ctx, b, pr, "closed", fmt.Sprintf("%s#%d was closed without merging; Waypoint stopped babysitting it.", pr.Repo, pr.Number))
 		}
 		return
+	}
+	// Don't act on the comments of before a review that just arrived: the
+	// run coalescing its burst does this step once it has read them.
+	if !sync {
+		unread, coming := s.reviewNews(prID)
+		if coming {
+			return
+		}
+		sync = unread
 	}
 	if pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		s.promoteFixing(ctx, pr)
@@ -1950,6 +1964,7 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 		person(fmt.Sprintf("Waypoint re-ran them %d times and they were cancelled again.", st.n))
 		return
 	}
+	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil {
 		person("Waypoint's re-run of them failed: " + err.Error() + ".")
