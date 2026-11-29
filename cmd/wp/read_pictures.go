@@ -14,6 +14,9 @@ const (
 	// grants are the job's, and other jobs' checkouts and downloads share
 	// its machine, so no picture is let through for it.
 	runnerJobEnv = "WAYPOINT_RUNNER_JOB"
+	// runnerReadOnlyEnv marks a runner's read job on a CLI whose own flags
+	// don't stop writes (antigravityDriver): wp's guard hook refuses them.
+	runnerReadOnlyEnv = "WAYPOINT_RUNNER_READ_ONLY"
 )
 
 // pictureReadAllowed: path is an image file of the user's that the session

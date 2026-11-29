@@ -106,9 +106,9 @@ var claudeHooks = []claudeHook{
 const hookMarker = "hook claude-"
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude [--uninstall]",
-	summary:  "install the Claude Code hooks",
-	examples: []string{"wp hook claude", "wp hook claude --uninstall"},
+	name: "hook", group: "Hooks", args: "claude|antigravity [--uninstall]",
+	summary:  "install coding-agent hooks (Claude Code, Antigravity)",
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook claude --uninstall"},
 }
 
 func init() {
@@ -193,6 +193,52 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 			run: func(c *cli, args []string) error {
 				hookClaudeResume(c, os.Stdin)
 				c.refreshHooks()
+				return nil
+			}},
+		{name: "antigravity", args: "[--uninstall] [--no-prompts]", summary: "install Antigravity hooks for sessions, guards and usage",
+			about: `Adds a "waypoint" hook group to ~/.gemini/config/hooks.json (a backup is kept)
+and upgrades an older install; wp setup does this too. Other hook groups in
+hooks.json are left alone. --uninstall removes the Waypoint hook group.`,
+			examples: []string{"wp hook antigravity", "wp hook antigravity --uninstall"}, run: hookAntigravity},
+		{name: "antigravity-event", hidden: true, summary: "the session hooks (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				fs := c.flags()
+				noPrompts := fs.Bool("no-prompts", false, "")
+				if _, err := c.parse(fs, args); err != nil {
+					_, _ = c.out.Write([]byte("{}\n"))
+					return nil
+				}
+				hookAntigravityEvent(c, os.Stdin, c.out, *noPrompts)
+				return nil
+			}},
+		{name: "antigravity-guard", hidden: true, summary: "the unattended-session guard (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				hookAntigravityGuard(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-nudge", hidden: true, summary: "the PreToolUse nudge (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				hookAntigravityNudge(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-burn", hidden: true, summary: "the burn meter (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				hookAntigravityBurn(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-report", hidden: true, summary: "the task usage report hook (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				hookAntigravityReport(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-resume", hidden: true, summary: "the prompt hook (run by Antigravity): restarts the task's clock",
+			run: func(c *cli, args []string) error {
+				hookAntigravityResume(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-sync", hidden: true, summary: "the background usage sync hook (run by Antigravity)",
+			run: func(c *cli, args []string) error {
+				hookAntigravitySync(c, os.Stdin, c.out)
 				return nil
 			}},
 	}
@@ -659,6 +705,15 @@ type transcriptUsage struct {
 // tokens: cache reads are re-reads of the same context on every turn and
 // would swamp the real cost.
 func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since time.Time) (transcriptUsage, error) {
+	// A file shorter than what was read was rewritten: read it again from the
+	// start; seen keeps what was counted from counting twice.
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return transcriptUsage{offset: offset}, err
+	}
+	if end < offset {
+		offset = 0
+	}
 	u := transcriptUsage{offset: offset}
 	known := map[string]bool{}
 	for _, id := range seen {
@@ -684,6 +739,32 @@ func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since tim
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			u.offset += int64(len(line))
+			if isAntigravityTranscriptLine(line) {
+				var agy agyTranscriptLine
+				if json.Unmarshal(line, &agy) == nil && agy.Type == "PLANNER_RESPONSE" {
+					ts, _ := time.Parse(time.RFC3339Nano, agy.CreatedAt)
+					if n := agy.InputTokens + agy.CacheReadTokens; n > 0 {
+						u.context = n
+					}
+					if (agy.InputTokens+agy.OutputTokens+agy.ThinkingTokens) > 0 && !ts.Before(since) {
+						id := fmt.Sprintf("agy-step-%d", agy.StepIndex)
+						if !known[id] {
+							if _, ok := latest[id]; !ok {
+								order = append(order, id)
+							}
+							latest[id] = usage{
+								Input:     agy.InputTokens,
+								Output:    agy.out(),
+								CacheRead: agy.CacheReadTokens,
+							}
+						}
+						if agy.Model != "" {
+							u.model = agy.Model
+						}
+					}
+					continue
+				}
+			}
 			var entry struct {
 				Type      string    `json:"type"`
 				Timestamp time.Time `json:"timestamp"`
@@ -851,20 +932,29 @@ func hookClaudeResume(c *cli, stdin io.Reader) {
 		Cwd       string `json:"cwd"`
 		Prompt    string `json:"prompt"`
 	}
-	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil || !filepath.IsAbs(in.Cwd) {
+	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil {
 		return
 	}
-	in.Prompt = core.UnwrapPasted(in.Prompt)
-	if core.IsKeepWarmPing(in.Prompt) || isSessionCommand(in.Prompt) {
+	resumeClock(c, in.SessionID, in.Cwd, in.Prompt)
+}
+
+// resumeClock restarts the clock of the session's claim on a prompt that is
+// real work. The prompt is only looked at here, never sent.
+func resumeClock(c *cli, sessionID, cwd, prompt string) {
+	if !filepath.IsAbs(cwd) {
 		return
 	}
-	_, cl := c.state.claimFor(in.Cwd)
+	prompt = core.UnwrapPasted(prompt)
+	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
+		return
+	}
+	_, cl := c.state.claimFor(cwd)
 	if cl == nil || c.server() == "" || c.token() == "" {
 		return
 	}
-	if in.SessionID == "" {
+	if sessionID == "" {
 		return
 	}
-	c.session = in.SessionID
+	c.session = sessionID
 	_, _ = c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
 }

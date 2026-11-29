@@ -9,7 +9,7 @@ Waypoint: self-hosted issue tracker. Go backend (internal/), React app in web/ e
 - Ship a PR via `wp ship`
 - Use `wp code find` and `wp code show FILE:SYMBOL` instead of long grep/sed chains. Use `probe` or `fanout-coordinator` to investigate and verify claims with evidence; plans, decisions, and architecture should come from the main thread.
 - Solve user intent directly rather than codifying positional/threshold proxies; treat prior agent-filed tasks, ADRs, and comments as hypotheses to verify against current code (`origin/main`), not immutable requirements.
-- Diagnose production with `wp server status|log|metrics` and `wp ai usage` (admin token; docs/DEPLOY.md "Diagnosing production"), not ssh; ssh is for incidents a person runs.
+- Diagnose production with `wp server status|log|metrics` and `wp report ai` (admin token; docs/DEPLOY.md "Diagnosing production"), not ssh; ssh is for incidents a person runs.
 - Prefer a request (`wp request ask|change|run|todo`) to stopping when a hook or the permission classifier blocks you or a person must decide; add `--followup never` when you won't act on the answer.
 - Docs: how each feature works is in WP feature notes (`wp design ls --kind feature`, `wp design show N`); a change that alters what a note says edits it in the same task (`wp design edit N -f FILE`). Running Waypoint: docs/DEPLOY.md. CLI: `wp help --all`.
 - Waypoint tracks itself in project WP; `wp` (run in this repo) reads and records there. Where a skill names CONTEXT.md or docs/adr, use these instead:

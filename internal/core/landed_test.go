@@ -281,7 +281,7 @@ func TestMergedBranchesAreSwept(t *testing.T) {
 		bs = append(bs, ForgeBranch{Name: name, SHA: sha, Protected: name == "protected-b"})
 		lf.times[sha] = now.Add(-age)
 		if name != "stale" && name != "wip" {
-			lf.landed("main", sha)
+			lf.landed("aaaaaaaa000", sha) // main's tip
 		}
 	}
 	lf.setBranches(bs...)
@@ -330,6 +330,39 @@ func TestMergedBranchesAreSwept(t *testing.T) {
 	se.s.SweepBranches(se.ctx)
 	if d, _, _ := lf.lists(); len(d) != 1 {
 		t.Fatalf("swept twice: %v", d)
+	}
+}
+
+// A listing cut off at maxForgeBranches before the default branch still
+// judges merged branches by the default branch's commit, read on its own.
+func TestBranchSweepReadsDefaultTipMissingFromListing(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	lf := newLandForge(se)
+	now := se.clockNow()
+	main := strings.Repeat("a", 40)
+	se.sg.sm.Lock()
+	se.sg.tips = map[string]string{"main": main}
+	se.sg.sm.Unlock()
+	merged, open := fmt.Sprintf("%040x", 1), fmt.Sprintf("%040x", 2)
+	lf.times[merged], lf.times[open] = now.Add(-72*time.Hour), now.Add(-72*time.Hour)
+	lf.landed(main, merged)
+	lf.setBranches(ForgeBranch{Name: "old-merged", SHA: merged}, ForgeBranch{Name: "wip", SHA: open}) // no "main"
+	plan, err := se.s.RemoteTidy(se.ctx, se.admin, "", "me/app")
+	if err != nil || len(plan) != 1 {
+		t.Fatalf("plan %v %v", plan, err)
+	}
+	got := map[string]string{}
+	for _, r := range plan[0].Rows {
+		got[r.Branch] = r.Verdict
+	}
+	if got["old-merged"] != BranchRemovable || got["wip"] != BranchKeep {
+		t.Fatalf("verdicts %v", got)
+	}
+	se.sg.sm.Lock()
+	se.sg.tips = map[string]string{}
+	se.sg.sm.Unlock()
+	if p, err := se.s.planBranches(se.ctx, se.f, "me/app"); err != nil || p.Counts[BranchRemovable] != 0 {
+		t.Fatalf("with no default tip: %+v %v", p, err)
 	}
 }
 

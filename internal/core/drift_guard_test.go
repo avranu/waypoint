@@ -39,8 +39,8 @@ func TestDriftGuardIntentInThePacket(t *testing.T) {
 		t.Fatalf("no round: %+v", be.babysit())
 	}
 	p := be.jobInput(jobs[0]).Prompt
-	for _, want := range []string{"## What the PR is for", "### Task " + task.Key + ": Add a CSV export", "Members export the issue list as CSV",
-		"### PR description when it shipped", "Adds export.", "### Decisions cited", adr.Code + " (", "Exports stay CSV", "We export CSV only"} {
+	for _, want := range []string{"## What the PR is for", `### Task ` + task.Key + `: "Add a CSV export"`, "Members export the issue list as CSV",
+		"### PR description when it shipped", "Adds export.", "### Decisions cited", adr.Code + " (", `"Exports stay CSV"`, "We export CSV only"} {
 		if !strings.Contains(p, want) {
 			t.Errorf("the packet lacks %q:\n%s", want, p)
 		}

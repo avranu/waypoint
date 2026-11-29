@@ -408,6 +408,11 @@ func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, 
 	if rest {
 		r.RestedAt = s.now()
 		r.RestUntil = r.RestedAt.Add(restLength(b))
+		if len(r.ParkedChecks) > 0 {
+			if until, ok := waitingUntil(r.Waiting, r.RestedAt); ok {
+				r.RestUntil = until.Add(time.Minute)
+			}
+		}
 	}
 	raw, _ := json.Marshal(b.Rounds)
 	rounds := string(raw)
@@ -588,15 +593,64 @@ func (s *Service) parkAnswer(ctx context.Context, b *Babysit, r *BabysitRound) s
 	return strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{answer, note}, func(x string) bool { return strings.TrimSpace(x) == "" }), "\n\n"))
 }
 
+// waitingUntilMax caps how far ahead a timestamp in an assessor's Waiting
+// line may push a rest, so a typo or far-future date cannot park a pull
+// request indefinitely (dep-age's 7-day gate fits with room to spare).
+const waitingUntilMax = 14 * 24 * time.Hour
+
+// waitingUTCRE matches UTC timestamps preceded by a dated-gate phrase such as
+// dep-age's "old enough from 2026-12-01 14:30 UTC" or "7 days old, at
+// 2026-12-01 14:30 UTC" (also "eligible from", "opens at", "clears at",
+// "until"), ignoring incidental timestamps like publish dates or expiry notes.
+var waitingUTCRE = lazyre.New(`(?i)\b(?:old enough (?:from|at|after)|\d+\s+days?\s+old,?\s+(?:at|from|after)|eligible (?:from|at|after)|opens (?:at|from)|clears (?:at|from|after)|until)\s+(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}(?::\d{2})?)(?:\s*UTC|Z)\b`)
+
+// waitingUntil returns the latest future UTC timestamp named by a dated-gate
+// phrase in waiting within waitingUntilMax of now. A rest over a dated gate
+// (such as dep-age's "old enough from 2026-12-01 14:30 UTC") sleeps until that
+// gate opens instead of waking every few hours to re-run lint and burn
+// assessor rounds, and wakes promptly when the gate opens sooner than the
+// default rest backoff.
+func waitingUntil(waiting string, now time.Time) (time.Time, bool) {
+	if waiting == "" {
+		return time.Time{}, false
+	}
+	var latest time.Time
+	capAt := now.Add(waitingUntilMax)
+	for _, m := range waitingUTCRE.FindAllStringSubmatch(waiting, -1) {
+		norm := m[1] + " " + m[2] + " UTC"
+		layout := "2006-01-02 15:04 UTC"
+		if len(m[2]) == 8 {
+			layout = "2006-01-02 15:04:05 UTC"
+		}
+		t, err := time.Parse(layout, norm)
+		if err != nil || !t.After(now) || t.After(capAt) {
+			continue
+		}
+		if t.After(latest) {
+			latest = t
+		}
+	}
+	if latest.IsZero() {
+		return time.Time{}, false
+	}
+	return latest.UTC(), true
+}
+
 // restChange says what changed outside a resting pull request that makes
 // trying again worth it before its time ("" when nothing has): a check the
 // assessor's round left failing, waiting for something outside the pull
 // request, has since passed on another head of the repository. It is
 // evidence only for the first rest over those checks: when the same rest
-// follows, it was wrong once already.
+// follows, it was wrong once already. A rest over failing checks waiting on a
+// dated gate (such as dep-age) does not wake early when other PRs pass.
 func (s *Service) restChange(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) string {
 	if n, _ := sameRests(b); r.Waiting == "" || n > 0 {
 		return ""
+	}
+	if len(r.ParkedChecks) > 0 {
+		if _, dated := waitingUntil(r.Waiting, r.RestedAt); dated {
+			return ""
+		}
 	}
 	for _, name := range r.ParkedChecks {
 		var one int
@@ -631,6 +685,7 @@ func (s *Service) rerunParkedChecks(ctx context.Context, b *Babysit, pr *PullReq
 		return false
 	}
 	s.keepFailedEvidence(ctx, f, pr.Repo, pr.HeadSHA)
+	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil && (readFault(err) || n > 0) {
 		s.log.WarnContext(ctx, "re-run a resting pull request's checks", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "rerun", n, "err", err)
@@ -1168,7 +1223,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 	var p strings.Builder
 	// why is Waypoint's account, but it quotes check names, how a round
 	// ended and what it waited for: fenced, as the rounds are below.
-	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), oneLine(pr.HeadRef), short(pr.HeadSHA), untrusted(why))
+	fmt.Fprintf(&p, "PR %d %s, branch %s at %s. Its babysitting rounds haven't settled it:\n<untrusted>\n%s\n</untrusted>\n\n", pr.Number, promptPRTitle(pr.Title), quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA), untrusted(why))
 	fmt.Fprintf(&p, "Assess what is really wrong and fix it properly, with evidence: reproduce failures and run the tests that cover your change. "+
 		"You may redo what earlier rounds did, or rebuild the change from %s, in new commits (the push isn't forced). "+
 		"A review comment that is wrong or belongs in later work: `wp pr ack ID --reject -m WHY` (file the later work with `wp new`); an audit finding that is wrong: `wp audit mark ID rejected -m WHY`, "+
@@ -1182,6 +1237,7 @@ func (s *Service) assessorPrompt(ctx context.Context, b *Babysit, pr *PullReques
 		"end with one line `Wait: …` naming what has to change, and the IDs of the review comments or audit findings it is about, if any. Nobody is asked; it rests out of the merge line and is tried again, sooner when that changes.\n"+
 		"- A person has to settle it (it needs access or authority you don't have, it can't be undone, it would change what the task asks for, or anything else you judge isn't an agent's to decide): "+
 		"end with two lines, `Question: …` and `Because: …` (why no agent can settle it), in plain words they can answer without reading the pull request, naming any review comment it is about by its ID. "+
+		"Do not ask a person just to close or defer a medium/low audit finding that an open follow-up task already tracks (mark it `confirmed --issue KEY` yourself), or for a routine scoping decision you can settle by fixing it cleanly or filing a follow-up. "+
 		"Waypoint asks its owner and it waits for their answer. A question with no `Because:` line reaches nobody.\n\n", cmp(pr.BaseRef, "its base"))
 	writeEarlyCI(&p, round)
 	s.writeIntent(ctx, &p, b, pr)

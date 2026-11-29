@@ -114,17 +114,18 @@ type heldPR struct {
 	body              string
 }
 
-// passOrHold reports whether a person approved this very text; otherwise it
-// is held for one (a text they discarded stays out).
-func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) bool {
+// passOrHold reports whether a person approved this very text and returns the
+// stored text they saw (capped at 20,000 chars so unseen trailing bytes never
+// pass approval); otherwise it is held for one (a text they discarded stays out).
+func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldPR) (string, bool) {
 	hash := textHash(h.body)
-	var state, was string
-	err := q.QueryRowContext(ctx, `SELECT state, body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = ?`, prID, h.externalID).Scan(&state, &was)
+	var state, was, shown string
+	err := q.QueryRowContext(ctx, `SELECT state, body_hash, body FROM outside_pr_text WHERE pr_id = ? AND external_id = ?`, prID, h.externalID).Scan(&state, &was, &shown)
 	if err == nil && was == hash && state == outsideApproved {
-		return true
+		return shown, true
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		return false
+		return "", false
 	}
 	now := s.nowMS()
 	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO outside_pr_text(pr_id, external_id, kind, author, url, path, line, body, body_hash, created_at, updated_at)
@@ -134,7 +135,7 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 		prID, h.externalID, h.kind, h.author, h.url, h.path, h.line, excerpt(h.body, 20000), hash, now, now); err != nil {
 		s.log.WarnContext(ctx, "hold text from outside", "pr", prID, "err", err)
 	}
-	return false
+	return "", false
 }
 
 // screenThreads leaves out of a pull request's review threads what someone
@@ -142,13 +143,17 @@ func (s *Service) passOrHold(ctx context.Context, q queryer, prID int64, h heldP
 // reader of the forge's threads goes through it.
 func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, threads []ReviewThread) []ReviewThread {
 	v := s.prVoice(ctx, f)
-	out := threads[:0]
+	out := make([]ReviewThread, 0, len(threads)) // the caller's read may be kept for another
 	for _, t := range threads {
 		var kept []ThreadComment
 		for _, c := range t.Comments {
-			if v.outside(ctx, s.db.R, c.Author) && !s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: c.Author,
-				url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body}) {
-				continue
+			if v.outside(ctx, s.db.R, c.Author) {
+				shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: c.ID, kind: "inline", author: c.Author,
+					url: commentURL(f, pr, "inline", c.ID), path: t.Path, line: t.Line, body: c.Body})
+				if !ok {
+					continue
+				}
+				c.Body = shown
 			}
 			kept = append(kept, c)
 		}
@@ -165,9 +170,13 @@ func (s *Service) screenNotes(ctx context.Context, f *Forge, pr *PullRequest, no
 	v := s.prVoice(ctx, f)
 	out := notes[:0]
 	for _, n := range notes {
-		if strings.TrimSpace(n.Body) != "" && v.outside(ctx, s.db.R, n.Author) && !s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
-			author: n.Author, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body}) {
-			continue
+		if strings.TrimSpace(n.Body) != "" && v.outside(ctx, s.db.R, n.Author) {
+			shown, ok := s.passOrHold(ctx, s.db.R, pr.ID, heldPR{externalID: n.ID, kind: n.Kind,
+				author: n.Author, url: cmp(n.URL, commentURL(f, pr, n.Kind, n.ID)), body: n.Body})
+			if !ok {
+				continue
+			}
+			n.Body = shown
 		}
 		out = append(out, n)
 	}
@@ -232,16 +241,17 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 }
 
 // approvedBody is a pull request's description as a person approved it
-// ("" when they didn't): the review prompt reads no other.
+// ("" when they didn't): returns the exact stored text reviewed (at most
+// 20,000 chars) so bytes hidden past display truncation never leak.
 func (s *Service) approvedBody(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) string {
 	v := s.prVoice(ctx, f)
 	if !v.authorOutside(ctx, s.db.R, fp.Author, pr.Author) {
 		return fp.Body
 	}
-	var hash string
-	_ = s.db.R.QueryRowContext(ctx, `SELECT body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'approved'`, pr.ID).Scan(&hash)
+	var body, hash string
+	_ = s.db.R.QueryRowContext(ctx, `SELECT body, body_hash FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'approved'`, pr.ID).Scan(&body, &hash)
 	if hash != "" && hash == textHash(fp.Body) {
-		return fp.Body
+		return body
 	}
 	return ""
 }

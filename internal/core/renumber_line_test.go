@@ -161,6 +161,9 @@ func TestRenumberLineStepStartsNothingOnAMovingHead(t *testing.T) {
 	se.sg.tips = map[string]string{"add-export": head7s, "add-import": head8s, "add-sync": head9s, "main": "tip-1"}
 	ref := lineRef{forge: se.pr(7).ForgeID, repo: se.pr(7).Repo, base: "main"}
 	renumberSeen.Delete(se.s.lineRunKey(ref))
+	if _, err := se.s.db.W.ExecContext(se.ctx, `DELETE FROM queue_stacks`); err != nil {
+		t.Fatal(err)
+	}
 	se.made = nil
 
 	se.step()
@@ -184,5 +187,34 @@ func TestRenumberLineStepStartsNothingOnAMovingHead(t *testing.T) {
 	se.line()
 	if d.(*renumberDir).asked == asked {
 		t.Errorf("the line was not looked at again after the retry time")
+	}
+}
+
+// WP-ADR152 point 3: renumberCarry must not push onto a branch riding a live
+// merge-line candidate.
+func TestRenumberSkipsPRRidingLiveCandidate(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head7s, 5)
+	se.sg.union = unionFake{blobs: true, head: map[string]string{rnMig: "CREATE TABLE thing (id INTEGER);\n"}}
+	se.sg.fileAt["tip-1:.gitattributes"] = "internal/db/migrations/*.sql waypoint-numbered\n"
+	se.sg.fileAt[head7s+":"+rnMig] = "CREATE TABLE thing (id INTEGER);\n"
+	renumberBase.Store(se.sg, &renumberDir{files: []string{rnDir + "0001_a.sql", rnDir + "0002_b.sql"}})
+	se.sg.mu.Lock()
+	se.sg.diffs[head7s] = addDiff(rnMig)
+	se.sg.mu.Unlock()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET files = '', files_sha = ''`); err != nil {
+		t.Fatal(err)
+	}
+	se.sg.tips = map[string]string{"add-export": head7s, "main": "tip-1"}
+	ref := lineRef{forge: se.pr(7).ForgeID, repo: se.pr(7).Repo, base: "main"}
+	renumberSeen.Delete(se.s.lineRunKey(ref))
+
+	// Candidate 1 is already live for PR #7 from draftGreen.
+	if !se.s.inCandidate(se.ctx, se.pr(7).ID) {
+		t.Fatal("expected PR #7 to be riding a live candidate")
+	}
+	se.line()
+	if len(se.sg.union.log) != 0 {
+		t.Fatalf("renumber pushed onto a PR riding a live candidate: %q", se.sg.union.log)
 	}
 }

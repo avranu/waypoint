@@ -82,6 +82,7 @@ type Babysit struct {
 	faultReruns  string
 	flakeRerun   string
 	limitedUntil int64
+	limitedAt    int64
 	limitTries   int
 	prevStreaks  string
 	handoffs     string
@@ -210,7 +211,7 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.author_handoffs`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
@@ -221,7 +222,7 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var ended sql.NullInt64
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.handoffs); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs); err != nil {
 		return nil, err
 	}
 	b.Owner.ID = b.ownerID
@@ -591,12 +592,16 @@ func (s *Service) onBabysitEvent(ctx context.Context, e *Event) {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, id).Scan(&n); err != nil || n == 0 {
 		return
 	}
+	if isReviewNews(e) {
+		s.requestPRSync(id, syncBabysit)
+		return
+	}
 	s.nudgeBabysit(id, e.Kind != EvPRCI && e.Kind != EvPRReviewGate)
 }
 
 // nudgeBabysit runs a babysit step for a pull request in the background.
 func (s *Service) nudgeBabysit(prID int64, sync bool) {
-	s.goBG(func() { s.babysitStep(context.Background(), prID, sync) })
+	s.goBG(func() { s.babysitStep(withForgeSource(context.Background(), "babysit step"), prID, sync) })
 }
 
 func (s *Service) nudgeBabysits(prs map[int64]*PullRequest) {
@@ -625,7 +630,7 @@ func (s *Service) babysitJobFinished(ctx context.Context, e *Event) {
 		return
 	}
 	s.goBG(func() {
-		bg := context.Background()
+		bg := withForgeSource(context.Background(), "babysit step")
 		unlock := s.babysitLocks.lock(prID)
 		s.recordRoundOutcome(bg, bid, jobID)
 		unlock()
@@ -885,6 +890,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	if stood > 0 {
 		s.log.WarnContext(ctx, "babysit sweep took over from one that finished no step", "for", stood.Round(time.Second).String(), "in", cmp(in, "none: it was between steps"))
 	}
+	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedTroubled(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(b.synced_at, 0), coalesce(p.repo, ''), coalesce(p.number, 0)
 		FROM babysits b LEFT JOIN pull_requests p ON p.id = b.pr_id WHERE b.ended_at IS NULL ORDER BY b.updated_at LIMIT 200`)
@@ -1131,6 +1137,15 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		}
 		return
 	}
+	// Don't act on the comments of before a review that just arrived: the
+	// run coalescing its burst does this step once it has read them.
+	if !sync {
+		unread, coming := s.reviewNews(prID)
+		if coming {
+			return
+		}
+		sync = unread
+	}
 	if pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		s.promoteFixing(ctx, pr)
 		patch := map[string]any{"head_sha": pr.HeadSHA}
@@ -1359,11 +1374,17 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		}
 		return
 	}
+	if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") && missingCIHead(pr) && !rd.Ready {
+		return
+	}
 	switch {
 	case queueable(pr, rd.Reasons):
 		if why := s.lineLeft(ctx, pr); why != "" {
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
+		}
+		if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
+			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base"))
 		}
 		s.joinLine(ctx, pr)
 		s.lineChanged(ctx, lineOf(pr))
@@ -1947,6 +1968,7 @@ func (s *Service) waitForCancelled(ctx context.Context, b *Babysit, pr *PullRequ
 		person(fmt.Sprintf("Waypoint re-ran them %d times and they were cancelled again.", st.n))
 		return
 	}
+	s.noteCIActive(f.ID, pr.Repo)
 	n, err := cl.RetryChecks(ctx, f, pr.Repo, pr.HeadSHA)
 	if err != nil {
 		person("Waypoint's re-run of them failed: " + err.Error() + ".")
@@ -2069,7 +2091,7 @@ func claudeReady(r *Runner) bool {
 // over at once: that won't change by itself, and neither will a pull request
 // the dispatch gate refuses.
 func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullRequest) string {
-	if wait := cmp(s.faultWait(ctx, b), s.limitWait(b)); wait != "" {
+	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b)); wait != "" {
 		return wait
 	}
 	if why, transient := s.babysitGateRead(ctx, pr); why != "" && !transient {
@@ -2192,7 +2214,7 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 func babysitPrompt(pr *PullRequest, b *Babysit, round *BabysitRound, t *PRTodo, prev *BabysitRound) string {
 	n := round.N
 	var p strings.Builder
-	fmt.Fprintf(&p, "Babysitter for PR %d %s, round %d. This is branch %s at %s. Deal with the work below, then end.\n", pr.Number, promptPRTitle(pr.Title), n, pr.HeadRef, short(pr.HeadSHA))
+	fmt.Fprintf(&p, "Babysitter for PR %d %s, round %d. This is branch %s at %s. Deal with the work below, then end.\n", pr.Number, promptPRTitle(pr.Title), n, quoteTitle(untrusted(excerpt(oneLine(pr.HeadRef), 200))), short(pr.HeadSHA))
 	p.WriteString(`Whether the code is right is yours to judge. Run the checks for what you change (AGENTS.md, CLAUDE.md or the Makefile), installing tools the way CI does.
 When the repository has a .waypoint/pre-push, run ` + "`sh .waypoint/pre-push`" + ` on your commits before you end and fix what it reports: it is what CI's lint would refuse, and the runner runs it again before it pushes.
 Commit each piece of work as soon as it is done, a merge of the base first when there is a conflict. Waypoint pushes your commits when you end; if your time runs out first (an hour, waits for a test slot included) it pushes the commits you had made and anything uncommitted is lost. Changes to CI configuration, lockfiles or secrets are held back, not pushed with the rest: a merge conflict there settled by keeping both sides' lines is the merge's own and goes; any other change there waits for a check or a person.
