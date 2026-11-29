@@ -273,7 +273,15 @@ function Row({ e, n, showProject }: { e: AuditEntry; n: number; showProject: boo
           {s.after}
           {n > 1 && <span className="ml-1.5 text-xs text-subtle">×{n}</span>}
         </p>
-        {detail && <p className="mt-0.5 line-clamp-2 text-[13px] text-muted">{detail}</p>}
+        {detail && (
+          <p
+            className="mt-0.5 line-clamp-2 text-[13px] text-muted"
+            // The review note is quoted as typed, markdown and {models} included.
+            data-ui-check-ignore={e.action === 'settings.review_note' || undefined}
+          >
+            {detail}
+          </p>
+        )}
         {(project || e.agent) && (
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-subtle">
             {project && (
