@@ -126,6 +126,16 @@ func TestHeadOfSubcommandFlags(t *testing.T) {
 		{[]string{"docker", "compose", "-f", "compose.yml", "--profile", "dev", "ps"}, "docker compose ps"},
 		{[]string{"docker", "compose", "--verbose", "down"}, "docker compose down"},
 		{[]string{"kubectl", "rollout", "-n", "prod", "status", "deploy/api"}, "kubectl rollout status"},
+		// kubectl's global options take values too (c7375).
+		{[]string{"kubectl", "rollout", "-s", "https://k:6443", "restart", "deploy/x"}, "kubectl rollout restart"},
+		{[]string{"kubectl", "rollout", "--server", "https://k:6443", "--user", "ci", "status", "deploy/x"}, "kubectl rollout status"},
+		{[]string{"kubectl", "--server", "https://k:6443", "rollout", "status"}, "kubectl rollout status"},
+		// make takes -j's next word as the count only when it is a number (c7395).
+		{[]string{"make", "-j", "test"}, "make test"},
+		{[]string{"make", "-j", "4", "test"}, "make test"},
+		{[]string{"make", "-j4", "test"}, "make test"},
+		{[]string{"make", "--jobs", "8", "build"}, "make build"},
+		{[]string{"gmake", "-C", "sub", "-j", "lint"}, "gmake lint"},
 		// An option's value is not where python's options end (c7357).
 		{[]string{"python", "-m", "pytest"}, "python -m pytest"},
 		{[]string{"python3", "-W", "ignore", "-m", "pytest"}, "python -m pytest"},

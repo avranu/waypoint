@@ -27,9 +27,9 @@ var dropWords = map[string]bool{"fi": true, "done": true, "esac": true, "for": t
 var SubcommandTools = map[string]map[string]bool{
 	"git": {"-C": true, "-c": true, "--git-dir": true, "--work-tree": true, "--namespace": true}, "go": {"-C": true},
 	"npm": {"--prefix": true, "-w": true, "--workspace": true}, "pnpm": {"-C": true, "--dir": true, "--filter": true, "-F": true}, "yarn": {"--cwd": true},
-	"npx": nil, "bun": nil, "deno": nil, "make": {"-C": true, "-f": true, "-j": true, "-I": true}, "gmake": nil,
+	"npx": nil, "bun": nil, "deno": nil, "make": {"-C": true, "-f": true, "-I": true, "-o": true, "-W": true}, "gmake": {"-C": true, "-f": true, "-I": true, "-o": true, "-W": true},
 	"docker": {"-H": true, "--host": true, "--context": true, "-c": true}, "docker-compose": {"-f": true, "-p": true, "--project-name": true, "--file": true},
-	"podman": nil, "kubectl": {"-n": true, "--namespace": true, "--context": true, "--kubeconfig": true, "-s": true}, "k3s": nil, "helm": {"-n": true, "--namespace": true, "--kube-context": true, "--kubeconfig": true},
+	"podman": nil, "kubectl": {"-n": true, "--namespace": true, "--context": true, "--kubeconfig": true, "-s": true, "--server": true, "--cluster": true, "--user": true, "--token": true, "--as": true}, "k3s": nil, "helm": {"-n": true, "--namespace": true, "--kube-context": true, "--kubeconfig": true},
 	"wp": {"-p": true, "--project": true, "--agent": true}, "gh": {"-R": true, "--repo": true}, "glab": {"-R": true, "--repo": true}, "cargo": {"--manifest-path": true, "-p": true},
 	"rustup": nil, "pip": nil, "pip3": nil, "poetry": nil, "uv": {"--directory": true, "-p": true}, "brew": nil, "apt": nil, "apt-get": nil,
 	"dnf": nil, "yum": nil, "pacman": nil, "snap": nil, "systemctl": {"-H": true, "--host": true}, "journalctl": nil, "terraform": {"-chdir": true}, "tofu": nil,
@@ -132,6 +132,16 @@ func StripWords(seg []string) []string {
 	return nil
 }
 
+// makeJobs says a is make's -j or --jobs with its count in the next word:
+// make takes that word as the count only when it is a number (make -j 4
+// test), and as a target otherwise (make -j test).
+func makeJobs(name, a string, next []string) bool {
+	if name != "make" && name != "gmake" || a != "-j" && a != "--jobs" || len(next) == 0 || next[0] == "" {
+		return false
+	}
+	return strings.Trim(next[0], "0123456789") == ""
+}
+
 // HeadOf names a command: its program, plus the subcommand for tools that have them.
 func HeadOf(words []string) string {
 	prog := words[0]
@@ -179,7 +189,7 @@ func HeadOf(words []string) string {
 		case a == "--":
 			return name
 		case strings.HasPrefix(a, "-"):
-			if flags[a] {
+			if flags[a] || makeJobs(name, a, rest[i+1:]) {
 				i++
 			}
 		case subcmdRE.MatchString(a):
@@ -194,6 +204,8 @@ func HeadOf(words []string) string {
 					subFlags = map[string]bool{
 						"-n": true, "--namespace": true, "-f": true, "--filename": true,
 						"--context": true, "--kubeconfig": true, "-l": true, "--selector": true,
+						"-s": true, "--server": true, "--cluster": true, "--user": true, "--token": true, "--as": true,
+						"--request-timeout": true, "--certificate-authority": true,
 					}
 				}
 				tail := rest[i+1:]
