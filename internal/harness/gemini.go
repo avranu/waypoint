@@ -223,10 +223,8 @@ type groupedInstallSpec struct {
 
 func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallSpec) (InstallResult, error) {
 	res := InstallResult{Path: path, NoPrompts: opts.NoPrompts}
-	if target, err := filepath.EvalSymlinks(path); err == nil {
-		res.Path = target
-	}
-	path = res.Path
+	path = configTarget(path)
+	res.Path = path
 
 	doc := map[string]any{}
 	raw, err := os.ReadFile(path) // #nosec G304 -- user's own harness config file

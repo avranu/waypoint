@@ -559,3 +559,46 @@ func TestClaudePreToolKeepsSystemMessage(t *testing.T) {
 		t.Fatalf("PreToolUse reply = %s", out)
 	}
 }
+
+// A hooks file that is a symbolic link (a dotfiles setup) is updated where
+// it points; the link stays a link. A dangling link creates its target.
+func TestInstallThroughSymlink(t *testing.T) {
+	for _, name := range []string{"antigravity", "gemini-cli", "codex"} {
+		dir := t.TempDir()
+		target := filepath.Join(dir, "dotfiles", "hooks.json")
+		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(dir, "hooks.json")
+		if err := os.Symlink(filepath.Join("dotfiles", "hooks.json"), link); err != nil {
+			t.Skip(err)
+		}
+		if _, err := ByName(name).Install(link, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s: the link was replaced by a file", name)
+		}
+		if b, _ := os.ReadFile(target); !strings.Contains(string(b), "/usr/local/bin/wp") {
+			t.Errorf("%s: target not updated: %s", name, b)
+		}
+
+		dangling := filepath.Join(dir, "dangling.json")
+		missing := filepath.Join(dir, "dotfiles", "new.json")
+		if err := os.Symlink(missing, dangling); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ByName(name).Install(dangling, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatalf("%s dangling: %v", name, err)
+		}
+		if fi, err := os.Lstat(dangling); err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			t.Errorf("%s: the dangling link was replaced by a file", name)
+		}
+		if b, _ := os.ReadFile(missing); !strings.Contains(string(b), "/usr/local/bin/wp") {
+			t.Errorf("%s: dangling target not created: %s", name, b)
+		}
+	}
+}

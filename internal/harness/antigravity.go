@@ -299,10 +299,8 @@ func antigravityHasNoPrompts(entry any) bool {
 
 func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult, error) {
 	res := InstallResult{Path: path, NoPrompts: opts.NoPrompts}
-	if target, err := filepath.EvalSymlinks(path); err == nil {
-		res.Path = target
-	}
-	path = res.Path
+	path = configTarget(path)
+	res.Path = path
 
 	doc := map[string]any{}
 	raw, err := os.ReadFile(path) // #nosec G304 -- the user's Antigravity hooks.json

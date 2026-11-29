@@ -574,6 +574,30 @@ func fileExists(p string) bool {
 	return err == nil && !fi.IsDir()
 }
 
+// configTarget is the file path names once its links are followed, so an
+// update lands where a dotfiles link points and the link stays; a link
+// whose target doesn't exist yet names the file to create there.
+func configTarget(path string) string {
+	for range 40 {
+		fi, err := os.Lstat(path)
+		if err != nil || fi.Mode()&os.ModeSymlink == 0 {
+			break
+		}
+		next, err := os.Readlink(path)
+		if err != nil {
+			break
+		}
+		if !filepath.IsAbs(next) {
+			next = filepath.Join(filepath.Dir(path), next)
+		}
+		path = next
+	}
+	if r, err := filepath.EvalSymlinks(path); err == nil {
+		return r
+	}
+	return filepath.Clean(path)
+}
+
 // errConfigChanged: the config file changed between Install reading it and
 // writing the update, so the update was not written.
 var errConfigChanged = errors.New("changed while wp was updating it, so it was left alone; run the command again")
