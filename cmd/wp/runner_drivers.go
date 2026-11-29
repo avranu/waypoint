@@ -778,6 +778,24 @@ type antigravityResult struct {
 	} `json:"usage"`
 }
 
+// agyReadGuard says why wp's guard hook might not be in agy's hooks.json as
+// this wp installs it: a read job's only stop on writes and commands (tests
+// swap it).
+var agyReadGuard = func() error {
+	path, err := antigravityHooksPath()
+	if err != nil {
+		return err
+	}
+	res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+	switch {
+	case err != nil:
+		return err
+	case res.changed:
+		return errors.New("wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
+	}
+	return nil
+}
+
 // antigravityDriver runs agy in print mode. The prompt goes in on stdin, as
 // one stream-json user message, not as --print's argument: a process's
 // arguments are readable by every user of the machine, and a job's prompt
@@ -801,9 +819,17 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 		}
 		args = append(args, "--json-schema", f)
 	}
+	env := map[string]string{runnerJobEnv: "1"}
 	switch in.perm() {
 	case "read":
+		// Plan mode only asks the model to plan, and the sandbox only
+		// boxes commands in: the user's allow rules still let it write.
+		// wp's guard hook refuses every tool but reading for the job.
+		if err := agyReadGuard(); err != nil {
+			return nil, fmt.Errorf("antigravity can't run a read-only job here: %w", err)
+		}
 		args = append(args, "--mode", "plan", "--sandbox")
+		env[runnerReadOnlyEnv] = "1"
 	case "edit_run":
 		args = append(args, "--mode", "auto")
 	default:
@@ -811,7 +837,7 @@ func antigravityDriver(in agentJob, prompt, work string) (*cliDriver, error) {
 	}
 
 	var res *antigravityResult
-	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: map[string]string{runnerJobEnv: "1"}}
+	d := &cliDriver{args: args, stdin: string(msg) + "\n", isStream: true, calls: &callClock{}, env: env}
 	d.line = func(line []byte, out *logSink) {
 		var ev antigravityStreamEvent
 		if json.Unmarshal(line, &ev) != nil {

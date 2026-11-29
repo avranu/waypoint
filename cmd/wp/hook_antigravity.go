@@ -449,6 +449,13 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 		c.refuseUnreadable(&buf, err)
 		_, _ = stdout.Write(translateClaudeToAgyReply("PreToolUse", buf.Bytes()))
 		return
+	if os.Getenv(runnerReadOnlyEnv) != "" {
+		if name, _ := normalizeAntigravityTool(a.ToolCall.Name, a.ToolCall.Args); !readJobTool(name) {
+			b, _ := json.Marshal(map[string]string{"decision": "deny", "reason": "This is a read-only job: only reading and searching files is allowed, not " + a.ToolCall.Name + "."})
+			_, _ = stdout.Write(append(b, '\n'))
+			return
+		}
+	}
 	}
 	if a.ToolCall == nil {
 		_, _ = stdout.Write([]byte("{}\n"))
@@ -456,6 +463,9 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 	}
 	in := a.toHookEventInput()
 	inBytes, _ := json.Marshal(in)
+// readJobTool says a read job may use the tool: it only reads or searches.
+func readJobTool(name string) bool { return name == "Read" || name == "Grep" || name == "Glob" }
+
 	var buf bytes.Buffer
 	hookClaudeGuard(c, bytes.NewReader(inBytes), &buf)
 	_, _ = stdout.Write(translateClaudeToAgyReply("PreToolUse", buf.Bytes()))

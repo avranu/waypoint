@@ -385,3 +385,68 @@ func TestAntigravityTokenlessStepCallsCountOnce(t *testing.T) {
 		t.Errorf("the step's tokens: input %d in %d messages, want 10 in 1", in, n)
 	}
 }
+
+func TestAntigravityReadJobGuard(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+	cwd := t.TempDir()
+	decide := func(tool string, args map[string]any) string {
+		t.Helper()
+		payload, _ := json.Marshal(map[string]any{"conversationId": "conv-read-1", "hookEventName": "PreToolUse", "cwd": cwd,
+			"toolCall": map[string]any{"id": "call-1", "name": tool, "args": args}})
+		var out bytes.Buffer
+		hookAntigravityGuard(c, bytes.NewReader(payload), &out)
+		var r struct{ Decision string }
+		_ = json.Unmarshal(out.Bytes(), &r)
+		return r.Decision
+	}
+	edit := map[string]any{"TargetFile": filepath.Join(cwd, "a.go")}
+	if got := decide("write_to_file", edit); got == "deny" {
+		t.Fatalf("an edit job's write denied: %q", got)
+	}
+	t.Setenv(runnerReadOnlyEnv, "1")
+	for tool, args := range map[string]map[string]any{
+		"write_to_file":        edit,
+		"replace_file_content": edit,
+		"run_command":          {"CommandLine": "ls"},
+		"mcp_github_create":    {},
+	} {
+		if got := decide(tool, args); got != "deny" {
+			t.Errorf("read job: %s %q, want deny", tool, got)
+		}
+	}
+	if got := decide("view_file", map[string]any{"AbsolutePath": filepath.Join(cwd, "a.go")}); got == "deny" {
+		t.Errorf("read job: reading denied")
+	}
+}
+
+func TestAntigravityReadJobNeedsTheGuard(t *testing.T) {
+	work := filepath.Join(t.TempDir(), "job1-work")
+	if err := os.MkdirAll(work, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	old := agyReadGuard
+	t.Cleanup(func() { agyReadGuard = old })
+	agyReadGuard = func() error { return os.ErrNotExist }
+	if _, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read"}, "hi", work); err == nil {
+		t.Error("a read job ran without the guard hook")
+	}
+	if d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "edit_run"}, "hi", work); err != nil || d.env[runnerReadOnlyEnv] != "" {
+		t.Errorf("an edit job needs no guard: %v, env %v", err, d.env)
+	}
+	agyReadGuard = func() error { return nil }
+	if d, err := antigravityDriver(agentJob{CLI: "antigravity", Permission: "read"}, "hi", work); err != nil || d.env[runnerReadOnlyEnv] != "1" || d.env[runnerJobEnv] != "1" {
+		t.Errorf("read job: %v, env %v", err, d.env)
+	}
+	// The real check, before and after the hooks are installed.
+	hooks := filepath.Join(t.TempDir(), "hooks.json")
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", hooks)
+	if err := old(); err == nil {
+		t.Error("the guard check passed with no hooks installed")
+	}
+	if _, err := installAntigravityHooks(hooks, hookInstallOpts{exe: hookExe()}); err != nil {
+		t.Fatal(err)
+	}
+	if err := old(); err != nil {
+		t.Errorf("installed hooks: %v", err)
+	}
+}

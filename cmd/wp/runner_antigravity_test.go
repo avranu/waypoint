@@ -14,6 +14,9 @@ func TestAntigravityDriver(t *testing.T) {
 	if err := os.MkdirAll(work, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	old := agyReadGuard
+	t.Cleanup(func() { agyReadGuard = old })
+	agyReadGuard = func() error { return nil }
 	schema := `{"type":"object","properties":{"ok":{"type":"boolean"}}}`
 	d, err := antigravityDriver(agentJob{
 		CLI:        "antigravity",
