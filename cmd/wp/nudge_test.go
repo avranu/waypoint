@@ -159,6 +159,14 @@ func TestNudgeHook(t *testing.T) {
 	if got := run("Bash", "git branch -D c d"); got != "" {
 		t.Errorf("duplicate static nudge in same session was not suppressed: %q", got)
 	}
+	// The record outlasts gateLiveTTL: the hint is still in context.
+	for k := range c.state.Told {
+		c.state.Told[k] = time.Now().Add(-gateLiveTTL - time.Hour)
+	}
+	c.state.pruneAgents(time.Now())
+	if got := run("Bash", "git branch -D c d"); got != "" {
+		t.Errorf("static nudge repeated after gateLiveTTL: %q", got)
+	}
 	// After a PostCompact hook event removes earlier context, the nudge may fire once again.
 	pcIn, _ := json.Marshal(map[string]any{"session_id": "s", "hook_event_name": "PostCompact", "trigger": "auto", "cwd": t.TempDir()})
 	var pcOut bytes.Buffer

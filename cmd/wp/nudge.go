@@ -263,7 +263,7 @@ func hookClaudeNudge(c *cli, stdin io.Reader, stdout io.Writer) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}
 	if r != nil && (r.kind == "gh-on-forgejo" || r.kind == "forge-api" || r.kind == "branch-sweep") {
-		if !c.tellSessionOnce("nudge:"+r.kind, in.SessionID, in.AgentID, hookCountWait(hookNudgeTimeout)) {
+		if !c.tellSessionOnce(nudgeTold+r.kind, in.SessionID, in.AgentID, hookCountWait(hookNudgeTimeout)) {
 			r = nil
 		}
 	}

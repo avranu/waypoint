@@ -11,7 +11,13 @@ import (
 const (
 	reserveTTL   = 30 * time.Second
 	waitClaimTTL = 2 * time.Minute
+	// nudgeToldTTL outlives any session: a static nudge stays in its context
+	// until a compaction or clear (clearSessionTold), however long that takes.
+	nudgeToldTTL = 30 * 24 * time.Hour
 )
+
+// nudgeTold starts the Told key of a static nudge.
+const nudgeTold = "nudge:"
 
 // agentParent says who started a background agent: the agent id of the
 // caller, empty for the main thread (or a caller we weren't told).
@@ -253,7 +259,11 @@ func (s *State) pruneAgents(now time.Time) {
 	}
 	s.WaitClaims = keep
 	for k, t := range s.Told {
-		if now.Sub(t) > gateLiveTTL {
+		ttl := gateLiveTTL
+		if strings.HasPrefix(k, nudgeTold) {
+			ttl = nudgeToldTTL
+		}
+		if now.Sub(t) > ttl {
 			delete(s.Told, k)
 		}
 	}
