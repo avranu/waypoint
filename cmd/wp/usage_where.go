@@ -452,7 +452,7 @@ func whUnwrap(cm traceCommand, cwd string, mem *traceScripts) []traceCommand {
 	if cm.Head != "wp slot" || i < 0 {
 		return []traceCommand{cm}
 	}
-	words := stripWords(cm.Words[i+1:])
+	words := stripParsed(cm.Words[i+1:])
 	if len(words) == 0 {
 		return []traceCommand{cm}
 	}

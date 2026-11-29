@@ -40,13 +40,14 @@ var SubcommandTools = map[string]map[string]bool{
 
 // wrappers run what follows them; the head is that program. A value is how
 // many leading arguments (not flags) they take before it.
-var wrapperArgs = map[string]int{"sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 0, "unbuffer": 0, "caffeinate": 0}
+var wrapperArgs = map[string]int{"sudo": 0, "doas": 0, "env": 0, "nice": 0, "ionice": 0, "timeout": 1, "stdbuf": 0, "chrt": 1, "unbuffer": 0, "caffeinate": 0}
 
 // wrapperValueFlags take a value: sudo -u root cmd.
 var wrapperValueFlags = map[string]map[string]bool{
 	"sudo": {"-u": true, "-g": true, "-h": true, "-p": true, "-C": true, "-r": true, "-t": true, "-T": true, "-U": true, "-D": true},
 	"doas": {"-u": true, "-C": true}, "nice": {"-n": true}, "ionice": {"-c": true, "-n": true, "-p": true},
 	"timeout": {"-s": true, "-k": true}, "env": {"-u": true, "-C": true, "-S": true}, "stdbuf": {"-i": true, "-o": true, "-e": true},
+	"chrt": {"-T": true, "-P": true, "-D": true, "--sched-runtime": true, "--sched-period": true, "--sched-deadline": true},
 }
 
 var Shells = map[string]bool{"bash": true, "sh": true, "zsh": true, "dash": true, "ash": true, "ksh": true}
@@ -89,8 +90,8 @@ func ShellDashC(args []string) (string, bool) {
 	return "", false
 }
 
-// StripWords drops redirections, assignments, control words and wrappers
-// from the front of a segment, leaving the program and its arguments.
+// StripWords drops the redirections of a segment that still holds them among
+// its words, then reads it as StripParsed does.
 func StripWords(seg []string) []string {
 	var words []string
 	for i := 0; i < len(seg); i++ {
@@ -103,6 +104,14 @@ func StripWords(seg []string) []string {
 		}
 		words = append(words, w)
 	}
+	return StripParsed(words)
+}
+
+// StripParsed drops assignments, control words and wrappers from the front of
+// a command's words, leaving the program and its arguments. It is for the
+// words ParseShell read: that keeps redirections apart, so a word that looks
+// like one ('<dest>') is a quoted argument and stays.
+func StripParsed(words []string) []string {
 	for len(words) > 0 {
 		w := words[0]
 		switch {

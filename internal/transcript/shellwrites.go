@@ -359,7 +359,7 @@ func shellParsed(parsed []*ShellCmd, cwd string, depth int, vars map[string]stri
 				vars[all[1]] = list
 			}
 		}
-		words := StripWords(all)
+		words := StripParsed(all)
 		if len(words) == 0 {
 			// A redirect with no command of its own stands after a group or a
 			// loop ({ ...; } > FILE, done > FILE): what the commands before it

@@ -154,6 +154,7 @@ var (
 const maxHeads = 12
 
 func stripWords(seg []string) []string     { return trscript.StripWords(seg) }
+func stripParsed(w []string) []string      { return trscript.StripParsed(w) }
 func headOf(words []string) string         { return trscript.HeadOf(words) }
 func shellDashC(a []string) (string, bool) { return trscript.ShellDashC(a) }
 
