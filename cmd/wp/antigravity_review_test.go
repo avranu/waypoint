@@ -542,3 +542,43 @@ func TestAntigravityBothSiblingsNamedCountOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravityMovedTranscriptCountsOnlyNewSteps(t *testing.T) {
+	dir := t.TempDir()
+	step := func(i int, in int64) string {
+		return fmt.Sprintf(`{"step_index":%d,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:%02dZ","model":"gemini-4-neon","input_tokens":%d,"output_tokens":1}`+"\n", i, i, in)
+	}
+	var full, compact strings.Builder
+	for i := range 10 {
+		full.WriteString(step(i, 10))
+		in := int64(10)
+		if i == 9 {
+			in = 15 // rewritten with more tokens
+		}
+		compact.WriteString(step(i, in))
+	}
+	compact.WriteString(step(10, 7))
+	fullPath, compactPath := filepath.Join(dir, "transcript_full.jsonl"), filepath.Join(dir, "transcript.jsonl")
+	if err := os.WriteFile(fullPath, []byte(full.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(compactPath, []byte(compact.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	first, err := readUsageFile(usageFile{Path: fullPath, Session: "c1", Harness: "antigravity", Main: true}, usageFileState{}, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next, err := readUsageFile(usageFile{Path: compactPath, Session: "c1", Harness: "antigravity", Main: true}, *agyMovedState(first.State), nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n, in int64
+	for _, m := range next.Chunk.Messages {
+		n += m.N
+		in += m.Input
+	}
+	if n != 1 || in != 12 {
+		t.Errorf("moved file counted %d messages, %d input; want 1 new step and step 9's 5 more: %+v", n, in, next.Chunk.Messages)
+	}
+}

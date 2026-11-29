@@ -401,6 +401,11 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 		if sibling != "" && st.Files[sibling] != nil {
 			if fi, err := os.Lstat(sibling); err == nil && fi.Mode().IsRegular() {
 				files[i].Path = sibling
+			} else {
+				// The tracked sibling is gone: this file takes over what was
+				// counted under it, so its steps aren't counted again.
+				st.Files[files[i].Path] = agyMovedState(*st.Files[sibling])
+				delete(st.Files, sibling)
 			}
 		}
 	}

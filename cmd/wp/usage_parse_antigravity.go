@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -330,6 +332,12 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 		p.stats.Parsed++
 		model := cleanModel(l.Model)
 		id := fmt.Sprintf("%s:step-%d", p.f.Session, l.StepIndex)
+		if p.st != nil {
+			if l.StepIndex < p.st.AgyFloor && !p.agyKnown(id) {
+				return
+			}
+			p.st.AgyNext = max(p.st.AgyNext, l.StepIndex+1)
+		}
 		if model != "" && (l.InputTokens+l.OutputTokens+l.ThinkingTokens+l.CacheReadTokens) > 0 {
 			u := usageSeenMsg{
 				ID:  id,
@@ -380,6 +388,35 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 			p.stats.Ignored++
 		}
 	}
+}
+
+// agyKnown says the step was read by this read or kept in Last by an earlier.
+func (p *usageParser) agyKnown(id string) bool {
+	if _, ok := p.msgs[id]; ok {
+		return true
+	}
+	if _, ok := p.agyCalls[id]; ok {
+		return true
+	}
+	return slices.ContainsFunc(p.st.Last, func(m usageSeenMsg) bool { return m.ID == id })
+}
+
+// agyMovedState is the state a conversation's other transcript file starts
+// from when the file it was counted under is gone: what was counted is
+// kept, the reading starts over, and steps counted before are skipped.
+func agyMovedState(old usageFileState) *usageFileState {
+	st := cloneFileState(old)
+	floor := st.AgyNext
+	for _, m := range st.Last {
+		if _, n, ok := strings.Cut(m.ID, ":step-"); ok {
+			if i, err := strconv.Atoi(n); err == nil {
+				floor = max(floor, i+1)
+			}
+		}
+	}
+	st.AgyFloor = max(st.AgyFloor, floor)
+	st.Off, st.Size, st.FP, st.Ino = 0, 0, "", 0
+	return &st
 }
 
 // agyCallsCounted is how many of a step's tool calls are counted already:

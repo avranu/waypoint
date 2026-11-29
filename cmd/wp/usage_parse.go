@@ -173,6 +173,11 @@ type usageFileState struct {
 	Branch  string                    `json:"branch,omitempty"`
 	Version string                    `json:"version,omitempty"`
 	Title   string                    `json:"title,omitempty"`
+	// AgyNext: one past the highest Antigravity step read. AgyFloor: the
+	// steps below it were counted under the conversation's other transcript
+	// file, which is gone; only those still in Last are read again.
+	AgyNext  int `json:"an,omitempty"`
+	AgyFloor int `json:"af,omitempty"`
 }
 
 type usageSeenMsg struct {
