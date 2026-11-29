@@ -257,7 +257,7 @@ func (s guardSite) scratch(p string) bool {
 	if !ok || !within(d, r.root) {
 		return true
 	}
-	return within(d, r.common) && !(s.has && within(d, s.repo.root))
+	return within(d, r.common) && (!s.has || !within(d, s.repo.root))
 }
 
 // foreign: p is inside a repository other than the session's.
