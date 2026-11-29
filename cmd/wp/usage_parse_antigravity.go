@@ -327,28 +327,28 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 			}
 			cur.u = u
 		}
-		if !p.seenBefore(id) {
-			for i, tc := range l.ToolCalls {
-				if tc.Name == "" {
-					continue
-				}
-				callID := fmt.Sprintf("%s:%d", id, i)
-				if p.done[callID] {
-					continue
-				}
-				p.done[callID] = true
-				canonName, rawIn := normalizeAntigravityTool(tc.Name, tc.Args)
-				call := classifyCall(canonName, rawIn)
-				call.Hour, call.Model = hourOf(ts), model
-				p.stats.Calls++
-				for _, k := range call.Keys {
-					p.tool(call.Hour, call.Model, k).Calls++
-				}
-				p.noteCLI(call)
-				if call.Risky != nil {
-					p.addRisky(call, ts, "unknown", "")
-				}
+		// A rewritten step lists its earlier calls again: count only the new.
+		counted := p.agyCallsCounted(id, len(l.ToolCalls))
+		for i, tc := range l.ToolCalls {
+			if i < counted || tc.Name == "" {
+				continue
 			}
+			canonName, rawIn := normalizeAntigravityTool(tc.Name, tc.Args)
+			call := classifyCall(canonName, rawIn)
+			call.Hour, call.Model = hourOf(ts), model
+			p.stats.Calls++
+			for _, k := range call.Keys {
+				p.tool(call.Hour, call.Model, k).Calls++
+			}
+			p.noteCLI(call)
+			if call.Risky != nil {
+				p.addRisky(call, ts, "unknown", "")
+			}
+		}
+		n := max(counted, len(l.ToolCalls))
+		p.agyCalls[id] = n
+		if cur := p.msgs[id]; cur != nil {
+			cur.u.Calls = &n
 		}
 	case "USER_INPUT", "GENERIC", "SYSTEM_MESSAGE", "EPHEMERAL_MESSAGE", "CHECKPOINT", "CONVERSATION_HISTORY", "COMMAND_STATUS", "ERROR_MESSAGE":
 		p.stats.Parsed++
@@ -361,16 +361,24 @@ func (p *usageParser) parseAntigravityLine(b []byte) {
 	}
 }
 
-func (p *usageParser) seenBefore(id string) bool {
-	if p.st == nil {
-		return false
+// agyCallsCounted is how many of a step's tool calls are counted already:
+// by this read, or by an earlier one whose last chunk had the step. A step
+// from state that predates the count had all of its calls counted.
+func (p *usageParser) agyCallsCounted(id string, total int) int {
+	if n, ok := p.agyCalls[id]; ok {
+		return n
 	}
-	for _, s := range p.st.Last {
-		if s.ID == id {
-			return true
+	if p.st != nil {
+		for _, s := range p.st.Last {
+			if s.ID == id {
+				if s.Calls == nil {
+					return total
+				}
+				return *s.Calls
+			}
 		}
 	}
-	return false
+	return 0
 }
 
 // isAntigravityTranscriptLine reports whether a raw JSONL line looks like an

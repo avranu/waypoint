@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -280,5 +281,49 @@ func TestAntigravityPathUnderADirectoryNamedBrain(t *testing.T) {
 		if _, _, ok := antigravityConvOfPath(p); ok {
 			t.Errorf("%s taken for a transcript", p)
 		}
+	}
+}
+
+func TestAntigravityRewrittenStepCountsNewToolCalls(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "transcript.jsonl")
+	step := func(calls string, out int) string {
+		return `{"step_index":1,"type":"PLANNER_RESPONSE","created_at":"2026-11-28T03:00:00Z","model":"gemini-4-neon-high","input_tokens":10,"output_tokens":` + strconv.Itoa(out) + `,"tool_calls":[` + calls + `]}` + "\n"
+	}
+	one := `{"name":"view_file","args":{"AbsolutePath":"\"/w/a.go\""}}`
+	two := one + `,{"name":"run_command","args":{"CommandLine":"\"go test ./...\""}}`
+	f := usageFile{Path: path, Session: "c1", Harness: "antigravity", Kind: "main", Main: true}
+	// A first line longer than the fingerprint, so appending keeps the file's.
+	head := `{"step_index":0,"type":"USER_INPUT","created_at":"2026-11-28T03:00:00Z","content":"` + strings.Repeat("x", 300) + `"}` + "\n"
+	read := func(content string, st usageFileState) *usageParsed {
+		t.Helper()
+		if err := os.WriteFile(path, []byte(head+content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		out, err := readUsageFile(f, st, nil, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	first := read(step(one, 1), usageFileState{})
+	if first.Stats.Calls != 1 {
+		t.Fatalf("first read counted %d calls", first.Stats.Calls)
+	}
+	next := read(step(one, 1)+step(two, 5), first.State)
+	if next.Stats.Calls != 1 {
+		t.Errorf("the rewrite's new call counted %d times, want once", next.Stats.Calls)
+	}
+	again := read(step(one, 1)+step(two, 5)+step(two, 7), next.State)
+	if again.Stats.Calls != 0 {
+		t.Errorf("a rewrite with no new calls counted %d", again.Stats.Calls)
+	}
+	// State from before the count was kept: its calls were all counted.
+	old := first.State
+	old.Last = append([]usageSeenMsg(nil), old.Last...)
+	for i := range old.Last {
+		old.Last[i].Calls = nil
+	}
+	if legacy := read(step(one, 1)+step(two, 5), old); legacy.Stats.Calls != 0 {
+		t.Errorf("a step from older state counted %d calls again", legacy.Stats.Calls)
 	}
 }

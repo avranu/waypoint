@@ -182,6 +182,10 @@ type usageSeenMsg struct {
 	CW5 int64  `json:"w,omitempty"`
 	CW1 int64  `json:"x,omitempty"`
 	CR  int64  `json:"r,omitempty"`
+	// Calls is how many of an Antigravity step's tool calls were counted: agy
+	// rewrites a step as it adds calls. Absent for other harnesses' messages
+	// and in state from before it was kept.
+	Calls *int `json:"c,omitempty"`
 }
 
 type usageToolKey struct {
@@ -500,6 +504,7 @@ type usageParser struct {
 	order        []string
 	calls        map[string]*usageOpenCall
 	done         map[string]bool
+	agyCalls     map[string]int // by Antigravity step: tool calls counted
 	tools        map[toolAccKey]*usageToolRow
 	refs         []usageRefusalRow
 	risky        []usageRiskyRow
@@ -518,7 +523,7 @@ type toolAccKey struct {
 }
 
 func newUsageParser(f usageFile, st *usageFileState) *usageParser {
-	p := &usageParser{f: f, st: st, msgs: map[string]*usageMsg{}, calls: map[string]*usageOpenCall{}, done: map[string]bool{},
+	p := &usageParser{f: f, st: st, msgs: map[string]*usageMsg{}, calls: map[string]*usageOpenCall{}, done: map[string]bool{}, agyCalls: map[string]int{},
 		tools: map[toolAccKey]*usageToolRow{}, cli: map[usageCLIKey]int64{}}
 	return p
 }
