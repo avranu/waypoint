@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -189,22 +190,39 @@ func detectCLIs(ctx context.Context) []runnerCLI {
 	return out
 }
 
-// agyModelRE is the start of a row of `agy models`, after any bullet or
-// table glyph: a model family's id or name ("gemini-3-pro", "Claude Sonnet"),
-// or another model's id ("llama-4-scout-high"), lowercase words joined by
-// - or . at least three long, which prose and usage lines aren't.
-var agyModelRE = lazyre.New(`^[^A-Za-z0-9]*(?:(?i:gemini|claude|gpt)[- ]|[a-z][a-z0-9]*(?:[-.][a-z0-9]+){2,}(?:\s|$))`)
+// agyModelIDRE is a model's id, the first column of a row of `agy models`
+// ("gemini-4-neon-high", "gemini-pro-orchestrator"): lowercase words joined
+// by - or .
+var agyModelIDRE = lazyre.New(`^[a-z][a-z0-9]*(?:[-.][a-z0-9]+)+$`)
+
+// agyModelRow says a line of `agy models` lists a model. After any bullet or
+// table glyph its first word is a model id, and either the id has a version
+// number in it or a display name follows ("gemini-pro-orchestrator\t
+// Orchestrator (Carbon)"): error words joined by dashes ("not-signed-in")
+// have neither.
+func agyModelRow(line string) bool {
+	line = strings.TrimLeftFunc(line, func(r rune) bool { return !unicode.IsLetter(r) && !unicode.IsDigit(r) })
+	words := strings.Fields(line)
+	if len(words) == 0 || !agyModelIDRE.MatchString(words[0]) {
+		return false
+	}
+	return strings.ContainsAny(words[0], "0123456789") || len(words) > 1 && unicode.IsUpper([]rune(words[1])[0])
+}
+
+// agySignedOutPhrases are what agy says when it has no sign-in; dashes and
+// underscores are read as spaces ("not-signed-in").
+var agySignedOutPhrases = []string{"not logged in", "not signed in", "please sign in", "sign in to", "not authenticated", "login required", "unauthenticated", "authentication required"}
 
 // antigravityStatus asks agy for its available models: exit 0 with model rows
 // proves the Google subscription is signed in; a non-zero exit or auth error
-// means signed out.
+// means signed out, and anything else is unknown.
 func antigravityStatus(ctx context.Context, path string) (*bool, string) {
 	o, code := cliProbe(ctx, path, "models")
 	if code == probeKilled {
 		return nil, probeUnfinished
 	}
-	low := strings.ToLower(o)
-	if code != 0 || strings.Contains(low, "not logged in") || strings.Contains(low, "not authenticated") || strings.Contains(low, "login required") || strings.Contains(low, "unauthenticated") || strings.Contains(low, "authentication required") {
+	low := strings.NewReplacer("-", " ", "_", " ").Replace(strings.ToLower(o))
+	if code != 0 || slices.ContainsFunc(agySignedOutPhrases, func(p string) bool { return strings.Contains(low, p) }) {
 		return boolp(false), cmpStr(statusLine(o), "Not signed in")
 	}
 	models := 0
@@ -214,7 +232,7 @@ func antigravityStatus(ctx context.Context, path string) (*bool, string) {
 		if idx := strings.LastIndex(line, "\r"); idx >= 0 {
 			line = strings.TrimSpace(line[idx+1:])
 		}
-		if agyModelRE.MatchString(line) {
+		if agyModelRow(line) {
 			models++
 		}
 	}

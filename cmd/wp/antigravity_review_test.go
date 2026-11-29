@@ -6,6 +6,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -134,14 +135,41 @@ func TestUsageLateMetadata(t *testing.T) {
 }
 
 func TestAntigravityStatusNeedsModelRows(t *testing.T) {
-	for _, line := range []string{"Usage: agy models [options]", "Something went wrong", "Fetching available models...", "Not signed in", "--json  print as json"} {
-		if agyModelRE.MatchString(line) {
+	for _, line := range []string{"Usage: agy models [options]", "Something went wrong", "Fetching available models...", "Not signed in", "--json  print as json", "error: not-signed-in", "not-signed-in", "Gemini API error 503", "re-run sign-in.flow", "gemini-pro-orchestrator", "not-signed-in: run agy"} {
+		if agyModelRow(line) {
 			t.Errorf("%q counted as a model", line)
 		}
 	}
-	for _, line := range []string{"gemini-4-neon-high  Gemini 4 Neon (High)", "Claude Sonnet 5.5 (Medium)", "gpt-oss-120b-medium", "● gemini-3-pro-high Gemini 3", "│ claude-sonnet-5-5 │", "* llama-4-scout-high  Llama 4"} {
-		if !agyModelRE.MatchString(line) {
+	// agy 1.5.19 prints "<id>\t<name>" rows.
+	for _, line := range []string{"gemini-4-neon-high\tGemini 4 Neon (High)", "gemini-4-neon-high  Gemini 4 Neon (High)", "gpt-oss-120b-medium", "● gemini-3-pro-high Gemini 3", "│ claude-sonnet-5-5 │", "* llama-4-scout-high  Llama 4", "gemini-3.8-flash-medium", "gemini-pro-orchestrator\tOrchestrator (Carbon)"} {
+		if !agyModelRow(line) {
 			t.Errorf("%q not counted as a model", line)
+		}
+	}
+}
+
+func TestAntigravityStatusOfOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	for out, want := range map[string]string{
+		`printf 'gemini-4-neon-high\tGemini 4 Neon (High)\ngpt-oss-120b-medium\tGPT-OSS 120B (Medium)\n'`: "signed in",
+		`printf 'error: not-signed-in\n'`:                                    "signed out",
+		`printf 'Please sign in to view available models.\n'`:                "signed out",
+		`printf 'Error: Please sign in to view available models.\n'; exit 1`: "signed out",
+		`printf 'Something went wrong\n'`:                                    "unknown",
+	} {
+		path := filepath.Join(t.TempDir(), "agy")
+		if err := os.WriteFile(path, []byte("#!/bin/sh\n"+out+"\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		in, detail := antigravityStatus(t.Context(), path)
+		got := "unknown"
+		if in != nil {
+			got = map[bool]string{true: "signed in", false: "signed out"}[*in]
+		}
+		if got != want {
+			t.Errorf("%s: %s (%s), want %s", out, got, detail, want)
 		}
 	}
 }
