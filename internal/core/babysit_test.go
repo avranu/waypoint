@@ -1029,7 +1029,8 @@ func TestBabysitLateCommentRound(t *testing.T) {
 
 // Agents — including runner-job agents with project edit access — can start a
 // babysit that isn't running, and calling StartBabysit on a resting, parked or
-// rate-limited babysit resumes it.
+// rate-limited babysit resumes it; one making no progress is running and
+// goes to the assessor.
 func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runnerOnline()
@@ -1097,6 +1098,25 @@ func TestBabysitResumeAndRunnerJob(t *testing.T) {
 	}
 	if resumed.State != BabysitWatching || resumed.Wait != "resumed" || parkedOn(resumed, pr.HeadSHA) {
 		t.Errorf("resumed parked = state %q wait %q rounds %+v", resumed.State, resumed.Wait, resumed.Rounds)
+	}
+	be.s.Wait()
+
+	// One whose rounds made no progress is still running: starting it again
+	// leaves it be, and its next round is the assessor's.
+	roundsJSON, _ = json.Marshal([]BabysitRound{{N: 1, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 2, SHA: pr.HeadSHA, Class: RoundRepeat}, {N: 3, SHA: pr.HeadSHA, Class: RoundNothingPushed}})
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, wait = 'checks', rounds = ?, round = 3, job_id = NULL, limited_until = 0 WHERE id = ?`,
+		BabysitWatching, string(roundsJSON), b.ID); err != nil {
+		t.Fatal(err)
+	}
+	again, err := be.s.StartBabysit(be.ctx, other, pr.ID, BabysitInput{Via: "cli"})
+	if err != nil {
+		t.Fatalf("start stalled babysit: %v", err)
+	}
+	if again.ID != b.ID || again.State != BabysitWatching || again.Wait != "checks" || stalled(again) != 3 {
+		t.Errorf("started stalled = id %d state %q wait %q stalled %d, want it left running", again.ID, again.State, again.Wait, stalled(again))
+	}
+	if plan := planRound(again, pr.HeadSHA, false, "", 0, "work"); plan.rung != rungAssessor {
+		t.Errorf("stalled babysit's next round = %+v, want the assessor's", plan)
 	}
 	be.s.Wait()
 }

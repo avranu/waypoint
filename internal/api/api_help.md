@@ -1113,8 +1113,8 @@ steers or clears one in effect.
                                      and hands each round of failed checks, conflicts and review comments to a fresh Claude Code
                                      session on the starter's runner (model default sonnet). Starting one that is resting, waiting on
                                      a person (parked included) or backing off after a rate limit or runner fault
-                                     resumes it; starting one that is running returns it (one making no progress
-                                     is running: its next round is the assessor's)
+                                     resumes it (not when an automation starts it); starting one that is running
+                                     returns it (one making no progress is running: its next round is the assessor's)
     DELETE /pulls/{id}/babysit       stop it (and a round's job in progress); clears one that gave up
     POST /pulls/{id}/comments {body} post a conversation comment on the pull request on the forge (editors, agents too)
     GET /pulls/{id}/todo             the work packet: {checks[] (failed, with excerpts), conflict, rebase, comments[] (not dealt
