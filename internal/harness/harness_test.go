@@ -2,6 +2,7 @@ package harness
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -450,5 +451,37 @@ func TestAntigravityInputStaysAShellCall(t *testing.T) {
 		if got, _ := NormalizeTool("antigravity", c.tool, json.RawMessage(c.args)); got != c.want {
 			t.Errorf("%s %s = %s, want %s", c.tool, c.args, got, c.want)
 		}
+	}
+}
+
+func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "hooks.json")
+	read := []byte(`{"a":1}`)
+	saved := []byte(`{"a":1,"b":2}`) // another editor saved after Install read the file
+	if err := os.WriteFile(path, saved, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	err := writeJSONFile(path, map[string]any{"a": 1, "wp": true}, read)
+	if !errors.Is(err, errConfigChanged) {
+		t.Fatalf("err = %v, want errConfigChanged", err)
+	}
+	if got, _ := os.ReadFile(path); string(got) != string(saved) {
+		t.Fatalf("file = %s, want the concurrent save kept", got)
+	}
+	if left, _ := filepath.Glob(filepath.Join(dir, ".wp-hook-*.tmp")); len(left) != 0 {
+		t.Fatalf("temp files left: %v", left)
+	}
+	// A file created after a read that found none is also a conflict.
+	if err := writeJSONFile(path, map[string]any{}, nil); !errors.Is(err, errConfigChanged) {
+		t.Fatalf("missing-then-created: err = %v", err)
+	}
+	// Unchanged content is replaced.
+	if err := writeJSONFile(path, map[string]any{"ok": true}, saved); err != nil {
+		t.Fatal(err)
+	}
+	// A file that is still missing is created.
+	if err := writeJSONFile(filepath.Join(dir, "new.json"), map[string]any{}, nil); err != nil {
+		t.Fatal(err)
 	}
 }

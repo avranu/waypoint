@@ -329,5 +329,5 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 		}
 		res.Backup = backup
 	}
-	return res, writeJSONFile(path, doc)
+	return res, writeJSONFile(path, doc, raw)
 }

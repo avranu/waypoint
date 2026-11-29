@@ -313,7 +313,7 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 		}
 		res.Backup = backup
 	}
-	return res, writeJSONFile(path, doc)
+	return res, writeJSONFile(path, doc, raw)
 }
 
 func scanGroupedHooks(hooks map[string]any, marker string, wantNoPrompts, keepNoPrompts bool) (present, noPrompts bool) {

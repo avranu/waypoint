@@ -9,7 +9,9 @@
 package harness
 
 import (
+	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -552,7 +554,14 @@ func fileExists(p string) bool {
 	return err == nil && !fi.IsDir()
 }
 
-func writeJSONFile(path string, v any) error {
+// errConfigChanged: the config file changed between Install reading it and
+// writing the update, so the update was not written.
+var errConfigChanged = errors.New("changed while wp was updating it, so it was left alone; run the command again")
+
+// writeJSONFile replaces path with v, atomically. prev is the content Install
+// read (nil when the file did not exist); if the file no longer holds it, a
+// concurrent save would be lost, so nothing is written.
+func writeJSONFile(path string, v any, prev []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -581,11 +590,24 @@ func writeJSONFile(path string, v any) error {
 		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
 		return err
 	}
+	if !fileHolds(path, prev) {
+		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
+		return fmt.Errorf("%s %w", path, errConfigChanged)
+	}
 	if err := os.Rename(tmp, path); err != nil { // #nosec G703 -- atomic replace of user's harness config
 		_ = os.Remove(tmp) // #nosec G703 -- temp file just created
 		return err
 	}
 	return nil
+}
+
+// fileHolds: path's content is exactly prev, or path is missing and prev is nil.
+func fileHolds(path string, prev []byte) bool {
+	cur, err := os.ReadFile(path) // #nosec G304 -- the harness config Install just read
+	if errors.Is(err, os.ErrNotExist) {
+		return prev == nil
+	}
+	return err == nil && prev != nil && bytes.Equal(cur, prev)
 }
 
 func writeBackupFile(path string, raw []byte) (string, error) {
