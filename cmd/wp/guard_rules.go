@@ -278,45 +278,118 @@ func (g *guard) assignHit(w string) *guardHit {
 		return hit(ruleInstall, "installing software", w)
 	case fetchSettingsVar(name):
 		return hit(ruleDownload, "pointing fetches at settings or a proxy the guard can't read", w)
+	case installSourceVar(name, val):
+		return hit(ruleInstall, "pointing package installs at another index, registry or proxy", w)
 	}
 	return nil
 }
 
 // fetchSettingsVar: a variable that makes curl, wget, httpie or xh read
 // settings from elsewhere (a body, a method, more addresses) or send
-// everything through a proxy (WP-749 review), including a package manager's
-// own proxy settings (npm_config_https_proxy, CARGO_HTTP_PROXY, YARN_PROXY).
-// Other app-specific *_PROXY variables, like WAYPOINT_TRUST_PROXY, are not
-// proxy settings for a fetch. no_proxy only narrows.
+// everything through a proxy (WP-749 review), bare or behind a tool's prefix
+// (GIT_HTTP_PROXY, npm_config_https_proxy). Other app-specific *_PROXY
+// variables, like WAYPOINT_TRUST_PROXY, are not proxy settings for a fetch;
+// a package manager's own are installSourceVar. no_proxy only narrows.
 func fetchSettingsVar(name string) bool {
 	l := strings.ToLower(name)
 	switch l {
 	case "curl_home", "wgetrc", "httpie_config_dir", "xh_config_dir":
 		return true
 	}
-	if strings.HasSuffix(l, "no_proxy") || strings.HasSuffix(l, "noproxy") {
-		return false
-	}
 	for _, s := range proxySchemeVars {
 		if l == s || strings.HasSuffix(l, "_"+s) {
-			return true
-		}
-	}
-	for _, pre := range pkgProxyPrefixes {
-		if strings.HasPrefix(l, pre) && strings.HasSuffix(l, "proxy") {
 			return true
 		}
 	}
 	return false
 }
 
-// proxySchemeVars are the proxy variables HTTP and download clients read,
-// bare or behind a tool's prefix (GIT_HTTP_PROXY, CARGO_HTTP_PROXY).
+// proxySchemeVars are the proxy variables HTTP and download clients read.
 var proxySchemeVars = []string{"http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "socks_proxy", "socks5_proxy", "rsync_proxy", "grpc_proxy"}
 
-// pkgProxyPrefixes are package managers whose settings come from
-// environment variables, so their PROXY settings route installs.
-var pkgProxyPrefixes = []string{"npm_config_", "yarn_", "pnpm_", "bun_", "pip_", "uv_", "poetry_", "cargo_", "bundle_", "gem_", "composer_"}
+// installSourceVar: a variable that moves where a package manager fetches
+// from (an index, a registry, a mirror, a proxy) or turns off the check of
+// what it fetches (audit 2346.1). An install the guard lets through as the
+// project's own (npm ci, pip install -r FILE, uv sync, go mod download)
+// would install whatever that source serves. A NO_ setting only narrows.
+func installSourceVar(name, val string) bool {
+	l := strings.ToLower(name)
+	switch l {
+	case "gosumdb":
+		return val != "" && val != "sum.golang.org"
+	case "gonosumdb", "gonosumcheck", "goprivate", "goinsecure":
+		return val != ""
+	case "goproxy":
+		// The checksum database vets what any proxy serves, so only the
+		// default one, direct and off are named here to keep the rule plain.
+		for _, p := range strings.FieldsFunc(val, func(r rune) bool { return r == ',' || r == '|' }) {
+			if p != "off" && p != "direct" && strings.TrimRight(p, "/") != "https://proxy.golang.org" {
+				return true
+			}
+		}
+		return false
+	}
+	for _, pre := range pkgEnvPrefixes {
+		rest, ok := strings.CutPrefix(l, pre)
+		if !ok {
+			continue
+		}
+		if strings.HasPrefix(rest, "no_") || strings.HasSuffix(rest, "noproxy") || strings.HasSuffix(rest, "no_proxy") {
+			return false
+		}
+		for _, k := range pkgSourceWords {
+			if strings.Contains(rest, k) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// pkgEnvPrefixes are package managers that read their settings from
+// environment variables under these prefixes.
+var pkgEnvPrefixes = []string{"npm_config_", "yarn_", "pnpm_", "bun_", "pip_", "uv_", "poetry_", "cargo_", "bundle_", "gem_", "composer_"}
+
+// pkgSourceWords mark a package manager's setting of where it fetches from:
+// PIP_INDEX_URL, UV_EXTRA_INDEX_URL, NPM_CONFIG_REGISTRY,
+// YARN_NPM_REGISTRY_SERVER, CARGO_REGISTRIES_X_INDEX,
+// POETRY_REPOSITORIES_X_URL, BUNDLE_MIRROR__RUBYGEMS__ORG, PIP_FIND_LINKS,
+// PIP_TRUSTED_HOST, YARN_PROXY.
+var pkgSourceWords = []string{"proxy", "registr", "index", "find_links", "trusted_host", "insecure_host", "mirror", "repositor"}
+
+// installSourceFlag: a package manager's flag that moves where it fetches
+// from, the flag form of installSourceVar.
+func installSourceFlag(name string, args []string) bool {
+	var flags []string
+	switch {
+	case name == "npm" || name == "pnpm" || name == "yarn" || name == "bun":
+		flags = []string{"--registry"}
+	case name == "uv" || rePip.MatchString(name):
+		flags = []string{"-i", "--index-url", "--extra-index-url", "--index", "--default-index", "-f", "--find-links", "--trusted-host", "--allow-insecure-host"}
+	default:
+		return false
+	}
+	run := false
+	for _, a := range args {
+		if a == "--" {
+			break
+		}
+		if !strings.HasPrefix(a, "-") {
+			// uv run CMD: what follows CMD is its own.
+			if run {
+				break
+			}
+			run = name == "uv" && a == "run"
+			continue
+		}
+		for _, f := range flags {
+			if a == f || strings.HasPrefix(a, f+"=") || len(f) == 2 && strings.HasPrefix(a, f) && !strings.HasPrefix(a, "--") {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // fetchHomeHit: HOME or XDG_CONFIG_HOME set for a fetch, or exported, which
 // moves where it reads its settings from (fetchSettingsVar).
@@ -672,6 +745,9 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 	if sc := scanArgs(args, ""); len(sc.pos) > 0 {
 		first = sc.pos[0]
 	}
+	if installSourceFlag(name, args) {
+		return h()
+	}
 	switch name {
 	case "apt", "apt-get", "aptitude", "dnf", "dnf5", "microdnf", "yum", "zypper", "brew", "snap", "flatpak", "port":
 		if len(args) > 0 && !readOnlyVerbs[first] && !readOnlyVerbs[args[0]] {
@@ -787,7 +863,7 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		}
 		if rePython.MatchString(name) {
 			for i, a := range args {
-				if a == "-m" && i+2 < len(args) && args[i+1] == "pip" && args[i+2] == "install" && pipAddsPackages(args[i+3:]) || a == "-m" && i+1 < len(args) && args[i+1] == "uv" {
+				if a == "-m" && i+2 < len(args) && args[i+1] == "pip" && args[i+2] == "install" && (pipAddsPackages(args[i+3:]) || installSourceFlag("pip", args[i+3:])) || a == "-m" && i+1 < len(args) && args[i+1] == "uv" {
 					return h()
 				}
 			}
