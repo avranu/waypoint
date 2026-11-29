@@ -419,12 +419,7 @@ func hookAntigravityEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts b
 	var buf bytes.Buffer
 	hookEventRun(c, in, &buf, noPrompts)
 	if a.HookEventName == "PreInvocation" && strings.TrimSpace(in.Prompt) != "" {
-		inBytes, _ := json.Marshal(map[string]string{
-			"session_id": in.SessionID,
-			"cwd":        in.Cwd,
-			"prompt":     in.Prompt,
-		})
-		hookClaudeResume(c, bytes.NewReader(inBytes))
+		resumeClock(c, in.SessionID, in.Cwd, in.Prompt)
 	}
 	reply := translateClaudeToAgyReply(a.HookEventName, buf.Bytes())
 	// A Stop answered "continue" goes on with the same turn.
@@ -449,6 +444,11 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 		c.refuseUnreadable(&buf, err)
 		_, _ = stdout.Write(translateClaudeToAgyReply("PreToolUse", buf.Bytes()))
 		return
+	}
+	if a.ToolCall == nil {
+		_, _ = stdout.Write([]byte("{}\n"))
+		return
+	}
 	if os.Getenv(runnerReadOnlyEnv) != "" {
 		if name, _ := normalizeAntigravityTool(a.ToolCall.Name, a.ToolCall.Args); !readJobTool(name) {
 			b, _ := json.Marshal(map[string]string{"decision": "deny", "reason": "This is a read-only job: only reading and searching files is allowed, not " + a.ToolCall.Name + "."})
@@ -456,20 +456,15 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 			return
 		}
 	}
-	}
-	if a.ToolCall == nil {
-		_, _ = stdout.Write([]byte("{}\n"))
-		return
-	}
 	in := a.toHookEventInput()
 	inBytes, _ := json.Marshal(in)
-// readJobTool says a read job may use the tool: it only reads or searches.
-func readJobTool(name string) bool { return name == "Read" || name == "Grep" || name == "Glob" }
-
 	var buf bytes.Buffer
 	hookClaudeGuard(c, bytes.NewReader(inBytes), &buf)
 	_, _ = stdout.Write(translateClaudeToAgyReply("PreToolUse", buf.Bytes()))
 }
+
+// readJobTool says a read job may use the tool: it only reads or searches.
+func readJobTool(name string) bool { return name == "Read" || name == "Grep" || name == "Glob" }
 
 // hookAntigravityNudge handles PreToolUse auto-allows (picturePermit, WP-1137).
 // Antigravity's PreToolUse stdout contract only supports decision+reason (no
@@ -546,12 +541,7 @@ func hookAntigravityResume(c *cli, stdin io.Reader, stdout io.Writer) {
 		return
 	}
 	in := a.toHookEventInput()
-	inBytes, _ := json.Marshal(map[string]string{
-		"session_id": in.SessionID,
-		"cwd":        in.Cwd,
-		"prompt":     in.Prompt,
-	})
-	hookClaudeResume(c, bytes.NewReader(inBytes))
+	resumeClock(c, in.SessionID, in.Cwd, in.Prompt)
 	_, _ = stdout.Write([]byte("{}\n"))
 }
 

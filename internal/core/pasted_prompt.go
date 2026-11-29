@@ -45,8 +45,7 @@ func unwrapPasted(text string) (inner string, ok bool) {
 		return "", false
 	}
 	if id := pastedIDRE.FindStringSubmatch(open[1]); id != nil {
-		// id[0] is the whole id="…" attribute, quotes and all.
-		if end := `</pasted_content ` + id[0] + `>`; strings.HasSuffix(p, end) {
+		if end := `</pasted_content id="` + id[1] + `">`; strings.HasSuffix(p, end) {
 			if len(p) < len(open[0])+len(end) || strings.Count(p, end) != 1 {
 				return "", false
 			}

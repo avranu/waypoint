@@ -932,20 +932,29 @@ func hookClaudeResume(c *cli, stdin io.Reader) {
 		Cwd       string `json:"cwd"`
 		Prompt    string `json:"prompt"`
 	}
-	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil || !filepath.IsAbs(in.Cwd) {
+	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil {
 		return
 	}
-	in.Prompt = core.UnwrapPasted(in.Prompt)
-	if core.IsKeepWarmPing(in.Prompt) || isSessionCommand(in.Prompt) {
+	resumeClock(c, in.SessionID, in.Cwd, in.Prompt)
+}
+
+// resumeClock restarts the clock of the session's claim on a prompt that is
+// real work. The prompt is only looked at here, never sent.
+func resumeClock(c *cli, sessionID, cwd, prompt string) {
+	if !filepath.IsAbs(cwd) {
 		return
 	}
-	_, cl := c.state.claimFor(in.Cwd)
+	prompt = core.UnwrapPasted(prompt)
+	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
+		return
+	}
+	_, cl := c.state.claimFor(cwd)
 	if cl == nil || c.server() == "" || c.token() == "" {
 		return
 	}
-	if in.SessionID == "" {
+	if sessionID == "" {
 		return
 	}
-	c.session = in.SessionID
+	c.session = sessionID
 	_, _ = c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
 }
