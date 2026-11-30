@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -1831,6 +1832,35 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		got := ae.audit(a.ID)
 		if got.Status != AuditDone || got.Model != "claude/sonnet" {
 			t.Fatalf("audit = %s model=%q attempts=%+v", got.Status, got.Model, got.Attempts)
+		}
+		// Run again, it takes the default order, not the one it fell back in.
+		again, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(again.Models, a.Models) {
+			t.Fatalf("rerun asks %v, want %v", again.Models, a.Models)
+		}
+	})
+
+	t.Run("no local claude runner leaves a busy gateway to be tried again", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		// The environment's own runner, here with no Claude Code.
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "The gateway is busy.")
+		got := ae.audit(a.ID)
+		if got.Status != AuditQueued || got.RetryAt == nil || !slices.Equal(got.Models, a.Models) {
+			t.Fatalf("audit = %s retry=%v models=%v attempts=%+v", got.Status, got.RetryAt, got.Models, got.Attempts)
 		}
 	})
 

@@ -873,15 +873,15 @@ func TestLeftOutHeader(t *testing.T) {
 	}
 }
 
-// WP-2101: a gateway audit wedged in queued or running with zero token progress
-// is cancelled promptly so Waypoint can fail over to a local model instead of
-// waiting hours for the job timeout.
+// WP-2101: a gateway audit wedged in queued is cancelled so Waypoint can fail
+// over to a local model, an "unknown" answer in between not starting the wait
+// again. A running one is left to the gateway, which counts no tokens until an
+// attempt ends.
 func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 	quickGatewayPolls(t)
-	prevQueue, prevRun := gatewayQueueStallMax, gatewayRunStallMax
-	t.Cleanup(func() { gatewayQueueStallMax, gatewayRunStallMax = prevQueue, prevRun })
+	prevQueue := gatewayQueueStallMax
+	t.Cleanup(func() { gatewayQueueStallMax = prevQueue })
 	gatewayQueueStallMax = 30 * time.Millisecond
-	gatewayRunStallMax = 30 * time.Millisecond
 
 	runCase := func(t *testing.T, relay *fakeRelay) (outcome, map[string]any, int) {
 		t.Helper()
@@ -902,26 +902,33 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 		_, _, cancels := relay.counts()
 		return o, res, cancels
 	}
+	// times answers view n times, then the task succeeded.
+	times := func(n int, views ...gatewayTaskView) []any {
+		var out []any
+		for i := range n {
+			out = append(out, views[i%len(views)])
+		}
+		return append(out, gatewayTaskView{ID: views[0].ID, Status: "succeeded"})
+	}
+	queued := gatewayTaskView{ID: "task_q", Status: "queued"}
 
-	t.Run("stuck queued", func(t *testing.T) {
-		relay := &fakeRelay{
-			starts: []any{gatewayTaskView{ID: "task_q", Status: "queued"}},
-			polls:  []any{gatewayTaskView{ID: "task_q", Status: "queued"}},
-		}
-		o, res, cancels := runCase(t, relay)
-		if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
-			t.Fatalf("stuck queued: outcome=%+v res=%v cancels=%d", o, res, cancels)
-		}
-	})
+	for name, views := range map[string][]gatewayTaskView{
+		"stuck queued":                {queued},
+		"queued with unknown between": {queued, {ID: "task_q", Status: "unknown"}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, res, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: times(100, views...)})
+			if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
+				t.Fatalf("outcome=%+v res=%v cancels=%d", o, res, cancels)
+			}
+		})
+	}
 
-	t.Run("stuck running with no token progress", func(t *testing.T) {
-		relay := &fakeRelay{
-			starts: []any{gatewayTaskView{ID: "task_r", Status: "running", InputTokens: 100}},
-			polls:  []any{gatewayTaskView{ID: "task_r", Status: "running", InputTokens: 100}},
-		}
-		o, res, cancels := runCase(t, relay)
-		if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "no token progress") || cancels != 1 {
-			t.Fatalf("stuck running: outcome=%+v res=%v cancels=%d", o, res, cancels)
+	t.Run("running with no tokens counted yet", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_r", Status: "running"}
+		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(30, running)})
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
 		}
 	})
 }

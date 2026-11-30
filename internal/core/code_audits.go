@@ -962,13 +962,7 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 	ran := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
-			JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
-		if a.SinceAt != nil {
-			in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
-		} else if a.overRef != "" {
-			in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
-		}
+		in := auditJob(a, repo, m)
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -1026,6 +1020,19 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 		return
 	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
+}
+
+// auditJob is the runner job that asks m for the audit, less what only the
+// gateway's takes.
+func auditJob(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
+	in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
+		JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
+	if a.SinceAt != nil {
+		in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
+	} else if a.overRef != "" {
+		in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
+	}
+	return in
 }
 
 func attemptsJSON(list []AuditAttempt) string {
@@ -1261,7 +1268,13 @@ func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit) bool 
 	if !hasGateway {
 		return false
 	}
-	raw, _ := json.Marshal(AgentJob{CLI: claudeSonnetAuditModel.CLI, Model: claudeSonnetAuditModel.Model, ReadOnly: true, Permission: AgentRead})
+	f, err := s.forgeByID(ctx, a.forgeID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read an audit's forge for its local fallback", "audit", a.ID, "repo", a.Repo, "err", err)
+		return false
+	}
+	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
+	raw, _ := json.Marshal(auditJob(a, &stepRepo{Forge: f, Repo: a.Repo}, claudeSonnetAuditModel))
 	if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 		return false
 	}
