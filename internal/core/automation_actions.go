@@ -297,6 +297,7 @@ func registerActions() {
 		Run: func(c *StepCtx) error {
 			return fmt.Errorf("a parallel block is run by the engine")
 		}})
+	registerQualityActions()
 }
 
 var maxRepeatF = f64(maxRepeat)

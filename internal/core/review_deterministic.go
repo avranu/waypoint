@@ -1,0 +1,286 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+)
+
+// PreflightShipInput is what wp ship sends BEFORE git push so deterministic
+// pre-ship gates (secrets, diff hygiene, UI screenshots, targeted tests, test
+// coverage delta) can block before anything reaches the remote forge (WP-2069).
+type PreflightShipInput struct {
+	Project string       `json:"project"`
+	Repo    string       `json:"repo"`
+	Head    string       `json:"head"`
+	Base    string       `json:"base"`
+	Issue   string       `json:"issue"`
+	For     string       `json:"for"`
+	HeadSHA string       `json:"head_sha"`
+	Change  *ChangeFacts `json:"change"`
+}
+
+// PreflightShip runs the resolved 3-tier deterministic pre-ship gates without
+// recording check_runs (OpenPullRequest records the authoritative run).
+func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightShipInput) (*pipeline.DeterministicReport, error) {
+	if actor == nil || actor.User == nil {
+		return nil, ErrUnauthorized
+	}
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return nil, err
+	}
+	p, err := s.projectByRef(ctx, s.db.R, in.Project)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
+		return nil, err
+	}
+	repo := strings.TrimSpace(in.Repo)
+	if repo == "" {
+		repos, err := s.ListProjectRepos(ctx, actor, p.Key)
+		if err != nil {
+			return nil, err
+		}
+		if len(repos) == 1 {
+			repo = repos[0].Repo
+		}
+	}
+	return s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
+}
+
+// evalShipDeterministic evaluates all configured deterministic pre-ship gates
+// for a ship or PR open. When record is true, it records server-derived
+// quality_check_runs rows for each non-skipped check.
+func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, projectID int64, repo, issueRef, branch, headSHA string, change *ChangeFacts, record bool) (*pipeline.DeterministicReport, error) {
+	cfg := pipeline.SystemDefaults()
+	if s.pipelines != nil && projectID > 0 {
+		resolved, err := s.pipelines.Resolve(ctx, actor.ID(), projectID, repo)
+		if err != nil {
+			return nil, fmt.Errorf("resolve quality pipeline for pre-ship gates: %w", err)
+		}
+		cfg = resolved.Effective
+	}
+
+	detIn := pipeline.DeterministicInput{}
+	if change != nil {
+		detIn.Numstat = change.Numstat
+		detIn.Diff = change.Diff
+		detIn.Clipped = change.Clipped
+	}
+
+	var issueID int64
+	issueRef = strings.TrimSpace(issueRef)
+	if issueRef != "" {
+		if iss, _, err := s.getIssueFor(ctx, s.db.R, actor, issueRef, RoleViewer, false); err == nil && iss != nil {
+			issueID = iss.ID
+			detIn.HasLinkedIssue = true
+			detIn.IssueKey = iss.Key
+			detIn.IssueCreatedAt = iss.CreatedAt
+		}
+	}
+
+	// For held PR opens (byWaypoint) or ships without inline ChangeFacts, fall
+	// back to the branch's latest stored review_triage paths (never crossing
+	// branches) so UI/coverage/test checks still evaluate accurately.
+	if change == nil && issueID > 0 && strings.TrimSpace(branch) != "" {
+		if paths, _ := s.latestBranchDiffMetadata(ctx, issueID, repo, branch); len(paths) > 0 {
+			detIn.Paths = paths
+		}
+	}
+
+	if issueID > 0 {
+		detIn.WorkStartedAt = s.issueWorkStart(ctx, issueID)
+		shots, err := s.issueImageAttachments(ctx, issueID)
+		if err != nil {
+			return nil, fmt.Errorf("read issue image attachments for pre-ship gate: %w", err)
+		}
+		detIn.Screenshots = shots
+	}
+
+	ev, err := s.shipTestEvidenceSnapshot(ctx, projectID, repo, headSHA, issueID)
+	if err != nil {
+		return nil, fmt.Errorf("read test evidence for pre-ship gate: %w", err)
+	}
+	detIn.TestEvidence = ev
+
+	rep := pipeline.EvalDeterministic(cfg, detIn)
+
+	if record && s.pipelines != nil && projectID > 0 {
+		now := s.now().UTC()
+		var iid *int64
+		if issueID > 0 {
+			v := issueID
+			iid = &v
+		}
+		recs := make([]pipeline.CheckRunRecord, 0, len(rep.Results))
+		for _, r := range rep.Results {
+			if r.Verdict == pipeline.VerdictSkipped {
+				continue
+			}
+			recs = append(recs, pipeline.CheckRunRecord{
+				ProjectID:     projectID,
+				Repo:          repo,
+				IssueID:       iid,
+				Phase:         pipeline.PhasePreShip,
+				Category:      pipeline.CategoryDeterministic,
+				CheckName:     r.Check,
+				DiffType:      rep.Profile.DiffType,
+				Verdict:       r.Verdict,
+				FindingsCount: len(r.Findings),
+				DurationMS:    r.DurationMS,
+				Summary:       r.Summary,
+				CreatedAt:     now,
+			})
+		}
+		if err := s.pipelines.RecordCheckRuns(ctx, actor, recs); err != nil {
+			s.log.WarnContext(ctx, "record deterministic pre-ship check runs", "project", projectID, "repo", repo, "err", err)
+		}
+	}
+
+	return &rep, nil
+}
+
+func (s *Service) issueWorkStart(ctx context.Context, issueID int64) time.Time {
+	var startedMS sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT min(started_at) FROM agent_runs WHERE issue_id = ?`, issueID).Scan(&startedMS); err == nil && startedMS.Valid && startedMS.Int64 > 0 {
+		return time.UnixMilli(startedMS.Int64).UTC()
+	}
+	return time.Time{}
+}
+
+func (s *Service) issueImageAttachments(ctx context.Context, issueID int64) ([]pipeline.ScreenshotInfo, error) {
+	rows, err := s.db.R.QueryContext(ctx,
+		`SELECT id, name, content_type, review, agent, created_at FROM attachments WHERE issue_id = ? AND lower(content_type) LIKE 'image/%' ORDER BY id ASC`,
+		issueID)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []pipeline.ScreenshotInfo
+	for rows.Next() {
+		var si pipeline.ScreenshotInfo
+		var rev int
+		var createdMS int64
+		if err := rows.Scan(&si.ID, &si.Name, &si.ContentType, &rev, &si.Agent, &createdMS); err != nil {
+			return nil, err
+		}
+		si.Review = rev != 0
+		if createdMS > 0 {
+			si.CreatedAt = time.UnixMilli(createdMS).UTC()
+		}
+		out = append(out, si)
+	}
+	return out, rows.Err()
+}
+
+func (s *Service) shipTestEvidenceSnapshot(ctx context.Context, projectID int64, repo, headSHA string, issueID int64) (*pipeline.TestEvidenceSnapshot, error) {
+	var outcome, line, runsJSON string
+	var err error
+	normRepo := strings.TrimSpace(repo)
+	headSHA = strings.TrimSpace(headSHA)
+	if projectID > 0 && normRepo != "" && headSHA != "" {
+		err = s.db.R.QueryRowContext(ctx,
+			`SELECT outcome, line, runs FROM test_evidence WHERE project_id = ? AND repo = ? COLLATE NOCASE AND sha = ? ORDER BY updated_at DESC LIMIT 1`,
+			projectID, normRepo, headSHA).Scan(&outcome, &line, &runsJSON)
+	} else {
+		err = sql.ErrNoRows
+	}
+	if errors.Is(err, sql.ErrNoRows) && projectID > 0 && issueID > 0 && headSHA == "" {
+		// Fallback only when no headSHA was provided (e.g. held replay without SHA).
+		err = s.db.R.QueryRowContext(ctx,
+			`SELECT outcome, line, runs FROM test_evidence WHERE project_id = ? AND issue_id = ? ORDER BY updated_at DESC LIMIT 1`,
+			projectID, issueID).Scan(&outcome, &line, &runsJSON)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	snap := &pipeline.TestEvidenceSnapshot{
+		Outcome:     outcome,
+		Line:        line,
+		HasRunOnSHA: outcome != "" && outcome != EvidenceNone,
+	}
+	var runs []TestRun
+	if runsJSON != "" && json.Unmarshal([]byte(runsJSON), &runs) == nil {
+		for _, r := range runs {
+			snap.Passed += r.Passed
+			snap.Failed += r.Failed
+			snap.Skipped += r.Skipped
+			snap.Units += r.Units
+			if r.Command != "" && !slices.Contains(snap.Commands, r.Command) {
+				snap.Commands = append(snap.Commands, r.Command)
+			}
+			for _, p := range r.Packages {
+				if p != "" && !slices.Contains(snap.Packages, p) {
+					snap.Packages = append(snap.Packages, p)
+				}
+			}
+		}
+	}
+	return snap, nil
+}
+
+// latestBranchDiffMetadata reads the latest recorded diff paths and domains for
+// (issueID, repo, branch) strictly matching branch (never falling back across
+// branches). It checks work_log.before_pr first (which captures round 2+
+// updates from reviewAgain) and falls back to review_triage for that branch.
+func (s *Service) latestBranchDiffMetadata(ctx context.Context, issueID int64, repo, branch string) (paths, domains []string) {
+	branch = strings.TrimSpace(branch)
+	repo = strings.TrimSpace(repo)
+	if issueID <= 0 || branch == "" {
+		return nil, nil
+	}
+	if rows, err := s.db.R.QueryContext(ctx,
+		`SELECT before_pr FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 10`,
+		issueID); err == nil {
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) != nil || raw == "" {
+				continue
+			}
+			var bp beforePR
+			if json.Unmarshal([]byte(raw), &bp) != nil {
+				continue
+			}
+			if bp.Branch != branch {
+				continue
+			}
+			if repo != "" && bp.Repo != "" && !strings.EqualFold(bp.Repo, repo) {
+				continue
+			}
+			if len(bp.Paths) > 0 || len(bp.Domains) > 0 {
+				return bp.Paths, bp.Domains
+			}
+		}
+	}
+	var raw string
+	var err error
+	if repo != "" {
+		err = s.db.R.QueryRowContext(ctx,
+			`SELECT features FROM review_triage WHERE issue_id = ? AND head = ? AND (repo = '' OR repo = ? COLLATE NOCASE) ORDER BY id DESC LIMIT 1`,
+			issueID, branch, repo).Scan(&raw)
+	} else {
+		err = s.db.R.QueryRowContext(ctx,
+			`SELECT features FROM review_triage WHERE issue_id = ? AND head = ? ORDER BY id DESC LIMIT 1`,
+			issueID, branch).Scan(&raw)
+	}
+	if err != nil || raw == "" {
+		return nil, nil
+	}
+	var f TriageFeatures
+	if json.Unmarshal([]byte(raw), &f) != nil {
+		return nil, nil
+	}
+	return f.Paths, f.Domains
+}

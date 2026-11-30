@@ -160,10 +160,30 @@ func cmdPipelineShow(c *cli, args []string) error {
 	}
 	_, _ = fmt.Fprintf(c.out, "Quality Pipeline [%s] scope=%s source=%s v%d\n", proj, cmpStr(res.Repo, "project"), res.Source, res.Version)
 	_, _ = fmt.Fprintf(c.out, "Expanded checks: %v (from %s)\n", res.Effective.ExpandedChecks, res.Provenance.ExpandedChecks)
+	_, _ = fmt.Fprintf(c.out, "Loop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v (from %s)\n",
+		res.Effective.Loop.MaxRounds, res.Effective.Loop.YieldFloor, res.Effective.Loop.NeedBase, res.Effective.Loop.NeedGrowth, res.Effective.Loop.DisableProbes, res.Provenance.Loop)
+	_, _ = fmt.Fprintf(c.out, "Aggregator: max_findings=%d (from %s)\n", res.Effective.Aggregator.MaxFindings, res.Provenance.Aggregator)
 	if len(res.RepoOverrides) > 0 {
 		_, _ = fmt.Fprintf(c.out, "Repo overrides: %s\n", strings.Join(res.RepoOverrides, ", "))
 	}
-	_, _ = fmt.Fprintln(c.out, "\nChecks:")
+	if len(res.Effective.Deterministic) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nDeterministic pre-ship gates:")
+		dnames := make([]string, 0, len(res.Effective.Deterministic))
+		for id := range res.Effective.Deterministic {
+			dnames = append(dnames, id)
+		}
+		slices.Sort(dnames)
+		for _, id := range dnames {
+			d := res.Effective.Deterministic[id]
+			src := res.Provenance.Deterministic[id]
+			extra := ""
+			if len(d.UIGlobs) > 0 {
+				extra = " globs=" + strings.Join(d.UIGlobs, ",")
+			}
+			_, _ = fmt.Fprintf(c.out, "  [%-5s] %-22s%s (from %s)\n", d.Mode, id, extra, src)
+		}
+	}
+	_, _ = fmt.Fprintln(c.out, "\nLLM panel checks:")
 	names := make([]string, 0, len(res.Effective.Checks))
 	for id := range res.Effective.Checks {
 		names = append(names, id)
@@ -172,7 +192,11 @@ func cmdPipelineShow(c *cli, args []string) error {
 	for _, id := range names {
 		chk := res.Effective.Checks[id]
 		src := res.Provenance.Checks[id]
-		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s)\n", onOff(chk.Enabled), id, chk.Model, src)
+		judge := ""
+		if chk.JudgeModel != "" {
+			judge = " judge=" + chk.JudgeModel
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-12s%s (from %s)\n", onOff(chk.Enabled), id, chk.Model, judge, src)
 	}
 	return nil
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -106,9 +107,13 @@ type openedPR struct {
 	UrgentPR int `json:"urgent_pr"`
 	// ClaimWarning: another session holds this pull request (WP-117).
 	ClaimWarning string `json:"claim_warning"`
-	key          string
-	why          string
-	tested       *shipEvidence
+	// QualityWarnings and QualityChecks surface deterministic pre-ship gate
+	// results so warnings are never silently discarded (WP-2069).
+	QualityWarnings []string                           `json:"quality_warnings"`
+	QualityChecks   []core.PipelineDeterministicResult `json:"quality_checks"`
+	key             string
+	why             string
+	tested          *shipEvidence
 }
 
 func cmdPROpen(c *cli, args []string) error {
@@ -149,6 +154,9 @@ func cmdPROpen(c *cli, args []string) error {
 		if o.ClaimWarning != "" {
 			s += "\nWarning: " + o.ClaimWarning
 		}
+		for _, qw := range o.QualityWarnings {
+			s += "\nQuality warning: " + qw
+		}
 		return noticed(o.Notice, s)
 	})
 }
@@ -178,6 +186,9 @@ func (o *openedPR) heldLines(withHeld bool) []string {
 	}
 	if o.ClaimWarning != "" {
 		l = append(l, "Warning: "+o.ClaimWarning)
+	}
+	for _, qw := range o.QualityWarnings {
+		l = append(l, "Quality warning: "+qw)
 	}
 	return l
 }
@@ -347,6 +358,11 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if o.ClaimWarning != "" && !c.asJSON {
 		c.println("Warning: " + o.ClaimWarning)
 	}
+	if !c.asJSON {
+		for _, qw := range o.QualityWarnings {
+			c.println("Quality warning: " + qw)
+		}
+	}
 	if t := strings.TrimSpace(o.tested.text()); !c.asJSON && t != "" {
 		c.println(t)
 	}
@@ -427,7 +443,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		problem(o.Warning)
 	}
 	if c.asJSON {
-		out, _ := json.Marshal(map[string]any{"existing": o.Existing, "warning": o.Warning, "claim_warning": o.ClaimWarning, "pull": o.Pull, "issue": o.key, "issue_from": o.why, "armed": armed, "moved": moved, "babysat": babysat, "notes": bits, "put_off": o.PutOff, "notice": o.Notice, "tested": o.tested})
+		out, _ := json.Marshal(map[string]any{"existing": o.Existing, "warning": o.Warning, "claim_warning": o.ClaimWarning, "quality_warnings": o.QualityWarnings, "quality_checks": o.QualityChecks, "pull": o.Pull, "issue": o.key, "issue_from": o.why, "armed": armed, "moved": moved, "babysat": babysat, "notes": bits, "put_off": o.PutOff, "notice": o.Notice, "tested": o.tested})
 		return false, c.emit(out, func() string { return "" })
 	}
 	c.println(shipLine(d.Number, d.URL, said, babysat, notify, *so.blocking))
@@ -742,12 +758,15 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 			req["head_time"] = t
 		}
 	}
+	var headSHA string
 	if sha, err := localGit("rev-parse", "HEAD"); err == nil {
 		if sha = strings.TrimSpace(sha); sha != "" {
+			headSHA = sha
 			req["head_sha"] = sha
 		}
 	}
-	if ch := changeFacts(*f.base); ch != nil {
+	ch := changeFacts(*f.base)
+	if ch != nil {
 		req["change"] = ch
 	}
 	if bodyInputs != nil {
@@ -755,6 +774,9 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	}
 	if b, err := json.Marshal(req); err == nil && len(b) > maxOpenRequest {
 		return nil, nil, c.usage("the pull request is too large to send (%d bytes with its description; the server takes at most %d): shorten the description or leave -f/--body out and let Waypoint write it", len(b), maxOpenRequest)
+	}
+	if err := c.preflightBeforePush(project, repo, branch, *f.base, base, parents, key, f.finishing, headSHA, ch); err != nil {
+		return nil, nil, err
 	}
 	if !*f.noPush {
 		if _, err := localGit("push", "--set-upstream", "origin", branch); err != nil {
@@ -774,6 +796,98 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	}
 	o.key, o.why, o.tested = key, why, tested
 	return &o, raw, nil
+}
+
+// preflightBeforePush runs deterministic pre-ship gates on the server AND a
+// full per-commit local secret scan across baseRef..HEAD BEFORE git push so
+// blocked changes — including secrets committed and later deleted in branch
+// history or in >256KiB diffs — never reach the remote forge (WP-2069).
+func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase string, parents []string, issue, finishing, headSHA string, ch map[string]any) error {
+	preReq := map[string]any{
+		"repo":     repo,
+		"head":     branch,
+		"base":     base,
+		"issue":    issue,
+		"for":      finishing,
+		"head_sha": headSHA,
+	}
+	if ch != nil {
+		preReq["change"] = ch
+	}
+	secretsMode := "block"
+	raw, err := c.call("POST", "/api/v1/projects/"+esc(project)+"/pulls/preflight", preReq)
+	if err != nil {
+		var ae *apiError
+		if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed) {
+			// Older server without /pulls/preflight: still scan commit history locally.
+		} else {
+			return err
+		}
+	} else {
+		var rep core.PipelineDeterministicReport
+		if jsonInto(raw, &rep) == nil {
+			for _, r := range rep.Results {
+				if r.Check == "secrets" && r.Mode != "" {
+					secretsMode = r.Mode
+				}
+			}
+			if rep.Blocked {
+				return fmt.Errorf("pre-ship quality gate blocked before push: %s", strings.Join(rep.Failures, "; "))
+			}
+		}
+	}
+	if secretsMode == "off" {
+		return nil
+	}
+	ref := strings.TrimSpace(resolvedBase)
+	if ref == "" {
+		ref = baseRef(strings.TrimSpace(base))
+	}
+	if ref == "" {
+		ref = defaultBranchRef(".")
+	}
+	if ref == "" {
+		if secretsMode == "block" {
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] could not determine base ref for local commit-history secret scan")
+		}
+		return nil
+	}
+	// Scan every commit being pushed (not just the net diff) so a secret added in
+	// commit 1 and removed in commit 2 is still caught before reaching the remote.
+	args := []string{
+		"-c", "core.quotepath=off",
+		"log", "-p", "--diff-merges=remerge",
+		"--no-color", "--no-ext-diff", "--no-textconv", "--text",
+		"--no-renames", "--unified=0",
+		ref + "..HEAD",
+	}
+	if len(parents) > 0 {
+		args = append(append(args, "--not"), parents...)
+	}
+	historyDiff, derr := localGit(args...)
+	if derr != nil {
+		if secretsMode == "block" {
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] local git history scan failed: %w", derr)
+		}
+		if !c.asJSON {
+			_, _ = fmt.Fprintf(c.err, "Quality warning: [secrets] local git history scan failed: %v\n", derr)
+		}
+		return nil
+	}
+	if findings := core.PipelineScanSecrets(historyDiff); len(findings) > 0 {
+		msg := fmt.Sprintf("found %d potential secret(s) in commits %s..HEAD: %s", len(findings), ref, findings[0].Message)
+		if len(findings) > 1 {
+			msg += fmt.Sprintf(" (+%d more)", len(findings)-1)
+		}
+		msg += " (rewrite history if a secret was added in an earlier commit and later deleted, or add `wp:allow-secret` for intentional synthetic fixtures)"
+		if secretsMode == "block" {
+			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] %s", msg)
+		}
+		if !c.asJSON {
+			_, _ = fmt.Fprintf(c.err, "Quality warning: [secrets] %s\n", msg)
+		}
+	}
+	return nil
 }
 
 // maxShipWordLen mirrors the server's bound on -m and --summary

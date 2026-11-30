@@ -248,6 +248,22 @@ func openPR(c *StepCtx) error {
 			return err
 		}
 	}
+	var issueKey string
+	if d := c.Data(); d.Issue != nil {
+		issueKey = d.Issue.Key
+	}
+	detRep, err := c.S.evalShipDeterministic(c.Ctx, c.Actor, c.Automation.ProjectID, repo.Repo, issueKey, head, "", nil, true)
+	if err != nil {
+		return fmt.Errorf("open_pr pre-ship quality check: %w", err)
+	}
+	if detRep != nil {
+		for _, w := range detRep.Warnings {
+			c.Logf("quality warning: %s", w)
+		}
+		if detRep.Blocked {
+			return invalid("pre-ship quality gate blocked: %s", strings.Join(detRep.Failures, "; "))
+		}
+	}
 	footer := fmt.Sprintf("Opened by the “%s” automation in Waypoint.", c.Automation.Name)
 	if strings.TrimSpace(body) != "" {
 		body += "\n\n"

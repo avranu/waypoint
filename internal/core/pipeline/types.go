@@ -1,7 +1,9 @@
 // Package pipeline owns Waypoint's sparse 3-tier quality pipeline configuration
 // (system defaults -> user opt-in defaults -> project overrides -> per-repo
-// overrides with compare-and-swap versioning) and server-derived check efficacy
-// telemetry (WP-2063, WP-2077, WP-ADR167).
+// overrides with compare-and-swap versioning), deterministic pre-ship gates,
+// 8-domain WP-2064 diff profiling & test taxonomy, tiered WP-2068 LLM check
+// prompts & finding aggregation, and server-derived efficacy telemetry
+// (WP-2063, WP-2077, WP-2069, WP-2064, WP-2068, WP-2066, WP-ADR167).
 //
 // It imports only the standard library, internal/lazyre, and internal/core/kernel
 // (WP-ADR151).
@@ -9,11 +11,27 @@ package pipeline
 
 import "time"
 
-// Check phases and categories recorded in quality_check_runs.
+// Check phases, categories, tiers, diff types, modes, and verdicts.
 const (
 	PhasePreShip = "pre_ship"
 
-	CategoryLLMCheck = "llm_check"
+	CategoryLLMCheck      = "llm_check"
+	CategoryDeterministic = "deterministic"
+
+	TierMechanical   = "mechanical"
+	TierJudgment     = "judgment"
+	TierTwoStage     = "two_stage"
+	TierProposeJudge = "propose_judge"
+
+	ModeOff   = "off"
+	ModeWarn  = "warn"
+	ModeBlock = "block"
+
+	DiffCode       = "code"
+	DiffDocsOnly   = "docs_only"
+	DiffConfigOnly = "config_only"
+	DiffTestsOnly  = "tests_only"
+	DiffMixed      = "mixed"
 
 	VerdictPass    = "pass"
 	VerdictWarn    = "warn"
@@ -30,41 +48,116 @@ const (
 	SourceRepo    = "repo"
 )
 
-// CheckMeta describes one built-in quality check supported by the runtime.
+// CheckMeta describes one built-in LLM quality check supported by the runtime.
 type CheckMeta struct {
-	ID           string `json:"id"`
-	Label        string `json:"label"`
-	EveryRound   bool   `json:"every_round"`
-	Expanded     bool   `json:"expanded,omitempty"`
-	DefaultModel string `json:"default_model"`
-	Description  string `json:"description"`
+	ID                string   `json:"id"`
+	Label             string   `json:"label"`
+	EveryRound        bool     `json:"every_round"`
+	Expanded          bool     `json:"expanded,omitempty"`
+	Tier              string   `json:"tier"`
+	DefaultModel      string   `json:"default_model"`
+	DefaultJudgeModel string   `json:"default_judge_model,omitempty"`
+	DiffTypes         []string `json:"diff_types,omitempty"` // empty = applies to all diff types
+	HumanOnly         bool     `json:"human_only,omitempty"` // runs only on human-filed tasks
+	Description       string   `json:"description"`
 }
 
-// CheckConfig is the resolved effective setting for one check.
+// DeterministicMeta describes one built-in zero-token deterministic pre-ship check.
+type DeterministicMeta struct {
+	ID          string `json:"id"`
+	Label       string `json:"label"`
+	DefaultMode string `json:"default_mode"` // off | warn | block
+	Description string `json:"description"`
+}
+
+// CheckConfig is the resolved effective setting for one LLM check.
 type CheckConfig struct {
-	Enabled bool   `json:"enabled"`
-	Model   string `json:"model,omitempty"`
+	Enabled    bool   `json:"enabled"`
+	Model      string `json:"model,omitempty"`
+	JudgeModel string `json:"judge_model,omitempty"`
 }
 
-// CheckOverride is a sparse override for one check. Nil fields inherit from the
-// layer above so partial saves never zero unrelated settings.
+// CheckOverride is a sparse override for one LLM check. Nil fields inherit from
+// the layer above so partial saves never zero unrelated settings.
 type CheckOverride struct {
-	Enabled *bool   `json:"enabled,omitempty"`
-	Model   *string `json:"model,omitempty"`
+	Enabled    *bool   `json:"enabled,omitempty"`
+	Model      *string `json:"model,omitempty"`
+	JudgeModel *string `json:"judge_model,omitempty"`
+}
+
+// DeterministicConfig is the resolved setting for one deterministic pre-ship gate.
+type DeterministicConfig struct {
+	Mode    string   `json:"mode"`               // off | warn | block
+	UIGlobs []string `json:"ui_globs,omitempty"` // optional custom path globs for ui_screenshots
+}
+
+// DeterministicOverride is a sparse override for one deterministic pre-ship gate.
+type DeterministicOverride struct {
+	Mode    *string   `json:"mode,omitempty"`
+	UIGlobs *[]string `json:"ui_globs,omitempty"`
+}
+
+// LoopPolicy controls pre-PR adversarial review loop limits and stop thresholds
+// enforced by reviewAgain (WP-2068, WP-2066).
+type LoopPolicy struct {
+	MaxRounds     int     `json:"max_rounds"`
+	YieldFloor    float64 `json:"yield_floor"`
+	NeedBase      int     `json:"need_base"`
+	NeedGrowth    int     `json:"need_growth"`
+	DisableProbes bool    `json:"disable_probes"`
+}
+
+// LoopPolicyOverride is a sparse override for LoopPolicy.
+type LoopPolicyOverride struct {
+	MaxRounds     *int     `json:"max_rounds,omitempty"`
+	YieldFloor    *float64 `json:"yield_floor,omitempty"`
+	NeedBase      *int     `json:"need_base,omitempty"`
+	NeedGrowth    *int     `json:"need_growth,omitempty"`
+	DisableProbes *bool    `json:"disable_probes,omitempty"`
+}
+
+// IsEmpty reports whether the loop override sets no fields.
+func (o *LoopPolicyOverride) IsEmpty() bool {
+	if o == nil {
+		return true
+	}
+	return o.MaxRounds == nil && o.YieldFloor == nil && o.NeedBase == nil && o.NeedGrowth == nil && o.DisableProbes == nil
+}
+
+// AggregatorConfig controls panel finding deduplication, ranking, and cap
+// enforced before findings reach the main agent (WP-2068).
+type AggregatorConfig struct {
+	MaxFindings int `json:"max_findings"`
+}
+
+// AggregatorOverride is a sparse override for AggregatorConfig.
+type AggregatorOverride struct {
+	MaxFindings *int `json:"max_findings,omitempty"`
+}
+
+// IsEmpty reports whether the aggregator override sets no fields.
+func (o *AggregatorOverride) IsEmpty() bool {
+	return o == nil || o.MaxFindings == nil
 }
 
 // Config is the fully resolved effective pipeline configuration for a
 // (user, project, repo) tuple.
 type Config struct {
-	ExpandedChecks bool                   `json:"expanded_checks"`
-	Checks         map[string]CheckConfig `json:"checks"`
+	ExpandedChecks bool                           `json:"expanded_checks"`
+	Checks         map[string]CheckConfig         `json:"checks"`
+	Deterministic  map[string]DeterministicConfig `json:"deterministic"`
+	Loop           LoopPolicy                     `json:"loop"`
+	Aggregator     AggregatorConfig               `json:"aggregator"`
 }
 
 // ConfigOverride is a sparse patch stored at the user, project, or repo layer.
 // Nil fields inherit; explicit non-nil values override (including false to opt out).
 type ConfigOverride struct {
-	ExpandedChecks *bool                    `json:"expanded_checks,omitempty"`
-	Checks         map[string]CheckOverride `json:"checks,omitempty"`
+	ExpandedChecks *bool                            `json:"expanded_checks,omitempty"`
+	Checks         map[string]CheckOverride         `json:"checks,omitempty"`
+	Deterministic  map[string]DeterministicOverride `json:"deterministic,omitempty"`
+	Loop           *LoopPolicyOverride              `json:"loop,omitempty"`
+	Aggregator     *AggregatorOverride              `json:"aggregator,omitempty"`
 }
 
 // IsEmpty reports whether the override contains no explicit fields.
@@ -73,9 +166,17 @@ func (o ConfigOverride) IsEmpty() bool {
 		return false
 	}
 	for _, c := range o.Checks {
-		if c.Enabled != nil || c.Model != nil {
+		if c.Enabled != nil || c.Model != nil || c.JudgeModel != nil {
 			return false
 		}
+	}
+	for _, d := range o.Deterministic {
+		if d.Mode != nil || d.UIGlobs != nil {
+			return false
+		}
+	}
+	if !o.Loop.IsEmpty() || !o.Aggregator.IsEmpty() {
+		return false
 	}
 	return true
 }
@@ -107,22 +208,26 @@ type SaveOverrideInput struct {
 type LayerProvenance struct {
 	ExpandedChecks string            `json:"expanded_checks"` // system | user | project | repo
 	Checks         map[string]string `json:"checks"`          // check_id -> system | user | project | repo
+	Deterministic  map[string]string `json:"deterministic"`   // det_id -> system | user | project | repo
+	Loop           string            `json:"loop"`            // system | user | project | repo
+	Aggregator     string            `json:"aggregator"`      // system | user | project | repo
 }
 
 // ResolvedPipeline is returned by GET/PUT/DELETE /api/v1/projects/{key}/pipeline.
 type ResolvedPipeline struct {
-	ProjectID       int64           `json:"project_id"`
-	Repo            string          `json:"repo"`
-	Source          string          `json:"source"`  // system | user | project | repo
-	Version         int             `json:"version"` // version of the active scope (project or repo; 0 if no row)
-	Effective       Config          `json:"effective"`
-	UserDefaults    UserDefaults    `json:"user_defaults"`
-	ProjectOverride ConfigOverride  `json:"project_override"`
-	RepoOverride    ConfigOverride  `json:"repo_override"`
-	Provenance      LayerProvenance `json:"provenance"`
-	RepoOverrides   []string        `json:"repo_overrides"`
-	Catalog         []CheckMeta     `json:"catalog"`
-	UpdatedAt       *time.Time      `json:"updated_at,omitempty"`
+	ProjectID            int64               `json:"project_id"`
+	Repo                 string              `json:"repo"`
+	Source               string              `json:"source"`  // system | user | project | repo
+	Version              int                 `json:"version"` // version of the active scope (project or repo; 0 if no row)
+	Effective            Config              `json:"effective"`
+	UserDefaults         UserDefaults        `json:"user_defaults"`
+	ProjectOverride      ConfigOverride      `json:"project_override"`
+	RepoOverride         ConfigOverride      `json:"repo_override"`
+	Provenance           LayerProvenance     `json:"provenance"`
+	RepoOverrides        []string            `json:"repo_overrides"`
+	Catalog              []CheckMeta         `json:"catalog"`
+	DeterministicCatalog []DeterministicMeta `json:"deterministic_catalog"`
+	UpdatedAt            *time.Time          `json:"updated_at,omitempty"`
 }
 
 // CheckRunRecord is one server-derived row in quality_check_runs.
@@ -138,6 +243,8 @@ type CheckRunRecord struct {
 	Category       string    `json:"category"`
 	CheckName      string    `json:"check_name"`
 	Model          string    `json:"model,omitempty"`
+	JudgeModel     string    `json:"judge_model,omitempty"`
+	DiffType       string    `json:"diff_type,omitempty"`
 	Verdict        string    `json:"verdict"`
 	FindingsCount  int       `json:"findings_count"`
 	ConfirmedCount int       `json:"confirmed_count"`

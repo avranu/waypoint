@@ -327,18 +327,19 @@ func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo stri
 	}
 
 	return &ResolvedPipeline{
-		ProjectID:       projectID,
-		Repo:            normRepo,
-		Source:          source,
-		Version:         activeVer,
-		Effective:       eff,
-		UserDefaults:    *userDef,
-		ProjectOverride: projOv,
-		RepoOverride:    repoOv,
-		Provenance:      prov,
-		RepoOverrides:   repoList,
-		Catalog:         KnownChecks(),
-		UpdatedAt:       activeUpd,
+		ProjectID:            projectID,
+		Repo:                 normRepo,
+		Source:               source,
+		Version:              activeVer,
+		Effective:            eff,
+		UserDefaults:         *userDef,
+		ProjectOverride:      projOv,
+		RepoOverride:         repoOv,
+		Provenance:           prov,
+		RepoOverrides:        repoList,
+		Catalog:              KnownChecks(),
+		DeterministicCatalog: KnownDeterministicChecks(),
+		UpdatedAt:            activeUpd,
 	}, nil
 }
 
@@ -483,14 +484,31 @@ func (st *Store) RecordCheckRunTx(ctx context.Context, exec interface {
 	}
 	_, err := exec.ExecContext(ctx, `INSERT INTO quality_check_runs(
 		project_id, repo, issue_id, audit_id, helper_run_id, phase, category, check_name, model,
-		verdict, findings_count, confirmed_count, fixed_count, rejected_count,
+		judge_model, diff_type, verdict, findings_count, confirmed_count, fixed_count, rejected_count,
 		cost_usd, duration_ms, summary, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ProjectID, NormalizeRepo(rec.Repo), nullInt64Ptr(rec.IssueID), nullInt64Ptr(rec.AuditID),
 		nullInt64Ptr(rec.HelperRunID), rec.Phase, rec.Category, rec.CheckName, rec.Model,
-		rec.Verdict, rec.FindingsCount, rec.ConfirmedCount, rec.FixedCount, rec.RejectedCount,
+		rec.JudgeModel, rec.DiffType, rec.Verdict, rec.FindingsCount, rec.ConfirmedCount, rec.FixedCount, rec.RejectedCount,
 		rec.CostUSD, rec.DurationMS, kernel.TruncateBytes(rec.Summary, 1000), now)
 	return err
+}
+
+// RecordCheckRuns inserts a batch of server-derived check runs (e.g.
+// deterministic pre-ship gates or quality automation checks) inside one write
+// transaction.
+func (st *Store) RecordCheckRuns(ctx context.Context, actor *kernel.Actor, recs []CheckRunRecord) error {
+	if len(recs) == 0 {
+		return nil
+	}
+	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		for _, rec := range recs {
+			if err := st.RecordCheckRunTx(ctx, t, rec); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // UpdateReusedCheckRunTx updates the existing quality_check_runs row for a
@@ -559,7 +577,8 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 	}
 	const query = `SELECT q.id, q.project_id, q.repo, q.issue_id,
 		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
-		q.audit_id, q.helper_run_id, q.phase, q.category, q.check_name, q.model, q.verdict,
+		q.audit_id, q.helper_run_id, q.phase, q.category, q.check_name, q.model,
+		q.judge_model, q.diff_type, q.verdict,
 		q.findings_count, q.confirmed_count, q.fixed_count, q.rejected_count,
 		q.cost_usd, q.duration_ms, q.summary, q.created_at
 		FROM quality_check_runs q
@@ -581,7 +600,8 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 		var iid, aid, hrid sql.NullInt64
 		var created int64
 		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Repo, &iid, &r.IssueKey,
-			&aid, &hrid, &r.Phase, &r.Category, &r.CheckName, &r.Model, &r.Verdict,
+			&aid, &hrid, &r.Phase, &r.Category, &r.CheckName, &r.Model,
+			&r.JudgeModel, &r.DiffType, &r.Verdict,
 			&r.FindingsCount, &r.ConfirmedCount, &r.FixedCount, &r.RejectedCount,
 			&r.CostUSD, &r.DurationMS, &r.Summary, &created); err != nil {
 			return nil, err

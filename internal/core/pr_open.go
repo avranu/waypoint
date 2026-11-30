@@ -115,6 +115,10 @@ type OpenPRResult struct {
 	UrgentPR int `json:"urgent_pr,omitempty"`
 	// ClaimWarning: another session holds this pull request (WP-117).
 	ClaimWarning string `json:"claim_warning,omitempty"`
+	// QualityWarnings and QualityChecks report zero-token deterministic pre-ship
+	// gate findings and verdicts so warnings are never silently discarded (WP-2069).
+	QualityWarnings []string                      `json:"quality_warnings,omitempty"`
+	QualityChecks   []PipelineDeterministicResult `json:"quality_checks,omitempty"`
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
@@ -184,7 +188,25 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	existing := s.openFrom(ctx, fctx, pick, in.Head)
 	alreadyOpen := existing != 0
 	task := cmp(in.For, in.Issue)
+	detRep, err := s.evalShipDeterministic(ctx, actor, p.ID, pick.Repo, task, in.Head, in.HeadSHA, in.Change, true)
+	if err != nil {
+		return nil, err
+	}
+	if detRep != nil && detRep.Blocked {
+		if existing != 0 {
+			if derr := s.DisarmMerge(ctx, actor, existing); derr != nil {
+				if serr := s.DisarmMerge(ctx, SystemActor(), existing); serr != nil {
+					s.log.WarnContext(ctx, "disarm merge after pre-ship quality gate block", "pr", existing, "err", serr)
+				}
+			}
+		}
+		return nil, invalid("pre-ship quality gate blocked: %s", strings.Join(detRep.Failures, "; "))
+	}
 	res := &OpenPRResult{}
+	if detRep != nil {
+		res.QualityWarnings = detRep.Warnings
+		res.QualityChecks = detRep.Results
+	}
 	tagged := ""
 	linked := false
 	if existing == 0 && in.Title == "" {
@@ -205,7 +227,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, err
 			}
 			if !open {
-				hr := &OpenPRResult{Existing: true, Held: held, Notice: joinNotes(res.Notice, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}
+				hr := &OpenPRResult{Existing: true, Held: held, Notice: joinNotes(res.Notice, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}
 				if in.Urgent {
 					if _, err := s.SetPRUrgent(ctx, actor, existing, true); err != nil {
 						hr.Warning = "couldn't put it on the urgent CI lane: " + err.Error()
@@ -255,7 +277,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if in.Review == "" {
 				return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
 			}
-			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}, nil
+			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {

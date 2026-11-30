@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -111,8 +112,10 @@ type TriageFeatures struct {
 	TaskType     string `json:"task_type,omitempty"`
 	Priority     int    `json:"priority,omitempty"`
 
-	paths []string
-	class map[string]string
+	Paths    []string `json:"paths,omitempty"`
+	Domains  []string `json:"domains,omitempty"` // WP-2064 domains detected from paths + diff content
+	allPaths []string
+	class    map[string]string
 }
 
 // lines is the change's size in lines.
@@ -215,7 +218,10 @@ func triageFeatures(c *ChangeFacts) *TriageFeatures {
 		}
 		name := diffPath(p[2])
 		f.Files++
-		f.paths = append(f.paths, name)
+		f.allPaths = append(f.allPaths, name)
+		if len(f.Paths) < 500 {
+			f.Paths = append(f.Paths, name)
+		}
 		cl := classifyFile(name)
 		f.class[name] = cl
 		switch cl {
@@ -259,6 +265,9 @@ func triageFeatures(c *ChangeFacts) *TriageFeatures {
 		if f.class[name] != fileDoc && seen[name] < n {
 			f.CodeLines += n - seen[name]
 		}
+	}
+	if prof := pipeline.ClassifyDiff(f.allPaths, c.Diff, c.Numstat, nil); len(prof.Domains) > 0 {
+		f.Domains = prof.Domains
 	}
 	return f
 }
@@ -709,7 +718,11 @@ func (s *Service) addTriageFacts(ctx context.Context, actor *Actor, f *TriageFea
 		return
 	}
 	var paths []string
-	for _, p := range f.paths {
+	pathsSrc := f.allPaths
+	if len(pathsSrc) == 0 {
+		pathsSrc = f.Paths
+	}
+	for _, p := range pathsSrc {
 		if f.class[p] != fileDoc {
 			paths = append(paths, p)
 		}

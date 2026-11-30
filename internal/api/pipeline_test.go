@@ -41,9 +41,9 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("create WPB issue: %d %v", code, issB)
 	}
 
-	// 1. Catalog (9 baseline + 3 opt-in expanded checks)
+	// 1. Catalog (9 baseline + 11 opt-in expanded checks = 20)
 	var catalog []core.PipelineCheckMeta
-	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 12 {
+	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 20 {
 		t.Fatalf("catalog: %d len=%d", code, len(catalog))
 	}
 
@@ -134,5 +134,15 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	var eff core.PipelineEfficacyReport
 	if code := web.json("GET", "/api/v1/projects/WPA/pipeline/efficacy?days=30", nil, &eff); code != 200 || eff.Days != 30 {
 		t.Fatalf("efficacy: %d %+v", code, eff)
+	}
+
+	// 9. Pre-push preflight endpoint blocks leaked secrets cleanly before push (WP-2069).
+	var pre core.PipelineDeterministicReport
+	secretDiff := "diff --git a/cfg.go b/cfg.go\n--- a/cfg.go\n+++ b/cfg.go\n@@ -0,0 +1,1 @@\n+const k = \"ghp_1234567890abcdef1234567890abcdef1234\"\n" // wp:allow-secret
+	if code := web.json("POST", "/api/v1/projects/WPA/pulls/preflight", map[string]any{
+		"head":   "feat/secret",
+		"change": map[string]any{"numstat": "1\t0\tcfg.go\n", "diff": secretDiff},
+	}, &pre); code != 200 || !pre.Blocked || len(pre.Failures) == 0 {
+		t.Fatalf("preflight should block leaked secret: %d %+v", code, pre)
 	}
 }

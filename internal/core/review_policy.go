@@ -13,6 +13,7 @@ type againPolicy struct {
 	yieldFloor           float64
 	yieldMin             int
 	needBase, needGrowth int
+	disableProbes        bool
 }
 
 // defaultAgainPolicy is the rule's numbers as they stand.
@@ -115,7 +116,7 @@ func (p againPolicy) settle(c *againDecision, fs, earlier []againFinding, ans ma
 			c.arm = AgainWeighed
 		}
 	}
-	if (c.arm == AgainEnough || c.arm == AgainWeighed) && c.probeable() {
+	if (c.arm == AgainEnough || c.arm == AgainWeighed) && !p.disableProbes && c.probeable() {
 		if err := errors.Join(f.historyErr, f.probeErr); err != nil {
 			return false, errors.Join(errAgainRead, err)
 		}

@@ -16,16 +16,14 @@ const maxChangeDiff = 256 * 1024
 // its files, its diff and how many commits. nil when git can't say; the
 // server then keeps the review.
 func changeFacts(base string) map[string]any {
-	ref := strings.TrimSpace(base)
-	if ref != "" {
-		ref = "origin/" + ref
-	} else {
+	ref := baseRef(strings.TrimSpace(base))
+	if ref == "" {
 		ref = defaultBranchRef(".")
 	}
 	if ref == "" {
 		return nil
 	}
-	numstat, err := localGit("-c", "core.quotepath=off", "diff", "--no-renames", "--numstat", ref+"...HEAD")
+	numstat, err := localGit("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames", "--numstat", ref+"...HEAD")
 	if err != nil || numstat == "" || len(numstat) > maxChangeDiff {
 		return nil
 	}
@@ -35,7 +33,7 @@ func changeFacts(base string) map[string]any {
 			out["commits"] = c
 		}
 	}
-	diff, err := localGit("-c", "core.quotepath=off", "diff", "--no-renames", "--unified=0", ref+"...HEAD")
+	diff, err := localGit("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--unified=0", ref+"...HEAD")
 	if err != nil || len(numstat)+len(diff) > maxChangeDiff {
 		out["clipped"] = true
 		return out

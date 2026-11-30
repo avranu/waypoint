@@ -290,11 +290,13 @@ type AgentJob struct {
 // a check of each of its findings against the code after it. Model is the
 // helpers' model on CLI (claude/haiku).
 type AuditHelpers struct {
-	Panel   []PanelCheck `json:"panel,omitempty"`
-	Context string       `json:"context,omitempty"`
-	Verify  bool         `json:"verify,omitempty"`
-	CLI     string       `json:"cli"`
-	Model   string       `json:"model"`
+	Panel       []PanelCheck `json:"panel,omitempty"`
+	Context     string       `json:"context,omitempty"`
+	Verify      bool         `json:"verify,omitempty"`
+	CLI         string       `json:"cli"`
+	Model       string       `json:"model"`
+	MaxFindings int          `json:"max_findings,omitempty"`
+	DiffType    string       `json:"diff_type,omitempty"`
 	// Prior are done, unanswered panel runs of the round's reviewer audits, from an attempt
 	// that failed, with the range each read (Row: its record). The runner
 	// takes a run whose range is its own as it is and runs the other
@@ -303,11 +305,15 @@ type AuditHelpers struct {
 	Prior []AuditHelperRun `json:"prior,omitempty"`
 }
 
-// PanelCheck is one of the panel's checks: its name and what it asks.
+// PanelCheck is one of the panel's checks: its name, ask, optional model/tier,
+// and optional stage-2 judge model and prompt (WP-2068).
 type PanelCheck struct {
-	Name  string `json:"name"`
-	Ask   string `json:"ask"`
-	Model string `json:"model,omitempty"`
+	Name        string `json:"name"`
+	Ask         string `json:"ask"`
+	Model       string `json:"model,omitempty"`
+	Tier        string `json:"tier,omitempty"`
+	JudgeModel  string `json:"judge_model,omitempty"`
+	JudgePrompt string `json:"judge_prompt,omitempty"`
 }
 
 // RunnerJob is a job's state as other parts see it.
