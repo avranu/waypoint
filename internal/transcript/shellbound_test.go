@@ -75,6 +75,12 @@ func TestShellFillAndStoredValuesAreCapped(t *testing.T) {
 // allocated meanwhile, and the package runs no test in parallel.
 const shellSlow = 20 * time.Second
 
+// allocOver says mb is over a test's allocation limit. Under the race
+// detector no limit holds: sync.Pool drops what is put back there, so regexp
+// allocates its backtracker's state afresh for every match, and a reading
+// that allocates 4 MB counts 360 (the time limits still hold).
+func allocOver(mb, limit uint64) bool { return !raceEnabled && mb > limit }
+
 func TestShellLongCommandIsUnknownAndFast(t *testing.T) {
 	long := "echo " + strings.Repeat("x ", shellMaxCommand/2) + "> /r/a.go"
 	start := time.Now()
@@ -121,7 +127,7 @@ func TestShellEditLongWordVariables(t *testing.T) {
 		start := time.Now()
 		wrote, known := (&ShellSession{}).Edit(cmd, "/r")
 		runtime.ReadMemStats(&after)
-		if d, mb := time.Since(start), (after.TotalAlloc-before.TotalAlloc)>>20; d > shellSlow || mb > 200 {
+		if d, mb := time.Since(start), (after.TotalAlloc-before.TotalAlloc)>>20; d > shellSlow || allocOver(mb, 200) {
 			t.Errorf("%s: %v and %d MB allocated", name, d, mb)
 		}
 		if wrote || !known {
@@ -152,11 +158,29 @@ func TestShellEditLongLiteralWords(t *testing.T) {
 		start := time.Now()
 		wrote, known := (&ShellSession{}).Edit(c.cmd, "/r")
 		runtime.ReadMemStats(&after)
-		if d, mb := time.Since(start), (after.TotalAlloc-before.TotalAlloc)>>20; d > shellSlow || mb > 50 {
+		if d, mb := time.Since(start), (after.TotalAlloc-before.TotalAlloc)>>20; d > shellSlow || allocOver(mb, 50) {
 			t.Errorf("%s: %v and %d MB allocated", name, d, mb)
 		}
 		if wrote != c.wrote || known != c.known {
 			t.Errorf("%s: wrote %v known %v, want %v %v", name, wrote, known, c.wrote, c.known)
+		}
+	}
+}
+
+// A heredoc sent to several script files is read once, and each file holds
+// what it writes: running any of them is that write, and a file that is no
+// script keeps nothing.
+func TestShellTeeHeredocKeptAtEachScript(t *testing.T) {
+	for _, run := range []string{"python3 /tmp/s/a.py", "python3 /tmp/s/b/b.py", "node /tmp/s/c.js"} {
+		s := &ShellSession{}
+		if wrote, known := s.Edit("cd /tmp/s && tee a.py b/b.py c.js notes.txt >/dev/null <<'E'\nopen('/r/x.go','w').write('x')\nE\n", "/r"); wrote || !known {
+			t.Fatalf("tee into scripts: wrote %v known %v, want false true", wrote, known)
+		}
+		if wrote, known := s.Edit(run, "/r"); !wrote || !known {
+			t.Errorf("%s: wrote %v known %v, want true true", run, wrote, known)
+		}
+		if got := len(s.Scripts); got != 3 {
+			t.Errorf("%d scripts kept, want 3: %+v", got, s.Scripts)
 		}
 	}
 }
@@ -170,7 +194,7 @@ func TestShellEditManyExpansionsBounded(t *testing.T) {
 	runtime.ReadMemStats(&before)
 	wrote, known := (&ShellSession{}).Edit(cmd, "/r")
 	runtime.ReadMemStats(&after)
-	if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; mb > 50 {
+	if mb := (after.TotalAlloc - before.TotalAlloc) >> 20; allocOver(mb, 50) {
 		t.Errorf("%d MB allocated", mb)
 	}
 	if wrote || !known {

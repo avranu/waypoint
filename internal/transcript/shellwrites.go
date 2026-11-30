@@ -76,15 +76,32 @@ var traceScriptFileRE = lazyre.New(`\.(?:py|js|mjs|cjs|ts|rb)$`)
 // Keep notes the script now at a path, replacing what was there; a script
 // that writes nothing is only forgotten.
 func (m *ShellScripts) Keep(at, body string) {
-	if m == nil || !traceScriptFileRE.MatchString(at) {
+	m.keepAt([]string{at}, body)
+}
+
+// keepAt notes the one script saved at each of the places (cat or tee sending
+// a heredoc to several files): the text is read once for all of them.
+func (m *ShellScripts) keepAt(ats []string, body string) {
+	if m == nil {
 		return
 	}
-	ps, sure, unf := traceScriptWrites(body, false)
-	ps = slices.DeleteFunc(ps, func(p string) bool { return len(p) > shellMaxValue })
-	if len(ps) > traceMaxScriptPaths {
-		ps, unf = ps[:traceMaxScriptPaths], true // the rest of what it writes is not kept
+	var read *ShellScript
+	for _, at := range ats {
+		if !traceScriptFileRE.MatchString(at) {
+			continue
+		}
+		if read == nil {
+			ps, sure, unf := traceScriptWrites(body, false)
+			ps = slices.DeleteFunc(ps, func(p string) bool { return len(p) > shellMaxValue })
+			if len(ps) > traceMaxScriptPaths {
+				ps, unf = ps[:traceMaxScriptPaths], true // the rest of what it writes is not kept
+			}
+			read = &ShellScript{Writes: ps, Unsure: !sure, Unfollowed: unf}
+		}
+		s := *read
+		s.At, s.Writes = at, slices.Clone(read.Writes)
+		m.put(s)
 	}
-	m.put(ShellScript{At: at, Writes: ps, Unsure: !sure, Unfollowed: unf})
 }
 
 // KeepWriteInput notes the script a Write tool call saved, from the call's
@@ -428,10 +445,13 @@ func shellParsed(parsed []*ShellCmd, cwd string, depth int, vars map[string]stri
 			}
 		}
 		if prog := path.Base(words[0]); c.Script != "" && (prog == "cat" || prog == "tee") {
-			// The first few files only: each one kept reads the script again.
-			for _, w := range c.Wrote[:min(len(c.Wrote), traceMaxScriptPaths)] {
-				mem.Keep(ShellAt(w.Path, c.Dir), c.Script)
+			// The first few files only, as only so many scripts are kept; the
+			// script is read once for all of them.
+			ats := make([]string, 0, min(len(c.Wrote), traceMaxScriptPaths))
+			for _, w := range c.Wrote[:cap(ats)] {
+				ats = append(ats, ShellAt(w.Path, c.Dir))
 			}
+			mem.keepAt(ats, c.Script)
 		} else if k := mem.at(ShellAt(c.ran(), c.Dir)); k != nil {
 			kind := "script"
 			if k.Unsure {
