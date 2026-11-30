@@ -1817,12 +1817,13 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 		// Cursor hits quota on high & medium.
 		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
 		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
-		// Gateway stalls/times out.
+		// The gateway task times out (the runner's job deadline; the runner
+		// stops no running task on its token counts).
 		gwClaim := ae.takeOn(box)
 		if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
 			t.Fatalf("expected gateway job, got %+v", job)
 		}
-		ae.finish(gwClaim.ID, "failed", map[string]any{"gateway_error": "timeout"}, "The audit at the gateway made no token progress for 30m and was stopped.")
+		ae.finish(gwClaim.ID, "failed", map[string]any{"gateway_error": "timeout"}, "The audit through the gateway timed out after 4h0m0s and was stopped.")
 		// Waypoint automatically appends and runs claude/sonnet locally.
 		localClaim := ae.takeOn(box)
 		if job := agentJobOf(t, localClaim); job.CLI != "claude" || job.Model != "sonnet" {
