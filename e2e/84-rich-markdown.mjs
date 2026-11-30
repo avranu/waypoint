@@ -175,10 +175,9 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     await open("Pasted address");
     await richBox.waitFor();
     await pasteText(richBox, null, { html: "<p>at https://example.com/x now</p>" });
-    ok(
-      (await richBox.locator('a[href="https://example.com/x"]').count()) === 1,
-      `${tag} a pasted bare address becomes a link`,
-    );
+    const linked = richBox.locator('a[href="https://example.com/x"]');
+    await linked.first().waitFor({ timeout: 5000 }).catch(() => {});
+    ok((await linked.count()) === 1, `${tag} a pasted bare address becomes a link`);
     await settleClose();
   }
   {

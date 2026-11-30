@@ -603,10 +603,9 @@ for (const [width, scheme] of looks([
   await pasteText(richBox, "1. see label", {
     html: '<p>1. see <a href="https://example.com/">label</a></p>',
   });
-  ok(
-    (await richBox.locator('a[href="https://example.com/"]').count()) === 1,
-    `${tag} pasted HTML keeps its link when its text looks like markdown`,
-  );
+  const kept = richBox.locator('a[href="https://example.com/"]');
+  await kept.first().waitFor({ timeout: 5000 }).catch(() => {});
+  ok((await kept.count()) === 1, `${tag} pasted HTML keeps its link when its text looks like markdown`);
   await settleClose();
 
   if (routedUploads) {

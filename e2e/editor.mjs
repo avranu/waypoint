@@ -108,6 +108,11 @@ export async function pasteText(box, text, { html, literal } = {}) {
     },
     [text, html ?? null, !!literal, false],
   );
+  // As in fillMarkdown: two frames, so a check right after (a mark that must
+  // not be there included) reads the editor as the paste left it.
+  await box.evaluate(
+    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
 }
 
 /** The "Edit formatted" button under one markdown textarea that stands in for the editor. */
