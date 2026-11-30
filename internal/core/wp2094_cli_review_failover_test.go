@@ -297,3 +297,221 @@ func TestCLIReviewActivePollerAndNoSocketJob(t *testing.T) {
 		t.Fatalf("enqueued %d tmux JobMessage jobs for non-Claude CLI session, want 0", msgJobs)
 	}
 }
+
+// WP-2094 (Audit 2447.1): A CLI-polled `wp ship --review` on a branch whose PR
+// is already open must NOT short-circuit to doFinish/shipReviewed while findings
+// are pending (arming auto-merge and dropping findings). While inside the grace
+// window the round stays Running and the queued review message remains available;
+// if findings go undelivered past the grace window, failover disarms any existing
+// auto-merge on the open PR and carries the audit to its review gate.
+func TestCLIReviewOnAlreadyOpenPRDoesNotFinishEarlyAndDisarmsOnFailover(t *testing.T) {
+	a, _, g := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-openpr-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI review on open PR", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open and arm the PR first (e.g. previous ship or --skip-review).
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial OpenPullRequest = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatalf("MergePR arm: %v", err)
+	}
+
+	// Now ask for a pre-PR review on the already-open PR with Review: ShipReview.
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview on open PR = %+v, err=%v", res, err)
+	}
+
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 critical issue', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Auth bypass', 'internal/api/auth.go', 10, 'critical', 'Missing permission check.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	// deliverCLIReview moves round to Running and queues review:<roundID>.
+	a.tick(reviewAuditRecheck + time.Second)
+	// Next step tick inside grace window must keep round Running and NOT finish
+	// as reviewed or cancel the queued findings.
+	a.tick(reviewAuditRecheck + time.Second)
+
+	var state, msgState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundRunning {
+		t.Fatalf("after one tick on open PR, round state = %q, want %q", state, RoundRunning)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, "review:"+itoa64(roundID)).Scan(&msgState); err != nil {
+		t.Fatal(err)
+	}
+	if msgState != MessageQueued {
+		t.Fatalf("after one tick on open PR, review message state = %q, want %q", msgState, MessageQueued)
+	}
+
+	// Past the 15m undelivered grace window: failover must disarm auto-merge on
+	// the open PR, carry the audit to the PR review gate, cancel the stale
+	// message, and never open a duplicate PR.
+	a.tick(cliReviewUndeliveredWait + time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("created %d PRs total, want 1 (no duplicate)", len(created))
+	}
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("open PR %d remained armed after undelivered review failover", prID)
+	}
+	var carriedPR int64
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&carriedPR); err != nil {
+		t.Fatal(err)
+	}
+	if carriedPR != prID {
+		t.Fatalf("audit %d pr_id = %d, want %d (carried to open PR)", auditID, carriedPR, prID)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, "review:"+itoa64(roundID)).Scan(&msgState); err != nil {
+		t.Fatal(err)
+	}
+	if msgState != "cancelled" {
+		t.Fatalf("stale review message state = %q, want cancelled", msgState)
+	}
+}
+
+// WP-2094 (Audit 2447.2): When a marks-check disagreement is shown directly by
+// re-running `wp ship`, the queued check:<audit>:* message is marked delivered
+// so the CLI session keeps the full heldScreenWait (2h) window instead of
+// failing over after 15m.
+func TestCLICheckDisagreementDeliveredByReShipPreventsPrematureFailover(t *testing.T) {
+	a, g, ag, task, roundID, auditID := cliReviewEnv(t, "ag-check-reship-1")
+
+	// Deliver and ack the initial review findings, then reject the finding so a
+	// marks check runs.
+	news, err := a.s.AwaitShipNews(a.ctx, ag, "ag-check-reship-1", "laptop", task.Key, 50*time.Millisecond)
+	if err != nil || news.Outcome != ShipNewsFindings {
+		t.Fatalf("AwaitShipNews = %+v, err=%v", news, err)
+	}
+	if err := a.s.AckShipNews(a.ctx, ag, "ag-check-reship-1", "laptop", task.Key, news.IDs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.MarkAuditFindings(a.ctx, ag, MarkFindings{
+		IDs: []string{itoa64(auditID) + ".1"}, State: "rejected", Note: "not reachable",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Re-ship queues the marks check audit.
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest for check = %+v, err=%v", res, err)
+	}
+	a.s.Wait()
+	var checkID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":check").Scan(&checkID); err != nil {
+		t.Fatalf("check audit: %v", err)
+	}
+	// Settle the check audit with a disagreement finding and queue check news
+	// (simulating no active AwaitShipNews poller).
+	now := a.s.nowMS()
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Disagrees', finished_at = ?, settled_at = ?, session_id = ? WHERE id = ?`,
+		now, now, ag.Session, checkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Rejection is wrong', 'internal/core/client.go', 42, 'high', 'Nil path is reachable.')`, checkID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.queueMessage(a.ctx, ag.Session, "check disagreed", "check:"+itoa64(checkID)+":done", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Agent re-runs wp ship and receives the check disagreement directly.
+	res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || !strings.Contains(res2.Held, "Rejection is wrong") {
+		t.Fatalf("re-ship check hold = %+v, err=%v", res2, err)
+	}
+
+	// Past the 15m undelivered window: round must stay Running and no PR opened
+	// because re-ship delivered the check disagreement to the agent.
+	a.tick(20 * time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("PR opened prematurely after re-ship delivered check disagreement: %+v", created)
+	}
+}
+
+// WP-2094 (Audit 2447.3): A paused autopilot (e.g. hourly cost cap) must not
+// block failover of an undelivered CLI review round, because opening the PR
+// unarmed spends no model quota.
+func TestCLIReviewUndeliveredFailsOverWhileAutopilotPaused(t *testing.T) {
+	a, g, _, _, roundID, auditID := cliReviewEnv(t, "ag-paused-1")
+
+	// Trigger a hard five-hour autopilot quota pause.
+	a.exec2(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 99.0, a.clockNow().Add(4*time.Hour).UnixMilli(), "laptop")
+
+	// Advance past the 15m grace window: failover must still open the PR unarmed
+	// and carry the audit despite the autopilot spend pause.
+	a.tick(cliReviewUndeliveredWait + 2*time.Minute)
+
+	created, _, _, _ := g.snapshot()
+	if len(created) != 1 {
+		t.Fatalf("created %d PRs while autopilot paused, want 1", len(created))
+	}
+	var prID int64
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT id, armed_at FROM pull_requests WHERE head_ref = 'wp-cli-failover' ORDER BY id DESC LIMIT 1`).Scan(&prID, &armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("failover PR was armed while paused, want unarmed")
+	}
+	var carriedPR int64
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&carriedPR); err != nil {
+		t.Fatal(err)
+	}
+	if carriedPR != prID {
+		t.Fatalf("audit %d pr_id = %d, want %d", auditID, carriedPR, prID)
+	}
+	var stepState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&stepState); err != nil {
+		t.Fatal(err)
+	}
+	if stepState != StepStopped {
+		t.Fatalf("step state = %q, want %q", stepState, StepStopped)
+	}
+}

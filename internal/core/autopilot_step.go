@@ -1580,6 +1580,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if err != nil {
 		return err
 	}
+	cliPolled := cliPolledSession(x)
 	why, recheck := autopilotPaused(m, lim, s.now())
 	paceLater := why != "" && pauseReason(why) == PauseWeek && st.reviewID.Valid
 	if paceLater {
@@ -1589,7 +1590,11 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			paceLater = false
 		}
 	}
-	if why != "" && !paceLater {
+	// A CLI-polled step whose audit is already finished (or whose round is
+	// already Running/ended) only delivers findings or fails over to an unarmed
+	// PR, spending no model quota; never strand it behind a quota pause (WP-2094).
+	cliNoQuota := cliPolled && st.reviewID.Valid && (pending == nil || s.roundHasFinishedAudit(ctx, pending.id))
+	if why != "" && !paceLater && !cliNoQuota {
 		return s.pauseStep(ctx, st, why, recheck)
 	}
 	r := s.runnerOnMachine(ctx, st.userID, x.Machine)
@@ -1608,7 +1613,6 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		s.tellOnce(ctx, st, WaitRunner, "Autopilot needs a runner", fmt.Sprintf("Autopilot can't start %s in %s: %s.", what, cmp(x.Title, "a session"), detail))
 		return nil
 	}
-	cliPolled := cliPolledSession(x)
 	autopilotRunnerOK := r != nil && r.Online && slices.Contains(r.Features, FeatureAutopilot)
 	reviewRunnerOK := autopilotRunnerOK
 	if cliPolled {
@@ -1648,14 +1652,22 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				// Non-Claude CLI sessions may not send a Stop hook and keep working
 				// while addressing findings delivered via AwaitShipNews. Evaluate
 				// decideRound without Idle=true so the round stays Running while
-				// waiting on the agent or a marks check, and advances to shipOwed
-				// once the session ends, the undelivered grace window or
-				// reviewRunMax elapses, or the check settles (WP-2094).
+				// waiting on the agent or a marks check, and advances once the
+				// session ends, the undelivered grace window or reviewRunMax
+				// elapses, or the check settles (WP-2094).
 				in, err := s.roundInOf(ctx, review.id)
 				if err != nil {
 					return err
 				}
-				out := decideRound(in)
+				eval := in
+				if in.PROpen {
+					// A `--review` round on an already-open PR must not
+					// short-circuit to doFinish/shipReviewed while findings are
+					// still undecided or undelivered: evaluate its own wait or
+					// release state first.
+					eval.PROpen = false
+				}
+				out := decideRound(eval)
 				switch out.Do {
 				case doWait, doTell:
 					detail := "waiting for " + x.CLI + " session to address " + review.key + "'s adversarial review findings"
@@ -1667,8 +1679,30 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 						due = now + out.Until.Milliseconds()
 					}
 					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, detail, due)
-				case doEnd:
-					s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
+				case doRelease, doEnd:
+					if in.PROpen {
+						// Release directly with why (never via shipOwed/doFinish,
+						// which would call shipReviewed and arm auto-merge) so an
+						// already-open PR is disarmed and gets carried findings.
+						if rerr := s.shipRound(ctx, shipRoundIn{round: review.id, why: out.Why}); rerr != nil {
+							s.shipTried(ctx, review.id, review.key, now, rerr)
+							if !s.shipEnds(ctx, review.id, rerr, false) {
+								return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't release "+review.key+"'s review onto its pull request, trying again: "+forgeSaid(rerr), now+autopilotRetry.Milliseconds())
+							}
+						} else {
+							endState := RoundFailed
+							if out.Do == doEnd && out.To != "" {
+								endState = out.To
+							}
+							s.setRoundNow(ctx, review.id, []string{RoundRunning}, endState, out.Why)
+							s.writeLogged(ctx, "drop queued news of a released open-PR round", `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`, fmt.Sprintf("review:%d", review.id), x.ID)
+							s.shipTried(ctx, review.id, review.key, now, nil)
+						}
+						return s.stepUpdate(ctx, st.id, StepStopped, StopYours, "CLI session finished its held review", 0)
+					}
+					if out.Do == doEnd {
+						s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
+					}
 				}
 				break
 			}

@@ -1674,6 +1674,10 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		}
 		if len(todo) > 0 {
 			s.recordShipHold(ctx, actor, g.issueID, check, round, holdMarks, len(todo))
+			// Handing check disagreements back directly on wp ship delivers any
+			// queued check:<audit>:* message so CLI undelivered failover does
+			// not fire while the session is actively addressing them (WP-2094).
+			s.writeLogged(ctx, "mark queued check message delivered by ship hold", `UPDATE session_messages SET state = 'delivered', via = 'ship', delivered_at = ?, batch_until = NULL WHERE session_id = ? AND step_key LIKE ? AND state = 'queued'`, s.nowMS(), g.x.ID, fmt.Sprintf("check:%d:%%", check))
 			kinds := "rejections it thinks were wrong, fixes it thinks don't fix the problem, or filings of problems it thinks the change causes"
 			if own {
 				kinds += ", or what your review raised that your report of it left out or made milder"

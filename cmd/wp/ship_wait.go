@@ -58,8 +58,7 @@ type shipPull struct {
 // session that relies on AwaitShipNews instead of tmux prompt-typing, or ""
 // for people and Claude Code sessions (WP-2094).
 func (c *cli) cliPolledHarness() string {
-	ag := strings.ToLower(c.agentHeader())
-	if ag == "" || strings.Contains(ag, "claude") {
+	if c.agentHeader() == "" {
 		return ""
 	}
 	if h := detectHarness(os.Getenv); h != "" && h != "claude" {

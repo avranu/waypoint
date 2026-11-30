@@ -62,6 +62,7 @@ func waitEnvReqs(t *testing.T, answers ...func(w http.ResponseWriter)) (*cli, *b
 	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
 	t.Setenv("WAYPOINT_SERVER", ts.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_x")
+	t.Setenv("CLAUDECODE", "1")
 	t.Setenv("WAYPOINT_AGENT", "claude")
 	t.Setenv("WAYPOINT_SESSION", "sess-wait")
 	oldSleep, oldChunk := pollSleep, shipChunk
@@ -664,6 +665,12 @@ func TestShipWorkNoWaitWarnsInCLIPolledHarness(t *testing.T) {
 			env:     map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "", "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "", "CODEX_SANDBOX": "1"},
 			want:    true,
 			harness: "codex",
+		},
+		{
+			name:    "opencode with claude model still warns",
+			env:     map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "anthropic/claude-opus-5-5", "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "", "OPENCODE": "1"},
+			want:    true,
+			harness: "opencode",
 		},
 		{
 			name: "claude does not warn",
