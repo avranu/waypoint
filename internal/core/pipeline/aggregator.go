@@ -233,6 +233,8 @@ type CouncilFinding struct {
 	Line      int
 	Severity  string
 	Problem   string
+	Confirm   string
+	RefersTo  string
 	Verdict   string
 	Evidence  string
 }
@@ -259,6 +261,8 @@ type CouncilCluster struct {
 	Line             int
 	Severity         string
 	Problem          string
+	Confirm          string
+	RefersTo         string
 	Verdict          string
 	Evidence         string
 	Families         []string
@@ -316,6 +320,8 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 				Line:            raw.Line,
 				Severity:        sev,
 				Problem:         strings.TrimSpace(raw.Problem),
+				Confirm:         strings.TrimSpace(raw.Confirm),
+				RefersTo:        strings.TrimSpace(raw.RefersTo),
 				Verdict:         raw.Verdict,
 				Evidence:        strings.TrimSpace(raw.Evidence),
 				Families:        []string{fam},
@@ -367,6 +373,12 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		}
 		if otherProb != "" && !strings.Contains(dst.Problem, otherProb) {
 			dst.Problem = strings.TrimSpace(dst.Problem) + "\nAlso noted (" + otherFam + "): " + otherProb
+		}
+		if conf := strings.TrimSpace(raw.Confirm); conf != "" && dst.Confirm == "" {
+			dst.Confirm = conf
+		}
+		if ref := strings.TrimSpace(raw.RefersTo); ref != "" && dst.RefersTo == "" {
+			dst.RefersTo = ref
 		}
 		if ev := strings.TrimSpace(raw.Evidence); ev != "" && !strings.Contains(dst.Evidence, ev) {
 			if dst.Evidence == "" {

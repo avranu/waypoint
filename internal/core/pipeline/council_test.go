@@ -197,4 +197,41 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 			t.Fatalf("unexpected dropped cluster: %+v", d)
 		}
 	}
+
+	// Audit #2459.14: confirm and refers_to are preserved on promoted clusters
+	// and backfilled onto primary clusters when primary omitted them.
+	withMeta := []CouncilFinding{
+		{
+			FindingID: 60, AuditID: 600, IsPrimary: true, Family: "grok",
+			Path: "internal/core/a.go", Line: 10, Severity: "high",
+			Title:   "Missing nonce verification",
+			Problem: "Token handler accepts replayed nonce.",
+		},
+		{
+			FindingID: 61, AuditID: 601, IsPrimary: false, Family: "gemini",
+			Path: "internal/core/a.go", Line: 12, Severity: "high",
+			Title:    "Missing nonce verification on replay",
+			Problem:  "Token handler accepts replayed nonce without checking cache.",
+			Confirm:  "Replay the same nonce twice and observe HTTP 200.",
+			RefersTo: "r1.2",
+		},
+		{
+			FindingID: 62, AuditID: 602, IsPrimary: false, Family: "deepseek",
+			Path: "internal/core/b.go", Line: 42, Severity: "high",
+			Title:    "Unclosed file descriptor on error path",
+			Problem:  "File handle leaks when read fails.",
+			Confirm:  "Inject read error and inspect lsof.",
+			RefersTo: "r1.5",
+		},
+	}
+	keptMeta, _ := AggregateCouncilFindings(withMeta, 10)
+	if len(keptMeta) != 2 {
+		t.Fatalf("expected 2 clusters, got %d", len(keptMeta))
+	}
+	if keptMeta[0].Confirm != "Replay the same nonce twice and observe HTTP 200." || keptMeta[0].RefersTo != "r1.2" {
+		t.Fatalf("2459.14: primary cluster did not backfill confirm/refers_to: %+v", keptMeta[0])
+	}
+	if keptMeta[1].Confirm != "Inject read error and inspect lsof." || keptMeta[1].RefersTo != "r1.5" {
+		t.Fatalf("2459.14: promoted sibling cluster lost confirm/refers_to: %+v", keptMeta[1])
+	}
 }

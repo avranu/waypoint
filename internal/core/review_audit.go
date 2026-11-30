@@ -282,7 +282,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planHandedOver(ctx, review, ra.id, first, now)
 	}
 	if ra.note != "" {
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
 	note := func(why string) error {
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
@@ -324,7 +324,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if err := note(why); err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
 	another := func(why string, cancel, tried bool) (reviewPlan, error) {
 		if ra.alt != "" || tried {
@@ -365,7 +365,9 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		ra.id, ra.at = id, now
 		// Launch multi-model council sibling audits in parallel when configured (WP-2067).
-		s.ensureCouncilSiblings(ctx, st, review, first, id, now)
+		if now < councilPatience(review.createdAt, ra.at) {
+			s.ensureCouncilSiblings(ctx, st, review, first, id, now)
+		}
 	}
 	a, err := s.auditRow(ctx, ra.id)
 	if errors.Is(err, ErrNotFound) {
@@ -386,7 +388,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if err := s.loadFindings(ctx, a); err != nil {
 			return reviewPlan{}, err
 		}
-		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, a, now); cerr != nil {
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, a, ra.at, now); cerr != nil {
 			return reviewPlan{}, cerr
 		} else if waitCouncil != "" {
 			return reviewPlan{wait: waitCouncil}, nil
@@ -398,7 +400,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planFromFindings(ctx, review, a, first, now)
 	case AuditQueued, AuditRunning:
 		// Relaunch any deferred or floor-retryable council siblings while waiting (WP-2067 H11).
-		if now < review.createdAt+reviewAuditPatience.Milliseconds() {
+		if now < councilPatience(review.createdAt, ra.at) {
 			s.ensureCouncilSiblings(ctx, st, review, first, a.ID, now)
 		}
 		running := a.Status == AuditRunning && a.JobState == "running"
@@ -425,6 +427,13 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				return reviewPlan{}, err
 			}
 			if refused != "" {
+				if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
+					return reviewPlan{}, perr
+				} else if waitCouncil != "" {
+					return reviewPlan{wait: waitCouncil}, nil
+				} else if promoted != nil {
+					return s.planFromFindings(ctx, review, promoted, first, now)
+				}
 				if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
 					roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
 					return reviewPlan{}, err
@@ -468,7 +477,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended)); err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	default:
 		why := fmt.Sprintf("%s audit #%d ended %s", upperFirst(who), a.ID, a.Status)
 		if a.Status == AuditLimited {
@@ -550,11 +559,25 @@ func (s *Service) roundReviewer(ctx context.Context, roundID int64) (*CodeAudit,
 }
 
 // planByReviewer is the plan of a round whose audit is out of it: its
-// reviewer's findings, a wait for them, or, with no reviewer or one that
-// failed, the session's own review.
-func (s *Service) planByReviewer(ctx context.Context, review *roundRow, rv *CodeAudit, first *beforePR, own reviewPlan, now int64) (reviewPlan, error) {
+// reviewer's findings (with any multi-model council siblings settled onto it),
+// a wait for them, a promoted finished council sibling when no reviewer can
+// answer (Audit #2459.1), or the session's own review.
+func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *roundRow, rv *CodeAudit, first *beforePR, own reviewPlan, roundAuditAt, now int64) (reviewPlan, error) {
+	tryPromote := func(fallbackPlan reviewPlan) (reviewPlan, error) {
+		promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, roundAuditAt, now)
+		if perr != nil {
+			return reviewPlan{}, perr
+		}
+		if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if promoted != nil {
+			return s.planFromFindings(ctx, review, promoted, first, now)
+		}
+		return fallbackPlan, nil
+	}
 	if rv == nil {
-		return own, nil
+		return tryPromote(own)
 	}
 	switch rv.Status {
 	case AuditQueued, AuditRunning:
@@ -571,17 +594,22 @@ func (s *Service) planByReviewer(ctx context.Context, review *roundRow, rv *Code
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
-		return s.ownWithPanel(ctx, review, own), nil
+		return tryPromote(s.ownWithPanel(ctx, review, own))
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
 			return reviewPlan{}, err
 		}
-		if rv.readNothing() {
-			return own, nil
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, rv, roundAuditAt, now); cerr != nil {
+			return reviewPlan{}, cerr
+		} else if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if rv.readNothing() && len(rv.Findings) == 0 {
+			return tryPromote(own)
 		}
 		return s.planFromFindings(ctx, review, rv, first, now)
 	}
-	return s.ownWithPanel(ctx, review, own), nil
+	return tryPromote(s.ownWithPanel(ctx, review, own))
 }
 
 // ownReviewPanel is the reason of an own-review row Waypoint wrote of the
@@ -1529,16 +1557,20 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 		return
 	}
 	now := s.nowMS()
-	// If a round's primary audit failed at the floor bar with no_model_at_bar,
-	// cancel queued sibling council audits so they don't hit the same empty bar.
-	var status, reqKey, weakest, errText string
-	if s.db.R.QueryRowContext(ctx, `SELECT status, coalesce(request_key, ''), coalesce(weakest, ''), coalesce(error, '') FROM code_audits WHERE id = ?`, id).
-		Scan(&status, &reqKey, &weakest, &errText) == nil &&
-		status == AuditFailed && (weakest == "" || weakest == reviewFloorBar) &&
+	// If an untargeted round primary audit failed at the floor bar with
+	// no_model_at_bar, cancel queued gateway sibling council audits so they
+	// don't hit the same empty gateway bar. Never cancel Cursor/Claude CLI
+	// siblings or when the failed primary was pinned to one target family
+	// (Audit #2459.7).
+	var status, reqKey, weakest, errText, targetFamily string
+	if s.db.R.QueryRowContext(ctx, `SELECT status, coalesce(request_key, ''), coalesce(weakest, ''), coalesce(error, ''), coalesce(target_family, '') FROM code_audits WHERE id = ?`, id).
+		Scan(&status, &reqKey, &weakest, &errText, &targetFamily) == nil &&
+		status == AuditFailed && targetFamily == "" && (weakest == "" || weakest == reviewFloorBar) &&
 		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
 		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
 			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')
+				AND a.models LIKE '%"cli":"gateway"%'`, roundFamilyPrefix(roundID))
 			s.cancelAuditRows(ctx, rows, rerr, "cancel council siblings after no_model_at_bar")
 		}
 	}

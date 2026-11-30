@@ -991,6 +991,22 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 					}
 				}
 				in.GatewayTargetFamily = a.targetFamily
+			} else if a.Purpose == AuditReview {
+				// If a primary round audit falls back from Cursor to untargeted
+				// gateway/audit, exclude families already launched as council
+				// siblings for this round so primary never duplicates a sibling (2459.8).
+				var reqKey string
+				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
+					if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
+						if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
+							for _, g := range gatewayExcludeForFamilies(sibFams) {
+								if !slices.Contains(exclude, g) && len(exclude) < 32 {
+									exclude = append(exclude, g)
+								}
+							}
+						}
+					}
+				}
 			}
 			in.GatewayExclude = exclude
 			in.GatewayNoFeedback = a.noOpenLLMsFeedback

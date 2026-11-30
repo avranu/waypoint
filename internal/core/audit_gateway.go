@@ -360,7 +360,7 @@ var gatewayFamilies = []struct {
 	{"gpt", []string{"gpt", "codex", "o1", "o3", "o4"}, []string{"*gpt*", "*codex*"}},
 	{"gemini", []string{"gemini"}, []string{"*gemini*"}},
 	{"grok", []string{"grok"}, []string{"*grok*"}},
-	{"mistral", []string{"mistral", "codestral", "devstral", "mixtral"}, []string{"*mistral*", "*codestral*", "*devstral*", "*mixtral*"}},
+	{"mistral", []string{"mistral", "codestral", "devstral", "mixtral", "magistral", "ministral", "pixtral"}, []string{"*mistral*", "*codestral*", "*devstral*", "*mixtral*", "*magistral*", "*ministral*", "*pixtral*"}},
 	{"deepseek", []string{"deepseek"}, []string{"*deepseek*"}},
 	{"muse", []string{"muse"}, []string{"*muse*"}},
 }
@@ -406,8 +406,20 @@ func gatewayExcludeForFamilies(families []string) []string {
 	return out
 }
 
+// gatewayExtraNonCouncilGlobs excludes common non-council model families at
+// OpenLLMs when steering a targeted family audit so tokens aren't spent on an
+// unrequested family that gatewayView would then reject (WP-2067, 2459.3).
+// Combined with 6 excluded gatewayFamilies entries this stays within the
+// gateway's 32-glob limit.
+var gatewayExtraNonCouncilGlobs = []string{
+	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
+	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
+}
+
 // gatewayExcludeExceptFamily returns exclude globs for every known model family
-// EXCEPT keepFamily, steering a gateway/audit task to keepFamily (WP-2067).
+// EXCEPT keepFamily plus common non-council families, steering a gateway/audit
+// task to keepFamily (WP-2067, 2459.3).
 func gatewayExcludeExceptFamily(keepFamily string) []string {
 	keep := strings.ToLower(strings.TrimSpace(keepFamily))
 	var others []string
@@ -416,7 +428,13 @@ func gatewayExcludeExceptFamily(keepFamily string) []string {
 			others = append(others, f.name)
 		}
 	}
-	return gatewayExcludeForFamilies(others)
+	out := gatewayExcludeForFamilies(others)
+	for _, g := range gatewayExtraNonCouncilGlobs {
+		if !slices.Contains(out, g) && len(out) < 32 {
+			out = append(out, g)
+		}
+	}
+	return out
 }
 
 // gatewayRefusalKey isolates gateway refusal cooldowns per (model, targetFamily)
@@ -430,12 +448,15 @@ func gatewayRefusalKey(model, targetFamily string) string {
 	return model + ":family:" + fam
 }
 
-// gatewayInFlightCount counts queued and running gateway audit runner jobs so
-// multi-model council launches respect MaxConcurrentGateway under
-// GatewayTasksInFlight without bursting before tasks upload (WP-2067).
-func (s *Service) gatewayInFlightCount(ctx context.Context) int {
+// gatewayInFlightCount counts all globally running gateway audit jobs (which
+// hold GatewayTasksInFlight slots) plus queued gateway audit jobs owned by
+// ownerID so another user's offline-runner queue never starves this user's
+// council while this user's own queued launches stay capped (WP-2067, 2459.11).
+func (s *Service) gatewayInFlightCount(ctx context.Context, ownerID int64) int {
 	var n int
-	_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs WHERE state IN ('queued', 'running') AND kind = ? AND cli = ?`, JobAudit, GatewayCLI).Scan(&n)
+	_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
+		WHERE kind = ? AND cli = ? AND (state = 'running' OR (state = 'queued' AND owner_id = ?))`,
+		JobAudit, GatewayCLI, ownerID).Scan(&n)
 	return n
 }
 
