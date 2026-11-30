@@ -44,12 +44,30 @@ type fcfsGet struct {
 	err error
 }
 
-func fcfsAcquire(ctx context.Context, name string, order []int) chan fcfsGet {
+// fcfsAcquire asks for a slot in the background. The test's end stops a run
+// still queued and waits for it: ending the earlier waiters would otherwise
+// give it a slot, written into the directory while that is removed.
+func fcfsAcquire(t *testing.T, ctx context.Context, name string, order []int) chan fcfsGet {
+	t.Helper()
+	ctx, cancel := context.WithCancel(ctx)
 	ch := make(chan fcfsGet, 1)
+	done := make(chan struct{})
 	go func() {
+		defer close(done)
 		h, err := acquireSlotIn(ctx, name, order, nil, nil)
 		ch <- fcfsGet{h, err}
 	}()
+	t.Cleanup(func() {
+		cancel()
+		<-done
+		select {
+		case r := <-ch: // got a slot nothing waited for
+			if r.h != nil {
+				r.h.release()
+			}
+		default:
+		}
+	})
 	return ch
 }
 
@@ -107,7 +125,7 @@ func fcfsDir(t *testing.T) string {
 func TestSlotFCFSLaterArrivalLeavesAFreeSlotToAnEarlierWaiter(t *testing.T) {
 	dir := fcfsDir(t)
 	gone := fcfsWaiter(t, dir, "tests", 4194001, time.Now().Add(-time.Second).UnixNano(), []int{0, 1})
-	ch := fcfsAcquire(context.Background(), "tests", []int{1, 0})
+	ch := fcfsAcquire(t, context.Background(), "tests", []int{1, 0})
 	fcfsNotYet(t, ch, "a later arrival")
 	if h := sqHeld(t, "tests", 2); len(h) != 0 {
 		t.Errorf("slots %v taken while the earlier waiter had not", h)
@@ -121,13 +139,13 @@ func TestSlotFCFSLaterArrivalLeavesAFreeSlotToAnEarlierWaiter(t *testing.T) {
 func TestSlotFCFSLongWaiterAtTheHeadLeavesTheUpperSlotsToShortRuns(t *testing.T) {
 	dir := fcfsDir(t)
 	fcfsWaiter(t, dir, "tests", 4194001, time.Now().Add(-time.Second).UnixNano(), slotOrder(slotClassLong, 4))
-	short := fcfsAcquire(context.Background(), "tests", slotOrder(slotClassShort, 4))
+	short := fcfsAcquire(t, context.Background(), "tests", slotOrder(slotClassShort, 4))
 	h := fcfsGot(t, short, 3*time.Second)
 	if h.idx != 3 {
 		t.Errorf("short run took slot %d, want 3", h.idx)
 	}
 	h.release()
-	long := fcfsAcquire(context.Background(), "tests", slotOrder(slotClassLong, 4))
+	long := fcfsAcquire(t, context.Background(), "tests", slotOrder(slotClassLong, 4))
 	fcfsNotYet(t, long, "a later long run")
 }
 
@@ -138,7 +156,7 @@ func TestSlotFCFSShortRunsPassALongWaiterWhenTheLowerSlotsAreHeld(t *testing.T) 
 	fcfsLock(t, dir, "tests", 1)
 	fcfsWaiter(t, dir, "tests", 4194001, time.Now().Add(-time.Second).UnixNano(), slotOrder(slotClassLong, 4))
 	start := time.Now()
-	h := fcfsGot(t, fcfsAcquire(context.Background(), "tests", slotOrder(slotClassShort, 4)), 3*time.Second)
+	h := fcfsGot(t, fcfsAcquire(t, context.Background(), "tests", slotOrder(slotClassShort, 4)), 3*time.Second)
 	if h.idx != 3 || time.Since(start) > 2*time.Second {
 		t.Errorf("slot %d after %v", h.idx, time.Since(start))
 	}
@@ -148,7 +166,7 @@ func TestSlotFCFSShortRunsPassALongWaiterWhenTheLowerSlotsAreHeld(t *testing.T) 
 func TestSlotFCFSEarlierArrivalIsNotHeldByALaterWaiter(t *testing.T) {
 	dir := fcfsDir(t)
 	fcfsWaiter(t, dir, "tests", 4194001, time.Now().Add(time.Minute).UnixNano(), []int{0, 1})
-	fcfsGot(t, fcfsAcquire(context.Background(), "tests", []int{1, 0}), 3*time.Second).release()
+	fcfsGot(t, fcfsAcquire(t, context.Background(), "tests", []int{1, 0}), 3*time.Second).release()
 }
 
 // A run that was held behind its worktree's long run came before that wait:
@@ -157,7 +175,7 @@ func TestSlotFCFSArrivalComesFromTheContext(t *testing.T) {
 	dir := fcfsDir(t)
 	fcfsWaiter(t, dir, "tests", 4194001, time.Now().Add(-time.Second).UnixNano(), []int{0})
 	ctx := context.WithValue(context.Background(), slotArrivalKeyT{}, time.Now().Add(-time.Minute))
-	fcfsGot(t, fcfsAcquire(ctx, "tests", []int{0}), 3*time.Second).release()
+	fcfsGot(t, fcfsAcquire(t, ctx, "tests", []int{0}), 3*time.Second).release()
 }
 
 func TestSlotFCFSDeadWaiterBlocksNobody(t *testing.T) {
@@ -168,7 +186,7 @@ func TestSlotFCFSDeadWaiterBlocksNobody(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	fcfsGot(t, fcfsAcquire(context.Background(), "tests", []int{0, 1}), 3*time.Second).release()
+	fcfsGot(t, fcfsAcquire(t, context.Background(), "tests", []int{0, 1}), 3*time.Second).release()
 	if time.Since(start) > 2*time.Second {
 		t.Errorf("waited %v behind a dead waiter", time.Since(start))
 	}
