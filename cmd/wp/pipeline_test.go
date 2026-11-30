@@ -273,3 +273,21 @@ func TestHelperPanelHonorsModelOverrideAndRejectsFlagInjection(t *testing.T) {
 		t.Fatalf("unexpected model execution routing: %v", seenModels)
 	}
 }
+
+// Without execModel only the default model can run, so a check that names
+// another model runs the default and its run record says so (2382.38).
+func TestHelperPanelRecordsTheModelThatRan(t *testing.T) {
+	checks := []panelCheck{{Name: "design", Ask: "check design", Model: "sonnet"}}
+	env := &helperEnv{
+		h: &auditHelpers{Model: "haiku", Panel: checks},
+		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"leads":[]}`), 0.001, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if len(pj.runs) != 1 || pj.runs[0].Model != "haiku" {
+		t.Fatalf("expected the default model haiku recorded, got %+v", pj.runs)
+	}
+}

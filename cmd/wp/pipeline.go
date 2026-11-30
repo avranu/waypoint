@@ -96,6 +96,16 @@ func (c *cli) emitIndentedJSON(v any) error {
 	return enc.Encode(v)
 }
 
+// pipelinePath is the API path of a project's pipeline, at repository
+// scope when repo is set.
+func pipelinePath(proj, repo string) string {
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if repo != "" {
+		path += "?repo=" + url.QueryEscape(repo)
+	}
+	return path
+}
+
 func cmdPipelineDefaults(c *cli, args []string) error {
 	fs := c.flags()
 	expanded := fs.String("expanded", "", "set the account-wide expanded checks opt-in to `BOOL` (true or false)")
@@ -149,10 +159,7 @@ func cmdPipelineShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -190,10 +197,7 @@ func cmdPipelineExport(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -328,10 +332,7 @@ func cmdPipelineImport(c *cli, args []string) error {
 		v := *version
 		in.ExpectedVersion = &v
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	if from != nil {
 		var target core.ResolvedPipeline
 		if err := c.do("GET", path, nil, &target); err != nil {
@@ -368,10 +369,7 @@ func cmdPipelineReset(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("DELETE", path, nil, &res); err != nil {
 		return err
