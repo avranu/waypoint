@@ -28,7 +28,7 @@ func llmSchemas(t *testing.T) map[string]map[string]any {
 		"pr_body": prBodySchema, "task_goal": taskGoalSchema, "page_story": storySchema,
 		"goal_drift": driftSchema, "goal_drift_week": driftWeekSchema,
 		"goal_meaning": meaningSchema, "goal_meaning_construct": meaningConstructSchema,
-		"held_edit": weakeningSchema, "automation_judge": judgeStepSchema,
+		"held_edit": weakeningSchema, "automation_judge": judgeStepSchema, "automation_judge_structured": judgeStructuredSchema,
 	}
 }
 

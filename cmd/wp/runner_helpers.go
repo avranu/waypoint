@@ -109,14 +109,17 @@ const (
 // the model answers (core's helpersMaxExtra: the rest of the panel, the
 // check of findings and the combine).
 const (
-	helperParallel     = 5
-	helperPanelEach    = 7 * time.Minute
-	helperPanelBudget  = 870 * time.Second
-	helperReadEach     = 4 * time.Minute
-	helperReadBudget   = 15 * time.Minute
-	helperVerifyEach   = 3 * time.Minute
-	helperVerifyBudget = 570 * time.Second
-	helperCombineEach  = 3 * time.Minute
+	helperParallel         = 5
+	helperParallelExpanded = 8
+	helperPanelEach        = 7 * time.Minute
+	helperJudgeEach        = 5 * time.Minute
+	helperPanelBudget      = 870 * time.Second
+	helperPanelBudgetMax   = 1500 * time.Second
+	helperReadEach         = 4 * time.Minute
+	helperReadBudget       = 15 * time.Minute
+	helperVerifyEach       = 3 * time.Minute
+	helperVerifyBudget     = 570 * time.Second
+	helperCombineEach      = 3 * time.Minute
 	// helperCombineBudget is core's helperCombineSecs.
 	helperCombineBudget = 180 * time.Second
 	// helperVerifyMax is the guard on a round's findings (core's
@@ -324,9 +327,9 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		log, history = e.changeHistory(ctx, r)
 		base = e.panelPrompt(change, log, history)
 	}
-	stage, cancel := context.WithTimeout(ctx, budget(ctx, helperPanelBudget, e.after()))
+	stage, cancel := context.WithTimeout(ctx, budget(ctx, panelStageBudget(checks), e.after()))
 	runs := make([]helperRun, len(checks))
-	e.fan(len(checks), func(i int) {
+	e.fanN(len(checks), panelConcurrency(checks), func(i int) {
 		c := checks[i]
 		start := time.Now()
 		model := e.h.Model
@@ -461,7 +464,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 	type ref struct{ run, lead int }
 	var refs []ref
 	for i := range runs {
-		if runs[i].State != "done" {
+		if runs[i].State != "done" && runs[i].State != "partial" {
 			continue
 		}
 		for n := range runs[i].Leads {
@@ -522,7 +525,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 	timedOut := ctx.Err() == nil
 	for i := range runs {
 		r := &runs[i]
-		if r.State != "done" {
+		if r.State != "done" && r.State != "partial" {
 			continue
 		}
 		var kept []panelLead
@@ -649,7 +652,15 @@ func noteIf(s string) string {
 
 // fan runs n calls of fn, helperParallel at a time.
 func (e *helperEnv) fan(n int, fn func(i int)) {
-	sem := make(chan struct{}, helperParallel)
+	e.fanN(n, helperParallel, fn)
+}
+
+// fanN runs n calls of fn with at most width concurrent goroutines.
+func (e *helperEnv) fanN(n, width int, fn func(i int)) {
+	if width <= 0 {
+		width = helperParallel
+	}
+	sem := make(chan struct{}, width)
 	var wg sync.WaitGroup
 	for i := range n {
 		wg.Add(1)
@@ -660,6 +671,37 @@ func (e *helperEnv) fan(n int, fn func(i int)) {
 		}()
 	}
 	wg.Wait()
+}
+
+// panelStageBudget scales the panel stage timeout when expanded checks (>9) or
+// two-stage/propose-judge checks are present, keeping the 870s baseline for
+// standard 9-check Haiku panels (WP-2068).
+func panelStageBudget(checks []panelCheck) time.Duration {
+	judgeChecks := 0
+	for _, c := range checks {
+		if strings.TrimSpace(c.JudgePrompt) != "" {
+			judgeChecks++
+		}
+	}
+	if len(checks) <= 9 && judgeChecks == 0 {
+		return helperPanelBudget
+	}
+	extra := time.Duration(max(len(checks)-9, 0))*60*time.Second + time.Duration(judgeChecks)*90*time.Second
+	return min(helperPanelBudget+extra, helperPanelBudgetMax)
+}
+
+// panelConcurrency returns helperParallelExpanded when expanded or judged
+// checks are present so 20-check panels finish in ~3 waves instead of 4.
+func panelConcurrency(checks []panelCheck) int {
+	if len(checks) > 9 {
+		return helperParallelExpanded
+	}
+	for _, c := range checks {
+		if strings.TrimSpace(c.JudgePrompt) != "" {
+			return helperParallelExpanded
+		}
+	}
+	return helperParallel
 }
 
 // changeHistory is the change's own commits (their messages: what the
@@ -1695,9 +1737,9 @@ func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates 
 
 	var raw json.RawMessage
 	if judgeModel != e.h.Model && e.execModel != nil {
-		raw, cost, err = e.execModel(ctx, judgeModel, b.String(), judgeSchema, helperPanelEach)
+		raw, cost, err = e.execModel(ctx, judgeModel, b.String(), judgeSchema, helperJudgeEach)
 	} else {
-		raw, cost, err = e.exec(ctx, b.String(), judgeSchema, helperPanelEach)
+		raw, cost, err = e.exec(ctx, b.String(), judgeSchema, helperJudgeEach)
 	}
 	if err != nil {
 		return nil, nil, 0, judgeModel, cost, err

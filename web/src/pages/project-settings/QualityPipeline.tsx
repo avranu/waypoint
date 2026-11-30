@@ -579,7 +579,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                       }
                                       return ov
                                     }
-                                    editsInFlight.current?.push(patch)
+                                    if (editsInFlight.current?.scope === repo) {
+                                      editsInFlight.current.edits.push(patch)
+                                    }
                                     setDraft((prev) =>
                                       prev && prev.scopeRepo === repo
                                         ? {
@@ -989,9 +991,21 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       </thead>
                       <tbody className="divide-y divide-line">
                         {effQ.data.by_check.map((c) => (
-                          <tr key={`${c.check_name}-${c.model}`}>
-                            <td className="py-2 pr-3 font-medium text-fg">{c.check_name}</td>
-                            <td className="py-2 pr-3 text-muted">{c.model || 'default'}</td>
+                          <tr
+                            key={`${c.check_name}-${c.phase}-${c.category}-${c.model}-${c.judge_model ?? ''}-${c.diff_type ?? ''}`}
+                          >
+                            <td className="py-2 pr-3 font-medium text-fg">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{c.check_name}</span>
+                                {c.category === 'deterministic' && <Badge>Deterministic</Badge>}
+                                {c.diff_type && <Badge>{c.diff_type}</Badge>}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3 text-muted">
+                              {c.model ||
+                                (c.category === 'deterministic' ? 'zero-token' : 'default')}
+                              {c.judge_model ? ` → ${c.judge_model}` : ''}
+                            </td>
                             <td className="py-2 pr-3">{c.runs}</td>
                             <td className="py-2 pr-3">
                               {c.findings > 0 ? `${Math.round(c.confirmation_rate * 100)}%` : '—'}

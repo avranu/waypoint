@@ -37,7 +37,7 @@ type DeterministicInput struct {
 	Diff           string
 	Numstat        string
 	Paths          []string
-	Domains        []string // pre-computed diff-content domains when Diff is unavailable (e.g. held PR open)
+	Domains        []string // Optional precomputed diff-content domains (when Diff is omitted on held replay)
 	Clipped        bool
 	HasLinkedIssue bool
 	IssueKey       string
@@ -219,14 +219,6 @@ func looksLikePlaceholder(s string) bool {
 	return false
 }
 
-func redactMatch(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= 16 {
-		return "[REDACTED]"
-	}
-	return s[:3] + "…" + s[len(s)-2:]
-}
-
 // addedDiffLine is one added line in a unified diff with its file path and new-file line number.
 type addedDiffLine struct {
 	path string
@@ -390,7 +382,7 @@ func ScanSecrets(diff string) []DeterministicFinding {
 					Path:    al.path,
 					Line:    al.line,
 					Rule:    ruleName,
-					Message: fmt.Sprintf("Potential %s detected at %s:%d (%s)", ruleName, al.path, al.line, redactMatch(candidate)),
+					Message: fmt.Sprintf("Potential %s detected at %s:%d ([REDACTED])", ruleName, al.path, al.line),
 				})
 				break // one finding per added line is enough
 			}
@@ -552,20 +544,20 @@ func EvalDeterministic(cfg Config, in DeterministicInput) DeterministicReport {
 	}
 	prof := ClassifyDiff(in.Paths, in.Diff, in.Numstat, uiGlobs)
 	if len(in.Domains) > 0 {
-		have := make(map[string]bool, len(prof.Domains)+len(in.Domains))
+		seen := make(map[string]bool, len(prof.Domains)+len(in.Domains))
 		for _, d := range prof.Domains {
-			have[d] = true
+			seen[d] = true
 		}
 		for _, d := range in.Domains {
-			have[d] = true
+			seen[d] = true
 		}
-		merged := make([]string, 0, len(have))
+		ordered := make([]string, 0, len(seen))
 		for _, d := range AllDomains {
-			if have[d] {
-				merged = append(merged, d)
+			if seen[d] {
+				ordered = append(ordered, d)
 			}
 		}
-		prof.Domains = merged
+		prof.Domains = ordered
 	}
 	rep := DeterministicReport{Profile: prof}
 

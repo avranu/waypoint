@@ -156,6 +156,8 @@ export interface PipelineCheckEfficacyStat {
   phase: string
   category: string
   model: string
+  judge_model?: string
+  diff_type?: string
   runs: number
   passed: number
   warned: number
