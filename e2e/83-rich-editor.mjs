@@ -803,6 +803,64 @@ for (const [width, scheme] of looks([
   ok(!overflow, `${tag} no horizontal scroll`);
   await ctx.close();
 
+  // The editor's chunk refused: opening the description tries it, fails and
+  // toasts, so a click on Edit formatted a moment later gets no toast of its
+  // own. It is answered beside the button, and the text stays in markdown.
+  // Service workers are blocked: the app's would serve the chunk unrouted.
+  {
+    const nctx = await browser.newContext({
+      viewport: { width, height: 900 },
+      colorScheme: scheme,
+      serviceWorkers: "block",
+    });
+    await nctx.route(/\/assets\/module-[^/]*\.js(\?|$)/, (route) => route.abort());
+    const npage = await login(nctx);
+    npage.on("pageerror", (e) => navigationAbort(e.message) || fail(`${tag} pageerror: ${e.message}`));
+    const nl = await (
+      await npage.request.post(base + "/api/v1/issues", {
+        headers: H,
+        data: { project: "RICH", title: `Editor not loaded ${tag}`, description: "pic" },
+      })
+    ).json();
+    await npage.goto(`${base}/issue/${nl.key}`);
+    await npage.getByText("pic", { exact: true }).click();
+    const nmd = npage.locator("textarea[aria-label=Description]");
+    await nmd.waitFor();
+    await formattedSwitch(nmd).click();
+    ok(
+      await npage
+        .getByRole("status")
+        .filter({ hasText: "didn't load. Try again" })
+        .waitFor({ timeout: 5000 })
+        .then(() => true, () => false),
+      `${tag} Edit formatted says so when the editor won't load`,
+    );
+    const nrich = await npage.locator('[contenteditable="true"][aria-label="Description"]').count();
+    ok(
+      (await nmd.count()) === 1 && nrich === 0 && (await nmd.inputValue()) === "pic",
+      `${tag} ...and the text stays in markdown (${await nmd.count()} markdown, ${nrich} formatted)`,
+    );
+    // The same in a form field: the new-comment box (MarkdownField).
+    const cbox = npage.locator("textarea[aria-label=Comment]");
+    await cbox.waitFor();
+    const cfield = cbox.locator("xpath=ancestor::div[2]");
+    await cfield.getByRole("button", { name: "Edit formatted" }).click();
+    ok(
+      await cfield
+        .getByRole("status")
+        .filter({ hasText: "didn't load. Try again" })
+        .waitFor({ timeout: 5000 })
+        .then(() => true, () => false),
+      `${tag} the comment box's Edit formatted says so too`,
+    );
+    ok(
+      (await cbox.count()) === 1 &&
+        (await npage.locator('[contenteditable="true"][aria-label=Comment]').count()) === 0,
+      `${tag} ...and the comment box stays in markdown`,
+    );
+    await nctx.close();
+  }
+
   // Where storage refuses writes (private mode) the markdown choice still
   // holds for the next edit (WP-1781).
   const pctx = await browser.newContext({ viewport: { width, height: 900 }, colorScheme: scheme });

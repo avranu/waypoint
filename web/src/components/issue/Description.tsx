@@ -9,11 +9,17 @@ import type { TextRef } from '@/lib/types'
 import { MarkdownInput } from './MarkdownInput'
 import { DESCRIPTION_BOX } from '@/components/editor/styles'
 import { readMode, writeMode } from '@/components/editor/mode'
-import { loadedEditor, preloadEditor, tryLoadEditor } from '@/components/editor/lazy'
+import {
+  EDITOR_NOT_LOADED,
+  loadedEditor,
+  preloadEditor,
+  tryLoadEditor,
+} from '@/components/editor/lazy'
 import { clearDraft, readDraft, tracked, useUnsaved, writeDraft } from '@/lib/drafts'
 
 // How long typing pauses before an autosave goes out.
 const AUTOSAVE_MS = 1800
+const CANT_KEEP = "Opened as markdown: this text has formatting the editor can't keep."
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
 
@@ -212,16 +218,16 @@ export function MarkdownEditor({
   const opening = useMemo(
     () => {
       if (!rich || !editing) return null
-      if (readMode() === 'md') return { mode: 'md' as const, note: false }
-      if (!mod) return failed ? { mode: 'md' as const, note: false } : null
+      if (readMode() === 'md') return { mode: 'md' as const, note: null }
+      if (!mod) return failed ? { mode: 'md' as const, note: null } : null
       return mod.survivesRichEdit(draft)
-        ? { mode: 'rich' as const, note: false }
-        : { mode: 'md' as const, note: true }
+        ? { mode: 'rich' as const, note: null }
+        : { mode: 'md' as const, note: CANT_KEEP }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- decided once per edit
     [rich, editing, mod, failed],
   )
-  const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: boolean } | null>(null)
+  const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: string | null } | null>(null)
   useEffect(() => {
     if (!editing) (setPicked(null), setFailed(false))
   }, [editing])
@@ -231,17 +237,19 @@ export function MarkdownEditor({
   const toRich = async () => {
     setClicked(undefined)
     const m = mod ?? (await tryLoadEditor())
-    if (!m) return
+    // The click is answered beside the button, whether or not a toast said
+    // so a moment ago (tryLoadEditor shows one per few seconds).
+    if (!m) return setPicked({ mode: 'md', note: EDITOR_NOT_LOADED })
     setMod(m)
     if (m.survivesRichEdit(latest.current.draft)) {
       writeMode('rich')
-      setPicked({ mode: 'rich', note: false })
-    } else setPicked({ mode: 'md', note: true })
+      setPicked({ mode: 'rich', note: null })
+    } else setPicked({ mode: 'md', note: CANT_KEEP })
   }
   const toMarkdown = () => {
     setClicked(undefined)
     writeMode('md')
-    setPicked({ mode: 'md', note: false })
+    setPicked({ mode: 'md', note: null })
   }
 
   const editorKeyDown = (e: React.KeyboardEvent) => {
@@ -327,8 +335,8 @@ export function MarkdownEditor({
         {rich && editor?.mode === 'md' && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {editor.note && (
-              <span className="text-subtle">
-                Opened as markdown: this text has formatting the editor can't keep.
+              <span role="status" className="text-subtle">
+                {editor.note}
               </span>
             )}
             <button

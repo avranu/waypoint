@@ -20,6 +20,10 @@ export function loadEditor(): Promise<EditorModule> {
 
 const EDITOR_FAILED = "The formatted editor didn't load; editing as markdown"
 
+/** Said beside Edit formatted when a click on it finds the editor won't load. */
+export const EDITOR_NOT_LOADED =
+  "The formatted editor didn't load. Try again, or keep editing as markdown."
+
 /** loadEditor, but a failure is a toast and null: the caller edits as markdown. */
 let toldAt = 0
 export async function tryLoadEditor(): Promise<EditorModule | null> {

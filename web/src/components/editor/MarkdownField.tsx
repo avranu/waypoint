@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react'
 import clsx from 'clsx'
 import { fieldBoxLook } from '@/components/ui/input'
 import { MarkdownInput } from '../issue/MarkdownInput'
-import { loadedEditor, preloadEditor, tryLoadEditor } from './lazy'
+import { EDITOR_NOT_LOADED, loadedEditor, preloadEditor, tryLoadEditor } from './lazy'
 import { readMode, writeMode } from './mode'
 
 type Props = {
@@ -112,7 +112,9 @@ export function MarkdownField({
 
   const toRich = async () => {
     const m = mod ?? (await tryLoadEditor())
-    if (!m) return
+    // The click is answered beside the button, whether or not a toast said
+    // so a moment ago (tryLoadEditor shows one per few seconds).
+    if (!m) return setPicked({ mode: 'md', note: EDITOR_NOT_LOADED })
     setMod(m)
     if (holds(m, latest.current)) {
       writeMode('rich')
@@ -185,7 +187,11 @@ export function MarkdownField({
         className="font-[450]"
       />
       <div className="mt-1 flex flex-wrap items-center gap-2 text-xs">
-        {shown.note && <span className="text-subtle">{shown.note}</span>}
+        {shown.note && (
+          <span role="status" className="text-subtle">
+            {shown.note}
+          </span>
+        )}
         <button
           type="button"
           onClick={() => void toRich()}
