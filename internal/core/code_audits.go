@@ -1219,7 +1219,8 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			break
 		}
 	}
-	gatewayFault := m.CLI == GatewayCLI && (anyString(j.Result["gateway_error"]) != "" || j.State == "expired")
+	gwErr := anyString(j.Result["gateway_error"])
+	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && gwErr != gatewayNoModelAtBar) || j.State == "expired")
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
 		if gatewayFault && s.tryLocalAuditFallback(ctx, a) {
