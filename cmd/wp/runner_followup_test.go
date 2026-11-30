@@ -278,3 +278,19 @@ func TestFollowUpCommitSubjectsStayData(t *testing.T) {
 		t.Errorf("block holds a tag or a merge: %q", block)
 	}
 }
+
+// The prompt says the earlier audited commit never reached the base only
+// while the base doesn't have it (2384.55).
+func TestFollowUpEarlierCommitOnTheBase(t *testing.T) {
+	r := newFollowUpRepo(t)
+	a := r.commit("f1.txt", "one\n")
+	r.onMain(func() { r.git("merge", "-q", "--ff-only", "feature") })
+	r.commit("f2.txt", "two\n")
+	section, why := r.followUp(a)
+	if why != "" {
+		t.Fatalf("fell back: %s", why)
+	}
+	if strings.Contains(section, "UNMERGED") || !strings.Contains(section, "+two") {
+		t.Errorf("section:\n%s", section)
+	}
+}

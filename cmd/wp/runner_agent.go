@@ -1475,7 +1475,11 @@ func (p *runnerProc) followUp(ctx context.Context, run *jobRun, work, bare strin
 		b.WriteString(", leaving out " + strings.Join(in.DiffExclude, ", "))
 	}
 	b.WriteString(". The whole repository is in the checkout: read and search any of it.\n\n")
-	fmt.Fprintf(&b, "IMPORTANT: %s was an earlier UNMERGED commit on this pull request — it has never merged to the base branch or deployed to production. Do NOT treat files, migrations, schemas, or APIs renamed or changed between %s and %s as already-deployed state; judge backward compatibility and migration safety against the base branch (%s/change.diff), not against %s.\n\n", short(in.DiffOver), short(start), short(head), auditChangeDir, short(in.DiffOver))
+	// Left out when the base has taken in the earlier audited commit: that
+	// is deployed state (2384.55).
+	if _, err := p.git(ctx, bare, "merge-base", "--is-ancestor", in.DiffOver, from); err != nil {
+		fmt.Fprintf(&b, "IMPORTANT: %s was an earlier UNMERGED commit on this pull request — it has never merged to the base branch or deployed to production. Do NOT treat files, migrations, schemas, or APIs renamed or changed between %s and %s as already-deployed state; judge backward compatibility and migration safety against the base branch (%s/change.diff), not against %s.\n\n", short(in.DiffOver), short(start), short(head), auditChangeDir, short(in.DiffOver))
+	}
 	if logOut, err := p.git(ctx, bare, "log", "--format=- %h %s", "--no-merges", head, "^"+in.DiffOver, "^"+from); err == nil {
 		if subjects := strings.TrimSpace(logOut); subjects != "" {
 			if len(subjects) > 2000 {
