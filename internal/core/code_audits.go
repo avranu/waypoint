@@ -1017,6 +1017,9 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
+	if len(a.chain) > 0 && a.chain[len(a.chain)-1].CLI == GatewayCLI && s.tryLocalAuditFallback(ctx, a) {
+		return
+	}
 	last := a.Attempts[len(a.Attempts)-1].Error
 	if ran {
 		s.endAuditChain(ctx, a, last)
@@ -1209,9 +1212,19 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			rounds = true
 		}
 	}
-	toGateway := m.CLI != GatewayCLI && next < len(a.chain) && slices.ContainsFunc(a.chain[next:], func(x AgentModel) bool { return x.CLI == GatewayCLI })
+	otherCLIIdx := -1
+	for k := next; k < len(a.chain); k++ {
+		if a.chain[k].CLI != m.CLI {
+			otherCLIIdx = k
+			break
+		}
+	}
+	gatewayFault := m.CLI == GatewayCLI && (anyString(j.Result["gateway_error"]) != "" || j.State == "expired")
 	switch {
-	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && !toGateway:
+	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
+		if gatewayFault && s.tryLocalAuditFallback(ctx, a) {
+			return
+		}
 		s.endAuditFailed(ctx, a, att.Error)
 		return
 	case next < len(a.chain):
@@ -1221,7 +1234,42 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 		return
 	}
+	if gatewayFault && s.tryLocalAuditFallback(ctx, a) {
+		return
+	}
 	s.endAuditChain(ctx, a, att.Error)
+}
+
+// tryLocalAuditFallback appends claude/sonnet as a last-resort local fallback
+// when a default audit chain ended on a gateway failure, stall, or quota limit
+// and the owner has an online Claude runner, so Waypoint still runs an audit
+// instead of skipping it (WP-2101).
+func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit) bool {
+	if !s.isDefaultAuditModels(ctx, a.Models) || len(a.chain) >= auditMaxModels {
+		return false
+	}
+	hasGateway := false
+	for _, m := range a.chain {
+		if m.CLI == GatewayCLI {
+			hasGateway = true
+		}
+		if m.CLI == claudeSonnetAuditModel.CLI && m.Model == claudeSonnetAuditModel.Model {
+			return false
+		}
+	}
+	if !hasGateway {
+		return false
+	}
+	raw, _ := json.Marshal(AgentJob{CLI: claudeSonnetAuditModel.CLI, Model: claudeSonnetAuditModel.Model, ReadOnly: true, Permission: AgentRead})
+	if !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+		return false
+	}
+	slot := len(a.chain)
+	a.chain = append(a.chain, claudeSonnetAuditModel)
+	a.Models = append(a.Models, auditModelName(claudeSonnetAuditModel))
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to local runner", "audit", a.ID, "fallback", auditModelName(claudeSonnetAuditModel))
+	s.requeueAudit(ctx, a, slot, a.Retries, nil)
+	return true
 }
 
 // unreadableTries counts the audit's answers out of form at its current
@@ -1363,8 +1411,9 @@ func (s *Service) requeueAuditTx(ctx context.Context, t *tx, a *CodeAudit, slot,
 	if at != nil {
 		retryAt = at.UnixMilli()
 	}
-	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ? WHERE id = ? AND status IN (?, ?)`,
-		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, a.ID, AuditRunning, AuditQueued)
+	mb, _ := json.Marshal(a.chain)
+	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ?, models = ? WHERE id = ? AND status IN (?, ?)`,
+		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, string(mb), a.ID, AuditRunning, AuditQueued)
 	if err != nil {
 		return err
 	}

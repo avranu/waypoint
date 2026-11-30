@@ -51,8 +51,15 @@ const (
 	gatewayJSONMax   = 180 << 10
 )
 
-// gatewayPollEvery is how often a job asks Waypoint how its task goes.
-var gatewayPollEvery = 10 * time.Second
+// gatewayPollEvery is how often a job asks Waypoint how its task goes;
+// gatewayQueueStallMax and gatewayRunStallMax bound how long a gateway audit
+// may sit queued without starting or running with zero token progress before
+// the runner cancels it and lets Waypoint fail over to a local model (WP-2101).
+var (
+	gatewayPollEvery     = 10 * time.Second
+	gatewayQueueStallMax = 20 * time.Minute
+	gatewayRunStallMax   = 30 * time.Minute
+)
 
 // gatewayTaskView is Waypoint's answer about the job's task.
 type gatewayTaskView struct {
@@ -174,6 +181,9 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 		fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
 
 		said, misses := view.Status, 0
+		statusSince := time.Now()
+		lastProgress := statusSince
+		lastTokens := view.InputTokens + view.OutputTokens
 		for view.Status == "queued" || view.Status == "running" || view.Status == "unknown" {
 			select {
 			case <-ctx.Done():
@@ -201,9 +211,26 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 				next.ID = view.ID
 			}
 			view = &next
-			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
-				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
+			now := time.Now()
+			if view.Status != said {
+				if view.Status == "queued" || view.Status == "running" {
+					fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
+				}
 				said = view.Status
+				statusSince = now
+				lastProgress = now
+				lastTokens = view.InputTokens + view.OutputTokens
+			} else if toks := view.InputTokens + view.OutputTokens; toks > lastTokens {
+				lastTokens = toks
+				lastProgress = now
+			}
+			if view.Status == "queued" && gatewayQueueStallMax > 0 && now.Sub(statusSince) >= gatewayQueueStallMax {
+				p.gatewayCancel(run)
+				return gave(view, "timeout", "The audit stayed queued at the gateway for %s without starting and was stopped.", now.Sub(statusSince).Round(time.Second))
+			}
+			if (view.Status == "running" || view.Status == "unknown") && gatewayRunStallMax > 0 && now.Sub(lastProgress) >= gatewayRunStallMax {
+				p.gatewayCancel(run)
+				return gave(view, "timeout", "The audit at the gateway made no token progress for %s and was stopped.", now.Sub(lastProgress).Round(time.Second))
 			}
 		}
 		switch {

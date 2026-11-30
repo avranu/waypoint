@@ -872,3 +872,56 @@ func TestLeftOutHeader(t *testing.T) {
 		t.Errorf("tight header:\n%s", tight)
 	}
 }
+
+// WP-2101: a gateway audit wedged in queued or running with zero token progress
+// is cancelled promptly so Waypoint can fail over to a local model instead of
+// waiting hours for the job timeout.
+func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
+	quickGatewayPolls(t)
+	prevQueue, prevRun := gatewayQueueStallMax, gatewayRunStallMax
+	t.Cleanup(func() { gatewayQueueStallMax, gatewayRunStallMax = prevQueue, prevRun })
+	gatewayQueueStallMax = 30 * time.Millisecond
+	gatewayRunStallMax = 30 * time.Millisecond
+
+	runCase := func(t *testing.T, relay *fakeRelay) (outcome, map[string]any, int) {
+		t.Helper()
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := newRun(5 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		p := newTestProc(t)
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		o := p.execGatewayAudit(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it."}, work, nil, map[string]any{"cli": gatewayCLI})
+		res, _ := o.Result.(map[string]any)
+		_, _, cancels := relay.counts()
+		return o, res, cancels
+	}
+
+	t.Run("stuck queued", func(t *testing.T) {
+		relay := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_q", Status: "queued"}},
+			polls:  []any{gatewayTaskView{ID: "task_q", Status: "queued"}},
+		}
+		o, res, cancels := runCase(t, relay)
+		if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
+			t.Fatalf("stuck queued: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		}
+	})
+
+	t.Run("stuck running with no token progress", func(t *testing.T) {
+		relay := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_r", Status: "running", InputTokens: 100}},
+			polls:  []any{gatewayTaskView{ID: "task_r", Status: "running", InputTokens: 100}},
+		}
+		o, res, cancels := runCase(t, relay)
+		if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "no token progress") || cancels != 1 {
+			t.Fatalf("stuck running: outcome=%+v res=%v cancels=%d", o, res, cancels)
+		}
+	})
+}

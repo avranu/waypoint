@@ -1796,4 +1796,65 @@ func TestAuditAttemptLeftOut(t *testing.T) {
 	}
 }
 
+// WP-2101: when a default audit's gateway/audit slot fails at the gateway
+// (timeout, server error, quota, body_too_large), Waypoint automatically fails
+// over to claude/sonnet on an online local runner instead of skipping the audit.
+// An explicit custom chain with claude/sonnet after gateway/audit also advances
+// on gateway errors.
+func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
+	t.Run("default chain gateway timeout falls back to claude/sonnet", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "cursor"}, {Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Cursor hits quota on high & medium.
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		// Gateway stalls/times out.
+		gwClaim := ae.takeOn(box)
+		if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
+			t.Fatalf("expected gateway job, got %+v", job)
+		}
+		ae.finish(gwClaim.ID, "failed", map[string]any{"gateway_error": "timeout"}, "The audit at the gateway made no token progress for 30m and was stopped.")
+		// Waypoint automatically appends and runs claude/sonnet locally.
+		localClaim := ae.takeOn(box)
+		if job := agentJobOf(t, localClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected local claude/sonnet fallback, got %+v", job)
+		}
+		ae.finish(localClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q attempts=%+v", got.Status, got.Model, got.Attempts)
+		}
+	})
+
+	t.Run("explicit chain gateway error advances to local claude/sonnet", func(t *testing.T) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "allbox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"gateway/audit", "claude/sonnet"}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 502 from gateway")
+		localClaim := ae.takeOn(box)
+		if job := agentJobOf(t, localClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected claude/sonnet after gateway error, got %+v", job)
+		}
+		ae.finish(localClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q", got.Status, got.Model)
+		}
+	})
+}
+
 func (zeroReader) Read(b []byte) (int, error) { clear(b); return len(b), nil }
