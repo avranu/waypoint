@@ -1,7 +1,9 @@
 package core
 
 import (
+	"database/sql"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -91,16 +93,18 @@ func TestFactsFilesChangedCountShellWrites(t *testing.T) {
 	}
 }
 
-// A path holding a newline is not stored as two files: the write names no
-// file it can store, so the count is a floor (audit 2324.2).
+// A path holding a newline is stored whole, not as two files, and not left
+// out: every file a write names is a file changed, whatever else it names
+// (audit 2324.2, c7805).
 func TestFactsShellFileWithANewline(t *testing.T) {
 	e := transcriptEnv(t)
 	jo := e.user("jo", false)
 	e.putFile(jo, "s1", "main", 0, fPrompt("a", 1, "human")+
 		fCwd(fAssistant("m1", 2, 10,
 			fTool("b1", "Bash", fm{"command": "printf x > \"/r/a\nb.go\""}),
-			fTool("b2", "Bash", fm{"command": "printf x > \"/r/c\nd.go\" && echo y > /r/e.go"})), "/r")+
-		fResultText("b1", 2, false, "")+fResultText("b2", 2, false, ""))
+			fTool("b2", "Bash", fm{"command": "printf x > \"/r/c\nd.go\" && echo y > /r/e.go"}),
+			fTool("b3", "Bash", fm{"command": "printf x > \"/r/a\nb.go\""})), "/r")+
+		fResultText("b1", 2, false, "")+fResultText("b2", 2, false, "")+fResultText("b3", 2, false, ""))
 	e.quiet()
 	if run := e.derive(); run.Derived != 1 || run.Failed != 0 {
 		t.Fatalf("derive: %+v", run)
@@ -109,7 +113,27 @@ func TestFactsShellFileWithANewline(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if c := f.Changes; c.ShellEdits != 2 || c.FilesChanged != 1 || c.ShellFilesUnnamed != 1 {
-		t.Errorf("shell edits %d, files changed %d, unnamed %d: want 2, 1 (/r/e.go), 1", c.ShellEdits, c.FilesChanged, c.ShellFilesUnnamed)
+	if c := f.Changes; c.ShellEdits != 3 || c.FilesChanged != 3 || c.ShellFilesUnnamed != 0 {
+		t.Errorf("shell edits %d, files changed %d, unnamed %d: want 3, 3 (a\\nb.go, c\\nd.go, e.go), 0", c.ShellEdits, c.FilesChanged, c.ShellFilesUnnamed)
+	}
+}
+
+// The column round-trips any path; a value that is not JSON (a row stored
+// before it held JSON) names no file, which makes the count a floor.
+func TestShellFilesColRoundTrip(t *testing.T) {
+	in := []string{"/r/a\nb.go", "/r/d/*", `/r/q"\.go`, "/r/é.go"}
+	v := shellFilesCol(in)
+	if v == nil {
+		t.Fatal("nil for files")
+	}
+	got, ok := shellFilesOf(sql.NullString{String: *v, Valid: true})
+	if !ok || !slices.Equal(got, in) {
+		t.Errorf("round trip %q: %q %v", in, got, ok)
+	}
+	if shellFilesCol(nil) != nil {
+		t.Error("no files is not NULL")
+	}
+	if got, ok := shellFilesOf(sql.NullString{String: "/r/a.go\n/r/b.go", Valid: true}); ok || len(got) != 0 {
+		t.Errorf("a newline-joined value read as %q %v", got, ok)
 	}
 }

@@ -685,7 +685,8 @@ func (s *Service) factsCount(ctx context.Context, scopes []factScope, hideComman
 				// The files it wrote are files changed; a write naming none
 				// (dir/*: git apply, go fmt) changed some the row cannot name.
 				named := false
-				for _, f := range strings.Split(shellFiles.String, "\n") {
+				files, _ := shellFilesOf(shellFiles) // unreadable: names none
+				for _, f := range files {
 					if f != "" && !strings.HasSuffix(f, "/*") {
 						changed[f], named = true, true
 					}

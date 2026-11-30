@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 5
+const ParserVersion = 6 // 6: shell_files is stored as JSON
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"

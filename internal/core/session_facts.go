@@ -491,20 +491,28 @@ func (s *Service) factsCountsOf(ctx context.Context, query, prefix string) (map[
 	return out, rows.Err()
 }
 
-// shellFilesCol is fact_tool_calls.shell_files: the files one per line, NULL
-// for none. A path holding a newline (a quoted word can) would read back as
-// two, so it is left out: a write naming only such files names none, and the
-// files changed are a floor (audit 2324.2).
+// shellFilesCol is fact_tool_calls.shell_files: the files as a JSON array,
+// NULL for none. JSON keeps every path whole, one holding a newline (a quoted
+// word can) included, so each file a write names is read back (audit 2324.2,
+// c7805).
 func shellFilesCol(files []string) *string {
-	kept := make([]string, 0, len(files))
-	for _, f := range files {
-		if !strings.Contains(f, "\n") {
-			kept = append(kept, f)
-		}
-	}
-	if len(kept) == 0 {
+	if len(files) == 0 {
 		return nil
 	}
-	v := strings.Join(kept, "\n")
+	b, err := json.Marshal(files)
+	if err != nil {
+		return nil
+	}
+	v := string(b)
 	return &v
+}
+
+// shellFilesOf reads fact_tool_calls.shell_files back: ok is false for a
+// value it cannot read (a row stored before the column held JSON), whose
+// files are then not known.
+func shellFilesOf(v sql.NullString) (files []string, ok bool) {
+	if !v.Valid {
+		return nil, true
+	}
+	return files, json.Unmarshal([]byte(v.String), &files) == nil
 }
