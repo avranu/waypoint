@@ -202,7 +202,10 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 				return nil, err
 			}
 		}
-		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", !q.Peek)
+		// Do not re-evaluate/convert an already-held in-progress task into a
+		// structured workflow mid-work (2547.8); agentTaskOpts still loads any
+		// existing active structured stage when evaluateStrategy is false.
+		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", false)
 		if err != nil {
 			return nil, err
 		}
@@ -325,14 +328,17 @@ func (s *Service) AgentTake(ctx context.Context, actor *Actor, ref, agent string
 			return t, err
 		}
 	}
-	resumed := i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > s.nowMS()
+	sameAgent := i.ClaimedBy == id
+	resumed := sameAgent && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > s.nowMS()
 	if err := s.claimIssue(ctx, actor, i.ID, id, true); err != nil {
 		if errors.Is(err, errAlreadyClaimed) {
 			return nil, invalid("%s was just taken by another agent", i.Key)
 		}
 		return nil, err
 	}
-	t, err := s.agentTaskWith(ctx, actor, i.ID, true, "take")
+	// Do not re-evaluate/convert an already-in-progress task held (or just
+	// lease-lapsed) by the same agent into a structured workflow mid-work (2547.8).
+	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -1003,6 +1009,13 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 		}
 	} else if s.stages != nil {
 		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
+			if via != "" && actor != nil && actor.Session > 0 && !actor.ReadOnly && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+				sid := actor.Session
+				activeStage.SessionID = &sid
+				if _, uerr := s.stages.UpdateStage(ctx, SystemActor(), *activeStage, "bind_session", activeStage.State); uerr != nil {
+					s.log.WarnContext(ctx, "structured stage: bind resuming session", "issue_id", issueID, "session", sid, "err", uerr)
+				}
+			}
 			runs, lerr := s.stages.ListStages(ctx, issueID)
 			if lerr != nil {
 				s.log.WarnContext(ctx, "structured stage: list stages for task view", "issue_id", issueID, "err", lerr)

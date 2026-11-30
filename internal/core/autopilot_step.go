@@ -322,7 +322,8 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 		}
 	}
 	var issueID, runStart int64
-	if err := t.QueryRowContext(ctx, `SELECT issue_id, started_at FROM agent_runs WHERE id = ?`, run).Scan(&issueID, &runStart); err != nil {
+	var runAgent string
+	if err := t.QueryRowContext(ctx, `SELECT issue_id, started_at, agent FROM agent_runs WHERE id = ?`, run).Scan(&issueID, &runStart, &runAgent); err != nil {
 		return "", err
 	}
 	reviewOf := issueID
@@ -370,9 +371,9 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 	}
 	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON,
 	// the issue was not released (H8, 2465.16), and this session actually owns the
-	// active stage (2525.5), hold autopilot from moving the session to another task.
+	// active stage (2525.5, 2547.13), hold autopilot from moving the session to another task.
 	if s.stages != nil && issueID > 0 && !released {
-		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil && (activeStage.SessionID == nil || *activeStage.SessionID == x.ID) && !s.stageRequiresDifferentAgent(ctx, &Issue{ID: issueID}, *activeStage) {
+		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil && (activeStage.SessionID == nil || *activeStage.SessionID == x.ID) && !s.stageRequiresDifferentAgent(ctx, &Issue{ID: issueID, ClaimedBy: runAgent}, *activeStage) {
 			return fmt.Sprintf("Autopilot: %s is in structured stage %q (%s); holding session for stage progression.", key, activeStage.StageName, activeStage.State), nil
 		}
 	}
@@ -1815,16 +1816,45 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	var pinnedWorktree string
 	var freshStage *StructuredStageRun
 	// Only honor a fresh-session stage handoff when this autopilot step was
-	// explicitly scheduled for a stage handoff (never hijack normal release/stop steps — 2525.1).
-	if s.stages != nil && st.reason == WaitStageHandoff {
+	// explicitly scheduled for a stage handoff (never hijack normal release/stop
+	// steps — 2525.1). Identifying by (run_id IS NULL && review_id IS NULL && next_issue > 0)
+	// in addition to WaitStageHandoff ensures retries (WaitRunner, WaitRate, WaitAtOnce,
+	// WaitJob, usage pause, held screen) never lose stage affinity and never restart the
+	// session on an unrelated task (2547.2). Also honor agent pauses, project pauses,
+	// issue holds, blockers, and safety waits before restarting (2547.9).
+	isStageHandoff := st.reason == WaitStageHandoff || (st.nextIssue.Valid && st.nextIssue.Int64 > 0 && !st.runID.Valid && !st.reviewID.Valid)
+	if s.stages != nil && isStageHandoff {
 		if fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID); ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: check pending fresh stage", "session", x.ID, "err", ferr)
-		} else if fs != nil {
-			if iss, ierr := s.issueByID(ctx, s.db.R, fs.IssueID, false); ierr == nil && iss != nil && !iss.Closed() {
-				next = iss
-				pinnedWorktree = fs.Worktree
-				freshStage = fs
+		} else if fs != nil && (!st.nextIssue.Valid || st.nextIssue.Int64 == fs.IssueID) {
+			if p, perr := s.pauseFor(ctx, actor, actor.Agent); perr != nil {
+				return perr
+			} else if p != nil {
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, "paused: "+cmp(p.Note, "agents paused"), now+autopilotNothingRetry.Milliseconds())
 			}
+			if iss, ierr := s.issueByID(ctx, s.db.R, fs.IssueID, false); ierr == nil && iss != nil && !iss.Closed() {
+				switch {
+				case s.agentsPausedIn(ctx, iss.ProjectID):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, "agents are paused in this project", now+autopilotNothingRetry.Milliseconds())
+				case iss.Hold.on(s.now()):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, iss.Key+" is on hold", now+autopilotNothingRetry.Milliseconds())
+				case s.isBlocked(ctx, iss.ID):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, iss.Key+" is blocked", now+autopilotNothingRetry.Milliseconds())
+				default:
+					if d, held := s.safetyWait(ctx, s.db.R, iss); held || d != "" {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, cmp(d, "waiting on safety review"), now+autopilotNothingRetry.Milliseconds())
+					}
+					next = iss
+					pinnedWorktree = fs.Worktree
+					freshStage = fs
+				}
+			} else {
+				// Stage's issue was closed; end the handoff step instead of picking an unrelated task.
+				return s.stepUpdate(ctx, st.id, StepStopped, "done", "stage issue closed before fresh handoff", 0)
+			}
+		} else {
+			// Stage was aborted, released, or finished before handoff ran; end the handoff step cleanly.
+			return s.stepUpdate(ctx, st.id, StepStopped, "done", "stage handoff no longer pending", 0)
 		}
 	}
 	if next == nil {

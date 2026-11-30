@@ -157,12 +157,21 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if err := s.refuseDiagnoseShip(ctx, actor, append([]string{in.Issue, in.For}, in.Also...)); err != nil {
 		return nil, err
 	}
-	var shipIssueID int64
+	var shipIssueIDs []int64
+	seenShipIssue := map[int64]bool{}
+	var gateKeys []string
 	if taskKey := cmp(in.For, in.Issue); taskKey != "" {
+		gateKeys = append(gateKeys, taskKey)
+	}
+	gateKeys = append(gateKeys, in.Also...)
+	for _, taskKey := range gateKeys {
 		if iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false); ierr == nil && iss.ProjectID == p.ID {
-			shipIssueID = iss.ID
 			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
+			}
+			if !seenShipIssue[iss.ID] {
+				seenShipIssue[iss.ID] = true
+				shipIssueIDs = append(shipIssueIDs, iss.ID)
 			}
 		}
 	}
@@ -392,8 +401,8 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
-	if shipIssueID > 0 {
-		s.recordShippedOutcome(ctx, shipIssueID)
+	for _, id := range shipIssueIDs {
+		s.recordShippedOutcome(ctx, id)
 	}
 	return res, nil
 }

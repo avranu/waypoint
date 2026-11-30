@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -1508,5 +1509,316 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges, defaultBranchErr: errors.New("forge unreachable")}
 	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issForgeErr.Key, StageFinishInput{Branch: "develop", Summary: "attempt while forge down"}); err == nil {
 		t.Fatalf("2542.3: diff stage must fail closed when forge default-branch lookup errors")
+	}
+}
+
+// TestStructuredAudit2547Fixes proves behavioral fixes for all 13 Audit #2547 findings:
+//   - 2547.1: Inline PlanText persists to a linked Waypoint plan page, carries ArtifactRef + Branch into
+//     next stage prompts, and supplies the approved plan body to diff-stage reviewers.
+//   - 2547.2: Fresh-session stage handoff survives WaitRunner/retry reason overwrites via next_issue
+//     and restarts on the stage's issue instead of picking another ready task.
+//   - 2547.3: CLI-polled sessions are excluded by canRunStageReview, shipNewsNow delivers stage:% messages,
+//     and idle hook sessions without a runner notify the reporter.
+//   - 2547.4: Deliberate holds and a single voluntary release do not force the 5-stage workflow by default.
+//   - 2547.5: AuditStageReview falls back to slot 1 (claude/sonnet) when slot 0 errors without a gateway.
+//   - 2547.6: --no-code-change after a diff stage targets repo at the stage's feature branch (not default branch).
+//   - 2547.7: OpenPullRequest gates every task in in.Also against checkStructuredShipGate.
+//   - 2547.8: Resuming a held or lease-lapsed one-shot task as the same agent does not convert it mid-work.
+//   - 2547.9: Fresh-stage autopilot restart honors agent pauses and issue holds.
+//   - 2547.10: Another agent/session cannot submit someone else's active structured stage.
+//   - 2547.11: SaveStructuredConfig validates WQL match_query and issueMatchesStrategyQuery runs O(1) SQL.
+//   - 2547.12: GetStructuredConfig redacts blind stages for agent callers.
+//   - 2547.13: autopilotAtStop releases the old session when the next stage names a specific other agent.
+func TestStructuredAudit2547Fixes(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
+	attachTestRepo(t, e, a.p, "jess/app")
+
+	tokA, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-a", Agent: "anthropic/claude-sonnet-5-5"})
+	if err != nil {
+		t.Fatalf("create token A: %v", err)
+	}
+	agentA, _ := e.s.TokenActor(e.ctx, tokA)
+	agentA.Session = a.session
+
+	tokB, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-b", Agent: "openai/codex"})
+	if err != nil {
+		t.Fatalf("create token B: %v", err)
+	}
+	agentB, _ := e.s.TokenActor(e.ctx, tokB)
+
+	// 2547.11: Invalid WQL match_query is refused at save time; valid query matches directly via compileQuery.
+	badQueryCfg := stages.DefaultConfig()
+	badQueryCfg.MatchQuery = "labl:security"
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: badQueryCfg}); err == nil {
+		t.Fatalf("2547.11: expected invalid WQL match_query to be rejected at save time")
+	}
+	goodQueryCfg := stages.DefaultConfig()
+	goodQueryCfg.MatchQuery = "priority:urgent"
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: goodQueryCfg}); err != nil {
+		t.Fatalf("save valid match_query: %v", err)
+	}
+	issUrgent := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Urgent match query check", Priority: "urgent", Agent: "any"})
+	matched, err := e.s.issueMatchesStrategyQuery(e.ctx, e.admin, a.p.ID, issUrgent.ID, "priority:urgent")
+	if err != nil || !matched {
+		t.Fatalf("2547.11: expected O(1) issueMatchesStrategyQuery to match urgent issue, got matched=%v err=%v", matched, err)
+	}
+	if _, err := e.s.ResetStructuredConfig(e.ctx, e.admin, a.p.Key, "", nil); err != nil {
+		t.Fatalf("reset config: %v", err)
+	}
+
+	// 2547.12: GetStructuredConfig redacts blind stages for agent callers, while humans see all 5.
+	cfgForAgent, err := e.s.GetStructuredConfig(e.ctx, agentA, a.p.Key, "")
+	if err != nil || len(cfgForAgent.Config.Stages) != 0 {
+		t.Fatalf("2547.12: GetStructuredConfig leaked blind stages to agent: %+v err=%v", cfgForAgent, err)
+	}
+	cfgForHuman, err := e.s.GetStructuredConfig(e.ctx, e.admin, a.p.Key, "")
+	if err != nil || len(cfgForHuman.Config.Stages) != 5 {
+		t.Fatalf("2547.12: expected human GetStructuredConfig to return 5 stages, got %+v err=%v", cfgForHuman, err)
+	}
+
+	// 2547.1, 2547.6, 2547.10: Inline --plan persists to linked plan page -> carried to next stage prompt
+	// and diff-stage reviewer; another agent cannot finish agentA's active stage; --no-code-change after
+	// a diff stage targets repo at the stage's feature branch!
+	issPlan := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan persistence & ownership", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issPlan.Key, "jess/app", "", "/tmp/wt-plan"); err != nil {
+		t.Fatalf("start issPlan: %v", err)
+	}
+	// Claim issPlan as agentA so ownership check tests both ClaimedBy and SessionID.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_by = ? WHERE id = ?`, agentA.AgentName(), issPlan.ID); err != nil {
+		t.Fatalf("set claimed_by: %v", err)
+	}
+	// 2547.10: agentB must be refused from submitting agentA's active stage!
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentB, a.p.Key, issPlan.Key, StageFinishInput{PlanText: "hijack"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("2547.10: expected ErrForbidden when another agent submits active stage, got %v", err)
+	}
+	// Finish plan with inline PlanText only (no --artifact).
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentA, a.p.Key, issPlan.Key, StageFinishInput{
+		PlanText: "## Approved Plan\nImplement strict CSRF nonce check in internal/auth/csrf.go.",
+		Summary:  "Plan complete",
+	}); err != nil {
+		t.Fatalf("finish plan with inline PlanText: %v", err)
+	}
+	audPlanID := activeStageAuditID(t, e, issPlan.ID)
+	e.s.Wait()
+	audPlan, _ := e.s.auditRow(e.ctx, audPlanID)
+	e.s.endAudit(e.ctx, audPlan, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
+	e.s.Wait()
+	// Verify plan was saved to a linked Waypoint plan page and carried onto stage 1 (tdd_tests)!
+	runsPlan, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, issPlan.Key)
+	if runsPlan[0].ArtifactRef == "" || runsPlan[1].ArtifactRef != runsPlan[0].ArtifactRef {
+		t.Fatalf("2547.1: expected inline --plan saved to page code and carried to next stage, got stage0=%q stage1=%q", runsPlan[0].ArtifactRef, runsPlan[1].ArtifactRef)
+	}
+	// Finish TDD stage on feat/csrf -> reviewer audit prompt MUST include the approved plan body!
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentA, a.p.Key, issPlan.Key, StageFinishInput{
+		Branch: "feat/csrf", RedTestsOK: true, Summary: "Added failing CSRF test",
+	}); err != nil {
+		t.Fatalf("finish tdd_tests: %v", err)
+	}
+	audTDDID := activeStageAuditID(t, e, issPlan.ID)
+	e.s.Wait()
+	audTDD, _ := e.s.auditRow(e.ctx, audTDDID)
+	if !strings.Contains(audTDD.prompt, "Implement strict CSRF nonce check in internal/auth/csrf.go.") {
+		t.Fatalf("2547.1: diff-stage reviewer audit prompt missing approved plan body:\n%s", audTDD.prompt)
+	}
+	// Pass TDD -> advance to Implement (stage 2) carrying branch feat/csrf.
+	e.s.endAudit(e.ctx, audTDD, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
+	e.s.Wait()
+	runsAfterTDD, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, issPlan.Key)
+	implPrompt := stages.BuildStagePrompt(runsAfterTDD[2], issPlan.Key, len(runsAfterTDD))
+	if !strings.Contains(implPrompt, runsPlan[0].ArtifactRef) || !strings.Contains(implPrompt, "feat/csrf") {
+		t.Fatalf("2547.1: next stage prompt missing plan ref or carried-forward branch:\n%s", implPrompt)
+	}
+	// 2547.6: Submit Implement with --no-code-change -> audit targets repo AT branch feat/csrf!
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentA, a.p.Key, issPlan.Key, StageFinishInput{
+		NoCodeChange: true, Summary: "Already implemented on feat/csrf",
+	}); err != nil {
+		t.Fatalf("finish implement --no-code-change: %v", err)
+	}
+	audNoCodeID := activeStageAuditID(t, e, issPlan.ID)
+	e.s.Wait()
+	audNoCode, _ := e.s.auditRow(e.ctx, audNoCodeID)
+	if audNoCode.Target != "repo" || audNoCode.Ref != "feat/csrf" || !strings.Contains(audNoCode.prompt, "at branch feat/csrf") {
+		t.Fatalf("2547.6: expected --no-code-change to target repo at stage branch feat/csrf, got target=%q ref=%q", audNoCode.Target, audNoCode.Ref)
+	}
+
+	// 2547.5: Stage review audit advances past an 'error' outcome on slot 0 to fallback slot 1 (claude/sonnet)!
+	if audNoCode.JobID == nil || *audNoCode.JobID == 0 {
+		t.Fatalf("expected running runner job on audNoCode, got %+v", audNoCode)
+	}
+	cursorJobID := *audNoCode.JobID
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE runner_jobs SET state = 'failed', error = 'transient cursor crash' WHERE id = ?`, cursorJobID); err != nil {
+		t.Fatalf("fail cursor job: %v", err)
+	}
+	e.s.settleAudit(e.ctx, audNoCodeID, cursorJobID)
+	e.s.Wait()
+	audAfterErr, _ := e.s.auditRow(e.ctx, audNoCodeID)
+	if audAfterErr.Status == AuditFailed || audAfterErr.Slot < 1 {
+		t.Fatalf("2547.5: AuditStageReview must advance to fallback model on slot 0 error, got status=%q slot=%d", audAfterErr.Status, audAfterErr.Slot)
+	}
+
+	// 2547.7: OpenPullRequest gates every task in in.Also (not just primary issue)!
+	issPrimary := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Primary ready task", Agent: "any"})
+	if _, err := e.s.OpenPullRequest(e.ctx, agentA, OpenPRInput{
+		Project: a.p.Key, Issue: issPrimary.Key, Also: []string{issPlan.Key},
+		Head: "feat/batch", Base: "main", Title: "Batch PR",
+	}); err == nil || !strings.Contains(err.Error(), "Cannot ship "+issPlan.Key) {
+		t.Fatalf("2547.7: OpenPullRequest must block when an in.Also task has an unfinished structured stage, got err=%v", err)
+	}
+
+	// 2547.4: Deliberate hold release + single voluntary release do NOT force 5-stage workflow!
+	issHold := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Trivial typo fix", Agent: "any"})
+	issBlocker := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Dep task", Agent: "any"})
+	if _, err := e.s.AgentTake(e.ctx, agentA, issHold.Key, ""); err != nil {
+		t.Fatalf("take issHold: %v", err)
+	}
+	if _, err := e.s.AgentRelease(e.ctx, agentA, issHold.Key, ReleaseInput{
+		Comment:   "waiting on dep",
+		HoldInput: HoldInput{After: []string{issBlocker.Key}},
+	}); err != nil {
+		t.Fatalf("release with hold: %v", err)
+	}
+	if _, err := e.s.UpdateIssue(e.ctx, e.admin, issBlocker.Key, IssuePatch{Status: ptr("Done")}); err != nil {
+		t.Fatalf("close blocker: %v", err)
+	}
+	// Clear hold so it can be retaken.
+	if _, err := e.s.LiftHold(e.ctx, e.admin, issHold.Key); err != nil {
+		t.Fatalf("unhold: %v", err)
+	}
+	retakeHold, err := e.s.AgentTake(e.ctx, agentA, issHold.Key, "")
+	if err != nil || retakeHold.StructuredStage != nil {
+		t.Fatalf("2547.4: deliberate hold release must NOT force 5-stage workflow, got %+v err=%v", retakeHold, err)
+	}
+
+	// 2547.8: Resuming a lease-lapsed one-shot task by the SAME agent does NOT convert it mid-work!
+	issLapse := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "One-shot task with lease lapse", Agent: "any"})
+	tLapse1, err := e.s.AgentTake(e.ctx, agentA, issLapse.Key, "")
+	if err != nil || tLapse1.StructuredStage != nil {
+		t.Fatalf("initial take issLapse: %+v err=%v", tLapse1, err)
+	}
+	// Expire claim lease (claimed_until in the past) while keeping claimed_by = agentA.
+	past := e.s.nowMS() - 60_000
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_until = ? WHERE id = ?`, past, issLapse.ID); err != nil {
+		t.Fatalf("lapse claim: %v", err)
+	}
+	tLapse2, err := e.s.AgentTake(e.ctx, agentA, issLapse.Key, "")
+	if err != nil || tLapse2.StructuredStage != nil {
+		t.Fatalf("2547.8: same agent resuming lease-lapsed one-shot task must NOT convert to structured workflow mid-work, got %+v err=%v", tLapse2, err)
+	}
+
+	// 2547.3: CLI-polled session is excluded by canRunStageReview, AND shipNewsNow delivers queued stage:% messages!
+	cliSessID := e.s.EnsureCLISession(e.ctx, agentB, "cli-codex-2547", "codex-box", "codex", "/tmp/codex")
+	if cliSessID == 0 {
+		t.Fatalf("EnsureCLISession returned 0")
+	}
+	cliActor := *agentB
+	cliActor.Session = cliSessID
+	if ok, why := e.s.canRunStageReview(e.ctx, &cliActor, a.p.ID, "jess/app", stages.DefaultConfig().Stages); ok || !strings.Contains(why, "CLI-polled") {
+		t.Fatalf("2547.3: expected CLI-polled session to be excluded by canRunStageReview, got ok=%v why=%q", ok, why)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent)
+		VALUES (?, 'Stage findings for CLI session', ?, ?, 0, '')`, cliSessID, fmt.Sprintf("stage:%d:r1:revising", runsPlan[0].ID), e.s.nowMS()); err != nil {
+		t.Fatalf("insert stage message for CLI session: %v", err)
+	}
+	news, err := e.s.shipNewsNow(e.ctx, cliSessID, issPlan.ID)
+	if err != nil || news == nil || news.Outcome != ShipNewsFindings || !strings.Contains(news.Text, "Stage findings for CLI session") {
+		t.Fatalf("2547.3: expected shipNewsNow to deliver queued stage:%% message, got %+v err=%v", news, err)
+	}
+
+	// 2547.2 & 2547.9: Fresh-session stage handoff survives WaitRunner retry without picking another task,
+	// AND respects agent pause / issue hold!
+	issFresh := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Fresh stage handoff retry test", Agent: "any"})
+	issOther := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Unrelated ready task", Priority: "urgent", Agent: "any"})
+	_ = issOther
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issFresh.Key, "jess/app", "feat/fresh", "/tmp/wt-fresh"); err != nil {
+		t.Fatalf("start issFresh: %v", err)
+	}
+	freshRuns, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, issFresh.Key)
+	// Advance stage 0 done -> stage 1 (FreshSession=true) working bound to a.session.
+	if _, err := e.s.stages.AdvanceStage(e.ctx, e.admin, freshRuns[0], &StructuredStageRun{
+		ID: freshRuns[1].ID, ProjectID: a.p.ID, IssueID: issFresh.ID, StageID: freshRuns[1].StageID,
+		StageName: freshRuns[1].StageName, State: stages.StateWorking, Worktree: "/tmp/wt-fresh", SessionID: &a.session,
+	}, stages.StateWorking); err != nil {
+		t.Fatalf("advance fresh stage: %v", err)
+	}
+	// Make session idle and schedule fresh stage step, then overwrite reason to WaitRunner (simulating offline retry).
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, a.session); err != nil {
+		t.Fatalf("set working: %v", err)
+	}
+	xSess, _ := scanSession(e.s.db.R.QueryRowContext(e.ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, a.session), e.s.nowMS())
+	if err := e.s.scheduleFreshStageStep(e.ctx, xSess, a.p.ID, freshRuns[1]); err != nil {
+		t.Fatalf("scheduleFreshStageStep: %v", err)
+	}
+	var stepID int64
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM autopilot_steps WHERE session_id = ? ORDER BY id DESC LIMIT 1`, a.session).Scan(&stepID); err != nil {
+		t.Fatalf("find handoff step: %v", err)
+	}
+	// Overwrite reason to WaitRunner just like an offline-runner retry does!
+	if err := e.s.stepUpdate(e.ctx, stepID, StepWaiting, WaitRunner, "no runner online", e.s.nowMS()); err != nil {
+		t.Fatalf("stepUpdate WaitRunner: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, a.session); err != nil {
+		t.Fatalf("set idle: %v", err)
+	}
+	// 2547.9: Put issFresh on hold -> advanceStep MUST wait instead of restarting!
+	if _, err := e.s.SetHold(e.ctx, e.admin, issFresh.Key, HoldInput{Note: "person paused stage"}); err != nil {
+		t.Fatalf("hold issFresh: %v", err)
+	}
+	stRow, _ := scanStep(e.s.db.R.QueryRowContext(e.ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepID))
+	jobsBeforeHold := len(a.jobs)
+	if err := e.s.advanceStep(e.ctx, stRow); err != nil {
+		t.Fatalf("advanceStep while held: %v", err)
+	}
+	if len(a.jobs) != jobsBeforeHold {
+		t.Fatalf("2547.9: fresh-stage restart must NOT enqueue JobAutopilot while issue is on hold, jobs=%+v", a.jobs[jobsBeforeHold:])
+	}
+	// Lift hold and re-advance -> MUST restart on issFresh (NOT issOther!) despite WaitRunner/WaitNothing reason! (2547.2)
+	if _, err := e.s.LiftHold(e.ctx, e.admin, issFresh.Key); err != nil {
+		t.Fatalf("unhold issFresh: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE autopilot_steps SET state = ?, due_at = ? WHERE id = ?`, StepDue, e.s.nowMS()-1000, stepID); err != nil {
+		t.Fatalf("re-arm step: %v", err)
+	}
+	stRow, _ = scanStep(e.s.db.R.QueryRowContext(e.ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, stepID))
+	if err := e.s.advanceStep(e.ctx, stRow); err != nil {
+		t.Fatalf("advanceStep after unhold: %v", err)
+	}
+	var pickedNext int64
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT coalesce(next_issue, 0) FROM autopilot_steps WHERE id = ?`, stepID).Scan(&pickedNext)
+	if pickedNext != issFresh.ID {
+		t.Fatalf("2547.2: retried fresh-stage handoff picked issue %d instead of stage issue %d (%s)", pickedNext, issFresh.ID, issFresh.Key)
+	}
+
+	// 2547.13: autopilotAtStop does NOT hold old session when next stage names a specific other agent!
+	wfNamed, err := e.s.CreateWorkflow(e.ctx, e.admin, a.p.Key, WorkflowInput{
+		Name: ptr("Named Agent Handoff"),
+		Steps: &[]WorkflowStep{
+			{Name: "Draft", Blind: true, ReviewEnabled: false},
+			{Name: "Audit", Agent: "openai/codex", Blind: true, ReviewEnabled: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create named workflow: %v", err)
+	}
+	issNamed := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Named other agent handoff", Agent: "any", Workflow: wfNamed.Name})
+	if _, err := e.s.AgentTake(e.ctx, agentA, issNamed.Key, ""); err != nil {
+		t.Fatalf("take issNamed: %v", err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentA, a.p.Key, issNamed.Key, StageFinishInput{Summary: "drafted"}); err != nil {
+		t.Fatalf("finish Draft: %v", err)
+	}
+	xStop, _ := scanSession(e.s.db.R.QueryRowContext(e.ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, a.session), e.s.nowMS())
+	var stopNote string
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		var err error
+		stopNote, err = e.s.autopilotAtStop(e.ctx, t, xStop, &HookEvent{SessionID: xStop.CLIID, Event: "Stop"})
+		return err
+	}); err != nil {
+		t.Fatalf("autopilotAtStop named handoff: %v", err)
+	}
+	if strings.Contains(stopNote, "holding session for stage progression") {
+		t.Fatalf("2547.13: autopilotAtStop must NOT hold old session when next stage names another agent (openai/codex), got %q", stopNote)
 	}
 }

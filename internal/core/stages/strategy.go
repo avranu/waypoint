@@ -99,14 +99,16 @@ func EvaluateStrategy(signals StrategySignals, cfg StrategyConfig) StrategyDecis
 
 	var score float64
 	if signals.PriorFailedRuns > 0 || signals.PriorReleases > 0 || signals.PriorReopens > 0 {
-		pts := float64(signals.PriorFailedRuns)*2.5 + float64(signals.PriorReleases)*2.0 + float64(signals.PriorReopens)*2.5
+		pts := float64(signals.PriorFailedRuns)*2.5 + float64(signals.PriorReleases)*1.5 + float64(signals.PriorReopens)*2.5
 		if pts > 5.0 {
 			pts = 5.0
 		}
 		score += pts
 		dec.Reasons = append(dec.Reasons, fmt.Sprintf("prior attempts failed/released/reopened (%d/%d/%d)",
 			signals.PriorFailedRuns, signals.PriorReleases, signals.PriorReopens))
-		if cfg.EscalateOnPriorFailure {
+		// Escalate immediately on failed/timed-out runs, reopens, or repeated backoff releases
+		// (a single voluntary release adds risk weight without forcing 5 stages — 2547.4).
+		if cfg.EscalateOnPriorFailure && (signals.PriorFailedRuns > 0 || signals.PriorReopens > 0 || signals.PriorReleases >= 2) {
 			dec.RiskScore = round1(score)
 			dec.Strategy = StrategyStructured
 			dec.Stages = enabled
@@ -223,7 +225,10 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 		fmt.Fprintf(&b, "\nDone condition: %s\n", dc)
 	}
 	if stage.ArtifactRef != "" {
-		fmt.Fprintf(&b, "\nCurrent artifact reference: %s\n", stage.ArtifactRef)
+		fmt.Fprintf(&b, "\nApproved plan / artifact reference: %s (read it via `wp page show %s` before starting)\n", stage.ArtifactRef, stage.ArtifactRef)
+	}
+	if stage.Branch != "" {
+		fmt.Fprintf(&b, "\nWorking feature branch: %s\n", stage.Branch)
 	}
 	if stage.AllowRedTests {
 		b.WriteString("\nNote: Failing tests that prove the missing behavior are expected and required for this deliverable; commit and push them on your feature branch once they compile and fail for the right reason, then pass `--red-tests` when finishing.\n")

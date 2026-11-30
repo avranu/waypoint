@@ -893,7 +893,11 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	switch a.Target {
 	case "repo":
 		if a.Purpose == AuditStageReview {
-			b.WriteString("The checkout is the repository at its default branch for verifying the stage deliverable/plan below against the live codebase. Audit ONLY the deliverable/plan itself: check whether every referenced file, symbol, schema, invariant, security boundary, edge case, and done condition holds. Do NOT report unrelated pre-existing bugs in untouched code.\n\n")
+			where := "at its default branch"
+			if a.Ref != "" {
+				where = "at branch " + a.Ref
+			}
+			b.WriteString("The checkout is the repository " + where + " for verifying the stage deliverable/plan below against the live codebase. Audit ONLY the deliverable/plan itself: check whether every referenced file, symbol, schema, invariant, security boundary, edge case, and done condition holds. Do NOT report unrelated pre-existing bugs in untouched code.\n\n")
 		} else {
 			b.WriteString("The checkout is the whole repository")
 			if a.Ref != "" {
@@ -1208,7 +1212,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 	}
 	a.Attempts = append(a.Attempts, att)
 	next := a.Slot + 1
-	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective
+	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective || a.Purpose == AuditStageReview
 	if !rounds && att.Outcome == "error" && next < len(a.chain) {
 		var rerr error
 		if rounds, rerr = s.roundsAudit(ctx, a.ID); rerr != nil {
