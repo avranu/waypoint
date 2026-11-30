@@ -101,3 +101,33 @@ func TestParseShellArithmeticBounded(t *testing.T) {
 		t.Error("arithmetic nested past the depth read is not marked cut")
 	}
 }
+
+// Where the parser cannot tell a (( or $(( from groups, it reads the text as
+// commands, where a shift's << starts a heredoc that hides the lines after
+// it: the line is marked cut, so its writes are not known rather than none
+// (audit 2403.1).
+func TestShellArithmeticUnsureIsCut(t *testing.T) {
+	write := "\nsed -i s/a/b/ /r/work/protected.go\n"
+	for name, line := range map[string]string{
+		"allowance spent": strings.Repeat("((", 40) + "x=$((1<<3))" + write,
+		"a comment":       "x=$((1<<3 #c\n))" + write,
+		"$'…'":            "x=$((1<<$'3'))" + write,
+	} {
+		cmds := ParseShell(line)
+		if len(cmds) == 0 || !cmds[len(cmds)-1].Cut {
+			t.Errorf("%s: not marked cut: %+v", name, cmds)
+		}
+		if _, known := (&ShellSession{}).Edit(line, "/r/work"); known {
+			t.Errorf("%s: the write it may hide is known", name)
+		}
+	}
+	// Arithmetic it reads, and groups it tells apart, are not cut.
+	for _, line := range []string{"x=$((1<<3))" + write, "((cd d && ls) > f)" + write, "$((cd d && ls) | wc)" + write, "((n++)); " + strings.Repeat("((x=1)); ", 200)} {
+		if cmds := ParseShell(line); len(cmds) > 0 && cmds[len(cmds)-1].Cut {
+			t.Errorf("%q: marked cut", line)
+		}
+		if wrote, known := (&ShellSession{}).Edit(line, "/r/work"); strings.Contains(line, "sed") && (!wrote || !known) {
+			t.Errorf("%q: wrote %v known %v, want the sed write", line, wrote, known)
+		}
+	}
+}

@@ -21,8 +21,10 @@ type ShellCmd struct {
 
 	Detached bool
 
-	// Cut, on the last command of a line, says the line nests deeper than the
-	// parser reads (shellMaxNest): what stands past that depth was not read.
+	// Cut, on the last command of a line, says the parser did not read all of
+	// the line as bash does: it nests deeper than the parser reads
+	// (shellMaxNest), or holds a (( or $(( the parser could not tell from
+	// groups (arithEnd).
 	Cut bool
 
 	// Group is the innermost ( ) group the command stands in (nil at the top
@@ -544,19 +546,28 @@ func (p *shellParser) arithCommand(cur *ShellCmd) bool {
 // arithEnd is where the "))" stands that closes the (( or $(( whose inside
 // begins at i. -1 says this is no arithmetic: as bash reads it, the ) that
 // matches the second ( must have the other right after it, else the two open
-// a group each ($((cd d && ls) | wc)). -1 too where the end isn't plain (a
-// comment, $'…', a backtick inside backticks) and past the parser's allowance
-// of bytes to look at, which keeps a line of many (( linear: the text is then
-// read as commands, which hides none.
+// a group each ($((cd d && ls) | wc)), and a line that ends first is a syntax
+// error bash runs none of. Where it cannot tell (a comment, $'…', a backtick
+// inside backticks) or has used the parser's allowance of bytes to look at,
+// which keeps a line of many (( linear, it gives -1 too but marks the line
+// cut: read as commands, the << of a shift would start a heredoc that hides
+// the lines after it, so what the line writes is not known (audit 2403.1).
 func (p *shellParser) arithEnd(i int) int {
 	depth := 0
 	var quote byte
-	for ; i < len(p.s) && p.scan > 0; i++ {
+	unsure := func() int {
+		p.cut = true
+		return -1
+	}
+	for ; i < len(p.s); i++ {
+		if p.scan <= 0 {
+			return unsure()
+		}
 		p.scan--
 		c := p.s[i]
 		switch {
 		case c == '`' && p.end == '`':
-			return -1
+			return unsure()
 		case c == '\\' && quote != '\'':
 			i++
 		case quote != 0:
@@ -564,11 +575,11 @@ func (p *shellParser) arithEnd(i int) int {
 				quote = 0
 			}
 		case c == '$' && i+1 < len(p.s) && p.s[i+1] == '\'':
-			return -1
+			return unsure()
 		case c == '\'' || c == '"':
 			quote = c
 		case c == '#' && strings.IndexByte(" \t\n;&|(", p.s[i-1]) >= 0:
-			return -1
+			return unsure()
 		case c == '(':
 			depth++
 		case c == ')' && depth > 0:
