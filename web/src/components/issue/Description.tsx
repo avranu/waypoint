@@ -171,10 +171,12 @@ export function MarkdownEditor({
   }
   // Closing waits for the text as it is when the save lands: an upload that
   // finishes while the save is in flight changes the draft, and closing on the
-  // first save would drop that change.
+  // first save would drop that change. Each pass saves what came in during
+  // the one before, so this ends once the text stops changing, and closes
+  // only on a save of the text as it is (a failed one stays open).
   const settle = async () => {
     let ok = await flush()
-    for (let i = 0; ok && latest.current.draft !== base.current && i < 5; i++) ok = await flush()
+    while (ok && latest.current.draft !== base.current) ok = await flush()
     if (ok) (setEditing(false), onCancel?.())
   }
   const dirty = autosave && editing && draft !== base.current
