@@ -305,9 +305,10 @@ the database size plus headroom, pruning older `pre-deploy-*.db` copies first
 when space is tight, writes the copy via a temporary file (removing partial
 files on failure), and keeps only the newest 3 (`WAYPOINT_DEPLOY_BACKUP_KEEP`,
 default `3`; the server's hourly backup job also prunes `pre-deploy-*.db` to 3).
-If the backup fails or free space is still short after pruning, the deploy stops
-with exit 1 before changing anything instead of deploying migrations without a
-backup.
+If the backup fails, free space is still short after pruning, or Docker can't say
+whether Waypoint is running, the deploy stops with exit 1 before changing
+anything instead of deploying migrations without a backup. A Waypoint that isn't
+running is not copied.
 
 **Pausing**: `ssh $DEPLOY_HOST bin/waypoint-deployer pause WHY` stops deploys
 (an incident, a by-hand deploy you want to keep); `… resume` starts them

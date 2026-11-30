@@ -87,7 +87,15 @@ pre_deploy_backup() {
   local version=$1
   local out="/data/backups/pre-deploy-${version}.db"
   [[ $PRE_DEPLOY_KEEP =~ ^[1-9][0-9]*$ ]] || die "WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive integer"
-  if ! compose "$LIVE" ps --status running --services 2>/dev/null | grep -qx waypoint; then
+  # A first deploy has only deploy/.env here, so there is nothing to ask about.
+  if [[ ! -f $LIVE/deploy/compose.yaml ]]; then
+    say "no deployed tree yet; skipping pre-deploy database copy"
+    return 0
+  fi
+  local running
+  running=$(compose "$LIVE" ps --status running --services) ||
+    die "can't tell whether waypoint is running; aborting deploy before changing anything"
+  if ! grep -qx waypoint <<<"$running"; then
     say "waypoint is not running; skipping pre-deploy database copy"
     return 0
   fi

@@ -1,6 +1,7 @@
 package repocheck
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -138,5 +139,55 @@ exit 99
 	calls, _ := os.ReadFile(callsLog)
 	if !strings.Contains(string(calls), "/waypoint backup /data/backups/pre-deploy-v0.162.2.db") {
 		t.Errorf("fallback plain backup not called:\n%s", calls)
+	}
+}
+
+// If docker can't say whether waypoint is running, the deploy must stop rather
+// than skip the pre-deploy copy and go on to the migrations.
+func TestRemoteDeployAbortsWhenPsFails(t *testing.T) {
+	script, root, callsLog := setupRemoteDeployFixture(t, `
+case "$*" in
+  *"ps --status running --services"*)
+    echo "Cannot connect to the Docker daemon" >&2
+    exit 1
+    ;;
+esac
+exit 99
+`)
+	cmd := exec.Command("bash", script, "deploy", "v0.162.2", "--staged")
+	cmd.Env = os.Environ()
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) || exitErr.ExitCode() != 1 {
+		t.Fatalf("err = %v, want exit 1, output:\n%s", err, out)
+	}
+	if !strings.Contains(string(out), "Cannot connect to the Docker daemon") || !strings.Contains(string(out), "aborting deploy before changing anything") {
+		t.Errorf("output missing the abort reason:\n%s", out)
+	}
+	if _, statErr := os.Stat(filepath.Join(root, "waypoint.prev")); !os.IsNotExist(statErr) {
+		t.Errorf("waypoint.prev was created despite aborted deploy")
+	}
+	calls, _ := os.ReadFile(callsLog)
+	if strings.Contains(string(calls), " up ") {
+		t.Errorf("new version was started:\n%s", calls)
+	}
+}
+
+// A first deploy finds only deploy/.env in the live tree. Compose can't be
+// asked about that, which must not stop the deploy.
+func TestRemoteDeployFirstDeploySkipsBackup(t *testing.T) {
+	script, root, callsLog := setupRemoteDeployFixture(t, `exit 1`)
+	if err := os.Remove(filepath.Join(root, "waypoint/deploy/compose.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", script, "deploy", "v0.162.2", "--staged")
+	cmd.Env = os.Environ()
+	out, _ := cmd.CombinedOutput() // the fake docker fails the deploy itself
+	if !strings.Contains(string(out), "skipping pre-deploy database copy") || !strings.Contains(string(out), "deploying v0.162.2") {
+		t.Errorf("first deploy did not get past the backup step:\n%s", out)
+	}
+	calls, _ := os.ReadFile(callsLog)
+	if strings.Contains(string(calls), "ps --status running") {
+		t.Errorf("compose was asked about a tree with no compose file:\n%s", calls)
 	}
 }
