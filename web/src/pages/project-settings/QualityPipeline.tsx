@@ -579,7 +579,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                       }
                                       return ov
                                     }
-                                    editsInFlight.current?.push(patch)
+                                    if (editsInFlight.current?.scope === repo) {
+                                      editsInFlight.current.edits.push(patch)
+                                    }
                                     setDraft((prev) =>
                                       prev && prev.scopeRepo === repo
                                         ? {
