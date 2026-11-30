@@ -442,6 +442,27 @@ for (const [width, scheme] of looks([
   );
   await page.unrouteAll({ behavior: "ignoreErrors" });
   await settleClose();
+
+  // Still in markdown: a file whose name holds "$&" lands as its own link (a
+  // replacement string would read "$&" as the placeholder it replaces).
+  const dollar = await make("Upload dollar", "pic");
+  await page.goto(`${base}/issue/${dollar.key}`);
+  await details();
+  await page.getByText("pic", { exact: true }).click();
+  await mdBox.waitFor();
+  await mdBox.evaluate((el, b64) => {
+    el.setSelectionRange(el.value.length, el.value.length);
+    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
+    const dt = new DataTransfer();
+    dt.items.add(new File([bytes], "a$&b.png", { type: "image/png" }));
+    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+  }, PNG);
+  const dd = await waitDesc(dollar.key, (d) => /attachments\/\d+\//.test(d) && !d.includes("Uploading"));
+  ok(
+    /^pic\n!\[a\$&b\.png\]\(\/api\/v1\/attachments\/\d+\/a\$&b\.png\)\s*$/.test(dd),
+    `${tag} a file named with "$&" lands as its own link: ${JSON.stringify(dd)}`,
+  );
+  await settleClose();
   await page.evaluate(() => localStorage.setItem("wp.editor.mode", "rich"));
 
   const ue = await make("Upload escape", "pic");

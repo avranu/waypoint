@@ -108,7 +108,7 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     files.forEach((f, i) => {
       uploadAttachment(target, f).then(
         (a) => {
-          setValue(latest.current.replace(placeholders[i], a.markdown))
+          setValue(latest.current.replace(placeholders[i], () => a.markdown))
           held[i].done()
           refreshAttachments(qc, target)
         },
