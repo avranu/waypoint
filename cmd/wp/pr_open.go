@@ -873,8 +873,8 @@ func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase stri
 		}
 		return nil
 	}
-	if findings := core.PipelineScanSecrets(historyDiff); len(findings) > 0 {
-		msg := fmt.Sprintf("found %d potential secret(s) in the commits to push: %s", len(findings), findings[0].Message)
+	if findings := core.PipelineScanDiffLeaks(historyDiff); len(findings) > 0 {
+		msg := fmt.Sprintf("found %d potential credential leak(s) in the commits to push: %s", len(findings), findings[0].Message)
 		if len(findings) > 1 {
 			msg += fmt.Sprintf(" (+%d more)", len(findings)-1)
 		}

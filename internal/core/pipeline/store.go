@@ -643,7 +643,7 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		Alarms:  []EfficacyAlarm{},
 	}
 
-	const query = `SELECT check_name, phase, category, model,
+	const query = `SELECT check_name, phase, category, model, judge_model, diff_type,
 		count(*),
 		sum(CASE WHEN verdict = 'pass' THEN 1 ELSE 0 END),
 		sum(CASE WHEN verdict = 'warn' THEN 1 ELSE 0 END),
@@ -654,8 +654,8 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		avg(duration_ms), sum(cost_usd)
 		FROM quality_check_runs
 		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
-		GROUP BY check_name, phase, category, model
-		ORDER BY count(*) DESC, check_name ASC`
+		GROUP BY check_name, phase, category, model, judge_model, diff_type
+		ORDER BY count(*) DESC, check_name ASC, model ASC, judge_model ASC, diff_type ASC`
 	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
 	if err != nil {
 		return nil, err
@@ -664,7 +664,7 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 
 	for rows.Next() {
 		var c CheckEfficacyStat
-		if err := rows.Scan(&c.CheckName, &c.Phase, &c.Category, &c.Model,
+		if err := rows.Scan(&c.CheckName, &c.Phase, &c.Category, &c.Model, &c.JudgeModel, &c.DiffType,
 			&c.Runs, &c.Passed, &c.Warned, &c.Failed, &c.Skipped, &c.Errors,
 			&c.Findings, &c.Confirmed, &c.Fixed, &c.Rejected, &c.AvgMS, &c.TotalCostUSD); err != nil {
 			return nil, err
@@ -685,26 +685,107 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		rep.TotalRuns += c.Runs
 		rep.TotalCostUSD += c.TotalCostUSD
 		rep.ByCheck = append(rep.ByCheck, c)
-
-		if c.Runs >= 10 && c.Errors*2 > c.Runs {
-			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
-				Severity: "high",
-				Kind:     "check_errors",
-				Target:   c.CheckName,
-				Message:  fmt.Sprintf("Check %q errored in %d/%d runs (%.0f%%)", c.CheckName, c.Errors, c.Runs, float64(c.Errors)*100/float64(c.Runs)),
-			})
-		}
-		if settled >= 10 && c.SettledPrecision < 0.30 {
-			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
-				Severity: "medium",
-				Kind:     "low_precision",
-				Target:   c.CheckName,
-				Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, cmp.Or(c.Model, "default"), c.SettledPrecision*100, c.Fixed, settled),
-			})
-		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	// Evaluate alarms on rollups over the pre-split (check_name, phase, category,
+	// model) grouping so splitting runs across judge_model/diff_type never silences
+	// check_errors or low_precision alarms, plus slice-specific alarms for any
+	// finer slice that crosses the bar when its parent rollup did not.
+	type rollupKey struct {
+		checkName, phase, category, model string
+	}
+	type rollupAgg struct {
+		key      rollupKey
+		runs     int
+		errors   int
+		fixed    int
+		rejected int
+		slices   []CheckEfficacyStat
+	}
+	var rollupOrder []rollupKey
+	rollups := make(map[rollupKey]*rollupAgg)
+	for _, c := range rep.ByCheck {
+		k := rollupKey{c.CheckName, c.Phase, c.Category, c.Model}
+		agg, ok := rollups[k]
+		if !ok {
+			agg = &rollupAgg{key: k}
+			rollups[k] = agg
+			rollupOrder = append(rollupOrder, k)
+		}
+		agg.runs += c.Runs
+		agg.errors += c.Errors
+		agg.fixed += c.Fixed
+		agg.rejected += c.Rejected
+		agg.slices = append(agg.slices, c)
+	}
+	sliceDesc := func(model, judgeModel, diffType string) string {
+		d := cmp.Or(model, "default")
+		if judgeModel != "" {
+			d += " -> " + judgeModel
+		}
+		if diffType != "" {
+			d += ", " + diffType
+		}
+		return d
+	}
+	for _, k := range rollupOrder {
+		agg := rollups[k]
+		rollupErrFired := false
+		if agg.runs >= 10 && agg.errors*2 > agg.runs {
+			rollupErrFired = true
+			desc := cmp.Or(k.model, "default")
+			if len(agg.slices) == 1 {
+				desc = sliceDesc(agg.slices[0].Model, agg.slices[0].JudgeModel, agg.slices[0].DiffType)
+			}
+			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+				Severity: "high",
+				Kind:     "check_errors",
+				Target:   k.checkName,
+				Message:  fmt.Sprintf("Check %q (%s) errored in %d/%d runs (%.0f%%)", k.checkName, desc, agg.errors, agg.runs, float64(agg.errors)*100/float64(agg.runs)),
+			})
+		}
+		rollupPrecFired := false
+		if aggSettled := agg.fixed + agg.rejected; aggSettled >= 10 {
+			prec := round3(float64(agg.fixed) / float64(aggSettled))
+			if prec < 0.30 {
+				rollupPrecFired = true
+				desc := cmp.Or(k.model, "default")
+				if len(agg.slices) == 1 {
+					desc = sliceDesc(agg.slices[0].Model, agg.slices[0].JudgeModel, agg.slices[0].DiffType)
+				}
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "medium",
+					Kind:     "low_precision",
+					Target:   k.checkName,
+					Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", k.checkName, desc, prec*100, agg.fixed, aggSettled),
+				})
+			}
+		}
+		if len(agg.slices) <= 1 {
+			continue
+		}
+		for _, c := range agg.slices {
+			desc := sliceDesc(c.Model, c.JudgeModel, c.DiffType)
+			if !rollupErrFired && c.Runs >= 10 && c.Errors*2 > c.Runs {
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "high",
+					Kind:     "check_errors",
+					Target:   c.CheckName,
+					Message:  fmt.Sprintf("Check %q (%s) errored in %d/%d runs (%.0f%%)", c.CheckName, desc, c.Errors, c.Runs, float64(c.Errors)*100/float64(c.Runs)),
+				})
+			}
+			if settled := c.Fixed + c.Rejected; !rollupPrecFired && settled >= 10 && c.SettledPrecision < 0.30 {
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "medium",
+					Kind:     "low_precision",
+					Target:   c.CheckName,
+					Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, desc, c.SettledPrecision*100, c.Fixed, settled),
+				})
+			}
+		}
 	}
 	rep.TotalCostUSD = math.Round(rep.TotalCostUSD*10000) / 10000
 	return rep, nil

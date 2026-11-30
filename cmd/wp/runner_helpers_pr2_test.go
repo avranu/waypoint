@@ -260,7 +260,7 @@ func TestPreflightBeforePushScansWhatThePushUploads(t *testing.T) {
 		return c.preflightBeforePush("WP", "owner/app", branch, "main", "origin/main", "WP-1", "", "", nil)
 	}
 	blocked := func(err error) bool {
-		return err != nil && strings.Contains(err.Error(), "potential secret")
+		return err != nil && strings.Contains(err.Error(), "potential credential leak")
 	}
 	const token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
 
@@ -330,5 +330,58 @@ func TestAggregateCombinedNeverCapsMediumOrWorse(t *testing.T) {
 		if len(out) != 3 || out[0].title != "H" || len(capped) != 1 || capped["a.1"] == "" {
 			t.Errorf("dedupe=%v: kept %+v, capped %v; want the three medium or worse kept and the low one capped", dedupe, out, capped)
 		}
+	}
+}
+
+func TestPanelStageBudgetAndConcurrencyScaleForExpandedChecks(t *testing.T) {
+	base := make([]panelCheck, 9)
+	if got := panelStageBudget(base); got != helperPanelBudget {
+		t.Fatalf("baseline budget = %v, want %v", got, helperPanelBudget)
+	}
+	if got := panelConcurrency(base); got != helperParallel {
+		t.Fatalf("baseline concurrency = %d, want %d", got, helperParallel)
+	}
+	expanded := make([]panelCheck, 20)
+	expanded[19].JudgePrompt = "Apply merge bar"
+	if got := panelStageBudget(expanded); got <= helperPanelBudget || got > helperPanelBudgetMax {
+		t.Fatalf("expanded budget = %v, want (%v, %v]", got, helperPanelBudget, helperPanelBudgetMax)
+	}
+	if got := panelConcurrency(expanded); got != helperParallelExpanded {
+		t.Fatalf("expanded concurrency = %d, want %d", got, helperParallelExpanded)
+	}
+}
+
+func TestSecondReadsVerifiesKeptLeadsOfPartialJudgeRun(t *testing.T) {
+	var calls atomic.Int32
+	env := &helperEnv{
+		h: &auditHelpers{},
+		exec: func(_ context.Context, prompt string, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			calls.Add(1)
+			if strings.Contains(prompt, "Keep me") {
+				return json.RawMessage(`{"verdict":"confirmed","evidence":"verified at a.go:10","severity":"high","title":"Keep me","path":"a.go","line":10,"problem":"real issue"}`), 0.01, nil
+			}
+			return json.RawMessage(`{"verdict":"refuted","evidence":"false positive in b.go","severity":"low","title":"Refute me","path":"b.go","line":20,"problem":"not real"}`), 0.01, nil
+		},
+	}
+	runs := []helperRun{
+		{
+			Check: "improve",
+			State: "partial",
+			Error: "judge omitted 1 of 3 candidate(s)",
+			Leads: []panelLead{
+				{ID: "improve.1", Severity: "high", Title: "Keep me", Path: "a.go", Line: 10, Problem: "real issue"},
+				{ID: "improve.2", Severity: "medium", Title: "Refute me", Path: "b.go", Line: 20, Problem: "not real"},
+			},
+		},
+	}
+	env.secondReads(context.Background(), runs)
+	if calls.Load() != 2 {
+		t.Fatalf("expected secondReads to verify both leads of partial run, got %d call(s)", calls.Load())
+	}
+	if len(runs[0].Leads) != 1 || !runs[0].Leads[0].Confirmed || runs[0].Leads[0].Title != "Keep me" {
+		t.Fatalf("expected only confirmed lead kept after secondReads, got %+v", runs[0].Leads)
+	}
+	if len(runs[0].Cut) != 1 || !strings.HasPrefix(runs[0].Cut[0].Why, cutRefuted) {
+		t.Fatalf("expected refuted lead moved to Cut, got %+v", runs[0].Cut)
 	}
 }

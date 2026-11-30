@@ -1,6 +1,7 @@
 package core
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -54,9 +55,13 @@ func registerQualityActions() {
 			{Name: "models", Label: "Judge models", Type: PModels, Help: "Tried in order; empty uses Admin → AI's automation models."},
 		},
 		Outputs: []OutputDef{
-			{Name: "Approved", Type: "list", Doc: "candidates that cleared the bar"},
-			{Name: "Rejected", Type: "list", Doc: "candidates rejected by the judge"},
-			{Name: "Followups", Type: "list", Doc: "candidates below the merge bar suitable for follow-up tickets"},
+			{Name: "Approved", Type: "list", Doc: "summary lines of candidates that cleared the bar"},
+			{Name: "Rejected", Type: "list", Doc: "summary lines of candidates rejected by the judge"},
+			{Name: "Followups", Type: "list", Doc: "summary lines of candidates below the merge bar suitable for follow-up tickets"},
+			{Name: "ApprovedFindings", Type: "list", Doc: "structured finding objects that cleared the bar"},
+			{Name: "ApprovedJSON", Type: "text", Doc: "JSON array of ApprovedFindings (ready to pass to aggregate.inputs)"},
+			{Name: "FollowupFindings", Type: "list", Doc: "structured finding objects below the merge bar for follow-up tickets"},
+			{Name: "FollowupJSON", Type: "text", Doc: "JSON array of FollowupFindings"},
 			{Name: "ApprovedCount", Type: "number", Doc: "number of approved candidates"},
 			{Name: "Summary", Type: "text", Doc: "concise judge summary"},
 			{Name: "Model", Type: "text", Doc: "which model judged"},
@@ -276,6 +281,30 @@ var judgeStepSchema = map[string]any{
 	"additionalProperties": false,
 }
 
+var judgeStructuredSchema = map[string]any{
+	"type": "object",
+	"properties": map[string]any{
+		"decisions": map[string]any{
+			"type": "array",
+			"items": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"id":       map[string]any{"type": "string"},
+					"keep":     map[string]any{"type": "boolean"},
+					"severity": map[string]any{"type": "string", "enum": []string{"critical", "high", "medium", "low"}},
+					"reason":   map[string]any{"type": "string"},
+					"followup": map[string]any{"type": "boolean"},
+				},
+				"required":             []string{"id", "keep", "severity", "reason", "followup"},
+				"additionalProperties": false,
+			},
+		},
+		"summary": map[string]any{"type": "string"},
+	},
+	"required":             []string{"decisions", "summary"},
+	"additionalProperties": false,
+}
+
 func judgeStep(c *StepCtx) error {
 	input, err := c.Prompt("input")
 	if err != nil {
@@ -286,6 +315,10 @@ func judgeStep(c *StepCtx) error {
 		c.Set("Approved", []string{})
 		c.Set("Rejected", []string{})
 		c.Set("Followups", []string{})
+		c.Set("ApprovedFindings", []pipeline.AggregatedFinding{})
+		c.Set("ApprovedJSON", "[]")
+		c.Set("FollowupFindings", []pipeline.AggregatedFinding{})
+		c.Set("FollowupJSON", "[]")
 		c.Set("ApprovedCount", 0)
 		c.Set("Summary", "no candidates to judge")
 		c.Set("Model", "")
@@ -308,6 +341,29 @@ func judgeStep(c *StepCtx) error {
 	if len(chain) == 0 {
 		return fmt.Errorf("%w: pick models in the judge step, or set the Automations model in Admin → AI", errNoModel)
 	}
+
+	// Structured path: when input strictly matches JSON finding array(s) or
+	// object(s) with no unknown fields, judge strictly by deterministic
+	// candidate ID so file paths, line numbers, problems, and lead attributions
+	// pass losslessly into downstream `aggregate` steps. Empty structured arrays
+	// (`[]`) resolve cleanly with zero model calls.
+	if cands, ok := parseStrictFindingsForJudge(input); ok {
+		if len(cands) == 0 {
+			c.Set("Approved", []string{})
+			c.Set("Rejected", []string{})
+			c.Set("Followups", []string{})
+			c.Set("ApprovedFindings", []pipeline.AggregatedFinding{})
+			c.Set("ApprovedJSON", "[]")
+			c.Set("FollowupFindings", []pipeline.AggregatedFinding{})
+			c.Set("FollowupJSON", "[]")
+			c.Set("ApprovedCount", 0)
+			c.Set("Summary", "no candidates to judge")
+			c.Set("Model", "")
+			return nil
+		}
+		return judgeStructuredFindings(c, chain, criterion, cands)
+	}
+
 	const judgeInputCap = 24000
 	// Cut off, the candidates past the cap would be in none of the outputs,
 	// as if judged and filtered out (audit 2467.13).
@@ -341,14 +397,323 @@ func judgeStep(c *StepCtx) error {
 	if out.Followups == nil {
 		out.Followups = []string{}
 	}
+	appFindings := make([]pipeline.AggregatedFinding, 0, len(out.Approved))
+	for _, s := range out.Approved {
+		if t := strings.TrimSpace(s); t != "" {
+			appFindings = append(appFindings, pipeline.AggregatedFinding{Title: excerpt(t, 200), Severity: "medium", Problem: t})
+		}
+	}
+	fupFindings := make([]pipeline.AggregatedFinding, 0, len(out.Followups))
+	for _, s := range out.Followups {
+		if t := strings.TrimSpace(s); t != "" {
+			fupFindings = append(fupFindings, pipeline.AggregatedFinding{Title: excerpt(t, 200), Severity: "low", Problem: t})
+		}
+	}
+	appJSON, _ := json.Marshal(appFindings)
+	fupJSON, _ := json.Marshal(fupFindings)
 	c.Set("Approved", out.Approved)
 	c.Set("Rejected", out.Rejected)
 	c.Set("Followups", out.Followups)
+	c.Set("ApprovedFindings", appFindings)
+	c.Set("ApprovedJSON", string(appJSON))
+	c.Set("FollowupFindings", fupFindings)
+	c.Set("FollowupJSON", string(fupJSON))
 	c.Set("ApprovedCount", len(out.Approved))
 	c.Set("Summary", strings.TrimSpace(out.Summary))
 	c.Set("Model", used.Model)
 	c.Logf("judge (%s): %d approved, %d followups, %d rejected", used.Model, len(out.Approved), len(out.Followups), len(out.Rejected))
 	return nil
+}
+
+// parseStrictFindingsForJudge returns (findings, true) only when raw consists
+// exclusively of JSON AggregatedFinding object(s) or array(s) with no unknown
+// fields (so arbitrary JSON arrays like issue lists with key/description/file
+// fall through to the prose path without dropping fields). Empty arrays (`[]`)
+// return (nil, true) so judgeStep short-circuits without calling the model.
+func parseStrictFindingsForJudge(raw string) ([]pipeline.AggregatedFinding, bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, false
+	}
+	var all []pipeline.AggregatedFinding
+	chunks := 0
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	for {
+		var chunk json.RawMessage
+		if err := dec.Decode(&chunk); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, false
+		}
+		chunks++
+		c := bytes.TrimSpace(chunk)
+		if len(c) == 0 {
+			return nil, false
+		}
+		switch c[0] {
+		case '[':
+			var arr []pipeline.AggregatedFinding
+			sub := json.NewDecoder(bytes.NewReader(c))
+			sub.DisallowUnknownFields()
+			if err := sub.Decode(&arr); err != nil {
+				return nil, false
+			}
+			for _, item := range arr {
+				if strings.TrimSpace(item.Title) == "" && strings.TrimSpace(item.Problem) == "" {
+					return nil, false
+				}
+				all = append(all, item)
+			}
+		case '{':
+			var single pipeline.AggregatedFinding
+			sub := json.NewDecoder(bytes.NewReader(c))
+			sub.DisallowUnknownFields()
+			if err := sub.Decode(&single); err != nil {
+				return nil, false
+			}
+			if strings.TrimSpace(single.Title) == "" && strings.TrimSpace(single.Problem) == "" {
+				return nil, false
+			}
+			all = append(all, single)
+		default:
+			return nil, false
+		}
+	}
+	if chunks == 0 {
+		return nil, false
+	}
+	return all, true
+}
+
+func judgeStructuredFindings(c *StepCtx, chain []ChainModel, criterion string, cands []pipeline.AggregatedFinding) error {
+	type judgeCandWire struct {
+		ID       string `json:"id"`
+		Severity string `json:"severity"`
+		Location string `json:"location"`
+		Title    string `json:"title"`
+		Problem  string `json:"problem"`
+	}
+	ids := make([]string, len(cands))
+	lines := make([]string, len(cands))
+	for i, f := range cands {
+		id := fmt.Sprintf("c%d", i+1)
+		ids[i] = id
+		where := f.Path
+		if where != "" && f.Line > 0 {
+			where += fmt.Sprintf(":%d", f.Line)
+		}
+		if where == "" {
+			where = "no file"
+		}
+		raw, err := json.Marshal(judgeCandWire{
+			ID:       id,
+			Severity: cmp(f.Severity, "medium"),
+			Location: driftEscape(clipText(where, 300)),
+			Title:    driftEscape(clipText(strings.TrimSpace(f.Title), 300)),
+			Problem:  driftEscape(clipText(strings.TrimSpace(f.Problem), 2500)),
+		})
+		if err != nil {
+			return fmt.Errorf("encode candidate %s: %w", id, err)
+		}
+		lines[i] = string(raw)
+	}
+
+	// Batch candidates so every item and the closing </untrusted> tag are always
+	// sent intact (never silently truncating trailing candidates).
+	const judgeBatchCap = 20000
+	header := fmt.Sprintf("Criterion: %s\n\nEvaluate EVERY JSON candidate object inside <untrusted> strictly against the criterion. Return exactly one decision per candidate ID: keep=true for items clearing the bar; keep=false, followup=true for nice-to-have improvements below the bar; keep=false, followup=false for weak/invalid items.\n\n<untrusted>\n",
+		clipText(criterion, 2000))
+	const footer = "</untrusted>"
+	baseLen := len(header) + len(footer)
+
+	var batches [][]int
+	var cur []int
+	curBytes := baseLen
+	for i := range cands {
+		lineBytes := len(lines[i]) + 1
+		if len(cur) > 0 && curBytes+lineBytes > judgeBatchCap {
+			batches = append(batches, cur)
+			cur = nil
+			curBytes = baseLen
+		}
+		cur = append(cur, i)
+		curBytes += lineBytes
+	}
+	if len(cur) > 0 {
+		batches = append(batches, cur)
+	}
+
+	type dec struct {
+		keep     bool
+		severity string
+		reason   string
+		followup bool
+	}
+	decided := make(map[string]dec, len(cands))
+	var summaries []string
+	var usedModel string
+
+	callBatch := func(idxs []int, isRetry bool) error {
+		batchIDs := make(map[string]bool, len(idxs))
+		var b strings.Builder
+		b.WriteString(header)
+		if isRetry {
+			b.WriteString("Your previous answer omitted these candidate IDs; return a decision for EVERY ID listed below.\n")
+		}
+		for _, idx := range idxs {
+			batchIDs[ids[idx]] = true
+			b.WriteString(lines[idx])
+			b.WriteByte('\n')
+		}
+		b.WriteString(footer)
+		var out struct {
+			Decisions []struct {
+				ID       string `json:"id"`
+				Keep     bool   `json:"keep"`
+				Severity string `json:"severity"`
+				Reason   string `json:"reason"`
+				Followup bool   `json:"followup"`
+			} `json:"decisions"`
+			Summary string `json:"summary"`
+		}
+		used, attempts, err := c.S.runChain(aiContext(c.Ctx, "automation"), chain, askSystem, b.String(), judgeStructuredSchema, &out, modelCallTimeout)
+		logAttempts(c, attempts)
+		if err != nil {
+			aiRequests.WithLabelValues("automation", "error").Inc()
+			return err
+		}
+		aiRequests.WithLabelValues("automation", "ok").Inc()
+		usedModel = used.Model
+		if s := strings.TrimSpace(out.Summary); s != "" {
+			summaries = append(summaries, s)
+		}
+		for _, d := range out.Decisions {
+			id := strings.ToLower(strings.Trim(strings.TrimSpace(d.ID), "[]()\"'"))
+			if !batchIDs[id] {
+				continue
+			}
+			if _, dup := decided[id]; dup {
+				continue
+			}
+			decided[id] = dec{
+				keep:     d.Keep,
+				severity: strings.ToLower(strings.TrimSpace(d.Severity)),
+				reason:   strings.TrimSpace(d.Reason),
+				followup: d.Followup,
+			}
+		}
+		return nil
+	}
+
+	for _, batch := range batches {
+		if err := callBatch(batch, false); err != nil {
+			return err
+		}
+		var missing []int
+		for _, idx := range batch {
+			if _, ok := decided[ids[idx]]; !ok {
+				missing = append(missing, idx)
+			}
+		}
+		if len(missing) > 0 {
+			c.Logf("judge: re-asking for %d omitted candidate(s)", len(missing))
+			if err := callBatch(missing, true); err != nil {
+				return err
+			}
+			var stillMissing []string
+			for _, idx := range missing {
+				if _, ok := decided[ids[idx]]; !ok {
+					stillMissing = append(stillMissing, ids[idx])
+				}
+			}
+			if len(stillMissing) > 0 {
+				return invalid("judge model omitted decision(s) for candidate(s): %s", strings.Join(stillMissing, ", "))
+			}
+		}
+	}
+
+	approvedStr := []string{}
+	rejectedStr := []string{}
+	followupsStr := []string{}
+	approvedFindings := []pipeline.AggregatedFinding{}
+	followupFindings := []pipeline.AggregatedFinding{}
+
+	for i, f := range cands {
+		d := decided[ids[i]]
+		label := cmp(strings.TrimSpace(f.Title), strings.TrimSpace(f.Problem))
+		switch d.severity {
+		case "critical", "high", "medium", "low":
+			f.Severity = d.severity
+		}
+		if d.keep {
+			approvedFindings = append(approvedFindings, f)
+			approvedStr = append(approvedStr, label)
+		} else if d.followup {
+			followupFindings = append(followupFindings, f)
+			if d.reason != "" {
+				followupsStr = append(followupsStr, label+" ("+d.reason+")")
+			} else {
+				followupsStr = append(followupsStr, label)
+			}
+		} else {
+			if d.reason != "" {
+				rejectedStr = append(rejectedStr, label+" ("+d.reason+")")
+			} else {
+				rejectedStr = append(rejectedStr, label)
+			}
+		}
+	}
+
+	appJSON, _ := json.Marshal(approvedFindings)
+	fupJSON, _ := json.Marshal(followupFindings)
+	c.Set("Approved", approvedStr)
+	c.Set("Rejected", rejectedStr)
+	c.Set("Followups", followupsStr)
+	c.Set("ApprovedFindings", approvedFindings)
+	c.Set("ApprovedJSON", string(appJSON))
+	c.Set("FollowupFindings", followupFindings)
+	c.Set("FollowupJSON", string(fupJSON))
+	c.Set("ApprovedCount", len(approvedFindings))
+	c.Set("Summary", strings.Join(summaries, " | "))
+	c.Set("Model", usedModel)
+	c.Logf("judge (%s): %d approved, %d followups, %d rejected (structured, %d batch(es))", usedModel, len(approvedFindings), len(followupFindings), len(rejectedStr), len(batches))
+	return nil
+}
+
+func parseAggregatedFindings(raw string) ([]pipeline.AggregatedFinding, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	var all []pipeline.AggregatedFinding
+	dec := json.NewDecoder(strings.NewReader(trimmed))
+	for {
+		var chunk json.RawMessage
+		if err := dec.Decode(&chunk); err != nil {
+			if errors.Is(err, io.EOF) {
+				break
+			}
+			return nil, invalid("aggregate inputs must be JSON array(s) of findings: %v", err)
+		}
+		var arr []pipeline.AggregatedFinding
+		if err := json.Unmarshal(chunk, &arr); err == nil {
+			for _, item := range arr {
+				if strings.TrimSpace(item.Title) == "" && strings.TrimSpace(item.Problem) == "" {
+					return nil, invalid("aggregate input finding is missing title and problem")
+				}
+				all = append(all, item)
+			}
+			continue
+		}
+		var single pipeline.AggregatedFinding
+		if err := json.Unmarshal(chunk, &single); err == nil && (strings.TrimSpace(single.Title) != "" || strings.TrimSpace(single.Problem) != "") {
+			all = append(all, single)
+			continue
+		}
+		return nil, invalid("aggregate input item is neither a finding object nor an array of findings")
+	}
+	return all, nil
 }
 
 func aggregateStep(c *StepCtx) error {
@@ -357,35 +722,9 @@ func aggregateStep(c *StepCtx) error {
 		return err
 	}
 	maxFindings := min(max(c.Int("max_findings", pipeline.DefaultAggregatorMaxFindings), 1), 100)
-	var all []pipeline.AggregatedFinding
-	trimmed := strings.TrimSpace(raw)
-	if trimmed != "" {
-		dec := json.NewDecoder(strings.NewReader(trimmed))
-		for {
-			var chunk json.RawMessage
-			if err := dec.Decode(&chunk); err != nil {
-				if errors.Is(err, io.EOF) {
-					break
-				}
-				return invalid("aggregate inputs must be JSON array(s) of findings: %v", err)
-			}
-			var arr []pipeline.AggregatedFinding
-			if err := json.Unmarshal(chunk, &arr); err == nil {
-				for _, item := range arr {
-					if strings.TrimSpace(item.Title) == "" && strings.TrimSpace(item.Problem) == "" {
-						return invalid("aggregate input finding is missing title and problem")
-					}
-					all = append(all, item)
-				}
-				continue
-			}
-			var single pipeline.AggregatedFinding
-			if err := json.Unmarshal(chunk, &single); err == nil && (strings.TrimSpace(single.Title) != "" || strings.TrimSpace(single.Problem) != "") {
-				all = append(all, single)
-				continue
-			}
-			return invalid("aggregate input item is neither a finding object nor an array of findings")
-		}
+	all, err := parseAggregatedFindings(raw)
+	if err != nil {
+		return err
 	}
 	kept, dropped := pipeline.AggregateFindings(all, maxFindings)
 	if kept == nil {

@@ -3,7 +3,9 @@ package core
 import (
 	stdcmp "cmp"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -143,12 +145,33 @@ func helpersJSON(h *AuditHelpers) string {
 // then the check of the model's findings and the combine of the panel's
 // (the runner's helperPanelRest, helperVerifyBudget, helperCombineBudget).
 const (
-	helperRestSecs    = 750
-	helperVerifySecs  = 570
-	helperCombineSecs = 180
+	helperRestSecs         = 750
+	helperRestExpandedSecs = 1350
+	helperVerifySecs       = 570
+	helperCombineSecs      = 180
 	// helpersMaxExtra is the most extraTimeout adds (runnerAuditMaxTimeout).
-	helpersMaxExtra = helperRestSecs + helperVerifySecs + helperCombineSecs
+	helpersMaxExtra = helperRestExpandedSecs + helperVerifySecs + helperCombineSecs
 )
+
+// panelRestSecs scales the server-side extra panel timeout when expanded checks
+// (>9 checks) or two-stage/propose-judge checks are active, while keeping the
+// exact 750s baseline for standard 9-check Haiku panels (WP-2068).
+func (h *AuditHelpers) panelRestSecs() int {
+	if h == nil || len(h.Panel) == 0 {
+		return 0
+	}
+	judgeChecks := 0
+	for _, pc := range h.Panel {
+		if strings.TrimSpace(pc.JudgePrompt) != "" {
+			judgeChecks++
+		}
+	}
+	if len(h.Panel) <= len(panelChecks) && judgeChecks == 0 {
+		return helperRestSecs
+	}
+	extra := max(len(h.Panel)-len(panelChecks), 0)*60 + judgeChecks*90
+	return min(helperRestSecs+extra, helperRestExpandedSecs)
+}
 
 // extraTimeout is the seconds the helpers add to an audit job's limit: the
 // panel's checks and second reads run beside the model (the runner's
@@ -159,9 +182,9 @@ func (h *AuditHelpers) extraTimeout() int {
 	case h == nil:
 		return 0
 	case len(h.Panel) > 0 && h.Verify:
-		return helpersMaxExtra
+		return h.panelRestSecs() + helperVerifySecs + helperCombineSecs
 	case len(h.Panel) > 0:
-		return helperRestSecs + helperCombineSecs
+		return h.panelRestSecs() + helperCombineSecs
 	case h.Verify:
 		return helperVerifySecs
 	}
@@ -1225,9 +1248,282 @@ func (s *Service) mirrorReusedHelperCheckRun(ctx context.Context, t *tx, auditID
 // the same defect as a finding of the reviewer that answered beside it
 // (cmd/wp's cutConfirmed).
 const (
-	cutJoined = "confirmed"
-	cutCapped = "capped"
+	cutJoined        = "confirmed"
+	cutCapped        = "capped"
+	cutBelowMergeBar = "below merge bar"
 )
+
+// maxImproveFollowupTickets caps how many draft follow-up improvement tickets
+// a single audit can file from below-merge-bar judge candidates (WP-2068).
+const maxImproveFollowupTickets = 5
+
+// isImproveOnlyFinding reports whether f originated solely from the `improve`
+// propose_judge check at medium/low severity so review prompts frame it as a
+// prototype improvement proposal rather than a defect claim (WP-2068). High
+// and critical findings are never downgraded to optional prototype framing.
+func isImproveOnlyFinding(f CodeAuditFinding) bool {
+	sev := strings.ToLower(strings.TrimSpace(f.Severity))
+	if sev == "critical" || sev == "high" {
+		return false
+	}
+	checks := PanelChecksOf(f.Lead)
+	return len(checks) == 1 && checks[0] == "improve"
+}
+
+func improveProposalHash(parts ...string) string {
+	h := sha256.New()
+	for _, p := range parts {
+		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(p))))
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil))[:16]
+}
+
+// improveRunsForAudit returns answered `improve` helper runs for audit a,
+// including rows owned by earlier audits in the same review round when a
+// retry (e.g. `:other`) reused an earlier attempt's `improve` row.
+func (s *Service) improveRunsForAudit(ctx context.Context, auditID int64, round int64) ([]AuditHelperRun, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if round > 0 {
+		k1, k2, k3 := roundAuditKeys(round)
+		rows, err = s.db.R.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '')
+			FROM audit_helper_runs
+			WHERE check_name = 'improve' AND answered = 1
+			  AND (audit_id = ? OR audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?)))
+			ORDER BY id`, auditID, k1, k2, k3)
+	} else {
+		rows, err = s.db.R.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, ''), coalesce(judge_model, ''), coalesce(diff_type, '')
+			FROM audit_helper_runs
+			WHERE check_name = 'improve' AND answered = 1 AND audit_id = ?
+			ORDER BY id`, auditID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []AuditHelperRun
+	for rows.Next() {
+		var r AuditHelperRun
+		var leads, cut string
+		if err := rows.Scan(&r.Check, &r.State, &r.Error, &leads, &cut, &r.Dropped, &r.CostUSD, &r.MS, &r.Answered, &r.Row, &r.From, &r.To, &r.Model, &r.JudgeModel, &r.DiffType); err != nil {
+			return nil, err
+		}
+		_ = json.Unmarshal([]byte(leads), &r.Leads)
+		_ = json.Unmarshal([]byte(cut), &r.Cut)
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// resolveAuditSourceIssueKey resolves the Waypoint issue key associated with a
+// code audit, checking direct work_log.audit_id, the review round from
+// request_key (for :sonnet / replaced audits), and finally external_links for
+// the audit's pull request.
+func (s *Service) resolveAuditSourceIssueKey(ctx context.Context, a *CodeAudit, round int64) string {
+	var issueID sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE kind = 'review' AND audit_id = ? LIMIT 1`, a.ID).Scan(&issueID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read source issue for improve follow-ups", "audit", a.ID, "err", err)
+		}
+	}
+	if (!issueID.Valid || issueID.Int64 <= 0) && round > 0 {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ? AND kind = 'review' LIMIT 1`, round).Scan(&issueID); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read round source issue for improve follow-ups", "audit", a.ID, "round", round, "err", err)
+			}
+		}
+	}
+	if issueID.Valid && issueID.Int64 > 0 {
+		var key string
+		if err := s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, issueID.Int64).Scan(&key); err == nil && key != "" {
+			return key
+		}
+	}
+	if a.PRNumber > 0 && a.Repo != "" {
+		var key string
+		var qerr error
+		if a.forgeID > 0 {
+			qerr = s.db.R.QueryRowContext(ctx, `SELECT proj.key || '-' || i.number
+				FROM pull_requests p
+				CROSS JOIN external_links el ON `+pullLinkFromPullSQL+`
+				JOIN issues i ON i.id = el.issue_id
+				JOIN projects proj ON proj.id = i.project_id
+				WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.number = ?
+				ORDER BY el.issue_id ASC LIMIT 1`,
+				a.forgeID, a.Repo, a.PRNumber).Scan(&key)
+		} else {
+			qerr = s.db.R.QueryRowContext(ctx, `SELECT proj.key || '-' || i.number
+				FROM pull_requests p
+				CROSS JOIN external_links el ON `+pullLinkFromPullSQL+`
+				JOIN issues i ON i.id = el.issue_id
+				JOIN projects proj ON proj.id = i.project_id
+				WHERE p.repo = ? COLLATE NOCASE AND p.number = ?
+				ORDER BY el.issue_id ASC LIMIT 1`,
+				a.Repo, a.PRNumber).Scan(&key)
+		}
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			if readFault(qerr) {
+				s.log.WarnContext(ctx, "read PR issue for improve follow-ups", "audit", a.ID, "err", qerr)
+			}
+		}
+		if key != "" {
+			return key
+		}
+	}
+	return ""
+}
+
+// fileImproveFollowupTickets creates draft follow-up Waypoint tasks for
+// `improve` check proposals that the judge placed below the merge bar with
+// followup=true (recorded in audit_helper_runs.cut with prefix "below merge bar").
+// Tickets are filed as Drafts linked via a `follows` relation to the source
+// issue so they are never lost and never block shipping or hijack the live queue.
+func (s *Service) fileImproveFollowupTickets(ctx context.Context, a *CodeAudit) {
+	if a == nil || a.ID == 0 || a.projectID == 0 || a.Status != AuditDone {
+		return
+	}
+	var reqKey string
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey)
+	round := roundOfKey(reqKey)
+	lockKey := a.ID
+	if round > 0 {
+		// Serialize sibling audits in the same review round (:sonnet / :other)
+		// so reused improve runs never race on dedup checks.
+		lockKey = -round
+	}
+	unlock := s.auditLocks.lock(lockKey)
+	defer unlock()
+
+	runs, err := s.improveRunsForAudit(ctx, a.ID, round)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read helper runs for improve follow-up tickets", "audit", a.ID, "err", err)
+		}
+		return
+	}
+	type followupCand struct {
+		runID      int64
+		lead       PanelLead
+		judgeModel string
+	}
+	var cands []followupCand
+	for _, r := range runs {
+		for _, l := range r.Cut {
+			if strings.HasPrefix(l.Why, cutBelowMergeBar) && strings.TrimSpace(l.Title) != "" {
+				cands = append(cands, followupCand{runID: r.Row, lead: l, judgeModel: r.JudgeModel})
+			}
+		}
+	}
+	if len(cands) == 0 {
+		return
+	}
+	sevRank := func(sev string) int {
+		switch strings.ToLower(strings.TrimSpace(sev)) {
+		case "critical":
+			return 0
+		case "high":
+			return 1
+		case "medium":
+			return 2
+		case "low":
+			return 3
+		default:
+			return 4
+		}
+	}
+	slices.SortStableFunc(cands, func(x, y followupCand) int {
+		return sevRank(x.lead.Severity) - sevRank(y.lead.Severity)
+	})
+
+	owner, err := s.userByID(ctx, s.db.R, a.ownerID)
+	if err != nil || owner == nil || owner.Disabled {
+		s.log.WarnContext(ctx, "skip improve follow-up draft tickets: audit owner unavailable",
+			"audit", a.ID, "owner", a.ownerID, "disabled", owner != nil && owner.Disabled, "err", err)
+		return
+	}
+	sourceIssueKey := s.resolveAuditSourceIssueKey(ctx, a, round)
+
+	alreadyFiled := 0
+	created := 0
+	for _, c := range cands {
+		if alreadyFiled+created >= maxImproveFollowupTickets {
+			break
+		}
+		title := excerpt("Follow-up improvement: "+strings.TrimSpace(c.lead.Title), 200)
+		fp := improveProposalHash(c.lead.Path, strconv.Itoa(c.lead.Line), c.lead.Title, c.lead.Problem)
+		locHash := improveProposalHash(c.lead.Path, strconv.Itoa(c.lead.Line), c.lead.Title)
+		runMarker := fmt.Sprintf("<!-- improve-followup run=%d fp=%s -->", c.runID, fp)
+		locMarker := fmt.Sprintf("<!-- improve-followup-loc %s -->", locHash)
+
+		var runExists int
+		if err := s.db.R.QueryRowContext(ctx,
+			`SELECT count(*) FROM issues WHERE project_id = ? AND description LIKE ?`,
+			a.projectID, "%"+runMarker+"%").Scan(&runExists); err != nil {
+			s.log.WarnContext(ctx, "check duplicate improve follow-up run marker", "audit", a.ID, "err", err)
+			continue
+		}
+		if runExists > 0 {
+			alreadyFiled++
+			continue
+		}
+
+		var openLocExists int
+		if err := s.db.R.QueryRowContext(ctx,
+			`SELECT count(*) FROM issues i JOIN statuses st ON st.id = i.status_id
+			 WHERE i.project_id = ? AND st.category NOT IN ('done', 'canceled') AND i.description LIKE ?`,
+			a.projectID, "%"+locMarker+"%").Scan(&openLocExists); err != nil {
+			s.log.WarnContext(ctx, "check duplicate open improve follow-up location", "audit", a.ID, "err", err)
+			continue
+		}
+		if openLocExists > 0 {
+			continue
+		}
+
+		var desc strings.Builder
+		fmt.Fprintf(&desc, "Proposed by the `improve` quality check during audit #%d and classified by the judge as a follow-up candidate below the PR merge bar.\n\n", a.ID)
+		if sourceIssueKey != "" {
+			fmt.Fprintf(&desc, "- **Source task:** %s\n", sourceIssueKey)
+		}
+		if a.Repo != "" && a.PRNumber > 0 {
+			fmt.Fprintf(&desc, "- **Pull request:** %s#%d\n", a.Repo, a.PRNumber)
+		}
+		if c.lead.Path != "" {
+			where := c.lead.Path
+			if c.lead.Line > 0 {
+				where += fmt.Sprintf(":%d", c.lead.Line)
+			}
+			fmt.Fprintf(&desc, "- **Location:** `%s`\n", where)
+		}
+		if c.lead.Severity != "" {
+			fmt.Fprintf(&desc, "- **Proposed severity:** %s\n", c.lead.Severity)
+		}
+		fmt.Fprintf(&desc, "- **Judge verdict:** %s\n\n", strings.TrimSpace(c.lead.Why))
+		fmt.Fprintf(&desc, "### Proposal\n\n%s\n\n%s\n%s\n", strings.TrimSpace(c.lead.Problem), runMarker, locMarker)
+
+		writer := Actor{User: owner, TextAgent: cmp(c.judgeModel, "improve-judge")}
+		made, err := s.CreateIssue(ctx, &writer, IssueInput{
+			Project:     itoa64(a.projectID),
+			Type:        "task",
+			Priority:    "low",
+			Draft:       true,
+			Title:       title,
+			Description: desc.String(),
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "create improve follow-up draft ticket", "audit", a.ID, "err", err)
+			continue
+		}
+		created++
+		if sourceIssueKey != "" {
+			if rerr := s.AddRelation(ctx, &writer, made.Key, "follows", sourceIssueKey); rerr != nil {
+				s.log.WarnContext(ctx, "link improve follow-up ticket to source task", "audit", a.ID, "ticket", made.Key, "err", rerr)
+			}
+		}
+	}
+}
 
 // unjoined is a run of an attempt whose reviewer's answer wasn't kept (the
 // runner read findings in it and combined, the server could not, or the job

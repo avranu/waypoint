@@ -311,6 +311,7 @@ func TestHelpersJSONAndExtraTimeout(t *testing.T) {
 	}
 
 	panel := []PanelCheck{{Name: "goals"}}
+	expandedPanel := make([]PanelCheck, len(panelChecks)+len(expandedPanelChecks))
 	for _, tc := range []struct {
 		name string
 		h    *AuditHelpers
@@ -321,13 +322,14 @@ func TestHelpersJSONAndExtraTimeout(t *testing.T) {
 		{"context only", &AuditHelpers{Context: "x"}, 0},
 		{"verify", &AuditHelpers{Verify: true}, 570},
 		{"panel", &AuditHelpers{Panel: panel}, 930},
-		{"panel and verify", &AuditHelpers{Panel: panel, Verify: true}, helpersMaxExtra},
+		{"panel and verify", &AuditHelpers{Panel: panel, Verify: true}, 1500},
+		{"expanded panel and verify", &AuditHelpers{Panel: expandedPanel, Verify: true}, helpersMaxExtra},
 	} {
 		if got := tc.h.extraTimeout(); got != tc.want {
 			t.Errorf("%s: extraTimeout = %d, want %d", tc.name, got, tc.want)
 		}
 	}
-	if helpersMaxExtra != 1500 {
+	if helpersMaxExtra != 2100 {
 		t.Errorf("helpersMaxExtra = %d", helpersMaxExtra)
 	}
 }
