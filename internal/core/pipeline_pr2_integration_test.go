@@ -508,3 +508,41 @@ func TestPR2ReviewRegressionsCore(t *testing.T) {
 		t.Fatalf("expected nil test_evidence for P1 when only P2 recorded sha, got %+v", snap)
 	}
 }
+
+// A ship a gate blocks, onto another task's open pull request, says whose
+// auto-merge it took off, and leaves an unarmed one as it was (audit
+// 2467.12).
+func TestBlockedShipOntoAnotherTasksPullRequestSaysSo(t *testing.T) {
+	a, _ := shipEnvOnForgeHost(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First"})
+	second := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Second"})
+	res, err := a.ship(first.Key, ShipSkip, skipWhy)
+	if err != nil || res.Pull == nil {
+		t.Fatalf("first: %v", err)
+	}
+	leak := func(in *OpenPRInput) {
+		skipWhy(in)
+		in.Change = &ChangeFacts{Numstat: "1\t0\tcfg.go\n", Diff: "diff --git a/cfg.go b/cfg.go\n--- a/cfg.go\n+++ b/cfg.go\n@@ -0,0 +1,1 @@\n+const k = \"ghp_" + "1234567890abcdef1234567890abcdef1234\"\n"}
+	}
+	declined := func() (n int) {
+		if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT arm_declined FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	_, err = a.ship(second.Key, ShipSkip, leak)
+	if !IsInvalid(err) || strings.Contains(err.Error(), "merge when ready") || declined() != 0 {
+		t.Fatalf("unarmed: err %v, arm_declined %d", err, declined())
+	}
+	if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE pull_requests SET armed_at = ? WHERE id = ?`, a.s.nowMS(), res.Pull.ID); err != nil {
+		t.Fatal(err)
+	}
+	_, err = a.ship(second.Key, ShipSkip, leak)
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "took merge when ready off") || !strings.Contains(err.Error(), first.Key+"'s pull request") {
+		t.Fatalf("armed: %v", err)
+	}
+	pr, err := a.s.prByID(a.ctx, a.s.db.R, res.Pull.ID)
+	if err != nil || pr.ArmedAt != nil {
+		t.Fatalf("still armed: %v %+v", err, pr)
+	}
+}
