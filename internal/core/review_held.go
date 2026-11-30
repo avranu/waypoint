@@ -268,6 +268,19 @@ func (s *Service) disarmUnreviewedPR(ctx context.Context, actor *Actor, prID int
 	return true, err
 }
 
+// markBeforePRFailoverDisarmed durably records on the round's before_pr that
+// Waypoint disarmed an existing auto-merge, so subsequent release or retry
+// notices report that auto-merge was disarmed rather than "wasn't armed"
+// (WP-2094, Audit 2539.5).
+func (s *Service) markBeforePRFailoverDisarmed(ctx context.Context, roundID int64) {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_disarmed', json('true')) WHERE id = ? AND before_pr != ''`, roundID)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "record failover disarm on round", "round", roundID, "err", err)
+	}
+}
+
 // shipAuthorize finds who the ship acts as and refuses what Waypoint may
 // not ship: the authority gone (the round ends with why), a pull request
 // open from the branch that isn't the task's, a branch that moved after the
@@ -465,12 +478,16 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				// the branch's PR so it cannot auto-merge unreviewed.
 				wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, pr.ID)
 				sh.disarmErr = derr
+				if derr == nil && wasArmed {
+					bp.FailoverDisarmed = true
+					s.markBeforePRFailoverDisarmed(ctx, r.id)
+				}
 				switch {
 				case derr != nil:
 					notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+derr.Error())
 					sh.notes, sh.armed, sh.babysat = notes, armed, babysat
 					return
-				case wasArmed:
+				case wasArmed || bp.FailoverDisarmed:
 					notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
 				default:
 					notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")

@@ -100,6 +100,11 @@ type beforePR struct {
 	// the PR, so retries after carry/disarm failure don't take doFinish and a
 	// later plain wp ship holds on undecided carried findings (WP-2094).
 	FailoverOpened bool `json:"failover_opened,omitempty"`
+	// FailoverDisarmed records that Waypoint disarmed an existing auto-merge
+	// before releasing the round (e.g. heldTooLong or an earlier shipArm try
+	// whose audit carryover failed), so the notice tells the person it was
+	// disarmed rather than "wasn't armed" (WP-2094, Audit 2539.5).
+	FailoverDisarmed bool `json:"failover_disarmed,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -529,11 +534,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	g.byWaypoint = in.byWaypoint
+	noSchedule := g.no
 	// On an already-open PR, even when default pre-PR reviews are off or no
-	// runner is currently online (g.no != ""), a plain wp ship (ShipAuto) must
-	// still go through the active review gate if a Pending/Running --review
-	// round is already open for this run (WP-2094, Audit 2527.2).
-	if g.no != "" && existing && intent == ShipAuto && g.x != nil && g.issueID != 0 {
+	// runner is currently online (g.no != ""), both plain wp ship (ShipAuto)
+	// and wp ship --review (ShipReview) must still go through the active review
+	// gate if a Pending or decidable (Running/Done/started-Failed) round is
+	// already open for this run (WP-2094, Audits 2527.2, 2539.1, 2539.4).
+	if g.no != "" && existing && intent != ShipSkip && g.x != nil && g.issueID != 0 {
 		run := g.run
 		if run == 0 {
 			var rerr error
@@ -542,9 +549,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			}
 		}
 		if run != 0 {
-			if _, st, _, _, rerr := s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, run, head); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+			if _, st, _, stStarted, rerr := s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, run, head); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
 				return false, "", "", rerr
-			} else if st == RoundPending || st == RoundRunning {
+			} else if st == RoundPending || roundDecidable(st, stStarted) {
 				g.run = run
 				g.no = ""
 			}
@@ -570,6 +577,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			}
 			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, 0, cmp(in.For, in.Issue), in.Reason), nil
 		case intent == ShipReview && existing:
+			if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+				return false, held, "", nil
+			}
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
 		case intent == ShipReview:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + ", so the pull request opens without it.", nil
@@ -592,13 +602,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	// On an already-open PR, plain wp ship (ShipAuto) never starts a new
-	// review round, but if a review round is already Pending or Running for
-	// this run it must go through the active review gate (reviewAgain /
-	// checkMarks) instead of bypassing it and arming auto-merge unchecked
-	// (WP-2094, Audit 2491.2). If a prior unreviewed failover opened the PR
-	// unarmed with undecided carried findings, hold and show them instead of
-	// silently arming it (Audit 2511.4).
-	if existing && intent == ShipAuto && state != RoundPending && state != RoundRunning {
+	// review round, but if a review round is already Pending or decidable
+	// (Running, Done, or started Failed) for this run it must go through the
+	// active review gate (reviewAgain / checkMarks) instead of bypassing it and
+	// arming auto-merge unchecked (WP-2094, Audits 2491.2, 2539.4). If a prior
+	// unreviewed failover opened the PR unarmed with undecided carried
+	// findings, hold and show them instead of silently arming it (Audit 2511.4).
+	if existing && intent == ShipAuto && state != RoundPending && !roundDecidable(state, started) {
 		if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
 			return false, held, "", nil
 		}
@@ -826,23 +836,57 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.key),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil
 	case state == RoundRunning:
+		if noSchedule != "" {
+			if existing && roundDecidable(state, started) {
+				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "The review under way is replaced: another starts after this turn."
 		err = schedule(id, "")
 	case state == RoundDone && !in.Force && in.HeadTime > 0 && (in.HeadTime+1)*1000 <= ended:
+		if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+			return false, held, n, err
+		}
 		notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
 		if existing {
 			notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
-		} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
-			return false, held, n, err
 		}
 		return true, "", notice, nil
 	case state == RoundDone && in.Force:
+		if noSchedule != "" {
+			if existing {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "A review already finished on this change; another is scheduled, as asked."
 		err = schedule(0, "")
 	case state == RoundDone:
+		if noSchedule != "" {
+			if existing {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "A review already finished on this change; another is scheduled for what was committed since."
 		err = schedule(0, "")
 	default:
+		if noSchedule != "" {
+			if existing && roundDecidable(state, started) {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		err = schedule(0, "")
 	}
 	if err != nil {

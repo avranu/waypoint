@@ -232,7 +232,7 @@ func endOf(in roundIn) (roundOut, bool) {
 	switch {
 	case in.State == RoundRunning && in.RunOpen && in.Check != checkAbsent:
 		return roundOut{}, false
-	case in.Unshipped && (in.State == RoundRunning || in.State == RoundPending) && in.ExistingPR && in.ClaimHeld && (!in.RunOpen || in.SessionEnded):
+	case in.Unshipped && (in.State == RoundRunning || in.State == RoundPending) && in.ExistingPR && in.ClaimHeld && !in.Taken && (!in.RunOpen || in.SessionEnded):
 		why := "the session ended during the review"
 		if !in.RunOpen && !in.SessionEnded {
 			why = "the session moved on during the review"
@@ -495,7 +495,23 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 			if r.issueID != 0 {
 				var claimedBy string
 				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, r.issueID).Scan(&claimedBy) == nil && claimedBy != "" && claimedBy == s.shipAgent(ctx, r, "", r.sessionID.Int64) {
-					in.ClaimHeld = true
+					// If /clear moved this run to a live successor session or
+					// a newer open run took over the task, do not treat the old
+					// round as holding the claim so failover never ends the
+					// successor's active run (WP-2094, Audit 2539.3).
+					var successorLive bool
+					if r.runID.Valid && r.runID.Int64 != 0 {
+						_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+							SELECT 1 FROM agent_runs ar JOIN agent_sessions sx ON sx.id = ar.session_id
+							WHERE ar.id = ? AND ar.session_id != ? AND sx.ended_at IS NULL
+						) OR EXISTS (
+							SELECT 1 FROM agent_runs ar
+							WHERE ar.issue_id = ? AND ar.id > ? AND ar.ended_at IS NULL
+						)`, r.runID.Int64, r.sessionID.Int64, r.issueID, r.runID.Int64).Scan(&successorLive)
+					}
+					if !successorLive {
+						in.ClaimHeld = true
+					}
 				}
 			}
 		}

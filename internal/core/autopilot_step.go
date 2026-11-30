@@ -1506,9 +1506,30 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			return rerr
 		} else if !in.RunOpen {
 			if out := decideRound(in); out.Do == doRelease {
+				// Respect ship backoff so a backed-off shipOwed (returning nil
+				// without acting) never stops the step and skips the Pending
+				// round while the open PR is still armed (WP-2094, Audit 2539.2).
+				if !s.shipDue(ctx, pending.id, now) {
+					if bp := roundBeforePR(ctx, s.db.R, pending.id); bp != nil && bp.ShipErr != "" && bp.ShipStop == "" {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't release "+pending.key+"'s review, trying again: "+forgeSaid(errors.New(bp.ShipErr)), bp.ShipNext)
+					}
+				}
 				if _, serr := s.shipOwed(ctx, pending.id); serr != nil {
 					s.log.WarnContext(ctx, "autopilot: release pending review after session moved on", "step", st.id, "round", pending.id, "err", serr)
-					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't release "+pending.key+"'s review, trying again: "+forgeSaid(serr), now+autopilotRetry.Milliseconds())
+					due := now + autopilotRetry.Milliseconds()
+					if bp := roundBeforePR(ctx, s.db.R, pending.id); bp != nil && bp.ShipNext > due {
+						due = bp.ShipNext
+					}
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't release "+pending.key+"'s review, trying again: "+forgeSaid(serr), due)
+				}
+				if cur, cerr := roundByID(ctx, s.db.R, pending.id); cerr != nil {
+					return cerr
+				} else if cur != nil && (cur.state == RoundPending || cur.state == RoundRunning) {
+					due := now + autopilotRetry.Milliseconds()
+					if bp := roundBeforePR(ctx, s.db.R, pending.id); bp != nil && bp.ShipNext > due {
+						due = bp.ShipNext
+					}
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting to retry releasing "+pending.key+"'s review", due)
 				}
 				return s.stepUpdate(ctx, st.id, StepStopped, "moved", out.Why, 0)
 			}
@@ -1666,9 +1687,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			// if disarm fails (WP-2094, Audit 2527.5).
 			if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil && bp.Existing {
 				if prID := s.openPROfBranch(ctx, bp); prID != 0 {
-					if _, derr := s.disarmUnreviewedPR(ctx, nil, prID); derr != nil {
+					wasArmed, derr := s.disarmUnreviewedPR(ctx, nil, prID)
+					if derr != nil {
 						s.log.WarnContext(ctx, "autopilot: disarm open pull request before releasing held review", "round", review.id, "task", review.key, "pr", prID, "err", derr)
 						return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't disarm "+review.key+"'s pull request before releasing its review: "+derr.Error(), now+autopilotRetry.Milliseconds())
+					}
+					if wasArmed {
+						s.markBeforePRFailoverDisarmed(ctx, review.id)
 					}
 				}
 			}
