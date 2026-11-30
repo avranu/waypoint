@@ -412,11 +412,13 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = c.updateState(func(s *State) {
+	if err := c.updateState(func(s *State) {
 		s.HarnessHooks["antigravity"].Tried = time.Now().Add(-25 * time.Hour)
-	})
+	}); err != nil {
+		t.Fatal(err)
+	}
 	c.refreshHarnessHooks(harness.ByName("antigravity"))
-	raw, _ := os.ReadFile(agyHooks)
+	raw := readTestFile(t, agyHooks)
 	if !strings.Contains(string(raw), "/opt/new/bin/wp") {
 		t.Fatalf("refreshHarnessHooks did not update binary path:\n%s", raw)
 	}
@@ -427,14 +429,23 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 		t.Fatalf("wp hook codex should remind about /hooks:\n%s", out)
 	}
 	swapHookExe(t, "/opt/new/bin/wp")
-	c2, _ := newCLI(io.Discard, io.Discard)
-	_ = c2.updateState(func(s *State) {
-		if s.HarnessHooks["codex"] != nil {
-			s.HarnessHooks["codex"].Tried = time.Now().Add(-25 * time.Hour)
+	c2, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.updateState(func(s *State) {
+		if s.HarnessHooks["codex"] == nil {
+			t.Fatal("no refresh record for the Codex hooks wp hook codex installed")
 		}
-	})
+		s.HarnessHooks["codex"].Tried = time.Now().Add(-25 * time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	c2.refreshHarnessHooks(harness.ByName("codex"))
-	cdxRaw, _ := os.ReadFile(codexHooks)
+	cdxRaw := readTestFile(t, codexHooks)
+	if !strings.Contains(string(cdxRaw), "/usr/local/bin/wp") {
+		t.Fatalf("Codex hooks.json doesn't hold the installed hooks:\n%s", cdxRaw)
+	}
 	if strings.Contains(string(cdxRaw), "/opt/new/bin/wp") {
 		t.Fatalf("refreshHarnessHooks unexpectedly rewrote Codex hooks.json:\n%s", cdxRaw)
 	}
@@ -456,12 +467,7 @@ func TestHarnessGuardBypassesAndContinuations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = c.updateState(func(s *State) {
-			if s.Unattended == nil {
-				s.Unattended = map[string]time.Time{}
-			}
-			s.Unattended[sid] = time.Now()
-		})
+		markSessionUnattended(t, c, sid)
 		return c
 	}
 
@@ -539,7 +545,7 @@ func TestHarnessGuardBypassesAndContinuations(t *testing.T) {
 	if st.Unattended["agy-cont"].IsZero() {
 		t.Fatalf("antigravity Stop continuation cleared unattended flag!")
 	}
-	rawState, _ := os.ReadFile(filepath.Join(cCont.dir, "state.json"))
+	rawState := readTestFile(t, filepath.Join(cCont.dir, "state.json"))
 	if strings.Contains(string(rawState), secretPrompt) {
 		t.Fatalf("raw prompt leaked into state.json: %s", rawState)
 	}
@@ -626,6 +632,7 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "env " + heredoc(ordinary)}, false},
 		{"shell", map[string]any{"command": "grep -r apply_patch ."}, false},
 		{"shell", map[string]any{"command": "command -v apply_patch"}, false},
+		{"shell", map[string]any{"command": []any{"echo", 1}}, true},
 		{"shell", map[string]any{"command": []string{"ls", "-la"}}, false},
 		{"shell", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
 		{"shell", map[string]any{"command": heredoc(ordinary), "workdir": filepath.Join(repo, "sub")}, false},
@@ -636,12 +643,7 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		_ = c2.updateState(func(s *State) {
-			if s.Unattended == nil {
-				s.Unattended = map[string]time.Time{}
-			}
-			s.Unattended[sid] = time.Now()
-		})
+		markSessionUnattended(t, c2, sid)
 		out := runHarnessHook(t, c2, "codex", harness.KindPreTool, map[string]any{
 			"session_id":      sid,
 			"cwd":             repo,
@@ -653,6 +655,35 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 			t.Errorf("%s %v: deny = %v, want %v: %s", c.tool, c.input, got, c.deny, out)
 		}
 	}
+}
+
+// markSessionUnattended marks sid as a session autopilot drives, so the guard
+// judges its calls; a mark that can't be saved fails the test, since every
+// call would otherwise be allowed and a "not denied" case would pass for it.
+func markSessionUnattended(t *testing.T, c *cli, sid string) {
+	t.Helper()
+	if err := c.updateState(func(s *State) {
+		if s.Unattended == nil {
+			s.Unattended = map[string]time.Time{}
+		}
+		s.Unattended[sid] = time.Now()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if c.loadState().Unattended[sid].IsZero() {
+		t.Fatalf("%s not marked unattended", sid)
+	}
+}
+
+// readTestFile is the file at path; one that can't be read fails the test,
+// so a check that something is absent never passes on empty content.
+func readTestFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path) // #nosec G304 -- a test's own temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
 }
 
 func mustRaw(t *testing.T, v any) json.RawMessage {

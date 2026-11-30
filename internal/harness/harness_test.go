@@ -198,11 +198,7 @@ func TestAntigravityInstallPreservesUserHooks(t *testing.T) {
 	if !res.Changed || res.Present || res.Backup == "" {
 		t.Fatalf("first install = %+v", res)
 	}
-	raw, _ := os.ReadFile(path)
-	var doc map[string]any
-	if err := json.Unmarshal(raw, &doc); err != nil {
-		t.Fatal(err)
-	}
+	doc, raw := readJSON(t, path)
 	if doc["auto-safety-classifier"] == nil || doc["waypoint"] == nil {
 		t.Fatalf("expected both user and waypoint keys: %s", raw)
 	}
@@ -228,9 +224,7 @@ func TestAntigravityInstallPreservesUserHooks(t *testing.T) {
 	if err != nil || !res5.Changed {
 		t.Fatalf("uninstall = %+v (%v)", res5, err)
 	}
-	after, _ := os.ReadFile(path)
-	doc = nil
-	_ = json.Unmarshal(after, &doc)
+	doc, after := readJSON(t, path)
 	if doc["auto-safety-classifier"] == nil || doc["waypoint"] != nil {
 		t.Fatalf("after uninstall: %s", after)
 	}
@@ -243,9 +237,7 @@ func TestAntigravityInstallPreservesUserHooks(t *testing.T) {
 	if err != nil || !res6.Changed {
 		t.Fatalf("disabled refresh = %+v (%v)", res6, err)
 	}
-	raw6, _ := os.ReadFile(path)
-	doc = nil
-	_ = json.Unmarshal(raw6, &doc)
+	doc, raw6 := readJSON(t, path)
 	wpEntry, _ := doc["waypoint"].(map[string]any)
 	if en, ok := wpEntry["enabled"].(bool); !ok || en {
 		t.Fatalf("refresh re-enabled disabled waypoint group: %s", raw6)
@@ -281,7 +273,7 @@ func TestGeminiCodecAndInstall(t *testing.T) {
 	if err != nil || !res.Changed {
 		t.Fatalf("gemini install = %+v (%v)", res, err)
 	}
-	body, _ := os.ReadFile(path)
+	body := readFile(t, path)
 	for _, want := range []string{`"theme": "dark"`, `"my-check"`, `"BeforeTool"`, `"BeforeAgent"`, `"AfterAgent"`, `"timeout": 10000`} {
 		if !strings.Contains(string(body), want) {
 			t.Errorf("missing %q in %s", want, body)
@@ -291,7 +283,7 @@ func TestGeminiCodecAndInstall(t *testing.T) {
 	if err != nil || !res2.Changed {
 		t.Fatalf("gemini uninstall = %+v (%v)", res2, err)
 	}
-	after, _ := os.ReadFile(path)
+	after := readFile(t, path)
 	if strings.Contains(string(after), geminiHookMarker) || !strings.Contains(string(after), `"my-check"`) {
 		t.Fatalf("after gemini uninstall: %s", after)
 	}
@@ -321,7 +313,7 @@ func TestCodexCodecAndInstall(t *testing.T) {
 	if strings.TrimSpace(stopEmpty) != "{}" {
 		t.Fatalf("codex empty stop = %q, want {}", stopEmpty)
 	}
-	raw, _ := os.ReadFile(path)
+	raw := readFile(t, path)
 	for _, want := range []string{`"SubagentStart"`, `"SubagentStop"`, `"SessionEnd"`, `spawn_agent`, `"timeout": 300`} {
 		if !strings.Contains(string(raw), want) {
 			t.Errorf("codex hooks.json missing %q:\n%s", want, raw)
@@ -380,6 +372,29 @@ func TestToolNormalizationSecurityCases(t *testing.T) {
 	if tool != ToolAgent || !strings.Contains(string(raw), `"subagent_type":"research"`) || !strings.Contains(string(raw), `"model":"pro"`) {
 		t.Fatalf("invoke_subagent array = %s %s", tool, raw)
 	}
+}
+
+// readFile is the file at path; a file that can't be read fails the test, so
+// an assertion that something is absent never passes on empty content.
+func readFile(t *testing.T, path string) []byte {
+	t.Helper()
+	b, err := os.ReadFile(path) // #nosec G304 -- a test's own temp file
+	if err != nil {
+		t.Fatal(err)
+	}
+	return b
+}
+
+// readJSON is the JSON object in the file at path, and its bytes; one that
+// can't be read or decoded fails the test rather than leaving a nil map.
+func readJSON(t *testing.T, path string) (map[string]any, []byte) {
+	t.Helper()
+	b := readFile(t, path)
+	var doc map[string]any
+	if err := json.Unmarshal(b, &doc); err != nil {
+		t.Fatalf("%s: %v\n%s", path, err, b)
+	}
+	return doc, b
 }
 
 func mustJSON(t *testing.T, v any) string {
@@ -466,10 +481,10 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 	if !errors.Is(err, errConfigChanged) {
 		t.Fatalf("err = %v, want errConfigChanged", err)
 	}
-	if got, _ := os.ReadFile(path); string(got) != string(saved) {
+	if got := readFile(t, path); string(got) != string(saved) {
 		t.Fatalf("file = %s, want the concurrent save kept", got)
 	}
-	if left, _ := filepath.Glob(filepath.Join(dir, ".wp-hook-*.tmp")); len(left) != 0 {
+	if left, err := filepath.Glob(filepath.Join(dir, ".wp-hook-*.tmp")); err != nil || len(left) != 0 {
 		t.Fatalf("temp files left: %v", left)
 	}
 	// A file created after a read that found none is also a conflict.
@@ -582,7 +597,7 @@ func TestInstallThroughSymlink(t *testing.T) {
 		if fi, err := os.Lstat(link); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 			t.Errorf("%s: the link was replaced by a file", name)
 		}
-		if b, _ := os.ReadFile(target); !strings.Contains(string(b), "/usr/local/bin/wp") {
+		if b := readFile(t, target); !strings.Contains(string(b), "/usr/local/bin/wp") {
 			t.Errorf("%s: target not updated: %s", name, b)
 		}
 
@@ -597,7 +612,7 @@ func TestInstallThroughSymlink(t *testing.T) {
 		if fi, err := os.Lstat(dangling); err != nil || fi.Mode()&os.ModeSymlink == 0 {
 			t.Errorf("%s: the dangling link was replaced by a file", name)
 		}
-		if b, _ := os.ReadFile(missing); !strings.Contains(string(b), "/usr/local/bin/wp") {
+		if b := readFile(t, missing); !strings.Contains(string(b), "/usr/local/bin/wp") {
 			t.Errorf("%s: dangling target not created: %s", name, b)
 		}
 	}
@@ -606,6 +621,7 @@ func TestInstallThroughSymlink(t *testing.T) {
 // Codex commands and patches sent as argv lists are read, not dropped.
 func TestCodexArgvForms(t *testing.T) {
 	patch := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
+	const passThrough = "\x00as sent"
 	type canon struct {
 		Command   string   `json:"command"`
 		FilePaths []string `json:"file_paths"`
@@ -621,13 +637,24 @@ func TestCodexArgvForms(t *testing.T) {
 		{"shell", `{"command":["apply_patch",` + mustJSON(t, patch) + `],"workdir":"/w"}`, ToolEdit, "", []string{"/w/.claude/settings.json"}},
 		{"shell", `{"command":"apply_patch < p.diff"}`, ToolBash, "apply_patch < p.diff", nil},
 		{"shell", `{"command":"grep -r apply_patch ."}`, ToolBash, "grep -r apply_patch .", nil},
-		{"shell", `{"command":["echo",1]}`, ToolBash, "", nil},
+		// Not read: the arguments go on as sent, which the guard can't
+		// decode, so it refuses the call (TestCodexShellArgvAndPatchGuarded).
+		{"shell", `{"command":["echo",1]}`, ToolBash, passThrough, nil},
 		{"apply_patch", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
 		{"apply_patch", `{"input":` + mustJSON(t, patch) + `}`, ToolEdit, "", []string{".claude/settings.json"}},
 	} {
 		tool, raw := NormalizeTool("codex", c.tool, json.RawMessage(c.args))
+		if c.wantCmd == passThrough {
+			if tool != c.wantTool || string(raw) != c.args {
+				t.Errorf("%s %s = %s %s, want %s with the arguments as sent", c.tool, c.args, tool, raw, c.wantTool)
+			}
+			continue
+		}
 		var got canon
-		_ = json.Unmarshal(raw, &got)
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Errorf("%s %s: canonical input %s doesn't decode: %v", c.tool, c.args, raw, err)
+			continue
+		}
 		if tool != c.wantTool || got.Command != c.wantCmd || strings.Join(got.FilePaths, ",") != strings.Join(c.wantPaths, ",") {
 			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
 		}
