@@ -103,6 +103,7 @@ type PreTaskBlock struct {
 	CommandSHA256 string `json:"command_sha256,omitempty"`
 	Source        string `json:"source,omitempty"`
 	// Trust metadata populated by GetPreTaskPlan for custom_command blocks (C2).
+	AuthorID     int64  `json:"-"`
 	Authorized   bool   `json:"authorized,omitempty"`
 	TrustStatus  string `json:"trust_status,omitempty"`
 	TrustReason  string `json:"trust_reason,omitempty"`
@@ -141,6 +142,11 @@ type CustomPreTaskCommand struct {
 	Enabled    bool   `json:"enabled"`
 	Blocking   bool   `json:"blocking,omitempty"`
 	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	// AuthorID is server-managed: the user ID of the project owner who authored
+	// or last modified this specific command (audit 2455.10). Unrelated saves
+	// by another owner preserve AuthorID so a demoted owner's command is never
+	// silently re-authorized.
+	AuthorID int64 `json:"author_id,omitempty"`
 }
 
 // PreTaskPlan is returned by GET /api/v1/projects/{key}/pipeline/pre-task/{issueKey}.

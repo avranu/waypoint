@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -440,9 +441,11 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var curVer int
+		var curRaw string
+		var curUpdatedBy sql.NullInt64
 		err := t.QueryRowContext(ctx,
-			`SELECT version FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo).Scan(&curVer)
+			`SELECT version, overrides_json, updated_by FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw, &curUpdatedBy)
 		exists := true
 		if errors.Is(err, sql.ErrNoRows) {
 			exists = false
@@ -454,6 +457,47 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
 				normRepo, *in.ExpectedVersion, curVer, kernel.ErrConflict)
 		}
+
+		// Preserve per-command AuthorID for unchanged custom commands so an
+		// unrelated save by another owner cannot silently re-authorize a
+		// command added by a demoted or disabled owner (audit 2455.10).
+		if len(cleaned.CustomPreTask) > 0 {
+			existingByID := map[string]CustomPreTaskCommand{}
+			if curRaw != "" && curRaw != "{}" {
+				var curOv ConfigOverride
+				if json.Unmarshal([]byte(curRaw), &curOv) == nil {
+					for _, prev := range curOv.CustomPreTask {
+						existingByID[prev.ID] = prev
+					}
+				}
+			}
+			var actorID int64
+			if actor != nil && actor.User != nil {
+				actorID = actor.ID()
+			}
+			for i := range cleaned.CustomPreTask {
+				c := &cleaned.CustomPreTask[i]
+				if prev, ok := existingByID[c.ID]; ok &&
+					strings.TrimSpace(prev.Command) == c.Command &&
+					effectiveCustomPhase(prev.Phase) == effectiveCustomPhase(c.Phase) &&
+					(!c.Enabled || prev.Enabled) {
+					if prev.AuthorID > 0 {
+						c.AuthorID = prev.AuthorID
+					} else if curUpdatedBy.Valid {
+						c.AuthorID = curUpdatedBy.Int64
+					} else {
+						c.AuthorID = 0
+					}
+				} else {
+					c.AuthorID = actorID
+				}
+			}
+			raw, err = json.Marshal(cleaned)
+			if err != nil {
+				return err
+			}
+		}
+
 		nextVer := curVer + 1
 		if !exists {
 			if _, err := t.ExecContext(ctx,
@@ -735,4 +779,12 @@ func cmpStr(a, b string) string {
 		return a
 	}
 	return b
+}
+
+func effectiveCustomPhase(p string) string {
+	p = strings.TrimSpace(p)
+	if p == PreTaskPhasePreLaunch {
+		return PreTaskPhasePreLaunch
+	}
+	return PreTaskPhasePostWorktree
 }

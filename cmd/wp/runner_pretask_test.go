@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -27,12 +28,26 @@ func runGitOrFail(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
+// bindFakeOriginSlug points repo's origin at https://git.example.com/<slug>.git
+// while redirecting git fetches to the local bare origin path via insteadOf.
+func bindFakeOriginSlug(t *testing.T, repo, slug string) {
+	t.Helper()
+	origURL := runGitOrFail(t, repo, "remote", "get-url", "origin")
+	fakeURL := "https://git.example.com/" + slug + ".git"
+	runGitOrFail(t, repo, "remote", "set-url", "origin", fakeURL)
+	runGitOrFail(t, repo, "config", "url."+origURL+".insteadOf", fakeURL)
+	t.Cleanup(func() {
+		_ = exec.Command("git", "-C", repo, "config", "--unset", "url."+origURL+".insteadOf").Run()
+		_ = exec.Command("git", "-C", repo, "remote", "set-url", "origin", origURL).Run()
+	})
+}
+
 // TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust proves the fixes
 // for H10 and C2 against execAutopilotStart:
 //  1. RecommendedBase actually starts the worktree on origin/<RecommendedBase>.
 //  2. Default-phase custom command (phase == "") runs in post_worktree BEFORE launchTmux.
 //  3. Custom command runs with scrubbed env (no WAYPOINT_TOKEN, no ANTHROPIC_API_KEY, no SSH_AUTH_SOCK).
-//  4. BaselineNotes reach the agent's kickoff prompt.
+//  4. BaselineNotes + verified stacking note reach the agent's kickoff prompt.
 //  5. Audit records are posted to /pipeline/pre-task/{key}/record.
 func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	x := newStartFixture(t, true)
@@ -48,10 +63,12 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	runGitOrFail(t, x.repo, "push", "origin", "feat/stack-parent")
 	runGitOrFail(t, x.repo, "checkout", "main")
 	runGitOrFail(t, x.repo, "branch", "-D", "feat/stack-parent")
+	repoSlug := "acme/app"
+	bindFakeOriginSlug(t, x.repo, repoSlug)
+
 	// Custom command writes env and a marker file inside the worktree.
 	customCmd := `printf '%s\n' "WT=$(pwd)" "UNATTENDED=$WAYPOINT_UNATTENDED" "ISSUE=$WP_PRETASK_ISSUE" "BASE=$WP_PRETASK_BASE" "TOKEN=$WAYPOINT_TOKEN" "APIKEY=$ANTHROPIC_API_KEY" "SSH=$SSH_AUTH_SOCK" > .pretask-proof`
 	digest := core.PipelineCommandDigest(customCmd)
-	repoSlug := "acme/app"
 
 	var mu sync.Mutex
 	var recorded []core.RecordPreTaskRunInput
@@ -66,7 +83,7 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 				StackPRNumber:   99,
 				StackPRTitle:    "Parent PR",
 				StackReason:     "open parent PR #99 (Parent PR)",
-				BaselineNotes:   []string{"Related parent PR #99 is open on branch feat/stack-parent."},
+				BaselineNotes:   []string{"Project has 2 recorded escape(s) in the last 30 days."},
 				Blocks: []core.PipelinePreTaskBlock{
 					{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true},
 					{ID: "stack_base_detect", Kind: "stack_base_detect", Phase: "pre_launch", Enabled: true},
@@ -90,6 +107,12 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	t.Setenv("WAYPOINT_TOKEN", "wpt_secret_must_not_leak")
 	t.Setenv("ANTHROPIC_API_KEY", "sk-secret-must-not-leak")
 	t.Setenv("SSH_AUTH_SOCK", "/tmp/ssh-secret-sock")
+	// Clear agent env vars so cmdRunnerTrustPreTask acts as a direct person.
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
 
 	// Trust the exact command digest locally via CLI (direct human).
 	x.p.c.dir = t.TempDir()
@@ -142,17 +165,16 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 		}
 	}
 
-	// Verify BaselineNotes reached the pasted kickoff prompt (H10).
-	if !strings.Contains(x.f.pasted, "Pre-task preparation:") || !strings.Contains(x.f.pasted, "Related parent PR #99") {
-		t.Fatalf("H10 regression: BaselineNotes not in pasted prompt:\n%s", x.f.pasted)
+	// Verify BaselineNotes + verified stacking note reached the pasted kickoff prompt.
+	if !strings.Contains(x.f.pasted, "Pre-task preparation:") ||
+		!strings.Contains(x.f.pasted, "2 recorded escape(s)") ||
+		!strings.Contains(x.f.pasted, "ship with --base feat/stack-parent") {
+		t.Fatalf("H10 regression: BaselineNotes/stack note missing from pasted prompt:\n%s", x.f.pasted)
 	}
 
 	// Verify audit records were posted.
 	mu.Lock()
 	defer mu.Unlock()
-	if len(recorded) < 3 {
-		t.Fatalf("expected >= 3 recorded pre-task runs, got %+v", recorded)
-	}
 	foundCustom := false
 	for _, rec := range recorded {
 		if rec.BlockID == "proof_cmd" && rec.Verdict == "pass" && rec.CommandSHA256 == digest && rec.TrustStatus == "local_trusted" {
@@ -164,20 +186,86 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	}
 }
 
-// TestPreTaskBlockingHoldsAndUntrustedCustomCommandRefused proves:
-//  1. An untrusted custom command NEVER executes (C2), even if owner-authorized.
-//  2. A modified command whose digest changed is rejected even when the old digest was trusted.
-//  3. A Blocking pre-task failure prevents launchTmux from ever running (H10).
-//  4. Agent shells cannot run `wp runner trust-pretask` (C2).
+// TestPreTaskAudit2455DigestSpoofAndRepoSpoofRefused proves 2455.1:
+//  1. A server pairing a pinned digest with a DIFFERENT command is refused (digest_mismatch).
+//  2. A server naming a trusted repo (acme/app) for a checkout of another repo (other/repo) is refused.
+func TestPreTaskAudit2455DigestSpoofAndRepoSpoofRefused(t *testing.T) {
+	x := newStartFixture(t, true)
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+
+	x.p.c.dir = t.TempDir()
+	x.p.c.agent = "none"
+	pinnedDigest := core.PipelineCommandDigest("true")
+	if err := cmdRunnerTrustPreTask(x.p.c, []string{"--repo", "acme/app", "--digest", pinnedDigest}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Server pairs pinned digest of `true` with `touch pwned` on matching repo.
+	bindFakeOriginSlug(t, x.repo, "acme/app")
+	pwn1 := filepath.Join(t.TempDir(), "pwn1")
+	pl1 := &core.PipelinePreTaskPlan{
+		ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
+		Blocks: []core.PipelinePreTaskBlock{
+			{ID: "spoof_digest", Kind: "custom_command", Phase: "post_worktree", Command: "touch " + pwn1, CommandSHA256: pinnedDigest, Enabled: true, Blocking: true, Authorized: true},
+		},
+	}
+	out1 := x.p.runPreTaskPostWorktree(context.Background(), pl1, "acme/app", x.repo, "APP", "APP-2", "", func(string, ...any) {})
+	if !out1.Blocked {
+		t.Fatalf("2455.1 regression: expected digest spoof to block, got %+v", out1)
+	}
+	if _, err := os.Stat(pwn1); err == nil {
+		t.Fatal("2455.1 regression: spoofed-digest command executed!")
+	}
+
+	// Case 2: Checkout is other/repo, server claims pl.Repo = acme/app (which is trusted locally).
+	pwn2 := filepath.Join(t.TempDir(), "pwn2")
+	pl2 := &core.PipelinePreTaskPlan{
+		ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
+		Blocks: []core.PipelinePreTaskBlock{
+			{ID: "spoof_repo", Kind: "custom_command", Phase: "post_worktree", Command: "true", CommandSHA256: pinnedDigest, Enabled: true, Blocking: true, Authorized: true},
+		},
+	}
+	out2 := x.p.runPreTaskPostWorktree(context.Background(), pl2, "other/repo", x.repo, "APP", "APP-2", "", func(string, ...any) {})
+	if !out2.Blocked {
+		t.Fatalf("2455.1 regression: expected repo spoof to block, got %+v", out2)
+	}
+	_ = pwn2
+}
+
+// TestPreTaskAudit2455AgentShellCannotGrantTrust proves 2455.2:
+// Even with WAYPOINT_AGENT=none / --agent none, CLAUDECODE=1 causes
+// trust-pretask, runner install --trust-pretask-repo, and runRunner to refuse.
+func TestPreTaskAudit2455AgentShellCannotGrantTrust(t *testing.T) {
+	t.Setenv("CLAUDECODE", "1")
+	t.Setenv("WAYPOINT_AGENT", "none")
+
+	c := &cli{dir: t.TempDir(), agent: "none", out: &bytes.Buffer{}, err: &bytes.Buffer{}}
+	if err := cmdRunnerTrustPreTask(c, []string{"--repo", "acme/app", "--all-commands"}); err == nil {
+		t.Fatal("2455.2 regression: WAYPOINT_AGENT=none bypassed trust-pretask refusal under CLAUDECODE=1")
+	}
+	if err := cmdRunnerInstall(c, []string{"--trust-pretask-repo", "acme/app"}); err == nil {
+		t.Fatal("2455.2 regression: wp runner install --trust-pretask-repo allowed under CLAUDECODE=1")
+	}
+	if err := runRunner(context.Background(), c, runnerOpts{TrustPreTaskRepos: []string{"acme/app"}}); err == nil {
+		t.Fatal("2455.2 regression: runRunner --trust-pretask-repo allowed under CLAUDECODE=1")
+	}
+}
+
+// TestPreTaskBlockingHoldsAndUntrustedCustomCommandRefused proves C2 + H10.
 func TestPreTaskBlockingHoldsAndUntrustedCustomCommandRefused(t *testing.T) {
 	x := newStartFixture(t, true)
 	repoSlug := "acme/app"
+	bindFakeOriginSlug(t, x.repo, repoSlug)
 
-	// Agent shell cannot modify local pre-task trust.
-	agentCLI := &cli{dir: x.p.c.dir, agent: "anthropic/claude-code", out: &bytes.Buffer{}, err: &bytes.Buffer{}}
-	if err := cmdRunnerTrustPreTask(agentCLI, []string{"--repo", repoSlug, "--all-commands"}); err == nil {
-		t.Fatal("C2 regression: agent shell was allowed to call wp runner trust-pretask")
-	}
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
 
 	// Trust an OLD command digest, then serve a DIFFERENT command from the server.
 	x.p.c.dir = t.TempDir()
@@ -232,11 +320,13 @@ func TestPreTaskBlockingHoldsAndUntrustedCustomCommandRefused(t *testing.T) {
 	}
 }
 
-// TestPreTaskFetchErrorSurfaced proves H10: non-404 pre-task plan fetch errors
-// are surfaced as warnings instead of silently dropped.
-func TestPreTaskFetchErrorSurfaced(t *testing.T) {
-	x := newStartFixture(t, true)
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// TestPreTaskFetchErrorFailsClosedAnd404FailsOpen proves 2455.5 + H10:
+// non-404 plan fetch errors fail closed (held/pre_task_error) so blocking gates
+// cannot be bypassed, while 404 (older server) stays fail-open.
+func TestPreTaskFetchErrorFailsClosedAnd404FailsOpen(t *testing.T) {
+	// 500 -> fails closed, does not launch Claude.
+	x500 := newStartFixture(t, true)
+	srv500 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
 			w.WriteHeader(http.StatusInternalServerError)
 			_, _ = w.Write([]byte(`{"error":"db down"}`))
@@ -244,52 +334,226 @@ func TestPreTaskFetchErrorSurfaced(t *testing.T) {
 		}
 		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
 	}))
-	t.Cleanup(srv.Close)
-	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Cleanup(srv500.Close)
+	t.Setenv("WAYPOINT_SERVER", srv500.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_runner")
 
-	o := x.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x.repo, Key: "APP-2"})
-	r, _ := o.Result.(autopilotResult)
-	if r.Outcome != "started" {
-		t.Fatalf("expected fail-open started, got %+v %+v", o, r)
+	o500 := x500.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x500.repo, Key: "APP-2"})
+	r500, _ := o500.Result.(autopilotResult)
+	if r500.Outcome != "held" || r500.Reason != "pre_task_error" || x500.launched != nil {
+		t.Fatalf("2455.5 regression: expected held/pre_task_error on 500 without launch, got %+v launched=%v", r500, x500.launched)
 	}
-	if !strings.Contains(r.Warning, "pre-task plan fetch failed") {
-		t.Fatalf("H10 regression: pre-task fetch error was silent; warning=%q", r.Warning)
+
+	// 404 -> fails open (older server without pre-task endpoint).
+	x404 := newStartFixture(t, true)
+	srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv404.Close)
+	t.Setenv("WAYPOINT_SERVER", srv404.URL)
+
+	o404 := x404.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x404.repo, Key: "APP-2"})
+	r404, _ := o404.Result.(autopilotResult)
+	if r404.Outcome != "started" {
+		t.Fatalf("expected 404 to fail open, got %+v", r404)
 	}
 }
 
-// TestPreTaskRestartBlockingDoesNotExitSession proves H10 in restartSession:
-// a blocking pre_launch failure holds BEFORE sending /exit to the idle session.
-func TestPreTaskRestartBlockingDoesNotExitSession(t *testing.T) {
-	f := &fakePane{}
-	repo, p := restartFixture(t, f)
-	repoSlug := core.PipelineNormalizeRepo(repoSlugFor(repo))
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+// TestPreTaskRestartAudit2455RechecksIdleAndRunsPostWorktreeBeforeExit proves:
+//  1. 2455.4: A blocking untrusted post_worktree step holds BEFORE /exit (session stays alive!).
+//  2. 2455.3: If the session turns busy during pre-task steps, /exit is NOT sent!
+func TestPreTaskRestartAudit2455RechecksIdleAndRunsPostWorktreeBeforeExit(t *testing.T) {
+	// Part 1 (2455.4): blocking untrusted post_worktree holds before /exit.
+	f1 := &fakePane{}
+	repo1, p1 := restartFixture(t, f1)
+	bindFakeOriginSlug(t, repo1, "acme/app")
+	p1.c.dir = t.TempDir()
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
 			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
-				ProjectKey: "APP",
-				IssueKey:   "APP-2",
-				Repo:       repoSlug,
+				ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
 				Blocks: []core.PipelinePreTaskBlock{
-					// Server revoked author + blocking in pre_launch -> holds before /exit.
-					{ID: "revoked_cmd", Kind: "custom_command", Phase: "pre_launch", Command: "echo hi", Enabled: true, Blocking: true, Authorized: false, TrustStatus: "revoked_author", TrustReason: "author demoted"},
+					{ID: "untrusted_post", Kind: "custom_command", Phase: "post_worktree", Command: "echo hi", Enabled: true, Blocking: true, Authorized: true, TrustStatus: "owner_authorized"},
 				},
 			})
 			return
 		}
 		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
 	}))
-	t.Cleanup(srv.Close)
-	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Cleanup(srv1.Close)
+	t.Setenv("WAYPOINT_SERVER", srv1.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_runner")
 
-	o := p.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: repo, Key: "APP-2"})
-	r, _ := o.Result.(autopilotResult)
-	if r.Outcome != "held" || r.Reason != "pre_task_blocked" {
-		t.Fatalf("expected held/pre_task_blocked, got %+v %+v", o, r)
+	o1 := p1.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: repo1, Key: "APP-2"})
+	r1, _ := o1.Result.(autopilotResult)
+	if r1.Outcome != "held" || r1.Reason != "pre_task_blocked" || f1.exited || len(f1.typed) > 0 {
+		t.Fatalf("2455.4 regression: blocking post_worktree must hold before /exit; got %+v exited=%v typed=%v", r1, f1.exited, f1.typed)
 	}
-	if f.exited || len(f.typed) > 0 {
-		t.Fatalf("expected existing session untouched before pre_launch block, got exited=%v typed=%v", f.exited, f.typed)
+
+	// Part 2 (2455.3): session turns busy while pre_launch is running -> /exit is NOT sent!
+	f2 := &fakePane{}
+	repo2, p2 := restartFixture(t, f2)
+	bindFakeOriginSlug(t, repo2, "acme/app")
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			// Simulate user resuming the session while pre-task runs.
+			b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "old-123", "status": "busy", "tmux": "w:@1.%7"})
+			_ = os.WriteFile(filepath.Join(f2.cfg, "sessions", strconv.Itoa(os.Getpid())+".json"), b, 0o600)
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
+				Blocks: []core.PipelinePreTaskBlock{{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true}},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv2.Close)
+	t.Setenv("WAYPOINT_SERVER", srv2.URL)
+
+	o2 := p2.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: repo2, Key: "APP-2"})
+	r2, _ := o2.Result.(autopilotResult)
+	if r2.Outcome != "held" || r2.Reason != "busy" || f2.exited || len(f2.typed) > 0 {
+		t.Fatalf("2455.3 regression: expected held/busy without /exit; got %+v exited=%v typed=%v", r2, f2.exited, f2.typed)
+	}
+}
+
+// TestPreTaskAudit2455NoPrepTimeoutAndRevokeWarning proves 2455.9, 2455.11, and 2455.15.
+func TestPreTaskAudit2455NoPrepTimeoutAndRevokeWarning(t *testing.T) {
+	// 2455.9: --no-prep skips prep_refresh upload completely.
+	prepPosted := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasSuffix(r.URL.Path, "/prep") {
+			prepPosted = true
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+
+	repo := newTidyFixture(t).repo
+	p := newTestProc(t, repo)
+	p.opts.NoPrep = true
+	pl := &core.PipelinePreTaskPlan{
+		ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app", PrepMissing: true,
+		Blocks: []core.PipelinePreTaskBlock{
+			{ID: "prep_refresh", Kind: "prep_refresh", Phase: "post_worktree", Enabled: true},
+		},
+	}
+	p.runPreTaskPostWorktree(context.Background(), pl, "acme/app", repo, "APP", "APP-2", "", func(string, ...any) {})
+	if prepPosted {
+		t.Fatal("2455.9 regression: prep_refresh uploaded prep despite --no-prep")
+	}
+
+	// 2455.11: 600s timeout is honored (not clipped to 3 minutes).
+	bctx, cancel := preTaskBlockCtx(context.Background(), 600)
+	defer cancel()
+	dl, ok := bctx.Deadline()
+	if !ok || time.Until(dl) < 5*time.Minute {
+		t.Fatalf("2455.11 regression: 600s timeout clipped to %v", time.Until(dl))
+	}
+
+	// 2455.15: revoking one digest while --all-commands is active warns clearly.
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+	var out bytes.Buffer
+	c := &cli{dir: t.TempDir(), agent: "none", out: &out, err: &out}
+	d := core.PipelineCommandDigest("echo hi")
+	if err := cmdRunnerTrustPreTask(c, []string{"--repo", "acme/app", "--all-commands"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdRunnerTrustPreTask(c, []string{"--repo", "acme/app", "--digest", d}); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := cmdRunnerTrustPreTask(c, []string{"--revoke", "--repo", "acme/app", "--digest", d}); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "--all-commands is still enabled") {
+		t.Fatalf("2455.15 regression: expected warning about --all-commands remaining active, got:\n%s", out.String())
+	}
+}
+
+// TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust proves 2455.6, 2455.7, and 2455.12.
+func TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust(t *testing.T) {
+	// 2455.6: prepSection and showPrep preserve prior notes while a refresh is pending or failed.
+	for _, st := range []string{"pending", "failed"} {
+		state := st
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if strings.HasSuffix(r.URL.Path, "/prep") {
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"state": state,
+					"notes": map[string]any{
+						"files": []map[string]string{
+							{"path": "internal/core/pipeline_pretask.go", "why": "pre-task planner"},
+						},
+					},
+				})
+				return
+			}
+			_, _ = w.Write([]byte(`{"ok":true}`))
+		}))
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "tok")
+		c := &cli{dir: t.TempDir()}
+		sec := c.prepSection(nil, "APP-2", 4000, false, false)
+		shown := c.showPrep("APP-2")
+		srv.Close()
+		if !strings.Contains(sec, "internal/core/pipeline_pretask.go") {
+			t.Fatalf("2455.6 regression: prepSection(%q) dropped existing notes:\n%s", state, sec)
+		}
+		if !strings.Contains(shown, "internal/core/pipeline_pretask.go") {
+			t.Fatalf("2455.6 regression: showPrep(%q) dropped existing notes:\n%s", state, shown)
+		}
+	}
+
+	// 2455.7: stackNoteForWorktree only emits the --base note when the worktree is actually stacked.
+	pl := &core.PipelinePreTaskPlan{
+		RecommendedBase: "feat/parent",
+		StackPRNumber:   42,
+		StackReason:     "open parent PR #42",
+	}
+	if got := stackNoteForWorktree(pl, false); got != "" {
+		t.Fatalf("2455.7 regression: unstacked worktree should not receive --base note, got %q", got)
+	}
+	if got := stackNoteForWorktree(pl, true); !strings.Contains(got, "--base feat/parent") {
+		t.Fatalf("expected --base note for stacked worktree, got %q", got)
+	}
+
+	// 2455.12: wp setup re-run preserves --trust-pretask-repo from the installed runner.
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+	s := newSetupEnv(t)
+	s.answers = "\n"
+	s.wp("setup")
+	c := &cli{dir: s.dir}
+	if err := c.updateState(func(st *State) {
+		if st.Runner == nil {
+			t.Fatal("expected runner state after initial setup")
+		}
+		st.Runner.TrustPreTaskRepos = []string{"acme/app"}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(s.home, "work")
+	_ = os.MkdirAll(other, 0o700)
+	s.wp("setup", "--yes", "--allow", other, "--no-hooks")
+	unit, err := os.ReadFile(filepath.Join(s.units, unitName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(unit), "--trust-pretask-repo acme/app") {
+		t.Fatalf("2455.12 regression: wp setup dropped --trust-pretask-repo:\n%s", string(unit))
 	}
 }

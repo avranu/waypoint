@@ -346,7 +346,9 @@ func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, 
 		path += "?shown=1"
 	}
 	var p prepView
-	if c.do("GET", path, nil, &p) != nil || p.State != "ready" || p.Notes == nil {
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
 		return ""
 	}
 	return c.renderPrepShown(key, &p, prepIndex(ix, p.Repo), budget, compact)
@@ -402,7 +404,9 @@ func (c *cli) showPrep(key string) string {
 		return ""
 	}
 	var p prepView
-	if c.do("GET", "/api/v1/issues/"+esc(key)+"/prep?shown=1", nil, &p) != nil || p.State != "ready" || p.Notes == nil {
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if c.do("GET", "/api/v1/issues/"+esc(key)+"/prep?shown=1", nil, &p) != nil || p.Notes == nil {
 		return ""
 	}
 	var ix *codeindex.Index

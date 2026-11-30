@@ -163,6 +163,9 @@ func (e *restartError) Error() string { return "restart on the updated wp at " +
 
 // runRunner is the runner: register, poll, run jobs, until ctx ends.
 func runRunner(ctx context.Context, c *cli, o runnerOpts) error {
+	if len(o.TrustPreTaskRepos) > 0 && inAgentShell(c) {
+		return errors.New("--trust-pretask-repo can only be set directly by a person on this machine, not from an agent shell")
+	}
 	if c.token() == "" {
 		return errors.New("not logged in: run wp auth login first (as yourself, not as an agent)")
 	}

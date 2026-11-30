@@ -129,12 +129,16 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			continue
 		}
 		blocks[i].Phase = blocks[i].EffectivePhase()
-		if blocks[i].CommandSHA256 == "" {
-			blocks[i].CommandSHA256 = pipeline.CommandDigest(blocks[i].Command)
-		}
-		authorID := projAuthorID
-		if blocks[i].Source == pipeline.SourceRepo {
-			authorID = repoAuthorID
+		// Always compute the SHA-256 directly from Command (audit 2455.1).
+		blocks[i].CommandSHA256 = pipeline.CommandDigest(blocks[i].Command)
+		// Prefer per-command AuthorID so an unrelated save by another owner
+		// cannot silently re-authorize a demoted owner's command (audit 2455.10).
+		authorID := blocks[i].AuthorID
+		if authorID == 0 {
+			authorID = projAuthorID
+			if blocks[i].Source == pipeline.SourceRepo {
+				authorID = repoAuthorID
+			}
 		}
 		ownerOK, username, err := checkOwner(authorID)
 		if err != nil {
@@ -168,11 +172,22 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		BaselineNotes: []string{},
 	}
 
-	// 1. Stackable base branch detection: check open/draft PRs on blocking,
-	// parent, or followed issues in the same repository.
-	var stackBranch, stackTitle, stackReason string
-	var stackNum int
-	row := s.db.R.QueryRowContext(ctx, `SELECT pr.head_ref, pr.number, pr.title, rel.kind
+	// 1. Stackable base branch detection: check same-repo (non-fork) open/draft
+	// PRs on blocking, parent, or followed issues (audit 2455.13).
+	// Do not inject a blanket "ship with --base X" baseline note here: the
+	// runner and `wp next` emit that note ONLY when the worktree was actually
+	// created on origin/X (audit 2455.7).
+	stackEnabled := false
+	for _, b := range blocks {
+		if b.ID == pipeline.PreTaskStackBase {
+			stackEnabled = b.Enabled
+			break
+		}
+	}
+	if stackEnabled {
+		var stackBranch, stackTitle, stackReason string
+		var stackNum int
+		row := s.db.R.QueryRowContext(ctx, `SELECT pr.head_ref, pr.number, pr.title, rel.kind
 		FROM (
 			SELECT source_id AS target_id, 'blocked_by' AS kind FROM issue_relations WHERE target_id = ? AND kind = 'blocks'
 			UNION ALL
@@ -182,20 +197,20 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		) rel
 		JOIN external_links el ON el.issue_id = rel.target_id AND el.kind = 'pull'
 		JOIN pull_requests pr ON (el.url = pr.url OR (el.repo = pr.repo COLLATE NOCASE AND el.number = pr.number))
-			AND pr.state IN ('open', 'draft') AND pr.head_ref != ''
+			AND pr.state IN ('open', 'draft')
+			AND pr.head_ref != ''
+			AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
 		WHERE (? = '' OR pr.repo = ? COLLATE NOCASE)
 		ORDER BY CASE rel.kind WHEN 'blocked_by' THEN 0 WHEN 'parent' THEN 1 ELSE 2 END, pr.updated_at DESC
 		LIMIT 1`, iss.ID, iss.ID, iss.ID, normRepo, normRepo)
-	if err := row.Scan(&stackBranch, &stackNum, &stackTitle, &stackReason); err == nil && safeGitRef(stackBranch) {
-		plan.RecommendedBase = stackBranch
-		plan.StackPRNumber = stackNum
-		plan.StackPRTitle = stackTitle
-		plan.StackReason = fmt.Sprintf("open %s PR #%d (%s)", stackReason, stackNum, stackTitle)
-		plan.BaselineNotes = append(plan.BaselineNotes,
-			fmt.Sprintf("Related %s PR #%d (%s) is open on branch %s — stack on origin/%s and ship with --base %s.",
-				stackReason, stackNum, excerpt(stackTitle, 80), stackBranch, stackBranch, stackBranch))
-	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		s.log.WarnContext(ctx, "pre-task plan: stack base lookup failed", "issue", iss.Key, "err", err)
+		if err := row.Scan(&stackBranch, &stackNum, &stackTitle, &stackReason); err == nil && safeGitRef(stackBranch) {
+			plan.RecommendedBase = stackBranch
+			plan.StackPRNumber = stackNum
+			plan.StackPRTitle = stackTitle
+			plan.StackReason = fmt.Sprintf("open %s PR #%d (%s)", stackReason, stackNum, stackTitle)
+		} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "pre-task plan: stack base lookup failed", "issue", iss.Key, "err", err)
+		}
 	}
 
 	// 2. Prep freshness check.
@@ -264,7 +279,19 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 					continue
 				}
 				var hits int
-				if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files WHERE path = ?`, f.Path).Scan(&hits) == nil && hits > 0 {
+				// Scope hotspot fix counts strictly to this repository or project's
+				// attached repositories so unrelated projects never leak (audit 2455.14).
+				var qerr error
+				if normRepo != "" {
+					qerr = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files ftf
+						JOIN pull_requests pr ON pr.id = ftf.pr_id
+						WHERE ftf.path = ? AND pr.repo = ? COLLATE NOCASE`, f.Path, normRepo).Scan(&hits)
+				} else {
+					qerr = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files ftf
+						JOIN pull_requests pr ON pr.id = ftf.pr_id
+						WHERE ftf.path = ? AND pr.repo IN (SELECT repo FROM project_repos WHERE project_id = ?) COLLATE NOCASE`, f.Path, p.ID).Scan(&hits)
+				}
+				if qerr == nil && hits > 0 {
 					hotspots = append(hotspots, fmt.Sprintf("%s (%d past fix%s)", f.Path, hits, pluralES(hits)))
 					if len(hotspots) >= 4 {
 						break

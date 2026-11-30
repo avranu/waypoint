@@ -127,8 +127,13 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 		t.Fatalf("expected PrepMissing=true, got %+v", plan)
 	}
 	joinedNotes := strings.Join(plan.BaselineNotes, "\n")
-	if !strings.Contains(joinedNotes, "feat/foundation") || !strings.Contains(joinedNotes, "1 recorded escape") {
-		t.Fatalf("expected stack + escape baseline notes, got %q", joinedNotes)
+	if !strings.Contains(joinedNotes, "1 recorded escape") {
+		t.Fatalf("expected escape baseline note, got %q", joinedNotes)
+	}
+	// Audit 2455.7: server must NOT inject blanket "ship with --base" into
+	// BaselineNotes before the runner verifies the worktree sits on that branch.
+	if strings.Contains(joinedNotes, "--base feat/foundation") {
+		t.Fatalf("server should not unconditionally emit --base note: %q", joinedNotes)
 	}
 
 	findCustom := func(pl *PipelinePreTaskPlan) PipelinePreTaskBlock {
@@ -227,5 +232,85 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	}
 	if stalePlan.PrepMissing || !stalePlan.PrepStale || !strings.Contains(stalePlan.PrepReason, "limit 6h") {
 		t.Fatalf("expected prep stale against 6h limit, got %+v", stalePlan)
+	}
+
+	// Audit 2455.10: an unrelated save by another owner (resending the unchanged
+	// custom command) MUST NOT re-authorize the demoted owner's command!
+	curPipe, err := e.s.GetPipeline(e.ctx, e.admin, pA.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expTrue := true
+	ovUnrelated := curPipe.RepoOverride
+	ovUnrelated.ExpandedChecks = &expTrue
+	if _, err := e.s.SavePipeline(e.ctx, e.admin, pA.Key, "acme/app", SavePipelineOverrideInput{
+		ExpectedVersion: &curPipe.Version,
+		Overrides:       ovUnrelated,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterUnrelatedSave, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ucb := findCustom(afterUnrelatedSave); ucb.Authorized || ucb.TrustStatus != pipeline.TrustRevokedAuthor {
+		t.Fatalf("2455.10 regression: unrelated owner save re-authorized demoted owner's command: %+v", ucb)
+	}
+
+	// Audit 2455.13: fork PR (head_repo != repo) must NOT be recommended as stack base.
+	forkParent, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Fork PR parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	forkChild, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Fork child", Parent: forkParent.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, head_repo, state, created_at, updated_at)
+		 VALUES (9102, 9001, 'acme/app', 43, 'Fork branch', 'https://git.example.com/acme/app/pulls/43', 'main', 'develop', 'other/fork', 'open', ?, ?)`,
+		now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		 VALUES (?, 'forgejo', 'pull', 'https://git.example.com/acme/app/pulls/43', 'acme/app', 43, 'Fork branch', 'open', ?)`,
+		forkParent.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	forkPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, forkChild.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if forkPlan.RecommendedBase != "" {
+		t.Fatalf("2455.13 regression: fork PR recommended as stack base: %+v", forkPlan)
+	}
+
+	// Audit 2455.14: fix_trace_files from another repository must NOT leak into
+	// this project's hotspot baseline notes.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, state, created_at, updated_at)
+		 VALUES (9103, 9001, 'other/secret-repo', 1, 'Other fix', 'https://git.example.com/other/secret-repo/pulls/1', 'main', 'fix', 'merged', ?, ?)`,
+		now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO fix_traces(pr_id, method, traced_at) VALUES (9103, 'szz', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO fix_trace_files(pr_id, path, lines) VALUES (9103, 'README.md', 5)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE task_preps SET notes = '{"files":[{"path":"README.md"}]}' WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	hotspotPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(hotspotPlan.BaselineNotes, "\n"), "README.md") {
+		t.Fatalf("2455.14 regression: cross-repo fix_trace_files leaked into BaselineNotes: %v", hotspotPlan.BaselineNotes)
 	}
 }

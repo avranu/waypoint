@@ -119,11 +119,21 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		c.println()
 		c.print(text)
 	}
-	if plan != nil && len(plan.BaselineNotes) > 0 {
-		c.println("Pre-task notes:")
-		for _, n := range plan.BaselineNotes {
-			if n = strings.TrimSpace(n); n != "" {
-				c.println("  - " + n)
+	if plan != nil {
+		notes := append([]string{}, plan.BaselineNotes...)
+		// Only emit the stacking note when the active checkout actually sits on
+		// stackBase (audit 2455.7).
+		if stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase) {
+			if note := stackNoteForWorktree(plan, true); note != "" {
+				notes = append(notes, note)
+			}
+		}
+		if len(notes) > 0 {
+			c.println("Pre-task notes:")
+			for _, n := range notes {
+				if n = strings.TrimSpace(n); n != "" {
+					c.println("  - " + n)
+				}
 			}
 		}
 	}

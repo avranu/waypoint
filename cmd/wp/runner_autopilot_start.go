@@ -166,7 +166,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
 	}
 	if preLaunch.Blocked {
-		return held("pre_task_blocked", "%s", preLaunch.BlockReason)
+		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
 	}
 	preNotes := append([]string{}, preLaunch.Notes...)
 	if !p.stepWanted(ctx, in.Step, run.id) {
@@ -177,12 +177,20 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
 	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
 	setupRan := false
-	if wt, created, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+		// Fail closed if any blocking post_worktree or blocking stack_base step
+		// depends on the prepared worktree (audit 2455.5).
+		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
+			return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
+		}
 		say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
 	} else if wt != "" {
 		worktree = wt
 		if prepWarn != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+		}
+		if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
+			preNotes = append(preNotes, note)
 		}
 		if created {
 			if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
@@ -190,13 +198,13 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 			}
 			setupRan = true
 		}
-		postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, worktree, projKey, in.Key, preLaunch.StackBase, say)
+		postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
 		if w := postOut.warningText(); w != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 		}
 		preNotes = append(preNotes, postOut.Notes...)
 		if postOut.Blocked {
-			return held("pre_task_blocked", "%s", postOut.BlockReason)
+			return held(postOut.holdReason(), "%s", postOut.BlockReason)
 		}
 	}
 	tmuxName := fmt.Sprintf("%s%s-%d", autopilotStartingPrefix(p.id), name, run.id)

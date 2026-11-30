@@ -48,20 +48,20 @@ func KnownPreTaskBlocks() []PreTaskBlockMeta {
 			ID:                PreTaskPrepRefresh,
 			Kind:              PreTaskPrepRefresh,
 			Label:             "Task Prep Refresh",
-			DefaultPhase:      PreTaskPhasePreLaunch,
+			DefaultPhase:      PreTaskPhasePostWorktree,
 			DefaultEnabled:    true,
 			DefaultStaleHours: defaultPrepStaleHours,
 			DefaultTimeoutSec: defaultPreTaskTimeoutSec,
-			Description:       "Refreshes task preplanning bundles when missing, outdated after edits, or older than the staleness limit.",
+			Description:       "Refreshes task preplanning bundles from the fresh worktree when missing, outdated after edits, or older than the staleness limit.",
 		},
 		{
 			ID:                PreTaskContextMetrics,
 			Kind:              PreTaskContextMetrics,
 			Label:             "Code Index Refresh",
-			DefaultPhase:      PreTaskPhasePreLaunch,
+			DefaultPhase:      PreTaskPhasePostWorktree,
 			DefaultEnabled:    true,
 			DefaultTimeoutSec: defaultPreTaskTimeoutSec,
-			Description:       "Updates the checkout's local code index so briefs, hotspots, and symbol lookups reflect the latest commits.",
+			Description:       "Updates the task worktree's code index so briefs, hotspots, and symbol lookups reflect the latest commits.",
 		},
 	}
 }
@@ -305,6 +305,7 @@ func mergePreTask(userOv, projectOv, repoOv ConfigOverride) ([]PreTaskBlock, map
 				Command:       cmd,
 				CommandSHA256: CommandDigest(cmd),
 				Source:        source,
+				AuthorID:      c.AuthorID,
 			}
 			if existing, ok := idx[id]; ok {
 				blocks[existing] = blk

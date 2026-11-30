@@ -165,6 +165,9 @@ func cmdRunnerInstall(c *cli, args []string) error {
 	if len(pos) > 0 {
 		return c.usage("unexpected %q", joinArgs(pos))
 	}
+	if o.given["trust-pretask-repo"] && inAgentShell(c) {
+		return errors.New("--trust-pretask-repo can only be changed directly by a person on this machine, not from an agent shell")
+	}
 	c.agent = "none"
 	keepInstalled(c, &o)
 	exe, err := prepareRunnerInstall(c, &o)
