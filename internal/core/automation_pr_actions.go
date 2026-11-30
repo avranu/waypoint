@@ -39,13 +39,14 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	default:
 		// The last open_pr by declaration position (highest Position, then
 		// Iteration), read under the lock (audits 2382.12, 2382.19, 2383.10).
-		// A branch of a parallel block skips its siblings' open_pr: whether
-		// that one finished first is down to timing (2463.3).
+		// A step in a parallel branch skips the open_pr of a sibling branch,
+		// at any depth: whether that one finished first is down to timing
+		// (2463.3, 2496.1).
 		var bestID int64
 		bestPos, bestIter := -1, -1
 		c.x.mu.Lock()
 		for _, row := range c.x.order {
-			if row.Type != "open_pr" || row.Outputs == nil || slices.Contains(c.siblings, row.StepID) {
+			if row.Type != "open_pr" || row.Outputs == nil || slices.Contains(c.hidden, row.StepID) {
 				continue
 			}
 			id, ok := anyFloat(row.Outputs["ID"])

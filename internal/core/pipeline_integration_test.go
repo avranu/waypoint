@@ -530,7 +530,7 @@ func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
 	}
 	// walk stops before a block it hasn't started, so cancel under a running
 	// block: it must stay "running" for resumeRuns, whatever on_error says.
-	if err := xCancel.parallel(cctx, cancelRule.Actions[0], "p_cancel", 0, nil); !errors.Is(err, errCancelled) {
+	if err := xCancel.parallel(cctx, cancelRule.Actions[0], "p_cancel", 0, nil, branchScope{}); !errors.Is(err, errCancelled) {
 		t.Fatalf("expected errCancelled from a parallel block whose context is cancelled, got %v", err)
 	}
 	if row := xCancel.rows[rowKey("p_cancel", 1)]; row == nil || row.Status != "running" {
@@ -618,7 +618,7 @@ func TestParallelBranchDoesNotSeeSiblingOutputs(t *testing.T) {
 	key := "sibling-" + t.Name()
 	run := func(id, onlyIf string, siblings []string) string {
 		st := Action{Type: "test_count", ID: id, OnlyIf: onlyIf, Extra: map[string]any{"key": key}}
-		if err := x.stepExec(e.ctx, st, id, 1, 102, siblings); err != nil {
+		if err := x.stepExec(e.ctx, st, id, 1, 102, branchScope{parallel: true, hidden: siblings}); err != nil {
 			t.Fatalf("%s: %v", id, err)
 		}
 		return x.rows[rowKey(id, 1)].Status
@@ -628,6 +628,63 @@ func TestParallelBranchDoesNotSeeSiblingOutputs(t *testing.T) {
 	}
 	if got := run("c", "{{.Steps.before.OK}}", []string{"a"}); got != "succeeded" {
 		t.Fatalf("a branch must still see an earlier step's output: status %s", got)
+	}
+}
+
+// The isolation holds at any depth: a step nested in a repeat or a parallel
+// inside a branch doesn't see a sibling branch's steps, nested or not, and no
+// step inside a branch moves the shared Previous (2496.1).
+func TestParallelBranchIsolationIsDeep(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "WP", "kanban")
+	key := "deep-" + t.Name()
+	count := func(id, onlyIf string) Action {
+		return Action{Type: "test_count", ID: id, OnlyIf: onlyIf, Extra: map[string]any{"key": key}}
+	}
+	fan := Action{Type: "parallel", ID: "fan", Extra: map[string]any{"max_concurrency": 1}, Steps: []Action{
+		// Branch a: a repeat whose steps look at branch b and its nested steps.
+		{Type: "repeat", ID: "a_rep", Extra: map[string]any{"max": 1}, Steps: []Action{
+			count("a_rep_root", "{{.Steps.b.OK}}"),
+			count("a_rep_inner", "{{.Steps.b_inner.OK}}"),
+			count("a_rep_before", "{{.Steps.before.OK}}"),
+		}},
+		// Branch b: a parallel with a nested parallel, looking at its own
+		// sibling and at branch a's nested step.
+		{Type: "parallel", ID: "b", Steps: []Action{
+			count("b_inner", ""),
+			{Type: "parallel", ID: "b_par", Steps: []Action{
+				count("b_par_x", "{{.Steps.b_par_y.OK}}"),
+				count("b_par_y", "{{.Steps.a_rep_root.Skipped}}"),
+			}},
+		}},
+	}}
+	n := automationBudget
+	x := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "deep-test", ProjectID: p.ID},
+		rule: &Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{fan}}, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, prev: map[string]any{"Marker": "before"}, rows: map[string]*RunStep{},
+		// As if the other branches had got further already: whether they have
+		// is down to timing, so a step must not see them either way.
+		steps: map[string]map[string]any{
+			"before": {"OK": true}, "b": {"OK": true}, "b_inner": {"OK": true},
+			"b_par_y": {"OK": true}, "a_rep_root": {"Skipped": true},
+		},
+	}
+	if err := x.parallel(e.ctx, fan, "fan", 100, nil, branchScope{}); err != nil {
+		t.Fatal(err)
+	}
+	for id, want := range map[string]string{
+		"a_rep_root": "skipped", "a_rep_inner": "skipped", "a_rep_before": "succeeded",
+		"b_inner": "succeeded", "b_par_x": "skipped", "b_par_y": "skipped",
+	} {
+		if row := x.rows[rowKey(id, 1)]; row == nil || row.Status != want {
+			t.Errorf("%s: want %s, got %+v", id, want, row)
+		}
+	}
+	// Only the block itself, joined, moves Previous.
+	if x.prev["Branches"] != 2 {
+		t.Errorf("Previous should be the joined block, got %v", x.prev)
 	}
 }
 
@@ -770,9 +827,10 @@ func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
 			{StepID: "first", Position: 0, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
 			{StepID: "fan", Position: 100, Iteration: 1, Type: "parallel"},
 			{StepID: "fan.a", Position: 101, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
+			{StepID: "fan.b.1", Position: 102, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
 		},
 	}
-	scSib := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: xSib.a, Run: xSib.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: xSib, data: tplData{}, siblings: []string{"fan.a"}}
+	scSib := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: xSib.a, Run: xSib.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: xSib, data: tplData{}, hidden: []string{"fan.a", "fan.b.1"}}
 	if got, err := scSib.PullRequest(""); err != nil || got == nil || got.Number != 101 {
 		t.Fatalf("a parallel branch must skip its sibling's PR #102 for the earlier #101, got %+v (%v)", got, err)
 	}
