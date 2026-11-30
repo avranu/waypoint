@@ -375,3 +375,50 @@ func TestGitHubReplyToThreadsRepliesOneByOne(t *testing.T) {
 		t.Errorf("ids = %q err = %v posts = %d", ids, err, posts.Load())
 	}
 }
+
+// A reply in a finding's thread answers the comments in that thread only:
+// another comment linked to the finding, in another thread, keeps waiting for
+// its own answer and has no reply in its history (c7917).
+func TestCloseFindingThreadsRecordsTheRepliedThreadOnly(t *testing.T) {
+	re := newReviewEnv(t)
+	re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":5,"severity":"medium","claim":"Nil check inverted.","suggestion":"","evidence":""}]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(run.Findings))
+	}
+	fndID := run.Findings[0].ID
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM bot_runs WHERE id = ?`, run.ID).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := re.s.prByID(re.ctx, re.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := re.s.db.W.Exec(`UPDATE bot_findings SET thread_id = 't1', comment_id = 'c1' WHERE id = ?`, fndID); err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range [][2]string{{"c1", "t1"}, {"c9", "t9"}} {
+		if _, err := re.s.db.W.Exec(`INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, verdict, created_at, updated_at, seen_at)
+			VALUES (?, 'inline', ?, ?, ?, 'waypoint', 1, 'app/login.go', 5, '1111111aaaa', 'Nil check inverted.', ?, 1, 1, 1)`, prID, c[0], c[1], fndID, VerdictVerified); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fnd, err := re.s.findingByID(re.ctx, re.s.db.R, fndID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.s.Forges = &batchMockForge{ForgeClient: re.s.Forges, threadsErr: errors.New("forge down")}
+	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `2222222`."}})
+	for ext, want := range map[string]bool{"c1": true, "c9": false} {
+		var replyID string
+		var events int
+		if err := re.s.db.R.QueryRow(`SELECT c.reply_id, (SELECT count(*) FROM review_comment_events e WHERE e.comment_id = c.id AND e.replied = 1)
+			FROM review_comments c WHERE c.ext_id = ?`, ext).Scan(&replyID, &events); err != nil {
+			t.Fatal(err)
+		}
+		if got := replyID != "" || events > 0; got != want {
+			t.Errorf("%s: reply_id %q, %d reply events; answered = %v, want %v", ext, replyID, events, got, want)
+		}
+	}
+}

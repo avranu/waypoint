@@ -630,7 +630,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 				return strings.Contains(body, it.msg)
 			})
 			if !already && !found {
-				already = s.findingReplyPosted(ctx, fnd.ID, it.msg)
+				already = s.findingReplyPosted(ctx, fnd, it.msg)
 			}
 			if !already {
 				toReply = append(toReply, pendingReply{fnd: fnd, th: th, msg: it.msg + "\n<!-- waypoint-reply -->"})
@@ -690,7 +690,7 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			if ids[i] == "" {
 				continue
 			}
-			if err := s.recordFindingReply(ctx, pr, p.fnd.ID, ids[i], strings.TrimSuffix(p.msg, "\n<!-- waypoint-reply -->"), round); err != nil {
+			if err := s.recordFindingReply(ctx, pr, p.fnd, ids[i], strings.TrimSuffix(p.msg, "\n<!-- waypoint-reply -->"), round); err != nil {
 				// The forge has the reply: say so, as the record that would stop a
 				// second one is missing (c7897).
 				s.log.WarnContext(ctx, "record a reply in a finding thread", "pr", pr.ID, "finding", p.fnd.ID, "reply", ids[i], "err", err)
@@ -704,30 +704,39 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 	}
 }
 
-// findingReplyPosted says whether msg was already posted as a reply on one
-// of the finding's review comments, as recordFindingReply records it. Only
-// the same note counts: a later "Fixed in <new-sha>" is a new reply. A read
-// that fails counts as not posted (a duplicate note is the safe side).
-func (s *Service) findingReplyPosted(ctx context.Context, findingID int64, msg string) bool {
+// findingThreadComments is where a finding's thread is among the review
+// comments: the comments of the finding that are in its thread (the thread's
+// id, or its root comment's). Another comment linked to the finding, in
+// another thread or none, isn't answered by a reply in this one (c7917).
+const findingThreadComments = `finding_id = ? AND (thread_id = ? OR (ext_id = ? AND ext_id != ''))`
+
+// findingReplyPosted says whether msg was already posted as a reply in the
+// finding's thread, as recordFindingReply records it. Only the same note
+// counts: a later "Fixed in <new-sha>" is a new reply. A read that fails
+// counts as not posted (a duplicate note is the safe side).
+func (s *Service) findingReplyPosted(ctx context.Context, fnd *findingRow, msg string) bool {
 	var n int
-	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events e JOIN review_comments c ON c.id = e.comment_id
-		WHERE c.finding_id = ? AND e.replied = 1 AND instr(e.note, ?) > 0`, findingID, excerpt(msg, 2000)).Scan(&n)
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events
+		WHERE comment_id IN (SELECT id FROM review_comments WHERE `+findingThreadComments+`) AND replied = 1 AND instr(note, ?) > 0`,
+		fnd.ID, fnd.threadID, fnd.commentID, excerpt(msg, 2000)).Scan(&n)
 	if err != nil {
-		s.log.WarnContext(ctx, "read replies in a finding thread", "finding", findingID, "err", err)
+		s.log.WarnContext(ctx, "read replies in a finding thread", "finding", fnd.ID, "err", err)
 		return false
 	}
 	return n > 0
 }
 
 // recordFindingReply records a reply posted in a finding's thread: the
-// finding's reply count, the reply on its review comments, and a reply event
-// with the note, as recordPostedReply does for other comments (2384.22).
-func (s *Service) recordFindingReply(ctx context.Context, pr *PullRequest, findingID int64, replyID, msg string, round int) error {
+// finding's reply count, and on the review comments in that thread the reply
+// and a reply event with the note, as recordPostedReply does for other
+// comments (2384.22). The finding's comments in other threads keep their own
+// answers (c7917).
+func (s *Service) recordFindingReply(ctx context.Context, pr *PullRequest, fnd *findingRow, replyID, msg string, round int) error {
 	return s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, findingID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, fnd.ID); err != nil {
 			return err
 		}
-		rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ?`, findingID)
+		rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE `+findingThreadComments, fnd.ID, fnd.threadID, fnd.commentID)
 		if err != nil {
 			return err
 		}
@@ -750,10 +759,10 @@ func (s *Service) recordFindingReply(ctx context.Context, pr *PullRequest, findi
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE finding_id = ? AND reply_id = ''`, replyID, findingID); err != nil {
-			return err
-		}
 		for _, r := range rcs {
+			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ? AND reply_id = ''`, replyID, r.id); err != nil {
+				return err
+			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, round, note, created_at)
 				VALUES (?,?,?,'',1,'system','waypoint',?,?,?)`, r.id, pr.ID, r.verdict, round, excerpt(msg, 2000), s.nowMS()); err != nil {
 				return err
