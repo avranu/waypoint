@@ -66,13 +66,10 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 
 	// Evaluate C2 trust on every custom_command block:
 	// 1) Calling actor must hold RoleEditor or higher (never a demoted viewer).
-	// 2) The user who saved the scope row supplying the custom command must
-	//    STILL be an active (non-disabled) owner of this project or site admin.
+	// 2) The per-command AuthorID who saved the custom command must be recorded
+	//    and STILL be an active (non-disabled) owner of this project or site admin
+	//    (never falling back to scope-level updated_by; audit 2455.10, 2472.3).
 	callerCanExec := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor) == nil
-	projAuthorID, repoAuthorID, err := s.pipelines.ScopeUpdatedBy(ctx, p.ID, normRepo)
-	if err != nil {
-		return nil, err
-	}
 	authorCache := map[int64]struct {
 		ok       bool
 		username string
@@ -131,16 +128,10 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		blocks[i].Phase = blocks[i].EffectivePhase()
 		// Always compute the SHA-256 directly from Command (audit 2455.1).
 		blocks[i].CommandSHA256 = pipeline.CommandDigest(blocks[i].Command)
-		// Prefer per-command AuthorID so an unrelated save by another owner
-		// cannot silently re-authorize a demoted owner's command (audit 2455.10).
-		authorID := blocks[i].AuthorID
-		if authorID == 0 {
-			authorID = projAuthorID
-			if blocks[i].Source == pipeline.SourceRepo {
-				authorID = repoAuthorID
-			}
-		}
-		ownerOK, username, err := checkOwner(authorID)
+		// Require explicit per-command AuthorID; never fall back to scope-level
+		// updated_by so legacy or unattributed commands cannot be re-authorized
+		// by an unrelated scope save (audit 2455.10, 2472.3).
+		ownerOK, username, err := checkOwner(blocks[i].AuthorID)
 		if err != nil {
 			return nil, err
 		}
@@ -150,6 +141,10 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustViewerNotAllowed
 			blocks[i].TrustReason = "calling member does not have editor/owner permission on this project"
+		case blocks[i].AuthorID <= 0:
+			blocks[i].Authorized = false
+			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor
+			blocks[i].TrustReason = "custom pre-task command has no recorded author and must be re-saved by an active project owner"
 		case !ownerOK:
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor

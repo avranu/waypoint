@@ -557,3 +557,126 @@ func TestPreTaskAudit2455PrepSectionStackNoteAndSetupPreservesTrust(t *testing.T
 		t.Fatalf("2455.12 regression: wp setup dropped --trust-pretask-repo:\n%s", string(unit))
 	}
 }
+
+// TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed proves 2472.1 and 2472.2:
+//  1. 2472.1: When restart reuses the idle session's own worktree (rl.ended == worktree)
+//     and a TRUSTED blocking post_worktree command fails at runtime (exit 1), restart
+//     holds BEFORE /exit so the existing session is never killed.
+//  2. 2472.2: When restart has no resolved git root (rl.root == ""), blocking pre-task
+//     steps and non-404 plan fetch errors still fail closed BEFORE /exit.
+func TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed(t *testing.T) {
+	// Part 1 (2472.1): reused own worktree + trusted blocking command exiting 1 -> held before /exit.
+	f1 := &fakePane{}
+	repo1, p1 := restartFixture(t, f1)
+	bindFakeOriginSlug(t, repo1, "acme/app")
+	runGitOrFail(t, repo1, "worktree", "add", "-b", "worktree-app-2", f1.worktree, "HEAD")
+	origProcOf := procOf
+	procOf = func(pid int) (procInfo, error) {
+		info, err := origProcOf(pid)
+		if err == nil && pid == os.Getpid() {
+			info.Dir = f1.worktree
+		}
+		return info, err
+	}
+	t.Cleanup(func() { procOf = origProcOf })
+
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+	failCmd := "exit 1"
+	digest := core.PipelineCommandDigest(failCmd)
+	p1.c.dir = t.TempDir()
+	p1.c.agent = "none"
+	if err := cmdRunnerTrustPreTask(p1.c, []string{"--repo", "acme/app", "--digest", digest}); err != nil {
+		t.Fatalf("trust-pretask failed: %v", err)
+	}
+	srv1 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "failing_post", Kind: "custom_command", Phase: "post_worktree", Command: failCmd, CommandSHA256: digest, Enabled: true, Blocking: true, Authorized: true, TrustStatus: "owner_authorized"},
+				},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv1.Close)
+	t.Setenv("WAYPOINT_SERVER", srv1.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_runner")
+
+	o1 := p1.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: f1.worktree, Key: "APP-2"})
+	r1, _ := o1.Result.(autopilotResult)
+	if r1.Outcome != "held" || r1.Reason != "pre_task_blocked" || f1.exited || len(f1.typed) > 0 {
+		t.Fatalf("2472.1 regression: reused own-worktree blocking failure must hold BEFORE /exit; got %+v exited=%v typed=%v", r1, f1.exited, f1.typed)
+	}
+
+	// Part 2 (2472.2): restart in a non-git folder (rl.root == "") with blocking step -> held before /exit.
+	f2 := &fakePane{}
+	_, p2 := restartFixture(t, f2)
+	nonGit := t.TempDir()
+	p2.allowed = []string{nonGit}
+	origProcOf2 := procOf
+	procOf = func(pid int) (procInfo, error) {
+		info, err := origProcOf2(pid)
+		if err == nil {
+			info.Dir = nonGit
+		}
+		return info, err
+	}
+	t.Cleanup(func() { procOf = origProcOf2 })
+
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-2",
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true, Blocking: true},
+				},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv2.Close)
+	t.Setenv("WAYPOINT_SERVER", srv2.URL)
+
+	o2 := p2.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: nonGit, Key: "APP-2"})
+	r2, _ := o2.Result.(autopilotResult)
+	if r2.Outcome != "held" || r2.Reason != "pre_task_blocked" || f2.exited || len(f2.typed) > 0 {
+		t.Fatalf("2472.2 regression: non-git restart with blocking step must hold BEFORE /exit; got %+v exited=%v typed=%v", r2, f2.exited, f2.typed)
+	}
+
+	// Also prove non-git restart with 500 plan fetch error fails closed BEFORE /exit.
+	f3 := &fakePane{}
+	_, p3 := restartFixture(t, f3)
+	p3.allowed = []string{nonGit}
+	origProcOf3 := procOf
+	procOf = func(pid int) (procInfo, error) {
+		info, err := origProcOf3(pid)
+		if err == nil {
+			info.Dir = nonGit
+		}
+		return info, err
+	}
+	t.Cleanup(func() { procOf = origProcOf3 })
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte(`{"error":"boom"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv3.Close)
+	t.Setenv("WAYPOINT_SERVER", srv3.URL)
+
+	o3 := p3.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: nonGit, Key: "APP-2"})
+	r3, _ := o3.Result.(autopilotResult)
+	if r3.Outcome != "held" || r3.Reason != "pre_task_error" || f3.exited || len(f3.typed) > 0 {
+		t.Fatalf("2472.2 regression: non-git restart with 500 error must hold BEFORE /exit; got %+v exited=%v typed=%v", r3, f3.exited, f3.typed)
+	}
+}

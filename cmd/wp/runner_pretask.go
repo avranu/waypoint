@@ -71,7 +71,10 @@ func (p *runnerProc) runPreTaskPreLaunch(ctx context.Context, root, projectKey, 
 	if projectKey == "" || issueKey == "" || p.c == nil || p.c.server() == "" {
 		return out
 	}
-	localRepo := core.PipelineNormalizeRepo(repoSlugFor(root))
+	localRepo := ""
+	if root != "" {
+		localRepo = core.PipelineNormalizeRepo(repoSlugFor(root))
+	}
 	out.LocalRepo = localRepo
 
 	q := url.Values{}
@@ -104,6 +107,26 @@ func (p *runnerProc) runPreTaskPreLaunch(ctx context.Context, root, projectKey, 
 		if n = strings.TrimSpace(n); n != "" {
 			out.Notes = append(out.Notes, n)
 		}
+	}
+
+	// Without a resolved git repository root (e.g. restart in a non-git or
+	// disallowed folder), fail closed whenever any enabled pre-task step is
+	// blocking instead of silently skipping gates (audit 2472.2).
+	if root == "" {
+		for _, blk := range pl.Blocks {
+			if !blk.Enabled || !blk.Blocking {
+				continue
+			}
+			summary := fmt.Sprintf("blocking pre-task step %q requires a git repository worktree root", blk.ID)
+			say("pre-task blocked: %s", summary)
+			p.recordPreTaskRun(projectKey, pl.Repo, issueKey, blk.ID, blk.EffectivePhase(), "fail", summary, blockCommandDigest(blk), "", 0, say)
+			out.Warnings = append(out.Warnings, summary)
+			out.Blocked = true
+			out.HoldReason = "pre_task_blocked"
+			out.BlockReason = summary
+			return out
+		}
+		return out
 	}
 
 	phaseOut := p.runPreTaskPhase(ctx, root, localRepo, &pl, "pre_launch", projectKey, issueKey, "", say)
@@ -152,26 +175,6 @@ func hasBlockingStackBase(pl *core.PipelinePreTaskPlan) bool {
 		}
 	}
 	return false
-}
-
-// preflightPostWorktreeTrust checks blocking post_worktree custom commands
-// before exiting an existing session on restart, catching knowable trust or
-// authorization refusals without killing the running session (audit 2455.4).
-func (p *runnerProc) preflightPostWorktreeTrust(pl *core.PipelinePreTaskPlan, localRepo, projectKey, issueKey string, say func(string, ...any)) (blocked bool, reason string) {
-	if pl == nil {
-		return false, ""
-	}
-	for _, blk := range pl.Blocks {
-		if !blk.Enabled || !blk.Blocking || blk.EffectivePhase() != "post_worktree" || blk.Kind != "custom_command" {
-			continue
-		}
-		if errMsg, trustStatus, digest := p.checkCustomCommandTrust(localRepo, blk); errMsg != "" {
-			say("pre-task %s: %s", blk.ID, errMsg)
-			p.recordPreTaskRun(projectKey, localRepo, issueKey, blk.ID, blk.EffectivePhase(), "fail", errMsg, digest, trustStatus, 0, say)
-			return true, fmt.Sprintf("blocking pre-task step %q failed: %s", blk.ID, errMsg)
-		}
-	}
-	return false, ""
 }
 
 func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string, pl *core.PipelinePreTaskPlan, phase, projectKey, issueKey, stackBase string, say func(string, ...any)) preTaskOutcome {

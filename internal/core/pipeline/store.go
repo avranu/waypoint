@@ -344,38 +344,6 @@ func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo stri
 	}, nil
 }
 
-// ScopeUpdatedBy returns the user IDs recorded in quality_pipelines.updated_by
-// for the project-level row and (when repo != "") the repo-level row so callers
-// can verify that custom pre-task command authors remain active project owners
-// (WP-2075, C2).
-func (st *Store) ScopeUpdatedBy(ctx context.Context, projectID int64, repo string) (projUID, repoUID int64, err error) {
-	readUID := func(normRepo string) (int64, error) {
-		var uid sql.NullInt64
-		qerr := st.k.DB.R.QueryRowContext(ctx,
-			`SELECT updated_by FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo).Scan(&uid)
-		if errors.Is(qerr, sql.ErrNoRows) {
-			return 0, nil
-		}
-		if qerr != nil {
-			return 0, qerr
-		}
-		if uid.Valid {
-			return uid.Int64, nil
-		}
-		return 0, nil
-	}
-	if projUID, err = readUID(""); err != nil {
-		return 0, 0, err
-	}
-	if nr := NormalizeRepo(repo); nr != "" {
-		if repoUID, err = readUID(nr); err != nil {
-			return 0, 0, err
-		}
-	}
-	return projUID, repoUID, nil
-}
-
 func (st *Store) readScopeRow(ctx context.Context, projectID int64, normRepo string) (ConfigOverride, int, *time.Time, bool, error) {
 	var raw string
 	var ver int
@@ -442,10 +410,9 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var curVer int
 		var curRaw string
-		var curUpdatedBy sql.NullInt64
 		err := t.QueryRowContext(ctx,
-			`SELECT version, overrides_json, updated_by FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo).Scan(&curVer, &curRaw, &curUpdatedBy)
+			`SELECT version, overrides_json FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw)
 		exists := true
 		if errors.Is(err, sql.ErrNoRows) {
 			exists = false
@@ -460,7 +427,8 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 
 		// Preserve per-command AuthorID for unchanged custom commands so an
 		// unrelated save by another owner cannot silently re-authorize a
-		// command added by a demoted or disabled owner (audit 2455.10).
+		// command added by a demoted/disabled owner or one lacking AuthorID
+		// (audit 2455.10, 2472.3).
 		if len(cleaned.CustomPreTask) > 0 {
 			existingByID := map[string]CustomPreTaskCommand{}
 			if curRaw != "" && curRaw != "{}" {
@@ -481,13 +449,7 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 					strings.TrimSpace(prev.Command) == c.Command &&
 					effectiveCustomPhase(prev.Phase) == effectiveCustomPhase(c.Phase) &&
 					(!c.Enabled || prev.Enabled) {
-					if prev.AuthorID > 0 {
-						c.AuthorID = prev.AuthorID
-					} else if curUpdatedBy.Valid {
-						c.AuthorID = curUpdatedBy.Int64
-					} else {
-						c.AuthorID = 0
-					}
+					c.AuthorID = prev.AuthorID
 				} else {
 					c.AuthorID = actorID
 				}

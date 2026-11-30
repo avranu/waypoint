@@ -313,4 +313,57 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	if strings.Contains(strings.Join(hotspotPlan.BaselineNotes, "\n"), "README.md") {
 		t.Fatalf("2455.14 regression: cross-repo fix_trace_files leaked into BaselineNotes: %v", hotspotPlan.BaselineNotes)
 	}
+
+	// Audit 2472.3: a legacy custom command row with AuthorID == 0 must NOT
+	// fall back to scope-level updated_by, and an unrelated save by an active
+	// owner must NOT promote curUpdatedBy into AuthorID.
+	legacyJSON := `{"custom_pre_task":[{"id":"legacy_cmd","command":"echo legacy","phase":"post_worktree","enabled":true,"blocking":true}]}`
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE quality_pipelines SET overrides_json = ?, updated_by = ?, version = version + 1 WHERE project_id = ? AND repo = ?`,
+		legacyJSON, e.admin.ID(), pA.ID, "acme/app"); err != nil {
+		t.Fatal(err)
+	}
+	legacyPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var legacyBlk *PipelinePreTaskBlock
+	for i := range legacyPlan.Blocks {
+		if legacyPlan.Blocks[i].ID == "legacy_cmd" {
+			legacyBlk = &legacyPlan.Blocks[i]
+			break
+		}
+	}
+	if legacyBlk == nil || legacyBlk.Authorized || legacyBlk.TrustStatus != pipeline.TrustRevokedAuthor {
+		t.Fatalf("2472.3 regression: AuthorID==0 command should not fall back to updated_by: %+v", legacyBlk)
+	}
+	// Now perform an unrelated save as e.admin (active owner); legacy_cmd is
+	// unchanged so its AuthorID must remain 0 (unauthorized).
+	curLegacy, err := e.s.GetPipeline(e.ctx, e.admin, pA.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	expFalse := false
+	ovLegacy := curLegacy.RepoOverride
+	ovLegacy.ExpandedChecks = &expFalse
+	if _, err := e.s.SavePipeline(e.ctx, e.admin, pA.Key, "acme/app", SavePipelineOverrideInput{
+		ExpectedVersion: &curLegacy.Version,
+		Overrides:       ovLegacy,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	afterLegacySave, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	legacyBlk = nil
+	for i := range afterLegacySave.Blocks {
+		if afterLegacySave.Blocks[i].ID == "legacy_cmd" {
+			legacyBlk = &afterLegacySave.Blocks[i]
+			break
+		}
+	}
+	if legacyBlk == nil || legacyBlk.Authorized || legacyBlk.TrustStatus != pipeline.TrustRevokedAuthor {
+		t.Fatalf("2472.3 regression: unrelated save promoted legacy command to active owner: %+v", legacyBlk)
+	}
 }

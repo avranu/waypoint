@@ -193,27 +193,25 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		say("%s", base.Warning)
 	}
 	projKey, _, _ := strings.Cut(in.Key, "-")
-	var preLaunch preTaskOutcome
-	preTaskRan := false
-	if rl.root != "" {
-		preLaunch = p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
-		preTaskRan = preLaunch.Plan != nil
-		if w := preLaunch.warningText(); w != "" {
-			base.Warning = strings.TrimSpace(base.Warning + " " + w)
-		}
-		if preLaunch.Blocked {
-			return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
-		}
+	// Always resolve the pre-task plan even when rl.root is empty so blocking
+	// pre-task gates and server errors fail closed before /exit (audit 2472.2).
+	preLaunch := p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
+	preTaskRan := preLaunch.Plan != nil
+	if w := preLaunch.warningText(); w != "" {
+		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	}
+	if preLaunch.Blocked {
+		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
 	}
 	preNotes := append([]string{}, preLaunch.Notes...)
 
-	// Prepare the new task's worktree and run setup + post_worktree pre-task
-	// blocks BEFORE typing /exit so a blocking failure or slow setup never
-	// kills the running session or leaves the pane without Claude (audit 2455.4, 2455.5).
+	// Prepare the new task's worktree and run setup + ALL post_worktree
+	// pre-task blocks BEFORE typing /exit (including when reusing the idle
+	// session's own worktree) so any blocking failure or slow setup holds
+	// without killing the running session (audit 2455.4, 2455.5, 2472.1).
 	worktree := ""
 	worktreeNamePicked := ""
 	setupRan := false
-	postRan := false
 	if !rl.worktree && hasBlockingPostWorktree(preLaunch.Plan) {
 		return held("pre_task_blocked", "blocking post_worktree pre-task step requires a worktree")
 	}
@@ -225,41 +223,36 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
 		if rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended) {
 			freeStaleLocks(ctx, rl.root, in.Key, say)
-			if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
-				if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
-					return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
-				}
-				say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
-			} else if wt != "" {
-				worktree = wt
-				if prepWarn != "" {
-					base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
-				}
-				if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
-					preNotes = append(preNotes, note)
-				}
-				if created {
-					if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
-						base.Warning = strings.TrimSpace(base.Warning + " " + w)
-					}
-					setupRan = true
-				}
-				postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
-				postRan = true
-				if w := postOut.warningText(); w != "" {
+		}
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
+			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
+				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
+			}
+			say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
+		} else if wt != "" {
+			worktree = wt
+			if prepWarn != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+			}
+			if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
+				preNotes = append(preNotes, note)
+			}
+			if created {
+				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
 					base.Warning = strings.TrimSpace(base.Warning + " " + w)
 				}
-				preNotes = append(preNotes, postOut.Notes...)
-				if postOut.Blocked {
-					return held(postOut.holdReason(), "%s", postOut.BlockReason)
-				}
+				setupRan = true
 			}
-			preTaskRan = true
-		} else {
-			if blocked, reason := p.preflightPostWorktreeTrust(preLaunch.Plan, preLaunch.LocalRepo, projKey, in.Key, say); blocked {
-				return held("pre_task_blocked", "%s", reason)
+			postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
+			if w := postOut.warningText(); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			}
+			preNotes = append(preNotes, postOut.Notes...)
+			if postOut.Blocked {
+				return held(postOut.holdReason(), "%s", postOut.BlockReason)
 			}
 		}
+		preTaskRan = true
 	}
 
 	// Re-verify session idle status, empty input box, and stepWanted right
@@ -341,37 +334,6 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		base.Kept = p.sweepWorktrees(ctx, run, in, rl, spare)
 		unshipped = make(chan []string, 1)
 		go func() { unshipped <- p.noteUnshipped(ctx, run, in, rl) }()
-	}
-	if rl.worktree && worktreeNamePicked != "" && !postRan {
-		freeStaleLocks(ctx, rl.root, in.Key, say)
-		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
-			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
-				return ended("couldn't prepare worktree for blocking pre-task step: %v", prepErr)
-			}
-			say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
-		} else if wt != "" {
-			worktree = wt
-			if prepWarn != "" {
-				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
-			}
-			if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
-				preNotes = append(preNotes, note)
-			}
-			if created {
-				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
-					base.Warning = strings.TrimSpace(base.Warning + " " + w)
-				}
-				setupRan = true
-			}
-			postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
-			if w := postOut.warningText(); w != "" {
-				base.Warning = strings.TrimSpace(base.Warning + " " + w)
-			}
-			preNotes = append(preNotes, postOut.Notes...)
-			if postOut.Blocked {
-				return ended("pre-task blocked: %s", postOut.BlockReason)
-			}
-		}
 	}
 	line := rl.commandLine()
 	if rl.respawn {
