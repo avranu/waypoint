@@ -28,10 +28,10 @@ const (
 // Backup writes a consistent copy of the database to path (which must not
 // exist) without blocking readers or writers for long.
 //
-// It writes to a private temporary file in the same directory, sets mode 0600,
-// and moves it into place atomically without overwriting an existing file. A
-// failed or interrupted copy removes its temporary file rather than leaving a
-// partial copy behind.
+// It writes to a temporary file in the same directory, created with mode 0600,
+// and moves it into place atomically without overwriting an existing file (see
+// linkNoClobber for filesystems without hard links). A failed or cancelled copy
+// removes its temporary file rather than leaving a partial copy behind.
 func (d *DB) Backup(ctx context.Context, path string) error {
 	path = filepath.Clean(path)
 	if _, err := os.Lstat(path); err == nil {
@@ -55,6 +55,16 @@ func (d *DB) Backup(ctx context.Context, path string) error {
 			_ = os.Remove(tmp + "-shm")
 		}
 	}()
+
+	// VACUUM INTO accepts an existing empty file. Creating it first keeps the
+	// copy private while it is written, whatever the umask.
+	f, err := os.OpenFile(tmp, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 G703 -- temp file in backup dir
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
 
 	c, err := sql.Open("sqlite", dsn(d.path, false))
 	if err != nil {
@@ -84,7 +94,10 @@ func backupTempPath(dest string) (string, error) {
 }
 
 // linkNoClobber atomically places tmp at path without overwriting an existing
-// file, falling back to Lstat+Rename on filesystems without hard links.
+// file. On filesystems without hard links it falls back to Lstat+Rename, which
+// can replace a file created at path between the two calls. Reserving path with
+// an empty file instead could leave that file behind after a crash, where it
+// would pass for a finished backup.
 func linkNoClobber(tmp, path string) error {
 	err := os.Link(tmp, path)
 	if err == nil {
@@ -218,8 +231,9 @@ func (d *DB) ensureBackupSpace(dir string, opts ManagedBackupOptions, diskFree f
 	var pruned []string
 	if free < need && opts.Keep > 0 && opts.PrunePrefix != "" {
 		// First drop anything beyond Keep-1 (which would be removed after the
-		// new backup succeeds anyway).
-		if p, _ := pruneBackupsExcluding(dir, opts.PrunePrefix, opts.Keep-1, ""); len(p) > 0 {
+		// new backup succeeds anyway), but not the last one: that waits for the
+		// check below.
+		if p, _ := pruneBackupsExcluding(dir, opts.PrunePrefix, max(opts.Keep-1, 1), ""); len(p) > 0 {
 			pruned = append(pruned, p...)
 		}
 		if free, _, err = diskFree(dir); err != nil {

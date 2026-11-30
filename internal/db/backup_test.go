@@ -237,6 +237,28 @@ func TestManagedBackupSpaceCheckPrePrunesAndFailsWhenShort(t *testing.T) {
 		}
 	})
 
+	t.Run("keep 1 does not delete the only backup when still short", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "backups")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		writeFakeBackup(t, dir, "pre-deploy-v4.0.0.db", 2048, time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC))
+		_, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path:          filepath.Join(dir, "pre-deploy-v4.0.1.db"),
+			PrunePrefix:   PreDeployBackupPrefix,
+			Keep:          1,
+			CheckSpace:    true,
+			HeadroomBytes: headroom,
+			DiskFree:      func(string) (int64, int64, error) { return 1024, need * 4, nil },
+		})
+		if err == nil || !strings.Contains(err.Error(), "not enough free space") {
+			t.Fatalf("err = %v, want not enough free space error", err)
+		}
+		if got := listNames(t, dir); !slices.Equal(got, []string{"pre-deploy-v4.0.0.db"}) {
+			t.Errorf("files = %v, want the only pre-deploy backup kept", got)
+		}
+	})
+
 	// Case 3: unrecoverable disk full must fail without deleting remaining backups for nothing.
 	t.Run("fails without destroying last backup when still short", func(t *testing.T) {
 		dir := filepath.Join(t.TempDir(), "backups")
