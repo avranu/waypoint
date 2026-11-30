@@ -180,6 +180,17 @@ func newGuardSite(cwd string) guardSite {
 
 // resolve is raw as an absolute, cleaned, link-resolved path, from dir; ""
 // when it can't be known (it holds a substitution or an unknown variable).
+// resolveLiteral is raw as a file name no shell expands, from dir.
+func (s guardSite) resolveLiteral(dir, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(dir, raw)
+	}
+	return realPath(raw)
+}
+
 func (s guardSite) resolve(dir, raw string) string {
 	switch {
 	case strings.Contains(raw, subPlaceholder):

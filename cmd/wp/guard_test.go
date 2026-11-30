@@ -1442,5 +1442,8 @@ func TestGuardCallInAPlaceItCantResolve(t *testing.T) {
 	check("codex", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, true)
 	check("codex", "Edit", map[string]any{"file_paths": []string{"main.go", "$(x)/a"}}, true)
 	check("codex", "Edit", map[string]any{"file_path": filepath.Join(repo, "main.go")}, false)
+	check("codex", "Edit", map[string]any{"file_path": filepath.Join(repo, "routes", "users.$id.tsx")}, false)
+	check("codex", "Write", map[string]any{"file_path": "routes/posts.$postId.tsx"}, false)
+	check("codex", "Write", map[string]any{"file_path": ".claude/settings$x/../settings.json"}, true)
 	check("claude", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, false)
 }
