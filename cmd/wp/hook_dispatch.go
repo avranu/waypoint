@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -440,7 +441,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(postFns...)
 
 	case harness.KindStop:
-		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
+		// The event and the reply come first, the usage report after: it
+		// makes requests of its own, and a slow server must not cost the
+		// turn's end or its continuation (Audit 2460.13, 2501.6).
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
@@ -456,20 +459,23 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		default:
 			c.clearHarnessPrompt(in.SessionID)
 		}
+		writeAdapterReply(stdout, adapter, rep)
+		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
-		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(post)
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
-		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
+		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
+		// report's requests, which run on in a process of their own.
 		rep, post := evalHookEvent(c, in, noPrompts)
+		writeAdapterReply(stdout, adapter, rep)
+		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
 			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
-		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(post)
 	}
 }
@@ -498,6 +504,63 @@ func (c *cli) reportTaskUsage(sessionID, transcriptPath, cwd string) {
 		return
 	}
 	c.pauseTaskClock(sessionID, cwd)
+}
+
+// reportTaskUsageAfter reports usage and pauses the clock once the hook has
+// answered. A harness that waits on its hooks gets it in a detached wp, so
+// the hook's timeout never cuts it off, nor it the hook; a build that can't
+// be run again (a test binary) does it here.
+func (c *cli) reportTaskUsageAfter(in hookEventInput, caps harness.Capabilities) {
+	if caps.AsyncHooks || !c.detachTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd) {
+		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
+	}
+}
+
+// detachTaskUsage starts `wp hook claude-report` on its own for the session;
+// false when it can't, or there is nothing to report to.
+func (c *cli) detachTaskUsage(sessionID, transcriptPath, cwd string) bool {
+	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
+		return true // reportTaskUsage would do nothing either
+	}
+	if _, cl := c.state.claimFor(cwd); cl == nil {
+		return true
+	}
+	payload, _ := json.Marshal(map[string]string{
+		"session_id":      sessionID,
+		"transcript_path": transcriptPath,
+		"cwd":             cwd,
+	})
+	var env []string
+	if c.agent != "" {
+		// The usage is the harness's agent's, as it would be in this process.
+		env = append(env, "WAYPOINT_AGENT="+c.agent)
+	}
+	return detachWP(payload, env, strings.Fields(hookCommand)...)
+}
+
+// detachWP starts this wp with args, payload on its stdin, in a session of
+// its own that outlives the hook; false when it can't.
+func detachWP(payload []byte, env []string, args ...string) bool {
+	exe, err := selfExe()
+	if err != nil || throwawayBuild(exe) {
+		return false
+	}
+	cmd := exec.Command(exe, args...) // #nosec G204 -- our own binary
+	cmd.SysProcAttr = detachedProc()
+	if len(env) > 0 {
+		cmd.Env = append(os.Environ(), env...)
+	}
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return false
+	}
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	_, _ = inPipe.Write(payload)
+	_ = inPipe.Close()
+	_ = cmd.Process.Release()
+	return true
 }
 
 func writeAdapterReply(stdout io.Writer, adapter harness.Adapter, r harness.Reply) bool {
@@ -767,26 +830,11 @@ func (c *cli) detachUsageSync(sessionID, transcriptPath string) {
 	if transcriptPath == "" || !strings.HasSuffix(transcriptPath, ".jsonl") {
 		return
 	}
-	exe, err := selfExe()
-	if err != nil || throwawayBuild(exe) {
-		return
-	}
 	payload, _ := json.Marshal(map[string]string{
 		"session_id":      sessionID,
 		"transcript_path": transcriptPath,
 	})
-	cmd := exec.Command(exe, "usage", "sync", "--hook") // #nosec G204 -- our own binary
-	cmd.SysProcAttr = detachedProc()
-	inPipe, err := cmd.StdinPipe()
-	if err != nil {
-		return
-	}
-	if err := cmd.Start(); err != nil {
-		return
-	}
-	_, _ = inPipe.Write(payload)
-	_ = inPipe.Close()
-	_ = cmd.Process.Release()
+	detachWP(payload, nil, "usage", "sync", "--hook")
 }
 
 func (c *cli) recordHarnessHooks(name, path string, res harness.InstallResult, exe string, uninstall bool) {

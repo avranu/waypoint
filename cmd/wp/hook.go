@@ -855,7 +855,13 @@ func hookClaudeReport(c *cli, stdin io.Reader) {
 		Cwd            string `json:"cwd"`
 	}
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil ||
-		in.TranscriptPath == "" || in.SessionID == "" || !filepath.IsAbs(in.Cwd) {
+		in.SessionID == "" || !filepath.IsAbs(in.Cwd) {
+		return
+	}
+	if in.TranscriptPath == "" {
+		// Another harness's session with no transcript to read: only the
+		// clock pauses (reportTaskUsage, run detached).
+		c.pauseTaskClock(in.SessionID, in.Cwd)
 		return
 	}
 	_, cl := c.state.claimFor(in.Cwd)

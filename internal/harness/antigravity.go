@@ -13,7 +13,7 @@ import (
 
 const (
 	antigravityHookKey    = "waypoint"
-	antigravityHookSchema = 1
+	antigravityHookSchema = 2
 	// Match every tool on PreToolUse so read-only runner jobs deny MCP tools,
 	// subagents, and future tools too (non-read-only sessions fast-path
 	// unwatched tools to {}). Match every tool on PostToolUse so the burn
@@ -297,9 +297,12 @@ func antigravityWaypointEntry(exe string, noPrompts bool) map[string]any {
 		"enabled":       true,
 		"SessionStart":  flat(KindEvent, 10, false),
 		"PreInvocation": flat(KindPreInvocation, 300, true),
-		"PreToolUse":    grouped(antigravityPreToolMatcher, KindPreTool, 10),
-		"PostToolUse":   grouped(antigravityPostToolMatcher, KindPostTool, 5),
-		"Stop":          flat(KindStop, 20, false),
+		// One hook each does what Claude Code's several do in turn:
+		// PreToolUse may queue a subagent (the gate's 300 s), PostToolUse
+		// runs the burn meter (20 s), then the wait for messages (5 s).
+		"PreToolUse":  grouped(antigravityPreToolMatcher, KindPreTool, 300),
+		"PostToolUse": grouped(antigravityPostToolMatcher, KindPostTool, 25),
+		"Stop":        flat(KindStop, 20, false),
 	}
 }
 

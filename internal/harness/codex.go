@@ -6,7 +6,7 @@ import (
 )
 
 const (
-	codexHookSchema      = 1
+	codexHookSchema      = 2
 	codexHookMarker      = "hook run --harness codex"
 	codexToolMatcher     = "Bash|shell|shell_command|exec_command|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent"
 	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
@@ -88,11 +88,15 @@ func (codexAdapter) Encode(r Reply) []byte {
 	return out
 }
 
+// codexHookSpecs: one hook does the work Claude Code splits across several,
+// in turn, so each has the longest of their timeouts or their sum: PreToolUse
+// may queue a subagent as Claude Code's gate does (300 s), PostToolUse runs
+// the burn meter (20 s) and then the wait for messages (5 s).
 var codexHookSpecs = []hookEntrySpec{
 	{event: "SessionStart", kind: KindEvent, timeoutMS: 10},
 	{event: "UserPromptSubmit", kind: KindEvent, timeoutMS: 300, prompts: true},
-	{event: "PreToolUse", kind: KindPreTool, matcher: codexToolMatcher, timeoutMS: 10},
-	{event: "PostToolUse", kind: KindPostTool, matcher: codexPostToolMatcher, timeoutMS: 5},
+	{event: "PreToolUse", kind: KindPreTool, matcher: codexToolMatcher, timeoutMS: 300},
+	{event: "PostToolUse", kind: KindPostTool, matcher: codexPostToolMatcher, timeoutMS: 25},
 	{event: "SubagentStart", kind: KindEvent, timeoutMS: 5},
 	{event: "SubagentStop", kind: KindEvent, timeoutMS: 5},
 	{event: "Stop", kind: KindStop, timeoutMS: 20},

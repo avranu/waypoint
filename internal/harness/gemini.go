@@ -10,7 +10,7 @@ import (
 )
 
 const (
-	geminiHookSchema      = 1
+	geminiHookSchema      = 2
 	geminiHookMarker      = "hook run --harness gemini-cli"
 	geminiToolMatcher     = "run_shell_command|read_file|write_file|replace"
 	geminiPostToolMatcher = "run_shell_command|read_file|write_file|replace"
@@ -194,11 +194,14 @@ type hookEntrySpec struct {
 	prompts   bool
 }
 
+// geminiHookSpecs: AfterTool runs the burn meter (20 s) and then the wait
+// for messages (5 s), which Claude Code runs as two hooks. BeforeTool sees no
+// subagent call, so it needs only the guard's 10 s.
 var geminiHookSpecs = []hookEntrySpec{
 	{event: "SessionStart", name: "waypoint-session-start", kind: KindEvent, timeoutMS: 10000},
 	{event: "BeforeAgent", name: "waypoint-before-agent", kind: KindEvent, timeoutMS: 300000, prompts: true},
 	{event: "BeforeTool", name: "waypoint-before-tool", kind: KindPreTool, matcher: geminiToolMatcher, timeoutMS: 10000},
-	{event: "AfterTool", name: "waypoint-after-tool", kind: KindPostTool, matcher: geminiPostToolMatcher, timeoutMS: 5000},
+	{event: "AfterTool", name: "waypoint-after-tool", kind: KindPostTool, matcher: geminiPostToolMatcher, timeoutMS: 25000},
 	{event: "AfterAgent", name: "waypoint-after-agent", kind: KindStop, timeoutMS: 20000},
 	{event: "SessionEnd", name: "waypoint-session-end", kind: KindSessionEnd, timeoutMS: 2000},
 }
