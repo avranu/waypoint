@@ -342,7 +342,7 @@ func (r *Rule) validateSteps(steps []Action, parent string, ids map[string]bool,
 				return invalid("parallel blocks do not support on_error=retry; set retry on individual branch steps instead")
 			}
 			if parent != "" {
-				return invalid("a %s block can't be nested inside another %s or repeat", a.Type, a.Type)
+				return invalid("a %s block can't be nested inside a repeat or parallel block", a.Type)
 			}
 			if len(a.Steps) == 0 {
 				return invalid("a %s block needs child steps", a.Type)
