@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, AlertTriangle, BarChart3, Layers, RotateCcw, Save } from 'lucide-react'
@@ -18,6 +18,8 @@ import { toast, toastError } from '@/components/ui/toast'
 import { ReadOnlyNote, TabIntro } from './shared'
 
 type SubTab = 'config' | 'efficacy' | 'runs'
+
+type OverrideEdit = (ov: PipelineConfigOverride) => PipelineConfigOverride
 
 interface ScopedDraft {
   scopeRepo: string
@@ -57,6 +59,10 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
+  // Edits made while a save or reset is in flight, as field-level operations,
+  // so they can be replayed on top of whatever that write stored (null when no
+  // write is in flight).
+  const editsInFlight = useRef<OverrideEdit[] | null>(null)
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
@@ -129,8 +135,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     setRepo(target)
   }
 
-  const updateOverrides = (mut: (ov: PipelineConfigOverride) => PipelineConfigOverride) => {
+  const updateOverrides = (mut: OverrideEdit) => {
     if (!draft || draft.scopeRepo !== repo) return
+    editsInFlight.current?.push(mut)
     setDraft({
       ...draft,
       overrides: mut(structuredClone(draft.overrides)),
@@ -179,32 +186,46 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     draft !== null &&
     draft.scopeRepo === repo
 
+  // After a save or reset of `scope` succeeds, the draft becomes what the
+  // server stored, with any edits made while the write was in flight replayed
+  // on top (still unsaved). Replaying the edits, not keeping the old draft,
+  // matters for reset: fields it cleared must stay cleared.
+  const settleWrite = (scope: string, res: ResolvedPipeline) => {
+    const edits = editsInFlight.current ?? []
+    editsInFlight.current = null
+    setDraft((prev) => {
+      if (prev && prev.scopeRepo !== scope) return prev
+      const stored = activeOverrideForScope(res, scope)
+      return {
+        scopeRepo: scope,
+        version: res.version,
+        overrides: edits.reduce((ov, edit) => edit(ov), stored),
+        dirty: edits.length > 0,
+      }
+    })
+  }
+
+  // The draft already holds every edit on top of what the server still has.
+  const abandonWrite = (err: unknown) => {
+    editsInFlight.current = null
+    toastError(err)
+  }
+
   const handleSave = () => {
     if (!canSave || !draft) return
     const saveScope = repo
-    const sent = draft.overrides
+    editsInFlight.current = []
     save.mutate(
       {
         expected_version: draft.version,
-        overrides: sent,
+        overrides: draft.overrides,
       },
       {
         onSuccess: (res) => {
-          setDraft((prev) => {
-            if (prev && prev.scopeRepo !== saveScope) return prev
-            // Edits made while the save was in flight stay, unsaved, on top of
-            // the version just written.
-            if (prev && prev.overrides !== sent) return { ...prev, version: res.version }
-            return {
-              scopeRepo: saveScope,
-              version: res.version,
-              overrides: activeOverrideForScope(res, saveScope),
-              dirty: false,
-            }
-          })
+          settleWrite(saveScope, res)
           toast(`Saved quality pipeline override (${saveScope || 'project scope'})`)
         },
-        onError: toastError,
+        onError: abandonWrite,
       },
     )
   }
@@ -212,24 +233,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleReset = () => {
     setConfirmReset(false)
     const resetScope = repo
-    const sent = draft?.overrides
+    editsInFlight.current = []
     reset.mutate(undefined, {
       onSuccess: (res) => {
-        setDraft((prev) => {
-          if (prev && prev.scopeRepo !== resetScope) return prev
-          // As in handleSave: edits made while the reset was in flight stay,
-          // unsaved, on top of the version the reset wrote.
-          if (prev && prev.overrides !== sent) return { ...prev, version: res.version }
-          return {
-            scopeRepo: resetScope,
-            version: res.version,
-            overrides: activeOverrideForScope(res, resetScope),
-            dirty: false,
-          }
-        })
+        settleWrite(resetScope, res)
         toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
       },
-      onError: toastError,
+      onError: abandonWrite,
     })
   }
 

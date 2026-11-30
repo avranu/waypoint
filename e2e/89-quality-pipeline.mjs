@@ -139,11 +139,30 @@ try {
     await page.getByRole("button", { name: "Saved" }).waitFor();
     await page.getByText("Effective: Off").waitFor();
 
-    // Likewise for an edit made while a reset is in flight.
-    let releaseReset;
+    // Likewise for an edit made while a reset is in flight: the edit stays,
+    // and nothing else the reset cleared comes back with it.
+    const quality = page.getByLabel(
+      `Code Quality & Bugs enabled override${vp.width < 640 ? " (mobile)" : ""}`,
+      { exact: true },
+    );
+    await quality.click();
+    await page.getByRole("option", { name: "Off", exact: true }).click();
+    await page.getByRole("button", { name: "Save override" }).click();
+    await page.getByRole("button", { name: "Saved" }).waitFor();
+    // The DELETE is held so an edit lands while it is in flight, then the
+    // refetch that follows it is held so the page has only the DELETE's reply.
+    let releaseReset, releaseRefetch;
     const heldReset = new Promise((r) => (releaseReset = r));
+    const heldRefetch = new Promise((r) => (releaseRefetch = r));
+    let resetReplied = false;
     await page.route(pipelinePut, async (route) => {
-      if (route.request().method() === "DELETE") await heldReset;
+      const method = route.request().method();
+      if (method === "DELETE") {
+        await heldReset;
+        resetReplied = true;
+      } else if (method === "GET" && resetReplied) {
+        await heldRefetch;
+      }
       await route.continue();
     });
     await page.getByRole("button", { name: "Reset project override" }).click();
@@ -162,13 +181,29 @@ try {
     await page.getByText("Cleared project override").waitFor();
     await page.getByText("Effective: On").waitFor();
     ok(
-      (await expanded.innerText()).includes("Opt in") &&
-        (await page.getByRole("button", { name: "Save override" }).isEnabled()),
-      `kept an edit made while resetting, still unsaved (${tag})`,
+      (await expanded.innerText()).includes("Opt in"),
+      `kept an edit made while resetting (${tag})`,
     );
+    ok(
+      (await quality.innerText()).includes("Inherit"),
+      `a field the reset cleared stays cleared beside the kept edit (${tag})`,
+    );
+    ok(
+      !(await page.getByText("This scope was updated elsewhere").isVisible()),
+      `no stale-version warning after the reset (${tag})`,
+    );
+    releaseRefetch();
+    // Save waits for the refetch, so once it is enabled no request is held.
+    const saveEnabled = page.getByRole("button", { name: "Save override", disabled: false });
+    await saveEnabled.waitFor();
     await page.unroute(pipelinePut);
-    await page.getByRole("button", { name: "Save override" }).click();
+    await saveEnabled.click();
     await page.getByRole("button", { name: "Saved" }).waitFor();
+    const stored = (await send("GET", `/projects/${key}/pipeline`)).project_override;
+    ok(
+      JSON.stringify(stored) === JSON.stringify({ expanded_checks: true }),
+      `saving after the reset stores only the kept edit: ${JSON.stringify(stored)} (${tag})`,
+    );
 
     // Efficacy & Check Runs tabs
     await page.getByRole("button", { name: "Efficacy" }).click();

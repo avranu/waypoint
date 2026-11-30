@@ -1298,7 +1298,10 @@ export function useSavePipeline(projectKey: string, repo = '') {
         `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
         input,
       ),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      // The page compares its draft's version with this scope's data, so put
+      // what the write returned there now rather than after the refetch.
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
   })
@@ -1311,7 +1314,10 @@ export function useResetPipeline(projectKey: string, repo = '') {
       api.del<ResolvedPipeline>(
         `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
       ),
-    onSuccess: () => {
+    onSuccess: (res) => {
+      // The page compares its draft's version with this scope's data, so put
+      // what the write returned there now rather than after the refetch.
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
   })
