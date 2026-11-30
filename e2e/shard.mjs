@@ -1,4 +1,5 @@
-// Prints the suites of one shard, one per line: node shard.mjs 2/5
+// Prints the work units of one shard, one per line (`together` groups
+// space-separated): node shard.mjs 2/5
 //
 // CI runs the suites as parallel jobs, each with a server of its own
 // (run.sh --shard I/N). Suites are dealt out heaviest first to the shard with
@@ -66,10 +67,16 @@ items.sort((a, b) => b.sec - a.sec || (a.names[0] < b.names[0] ? -1 : 1));
 
 const load = Array(count).fill(0);
 const mine = [];
+let suiteCount = 0;
 for (const it of items) {
   const i = load.indexOf(Math.min(...load));
   load[i] += it.sec;
-  if (i === index) mine.push(...it.names);
+  if (i === index) {
+    mine.push(it.names);
+    suiteCount += it.names.length;
+  }
 }
-console.error(`shard ${index + 1}/${count}: ${mine.length} suites, about ${load[index]}s plus signup (${load.join(" ")})`);
-for (const n of mine.sort()) console.log(n + ".mjs");
+console.error(`shard ${index + 1}/${count}: ${suiteCount} suites, about ${load[index]}s plus signup (${load.join(" ")})`);
+// Print one work unit per line, heaviest-first, so parallel lanes start the
+// slowest suites at t=0 and keep `together` groups on one lane in order.
+for (const g of mine) console.log(g.map((n) => n + ".mjs").join(" "));

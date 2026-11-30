@@ -718,22 +718,27 @@ func (s *Service) runnerSeen(ctx context.Context, actor *Actor, r *Runner, in Ru
 	})
 }
 
+func cancelsForSQL(runnerID int64, running []int64, cutoff int64) (string, []any) {
+	q := `SELECT id FROM runner_jobs WHERE runner_id = ? AND state = 'running' AND cancel_requested = 1`
+	args := []any{runnerID}
+	if n := min(len(running), runnerEndedMax); n > 0 {
+		q += ` UNION SELECT id FROM runner_jobs WHERE runner_id = ? AND state NOT IN ('queued', 'running') AND finished_at < ? AND id IN (?` + strings.Repeat(", ?", n-1) + `)`
+		args = append(args, runnerID, cutoff)
+		for _, id := range running[:n] {
+			args = append(args, id)
+		}
+	}
+	return q + ` ORDER BY id`, args
+}
+
 // cancelsFor lists the jobs a runner is to stop: the running ones a person
 // asked to stop, and those of the ones it says it runs that Waypoint ended
 // itself (an audit called off, a step stopped). The answer to a log upload
 // tells it too, but a job that prints nothing uploads none, and ran on to
 // its own time limit in a slot the queue needed (WP-870).
 func (s *Service) cancelsFor(ctx context.Context, runnerID int64, running []int64) ([]int64, error) {
-	q := `SELECT id FROM runner_jobs WHERE runner_id = ? AND state = 'running' AND cancel_requested = 1`
-	args := []any{runnerID}
-	if n := min(len(running), runnerEndedMax); n > 0 {
-		q += ` UNION SELECT id FROM runner_jobs WHERE runner_id = ? AND state NOT IN ('queued', 'running') AND finished_at < ? AND id IN (?` + strings.Repeat(", ?", n-1) + `)`
-		args = append(args, runnerID, s.nowMS()-runnerEndedGrace.Milliseconds())
-		for _, id := range running[:n] {
-			args = append(args, id)
-		}
-	}
-	rows, err := s.db.R.QueryContext(ctx, q+` ORDER BY id`, args...)
+	q, args := cancelsForSQL(runnerID, running, s.nowMS()-runnerEndedGrace.Milliseconds())
+	rows, err := s.db.R.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
 	}

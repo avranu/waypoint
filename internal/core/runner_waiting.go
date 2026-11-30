@@ -158,11 +158,13 @@ func (s *Service) runnersFor(ctx context.Context, j *RunnerJobInfo) (mine, onlin
 	return mine, online, nil
 }
 
+const runnerBusyWithSQL = `SELECT kind, source, cli FROM runner_jobs WHERE runner_id = ? AND state = 'running' ORDER BY started_at, id`
+
 // runnerBusyWith says what keeps r from taking j now: the jobs it runs in
 // j's lane, and the limit they reach (its load governor's, from its last
 // capacity report, or --max-jobs).
 func (s *Service) runnerBusyWith(ctx context.Context, r *Runner, j *RunnerJobInfo) (string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT kind, source, cli FROM runner_jobs WHERE runner_id = ? AND state = 'running' ORDER BY started_at, id`, r.ID)
+	rows, err := s.db.R.QueryContext(ctx, runnerBusyWithSQL, r.ID)
 	if err != nil {
 		return "", err
 	}
