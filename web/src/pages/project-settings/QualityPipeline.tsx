@@ -198,7 +198,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     const edits = editsInFlight.current?.scope === scope ? editsInFlight.current.edits : []
     editsInFlight.current = null
     setDraft((prev) => {
-      if (prev && prev.scopeRepo !== scope) return prev
+      if (!prev || prev.scopeRepo !== scope) return prev
       const stored = activeOverrideForScope(res, scope)
       return {
         scopeRepo: scope,
