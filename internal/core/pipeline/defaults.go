@@ -328,6 +328,51 @@ func CleanOverride(ov ConfigOverride) ConfigOverride {
 	return out
 }
 
+// modeStrength orders the gate modes from the weakest.
+var modeStrength = map[string]int{ModeOff: 0, ModeWarn: 1, ModeBlock: 2}
+
+// tightenOnly is what of a user's account defaults applies over base: a
+// shipper's own settings apply in projects other people own, so they may make
+// a deterministic gate stricter but never weaker, set no UI globs (which
+// replace the built-in ones) and not touch the review loop. Those are the
+// project's and repository's to set (audit 2467.5).
+func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
+	det := make(map[string]DeterministicOverride, len(ov.Deterministic))
+	for id, d := range ov.Deterministic {
+		if d.Mode == nil {
+			continue
+		}
+		m := strings.ToLower(strings.TrimSpace(*d.Mode))
+		if n, ok := modeStrength[m]; ok && n >= modeStrength[base.Deterministic[id].Mode] {
+			det[id] = DeterministicOverride{Mode: &m}
+		}
+	}
+	ov.Deterministic = det
+	ov.Loop = nil
+	return ov
+}
+
+// validateUserOverride refuses account defaults Merge would not apply, so
+// none is saved to no effect.
+func validateUserOverride(ov ConfigOverride) error {
+	if !ov.Loop.IsEmpty() {
+		return kernel.Invalid("account defaults can't set the review loop: set it on a project or repository")
+	}
+	base := SystemDefaults()
+	for id, d := range ov.Deterministic {
+		if d.UIGlobs != nil {
+			return kernel.Invalid("account defaults can't set ui_globs: set them on a project or repository")
+		}
+		if d.Mode == nil {
+			continue
+		}
+		if m := strings.ToLower(strings.TrimSpace(*d.Mode)); m != "" && modeStrength[m] < modeStrength[base.Deterministic[id].Mode] {
+			return kernel.Invalid("account defaults can only make %s stricter than %s: weaken it on a project or repository", id, base.Deterministic[id].Mode)
+		}
+	}
+	return nil
+}
+
 // Merge computes the effective Config and its LayerProvenance from
 // SystemDefaults -> UserDefaults -> ProjectOverride -> RepoOverride.
 //
@@ -434,7 +479,7 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 			t := true
 			uOv.ExpandedChecks = &t
 		}
-		apply(SourceUser, uOv)
+		apply(SourceUser, tightenOnly(uOv, eff))
 	}
 	apply(SourceProject, projectOv)
 	apply(SourceRepo, repoOv)

@@ -564,3 +564,40 @@ func TestScanSecretsFindsShortAndTypedAssignments(t *testing.T) {
 		}
 	}
 }
+
+// A shipper's account defaults can make a gate stricter but never weaker, nor
+// change the review loop: they apply in projects other people own (audit
+// 2467.5).
+func TestUserDefaultsOnlyTightenGatesAndLeaveTheLoop(t *testing.T) {
+	off, block, one := ModeOff, ModeBlock, 1
+	globs := []string{"nowhere/**"}
+	user := UserDefaults{UserID: 7, Overrides: ConfigOverride{
+		Deterministic: map[string]DeterministicOverride{
+			"secrets":        {Mode: &off},
+			"targeted_tests": {Mode: &block},
+			"ui_screenshots": {UIGlobs: &globs},
+		},
+		Loop: &LoopPolicyOverride{MaxRounds: &one},
+	}}
+	eff, prov := Merge(user, ConfigOverride{}, ConfigOverride{})
+	def := SystemDefaults()
+	if eff.Deterministic["secrets"].Mode != ModeBlock || prov.Deterministic["secrets"] != SourceSystem {
+		t.Errorf("secrets = %+v (%s), want the system's block", eff.Deterministic["secrets"], prov.Deterministic["secrets"])
+	}
+	if eff.Deterministic["targeted_tests"].Mode != ModeBlock || prov.Deterministic["targeted_tests"] != SourceUser {
+		t.Errorf("targeted_tests = %+v, want the user's stricter block", eff.Deterministic["targeted_tests"])
+	}
+	if eff.Loop != def.Loop || len(eff.Deterministic["ui_screenshots"].UIGlobs) != len(def.Deterministic["ui_screenshots"].UIGlobs) {
+		t.Errorf("loop %+v, ui globs %v: want the system's", eff.Loop, eff.Deterministic["ui_screenshots"].UIGlobs)
+	}
+	// The project may still weaken it, for everyone who ships there.
+	eff, _ = Merge(user, ConfigOverride{Deterministic: map[string]DeterministicOverride{"secrets": {Mode: &off}}}, ConfigOverride{})
+	if eff.Deterministic["secrets"].Mode != ModeOff {
+		t.Errorf("project override = %+v, want off", eff.Deterministic["secrets"])
+	}
+	for _, bad := range []ConfigOverride{{Loop: user.Overrides.Loop}, {Deterministic: map[string]DeterministicOverride{"secrets": {Mode: &off}}}, {Deterministic: map[string]DeterministicOverride{"ui_screenshots": {UIGlobs: &globs}}}} {
+		if err := validateUserOverride(bad); err == nil {
+			t.Errorf("saving %+v as account defaults must be refused", bad)
+		}
+	}
+}
