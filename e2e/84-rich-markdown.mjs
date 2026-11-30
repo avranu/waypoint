@@ -143,11 +143,14 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     "<table><tbody><tr><th>h</th></tr><tr><td>a|b \\| <code>c|d</code><br>e</td></tr></tbody></table>",
     "| h |\n| --- |\n| a\\|b \\\\\\| `c\\|d` e |",
   );
-  // An empty link (no text) is dropped by the editor: there is nothing to see or click.
+  // Everything else written into a cell escapes its pipes too: link and image
+  // destinations, a link shown by its address, alt text. An empty link (no
+  // text) is dropped by the editor: there is nothing to see or click, so the
+  // link shown by its address is one whose text is its address.
   await writes(
     "Table cell targets",
-    '<table><tbody><tr><th>h</th></tr><tr><td><a href="/x?a|b">l</a> <img src="/i|.png" alt="p|q"> <a href="/y|z"></a> <a href="https://e.com/a|b">https://e.com/a|b</a></td></tr></tbody></table>',
-    "| h |\n| --- |\n| [l](/x?a\\|b) ![p\\|q](/i\\|.png) <https://e.com/a\\|b> |",
+    '<table><tbody><tr><th>h</th></tr><tr><td><a href="/x?a|b">l</a> <img src="/i|.png" alt="p|q"> <a href="/y|z"></a><a href="/y|z">/y|z</a> <a href="https://e.com/a|b">https://e.com/a|b</a></td></tr></tbody></table>',
+    "| h |\n| --- |\n| [l](/x?a\\|b) ![p\\|q](/i\\|.png) [/y\\|z](/y\\|z) <https://e.com/a\\|b> |",
   );
   // Links whose address is a refused one (a space) lose the link, keep the text. A
   // pasted link keeps where it goes: letters after it stay out of it, and an address
