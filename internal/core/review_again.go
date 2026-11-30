@@ -1442,10 +1442,20 @@ func (s *Service) againReport(ctx context.Context, ivis string, iargs []any, sin
 	return out, agree, nil
 }
 
-// againTrustFloor is the precision lower bound a pre-PR review round's auditor
-// needs to justify a second pre-PR round (WP-ADR132), separate from the higher
-// trustFloor used to skip the PR bot verifier (WP-2086).
+// againTrustFloor and againTrustSeeds govern whether a pre-PR review round's
+// auditor justifies a second pre-PR round (WP-ADR132). They are kept separate
+// from PR bot verifier gating (trustFloor = 0.75, frontier-only seeds in
+// WP-2086) so tightening the PR verifier doesn't alter pre-PR round behavior.
 const againTrustFloor = 0.45
+
+var againTrustSeeds = []string{
+	"claude-haiku-5-5",
+	"claude-sonnet-5-5",
+	"claude-opus-5-5",
+	"grok-4.7",
+	"muse-spark-1.3",
+	"deepseek-4.1-flash",
+}
 
 // againTrust is whether the model that wrote an audit has a record that
 // backs another round on its findings' claims. Its record is how sessions
@@ -1466,7 +1476,11 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	if model == ownReportModel && strings.HasSuffix(key, ":own") {
 		return true, nil
 	}
-	rt, err := s.reviewerTrust(ctx)
+	seeds := s.trustSeeds
+	if seeds == nil {
+		seeds = againTrustSeeds
+	}
+	rt, err := s.reviewerTrustWith(ctx, seeds, againTrustFloor)
 	if err != nil {
 		return false, err
 	}

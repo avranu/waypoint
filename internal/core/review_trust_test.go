@@ -59,6 +59,23 @@ func TestTrustedReviewerStillVerifiesHighAndCritical(t *testing.T) {
 	}
 }
 
+// Even when a no-verifier arm (/none) is drawn, critical and high findings are
+// still verified whenever a verifier chain is configured (WP-2086, WP-ADR168).
+func TestNoVerifyArmStillVerifiesHighAndCritical(t *testing.T) {
+	re := newReviewEnv(t)
+	re.asGateway(t)
+	re.pinArm(t, "diff/none")
+	re.llm.answers[museModel] = loginFinding // severity: high
+	re.llm.answers[mimoModel] = `{"verdicts":[{"n":1,"verdict":"keep","reason":"verified","line":0,"severity":"","claim":""}]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 || run.Findings[0].Verify != VerifyKept {
+		t.Fatalf("high finding on diff/none arm should still be verified, got %+v", run.Findings)
+	}
+	if !slices.Contains(re.llm.calls, mimoModel) {
+		t.Errorf("verifier was not called for high finding on diff/none arm: %v", re.llm.calls)
+	}
+}
+
 // On an arm without a verifier a trusted reviewer's medium/low findings are
 // still marked trusted, or that arm would look good on their account.
 func TestTrustedReviewerOnNoVerifierArm(t *testing.T) {

@@ -635,7 +635,7 @@ func (s *Service) verifyFixes(ctx context.Context, pr *PullRequest) {
 			continue
 		}
 		if rc.Verdict == VerdictVerified {
-			if len(needReply) < verifiedRepliesPerSync && !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
+			if !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
 				needReply = append(needReply, rc)
 			}
 			continue
@@ -657,7 +657,7 @@ func (s *Service) verifyFixes(ctx context.Context, pr *PullRequest) {
 			s.log.WarnContext(ctx, "mark a review comment verified", "pr", pr.ID, "comment", rc.Ref, "err", err)
 			continue
 		}
-		if len(needReply) < verifiedRepliesPerSync && !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
+		if !rc.Replied && !rc.Resolved && rc.Kind != "finding" {
 			needReply = append(needReply, rc)
 		}
 	}
@@ -703,6 +703,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 	var inlineRCs []*PRReviewComment
 	var inlineBatch []ThreadReply
 	var rest []*PRReviewComment
+	seenThread := map[string]bool{}
 	for _, rc := range list {
 		if rc.Replied || rc.Resolved || rc.Kind == "finding" {
 			continue
@@ -714,7 +715,16 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 					rc.Replied = true
 					continue
 				}
+				if t.ID != "" && seenThread[t.ID] {
+					continue
+				}
 				if _, ok := s.Forges.(ForgeBatchReplies); ok && t.Path != "" && t.Line > 0 {
+					if len(inlineBatch)+len(rest) >= verifiedRepliesPerSync {
+						continue
+					}
+					if t.ID != "" {
+						seenThread[t.ID] = true
+					}
 					body := verifiedReply
 					if rc.relayID != "" {
 						body = relayMarker(rc.relayID, "reply", "") + body
@@ -730,6 +740,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 
 	by := rcBy{kind: "babysitter", name: "waypoint"}
 	round := s.roundOf(ctx, pr.ID)
+	posted := 0
 	if len(inlineBatch) > 0 {
 		br := s.Forges.(ForgeBatchReplies)
 		ids, rerr := br.ReplyToThreads(ctx, bot, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA}, inlineBatch)
@@ -737,23 +748,33 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 			s.log.WarnContext(ctx, "batch reply to verified review comments", "pr", pr.ID, "err", rerr)
 		}
 		for i, rc := range inlineRCs {
-			if i >= len(ids) || ids[i] == "" {
+			if i < len(ids) && ids[i] != "" {
+				if err := s.recordPostedReply(ctx, pr, rc, ids[i], verifiedReply, by, round); err != nil {
+					s.log.WarnContext(ctx, "record a batched reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+				} else {
+					posted++
+				}
 				continue
 			}
-			if err := s.recordPostedReply(ctx, pr, rc, ids[i], verifiedReply, by, round); err != nil {
-				s.log.WarnContext(ctx, "record a batched reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
-			}
+			// Fallback individually if a commit-group batch failed so one bad
+			// comment doesn't starve later verified replies.
+			rest = append(rest, rc)
 		}
 	}
 	for _, rc := range rest {
+		if posted >= verifiedRepliesPerSync {
+			break
+		}
 		if err := s.postReply(ctx, pr, rc, verifiedReply, by, round); err != nil {
 			s.log.WarnContext(ctx, "reply to a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+			continue
 		}
+		posted++
 	}
 }
 
 // recordPostedReply records a reply that was already sent to the forge (used by
-// batched Forgejo replies, WP-2090).
+// batched Forgejo replies, WP-2090) and emits EvBabysit like postReply does.
 func (s *Service) recordPostedReply(ctx context.Context, pr *PullRequest, rc *PRReviewComment, replyID, body string, by rcBy, round int) error {
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		var user any
@@ -767,6 +788,11 @@ func (s *Service) recordPostedReply(ctx context.Context, pr *PullRequest, rc *PR
 			VALUES (?,?,?,'',1,?,?,?,?,?,?)`, rc.id, pr.ID, rc.Verdict, by.kind, by.name, user, round, excerpt(body, 2000), s.nowMS()); err != nil {
 			return err
 		}
+		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
+		if err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "reply", Data: map[string]any{"pr_id": pr.ID, "comment": rc.Ref}})
 		rc.Replied = true
 		return nil
 	})
@@ -1225,13 +1251,30 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 			continue
 		}
 		var batch []ThreadReply
-		var rcs []*PRReviewComment
+		var grouped [][]*PRReviewComment
+		threadSlot := map[string]int{}
 		for _, e := range group {
+			if e.rc.Replied {
+				continue
+			}
 			for _, t := range threads {
 				if t.ID == e.rc.threadID || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID == e.rc.extID }) {
+					if threadHasWaypointReplyMatching(t, func(body string) bool {
+						return strings.Contains(body, strings.TrimSuffix(e.body, "\n<!-- waypoint-reply -->"))
+					}) {
+						out[e.rc.id] = "existing"
+						break
+					}
 					if t.Path != "" && t.Line > 0 {
+						if t.ID != "" {
+							if slot, dup := threadSlot[t.ID]; dup {
+								grouped[slot] = append(grouped[slot], e.rc)
+								break
+							}
+							threadSlot[t.ID] = len(batch)
+						}
 						batch = append(batch, ThreadReply{Thread: t, Body: e.body})
-						rcs = append(rcs, e.rc)
+						grouped = append(grouped, []*PRReviewComment{e.rc})
 					}
 					break
 				}
@@ -1244,9 +1287,11 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 		if rerr != nil {
 			s.log.WarnContext(ctx, "batch verdict replies", "pr", pr.ID, "err", rerr)
 		}
-		for i, rc := range rcs {
+		for i, rcs := range grouped {
 			if i < len(ids) && ids[i] != "" {
-				out[rc.id] = ids[i]
+				for _, rc := range rcs {
+					out[rc.id] = ids[i]
+				}
 			}
 		}
 	}

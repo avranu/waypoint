@@ -38,8 +38,18 @@ func TestRepoToolsReadListFindAndDiff(t *testing.T) {
 	}
 	hf := newHeadFiles(re.ctx, re.fg, re.f, "me/app", "1111111aaaa")
 	files := []fileDiff{{path: "internal/core/quota_guard.go", text: "@@ -1,3 +1,3 @@\n package core\n-func weekEvenAt() float64 { return 1 }\n+func weekEvenAt() float64 { return quotaEven(0) }\n"}}
-	rt := newRepoTools(hf, df, re.f, "me/app", "1111111aaaa", files)
+	priv, err := newGlobSet([]string{"secret/**"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	re.fg.files["secret/keys.txt"] = "TOP_SECRET_TOKEN=12345\n"
+	df.dirs["secret"] = []string{"secret/keys.txt"}
+	rt := newRepoTools(hf, df, re.f, "me/app", "1111111aaaa", files, priv)
 
+	// Mirror-private files are never exposed by read_file or list_dir.
+	if got := rt.exec(re.ctx, "read_file", json.RawMessage(`{"path":"secret/keys.txt"}`)); strings.Contains(got, "TOP_SECRET") || !strings.Contains(got, "mirror-private") {
+		t.Errorf("mirror-private file leaked: %q", got)
+	}
 	// Path traversal is rejected.
 	if got := rt.exec(re.ctx, "read_file", json.RawMessage(`{"path":"../etc/passwd"}`)); !strings.Contains(got, "Invalid") {
 		t.Errorf("traversal should fail: %s", got)
@@ -133,5 +143,65 @@ func TestCompleteWithToolsStreamLoopAndFallback(t *testing.T) {
 	}
 	if string(raw) != `{"findings":[]}` {
 		t.Errorf("raw = %s", raw)
+	}
+}
+
+func TestRepoToolsPartialSearchAndFallbackPrompt(t *testing.T) {
+	re := newReviewEnv(t)
+	var bigDir []string
+	re.fg.files = map[string]string{}
+	for i := range 75 {
+		p := fmt.Sprintf("internal/core/a_%03d.go", i)
+		bigDir = append(bigDir, p)
+		re.fg.files[p] = "package core\n"
+	}
+	bigDir = append(bigDir, "internal/core/z_quota_reset.go")
+	re.fg.files["internal/core/z_quota_reset.go"] = "package core\nfunc quotaEven(from int64) float64 { return 0 }\n"
+	df := &fakeDirForge{ForgePRs: re.fg, dirs: map[string][]string{"internal/core": bigDir}}
+	hf := newHeadFiles(re.ctx, re.fg, re.f, "me/app", "1111111aaaa")
+	rt := newRepoTools(hf, df, re.f, "me/app", "1111111aaaa", nil, nil)
+
+	// Query-token filename ranking finds z_quota_reset.go even in a >60 file package.
+	found := rt.exec(re.ctx, "find_in_dir", json.RawMessage(`{"dir":"internal/core","query":"func quotaEven"}`))
+	if !strings.Contains(found, "z_quota_reset.go:2| func quotaEven") {
+		t.Errorf("expected query-token ranking to locate z_quota_reset.go, got: %q", found)
+	}
+	if !strings.Contains(found, "Partial search") {
+		t.Errorf("expected partial search notice when >60 files exist, got: %q", found)
+	}
+	// Missing query in >60 files explicitly warns that not all files were searched.
+	miss := rt.exec(re.ctx, "find_in_dir", json.RawMessage(`{"dir":"internal/core","query":"noSuchSymbolAnywhere"}`))
+	if !strings.Contains(miss, "Partial search") || !strings.Contains(miss, "not searched") {
+		t.Errorf("expected partial search warning on miss, got: %q", miss)
+	}
+
+	// HTTP-400 tool rejection falls back to the no-tools system prompt.
+	var fallbackSystemSeen string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if _, hasTools := req["tools"]; hasTools {
+			http.Error(w, `{"error":{"message":"tools unsupported"}}`, http.StatusBadRequest)
+			return
+		}
+		msgs, _ := req["messages"].([]any)
+		if len(msgs) > 0 {
+			m0, _ := msgs[0].(map[string]any)
+			fallbackSystemSeen = fmt.Sprint(m0["content"])
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"findings\":[]}"}}]}`))
+	}))
+	defer srv.Close()
+
+	llm := &httpLLM{http: srv.Client()}
+	p := &AIProvider{Kind: "openai", BaseURL: srv.URL}
+	ctx := withNoToolSystem(context.Background(), reviewSystem)
+	tools := []ToolDef{{Name: "read_file", Description: "read", Parameters: map[string]any{"type": "object"}}}
+	if _, _, err := llm.CompleteWithTools(ctx, p, "m", nil, reviewSystemWithTools, "diff", reviewSchema, tools, func(context.Context, string, json.RawMessage) string { return "" }); err != nil {
+		t.Fatalf("fallback CompleteWithTools: %v", err)
+	}
+	if !strings.Contains(fallbackSystemSeen, "You have no tools.") {
+		t.Errorf("expected no-tools fallback system prompt, got: %q", fallbackSystemSeen)
 	}
 }

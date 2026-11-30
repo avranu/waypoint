@@ -70,6 +70,11 @@ type carriedRule struct {
 	summary      string
 }
 
+// auditCarryRuleID is the sentinel automation_id in reviewed_heads used to
+// track a PR head's diff hash for audit carry-over on projects with no review
+// automation rules (WP-2088). Real automation IDs are > 0 (0 is manual).
+const auditCarryRuleID int64 = -1
+
 // ruleID is the key a review run's rule has in reviewed_heads: 0 for a run
 // that has none (a manual one).
 func ruleID(id *int64) int64 {
@@ -77,6 +82,50 @@ func ruleID(id *int64) int64 {
 		return 0
 	}
 	return *id
+}
+
+// noteAuditHeadDiff records a PR head's diff hash under auditCarryRuleID when
+// the PR has no applicable review rules, so subsequent clean base-merge pushes
+// can still carry carried_sha and audit coverage across merges (WP-2088).
+func (s *Service) noteAuditHeadDiff(ctx context.Context, pr *PullRequest) {
+	if pr == nil || pr.HeadSHA == "" {
+		return
+	}
+	cl, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return
+	}
+	rules, err := s.reviewRulesFor(ctx, pr)
+	if err != nil || len(rules) > 0 {
+		return
+	}
+	var n int
+	if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND automation_id = ? AND head_sha = ?`,
+		pr.ID, auditCarryRuleID, pr.HeadSHA).Scan(&n) == nil && n > 0 {
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
+	if cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+		return
+	}
+	diff, err := cl.PRDiff(rctx, f, pr.Repo, fp)
+	if err != nil {
+		return
+	}
+	if cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+		return
+	}
+	since := pr.UpdatedAt
+	if t := pr.contentSince(); t != nil {
+		since = *t
+	}
+	s.noteReviewedHead(context.WithoutCancel(ctx), pr.ID, auditCarryRuleID, pr.HeadSHA, udiff.ChangeHash(diff), "", pr.contentHeadSHA(), since)
 }
 
 // reviewedWhole: every chunk the diff was split into got a model answer,
@@ -169,9 +218,6 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if err != nil {
 		return nil
 	}
-	if isMerge && len(rules) == 0 {
-		return nil
-	}
 	c := &headCarry{from: old.HeadSHA}
 	if isRenumber {
 		// Renumber commits always carry the content head for audits/waits even
@@ -181,6 +227,24 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 			c.contentAt = t.UnixMilli()
 		} else {
 			c.contentAt = old.UpdatedAt.UnixMilli()
+		}
+	}
+	if len(rules) == 0 {
+		if isMerge {
+			var hash, contentSHA string
+			var contentAt int64
+			err := s.db.R.QueryRowContext(ctx, `SELECT diff_hash, content_sha, content_at FROM reviewed_heads WHERE pr_id = ? AND automation_id = ? AND head_sha = ?`,
+				old.ID, auditCarryRuleID, old.HeadSHA).Scan(&hash, &contentSHA, &contentAt)
+			if err != nil {
+				if !errors.Is(err, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "read an audited head", "pr", old.ID, "err", err)
+				}
+				return nil
+			}
+			c.hash, c.contentSHA, c.contentAt = hash, contentSHA, contentAt
+			c.rules = append(c.rules, carriedRule{auditCarryRuleID, ""})
+		} else if isRenumber {
+			c.rules = append(c.rules, carriedRule{auditCarryRuleID, ""})
 		}
 	}
 	for _, a := range rules {

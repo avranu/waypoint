@@ -40,9 +40,22 @@ func TestReviewConversationForPrioritizesChunkDismissals(t *testing.T) {
 
 	// Without chunk scoping, an old-first cap would have cut off finding 999;
 	// with chunk scoping, quota_guard.go's dismissed finding is prioritized first.
-	conv := reviewConversationFor(findings, nil, []fileDiff{{path: "internal/core/quota_guard.go"}})
+	threads := []ReviewThread{{
+		ID:   "th-chunk",
+		Path: "internal/core/quota_guard.go",
+		Line: 710,
+		Comments: []ThreadComment{{
+			ID:     "c-ext",
+			Author: "alice",
+			Body:   "Please keep weekEvenAt aligned with quotaEven's zero-origin rule.",
+		}},
+	}}
+	conv := reviewConversationFor(findings, threads, []fileDiff{{path: "internal/core/quota_guard.go"}})
 	if !strings.Contains(conv, "weekEvenAt passes from=0") {
 		t.Fatalf("expected chunk file's dismissed finding in conversation, got:\n%s", conv)
+	}
+	if !strings.Contains(conv, "Please keep weekEvenAt aligned") {
+		t.Fatalf("expected chunk file's open thread before unrelated-file findings, got:\n%s", conv)
 	}
 	if idx := strings.Index(conv, "quota_guard.go"); idx < 0 || idx > 200 {
 		t.Errorf("expected chunk finding near start of conversation (idx=%d)", idx)
@@ -77,6 +90,22 @@ func TestDropRepeatedLineProximityDedup(t *testing.T) {
 	}
 	if rep != 1 || len(kept) != 0 {
 		t.Errorf("reworded nearby repeat was not dropped: kept=%d repeated=%d", len(kept), rep)
+	}
+
+	// A distinct critical finding within 5 lines sharing only generic stopwords
+	// like "check" must NOT be suppressed by an unrelated nearby finding.
+	distinctNearby := []Finding{{
+		File:     "app/login.go",
+		Line:     7,
+		Severity: "critical",
+		Claim:    "Missing authorization check lets any user delete accounts.",
+	}}
+	kept, rep, err = re.s.dropRepeated(re.ctx, prID, distinctNearby, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep != 0 || len(kept) != 1 {
+		t.Errorf("distinct critical nearby finding should NOT be dropped: kept=%d repeated=%d", len(kept), rep)
 	}
 
 	// An unrelated claim far away in the same file is still kept.

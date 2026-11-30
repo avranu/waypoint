@@ -36,6 +36,7 @@ type llmToolConfig struct {
 }
 
 type llmToolsKey struct{}
+type noToolSystemKey struct{}
 
 func withLLMTools(ctx context.Context, cfg *llmToolConfig) context.Context {
 	return context.WithValue(ctx, llmToolsKey{}, cfg)
@@ -44,6 +45,15 @@ func withLLMTools(ctx context.Context, cfg *llmToolConfig) context.Context {
 func llmToolsOf(ctx context.Context) *llmToolConfig {
 	c, _ := ctx.Value(llmToolsKey{}).(*llmToolConfig)
 	return c
+}
+
+func withNoToolSystem(ctx context.Context, system string) context.Context {
+	return context.WithValue(ctx, noToolSystemKey{}, system)
+}
+
+func noToolSystemOf(ctx context.Context) string {
+	s, _ := ctx.Value(noToolSystemKey{}).(string)
+	return s
 }
 
 // Tool loop bounds: enough turns for a reviewer or verifier to look up
@@ -67,11 +77,12 @@ type openaiToolCall struct {
 // HTTP 400 on tools+response_format retries without response_format during
 // tool turns, and if tools itself is rejected falls back to openaiComplete.
 func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model string, fallbacks []string, system, prompt string, schema map[string]any, tools []ToolDef, exec ToolExec) (json.RawMessage, string, error) {
+	fallbackSys := cmp(noToolSystemOf(ctx), system)
 	if p.Kind == "opencode" || p.Kind == "ollama" || len(tools) == 0 || exec == nil {
 		if len(fallbacks) > 0 && p.Kind != "opencode" && p.Kind != "ollama" {
-			return c.openaiComplete(ctx, p, model, fallbacks, system, prompt, schema)
+			return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 		}
-		return c.Complete(ctx, p, model, system, prompt, schema)
+		return c.Complete(ctx, p, model, fallbackSys, prompt, schema)
 	}
 	sb, _ := json.Marshal(schema)
 	toolSpecs := make([]map[string]any, 0, len(tools))
@@ -169,8 +180,10 @@ func (c *httpLLM) CompleteWithTools(ctx context.Context, p *AIProvider, model st
 				}
 			}
 			if errors.As(err, &le) && le.status == http.StatusBadRequest && turn == 0 {
-				// Provider does not accept tool definitions at all; fall back to single-shot.
-				return c.openaiComplete(ctx, p, model, fallbacks, system, prompt, schema)
+				// Provider does not accept tool definitions at all; fall back to
+				// single-shot using the no-tools system prompt so the model is not
+				// told to call tools it does not have (WP-2086).
+				return c.openaiComplete(ctx, p, model, fallbacks, fallbackSys, prompt, schema)
 			}
 		}
 		if err != nil {

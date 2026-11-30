@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"path"
 	"slices"
 	"strconv"
@@ -13,30 +15,43 @@ import (
 
 // repoTools gives a server-side PR reviewer or verifier read-only tools over
 // the repository at the pull request's head commit, backed by headFiles, the
-// forge's directory lister (when available) and the full in-memory PR diff
-// (WP-2086).
+// forge's directory lister (when available), and the full in-memory PR diff
+// (WP-2086). Paths matching private (mirror-private globs) are never read or
+// listed so private content cannot leak into public review comments.
 type repoTools struct {
-	hf    *headFiles
-	dir   ForgeDirLister
-	f     *Forge
-	repo  string
-	head  string
-	files []fileDiff
+	hf      *headFiles
+	dir     ForgeDirLister
+	tree    ForgeTreeLister
+	f       *Forge
+	repo    string
+	head    string
+	files   []fileDiff
+	private globSet
 
 	mu   sync.Mutex
-	dirs map[string][]string
+	dirs map[string]dirCacheEntry
 }
 
-func newRepoTools(hf *headFiles, cl any, f *Forge, repo, head string, files []fileDiff) *repoTools {
+type dirCacheEntry struct {
+	files   []string
+	dirs    []string
+	partial bool
+	note    string
+}
+
+func newRepoTools(hf *headFiles, cl any, f *Forge, repo, head string, files []fileDiff, private globSet) *repoTools {
 	dl, _ := cl.(ForgeDirLister)
+	tl, _ := cl.(ForgeTreeLister)
 	return &repoTools{
-		hf:    hf,
-		dir:   dl,
-		f:     f,
-		repo:  repo,
-		head:  head,
-		files: files,
-		dirs:  map[string][]string{},
+		hf:      hf,
+		dir:     dl,
+		tree:    tl,
+		f:       f,
+		repo:    repo,
+		head:    head,
+		files:   files,
+		private: private,
+		dirs:    map[string]dirCacheEntry{},
 	}
 }
 
@@ -44,11 +59,15 @@ const (
 	repoReadMaxLines    = 250
 	repoReadDefaultRows = 200
 	repoListMaxEntries  = 100
-	repoSearchMaxFiles  = 40
+	repoSearchMaxFiles  = 60
 	repoSearchMaxHits   = 30
 	repoSearchMaxBytes  = 256 << 10
 	repoDiffMaxChars    = 12_000
 )
+
+func (rt *repoTools) isPrivate(p string) bool {
+	return len(rt.private) > 0 && rt.private.match(p)
+}
 
 func (rt *repoTools) defs() []ToolDef {
 	return []ToolDef{
@@ -68,7 +87,7 @@ func (rt *repoTools) defs() []ToolDef {
 		},
 		{
 			Name:        "list_dir",
-			Description: "List files in a repository directory at the pull request's head commit.",
+			Description: "List files and subdirectories in a repository directory at the pull request's head commit.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
@@ -80,12 +99,13 @@ func (rt *repoTools) defs() []ToolDef {
 		},
 		{
 			Name:        "find_in_dir",
-			Description: "Search files in a single repository directory (such as a Go package or module folder) at the PR head for a symbol name or text snippet. Returns path:line matches.",
+			Description: "Search files in a single repository directory (such as a Go package or module folder) at the PR head for a symbol name or text snippet. Returns path:line matches. In large directories, pass file_contains to narrow which filenames are searched.",
 			Parameters: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"dir":   map[string]any{"type": "string", "description": "Repository-relative directory to search, e.g. internal/core or cmd/wp"},
-					"query": map[string]any{"type": "string", "description": "Exact text or symbol name to search for, e.g. 'func quotaEven' or 'traceCommands'"},
+					"dir":           map[string]any{"type": "string", "description": "Repository-relative directory to search, e.g. internal/core or cmd/wp"},
+					"query":         map[string]any{"type": "string", "description": "Exact text or symbol name to search for, e.g. 'func quotaEven' or 'traceCommands'"},
+					"file_contains": map[string]any{"type": "string", "description": "Optional case-insensitive filename substring filter (e.g. 'quota' or 'usage') to focus searches in large directories"},
 				},
 				"required":             []string{"dir", "query"},
 				"additionalProperties": false,
@@ -128,13 +148,14 @@ func (rt *repoTools) exec(ctx context.Context, name string, raw json.RawMessage)
 		return rt.listDirText(ctx, in.Path)
 	case "find_in_dir":
 		var in struct {
-			Dir   string `json:"dir"`
-			Query string `json:"query"`
+			Dir          string `json:"dir"`
+			Query        string `json:"query"`
+			FileContains string `json:"file_contains"`
 		}
 		if err := json.Unmarshal(raw, &in); err != nil {
 			return "Invalid arguments: " + err.Error()
 		}
-		return rt.findInDir(ctx, in.Dir, in.Query)
+		return rt.findInDir(ctx, in.Dir, in.Query, in.FileContains)
 	case "get_pr_diff":
 		var in struct {
 			Path string `json:"path"`
@@ -151,6 +172,7 @@ func (rt *repoTools) exec(ctx context.Context, name string, raw json.RawMessage)
 func cleanToolPath(p string) (string, bool) {
 	p = strings.TrimSpace(p)
 	p = strings.TrimPrefix(p, "./")
+	p = strings.TrimSuffix(p, "/")
 	if p == "" || p == "." {
 		return "", true
 	}
@@ -172,12 +194,25 @@ func (rt *repoTools) readFile(filePath string, startLine, endLine int) string {
 	if !ok || p == "" {
 		return "Invalid file path."
 	}
+	if rt.isPrivate(p) {
+		return fmt.Sprintf("File %q is mirror-private and cannot be read by review tools.", p)
+	}
 	if rt.hf == nil {
 		return "File reads are unavailable."
 	}
-	text := rt.hf.get(p)
+	text, err := rt.hf.getWithErr(p)
+	if err != nil {
+		switch {
+		case errors.Is(err, errDiffTooLarge):
+			return fmt.Sprintf("File %q exists at head %s but exceeds the read size limit; do not assume it is missing.", p, short(rt.head))
+		case errors.Is(err, ErrNotFound) || isStatus(err, http.StatusNotFound):
+			return fmt.Sprintf("File %q not found at head %s.", p, short(rt.head))
+		default:
+			return fmt.Sprintf("Could not read %q at head %s (%v); do not assume the file is missing.", p, short(rt.head), err)
+		}
+	}
 	if text == "" {
-		return fmt.Sprintf("File %q not found or empty at head %s.", p, short(rt.head))
+		return fmt.Sprintf("File %q is empty at head %s.", p, short(rt.head))
 	}
 	lines := strings.Split(strings.TrimRight(text, "\n"), "\n")
 	total := len(lines)
@@ -204,10 +239,13 @@ func (rt *repoTools) readFile(filePath string, startLine, endLine int) string {
 	return b.String()
 }
 
-func (rt *repoTools) dirEntries(ctx context.Context, dirPath string) ([]string, error) {
+func (rt *repoTools) dirEntries(ctx context.Context, dirPath string) (dirCacheEntry, error) {
 	p, ok := cleanToolPath(dirPath)
 	if !ok {
-		return nil, fmt.Errorf("invalid directory path")
+		return dirCacheEntry{}, fmt.Errorf("invalid directory path")
+	}
+	if p != "" && rt.isPrivate(p) {
+		return dirCacheEntry{}, fmt.Errorf("directory is mirror-private")
 	}
 	rt.mu.Lock()
 	if cached, hit := rt.dirs[p]; hit {
@@ -216,85 +254,214 @@ func (rt *repoTools) dirEntries(ctx context.Context, dirPath string) ([]string, 
 	}
 	rt.mu.Unlock()
 
-	var entries []string
-	if rt.dir != nil && rt.f != nil {
-		list, err := rt.dir.DirAt(ctx, rt.f, rt.repo, p, rt.head)
-		if err != nil {
-			return nil, err
-		}
-		entries = list
+	var files, dirs []string
+	var listErr error
+	switch {
+	case rt.tree != nil && rt.f != nil:
+		files, dirs, listErr = rt.tree.DirEntriesAt(ctx, rt.f, rt.repo, p, rt.head)
+	case rt.dir != nil && rt.f != nil:
+		files, listErr = rt.dir.DirAt(ctx, rt.f, rt.repo, p, rt.head)
 	}
-	// Also include any PR-changed files in this directory so newly added files
-	// or forge mocks without DirAt remain discoverable.
-	seen := map[string]bool{}
-	for _, e := range entries {
-		seen[e] = true
+
+	// Include PR-changed files (and their immediate subdirectories under p)
+	// so newly added files and forges without directory listing (e.g. GitLab)
+	// remain discoverable.
+	seenFiles := map[string]bool{}
+	seenDirs := map[string]bool{}
+	var filteredFiles, filteredDirs []string
+	for _, f := range files {
+		if rt.isPrivate(f) || seenFiles[f] {
+			continue
+		}
+		seenFiles[f] = true
+		filteredFiles = append(filteredFiles, f)
+	}
+	for _, d := range dirs {
+		if rt.isPrivate(d) || rt.isPrivate(d+"/") || seenDirs[d] {
+			continue
+		}
+		seenDirs[d] = true
+		filteredDirs = append(filteredDirs, d)
+	}
+	prefix := ""
+	if p != "" {
+		prefix = p + "/"
 	}
 	for _, fd := range rt.files {
-		d := path.Dir(fd.path)
-		if d == "." {
-			d = ""
+		if rt.isPrivate(fd.path) {
+			continue
 		}
-		if d == p && !seen[fd.path] {
-			seen[fd.path] = true
-			entries = append(entries, fd.path)
+		if prefix != "" && !strings.HasPrefix(fd.path, prefix) {
+			continue
+		}
+		rest := strings.TrimPrefix(fd.path, prefix)
+		if rest == "" {
+			continue
+		}
+		if sub, _, hasSub := strings.Cut(rest, "/"); hasSub {
+			subDir := prefix + sub
+			if !seenDirs[subDir] && !rt.isPrivate(subDir) {
+				seenDirs[subDir] = true
+				filteredDirs = append(filteredDirs, subDir)
+			}
+			continue
+		}
+		if !seenFiles[fd.path] {
+			seenFiles[fd.path] = true
+			filteredFiles = append(filteredFiles, fd.path)
 		}
 	}
-	slices.Sort(entries)
-	rt.mu.Lock()
-	rt.dirs[p] = entries
-	rt.mu.Unlock()
-	return entries, nil
+	if listErr != nil && len(filteredFiles) == 0 && len(filteredDirs) == 0 {
+		return dirCacheEntry{}, listErr
+	}
+	slices.Sort(filteredFiles)
+	slices.Sort(filteredDirs)
+	out := dirCacheEntry{
+		files:   filteredFiles,
+		dirs:    filteredDirs,
+		partial: listErr != nil || (rt.tree == nil && rt.dir == nil),
+	}
+	if listErr != nil {
+		out.note = fmt.Sprintf("full directory listing unavailable (%v); showing PR-changed entries only", listErr)
+	}
+	if listErr == nil {
+		rt.mu.Lock()
+		rt.dirs[p] = out
+		rt.mu.Unlock()
+	}
+	return out, nil
 }
 
 func (rt *repoTools) listDirText(ctx context.Context, dirPath string) string {
-	entries, err := rt.dirEntries(ctx, dirPath)
+	ent, err := rt.dirEntries(ctx, dirPath)
 	if err != nil {
 		return "Could not list directory: " + err.Error()
 	}
-	if len(entries) == 0 {
-		return fmt.Sprintf("No files found in %q at %s.", dirPath, short(rt.head))
+	if len(ent.files) == 0 && len(ent.dirs) == 0 {
+		return fmt.Sprintf("No files or subdirectories found in %q at %s.", dirPath, short(rt.head))
 	}
+	all := make([]string, 0, len(ent.dirs)+len(ent.files))
+	for _, d := range ent.dirs {
+		all = append(all, d+"/")
+	}
+	all = append(all, ent.files...)
 	var b strings.Builder
-	limit := min(len(entries), repoListMaxEntries)
-	for _, e := range entries[:limit] {
+	limit := min(len(all), repoListMaxEntries)
+	for _, e := range all[:limit] {
 		b.WriteString(e + "\n")
 	}
-	if len(entries) > limit {
-		fmt.Fprintf(&b, "… (%d more files)\n", len(entries)-limit)
+	if len(all) > limit {
+		fmt.Fprintf(&b, "… (%d more entries not shown)\n", len(all)-limit)
+	}
+	if ent.note != "" {
+		fmt.Fprintf(&b, "(%s)\n", ent.note)
 	}
 	return b.String()
 }
 
-func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) string {
+// queryNameTokens extracts lowercase identifier fragments from a search query
+// (splitting on punctuation and camelCase boundaries) so find_in_dir can rank
+// likely matching filenames ahead of unrelated ones in large directories.
+func queryNameTokens(query string) []string {
+	var tokens []string
+	seen := map[string]bool{}
+	add := func(s string) {
+		s = strings.ToLower(s)
+		if len(s) < 3 || seen[s] {
+			return
+		}
+		switch s {
+		case "func", "type", "var", "const", "return", "struct", "interface", "package", "import", "error", "string", "bool", "ctx", "context":
+			return
+		}
+		seen[s] = true
+		tokens = append(tokens, s)
+	}
+	// Split camelCase and snake_case/punctuation.
+	var cur strings.Builder
+	for i, r := range query {
+		isAlphaNum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !isAlphaNum {
+			add(cur.String())
+			cur.Reset()
+			continue
+		}
+		if i > 0 && r >= 'A' && r <= 'Z' && cur.Len() > 0 {
+			prev := rune(query[i-1])
+			if prev >= 'a' && prev <= 'z' {
+				add(cur.String())
+				cur.Reset()
+			}
+		}
+		cur.WriteRune(r)
+	}
+	add(cur.String())
+	return tokens
+}
+
+func (rt *repoTools) findInDir(ctx context.Context, dirPath, query, fileContains string) string {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return "Query must not be empty."
 	}
-	entries, err := rt.dirEntries(ctx, dirPath)
+	ent, err := rt.dirEntries(ctx, dirPath)
 	if err != nil {
 		return "Could not list directory: " + err.Error()
 	}
+	entries := ent.files
+	if fc := strings.ToLower(strings.TrimSpace(fileContains)); fc != "" {
+		var filtered []string
+		for _, p := range entries {
+			if strings.Contains(strings.ToLower(path.Base(p)), fc) {
+				filtered = append(filtered, p)
+			}
+		}
+		entries = filtered
+	}
 	if len(entries) == 0 {
-		return fmt.Sprintf("No files found in %q.", dirPath)
+		if len(ent.dirs) > 0 {
+			return fmt.Sprintf("No files directly in %q (subdirectories exist: %s; search inside a subdirectory or call list_dir).", dirPath, strings.Join(ent.dirs[:min(len(ent.dirs), 8)], ", "))
+		}
+		return fmt.Sprintf("No matching files found in %q.", dirPath)
 	}
 	changed := map[string]bool{}
 	for _, fd := range rt.files {
 		changed[fd.path] = true
 	}
-	// Order: changed non-test files, other non-test files, then test files.
+	qTokens := queryNameTokens(query)
+	nameMatch := func(p string) bool {
+		if len(qTokens) == 0 {
+			return false
+		}
+		base := strings.ToLower(path.Base(p))
+		for _, tok := range qTokens {
+			if strings.Contains(base, tok) {
+				return true
+			}
+		}
+		return false
+	}
+	// Order: changed non-test files (query-named first), other non-test files
+	// whose filename matches query tokens, remaining non-test files, then test files.
 	ordered := slices.Clone(entries)
 	rank := func(p string) int {
 		isTest := strings.HasSuffix(p, "_test.go") || strings.Contains(p, ".test.") || strings.Contains(p, ".spec.")
+		nm := nameMatch(p)
 		switch {
-		case changed[p] && !isTest:
+		case changed[p] && !isTest && nm:
 			return 0
-		case !isTest:
+		case changed[p] && !isTest:
 			return 1
-		case changed[p]:
+		case !isTest && nm:
 			return 2
-		default:
+		case !isTest:
 			return 3
+		case changed[p]:
+			return 4
+		case nm:
+			return 5
+		default:
+			return 6
 		}
 	}
 	slices.SortStableFunc(ordered, func(a, b string) int {
@@ -303,7 +470,10 @@ func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) strin
 		}
 		return strings.Compare(a, b)
 	})
+	totalFiles := len(ordered)
+	unsearched := 0
 	if len(ordered) > repoSearchMaxFiles {
+		unsearched = len(ordered) - repoSearchMaxFiles
 		ordered = ordered[:repoSearchMaxFiles]
 	}
 
@@ -314,15 +484,23 @@ func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) strin
 	}
 	var exact, ciHits []hit
 	qLower := strings.ToLower(query)
+	searched := 0
+	unreadable := 0
 	for _, p := range ordered {
 		if ctx.Err() != nil {
+			unsearched += len(ordered) - searched
 			break
 		}
 		if rt.hf == nil {
 			break
 		}
-		body := rt.hf.get(p)
-		if body == "" || len(body) > repoSearchMaxBytes {
+		searched++
+		body, rerr := rt.hf.getWithErr(p)
+		if rerr != nil || len(body) > repoSearchMaxBytes {
+			unreadable++
+			continue
+		}
+		if body == "" {
 			continue
 		}
 		lines := strings.Split(body, "\n")
@@ -337,6 +515,7 @@ func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) strin
 			}
 		}
 		if len(exact) >= repoSearchMaxHits {
+			unsearched += len(ordered) - searched
 			break
 		}
 	}
@@ -344,8 +523,22 @@ func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) strin
 	if len(hits) == 0 {
 		hits = ciHits
 	}
+	var partialNotes []string
+	if unsearched > 0 {
+		partialNotes = append(partialNotes, fmt.Sprintf("searched %d of %d files (%d not searched — do not assume %q is absent; pass file_contains or call read_file)", searched, totalFiles, unsearched, query))
+	}
+	if unreadable > 0 {
+		partialNotes = append(partialNotes, fmt.Sprintf("%d files could not be read or exceeded %d KB", unreadable, repoSearchMaxBytes>>10))
+	}
+	if ent.note != "" {
+		partialNotes = append(partialNotes, ent.note)
+	}
 	if len(hits) == 0 {
-		return fmt.Sprintf("No matches for %q in %d files of %q.", query, len(ordered), dirPath)
+		msg := fmt.Sprintf("No matches for %q in %d searched files of %q.", query, searched, dirPath)
+		if len(partialNotes) > 0 {
+			msg += " Partial search: " + strings.Join(partialNotes, "; ") + "."
+		}
+		return msg
 	}
 	var b strings.Builder
 	for _, h := range hits {
@@ -353,6 +546,9 @@ func (rt *repoTools) findInDir(ctx context.Context, dirPath, query string) strin
 	}
 	if len(hits) >= repoSearchMaxHits {
 		b.WriteString("… (match limit reached)\n")
+	}
+	if len(partialNotes) > 0 {
+		fmt.Fprintf(&b, "(Partial search: %s)\n", strings.Join(partialNotes, "; "))
 	}
 	return b.String()
 }
@@ -363,15 +559,24 @@ func (rt *repoTools) getPRDiff(filePath string) string {
 		return "Invalid file path."
 	}
 	if p == "" {
-		var b strings.Builder
-		fmt.Fprintf(&b, "Files changed in this PR (%d):\n", len(rt.files))
+		var visible []string
 		for _, fd := range rt.files {
-			b.WriteString(fd.path + "\n")
+			if !rt.isPrivate(fd.path) {
+				visible = append(visible, fd.path)
+			}
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "Files changed in this PR (%d):\n", len(visible))
+		for _, vp := range visible {
+			b.WriteString(vp + "\n")
 		}
 		return b.String()
 	}
+	if rt.isPrivate(p) {
+		return fmt.Sprintf("File %q is mirror-private and cannot be read by review tools.", p)
+	}
 	fd, found := resolvePath(p, rt.files)
-	if !found {
+	if !found || rt.isPrivate(fd.path) {
 		return fmt.Sprintf("File %q is not changed in this pull request.", p)
 	}
 	ann := annotate(fd.text)

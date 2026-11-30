@@ -375,7 +375,17 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			}
 		}
 		start := time.Now()
-		cctx, cancel := context.WithTimeout(ctx, perCall*time.Duration(min(len(asked), maxCallsPerRequest)))
+		tc := llmToolsOf(ctx)
+		tl, hasToolLLM := s.LLM.(ToolLLM)
+		useTools := hasToolLLM && tc != nil && len(tc.tools) > 0 && p.Kind == "openai"
+		budget := perCall * time.Duration(min(len(asked), maxCallsPerRequest))
+		if useTools {
+			// A multi-turn tool loop makes several chat requests plus forge reads;
+			// double the single-request budget (capped at 12m) so legitimate lookups
+			// do not time out prematurely (WP-2086).
+			budget = min(budget*2, 12*time.Minute)
+		}
+		cctx, cancel := context.WithTimeout(ctx, budget)
 		cctx, usage := withUsageSink(cctx)
 		var requestID string
 		if routing != nil && routeID != 0 && p.ID == routeID {
@@ -387,9 +397,8 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		}
 		var raw json.RawMessage
 		var served string
-		tc := llmToolsOf(ctx)
-		if tl, ok := s.LLM.(ToolLLM); ok && tc != nil && len(tc.tools) > 0 && p.Kind == "openai" {
-			raw, served, err = tl.CompleteWithTools(cctx, p, model, fallbacks, cmp(tc.toolSystem, system), prompt, schema, tc.tools, tc.exec)
+		if useTools {
+			raw, served, err = tl.CompleteWithTools(withNoToolSystem(cctx, system), p, model, fallbacks, cmp(tc.toolSystem, system), prompt, schema, tc.tools, tc.exec)
 		} else if len(fallbacks) > 0 {
 			raw, served, err = gw.CompleteWithFallbacks(cctx, p, model, fallbacks, system, prompt, schema)
 		} else {

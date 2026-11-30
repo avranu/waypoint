@@ -153,6 +153,24 @@ func TestCloseFindingThreadsSkipsDuplicateAndMarksReplied(t *testing.T) {
 	if len(mf.postedBodies) != 1 {
 		t.Errorf("expected no duplicate reply on thread that already has waypoint-reply, got %d total", len(mf.postedBodies))
 	}
+
+	// A distinct dismissal note IS still posted even when an earlier waypoint-reply exists.
+	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Dismissed in Waypoint by jess: false positive.", resolve: false}})
+	if len(mf.postedBodies) != 2 || !strings.Contains(mf.postedBodies[1], "Dismissed in Waypoint") {
+		t.Errorf("expected dismissal note to still be posted, got %v", mf.postedBodies)
+	}
+
+	// An outdated thread (Line == 0) falls back to ReplyToThread instead of being silently dropped.
+	mf.threads = []ReviewThread{{ID: "t1", Path: "app/login.go", Line: 0, Comments: []ThreadComment{
+		{ID: "c1", Author: "waypoint", Body: "Nil check inverted.", SHA: "1111111aaaa"},
+	}}}
+	if _, err := re.s.db.W.Exec(`UPDATE review_comments SET reply_id = '' WHERE finding_id = ?`, fndID); err != nil {
+		t.Fatal(err)
+	}
+	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `3333333`.", resolve: false}})
+	if mf.replyCalls != 1 {
+		t.Errorf("expected outdated thread (Line==0) to fall back to ReplyToThread, got replyCalls=%d", mf.replyCalls)
+	}
 }
 
 func TestAnswerVerifiedBatchSkipsExistingAndBatchesNew(t *testing.T) {

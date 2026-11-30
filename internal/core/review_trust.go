@@ -84,6 +84,10 @@ func (s *Service) reviewerTrust(ctx context.Context) (reviewerTrust, error) {
 	if seeds == nil {
 		seeds = trustedReviewerSeeds
 	}
+	return s.reviewerTrustWith(ctx, seeds, trustFloor)
+}
+
+func (s *Service) reviewerTrustWith(ctx context.Context, seeds []string, floor float64) (reviewerTrust, error) {
 	out := reviewerTrust{seeds: seeds, measured: map[string]bool{}}
 	fs, err := s.judgedFindings(ctx, VerifyKept, VerifyCorrected, VerifySkipped, VerifyTrusted, VerifyDropped, VerifyUnchecked)
 	if err != nil {
@@ -112,7 +116,7 @@ func (s *Service) reviewerTrust(ctx context.Context) (reviewerTrust, error) {
 	}
 	for m, c := range counts {
 		if c.judged >= armExploreUnder {
-			out.measured[m] = betaQuantile(1-armBenchQ, 1+c.useful, 1+c.falsePos) >= trustFloor
+			out.measured[m] = betaQuantile(1-armBenchQ, 1+c.useful, 1+c.falsePos) >= floor
 		}
 	}
 	return out, nil

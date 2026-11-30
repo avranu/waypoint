@@ -1469,7 +1469,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	rec := &runRecord{set: true, arm: arms[0].key(), strategy: arms[0].strategy.name, promptVersion: arms[0].strategy.promptVersion()}
 	defer func() { s.saveRunRecord(context.WithoutCancel(ctx), r.ID, rec) }()
 	hf := newHeadFiles(ctx, cl, f, pr.Repo, fp.HeadSHA)
-	rt := newRepoTools(hf, cl, f, pr.Repo, fp.HeadSHA, files)
+	rt := newRepoTools(hf, cl, f, pr.Repo, fp.HeadSHA, files, private)
 	reviewToolCfg := &llmToolConfig{
 		tools:        rt.defs(),
 		exec:         rt.exec,
@@ -1581,26 +1581,53 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, err
 	}
 	found = s.markTrusted(ctx, found)
-	switch {
-	case len(found) > 0 && !arms[0].verify:
-		found = markVerify(found, VerifySkipped)
-	case len(found) > 0 && arms[0].verify:
-		v := s.verifyNewIn(withLLMTools(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), verifyToolCfg), vchain, hf, pr.Repo, fp.HeadSHA, found, files)
+	runVerify := func(toVerify []Finding) []Finding {
+		v := s.verifyNewIn(withLLMTools(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), verifyToolCfg), vchain, hf, pr.Repo, fp.HeadSHA, toVerify, files)
 		res.log = append(res.log, v.log...)
-		rec.verified = len(v.models) > 0
+		rec.verified = rec.verified || len(v.models) > 0
 		if ctx.Err() != nil {
-			return res, ctx.Err()
+			return toVerify
 		}
-		found, o.verifiers = v.kept, v.models
-		o.unverified = v.unchecked
+		o.verifiers = v.models
+		o.unverified += v.unchecked
+		kept := v.kept
 		dropPost := s.serverNumber(ctx, settingDropPost, defaultDropPost)
 		for _, d := range v.dropped {
 			if s.draw() < dropPost {
-				found = append(found, d.Finding)
+				kept = append(kept, d.Finding)
 				o.doubted++
 				continue
 			}
 			o.verifyDropped = append(o.verifyDropped, d)
+		}
+		return kept
+	}
+	switch {
+	case len(found) > 0 && !arms[0].verify && len(vchain) > 0 && !opts.NoVerify:
+		// Even on a no-verifier arm, critical/high (P0/P1) findings are always
+		// verified when a verifier chain is configured (WP-2086, WP-ADR168).
+		var mustVerify, canSkip []Finding
+		for _, fnd := range found {
+			if severityRank(fnd.Severity) <= severityRank("high") {
+				mustVerify = append(mustVerify, fnd)
+			} else {
+				canSkip = append(canSkip, fnd)
+			}
+		}
+		canSkip = markVerify(canSkip, VerifySkipped)
+		if len(mustVerify) > 0 {
+			mustVerify = runVerify(mustVerify)
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+		}
+		found = append(mustVerify, canSkip...)
+	case len(found) > 0 && !arms[0].verify:
+		found = markVerify(found, VerifySkipped)
+	case len(found) > 0 && arms[0].verify:
+		found = runVerify(found)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
 		}
 	default:
 		found = markVerify(found, VerifyUnchecked)
@@ -1706,8 +1733,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		res.summary += fmt.Sprintf("; %d below %s not posted", o.belowMin, priority(o.minSev))
 	}
 	res.summary += verified.summary()
-	// A review that left part of the diff unreviewed isn't one a later head
-	// carries (WP-1808): see reviewedWhole.
+	// A review that suffered transient chunk failures, truncated answers, or
+	// unsaved findings isn't one a later head carries (WP-1808, WP-2088);
+	// deterministic size-cap drops still carry: see reviewedWhole.
 	// The diff read at the start must still be the head's: the forge is asked
 	// again, as the diff isn't pinned to a head.
 	if cur, err := s.prByID(ctx, s.db.R, pr.ID); err == nil && reviewedWhole(o) && cur.HeadSHA == fp.HeadSHA {

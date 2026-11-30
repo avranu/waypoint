@@ -14,8 +14,10 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/numbering"
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 const numberedAttr = "waypoint-numbered"
@@ -555,14 +557,38 @@ func addedMentions(diff, name string) bool {
 
 // recordRenumber says in the pull request's history why its branch moved, and
 // carries reviews/audits if the forge's push webhook already arrived before
-// this row was written (WP-2088).
+// this row was written (WP-2088). The pr_events row is written before armNote
+// to minimize the webhook race window; if the webhook still won, the
+// retroactive branch writes both pull_requests.carried_* and carried
+// reviewed_heads rows so queued review runs still carry without re-running.
 func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body string) {
-	if pr.ArmedAt != nil {
-		s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
-	}
 	project, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
+		if pr.ArmedAt != nil {
+			s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
+		}
 		return
+	}
+	// If the webhook already updated pull_requests.head_sha to sha, pre-fetch
+	// the renumbered diff hash outside the write transaction so subsequent base
+	// merges can also carry.
+	var retroHash string
+	var curHead, curCarried string
+	if s.db.R.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&curHead, &curCarried) == nil && sameSHA(curHead, sha) && curCarried == "" {
+		if cl, ok := s.Forges.(ForgePRs); ok {
+			if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
+				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+				fp := &ForgePR{Number: pr.Number, HeadSHA: sha, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
+				if cur, gerr := cl.GetPR(rctx, f, pr.Repo, pr.Number); gerr == nil && cur != nil && sameSHA(cur.HeadSHA, sha) {
+					if diff, derr := cl.PRDiff(rctx, f, pr.Repo, fp); derr == nil {
+						if cur2, gerr2 := cl.GetPR(rctx, f, pr.Repo, pr.Number); gerr2 == nil && cur2 != nil && sameSHA(cur2.HeadSHA, sha) {
+							retroHash = udiff.ChangeHash(diff)
+						}
+					}
+				}
+				cancel()
+			}
+		}
 	}
 	row := prEventRow{kind: "renumbered", actor: "Waypoint", bot: true, own: true, sha: sha, body: body, extID: "renumber:" + sha, at: s.nowMS()}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -570,9 +596,9 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 			return err
 		}
 		// If the push webhook beat recordRenumber, carry contentHeadSHA/contentSince
-		// retroactively so audits and review waits don't reset.
-		var curHead, curCarried string
-		if err := t.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&curHead, &curCarried); err == nil && sameSHA(curHead, sha) && curCarried == "" {
+		// and reviewed_heads retroactively so queued reviews and audits don't re-run.
+		var h, carried string
+		if err := t.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&h, &carried); err == nil && sameSHA(h, sha) && carried == "" {
 			contentSHA := pr.contentHeadSHA()
 			contentAt := pr.UpdatedAt.UnixMilli()
 			if ct := pr.contentSince(); ct != nil {
@@ -582,10 +608,38 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 				sha, contentSHA, contentAt, pr.ID); err != nil {
 				return err
 			}
+			rows, rerr := t.QueryContext(ctx, `SELECT automation_id, diff_hash, summary, content_sha, content_at FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`,
+				pr.ID, pr.HeadSHA)
+			if rerr == nil {
+				type rh struct {
+					aid       int64
+					hash, sum string
+					csha      string
+					cat       int64
+				}
+				var copied []rh
+				for rows.Next() {
+					var it rh
+					if rows.Scan(&it.aid, &it.hash, &it.sum, &it.csha, &it.cat) == nil {
+						copied = append(copied, it)
+					}
+				}
+				rows.Close()
+				for _, it := range copied {
+					useHash := cmp(retroHash, it.hash)
+					if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+						VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, useHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
+						return err
+					}
+				}
+			}
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: project, New: row.kind, Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "record a renumber in a pull request's history", "pr", pr.ID, "err", err)
+	}
+	if pr.ArmedAt != nil {
+		s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
 	}
 }

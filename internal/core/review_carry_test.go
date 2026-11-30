@@ -110,6 +110,77 @@ func TestRenumberPushCarriesReviewAndAudit(t *testing.T) {
 	}
 }
 
+// WP-2088: even when the forge push webhook arrives before recordRenumber runs,
+// recordRenumber retroactively copies reviewed_heads so queued reviews carry
+// without calling any model.
+func TestRenumberWebhookRaceStillCarriesReview(t *testing.T) {
+	pe := newPREnv(t, "github")
+	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+	renumberedDiff := strings.ReplaceAll(sampleDiff, "app/login.go", "app/0228_login.go")
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": renumberedDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("first review: %+v", got)
+	}
+	prevRow, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := len(pe.llm.calls)
+
+	// Webhook arrives BEFORE recordRenumber.
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	pe.s.recordRenumber(pe.ctx, prevRow, "2222222bbbb", "0224.sql to 0228.sql")
+	got := pe.drain()
+	if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") {
+		t.Fatalf("raced renumber push was not carried: %+v", got)
+	}
+	if len(pe.llm.calls) != calls {
+		t.Errorf("raced renumber push called a model: %v", pe.llm.calls[calls:])
+	}
+}
+
+// WP-2088: a project with no review automation rules still carries audits across
+// clean base-merge pushes once noteAuditHeadDiff records the head's diff hash.
+func TestBaseMergeCarriesAuditWithoutReviewRules(t *testing.T) {
+	pe := newPREnv(t, "github")
+	if _, err := pe.s.db.W.Exec(`DELETE FROM automations`); err != nil {
+		t.Fatal(err)
+	}
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": sampleDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa", "basebase01"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	row, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pe.s.noteAuditHeadDiff(pe.ctx, row)
+
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	after, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.carriedSHA != "2222222bbbb" || after.contentHeadSHA() != "1111111aaaa" {
+		t.Fatalf("base merge without review rules did not carry: carried=%q content=%q", after.carriedSHA, after.contentHeadSHA())
+	}
+	heads, err := pe.s.sameChangeHeads(pe.ctx, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(heads, "1111111aaaa") || !slices.Contains(heads, "2222222bbbb") {
+		t.Errorf("sameChangeHeads = %v, want both heads", heads)
+	}
+}
+
 // WP-1808: a review whose findings failed to save is not carried: they aren't
 // in the gate, and the merge-only push after it is reviewed, finding them
 // again. One whose findings saved is carried.

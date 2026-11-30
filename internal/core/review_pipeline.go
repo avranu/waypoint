@@ -435,13 +435,16 @@ func (s *Service) verifyNewIn(ctx context.Context, chain []ChainModel, hf *headF
 			}
 			vctx := withMaxTokens(withGatewayExclude(ctx, raisedBy), verifyMaxTokens)
 			if llmToolsOf(vctx) == nil && hf != nil {
-				rt := newRepoTools(hf, hf.cl, hf.f, repo, head, files)
-				vctx = withLLMTools(vctx, &llmToolConfig{
-					tools:        rt.defs(),
-					exec:         rt.exec,
-					toolSystem:   verifyNewSystemWithTools,
-					runnerSystem: verifyNewSystemRunner,
-				})
+				private, perr := s.privatePaths(ctx, hf.cl, hf.f, repo, head)
+				if perr == nil {
+					rt := newRepoTools(hf, hf.cl, hf.f, repo, head, files, private)
+					vctx = withLLMTools(vctx, &llmToolConfig{
+						tools:        rt.defs(),
+						exec:         rt.exec,
+						toolSystem:   verifyNewSystemWithTools,
+						runnerSystem: verifyNewSystemRunner,
+					})
+				}
 			}
 			used, next, attempts, err := s.runChainAt(vctx, rest, verifyNewSystem, p.String(), verifyNewSchema, &ans, verifyNewPerCall)
 			out.log = append(out.log, attempts...)

@@ -71,7 +71,7 @@ func (e *loopEnv) mark(round int64, states ...string) {
 	if err != nil || len(full.Findings) != len(states) {
 		e.t.Fatalf("audit = %+v %v", full, err)
 	}
-	if _, err := e.s.db.W.Exec(`UPDATE code_audits SET model = 'claude-sonnet-5-5' WHERE id = ?`, au.ID); err != nil {
+	if _, err := e.s.db.W.Exec(`UPDATE code_audits SET model = 'claude-haiku-5-5' WHERE id = ?`, au.ID); err != nil {
 		e.t.Fatal(err)
 	}
 	for i, st := range states {
