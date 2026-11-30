@@ -83,14 +83,50 @@ warn_schema() {
 }
 
 pre_deploy_backup() {
-  local out="/data/backups/pre-deploy-$1.db"
-  if compose "$LIVE" ps --status running --services 2>/dev/null | grep -qx waypoint; then
-    if compose "$LIVE" exec -T waypoint /waypoint backup "$out" >/dev/null 2>&1; then
+  local version=$1
+  local out="/data/backups/pre-deploy-${version}.db" keep
+  # As compose reads it for the server, which prunes these copies too: the
+  # environment first, then deploy/.env.
+  keep=${WAYPOINT_DEPLOY_BACKUP_KEEP:-$(env_get "$LIVE" WAYPOINT_DEPLOY_BACKUP_KEEP 3)}
+  [[ $keep =~ ^[1-9][0-9]*$ ]] || die "WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive integer"
+  # A first deploy has only deploy/.env here, so there is nothing to ask about.
+  if [[ ! -f $LIVE/deploy/compose.yaml ]]; then
+    say "no deployed tree yet; skipping pre-deploy database copy"
+    return 0
+  fi
+  local running
+  running=$(compose "$LIVE" ps --status running --services) ||
+    die "can't tell whether waypoint is running; aborting deploy before changing anything"
+  if ! grep -qx waypoint <<<"$running"; then
+    say "waypoint is not running; skipping pre-deploy database copy"
+    return 0
+  fi
+  local msg line rc=0
+  msg=$(compose "$LIVE" exec -T waypoint /waypoint backup \
+    --check-space --prune-prefix pre-deploy- --keep "$keep" --unique "$out" 2>&1) || rc=$?
+  if ((rc == 0)); then
+    while IFS= read -r line; do
+      [[ -n $line ]] && say "$line"
+    done <<<"$msg"
+    return 0
+  fi
+  # One-time fallback when deploying from a newer script against an older
+  # running container whose /waypoint backup accepts only <file>.
+  if [[ $msg == *"usage: waypoint backup <file>"* ]]; then
+    say "running container predates backup pruning; taking plain pre-deploy copy (will prune on next deploy)"
+    rc=0
+    msg=$(compose "$LIVE" exec -T waypoint /waypoint backup "$out" 2>&1) || rc=$?
+    if ((rc == 0)); then
       say "database copied to $out in the data volume"
-    else
-      say "no pre-deploy database copy (already exists, or backup failed); continuing"
+      return 0
+    fi
+    if [[ $msg == *"already exists"* ]]; then
+      say "pre-deploy database copy $out already exists; keeping it"
+      return 0
     fi
   fi
+  [[ -n $msg ]] && printf '%s\n' "$msg" >&2
+  die "pre-deploy database backup failed; aborting deploy before changing anything"
 }
 
 show_logs() { compose "$1" logs --no-color --tail 40 waypoint 2>&1 || true; }
