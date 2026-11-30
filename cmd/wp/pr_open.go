@@ -825,15 +825,16 @@ func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase stri
 		}
 	} else {
 		var rep core.PipelineDeterministicReport
-		if jsonInto(raw, &rep) == nil {
-			for _, r := range rep.Results {
-				if r.Check == "secrets" && r.Mode != "" {
-					secretsMode = r.Mode
-				}
+		if jerr := jsonInto(raw, &rep); jerr != nil {
+			return fmt.Errorf("pre-ship preflight returned unreadable response: %w", jerr)
+		}
+		for _, r := range rep.Results {
+			if r.Check == "secrets" && r.Mode != "" {
+				secretsMode = r.Mode
 			}
-			if rep.Blocked {
-				return fmt.Errorf("pre-ship quality gate blocked before push: %s", strings.Join(rep.Failures, "; "))
-			}
+		}
+		if rep.Blocked {
+			return fmt.Errorf("pre-ship quality gate blocked before push: %s", strings.Join(rep.Failures, "; "))
 		}
 	}
 	if secretsMode == "off" {

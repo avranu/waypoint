@@ -45,7 +45,7 @@ func TestScanSecretsUnboundedAndCoversTestsAndDocs(t *testing.T) {
 		t.Fatalf("got %d secret findings, want 28 (unbounded, no test/doc exemption): %+v", len(findings), findings)
 	}
 	for _, f := range findings {
-		if strings.Contains(f.Message, "S3cr3tP4ssw0rd") || strings.Contains(f.Message, "AKIAIOSFODNN7REALKEY1") {
+		if strings.Contains(f.Message, "S3cr3tP4ssw0rd") || strings.Contains(f.Message, "AKIAIOSFODNN7REALKEY") { // wp:allow-secret
 			t.Fatalf("secret finding leaked unredacted value: %q", f.Message)
 		}
 	}
@@ -362,6 +362,18 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 		pCmdTest := ClassifyDiff([]string{"cmd/test/main.go"}, "", "", nil)
 		if len(pCmdTest.CodeFiles) != 1 || len(pCmdTest.TestFiles) != 0 {
 			t.Fatalf("cmd/test/main.go should be CodeFiles (not TestFiles), got code=%v test=%v", pCmdTest.CodeFiles, pCmdTest.TestFiles)
+		}
+		if pTD := ClassifyDiff([]string{"internal/foo_test.go", "docs/README.md"}, "", "", nil); pTD.DiffType != DiffMixed {
+			t.Fatalf("tests + docs diff type = %q, want %q", pTD.DiffType, DiffMixed)
+		}
+		if pCD := ClassifyDiff([]string{"Makefile", "docs/README.md"}, "", "", nil); pCD.DiffType != DiffMixed {
+			t.Fatalf("config + docs diff type = %q, want %q", pCD.DiffType, DiffMixed)
+		}
+		if uncovered := uncoveredChangedDirs([]string{"git.jmann.me/claude/waypoint/internal/api"}, []string{"main.go"}); len(uncovered) != 1 {
+			t.Fatalf("subpackage test must NOT cover root-level main.go, got uncovered=%v", uncovered)
+		}
+		if uncovered := uncoveredChangedDirs([]string{"git.jmann.me/claude/waypoint"}, []string{"main.go"}); len(uncovered) != 0 {
+			t.Fatalf("root module package should cover root-level main.go, got uncovered=%v", uncovered)
 		}
 	})
 

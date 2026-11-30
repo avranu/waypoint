@@ -380,6 +380,18 @@ func TestPR2QualityAutomationAdapters(t *testing.T) {
 	if outQC["Blocked"] != true || outQC["Passed"] != false {
 		t.Fatalf("unexpected quality_check outputs: %+v", outQC)
 	}
+
+	// Ensure every registered action's Group (including Quality) appears in BuildCatalog().ActionGroups.
+	cat := BuildCatalog(true)
+	groupSet := make(map[string]bool, len(cat.ActionGroups))
+	for _, g := range cat.ActionGroups {
+		groupSet[g] = true
+	}
+	for _, a := range cat.Actions {
+		if !groupSet[a.Group] {
+			t.Fatalf("automation action %q uses group %q missing from ActionGroups (%v)", a.Name, a.Group, cat.ActionGroups)
+		}
+	}
 }
 
 // TestPR2ReviewRegressionsCore covers M1 (diff-content domains stored & passed

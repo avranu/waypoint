@@ -825,7 +825,14 @@ func uncoveredChangedDirs(packages, codeFiles []string) []string {
 			ld := strings.ToLower(d)
 			covered := false
 			for _, pkg := range normPkgs {
-				if ld == "." || pkg == ld || strings.HasSuffix(pkg, "/"+ld) {
+				if ld == "." {
+					if pkg == "." || (strings.Count(pkg, "/") <= 2 && !strings.HasPrefix(pkg, "internal/") && !strings.HasPrefix(pkg, "cmd/") && !strings.HasPrefix(pkg, "pkg/")) {
+						covered = true
+						break
+					}
+					continue
+				}
+				if pkg == ld || strings.HasSuffix(pkg, "/"+ld) {
 					covered = true
 					break
 				}

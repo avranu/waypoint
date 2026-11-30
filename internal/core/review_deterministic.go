@@ -44,14 +44,23 @@ func (s *Service) PreflightShip(ctx context.Context, actor *Actor, in PreflightS
 		return nil, err
 	}
 	repo := strings.TrimSpace(in.Repo)
+	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
+	if err != nil {
+		return nil, err
+	}
 	if repo == "" {
-		repos, err := s.ListProjectRepos(ctx, actor, p.Key)
-		if err != nil {
-			return nil, err
-		}
 		if len(repos) == 1 {
 			repo = repos[0].Repo
 		}
+	} else {
+		matched := ""
+		for _, r := range repos {
+			if strings.EqualFold(r.Repo, repo) {
+				matched = r.Repo
+				break
+			}
+		}
+		repo = matched
 	}
 	return s.evalShipDeterministic(ctx, actor, p.ID, repo, cmp(in.For, in.Issue), in.Head, in.HeadSHA, in.Change, false)
 }
@@ -141,7 +150,7 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 			})
 		}
 		if err := s.pipelines.RecordCheckRuns(ctx, actor, recs); err != nil {
-			s.log.WarnContext(ctx, "record deterministic pre-ship check runs", "project", projectID, "repo", repo, "err", err)
+			s.log.WarnContext(ctx, "record deterministic pre-ship check runs", "project", projectID, "err", err)
 		}
 	}
 

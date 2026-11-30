@@ -386,14 +386,14 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 		prof.DiffType = DiffDocsOnly
 	case nOther > 0:
 		prof.DiffType = DiffMixed
-	case nCfg > 0 && nCode == 0 && nTest == 0:
+	case nCfg > 0 && nCode == 0 && nTest == 0 && nDoc == 0:
 		prof.DiffType = DiffConfigOnly
-	case nTest > 0 && nCode == 0 && nCfg == 0:
+	case nTest > 0 && nCode == 0 && nCfg == 0 && nDoc == 0:
 		prof.DiffType = DiffTestsOnly
-	case nCode > 0 && (nDoc > 0 || nCfg > 0):
-		prof.DiffType = DiffMixed
-	default:
+	case nCode > 0 && nDoc == 0 && nCfg == 0:
 		prof.DiffType = DiffCode
+	default:
+		prof.DiffType = DiffMixed
 	}
 	return prof
 }

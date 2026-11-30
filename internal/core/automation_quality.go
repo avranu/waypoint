@@ -146,6 +146,9 @@ func qualityCheckStep(c *StepCtx) error {
 	if err != nil {
 		return err
 	}
+	if rep == nil {
+		return errors.New("quality_check: deterministic pre-ship evaluation returned no report")
+	}
 	warnings := rep.Warnings
 	if warnings == nil {
 		warnings = []string{}

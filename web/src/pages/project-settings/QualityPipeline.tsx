@@ -195,8 +195,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
       const checks = { ...(ov.checks ?? {}) }
       const next: PipelineCheckOverride = { ...(checks[checkId] ?? {}), ...patch }
       if (next.enabled === undefined) delete next.enabled
-      if (next.model === undefined || next.model.trim() === '') delete next.model
-      if (next.judge_model === undefined || next.judge_model.trim() === '') delete next.judge_model
+      if (next.model === undefined || next.model.trim() === '') {
+        delete next.model
+      } else {
+        next.model = next.model.trim()
+      }
+      if (next.judge_model === undefined || next.judge_model.trim() === '') {
+        delete next.judge_model
+      } else {
+        next.judge_model = next.judge_model.trim()
+      }
       if (
         next.enabled === undefined &&
         next.model === undefined &&
@@ -540,7 +548,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   placeholder={
                                     eff?.ui_globs && eff.ui_globs.length > 0
                                       ? `Inherit (${eff.ui_globs.join(', ')})`
-                                      : 'Custom UI globs (optional, e.g. web/src/**/*.tsx)'
+                                      : 'UI globs, e.g. web/src/**/*.tsx'
                                   }
                                   onChange={(e) => {
                                     const raw = e.target.value
