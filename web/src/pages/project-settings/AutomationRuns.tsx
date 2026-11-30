@@ -157,11 +157,11 @@ function KV({ title, data }: { title: string; data?: Record<string, unknown> }) 
   )
 }
 
-/** The steps inside repeats, by name, so their rounds can be told apart. */
+/** The steps inside repeats and parallel blocks, by name, so they indent cleanly. */
 function nestedIDs(rule?: Rule): Set<string> {
   const out = new Set<string>()
   rule?.actions.forEach((a, i) => {
-    if (a.type !== 'repeat') return
+    if (a.type !== 'repeat' && a.type !== 'parallel') return
     const pid = a.id || `s${i + 1}`
     a.steps?.forEach((k, j) => out.add(k.id || `${pid}.${j + 1}`))
   })

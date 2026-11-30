@@ -67,6 +67,16 @@ var expandedPanelChecks = []panelCheck{
 	{name: "error_handling", every: true, ask: "Check the change for error handling, recovery, and state-integrity defects: errors silently swallowed or misclassified (e.g. 500 instead of 404/409, cancellation treated as failure), partial writes outside transactions, stale derived counters after updates/reopens/resets, and retries that duplicate side effects. Trace each error path and report confirmed defects."},
 }
 
+// allPanelChecks returns baseline panelChecks followed by expandedPanelChecks.
+// Shared across helperRunsOf, cleanLead, and againHelperStats so expanded check
+// results and leads are never dropped (Sonnet review finding #1).
+func allPanelChecks() []panelCheck {
+	out := make([]panelCheck, 0, len(panelChecks)+len(expandedPanelChecks))
+	out = append(out, panelChecks...)
+	out = append(out, expandedPanelChecks...)
+	return out
+}
+
 // panelRules close every check's ask. The problems a check reports are read
 // again by another run and then stand as findings, so each is verified
 // before it is reported, and the severity here is only the check's first
@@ -722,7 +732,7 @@ func helperRunsOf(result map[string]any) []AuditHelperRun {
 		return nil
 	}
 	known := map[string]bool{helperVerify: true, helperCombine: true}
-	for _, c := range panelChecks {
+	for _, c := range allPanelChecks() {
 		known[c.name] = true
 	}
 	var out []AuditHelperRun
@@ -927,7 +937,12 @@ func helperCheckVerdict(state string, answered bool, leads, confirmed int) strin
 	case "skipped":
 		return pipeline.VerdictSkipped
 	default:
-		if answered && (confirmed > 0 || leads > 0) {
+		if !answered {
+			// Reviewer didn't answer: never record as "pass" (which would inflate
+			// pass rates if never reused); reuse promotes to pass/fail once answered.
+			return pipeline.VerdictSkipped
+		}
+		if confirmed > 0 || leads > 0 {
 			return pipeline.VerdictFail
 		}
 		return pipeline.VerdictPass
@@ -980,6 +995,10 @@ func (s *Service) mirrorHelperCheckRun(ctx context.Context, t *tx, auditID, help
 		v := helperRowID
 		hrid = &v
 	}
+	summary := r.Error
+	if !answered && summary == "" && verdict == pipeline.VerdictSkipped {
+		summary = "reviewer unanswered"
+	}
 	return s.pipelines.RecordCheckRunTx(ctx, t, pipeline.CheckRunRecord{
 		ProjectID:      projectID,
 		Repo:           repo,
@@ -995,7 +1014,7 @@ func (s *Service) mirrorHelperCheckRun(ctx context.Context, t *tx, auditID, help
 		ConfirmedCount: confirmed,
 		CostUSD:        max(r.CostUSD, 0),
 		DurationMS:     max(r.MS, 0),
-		Summary:        r.Error,
+		Summary:        summary,
 		CreatedAt:      time.UnixMilli(at).UTC(),
 	})
 }
@@ -1168,12 +1187,7 @@ func cleanLead(v string) string {
 		return ""
 	}
 	name, _, _ := strings.Cut(v, ".")
-	for _, c := range panelChecks {
-		if c.name == name {
-			return v
-		}
-	}
-	for _, c := range expandedPanelChecks {
+	for _, c := range allPanelChecks() {
 		if c.name == name {
 			return v
 		}
@@ -1384,12 +1398,7 @@ func (s *Service) againHelperStats(ctx context.Context, ivis string, iargs []any
 		return nil, err
 	}
 	var out []AgainHelperStat
-	for _, c := range panelChecks {
-		if st := by[c.name]; st != nil {
-			out = append(out, *st)
-		}
-	}
-	for _, c := range expandedPanelChecks {
+	for _, c := range allPanelChecks() {
 		if st := by[c.name]; st != nil {
 			out = append(out, *st)
 		}

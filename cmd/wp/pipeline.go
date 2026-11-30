@@ -215,8 +215,14 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: %w", err)
 	}
+	if probe == nil {
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: expected JSON object, got null")
+	}
 	// Case 1: SavePipelineOverrideInput {"overrides": {...}, "expected_version": N}
-	if _, hasOv := probe["overrides"]; hasOv {
+	if rawOv, hasOv := probe["overrides"]; hasOv {
+		if bytes.Equal(bytes.TrimSpace(rawOv), []byte("null")) {
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: overrides cannot be null")
+		}
 		var in core.SavePipelineOverrideInput
 		if err := strictUnmarshal(raw, &in); err != nil {
 			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: %w", err)
@@ -226,7 +232,7 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 	// Case 2: ResolvedPipeline from `wp pipeline show --json`
 	if _, hasEff := probe["effective"]; hasEff {
 		var res core.ResolvedPipeline
-		if err := json.Unmarshal(raw, &res); err != nil {
+		if err := strictUnmarshal(raw, &res); err != nil {
 			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid resolved pipeline JSON: %w", err)
 		}
 		if isRepoScope {

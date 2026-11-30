@@ -54,6 +54,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
   const [repo, setRepo] = useState('')
   const [pendingRepo, setPendingRepo] = useState<string | null>(null)
+  const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
 
@@ -179,6 +180,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
   const handleSave = () => {
     if (!canSave || !draft) return
+    const saveScope = repo
     save.mutate(
       {
         expected_version: draft.version,
@@ -186,13 +188,17 @@ export function QualityPipelineTab({ project }: { project: Project }) {
       },
       {
         onSuccess: (res) => {
-          setDraft({
-            scopeRepo: repo,
-            version: res.version,
-            overrides: activeOverrideForScope(res, repo),
-            dirty: false,
-          })
-          toast(`Saved quality pipeline override (${repo || 'project scope'})`)
+          setDraft((prev) =>
+            prev && prev.scopeRepo !== saveScope
+              ? prev
+              : {
+                  scopeRepo: saveScope,
+                  version: res.version,
+                  overrides: activeOverrideForScope(res, saveScope),
+                  dirty: false,
+                },
+          )
+          toast(`Saved quality pipeline override (${saveScope || 'project scope'})`)
         },
         onError: toastError,
       },
@@ -200,15 +206,21 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   }
 
   const handleReset = () => {
+    setConfirmReset(false)
+    const resetScope = repo
     reset.mutate(undefined, {
       onSuccess: (res) => {
-        setDraft({
-          scopeRepo: repo,
-          version: res.version,
-          overrides: activeOverrideForScope(res, repo),
-          dirty: false,
-        })
-        toast(`Cleared ${repo ? `${repo} override` : 'project override'}`)
+        setDraft((prev) =>
+          prev && prev.scopeRepo !== resetScope
+            ? prev
+            : {
+                scopeRepo: resetScope,
+                version: res.version,
+                overrides: activeOverrideForScope(res, resetScope),
+                dirty: false,
+              },
+        )
+        toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
       },
       onError: toastError,
     })
@@ -237,8 +249,8 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   size="sm"
                   variant="ghost"
                   icon={<RotateCcw className="size-3.5" />}
-                  disabled={reset.isPending || pipeQ.isFetching}
-                  onClick={handleReset}
+                  disabled={reset.isPending || save.isPending || pipeQ.isFetching}
+                  onClick={() => setConfirmReset(true)}
                 >
                   Reset {repo ? 'repo override' : 'project override'}
                 </Button>
@@ -659,6 +671,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
           )}
         </div>
       )}
+
+      <Confirm
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        onConfirm={handleReset}
+        title={`Reset ${repo ? `${repo} override` : 'project override'}?`}
+        body={`This clears all explicit overrides for ${repo ? repo : 'this project'} and reverts to inherited settings${isDirty ? ' (your unsaved edits will also be discarded)' : ''}.`}
+        confirmLabel="Reset override"
+        danger
+      />
 
       <Confirm
         open={pendingRepo !== null}

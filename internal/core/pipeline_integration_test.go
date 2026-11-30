@@ -578,3 +578,148 @@ func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
 		}
 	}
 }
+
+// TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer proves expanded check
+// results (security, concurrency, error_handling) are NOT dropped by
+// helperRunsOf or stripped by doneAuditAnswer, and unanswered helper runs are
+// recorded as skipped rather than inflating pass rates (Sonnet #1, #4).
+func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "WP", "kanban")
+	now := e.s.nowMS()
+
+	result := map[string]any{
+		"answer": `{"summary":"Found expanded defects","findings":[{"title":"Missing auth guard","path":"internal/api/x.go","line":42,"severity":"high","problem":"Unchecked endpoint","lead":"security.1","verdict":"confirmed"}]}`,
+		"helpers": []map[string]any{
+			{
+				"check": "security",
+				"state": "done",
+				"model": "sonnet",
+				"leads": []map[string]any{{
+					"id": "security.1", "title": "Missing auth guard", "severity": "high", "confirmed": true,
+				}},
+			},
+			{"check": "concurrency", "state": "done", "model": "haiku"},
+			{"check": "error_handling", "state": "done", "model": "haiku"},
+			{"check": "tests", "state": "done", "model": "haiku"},
+		},
+	}
+	runs := helperRunsOf(result)
+	if len(runs) != 4 {
+		t.Fatalf("expected all 4 runs (including expanded checks) to survive helperRunsOf, got %d: %+v", len(runs), runs)
+	}
+	ans, err := doneAuditAnswer(result, runs)
+	if err != nil {
+		t.Fatalf("doneAuditAnswer: %v", err)
+	}
+	if len(ans.Findings) != 1 || ans.Findings[0].Lead != "security.1" || ans.Findings[0].Verdict != VerdictConfirmed {
+		t.Fatalf("expanded check lead/verdict stripped by doneAuditAnswer: %+v", ans.Findings)
+	}
+
+	// Verify unanswered helper run records verdict 'skipped' (not 'pass').
+	fRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-exp', 'github', 'https://github.com', ?)`, now)
+	fid, _ := fRes.LastInsertId()
+	aRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/exp', 'branch', 'feat', 'failed', 'grok', 'review-round:888', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
+	aid, _ := aRes.LastInsertId()
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aid, runs[:1], false, now)
+	}); err != nil {
+		t.Fatalf("insertHelperRuns unanswered: %v", err)
+	}
+	qRuns, err := e.s.ListCheckRuns(ctx, e.admin, p.Key, 0, "", "security", 5)
+	if err != nil || len(qRuns) != 1 || qRuns[0].Verdict != "skipped" {
+		t.Fatalf("expected unanswered run verdict 'skipped', got %+v (%v)", qRuns, err)
+	}
+}
+
+// TestParallelPositionOrderingAndShutdownResume proves:
+// (1) parallel children (pos + ci + 1) never outrank a later top-level step (n*100),
+//
+//	so implicit PullRequest() picks the later top-level open_pr (Sonnet #2),
+//
+// (2) a step interrupted mid-flight (cancelled/running) is NOT skipped by
+//
+//	stepFinished on resume (Sonnet #3), and
+//
+// (3) budgetError is never swallowed by parallel(on_error=continue) (Sonnet #6).
+func TestParallelPositionOrderingAndShutdownResume(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "WP", "kanban")
+	now := e.s.nowMS()
+
+	// 1. Implicit PullRequest() picks later top-level open_pr (#102, pos=100) over
+	//    earlier parallel child open_pr (#101, pos=1) (Sonnet #2).
+	fRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-pos', 'github', 'https://github.com', ?)`, now)
+	fid, _ := fRes.LastInsertId()
+	_, _ = e.s.db.W.ExecContext(ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'org/app', ?)`, p.ID, fid, now)
+	pr1Res, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 101, 'First', 'open', 'https://github.com/org/app/pull/101', ?, ?)`, fid, now, now)
+	pr1ID, _ := pr1Res.LastInsertId()
+	pr2Res, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 102, 'Second', 'open', 'https://github.com/org/app/pull/102', ?, ?)`, fid, now, now)
+	pr2ID, _ := pr2Res.LastInsertId()
+
+	x := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
+		actor: e.admin,
+		order: []*RunStep{
+			{StepID: "fan", Position: 0, Iteration: 1, Type: "parallel"},
+			{StepID: "fan.1", Position: 1, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
+			{StepID: "s2", Position: 100, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
+		},
+	}
+	sc := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: x.a, Run: x.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: x, data: tplData{}}
+	gotPR, err := sc.PullRequest("")
+	if err != nil || gotPR == nil || gotPR.Number != 102 {
+		t.Fatalf("expected implicit PullRequest to pick later top-level PR #102 (pos 100), got %+v (%v)", gotPR, err)
+	}
+
+	// 2. stepFinished must NOT treat "cancelled" as finished, so a step interrupted
+	//    by shutdown/cancel re-runs on resume instead of being skipped (Sonnet #3).
+	if stepFinished("cancelled") {
+		t.Fatalf("stepFinished(\"cancelled\") must be false so interrupted steps re-run on resume")
+	}
+	resumedRule := &Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "p1",
+			Steps: []Action{{Type: "create_issue", ID: "b1", Title: "Re-ran after interrupt"}},
+		}},
+	}
+	n := automationBudget
+	xRes := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "resume-test", ProjectID: p.ID},
+		rule: resumedRule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{},
+		rows: map[string]*RunStep{
+			rowKey("p1", 1): {StepID: "p1", Iteration: 1, Position: 0, Type: "parallel", Status: "running"},
+			rowKey("b1", 1): {StepID: "b1", Iteration: 1, Position: 1, Type: "create_issue", Status: "cancelled"},
+		},
+	}
+	if err := xRes.walk(ctx); err != nil {
+		t.Fatalf("resume walk failed: %v", err)
+	}
+	if xRes.rows[rowKey("b1", 1)].Status != "succeeded" {
+		t.Fatalf("interrupted cancelled branch was skipped instead of re-executed: %+v", xRes.rows[rowKey("b1", 1)])
+	}
+
+	// 3. budgetError is never swallowed by parallel(on_error=continue) (Sonnet #6).
+	zeroBudget := 0
+	xBud := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "budget-test", ProjectID: p.ID},
+		rule: &Rule{
+			Trigger: Trigger{Event: "manual"},
+			Actions: []Action{{
+				Type: "parallel", ID: "pb", OnError: "continue",
+				Steps: []Action{{Type: "create_issue", ID: "c1", Title: "Over budget"}},
+			}},
+		},
+		ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &zeroBudget,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	var berr budgetError
+	if err := xBud.walk(ctx); !errors.As(err, &berr) {
+		t.Fatalf("expected budgetError not to be swallowed by parallel(on_error=continue), got %v", err)
+	}
+}

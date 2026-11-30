@@ -94,10 +94,12 @@ type RunStep struct {
 	DurationMS *int64         `json:"duration_ms,omitempty"`
 }
 
-// stepFinished: the step needs no more work.
+// stepFinished: the step needs no more work. "cancelled" is intentionally
+// excluded so a step interrupted by server shutdown is re-run on resume rather
+// than silently skipped (Sonnet review finding #3).
 func stepFinished(status string) bool {
 	switch status {
-	case "succeeded", "failed", "skipped", "cancelled":
+	case "succeeded", "failed", "skipped":
 		return true
 	}
 	return false
@@ -183,7 +185,12 @@ func stepRecord(row *RunStep) map[string]any {
 
 // automationBudgetMu serializes decrements of shared *int action budgets across
 // parallel branches and nested instant runs that share actor.Budget (audit 2383.10).
-var automationBudgetMu sync.Mutex
+// longStepLimitMu serializes the hourly long-step quota check + initial row save
+// so parallel long branches cannot race past longStepsPerHour (Sonnet finding #9).
+var (
+	automationBudgetMu sync.Mutex
+	longStepLimitMu    sync.Mutex
+)
 
 func (x *execution) adopt(id string, row *RunStep, updatePrev bool) {
 	x.mu.Lock()
@@ -239,9 +246,12 @@ func (x *execution) data(ctx context.Context) (tplData, error) {
 }
 
 // walk runs the rule's steps. nil: all done. *parked: the run must wait.
+// Top-level steps use positions n*100 so parallel children (pos + ci + 1)
+// remain strictly ordered between their parent block and the next top-level
+// step (Sonnet review finding #2).
 func (x *execution) walk(ctx context.Context) error {
 	for n, st := range x.rule.Actions {
-		if err := x.step(ctx, st, stepID(st, n, ""), 1, n); err != nil {
+		if err := x.step(ctx, st, stepID(st, n, ""), 1, n*100); err != nil {
 			return err
 		}
 	}
@@ -345,37 +355,53 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 				return budgetError{}
 			}
 		}
-		if def.Long {
-			if n, err := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour)); err != nil {
-				return fail(err)
-			} else if n >= longStepsPerHour {
-				return fail(fmt.Errorf("limit reached: at most %d long steps an hour in a project", longStepsPerHour))
-			}
-		}
 	}
-	switch {
-	case row.Attempts == 0:
+	if fresh && !x.dry && def.Long {
+		longStepLimitMu.Lock()
+		n, lerr := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour))
+		if lerr != nil {
+			longStepLimitMu.Unlock()
+			return fail(lerr)
+		}
+		if n >= longStepsPerHour {
+			longStepLimitMu.Unlock()
+			return fail(fmt.Errorf("limit reached: at most %d long steps an hour in a project", longStepsPerHour))
+		}
+		now := x.s.now().UTC()
+		x.mu.Lock()
 		row.Attempts = 1
-	case row.Status == "waiting":
-		w, rerr := x.s.stepWait(ctx, x.run.ID, id, iter, retrySeq(row.Attempts))
-		if rerr != nil {
-			return fail(fmt.Errorf("read what the step was waiting for: %w", rerr))
+		if row.StartedAt == nil {
+			row.StartedAt = &now
 		}
-		if w != nil {
-			if w.resolvedAt == nil {
-				return &parked{waitID: w.id}
+		row.Status = "running"
+		x.mu.Unlock()
+		x.save(row)
+		longStepLimitMu.Unlock()
+	} else {
+		switch {
+		case row.Attempts == 0:
+			row.Attempts = 1
+		case row.Status == "waiting":
+			w, rerr := x.s.stepWait(ctx, x.run.ID, id, iter, retrySeq(row.Attempts))
+			if rerr != nil {
+				return fail(fmt.Errorf("read what the step was waiting for: %w", rerr))
 			}
-			row.Attempts++
+			if w != nil {
+				if w.resolvedAt == nil {
+					return &parked{waitID: w.id}
+				}
+				row.Attempts++
+			}
 		}
+		now := x.s.now().UTC()
+		x.mu.Lock()
+		if row.StartedAt == nil {
+			row.StartedAt = &now
+		}
+		row.Status = "running"
+		x.mu.Unlock()
+		x.save(row)
 	}
-	now := x.s.now().UTC()
-	x.mu.Lock()
-	if row.StartedAt == nil {
-		row.StartedAt = &now
-	}
-	row.Status = "running"
-	x.mu.Unlock()
-	x.save(row)
 	c := x.stepCtx(ctx, st, def, row, data)
 	if x.dry {
 		return x.dryStep(c, st, id, row, !inParallel)
@@ -391,10 +417,14 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		x.save(row)
 		return runErr
 	case ctx.Err() != nil && runErr != nil:
-		x.mu.Lock()
-		row.Status = "cancelled"
-		x.mu.Unlock()
-		x.save(row)
+		// During server shutdown (bgCtx cancelled), leave the step running so
+		// resumeRuns re-executes it after restart instead of marking cancelled.
+		if x.s.bgCtx == nil || x.s.bgCtx.Err() == nil {
+			x.mu.Lock()
+			row.Status = "cancelled"
+			x.mu.Unlock()
+			x.save(row)
+		}
 		return errCancelled
 	case runErr != nil && st.OnError == "retry" && row.Attempts <= st.Retries:
 		delay := defaultRetryWait
@@ -565,7 +595,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	for ci, child := range st.Steps {
 		wg.Add(1)
 		childID := stepID(child, ci, id)
-		childPos := (pos+1)*100 + ci + 1
+		childPos := pos + ci + 1
 		go func(idx int, c Action, cid string, cpos int) {
 			defer wg.Done()
 			select {
@@ -582,6 +612,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 
 	var waitIDs []int64
 	var firstErr error
+	var budgetErr error
 	cancelled := ctx.Err() != nil
 	okCount, failCount := 0, 0
 	for _, err := range errs {
@@ -591,6 +622,11 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		}
 		if errors.Is(err, errCancelled) {
 			cancelled = true
+			continue
+		}
+		var berr budgetError
+		if errors.As(err, &berr) {
+			budgetErr = err
 			continue
 		}
 		var p *parked
@@ -608,6 +644,10 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	// swallowing cancellation under on_error=continue (audit 2383.2).
 	if cancelled {
 		return errCancelled
+	}
+	// Never swallow action-budget exhaustion even under on_error=continue (Sonnet #6).
+	if budgetErr != nil {
+		return budgetErr
 	}
 	// Always park when any sibling branch is waiting before settling failures
 	// so waiting branches are joined and never abandoned (audit 2382.1, 2383.4).

@@ -264,10 +264,11 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 			}
 		}
 		t.Emit(&kernel.Event{
-			Kind:  "pipeline.user_defaults",
-			Field: "expanded_checks",
-			New:   fmt.Sprintf("%v", nextExpanded),
-			Data:  map[string]any{"user_id": userID, "version": nextVer},
+			Kind:   "pipeline.user_defaults",
+			UserID: userID,
+			Field:  "expanded_checks",
+			New:    fmt.Sprintf("%v", nextExpanded),
+			Data:   map[string]any{"user_id": userID, "version": nextVer},
 		})
 		return nil
 	})
@@ -503,11 +504,11 @@ func (st *Store) UpdateReusedCheckRunTx(ctx context.Context, exec interface {
 		return false, nil
 	}
 	res, err := exec.ExecContext(ctx, `UPDATE quality_check_runs SET
-		audit_id = CASE WHEN ? THEN ? ELSE audit_id END,
+		audit_id = CASE WHEN ? AND verdict NOT IN ('pass', 'fail') THEN ? ELSE audit_id END,
 		issue_id = COALESCE(issue_id, ?),
-		verdict = CASE WHEN ? THEN ? ELSE verdict END,
-		findings_count = CASE WHEN ? THEN ? ELSE findings_count END,
-		confirmed_count = CASE WHEN ? THEN ? ELSE confirmed_count END,
+		verdict = CASE WHEN ? AND verdict NOT IN ('pass', 'fail') THEN ? ELSE verdict END,
+		findings_count = CASE WHEN ? AND verdict NOT IN ('pass', 'fail') THEN ? ELSE findings_count END,
+		confirmed_count = CASE WHEN ? AND verdict NOT IN ('pass', 'fail') THEN ? ELSE confirmed_count END,
 		cost_usd = cost_usd + ?
 		WHERE helper_run_id = ?`,
 		answered, auditID,

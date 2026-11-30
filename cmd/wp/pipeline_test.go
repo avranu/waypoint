@@ -46,11 +46,14 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
 	}
 
-	// 3. Reject unknown keys so typos never silently wipe overrides (audit 2383.12).
+	// 3. Reject unknown keys, null payloads, and typos in show JSON so imports never silently wipe overrides (audit 2383.12, Sonnet #5).
 	for _, bad := range []string{
+		`null`,
+		`{"overrides":null}`,
 		`{"check":{"tests":{"enabled":false}}}`,
 		`{"expandedChecks":false}`,
 		`{"overrides":{"check":{}}}`,
+		`{"effective":{},"project_overrid":{"expanded_checks":false}}`,
 	} {
 		if _, _, err := decodePipelineOverride([]byte(bad), false); err == nil {
 			t.Fatalf("expected decodePipelineOverride to reject %s", bad)
