@@ -622,6 +622,7 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "env --chdir=.claude apply_patch <<'EOF'\n" + relative + "EOF"}, true},
 		{"shell", map[string]any{"command": "env -C .claude true; apply_patch <<'EOF'\n" + protected + "EOF"}, true},
 		{"shell", map[string]any{"command": "env -C sub true; apply_patch <<'EOF'\n" + relative + "EOF"}, false},
+		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n" + relative + "EOF", "workdir": "$WORK"}, true},
 		{"shell", map[string]any{"command": "apply_patch < p.diff"}, true},
 		{"shell", map[string]any{"command": heredoc(ordinary) + "\napply_patch < p.diff"}, true},
 		{"shell", map[string]any{"command": "apply_patch <<'EOF' < p.diff\n" + ordinary + "EOF"}, true},

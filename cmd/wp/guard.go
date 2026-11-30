@@ -177,8 +177,11 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 			return nil
 		}
 		if ti.Cwd != "" {
-			if resolved := g.site.resolve(g.site.cwd, ti.Cwd); resolved != "" {
-				g.dir = resolved
+			// The call's own directory: one the guard can't resolve
+			// ($DIR, a substitution) leaves relative paths unknown.
+			g.moveTo(ti.Cwd)
+			if g.lost && foreign {
+				return hit(ruleGuard, "a shell call whose directory the guard can't read", ti.Cwd)
 			}
 		}
 		return g.bashHit(ti.Command)
@@ -203,6 +206,9 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 			return nil
 		}
 		for _, p := range paths {
+			if foreign && g.site.resolve(g.site.cwd, p) == "" {
+				return hit(ruleGuard, "an edit or write whose file path the guard can't read", p)
+			}
 			if h := g.pathHit(p); h != nil {
 				return h
 			}

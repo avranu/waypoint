@@ -1297,3 +1297,36 @@ func TestGuardUnreadableForeignCall(t *testing.T) {
 		t.Errorf("an unguarded tool was refused: %+v", h)
 	}
 }
+
+// A call made from a directory, or to a file, the guard can't resolve is
+// judged as one it can't read: another harness's is refused; a Claude Code
+// shell call's relative patch paths are, as after a cd the guard lost.
+func TestGuardCallInAPlaceItCantResolve(t *testing.T) {
+	_, repo := guardTestSite(t)
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	c := &cli{}
+	patch := "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: notes.txt\n+x\n*** End Patch\nEOF"
+	check := func(harness, tool string, input map[string]any, refused bool) {
+		t.Helper()
+		b, err := json.Marshal(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := c.guardCheck(hookEventInput{Harness: harness, ToolName: tool, Cwd: repo, ToolInput: b})
+		if got := h != nil && h.rule == ruleGuard; got != refused {
+			t.Errorf("%s %s %v: refused = %v (%+v), want %v", harness, tool, input, got, h, refused)
+		}
+	}
+	check("codex", "Bash", map[string]any{"command": "ls", "cwd": "$WORK"}, true)
+	check("codex", "Bash", map[string]any{"command": "ls", "cwd": "$(pwd)/sub"}, true)
+	check("codex", "Bash", map[string]any{"command": "ls", "cwd": "sub"}, false)
+	check("codex", "Bash", map[string]any{"command": patch, "cwd": filepath.Join(repo, "sub")}, false)
+	check("claude", "Bash", map[string]any{"command": "ls", "cwd": "$WORK"}, false)
+	check("claude", "Bash", map[string]any{"command": patch, "cwd": "$WORK"}, true)
+	check("codex", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, true)
+	check("codex", "Edit", map[string]any{"file_paths": []string{"main.go", "$(x)/a"}}, true)
+	check("codex", "Edit", map[string]any{"file_path": filepath.Join(repo, "main.go")}, false)
+	check("claude", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, false)
+}
