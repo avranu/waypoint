@@ -288,6 +288,7 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 	}
 
 	var clusters []CouncilCluster
+	var headFamily []string
 	for i, raw := range in {
 		sev := normalizeAggSeverity(raw.Severity)
 		normPath := strings.TrimPrefix(strings.TrimSpace(raw.Path), "./")
@@ -335,6 +336,7 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 				c.PrimarySeverity = sev
 			}
 			clusters = append(clusters, c)
+			headFamily = append(headFamily, fam)
 			continue
 		}
 
@@ -353,13 +355,21 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		inProb := strings.TrimSpace(raw.Problem)
 		otherProb := inProb
 		otherFam := fam
+		priorTail := ""
 		if aggSeverityRank(sev) < aggSeverityRank(dst.Severity) {
 			// Sibling raised a strictly worse severity: upgrade stored severity
-			// and promote its description while keeping the prior description.
-			otherProb = strings.TrimSpace(dst.Problem)
-			if len(dst.Families) > 0 {
-				otherFam = dst.Families[0]
+			// and promote its description while keeping the prior head description
+			// under its original family label and preserving any already-labelled
+			// "\nAlso noted (...)" lines intact (Audit #2493.16).
+			prev := strings.TrimSpace(dst.Problem)
+			if head, tail, hasTail := strings.Cut(prev, "\nAlso noted ("); hasTail {
+				otherProb = strings.TrimSpace(head)
+				priorTail = "\nAlso noted (" + tail
+			} else {
+				otherProb = prev
 			}
+			otherFam = headFamily[hit]
+			headFamily[hit] = fam
 			dst.Severity = sev
 			if strings.TrimSpace(raw.Title) != "" {
 				dst.Title = strings.TrimSpace(raw.Title)
@@ -373,6 +383,9 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		}
 		if otherProb != "" && !strings.Contains(dst.Problem, otherProb) {
 			dst.Problem = strings.TrimSpace(dst.Problem) + "\nAlso noted (" + otherFam + "): " + otherProb
+		}
+		if priorTail != "" && !strings.Contains(dst.Problem, priorTail) {
+			dst.Problem = strings.TrimSpace(dst.Problem) + priorTail
 		}
 		if conf := strings.TrimSpace(raw.Confirm); conf != "" && dst.Confirm == "" {
 			dst.Confirm = conf

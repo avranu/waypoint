@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -233,5 +234,141 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 	}
 	if keptMeta[1].Confirm != "Inject read error and inspect lsof." || keptMeta[1].RefersTo != "r1.5" {
 		t.Fatalf("2459.14: promoted sibling cluster lost confirm/refers_to: %+v", keptMeta[1])
+	}
+
+	// Audit #2493.16: 3-family severity upgrade preserves each prior family's
+	// "Also noted (<family>):" label instead of attributing B's note to A.
+	threeFam := []CouncilFinding{
+		{
+			FindingID: 70, AuditID: 700, IsPrimary: true, Family: "grok",
+			Path: "internal/core/c.go", Line: 20, Severity: "low",
+			Title:   "Token signature timing leak",
+			Problem: "Grok saw constant-time compare missing on token check.",
+		},
+		{
+			FindingID: 71, AuditID: 701, IsPrimary: false, Family: "gemini",
+			Path: "internal/core/c.go", Line: 21, Severity: "medium",
+			Title:   "Token signature timing leak in auth check",
+			Problem: "Gemini noted constant-time compare missing on token check allowing timing side channel.",
+		},
+		{
+			FindingID: 72, AuditID: 702, IsPrimary: false, Family: "deepseek",
+			Path: "internal/core/c.go", Line: 22, Severity: "critical",
+			Title:   "Critical token signature timing leak in auth check",
+			Problem: "Deepseek confirmed constant-time compare missing on token check leaks HMAC bytes.",
+		},
+	}
+	keptThree, _ := AggregateCouncilFindings(threeFam, 10)
+	if len(keptThree) != 1 {
+		t.Fatalf("2493.16: expected 1 merged cluster, got %d", len(keptThree))
+	}
+	prob := keptThree[0].Problem
+	if !strings.Contains(prob, "Also noted (grok): Grok saw") {
+		t.Fatalf("2493.16: expected grok note under grok label, got %q", prob)
+	}
+	if !strings.Contains(prob, "Also noted (gemini): Gemini noted") {
+		t.Fatalf("2493.16: expected gemini note preserved under gemini label (not misattributed to grok), got %q", prob)
+	}
+
+	// Audit #2493.30: canMergeCouncil negative cases stay separate.
+	neg := []CouncilFinding{
+		{FindingID: 80, AuditID: 800, Family: "grok", Path: "internal/a.go", Line: 10, Severity: "high", Title: "Missing nil check on session pointer", Problem: "Dereferencing session pointer without nil guard panics."},
+		{FindingID: 81, AuditID: 801, Family: "gemini", Path: "internal/b.go", Line: 10, Severity: "high", Title: "Missing nil check on session pointer", Problem: "Dereferencing session pointer without nil guard panics."},    // different path
+		{FindingID: 82, AuditID: 802, Family: "deepseek", Path: "internal/a.go", Line: 16, Severity: "high", Title: "Missing nil check on session pointer", Problem: "Dereferencing session pointer without nil guard panics."},  // line gap = 6 > 5
+		{FindingID: 83, AuditID: 803, Family: "mistral", Path: "internal/a.go", Line: 0, Severity: "high", Title: "Missing nil check on session pointer", Problem: "Dereferencing session pointer without nil guard panics."},    // line-present vs line-absent
+		{FindingID: 84, AuditID: 804, Family: "claude", Path: "internal/a.go", Line: 10, Severity: "high", Title: "SQL injection via raw string format", Problem: "Unescaped query parameter concatenated directly into WHERE."}, // low overlap
+	}
+	keptNeg, _ := AggregateCouncilFindings(neg, 20)
+	if len(keptNeg) != 5 {
+		t.Fatalf("2493.30: expected all 5 negative-case findings to remain separate, got %d", len(keptNeg))
+	}
+}
+
+// TestMultiModelValidationBoundariesCleanAndTrigger proves Audits #2493.22,
+// #2493.27, #2493.28, and #2493.29.
+func TestMultiModelValidationBoundariesCleanAndTrigger(t *testing.T) {
+	// 2493.22: unknown CLI in family_targets rejected.
+	badCLI := "google/gemini-2.5-pro"
+	if err := ValidateOverride(ConfigOverride{
+		MultiModel: &MultiModelOverride{FamilyTargets: map[string]*string{"gemini": &badCLI}},
+	}); err == nil {
+		t.Fatal("2493.22: expected unknown CLI target google/gemini-2.5-pro to be rejected")
+	}
+
+	// 2493.27: size caps, boundaries, and valid/invalid max_concurrent_gateway.
+	tenFams := []string{"grok", "claude", "gemini", "mistral", "deepseek", "gpt", "muse", "grok", "claude", "gemini"}
+	if err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{Families: &tenFams}}); err != nil {
+		t.Fatalf("2493.27: 10 families should pass, got %v", err)
+	}
+	elevenFams := append(append([]string(nil), tenFams...), "mistral")
+	if err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{Families: &elevenFams}}); err == nil {
+		t.Fatal("2493.27: 11 families should fail")
+	}
+	eightStakes := []string{"high", "elevated", "normal", "unknown", "all", "high", "elevated", "normal"}
+	if err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{TriggerStakes: &eightStakes}}); err != nil {
+		t.Fatalf("2493.27: 8 trigger_stakes should pass, got %v", err)
+	}
+	nineStakes := append(append([]string(nil), eightStakes...), "all")
+	if err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{TriggerStakes: &nineStakes}}); err == nil {
+		t.Fatal("2493.27: 9 trigger_stakes should fail")
+	}
+	tooManyTargets := make(map[string]*string, 17)
+	validTarget := "gateway/audit"
+	for i := range 17 {
+		tooManyTargets[fmt.Sprintf("f%d", i)] = &validTarget
+	}
+	if err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{FamilyTargets: tooManyTargets}}); err == nil {
+		t.Fatal("2493.27: 17 family_targets should fail")
+	}
+	for _, tc := range []struct {
+		v    int
+		want bool
+	}{{0, false}, {1, true}, {6, true}, {7, false}} {
+		v := tc.v
+		err := ValidateOverride(ConfigOverride{MultiModel: &MultiModelOverride{MaxConcurrentGateway: &v}})
+		if (err == nil) != tc.want {
+			t.Errorf("2493.27: max_concurrent_gateway=%d err=%v, wantOK=%v", tc.v, err, tc.want)
+		}
+	}
+
+	// 2493.28: ShouldRunMultiModel single-family guard, "all", and empty-stakes -> "unknown".
+	single := MultiModelConfig{Enabled: true, Families: []string{"grok"}, TriggerStakes: []string{"high"}}
+	if single.ShouldRunMultiModel("high", 1) {
+		t.Fatal("2493.28: single-family council must not run")
+	}
+	allTier := MultiModelConfig{Enabled: true, Families: []string{"grok", "gemini"}, TriggerStakes: []string{"all"}}
+	if !allTier.ShouldRunMultiModel("normal", 1) {
+		t.Fatal("2493.28: trigger_stakes=[all] must match normal tier")
+	}
+	unkTier := MultiModelConfig{Enabled: true, Families: []string{"grok", "gemini"}, TriggerStakes: []string{"unknown"}}
+	if !unkTier.ShouldRunMultiModel("", 1) {
+		t.Fatal("2493.28: empty stakes string must map to unknown")
+	}
+
+	// 2493.29: CleanOverride lowercases/dedupes families, drops nil targets, keeps clear target.
+	rawFams := []string{" Grok ", "CLAUDE", "grok", ""}
+	rawStakes := []string{" HIGH ", "high", ""}
+	clearTarget := "   "
+	gwTarget := " gateway/audit "
+	cleaned := CleanOverride(ConfigOverride{
+		MultiModel: &MultiModelOverride{
+			Families:      &rawFams,
+			TriggerStakes: &rawStakes,
+			FamilyTargets: map[string]*string{
+				" Gemini ": &gwTarget,
+				"Mistral":  &clearTarget,
+				"Deepseek": nil,
+				"   ":      &gwTarget,
+			},
+		},
+	})
+	if cleaned.MultiModel == nil || !slices.Equal(*cleaned.MultiModel.Families, []string{"grok", "claude"}) {
+		t.Fatalf("2493.29: cleaned families = %v, want [grok claude]", cleaned.MultiModel)
+	}
+	if !slices.Equal(*cleaned.MultiModel.TriggerStakes, []string{"high"}) {
+		t.Fatalf("2493.29: cleaned trigger_stakes = %v, want [high]", *cleaned.MultiModel.TriggerStakes)
+	}
+	if len(cleaned.MultiModel.FamilyTargets) != 2 || *cleaned.MultiModel.FamilyTargets["gemini"] != "gateway/audit" || *cleaned.MultiModel.FamilyTargets["mistral"] != "" {
+		t.Fatalf("2493.29: unexpected cleaned family_targets = %+v", cleaned.MultiModel.FamilyTargets)
 	}
 }

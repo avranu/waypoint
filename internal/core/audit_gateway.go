@@ -409,8 +409,9 @@ func gatewayExcludeForFamilies(families []string) []string {
 // gatewayExtraNonCouncilGlobs excludes common non-council model families at
 // OpenLLMs when steering a targeted family audit so tokens aren't spent on an
 // unrequested family that gatewayView would then reject (WP-2067, 2459.3).
-// Combined with 6 excluded gatewayFamilies entries this stays within the
-// gateway's 32-glob limit.
+// Combined with up to 13 excluded globs from gatewayFamilies (14 total across
+// all 7 families minus the kept family's globs), 13 + 16 = 29 stays strictly
+// within the gateway's 32-glob limit (Audit #2493.40).
 var gatewayExtraNonCouncilGlobs = []string{
 	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",

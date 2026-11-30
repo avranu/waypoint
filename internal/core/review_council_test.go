@@ -530,7 +530,12 @@ func TestMultiModelCouncilRequestKeySites(t *testing.T) {
 		t.Fatalf("H12: messageTask(audit:%d) = (%d, %v), want (%d, true)", sibID, taskID, bound, iss.ID)
 	}
 
-	// carriedAudits excludes :family: sibling even if pr_id is set.
+	// carriedAudits excludes already-settled :family: sibling (merged into canonical)
+	// even if pr_id is set, while INCLUDED for promoted (work_log.audit_id = sibID)
+	// or unsettled handed-over siblings (Audit #2493.8, #2493.9).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET council_settled_at = ? WHERE id = ?`, now, roundID); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET pr_id = ?, purpose = '' WHERE id = ?`, prID, sibID); err != nil {
 		t.Fatal(err)
 	}
@@ -539,7 +544,29 @@ func TestMultiModelCouncilRequestKeySites(t *testing.T) {
 		t.Fatal(err)
 	}
 	if slices.Contains(carried, sibID) {
-		t.Fatalf("H12: carriedAudits should exclude :family: sibling %d to avoid duplicate PR findings", sibID)
+		t.Fatalf("H12: carriedAudits should exclude settled :family: sibling %d to avoid duplicate PR findings", sibID)
+	}
+	// Promoting sibID to work_log.audit_id MUST include it in carriedAudits (Audit #2493.9).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, sibID, roundID); err != nil {
+		t.Fatal(err)
+	}
+	carried, err = a.s.carriedAudits(a.ctx, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(carried, sibID) {
+		t.Fatalf("2493.9 violated: promoted sibling %d excluded from carriedAudits: %v", sibID, carried)
+	}
+	// Reset audit_id to NULL and council_settled_at to NULL -> unsettled sibling IS carried (Audit #2493.8).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_id = NULL, council_settled_at = NULL WHERE id = ?`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	carried, err = a.s.carriedAudits(a.ctx, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(carried, sibID) {
+		t.Fatalf("2493.8 violated: unsettled handed-over sibling %d excluded from carriedAudits: %v", sibID, carried)
 	}
 
 	// cancelRoundAudits cancels queued/running :family: sibling.
@@ -879,10 +906,14 @@ func TestMultiModelCouncilRoundIndexSkipsInterruptedAndSkipped(t *testing.T) {
 	}
 }
 
-// TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs proves Audit #2459.6:
-// a sibling whose only finding was refuted by the verifier is auto-marked rejected
-// on settlement so OpenLLMs /feedback reports false_positives=1 (instead of never reporting),
-// and capped finding notes cite exact finding refs (#audit.ordinal).
+// TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs proves Audits #2459.6,
+// #2493.1, and #2493.7:
+//   - A verifier-refuted sibling finding is NOT auto-rejected: it is promoted and
+//     linked onto the canonical audit with verdict='refuted' so the session decides
+//     it on equal footing with primary's refuted findings, and marking it propagates
+//     to OpenLLMs /feedback accurately.
+//   - Capped sibling finding notes are surfaced directly in grokReviewPrompt with
+//     exact #audit.ordinal refs.
 func TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs(t *testing.T) {
 	a, _ := auditAPEnv(t)
 	gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
@@ -903,14 +934,14 @@ func TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs(t *testing.T) {
 		a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+1000)
 	primaryID, _ := pRes.LastInsertId()
 	sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
-		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/mistral/mistral-large', 'mistral', 'Found 1 hallucination.', ?, 'review', ?, ?, ?)`,
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/mistral/mistral-large', 'mistral', 'Found 1 critical issue.', ?, 'review', ?, ?, ?)`,
 		a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "mistral"), a.admin.User.ID, now, now+1000)
 	sibID, _ := sRes.LastInsertId()
 	_, _ = a.s.db.W.Exec(`INSERT INTO gateway_tasks(task_id, job_id, audit_id, served_by, answered, report_feedback, created_at) VALUES ('gw_refuted_sib', 0, ?, 'mistral/mistral-large', ?, 1, ?)`,
 		sibID, gatewayAnswered, now)
-	// Sibling's ONLY finding is refuted by verifier, still state='open'.
-	_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, verdict)
-		VALUES (?, 1, 'Hallucinated nil deref', 'internal/x.go', 10, 'high', 'Wrong claim.', 'open', ?)`, sibID, VerdictRefuted)
+	// Sibling's ONLY finding is critical and refuted by Haiku verifier, still state='open'.
+	_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, verdict, verdict_note)
+		VALUES (?, 1, 'Critical auth bypass', 'internal/x.go', 10, 'critical', 'Wrong claim or real bug.', 'open', ?, 'Haiku thought guard existed')`, sibID, VerdictRefuted)
 
 	primary, _ := a.s.auditRow(a.ctx, primaryID)
 	_ = a.s.loadFindings(a.ctx, primary)
@@ -918,14 +949,27 @@ func TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs(t *testing.T) {
 		t.Fatalf("settleCouncilSiblings = %q, %v", waitMsg, err)
 	}
 
-	var sibState, decidedBy string
-	if err := a.s.db.R.QueryRow(`SELECT state, coalesce(decided_agent, '') FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, sibID).Scan(&sibState, &decidedBy); err != nil {
+	// 2493.1: MUST remain open (not auto-rejected) and be promoted onto primary with verdict='refuted'!
+	var sibState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ? AND ordinal = 1`, sibID).Scan(&sibState); err != nil {
 		t.Fatal(err)
 	}
-	if sibState != "rejected" || decidedBy != "waypoint/verifier" {
-		t.Fatalf("2459.6 violated: refuted sibling finding = (%q, %q), want (rejected, waypoint/verifier)", sibState, decidedBy)
+	if sibState != "open" {
+		t.Fatalf("2493.1 violated: refuted critical sibling finding was auto-changed to %q instead of remaining open for session review", sibState)
+	}
+	if len(primary.Findings) != 1 || primary.Findings[0].Verdict != VerdictRefuted || primary.Findings[0].State != "open" {
+		t.Fatalf("2493.1 violated: expected refuted sibling promoted onto primary as open+refuted, got %+v", primary.Findings)
 	}
 
+	// When the session marks the promoted finding rejected, MarkAuditFindings propagates
+	// to the linked sibling and ReportReviewFeedback sends false_positives=1 to OpenLLMs!
+	if _, err := a.s.MarkAuditFindings(a.ctx, a.admin, MarkFindings{
+		IDs:   []string{fmt.Sprintf("%d.1", primaryID)},
+		State: "rejected",
+		Note:  "Confirmed Haiku refutation",
+	}); err != nil {
+		t.Fatal(err)
+	}
 	a.s.ReportReviewFeedback(a.ctx)
 	var sent *feedbackReport
 	for i := range gw.reports {
@@ -934,7 +978,14 @@ func TestMultiModelCouncilRefutedSiblingFeedbackAndCappedRefs(t *testing.T) {
 		}
 	}
 	if sent == nil || sent.falsePos != 1 || sent.verified != 0 {
-		t.Fatalf("2459.6 violated: expected OpenLLMs feedback false_positives=1 for refuted-only sibling, got %+v", sent)
+		t.Fatalf("2459.6/2493.1: expected OpenLLMs feedback false_positives=1 after session rejected promoted refuted finding, got %+v", sent)
+	}
+
+	// 2493.7: grokReviewPrompt surfaces capped sibling finding refs when present in summary.
+	primary.Summary = "Reviewed. (2 lower-priority council finding(s) capped by aggregator; see sibling findings #9.1, #9.2)"
+	prompt := grokReviewPrompt(primary, primary.Findings)
+	if !strings.Contains(prompt, "#9.1, #9.2") {
+		t.Fatalf("2493.7 violated: grokReviewPrompt omitted capped sibling finding refs: %q", prompt)
 	}
 }
 
@@ -980,9 +1031,29 @@ func TestMultiModelCouncilNoModelAtBarCancelScope(t *testing.T) {
 		t.Fatalf("2459.7 violated: targeted primary failure cancelled siblings: cursor=%q claude=%q gw=%q", stCursor, stClaude, stGW)
 	}
 
-	// Case 2: untargeted :other primary fails no_model_at_bar at floor -> cancels
-	// gateway-only sibling ONLY, preserving Cursor AND [gateway/audit, claude/sonnet]
-	// fallback siblings (Audit #2459.7, #2479.2).
+	// Case 1b (2493.4): untargeted primary whose job excluded *deepseek* fails
+	// no_model_at_bar -> must NOT cancel queued deepseek sibling!
+	exJobRaw, _ := json.Marshal(AgentJob{CLI: GatewayCLI, Model: gatewayAuditModel, GatewayExclude: []string{"*deepseek*"}})
+	exJobRes, _ := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'failed', ?, 600, ?)`,
+		a.admin.User.ID, JobAudit, GatewayCLI, string(exJobRaw), now)
+	exJobID, _ := exJobRes.LastInsertId()
+	pExRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, weakest, error, target_family, job_id, request_key, purpose, owner_id, created_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', ?, 'no_model_at_bar', '', ?, ?, 'review', ?, ?)`,
+		a.p.ID, forgeID, reviewFloorBar, exJobID, fmt.Sprintf(reviewAuditKey, roundID)+":ex", a.admin.User.ID, now)
+	_ = pExRes
+	// Update p1 (review-round:<id>) to untargeted with exJobID to test real round key.
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET target_family = '', job_id = ? WHERE id = ?`, exJobID, p1ID); err != nil {
+		t.Fatal(err)
+	}
+	a.s.onReviewAudit(a.ctx, &Event{Kind: EvCodeAudit, Field: "settled", Data: map[string]any{"audit": p1ID}})
+	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, gwSib).Scan(&stGW)
+	if stGW != AuditQueued {
+		t.Fatalf("2493.4 violated: primary that excluded *deepseek* cancelled queued deepseek sibling (status=%q)", stGW)
+	}
+
+	// Case 2: untargeted :other primary (with no exclusion for deepseek) fails
+	// no_model_at_bar at floor -> cancels gateway-only sibling ONLY, preserving
+	// Cursor AND [gateway/audit, claude/sonnet] fallback siblings (Audit #2459.7, #2479.2).
 	p2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, weakest, error, target_family, request_key, purpose, owner_id, created_at)
 		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', ?, 'no_model_at_bar', '', ?, 'review', ?, ?)`,
 		a.p.ID, forgeID, reviewFloorBar, fmt.Sprintf(reviewOtherAuditKey, roundID), a.admin.User.ID, now)
@@ -1059,7 +1130,8 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 	}
 	now := a.clockNow().UnixMilli()
 
-	// 2459.11: 4 queued gateway jobs owned by another user must NOT count for a.admin.
+	// 2459.11 & 2493.24: 4 queued gateway jobs owned by another user must NOT count for a.admin,
+	// while a.admin's own queued job AND any running job DO count.
 	other := a.user("otherdev", false)
 	for i := range 4 {
 		if _, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'queued', '{}', 600, ?)`,
@@ -1070,6 +1142,22 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 	if got := a.s.gatewayInFlightCount(a.ctx, a.admin.User.ID); got != 0 {
 		t.Fatalf("2459.11 violated: another user's queued gateway jobs counted toward owner cap (got %d, want 0)", got)
 	}
+	ownQRes, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'queued', '{}', 600, ?)`,
+		a.admin.User.ID, JobAudit, GatewayCLI, now+10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownQID, _ := ownQRes.LastInsertId()
+	otherRRes, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'running', '{}', 600, ?)`,
+		other.User.ID, JobAudit, GatewayCLI, now+11)
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherRID, _ := otherRRes.LastInsertId()
+	if got := a.s.gatewayInFlightCount(a.ctx, a.admin.User.ID); got != 2 {
+		t.Fatalf("2493.24 violated: expected own queued (1) + other running (1) = 2, got %d", got)
+	}
+	_, _ = a.s.db.W.Exec(`DELETE FROM runner_jobs WHERE id IN (?, ?)`, ownQID, otherRID)
 
 	// 2459.9: round created 70m ago, primary started 5m ago -> patience is audit_at + 60m (55m left),
 	// so settleCouncilSiblings MUST wait for a running sibling instead of cancelling it immediately!
@@ -1108,8 +1196,13 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 		t.Fatalf("2459.9 violated: expected wait for mistral anchored to audit_at, got wait=%q err=%v", waitMsg, err)
 	}
 
-	// Now advance past patience (auditAt + 61m) while deepseek was never created (deferred) ->
-	// settle must record VerdictSkipped telemetry for deepseek (Audit #2459.11)!
+	// Simulate gateway concurrency cap full (4 running gateway jobs = default maxGW)
+	// when advancing past patience -> settle must record VerdictSkipped with exact
+	// concurrency-cap reason (Audit #2459.11, #2493.34)!
+	for i := range 4 {
+		_, _ = a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'running', '{}', 600, ?)`,
+			a.admin.User.ID, JobAudit, GatewayCLI, now+100+int64(i))
+	}
 	pastPatience := auditAt + (61 * time.Minute).Milliseconds()
 	if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, review, nil, primary, auditAt, pastPatience); err != nil || waitMsg != "" {
 		t.Fatalf("settle past patience = %q, %v", waitMsg, err)
@@ -1119,7 +1212,7 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 		pipeline.CategoryMultiModel, iss.ID).Scan(&skippedVerdict, &skippedSummary); err != nil {
 		t.Fatalf("2459.11 violated: expected skipped telemetry row for deferred deepseek, err=%v", err)
 	}
-	if skippedVerdict != pipeline.VerdictSkipped || !strings.Contains(skippedSummary, "deferred past patience") {
+	if skippedVerdict != pipeline.VerdictSkipped || !strings.Contains(skippedSummary, "deferred past patience by gateway concurrency cap") {
 		t.Fatalf("2459.11: unexpected skipped telemetry (%q, %q)", skippedVerdict, skippedSummary)
 	}
 
@@ -1134,9 +1227,12 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Late finish.', ?, 'review', ?, ?, ?)`,
 		a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, round2ID), a.admin.User.ID, lateAuditAt, lateFinish)
 	p2ID, _ := p2Res.LastInsertId()
-	s2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, request_key, purpose, owner_id, created_at)
-		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '', 'mistral', ?, 'review', ?, ?)`,
-		a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, round2ID, "mistral"), a.admin.User.ID, lateAuditAt)
+	j2Res, _ := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, ?, 'running', '{}', 600, ?)`,
+		a.admin.User.ID, JobAudit, GatewayCLI, lateAuditAt)
+	j2ID, _ := j2Res.LastInsertId()
+	s2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, job_id, request_key, purpose, owner_id, created_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '', 'mistral', ?, ?, 'review', ?, ?)`,
+		a.p.ID, forgeID, j2ID, fmt.Sprintf(familyAuditKey, round2ID, "mistral"), a.admin.User.ID, lateAuditAt)
 	s2ID, _ := s2Res.LastInsertId()
 
 	p2, _ := a.s.auditRow(a.ctx, p2ID)
@@ -1237,4 +1333,337 @@ func TestMultiModelCouncilMetadataStakesAndReadError(t *testing.T) {
 	if sa.findings != 0 {
 		t.Fatalf("2459.13 violated: stakesAuditOf credited promoted sibling finding to primary model (findings=%d, want 0)", sa.findings)
 	}
+}
+
+// TestMultiModelCouncilAudit2493Regressions proves Audits #2493.2, #2493.3,
+// #2493.6, #2493.8, #2493.10, #2493.11, #2493.12, #2493.14, #2493.15, #2493.21,
+// #2493.23, #2493.25, #2493.34, #2493.37, #2493.39, and #2493.40.
+func TestMultiModelCouncilAudit2493Regressions(t *testing.T) {
+	// 2493.37, 2493.39, 2493.40: cross-package invariants & glob retention.
+	t.Run("invariants_families_cap_and_globs", func(t *testing.T) {
+		var gwNames []string
+		for _, f := range gatewayFamilies {
+			gwNames = append(gwNames, f.name)
+		}
+		slices.Sort(gwNames)
+		if !slices.Equal(gwNames, pipeline.AllKnownModelFamilies()) {
+			t.Fatalf("2493.37: gatewayFamilies %v != pipeline.AllKnownModelFamilies() %v", gwNames, pipeline.AllKnownModelFamilies())
+		}
+		if pipeline.MaxMultiModelConcurrentGateway != GatewayTasksInFlight {
+			t.Fatalf("2493.39: pipeline.MaxMultiModelConcurrentGateway=%d != GatewayTasksInFlight=%d", pipeline.MaxMultiModelConcurrentGateway, GatewayTasksInFlight)
+		}
+		for _, fam := range gwNames {
+			ex := gatewayExcludeExceptFamily(fam)
+			if len(ex) > 32 {
+				t.Fatalf("2493.40: gatewayExcludeExceptFamily(%q) exceeded 32 globs (%d)", fam, len(ex))
+			}
+			for _, extra := range gatewayExtraNonCouncilGlobs {
+				if !slices.Contains(ex, extra) {
+					t.Fatalf("2493.40: gatewayExcludeExceptFamily(%q) truncated extra glob %q", fam, extra)
+				}
+			}
+		}
+	})
+
+	// 2493.2 & 2493.8: superseded primary and unsettled skipped-round siblings are
+	// handed over to the PR by handOverRoundAudits instead of orphaned.
+	t.Run("handover_superseded_primary_and_unsettled_siblings", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Handover primary & siblings", Agent: "claude"})
+		a.linkPR(iss.ID, 71, "sha71")
+		var prID, forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT id, forge_id FROM pull_requests WHERE number = 71`).Scan(&prID, &forgeID)
+
+		// Case A (2493.2): round promoted sibling (w.audit_id = sibID), primary still running.
+		r1Res, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'running', ?, ?)`, iss.ID, now, now)
+		r1ID, _ := r1Res.LastInsertId()
+		p1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, model, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, 'running', '', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, prID, fmt.Sprintf(reviewAuditKey, r1ID), a.admin.User.ID, now)
+		p1ID, _ := p1Res.LastInsertId()
+		s1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, model, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, 'done', 'gateway/google/gemini-3-pro', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, prID, fmt.Sprintf(familyAuditKey, r1ID, "gemini"), a.admin.User.ID, now, now+500)
+		s1ID, _ := s1Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ?, council_settled_at = ? WHERE id = ?`, s1ID, now+600, r1ID)
+
+		// Case B (2493.8): skipped round with unsettled finished sibling.
+		iss2 := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Skipped round unsettled sibling", Agent: "claude"})
+		a.linkPR(iss2.ID, 72, "sha72")
+		var pr2ID int64
+		_ = a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 72`).Scan(&pr2ID)
+		r2Res, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'skipped', ?, ?)`, iss2.ID, now, now)
+		r2ID, _ := r2Res.LastInsertId()
+		s2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, model, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, 'done', 'gateway/deepseek/deepseek-r2', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, pr2ID, fmt.Sprintf(familyAuditKey, r2ID, "deepseek"), a.admin.User.ID, now, now+500)
+		s2ID, _ := s2Res.LastInsertId()
+
+		a.s.handOverRoundAudits(a.ctx)
+		var p1Purpose, s2Purpose string
+		_ = a.s.db.R.QueryRow(`SELECT purpose FROM code_audits WHERE id = ?`, p1ID).Scan(&p1Purpose)
+		_ = a.s.db.R.QueryRow(`SELECT purpose FROM code_audits WHERE id = ?`, s2ID).Scan(&s2Purpose)
+		if p1Purpose != "" {
+			t.Fatalf("2493.2 violated: superseded running primary was not handed over to PR (purpose=%q)", p1Purpose)
+		}
+		if s2Purpose != "" {
+			t.Fatalf("2493.8 violated: unsettled finished sibling on skipped round was not handed over to PR (purpose=%q)", s2Purpose)
+		}
+	})
+
+	// 2493.3: agent can mark a carried canonical finding rejected even after :check exists.
+	t.Run("carried_canonical_mark_not_blocked_by_sibling_lock", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Carried canonical mark", Agent: "claude"})
+		a.linkPR(iss.ID, 73, "sha73")
+		var prID, forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT id, forge_id FROM pull_requests WHERE number = 73`).Scan(&prID, &forgeID)
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'done', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+
+		// Canonical audit has been carried onto the PR (purpose='', pr_id set).
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, model, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, 'done', 'gateway/google/gemini-3-pro', ?, '', ?, ?, ?)`,
+			a.p.ID, forgeID, prID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+500)
+		pID, _ := pRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, pID, roundID)
+		// Sibling remains purpose='review' with pr_id NULL (weaker model so opus agent can reject).
+		sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'claude/haiku', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now, now+500)
+		sID, _ := sRes.LastInsertId()
+		// :check audit exists for the round.
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', 'claude/sonnet', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(checkAuditKey, roundID), a.admin.User.ID, now)
+
+		pfRes, _ := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, origin_audit_id)
+			VALUES (?, 1, 'Race on cache', 'internal/cache.go', 20, 'high', 'Concurrent map write.', 'open', ?)`, pID, sID)
+		pfID, _ := pfRes.LastInsertId()
+		sfRes, _ := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 1, 'Race on cache', 'internal/cache.go', 20, 'high', 'Concurrent map write.', 'open')`, sID)
+		sfID, _ := sfRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_finding_links(canonical_finding_id, sibling_finding_id, canonical_audit_id, sibling_audit_id, family, created_at)
+			VALUES (?, ?, ?, ?, 'deepseek', ?)`, pfID, sfID, pID, sID, now)
+
+		rjRes, err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, 'agent', 'claude', 'running', '{"model":"claude-opus-5-5"}', 600, ?)`,
+			a.admin.User.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rjID, _ := rjRes.LastInsertId()
+		agent := &Actor{User: a.admin.User, Agent: "claude/opus", RunnerJob: rjID}
+		if _, err := a.s.MarkAuditFindings(a.ctx, agent, MarkFindings{
+			IDs:      []string{fmt.Sprintf("%d.1", pID)},
+			State:    "rejected",
+			Note:     "Protected by outer mutex",
+			Evidence: "internal/cache.go:18 acquires mu.Lock() before map write",
+		}); err != nil {
+			t.Fatalf("2493.3 violated: agent mark on carried canonical finding blocked by sibling check lock: %v", err)
+		}
+		var sfState string
+		_ = a.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE id = ?`, sfID).Scan(&sfState)
+		if sfState != "rejected" {
+			t.Fatalf("2493.3: expected linked sibling updated to rejected, got %q", sfState)
+		}
+	})
+
+	// 2493.6: zero-finding sibling (including :floor retry) MUST NOT replace own review.
+	t.Run("zero_finding_sibling_never_replaces_own_review", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Empty floor sibling", Agent: "claude"})
+		a.linkPR(iss.ID, 74, "sha74")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 74`).Scan(&forgeID)
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, audit_note, created_at, updated_at) VALUES (?, 'review', 'pending', 'primary failed', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', 'claude/sonnet', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(reviewerAuditKey, roundID), a.admin.User.ID, now)
+		// Floor sibling finished with 0 findings.
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, weakest, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/deepseek/deepseek-v4.1-flash', ?, 'Looks fine.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, reviewFloorBar, fmt.Sprintf(familyFloorAuditKey, roundID, "deepseek"), a.admin.User.ID, now, now+500)
+
+		plan, err := a.s.planReview(a.ctx, &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}, &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}, now+1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if plan.done || plan.prompt == "" {
+			t.Fatalf("2493.6 violated: zero-finding floor sibling cleared the round (done=%v, prompt=%q) instead of falling back to own review", plan.done, plan.prompt)
+		}
+	})
+
+	// 2493.10, 2493.12, 2493.14, 2493.15, 2493.21, 2493.23, 2493.25, 2493.34.
+	t.Run("cooldown_fallback_telemetry_ended_other_view_and_origin_model", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2493 regressions", Agent: "claude"})
+		a.grokPR(iss.ID, 75, "sha75")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 75`).Scan(&forgeID)
+
+		// 2493.10: cooled-down gemini is skipped by councilPrimarySettings -> pins mistral.
+		on := true
+		off := false
+		fams := []string{"gemini", "mistral", "claude"}
+		stakes := []string{"high"}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				Enabled: &on, Families: &fams, TriggerStakes: &stakes, ReportOpenLLMs: &off,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'sha75', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
+			roundID, iss.ID, a.p.ID)
+		a.s.gatewayRefused.Store(gatewayRefusalKey(gatewayAuditModel, "gemini"), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: "gemini down"})
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		tf, noFB := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
+		if tf != "mistral" || !noFB {
+			t.Fatalf("2493.10: expected cooled-down gemini skipped and mistral pinned with noFB=true, got (%q, %v)", tf, noFB)
+		}
+
+		// 2493.21: reviewOtherAuditKey honors report_openllms=false.
+		otherID, err := a.s.auditForRound(a.ctx, st, rev, nil, reviewOtherAuditKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var otherNoFB int
+		_ = a.s.db.R.QueryRow(`SELECT no_openllms_feedback FROM code_audits WHERE id = ?`, otherID).Scan(&otherNoFB)
+		if otherNoFB != 1 {
+			t.Fatalf("2493.21 violated: reviewOtherAuditKey ignored report_openllms=false (no_openllms_feedback=%d)", otherNoFB)
+		}
+
+		// 2493.15: roundAuditEnded returns 0 when primary is unfinished even if a sibling finished.
+		_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ? WHERE id = ?`, otherID, roundID)
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/mistral/mistral-large', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "mistral"), a.admin.User.ID, now, now+500)
+		if ended := a.s.roundAuditEnded(a.ctx, roundID); ended != 0 {
+			t.Fatalf("2493.15 violated: roundAuditEnded returned %d while primary was unfinished, want 0", ended)
+		}
+
+		// 2493.12: claude sibling falls back to local claude/sonnet when gateway is cooled down for claude.
+		onFB := true
+		fams2 := []string{"mistral", "claude"}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				Enabled: &on, Families: &fams2, TriggerStakes: &stakes, ReportOpenLLMs: &onFB,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		a.s.gatewayRefused.Store(gatewayRefusalKey(gatewayAuditModel, "claude"), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: "claude gw down"})
+		a.s.ensureCouncilSiblings(a.ctx, st, rev, nil, otherID, now)
+		var claudeModels string
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(models, '') FROM code_audits WHERE request_key = ?`, fmt.Sprintf(familyAuditKey, roundID, "claude")).Scan(&claudeModels); err != nil {
+			t.Fatalf("2493.12 violated: claude sibling skipped on gateway cooldown instead of falling back to claude/sonnet: %v", err)
+		}
+		if !strings.Contains(claudeModels, `"cli":"claude"`) {
+			t.Fatalf("2493.12: expected local claude/sonnet fallback chain, got %s", claudeModels)
+		}
+
+		// 2493.14 & 2493.34: settlement records accurate VerdictSkipped reason for refused family (gemini).
+		fams3 := []string{"gemini", "mistral"}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				Enabled: &on, Families: &fams3, TriggerStakes: &stakes,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, _ = a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'gateway/mistral/mistral-large', target_family = 'mistral', finished_at = ? WHERE id = ?`, now+600, otherID)
+		_, _ = a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', finished_at = ? WHERE request_key = ?`, now+600, fmt.Sprintf(familyAuditKey, roundID, "claude"))
+		prim, _ := a.s.auditRow(a.ctx, otherID)
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, prim, now, now+700); err != nil || waitMsg != "" {
+			t.Fatalf("settle for refused telemetry = %q, %v", waitMsg, err)
+		}
+		var gemVerdict, gemSummary string
+		if err := a.s.db.R.QueryRow(`SELECT verdict, summary FROM quality_check_runs WHERE category = ? AND issue_id = ? AND check_name = 'council_gemini'`,
+			pipeline.CategoryMultiModel, iss.ID).Scan(&gemVerdict, &gemSummary); err != nil {
+			t.Fatalf("2493.14 violated: refused gemini family recorded no telemetry: %v", err)
+		}
+		if gemVerdict != pipeline.VerdictSkipped || strings.Contains(gemSummary, "concurrency cap") {
+			t.Fatalf("2493.14/2493.34 violated: expected VerdictSkipped with refusal reason (not concurrency cap), got (%q, %q)", gemVerdict, gemSummary)
+		}
+
+		// 2493.23: gatewayView marks targeted-family mismatch as failed/excluded_model.
+		mismatchJob := &gatewayJob{in: AgentJob{CLI: GatewayCLI, Model: gatewayAuditModel, GatewayTargetFamily: "mistral"}}
+		v := a.s.gatewayView(a.ctx, mismatchJob, &gatewayTask{ID: "t_mismatch", Status: GatewayTaskSucceeded, ServedBy: "qwen/qwen3-coder"})
+		if v.Status != GatewayTaskFailed || v.ErrorKind != "excluded_model" {
+			t.Fatalf("2493.23 violated: expected excluded_model failure for qwen answering mistral target, got %+v", v)
+		}
+
+		// 2493.25: findingFinder resolves origin_audit_id's model (claude/opus) for
+		// promoted sibling findings rather than primary's model (mistral).
+		sibRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'claude/opus', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now)
+		dsAuditID, _ := sibRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, origin_audit_id)
+			VALUES (?, 1, 'Promoted finding', 'internal/z.go', 7, 'high', 'Bug.', 'open', ?)`, otherID, dsAuditID)
+		gotFinder, ferr := findingFinder(a.ctx, a.s.db.R, otherID, 1)
+		if ferr != nil {
+			t.Fatal(ferr)
+		}
+		if gotFinder.Name != "claude/opus" {
+			t.Fatalf("2493.25 violated: findingFinder returned %+v instead of origin sibling model claude/opus", gotFinder)
+		}
+	})
+
+	// 2493.11: a queued sibling with a queue fault (past auditRunnerWait with no
+	// runner taking it) is cancelled in settleCouncilSiblings instead of stalling
+	// a finished review until patience.
+	t.Run("stalled_queued_sibling_cancelled_before_patience", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Stalled queued sibling", Agent: "claude"})
+		a.linkPR(iss.ID, 76, "sha76")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 76`).Scan(&forgeID)
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Clean.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+(25*time.Minute).Milliseconds())
+		pID, _ := pRes.LastInsertId()
+
+		// Queued grok sibling created 25m ago (> auditRunnerWait = 20m) with a queued job nobody took.
+		jRes, _ := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, cli, state, input, timeout, created_at) VALUES (?, ?, 'cursor', 'queued', '{}', 600, ?)`,
+			a.admin.User.ID, JobAudit, now)
+		jID, _ := jRes.LastInsertId()
+		sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, models, target_family, job_id, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '[{"cli":"cursor","model":"grok-4.7-high"}]', 'grok', ?, ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, jID, fmt.Sprintf(familyAuditKey, roundID, "grok"), a.admin.User.ID, now)
+		sID, _ := sRes.LastInsertId()
+
+		prim, _ := a.s.auditRow(a.ctx, pID)
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		// At now+25m (still well before 60m patience, but past 20m auditRunnerWait):
+		// settleCouncilSiblings must cancel the stalled queued sibling and settle immediately!
+		waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, prim, now, now+(25*time.Minute).Milliseconds())
+		if err != nil || waitMsg != "" {
+			t.Fatalf("2493.11 violated: stalled queued sibling blocked settlement before patience: wait=%q err=%v", waitMsg, err)
+		}
+		var sStatus string
+		_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, sID).Scan(&sStatus)
+		if sStatus != AuditCancelled {
+			t.Fatalf("2493.11: expected stalled queued sibling cancelled, got status=%q", sStatus)
+		}
+	})
 }

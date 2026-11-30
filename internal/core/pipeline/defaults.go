@@ -28,8 +28,12 @@ const (
 	DefaultAggregatorMaxFindings = 25
 
 	// DefaultMultiModelMaxConcurrentGateway caps concurrent council gateway tasks
-	// so single-model rounds keep reserve slots under GatewayTasksInFlight (6).
+	// by default so single-model rounds keep reserve slots under
+	// MaxMultiModelConcurrentGateway (matching core.GatewayTasksInFlight = 6).
 	DefaultMultiModelMaxConcurrentGateway = 4
+	// MaxMultiModelConcurrentGateway is the maximum configurable concurrent
+	// gateway limit for council rounds (pinned to core.GatewayTasksInFlight in tests).
+	MaxMultiModelConcurrentGateway = 6
 )
 
 // DefaultCouncilFamilies is the default ordered set of model families for
@@ -46,6 +50,18 @@ var knownModelFamilies = map[string]bool{
 	"muse":     true,
 }
 
+// knownAuditCLIs lists the CLI prefixes accepted by parseAuditModel so
+// family_targets validation rejects unknown CLIs at save time (Audit #2493.22).
+var knownAuditCLIs = map[string]bool{
+	"gateway":     true,
+	"openllms":    true,
+	"claude":      true,
+	"codex":       true,
+	"opencode":    true,
+	"cursor":      true,
+	"antigravity": true,
+}
+
 var knownTriggerStakes = map[string]bool{
 	"high":     true,
 	"elevated": true,
@@ -57,6 +73,17 @@ var knownTriggerStakes = map[string]bool{
 // KnownModelFamilies returns the default council model families.
 func KnownModelFamilies() []string {
 	return slices.Clone(DefaultCouncilFamilies)
+}
+
+// AllKnownModelFamilies returns all recognized model family names (pinned in
+// tests against core.gatewayFamilies to prevent drift, Audit #2493.37).
+func AllKnownModelFamilies() []string {
+	out := make([]string, 0, len(knownModelFamilies))
+	for k := range knownModelFamilies {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
 }
 
 // ShouldRunMultiModel reports whether a review round at stakesTier and 1-based
@@ -340,6 +367,9 @@ func ValidateOverride(ov ConfigOverride) error {
 					if !ok || cli == "" || mod == "" || !modelSlugRE.MatchString(cli) || !modelSlugRE.MatchString(mod) {
 						return kernel.Invalid("invalid target %q for family %q: expected cli/model", t, rawFam)
 					}
+					if !knownAuditCLIs[strings.ToLower(cli)] {
+						return kernel.Invalid("unknown CLI %q in target %q for family %q: must be gateway, openllms, claude, codex, opencode, cursor, or antigravity", cli, t, rawFam)
+					}
 				}
 			}
 		}
@@ -354,8 +384,8 @@ func ValidateOverride(ov ConfigOverride) error {
 				}
 			}
 		}
-		if ov.MultiModel.MaxConcurrentGateway != nil && (*ov.MultiModel.MaxConcurrentGateway < 1 || *ov.MultiModel.MaxConcurrentGateway > 6) {
-			return kernel.Invalid("multi_model.max_concurrent_gateway must be between 1 and 6")
+		if ov.MultiModel.MaxConcurrentGateway != nil && (*ov.MultiModel.MaxConcurrentGateway < 1 || *ov.MultiModel.MaxConcurrentGateway > MaxMultiModelConcurrentGateway) {
+			return kernel.Invalid("multi_model.max_concurrent_gateway must be between 1 and %d", MaxMultiModelConcurrentGateway)
 		}
 	}
 	return nil

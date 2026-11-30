@@ -24,6 +24,14 @@ const (
 	familyRoundSQL = `CAST(substr(a.request_key, 14, instr(substr(a.request_key, 14), ':') - 1) AS INTEGER)`
 )
 
+// grokGatewayUnsupported is the single source of truth for the OPEN-153
+// constraint: OpenLLMs serves Grok as text-only until OPEN-153, so neither
+// councilPrimarySettings nor councilChainForFamily routes grok to gateway/audit
+// by default (Audit #2459.10, #2493.38; tracked for removal in WP-2114).
+func grokGatewayUnsupported(fam string) bool {
+	return fam == "grok"
+}
+
 // roundFamilyPrefix returns the SQL LIKE pattern matching every council sibling
 // audit of roundID.
 func roundFamilyPrefix(roundID int64) string {
@@ -142,16 +150,45 @@ func (s *Service) roundIndexInRun(ctx context.Context, review *roundRow) int {
 }
 
 // councilConfigFor resolves the effective MultiModel and Aggregator settings
-// for (userID, projectID, repo).
+// for (userID, projectID, repo), logging any lookup failure (Audit #2493.13).
 func (s *Service) councilConfigFor(ctx context.Context, userID, projectID int64, repo string) (pipeline.MultiModelConfig, pipeline.AggregatorConfig, bool) {
 	if s.pipelines == nil || projectID <= 0 {
 		return pipeline.MultiModelConfig{}, pipeline.AggregatorConfig{}, false
 	}
 	resolved, err := s.pipelines.Resolve(ctx, userID, projectID, repo)
-	if err != nil || resolved == nil {
+	if err != nil {
+		s.log.WarnContext(ctx, "multi-model council: resolve pipeline config", "user", userID, "project", projectID, "repo", repo, "err", err)
+		return pipeline.MultiModelConfig{}, pipeline.AggregatorConfig{}, false
+	}
+	if resolved == nil {
 		return pipeline.MultiModelConfig{}, pipeline.AggregatorConfig{}, false
 	}
 	return resolved.Effective.MultiModel, resolved.Effective.Aggregator, true
+}
+
+// chainHasOnlineRunner reports whether at least one slot in chain can be taken
+// by an online runner of ownerID (or uses the gateway). Prevents queueing
+// non-gateway siblings for offline runners that would stall settlement until
+// patience (Audit #2493.11).
+func (s *Service) chainHasOnlineRunner(ctx context.Context, ownerID int64, chain []AgentModel) bool {
+	for _, m := range chain {
+		if m.CLI == GatewayCLI {
+			return true
+		}
+		raw, _ := json.Marshal(AgentJob{
+			CLI:        m.CLI,
+			Model:      m.Model,
+			Prompt:     "probe",
+			Repo:       "https://example.invalid/probe.git",
+			Base:       "main",
+			ReadOnly:   true,
+			Permission: AgentRead,
+		})
+		if s.hasOnlineRunner(ctx, ownerID, JobAudit, raw) {
+			return true
+		}
+	}
+	return false
 }
 
 // primaryChainLandsOnGateway reports whether the first runnable slot of chain
@@ -185,7 +222,7 @@ func (s *Service) primaryChainLandsOnGateway(ctx context.Context, ownerID int64,
 // councilPrimarySettings returns the targetFamily (when the primary audit will
 // run on gateway/audit so it claims a deterministic gateway-capable family
 // without duplicating siblings) and noFeedback flag for the primary audit of a
-// council round (WP-2067, Audit #2459.8 & #2459.10).
+// council round (WP-2067, Audit #2459.8, #2459.10, #2493.10).
 func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, review *roundRow, repo, authorModel string, chain []AgentModel) (targetFamily string, noFeedback bool) {
 	if st == nil || review == nil {
 		return "", false
@@ -196,6 +233,7 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 	}
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
+		s.log.WarnContext(ctx, "multi-model council: read round risk for primary", "round", review.id, "err", err)
 		return "", false
 	}
 	if !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
@@ -215,9 +253,11 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 				if cli != GatewayCLI {
 					continue
 				}
-			} else if f == "grok" {
-				// OpenLLMs serves Grok as text-only until OPEN-153, so never
-				// pin a gateway/audit primary to grok unless explicitly configured (Audit #2459.10).
+			} else if grokGatewayUnsupported(f) {
+				continue
+			}
+			// Skip families currently cooled down on the gateway (Audit #2493.10).
+			if s.gatewayAuditWhyFor(ctx, gatewayAuditModel, f) != "" {
 				continue
 			}
 			return f, noFeedback
@@ -260,6 +300,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
+		s.log.WarnContext(ctx, "multi-model council: read round risk", "round", review.id, "err", err)
 		return nil
 	}
 	roundIdx := s.roundIndexInRun(ctx, review)
@@ -297,6 +338,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	_, lim, err := s.autopilotFor(ctx, s.db.R, st.userID, st.projectID)
 	if err != nil {
+		s.log.WarnContext(ctx, "multi-model council: read autopilot config", "round", review.id, "err", err)
 		return nil
 	}
 	roundCtx := s.roundContext(ctx, review)
@@ -365,14 +407,25 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 		}
 		if usesGW {
 			if why := s.gatewayAuditWhyFor(ctx, chain[0].Model, fam); why != "" {
-				s.log.Info("multi-model council: skipping refused gateway family", "round", review.id, "family", fam, "why", why)
-				continue
-			}
-			if gwInFlight >= maxGW {
+				// If a gateway-first chain (e.g. claude: [gateway/audit, claude/sonnet])
+				// has a non-gateway fallback, fall back to it instead of dropping the
+				// family during a gateway cooldown (Audit #2493.12).
+				if len(chain) > 1 && chain[1].CLI != GatewayCLI {
+					chain = chain[1:]
+					usesGW = false
+				} else {
+					s.log.Info("multi-model council: skipping refused gateway family", "round", review.id, "family", fam, "why", why)
+					continue
+				}
+			} else if gwInFlight >= maxGW {
 				deferred = append(deferred, fam)
 				s.log.Info("multi-model council: deferring gateway family due to concurrency cap", "round", review.id, "family", fam, "in_flight", gwInFlight, "max", maxGW)
 				continue
 			}
+		}
+		if !usesGW && !s.chainHasOnlineRunner(ctx, st.userID, chain) {
+			s.log.Info("multi-model council: skipping sibling family with no online runner", "round", review.id, "family", fam)
+			continue
 		}
 
 		bar := ""
@@ -391,11 +444,17 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	return deferred
 }
 
-// deferredCouncilFamiliesAtPatience returns configured gateway-routed families
-// that still have no audit row at settlement time past patience because of the
-// gateway concurrency cap, so settlement records VerdictSkipped telemetry
-// instead of dropping them silently (Audit #2459.11).
-func (s *Service) deferredCouncilFamiliesAtPatience(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primary *CodeAudit) []string {
+type missingCouncilFamily struct {
+	family string
+	reason string
+}
+
+// missingCouncilFamilies identifies configured non-author, non-primary families
+// that have no audit row at settlement time and returns an accurate skip reason
+// for each so quality_check_runs records why the family did not run instead of
+// dropping it silently or mislabeling failures as concurrency-cap deferrals
+// (Audit #2459.11, #2493.12, #2493.14, #2493.34).
+func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primary *CodeAudit, pastPatience bool) []missingCouncilFamily {
 	if s.pipelines == nil || st == nil || review == nil || primary == nil {
 		return nil
 	}
@@ -418,7 +477,16 @@ func (s *Service) deferredCouncilFamiliesAtPatience(ctx context.Context, st *ste
 	authorFamily := modelFamilyOf(authorModel)
 	primaryFamily := cmp(primary.targetFamily, modelFamilyOf(primary.Model))
 
-	var skipped []string
+	maxGW := mm.MaxConcurrentGateway
+	if maxGW <= 0 {
+		maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
+	}
+	if maxGW > GatewayTasksInFlight {
+		maxGW = GatewayTasksInFlight
+	}
+	gwInFlight := s.gatewayInFlightCount(ctx, st.userID)
+
+	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
 		fam := strings.ToLower(strings.TrimSpace(rawFam))
 		if fam == "" || fam == primaryFamily || (authorFamily != "" && fam == authorFamily) {
@@ -430,15 +498,26 @@ func (s *Service) deferredCouncilFamiliesAtPatience(ctx context.Context, st *ste
 			continue
 		}
 		chain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
-		if len(chain) == 0 || !usesGW {
-			continue
+		var reason string
+		switch {
+		case len(chain) == 0:
+			reason = fmt.Sprintf("%s council audit skipped: no runnable model target", fam)
+		case usesGW:
+			if why := s.gatewayAuditWhyFor(ctx, chain[0].Model, fam); why != "" {
+				reason = fmt.Sprintf("%s council audit skipped: %s", fam, excerpt(why, 180))
+			} else if pastPatience && gwInFlight >= maxGW {
+				reason = fmt.Sprintf("%s council audit deferred past patience by gateway concurrency cap", fam)
+			} else {
+				reason = fmt.Sprintf("%s council audit skipped: launch unavailable", fam)
+			}
+		case !s.chainHasOnlineRunner(ctx, st.userID, chain):
+			reason = fmt.Sprintf("%s council audit skipped: no online runner", fam)
+		default:
+			reason = fmt.Sprintf("%s council audit skipped: launch unavailable", fam)
 		}
-		if s.gatewayAuditWhyFor(ctx, chain[0].Model, fam) != "" {
-			continue
-		}
-		skipped = append(skipped, fam)
+		out = append(out, missingCouncilFamily{family: fam, reason: reason})
 	}
-	return skipped
+	return out
 }
 
 func (s *Service) buildCouncilInput(st *stepRow, b *beforePR, pr *PullRequest, key, fam string, chain []AgentModel, authorModel, weakest, reviewText, roundCtx string, noFeedback bool, commentOff *bool) AuditInput {
@@ -468,7 +547,7 @@ func (s *Service) buildCouncilInput(st *stepRow, b *beforePR, pr *PullRequest, k
 
 // councilChainForFamily resolves the execution model chain for a council
 // family: explicit FamilyTargets override wins; otherwise:
-//   - grok uses Cursor only (OpenLLMs serves Grok as text-only until OPEN-153);
+//   - grok uses Cursor only (grokGatewayUnsupported until OPEN-153);
 //   - claude routes through gateway/audit first when gateway is configured and
 //     reportOpenLLMs is enabled so OpenLLMs ranks Claude via /feedback (with
 //     local claude/sonnet as fallback), or local claude/sonnet first otherwise
@@ -494,12 +573,10 @@ func (s *Service) councilChainForFamily(ctx context.Context, fam, explicitTarget
 	}
 
 	gwAudit := AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}
-	switch fam {
-	case "grok":
-		// OpenLLMs serves Grok as text-only until OPEN-153, so do not fall back
-		// to gateway/audit for a grok-targeted sibling (Audit #2459.10).
+	switch {
+	case grokGatewayUnsupported(fam):
 		return slices.Clone(cursorAuditChain), false
-	case "claude":
+	case fam == "claude":
 		if hasGW && reportOpenLLMs {
 			return []AgentModel{gwAudit, claudeSonnetAuditModel}, true
 		}
@@ -516,10 +593,14 @@ func (s *Service) councilChainForFamily(ctx context.Context, fam, explicitTarget
 	}
 }
 
-// promoteFinishedCouncilSibling rescues finished (or still-running within
-// patience) council sibling audits whenever a round's primary audit and
-// fallback Claude reviewer both failed, were outwaited without a reviewer, or
-// read nothing, so council findings are never silently discarded (Audit #2459.1).
+// promoteFinishedCouncilSibling rescues finished council sibling audits that
+// raised findings (or still-running siblings within patience) whenever a round's
+// primary audit and fallback Claude reviewer both failed, were outwaited without
+// a reviewer, or read nothing, so real council findings are never silently
+// discarded (Audit #2459.1). It intentionally NEVER promotes a zero-finding
+// sibling (such as a floor-bar retry with no findings) to clear a round,
+// preserving the session's own review and confirmed Haiku panel leads
+// (Audit #2493.6).
 func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, roundAuditAt, now int64) (promoted *CodeAudit, waitMsg string, err error) {
 	if review == nil {
 		return nil, "", nil
@@ -535,14 +616,16 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 	for rows.Next() {
 		var id int64
 		var key, status string
-		if rows.Scan(&id, &key, &status) == nil {
-			switch status {
-			case AuditDone:
-				doneIDs = append(doneIDs, id)
-			case AuditQueued, AuditRunning:
-				if fam := roundFamilyOfKey(key); fam != "" && !slices.Contains(waitingNames, fam) {
-					waitingNames = append(waitingNames, fam)
-				}
+		if serr := rows.Scan(&id, &key, &status); serr != nil {
+			_ = rows.Close()
+			return nil, "", serr
+		}
+		switch status {
+		case AuditDone:
+			doneIDs = append(doneIDs, id)
+		case AuditQueued, AuditRunning:
+			if fam := roundFamilyOfKey(key); fam != "" && !slices.Contains(waitingNames, fam) {
+				waitingNames = append(waitingNames, fam)
 			}
 		}
 	}
@@ -572,12 +655,12 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 		if lerr := s.loadFindings(ctx, sa); lerr != nil {
 			return nil, "", lerr
 		}
-		if sa.readNothing() && len(sa.Findings) == 0 {
+		// Never promote a zero-finding sibling to silence a failed round (Audit #2493.6).
+		if len(sa.Findings) == 0 {
 			continue
 		}
-		if chosen == nil || (len(chosen.Findings) == 0 && len(sa.Findings) > 0) {
-			chosen = sa
-		}
+		chosen = sa
+		break
 	}
 	if chosen == nil {
 		if len(waitingNames) > 0 && now < councilPatience(review.createdAt, roundAuditAt) {
@@ -586,8 +669,10 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 		return nil, "", nil
 	}
 
-	// Promote the finished sibling to be the round's canonical audit and clear
-	// audit_note so ship/mark/reopen flows all track it cleanly.
+	// Promote the finished sibling with findings to be the round's canonical
+	// audit and clear audit_note so ship/mark/reopen flows track it cleanly.
+	// Any still-running primary audit is picked up by handOverRoundAudits /
+	// cancelOrphanReviewAudits via its review-round:<id> request_key (Audit #2493.2).
 	if _, err := s.writeRows(ctx, `UPDATE work_log SET audit_id = ?, audit_note = '', updated_at = ? WHERE id = ?`, chosen.ID, now, review.id); err != nil {
 		return nil, "", err
 	}
@@ -607,11 +692,11 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 // patience), it atomically marks work_log.council_settled_at, deduplicates
 // findings across distinct audits (never linking within one audit: C4),
 // upgrades primary severity when a sibling raised a worse severity (H11),
-// preserves all primary and critical/high findings, marks refuted sibling
-// findings rejected so OpenLLMs receives false-positive feedback (Audit #2459.6),
-// records cross-audit code_audit_finding_links for bidirectional verdict &
-// OpenLLMs /feedback propagation, and records per-family quality_check_runs
-// telemetry once (H12).
+// preserves all primary and critical/high findings (including verifier-refuted
+// sibling findings so the session decides them symmetrically with primary:
+// Audit #2493.1), records cross-audit code_audit_finding_links for bidirectional
+// verdict & OpenLLMs /feedback propagation, and records per-family
+// quality_check_runs telemetry once (H12).
 func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primary *CodeAudit, roundAuditAt, now int64) (waitMsg string, err error) {
 	if review == nil || primary == nil {
 		return "", nil
@@ -645,32 +730,47 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		model  string
 	}
 	var sibs []sibInfo
-	var runningIDs []int64
-	var waitingNames []string
 	for rows.Next() {
 		var si sibInfo
 		var key string
-		if rows.Scan(&si.id, &key, &si.status, &si.model) == nil {
-			si.family = roundFamilyOfKey(key)
-			sibs = append(sibs, si)
-			if si.id != primary.ID && (si.status == AuditQueued || si.status == AuditRunning) {
-				runningIDs = append(runningIDs, si.id)
-				if !slices.Contains(waitingNames, si.family) {
-					waitingNames = append(waitingNames, si.family)
-				}
-			}
+		if serr := rows.Scan(&si.id, &key, &si.status, &si.model); serr != nil {
+			_ = rows.Close()
+			return "", serr
 		}
+		si.family = roundFamilyOfKey(key)
+		sibs = append(sibs, si)
 	}
 	_ = rows.Close()
 	if err := rows.Err(); err != nil {
 		return "", err
 	}
-	var deferredPastPatience []string
-	if now >= patience {
-		deferredPastPatience = s.deferredCouncilFamiliesAtPatience(ctx, st, review, b, primary)
-	}
-	if len(sibs) == 0 && len(deferred) == 0 && len(deferredPastPatience) == 0 {
-		return "", nil
+
+	var runningIDs []int64
+	var waitingNames []string
+	for i := range sibs {
+		si := &sibs[i]
+		if si.id == primary.ID || (si.status != AuditQueued && si.status != AuditRunning) {
+			continue
+		}
+		// Detect stalled/unrunnable queued siblings (e.g. offline runner past
+		// auditRunnerWait) so they don't block a finished review until patience
+		// (Audit #2493.11).
+		if sa, aerr := s.auditRow(ctx, si.id); aerr == nil && sa != nil {
+			if job, jerr := s.auditJobInfo(ctx, sa); jerr == nil && (sa.Status != AuditRunning || sa.JobState != "running") {
+				if why := s.auditQueueFault(ctx, sa, job, sa.CreatedAt.UnixMilli(), now, si.family); why != "" {
+					s.log.Info("multi-model council: cancelling stalled queued sibling", "round", review.id, "audit", si.id, "family", si.family, "why", why)
+					if _, cerr := s.CancelAudit(ctx, SystemActor(), si.id); cerr != nil {
+						s.log.Info("multi-model council: cancel stalled sibling", "round", review.id, "audit", si.id, "err", cerr)
+					}
+					si.status = AuditCancelled
+					continue
+				}
+			}
+		}
+		runningIDs = append(runningIDs, si.id)
+		if !slices.Contains(waitingNames, si.family) {
+			waitingNames = append(waitingNames, si.family)
+		}
 	}
 
 	for _, d := range deferred {
@@ -680,6 +780,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	if len(waitingNames) > 0 && now < patience {
 		return fmt.Sprintf("waiting for multi-model council families (%s) on %s before aggregating findings", strings.Join(waitingNames, ", "), review.key), nil
+	}
+
+	missing := s.missingCouncilFamilies(ctx, st, review, b, primary, now >= patience)
+	if len(sibs) == 0 && len(deferred) == 0 && len(missing) == 0 {
+		return "", nil
 	}
 
 	// Past patience: cancel any still-queued/running siblings so they don't
@@ -700,9 +805,6 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		primaryByID[f.rowID] = f
 		if f.Ordinal > maxOrd {
 			maxOrd = f.Ordinal
-		}
-		if f.Verdict == VerdictRefuted {
-			continue
 		}
 		rawInputs = append(rawInputs, pipeline.CouncilFinding{
 			FindingID: f.rowID,
@@ -739,11 +841,6 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		findingsCount: len(primary.Findings),
 	})
 
-	type refutedSib struct {
-		findingID int64
-		auditID   int64
-	}
-	var refutedSibs []refutedSib
 	findingRefByID := make(map[int64]string)
 
 	for _, si := range sibs {
@@ -788,12 +885,10 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		}
 		for _, f := range sa.Findings {
 			findingRefByID[f.rowID] = fmt.Sprintf("#%d.%d", sa.ID, f.Ordinal)
-			if f.Verdict == VerdictRefuted {
-				if f.State == "open" && f.rowID > 0 {
-					refutedSibs = append(refutedSibs, refutedSib{findingID: f.rowID, auditID: sa.ID})
-				}
-				continue
-			}
+			// Include verifier-refuted sibling findings too (carrying Verdict &
+			// VerdictNote) so the session decides them on equal footing with
+			// primary's refuted findings rather than auto-rejecting them
+			// (Audit #2493.1).
 			rawInputs = append(rawInputs, pipeline.CouncilFinding{
 				FindingID: f.rowID,
 				AuditID:   sa.ID,
@@ -813,11 +908,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		}
 	}
 
-	for _, fam := range deferredPastPatience {
+	for _, mf := range missing {
 		telemetry = append(telemetry, sibTelemetry{
-			family:      fam,
+			family:      mf.family,
 			status:      pipeline.VerdictSkipped,
-			skippedNote: fmt.Sprintf("%s council audit deferred past patience by gateway concurrency cap", fam),
+			skippedNote: mf.reason,
 		})
 	}
 
@@ -886,25 +981,6 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 			}
 		}
 
-		// Auto-mark verifier-refuted sibling findings as rejected so OpenLLMs
-		// /feedback reports them as false_positives and quality_check_runs
-		// reflects them accurately (Audit #2459.6).
-		var refutedAuditIDs []int64
-		for _, rf := range refutedSibs {
-			rres, rerr := t.ExecContext(ctx,
-				`UPDATE code_audit_findings
-				 SET state = 'rejected', decided_agent = 'waypoint/verifier', decided_at = ?,
-				     note = CASE WHEN coalesce(note, '') = '' THEN 'refuted by verifier' ELSE note END
-				 WHERE id = ? AND state = 'open'`,
-				now, rf.findingID)
-			if rerr != nil {
-				return rerr
-			}
-			if n, _ := rres.RowsAffected(); n > 0 && !slices.Contains(refutedAuditIDs, rf.auditID) {
-				refutedAuditIDs = append(refutedAuditIDs, rf.auditID)
-			}
-		}
-
 		if len(dropped) > 0 {
 			var findingRefs []string
 			for _, d := range dropped {
@@ -959,12 +1035,6 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 				}); rerr != nil {
 					return rerr
 				}
-			}
-		}
-
-		for _, aid := range refutedAuditIDs {
-			if serr := s.syncAuditCheckRunMarks(ctx, t, aid); serr != nil {
-				return serr
 			}
 		}
 		return nil

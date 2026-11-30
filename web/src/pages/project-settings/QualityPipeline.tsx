@@ -789,7 +789,8 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <p className="text-xs text-muted">
                       Runs parallel adversarial reviews across configured model families (skipping
                       the author&apos;s own family), merges findings onto the round&apos;s canonical
-                      audit, and reports verdicts per model family to OpenLLMs for ranking.
+                      audit, reports verdicts for gateway-routed families to OpenLLMs, and tracks
+                      per-family efficacy locally for all families.
                     </p>
                   </div>
                 </div>
