@@ -500,11 +500,20 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 	_ = rows.Close()
 	leads := s.putOffLeads(ctx, issueID)
 	for _, id := range rounds {
-		ra, err := s.roundAuditOf(ctx, id)
-		if err != nil || ra.id == 0 {
+		aid, err := s.effectiveRoundAuditID(ctx, s.db.R, id)
+		if err != nil {
+			s.log.WarnContext(ctx, "read a round's effective audit", "round", id, "err", err)
 			continue
 		}
-		au, err := s.auditRow(ctx, ra.id)
+		if aid == 0 {
+			if ra, err := s.roundAuditOf(ctx, id); err == nil {
+				aid = ra.id
+			}
+		}
+		if aid == 0 {
+			continue
+		}
+		au, err := s.auditRow(ctx, aid)
 		if err != nil || au.Status != AuditDone {
 			continue
 		}

@@ -590,7 +590,76 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		d.arm = AgainProbe
 		why = fmt.Sprintf("the findings scored under the bar for a change of %s stakes (worst %.1f/10, under %.1f), but a new one of medium or worse stood, and rounds after such rounds are still being measured", d.tier, d.worst, bar.worst)
 	}
-	raw2, _ := json.Marshal(bp)
+	prevBP := roundBeforePR(ctx, s.db.R, round)
+	nextBP := bp
+	if prevBP != nil {
+		if nextBP.Title == "" {
+			nextBP.Title = prevBP.Title
+		}
+		if nextBP.Body == "" {
+			nextBP.Body = prevBP.Body
+			nextBP.BodyInputs = prevBP.BodyInputs
+		}
+		if len(nextBP.Also) == 0 {
+			nextBP.Also = prevBP.Also
+		}
+		if nextBP.Message == "" {
+			nextBP.Message = prevBP.Message
+		}
+		if nextBP.Summary == "" {
+			nextBP.Summary = prevBP.Summary
+		}
+		if nextBP.TokenID == 0 {
+			nextBP.TokenID = prevBP.TokenID
+		}
+		if nextBP.Asked == "" {
+			nextBP.Asked = prevBP.Asked
+		}
+		if nextBP.Stacked == "" {
+			nextBP.Stacked = prevBP.Stacked
+		}
+	}
+	var prevHead string
+	if a, err := s.auditRow(ctx, audit); err == nil && a != nil && a.ToSHA != "" {
+		prevHead = a.ToSHA
+	} else if prevBP != nil {
+		prevHead = prevBP.HeadSHA
+	}
+	nextHead := bp.HeadSHA
+	if nextHead == "" && check != 0 {
+		if ca, err := s.auditRow(ctx, check); err == nil && ca != nil && ca.ToSHA != "" {
+			nextHead = ca.ToSHA
+		}
+	}
+	if nextHead == "" && prevBP != nil {
+		nextHead = cmp(prevBP.ShippedHeadSHA, prevBP.HeadSHA)
+	}
+	nextHeadTime := bp.HeadTime
+	if nextHeadTime == 0 && prevBP != nil {
+		if prevBP.ShippedHeadTime > 0 && (nextHead == "" || sameSHA(nextHead, prevBP.ShippedHeadSHA)) {
+			nextHeadTime = prevBP.ShippedHeadTime
+		} else {
+			nextHeadTime = prevBP.HeadTime
+		}
+	}
+	nextBP.HeadSHA = nextHead
+	nextBP.HeadTime = nextHeadTime
+	nextBP.PrevHeadSHA = prevHead
+	nextBP.ShippedHeadSHA = ""
+	nextBP.ShippedHeadTime = 0
+	nextBP.ShipTries = 0
+	nextBP.ShipFirst = 0
+	nextBP.ShipNext = 0
+	nextBP.ShipTold = false
+	nextBP.ShipErr = ""
+	nextBP.ShipDone = false
+	nextBP.ShipRefused = false
+	nextBP.ShipStop = ""
+	nextBP.TakenBy = 0
+	nextBP.TakenAt = 0
+	nextBP.CheckErr = ""
+	nextBP.facts = nil
+	raw2, _ := json.Marshal(nextBP)
 	at := s.nowMS()
 	body := fmt.Sprintf("The session marked the audit's %s (%d fixed, %d rejected, %d filed, %d open) and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).",
 		plural1(total, "finding"), fixed, rejected, filed, open-filed, upperFirst(why), index+1)
@@ -637,6 +706,15 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw2), next); err != nil {
 			return err
+		}
+		if g.x != nil {
+			if err := s.stopRoundStep(ctx, t, g.x.ID, round, "the next adversarial review round starts"); err != nil {
+				return err
+			}
+			if err := s.putStep(ctx, t, g.x, g.pid, g.run, at, StepDue, "", "", at, next); err != nil {
+				return err
+			}
+			s.log.InfoContext(ctx, "review step made for next round", "round", next, "prev", round, "run", g.run, "session", g.x.ID, "due", at)
 		}
 		d.next = next
 		return d.insertOnce(ctx, t, at)

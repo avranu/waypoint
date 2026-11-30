@@ -485,6 +485,15 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	case !errors.Is(err, sql.ErrNoRows):
 		return in, err
 	}
+	if in.Superseded && r.runID.Valid && r.runID.Int64 != 0 {
+		var latest int64
+		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(updated_at), 0) FROM work_log WHERE kind = 'review' AND run_id = ? AND id > ?`, r.runID.Int64, id).Scan(&latest); err == nil && latest > 0 {
+			since := time.Duration(max(now-latest, 0)) * time.Millisecond
+			if since < in.SinceChange {
+				in.SinceChange = since
+			}
+		}
+	}
 	if cid != 0 && checkSession == 0 {
 		in.Session = false
 	} else if cid != 0 && checkSession != r.sessionID.Int64 {

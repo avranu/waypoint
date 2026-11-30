@@ -1515,6 +1515,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				}
 				return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
 			}
+			if x.State == SessionWorking && !s.freshSession(ctx, x.ID) && !cliPolledSession(x) {
+				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
+				}
+				return nil
+			}
 		}
 	}
 	overdue := false

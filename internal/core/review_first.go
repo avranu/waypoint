@@ -91,6 +91,16 @@ type beforePR struct {
 	// of the same second apart.
 	HeadTime int64  `json:"head_time,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	// PrevHeadSHA is the commit the immediately preceding review round in this
+	// loop audited, when this round was scheduled after fixes (WP-2119).
+	PrevHeadSHA string `json:"prev_head_sha,omitempty"`
+	// ShippedHeadSHA and ShippedHeadTime record the commit a later wp ship
+	// pushed while this round was running/done (e.g. with fixes to findings).
+	// They preserve the fix commit's timestamp for Round N+1 without modifying
+	// HeadSHA (which roundBehind compares against) and are never trusted as
+	// proof of review without a matching done check audit (WP-2119).
+	ShippedHeadSHA  string `json:"shipped_head_sha,omitempty"`
+	ShippedHeadTime int64  `json:"shipped_head_time,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -149,6 +159,14 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 	}
 	if summary != nil {
 		next.Summary = *summary
+	}
+	if fresh.HeadSHA != "" {
+		next.ShippedHeadSHA = fresh.HeadSHA
+		if fresh.HeadTime > 0 {
+			next.ShippedHeadTime = fresh.HeadTime
+		}
+	} else if fresh.HeadTime > 0 && fresh.HeadTime > next.ShippedHeadTime {
+		next.ShippedHeadTime = fresh.HeadTime
 	}
 	if reflect.DeepEqual(next, *old) {
 		return
@@ -652,7 +670,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				state = ""
 			}
 		}
-		if (state == RoundPending || state == RoundRunning) && id != 0 {
+		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
 			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 		}
 		if roundDecidable(state, started) {
@@ -802,11 +820,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 // request opens. Findings still to decide hold it, and the notice names them
 // and how to decide them here; so does an audit still under way.
 func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, roundID int64) (bool, string, error) {
-	ra, err := s.roundAuditOf(ctx, roundID)
-	if err != nil || ra.id == 0 || ra.note != "" {
+	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+	if err != nil || aid == 0 {
 		return false, "", err
 	}
-	a, err := s.auditRow(ctx, ra.id)
+	a, err := s.auditRow(ctx, aid)
 	if errors.Is(err, ErrNotFound) {
 		return false, "", nil
 	}
@@ -1054,8 +1072,8 @@ func (s *Service) roundAuditReady(ctx context.Context, round int64) (bool, error
 		return false, nil
 	}
 	var ready bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id JOIN code_audit_findings f ON f.audit_id = a.id
-		WHERE w.id = ? AND w.state = 'pending' AND w.audit_note = '' AND a.status = ?)`, round, AuditDone).Scan(&ready)
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = `+againReviewerSQL+` JOIN code_audit_findings f ON f.audit_id = a.id
+		WHERE w.id = ? AND w.state = 'pending' AND a.status = ?)`, round, AuditDone).Scan(&ready)
 	return ready, err
 }
 
@@ -1216,10 +1234,10 @@ func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 // (WP-816).
 func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at int64) error {
 	var id, run, issueID int64
-	var state, prompt, bp string
-	err := t.QueryRowContext(ctx, `SELECT w.id, w.run_id, w.issue_id, w.state, w.prompt, w.before_pr FROM work_log w JOIN agent_runs r ON r.id = w.run_id
+	var state, reason, prompt, bp string
+	err := t.QueryRowContext(ctx, `SELECT w.id, w.run_id, w.issue_id, w.state, w.reason, w.prompt, w.before_pr FROM work_log w JOIN agent_runs r ON r.id = w.run_id
 		WHERE w.kind = 'review' AND w.session_id = ? AND r.ended_at IS NULL AND r.session_id = w.session_id
-		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &state, &prompt, &bp)
+		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &state, &reason, &prompt, &bp)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != RoundInterrupted || bp == "")) {
 		return nil
 	}
@@ -1242,6 +1260,19 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 		}
 		s.log.InfoContext(ctx, "review round interrupted for the last time: step made to release it", "round", id, "session", x.ID, "interrupts", reviewInterruptsMax)
 		return s.putStep(ctx, t, x, pid, run, at, StepDue, "", "", at, id)
+	}
+	if reason == roundRestarted {
+		var parsed beforePR
+		if json.Unmarshal([]byte(bp), &parsed) == nil {
+			parsed.HeadSHA, parsed.HeadTime = "", 0
+			parsed.ShippedHeadSHA, parsed.ShippedHeadTime = "", 0
+			parsed.ShipTries, parsed.ShipFirst, parsed.ShipNext, parsed.ShipTold = 0, 0, 0, false
+			parsed.ShipErr, parsed.ShipDone, parsed.ShipRefused, parsed.ShipStop = "", false, false, ""
+			parsed.TakenBy, parsed.TakenAt, parsed.CheckErr = 0, 0, ""
+			if raw, err := json.Marshal(parsed); err == nil {
+				bp = string(raw)
+			}
+		}
 	}
 	next, err := s.newReviewRound(ctx, t, x, run, issueID, prompt, at)
 	if err != nil {

@@ -312,16 +312,22 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 	return nil
 }
 
-// reviewedHead is the commit a round's review read: its audit's ToSHA when it
-// reported one, else the commit the round was shipped at ("" when neither).
+// reviewedHead is the commit a round's review read: its finished mark check's
+// ToSHA when one ran and reported it (the fix commit verified against the
+// marks), else its winning audit's ToSHA (primary, :other, or :sonnet), else
+// the commit the round was shipped at ("" when neither).
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
-	read := bp.HeadSHA
-	if ra, err := s.roundAuditOf(ctx, r.id); err == nil && ra.id != 0 && ra.note == "" {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && a != nil && a.ToSHA != "" {
-			read = a.ToSHA
+	var checkTo string
+	if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE request_key = ? AND status = ? ORDER BY id DESC LIMIT 1`,
+		fmt.Sprintf(checkAuditKey, r.id), AuditDone).Scan(&checkTo) == nil && checkTo != "" {
+		return checkTo
+	}
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err == nil && aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && a != nil && a.ToSHA != "" {
+			return a.ToSHA
 		}
 	}
-	return read
+	return bp.HeadSHA
 }
 
 // shipOpen opens the pull request as the ship's actor, or records that it
@@ -334,8 +340,23 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if bp.Stacked != "" {
 		base, stackedOn = bp.Asked, []string{bp.Stacked}
 	}
+	verifiedHead := s.reviewedHead(ctx, r, bp)
+	headTime := bp.HeadTime
+	if bp.ShippedHeadTime > 0 && verifiedHead != "" && sameSHA(verifiedHead, bp.ShippedHeadSHA) {
+		headTime = bp.ShippedHeadTime
+	}
+	var msgPtr, sumPtr *string
+	if bp.Message != "" {
+		msg := bp.Message
+		msgPtr = &msg
+	}
+	if bp.Summary != "" {
+		sum := bp.Summary
+		sumPtr = &sum
+	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
+		HeadSHA: verifiedHead, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
 	}
@@ -369,7 +390,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && sh.pin != "" && !sameSHA(res.Pull.HeadSHA, sh.pin) {
+	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number))
 	}
 	if res.Stopped != "" && res.Pull != nil {
@@ -609,8 +630,19 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 		opened = "The pull request was already open."
 	}
 	body := "The adversarial review left nothing for the session to do. " + opened
-	if ra, err := s.roundAuditOf(ctx, r.id); err == nil && ra.id != 0 {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && s.loadFindings(ctx, a) == nil {
+	var aid int64
+	if id, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit", "round", r.id, "err", err)
+	} else {
+		aid = id
+	}
+	if aid == 0 {
+		if ra, err := s.roundAuditOf(ctx, r.id); err == nil {
+			aid = ra.id
+		}
+	}
+	if aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && s.loadFindings(ctx, a) == nil {
 			for _, f := range a.Findings {
 				found++
 				switch f.State {
@@ -922,8 +954,19 @@ func (s *Service) liveStepRound(ctx context.Context, q queryer, sessionID int64)
 func (s *Service) roundFacts(ctx context.Context, r *roundRow) (facts string, ran bool) {
 	round := r.id
 	var parts []string
-	if ra, err := s.roundAuditOf(ctx, round); err == nil && ra.id != 0 {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && a.Status == AuditDone && s.loadFindings(ctx, a) == nil {
+	var aid int64
+	if id, err := s.effectiveRoundAuditID(ctx, s.db.R, round); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit", "round", round, "err", err)
+	} else {
+		aid = id
+	}
+	if aid == 0 {
+		if ra, err := s.roundAuditOf(ctx, round); err == nil {
+			aid = ra.id
+		}
+	}
+	if aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && a.Status == AuditDone && s.loadFindings(ctx, a) == nil {
 			ran = true
 			todo := len(s.roundTodo(ctx, a))
 			parts = append(parts, fmt.Sprintf("its audit found %s, %d undecided", plural1(len(a.Findings), "thing"), todo))
@@ -1022,25 +1065,34 @@ func (l release) Comment(url string, existing bool) string {
 // request's newest finished audit): the round's own and the check of its
 // marks.
 func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int) {
+	auditFor := func(roundID int64) int64 {
+		if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID); err == nil && aid != 0 {
+			return aid
+		}
+		if ra, err := s.roundAuditOf(ctx, roundID); err == nil {
+			return ra.id
+		}
+		return 0
+	}
 	if r, _ := roundByID(ctx, s.db.R, round); r != nil {
 		for _, e := range s.loopRounds(ctx, r) {
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}
-			if ra, err := s.roundAuditOf(ctx, e); err == nil && ra.id != 0 {
-				s.reopenUnverified(ctx, ra.id)
-				if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", ra.id, "err", err)
+			if aid := auditFor(e); aid != 0 {
+				s.reopenUnverified(ctx, aid)
+				if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", aid, "err", err)
 				}
 			}
 		}
 	}
-	if ra, err := s.roundAuditOf(ctx, round); err == nil && ra.id != 0 {
+	if aid := auditFor(round); aid != 0 {
 		if s.checkDidntRun(ctx, round) != "" {
-			s.reopenUnverified(ctx, ra.id)
+			s.reopenUnverified(ctx, aid)
 		}
-		if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", ra.id, "err", err)
+		if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
 		}
 	}
 	var id int64
