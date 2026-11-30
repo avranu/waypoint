@@ -46,15 +46,19 @@ type PRRerun struct {
 
 // RerunPullRequest re-runs the failed and cancelled jobs of the run that
 // counts for each workflow on a pull request's head, or only the job called
-// job, without a push (WP-1661). One count covers them all. Whoever may merge
-// the pull request may do it, at most twice per head; each is recorded in
-// its activity and its history, with what failed.
+// job, without a push (WP-1661). One count covers them all. Any editor of a
+// project that has the pull request's repo (including any agent) may do it,
+// at most twice per head; each is recorded in its activity and its history,
+// with what failed.
 func (s *Service) RerunPullRequest(ctx context.Context, actor *Actor, prID int64, job string) (*PRRerun, error) {
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return nil, err
+	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
 	}
-	pid, err := s.mayMergeIn(ctx, actor, pr)
+	pid, err := s.mayEditPRIn(ctx, actor, pr)
 	if err != nil {
 		return nil, err
 	}

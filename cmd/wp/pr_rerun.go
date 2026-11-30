@@ -20,10 +20,11 @@ shows, without the workflow prefix); Forgejo only. GitHub and GitLab re-run
 their failed runs together.
 
 At most twice per head, one count for all the workflows: a failure that
-comes back twice is the code's, so push a fix. Whoever may merge the pull
-request may re-run it; the forge must be able to re-run jobs (Forgejo 17 or
-later). A run still going is not re-run: wait for it to end. Each re-run is
-recorded in the pull request's activity and history.`,
+comes back twice is the code's, so push a fix. Any editor of the pull
+request's project (including agents) may re-run it; the forge must be able
+to re-run jobs (Forgejo 17 or later). A run still going is not re-run: wait
+for it to end. Each re-run is recorded in the pull request's activity and
+history.`,
 	examples: []string{"wp pr rerun 12", "wp pr rerun 12 --job backend", "wp pr wait 12"},
 	run:      cmdPRRerun,
 }

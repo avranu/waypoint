@@ -167,16 +167,19 @@ func (s *Service) earlyRound(ctx context.Context, b *Babysit, pr *PullRequest) (
 }
 
 // SetPRUrgent puts the ci-urgent label on a pull request (on) or takes it
-// off, on the forge and in Waypoint's record. Whoever may merge it may (an
-// agent: its own). Labelling an open pull request starts its CI again on
-// the urgent lane in a repo whose workflow runs on the labeled event;
-// taking it off changes no run already started.
+// off, on the forge and in Waypoint's record. Any editor of a project that
+// has its repo (including any agent) may. Labelling an open pull request
+// starts its CI again on the urgent lane in a repo whose workflow runs on
+// the labeled event; taking it off changes no run already started.
 func (s *Service) SetPRUrgent(ctx context.Context, actor *Actor, prID int64, on bool) (*PRDetail, error) {
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return nil, err
+	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.mayMerge(ctx, actor, pr); err != nil {
+	if _, err := s.mayEditPRIn(ctx, actor, pr); err != nil {
 		return nil, err
 	}
 	if on && pr.State != "open" && pr.State != "draft" {

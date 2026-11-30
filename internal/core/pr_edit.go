@@ -20,14 +20,19 @@ type EditPRInput struct {
 
 // EditPullRequest changes a pull request's title, description or base on
 // the forge. A draft keeps its "WIP: " prefix; Waypoint's record keeps the
-// clean title. Whoever may merge it may edit it.
+// clean title. Any editor of a project that has its repo (including any
+// agent) may edit it.
 func (s *Service) EditPullRequest(ctx context.Context, actor *Actor, prID int64, in EditPRInput) error {
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return err
+	}
 	defer forgeLocks.lock(fmt.Sprintf("stackmove:%d", prID))()
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return err
 	}
-	if err := s.mayMerge(ctx, actor, pr); err != nil {
+	projectID, err := s.mayEditPRIn(ctx, actor, pr)
+	if err != nil {
 		return err
 	}
 	if pr.State != "open" && pr.State != "draft" {
@@ -95,12 +100,6 @@ func (s *Service) EditPullRequest(ctx context.Context, actor *Actor, prID int64,
 	}
 	if len(applied) == 0 {
 		return ferr
-	}
-	projectID, rerr := s.prAuthority(ctx, actor, pr, RoleViewer)
-	if rerr != nil {
-		if readFault(rerr) && !missingOrDenied(rerr) {
-			s.log.WarnContext(ctx, "pr authority failed", "pr", prID, "err", rerr)
-		}
 	}
 	werr := s.write(ctx, actor, func(t *tx) error {
 		var parts []string

@@ -4,13 +4,20 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 )
 
 const (
 	reserveTTL   = 30 * time.Second
 	waitClaimTTL = 2 * time.Minute
+	// nudgeToldTTL outlives any session: a static nudge stays in its context
+	// until a compaction or clear (clearSessionTold), however long that takes.
+	nudgeToldTTL = 30 * 24 * time.Hour
 )
+
+// nudgeTold starts the Told key of a static nudge.
+const nudgeTold = "nudge:"
 
 // agentParent says who started a background agent: the agent id of the
 // caller, empty for the main thread (or a caller we weren't told).
@@ -252,7 +259,11 @@ func (s *State) pruneAgents(now time.Time) {
 	}
 	s.WaitClaims = keep
 	for k, t := range s.Told {
-		if now.Sub(t) > gateLiveTTL {
+		ttl := gateLiveTTL
+		if strings.HasPrefix(k, nudgeTold) {
+			ttl = nudgeToldTTL
+		}
+		if now.Sub(t) > ttl {
 			delete(s.Told, k)
 		}
 	}
@@ -369,11 +380,24 @@ func (c *cli) tellOnce(kind, session, agent string, wait time.Duration) bool {
 	if session == "" || agent == "" {
 		return false
 	}
+	return c.tellSessionOnce(kind, session, agent, wait)
+}
+
+// tellSessionOnce records that kind has been shown to session (and agent, or
+// the main thread when agent is empty) so static advisory hints are not
+// duplicated across repeated tool calls in the same session.
+func (c *cli) tellSessionOnce(kind, session, agent string, wait time.Duration) bool {
+	if session == "" {
+		return true
+	}
 	key := kind + "|" + session + "|" + agent
 	tell := false
 	_ = c.updateStateWithin(wait, func(s *State) {
 		now := time.Now()
-		since := s.Agents[session][agent].Since
+		var since time.Time
+		if agent != "" {
+			since = s.Agents[session][agent].Since
+		}
 		if t, ok := s.Told[key]; ok && !t.Before(since) {
 			return
 		}
@@ -385,6 +409,22 @@ func (c *cli) tellOnce(kind, session, agent string, wait time.Duration) bool {
 		tell = true
 	})
 	return tell
+}
+
+// clearSessionTold forgets which static nudges were shown to session so they
+// can fire once again after a compaction or clear removes them from context.
+func (c *cli) clearSessionTold(session string, wait time.Duration) {
+	if session == "" {
+		return
+	}
+	needle := "|" + session + "|"
+	_ = c.updateStateWithin(wait, func(s *State) {
+		for k := range s.Told {
+			if strings.Contains(k, needle) {
+				delete(s.Told, k)
+			}
+		}
+	})
 }
 
 // childrenOf are the live agents session's agent (empty: the main thread)
