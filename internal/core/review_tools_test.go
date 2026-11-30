@@ -6,9 +6,12 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
+	"unicode/utf8"
 )
 
 type fakeDirForge struct {
@@ -247,4 +250,125 @@ func TestRepoToolsSayWhenTheListingIsPartial(t *testing.T) {
 	if got := rt.exec(re.ctx, "list_dir", json.RawMessage(`{"path":"pkg"}`)); !strings.Contains(got, "pkg/b.go") || !strings.Contains(got, "lists files only") {
 		t.Errorf("list_dir with files only = %q", got)
 	}
+}
+
+// toolLoopServer answers every request that offers tools with calls tool
+// calls, and one without tools with the final JSON; it keeps each request.
+func toolLoopServer(t *testing.T, calls int) (*httptest.Server, func() []map[string]any) {
+	t.Helper()
+	var mu sync.Mutex
+	var reqs []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req map[string]any
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "bad", http.StatusBadRequest)
+			return
+		}
+		mu.Lock()
+		reqs = append(reqs, req)
+		mu.Unlock()
+		if _, ok := req["tools"]; !ok {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"model":"m","choices":[{"message":{"content":"{\"findings\":[]}"}}]}`))
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		var tcs []string
+		for i := range calls {
+			tcs = append(tcs, fmt.Sprintf(`{"index":%d,"id":"tc%d","function":{"name":"read_file","arguments":"{}"}}`, i, i))
+		}
+		fmt.Fprintf(w, "data: {\"model\":\"m\",\"choices\":[{\"delta\":{\"tool_calls\":[%s]}}]}\n", strings.Join(tcs, ","))
+		fmt.Fprintln(w, "data: [DONE]")
+	}))
+	t.Cleanup(srv.Close)
+	return srv, func() []map[string]any {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(reqs)
+	}
+}
+
+// toolResults are the tool messages of a request.
+func toolResults(req map[string]any) []string {
+	var out []string
+	msgs, _ := req["messages"].([]any)
+	for _, m := range msgs {
+		if mm, _ := m.(map[string]any); mm["role"] == "tool" {
+			out = append(out, fmt.Sprint(mm["content"]))
+		}
+	}
+	return out
+}
+
+// The tool loop offers its tools (2384.29) and keeps to its bounds: at most
+// maxToolTurns turns with tools then one without, maxToolCallsPerTurn calls
+// run a turn, each result and all of them cut to their caps (2384.30), and
+// a cut never splits a character (2384.44).
+func TestCompleteWithToolsBounds(t *testing.T) {
+	tools := []ToolDef{{Name: "read_file", Description: "read", Parameters: map[string]any{"type": "object"}}}
+	run := func(t *testing.T, srv *httptest.Server, out string) {
+		t.Helper()
+		llm := &httpLLM{http: srv.Client()}
+		p := &AIProvider{Kind: "openai", BaseURL: srv.URL}
+		exec := func(context.Context, string, json.RawMessage) string { return out }
+		if _, _, err := llm.CompleteWithTools(context.Background(), p, "review", nil, reviewSystemWithTools, "diff", reviewSchema, tools, exec); err != nil {
+			t.Fatalf("CompleteWithTools: %v", err)
+		}
+	}
+
+	t.Run("turns and calls", func(t *testing.T) {
+		srv, reqs := toolLoopServer(t, maxToolCallsPerTurn+2)
+		run(t, srv, "ok")
+		got := reqs()
+		if len(got) != maxToolTurns+1 {
+			t.Fatalf("%d requests, want %d", len(got), maxToolTurns+1)
+		}
+		for i, req := range got[:maxToolTurns] {
+			if _, ok := req["tools"]; !ok || req["tool_choice"] != "auto" {
+				t.Errorf("request %d: tools %v, tool_choice %v", i, req["tools"] != nil, req["tool_choice"])
+			}
+		}
+		if _, ok := got[maxToolTurns]["tools"]; ok {
+			t.Error("the last request still offers tools")
+		}
+		res := toolResults(got[1])
+		skipped := 0
+		for _, r := range res {
+			if strings.HasPrefix(r, "Skipped: too many tool calls") {
+				skipped++
+			}
+		}
+		if len(res) != maxToolCallsPerTurn+2 || skipped != 2 {
+			t.Errorf("%d results, %d skipped; want %d and 2", len(res), skipped, maxToolCallsPerTurn+2)
+		}
+	})
+
+	t.Run("output caps", func(t *testing.T) {
+		srv, reqs := toolLoopServer(t, maxToolCallsPerTurn)
+		run(t, srv, strings.Repeat("é", maxToolResultChars)) // twice the cap in bytes, odd cuts
+		got := reqs()
+		if len(got) != 2 {
+			t.Fatalf("%d requests, want 2: the budget ends the tool turns", len(got))
+		}
+		if _, ok := got[1]["tools"]; ok {
+			t.Error("tools offered past the budget")
+		}
+		res := toolResults(got[1])
+		total, budget := 0, 0
+		for _, r := range res {
+			if strings.ContainsRune(r, utf8.RuneError) {
+				t.Errorf("a cut split a character: %q", r[max(0, len(r)-80):])
+			}
+			total += strings.Count(r, "é") * len("é")
+			if strings.Contains(r, "budget reached") {
+				budget++
+			}
+			if n := strings.Count(r, "é") * len("é"); n > maxToolResultChars {
+				t.Errorf("a result kept %d bytes, over %d", n, maxToolResultChars)
+			}
+		}
+		if total > maxTotalToolChars || budget == 0 {
+			t.Errorf("tool output %d bytes (cap %d), budget notes %d", total, maxTotalToolChars, budget)
+		}
+	})
 }
