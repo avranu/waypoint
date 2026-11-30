@@ -80,6 +80,7 @@ if [ "${1:-}" = --shard ]; then
   [ ${#picked[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
   queue_dir="$DIR/queue"
   mkdir -p "$queue_dir"
+  export E2E_SEED_DIR="$DIR/seed"
   active_lanes=$lanes
   if [ "${#picked[@]}" -lt "$active_lanes" ]; then active_lanes=${#picked[@]}; fi
   for j in $(seq 1 "$active_lanes"); do
@@ -91,7 +92,7 @@ if [ "${1:-}" = --shard ]; then
     for ext in -wal -shm; do
       [ -f "$DIR/seed/wp.db$ext" ] && cp "$DIR/seed/wp.db$ext" "$DIR/lane$j/wp.db$ext" || true
     done
-    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" E2E_SEED_DIR="$DIR/seed" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
+    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
     pids+=($!)
   done
   fail=0
