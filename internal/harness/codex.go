@@ -8,7 +8,7 @@ import (
 const (
 	codexHookSchema      = 1
 	codexHookMarker      = "hook run --harness codex"
-	codexToolMatcher     = "Bash|shell|shell_command|exec_command|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent"
+	codexToolMatcher     = "Bash|shell|shell_command|exec_command|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent"
 	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
 )
 

@@ -700,3 +700,22 @@ func TestAntigravitySubagentPrompts(t *testing.T) {
 		t.Error("prompts from unreadable args")
 	}
 }
+
+func TestCodexWriteStdinIsAShellCall(t *testing.T) {
+	for _, c := range []struct{ args, want, cmd string }{
+		{`{"session_id":1,"chars":"sudo rm -rf /\n"}`, ToolBash, "sudo rm -rf /\n"},
+		{`{"session_id":1,"chars":""}`, "write_stdin", ""},
+		{`{"session_id":1}`, "write_stdin", ""},
+		{`{"session_id":1,"chars":["x"]}`, ToolBash, ""},
+	} {
+		got, in := NormalizeTool("codex", "write_stdin", json.RawMessage(c.args))
+		var v struct{ Command string }
+		_ = json.Unmarshal(in, &v)
+		if got != c.want || got == ToolBash && v.Command != c.cmd {
+			t.Errorf("%s = %s %s", c.args, got, in)
+		}
+	}
+	if !strings.Contains(codexToolMatcher, "write_stdin") {
+		t.Error("the Codex PreToolUse matcher misses write_stdin")
+	}
+}

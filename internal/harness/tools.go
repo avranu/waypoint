@@ -320,6 +320,20 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 			out["run_in_background"] = true
 		}
 		return ToolBash, marshalCanonical(out, rawArgs)
+	case "write_stdin":
+		// Text typed into a running exec_command session is judged as a
+		// shell call; an empty write only polls its output.
+		// Text the guard can't read stays a shell call with no command, which
+		// it refuses.
+		chars := firstString(args, "chars", "input", "text")
+		if chars == "" {
+			v, typed := args["chars"]
+			if s, isText := v.(string); !typed || isText && s == "" {
+				return rawTool, rawArgs
+			}
+			return ToolBash, marshalCanonical(map[string]any{}, rawArgs)
+		}
+		return ToolBash, marshalCanonical(map[string]any{"command": chars}, rawArgs)
 	case "read", "read_file":
 		out := map[string]any{}
 		if p := firstString(args, "file_path", "path"); p != "" {
