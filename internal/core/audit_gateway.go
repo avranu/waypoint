@@ -410,17 +410,20 @@ func gatewayExcludeForFamilies(families []string) []string {
 // OpenLLMs when steering a targeted family audit so tokens aren't spent on an
 // unrequested family that gatewayView would then reject (WP-2067, 2459.3).
 // Combined with up to 13 excluded globs from gatewayFamilies (14 total across
-// all 7 families minus the kept family's globs), 13 + 16 = 29 stays strictly
-// within the gateway's 32-glob limit (Audit #2493.40).
+// all 7 families minus the kept family's globs) plus up to 3 OpenAI o-series
+// globs when keepFamily != "gpt", 13 + 16 + 3 = 32 stays within the gateway's
+// 32-glob limit (Audit #2493.40, #2518.8).
 var gatewayExtraNonCouncilGlobs = []string{
 	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
 	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
 	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
 }
 
+var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
+
 // gatewayExcludeExceptFamily returns exclude globs for every known model family
 // EXCEPT keepFamily plus common non-council families, steering a gateway/audit
-// task to keepFamily (WP-2067, 2459.3).
+// task to keepFamily (WP-2067, 2459.3, 2518.8).
 func gatewayExcludeExceptFamily(keepFamily string) []string {
 	keep := strings.ToLower(strings.TrimSpace(keepFamily))
 	var others []string
@@ -430,6 +433,13 @@ func gatewayExcludeExceptFamily(keepFamily string) []string {
 		}
 	}
 	out := gatewayExcludeForFamilies(others)
+	if keep != "gpt" {
+		for _, g := range gatewayGPTOSeriesGlobs {
+			if !slices.Contains(out, g) && len(out) < 32 {
+				out = append(out, g)
+			}
+		}
+	}
 	for _, g := range gatewayExtraNonCouncilGlobs {
 		if !slices.Contains(out, g) && len(out) < 32 {
 			out = append(out, g)

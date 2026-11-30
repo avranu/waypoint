@@ -937,21 +937,41 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		}
 		settledByUs = true
 
+		var syncedSibAudits []int64
 		for _, cl := range kept {
 			var canonID int64
+			var propagateFromPrimary bool
 			if cl.PrimaryFindingID > 0 {
 				canonID = cl.PrimaryFindingID
 				orig := primaryByID[canonID]
 				newTitle := formatCouncilTitle(cl.Title, cl.Families, cl.Consensus, true)
 				newConfirm := cmp(strings.TrimSpace(orig.Confirm), strings.TrimSpace(cl.Confirm))
 				newRefers := cmp(strings.TrimSpace(orig.RefersTo), strings.TrimSpace(cl.RefersTo))
+				sevEscalated := cl.Severity != orig.Severity && councilSeverityRank(cl.Severity) < councilSeverityRank(orig.Severity)
+				if orig.State != "open" && sevEscalated {
+					// A sibling escalated an already-marked primary finding to a
+					// worse severity: reopen it so the session sees and re-evaluates
+					// the escalated claim (Audit #2518.3).
+					if _, rerr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open', decided_by = NULL, decided_agent = '', decided_at = NULL, note = '' WHERE id = ?`, canonID); rerr != nil {
+						return rerr
+					}
+					if !slices.Contains(syncedSibAudits, primary.ID) {
+						syncedSibAudits = append(syncedSibAudits, primary.ID)
+					}
+				} else if orig.State != "open" {
+					// Primary was already marked before settlement with no severity
+					// escalation: propagate its verdict onto newly linked sibling
+					// rows so OpenLLMs /feedback stays accurate (Audit #2518.3).
+					propagateFromPrimary = true
+				}
 				if cl.Severity != orig.Severity || cl.Consensus > 1 ||
 					strings.TrimSpace(cl.Problem) != strings.TrimSpace(orig.Problem) ||
 					newConfirm != strings.TrimSpace(orig.Confirm) ||
 					newRefers != strings.TrimSpace(orig.RefersTo) ||
-					strings.TrimSpace(cl.Verdict) != strings.TrimSpace(orig.Verdict) {
-					if _, perr := t.ExecContext(ctx, `UPDATE code_audit_findings SET severity = ?, title = ?, problem = ?, confirm = ?, refers_to = ?, verdict = ? WHERE id = ?`,
-						cl.Severity, excerpt(newTitle, 200), excerpt(cl.Problem, 4000), excerpt(newConfirm, 2000), excerpt(newRefers, 200), cl.Verdict, canonID); perr != nil {
+					strings.TrimSpace(cl.Verdict) != strings.TrimSpace(orig.Verdict) ||
+					strings.TrimSpace(cl.Evidence) != strings.TrimSpace(orig.VerdictNote) {
+					if _, perr := t.ExecContext(ctx, `UPDATE code_audit_findings SET severity = ?, title = ?, problem = ?, confirm = ?, refers_to = ?, verdict = ?, verdict_note = ? WHERE id = ?`,
+						cl.Severity, excerpt(newTitle, 200), excerpt(cl.Problem, 4000), excerpt(newConfirm, 2000), excerpt(newRefers, 200), cl.Verdict, cl.Evidence, canonID); perr != nil {
 						return perr
 					}
 				}
@@ -978,6 +998,23 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 				) VALUES (?, ?, ?, ?, ?, ?)`,
 					canonID, m.FindingID, primary.ID, m.AuditID, m.Family, now); lerr != nil {
 					return lerr
+				}
+				if propagateFromPrimary {
+					if _, uerr := t.ExecContext(ctx, `UPDATE code_audit_findings
+						SET state = (SELECT state FROM code_audit_findings WHERE id = ?),
+						    note = (SELECT note FROM code_audit_findings WHERE id = ?),
+						    evidence = (SELECT evidence FROM code_audit_findings WHERE id = ?),
+						    issue_id = (SELECT issue_id FROM code_audit_findings WHERE id = ?),
+						    decided_by = (SELECT decided_by FROM code_audit_findings WHERE id = ?),
+						    decided_agent = (SELECT decided_agent FROM code_audit_findings WHERE id = ?),
+						    decided_at = (SELECT decided_at FROM code_audit_findings WHERE id = ?)
+						WHERE id = ? AND state = 'open'`,
+						canonID, canonID, canonID, canonID, canonID, canonID, canonID, m.FindingID); uerr != nil {
+						return uerr
+					}
+					if !slices.Contains(syncedSibAudits, m.AuditID) {
+						syncedSibAudits = append(syncedSibAudits, m.AuditID)
+					}
 				}
 			}
 		}
@@ -1038,6 +1075,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 				}
 			}
 		}
+		for _, aid := range syncedSibAudits {
+			if serr := s.syncAuditCheckRunMarks(ctx, t, aid); serr != nil {
+				return serr
+			}
+		}
 		return nil
 	})
 	if err != nil {
@@ -1050,6 +1092,21 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(summary, '') FROM code_audits WHERE id = ?`, primary.ID).Scan(&primary.Summary)
 	}
 	return "", nil
+}
+
+func councilSeverityRank(sev string) int {
+	switch strings.ToLower(strings.TrimSpace(sev)) {
+	case "critical":
+		return 0
+	case "high":
+		return 1
+	case "medium":
+		return 2
+	case "low":
+		return 3
+	default:
+		return 4
+	}
 }
 
 func formatCouncilTitle(title string, families []string, consensus int, isPrimary bool) string {

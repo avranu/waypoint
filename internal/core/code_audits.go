@@ -1008,7 +1008,7 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 				// answer (Audit #2493.4).
 				var reqKey string
 				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
-					if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
+					if roundID := roundOfKey(reqKey); roundID > 0 && reqKey == fmt.Sprintf(reviewAuditKey, roundID) {
 						if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
 							var droppedGlobs int
 							for _, g := range gatewayExcludeForFamilies(sibFams) {

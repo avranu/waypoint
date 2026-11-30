@@ -287,18 +287,18 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 	// (confirmed > unrefuted > refuted) so one sibling's refutation never masks
 	// another family's confirmed or unrefuted assertion.
 	refThenUnref, _ := AggregateCouncilFindings([]CouncilFinding{
-		{FindingID: 90, AuditID: 900, Family: "mistral", Path: "internal/v.go", Line: 30, Severity: "high", Verdict: "refuted", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
-		{FindingID: 91, AuditID: 901, Family: "deepseek", Path: "internal/v.go", Line: 31, Severity: "high", Verdict: "", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
+		{FindingID: 90, AuditID: 900, Family: "mistral", Path: "internal/v.go", Line: 30, Severity: "high", Verdict: "refuted", Evidence: "Old refutation note", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
+		{FindingID: 91, AuditID: 901, Family: "deepseek", Path: "internal/v.go", Line: 31, Severity: "high", Verdict: "", Evidence: "", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
 	}, 10)
-	if len(refThenUnref) != 1 || refThenUnref[0].Verdict != "" {
-		t.Fatalf("2509.2: refuted+unrefuted should clear refuted verdict, got %+v", refThenUnref)
+	if len(refThenUnref) != 1 || refThenUnref[0].Verdict != "" || refThenUnref[0].Evidence != "" {
+		t.Fatalf("2509.2/2518.10: refuted+unrefuted should clear refuted verdict AND stale refutation note, got %+v", refThenUnref)
 	}
 	refThenConf, _ := AggregateCouncilFindings([]CouncilFinding{
-		{FindingID: 92, AuditID: 902, Family: "mistral", Path: "internal/v.go", Line: 40, Severity: "high", Verdict: "refuted", Title: "Unchecked close error", Problem: "File close error discarded on write."},
-		{FindingID: 93, AuditID: 903, Family: "gemini", Path: "internal/v.go", Line: 41, Severity: "high", Verdict: "confirmed", Title: "Unchecked close error", Problem: "File close error discarded on write."},
+		{FindingID: 92, AuditID: 902, Family: "mistral", Path: "internal/v.go", Line: 40, Severity: "high", Verdict: "refuted", Evidence: "Wrong refutation", Title: "Unchecked close error", Problem: "File close error discarded on write."},
+		{FindingID: 93, AuditID: 903, Family: "gemini", Path: "internal/v.go", Line: 41, Severity: "high", Verdict: "confirmed", Evidence: "Confirmed in file.go:41", Title: "Unchecked close error", Problem: "File close error discarded on write."},
 	}, 10)
-	if len(refThenConf) != 1 || refThenConf[0].Verdict != "confirmed" {
-		t.Fatalf("2509.2: refuted+confirmed should become confirmed, got %+v", refThenConf)
+	if len(refThenConf) != 1 || refThenConf[0].Verdict != "confirmed" || refThenConf[0].Evidence != "Confirmed in file.go:41" {
+		t.Fatalf("2509.2/2518.10: refuted+confirmed should become confirmed with confirmed evidence, got %+v", refThenConf)
 	}
 	bothRef, _ := AggregateCouncilFindings([]CouncilFinding{
 		{FindingID: 94, AuditID: 904, Family: "mistral", Path: "internal/v.go", Line: 50, Severity: "high", Verdict: "refuted", Title: "Stale cache key", Problem: "Cache key omits tenant prefix."},

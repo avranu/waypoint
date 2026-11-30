@@ -395,15 +395,19 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		}
 		// Merge verifier verdicts conservatively: confirmed > unrefuted > refuted
 		// so one sibling's refutation never labels a finding that another family
-		// asserted (or the verifier confirmed) as refuted (Audit #2509.2).
+		// asserted (or the verifier confirmed) as refuted, and replace the
+		// verdict evidence note when the winning verdict changes (Audit #2509.2,
+		// #2518.10).
 		if councilVerdictRank(raw.Verdict) < councilVerdictRank(dst.Verdict) {
 			dst.Verdict = strings.TrimSpace(raw.Verdict)
-		}
-		if ev := strings.TrimSpace(raw.Evidence); ev != "" && !strings.Contains(dst.Evidence, ev) {
-			if dst.Evidence == "" {
-				dst.Evidence = ev
-			} else {
-				dst.Evidence += "\n" + ev
+			dst.Evidence = strings.TrimSpace(raw.Evidence)
+		} else if councilVerdictRank(raw.Verdict) == councilVerdictRank(dst.Verdict) {
+			if ev := strings.TrimSpace(raw.Evidence); ev != "" && !strings.Contains(dst.Evidence, ev) {
+				if dst.Evidence == "" {
+					dst.Evidence = ev
+				} else {
+					dst.Evidence += "\n" + ev
+				}
 			}
 		}
 	}

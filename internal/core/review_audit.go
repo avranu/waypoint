@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -381,7 +383,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
-	tried := a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
+	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
 	who := reviewAuditWho(a)
 	switch a.Status {
 	case AuditDone:
@@ -1473,6 +1475,12 @@ func findingLines(list []CodeAuditFinding) string {
 	return untrustedBlock(strings.TrimRight(b.String(), "\n"))
 }
 
+// cappedCouncilNoteRE strictly matches ONLY the server-appended aggregator cap
+// suffix at the end of code_audits.summary (digits and #audit.ordinal refs
+// only), preventing untrusted model-written summary text from ever escaping the
+// <untrusted> block into grokReviewPrompt (Audit #2518.1).
+var cappedCouncilNoteRE = lazyre.New(`\((\d+) lower-priority council finding\(s\) capped by aggregator; see sibling findings (#\d+(?:\.\d+)?(?:, #\d+(?:\.\d+)?)*)\)$`)
+
 // grokReviewPrompt is the round's prompt when the audit has findings to
 // check: the round's instructions (WP-689) with every finding in full, since
 // a session told to look the rest up always does, at the price of a turn on
@@ -1487,14 +1495,10 @@ func grokReviewPrompt(a *CodeAudit, todo []CodeAuditFinding) string {
 		"Record each verdict: %s. "+
 		"When you're done, run `wp ship --summary \"what you fixed, filed and rejected, and why\"`: the summary is your reply to the user.\n\n", markHint(id, "why"))
 	writeAuditFindings(&b, todo)
-	if idx := strings.Index(a.Summary, "lower-priority council finding(s) capped by aggregator"); idx >= 0 {
-		// Surface capped sibling finding refs directly in the round prompt so
-		// the session can inspect and mark them (Audit #2493.7).
-		start := strings.LastIndex(a.Summary[:idx], "(")
-		if start < 0 {
-			start = idx
-		}
-		fmt.Fprintf(&b, "\n\nNote: %s — inspect with `wp audit show` and mark with `wp audit mark` if relevant.\n", strings.TrimSpace(a.Summary[start:]))
+	if m := cappedCouncilNoteRE.FindStringSubmatch(strings.TrimSpace(a.Summary)); len(m) == 3 {
+		// Reconstruct the note strictly from the validated integer count and
+		// #audit.ordinal refs (never emitting raw model-written summary text).
+		fmt.Fprintf(&b, "\n\nNote: %s lower-priority council finding(s) capped by aggregator; see sibling findings %s — inspect with `wp audit show` and mark with `wp audit mark` if relevant.\n", m[1], m[2])
 	}
 	return promptText(b.String())
 }
@@ -1674,7 +1678,7 @@ func (s *Service) cancelOrphanReviewAudits(ctx context.Context) {
 		AND NOT (a.created_at > ? AND `+roundAuditOutlives+`)
 		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.kind = 'review'
 			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
-		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND coalesce(w.audit_id, 0) != a.id
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND w.audit_id IS NOT NULL AND w.audit_id != a.id
 		AND NOT (a.created_at > ? AND coalesce(w.reason, '') NOT LIKE ?
 			AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done')))
 		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+`
@@ -1753,7 +1757,7 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 		FROM code_audits a JOIN work_log w ON w.kind = 'review'
 			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
-		AND coalesce(w.audit_id, 0) != a.id AND coalesce(w.reason, '') NOT LIKE ?
+		AND w.audit_id IS NOT NULL AND w.audit_id != a.id AND coalesce(w.reason, '') NOT LIKE ?
 		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
 		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+` AND w.kind = 'review'
@@ -1762,8 +1766,9 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
-		AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
-		AND `+reviewerOutlives+`
+		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
+		AND coalesce(w.reason, '') NOT LIKE ?
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
 		ORDER BY 1 LIMIT ?`, AuditReview, since, roundAuditOutwaited+"%", roundCancelledBy+"%",
 		AuditReview, since, roundCancelledBy+"%",
 		AuditReview, since, reviewerKeyLike, roundCancelledBy+"%",
