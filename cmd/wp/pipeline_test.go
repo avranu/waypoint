@@ -291,3 +291,34 @@ func TestHelperPanelRecordsTheModelThatRan(t *testing.T) {
 		t.Fatalf("expected the default model haiku recorded, got %+v", pj.runs)
 	}
 }
+
+// wp pipeline show doesn't call an expanded check on while expanded checks are
+// off: it wouldn't run (2463.2).
+func TestPipelineShowMarksGatedExpandedChecksOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{ProjectID: 1, Source: "system", Effective: core.PipelineConfig{
+				Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}, "security": {Enabled: true, Model: "haiku"}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	var out, errb bytes.Buffer
+	if code := run([]string{"pipeline", "show", "-p", "WP"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline show: code=%d err=%s", code, errb.String())
+	}
+	for _, want := range []string{"[OFF] security", "expanded checks off)", "[ON ] tests"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pipeline show output lacks %q:\n%s", want, out.String())
+		}
+	}
+}

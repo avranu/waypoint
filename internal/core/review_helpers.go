@@ -1091,9 +1091,11 @@ func helperRunCounts(r AuditHelperRun) (raised, confirmed int) {
 
 func helperCheckVerdict(state string, answered bool, leads, confirmed int) string {
 	switch state {
-	case "failed", "stopped":
+	case "failed":
 		return pipeline.VerdictError
-	case "skipped":
+	case "skipped", "stopped":
+		// A stopped run was cancelled (superseded or stopped by hand): it says
+		// nothing about the check, so it mustn't count toward the error alarm.
 		return pipeline.VerdictSkipped
 	default:
 		if !answered {

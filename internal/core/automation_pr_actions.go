@@ -13,7 +13,7 @@ import (
 
 // prRepoParam and prParam are shared by the steps that act on a pull request.
 var prParam = ParamDef{Name: "pr", Label: "Pull request", Type: PTemplate, Advanced: true, Placeholder: "{{.Steps.pr.Number}}",
-	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made."}
+	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made (not one running beside it in parallel)."}
 
 var prNumRE = lazyre.New(`^(?:([\w.-]+/[\w./-]+))?#?(\d+)$`)
 
@@ -37,14 +37,15 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	case c.data.PR != nil:
 		pr, err = c.S.prByID(c.Ctx, c.S.db.R, c.data.PR.ID)
 	default:
-		// Guard against parallel sibling mutations and select deterministically
-		// by declaration position (highest Position, then Iteration) rather than
-		// goroutine start order (audits 2382.12, 2382.19, 2383.10).
+		// The last open_pr by declaration position (highest Position, then
+		// Iteration), read under the lock (audits 2382.12, 2382.19, 2383.10).
+		// A branch of a parallel block skips its siblings' open_pr: whether
+		// that one finished first is down to timing (2463.3).
 		var bestID int64
 		bestPos, bestIter := -1, -1
 		c.x.mu.Lock()
 		for _, row := range c.x.order {
-			if row.Type != "open_pr" || row.Outputs == nil {
+			if row.Type != "open_pr" || row.Outputs == nil || slices.Contains(c.siblings, row.StepID) {
 				continue
 			}
 			id, ok := anyFloat(row.Outputs["ID"])
