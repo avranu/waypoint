@@ -7,6 +7,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // shipWaitDefault bounds the wait. shipWaitMax is the longest it may run
@@ -61,7 +63,7 @@ func (c *cli) cliPolledHarness() string {
 	if c.agentHeader() == "" {
 		return ""
 	}
-	if h := detectHarness(os.Getenv); h != "" && h != "claude" {
+	if h := detectHarness(os.Getenv); core.IsCLIPolledHarness(h) {
 		return h
 	}
 	return ""
@@ -200,13 +202,13 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 		switch why {
 		case stopBound:
 			if cliHarness != "" {
-				c.println("The review is still going; stopped waiting here. Run `wp ship` again to receive findings, or Waypoint will open the pull request unarmed with findings carried to its review gate if they go undelivered.")
+				c.println("The review is still going; stopped waiting here. Run `wp ship` (or `wp ship --review` on an already-open pull request) to receive findings, or Waypoint will open the pull request unarmed with findings carried to its review gate if they go undelivered.")
 			} else {
 				c.println("The review is still going; stopped waiting here, so what it finds comes to you as before.")
 			}
 		case stopLost:
 			if cliHarness != "" {
-				c.println(fmt.Sprintf("Lost touch with Waypoint while waiting (%v). Run `wp ship` again to receive findings, or Waypoint will open the pull request unarmed with findings carried to its review gate if they go undelivered.", werr))
+				c.println(fmt.Sprintf("Lost touch with Waypoint while waiting (%v). Run `wp ship` (or `wp ship --review` on an already-open pull request) to receive findings, or Waypoint will open the pull request unarmed with findings carried to its review gate if they go undelivered.", werr))
 			} else {
 				c.println(fmt.Sprintf("Lost touch with Waypoint while waiting (%v); what the review finds comes to you as before.", werr))
 			}

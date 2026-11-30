@@ -291,15 +291,29 @@ func (s *Service) setRound(ctx context.Context, t *tx, id int64, from []string, 
 		return false, nil
 	}
 	if state != RoundPending && state != RoundRunning {
-		if _, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", id)); cerr != nil {
-			s.log.WarnContext(ctx, "cancel queued review message of ended round", "round", id, "state", state, "err", cerr)
-		}
+		s.cancelQueuedReviewMessage(ctx, t, id)
 	}
 	var issue int64
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, id).Scan(&issue); err == nil {
 		s.emitWorkLog(ctx, t, issue, id, state)
 	}
 	return true, nil
+}
+
+// cancelQueuedReviewMessage cancels any queued CLI review:<roundID> message
+// inside the transaction that ends or stops the round (WP-2094).
+func (s *Service) cancelQueuedReviewMessage(ctx context.Context, t *tx, roundID int64) {
+	if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", roundID)); err != nil {
+		s.log.WarnContext(ctx, "cancel queued review message of ended round", "round", roundID, "err", err)
+	}
+}
+
+// cancelQueuedRoundNews drops any queued check:% or review:<roundID> messages
+// left for a released round's session (WP-2094).
+func (s *Service) cancelQueuedRoundNews(ctx context.Context, roundID, sessionID int64) {
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`, fmt.Sprintf("review:%d", roundID), sessionID); err != nil {
+		s.log.WarnContext(ctx, "drop the queued news of a released round", "round", roundID, "session", sessionID, "err", err)
+	}
 }
 
 // setRoundNow is setRound in a write of its own.

@@ -648,38 +648,69 @@ func TestHeldShipEndedKeepsTheTurnUnlessTheTreeIsClean(t *testing.T) {
 // prints a guardrail warning explaining how review findings are delivered and
 // when failover opens the PR unarmed; Claude Code sessions do not get it.
 func TestShipWorkNoWaitWarnsInCLIPolledHarness(t *testing.T) {
+	agEnv := map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "conv-99"}
 	for _, tc := range []struct {
-		name    string
-		env     map[string]string
-		want    bool
-		harness string
+		name       string
+		env        map[string]string
+		args       []string
+		needsAgent bool
+		asJSON     bool
+		want       bool
+		harness    string
 	}{
 		{
 			name:    "antigravity warns",
-			env:     map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "conv-99"},
+			env:     agEnv,
+			args:    []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
 			want:    true,
 			harness: "antigravity",
 		},
 		{
 			name:    "codex warns",
 			env:     map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "", "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "", "CODEX_SANDBOX": "1"},
+			args:    []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
 			want:    true,
 			harness: "codex",
 		},
 		{
 			name:    "opencode with claude model still warns",
 			env:     map[string]string{"CLAUDECODE": "", "WAYPOINT_AGENT": "anthropic/claude-opus-5-5", "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": "", "OPENCODE": "1"},
+			args:    []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
 			want:    true,
 			harness: "opencode",
 		},
 		{
 			name: "claude does not warn",
 			env:  map[string]string{"CLAUDECODE": "1", "WAYPOINT_AGENT": "claude", "ANTIGRAVITY_AGENT": "", "ANTIGRAVITY_CONVERSATION_ID": ""},
+			args: []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
 			want: false,
+		},
+		{
+			name: "suppressed when --no-wait is unset",
+			env:  agEnv,
+			args: []string{"--no-arm", "--no-babysit", "--no-move"},
+			want: false,
+		},
+		{
+			name:       "suppressed when HeldNeedsAgent is true",
+			env:        agEnv,
+			args:       []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
+			needsAgent: true,
+			want:       false,
+		},
+		{
+			name:   "suppressed when --json is set",
+			env:    agEnv,
+			args:   []string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"},
+			asJSON: true,
+			want:   false,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			c, out, _ := waitEnv(t, waitingAnswer())
+			c, out, _ := waitEnv(t, func(w http.ResponseWriter) {
+				_, _ = w.Write([]byte(`{"outcome":"none"}`))
+			})
+			c.asJSON = tc.asJSON
 			for k, v := range tc.env {
 				t.Setenv(k, v)
 			}
@@ -693,14 +724,20 @@ func TestShipWorkNoWaitWarnsInCLIPolledHarness(t *testing.T) {
 			}
 			t.Chdir(dir)
 			old := reopenPR
+			needs := tc.needsAgent
 			reopenPR = func(*cli, prOpenFlags) (*openedPR, []byte, error) {
-				return &openedPR{Held: "Pushed.", HeldNeedsAgent: new(bool)}, []byte(`{}`), nil
+				return &openedPR{Held: "Pushed.", HeldNeedsAgent: &needs}, []byte(`{}`), nil
 			}
 			t.Cleanup(func() { reopenPR = old })
 			fs := flag.NewFlagSet("ship", flag.ContinueOnError)
 			f := addPROpenFlags(fs)
 			so := addShipFlags(fs)
-			if err := fs.Parse([]string{"--no-arm", "--no-babysit", "--no-move", "--no-wait"}); err != nil {
+			if tc.name == "antigravity warns" {
+				if fl := fs.Lookup("no-wait"); fl == nil || !strings.Contains(fl.Usage, "fail over to an unarmed pull request") {
+					t.Errorf("--no-wait usage did not describe CLI failover: %v", fl)
+				}
+			}
+			if err := fs.Parse(tc.args); err != nil {
 				t.Fatal(err)
 			}
 			if _, err := c.shipWork(f, so, "", false, []string{"WP-9"}, true); err != nil {
@@ -711,29 +748,55 @@ func TestShipWorkNoWaitWarnsInCLIPolledHarness(t *testing.T) {
 			if hasWarn != tc.want {
 				t.Fatalf("warn=%v, want %v; output:\n%s", hasWarn, tc.want, got)
 			}
-			if tc.want && !strings.Contains(got, tc.harness) {
-				t.Errorf("warning did not name harness %q:\n%s", tc.harness, got)
+			if tc.want {
+				if !strings.Contains(got, tc.harness) {
+					t.Errorf("warning did not name harness %q:\n%s", tc.harness, got)
+				}
+				if !strings.Contains(got, "wp ship --review") || !strings.Contains(got, "15 minutes") {
+					t.Errorf("warning missing --review guidance or window:\n%s", got)
+				}
 			}
 		})
 	}
 }
 
 // WP-2094: When waitHeldShip stops at the timeout bound or loses touch in a
-// CLI-polled harness, it instructs re-running wp ship rather than saying
-// findings come "as before".
+// CLI-polled harness, it instructs re-running wp ship (or wp ship --review on
+// an already-open PR) rather than saying findings come "as before".
 func TestHeldShipBoundMessageInCLIPolledHarness(t *testing.T) {
-	c, out, _ := waitEnv(t, waitingAnswer())
-	t.Setenv("CLAUDECODE", "")
-	t.Setenv("WAYPOINT_AGENT", "")
-	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-42")
-	so := shipOpts{noWait: new(bool), waitTimeout: new(time.Duration)}
-	*so.waitTimeout = 1500 * time.Millisecond
-	o := &openedPR{Held: "held"}
-	if _, _, done, err := c.waitHeldShip(heldFlags(), so, o, nil, "WP-9", ""); err != nil || done {
-		t.Fatalf("done=%v err=%v", done, err)
-	}
-	got := out.String()
-	if !strings.Contains(got, "Run `wp ship` again") || strings.Contains(got, "as before") {
-		t.Fatalf("unexpected bound message for CLI-polled harness:\n%s", got)
-	}
+	t.Run("stopBound", func(t *testing.T) {
+		c, out, _ := waitEnv(t, waitingAnswer())
+		t.Setenv("CLAUDECODE", "")
+		t.Setenv("WAYPOINT_AGENT", "")
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-42")
+		so := shipOpts{noWait: new(bool), waitTimeout: new(time.Duration)}
+		*so.waitTimeout = 1500 * time.Millisecond
+		o := &openedPR{Held: "held"}
+		if _, _, done, err := c.waitHeldShip(heldFlags(), so, o, nil, "WP-9", ""); err != nil || done {
+			t.Fatalf("done=%v err=%v", done, err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "Run `wp ship` (or `wp ship --review` on an already-open pull request)") || strings.Contains(got, "as before") {
+			t.Fatalf("unexpected bound message for CLI-polled harness:\n%s", got)
+		}
+	})
+	t.Run("stopLost", func(t *testing.T) {
+		c, out, _ := waitEnv(t, waitingAnswer(), badGateway)
+		recordSleeps(t)
+		t.Setenv("CLAUDECODE", "")
+		t.Setenv("WAYPOINT_AGENT", "")
+		t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-42")
+		so := shipOpts{noWait: new(bool), waitTimeout: new(time.Duration)}
+		*so.waitTimeout = 1500 * time.Millisecond
+		o := &openedPR{Held: "held"}
+		if _, _, done, err := c.waitHeldShip(heldFlags(), so, o, nil, "WP-9", ""); err != nil || done {
+			t.Fatalf("done=%v err=%v", done, err)
+		}
+		got := out.String()
+		if !strings.Contains(got, "Lost touch with Waypoint while waiting") ||
+			!strings.Contains(got, "Run `wp ship` (or `wp ship --review` on an already-open pull request)") ||
+			strings.Contains(got, "as before") {
+			t.Fatalf("unexpected lost-touch message for CLI-polled harness:\n%s", got)
+		}
+	})
 }

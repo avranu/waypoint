@@ -436,6 +436,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		bp.facts.idleHeld()
 		return fmt.Sprintf("audit #%d, %s's adversarial review round, is still going: end your turn, and Waypoint carries the round on when it ends: it opens the pull request itself, or gives you what it found. Nothing more to run.", audit, g.key), "", nil
 	case doTell:
+		var sid int64
+		if g.x != nil {
+			sid = g.x.ID
+		}
 		if out.Need == needMarks {
 			todo, lines, err := s.againTodoLines(ctx, audit)
 			if err != nil || len(todo) == 0 {
@@ -445,12 +449,22 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			// Handing findings back directly on wp ship delivers any queued
 			// CLI review:<round> message so undelivered failover does not fire
 			// while the session is actively working on them (WP-2094).
-			s.writeLogged(ctx, "mark queued review message delivered by ship hold", `UPDATE session_messages SET state = 'delivered', via = 'ship', delivered_at = ?, batch_until = NULL WHERE session_id = ? AND step_key = ? AND state = 'queued'`, s.nowMS(), g.x.ID, fmt.Sprintf("review:%d", round))
+			s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
 			return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
 				g.key, audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
 		}
+		// Handing report instructions back directly on wp ship also delivers any
+		// queued CLI review:<round> prompt (e.g. review_model=session) so
+		// undelivered failover does not fire while the session runs its review
+		// (WP-2094).
+		s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
 		return reportHold(g.key, index, bp.Base), "", nil
 	case doEnd:
+		var sid int64
+		if g.x != nil {
+			sid = g.x.ID
+		}
+		s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
 		return reportHold(g.key, index, bp.Base), "", nil
 	case doRelease:
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
@@ -1677,7 +1691,11 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			// Handing check disagreements back directly on wp ship delivers any
 			// queued check:<audit>:* message so CLI undelivered failover does
 			// not fire while the session is actively addressing them (WP-2094).
-			s.writeLogged(ctx, "mark queued check message delivered by ship hold", `UPDATE session_messages SET state = 'delivered', via = 'ship', delivered_at = ?, batch_until = NULL WHERE session_id = ? AND step_key LIKE ? AND state = 'queued'`, s.nowMS(), g.x.ID, fmt.Sprintf("check:%d:%%", check))
+			var sid int64
+			if g.x != nil {
+				sid = g.x.ID
+			}
+			s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("check:%d:%%", check), true)
 			kinds := "rejections it thinks were wrong, fixes it thinks don't fix the problem, or filings of problems it thinks the change causes"
 			if own {
 				kinds += ", or what your review raised that your report of it left out or made milder"
@@ -1704,6 +1722,80 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		s.log.WarnContext(ctx, "a round's check of its marks ended without an answer; they stand unchecked", "round", round, "audit", check, "status", status)
 	}
 	return 0, "", true, own && strings.Contains(asked, checkLeftOut), nil
+}
+
+// markShipHoldDelivered delivers any queued review:<round> or check:<audit>:%
+// session messages when a wp ship hold hands those findings or review
+// instructions back directly to the session, using the same task-binding check,
+// EvSessionMessage event, and session publish as AckShipNews (WP-2094).
+func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessionID, taskID int64, key string, like bool) {
+	if sessionID == 0 || key == "" {
+		return
+	}
+	delivered := false
+	err := s.write(ctx, actor, func(t *tx) error {
+		x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sessionID), s.nowMS())
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		q := `SELECT id, step_key FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`
+		if like {
+			q = `SELECT id, step_key FROM session_messages WHERE session_id = ? AND step_key LIKE ? AND state = 'queued'`
+		}
+		rows, err := t.QueryContext(ctx, q, sessionID, key)
+		if err != nil {
+			return err
+		}
+		type queuedMsg struct {
+			id      int64
+			stepKey string
+		}
+		var msgs []queuedMsg
+		for rows.Next() {
+			var m queuedMsg
+			if err := rows.Scan(&m.id, &m.stepKey); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			msgs = append(msgs, m)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		now := s.nowMS()
+		for _, m := range msgs {
+			if !shipNewsKey(m.stepKey) {
+				continue
+			}
+			if of, bound := messageTask(ctx, t, m.stepKey); !bound || of != taskID {
+				continue
+			}
+			res, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = 'ship', delivered_at = ?, batch_until = NULL WHERE id = ? AND session_id = ? AND state = 'queued'`, now, m.id, sessionID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				continue
+			}
+			delivered = true
+			s.log.InfoContext(ctx, "session message delivered by ship hold", "message", m.id, "session", sessionID, "step_key", m.stepKey)
+			t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.id, "via": "ship"}))
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "mark queued message delivered by ship hold", "session", sessionID, "task", taskID, "step_key", key, "err", err)
+		return
+	}
+	if delivered {
+		s.publishSession(ctx, sessionID)
+	}
 }
 
 // checkingText is what a ship is told while its marks are checked, whether

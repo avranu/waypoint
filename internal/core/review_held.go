@@ -244,6 +244,25 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	return sh, nil
 }
 
+// disarmUnreviewedPR disarms any existing auto-merge on prID when an unreviewed
+// or incomplete pre-PR review fails over (fail closed, WP-1908, WP-2021, WP-2094).
+// It tries actor first (when non-nil) and falls back to SystemActor on ErrForbidden.
+func (s *Service) disarmUnreviewedPR(ctx context.Context, actor *Actor, prID int64) (wasArmed bool, err error) {
+	cur, perr := s.prByID(ctx, s.db.R, prID)
+	if perr != nil || cur.ArmedAt == nil {
+		return false, nil
+	}
+	if actor != nil {
+		err = s.DisarmMerge(ctx, actor, prID)
+		if errors.Is(err, ErrForbidden) {
+			err = s.DisarmMerge(ctx, SystemActor(), prID)
+		}
+	} else {
+		err = s.DisarmMerge(ctx, SystemActor(), prID)
+	}
+	return true, err
+}
+
 // shipAuthorize finds who the ship acts as and refuses what Waypoint may
 // not ship: the authority gone (the round ends with why), a pull request
 // open from the branch that isn't the task's, a branch that moved after the
@@ -258,18 +277,19 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 	if why != "" {
 		if !reviewed {
 			if id := s.openPROfBranch(ctx, bp); id != 0 {
-				var repo string
-				var number int
-				var armedAt sql.NullInt64
-				if qerr := s.db.R.QueryRowContext(ctx, `SELECT repo, number, armed_at FROM pull_requests WHERE id = ?`, id).Scan(&repo, &number, &armedAt); qerr == nil {
-					if keys, kerr := s.pullTaskKeys(ctx, repo, number); kerr == nil && slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
-						if armedAt.Valid {
-							if derr := s.DisarmMerge(ctx, SystemActor(), id); derr != nil {
-								s.log.WarnContext(ctx, "disarm open PR after stopped unreviewed failover", "round", r.id, "pr", id, "err", derr)
-							}
+				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil {
+					if keys, kerr := s.pullTaskKeys(ctx, pr.Repo, pr.Number); kerr == nil && slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+						wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, id)
+						disarmText := "It was left unarmed"
+						switch {
+						case wasArmed && derr != nil:
+							s.log.WarnContext(ctx, "disarm open PR after stopped unreviewed failover", "round", r.id, "pr", id, "err", derr)
+							disarmText = "Waypoint couldn't disarm its existing auto-merge (" + derr.Error() + ")"
+						case wasArmed:
+							disarmText = "Its existing auto-merge was disarmed"
 						}
-						s.carryAudits(ctx, r.id, id, number)
-						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. Its existing auto-merge was disarmed and undecided review findings were carried to its review gate.", r.key, repo, number, why)
+						s.carryAudits(ctx, r.id, id, pr.Number)
+						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. %s and any undecided review findings were carried to its review gate.", r.key, pr.Repo, pr.Number, why, disarmText)
 						return true, s.stopShipWith(ctx, r, in, body, "review failover stopped on open pull request", why)
 					}
 				}
@@ -423,11 +443,7 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				// or timed-out pre-PR review opens the PR so work isn't lost,
 				// but never arms auto-merge — and disarms any existing arm on
 				// the branch's PR so it cannot auto-merge unreviewed.
-				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur.ArmedAt != nil {
-					err := s.DisarmMerge(ctx, actor, pr.ID)
-					if errors.Is(err, ErrForbidden) {
-						err = s.DisarmMerge(ctx, SystemActor(), pr.ID)
-					}
+				if wasArmed, err := s.disarmUnreviewedPR(ctx, actor, pr.ID); wasArmed {
 					if err != nil {
 						notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+err.Error())
 					} else {
@@ -656,9 +672,7 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 		if n, _ := res.RowsAffected(); n > 0 {
 			s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 		}
-		if _, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", r.id)); cerr != nil {
-			s.log.WarnContext(ctx, "cancel queued review message of reviewed round", "round", r.id, "err", cerr)
-		}
+		s.cancelQueuedReviewMessage(ctx, t, r.id)
 		return s.endShippedStep(ctx, t, r.id)
 	})
 }

@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/core"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -257,7 +258,7 @@ func addShipFlags(fs *flag.FlagSet) shipOpts {
 		noBabysit:   fs.Bool("no-babysit", false, "don't babysit it"),
 		notify:      fs.Bool("notify", false, "wake me when it merges (only if work must follow)"),
 		blocking:    fs.Bool("blocking", false, "wake me within minutes (only if other work waits on it)"),
-		noWait:      fs.Bool("no-wait", false, "don't wait for the review round's findings or the pull request's first checks: end as before"),
+		noWait:      fs.Bool("no-wait", false, fmt.Sprintf("don't wait for the review round's findings or the pull request's first checks (in non-Claude CLI sessions, undelivered review findings fail over to an unarmed pull request after %d minutes)", int(core.CLIReviewUndeliveredWait.Minutes()))),
 		waitTimeout: fs.Duration("wait-timeout", shipWaitDefault, "how long to wait on a review round and the first checks before ending as with --no-wait (at most "+waitMaxText()+"; `DURATION`)"),
 		summary:     fs.String("summary", "", "your final reply to the person, shown as the turn ends if the ship goes as expected (no reply turn after it); {task}, {pr} and {url} are filled in (`TEXT`)"),
 	}
@@ -332,7 +333,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		}
 		if *so.noWait && !factAsks(o.HeldNeedsAgent) && !c.asJSON {
 			if h := c.cliPolledHarness(); h != "" {
-				c.println(fmt.Sprintf("Warning: --no-wait skips waiting for pre-PR review findings in %s sessions (which don't receive tmux prompts). Run `wp ship` without --no-wait to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after 15 minutes with findings carried to its review gate.", h))
+				c.println(fmt.Sprintf("Warning: --no-wait skips waiting for pre-PR review findings in %s sessions (which don't receive tmux prompts). Run `wp ship` (or `wp ship --review` on an already-open pull request) without --no-wait to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after %d minutes with findings carried to its review gate.", h, int(core.CLIReviewUndeliveredWait.Minutes())))
 			}
 		}
 		if len(f.also) > 0 && !c.asJSON {

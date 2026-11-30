@@ -15,7 +15,7 @@ import (
 // on it. The session's own ship (ShipAsks, ShipAudited) and a Stop (Stopped)
 // are asked as well as the plain decision, and each doNothing says why.
 func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
-	limits := []time.Duration{cliReviewUndeliveredWait, checkPatience, heldScreenWait, readWait, reviewRunMax + autopilotNothingRetry, checkPatience + heldScreenWait, strandedShipWindow, shipGiveUp}
+	limits := []time.Duration{CLIReviewUndeliveredWait, checkPatience, heldScreenWait, readWait, reviewRunMax + autopilotNothingRetry, checkPatience + heldScreenWait, strandedShipWindow, shipGiveUp}
 	ages := []time.Duration{0, 48 * time.Hour}
 	for _, l := range limits {
 		ages = append(ages, l-1, l, l+1)

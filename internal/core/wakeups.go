@@ -263,7 +263,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, coalesce(cli, ''), machine, state, user_id, agent, stopped_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &harness, &machine, &state, &user, &agent, &stopped); err != nil {
 		return
 	}
-	if harness != "" && harness != "claude" {
+	if IsCLIPolledHarness(harness) {
 		skip("non-Claude CLI sessions don't take socket messages")
 		return
 	}

@@ -42,6 +42,11 @@ type beforePR struct {
 	Draft  bool     `json:"draft,omitempty"`
 	Ready  bool     `json:"ready,omitempty"`
 	Urgent bool     `json:"urgent,omitempty"`
+	// Existing is true when this review round was scheduled with --review on a
+	// branch that already had an open pull request (WP-2094): roundInOf must
+	// not treat that pre-existing PR as a newly opened PR that finishes the
+	// round before findings are decided.
+	Existing bool `json:"existing,omitempty"`
 	// Message is the ship's -m, which wp ship posts on the task once the
 	// pull request opens, and Summary its --summary (the reply to the
 	// person, with {task} {pr} {url} still unfilled): the newest ship's
@@ -562,15 +567,15 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
 		stacked = base
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, Existing: existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	}
 	if cliPolledSession(g.x) {
-		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do. Run `wp ship` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after %d minutes with findings carried to its review gate.", head, g.key, int(cliReviewUndeliveredWait.Minutes()))
+		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do. Run `wp ship` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after %d minutes with findings carried to its review gate.", head, g.key, int(CLIReviewUndeliveredWait.Minutes()))
 		if existing {
-			wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends. Run `wp ship` (without --no-wait) to receive findings here.", head, g.key)
+			wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends. Run `wp ship --review` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint disarms auto-merge after %d minutes and carries findings to its review gate.", head, g.key, int(CLIReviewUndeliveredWait.Minutes()))
 		}
 	}
 	var assessed *triageRow
