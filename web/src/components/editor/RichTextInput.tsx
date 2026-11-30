@@ -819,6 +819,11 @@ function LinkForm({
       setError('A link starts with https://, http://, mailto:, / or #.')
       return
     }
+    // Text typed for a new link is not dropped for want of an address.
+    if (!h && text.trim()) {
+      setError('Give the link an address.')
+      return
+    }
     onApply(h, text.trim())
   }
   return (
@@ -839,7 +844,10 @@ function LinkForm({
             aria-label="Link text"
             placeholder="Text"
             value={text}
-            onChange={(e) => setText(e.target.value)}
+            onChange={(e) => {
+              setText(e.target.value)
+              setError('')
+            }}
           />
         )}
         <Input
