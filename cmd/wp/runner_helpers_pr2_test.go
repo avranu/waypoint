@@ -315,3 +315,20 @@ func TestPreflightBeforePushScansWhatThePushUploads(t *testing.T) {
 		t.Fatalf("an older git must still find a secret: %v", err)
 	}
 }
+
+// The panel's cap leaves out low findings only: a confirmed medium or worse
+// one past it would reach nobody (audit 2467.7).
+func TestAggregateCombinedNeverCapsMediumOrWorse(t *testing.T) {
+	in := []combined{
+		{title: "L", path: "a.go", line: 1, severity: "low", problem: "a nit in the alpha loader", from: []string{"a.1"}},
+		{title: "M1", path: "b.go", line: 1, severity: "medium", problem: "writes are dropped on retry", from: []string{"b.1"}},
+		{title: "M2", path: "c.go", line: 1, severity: "medium", problem: "timezone offset ignored", from: []string{"c.1"}},
+		{title: "H", path: "d.go", line: 1, severity: "high", problem: "token printed to logs", from: []string{"d.1"}},
+	}
+	for _, dedupe := range []bool{false, true} {
+		out, capped := aggregateCombined(in, 2, dedupe)
+		if len(out) != 3 || out[0].title != "H" || len(capped) != 1 || capped["a.1"] == "" {
+			t.Errorf("dedupe=%v: kept %+v, capped %v; want the three medium or worse kept and the low one capped", dedupe, out, capped)
+		}
+	}
+}

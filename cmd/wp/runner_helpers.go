@@ -1382,8 +1382,12 @@ func (e *helperEnv) combine(ctx context.Context, findings []any, leads []panelLe
 			"leads":        c.from,
 		})
 	}
-	fmt.Fprintf(e.run.out, "Combined the panel's %d confirmed problem%s into %d finding%s beside the reviewer's; %d the same as the reviewer's ($%.3f, %ds)%s\n",
-		len(leads), map[bool]string{true: "", false: "s"}[len(leads) == 1], len(out), map[bool]string{true: "", false: "s"}[len(out) == 1], len(same), run.CostUSD, run.MS/1000, noteIf(run.Error))
+	left := ""
+	if len(capped) > 0 {
+		left = fmt.Sprintf("; %d low ones past the limit of %d findings left out", len(capped), e.h.MaxFindings)
+	}
+	fmt.Fprintf(e.run.out, "Combined the panel's %d confirmed problem%s into %d finding%s beside the reviewer's; %d the same as the reviewer's%s ($%.3f, %ds)%s\n",
+		len(leads), map[bool]string{true: "", false: "s"}[len(leads) == 1], len(out), map[bool]string{true: "", false: "s"}[len(out) == 1], len(same), left, run.CostUSD, run.MS/1000, noteIf(run.Error))
 	return added, cut
 }
 
@@ -1778,9 +1782,12 @@ func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates 
 	return kept, cut, omitted, judgeModel, cost, nil
 }
 
-// aggregateCombined applies consensus ranking and MaxFindings capping (and full
-// cross-check dedupe when dedupe is true, i.e. the unmerged fallback) to panel
-// findings before they reach the main agent (WP-2068).
+// aggregateCombined ranks the panel's findings worst first, then by how many
+// checks raised them, before they reach the main agent (WP-2068); dedupe
+// (the unmerged fallback) merges the same defect across checks first.
+// maxFindings caps the low findings only: a confirmed medium or worse one
+// left out would reach nobody (audit 2467.7), so those all go, even past it.
+// The second result is why each lead of a finding left out was.
 func aggregateCombined(in []combined, maxFindings int, dedupe bool) ([]combined, map[string]string) {
 	if len(in) == 0 {
 		return in, nil
@@ -1789,74 +1796,54 @@ func aggregateCombined(in []combined, maxFindings int, dedupe bool) ([]combined,
 	if limit <= 0 {
 		limit = 25
 	}
-	if !dedupe {
-		type ranked struct {
-			idx int
-			c   combined
-		}
-		items := make([]ranked, len(in))
+	var out []combined
+	if dedupe {
+		aggIn := make([]core.PipelineAggregatedFinding, len(in))
 		for i, c := range in {
-			items[i] = ranked{idx: i, c: c}
+			aggIn[i] = core.PipelineAggregatedFinding{
+				Title:    c.title,
+				Path:     c.path,
+				Line:     c.line,
+				Severity: c.severity,
+				Problem:  c.problem,
+				From:     c.from,
+			}
 		}
-		slices.SortStableFunc(items, func(a, b ranked) int {
-			if sa, sb := severityRank(a.c.severity), severityRank(b.c.severity); sa != sb {
+		merged, _ := core.PipelineAggregateFindings(aggIn, len(aggIn))
+		out = make([]combined, len(merged))
+		for i, k := range merged {
+			out[i] = combined{
+				title:    k.Title,
+				path:     k.Path,
+				line:     k.Line,
+				severity: k.Severity,
+				problem:  k.Problem,
+				from:     k.From,
+			}
+		}
+	} else {
+		out = slices.Clone(in)
+		slices.SortStableFunc(out, func(a, b combined) int {
+			if sa, sb := severityRank(a.severity), severityRank(b.severity); sa != sb {
 				return sa - sb
 			}
-			if ca, cb := len(a.c.from), len(b.c.from); ca != cb {
-				return cb - ca
-			}
-			return a.idx - b.idx
+			return len(b.from) - len(a.from)
 		})
-		if len(items) <= limit {
-			out := make([]combined, len(items))
-			for i, it := range items {
-				out[i] = it.c
-			}
-			return out, nil
-		}
-		out := make([]combined, limit)
-		for i := 0; i < limit; i++ {
-			out[i] = items[i].c
-		}
-		capped := make(map[string]string)
-		for _, it := range items[limit:] {
-			for _, id := range it.c.from {
-				capped[id] = fmt.Sprintf("capped by panel aggregator (limit %d)", limit)
-			}
-		}
-		return out, capped
 	}
-	aggIn := make([]core.PipelineAggregatedFinding, len(in))
-	for i, c := range in {
-		aggIn[i] = core.PipelineAggregatedFinding{
-			Title:    c.title,
-			Path:     c.path,
-			Line:     c.line,
-			Severity: c.severity,
-			Problem:  c.problem,
-			From:     c.from,
+	keep := 0
+	for i, c := range out {
+		if i < limit || severityRank(c.severity) < severityRank("low") {
+			keep = i + 1
 		}
 	}
-	keptAgg, droppedAgg := core.PipelineAggregateFindings(aggIn, limit)
-	out := make([]combined, len(keptAgg))
-	for i, k := range keptAgg {
-		out[i] = combined{
-			title:    k.Title,
-			path:     k.Path,
-			line:     k.Line,
-			severity: k.Severity,
-			problem:  k.Problem,
-			from:     k.From,
-		}
-	}
-	if len(droppedAgg) == 0 {
+	if keep == len(out) {
 		return out, nil
 	}
 	capped := make(map[string]string)
-	for _, d := range droppedAgg {
-		for _, id := range d.From {
+	for _, c := range out[keep:] {
+		for _, id := range c.from {
 			capped[id] = fmt.Sprintf("capped by panel aggregator (limit %d)", limit)
 		}
 	}
-	return out, capped
+	return out[:keep], capped
 }

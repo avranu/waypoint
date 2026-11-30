@@ -640,7 +640,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <p className="text-xs text-muted">
                       Controls pre-PR adversarial review round caps, medium-finding growth, yield
                       stop floor, probes, and the maximum deduplicated panel findings sent to the
-                      agent. Leave any field blank to inherit.
+                      agent (only low ones are left out past it). Leave any field blank to inherit.
                     </p>
                   </div>
                 </div>
