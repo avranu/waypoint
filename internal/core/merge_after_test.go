@@ -148,12 +148,35 @@ func TestMergeAfterFromTaskLinks(t *testing.T) {
 func TestSetPRMergeAfterRefuses(t *testing.T) {
 	be := newBabysitEnvOn(t, "forgejo")
 	be.queuedDraft(7, "add-export", "7777777aaaa")
+	be.queuedDraft(8, "fix-ci", "8888888bbbb")
 	id := be.pr(7).ID
 	if _, err := be.s.SetPRMergeAfter(be.ctx, be.admin, id, "", 7, true); err == nil || !strings.Contains(err.Error(), "itself") {
 		t.Errorf("itself: %v", err)
 	}
 	if _, err := be.s.SetPRMergeAfter(be.ctx, be.admin, id, "", 99, true); !errors.Is(err, ErrNotFound) {
 		t.Errorf("unknown: %v", err)
+	}
+	// Another agent (different family) can reorder PR #7 even though another
+	// agent authored it, and also reorder a person-authored PR.
+	other := agentActorFor(be.admin, "openai/codex")
+	if d, err := be.s.SetPRMergeAfter(be.ctx, other, id, "", 8, true); err != nil || len(d.MergeAfter) != 1 {
+		t.Errorf("another agent set merge-after: %+v %v", d, err)
+	}
+	if d, err := be.s.SetPRMergeAfter(be.ctx, other, id, "", 8, false); err != nil || len(d.MergeAfter) != 0 {
+		t.Errorf("another agent cleared merge-after: %+v %v", d, err)
+	}
+	// A token lacking pulls.write is refused.
+	noPerm := &Actor{User: be.admin.User, Agent: "openai/codex", Permissions: PermissionSet{PermPullsRead: true}}
+	if _, err := be.s.SetPRMergeAfter(be.ctx, noPerm, id, "", 8, true); !errors.Is(err, ErrForbidden) {
+		t.Errorf("without pulls.write: %v, want forbidden", err)
+	}
+	// A viewer sees the pull request but cannot reorder it.
+	viewer := be.user("vic", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, viewer.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.SetPRMergeAfter(be.ctx, viewer, id, "", 8, true); !errors.Is(err, ErrForbidden) {
+		t.Errorf("viewer: %v, want forbidden", err)
 	}
 }
 

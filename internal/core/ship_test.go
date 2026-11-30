@@ -322,12 +322,40 @@ func TestMergeAgentsAndLabels(t *testing.T) {
 	if pr := armedPR(t, se); pr.ArmedAgent != "anthropic/claude-opus-5-5" {
 		t.Errorf("armed agent = %q", pr.ArmedAgent)
 	}
-	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{WhenReady: true}); !errors.Is(err, ErrForbidden) {
-		t.Errorf("an agent armed another agent's pull request: %v", err)
+	// Immediate merge still requires matching the PR's author family.
+	if _, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+		t.Errorf("an agent immediately merged another agent's pull request: %v", err)
 	}
 	mcp := &Actor{User: se.admin.User, MCP: true}
-	if _, err := se.s.MergePR(se.ctx, mcp, se.pr(5).ID, MergeInput{WhenReady: true}); !errors.Is(err, ErrForbidden) {
-		t.Errorf("an unidentified agent armed: %v", err)
+	if _, err := se.s.MergePR(se.ctx, mcp, se.pr(5).ID, MergeInput{}); !errors.Is(err, ErrForbidden) {
+		t.Errorf("an unidentified agent immediately merged: %v", err)
+	}
+	// Arming to merge --when-ready and disarming are allowed for any editor
+	// agent, even on another agent's pull request; and when ready, auto-merge
+	// lands it cleanly.
+	if res, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{WhenReady: true}); err != nil || !res.Armed {
+		t.Fatalf("another agent arming codex's pull request: %+v %v", res, err)
+	}
+	if err := se.s.DisarmMerge(se.ctx, &Actor{User: se.admin.User, Agent: claude.Agent, Permissions: PermissionSet{PermPullsRead: true}}, se.pr(6).ID); !errors.Is(err, ErrForbidden) {
+		t.Errorf("disarm without pulls.write or pulls.merge: %v, want forbidden", err)
+	}
+	if err := se.s.DisarmMerge(se.ctx, &Actor{User: se.admin.User, Agent: claude.Agent, Permissions: PermissionSet{PermPullsWrite: true}}, se.pr(6).ID); err != nil {
+		t.Errorf("another agent disarming with pulls.write: %v", err)
+	}
+	if pr := se.pr(6); pr.ArmedAt != nil {
+		t.Error("codex PR still armed after another agent disarmed it")
+	}
+	// Re-arm #6 as claude and verify auto-merge completes once checks pass.
+	se.fg.setPR(se.f, "me/app", other, sampleDiff)
+	if res, err := se.s.MergePR(se.ctx, claude, se.pr(6).ID, MergeInput{WhenReady: true}); err != nil || !res.Armed {
+		t.Fatalf("claude re-arming codex's PR: %+v %v", res, err)
+	}
+	se.sg.setChecks("2222222bbbb", CommitCheck{Name: "ci", State: CheckSuccess})
+	se.s.refreshPRChecks(se.ctx, se.pr(6).ID)
+	se.s.maybeAutoMerge(se.ctx, se.pr(6).ID)
+	se.s.Wait()
+	if pr := se.pr(6); pr.State != "merged" {
+		t.Errorf("codex PR armed by claude did not merge when ready: state=%s note=%q", pr.State, pr.armedNote)
 	}
 	if err := se.s.DisarmMerge(se.ctx, claude, se.pr(5).ID); err != nil {
 		t.Fatal(err)
@@ -396,7 +424,7 @@ func TestMergeAgentsAndLabels(t *testing.T) {
 	se.fg.setPR(se.f, "me/app", labelled, sampleDiff)
 	se.sg.setChecks("5555555eeee", CommitCheck{Name: "ci / web", State: CheckSuccess})
 	se.poll()
-	if m := se.sg.merged(); len(m) != 1 || m[0].HeadSHA != "5555555eeee" {
+	if m := se.sg.merged(); len(m) != 2 || m[0].HeadSHA != "2222222bbbb" || m[1].HeadSHA != "5555555eeee" {
 		t.Fatalf("merges = %+v", m)
 	}
 	page, _ := se.s.ListAudit(se.ctx, se.admin, AuditQuery{Project: se.p.Key})

@@ -463,14 +463,18 @@ func (s *Service) mergeWaitReasons(ctx context.Context, pr *PullRequest) (reason
 
 // SetPRMergeAfter sets pr to merge only after the pull request number in
 // repo ("" its own) of the same forge has (on), or drops that (off).
-// Whoever may merge pr may. A wait that comes from task links is dropped by
-// unlinking the tasks; off says so.
+// Any editor of a project that has pr's repo (including any agent) may.
+// A wait that comes from task links is dropped by unlinking the tasks; off
+// says so.
 func (s *Service) SetPRMergeAfter(ctx context.Context, actor *Actor, prID int64, repo string, number int, on bool) (*PRDetail, error) {
+	if err := actor.Need(PermPullsWrite); err != nil {
+		return nil, err
+	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
 	}
-	projectID, err := s.mayMergeIn(ctx, actor, pr)
+	projectID, err := s.mayEditPRIn(ctx, actor, pr)
 	if err != nil {
 		return nil, err
 	}

@@ -240,13 +240,13 @@ func TestRerunPullRequestRefusesClosedNoTokenAndStrangers(t *testing.T) {
 	if err := ask(be.user("stranger", false)); !errors.Is(err, ErrNotFound) {
 		t.Errorf("stranger: %v, want not found", err)
 	}
-	// An agent of another family may not merge, so may not re-run, another's.
-	other := *be.agent
-	other.Agent = "openai/gpt-5"
-	if err := ask(&other); !errors.Is(err, ErrForbidden) {
-		t.Errorf("another agent: %v, want forbidden", err)
+	// A token lacking pulls.write is refused.
+	noPerm := *be.agent
+	noPerm.Permissions = PermissionSet{PermPullsRead: true}
+	if err := ask(&noPerm); !errors.Is(err, ErrForbidden) {
+		t.Errorf("without pulls.write: %v, want forbidden", err)
 	}
-	// A project viewer sees the pull request but may not merge it (1870.27).
+	// A project viewer sees the pull request but may not re-run it (1870.27).
 	viewer := be.user("vic", false)
 	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, viewer.User.Username, "viewer"); err != nil {
 		t.Fatal(err)
@@ -263,6 +263,16 @@ func TestRerunPullRequestRefusesClosedNoTokenAndStrangers(t *testing.T) {
 	}
 	if got := be.manualReruns(); got != 0 || len(g.calls) != 0 {
 		t.Errorf("manual_reruns %d, forge calls %v after refusals", got, g.calls)
+	}
+	// An agent of another family with editor rights may re-run failed checks
+	// on another agent's pull request.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET head_sha = ? WHERE id = ?`, pr.HeadSHA, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	other := *be.agent
+	other.Agent = "openai/gpt-5"
+	if err := ask(&other); err != nil {
+		t.Errorf("another agent: %v", err)
 	}
 }
 

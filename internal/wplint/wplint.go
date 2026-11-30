@@ -183,21 +183,12 @@ func constString(pass *analysis.Pass, e ast.Expr) (string, bool) {
 	return constant.StringVal(tv.Value), true
 }
 
-// funcDecls maps each function declared in the package to its declaration.
-func funcDecls(pass *analysis.Pass) map[*types.Func]*ast.FuncDecl {
-	return funcDeclsFiltered(pass, false)
-}
-
 // nonTestFuncDecls maps each non-test function declared in the package to its
 // declaration, skipping *_test.go files up front.
 func nonTestFuncDecls(pass *analysis.Pass) map[*types.Func]*ast.FuncDecl {
-	return funcDeclsFiltered(pass, true)
-}
-
-func funcDeclsFiltered(pass *analysis.Pass, skipTests bool) map[*types.Func]*ast.FuncDecl {
 	decls := map[*types.Func]*ast.FuncDecl{}
 	for _, f := range pass.Files {
-		if skipTests && isTestFile(pass, f) {
+		if isTestFile(pass, f) {
 			continue
 		}
 		for _, d := range f.Decls {

@@ -39,6 +39,7 @@ func init() {
 		prLogCmd,
 		prTodoCmd,
 		prCommentsCmd,
+		prCommentCmd,
 		prReplyCmd,
 		prReactCmd,
 		prResolveCmd,

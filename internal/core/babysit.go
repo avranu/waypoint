@@ -285,21 +285,22 @@ func (s *Service) babysitBlocks(ctx context.Context, prID int64) bool {
 
 // StartBabysit starts babysitting a pull request (`wp pr babysit`, `wp
 // ship`, the web's Start): an editor of a project its repo is attached to,
-// a person or an agent. Starting one that is going returns it (with a new
-// model, if one is given). The rounds run on the starter's runners; an
-// agent's session is told when it ends or needs it.
+// a person or an agent. Starting one that is resting, waiting on a person
+// (parked included) or backing off after a rate limit or runner fault
+// resumes it, unless an automation starts it; starting one that is running
+// returns it (with a new model, if one is given). One whose rounds stopped
+// making progress is still running: its next round is the assessor's. The
+// rounds run on the starter's runners; an agent's session is told when it
+// ends or needs it.
 func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in BabysitInput) (*Babysit, error) {
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, err
-	}
-	if actor.RunnerJob != 0 {
-		return nil, fmt.Errorf("a runner job can't start a babysit: %w", ErrForbidden)
 	}
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := s.prAuthority(ctx, actor, pr, RoleEditor); err != nil {
+	if _, err := s.mayEditPRIn(ctx, actor, pr); err != nil {
 		return nil, err
 	}
 	via := in.Via
@@ -313,7 +314,7 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if actor.Automation != nil {
 		owner, via = actor.Automation.RunnerOwner(), "automation"
 	}
-	return s.startBabysit(ctx, actor, pr, owner, strings.TrimSpace(in.Model), via, in.Notify || in.Blocking, in.Blocking)
+	return s.startBabysitOpts(ctx, actor, pr, owner, strings.TrimSpace(in.Model), via, in.Notify || in.Blocking, in.Blocking, actor.Automation == nil)
 }
 
 // planningModel: the model is Fable or Mythos, which a babysit never runs on.
@@ -323,6 +324,10 @@ func planningModel(model string) bool {
 }
 
 func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullRequest, owner int64, model, via string, notify, blocking bool) (*Babysit, error) {
+	return s.startBabysitOpts(ctx, actor, pr, owner, model, via, notify, blocking, false)
+}
+
+func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRequest, owner int64, model, via string, notify, blocking, resume bool) (*Babysit, error) {
 	if model != "" && !modelRE.MatchString(model) {
 		return nil, invalid("model %q isn't a model name", model)
 	}
@@ -336,39 +341,67 @@ func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullReques
 		return nil, invalid("a babysit needs a person whose runner does its rounds")
 	}
 	var started *Babysit
+	var unparked *BabysitRound
+	resumed := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		b, err := s.activeBabysit(ctx, t, pr.ID)
 		if err != nil {
 			return err
 		}
 		if b != nil {
+			now := s.nowMS()
 			// A babysit that arming a merge started has no session (the system
 			// started it), and one whose session ended has nobody to tell: the
 			// session that ships it now is the one its news goes to. A live
 			// other session keeps it.
 			if actor.Session != 0 && b.sessionID != actor.Session && (b.sessionID == 0 || !s.sessionLive(ctx, b.sessionID)) {
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET session_id = ?, updated_at = ? WHERE id = ?`, actor.Session, s.nowMS(), b.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET session_id = ?, updated_at = ? WHERE id = ?`, actor.Session, now, b.ID); err != nil {
 					return err
 				}
 				b.sessionID = actor.Session
 			}
 			if model != "" && model != b.Model {
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET model = ?, updated_at = ? WHERE id = ?`, model, s.nowMS(), b.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET model = ?, updated_at = ? WHERE id = ?`, model, now, b.ID); err != nil {
 					return err
 				}
 				b.Model = model
 			}
 			if notify && !b.Notify {
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET notify_end = 1, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET notify_end = 1, updated_at = ? WHERE id = ?`, now, b.ID); err != nil {
 					return err
 				}
 				b.Notify = true
 			}
 			if blocking && !b.Blocking {
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET blocking = 1, updated_at = ? WHERE id = ?`, s.nowMS(), b.ID); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET blocking = 1, updated_at = ? WHERE id = ?`, now, b.ID); err != nil {
 					return err
 				}
 				b.Blocking = true
+			}
+			if resume && b.JobID == 0 && (b.State == BabysitResting || b.State == BabysitNeedsPerson || b.limitedUntil > now) {
+				if r := lastRound(b); r != nil && r.Parked != "" && r.Reply == "" {
+					r.Reply = "Resumed by " + actorName(actor) + "."
+					cp := *r
+					unparked = &cp
+				}
+				rawRounds, _ := json.Marshal(b.Rounds)
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, rounds = ?,
+					streaks = '{}', fault_reruns = '', flake_rerun = '', limited_until = 0, limited_tries = 0 WHERE id = ?`,
+					BabysitWatching, now, now, string(rawRounds), b.ID); err != nil {
+					return err
+				}
+				if strings.HasPrefix(pr.armedNote, mergeFailedNote) {
+					if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = '' WHERE id = ?`, pr.ID); err != nil {
+						return err
+					}
+				}
+				oldState := b.State
+				b.State, b.Wait, b.WaitSince = BabysitWatching, "resumed", msTime(now)
+				b.streaks, b.limitedUntil, b.limitTries = map[string]int{}, 0, 0
+				resumed = true
+				if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
+					t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: oldState, New: BabysitWatching, Data: prEventData(pr, map[string]any{"babysit": b.ID, "wait": b.Wait})})
+				}
 			}
 			started = b
 			return nil
@@ -405,7 +438,14 @@ func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullReques
 	if err != nil {
 		return nil, err
 	}
-	s.audit(ctx, actor, AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: "started (" + via + ")"})
+	if unparked != nil {
+		s.withdrawParkRequest(ctx, started, unparked)
+	}
+	detail := "started (" + via + ")"
+	if resumed {
+		detail = "resumed (" + via + ")"
+	}
+	s.audit(ctx, actor, AuditEntry{Action: "pr.babysit", Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), Detail: detail})
 	s.nudgeBabysit(pr.ID, true)
 	return started, nil
 }
@@ -1374,14 +1414,17 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		}
 		return
 	}
+	if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") && missingCIHead(pr) && !rd.Ready {
+		return
+	}
 	switch {
 	case queueable(pr, rd.Reasons):
 		if why := s.lineLeft(ctx, pr); why != "" {
-			if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait+short(pr.HeadSHA)+" ") {
-				return
-			}
 			s.setState(ctx, b, pr, BabysitWatching, "waiting to join the merge line for "+cmp(pr.BaseRef, "its base")+": "+why)
 			return
+		}
+		if b.State == BabysitNeedsPerson && strings.HasPrefix(b.Wait, noCIRunWait) {
+			s.setState(ctx, b, pr, BabysitWatching, "in the merge line for "+cmp(pr.BaseRef, "its base"))
 		}
 		s.joinLine(ctx, pr)
 		s.lineChanged(ctx, lineOf(pr))

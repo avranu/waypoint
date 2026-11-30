@@ -2,6 +2,8 @@ package main
 
 import (
 	"fmt"
+	"os"
+	"strconv"
 	"strings"
 )
 
@@ -13,6 +15,17 @@ author, file:line, state and text. "resolved by" is what Waypoint recorded
 (person, agent, forge), not the forge's user.`,
 	examples: []string{"wp pr comments 12 --settled"},
 	run:      cmdPRComments,
+}
+
+var prCommentCmd = &command{
+	name: "comment", args: "[N] [TEXT] [-m TEXT] [-f FILE]",
+	summary: "post a conversation comment on a pull request",
+	about: `Posts a top-level conversation comment on pull request N (default: this
+branch's) on the forge. Any editor of the pull request's project (including
+agents) may comment. Use wp pr reply ID -m TEXT to reply inside a specific
+review comment thread.`,
+	examples: []string{`wp pr comment 12 -m "Reordered behind #613 while CI is fixed."`, `wp pr comment 12 "Looks good after rebase."`, `wp pr comment -m "Fixed the flaky test."`},
+	run:      cmdPRComment,
 }
 
 var prReplyCmd = &command{
@@ -147,6 +160,82 @@ func stripHTMLComments(s string) string {
 		}
 		s = s[:i] + s[i+j+3:]
 	}
+}
+
+func cmdPRComment(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "the `REPO` (owner/name), if the number is ambiguous")
+	text := fs.String("message", "", "the comment (`TEXT`)")
+	short(fs, "m", "message")
+	file := fs.String("file", "", "read the comment from `FILE` (- for stdin)")
+	short(fs, "f", "file")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if *text != "" && *file != "" {
+		return c.usage("give either -m or -f, not both")
+	}
+	body := *text
+	switch *file {
+	case "":
+	case "-":
+		b, err := readAll(os.Stdin)
+		if err != nil {
+			return err
+		}
+		body = b
+	default:
+		b, err := os.ReadFile(*file) // #nosec G304 -- the file the user named
+		if err != nil {
+			return err
+		}
+		body = string(b)
+	}
+	var prArgs []string
+	if body == "" {
+		switch len(pos) {
+		case 1:
+			if _, err := strconv.Atoi(strings.TrimPrefix(pos[0], "#")); err == nil {
+				return c.usage("say something: wp pr comment %s -m TEXT", pos[0])
+			}
+			body = pos[0]
+		case 2:
+			if _, err := strconv.Atoi(strings.TrimPrefix(pos[0], "#")); err != nil {
+				return c.usage("wp pr comment [N] [TEXT] [-m TEXT] [-f FILE]")
+			}
+			prArgs, body = pos[:1], pos[1]
+		default:
+			return c.usage("wp pr comment [N] [TEXT] [-m TEXT] [-f FILE]")
+		}
+	} else {
+		if len(pos) > 1 {
+			return c.usage("wp pr comment [N] -m TEXT")
+		}
+		prArgs = pos
+	}
+	if strings.TrimSpace(body) == "" {
+		return c.usage("say something: wp pr comment [N] -m TEXT")
+	}
+	d, _, err := c.loadPR(sf, prArgs, *repo)
+	if err != nil {
+		return err
+	}
+	raw, err := c.call("POST", fmt.Sprintf("/api/v1/pulls/%d/comments", d.ID), map[string]string{"body": body})
+	if err != nil {
+		return err
+	}
+	var res struct {
+		URL string `json:"url"`
+	}
+	_ = jsonInto(raw, &res)
+	return c.emit(raw, func() string {
+		if res.URL != "" {
+			return fmt.Sprintf("Commented on %s#%d: %s", d.Repo, d.Number, res.URL)
+		}
+		return fmt.Sprintf("Commented on %s#%d.", d.Repo, d.Number)
+	})
 }
 
 func cmdPRReply(c *cli, args []string) error {
