@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -518,8 +519,13 @@ func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
 	if err := xCancel.walk(cctx); !errors.Is(err, errCancelled) {
 		t.Fatalf("expected errCancelled on cancelled context with on_error=continue, got %v", err)
 	}
-	if row := xCancel.rows[rowKey("p_cancel", 1)]; row != nil && row.Status == "failed" {
-		t.Fatalf("cancelled parallel block must not be marked failed: %+v", row)
+	// walk stops before a block it hasn't started, so cancel under a running
+	// block: it must stay "running" for resumeRuns, whatever on_error says.
+	if err := xCancel.parallel(cctx, cancelRule.Actions[0], "p_cancel", 0, nil); !errors.Is(err, errCancelled) {
+		t.Fatalf("expected errCancelled from a parallel block whose context is cancelled, got %v", err)
+	}
+	if row := xCancel.rows[rowKey("p_cancel", 1)]; row == nil || row.Status != "running" {
+		t.Fatalf("cancelled parallel block must stay running: %+v", row)
 	}
 
 	// 2. Mixed failing branch + waiting branch (on_error=continue) parks until wait resolves,
@@ -721,5 +727,58 @@ func TestParallelPositionOrderingAndShutdownResume(t *testing.T) {
 	var berr budgetError
 	if err := xBud.walk(ctx); !errors.As(err, &berr) {
 		t.Fatalf("expected budgetError not to be swallowed by parallel(on_error=continue), got %v", err)
+	}
+}
+
+// A pipeline override already stored under the name a repo moves to is
+// replaced by the moved repo's: the audit log keeps what it said, and a client
+// that read either one can't save over the result.
+func TestRepoMoveRecordsReplacedPipelineOverride(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	e.s.Forges = mem
+	fj := e.forge("forgejo", "https://git.example.com", true)
+	p := e.project(e.admin, "Infrastructure", "")
+	r, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, fj.ID, "acme/infra", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.s.Wait()
+	save := func(repo, check string, times int) {
+		for range times {
+			if _, err := e.s.SavePipeline(e.ctx, e.admin, p.Key, repo, SavePipelineOverrideInput{
+				Overrides: PipelineConfigOverride{Checks: map[string]PipelineCheckOverride{check: {Enabled: boolPtr(false)}}},
+			}); err != nil {
+				t.Fatalf("SavePipeline %s: %v", repo, err)
+			}
+		}
+	}
+	save("acme/infra", "claims", 1)
+	save("ops/infra", "design", 3)
+
+	mem.mu.Lock()
+	mem.repos[fj.ID] = []ForgeRepo{{ID: 7, Path: "ops/infra", Group: true}}
+	mem.mu.Unlock()
+	if _, err := e.s.MoveProjectRepo(e.ctx, e.admin, p.Key, r.ID, "ops/infra", MoveOptions{}); err != nil {
+		t.Fatalf("MoveProjectRepo: %v", err)
+	}
+	e.s.Wait()
+
+	got, err := e.s.GetPipeline(e.ctx, e.admin, p.Key, "ops/infra")
+	if err != nil {
+		t.Fatalf("GetPipeline: %v", err)
+	}
+	if _, ok := got.RepoOverride.Checks["claims"]; !ok || len(got.RepoOverride.Checks) != 1 {
+		t.Fatalf("expected the moved repo's override under the new name, got %+v", got.RepoOverride)
+	}
+	if got.Version != 4 {
+		t.Fatalf("expected version 4, above the replaced v3 and the moved v1, got %d", got.Version)
+	}
+	var detail string
+	if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT detail FROM audit_log WHERE action = 'pipeline.replaced' AND target = 'ops/infra'`).Scan(&detail); err != nil {
+		t.Fatalf("no audit entry for the replaced override: %v", err)
+	}
+	if !strings.Contains(detail, `"design"`) {
+		t.Fatalf("audit entry doesn't say what the replaced override held: %q", detail)
 	}
 }
