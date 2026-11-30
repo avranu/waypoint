@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,10 +261,15 @@ func (x *execution) walk(ctx context.Context) error {
 
 // step runs one step, or reads it back when it already finished.
 func (x *execution) step(ctx context.Context, st Action, id string, iter, pos int) error {
-	return x.stepExec(ctx, st, id, iter, pos, false)
+	return x.stepExec(ctx, st, id, iter, pos, nil)
 }
 
-func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, pos int, inParallel bool) error {
+// stepExec runs a step. siblings are the ids of the other branches of the
+// parallel block the step is a branch of (nil outside one): they run beside
+// it, so it sees neither their outputs nor their pull requests, which would
+// be there or not depending on which goroutine got further (2463.3).
+func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, pos int, siblings []string) error {
+	inParallel := siblings != nil
 	if err := ctx.Err(); err != nil {
 		return errCancelled
 	}
@@ -316,6 +322,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		return fail(invalid("unknown action %q", st.Type))
 	}
 	data, err := x.data(ctx)
+	for _, sib := range siblings {
+		delete(data.Steps, sib)
+	}
 	if errors.Is(err, errIssueGone) {
 		x.mu.Lock()
 		row.Status, row.Log = "skipped", "the issue was deleted"
@@ -421,6 +430,7 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		x.save(row)
 	}
 	c := x.stepCtx(ctx, st, def, row, data)
+	c.siblings = siblings
 	if x.dry {
 		return x.dryStep(c, st, id, row, !inParallel)
 	}
@@ -608,12 +618,17 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	row.Inputs = map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
 
 	errs := make([]error, len(st.Steps))
+	ids := make([]string, len(st.Steps))
+	for ci, child := range st.Steps {
+		ids[ci] = stepID(child, ci, id)
+	}
 	sem := make(chan struct{}, maxConc)
 	var wg sync.WaitGroup
 	for ci, child := range st.Steps {
 		wg.Add(1)
-		childID := stepID(child, ci, id)
+		childID := ids[ci]
 		childPos := pos + ci + 1
+		siblings := slices.Concat(ids[:ci:ci], ids[ci+1:])
 		go func(idx int, c Action, cid string, cpos int) {
 			defer wg.Done()
 			select {
@@ -623,7 +638,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 				errs[idx] = errCancelled
 				return
 			}
-			errs[idx] = x.stepExec(ctx, c, cid, 1, cpos, true)
+			errs[idx] = x.stepExec(ctx, c, cid, 1, cpos, siblings)
 		}(ci, child, childID, childPos)
 	}
 	wg.Wait()
@@ -658,8 +673,8 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	// a branch that failed under on_error=continue returns nil (2463.6).
 	okCount, failCount := 0, 0
 	x.mu.Lock()
-	for ci, child := range st.Steps {
-		if crow := x.rows[rowKey(stepID(child, ci, id), 1)]; crow != nil {
+	for _, cid := range ids {
+		if crow := x.rows[rowKey(cid, 1)]; crow != nil {
 			switch crow.Status {
 			case "succeeded", "would_run":
 				okCount++
@@ -755,13 +770,14 @@ type StepCtx struct {
 	Iteration  int
 	Attempt    int
 
-	def    *ActionDef
-	x      *execution
-	params map[string]any
-	data   tplData
-	in     map[string]any
-	out    map[string]any
-	log    strings.Builder
+	def      *ActionDef
+	x        *execution
+	siblings []string // the other branches of its parallel block
+	params   map[string]any
+	data     tplData
+	in       map[string]any
+	out      map[string]any
+	log      strings.Builder
 }
 
 func (x *execution) stepCtx(ctx context.Context, st Action, def *ActionDef, row *RunStep, data tplData) *StepCtx {

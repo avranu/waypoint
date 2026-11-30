@@ -602,6 +602,35 @@ func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
 	}
 }
 
+// A branch's templates don't see a sibling's outputs, which would be there or
+// not depending on which branch got further (2463.3, 2463.7).
+func TestParallelBranchDoesNotSeeSiblingOutputs(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "WP", "kanban")
+	n := automationBudget
+	x := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "sibling-test", ProjectID: p.ID},
+		rule: &Rule{Trigger: Trigger{Event: "manual"}}, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, prev: map[string]any{}, rows: map[string]*RunStep{},
+		steps: map[string]map[string]any{"a": {"OK": true}, "before": {"OK": true}},
+	}
+	key := "sibling-" + t.Name()
+	run := func(id, onlyIf string, siblings []string) string {
+		st := Action{Type: "test_count", ID: id, OnlyIf: onlyIf, Extra: map[string]any{"key": key}}
+		if err := x.stepExec(e.ctx, st, id, 1, 102, siblings); err != nil {
+			t.Fatalf("%s: %v", id, err)
+		}
+		return x.rows[rowKey(id, 1)].Status
+	}
+	if got := run("b", "{{.Steps.a.OK}}", []string{"a"}); got != "skipped" {
+		t.Fatalf("a branch saw its sibling's output: status %s", got)
+	}
+	if got := run("c", "{{.Steps.before.OK}}", []string{"a"}); got != "succeeded" {
+		t.Fatalf("a branch must still see an earlier step's output: status %s", got)
+	}
+}
+
 // A branch still waiting for its own event isn't run again when a sibling's
 // wait ends: running it again redoes what it did before it waited (2463.1).
 func TestParallelBranchStaysParkedOnSiblingWakeup(t *testing.T) {
@@ -729,6 +758,23 @@ func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
 	gotPR, err := sc.PullRequest("")
 	if err != nil || gotPR == nil || gotPR.Number != 102 {
 		t.Fatalf("expected implicit PullRequest to pick later top-level PR #102 (pos 100), got %+v (%v)", gotPR, err)
+	}
+
+	// A branch of a parallel block doesn't act on a sibling's pull request,
+	// which it would or wouldn't see depending on which finished first, but on
+	// the one an earlier step opened (2463.3).
+	xSib := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
+		actor: e.admin,
+		order: []*RunStep{
+			{StepID: "first", Position: 0, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
+			{StepID: "fan", Position: 100, Iteration: 1, Type: "parallel"},
+			{StepID: "fan.a", Position: 101, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
+		},
+	}
+	scSib := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: xSib.a, Run: xSib.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: xSib, data: tplData{}, siblings: []string{"fan.a"}}
+	if got, err := scSib.PullRequest(""); err != nil || got == nil || got.Number != 101 {
+		t.Fatalf("a parallel branch must skip its sibling's PR #102 for the earlier #101, got %+v (%v)", got, err)
 	}
 
 	// 2. stepFinished must NOT treat "cancelled" as finished, so a step interrupted
