@@ -101,13 +101,21 @@ for (const [width, scheme] of looks(
       selectionStart: text.length,
       selectionEnd: text.length,
     });
-  // The editor reads composed text into the document a moment after the
-  // composition ends and runs its rules then; a keyboard's next key is never
-  // that close behind.
+  // The editor reads composed text into the document after the composition
+  // ends and runs its rules then, from timers it sets at compositionend
+  // (ProseMirror's 20 ms, the editor's own 30 ms pass in editor/schema.ts); it
+  // reads a caret a key moved on selectionchange. `settled` waits in the page
+  // for a timer set after those, so it runs after them however busy the page
+  // is (a wait in Node can't promise that: Chrome may take the next input
+  // before an overdue timer), then for a frame so the DOM shows the result.
+  // A keyboard's next key is never closer behind than that.
+  const settled = () =>
+    page.evaluate(
+      () => new Promise((r) => setTimeout(() => requestAnimationFrame(() => r()), 40)),
+    );
   const commit = async (text) => {
     await cdp.send("Input.insertText", { text });
-    // wplint:ignore e2e-wait the gap between two keys on a soft keyboard
-    await page.waitForTimeout(60);
+    await settled();
   };
   const cc = async (s) => {
     for (const ch of s) {
@@ -135,8 +143,7 @@ for (const [width, scheme] of looks(
   const type = (s) => page.keyboard.type(s, { delay: KEY_DELAY });
   const press = async (k) => {
     await page.keyboard.press(k);
-    // wplint:ignore e2e-wait the gap between two keys: the editor reads a moved caret a moment later
-    await page.waitForTimeout(60);
+    await settled();
   };
 
   const typed = async (name, steps, md, dom) => {
