@@ -92,6 +92,18 @@ func TestDropRepeatedLineProximityDedup(t *testing.T) {
 		t.Errorf("reworded nearby repeat was not dropped: kept=%d repeated=%d", len(kept), rep)
 	}
 
+	// The same rewording past the line window is a finding of its own: only
+	// the window lets the overlap drop it (2384.33).
+	far := []Finding{reworded[0]}
+	far[0].Line = 5 + repeatDedupLines + 1
+	kept, rep, err = re.s.dropRepeated(re.ctx, prID, far, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep != 0 || len(kept) != 1 {
+		t.Errorf("reworded finding %d lines away was dropped: kept=%d repeated=%d", repeatDedupLines+1, len(kept), rep)
+	}
+
 	// A distinct critical finding within 5 lines sharing only generic stopwords
 	// like "check" must NOT be suppressed by an unrelated nearby finding.
 	distinctNearby := []Finding{{
