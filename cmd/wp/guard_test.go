@@ -1452,5 +1452,7 @@ func TestGuardCallInAPlaceItCantResolve(t *testing.T) {
 	check("codex", "Edit", map[string]any{"file_path": filepath.Join(repo, "routes", "users.$id.tsx")}, false)
 	check("codex", "Write", map[string]any{"file_path": "routes/posts.$postId.tsx"}, false)
 	check("codex", "Write", map[string]any{"file_path": ".claude/settings$x/../settings.json"}, true)
+	// The shell reading can't resolve $b; only the literal one sees the target.
+	check("codex", "Write", map[string]any{"file_path": "a$b/../.claude/settings.json"}, true)
 	check("claude", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, false)
 }
