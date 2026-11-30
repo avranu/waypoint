@@ -225,3 +225,26 @@ func TestEscapeUntrustedTags(t *testing.T) {
 		}
 	}
 }
+
+// A forge that can't list directories gives only the PR's own files: list_dir
+// and find_in_dir both say so, so a missing name isn't read as an absent one
+// (c7896).
+func TestRepoToolsSayWhenTheListingIsPartial(t *testing.T) {
+	re := newReviewEnv(t)
+	re.fg.files = map[string]string{"pkg/a.go": "package pkg\n\nfunc A() {}\n"}
+	cl := struct{ ForgePRs }{re.fg} // no DirAt or DirEntriesAt
+	hf := newHeadFiles(re.ctx, re.fg, re.f, "me/app", "1111111aaaa")
+	files := []fileDiff{{path: "pkg/a.go", text: "@@ -1,1 +1,3 @@\n+func A() {}\n"}}
+	rt := newRepoTools(hf, cl, re.f, "me/app", "1111111aaaa", files, nil)
+	if got := rt.exec(re.ctx, "list_dir", json.RawMessage(`{"path":"pkg"}`)); !strings.Contains(got, "pkg/a.go") || !strings.Contains(got, "can't list directories") {
+		t.Errorf("list_dir = %q", got)
+	}
+	if got := rt.exec(re.ctx, "find_in_dir", json.RawMessage(`{"dir":"pkg","query":"func B"}`)); !strings.Contains(got, "can't list directories") {
+		t.Errorf("find_in_dir = %q", got)
+	}
+	// A lister with files only can't name subdirectories the PR doesn't touch.
+	rt = newRepoTools(hf, &fakeDirForge{ForgePRs: re.fg, dirs: map[string][]string{"pkg": {"pkg/a.go", "pkg/b.go"}}}, re.f, "me/app", "1111111aaaa", files, nil)
+	if got := rt.exec(re.ctx, "list_dir", json.RawMessage(`{"path":"pkg"}`)); !strings.Contains(got, "pkg/b.go") || !strings.Contains(got, "lists files only") {
+		t.Errorf("list_dir with files only = %q", got)
+	}
+}

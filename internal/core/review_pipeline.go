@@ -435,7 +435,9 @@ func (s *Service) verifyNewIn(ctx context.Context, chain []ChainModel, hf *headF
 			}
 			vctx := withMaxTokens(withGatewayExclude(ctx, raisedBy), verifyMaxTokens)
 			if llmToolsOf(vctx) == nil && hf != nil {
-				private, perr := s.privatePaths(ctx, hf.cl, hf.f, repo, head)
+				// Only verifyNew, which has no pull request, gets here: the
+				// review and verifyFindings pass tools gated at the base too.
+				private, perr := s.privatePaths(ctx, hf.cl, hf.f, repo, head, "")
 				if perr == nil {
 					rt := newRepoTools(hf, hf.cl, hf.f, repo, head, files, private)
 					vctx = withLLMTools(vctx, &llmToolConfig{

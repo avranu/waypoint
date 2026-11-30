@@ -1422,7 +1422,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	} else if err != nil {
 		return res, err
 	}
-	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA)
+	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA, cmp(fp.BaseRef, pr.BaseRef))
 	if err != nil {
 		return res, err
 	}
@@ -1758,21 +1758,30 @@ const signedOffSummary = "No issues found"
 
 // privatePaths are the paths a mirror keeps off the forge it copies a repo
 // to: the forge's own list (Admin → Forges) and, on Forgejo, the `private`
-// list in the repo's .forgejo/sync.toml at the head. None without a mirror.
-func (s *Service) privatePaths(ctx context.Context, cl ForgePRs, f *Forge, repo, sha string) (globSet, error) {
+// list in the repo's .forgejo/sync.toml at the head and at the base. The
+// base's counts too: a pull request that drops or empties the file at its
+// head doesn't open what the base keeps private to the review, its repo
+// tools or its findings (2417.1). base may be "" where none is known. None
+// without a mirror.
+func (s *Service) privatePaths(ctx context.Context, cl ForgePRs, f *Forge, repo, head, base string) (globSet, error) {
 	globs := slices.Clone(f.MirrorPrivate)
 	if f.Kind == "forgejo" {
-		toml, err := cl.FileAt(ctx, f, repo, ".forgejo/sync.toml", sha)
-		switch {
-		case errors.Is(err, ErrNotFound):
-		case err != nil:
-			return nil, fmt.Errorf("read .forgejo/sync.toml: %w", err)
-		default:
-			more, err := syncPrivate(toml)
-			if err != nil {
-				return nil, &errSkip{"can't read .forgejo/sync.toml (" + err.Error() + "), so findings might reach the mirror; not reviewing"}
+		for i, ref := range []string{head, base} {
+			if ref == "" || (i == 1 && ref == head) {
+				continue
 			}
-			globs = append(globs, more...)
+			toml, err := cl.FileAt(ctx, f, repo, ".forgejo/sync.toml", ref)
+			switch {
+			case errors.Is(err, ErrNotFound):
+			case err != nil:
+				return nil, fmt.Errorf("read .forgejo/sync.toml: %w", err)
+			default:
+				more, err := syncPrivate(toml)
+				if err != nil {
+					return nil, &errSkip{"can't read .forgejo/sync.toml (" + err.Error() + "), so findings might reach the mirror; not reviewing"}
+				}
+				globs = append(globs, more...)
+			}
 		}
 	}
 	if len(globs) == 0 {

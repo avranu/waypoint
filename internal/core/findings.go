@@ -567,10 +567,6 @@ func threadHasWaypointReplyMatching(th ReviewThread, pred func(string) bool) boo
 	return false
 }
 
-func isFixReplyMsg(msg string) bool {
-	return strings.HasPrefix(msg, "Fixed in ") || strings.HasPrefix(msg, "Fixed and checked")
-}
-
 // closeFindingThread replies in a finding's thread and resolves it where
 // the forge lets Waypoint. Best effort: the finding's state is what counts.
 func (s *Service) closeFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow, msg string, resolve bool) {
@@ -626,24 +622,15 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 		}
 		if it.msg != "" {
-			already := false
-			if isFixReplyMsg(it.msg) {
-				// Avoid duplicate replies for the same fix, while still allowing
-				// a fresh "Fixed in <new-sha>" if a finding regressed and was fixed
-				// again, or distinct closing notes (WP-2090).
-				already = threadHasWaypointReplyMatching(th, func(body string) bool {
-					return strings.Contains(body, it.msg)
-				})
-				if !already && !found {
-					var n int
-					if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comments WHERE finding_id = ? AND reply_id != ''`, fnd.ID).Scan(&n); err == nil && n > 0 {
-						already = true
-					}
-				}
-			} else {
-				already = threadHasWaypointReplyMatching(th, func(body string) bool {
-					return strings.Contains(body, it.msg)
-				})
+			// The same note twice is a duplicate; a new one ("Fixed in <new-sha>"
+			// after a regression, or a dismissal after a fix) still goes
+			// (WP-2090). The thread says what was posted; when it couldn't be
+			// read, the replies recorded for the finding say it (c7894).
+			already := threadHasWaypointReplyMatching(th, func(body string) bool {
+				return strings.Contains(body, it.msg)
+			})
+			if !already && !found {
+				already = s.findingReplyPosted(ctx, fnd.ID, it.msg)
 			}
 			if !already {
 				toReply = append(toReply, pendingReply{fnd: fnd, th: th, msg: it.msg + "\n<!-- waypoint-reply -->"})
@@ -698,12 +685,16 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			}
 			ids[i] = cmp(id, "posted")
 		}
+		round := s.roundOf(ctx, pr.ID)
 		for i, p := range toReply {
 			if ids[i] == "" {
 				continue
 			}
-			_, _ = s.db.W.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, p.fnd.ID)
-			_, _ = s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE finding_id = ? AND reply_id = ''`, ids[i], p.fnd.ID)
+			if err := s.recordFindingReply(ctx, pr, p.fnd.ID, ids[i], strings.TrimSuffix(p.msg, "\n<!-- waypoint-reply -->"), round); err != nil {
+				// The forge has the reply: say so, as the record that would stop a
+				// second one is missing (c7897).
+				s.log.WarnContext(ctx, "record a reply in a finding thread", "pr", pr.ID, "finding", p.fnd.ID, "reply", ids[i], "err", err)
+			}
 		}
 	}
 	for _, th := range resolved {
@@ -711,6 +702,65 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 			s.log.Debug("resolve finding thread", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
 	}
+}
+
+// findingReplyPosted says whether msg was already posted as a reply on one
+// of the finding's review comments, as recordFindingReply records it. Only
+// the same note counts: a later "Fixed in <new-sha>" is a new reply. A read
+// that fails counts as not posted (a duplicate note is the safe side).
+func (s *Service) findingReplyPosted(ctx context.Context, findingID int64, msg string) bool {
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events e JOIN review_comments c ON c.id = e.comment_id
+		WHERE c.finding_id = ? AND e.replied = 1 AND instr(e.note, ?) > 0`, findingID, excerpt(msg, 2000)).Scan(&n)
+	if err != nil {
+		s.log.WarnContext(ctx, "read replies in a finding thread", "finding", findingID, "err", err)
+		return false
+	}
+	return n > 0
+}
+
+// recordFindingReply records a reply posted in a finding's thread: the
+// finding's reply count, the reply on its review comments, and a reply event
+// with the note, as recordPostedReply does for other comments (2384.22).
+func (s *Service) recordFindingReply(ctx context.Context, pr *PullRequest, findingID int64, replyID, msg string, round int) error {
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, findingID); err != nil {
+			return err
+		}
+		rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE finding_id = ?`, findingID)
+		if err != nil {
+			return err
+		}
+		type rcRow struct {
+			id      int64
+			verdict string
+		}
+		var rcs []rcRow
+		for rows.Next() {
+			var r rcRow
+			if err := rows.Scan(&r.id, &r.verdict); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			rcs = append(rcs, r)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE finding_id = ? AND reply_id = ''`, replyID, findingID); err != nil {
+			return err
+		}
+		for _, r := range rcs {
+			if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, round, note, created_at)
+				VALUES (?,?,?,'',1,'system','waypoint',?,?,?)`, r.id, pr.ID, r.verdict, round, excerpt(msg, 2000), s.nowMS()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
 // repeatDedupLines is the same-file line window for deduplicating slightly

@@ -3,9 +3,12 @@ package core
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 )
@@ -16,10 +19,11 @@ type batchMockForge struct {
 	batchCalls   int
 	replyCalls   int
 	postedBodies []string
+	threadsErr   error
 }
 
 func (m *batchMockForge) ReviewThreads(context.Context, *Forge, string, int) ([]ReviewThread, error) {
-	return m.threads, nil
+	return m.threads, m.threadsErr
 }
 func (m *batchMockForge) ReplyToThread(_ context.Context, _ *Forge, _ string, _ *ForgePR, _ ReviewThread, body string) (string, error) {
 	m.replyCalls++
@@ -219,5 +223,155 @@ func TestAnswerVerifiedBatchSkipsExistingAndBatchesNew(t *testing.T) {
 	}
 	if mf.replyCalls != 0 {
 		t.Errorf("expected 0 unbatched ReplyToThread calls, got %d", mf.replyCalls)
+	}
+}
+
+// When the thread can't be read, the replies recorded for the finding say
+// what was posted: the same note isn't posted twice, a new fix still is
+// (c7894, 2384.32), and each reply is in the comment's history (2384.22).
+func TestCloseFindingThreadsUnreadThreadUsesRecordedReplies(t *testing.T) {
+	re := newReviewEnv(t)
+	re.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":5,"severity":"medium","claim":"Nil check inverted.","suggestion":"","evidence":""}]}`
+	run := re.review(t)
+	if len(run.Findings) != 1 {
+		t.Fatalf("expected 1 finding, got %d", len(run.Findings))
+	}
+	fndID := run.Findings[0].ID
+	var prID int64
+	if err := re.s.db.R.QueryRow(`SELECT pr_id FROM bot_runs WHERE id = ?`, run.ID).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	pr, err := re.s.prByID(re.ctx, re.s.db.R, prID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := re.s.db.W.Exec(`UPDATE bot_findings SET thread_id = 't1', comment_id = 'c1' WHERE id = ?`, fndID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := re.s.db.W.Exec(`INSERT INTO review_comments(pr_id, kind, ext_id, thread_id, finding_id, author, bot, path, line, sha, body, created_at, updated_at, seen_at)
+		VALUES (?, 'inline', 'c1', 't1', ?, 'waypoint', 1, 'app/login.go', 5, '1111111aaaa', 'Nil check inverted.', 1, 1, 1)`, prID, fndID); err != nil {
+		t.Fatal(err)
+	}
+	fnd, err := re.s.findingByID(re.ctx, re.s.db.R, fndID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mf := &batchMockForge{ForgeClient: re.s.Forges, threadsErr: errors.New("forge down")}
+	re.s.Forges = mf
+
+	close := func(msg string) {
+		re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: msg}})
+	}
+	close("Fixed in `2222222`.")
+	close("Fixed in `2222222`.")
+	if len(mf.postedBodies) != 1 {
+		t.Fatalf("the same fix was answered %d times with the thread unread: %q", len(mf.postedBodies), mf.postedBodies)
+	}
+	close("Fixed in `3333333`.") // regressed and fixed again
+	close("Dismissed in Waypoint by robin: false positive.")
+	if len(mf.postedBodies) != 3 || !strings.Contains(mf.postedBodies[1], "3333333") || !strings.Contains(mf.postedBodies[2], "Dismissed") {
+		t.Errorf("a new note was held back as a repeat: %q", mf.postedBodies)
+	}
+	var events int
+	if err := re.s.db.R.QueryRow(`SELECT count(*) FROM review_comment_events e JOIN review_comments c ON c.id = e.comment_id
+		WHERE c.finding_id = ? AND e.replied = 1`, fndID).Scan(&events); err != nil {
+		t.Fatal(err)
+	}
+	if events != 3 {
+		t.Errorf("reply events = %d, want 3", events)
+	}
+}
+
+// Forgejo batches replies by commit, skips a thread it can't place, keeps
+// the other groups when one POST fails, finds each reply's id by its file,
+// line and body, and says "posted" when the review's comments can't be read
+// (2384.38, 2384.56).
+func TestForgejoReplyToThreadsGroupsAndIDs(t *testing.T) {
+	var mu sync.Mutex
+	commits := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews"):
+			var body struct {
+				CommitID string           `json:"commit_id"`
+				Comments []map[string]any `json:"comments"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode review post: %v", err)
+			}
+			mu.Lock()
+			commits[body.CommitID] += len(body.Comments)
+			mu.Unlock()
+			switch body.CommitID {
+			case "aaa1111":
+				_, _ = w.Write([]byte(`{"id":1}`))
+			case "bbb2222":
+				_, _ = w.Write([]byte(`{"id":2}`))
+			case "ccc3333":
+				w.WriteHeader(http.StatusInternalServerError)
+			}
+		case strings.HasSuffix(r.URL.Path, "/reviews/1/comments"):
+			// Out of order, and one more than was posted: ids go by file, line and body.
+			_, _ = w.Write([]byte(`[{"id":12,"path":"b.go","position":20,"body":"two"},{"id":99,"path":"z.go","position":1,"body":"other"},{"id":11,"path":"a.go","position":10,"body":"one\n"}]`))
+		case strings.HasSuffix(r.URL.Path, "/reviews/2/comments"):
+			w.WriteHeader(http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	cl := &httpForgeClient{http: srv.Client()}
+	f := &Forge{Kind: "forgejo", BaseURL: srv.URL}
+	th := func(id, path string, line int, sha string) ReviewThread {
+		return ReviewThread{ID: id, Path: path, Line: line, Comments: []ThreadComment{{ID: id, SHA: sha}}}
+	}
+	replies := []ThreadReply{
+		{Thread: th("1", "a.go", 10, "aaa1111"), Body: "one"},
+		{Thread: th("2", "c.go", 30, "bbb2222"), Body: "three"},
+		{Thread: th("3", "b.go", 20, "aaa1111"), Body: "two"},
+		{Thread: th("4", "d.go", 0, "aaa1111"), Body: "outdated"},
+		{Thread: th("5", "e.go", 5, "ccc3333"), Body: "refused"},
+	}
+	ids, err := cl.ReplyToThreads(context.Background(), f, "robin/app", &ForgePR{Number: 9, HeadSHA: "head999"}, replies)
+	if err == nil {
+		t.Error("a refused group's error was lost")
+	}
+	want := []string{"11", "posted", "12", "", ""}
+	if !slices.Equal(ids, want) {
+		t.Errorf("ids = %q, want %q", ids, want)
+	}
+	if commits["aaa1111"] != 2 || commits["bbb2222"] != 1 || commits["ccc3333"] != 1 || len(commits) != 3 {
+		t.Errorf("comments per commit = %v", commits)
+	}
+}
+
+// GitHub has no batch review: each reply goes to its thread, and one that
+// fails is left empty for the caller to retry.
+func TestGitHubReplyToThreadsRepliesOneByOne(t *testing.T) {
+	var posts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/replies") {
+			posts.Add(1)
+			if strings.Contains(r.URL.Path, "/comments/2/") {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":701}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	cl := &httpForgeClient{http: srv.Client()}
+	f := &Forge{Kind: "github", BaseURL: srv.URL}
+	replies := []ThreadReply{
+		{Thread: ReviewThread{ID: "t1", Path: "a.go", Line: 1, Comments: []ThreadComment{{ID: "1"}}}, Body: "one"},
+		{Thread: ReviewThread{ID: "t2", Path: "b.go", Line: 2, Comments: []ThreadComment{{ID: "2"}}}, Body: "two"},
+	}
+	ids, err := cl.ReplyToThreads(context.Background(), f, "robin/app", &ForgePR{Number: 9, HeadSHA: "h"}, replies)
+	if err == nil || posts.Load() != 2 || !slices.Equal(ids, []string{"701", ""}) {
+		t.Errorf("ids = %q err = %v posts = %d", ids, err, posts.Load())
 	}
 }

@@ -222,15 +222,35 @@ func (c *httpForgeClient) ReplyToThreads(ctx context.Context, f *Forge, repo str
 			continue
 		}
 		cs, cerr := c.fgReviewComments(ctx, f, repo, pr.Number, res.ID)
+		if cerr != nil {
+			cs = nil
+		}
+		used := map[int64]bool{}
 		for pos, idx := range g.indices {
-			if cerr == nil && pos < len(cs) {
-				ids[idx] = strconv.FormatInt(cs[pos].ID, 10)
-			} else {
-				ids[idx] = "posted"
-			}
+			ids[idx] = fgReplyID(cs, used, replies[idx], pos, len(g.indices))
 		}
 	}
 	return ids, firstErr
+}
+
+// fgReplyID is the id of the comment a batched review posted for r, the
+// pos-th of n in the review: the first not yet used on r's file and line
+// with r's body, else the pos-th when the review holds exactly n. When neither says, the reply is
+// on the forge but its id isn't known: "posted", the placeholder every reply
+// path records then (ReplyToThread's callers too), read only as "answered".
+func fgReplyID(cs []fgReviewComment, used map[int64]bool, r ThreadReply, pos, n int) string {
+	body := strings.TrimSpace(r.Body)
+	for _, c := range cs {
+		if !used[c.ID] && c.Path == r.Thread.Path && (c.Position == r.Thread.Line || c.OrigPos == r.Thread.Line) && strings.TrimSpace(c.Body) == body {
+			used[c.ID] = true
+			return strconv.FormatInt(c.ID, 10)
+		}
+	}
+	if len(cs) == n && pos < n && !used[cs[pos].ID] {
+		used[cs[pos].ID] = true
+		return strconv.FormatInt(cs[pos].ID, 10)
+	}
+	return "posted"
 }
 
 func (c *httpForgeClient) ResolveThread(ctx context.Context, f *Forge, repo string, pr *ForgePR, th ReviewThread) error {

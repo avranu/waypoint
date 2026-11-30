@@ -108,7 +108,7 @@ func (s *Service) verifyFindings(ctx context.Context, r *BotRun, f *Forge, cl Fo
 		return cache[key]
 	}
 	var fixToolCfg *llmToolConfig
-	if private, perr := s.privatePaths(ctx, cl, f, pr.Repo, head); perr == nil {
+	if private, perr := s.privatePaths(ctx, cl, f, pr.Repo, head, cmp(fp.BaseRef, pr.BaseRef)); perr == nil {
 		hf := newHeadFiles(ctx, cl, f, pr.Repo, head)
 		rt := newRepoTools(hf, cl, f, pr.Repo, head, nil, private)
 		var defs []ToolDef

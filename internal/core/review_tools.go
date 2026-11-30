@@ -33,10 +33,12 @@ type repoTools struct {
 }
 
 type dirCacheEntry struct {
-	files   []string
-	dirs    []string
-	partial bool
-	note    string
+	files []string
+	dirs  []string
+	// note says the listing is partial and why; "" when it is the whole
+	// directory. Both list_dir and find_in_dir print it, so a reviewer
+	// doesn't take a missing name for an absent one (c7896).
+	note string
 }
 
 func newRepoTools(hf *headFiles, cl any, f *Forge, repo, head string, files []fileDiff, private globSet) *repoTools {
@@ -316,13 +318,14 @@ func (rt *repoTools) dirEntries(ctx context.Context, dirPath string) (dirCacheEn
 	}
 	slices.Sort(filteredFiles)
 	slices.Sort(filteredDirs)
-	out := dirCacheEntry{
-		files:   filteredFiles,
-		dirs:    filteredDirs,
-		partial: listErr != nil || (rt.tree == nil && rt.dir == nil),
-	}
-	if listErr != nil {
-		out.note = fmt.Sprintf("full directory listing unavailable (%v); showing PR-changed entries only", listErr)
+	out := dirCacheEntry{files: filteredFiles, dirs: filteredDirs}
+	switch {
+	case listErr != nil:
+		out.note = fmt.Sprintf("full directory listing unavailable (%v); showing PR-changed entries only, so a name missing here may still exist — check with read_file", listErr)
+	case rt.f == nil || (rt.tree == nil && rt.dir == nil):
+		out.note = "this forge can't list directories; showing PR-changed entries only, so a name missing here may still exist — check with read_file"
+	case rt.tree == nil:
+		out.note = "this forge lists files only; subdirectories shown are those the PR changes, so others may exist"
 	}
 	if listErr == nil {
 		rt.mu.Lock()

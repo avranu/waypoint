@@ -711,7 +711,9 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 		if rc.Kind == "inline" {
 			if t, ok := findThread(rc); ok {
 				if threadHasWaypointReply(t) {
-					_, _ = s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id)
+					if _, err := s.db.W.ExecContext(ctx, `UPDATE review_comments SET reply_id = 'existing' WHERE id = ? AND reply_id = ''`, rc.id); err != nil {
+						s.log.WarnContext(ctx, "record an existing reply on a verified review comment", "pr", pr.ID, "comment", rc.Ref, "err", err)
+					}
 					rc.Replied = true
 					continue
 				}
