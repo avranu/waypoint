@@ -2034,8 +2034,18 @@ func TestCLIReviewPlainShipAfterFailoverHoldsWithFindingsAndDoesNotArm(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if res.Held == "" || res.Pull != nil || !strings.Contains(res.Held, "Unhandled nil response") {
-		t.Fatalf("plain wp ship after failover with undecided findings = %+v; want held listing finding", res)
+	if res.Held == "" || res.Pull != nil || !strings.Contains(res.Held, "Unhandled nil response") || !strings.Contains(res.Held, "--skip-review") || strings.Contains(res.Held, "--pr") {
+		t.Fatalf("plain wp ship after failover with undecided findings = %+v; want held listing finding and --skip-review", res)
+	}
+
+	// Advised --skip-review override bypasses the failover hold as documented (Audit 2523.1).
+	resSkip, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "arming explicitly",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || resSkip.Held != "" || resSkip.Pull == nil {
+		t.Fatalf("ShipSkip after failover = %+v, err=%v; want open PR", resSkip, err)
 	}
 
 	// Once the finding is marked, plain wp ship proceeds normally.

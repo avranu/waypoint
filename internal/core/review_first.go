@@ -877,10 +877,10 @@ func (s *Service) failoverHoldForExistingPR(ctx context.Context, repo, branch, t
 		if err != nil || len(todo) == 0 {
 			return ""
 		}
-		return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --pr` to arm it as is).",
+		return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
 			pr.Repo, pr.Number, cmp(taskKey, "this task"), ra.id, plural1(len(todo), "finding"), lines, markHint(todo[0], "why"))
 	}
-	return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint without an adversarial review for %s. Run `wp ship --review` to review it (or `wp ship --pr` to arm it without reviewing).",
+	return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint without an adversarial review for %s. Run `wp ship --review` to review it (or `wp ship --skip-review WHY` to arm it without reviewing).",
 		pr.Repo, pr.Number, cmp(taskKey, "this task"))
 }
 

@@ -411,6 +411,18 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		}
 		return why
 	}
+	if !reviewed {
+		// Durably record failover_opened BEFORE opening the PR so if this write
+		// fails no PR is opened, and once opened any retry after carry/disarm
+		// failure cannot see PROpen -> doFinish -> shipReviewed and arm the PR
+		// (WP-2094, Audits 2511.3, 2511.4, 2523.2).
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_opened', json('true')) WHERE id = ? AND before_pr != ''`, r.id)
+			return err
+		}); err != nil {
+			return true, err
+		}
+	}
 	res, err := s.OpenPullRequest(ctx, actor, in2)
 	if err != nil {
 		return true, err
@@ -428,13 +440,6 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	}
 	if res.Pull == nil {
 		return true, errors.New("no pull request came back")
-	}
-	if !reviewed {
-		// Record failover_opened immediately so a retry after a carry or disarm
-		// failure does not see PROpen -> doFinish -> shipReviewed and arm the
-		// PR (WP-2094, Audit 2511.3), and a later plain wp ship can hold on
-		// undecided carried findings (Audit 2511.4).
-		s.writeLogged(ctx, "mark failover-opened pull request on round", `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_opened', json('true')) WHERE id = ? AND before_pr != ''`, r.id)
 	}
 	sh.res = res
 	return false, nil
