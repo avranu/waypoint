@@ -111,8 +111,10 @@ func (s *Service) SavePipeline(ctx context.Context, actor *kernel.Actor, project
 
 // ResetPipeline removes the sparse override for the specified scope only
 // (repo != "" deletes only that repo's override; repo == "" deletes only the
-// project override, leaving individual repo overrides intact).
-func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string) (*ResolvedPipeline, error) {
+// project override, leaving individual repo overrides intact). With
+// expectedVersion it is compare-and-swap like a save: an override saved since
+// the caller read it is a conflict, not silently erased.
+func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string, expectedVersion *int) (*ResolvedPipeline, error) {
 	if actor == nil || actor.User == nil {
 		return nil, kernel.ErrUnauthorized
 	}
@@ -126,7 +128,7 @@ func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projec
 	if err := s.roles.RequireOwner(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	if err := s.st.ResetOverride(ctx, actor, pid, repo); err != nil {
+	if err := s.st.ResetOverride(ctx, actor, pid, repo, expectedVersion); err != nil {
 		return nil, err
 	}
 	return s.st.Resolve(ctx, actor.ID(), pid, repo)
@@ -271,6 +273,9 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 			New:    fmt.Sprintf("%v", nextExpanded),
 			Data:   map[string]any{"user_id": userID, "version": nextVer},
 		})
+		t.Audit(kernel.AuditEntry{Action: "pipeline.defaults", Category: kernel.AuditSettings, TargetType: "user", TargetID: userID,
+			Detail: fmt.Sprintf("quality pipeline defaults, which were expanded=%v %s, set to expanded=%v %s",
+				curExpanded != 0, cmp.Or(curRaw, "{}"), nextExpanded, ovBytes)})
 		return nil
 	})
 	if err != nil {
@@ -408,9 +413,10 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var curVer int
+		var curRaw string
 		err := t.QueryRowContext(ctx,
-			`SELECT version FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo).Scan(&curVer)
+			`SELECT version, overrides_json FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw)
 		exists := true
 		if errors.Is(err, sql.ErrNoRows) {
 			exists = false
@@ -443,13 +449,28 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 			New:       normRepo,
 			Data:      map[string]any{"repo": normRepo, "version": nextVer},
 		})
+		auditOverride(t, projectID, normRepo, "pipeline.save", "set to "+string(raw), curRaw)
 		return nil
 	})
 }
 
+// auditOverride records a change to a scope's override in the audit log with
+// what it held before, which nothing else keeps (2463.4). The old value comes
+// first: the entry's detail is cut short, and the new one is in the table.
+func auditOverride(t *kernel.Tx, projectID int64, normRepo, action, what, was string) {
+	scope := "the project"
+	if normRepo != "" {
+		scope = normRepo
+	}
+	t.Audit(kernel.AuditEntry{Action: action, Category: kernel.AuditSettings, ProjectID: projectID, TargetType: "quality_pipeline",
+		Target: cmp.Or(normRepo, "project"), Detail: "quality pipeline override for " + scope + ", which was " + cmp.Or(was, "{}") + ", " + what})
+}
+
 // ResetOverride clears the overrides for (projectID, normRepo) while
 // monotonically incrementing version so stale clients cannot bypass CAS.
-func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string) error {
+// expectedVersion, when given, must be the scope's current version, as for
+// SaveOverride.
+func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string, expectedVersion *int) error {
 	normRepo := NormalizeRepo(repo)
 	now := st.k.NowMS()
 	var updatedBy any
@@ -457,10 +478,28 @@ func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, project
 		updatedBy = actor.ID()
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curVer int
+		var curRaw string
+		err := t.QueryRowContext(ctx,
+			`SELECT version, overrides_json FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if expectedVersion != nil && *expectedVersion != curVer {
+			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
+				normRepo, *expectedVersion, curVer, kernel.ErrConflict)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		if _, err := t.ExecContext(ctx,
 			`UPDATE quality_pipelines SET overrides_json = '{}', version = version + 1, updated_by = ?, updated_at = ? WHERE project_id = ? AND repo = ?`,
 			updatedBy, now, projectID, normRepo); err != nil {
 			return err
+		}
+		if curRaw != "" && curRaw != "{}" {
+			auditOverride(t, projectID, normRepo, "pipeline.reset", "reset", curRaw)
 		}
 		t.Emit(&kernel.Event{
 			Kind:      "pipeline.reset",

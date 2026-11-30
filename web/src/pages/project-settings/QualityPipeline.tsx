@@ -237,8 +237,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleReset = () => {
     setConfirmReset(false)
     const resetScope = repo
+    // The version the page shows: an override saved since is a conflict, not
+    // erased unseen.
+    const version = draft?.scopeRepo === repo ? draft.version : data?.version
+    if (version === undefined) return
     editsInFlight.current = { scope: resetScope, edits: [] }
-    reset.mutate(undefined, {
+    reset.mutate(version, {
       onSuccess: (res) => {
         settleWrite(resetScope, res)
         toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)

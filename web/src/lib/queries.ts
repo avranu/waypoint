@@ -1310,9 +1310,11 @@ export function useSavePipeline(projectKey: string, repo = '') {
 export function useResetPipeline(projectKey: string, repo = '') {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: () =>
+    // version is the scope's version the page read: the server refuses to
+    // reset an override saved since.
+    mutationFn: (version: number) =>
       api.del<ResolvedPipeline>(
-        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined, version })}`,
       ),
     onSuccess: (res) => {
       // The page compares its draft's version with this scope's data, so put

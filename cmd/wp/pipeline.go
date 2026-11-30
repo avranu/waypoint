@@ -10,6 +10,7 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -55,10 +56,10 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 			examples: []string{"wp pipeline import -f override.json --repo owner/app"},
 		},
 		{
-			name: "reset", args: "[--repo OWNER/NAME]",
+			name: "reset", args: "[--repo OWNER/NAME] [--version N]",
 			summary:  "remove the override for this project or repository scope",
 			run:      cmdPipelineReset,
-			examples: []string{"wp pipeline reset --repo owner/app"},
+			examples: []string{"wp pipeline reset --repo owner/app", "wp pipeline reset --repo owner/app --version 3"},
 		},
 		{
 			name: "runs", args: "[--issue KEY] [--check NAME] [--limit N]",
@@ -362,6 +363,7 @@ func cmdPipelineReset(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
 	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -370,6 +372,13 @@ func cmdPipelineReset(c *cli, args []string) error {
 		return err
 	}
 	path := pipelinePath(proj, *repo)
+	if *version >= 0 {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "version=" + strconv.Itoa(*version)
+	}
 	var res core.ResolvedPipeline
 	if err := c.do("DELETE", path, nil, &res); err != nil {
 		return err
