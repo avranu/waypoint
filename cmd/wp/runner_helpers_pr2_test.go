@@ -180,7 +180,7 @@ func TestPreflightBeforePushScansCommitHistoryAndIgnoresColorUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCLI: %v", err)
 	}
-	err = c.preflightBeforePush("WP", "owner/app", "feat/history-secret", "main", "main", nil, "WP-1", "", "", nil)
+	err = c.preflightBeforePush("WP", "owner/app", "feat/history-secret", "main", "main", "WP-1", "", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "pre-ship quality gate blocked before push") {
 		t.Fatalf("expected commit-history secret scan to block commit-then-delete secret, got: %v", err)
 	}
@@ -216,5 +216,102 @@ func TestPanelReadsKeptLeadsWhenTheJudgeOmitsACandidate(t *testing.T) {
 	}
 	if r := pj.runs[0]; r.State != "partial" || len(r.Cut) != 2 {
 		t.Fatalf("run = %+v, want partial with both candidates cut", r)
+	}
+}
+
+// The pre-push scan reads exactly the commits the push uploads: a local
+// parent's unpushed ones too (audit 2467.3), none origin has already, and a
+// later commit's allow marker clears an unpushed one (audit 2467.10). An old
+// git without remerge diffs still scans (audit 2467.11).
+func TestPreflightBeforePushScansWhatThePushUploads(t *testing.T) {
+	origin := t.TempDir()
+	gitOut(t, origin, "init", "-q", "--bare", "-b", "main")
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		gitOut(t, dir, append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
+	}
+	commit := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+		git("commit", "-qm", "write "+name)
+	}
+	git("init", "-q", "-b", "main")
+	git("remote", "add", "origin", origin)
+	commit("base.txt", "hello\n")
+	git("push", "-q", "origin", "main")
+
+	t.Chdir(dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	c, err := newCLI(&strings.Builder{}, &strings.Builder{})
+	if err != nil {
+		t.Fatalf("newCLI: %v", err)
+	}
+	scan := func(branch string) error {
+		return c.preflightBeforePush("WP", "owner/app", branch, "main", "origin/main", "WP-1", "", "", nil)
+	}
+	blocked := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "potential secret")
+	}
+	const token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+
+	// The parent is pushed, then gets a local commit with a token the child
+	// removes again.
+	git("checkout", "-qb", "parent")
+	commit("parent.go", "package p\n")
+	git("push", "-q", "origin", "parent")
+	commit("cfg.go", "const tok = \""+token+"\"\n")
+	git("checkout", "-qb", "child")
+	commit("cfg.go", "const tok = \"\"\n")
+	if err := scan("child"); !blocked(err) {
+		t.Fatalf("a local parent's unpushed secret goes up with the child's push, got: %v", err)
+	}
+
+	// Once origin has the commit, it no longer blocks a later ship.
+	git("push", "-q", "origin", "child")
+	commit("more.go", "package p\n")
+	if err := scan("child"); err != nil {
+		t.Fatalf("a commit origin already has must not block: %v", err)
+	}
+
+	// A later commit's marker on the same value clears the unpushed commit.
+	git("checkout", "-qb", "fixture", "main")
+	commit("fix_test.go", "const tok = \""+token+"\"\n")
+	if err := scan("fixture"); !blocked(err) {
+		t.Fatalf("unmarked token: got %v", err)
+	}
+	commit("fix_test.go", "const tok = \""+token+"\" // wp:allow-secret\n")
+	if err := scan("fixture"); err != nil {
+		t.Fatalf("the marker added later must clear it: %v", err)
+	}
+
+	// A git older than 2.36 refuses --diff-merges=remerge.
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *--diff-merges=remerge*) echo \"fatal: unknown value for --diff-merges: remerge\" >&2; exit 128 ;; esac\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(old, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- a test's fake git
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", old+string(os.PathListSeparator)+os.Getenv("PATH"))
+	git("checkout", "-qb", "oldgit", "main")
+	commit("clean.go", "package p\n")
+	if err := scan("oldgit"); err != nil {
+		t.Fatalf("an older git must still ship a clean branch: %v", err)
+	}
+	commit("leak.go", "const tok = \""+token+"\"\n")
+	if err := scan("oldgit"); !blocked(err) {
+		t.Fatalf("an older git must still find a secret: %v", err)
 	}
 }
