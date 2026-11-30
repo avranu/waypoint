@@ -963,34 +963,42 @@ func TestMultiModelCouncilNoModelAtBarCancelScope(t *testing.T) {
 		return id
 	}
 	cursorSib := mkSib("grok", `[{"cli":"cursor","model":"grok-4.7-high"}]`)
+	claudeFallbackSib := mkSib("claude", `[{"cli":"gateway","model":"audit"},{"cli":"claude","model":"sonnet"}]`)
 	gwSib := mkSib("deepseek", `[{"cli":"gateway","model":"audit"}]`)
 
-	// Case 1: target_family-pinned primary fails no_model_at_bar -> cancels NEITHER sibling.
+	// Case 1: target_family-pinned primary fails no_model_at_bar -> cancels NO sibling.
 	p1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, weakest, error, target_family, request_key, purpose, owner_id, created_at)
 		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', ?, 'no_model_at_bar', 'gemini', ?, 'review', ?, ?)`,
 		a.p.ID, forgeID, reviewFloorBar, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now)
 	p1ID, _ := p1Res.LastInsertId()
 	a.s.onReviewAudit(a.ctx, &Event{Kind: EvCodeAudit, Field: "settled", Data: map[string]any{"audit": p1ID}})
-	var stCursor, stGW string
+	var stCursor, stClaude, stGW string
 	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, cursorSib).Scan(&stCursor)
+	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, claudeFallbackSib).Scan(&stClaude)
 	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, gwSib).Scan(&stGW)
-	if stCursor != AuditQueued || stGW != AuditQueued {
-		t.Fatalf("2459.7 violated: targeted primary failure cancelled siblings: cursor=%q gw=%q", stCursor, stGW)
+	if stCursor != AuditQueued || stClaude != AuditQueued || stGW != AuditQueued {
+		t.Fatalf("2459.7 violated: targeted primary failure cancelled siblings: cursor=%q claude=%q gw=%q", stCursor, stClaude, stGW)
 	}
 
-	// Case 2: untargeted :other primary fails no_model_at_bar at floor -> cancels gateway sibling ONLY, NOT Cursor sibling.
+	// Case 2: untargeted :other primary fails no_model_at_bar at floor -> cancels
+	// gateway-only sibling ONLY, preserving Cursor AND [gateway/audit, claude/sonnet]
+	// fallback siblings (Audit #2459.7, #2479.2).
 	p2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, weakest, error, target_family, request_key, purpose, owner_id, created_at)
 		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'failed', ?, 'no_model_at_bar', '', ?, 'review', ?, ?)`,
 		a.p.ID, forgeID, reviewFloorBar, fmt.Sprintf(reviewOtherAuditKey, roundID), a.admin.User.ID, now)
 	p2ID, _ := p2Res.LastInsertId()
 	a.s.onReviewAudit(a.ctx, &Event{Kind: EvCodeAudit, Field: "settled", Data: map[string]any{"audit": p2ID}})
 	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, cursorSib).Scan(&stCursor)
+	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, claudeFallbackSib).Scan(&stClaude)
 	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, gwSib).Scan(&stGW)
 	if stCursor != AuditQueued {
 		t.Fatalf("2459.7 violated: untargeted floor failure cancelled Cursor sibling (status=%q)", stCursor)
 	}
+	if stClaude != AuditQueued {
+		t.Fatalf("2479.2 violated: untargeted floor failure cancelled [gateway/audit, claude/sonnet] sibling (status=%q)", stClaude)
+	}
 	if stGW != AuditCancelled {
-		t.Fatalf("2459.7: expected untargeted floor failure to cancel queued gateway sibling, got status=%q", stGW)
+		t.Fatalf("2459.7: expected untargeted floor failure to cancel queued gateway-only sibling, got status=%q", stGW)
 	}
 }
 
@@ -1113,6 +1121,43 @@ func TestMultiModelCouncilPatienceAndPerOwnerCap(t *testing.T) {
 	}
 	if skippedVerdict != pipeline.VerdictSkipped || !strings.Contains(skippedSummary, "deferred past patience") {
 		t.Fatalf("2459.11: unexpected skipped telemetry (%q, %q)", skippedVerdict, skippedSummary)
+	}
+
+	// 2479.3: when a primary itself runs past an hour (finishes at auditAt+70m),
+	// settleCouncilSiblings grants councilSettleGrace (15m) after primary finishes
+	// rather than immediately cancelling running siblings; after grace expires it settles.
+	lateAuditAt := now - (70 * time.Minute).Milliseconds()
+	lateFinish := now
+	r2Res, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, lateAuditAt, now)
+	round2ID, _ := r2Res.LastInsertId()
+	p2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Late finish.', ?, 'review', ?, ?, ?)`,
+		a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, round2ID), a.admin.User.ID, lateAuditAt, lateFinish)
+	p2ID, _ := p2Res.LastInsertId()
+	s2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, request_key, purpose, owner_id, created_at)
+		VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '', 'mistral', ?, 'review', ?, ?)`,
+		a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, round2ID, "mistral"), a.admin.User.ID, lateAuditAt)
+	s2ID, _ := s2Res.LastInsertId()
+
+	p2, _ := a.s.auditRow(a.ctx, p2ID)
+	rev2 := &roundRow{id: round2ID, issueID: iss.ID, key: iss.Key, createdAt: lateAuditAt}
+	// 5m after primary finished (75m after request) -> still within 15m grace window: MUST wait!
+	waitLate, err := a.s.settleCouncilSiblings(a.ctx, st, rev2, nil, p2, lateAuditAt, lateFinish+(5*time.Minute).Milliseconds())
+	if err != nil || !strings.Contains(waitLate, "mistral") {
+		t.Fatalf("2479.3 violated: late-finishing primary immediately cancelled running sibling instead of granting grace: wait=%q err=%v", waitLate, err)
+	}
+	var s2Status string
+	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, s2ID).Scan(&s2Status)
+	if s2Status != AuditRunning {
+		t.Fatalf("2479.3 violated: running sibling was cancelled inside grace window (status=%q)", s2Status)
+	}
+	// 16m after primary finished (past 15m grace window) -> cancels hung sibling and settles cleanly!
+	if waitAfter, err := a.s.settleCouncilSiblings(a.ctx, st, rev2, nil, p2, lateAuditAt, lateFinish+(16*time.Minute).Milliseconds()); err != nil || waitAfter != "" {
+		t.Fatalf("2479.3: expected settle past grace window, got wait=%q err=%v", waitAfter, err)
+	}
+	_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, s2ID).Scan(&s2Status)
+	if s2Status != AuditCancelled {
+		t.Fatalf("2479.3: expected hung sibling cancelled past grace window, got status=%q", s2Status)
 	}
 }
 

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
@@ -63,6 +64,12 @@ func roundFamilyOfKey(key string) string {
 	return strings.ToLower(fam)
 }
 
+// councilSettleGrace is the bounded grace window granted after a round's
+// primary audit finishes so a late-finishing primary (e.g. >1h after request)
+// never immediately cancels already-running siblings or drops deferred
+// families before they can finish (Audit #2459.9, #2479.3).
+const councilSettleGrace = 15 * time.Minute
+
 // councilPatience returns the deadline up to which multi-model council siblings
 // are launched, relaunched, and waited on. Anchoring to max(reviewCreatedAt,
 // roundAuditAt) keeps initial launch, relaunch, and settlement consistent even
@@ -70,6 +77,20 @@ func roundFamilyOfKey(key string) string {
 // Audit #2459.9).
 func councilPatience(reviewCreatedAt, roundAuditAt int64) int64 {
 	return max(reviewCreatedAt, roundAuditAt) + reviewAuditPatience.Milliseconds()
+}
+
+// councilSettlePatience extends councilPatience with a bounded post-primary
+// grace window so a primary that ran past an hour still lets active or
+// deferred council siblings finish instead of cancelling them at once
+// (Audit #2479.3).
+func councilSettlePatience(reviewCreatedAt, roundAuditAt, primaryFinishedAt int64) int64 {
+	p := councilPatience(reviewCreatedAt, roundAuditAt)
+	if primaryFinishedAt > 0 {
+		if grace := primaryFinishedAt + councilSettleGrace.Milliseconds(); grace > p {
+			return grace
+		}
+	}
+	return p
 }
 
 // launchedCouncilFamilies returns the distinct canonical family names of
@@ -603,7 +624,11 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		return "", nil
 	}
 
-	patience := councilPatience(review.createdAt, roundAuditAt)
+	var primaryFinishedAt int64
+	if primary.FinishedAt != nil {
+		primaryFinishedAt = primary.FinishedAt.UnixMilli()
+	}
+	patience := councilSettlePatience(review.createdAt, roundAuditAt, primaryFinishedAt)
 	var deferred []string
 	if now < patience {
 		deferred = s.ensureCouncilSiblings(ctx, st, review, b, primary.ID, now)

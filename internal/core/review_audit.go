@@ -1558,20 +1558,44 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 	}
 	now := s.nowMS()
 	// If an untargeted round primary audit failed at the floor bar with
-	// no_model_at_bar, cancel queued gateway sibling council audits so they
-	// don't hit the same empty gateway bar. Never cancel Cursor/Claude CLI
-	// siblings or when the failed primary was pinned to one target family
-	// (Audit #2459.7).
+	// no_model_at_bar, cancel queued gateway-only sibling council audits so
+	// they don't hit the same empty gateway bar. Never cancel Cursor/Claude CLI
+	// siblings, siblings with a non-gateway fallback (e.g. [gateway/audit,
+	// claude/sonnet]), or when the failed primary was pinned to one target
+	// family (Audit #2459.7, #2479.2).
 	var status, reqKey, weakest, errText, targetFamily string
 	if s.db.R.QueryRowContext(ctx, `SELECT status, coalesce(request_key, ''), coalesce(weakest, ''), coalesce(error, ''), coalesce(target_family, '') FROM code_audits WHERE id = ?`, id).
 		Scan(&status, &reqKey, &weakest, &errText, &targetFamily) == nil &&
 		status == AuditFailed && targetFamily == "" && (weakest == "" || weakest == reviewFloorBar) &&
 		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
 		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
-			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
-				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')
-				AND a.models LIKE '%"cli":"gateway"%'`, roundFamilyPrefix(roundID))
-			s.cancelAuditRows(ctx, rows, rerr, "cancel council siblings after no_model_at_bar")
+			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.models, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+			if rerr != nil {
+				s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be listed", "round", roundID, "err", rerr)
+			} else {
+				var gwOnlyIDs []int64
+				for rows.Next() {
+					var aid int64
+					var modelsJSON string
+					if rows.Scan(&aid, &modelsJSON) == nil {
+						var chain []AgentModel
+						if json.Unmarshal([]byte(modelsJSON), &chain) == nil && len(chain) > 0 &&
+							!slices.ContainsFunc(chain, func(m AgentModel) bool { return m.CLI != GatewayCLI }) {
+							gwOnlyIDs = append(gwOnlyIDs, aid)
+						}
+					}
+				}
+				if err := rows.Err(); err != nil {
+					s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be read", "round", roundID, "err", err)
+				}
+				_ = rows.Close()
+				for _, aid := range gwOnlyIDs {
+					if _, cerr := s.CancelAudit(ctx, SystemActor(), aid); cerr != nil {
+						s.log.Info("review round: cancel council siblings after no_model_at_bar", "audit", aid, "err", cerr)
+					}
+				}
+			}
 		}
 	}
 	if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE state = ? AND reason = ? AND due_at > ?
