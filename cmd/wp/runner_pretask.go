@@ -20,12 +20,13 @@ import (
 )
 
 const (
-	// maxPreTaskPhaseBudget is a generous outer ceiling for an entire pre-task
-	// phase; individual blocks receive their own configured timeout (up to 600s)
-	// so earlier slow non-blocking blocks never starve later blocking ones (2455.11).
-	maxPreTaskPhaseBudget = 15 * time.Minute
-	prepRefreshWaitMax    = 30 * time.Second
-	prepRefreshPoll       = time.Second
+	// maxPreTaskPhaseBudget bounds total pre-task + worktree-prep work inside
+	// a single autopilot start/restart job so it always finishes well before
+	// the server's 12-minute autopilotJobStuck cutoff (audit 2481.2).
+	maxPreTaskPhaseBudget    = 7 * time.Minute
+	restartPreExitMaxElapsed = 8 * time.Minute
+	prepRefreshWaitMax       = 30 * time.Second
+	prepRefreshPoll          = time.Second
 )
 
 var sha256HexRE = lazyre.New(`^[0-9a-f]{64}$`)
@@ -344,6 +345,23 @@ func (p *runnerProc) waitPrepReady(ctx context.Context, issueKey string) string 
 func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, stackBase string, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
 	target := filepath.Join(root, autopilotWorktrees, name)
 	if dirExists(target) {
+		// If a previous held attempt left behind an untouched clean worktree
+		// whose HEAD is strictly behind the freshly fetched target base
+		// (stackBase or origin's default branch), fast-forward it cleanly so
+		// retries pick up pushed fixes and never stay stuck on stale commits
+		// (audit 2481.5).
+		desiredBase := stackBase
+		if desiredBase == "" {
+			desiredBase = defaultOriginRef(ctx, root)
+		}
+		if desiredBase != "" && codeindex.CheckRef(desiredBase) == nil &&
+			gitWorktreeClean(ctx, target) && gitHeadStrictlyBehind(ctx, target, desiredBase) {
+			ff := exec.CommandContext(ctx, "git", "-C", target, "merge", "--ff-only", desiredBase) // #nosec G204 -- validated git ref
+			ff.Env = runnerGitEnv(os.Environ())
+			if err := ff.Run(); err == nil {
+				say("fast-forwarded clean existing worktree %s to %s", target, desiredBase)
+			}
+		}
 		if stackBase != "" {
 			stacked = gitRefIsAncestor(ctx, target, stackBase)
 			if !stacked {
@@ -383,6 +401,48 @@ func gitRefIsAncestor(ctx context.Context, dir, ref string) bool {
 	cmd := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "--is-ancestor", ref, "HEAD") // #nosec G204 -- validated git ref
 	cmd.Env = runnerGitEnv(os.Environ())
 	return cmd.Run() == nil
+}
+
+func gitWorktreeClean(ctx context.Context, dir string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "status", "--porcelain") // #nosec G204 -- fixed git subcommand
+	cmd.Env = runnerGitEnv(os.Environ())
+	out, err := cmd.Output()
+	return err == nil && len(bytes.TrimSpace(out)) == 0
+}
+
+func gitHeadStrictlyBehind(ctx context.Context, dir, ref string) bool {
+	if ref == "" || codeindex.CheckRef(ref) != nil {
+		return false
+	}
+	anc := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "--is-ancestor", "HEAD", ref) // #nosec G204 -- validated git ref
+	anc.Env = runnerGitEnv(os.Environ())
+	if anc.Run() != nil {
+		return false
+	}
+	hOut, err1 := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "HEAD").Output() // #nosec G204 -- fixed git subcommand
+	rOut, err2 := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", ref).Output()    // #nosec G204 -- validated git ref
+	if err1 != nil || err2 != nil {
+		return false
+	}
+	return strings.TrimSpace(string(hOut)) != strings.TrimSpace(string(rOut))
+}
+
+func defaultOriginRef(ctx context.Context, root string) string {
+	cmd := exec.CommandContext(ctx, "git", "-C", root, "symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD") // #nosec G204 -- fixed git subcommand
+	cmd.Env = runnerGitEnv(os.Environ())
+	if out, err := cmd.Output(); err == nil {
+		if ref := strings.TrimSpace(string(out)); ref != "" && codeindex.CheckRef(ref) == nil {
+			return ref
+		}
+	}
+	for _, cand := range []string{"origin/main", "origin/master"} {
+		chk := exec.CommandContext(ctx, "git", "-C", root, "rev-parse", "--verify", "--quiet", "refs/remotes/"+cand) // #nosec G204 -- constant ref
+		chk.Env = runnerGitEnv(os.Environ())
+		if chk.Run() == nil {
+			return cand
+		}
+	}
+	return ""
 }
 
 // stackNoteForWorktree builds a stacking prompt note ONLY when the worktree was

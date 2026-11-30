@@ -119,7 +119,10 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		c.println()
 		c.print(text)
 	}
-	if plan != nil {
+	// Autopilot runners append their own verified Pre-task preparation block
+	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so notes are
+	// not duplicated (audit 2481.12).
+	if plan != nil && os.Getenv("WP_PRETASK_HANDLED") == "" {
 		notes := append([]string{}, plan.BaselineNotes...)
 		// Only emit the stacking note when the active checkout actually sits on
 		// stackBase (audit 2455.7).

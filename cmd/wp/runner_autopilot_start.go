@@ -161,7 +161,11 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	freeStaleLocks(ctx, rl.root, in.Key, say)
 	base := autopilotResult{Via: "start", Kept: p.sweepWorktrees(ctx, run, in, rl, worktree)}
 	projKey, _, _ := strings.Cut(in.Key, "-")
-	preLaunch := p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
+	// Share one pre-task + worktree-prep budget across both phases so total
+	// runtime stays well under the server's 12m autopilotJobStuck cutoff (2481.2).
+	preTaskCtx, preTaskCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+	defer preTaskCancel()
+	preLaunch := p.runPreTaskPreLaunch(preTaskCtx, rl.root, projKey, in.Key, say)
 	if w := preLaunch.warningText(); w != "" {
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
 	}
@@ -177,7 +181,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
 	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
 	setupRan := false
-	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(preTaskCtx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
 		// Fail closed if any blocking post_worktree or blocking stack_base step
 		// depends on the prepared worktree (audit 2455.5).
 		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
@@ -189,16 +193,23 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		if prepWarn != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
 		}
+		if preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
+			return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
+		}
+		effectiveStackBase := ""
+		if stacked {
+			effectiveStackBase = preLaunch.StackBase
+		}
 		if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
 			preNotes = append(preNotes, note)
 		}
 		if created {
-			if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+			if w := runWorktreeSetup(preTaskCtx, run, worktree, "", in.Agent); w != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + w)
 			}
 			setupRan = true
 		}
-		postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
+		postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
 		if w := postOut.warningText(); w != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 		}

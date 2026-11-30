@@ -172,6 +172,23 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 	// Do not inject a blanket "ship with --base X" baseline note here: the
 	// runner and `wp next` emit that note ONLY when the worktree was actually
 	// created on origin/X (audit 2455.7).
+	// Check whether caller-supplied repo is attached to this project so
+	// cross-project/unattached repo slugs cannot probe other repos' PRs or
+	// fix_trace_files history (audit 2481.1).
+	repoAttached := false
+	if normRepo != "" {
+		var attached int
+		if err := s.db.R.QueryRowContext(ctx,
+			`SELECT count(*) FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE`,
+			p.ID, normRepo).Scan(&attached); err == nil {
+			repoAttached = attached > 0
+		}
+	}
+
+	// 1. Stack-base detection: only query when stack_base_detect is enabled (2455.7).
+	// Restrict to same-project related issues, attached project repos (2481.1),
+	// explicit (non-inferred) follows relations (2481.3), same-repo non-fork PRs
+	// (2455.13), and forge-matched links via linkedPR (2481.11).
 	stackEnabled := false
 	for _, b := range blocks {
 		if b.ID == pipeline.PreTaskStackBase {
@@ -179,25 +196,33 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			break
 		}
 	}
-	if stackEnabled {
+	if stackEnabled && (normRepo == "" || repoAttached) {
 		var stackBranch, stackTitle, stackReason string
 		var stackNum int
-		row := s.db.R.QueryRowContext(ctx, `SELECT pr.head_ref, pr.number, pr.title, rel.kind
+		q := `SELECT pr.head_ref, pr.number, pr.title, rel.kind
 		FROM (
 			SELECT source_id AS target_id, 'blocked_by' AS kind FROM issue_relations WHERE target_id = ? AND kind = 'blocks'
 			UNION ALL
-			SELECT target_id AS target_id, 'follows' AS kind FROM issue_relations WHERE source_id = ? AND kind = 'follows'
+			SELECT target_id AS target_id, 'follows' AS kind FROM issue_relations
+				WHERE source_id = ? AND kind = 'follows'
+				AND coalesce(basis, '') != 'inferred'
+				AND coalesce(found, '') NOT IN ('session', 'files')
 			UNION ALL
 			SELECT parent_id AS target_id, 'parent' AS kind FROM issues WHERE id = ? AND parent_id IS NOT NULL
 		) rel
+		JOIN issues rel_iss ON rel_iss.id = rel.target_id AND rel_iss.project_id = ?
 		JOIN external_links el ON el.issue_id = rel.target_id AND el.kind = 'pull'
-		JOIN pull_requests pr ON (el.url = pr.url OR (el.repo = pr.repo COLLATE NOCASE AND el.number = pr.number))
+		JOIN pull_requests pr ON (pr.url = el.url OR (pr.repo = el.repo COLLATE NOCASE AND pr.number = el.number
+			AND el.provider = (SELECT kind FROM forges WHERE id = pr.forge_id)
+			AND el.url LIKE (SELECT rtrim(base_url, '/') || '/%' FROM forges WHERE id = pr.forge_id)))
 			AND pr.state IN ('open', 'draft')
 			AND pr.head_ref != ''
 			AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
-		WHERE (? = '' OR pr.repo = ? COLLATE NOCASE)
+		WHERE EXISTS (SELECT 1 FROM project_repos prp WHERE prp.project_id = ? AND prp.repo = pr.repo COLLATE NOCASE)
+			AND (? = '' OR pr.repo = ? COLLATE NOCASE)
 		ORDER BY CASE rel.kind WHEN 'blocked_by' THEN 0 WHEN 'parent' THEN 1 ELSE 2 END, pr.updated_at DESC
-		LIMIT 1`, iss.ID, iss.ID, iss.ID, normRepo, normRepo)
+		LIMIT 1`
+		row := s.db.R.QueryRowContext(ctx, q, iss.ID, iss.ID, iss.ID, p.ID, p.ID, normRepo, normRepo)
 		if err := row.Scan(&stackBranch, &stackNum, &stackTitle, &stackReason); err == nil && safeGitRef(stackBranch) {
 			plan.RecommendedBase = stackBranch
 			plan.StackPRNumber = stackNum
@@ -208,7 +233,7 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		}
 	}
 
-	// 2. Prep freshness check.
+	// 2. Prep freshness check (respecting project Settings.AutoPrep; audit 2481.8).
 	staleHours := 24
 	prepRefreshEnabled := true
 	for _, b := range blocks {
@@ -221,10 +246,13 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 	}
 	var prepState, prepHash, prepNotesJSON string
 	var prepUpdated int64
+	var prepHeldOut bool
 	err = s.db.R.QueryRowContext(ctx,
-		`SELECT state, text_hash, updated_at, coalesce(notes, '') FROM task_preps WHERE issue_id = ?`,
-		iss.ID).Scan(&prepState, &prepHash, &prepUpdated, &prepNotesJSON)
-	if errors.Is(err, sql.ErrNoRows) {
+		`SELECT state, text_hash, updated_at, coalesce(notes, ''), held_out FROM task_preps WHERE issue_id = ?`,
+		iss.ID).Scan(&prepState, &prepHash, &prepUpdated, &prepNotesJSON, &prepHeldOut)
+	if !p.Settings.AutoPrep {
+		plan.PrepReason = "automatic prep is disabled for this project"
+	} else if errors.Is(err, sql.ErrNoRows) {
 		plan.PrepMissing = true
 		plan.PrepReason = "no task prep recorded yet"
 	} else if err != nil {
@@ -247,9 +275,24 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			plan.PrepReason = fmt.Sprintf("task prep is %dh old (limit %dh)", int(age.Hours()), staleHours)
 		}
 	}
-	if (plan.PrepMissing || plan.PrepStale) && !prepRefreshEnabled {
+	if p.Settings.AutoPrep && (plan.PrepMissing || plan.PrepStale) && !prepRefreshEnabled {
 		plan.BaselineNotes = append(plan.BaselineNotes,
 			fmt.Sprintf("Task prep is stale/missing (%s) and automatic prep_refresh is disabled.", plan.PrepReason))
+	}
+
+	// Suppress prepped-file hints for agents on held-out or 'none'-arm tasks so
+	// comparison arms never receive prep file picks (audit 2481.7).
+	hidePrepNotes := false
+	if actor != nil && actor.IsAgent() {
+		if prepHeldOut {
+			hidePrepNotes = true
+		} else {
+			var arm string
+			if aerr := s.db.R.QueryRowContext(ctx,
+				`SELECT arm FROM prep_assignments WHERE issue_id = ?`, iss.ID).Scan(&arm); aerr == nil && arm == prepArmNone {
+				hidePrepNotes = true
+			}
+		}
 	}
 
 	// 3. Baseline notes from escape ledger + prepped hotspot files.
@@ -261,7 +304,7 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		plan.BaselineNotes = append(plan.BaselineNotes,
 			fmt.Sprintf("Project has %d recorded escape(s) in the last 30 days; check `wp code risk` before editing hotspots.", recentEscapes))
 	}
-	if prepNotesJSON != "" {
+	if prepNotesJSON != "" && !hidePrepNotes && (normRepo == "" || repoAttached) {
 		var notes struct {
 			Files []struct {
 				Path string `json:"path"`
@@ -274,8 +317,8 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 					continue
 				}
 				var hits int
-				// Scope hotspot fix counts strictly to this repository or project's
-				// attached repositories so unrelated projects never leak (audit 2455.14).
+				// Scope hotspot fix counts strictly to this project's attached
+				// repositories so unattached/other-project repos never leak (2455.14, 2481.1).
 				var qerr error
 				if normRepo != "" {
 					qerr = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files ftf

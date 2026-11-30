@@ -192,10 +192,15 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if base.Warning != "" {
 		say("%s", base.Warning)
 	}
+	jobStart := time.Now()
 	projKey, _, _ := strings.Cut(in.Key, "-")
+	// Share one pre-task + worktree-prep budget across both phases so total
+	// runtime stays well under the server's 12m autopilotJobStuck cutoff (2481.2).
+	preTaskCtx, preTaskCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+	defer preTaskCancel()
 	// Always resolve the pre-task plan even when rl.root is empty so blocking
 	// pre-task gates and server errors fail closed before /exit (audit 2472.2).
-	preLaunch := p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
+	preLaunch := p.runPreTaskPreLaunch(preTaskCtx, rl.root, projKey, in.Key, say)
 	preTaskRan := preLaunch.Plan != nil
 	if w := preLaunch.warningText(); w != "" {
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
@@ -215,16 +220,20 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if !rl.worktree && hasBlockingPostWorktree(preLaunch.Plan) {
 		return held("pre_task_blocked", "blocking post_worktree pre-task step requires a worktree")
 	}
+	if !rl.worktree && preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan) {
+		return held("pre_task_blocked", "blocking stack_base_detect requires a worktree to stack onto %s", preLaunch.StackBase)
+	}
 	if rl.worktree {
-		worktreeNamePicked = worktreeName(ctx, rl.root, in.Key)
+		// Allow reusing the idle session's own locked worktree before /exit (audit 2481.4).
+		worktreeNamePicked = worktreeNameForPID(preTaskCtx, rl.root, in.Key, s.PID)
 		if worktreeNamePicked == "" {
 			return held("no_worktree", "no worktree for this session: every name for %s is taken", in.Key)
 		}
 		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
 		if rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended) {
-			freeStaleLocks(ctx, rl.root, in.Key, say)
+			freeStaleLocks(preTaskCtx, rl.root, in.Key, say)
 		}
-		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(preTaskCtx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
 			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
 				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
 			}
@@ -234,16 +243,23 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			if prepWarn != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
 			}
+			if preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
+				return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
+			}
+			effectiveStackBase := ""
+			if stacked {
+				effectiveStackBase = preLaunch.StackBase
+			}
 			if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
 				preNotes = append(preNotes, note)
 			}
 			if created {
-				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+				if w := runWorktreeSetup(preTaskCtx, run, worktree, "", in.Agent); w != "" {
 					base.Warning = strings.TrimSpace(base.Warning + " " + w)
 				}
 				setupRan = true
 			}
-			postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, preLaunch.StackBase, say)
+			postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
 			if w := postOut.warningText(); w != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + w)
 			}
@@ -253,6 +269,12 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			}
 		}
 		preTaskRan = true
+	}
+
+	// Refuse to type /exit if pre-task work left too little time before the
+	// server's 12m autopilotJobStuck cancellation window (audit 2481.2).
+	if time.Since(jobStart) >= restartPreExitMaxElapsed {
+		return held("pre_task_timeout", "pre-task preparation left too little time before the autopilot job deadline to restart safely")
 	}
 
 	// Re-verify session idle status, empty input box, and stepWanted right

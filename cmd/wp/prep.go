@@ -439,10 +439,14 @@ func prepModelName(m string) string {
 func renderPrepNotes(p *prepView, ix *codeindex.Index, budget int, compact bool) string {
 	n := p.Notes
 	var b strings.Builder
+	staleTag := ""
+	if p.Stale || (p.State != "" && p.State != "ready") {
+		staleTag = " (prior notes; refresh pending or task changed)"
+	}
 	if m := prepModelName(p.Model); m != "" {
-		fmt.Fprintf(&b, "A weaker model, `%s`, suggested these places to start.\n", m)
+		fmt.Fprintf(&b, "A weaker model, `%s`, suggested these places to start%s.\n", m, staleTag)
 	} else {
-		b.WriteString("A weaker model suggested these places to start.\n")
+		fmt.Fprintf(&b, "A weaker model suggested these places to start%s.\n", staleTag)
 	}
 	type resolved struct {
 		pick prepPick

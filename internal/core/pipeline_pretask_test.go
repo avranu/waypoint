@@ -66,6 +66,11 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, 9001, 'acme/app', ?)`,
+		pA.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
 		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, state, created_at, updated_at)
 		 VALUES (9101, 9001, 'acme/app', 42, 'Foundation branch', 'https://git.example.com/acme/app/pulls/42', 'main', 'feat/foundation', 'open', ?, ?)`,
 		now, now); err != nil {
@@ -365,5 +370,161 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	}
 	if legacyBlk == nil || legacyBlk.Authorized || legacyBlk.TrustStatus != pipeline.TrustRevokedAuthor {
 		t.Fatalf("2472.3 regression: unrelated save promoted legacy command to active owner: %+v", legacyBlk)
+	}
+
+	// Audit 2481.1: cross-project blocker PR in private pB must NOT leak to pA
+	// viewer, and unattached ?repo=other/secret-repo must NOT leak fix_trace_files.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, 9001, 'other/secret-repo', ?)`,
+		pB.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, state, created_at, updated_at)
+		 VALUES (9104, 9001, 'other/secret-repo', 9, 'Top Secret Feature', 'https://git.example.com/other/secret-repo/pulls/9', 'main', 'secret/branch', 'open', ?, ?)`,
+		now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		 VALUES (?, 'forgejo', 'pull', 'https://git.example.com/other/secret-repo/pulls/9', 'other/secret-repo', 9, 'Top Secret Feature', 'open', ?)`,
+		otherIss.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	blockedByPrivate, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Blocked by private project"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO issue_relations(source_id, target_id, kind, created_at) VALUES (?, ?, 'blocks', ?)`,
+		otherIss.ID, blockedByPrivate.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	crossPlan, err := e.s.GetPreTaskPlan(e.ctx, viewerActor, pA.Key, blockedByPrivate.Key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if crossPlan.RecommendedBase != "" || crossPlan.StackPRTitle != "" {
+		t.Fatalf("2481.1 regression: private project PR leaked into stack base: %+v", crossPlan)
+	}
+	unattachedPlan, err := e.s.GetPreTaskPlan(e.ctx, viewerActor, pA.Key, childIss.Key, "other/secret-repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(unattachedPlan.BaselineNotes, "\n"), "README.md") {
+		t.Fatalf("2481.1 regression: unattached repo fix_trace_files leaked into BaselineNotes: %v", unattachedPlan.BaselineNotes)
+	}
+
+	// Audit 2481.3: automatic session-inferred 'follows' relation must NOT stack.
+	inferredFollows, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Unrelated bug filed during session"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO issue_relations(source_id, target_id, kind, found, basis, created_at) VALUES (?, ?, 'follows', 'session', 'inferred', ?)`,
+		inferredFollows.ID, parentIss.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	inferredPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, inferredFollows.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inferredPlan.RecommendedBase != "" {
+		t.Fatalf("2481.3 regression: session-inferred follows relation recommended stack base: %+v", inferredPlan)
+	}
+
+	// Audit 2481.11: same-numbered PR on a second mirror forge must NOT match.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO forges(id, kind, name, base_url, created_at) VALUES (9002, 'forgejo', 'mirror', 'https://mirror.example.com', ?)`,
+		now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, state, created_at, updated_at)
+		 VALUES (9105, 9001, 'acme/app', 77, 'Closed primary PR', 'https://git.example.com/acme/app/pulls/77', 'main', 'closed-branch', 'closed', ?, ?),
+		        (9106, 9002, 'acme/app', 77, 'Open mirror PR', 'https://mirror.example.com/acme/app/pulls/77', 'main', 'mirror-branch', 'open', ?, ?)`,
+		now, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	mirrorParent, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Primary forge closed PR"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mirrorChild, err := e.s.CreateIssue(e.ctx, ownerActor, IssueInput{Project: pA.Key, Title: "Mirror child", Parent: mirrorParent.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		 VALUES (?, 'forgejo', 'pull', 'https://git.example.com/acme/app/pulls/77', 'acme/app', 77, 'Closed primary PR', 'closed', ?)`,
+		mirrorParent.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	mirrorPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, mirrorChild.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mirrorPlan.RecommendedBase != "" {
+		t.Fatalf("2481.11 regression: closed primary PR matched open PR #77 on another forge: %+v", mirrorPlan)
+	}
+
+	// Audit 2481.7: held_out / 'none'-arm prep must NOT leak prepped escape-prone files to agents.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO fix_traces(pr_id, method, traced_at) VALUES (9101, 'szz', ?)`, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO fix_trace_files(pr_id, path, lines) VALUES (9101, 'internal/hot.go', 12)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE task_preps SET notes = '{"files":[{"path":"internal/hot.go"}]}', held_out = 1 WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	agentEditor := &Actor{User: editorU, Agent: "anthropic/claude-code"}
+	heldPlan, err := e.s.GetPreTaskPlan(e.ctx, agentEditor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(heldPlan.BaselineNotes, "\n"), "internal/hot.go") {
+		t.Fatalf("2481.7 regression: held_out prep leaked file pick to agent in BaselineNotes: %v", heldPlan.BaselineNotes)
+	}
+
+	// Audit 2481.6: GetPrep on a pending refresh with preserved prior notes still
+	// applies prepPolicyApply (hiding 'none' arm & recording shown_at/exposed_at).
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE task_preps SET state = 'pending', held_out = 0, shown_at = NULL WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO prep_assignments(issue_id, arm, policy, propensity, text_len, assigned_at)
+		 VALUES (?, 'none', 'test', 0.5, 100, ?)
+		 ON CONFLICT(issue_id) DO UPDATE SET arm = 'none'`, childIss.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	pendingPrep, err := e.s.GetPrep(e.ctx, agentEditor, childIss.Key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pendingPrep.Notes != nil || !pendingPrep.HeldOut {
+		t.Fatalf("2481.6 regression: pending prep in 'none' arm leaked notes to agent: %+v", pendingPrep)
+	}
+
+	// Audit 2481.8: project with Settings.AutoPrep == false must NOT ask prep_refresh to upload.
+	offSettings := pA.Settings
+	offSettings.AutoPrep = false
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, pA.Key, ProjectInput{Settings: &offSettings}); err != nil {
+		t.Fatal(err)
+	}
+	noAutoIss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: pA.Key, Title: "No auto-prep task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	noAutoPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, noAutoIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if noAutoPlan.PrepMissing || noAutoPlan.PrepStale {
+		t.Fatalf("2481.8 regression: AutoPrep=false project marked PrepMissing/PrepStale: %+v", noAutoPlan)
 	}
 }

@@ -605,7 +605,10 @@ func (s *Service) prepDrawArm(ctx context.Context, a *Actor, i *Issue, chat, age
 // the task was given them. p is the prep as an agent may see it (notes
 // already left out when held out).
 func (s *Service) prepPolicyApply(ctx context.Context, a *Actor, i *Issue, p *TaskPrep, exposed bool) {
-	if p.State != "ready" {
+	// Apply policy arms and exposure tracking whenever notes would be shown to
+	// an agent, including preserved prior notes while a refresh is pending or
+	// failed (audit 2481.6). Still skip before the first ready prep exists.
+	if p.State != "ready" && p.Notes == nil {
 		return
 	}
 	if a.ReadOnly {

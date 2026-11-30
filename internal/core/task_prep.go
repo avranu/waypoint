@@ -786,7 +786,7 @@ func (s *Service) GetPrep(ctx context.Context, a *Actor, key string, shown bool)
 	if err != nil {
 		return nil, err
 	}
-	if shown && a.IsAgent() && p.State == "ready" && p.ShownAt == nil && !a.ReadOnly {
+	if shown && a.IsAgent() && (p.State == "ready" || p.Notes != nil) && p.ShownAt == nil && !a.ReadOnly {
 		now := s.nowMS()
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_preps SET shown_at = ? WHERE issue_id = ? AND shown_at IS NULL`, now, i.ID); err != nil {
 			return nil, err

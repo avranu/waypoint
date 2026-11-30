@@ -634,9 +634,10 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                 <div className="mb-3 space-y-1">
                   <h3 className="text-sm font-semibold text-fg">Pre-task preparation steps</h3>
                   <p className="text-xs text-muted">
-                    Runs automatically before a session starts work (git fetch, open PR stack-base
-                    detection, stale prep refresh, and code index update). Marking a step blocking
-                    holds launch if it fails.
+                    Runs automatically before autopilot launches or restarts a session (git fetch,
+                    open PR stack-base detection, stale prep refresh, and code index update;{' '}
+                    <code className="font-mono">wp next</code> also receives stack base and baseline
+                    notes). Marking a step blocking holds autopilot launch if it fails.
                   </p>
                 </div>
 

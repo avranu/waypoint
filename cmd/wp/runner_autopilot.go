@@ -814,7 +814,7 @@ func autopilotEnv(base []string, session, agent, server, token string) []string 
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "WAYPOINT_UNATTENDED=1", "WAYPOINT_SESSION="+session, "WAYPOINT_MACHINE="+machineName())
+	out = append(out, "WAYPOINT_UNATTENDED=1", "WAYPOINT_SESSION="+session, "WAYPOINT_MACHINE="+machineName(), "WP_PRETASK_HANDLED=1")
 	if agent != "" {
 		out = append(out, "WAYPOINT_AGENT="+agent)
 	}

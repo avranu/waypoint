@@ -680,3 +680,135 @@ func TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed(t *testing.T) {
 		t.Fatalf("2472.2 regression: non-git restart with 500 error must hold BEFORE /exit; got %+v exited=%v typed=%v", r3, f3.exited, f3.typed)
 	}
 }
+
+// TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes proves
+// 2481.2, 2481.4, 2481.5, 2481.9, and 2481.12.
+func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *testing.T) {
+	// 2481.2: shared pre-task budget stays well below the server's 12m autopilotJobStuck.
+	if maxPreTaskPhaseBudget >= 10*time.Minute || restartPreExitMaxElapsed >= 10*time.Minute {
+		t.Fatalf("2481.2 regression: pre-task budgets (%v / %v) do not leave headroom below 12m autopilotJobStuck",
+			maxPreTaskPhaseBudget, restartPreExitMaxElapsed)
+	}
+
+	// 2481.4: worktreeNameForPID reuses a worktree locked by the restarting session's own PID.
+	fLock := &fakePane{}
+	repoLock, _ := restartFixture(t, fLock)
+	runGitOrFail(t, repoLock, "worktree", "add", "-b", "worktree-app-2", fLock.worktree, "HEAD")
+	selfProc, foundSelf, err := lockProcLookup(os.Getpid())
+	if err != nil || !foundSelf {
+		t.Fatalf("lockProcLookup(self): found=%v err=%v", foundSelf, err)
+	}
+	lockReason := "claude session own (pid " + strconv.Itoa(os.Getpid()) + " start " + strconv.FormatUint(selfProc.start, 10) + ")"
+	runGitOrFail(t, repoLock, "worktree", "lock", "--reason", lockReason, fLock.worktree)
+	if got := worktreeNameForPID(context.Background(), repoLock, "APP-2", os.Getpid()); got != "app-2" {
+		t.Fatalf("2481.4 regression: restart skipped own locked worktree, picked %q instead of app-2", got)
+	}
+	if got := worktreeNameForPID(context.Background(), repoLock, "APP-2", os.Getpid()+99999); got == "app-2" {
+		t.Fatalf("expected another PID's lock to be skipped, got %q", got)
+	}
+
+	// 2481.5: a clean worktree left behind by a held attempt fast-forwards on retry.
+	x5 := newStartFixture(t, true)
+	bindFakeOriginSlug(t, x5.repo, "acme/app")
+	t.Setenv("CLAUDECODE", "")
+	t.Setenv("ANTIGRAVITY_AGENT", "")
+	t.Setenv("ANTIGRAVITY_CONVERSATION_ID", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+	checkCmd := "test -f fixed.txt"
+	checkDigest := core.PipelineCommandDigest(checkCmd)
+	x5.p.c.dir = t.TempDir()
+	x5.p.c.agent = "none"
+	if err := cmdRunnerTrustPreTask(x5.p.c, []string{"--repo", "acme/app", "--digest", checkDigest}); err != nil {
+		t.Fatal(err)
+	}
+	srv5 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app",
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true},
+					{ID: "need_fix", Kind: "custom_command", Phase: "post_worktree", Command: checkCmd, CommandSHA256: checkDigest, Enabled: true, Blocking: true, Authorized: true, TrustStatus: "owner_authorized"},
+				},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv5.Close)
+	t.Setenv("WAYPOINT_SERVER", srv5.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_runner")
+
+	// First start holds because fixed.txt is missing, leaving clean worktree behind.
+	oFirst := x5.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x5.repo, Key: "APP-2"})
+	rFirst, _ := oFirst.Result.(autopilotResult)
+	if rFirst.Outcome != "held" || rFirst.Reason != "pre_task_blocked" {
+		t.Fatalf("expected first start held, got %+v", rFirst)
+	}
+	// Push fixed.txt to origin/main.
+	if err := os.WriteFile(filepath.Join(x5.repo, "fixed.txt"), []byte("ok\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x5.repo, "add", "fixed.txt")
+	runGitOrFail(t, x5.repo, "commit", "-m", "Add fixed.txt")
+	runGitOrFail(t, x5.repo, "push", "origin", "main")
+	// Retry must fast-forward the clean held worktree and succeed.
+	oRetry := x5.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x5.repo, Key: "APP-2"})
+	rRetry, _ := oRetry.Result.(autopilotResult)
+	if rRetry.Outcome != "started" {
+		t.Fatalf("2481.5 regression: retry did not fast-forward clean held worktree: %+v", rRetry)
+	}
+
+	// 2481.9: blocking stack_base_detect holds when existing worktree has diverged from stackBase.
+	x9 := newStartFixture(t, true)
+	runGitOrFail(t, x9.repo, "checkout", "-b", "feat/stack-req")
+	if err := os.WriteFile(filepath.Join(x9.repo, "req.txt"), []byte("req\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x9.repo, "add", "req.txt")
+	runGitOrFail(t, x9.repo, "commit", "-m", "Add stack commit")
+	runGitOrFail(t, x9.repo, "push", "origin", "feat/stack-req")
+	runGitOrFail(t, x9.repo, "checkout", "main")
+	runGitOrFail(t, x9.repo, "branch", "-D", "feat/stack-req")
+	bindFakeOriginSlug(t, x9.repo, "acme/app")
+	// Pre-create worktree with a local commit diverged from feat/stack-req.
+	runGitOrFail(t, x9.repo, "worktree", "add", "-b", "worktree-app-2", x9.f.worktree, "main")
+	if err := os.WriteFile(filepath.Join(x9.f.worktree, "local.txt"), []byte("local\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x9.f.worktree, "add", "local.txt")
+	runGitOrFail(t, x9.f.worktree, "commit", "-m", "Diverged local commit")
+	srv9 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-2", Repo: "acme/app", RecommendedBase: "feat/stack-req",
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true},
+					{ID: "stack_base_detect", Kind: "stack_base_detect", Phase: "pre_launch", Enabled: true, Blocking: true},
+				},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[],"wanted":true}`))
+	}))
+	t.Cleanup(srv9.Close)
+	t.Setenv("WAYPOINT_SERVER", srv9.URL)
+	o9 := x9.p.execAutopilotStart(context.Background(), newRun(time.Minute), autopilotJob{Dir: x9.repo, Key: "APP-2"})
+	r9, _ := o9.Result.(autopilotResult)
+	if r9.Outcome != "held" || r9.Reason != "pre_task_blocked" {
+		t.Fatalf("2481.9 regression: blocking stack_base_detect launched off-base worktree: %+v", r9)
+	}
+
+	// 2481.12: autopilotEnv sets WP_PRETASK_HANDLED=1 so wp next does not duplicate notes.
+	env := autopilotEnv(nil, "sess", "anthropic/claude-code", "http://example", "tok")
+	foundHandled := false
+	for _, kv := range env {
+		if kv == "WP_PRETASK_HANDLED=1" {
+			foundHandled = true
+			break
+		}
+	}
+	if !foundHandled {
+		t.Fatalf("2481.12 regression: autopilotEnv missing WP_PRETASK_HANDLED=1: %v", env)
+	}
+}
