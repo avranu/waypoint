@@ -29,6 +29,19 @@ export interface PipelineConfigOverride {
   checks?: Record<string, PipelineCheckOverride>
 }
 
+// checkStateLabel is what a check's Effective badge says, matching `wp pipeline
+// show` (pipeline.Config Runs and GatedOff): an expanded check that is on but
+// held back because expanded checks are off reads "Off (expanded off)"; a check
+// switched off reads "Off" whatever expanded checks say.
+export function checkStateLabel(
+  meta: PipelineCheckMeta,
+  eff: PipelineCheckConfig | undefined,
+  expandedChecks: boolean,
+): string {
+  if (!eff?.enabled) return 'Off'
+  return meta.expanded && !expandedChecks ? 'Off (expanded off)' : 'On'
+}
+
 export interface UserPipelineDefaults {
   user_id: number
   expanded_checks: boolean

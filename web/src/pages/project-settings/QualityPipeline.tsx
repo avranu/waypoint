@@ -9,6 +9,7 @@ import type {
   PipelineLayerSource,
   ResolvedPipeline,
 } from '@/lib/pipeline'
+import { checkStateLabel } from '@/lib/pipeline'
 import type { Project } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
@@ -434,8 +435,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     const eff = data.effective.checks[meta.id]
                     const prov = data.provenance.checks[meta.id] ?? 'system'
                     const ov = draft.overrides.checks?.[meta.id]
-                    const gatedOff = !!meta.expanded && !data.effective.expanded_checks
-                    const effLabel = gatedOff ? 'Off (expanded off)' : eff?.enabled ? 'On' : 'Off'
+                    const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
                     return (
                       <div key={meta.id} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
                         <div className="flex flex-wrap items-center justify-between gap-2">
@@ -496,12 +496,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         const eff = data.effective.checks[meta.id]
                         const prov = data.provenance.checks[meta.id] ?? 'system'
                         const ov = draft.overrides.checks?.[meta.id]
-                        const gatedOff = !!meta.expanded && !data.effective.expanded_checks
-                        const effLabel = gatedOff
-                          ? 'Off (expanded off)'
-                          : eff?.enabled
-                            ? 'On'
-                            : 'Off'
+                        const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
                         return (
                           <tr key={meta.id}>
                             <td className="py-2.5 pr-3">
