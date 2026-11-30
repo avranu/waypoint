@@ -45,7 +45,10 @@ export async function fillMarkdown(box, md) {
     sel.addRange(r);
     const dt = new DataTransfer();
     dt.setData("text/plain", text);
-    n.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+    const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+    // Firefox ignores the init dictionary's clipboardData (see pasteFiles).
+    if (!ev.clipboardData.types.length) ev.clipboardData.setData("text/plain", text);
+    n.dispatchEvent(ev);
   }, md);
   // The editor hands its text up in the transaction; two frames let React and
   // the caller's state take it before the next step reads either.
@@ -100,10 +103,16 @@ export async function pasteText(box, text, { html, literal } = {}) {
             cancelable: true,
           }),
         );
+      const put = (d) => {
+        if (t !== null) d.setData("text/plain", t);
+        if (h) d.setData("text/html", h);
+      };
       const dt = new DataTransfer();
-      if (t !== null) dt.setData("text/plain", t);
-      if (h) dt.setData("text/html", h);
-      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
+      put(dt);
+      const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+      // Firefox ignores the init dictionary's clipboardData (see pasteFiles).
+      if (!ev.clipboardData.types.length) put(ev.clipboardData);
+      el.dispatchEvent(ev);
       if (lit) el.dispatchEvent(new KeyboardEvent("keyup", { key: "V", code: "KeyV", bubbles: true }));
     },
     [text, html ?? null, !!literal, false],
@@ -112,6 +121,34 @@ export async function pasteText(box, text, { html, literal } = {}) {
   // not be there included) reads the editor as the paste left it.
   await box.evaluate(
     () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+  );
+}
+
+/**
+ * Pastes files into a box (a formatted editor or a markdown textarea) with a
+ * synthetic ClipboardEvent; files are [{ name, type, b64 }]. atEnd puts a
+ * textarea's caret at its end first. Returns the box's textContent as the
+ * paste left it, before any upload can finish.
+ */
+export async function pasteFiles(box, files, { atEnd } = {}) {
+  return box.first().evaluate(
+    (el, [fs, end]) => {
+      if (end && el.tagName === "TEXTAREA") el.setSelectionRange(el.value.length, el.value.length);
+      const made = () =>
+        fs.map(
+          ({ name, type, b64 }) =>
+            new File([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], name, { type }),
+        );
+      const dt = new DataTransfer();
+      for (const f of made()) dt.items.add(f);
+      const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
+      // Firefox ignores the init dictionary's clipboardData and gives the event
+      // an empty one, which still takes files; Chromium and WebKit keep ours.
+      if (!ev.clipboardData.files.length) for (const f of made()) ev.clipboardData.items.add(f);
+      el.dispatchEvent(ev);
+      return el.textContent;
+    },
+    [files, !!atEnd],
   );
 }
 

@@ -6,7 +6,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { formattedSwitch, toolbarOf, navigationAbort, pasteText, comesTo, shape } from "./editor.mjs";
+import { formattedSwitch, toolbarOf, navigationAbort, pasteText, pasteFiles, comesTo, shape } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -348,31 +348,40 @@ for (const [width, scheme] of looks([
   );
   await settleClose();
 
+  // With nothing selected the popover asks for the text too; text given with
+  // no address is refused with a message, not dropped.
+  const lt = await make("Link text only", "hello");
+  await openRich(lt.key, "hello");
+  await field.pressSequentially(" see ");
+  await field.press("ControlOrMeta+k");
+  const textBox = page.getByRole("textbox", { name: "Link text" });
+  await textBox.fill("docs");
+  await textBox.press("Enter");
+  ok(
+    await page
+      .getByRole("alert")
+      .filter({ hasText: "Give the link an address" })
+      .waitFor({ timeout: 5000 })
+      .then(() => true, () => false),
+    `${tag} link text with no address is refused with a message`,
+  );
+  ok(
+    (await textBox.count()) === 1 && (await textBox.inputValue()) === "docs",
+    `${tag} ...and the popover keeps the text`,
+  );
+  await urlBox.fill("https://example.com/docs");
+  await urlBox.press("Enter");
+  const ltd = await waitDesc(lt.key, (d) => d.includes("]("));
+  ok(
+    ltd === "hello see [docs](https://example.com/docs)",
+    `${tag} then given an address, the text goes in as the link: ${JSON.stringify(ltd)}`,
+  );
+  await settleClose();
+
   const PNG =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
   const pastePng = (name) =>
-    richBox.evaluate(
-      (el, [b64, n]) => {
-        const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-        const dt = new DataTransfer();
-        dt.items.add(new File([bytes], n, { type: "image/png" }));
-        const ev = new ClipboardEvent("paste", {
-          clipboardData: dt,
-          bubbles: true,
-          cancelable: true,
-        });
-        // Firefox ignores the init dictionary's clipboardData and gives the event
-        // an empty one, which still takes files; Chromium and WebKit kept ours.
-        if (!ev.clipboardData.files.length)
-          ev.clipboardData.items.add(
-            new File([bytes], n, { type: "image/png" }),
-          );
-        el.dispatchEvent(ev);
-        // The box's text as the paste left it, before any upload can finish.
-        return el.textContent;
-      },
-      [PNG, name],
-    );
+    pasteFiles(richBox, [{ name, type: "image/png", b64: PNG }]);
   const slow = async (ms) =>
     page.route(/\/api\/v1\/attachments\?/, async (route) => {
       await new Promise((r) => setTimeout(r, ms));
@@ -435,13 +444,7 @@ for (const [width, scheme] of looks([
   await page.goto(`${base}/issue/${dollar.key}`);
   await page.getByText("pic", { exact: true }).click();
   await mdBox.waitFor();
-  await mdBox.evaluate((el, b64) => {
-    el.setSelectionRange(el.value.length, el.value.length);
-    const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-    const dt = new DataTransfer();
-    dt.items.add(new File([bytes], "a$&b.png", { type: "image/png" }));
-    el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-  }, PNG);
+  await pasteFiles(mdBox, [{ name: "a$&b.png", type: "image/png", b64: PNG }], { atEnd: true });
   const dd = await waitDesc(dollar.key, (d) => /attachments\/\d+\//.test(d) && !d.includes("Uploading"));
   ok(
     /^pic\n!\[a\$&b\.png\]\(\/api\/v1\/attachments\/\d+\/a\$&b\.png\)\s*$/.test(dd),
@@ -579,12 +582,8 @@ for (const [width, scheme] of looks([
       if (sent++ === 0) await new Promise((r) => setTimeout(r, 1500));
       await route.continue();
     });
-    await richBox.evaluate((el, b64) => {
-      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      const dt = new DataTransfer();
-      for (let i = 0; i < 2; i++) dt.items.add(new File([bytes], "same.png", { type: "image/png" }));
-      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-    }, PNG);
+    const same = { name: "same.png", type: "image/png", b64: PNG };
+    await pasteFiles(richBox, [same, same]);
     const ids = (d) => [...d.matchAll(/attachments\/(\d+)\/same\.png/g)].map((m) => +m[1]);
     const twod = await waitDesc(two.key, (d) => ids(d).length === 2 && !d.includes("Uploading"));
     ok(
@@ -635,12 +634,9 @@ for (const [width, scheme] of looks([
     await dialog.getByLabel("Issue title").fill(`Files after create ${tag}`);
     await dialog.getByRole("textbox", { name: "Description" }).click();
     await page.keyboard.type("typed first");
-    await dialog.getByRole("textbox", { name: "Description" }).evaluate((el, b64) => {
-      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      const dt = new DataTransfer();
-      dt.items.add(new File([bytes], "new.png", { type: "image/png" }));
-      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-    }, PNG);
+    await pasteFiles(dialog.getByRole("textbox", { name: "Description" }), [
+      { name: "new.png", type: "image/png", b64: PNG },
+    ]);
     await slow(1500);
     const made = page.waitForResponse(
       (r) => r.request().method() === "POST" && new URL(r.url()).pathname === "/api/v1/issues",
@@ -668,13 +664,7 @@ for (const [width, scheme] of looks([
     await toolbarOf(mdRich).getByRole("button", { name: "Edit as markdown" }).click();
     const area = mdDialog.locator("textarea[aria-label=Description]");
     await area.fill("typed first");
-    await area.evaluate((el, b64) => {
-      el.setSelectionRange(el.value.length, el.value.length);
-      const bytes = Uint8Array.from(atob(b64), (c) => c.charCodeAt(0));
-      const dt = new DataTransfer();
-      dt.items.add(new File([bytes], "md.png", { type: "image/png" }));
-      el.dispatchEvent(new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true }));
-    }, PNG);
+    await pasteFiles(area, [{ name: "md.png", type: "image/png", b64: PNG }], { atEnd: true });
     await page.waitForFunction(() =>
       /!\[md\.png\]\(blob:/.test(document.querySelector("[role=dialog] textarea[aria-label=Description]")?.value ?? ""),
     );
