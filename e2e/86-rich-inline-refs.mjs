@@ -414,9 +414,17 @@ for (const [width, scheme] of looks(
     await press("Control+End");
     await type(" [[Again]]");
     await press("Backspace");
-    const left = await richBox.evaluate((el) => el.textContent.replace(/[\ufeff\u00a0]/g, " ").trim());
-    // Backspace takes back the rule that just applied, leaving the typed text.
+    const shown = () => richBox.evaluate((el) => el.textContent.replace(/[\ufeff\u00a0]/g, " ").trim());
+    // Backspace right after a rule takes the rule back (WP-ADR159: as for every
+    // typed rule, suite 85's "[ ] " among them), so the typed [[Again]] is text
+    // again, no piece; the next Backspace deletes one character of it. A piece
+    // that stayed, or one Backspace deleted whole (what one does after a piece
+    // that was already there, checked above), fails one of the two.
+    const left = await shown();
     ok((await pieceCount()) === 0 && left === "Start [[Again]]", `${tag} Backspace right after a converted wikilink gives back the typed [[Again]] (${JSON.stringify(left)}, ${await pieceCount()} piece(s))`);
+    await press("Backspace");
+    const next = await shown();
+    ok((await pieceCount()) === 0 && next === "Start [[Again]", `${tag} the next Backspace deletes one character of the typed text (${JSON.stringify(next)}, ${await pieceCount()} piece(s))`);
   }
   {
     const i = await openSmall("Typed mention", "Start");
