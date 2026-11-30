@@ -799,7 +799,7 @@ func pipelineModels(reviewers, verifiers []string) string {
 // file reviewed, none cut, nothing for the verifier to report), so it isn't posted; the run records it and the
 // pull request gets 👍 (WP-234).
 func signOff(o reviewOutcome) bool {
-	return len(o.placed) == 0 && len(o.dropped) == 0 && !o.cut && len(o.verifyDropped) == 0
+	return len(o.placed) == 0 && len(o.dropped) == 0 && !o.cut && len(o.verifyDropped) == 0 && o.nonDefect == 0
 }
 
 // reviewBody is the review's summary text.
@@ -891,6 +891,9 @@ func reviewBody(sha string, o reviewOutcome) string {
 	}
 	if n := o.noEvidence; n > 0 {
 		notes = append(notes, fmt.Sprintf("%d finding%s dropped: the line quoted as evidence isn't in the file", n, plural(n)))
+	}
+	if n := o.nonDefect; n > 0 {
+		notes = append(notes, fmt.Sprintf("%d non-defect remark%s omitted", n, plural(n)))
 	}
 	if n := o.unverified; n > 0 {
 		notes = append(notes, fmt.Sprintf("%d finding%s not checked against the code (the verifier failed, or the file couldn't be read)", n, plural(n)))

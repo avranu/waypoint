@@ -829,21 +829,28 @@ func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, commen
 	}
 	openFindings = findings
 	if len(findings) > 0 {
-		rows, err := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal, f.status FROM code_audit_findings f
-			JOIN code_audits a ON a.id = f.audit_id WHERE a.pr_id = ?`, pr.ID)
-		if err == nil {
-			settled := map[string]bool{}
-			for rows.Next() {
-				var aid int64
-				var ord int
-				var st string
-				if rows.Scan(&aid, &ord, &st) == nil && st != "open" && st != "confirmed" {
-					settled[fmt.Sprintf("%d.%d", aid, ord)] = true
+		if todo, err := s.auditTodoErr(ctx, pr.ID); err == nil {
+			rows, rerr := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal FROM code_audit_findings f
+				JOIN code_audits a ON a.id = f.audit_id WHERE a.pr_id = ?`, pr.ID)
+			if rerr == nil {
+				known := map[string]bool{}
+				for rows.Next() {
+					var aid int64
+					var ord int
+					if rows.Scan(&aid, &ord) == nil {
+						known[fmt.Sprintf("%d.%d", aid, ord)] = true
+					}
 				}
-			}
-			_ = rows.Close()
-			if rows.Err() == nil {
-				openFindings = slices.DeleteFunc(slices.Clone(findings), func(id string) bool { return settled[id] })
+				_ = rows.Close()
+				if rows.Err() == nil {
+					open := map[string]bool{}
+					for _, f := range todo {
+						open[fmt.Sprintf("%d.%d", f.Audit, f.Ordinal)] = true
+					}
+					openFindings = slices.DeleteFunc(slices.Clone(findings), func(id string) bool {
+						return known[id] && !open[id]
+					})
+				}
 			}
 		}
 	}

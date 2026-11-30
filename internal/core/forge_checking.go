@@ -110,13 +110,24 @@ func transientMergeRefusal(err error) bool {
 }
 
 // wantsMergeable: someone depends on the forge's answer about this pull
-// request: it is armed, babysat, or a wait is held on it.
+// request: it is armed, babysat, a wait is held on it, or an unaudited head
+// waits to know whether a conflict cleared before starting its PR audit.
 func (s *Service) wantsMergeable(ctx context.Context, pr *PullRequest) bool {
 	if pr.ArmedAt != nil || s.prWait.waiting(pr.ID) {
 		return true
 	}
 	var n int
-	return s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, pr.ID).Scan(&n) == nil && n > 0
+	if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM babysits WHERE pr_id = ? AND ended_at IS NULL`, pr.ID).Scan(&n) == nil && n > 0 {
+		return true
+	}
+	if !pr.Outside && (pr.State == "open" || pr.State == "draft") && pr.HeadSHA != "" {
+		if on, err := s.auditsWanted(ctx, pr); err == nil && on {
+			if read, err := s.headAudited(ctx, pr); err == nil && !read {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // scheduleMergeRecheck has the pull request read from the forge again soon

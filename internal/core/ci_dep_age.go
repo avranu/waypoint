@@ -13,21 +13,40 @@ import (
 )
 
 var (
-	depAgeTooNewRE = lazyre.New(`^\s*TOO NEW\s+(\S+\s+\S+)`)
-	depAgeErrorRE  = lazyre.New(`^::error\b[^:]*title=Dependency age::`)
-	depAgeHeadRE   = lazyre.New(`^dep-age:\s+`)
+	depAgeTooNewRE    = lazyre.New(`^\s*TOO NEW\s+(\S+\s+\S+)`)
+	depAgeUnknownRE   = lazyre.New(`^\s*UNKNOWN\s+`)
+	depAgeErrorRE     = lazyre.New(`^::error\b[^:]*title=Dependency age::`)
+	depAgeGHAErrorRE  = lazyre.New(`^##\[error\].*\bold enough from \d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\s+UTC\b`)
+	depAgeHeadRE      = lazyre.New(`^dep-age:\s+\d+\s+new dependency version`)
+	depAgeOldEnoughRE = lazyre.New(`(?i)\bold enough from (\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}(?::\d{2})?)\s+UTC\b`)
 )
 
-// depAgeLine says whether cleaned log line l is part of cmd/dep-age's
-// dependency-age gate output.
-func depAgeLine(l string) bool {
-	return depAgeTooNewRE.MatchString(l) || depAgeErrorRE.MatchString(l) || depAgeHeadRE.MatchString(l)
+// parseDepAgeClear extracts the "old enough from YYYY-MM-DD HH:MM UTC" gate
+// clear timestamp from a dep-age problem line. Returns zero if the line has
+// no valid clear time within capAt (e.g. undated Go checksum-db or UNKNOWN
+// entries that will not clear on a known schedule).
+func parseDepAgeClear(l string, capAt time.Time) (time.Time, bool) {
+	m := depAgeOldEnoughRE.FindStringSubmatch(l)
+	if m == nil {
+		return time.Time{}, false
+	}
+	norm := m[1] + " " + m[2] + " UTC"
+	layout := "2006-01-02 15:04 UTC"
+	if len(m[2]) == 8 {
+		layout = "2006-01-02 15:04:05 UTC"
+	}
+	t, err := time.Parse(layout, norm)
+	if err != nil || t.After(capAt) {
+		return time.Time{}, false
+	}
+	return t.UTC(), true
 }
 
 // logDepAgeWait inspects a failed CI check's log and returns the latest gate
-// clear time when the check failed solely because of a dep-age ("TOO NEW")
-// gate. If any non-dep-age failure is also present in the log, ok is false so
-// a normal babysitting round still runs to fix it.
+// clear time when the check failed solely because of a dated dep-age
+// ("TOO NEW ... old enough from YYYY-MM-DD HH:MM UTC") gate. If any non-dep-age
+// failure, UNKNOWN dependency, or undated TOO NEW line is present in the log,
+// ok is false so a normal babysitting round still runs to handle it.
 //
 // When all dep-age gates in the log are already in the past (cleared), until
 // is returned with cleared=true so the caller can re-run the check once.
@@ -44,29 +63,35 @@ func logDepAgeWait(log string, now time.Time) (until time.Time, detail string, c
 		if l == "" {
 			continue
 		}
-		if depAgeLine(l) {
-			if m := depAgeTooNewRE.FindStringSubmatch(l); m != nil {
-				foundDepAge = true
-				pkg := strings.TrimSpace(m[1])
-				if !slices.Contains(pkgs, pkg) {
-					pkgs = append(pkgs, pkg)
-				}
-			} else if depAgeErrorRE.MatchString(l) {
-				foundDepAge = true
+		if depAgeUnknownRE.MatchString(l) {
+			return time.Time{}, "", false, false
+		}
+		if depAgeHeadRE.MatchString(l) {
+			continue
+		}
+		if m := depAgeTooNewRE.FindStringSubmatch(l); m != nil {
+			t, ok := parseDepAgeClear(l, capAt)
+			if !ok {
+				return time.Time{}, "", false, false
 			}
-			for _, m := range waitingUTCRE.FindAllStringSubmatch(l, -1) {
-				norm := m[1] + " " + m[2] + " UTC"
-				layout := "2006-01-02 15:04 UTC"
-				if len(m[2]) == 8 {
-					layout = "2006-01-02 15:04:05 UTC"
-				}
-				t, err := time.Parse(layout, norm)
-				if err != nil || t.After(capAt) {
-					continue
-				}
-				if t.After(latest) {
-					latest = t.UTC()
-				}
+			foundDepAge = true
+			pkg := strings.TrimSpace(m[1])
+			if !slices.Contains(pkgs, pkg) {
+				pkgs = append(pkgs, pkg)
+			}
+			if t.After(latest) {
+				latest = t
+			}
+			continue
+		}
+		if depAgeErrorRE.MatchString(l) || depAgeGHAErrorRE.MatchString(l) {
+			t, ok := parseDepAgeClear(l, capAt)
+			if !ok {
+				return time.Time{}, "", false, false
+			}
+			foundDepAge = true
+			if t.After(latest) {
+				latest = t
 			}
 			continue
 		}
@@ -134,7 +159,12 @@ func (s *Service) headDepAgeWait(ctx context.Context, pr *PullRequest) (until ti
 const (
 	depAgeSettingPrefix = "ci_dep_age_rerun:"
 	depAgeWaitPrefix    = "waiting for dependency age gate ("
+	depAgeRerunPrefix   = "re-running after dependency age gate ("
 )
+
+func isDepAgeWait(wait string) bool {
+	return strings.HasPrefix(wait, depAgeWaitPrefix) || strings.HasPrefix(wait, depAgeRerunPrefix)
+}
 
 type depAgeRerun struct {
 	SHA string `json:"sha"`
@@ -214,7 +244,7 @@ func (s *Service) waitForDepAge(ctx context.Context, b *Babysit, pr *PullRequest
 		}
 		if s.retryHeadChecks(ctx, pr) {
 			s.saveDepAgeRerun(ctx, b, depAgeRerun{SHA: pr.HeadSHA, At: s.nowMS()})
-			s.setState(ctx, b, pr, BabysitResting, fmt.Sprintf("dependency age gate (%s) opened; re-running %s", detail, joinAnd(checks)))
+			s.setState(ctx, b, pr, BabysitResting, fmt.Sprintf("%s%s) opened: %s", depAgeRerunPrefix, detail, joinAnd(checks)))
 			return true
 		}
 		return false

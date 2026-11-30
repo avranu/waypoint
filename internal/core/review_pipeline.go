@@ -32,17 +32,18 @@ const nonDefectReason = "the finding says there is no defect"
 // nonDefectClaimRE matches self-negating reviewer remarks that explicitly
 // conclude there is no defect (e.g. "No defect shown.", "(Not a finding.)",
 // "consistent with existing practice rather than a defect in itself"), which
-// should never be posted as P2/P3 findings (WP-2106). All branches are anchored
-// to concluding positions so real defect descriptions quoting "no defects
-// found" or compound claims ("not a bug in itself, but...") are never dropped.
+// should never be posted as P2/P3 findings (WP-2106). All branches are
+// sentence- or single-clause-anchored so real defect descriptions quoting
+// "reports no defects found", "rather than a bug", or compound claims
+// ("causes a race; the missing log is not a bug in itself") are never dropped.
 var nonDefectClaimRE = lazyre.New(`(?i)(?:` +
 	`\(\s*not a finding\.?\s*\)\s*$` +
-	`|\bnot a finding\.?\s*$` +
-	`|\bno defect(?:s)?\s+(?:here|shown|found)\.?\s*$` +
-	`|\brather than a (?:real\s+)?(?:defect|bug|issue)(?:\s+in itself)?\.?\s*$` +
-	`|\bnot a (?:real\s+)?(?:defect|bug) in itself\.?\s*$` +
-	`|\bthis line is fine,\s*so no defect(?:s)?(?:\s+here)?\.?\s*$` +
-	`|\bno (?:defect|issue|action) (?:here|needed)\.?\s*$` +
+	`|(?:^|[.;!?]\s+)not a finding\.?\s*$` +
+	`|(?:^|[.!?]\s+)no defect(?:s)?\s+(?:here|shown|found)\.?\s*$` +
+	`|^[^;]*\bthis line is fine,\s*so no defect(?:s)?(?:\s+here)?\.?\s*$` +
+	`|^[^;]*\b(?:consistent with|matches)\b[^.;]*\brather than a (?:real\s+)?(?:defect|bug|issue)(?:\s+in itself)?\.?\s*$` +
+	`|^[^;]*\bthis is not a (?:real\s+)?(?:defect|bug) in itself\.?\s*$` +
+	`|(?:^|[.!?]\s+)no (?:defect|issue|action) (?:here|needed)\.?\s*$` +
 	`)`)
 
 func isNonDefectClaim(claim string) bool {

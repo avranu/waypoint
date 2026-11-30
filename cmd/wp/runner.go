@@ -219,7 +219,9 @@ type runnerProc struct {
 	updatedAt                         time.Time
 	diskLookedAt                      time.Time // the last look at the disk's release
 	drainLoggedFor                    string
-	draining                          bool             // takes no new jobs until idle, then restarts
+	draining                          bool // takes no new jobs until idle, then restarts
+	noDrainingFor                     bool // server rejected capacity.draining_for (older/rolled-back server)
+	noDrainingForVer                  string
 	now                               func() time.Time // tests swap it; nil: runnerClock
 	updating                          bool             // a download runs beside the loop
 	updateDone                        chan updateResult
@@ -417,7 +419,8 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		p.addAgentReport(cp)
 		p.addLightReport(cp, light)
 	}
-	if p.draining {
+	sentDraining := false
+	if p.draining && (!p.noDrainingFor || p.noDrainingForVer != p.serverVersion) {
 		target := p.updatedTo
 		if target == "" {
 			target = p.serverVersion
@@ -427,6 +430,7 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 				cp = map[string]any{}
 			}
 			cp["draining_for"] = target
+			sentDraining = true
 		}
 	}
 	if cp != nil {
@@ -453,7 +457,20 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		body["sandbox_done"] = done
 	}
 	var a pollAnswer
-	if err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); err != nil {
+	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+	if err != nil && sentDraining && isBadRequest(err) {
+		// Older or rolled-back servers decode RunnerPoll with
+		// DisallowUnknownFields() and reject capacity.draining_for with 400.
+		// Fall back immediately so draining runners never treat it as fatal.
+		p.noDrainingFor = true
+		p.noDrainingForVer = p.serverVersion
+		delete(cp, "draining_for")
+		if len(cp) == 0 {
+			delete(body, "capacity")
+		}
+		err = p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+	}
+	if err != nil {
 		sbFailed()
 		doneFailed()
 		if dirty {

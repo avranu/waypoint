@@ -465,6 +465,8 @@ func (s *Service) babysitHasIt(ctx context.Context, prID int64, head string) str
 	switch {
 	case b.JobID != 0 && sameSHA(b.RoundSHA, head):
 		return "Waypoint's babysitting sent a round to fix them"
+	case b.State == BabysitResting && isDepAgeWait(b.Wait):
+		return "Waypoint's babysitting is " + b.Wait
 	case b.State == BabysitNeedsPerson, b.State == BabysitResting, b.State == BabysitGaveUp:
 		return "Waypoint's babysitting handed it to a person"
 	}

@@ -97,6 +97,54 @@ func TestWaitForDepAgeRestsWithoutLLMAndRerunsWhenGateOpens(t *testing.T) {
 	if _, _, _, ok := logDepAgeWait(mixedLog, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); ok {
 		t.Fatal("mixed lint + dep-age log must not be treated as pure dep-age wait")
 	}
+
+	// Audit 2475.6: UNKNOWN or undated TOO NEW lines mixed with a dated TOO NEW
+	// must NOT be treated as a pure timed dep-age wait.
+	unknownMixed := sampleDepAgeLog + "\n  UNKNOWN  npm git-pkg@unverifiable:git (web/package-lock.json): it comes from git, not a registry, so it has no publish time"
+	if _, _, _, ok := logDepAgeWait(unknownMixed, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("dep-age log with UNKNOWN entry must not rest on timer")
+	}
+	undatedGoMixed := sampleDepAgeLog + "\n  TOO NEW  go example.com/mod@v1.2.3 (go.sum): its commit is dated 2026-11-20, but Go's checksum database first recorded it after 2026-11-23 14:30 UTC (record 100, the first at or after the cutoff is 90)"
+	if _, _, _, ok := logDepAgeWait(undatedGoMixed, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("dep-age log with undated Go checksum-db TOO NEW must not rest on timer")
+	}
+	undatedAnnot := "dep-age: 2 new dependency version(s), each must be 7 days old: 0 old enough, 0 waived, 2 not\n" +
+		"  TOO NEW  npm widget-view@1.44.0 (web/package-lock.json): published 2026-11-24 14:30 UTC, old enough from 2026-12-01 14:30 UTC\n" +
+		"::error file=web/package-lock.json,title=Dependency age::npm git-pkg@unverifiable:git it comes from git, not a registry"
+	if _, _, _, ok := logDepAgeWait(undatedAnnot, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("dep-age log with undated Dependency age annotation must not rest on timer")
+	}
+
+	// Audit 2475.7: GitHub Actions renders ::error annotations as ##[error]<msg>.
+	ghaRendered := "dep-age: 1 new dependency version(s), each must be 7 days old: 0 old enough, 0 waived, 1 not\n" +
+		"  TOO NEW  npm widget-view@1.44.0 (web/package-lock.json): published 2026-11-24 14:30 UTC, old enough from 2026-12-01 14:30 UTC\n" +
+		"##[error]npm widget-view@1.44.0 published 2026-11-24 14:30 UTC, old enough from 2026-12-01 14:30 UTC\n" +
+		"##[error]Process completed with exit code 1."
+	if _, _, _, ok := logDepAgeWait(ghaRendered, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); !ok {
+		t.Fatal("GitHub Actions rendered ##[error] dep-age annotation should be recognized")
+	}
+	ghaUnknown := ghaRendered + "\n##[error]npm git-pkg@unverifiable:git it comes from git, not a registry"
+	if _, _, _, ok := logDepAgeWait(ghaUnknown, time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)); ok {
+		t.Fatal("GitHub Actions ##[error] for non-dated/unknown dep must not rest on timer")
+	}
+}
+
+func TestBabysitHasItDistinguishesDepAgeRestFromPersonHandoff(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.setClock(time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC))
+	be.runnerOnline()
+	pr := be.open()
+	be.start(pr)
+	const head = "7777777aaaa"
+	be.sg.logs["ci / test"] = sampleDepAgeLog
+	be.ci(head, CheckFailed)
+	msg := be.s.babysitHasIt(be.ctx, pr.ID, head)
+	if strings.Contains(msg, "handed it to a person") {
+		t.Fatalf("dep-age rest must not say 'handed it to a person': %q", msg)
+	}
+	if !strings.Contains(msg, "dependency age gate") {
+		t.Fatalf("expected dep-age wait message from babysitHasIt, got: %q", msg)
+	}
 }
 
 func TestParkBabysitKeepsParkedChecksWhenRoundSettledItsComments(t *testing.T) {
@@ -134,16 +182,70 @@ func TestParkBabysitKeepsParkedChecksWhenRoundSettledItsComments(t *testing.T) {
 	if !r.RestUntil.Equal(wantUntil) {
 		t.Fatalf("RestUntil = %v, want %v", r.RestUntil, wantUntil)
 	}
+
+	// Audit 2475.2: settled audit findings (both state='fixed' and filed
+	// state='confirmed' medium findings) must also be filtered out by
+	// unsettledParkWork so ParkedChecks and RestUntil are preserved.
+	issue, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Follow-up task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := be.s.db.W.ExecContext(be.ctx,
+		`INSERT INTO code_audits(project_id, forge_id, repo, target, pr_id, pr_number, ref, status, owner_id, created_at)
+		 VALUES (?, ?, ?, 'pr', ?, ?, '7777777aaaa', 'done', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, pr.ID, pr.Number, be.admin.ID(), now.UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	aid, err := res.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx,
+		`INSERT INTO code_audit_findings(audit_id, ordinal, severity, title, state, issue_id)
+		 VALUES (?, 1, 'high', 'fixed bug', 'fixed', NULL),
+		        (?, 2, 'medium', 'filed follow-up', 'confirmed', ?)`,
+		aid, aid, issue.ID); err != nil {
+		t.Fatal(err)
+	}
+	f1 := itoa64(aid) + ".1"
+	f2 := itoa64(aid) + ".2"
+	r = lastRound(b)
+	r.ParkedChecks = nil
+	r.RestUntil = time.Time{}
+	r.Waiting = "`ci / test` passes once widget-view 1.44.0 is 7 days old, at 2026-12-01 14:30 UTC."
+	be.s.parkBabysit(be.ctx, b, be.pr(7), "waits on dep-age", "", []string{"ci / test"}, false, []string{ref}, []string{f1, f2})
+	b = be.babysit()
+	r = lastRound(b)
+	if len(r.ParkedChecks) != 1 || r.ParkedChecks[0] != "ci / test" {
+		t.Fatalf("settled & filed audit findings should not strip ParkedChecks, got %+v", r.ParkedChecks)
+	}
+	if !r.RestUntil.Equal(wantUntil) {
+		t.Fatalf("RestUntil after settled/filed findings = %v, want %v", r.RestUntil, wantUntil)
+	}
 }
 
-func TestAuditOwedSkipsConflictedPR(t *testing.T) {
+func TestAuditOwedSkipsConflictedAndCheckingPRAndAuditsWhenCleared(t *testing.T) {
 	be := newBabysitEnv(t)
+	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	be.setClock(now)
 	be.auditBox()
 	pr := be.openMine()
 	be.auditOn()
 	if !be.owes(pr) {
 		t.Fatal("clean unaudited PR should owe an audit")
 	}
+	// Audit 2475.4: freshly pushed/opened PR with mergeable=false is in
+	// checking=true state (within 90s); auditOwed must still defer it.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0, head_at = ?, mergeable_since = ?, mergeable_read_at = ? WHERE id = ?`,
+		now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	pr = be.pr(pr.Number)
+	if be.owes(pr) {
+		t.Fatal("checking (mergeable=false) PR must not owe a head audit until mergeability is confirmed true")
+	}
+	// Confirmed conflict (past mergeConfirmAfter).
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0, head_at = NULL, mergeable_since = NULL WHERE id = ?`, pr.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -151,12 +253,28 @@ func TestAuditOwedSkipsConflictedPR(t *testing.T) {
 	if be.owes(pr) {
 		t.Fatal("conflicted PR must not owe a head audit until conflicts are resolved")
 	}
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 1 WHERE id = ?`, pr.ID); err != nil {
+	// Audit 2475.3: when an unarmed PR's conflict clears via refreshPR,
+	// Waypoint must request its head audit automatically.
+	fp := ForgePR{
+		Number:    pr.Number,
+		Title:     pr.Title,
+		State:     "open",
+		Author:    pr.Author,
+		HeadSHA:   pr.HeadSHA,
+		HeadRef:   pr.HeadRef,
+		BaseRef:   pr.BaseRef,
+		Mergeable: ptr(true),
+	}
+	if err := be.s.refreshPR(be.ctx, be.f, pr.Repo, &fp); err != nil {
 		t.Fatal(err)
 	}
-	pr = be.pr(pr.Number)
-	if !be.owes(pr) {
-		t.Fatal("PR should owe an audit once conflicts are cleared")
+	be.s.Wait()
+	var nAudits int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM code_audits WHERE pr_id = ? AND purpose = ''`, pr.ID).Scan(&nAudits); err != nil {
+		t.Fatal(err)
+	}
+	if nAudits != 1 {
+		t.Fatalf("expected 1 head audit requested after unarmed PR conflict cleared, got %d", nAudits)
 	}
 }
 
@@ -181,11 +299,63 @@ func TestIsNonDefectClaimFiltersSelfNegatingRemarksOnly(t *testing.T) {
 		"When the file read fails, the verifier returns 'no defects found' and passes the PR.",
 		"Checksum mismatches are logged as a warning rather than a real issue, silently accepting corrupt files.",
 		"The missing lock is not a bug in itself on single-threaded reads, but combined with the concurrent writer on line 42 it races.",
+		// Audit 2475.5 counterexamples: real findings ending in these phrases must NOT be dropped.
+		"When the parser hits an invalid header it skips validation and reports no defects found.",
+		"This treats a corrupt checksum as a warning rather than a bug.",
+		"The missing lock causes a race on line 42; the missing log is not a bug in itself.",
 	}
 	for _, c := range keep {
 		if isNonDefectClaim(c) {
 			t.Errorf("real defect claim must NOT be dropped: %q", c)
 		}
+	}
+	// Audit 2475.5: signOff must return false when non-defect remarks were
+	// omitted, and reviewBody must note the omission.
+	o := reviewOutcome{models: []string{"m"}, nonDefect: 1}
+	if signOff(o) {
+		t.Fatal("signOff must be false when nonDefect > 0")
+	}
+	if body := reviewBody("abc1234", o); !strings.Contains(body, "non-defect") {
+		t.Fatalf("reviewBody should note omitted non-defect remark:\n%s", body)
+	}
+}
+
+func TestReviewNonDefectFilterKeepsHighSeverityAndBlocksSignOff(t *testing.T) {
+	pe := newPREnv(t, "github")
+	const muse = "opencode/muse-spark-1.3-contributor-free"
+	list, err := pe.s.ListAutomations(pe.ctx, pe.admin, pe.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			r := a.Rule
+			r.Actions[0].Extra = map[string]any{"no_verify": true}
+			if _, err := pe.s.UpdateAutomation(pe.ctx, pe.admin, a.ID, AutomationInput{Rule: &r}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	pe.fg.mu.Lock()
+	pe.fg.files["app/login.go"] = "package app\n\nfunc Login() error {\n\tuser := find()\n\tif user != nil {\n\t\treturn errNoUser\n\t}\n\treturn nil\n}\n"
+	pe.fg.mu.Unlock()
+	// A high-severity finding whose text ends with a non-defect phrase must
+	// NOT be dropped by the regex filter, while a medium-severity self-negating
+	// remark IS dropped.
+	pe.llm.answers[muse] = `{"findings":[` +
+		`{"file":"app/login.go","line":10,"severity":"high","claim":"Auth check inverted; no defect shown.","suggestion":""},` +
+		`{"file":"app/login.go","line":11,"severity":"medium","claim":"The mapping loses nothing. No defect shown.","suggestion":""}` +
+		`]}`
+	pe.pullHook("opened", ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"})
+	done := pe.drain()
+	if len(done) != 1 || done[0].Status != "done" {
+		t.Fatalf("runs = %+v", done)
+	}
+	if len(pe.fg.lines) != 1 || len(pe.fg.lines[0]) != 1 {
+		t.Fatalf("expected exactly 1 inline comment (high kept, medium non-defect dropped), got %+v", pe.fg.lines)
+	}
+	if !strings.Contains(pe.fg.lines[0][0].Body, "Auth check inverted") {
+		t.Fatalf("high-severity finding was wrongly dropped: %+v", pe.fg.lines[0])
 	}
 }
 

@@ -100,7 +100,7 @@ func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error)
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
 		return 0, nil
 	}
-	if conflict, _ := pr.mergeState(s.now()); conflict {
+	if conflict, checking := pr.mergeState(s.now()); conflict || checking {
 		return 0, nil
 	}
 	if on, err := s.auditsWanted(ctx, pr); err != nil || !on {

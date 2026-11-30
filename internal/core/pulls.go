@@ -293,6 +293,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			carry = s.carryDecision(ctx, f, repo, prev, fp)
 		}
 	}
+	var mergeableCleared, recheckMergeable bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		old, err := s.prByNumber(ctx, t, f.ID, repo, fp.Number)
 		if err != nil {
@@ -409,6 +410,8 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if fp.Mergeable != nil {
 			pr.Mergeable = fp.Mergeable
 		}
+		mergeableCleared = live && !pr.Outside && !fp.mergeMute && old != nil && old.Mergeable != nil && !*old.Mergeable && fp.Mergeable != nil && *fp.Mergeable
+		recheckMergeable = live && !pr.Outside && !fp.mergeMute && fp.Mergeable != nil && !*fp.Mergeable
 		if err := s.armByLabel(ctx, t, pr, live); err != nil {
 			return err
 		}
@@ -471,6 +474,14 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 	if err == nil && ended && out != nil {
 		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
 		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
+	}
+	if err == nil && out != nil {
+		if mergeableCleared {
+			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
+			s.goBG(func() { s.requestPRAudit(bg, prID) })
+		} else if recheckMergeable {
+			s.scheduleMergeRecheck(ctx, out.ID)
+		}
 	}
 	return out, err
 }
@@ -1534,7 +1545,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				if a.requestID != "" {
 					fnd.Requests = []string{a.requestID}
 				}
-				if isNonDefectClaim(fnd.Claim) {
+				if severityRank(fnd.Severity) > severityRank("high") && isNonDefectClaim(fnd.Claim) {
 					fnd.Verify, fnd.VerifyReason = VerifyDropped, nonDefectReason
 					nonDefect = append(nonDefect, droppedFinding{Finding: fnd, reason: nonDefectReason})
 					continue
