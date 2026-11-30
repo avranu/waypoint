@@ -370,7 +370,9 @@ for (const [width, scheme] of looks(
         const a = editing.markers[k + n];
         const b = saved.markers[k + n];
         if (!a || !b) rows.push(`#${n} missing`);
-        else if (Math.abs(a[0] - b[0]) > 0.5 || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
+        // The editor and the view place text after a piece as the open check
+        // above found, so the same per-engine dxTol applies.
+        else if (Math.abs(a[0] - b[0]) > dxTol || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
           {
             rows.push(`#${n} dx ${(b[0] - a[0]).toFixed(1)} dy ${(b[1] - a[1]).toFixed(1)} dh ${(b[2] - a[2]).toFixed(1)}`);
             console.log(`info ${tag} #${n} editor: ${editing.dump[k + n]}\ninfo ${tag} #${n} view:   ${saved.dump[k + n]}`);
