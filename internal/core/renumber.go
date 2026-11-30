@@ -654,15 +654,25 @@ func (s *Service) renumberedHash(ctx context.Context, pr *PullRequest, sha strin
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	atSHA := func() bool {
+	// The forge's head for the pull request, "" when it has none.
+	forgeHead := func() (string, error) {
 		cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number)
-		return err == nil && cur != nil && sameSHA(cur.HeadSHA, sha)
+		if err != nil || cur == nil {
+			return "", err
+		}
+		return cur.HeadSHA, nil
 	}
-	if !atSHA() {
+	if h, err := forgeHead(); err != nil || !sameSHA(h, sha) {
 		return
 	}
 	diff, err := cl.PRDiff(rctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: sha, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
-	if err != nil || !atSHA() {
+	if err == nil {
+		var h string
+		if h, err = forgeHead(); err == nil && !sameSHA(h, sha) {
+			err = fmt.Errorf("the pull request moved on to %s", short(h))
+		}
+	}
+	if err != nil {
 		s.log.InfoContext(ctx, "a renumbered head carries without its diff hash", "pr", pr.ID, "head", short(sha), "err", err)
 		return
 	}
