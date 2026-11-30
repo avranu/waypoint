@@ -891,7 +891,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestProc(t, repo)
-	if _, _, _, _, err := p.prepareAutopilotWorktree(context.Background(), repo, "app-1", "", func(string, ...any) {}); err == nil {
+	if _, _, _, _, err := p.prepareAutopilotWorktree(context.Background(), repo, "app-1", "", false, false, func(string, ...any) {}); err == nil {
 		t.Fatal("2516.2 regression: prepareAutopilotWorktree accepted unregistered folder as worktree")
 	}
 	if headAfter := runGitOrFail(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
@@ -901,7 +901,8 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 		t.Fatalf("2516.2 regression: worktreeNameForPID picked stray unregistered folder %q", picked)
 	}
 
-	// 2516.4: git worktree add must not execute repo-controlled core.hooksPath hooks.
+	// 2516.4 & 2541.3: runner prepareAutopilotWorktree disables repo hooks, while
+	// interactive makeWorktree (wp worktree / wp next) preserves repo hooks.
 	repoHook := newTidyFixture(t).repo
 	pHook := newTestProc(t, repoHook)
 	hookMarker := filepath.Join(t.TempDir(), "hook-ran")
@@ -917,15 +918,26 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, repoHook, "add", ".hooks/post-checkout")
 	runGitOrFail(t, repoHook, "commit", "-m", "Add post-checkout hook")
 	runGitOrFail(t, repoHook, "push", "origin", "main")
-	if _, _, _, _, err := pHook.prepareAutopilotWorktree(context.Background(), repoHook, "app-hook", "", func(string, ...any) {}); err != nil {
+	if _, _, _, _, err := pHook.prepareAutopilotWorktree(context.Background(), repoHook, "app-hook", "", false, false, func(string, ...any) {}); err != nil {
 		t.Fatalf("prepareAutopilotWorktree failed: %v", err)
 	}
 	if _, err := os.Stat(hookMarker); err == nil {
 		t.Fatal("2516.4 regression: repo post-checkout hook ran during runner git worktree add")
 	}
+	// Interactive makeWorktree must still run the repo's post-checkout hook (2541.3).
+	wrepo, err := worktreeRepoAt(context.Background(), repoHook)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := makeWorktree(context.Background(), wrepo, "app-interactive", "", "", false, func(string, ...any) {}); err != nil {
+		t.Fatalf("interactive makeWorktree failed: %v", err)
+	}
+	if _, err := os.Stat(hookMarker); err != nil {
+		t.Fatalf("2541.3 regression: interactive makeWorktree disabled repo post-checkout hook: %v", err)
+	}
 
-	// 2516.6: a clean worktree branched from origin/feat/parent with its own
-	// commit cleanly rebases onto origin/feat/parent when the parent advances.
+	// 2516.6 & 2541.4: unpushed stacked worktree cleanly rebases when blocking,
+	// whereas a PUSHED stacked worktree's commit SHA is NEVER rewritten.
 	x6 := newStartFixture(t, true)
 	runGitOrFail(t, x6.repo, "checkout", "-b", "feat/parent-adv")
 	if err := os.WriteFile(filepath.Join(x6.repo, "parent1.txt"), []byte("p1\n"), 0o600); err != nil {
@@ -937,8 +949,8 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, x6.repo, "checkout", "main")
 	bindFakeOriginSlug(t, x6.repo, "acme/app")
 
-	// Create stacked worktree from origin/feat/parent-adv and add a child commit.
-	wt, created, stacked, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", func(string, ...any) {})
+	// Create stacked worktree from origin/feat/parent-adv and add an unpushed child commit.
+	wt, created, stacked, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
 	if err != nil || !created || !stacked {
 		t.Fatalf("initial stacked worktree failed: wt=%s created=%v stacked=%v err=%v", wt, created, stacked, err)
 	}
@@ -960,16 +972,38 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, x6.repo, "branch", "-D", "feat/parent-adv")
 	runGitOrFail(t, x6.repo, "fetch", "origin")
 
-	// Reusing the stacked worktree must cleanly rebase onto updated origin/feat/parent-adv.
-	_, created2, stacked2, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", func(string, ...any) {})
+	// Reusing the unpushed stacked worktree with blockingStack=true cleanly rebases.
+	_, created2, stacked2, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
 	if err != nil || created2 || !stacked2 {
-		t.Fatalf("2516.6 regression: stacked worktree did not rebase onto advanced parent: created=%v stacked=%v err=%v", created2, stacked2, err)
+		t.Fatalf("2516.6 regression: unpushed stacked worktree did not rebase onto advanced parent: created=%v stacked=%v err=%v", created2, stacked2, err)
 	}
 	if _, err := os.Stat(filepath.Join(wt, "parent2.txt")); err != nil {
 		t.Fatalf("expected parent2.txt after rebase: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(wt, "child.txt")); err != nil {
 		t.Fatalf("expected child.txt preserved after rebase: %v", err)
+	}
+
+	// Now push the worktree branch to origin, advance parent again, and prove
+	// prepareAutopilotWorktree does NOT rewrite pushed commit SHAs (2541.4).
+	runGitOrFail(t, wt, "push", "-u", "origin", "worktree-app-2")
+	pushedSHA := runGitOrFail(t, wt, "rev-parse", "HEAD")
+	runGitOrFail(t, x6.repo, "checkout", "-b", "feat/parent-adv", "origin/feat/parent-adv")
+	if err := os.WriteFile(filepath.Join(x6.repo, "parent3.txt"), []byte("p3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x6.repo, "add", "parent3.txt")
+	runGitOrFail(t, x6.repo, "commit", "-m", "Parent commit 3")
+	runGitOrFail(t, x6.repo, "push", "origin", "feat/parent-adv")
+	runGitOrFail(t, x6.repo, "checkout", "main")
+	runGitOrFail(t, x6.repo, "branch", "-D", "feat/parent-adv")
+	runGitOrFail(t, x6.repo, "fetch", "origin")
+	_, _, stackedPushed, warnPushed, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
+	if err != nil || !stackedPushed || warnPushed == "" {
+		t.Fatalf("2541.4: expected pushed stacked worktree preserved with warning, got stacked=%v warn=%q err=%v", stackedPushed, warnPushed, err)
+	}
+	if afterSHA := runGitOrFail(t, wt, "rev-parse", "HEAD"); afterSHA != pushedSHA {
+		t.Fatalf("2541.4 regression: pushed worktree commit rewritten from %s to %s", pushedSHA, afterSHA)
 	}
 
 	// 2530.2: parseRepoHost extracts hostnames from HTTPS, SSH URL, and SCP-style remotes.

@@ -236,7 +236,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		if rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended) {
 			freeStaleLocks(ctx, rl.root, in.Key, say)
 		}
-		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, hasBlockingStackBase(preLaunch.Plan), !preLaunch.GitSynced, say); prepErr != nil {
 			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
 				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
 			}

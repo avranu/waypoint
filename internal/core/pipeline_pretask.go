@@ -55,11 +55,9 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleViewer); err != nil {
 		return nil, err
 	}
-	issID, err := s.resolveIssueID(ctx, s.db.R, issueKey)
-	if err != nil {
-		return nil, err
-	}
-	iss, err := s.issueByID(ctx, s.db.R, issID, true)
+	// Use getIssueFor so draft issues remain hidden from agents and automations
+	// identically to every other issue read endpoint (audit 2541.8).
+	iss, _, err := s.getIssueFor(ctx, s.db.R, actor, issueKey, RoleViewer, true)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +129,9 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 	// Check whether caller-supplied repo (and optional remoteHost) is attached
 	// to this project so unattached/other-project or different-forge repos
 	// cannot receive authorized custom commands or probe PR/hotspot history
-	// (audit 2481.1, 2516.5, 2530.2).
+	// (audit 2481.1, 2516.5, 2530.2), while still allowing SSH host subdomains
+	// (e.g. ssh.github.com / ssh.git.example.com) and bare ~/.ssh/config
+	// aliases (audit 2541.5).
 	normHost := strings.ToLower(strings.TrimSpace(remoteHost))
 	repoAttached := false
 	if normRepo != "" {
@@ -150,9 +150,18 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 					repoAttached = true
 					break
 				}
-				if u, uerr := url.Parse(strings.TrimSpace(baseURL)); uerr == nil && strings.EqualFold(u.Hostname(), normHost) {
-					repoAttached = true
-					break
+				if u, uerr := url.Parse(strings.TrimSpace(baseURL)); uerr == nil {
+					fhost := strings.ToLower(u.Hostname())
+					if fhost != "" && (fhost == normHost || strings.HasSuffix(normHost, "."+fhost)) {
+						repoAttached = true
+						break
+					}
+					// Bare ~/.ssh/config alias (no dot, e.g. "work-gh"): allow if
+					// it does not name another forge in Waypoint (audit 2541.5).
+					if !strings.Contains(normHost, ".") {
+						repoAttached = true
+						break
+					}
 				}
 			}
 			_ = rows.Close()
@@ -243,7 +252,7 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 			AND el.url LIKE (SELECT rtrim(base_url, '/') || '/%' FROM forges WHERE id = pr.forge_id)))
 			AND pr.state IN ('open', 'draft')
 			AND pr.head_ref != ''
-			AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
+			AND pr.head_repo = pr.repo COLLATE NOCASE
 		WHERE EXISTS (SELECT 1 FROM project_repos prp WHERE prp.project_id = ? AND prp.repo = pr.repo COLLATE NOCASE)
 			AND (? = '' OR pr.repo = ? COLLATE NOCASE)
 		ORDER BY CASE rel.kind WHEN 'blocked_by' THEN 0 WHEN 'parent' THEN 1 ELSE 2 END, pr.updated_at DESC
@@ -306,17 +315,16 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 			fmt.Sprintf("Task prep is stale/missing (%s) and automatic prep_refresh is disabled.", plan.PrepReason))
 	}
 
-	// Suppress prepped-file hints in BaselineNotes whenever the task's prep is
-	// held out or assigned to the 'none' arm — regardless of whether the caller
-	// is an agent directly or an autopilot runner fetching on the agent's behalf
-	// with a plain user token — so comparison arms never receive prep file picks
-	// (audit 2481.7, 2503.2).
-	hidePrepNotes := prepHeldOut
-	if !hidePrepNotes {
+	// Only surface prepped-file hints in BaselineNotes once the task has an
+	// assigned non-'none' prep arm (and is not held out), so we never leak
+	// prep picks before the comparison arm is drawn or to 'none'-arm tasks
+	// (audit 2481.7, 2503.2, 2541.6).
+	hidePrepNotes := true
+	if !prepHeldOut {
 		var arm string
 		if aerr := s.db.R.QueryRowContext(ctx,
-			`SELECT arm FROM prep_assignments WHERE issue_id = ?`, iss.ID).Scan(&arm); aerr == nil && arm == prepArmNone {
-			hidePrepNotes = true
+			`SELECT arm FROM prep_assignments WHERE issue_id = ?`, iss.ID).Scan(&arm); aerr == nil && arm != "" && arm != prepArmNone {
+			hidePrepNotes = false
 		}
 	}
 
@@ -393,11 +401,9 @@ func (s *Service) RecordPreTaskRun(ctx context.Context, actor *Actor, projectKey
 	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
 		return err
 	}
-	issID, err := s.resolveIssueID(ctx, s.db.R, issueKey)
-	if err != nil {
-		return err
-	}
-	iss, err := s.issueByID(ctx, s.db.R, issID, false)
+	// Use getIssueFor so agents and automations cannot record runs/events on
+	// draft issues they are not allowed to see (audit 2541.8).
+	iss, _, err := s.getIssueFor(ctx, s.db.R, actor, issueKey, RoleEditor, false)
 	if err != nil {
 		return err
 	}

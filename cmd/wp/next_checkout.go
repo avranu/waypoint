@@ -125,21 +125,30 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		c.print(text)
 	}
 	// Autopilot runners append their own verified Pre-task preparation block
-	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so notes are
-	// not duplicated (audit 2481.12).
-	if plan != nil && os.Getenv("WP_PRETASK_HANDLED") == "" {
-		notes := append([]string{}, plan.BaselineNotes...)
-		switch {
-		case blockingStackMissing:
-			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
-		case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
-			// Only emit the stacking note when the active checkout actually sits on
-			// stackBase (audit 2455.7).
-			if note := stackNoteForWorktree(plan, true); note != "" {
-				notes = append(notes, note)
+	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so baseline
+	// notes are not duplicated (audit 2481.12). However, if ownWorktree just
+	// created/switched to a stacked worktree itself (at != dir, e.g. on an
+	// untrusted-root restart where rl.worktree was false), still emit the
+	// stacking --base note so the agent knows its branch is stacked (2541.10).
+	if plan != nil {
+		handled := os.Getenv("WP_PRETASK_HANDLED") != ""
+		var notes []string
+		if !handled {
+			notes = append(notes, plan.BaselineNotes...)
+		}
+		if !handled || tidyReal(at) != tidyReal(dir) {
+			switch {
+			case blockingStackMissing:
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+			case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
+				// Only emit the stacking note when the active checkout actually sits on
+				// stackBase (audit 2455.7).
+				if note := stackNoteForWorktree(plan, true); note != "" {
+					notes = append(notes, note)
+				}
+			case stackBase != "" && hasBlockingStackBase(plan):
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
 			}
-		case stackBase != "" && hasBlockingStackBase(plan):
-			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
 		}
 		if len(notes) > 0 {
 			c.println("Pre-task notes:")
@@ -164,8 +173,15 @@ func (c *cli) bestEffortPreTaskPlan(dir, key string) *core.PipelinePreTaskPlan {
 		return nil
 	}
 	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
+	q := url.Values{}
 	if repo := core.PipelineNormalizeRepo(repoSlugFor(dir)); repo != "" {
-		path += "?repo=" + url.QueryEscape(repo)
+		q.Set("repo", repo)
+	}
+	if host := repoHostFor(dir); host != "" {
+		q.Set("host", host)
+	}
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
 	}
 	var pl core.PipelinePreTaskPlan
 	if err := c.do("GET", path, nil, &pl); err != nil {

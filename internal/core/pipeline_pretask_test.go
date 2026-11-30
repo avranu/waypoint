@@ -71,8 +71,8 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 	if _, err := e.s.db.W.ExecContext(e.ctx,
-		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, state, created_at, updated_at)
-		 VALUES (9101, 9001, 'acme/app', 42, 'Foundation branch', 'https://git.example.com/acme/app/pulls/42', 'main', 'feat/foundation', 'open', ?, ?)`,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, head_repo, state, created_at, updated_at)
+		 VALUES (9101, 9001, 'acme/app', 42, 'Foundation branch', 'https://git.example.com/acme/app/pulls/42', 'main', 'feat/foundation', 'acme/app', 'open', ?, ?)`,
 		now, now); err != nil {
 		t.Fatal(err)
 	}
@@ -644,5 +644,103 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	}
 	if len(preTaskOnly) == 0 {
 		t.Fatal("expected phase=pre_task to return recorded pre-task runs")
+	}
+
+	// Audit 2541.1: runnerTimeouts[JobAutopilot/JobAutopilotStart] + runnerExpireAfter
+	// must reach autopilotRunningJobMax (30m) so CheckRunners doesn't expire running jobs early.
+	if time.Duration(runnerTimeouts[JobAutopilot])*time.Second+runnerExpireAfter < autopilotRunningJobMax ||
+		time.Duration(runnerTimeouts[JobAutopilotStart])*time.Second+runnerExpireAfter < autopilotRunningJobMax {
+		t.Fatalf("2541.1 regression: autopilot timeouts (%ds/%ds + %v) expire before autopilotRunningJobMax (%v)",
+			runnerTimeouts[JobAutopilot], runnerTimeouts[JobAutopilotStart], runnerExpireAfter, autopilotRunningJobMax)
+	}
+
+	// Audit 2541.2: GitLab fork MR (head_repo = '') must NOT be recommended as stack base.
+	glParent, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: pA.Key, Title: "GitLab fork MR parent"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	glChild, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: pA.Key, Title: "GitLab fork MR child", Parent: glParent.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO pull_requests(id, forge_id, repo, number, title, url, base_ref, head_ref, head_repo, state, created_at, updated_at)
+		 VALUES (9107, 9001, 'acme/app', 88, 'Untrusted GitLab Fork MR', 'https://git.example.com/acme/app/pulls/88', 'main', 'main', '', 'open', ?, ?)`,
+		now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO external_links(issue_id, provider, kind, url, repo, number, title, state, created_at)
+		 VALUES (?, 'forgejo', 'pull', 'https://git.example.com/acme/app/pulls/88', 'acme/app', 88, 'Untrusted GitLab Fork MR', 'open', ?)`,
+		glParent.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	glPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, glChild.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if glPlan.RecommendedBase != "" || glPlan.StackPRTitle != "" {
+		t.Fatalf("2541.2 regression: GitLab fork MR (head_repo='') recommended as stack base: %+v", glPlan)
+	}
+
+	// Audit 2541.5: SSH host subdomain (ssh.git.example.com) and bare SSH alias
+	// ("work-alias") still match attached forge git.example.com.
+	for _, host := range []string{"ssh.git.example.com", "work-alias"} {
+		hPlan, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", host)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, blk := range hPlan.Blocks {
+			if blk.ID == "host_cmd" && !blk.Authorized {
+				t.Fatalf("2541.5 regression: SSH host %q should match attached forge, got %+v", host, blk)
+			}
+		}
+	}
+
+	// Audit 2541.6 & 2541.7: unassigned ready prep must NOT leak prepped file
+	// hints before an arm is drawn, and unassigned pending prep must return
+	// Notes=nil without recording shown_at.
+	unassignedIss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: pA.Key, Title: "Unassigned prep issue"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO task_preps(issue_id, text_hash, state, model, repo, commit_sha, machine, bundle, notes, held_out, created_at, updated_at)
+		 VALUES (?, 'h1', 'ready', 'test', 'acme/app', 'abc', 'm1', '{}', '{"files":[{"path":"internal/hot.go"}]}', 0, ?, ?)`,
+		unassignedIss.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	unassignedPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, unassignedIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(unassignedPlan.BaselineNotes, "\n"), "internal/hot.go") {
+		t.Fatalf("2541.6 regression: unassigned ready prep leaked file picks before arm draw: %v", unassignedPlan.BaselineNotes)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE task_preps SET state = 'pending', shown_at = NULL WHERE issue_id = ?`, unassignedIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	unassignedPending, err := e.s.GetPrep(e.ctx, agentEditor, unassignedIss.Key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if unassignedPending.Notes != nil || unassignedPending.ShownAt != nil {
+		t.Fatalf("2541.7 regression: unassigned pending prep returned notes or set shown_at: %+v", unassignedPending)
+	}
+
+	// Audit 2541.8: draft issues are hidden from agent callers on both
+	// GetPreTaskPlanWithHost and RecordPreTaskRun.
+	draftIss, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: pA.Key, Title: "Private draft", Draft: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.GetPreTaskPlanWithHost(e.ctx, agentEditor, pA.Key, draftIss.Key, "acme/app", "git.example.com"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("2541.8 regression: agent read pre-task plan for draft issue, got err=%v", err)
+	}
+	if err := e.s.RecordPreTaskRun(e.ctx, agentEditor, pA.Key, draftIss.Key, RecordPreTaskRunInput{
+		BlockID: "git_sync", Phase: pipeline.PreTaskPhasePreLaunch, Verdict: pipeline.VerdictPass,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("2541.8 regression: agent recorded pre-task run on draft issue, got err=%v", err)
 	}
 }

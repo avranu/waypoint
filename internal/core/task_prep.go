@@ -786,6 +786,11 @@ func (s *Service) GetPrep(ctx context.Context, a *Actor, key string, shown bool)
 	if err != nil {
 		return nil, err
 	}
+	if a.IsAgent() {
+		s.prepPolicyApply(ctx, a, i, p, shown && !a.ReadOnly)
+	}
+	// Record shown_at after prepPolicyApply so suppressed unassigned pending
+	// notes never mark shown_at (audit 2541.7).
 	if shown && a.IsAgent() && (p.State == "ready" || p.Notes != nil) && p.ShownAt == nil && !a.ReadOnly {
 		now := s.nowMS()
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_preps SET shown_at = ? WHERE issue_id = ? AND shown_at IS NULL`, now, i.ID); err != nil {
@@ -796,9 +801,6 @@ func (s *Service) GetPrep(ctx context.Context, a *Actor, key string, shown bool)
 	}
 	if shown && a.IsAgent() && !a.ReadOnly {
 		s.notePrepAheadShown(ctx, i.ID, p.State == "ready" && !p.Stale)
-	}
-	if a.IsAgent() {
-		s.prepPolicyApply(ctx, a, i, p, shown && !a.ReadOnly)
 	}
 	return p, nil
 }

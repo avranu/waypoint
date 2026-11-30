@@ -160,6 +160,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	worktree := filepath.Join(rl.root, autopilotWorktrees, name)
 	freeStaleLocks(ctx, rl.root, in.Key, say)
 	base := autopilotResult{Via: "start", Kept: p.sweepWorktrees(ctx, run, in, rl, worktree)}
+	jobStart := time.Now()
 	projKey, _, _ := strings.Cut(in.Key, "-")
 	// Track pre-task budget separately from worktree-setup time so a slow
 	// .waypoint/worktree-setup never starves a blocking 600s post_worktree
@@ -184,7 +185,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
 	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
 	setupRan := false
-	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, hasBlockingStackBase(preLaunch.Plan), false, say); prepErr != nil {
 		// Fail closed if any blocking post_worktree or blocking stack_base step
 		// depends on the prepared worktree (audit 2455.5).
 		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
@@ -227,6 +228,15 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		if postOut.Blocked {
 			return held(postOut.holdReason(), "%s", postOut.BlockReason)
 		}
+	}
+	// Refuse to launch tmux if pre-task + setup left too little time before the
+	// 30m autopilot job deadline (audit 2541.1).
+	preLaunchLimit := restartPreExitMaxElapsed
+	if worktree != "" && !setupRan && fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+		preLaunchLimit = restartPreExitMaxNoSetup
+	}
+	if time.Since(jobStart) >= preLaunchLimit {
+		return held("pre_task_timeout", "pre-task preparation left too little time before the autopilot job deadline to start safely")
 	}
 	tmuxName := fmt.Sprintf("%s%s-%d", autopilotStartingPrefix(p.id), name, run.id)
 	args := []string{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxName, "-c", rl.root, "-x", "200", "-y", "50"}

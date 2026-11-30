@@ -622,13 +622,10 @@ func (s *Service) prepPolicyApply(ctx context.Context, a *Actor, i *Issue, p *Ta
 		return
 	}
 	agent, model, _ := s.agentPrepNotes(ctx, i.ID)
-	// Never draw a brand-new arm while a refresh is pending/failed (text_hash
-	// has moved ahead of any agentic trial, which would bias the draw away from
-	// prepArmAgent; audit 2516.11).
+	// Never draw a brand-new arm OR hand out unassigned notes while a refresh
+	// is pending/failed (audit 2516.11, 2541.7).
 	if got == nil && p.State != "ready" {
-		if p.HeldOut {
-			p.Notes = nil
-		}
+		p.Notes = nil
 		return
 	}
 	if got == nil && !p.HeldOut {

@@ -76,6 +76,7 @@ type preTaskOutcome struct {
 	Plan        *core.PipelinePreTaskPlan
 	LocalRepo   string // normalized repo slug derived strictly from the local checkout's origin
 	StackBase   string // verified remote ref like "origin/feat-base" when stack_base_detect matched
+	GitSynced   bool   // true when git_sync succeeded in pre_launch (audit 2541.9)
 	Notes       []string
 	Warnings    []string
 	Blocked     bool
@@ -167,6 +168,7 @@ func (p *runnerProc) runPreTaskPreLaunch(ctx context.Context, root, projectKey, 
 
 	phaseOut := p.runPreTaskPhase(ctx, root, localRepo, &pl, "pre_launch", projectKey, issueKey, "", say)
 	out.StackBase = phaseOut.StackBase
+	out.GitSynced = phaseOut.GitSynced
 	out.Warnings = append(out.Warnings, phaseOut.Warnings...)
 	out.Notes = append(out.Notes, phaseOut.Notes...)
 	out.Blocked = phaseOut.Blocked
@@ -241,6 +243,7 @@ func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string,
 				out.Warnings = append(out.Warnings, summary)
 				say("pre-task %s: %s", blk.ID, summary)
 			} else {
+				out.GitSynced = true
 				summary = "fetched latest origin refs"
 				say("pre-task %s: %s", blk.ID, summary)
 			}
@@ -375,9 +378,12 @@ func (p *runnerProc) waitPrepReady(ctx context.Context, issueKey string) string 
 // prepareAutopilotWorktree creates (or reuses) <root>/.claude/worktrees/<name>
 // BEFORE Claude Code is launched, starting from stackBase when provided (or the
 // default branch otherwise) and copying .worktreeinclude files (WP-2075, H10).
-// stacked is true ONLY when the worktree's HEAD actually sits on stackBase
-// (audit 2455.7).
-func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, stackBase string, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
+// stacked is true ONLY when the worktree's HEAD actually sits on stackBase (or
+// is a previously pushed stacked branch descending from stackBase; audit 2455.7,
+// 2541.4). When fetchIfNew is true and a brand-new worktree is created, origin
+// is fetched first so restarts without git_sync never branch from stale refs
+// (audit 2541.9).
+func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, stackBase string, blockingStack, fetchIfNew bool, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
 	target := filepath.Join(root, autopilotWorktrees, name)
 	if dirExists(target) {
 		// Never treat a stray non-worktree directory as a git worktree: running
@@ -406,34 +412,43 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, s
 		if stackBase != "" {
 			stacked = gitRefIsAncestor(ctx, target, stackBase)
 			// If a clean worktree was already stacked on stackBase (shares
-			// commits from stackBase beyond defaultBase) and stackBase advanced
-			// with new commits, cleanly rebase onto the updated stackBase
-			// instead of holding forever (audit 2516.6).
-			if !stacked && clean && codeindex.CheckRef(stackBase) == nil &&
+			// commits from stackBase beyond defaultBase) and stackBase advanced:
+			// - When blockingStack is true AND the branch has no pushed commits
+			//   or merge commits, cleanly rebase onto updated stackBase (2516.6).
+			// - Never rewrite pushed commits, merge commits, or advisory stacks
+			//   (audit 2541.4); if already stacked & pushed, preserve history
+			//   and let the agent handle rebasing with a clear warning.
+			if !stacked && codeindex.CheckRef(stackBase) == nil &&
 				gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultBase) {
-				rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
-				rb.Env = runnerScrubbedGitEnv()
-				if err := rb.Run(); err == nil {
-					stacked = gitRefIsAncestor(ctx, target, stackBase)
-					say("rebased stacked worktree %s onto updated %s", target, stackBase)
+				if blockingStack && clean && !gitWorktreeBranchPushed(ctx, target) && !gitWorktreeHasMergesSince(ctx, target, stackBase) {
+					rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
+					rb.Env = runnerScrubbedGitEnv()
+					if err := rb.Run(); err == nil {
+						stacked = gitRefIsAncestor(ctx, target, stackBase)
+						say("rebased unpushed stacked worktree %s onto updated %s", target, stackBase)
+					} else {
+						abort := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", "--abort") // #nosec G204 -- fixed git subcommand
+						abort.Env = runnerScrubbedGitEnv()
+						_ = abort.Run()
+						say("couldn't cleanly rebase stacked worktree %s onto %s (aborted rebase)", target, stackBase)
+					}
 				} else {
-					abort := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", "--abort") // #nosec G204 -- fixed git subcommand
-					abort.Env = runnerScrubbedGitEnv()
-					_ = abort.Run()
-					say("couldn't cleanly rebase stacked worktree %s onto %s (aborted rebase)", target, stackBase)
+					stacked = true
+					warn = fmt.Sprintf("stacked worktree %s has commits on an older %s (left untouched to preserve history; rebase onto %s before merging)", target, stackBase, stackBase)
+					say("%s", warn)
 				}
 			}
 			if !stacked {
 				say("reused existing worktree %s (not rebased onto %s)", target, stackBase)
 			}
 		}
-		return target, false, stacked, "", nil
+		return target, false, stacked, warn, nil
 	}
 	repo, err := worktreeRepoAt(ctx, root)
 	if err != nil {
 		return "", false, false, "", err
 	}
-	made, err := makeWorktree(ctx, repo, name, "", stackBase, false, say)
+	made, err := makeWorktreeScrubbed(ctx, repo, name, "", stackBase, fetchIfNew, say)
 	if err != nil {
 		return "", false, false, "", err
 	}
@@ -520,6 +535,40 @@ func gitWorktreeDescendsFromStack(ctx context.Context, dir, stackBase, defaultBa
 	anc := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "--is-ancestor", mbDef, mbStack) // #nosec G204 -- commit SHAs from merge-base
 	anc.Env = runnerGitEnv(os.Environ())
 	return anc.Run() == nil
+}
+
+// gitWorktreeBranchPushed reports whether dir's current branch has a remote
+// tracking ref or matching origin/<branch> ref (audit 2541.4).
+func gitWorktreeBranchPushed(ctx context.Context, dir string) bool {
+	up := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--verify", "--quiet", "@{u}") // #nosec G204 -- fixed git subcommand
+	up.Env = runnerGitEnv(os.Environ())
+	if up.Run() == nil {
+		return true
+	}
+	brCmd := exec.CommandContext(ctx, "git", "-C", dir, "symbolic-ref", "--quiet", "--short", "HEAD") // #nosec G204 -- fixed git subcommand
+	brCmd.Env = runnerGitEnv(os.Environ())
+	brOut, err := brCmd.Output()
+	if err != nil {
+		return false
+	}
+	branch := strings.TrimSpace(string(brOut))
+	if branch == "" || codeindex.CheckRef(branch) != nil {
+		return false
+	}
+	rem := exec.CommandContext(ctx, "git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch) // #nosec G204 -- validated branch name
+	rem.Env = runnerGitEnv(os.Environ())
+	return rem.Run() == nil
+}
+
+// gitWorktreeHasMergesSince reports whether dir has any merge commits ahead of stackBase.
+func gitWorktreeHasMergesSince(ctx context.Context, dir, stackBase string) bool {
+	if stackBase == "" || codeindex.CheckRef(stackBase) != nil {
+		return false
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", dir, "rev-list", "--merges", stackBase+"..HEAD") // #nosec G204 -- validated git ref
+	cmd.Env = runnerGitEnv(os.Environ())
+	out, err := cmd.Output()
+	return err != nil || len(bytes.TrimSpace(out)) > 0
 }
 
 func defaultOriginRef(ctx context.Context, root string) string {
