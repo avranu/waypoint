@@ -410,11 +410,26 @@ func (p *runnerProc) activeIDs() []int64 {
 
 func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollAnswer, error) {
 	body := map[string]any{"runner": p.id, "running": p.activeIDs(), "free": max(free, 0), "lanes": lanes}
+	var cp map[string]any
 	if p.gov != nil {
 		heavy, light, _, _, gw := p.running()
-		cp := p.gov.report(time.Now(), heavy, light, gw)
+		cp = p.gov.report(time.Now(), heavy, light, gw)
 		p.addAgentReport(cp)
 		p.addLightReport(cp, light)
+	}
+	if p.draining {
+		target := p.updatedTo
+		if target == "" {
+			target = p.serverVersion
+		}
+		if target != "" {
+			if cp == nil {
+				cp = map[string]any{}
+			}
+			cp["draining_for"] = target
+		}
+	}
+	if cp != nil {
 		body["capacity"] = cp
 	}
 	switch {

@@ -1483,7 +1483,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		runnerSystem: verifyNewSystemRunner,
 	}
 	budget := s.reviewFileBudget(ctx).Chars
-	var noEvidence []droppedFinding
+	var noEvidence, nonDefect []droppedFinding
 	show := opts.MaxFindings
 	if show <= 0 || show > findingsGuard {
 		show = reviewDefaultShown
@@ -1533,6 +1533,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				fnd.Strategy, fnd.PromptVersion = arms[i].strategy.name, arms[i].strategy.promptVersion()
 				if a.requestID != "" {
 					fnd.Requests = []string{a.requestID}
+				}
+				if isNonDefectClaim(fnd.Claim) {
+					fnd.Verify, fnd.VerifyReason = VerifyDropped, nonDefectReason
+					nonDefect = append(nonDefect, droppedFinding{Finding: fnd, reason: nonDefectReason})
+					continue
 				}
 				if fnd.Evidence != "" {
 					path := fnd.File
@@ -1633,6 +1638,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		found = markVerify(found, VerifyUnchecked)
 	}
 	o.noEvidence = len(noEvidence)
+	o.nonDefect = len(nonDefect)
 	var lowered int
 	found, lowered = atLeast(found, o.minSev)
 	o.belowMin = below + lowered
@@ -1677,7 +1683,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		res.reviewURL = posted.URL
 	}
-	if err := s.saveFindings(ctx, r, fp.HeadSHA, o.placed, append(slices.Clone(o.verifyDropped), noEvidence...), o.emptyRequests, private); err != nil {
+	droppedAll := append(slices.Clone(o.verifyDropped), noEvidence...)
+	droppedAll = append(droppedAll, nonDefect...)
+	if err := s.saveFindings(ctx, r, fp.HeadSHA, o.placed, droppedAll, o.emptyRequests, private); err != nil {
 		s.log.ErrorContext(ctx, "save findings", "run", r.ID, "err", err)
 		o.unsaved = true
 		// An earlier review of this head (or one carried to it) no longer
@@ -1719,6 +1727,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if o.noEvidence > 0 {
 		res.summary += fmt.Sprintf("; %d dropped: %s", o.noEvidence, evidenceMissing)
+	}
+	if o.nonDefect > 0 {
+		res.summary += fmt.Sprintf("; %d dropped: %s", o.nonDefect, nonDefectReason)
 	}
 	if o.unverified > 0 {
 		res.summary += fmt.Sprintf("; %d not verified", o.unverified)

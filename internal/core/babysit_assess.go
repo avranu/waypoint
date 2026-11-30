@@ -379,7 +379,8 @@ func (s *Service) heldComments(ctx context.Context, b *Babysit, pr *PullRequest)
 func (s *Service) parkBabysit(ctx context.Context, b *Babysit, pr *PullRequest, why, question string, failed []string, conflict bool, comments, findings []string) {
 	about := parkSubject(failed, conflict, comments, findings)
 	roundFailed := failed
-	failed = parkLifts(failed, conflict, comments, findings)
+	openComments, openFindings := s.unsettledParkWork(ctx, pr, comments, findings)
+	failed = parkLifts(failed, conflict, openComments, openFindings)
 	s.leaveQueueWhy(ctx, pr, why)
 	s.nudgeLine(ctx, pr)
 	r := lastRound(b)
@@ -676,6 +677,14 @@ func (s *Service) rerunParkedChecks(ctx context.Context, b *Babysit, pr *PullReq
 	if fr, r := parseFlakeRerun(b.flakeRerun), lastRound(b); sameSHA(fr.SHA, pr.HeadSHA) && r != nil && !msTime(fr.At).Before(r.RestedAt) {
 		return false
 	}
+	return s.retryHeadChecks(ctx, pr)
+}
+
+// retryHeadChecks asks the forge to re-run failed checks on pr's current head.
+func (s *Service) retryHeadChecks(ctx context.Context, pr *PullRequest) bool {
+	if pr.Outside {
+		return false
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	cl, ok := s.Forges.(ForgeCIRetry)
 	if err != nil || !ok || f.token == "" {
@@ -798,6 +807,47 @@ func namedIn(text string, ids []string) []string {
 func namesAny(text string, checks []string) bool {
 	text = strings.ToLower(text)
 	return slices.ContainsFunc(checks, func(c string) bool { return c != "" && strings.Contains(text, strings.ToLower(c)) })
+}
+
+// unsettledParkWork filters out comments and audit findings that are confirmed
+// settled in the database (leaving unknown/unreadable IDs intact so callers
+// fail closed). Used by parkBabysit so a round that settled its review comments
+// and parked over a failing check (such as dep-age) still keeps ParkedChecks
+// and honours waitingUntil (WP-2106).
+func (s *Service) unsettledParkWork(ctx context.Context, pr *PullRequest, comments, findings []string) (openComments, openFindings []string) {
+	openComments = comments
+	if len(comments) > 0 {
+		if list, err := s.reviewComments(ctx, s.db.R, pr.ID); err == nil {
+			settled := map[string]bool{}
+			for _, rc := range list {
+				if rc.Dealt {
+					settled[rc.Ref] = true
+				}
+			}
+			openComments = slices.DeleteFunc(slices.Clone(comments), func(ref string) bool { return settled[ref] })
+		}
+	}
+	openFindings = findings
+	if len(findings) > 0 {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal, f.status FROM code_audit_findings f
+			JOIN code_audits a ON a.id = f.audit_id WHERE a.pr_id = ?`, pr.ID)
+		if err == nil {
+			settled := map[string]bool{}
+			for rows.Next() {
+				var aid int64
+				var ord int
+				var st string
+				if rows.Scan(&aid, &ord, &st) == nil && st != "open" && st != "confirmed" {
+					settled[fmt.Sprintf("%d.%d", aid, ord)] = true
+				}
+			}
+			_ = rows.Close()
+			if rows.Err() == nil {
+				openFindings = slices.DeleteFunc(slices.Clone(findings), func(id string) bool { return settled[id] })
+			}
+		}
+	}
+	return openComments, openFindings
 }
 
 // stillOpen are those of refs not dealt with. If they can't be read it is
