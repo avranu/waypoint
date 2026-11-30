@@ -29,10 +29,9 @@ const (
 	staleBackupTempAge = 6 * time.Hour
 )
 
-// backupTempName matches the files Backup writes a daily or pre-deploy copy
-// through (see backupTempPath), with SQLite's side files.
-var backupTempName = regexp.MustCompile(`^\.(` + DailyBackupPrefix + `|` + PreDeployBackupPrefix +
-	`).*\.db\.tmp-[0-9a-f]{16}(-journal|-wal|-shm)?$`)
+// backupTempName matches the files Backup writes any copy through (see
+// backupTempPath), whatever the destination's name, with SQLite's side files.
+var backupTempName = regexp.MustCompile(`^\..+\.tmp-[0-9a-f]{16}(-journal|-wal|-shm)?$`)
 
 // Backup writes a consistent copy of the database to path (which must not
 // exist) without blocking readers or writers for long.
@@ -138,7 +137,9 @@ type ManagedBackupOptions struct {
 	// one). Zero disables pruning.
 	Keep int
 	// CheckSpace checks available disk space before copying, pruning old
-	// matching backups first when needed, and stops if space is still short.
+	// matching backups first when that makes enough room (never the newest,
+	// which a failed copy would otherwise take with it), and stops if space is
+	// still short.
 	CheckSpace bool
 	// HeadroomBytes overrides the free-space headroom above the database size
 	// when positive. When zero or negative, max(64 MiB, dbSize/4) is used.
@@ -181,6 +182,11 @@ func (d *DB) ManagedBackup(ctx context.Context, opts ManagedBackupOptions) (Mana
 	if nowFn == nil {
 		nowFn = time.Now
 	}
+	// The server sweeps only its own backup directory; a copy written
+	// elsewhere clears what an earlier killed copy left beside it.
+	if _, err := RemoveStaleBackupTemps(dir, nowFn()); err != nil {
+		return ManagedBackupResult{}, fmt.Errorf("remove stale backup temp files in %s: %w", dir, err)
+	}
 	if opts.UniqueSuffix {
 		var err error
 		dest, err = uniqueBackupPath(dest, nowFn())
@@ -202,7 +208,7 @@ func (d *DB) ManagedBackup(ctx context.Context, opts ManagedBackupOptions) (Mana
 		if diskFree == nil {
 			diskFree = DiskSpace
 		}
-		pruned, err := d.ensureBackupSpace(dir, opts, diskFree)
+		pruned, err := d.ensureBackupSpace(ctx, dir, opts, diskFree)
 		res.Pruned = append(res.Pruned, pruned...)
 		if err != nil {
 			return res, err
@@ -231,7 +237,7 @@ func (d *DB) diskFootprint() int64 {
 	return total
 }
 
-func (d *DB) ensureBackupSpace(dir string, opts ManagedBackupOptions, diskFree func(string) (int64, int64, error)) ([]string, error) {
+func (d *DB) ensureBackupSpace(ctx context.Context, dir string, opts ManagedBackupOptions, diskFree func(string) (int64, int64, error)) ([]string, error) {
 	dbBytes := d.diskFootprint()
 	headroom := opts.HeadroomBytes
 	if headroom <= 0 {
@@ -248,13 +254,22 @@ func (d *DB) ensureBackupSpace(dir string, opts ManagedBackupOptions, diskFree f
 		if err != nil {
 			return nil, fmt.Errorf("list old backups in %s: %w", dir, err)
 		}
+		// Deleted copies can't be put back if the backup then fails (a
+		// cancelled context, an I/O error), so the newest one stays until the
+		// new copy is in place and only the older ones can make room.
+		if len(files) > 0 {
+			files = files[:len(files)-1]
+		}
 		var reclaimable int64
 		for _, f := range files {
 			reclaimable += f.size
 		}
 		// A refused backup must leave the old copies alone, so delete only if
 		// that can make enough room: oldest first, and no more than it takes.
-		if free+reclaimable >= need {
+		if free+reclaimable >= need && len(files) > 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			for _, f := range files {
 				if err := os.Remove(filepath.Join(dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					continue
@@ -384,8 +399,8 @@ func pruneBackupsExcluding(dir, prefix string, keep int, excludeBase string) ([]
 	return removed, errors.Join(errs...)
 }
 
-// RemoveStaleBackupTemps removes the temporary files that killed daily and
-// pre-deploy backups left in dir (a backup that fails removes its own),
+// RemoveStaleBackupTemps removes the temporary files that killed backups
+// (daily, pre-deploy, or any other copy written to dir) left in dir (a backup that fails removes its own),
 // returning their names. Files written recently may belong to a running backup
 // and stay.
 func RemoveStaleBackupTemps(dir string, now time.Time) ([]string, error) {

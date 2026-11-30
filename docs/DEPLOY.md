@@ -303,8 +303,9 @@ tree stays in `~/waypoint.failed`); 3 failed and the previous one could not
 be restored: Waypoint may be down, look at `docker compose -p waypoint logs`.
 Before copying, `remote-deploy.sh` checks free space in `/data/backups` against
 the database size plus headroom. When space is short it deletes the oldest
-`pre-deploy-*.db` copies, only as many as it takes (all of them if need be), and
-none if even that wouldn't make room. It writes the copy via a temporary file
+`pre-deploy-*.db` copies, only as many as it takes, and none if even that
+wouldn't make room. The newest copy is never deleted to make room, so a copy that
+then fails still leaves it. It writes the copy via a temporary file
 (removing partial files on failure) and keeps the newest
 `WAYPOINT_DEPLOY_BACKUP_KEEP` (default `3`; the server's hourly backup job
 prunes to the same number). If the backup fails, free space is short, or Docker
@@ -549,8 +550,9 @@ Daily backups land in `WAYPOINT_BACKUP_DIR` as `waypoint-YYYY-MM-DD.db`
 14). Pre-deploy copies land in the same directory as `pre-deploy-VERSION.db`
 and are pruned to the newest `WAYPOINT_DEPLOY_BACKUP_KEEP` (3). All copies are
 written via a temporary file and moved into place with mode `0600` (failed
-copies are removed, and the hourly job removes a killed backup's temporary file
-once it has gone 6 hours unwritten). They contain
+copies are removed, and a killed backup's temporary file is removed once it has
+gone 6 hours unwritten: by the hourly job in this directory, and by the next
+`waypoint backup` in its own). They contain
 password hashes and integration tokens, so keep the directory private and copy
 it off the machine (restic, rclone, …).
 

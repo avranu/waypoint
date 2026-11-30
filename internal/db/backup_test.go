@@ -336,10 +336,18 @@ func TestRemoveStaleBackupTemps(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeFakeBackup(t, dir, filepath.Base(running), 8, now.Add(-time.Minute))
-	// Old files that aren't a daily or pre-deploy copy's temporary file.
-	writeFakeBackup(t, dir, ".manual.db.tmp-0123456789abcdef", 8, old)
-	writeFakeBackup(t, dir, "pre-deploy-v0.9.0.db", 8, old)
-	kept := []string{".manual.db.tmp-0123456789abcdef", filepath.Base(running), "pre-deploy-v0.9.0.db"}
+	// A copy the operator named, written to the backup directory.
+	for _, name := range []string{".copy.sqlite.tmp-0123456789abcdef", ".copy.sqlite.tmp-0123456789abcdef-wal"} {
+		writeFakeBackup(t, dir, name, 8, old)
+		stale = append(stale, name)
+	}
+	slices.Sort(stale)
+	// Old files that aren't a backup's temporary file.
+	notTemps := []string{"pre-deploy-v0.9.0.db", "notes.tmp-0123456789abcdef", ".manual.db.tmp-xyz"}
+	for _, name := range notTemps {
+		writeFakeBackup(t, dir, name, 8, old)
+	}
+	kept := append([]string{filepath.Base(running)}, notTemps...)
 	slices.Sort(kept)
 
 	removed, err := RemoveStaleBackupTemps(dir, now)
@@ -417,5 +425,98 @@ func TestBackupDirStats(t *testing.T) {
 	}
 	if st != want {
 		t.Errorf("stats = %+v, want %+v", st, want)
+	}
+}
+
+// Copies deleted to make room can't come back if the backup then fails, so
+// the newest stays until the new copy is in place.
+func TestManagedBackupSpaceKeepsNewestWhenBackupFails(t *testing.T) {
+	d := openTestDB(t)
+	headroom := int64(10 << 10)
+	need := d.diskFootprint() + headroom
+	base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	free := func(totalCap int64) func(string) (int64, int64, error) {
+		return func(dir string) (int64, int64, error) {
+			st, err := BackupDirStats(dir)
+			if err != nil {
+				return 0, 0, err
+			}
+			return totalCap - st.PreDeploy.Bytes, totalCap, nil
+		}
+	}
+
+	t.Run("refuses when only the newest would make room", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.0.db", 16, base)
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.1.db", int(need), base.Add(time.Hour))
+		_, err := d.ManagedBackup(context.Background(), ManagedBackupOptions{
+			Path: filepath.Join(dir, "pre-deploy-v2.0.2.db"), PrunePrefix: PreDeployBackupPrefix, Keep: 3,
+			CheckSpace: true, HeadroomBytes: headroom, DiskFree: free(need + 16 + 1024),
+		})
+		if err == nil || !strings.Contains(err.Error(), "not enough free space") {
+			t.Fatalf("err = %v, want not enough free space", err)
+		}
+		if got, want := listNames(t, dir), []string{"pre-deploy-v2.0.0.db", "pre-deploy-v2.0.1.db"}; !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("cancelled backup leaves the newest", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.0.db", int(need), base)
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.1.db", int(need), base.Add(time.Hour))
+		calls := 0
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		diskFree := free(2*need + 1024)
+		_, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path: filepath.Join(dir, "pre-deploy-v2.0.2.db"), PrunePrefix: PreDeployBackupPrefix, Keep: 3,
+			CheckSpace: true, HeadroomBytes: headroom,
+			DiskFree: func(dir string) (int64, int64, error) {
+				// Cancel once room has been made, so the copy itself fails.
+				if calls++; calls > 1 {
+					cancel()
+				}
+				return diskFree(dir)
+			},
+		})
+		if err == nil {
+			t.Fatal("expected the cancelled backup to fail")
+		}
+		if got, want := listNames(t, dir), []string{"pre-deploy-v2.0.1.db"}; !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("cancelled before making room deletes nothing", func(t *testing.T) {
+		dir := t.TempDir()
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.0.db", int(need), base)
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.1.db", int(need), base.Add(time.Hour))
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		if _, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path: filepath.Join(dir, "pre-deploy-v2.0.2.db"), PrunePrefix: PreDeployBackupPrefix, Keep: 3,
+			CheckSpace: true, HeadroomBytes: headroom, DiskFree: free(2*need + 1024),
+		}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("err = %v, want context.Canceled", err)
+		}
+		if got, want := listNames(t, dir), []string{"pre-deploy-v2.0.0.db", "pre-deploy-v2.0.1.db"}; !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v", got, want)
+		}
+	})
+}
+
+func TestManagedBackupSweepsStaleTempsBesideIt(t *testing.T) {
+	d := openTestDB(t)
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	writeFakeBackup(t, dir, ".copy.sqlite.tmp-0123456789abcdef", 8, now.Add(-staleBackupTempAge-time.Minute))
+	if _, err := d.ManagedBackup(context.Background(), ManagedBackupOptions{
+		Path: filepath.Join(dir, "copy2.sqlite"), Now: func() time.Time { return now },
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if got := listNames(t, dir); !slices.Equal(got, []string{"copy2.sqlite"}) {
+		t.Errorf("files = %v, want [copy2.sqlite]", got)
 	}
 }
