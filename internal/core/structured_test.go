@@ -12,10 +12,14 @@ import (
 
 type stageCommitterForge struct {
 	ForgeClient
-	defaultBranch string
+	defaultBranch    string
+	defaultBranchErr error
 }
 
 func (f stageCommitterForge) DefaultBranch(context.Context, *Forge, string) (string, error) {
+	if f.defaultBranchErr != nil {
+		return "", f.defaultBranchErr
+	}
 	if f.defaultBranch != "" {
 		return f.defaultBranch, nil
 	}
@@ -350,7 +354,10 @@ func TestStructuredRepoOverrideAndAbort(t *testing.T) {
 // - autopilotHeld includes active structured stage worktrees so runner sweeps keep them.
 func TestStructuredAutopilotOffAndSweepProtection(t *testing.T) {
 	a := newAPEnv(t)
+	registerAuditRunner(a)
 	e := a.env
+	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
+	attachTestRepo(t, e, a.p, "jess/hold")
 	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Stage hold check", Agent: "claude"})
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, iss.Key, "", "feat/hold", "/tmp/.claude/worktrees/wp-hold"); err != nil {
 		t.Fatalf("start workflow: %v", err)
@@ -986,6 +993,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	otherActor := e.user("bob", false)
 	// Create a private project owned by admin (bob is NOT a member) with an active stage worktree.
 	privProj := e.project(e.admin, "Secret", "")
+	attachTestRepo(t, e, privProj, "jess/secret")
 	privIss := e.issue(e.admin, IssueInput{Project: privProj.Key, Title: "Private secret", Agent: "claude"})
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, privProj.Key, privIss.Key, "", "feat/secret", "/tmp/.claude/worktrees/secret-wt"); err != nil {
 		t.Fatalf("start private workflow: %v", err)
@@ -1465,8 +1473,8 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 		t.Fatalf("2525.7: carryOverClear must migrate structured_stage_runs.session_id to %d, got %d", clearDestID, afterClearSess)
 	}
 
-	// 2525.2: Even in explicit StrategyStructured mode, if actor lacks issues.edit OR has no online audit runner,
-	// ensureTaskStrategy falls back to oneshot instead of trapping the agent.
+	// 2525.2 & 2542.1: Even in explicit StrategyStructured mode AND explicit StartStructuredWorkflow,
+	// if actor lacks issues.edit/audits.run OR has no online audit runner, reviewed stages are refused.
 	noEditTok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "noedit", Agent: "claude", Permissions: []Permission{PermIssuesRead, PermAuditsRun}})
 	if err != nil {
 		t.Fatalf("create noedit token: %v", err)
@@ -1483,5 +1491,22 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 	noRunnerActor, _ := e.s.TokenActor(e.ctx, noRunnerTok)
 	if ok, _ := e.s.canRunStageReview(e.ctx, noRunnerActor, a.p.ID, "jess/app", stages.DefaultConfig().Stages); ok {
 		t.Fatalf("2525.2: actor with 0 runners must fail canRunStageReview even if gateway configured")
+	}
+	issNoRunner := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Explicit start without runner", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, noRunnerActor, a.p.Key, issNoRunner.Key, "jess/app", "feat/nr", "/tmp/wt-nr"); err == nil {
+		t.Fatalf("2542.1: StartStructuredWorkflow with reviewed stages and 0 runners must be refused")
+	}
+
+	// 2542.3: Diff-stage review FAILS CLOSED when forge DefaultBranch lookup fails!
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: diffCfg}); err != nil {
+		t.Fatalf("re-save diffCfg: %v", err)
+	}
+	issForgeErr := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Forge default lookup failure", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issForgeErr.Key, "jess/app", "feat/ok", "/tmp/wt-fe"); err != nil {
+		t.Fatalf("start issForgeErr: %v", err)
+	}
+	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges, defaultBranchErr: errors.New("forge unreachable")}
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issForgeErr.Key, StageFinishInput{Branch: "develop", Summary: "attempt while forge down"}); err == nil {
+		t.Fatalf("2542.3: diff stage must fail closed when forge default-branch lookup errors")
 	}
 }

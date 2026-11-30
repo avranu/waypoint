@@ -105,19 +105,41 @@ func stageProjectKey(issueKey string) (string, string, error) {
 	return proj, k, nil
 }
 
+// originDefaultBranch resolves origin's default branch name, first from the
+// local refs/remotes/origin/HEAD symbolic ref and falling back to querying
+// `git ls-remote --symref origin HEAD` when origin/HEAD is unset locally (2525.11, 2542.2).
+func originDefaultBranch(dir string) (string, bool) {
+	if dir == "" {
+		return "", false
+	}
+	if out, err := exec.Command("git", "-C", dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").Output(); err == nil { // #nosec G204 -- fixed git subcommand
+		if def := strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/"); def != "" {
+			return def, true
+		}
+	}
+	if err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Run(); err != nil { // #nosec G204 -- fixed git subcommand
+		return "", false
+	}
+	if out, err := exec.Command("git", "-C", dir, "ls-remote", "--symref", "origin", "HEAD").Output(); err == nil { // #nosec G204 -- fixed git subcommand
+		for _, line := range strings.Split(string(out), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 3 && fields[0] == "ref:" && fields[2] == "HEAD" {
+				if def, ok := strings.CutPrefix(fields[1], "refs/heads/"); ok && def != "" {
+					return def, true
+				}
+			}
+		}
+	}
+	return "", false
+}
+
 func isDefaultStageBranch(dir, br string) bool {
 	b := strings.ToLower(strings.TrimSpace(br))
 	if b == "" || b == "main" || b == "master" || b == "trunk" {
 		return true
 	}
-	if dir != "" {
-		// Also honor the repository's configured origin default branch (e.g. develop) (2525.11).
-		if out, err := exec.Command("git", "-C", dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").Output(); err == nil { // #nosec G204 -- fixed git subcommand
-			def := strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
-			if def != "" && strings.EqualFold(def, b) {
-				return true
-			}
-		}
+	if def, ok := originDefaultBranch(dir); ok && strings.EqualFold(def, b) {
+		return true
 	}
 	return false
 }
@@ -145,8 +167,14 @@ func defaultStageGitPush(dir, branch string) error {
 	if dir == "" || isDefaultStageBranch(dir, branch) {
 		return nil
 	}
-	// Only push when origin remote exists and local branch has commits not on origin/<branch>.
+	// Only push when origin remote exists and we can positively verify its
+	// default branch does not match branch (fail closed if origin HEAD is
+	// unknown so custom default branches are never pushed unreviewed, 2542.2).
 	if err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Run(); err != nil { // #nosec G204 -- fixed git subcommand
+		return nil
+	}
+	def, ok := originDefaultBranch(dir)
+	if !ok || strings.EqualFold(def, strings.TrimSpace(branch)) {
 		return nil
 	}
 	needPush := false

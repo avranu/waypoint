@@ -411,10 +411,16 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 		}
 	}
 	normRepo := s.resolveIssueRepo(ctx, p.ID, iss.ID, repo)
-	// Never lock the repository's default branch at workflow start so a later
-	// diff-based stage can bind its feature branch cleanly (2507.1, 2525.11).
+	// Never lock the repository's default branch (or an unverified branch when
+	// default-branch lookup fails) at workflow start so a later diff-based stage
+	// can bind its feature branch cleanly (2507.1, 2525.11, 2542.3).
 	initBranch := strings.TrimSpace(branch)
-	if s.isRepoDefaultBranch(ctx, p, normRepo, initBranch) {
+	if isDefaultBranchName(initBranch) {
+		initBranch = ""
+	} else if def, derr := s.stageRepoDefaultBranch(ctx, p, normRepo); derr != nil {
+		s.log.WarnContext(ctx, "structured stage: default branch lookup at start failed; leaving initial branch unset", "project", p.Key, "repo", normRepo, "err", derr)
+		initBranch = ""
+	} else if strings.EqualFold(initBranch, def) {
 		initBranch = ""
 	}
 	resolved, err := s.stages.ResolveConfig(ctx, p.ID, normRepo)
@@ -429,6 +435,14 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 	}
 	if len(stages.EnabledStages(specs)) == 0 {
 		return nil, kernel.Invalid("cannot start structured workflow: all stages are disabled")
+	}
+	// Refuse starting reviewed structured stages if the caller cannot run stage
+	// reviews (no repo, no online audit runner, or missing audits.run) so the
+	// issue is never trapped behind checkStructuredShipGate (2525.2, 2542.1).
+	if anyStageReviewed(specs) {
+		if ok, why := s.canRunStageReview(ctx, actor, p.ID, normRepo, specs); !ok {
+			return nil, kernel.Invalid("cannot start reviewed structured workflow: %s", why)
+		}
 	}
 
 	cfg := resolved.Config
@@ -503,7 +517,13 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	// (2465.13, 2507.1, 2520.1, 2525.11).
 	if br := strings.TrimSpace(in.Branch); br != "" {
 		if !cur.NonDiffReview && !in.NoCodeChange {
-			branchLocked := cur.Branch != "" && !s.isRepoDefaultBranch(ctx, p, cur.Repo, cur.Branch) && (cur.ReviewRound > 0 || hasCompletedDiffStage(runs, activeIdx))
+			isDef := isDefaultBranchName(cur.Branch)
+			if !isDef {
+				if def, derr := s.stageRepoDefaultBranch(ctx, p, cur.Repo); derr == nil && strings.EqualFold(cur.Branch, def) {
+					isDef = true
+				}
+			}
+			branchLocked := cur.Branch != "" && !isDef && (cur.ReviewRound > 0 || hasCompletedDiffStage(runs, activeIdx))
 			if branchLocked && cur.Branch != br {
 				return nil, kernel.Invalid("stage branch is locked to %q; cannot switch to %q", cur.Branch, br)
 			}
@@ -587,10 +607,20 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 
 	if reviewEnabled {
 		// Diff-based stages must be on a non-default feature branch so the audit
-		// reads the branch diff rather than auditing the whole default repo (2465.5, 2525.11).
+		// reads the branch diff rather than auditing the whole default repo (2465.5, 2525.11, 2542.3).
+		// Fails closed when the forge default branch cannot be determined.
 		// When --no-code-change is set, the reviewer verifies the no-code rationale against the repo instead (2525.3).
-		if !cur.NonDiffReview && !in.NoCodeChange && s.isRepoDefaultBranch(ctx, p, cur.Repo, cur.Branch) {
-			return nil, kernel.Invalid("stage %q requires commits pushed to a feature branch (got %q)", cur.StageName, cur.Branch)
+		if !cur.NonDiffReview && !in.NoCodeChange {
+			if isDefaultBranchName(cur.Branch) {
+				return nil, kernel.Invalid("stage %q requires commits pushed to a feature branch (got %q)", cur.StageName, cur.Branch)
+			}
+			def, derr := s.stageRepoDefaultBranch(ctx, p, cur.Repo)
+			if derr != nil {
+				return nil, kernel.Invalid("stage %q cannot verify %s's default branch before diff review: %v", cur.StageName, cur.Repo, derr)
+			}
+			if strings.EqualFold(strings.TrimSpace(cur.Branch), def) {
+				return nil, kernel.Invalid("stage %q requires commits pushed to a feature branch (got default branch %q)", cur.StageName, cur.Branch)
+			}
 		}
 		// Non-diff plan stages MUST resolve concrete plan text (via --plan, --artifact,
 		// or a linked plan page on the issue) so plan review never passes on empty air (2507.2).
@@ -985,8 +1015,12 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			nxt := runs[j]
 			nxt.State = stages.StateWorking
 			nxt.Repo = kernel.FirstNonEmpty(nxt.Repo, cur.Repo)
-			if !cur.NonDiffReview && !s.isRepoDefaultBranch(ctx, p, nxt.Repo, cur.Branch) {
-				nxt.Branch = cur.Branch
+			if !cur.NonDiffReview && !isDefaultBranchName(cur.Branch) {
+				if def, derr := s.stageRepoDefaultBranch(ctx, p, nxt.Repo); derr == nil && !strings.EqualFold(strings.TrimSpace(cur.Branch), def) {
+					nxt.Branch = cur.Branch
+				} else if derr != nil {
+					s.log.WarnContext(ctx, "structured stage: default branch lookup during advance failed; not carrying branch forward", "repo", nxt.Repo, "err", derr)
+				}
 			}
 			nxt.Worktree = kernel.FirstNonEmpty(nxt.Worktree, cur.Worktree)
 			nxt.ArtifactRef = kernel.FirstNonEmpty(nxt.ArtifactRef, cur.ArtifactRef)
@@ -1576,41 +1610,32 @@ func isDefaultBranchName(branch string) bool {
 }
 
 // stageRepoDefaultBranch returns the repository's configured default branch from
-// the forge when available, or "" if no forge/committer is configured (2525.11).
-func (s *Service) stageRepoDefaultBranch(ctx context.Context, p *Project, repo string) string {
+// the forge, failing closed with an error if the forge/committer lookup cannot
+// confirm it (2525.11, 2542.3).
+func (s *Service) stageRepoDefaultBranch(ctx context.Context, p *Project, repo string) (string, error) {
 	if p == nil || s.Forges == nil {
-		return ""
+		return "", kernel.Invalid("no forge configured to verify default branch")
 	}
 	fc, ok := s.Forges.(ForgeCommitter)
 	if !ok {
-		return ""
+		return "", kernel.Invalid("forge client does not support default branch lookup")
 	}
 	sr, err := s.auditRepo(ctx, p, AuditInput{Repo: repo}, "branch", nil)
 	if err != nil {
-		s.log.WarnContext(ctx, "structured stage: resolve repo for default branch check", "project", p.Key, "repo", repo, "err", err)
-		return ""
+		return "", err
 	}
 	if sr == nil || sr.Forge == nil {
-		return ""
+		return "", kernel.Invalid("no forge attached for %s", p.Key)
 	}
 	def, err := fc.DefaultBranch(ctx, botForge(sr.Forge), sr.Repo)
 	if err != nil {
-		s.log.WarnContext(ctx, "structured stage: query forge default branch", "repo", sr.Repo, "err", err)
-		return ""
+		return "", err
 	}
-	return strings.TrimSpace(def)
-}
-
-// isRepoDefaultBranch checks both well-known default names and the repository's
-// actual default branch from the forge (e.g. develop) (2525.11).
-func (s *Service) isRepoDefaultBranch(ctx context.Context, p *Project, repo, branch string) bool {
-	if isDefaultBranchName(branch) {
-		return true
+	def = strings.TrimSpace(def)
+	if def == "" {
+		return "", kernel.Invalid("forge returned an empty default branch for %s", sr.Repo)
 	}
-	if def := s.stageRepoDefaultBranch(ctx, p, repo); def != "" {
-		return strings.EqualFold(strings.TrimSpace(branch), def)
-	}
-	return false
+	return def, nil
 }
 
 func hasCompletedDiffStage(runs []StructuredStageRun, beforeIdx int) bool {

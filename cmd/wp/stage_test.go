@@ -348,4 +348,61 @@ func TestStageWorktreeToplevelAndOriginDefaultBranch(t *testing.T) {
 	if isDefaultStageBranch(repo, "feat/my-branch") {
 		t.Fatalf("expected feat/my-branch not to be treated as default branch")
 	}
+
+	// 2542.2: Even when local refs/remotes/origin/HEAD is completely unset (git init + remote add),
+	// originDefaultBranch queries `git ls-remote --symref origin HEAD`, recognizes `develop`, and
+	// defaultStageGitPush refuses to push unreviewed commits to `develop`!
+	bare := t.TempDir()
+	if _, err := tidyGit(ctx, bare, "init", "--bare", "-b", "develop"); err != nil {
+		t.Fatalf("init bare develop: %v", err)
+	}
+	// Seed bare remote with one commit on its default branch `develop`.
+	if _, err := tidyGit(ctx, repo, "push", bare, "develop:develop"); err != nil {
+		t.Fatalf("seed bare develop: %v", err)
+	}
+	beforeHead, err := tidyGit(ctx, bare, "rev-parse", "refs/heads/develop")
+	if err != nil {
+		t.Fatalf("rev-parse bare develop: %v", err)
+	}
+	noSymref := t.TempDir()
+	runNoSym := func(args ...string) {
+		t.Helper()
+		if _, err := tidyGit(ctx, noSymref, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	runNoSym("init", "-b", "develop")
+	runNoSym("config", "user.name", "Test")
+	runNoSym("config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(noSymref, "b.txt"), []byte("unreviewed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runNoSym("add", ".")
+	runNoSym("commit", "-m", "local commit on develop")
+	runNoSym("remote", "add", "origin", bare)
+	if !isDefaultStageBranch(noSymref, "develop") {
+		t.Fatalf("2542.2: expected isDefaultStageBranch to detect remote default branch 'develop' via ls-remote when local origin/HEAD is unset")
+	}
+	if err := defaultStageGitPush(noSymref, "develop"); err != nil {
+		t.Fatalf("defaultStageGitPush(develop): %v", err)
+	}
+	// Verify bare remote's develop head was NOT moved (not pushed!).
+	afterHead, err := tidyGit(ctx, bare, "rev-parse", "refs/heads/develop")
+	if err != nil || strings.TrimSpace(afterHead) != strings.TrimSpace(beforeHead) {
+		t.Fatalf("2542.2: defaultStageGitPush must NEVER push custom default branch 'develop' (before=%q after=%q err=%v)", beforeHead, afterHead, err)
+	}
+
+	// Also verify fail-closed when origin HEAD is completely unknown (empty bare repo):
+	// defaultStageGitPush must NOT push an unverified branch.
+	emptyBare := t.TempDir()
+	if _, err := tidyGit(ctx, emptyBare, "init", "--bare", "-b", "develop"); err != nil {
+		t.Fatalf("init empty bare: %v", err)
+	}
+	runNoSym("remote", "set-url", "origin", emptyBare)
+	if err := defaultStageGitPush(noSymref, "develop"); err != nil {
+		t.Fatalf("defaultStageGitPush(unknown origin HEAD): %v", err)
+	}
+	if out, err := tidyGit(ctx, emptyBare, "branch", "--list"); err != nil || strings.TrimSpace(out) != "" {
+		t.Fatalf("2542.2: defaultStageGitPush must fail closed when origin HEAD cannot be determined, branches=%q err=%v", out, err)
+	}
 }
