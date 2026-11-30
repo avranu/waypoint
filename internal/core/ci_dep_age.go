@@ -162,10 +162,6 @@ const (
 	depAgeRerunPrefix   = "re-running after dependency age gate ("
 )
 
-func isDepAgeWait(wait string) bool {
-	return strings.HasPrefix(wait, depAgeWaitPrefix) || strings.HasPrefix(wait, depAgeRerunPrefix)
-}
-
 type depAgeRerun struct {
 	SHA string `json:"sha"`
 	At  int64  `json:"at"`

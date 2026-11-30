@@ -40,9 +40,9 @@ var nonDefectClaimRE = lazyre.New(`(?i)(?:` +
 	`\(\s*not a finding\.?\s*\)\s*$` +
 	`|(?:^|[.;!?]\s+)not a finding\.?\s*$` +
 	`|(?:^|[.!?]\s+)no defect(?:s)?\s+(?:here|shown|found)\.?\s*$` +
-	`|^[^;]*\bthis line is fine,\s*so no defect(?:s)?(?:\s+here)?\.?\s*$` +
-	`|^[^;]*\b(?:consistent with|matches)\b[^.;]*\brather than a (?:real\s+)?(?:defect|bug|issue)(?:\s+in itself)?\.?\s*$` +
-	`|^[^;]*\bthis is not a (?:real\s+)?(?:defect|bug) in itself\.?\s*$` +
+	`|^[^.;!?]*\bthis line is fine,\s*so no defect(?:s)?(?:\s+here)?\.?\s*$` +
+	`|^[^.;!?]*\b(?:consistent with|matches)\b[^.;!?]*\brather than a (?:real\s+)?(?:defect|bug|issue)(?:\s+in itself)?\.?\s*$` +
+	`|^[^.;!?]*\bthis is not a (?:real\s+)?(?:defect|bug) in itself\.?\s*$` +
 	`|(?:^|[.!?]\s+)no (?:defect|issue|action) (?:here|needed)\.?\s*$` +
 	`)`)
 

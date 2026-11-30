@@ -142,8 +142,8 @@ func TestBabysitHasItDistinguishesDepAgeRestFromPersonHandoff(t *testing.T) {
 	if strings.Contains(msg, "handed it to a person") {
 		t.Fatalf("dep-age rest must not say 'handed it to a person': %q", msg)
 	}
-	if !strings.Contains(msg, "dependency age gate") {
-		t.Fatalf("expected dep-age wait message from babysitHasIt, got: %q", msg)
+	if !strings.Contains(msg, "dependency age gate") || !strings.Contains(msg, "pin an older dependency version") {
+		t.Fatalf("expected dep-age wait message with pin hint from babysitHasIt, got: %q", msg)
 	}
 }
 
@@ -303,6 +303,7 @@ func TestIsNonDefectClaimFiltersSelfNegatingRemarksOnly(t *testing.T) {
 		"When the parser hits an invalid header it skips validation and reports no defects found.",
 		"This treats a corrupt checksum as a warning rather than a bug.",
 		"The missing lock causes a race on line 42; the missing log is not a bug in itself.",
+		"This leaks the file descriptor on error. This is not a bug in itself.",
 	}
 	for _, c := range keep {
 		if isNonDefectClaim(c) {
