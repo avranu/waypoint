@@ -660,3 +660,33 @@ func TestCodexArgvForms(t *testing.T) {
 		}
 	}
 }
+
+// Uninstalling drops the groups that held only Waypoint's hooks; a group the
+// user left empty, on the same event, stays.
+func TestUninstallKeepsUsersEmptyGroup(t *testing.T) {
+	for _, c := range []struct{ name, event, doc string }{
+		{"gemini-cli", "BeforeTool", `{"hooks":{"BeforeTool":[{"matcher":"mine","hooks":[]}]}}`},
+		{"codex", "PreToolUse", `{"hooks":{"PreToolUse":[{"matcher":"mine","hooks":[]}]}}`},
+	} {
+		path := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(path, []byte(c.doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := ByName(c.name)
+		if _, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+			t.Fatalf("%s uninstall = %+v (%v)", c.name, res, err)
+		}
+		doc, raw := readJSON(t, path)
+		hooks, _ := doc["hooks"].(map[string]any)
+		groups, _ := hooks[c.event].([]any)
+		if len(groups) != 1 || strings.Contains(string(raw), "/usr/local/bin/wp") {
+			t.Fatalf("%s after uninstall: %s", c.name, raw)
+		}
+		if g, _ := groups[0].(map[string]any); g["matcher"] != "mine" {
+			t.Fatalf("%s: the user's group was changed: %s", c.name, raw)
+		}
+	}
+}

@@ -423,7 +423,7 @@ func removeGroupedHook(hooks map[string]any, event, marker string) bool {
 			keep = append(keep, g)
 			continue
 		}
-		var rest []any
+		rest := []any{}
 		for _, h := range list {
 			if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
 				changed = true
@@ -431,7 +431,11 @@ func removeGroupedHook(hooks map[string]any, event, marker string) bool {
 			}
 			rest = append(rest, h)
 		}
-		if len(rest) > 0 {
+		// A group is dropped only when it held nothing but Waypoint's
+		// hooks; one the user left empty stays as it was.
+		if len(rest) == len(list) {
+			keep = append(keep, g)
+		} else if len(rest) > 0 {
 			gm["hooks"] = rest
 			keep = append(keep, gm)
 		}
