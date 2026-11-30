@@ -56,6 +56,20 @@ func TestParseShellArithmetic(t *testing.T) {
 	if len(cmds) != 2 || !cmds[0].AndIn || !cmds[1].PipeIn {
 		t.Errorf("&& and | after (( )) are lost: %+v", cmds)
 	}
+	// The command after is && joined to the one before only when every step
+	// between them is.
+	for line, joined := range map[string]bool{
+		"a && ((n++)); b":          false,
+		"a; ((n)) && b":            false,
+		"a && ((n++)) && b":        true,
+		"a; ((n)); c && b":         true,
+		"a && ((n)) && ((m)) && b": true,
+	} {
+		cmds := ParseShell(line)
+		if last := cmds[len(cmds)-1]; last.AndIn != joined {
+			t.Errorf("%q: b joined by && is %v, want %v", line, last.AndIn, joined)
+		}
+	}
 }
 
 func TestShellEditArithmeticWritesNothing(t *testing.T) {

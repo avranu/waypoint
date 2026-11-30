@@ -120,15 +120,18 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	var grp *ShellGroup
 	var outer []*ShellGroup
 	math := false // a (( )) command was read, which cur holds no word of
+	cut := false  // a (( )) not joined by && stands between cur and the command before
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
 		if len(cur.Words) > 0 || len(cur.Redirs) > 0 || len(cur.Subs) > 0 || len(cur.Ins) > 0 {
-			cur.PipeIn, cur.AndIn, cur.Group = pipe, and, grp
+			cur.PipeIn, cur.AndIn, cur.Group = pipe, and && !cut, grp
 			out = append(out, cur)
-			pipe, and, added = nextPipe, false, true
+			pipe, and, cut, added = nextPipe, false, false, true
 		} else if math {
-			pipe, added = nextPipe, true // && and | follow it as any command
+			// && and | follow it as any command; the && before it ends here.
+			cut = cut || !and && len(out) > 0
+			pipe, and, added = nextPipe, false, true
 		} else if !nextPipe {
 			pipe = false
 		}
