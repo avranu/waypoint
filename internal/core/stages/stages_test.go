@@ -299,13 +299,13 @@ func TestValidateConfigRefusals(t *testing.T) {
 }
 
 func TestWorkflowConversionQueryMatchAndPrompts(t *testing.T) {
-	// Plain workflow has no structured options.
+	// Plain workflow (even with DoneCondition set) has no structured options (2525.9).
 	plain := []WorkflowStepSpec{
-		{Name: "Plan", Instructions: "Write a plan"},
+		{Name: "Plan", Instructions: "Write a plan", DoneCondition: "Plan reviewed"},
 		{Name: "Implement", Instructions: "Write code"},
 	}
 	if WorkflowHasStructuredOptions(plain) {
-		t.Fatalf("plain workflow should not be treated as structured")
+		t.Fatalf("2525.9: plain workflow with only DoneCondition must not be treated as structured")
 	}
 
 	// Structured workflow detects NonDiffReview, AllowRedTests, FromWorkflow, and StageAgent (2465.10, 2465.12, 2465.25).
@@ -505,10 +505,41 @@ func TestStoreDirectMethodsOptimisticGuardsAndCleanup(t *testing.T) {
 		t.Fatalf("2465.4: AbortStages must abort failed/skipped rows too, got n=%d err=%v", abortedCount, err)
 	}
 
-	// ActiveWorktrees excludes closed (done) issues (2465.16).
-	if _, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "acme/app", DefaultConfig().Stages, "feat/y", "/tmp/wt-y", nil); err != nil {
-		t.Fatalf("re-init stages: %v", err)
+	// Re-init a fresh batch with sessID bound to stage 1 to test UnbindSession (2525.1) and AdvanceStage (2525.13).
+	dec2ID, err := st.RecordDecision(ctx, actor, StrategyDecision{
+		ProjectID: projID, IssueID: issueID, IssueKey: "WP-1", Strategy: StrategyStructured, RiskScore: 5.0,
+	})
+	if err != nil {
+		t.Fatalf("record decision 2: %v", err)
 	}
+	runs2, _, err := st.InitStages(ctx, actor, projID, issueID, &dec2ID, "acme/app", DefaultConfig().Stages, "feat/y", "/tmp/wt-y", &sessID, 1)
+	if err != nil || len(runs2) != 5 {
+		t.Fatalf("re-init stages: len=%d err=%v", len(runs2), err)
+	}
+	if err := st.UnbindSession(ctx, actor, issueID, sessID); err != nil {
+		t.Fatalf("UnbindSession: %v", err)
+	}
+	if freshAfterUnbind, err := st.PendingFreshStageForSession(ctx, sessID); err != nil || freshAfterUnbind != nil {
+		t.Fatalf("2525.1: PendingFreshStageForSession after UnbindSession must be nil, got %+v err=%v", freshAfterUnbind, err)
+	}
+
+	// AdvanceStage atomically marks doneStage done and activates nextStage in one transaction (2525.13).
+	advDone := runs2[1]
+	advDone.State = StateDone
+	advNext := runs2[2]
+	advNext.State = StateWorking
+	if ok, err := st.AdvanceStage(ctx, actor, advDone, &advNext, StatePending); err != nil || ok {
+		t.Fatalf("2525.13: expected AdvanceStage with wrong expectedDoneState to return false, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := st.AdvanceStage(ctx, actor, advDone, &advNext, StateWorking); err != nil || !ok {
+		t.Fatalf("2525.13: expected atomic AdvanceStage to succeed, got ok=%v err=%v", ok, err)
+	}
+	afterAdv, err := st.ListStages(ctx, issueID)
+	if err != nil || afterAdv[1].State != StateDone || afterAdv[2].State != StateWorking {
+		t.Fatalf("2525.13: expected stage 1 done and stage 2 working after AdvanceStage, got %+v err=%v", afterAdv, err)
+	}
+
+	// ActiveWorktrees excludes closed (done) issues (2465.16).
 	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
 		var doneID int64
 		if err := tx.QueryRowContext(ctx, `INSERT INTO statuses(project_id, name, category, position) VALUES (?, 'Done', 'done', 1) RETURNING id`, projID).Scan(&doneID); err != nil {

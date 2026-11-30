@@ -386,6 +386,16 @@ func (in WorkflowInput) apply(w *Workflow) error {
 		case st.MaxReviewRounds < 0 || st.MaxReviewRounds > 10:
 			return invalid("step %q max_review_rounds must be between 0 and 10", st.Name)
 		}
+		if st.FirstReviewModel != "" {
+			if _, err := parseStageModel(st.FirstReviewModel); err != nil {
+				return invalid("step %q first_review_model: %v", st.Name, err)
+			}
+		}
+		if st.FollowupReviewModel != "" {
+			if _, err := parseStageModel(st.FollowupReviewModel); err != nil {
+				return invalid("step %q followup_review_model: %v", st.Name, err)
+			}
+		}
 		seen[strings.ToLower(st.Name)] = true
 	}
 	return nil

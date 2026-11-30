@@ -288,4 +288,64 @@ func TestStageCLISubcommands(t *testing.T) {
 			t.Fatalf("expected API call %q in:\n%s", want, joined)
 		}
 	}
+
+	// 2525.3: --no-code-change sends no_code_change=true and skips git push.
+	pushed = ""
+	if err := cmdStageDone(c, []string{"WP-1", "-m", "Already covered", "--no-code-change", "--branch", "feat/x", "--worktree", t.TempDir()}); err != nil {
+		t.Fatalf("cmdStageDone --no-code-change: %v", err)
+	}
+	if ok, _ := lastBody["no_code_change"].(bool); !ok {
+		t.Fatalf("2525.3: expected no_code_change=true, got %+v", lastBody)
+	}
+	if pushed != "" {
+		t.Fatalf("2525.3: expected --no-code-change to skip git push, pushed %q", pushed)
+	}
+
+	// 2525.6: oversized --plan file (>64KB) is refused instead of silently truncated.
+	bigPlan := filepath.Join(t.TempDir(), "big-plan.md")
+	if err := os.WriteFile(bigPlan, bytes.Repeat([]byte("x"), 64*1024+5), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdStageDone(c, []string{"WP-1", "--plan", bigPlan}); err == nil {
+		t.Fatalf("2525.6: expected oversized --plan file to be refused")
+	}
+}
+
+// TestStageWorktreeToplevelAndOriginDefaultBranch proves 2525.11 and 2525.14:
+//   - stageWorktreeRoot resolves the git top-level directory from a nested subdirectory.
+//   - isDefaultStageBranch recognizes a custom origin/HEAD default branch (e.g. develop).
+func TestStageWorktreeToplevelAndOriginDefaultBranch(t *testing.T) {
+	ctx := context.Background()
+	repo := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		if _, err := tidyGit(ctx, repo, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	runGit("init", "-b", "develop")
+	runGit("config", "user.name", "Test")
+	runGit("config", "user.email", "test@example.com")
+	sub := filepath.Join(repo, "sub", "dir")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "a.txt"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", ".")
+	runGit("commit", "-m", "init")
+	// Point origin/HEAD -> origin/develop.
+	runGit("update-ref", "refs/remotes/origin/develop", "HEAD")
+	runGit("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/develop")
+
+	if got := tidyReal(stageWorktreeRoot(sub)); got != tidyReal(repo) {
+		t.Fatalf("2525.14: expected stageWorktreeRoot(subdir) == %q, got %q", tidyReal(repo), got)
+	}
+	if !isDefaultStageBranch(repo, "develop") {
+		t.Fatalf("2525.11: expected isDefaultStageBranch to recognize origin/HEAD=develop")
+	}
+	if isDefaultStageBranch(repo, "feat/my-branch") {
+		t.Fatalf("expected feat/my-branch not to be treated as default branch")
+	}
 }

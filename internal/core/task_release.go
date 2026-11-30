@@ -103,6 +103,11 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 	}
 	if issueID > 0 {
 		s.recordReleasedOutcome(ctx, issueID)
+		if s.stages != nil && actor != nil && actor.Session > 0 {
+			if err := s.stages.UnbindSession(ctx, SystemActor(), issueID, actor.Session); err != nil {
+				s.log.WarnContext(ctx, "structured stage: unbind session on release", "issue_id", issueID, "session", actor.Session, "err", err)
+			}
+		}
 	}
 	if actor.Session != 0 && s.autopilotSessionNote(ctx, actor.Session, projectID) != "" {
 		res.Message += " Autopilot starts the next task after this session stops."

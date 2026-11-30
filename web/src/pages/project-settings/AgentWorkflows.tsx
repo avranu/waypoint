@@ -430,11 +430,13 @@ function AdaptiveStrategySection({ project, owner }: { project: Project; owner: 
   const cfgQuery = useQuery(structuredConfigQuery(project.key))
   const outcomesQuery = useQuery(structuredOutcomesQuery(project.key))
   const [draft, setDraft] = useState<StructuredStrategyConfig | null>(null)
+  const [baseVersion, setBaseVersion] = useState<number>(0)
   const [dirty, setDirty] = useState(false)
 
   useEffect(() => {
     if (cfgQuery.data && !dirty) {
       setDraft(structuredClone(cfgQuery.data.config))
+      setBaseVersion(cfgQuery.data.source === 'project' ? cfgQuery.data.version : 0)
     }
   }, [cfgQuery.data, dirty])
 
@@ -446,12 +448,8 @@ function AdaptiveStrategySection({ project, owner }: { project: Project; owner: 
   const save = useMutation({
     mutationFn: () => {
       if (!draft || !cfgQuery.data) return Promise.resolve(null)
-      const expected =
-        cfgQuery.data.source === 'project' && cfgQuery.data.version > 0
-          ? cfgQuery.data.version
-          : undefined
       return api.put(`/projects/${enc(project.key)}/structured/config`, {
-        expected_version: expected,
+        expected_version: baseVersion,
         config: draft,
       })
     },

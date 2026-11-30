@@ -532,6 +532,118 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 	return updated, err
 }
 
+func timePtrMS(t *time.Time) any {
+	if t == nil {
+		return nil
+	}
+	return t.UnixMilli()
+}
+
+// AdvanceStage atomically marks doneStage as done (guarded by expectedDoneState)
+// and, if nextStage is non-nil, transitions nextStage from pending to working
+// inside a single transaction so a partial failure can never leave pending
+// stages stranded or open the ship gate (2525.13).
+func (s *Store) AdvanceStage(ctx context.Context, actor *kernel.Actor, doneStage StageRun, nextStage *StageRun, expectedDoneState string) (bool, error) {
+	now := s.k.NowMS()
+	doneRefSlice := doneStage.Reflexion
+	if doneRefSlice == nil {
+		doneRefSlice = []ReflexionEntry{}
+	}
+	doneRef, err := json.Marshal(doneRefSlice)
+	if err != nil {
+		return false, err
+	}
+	var nextRef []byte
+	if nextStage != nil {
+		nextRefSlice := nextStage.Reflexion
+		if nextRefSlice == nil {
+			nextRefSlice = []ReflexionEntry{}
+		}
+		nextRef, err = json.Marshal(nextRefSlice)
+		if err != nil {
+			return false, err
+		}
+	}
+	advanced := false
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curState string
+		if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, doneStage.ID).Scan(&curState); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		if expectedDoneState != "" && curState != expectedDoneState {
+			return nil
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			state = ?, review_enabled = ?, first_review_model = ?, followup_review_model = ?, max_rounds = ?,
+			review_round = ?, audit_id = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
+			last_summary = ?, reflexion_json = ?, session_id = ?, finished_at = ?, updated_at = ?
+			WHERE id = ?`,
+			StateDone, boolInt(doneStage.ReviewEnabled), doneStage.FirstReviewModel, doneStage.FollowupReviewModel, doneStage.MaxRounds,
+			doneStage.ReviewRound, doneStage.AuditID, NormalizeRepo(doneStage.Repo), doneStage.Branch, doneStage.Worktree,
+			doneStage.ArtifactRef, doneStage.LastSummary, string(doneRef), doneStage.SessionID, timePtrMS(doneStage.FinishedAt), now, doneStage.ID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		if nextStage != nil {
+			var nextCur string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, nextStage.ID).Scan(&nextCur); err != nil {
+				return err
+			}
+			if nextCur != StatePending {
+				return kernel.Invalid("next stage %q changed state concurrently", nextStage.StageName)
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+				state = ?, repo = ?, branch = ?, worktree = ?, artifact_ref = ?,
+				reflexion_json = ?, session_id = ?, started_at = ?, updated_at = ?
+				WHERE id = ? AND state = ?`,
+				StateWorking, NormalizeRepo(nextStage.Repo), nextStage.Branch, nextStage.Worktree,
+				nextStage.ArtifactRef, string(nextRef), nextStage.SessionID, timePtrMS(nextStage.StartedAt), now, nextStage.ID, StatePending); err != nil {
+				return err
+			}
+			t.Emit(&kernel.Event{
+				Kind:      EvStageUpdated,
+				ProjectID: nextStage.ProjectID,
+				IssueID:   nextStage.IssueID,
+				Field:     "working",
+				New:       StateWorking,
+				Data:      map[string]any{"stage_id": nextStage.StageID, "stage_run_id": nextStage.ID},
+			})
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: doneStage.ProjectID,
+			IssueID:   doneStage.IssueID,
+			Field:     "done",
+			New:       StateDone,
+			Data:      map[string]any{"stage_id": doneStage.StageID, "stage_run_id": doneStage.ID},
+		})
+		advanced = true
+		return nil
+	})
+	return advanced, err
+}
+
+// UnbindSession clears session_id on active structured stages for an issue when
+// the session releases the task (2525.1).
+func (s *Store) UnbindSession(ctx context.Context, actor *kernel.Actor, issueID, sessionID int64) error {
+	if issueID == 0 || sessionID == 0 {
+		return nil
+	}
+	now := s.k.NowMS()
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = NULL, updated_at = ?
+			WHERE issue_id = ? AND session_id = ? AND state IN (?, ?, ?)`,
+			now, issueID, sessionID, StateWorking, StateReviewing, StateRevising)
+		return err
+	})
+}
+
 // ActiveStage returns the currently active (working, reviewing, or revising)
 // stage run for an issue, or nil if none is active.
 func (s *Store) ActiveStage(ctx context.Context, issueID int64) (*StageRun, error) {

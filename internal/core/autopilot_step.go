@@ -26,19 +26,20 @@ const (
 
 // Waiting reasons (and the stopped ones), as the person reads them in Reason.
 const (
-	WaitBackground = "background"
-	WaitUnknown    = "unknown"
-	WaitNews       = "news"
-	WaitPrompted   = "prompted"
-	WaitRunner     = "runner"
-	WaitNothing    = "nothing"
-	WaitMerge      = "merge"
-	WaitScreen     = "screen"
-	WaitNoTmux     = "no_tmux"
-	WaitJob        = "job"
-	WaitRate       = "rate"
-	WaitRepeat     = "repeat"
-	WaitReviewing  = "reviewing"
+	WaitBackground   = "background"
+	WaitUnknown      = "unknown"
+	WaitNews         = "news"
+	WaitPrompted     = "prompted"
+	WaitRunner       = "runner"
+	WaitNothing      = "nothing"
+	WaitMerge        = "merge"
+	WaitScreen       = "screen"
+	WaitNoTmux       = "no_tmux"
+	WaitJob          = "job"
+	WaitRate         = "rate"
+	WaitRepeat       = "repeat"
+	WaitReviewing    = "reviewing"
+	WaitStageHandoff = "stage_handoff"
 	// WaitAudit (review_audit.go): another model's audit before the round (WP-687).
 	StopLoop    = "loop"
 	StopCleared = "cleared"
@@ -367,12 +368,11 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 		}
 		return fmt.Sprintf("Autopilot is off: %s's adversarial review still runs here, and nothing starts after it.", owed), nil
 	}
-	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON
-	// and the issue was not released (H8, 2465.16), hold autopilot from moving the
-	// session to a different task while an active structured stage is in progress
-	// or awaiting review.
+	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON,
+	// the issue was not released (H8, 2465.16), and this session actually owns the
+	// active stage (2525.5), hold autopilot from moving the session to another task.
 	if s.stages != nil && issueID > 0 && !released {
-		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil {
+		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil && (activeStage.SessionID == nil || *activeStage.SessionID == x.ID) && !s.stageRequiresDifferentAgent(ctx, &Issue{ID: issueID}, *activeStage) {
 			return fmt.Sprintf("Autopilot: %s is in structured stage %q (%s); holding session for stage progression.", key, activeStage.StageName, activeStage.State), nil
 		}
 	}
@@ -1814,7 +1814,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	var waitDetail string
 	var pinnedWorktree string
 	var freshStage *StructuredStageRun
-	if s.stages != nil {
+	// Only honor a fresh-session stage handoff when this autopilot step was
+	// explicitly scheduled for a stage handoff (never hijack normal release/stop steps — 2525.1).
+	if s.stages != nil && st.reason == WaitStageHandoff {
 		if fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID); ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: check pending fresh stage", "session", x.ID, "err", ferr)
 		} else if fs != nil {

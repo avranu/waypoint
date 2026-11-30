@@ -459,10 +459,12 @@ func FromWorkflowSteps(steps []WorkflowStepSpec) []StageSpec {
 }
 
 // WorkflowHasStructuredOptions reports whether any WorkflowStep explicitly
-// enables structured multi-stage behavior.
+// enables structured multi-stage execution (FreshSession, Blind, or Review).
+// DoneCondition alone stays advisory on ordinary workflows so filling it does
+// not unexpectedly switch a workflow onto the stage engine (2525.9).
 func WorkflowHasStructuredOptions(steps []WorkflowStepSpec) bool {
 	for _, s := range steps {
-		if s.FreshSession || s.Blind || s.ReviewEnabled || s.DoneCondition != "" || s.FirstReviewModel != "" || s.FollowupReviewModel != "" || s.MaxReviewRounds > 0 {
+		if s.FreshSession || s.Blind || s.ReviewEnabled || s.FirstReviewModel != "" || s.FollowupReviewModel != "" || s.MaxReviewRounds > 0 {
 			return true
 		}
 	}

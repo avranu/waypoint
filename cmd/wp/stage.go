@@ -19,7 +19,7 @@ var stageCmd = &command{
 	about: `Inspect and drive adaptive blind structured multi-stage workflows (WP-2076):
   wp stage status KEY         show structured stage runs for an issue
   wp stage start KEY          start a structured workflow on an issue
-  wp stage done KEY [-m ...]  complete the active stage and launch its review
+  wp stage done KEY [-m ...]  complete the active deliverable stage
   wp stage abort KEY [-m ...] abort an active structured workflow (person only)
   wp stage settle KEY         manually settle a reviewing stage (person only)
   wp stage eval KEY           evaluate one-shot vs structured strategy for an issue
@@ -53,8 +53,8 @@ func init() {
 		{
 			name:     "done",
 			aliases:  []string{"finish"},
-			args:     "<KEY> [-m SUMMARY] [--plan FILE] [--artifact REF] [--repo OWNER/REPO] [--branch BRANCH] [--worktree DIR] [--red-tests] [--no-push]",
-			summary:  "complete the active stage and launch its independent adversarial review",
+			args:     "<KEY> [-m SUMMARY] [--plan FILE] [--artifact REF] [--repo OWNER/REPO] [--branch BRANCH] [--worktree DIR] [--red-tests] [--no-code-change] [--no-push]",
+			summary:  "complete the active deliverable stage",
 			examples: []string{`wp stage done WP-123 -m "Added failing TDD tests for auth check" --red-tests`},
 			run:      cmdStageDone,
 		},
@@ -105,9 +105,35 @@ func stageProjectKey(issueKey string) (string, string, error) {
 	return proj, k, nil
 }
 
-func isDefaultStageBranch(br string) bool {
+func isDefaultStageBranch(dir, br string) bool {
 	b := strings.ToLower(strings.TrimSpace(br))
-	return b == "" || b == "main" || b == "master" || b == "trunk"
+	if b == "" || b == "main" || b == "master" || b == "trunk" {
+		return true
+	}
+	if dir != "" {
+		// Also honor the repository's configured origin default branch (e.g. develop) (2525.11).
+		if out, err := exec.Command("git", "-C", dir, "symbolic-ref", "--short", "refs/remotes/origin/HEAD").Output(); err == nil { // #nosec G204 -- fixed git subcommand
+			def := strings.TrimPrefix(strings.TrimSpace(string(out)), "origin/")
+			if def != "" && strings.EqualFold(def, b) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// stageWorktreeRoot resolves the git worktree top-level directory for dir,
+// falling back to dir when outside a git repo (2525.14).
+func stageWorktreeRoot(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if out, err := exec.Command("git", "-C", dir, "rev-parse", "--show-toplevel").Output(); err == nil { // #nosec G204 -- fixed git subcommand
+		if top := strings.TrimSpace(string(out)); top != "" {
+			return top
+		}
+	}
+	return dir
 }
 
 // stageGitPush pushes a non-default feature branch to origin before diff-based
@@ -116,7 +142,7 @@ func isDefaultStageBranch(br string) bool {
 var stageGitPush = defaultStageGitPush
 
 func defaultStageGitPush(dir, branch string) error {
-	if dir == "" || isDefaultStageBranch(branch) {
+	if dir == "" || isDefaultStageBranch(dir, branch) {
 		return nil
 	}
 	// Only push when origin remote exists and local branch has commits not on origin/<branch>.
@@ -215,7 +241,7 @@ func cmdStageStart(c *cli, args []string) error {
 			br = gb
 		}
 		if wt == "" {
-			wt = dir
+			wt = stageWorktreeRoot(dir)
 		}
 	}
 	body := map[string]any{"repo": r, "branch": br, "worktree": wt}
@@ -247,6 +273,7 @@ func cmdStageDone(c *cli, args []string) error {
 	branch := fs.String("branch", "", "git branch carrying this stage's commits")
 	worktree := fs.String("worktree", "", "git worktree directory")
 	redTests := fs.Bool("red-tests", false, "mark failing TDD tests as verified red before implementation")
+	noCodeChange := fs.Bool("no-code-change", false, "submit a stage with no code diff (requires rationale in -m)")
 	noPush := fs.Bool("no-push", false, "skip automatically pushing the feature branch to origin")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -266,7 +293,7 @@ func cmdStageDone(c *cli, args []string) error {
 			return fmt.Errorf("read --plan file %q: %w", p, rerr)
 		}
 		if len(b) > 64*1024 {
-			b = b[:64*1024]
+			return fmt.Errorf("plan file %q is %d bytes (max 65536 bytes); shorten or split the plan before submitting", p, len(b))
 		}
 		planText = string(b)
 	}
@@ -282,24 +309,25 @@ func cmdStageDone(c *cli, args []string) error {
 			br = gb
 		}
 		if wt == "" {
-			wt = dir
+			wt = stageWorktreeRoot(dir)
 		}
 	}
 	// Automatically push local feature-branch commits before launching diff-based
-	// review so the independent branch audit sees the current HEAD (2465.5).
-	if !*noPush && planText == "" && br != "" && !isDefaultStageBranch(br) && (localBranch == "" || br == localBranch) {
+	// review so the independent branch audit sees the current HEAD (2465.5, 2525.3, 2525.11).
+	if !*noPush && !*noCodeChange && planText == "" && br != "" && !isDefaultStageBranch(wt, br) && (localBranch == "" || br == localBranch) {
 		if err := stageGitPush(wt, br); err != nil {
 			return err
 		}
 	}
 	in := core.StageFinishInput{
-		Repo:        r,
-		Branch:      br,
-		Worktree:    wt,
-		ArtifactRef: *artifact,
-		PlanText:    planText,
-		Summary:     *msg,
-		RedTestsOK:  *redTests,
+		Repo:         r,
+		Branch:       br,
+		Worktree:     wt,
+		ArtifactRef:  *artifact,
+		PlanText:     planText,
+		Summary:      *msg,
+		RedTestsOK:   *redTests,
+		NoCodeChange: *noCodeChange,
 	}
 	raw, err := c.call("POST", fmt.Sprintf("/api/v1/projects/%s/issues/%s/stages/finish", esc(proj), esc(key)), in)
 	if err != nil {

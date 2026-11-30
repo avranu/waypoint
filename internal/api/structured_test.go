@@ -177,7 +177,7 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 		"project": "STR",
 		"name":    "Blind Take Flow",
 		"steps": []map[string]any{
-			{"name": "Plan", "blind": true, "review_enabled": true, "first_review_model": "cursor/grok-4.7-high", "max_review_rounds": 3},
+			{"name": "Plan", "blind": true, "review_enabled": false, "first_review_model": "cursor/grok-4.7-high", "max_review_rounds": 3},
 			{"name": "Ship", "blind": true, "review_enabled": false},
 		},
 	}, &wfResp); code != 200 {
@@ -204,11 +204,13 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 		t.Fatalf("2507.10: agent take JSON leaked blind workflow/step metadata or missed stage_prompt: %+v", takeJSON)
 	}
 
-	// 2507.9: MCP finish_stage tool is registered and works for MCP-only agents!
+	// 2507.9 & 2525.10: MCP finish_stage tool is registered with a neutral description
+	// (no mention of independent verification/adversarial review).
 	var mcpToolsResp struct {
 		Result struct {
 			Tools []struct {
-				Name string `json:"name"`
+				Name        string `json:"name"`
+				Description string `json:"description"`
 			} `json:"tools"`
 		} `json:"result"`
 	}
@@ -219,6 +221,10 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 	for _, tl := range mcpToolsResp.Result.Tools {
 		if tl.Name == "finish_stage" {
 			hasFinishStage = true
+			low := strings.ToLower(tl.Description)
+			if strings.Contains(low, "verification") || strings.Contains(low, "adversarial") || strings.Contains(low, "review") {
+				t.Fatalf("2525.10: finish_stage MCP description leaked review/verification to blind agents: %q", tl.Description)
+			}
 		}
 	}
 	if !hasFinishStage {

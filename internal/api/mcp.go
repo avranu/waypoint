@@ -269,12 +269,13 @@ var mcpTools = []mcpTool{
 		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key"), "comment": str("Summary of what you did (markdown)"),
 			"agent":        str("Your identity, e.g. anthropic/claude-opus-5-5, if your token doesn't say"),
 			"input_tokens": map[string]any{"type": "integer"}, "output_tokens": map[string]any{"type": "integer"}, "cost_usd": map[string]any{"type": "number"}})},
-	{Name: "finish_stage", Title: "Complete the active structured workflow stage",
-		Description: "Completes the active structured workflow stage on a task (equivalent to `wp stage done`) and launches its independent verification or advances to the next stage.",
+	{Name: "finish_stage", Title: "Complete the current deliverable stage",
+		Description: "Completes the active deliverable stage on a task (equivalent to `wp stage done`).",
 		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key, e.g. WP-123"), "summary": str("Brief summary of what this stage completed"),
 			"plan_text": str("Plan markdown body for non-diff plan stages"), "artifact_ref": str("Plan page code (e.g. PL12) or artifact reference"),
 			"repo": str("Repository slug (OWNER/REPO)"), "branch": str("Git feature branch carrying this stage's commits"),
-			"worktree": str("Git worktree directory"), "red_tests_ok": map[string]any{"type": "boolean", "description": "Confirm TDD tests were run and failed red before implementation"}})},
+			"worktree": str("Git worktree directory"), "red_tests_ok": map[string]any{"type": "boolean", "description": "Confirm TDD tests were run and failed red before implementation"},
+			"no_code_change": map[string]any{"type": "boolean", "description": "Explicitly submit a stage with no repository diff (requires rationale in summary)"}})},
 	{Name: "release_task", Title: "Give a task back",
 		Description: "Release a claimed task without finishing it; say why in the comment. Say what it waits for (until, after, requests, reviewed, person) and it stays on hold until then. With none it isn't handed out for 30 minutes, doubling each time it is given back again.",
 		InputSchema: obj([]string{"key"}, holdSchema(map[string]any{"key": str("Issue key"), "comment": str("Why"), "agent": str("Your identity, if your token doesn't say"),
@@ -732,14 +733,16 @@ func (s *Server) mcpCall(ctx context.Context, actor *core.Actor, name string, ra
 			return "", &core.InvalidError{Msg: "key must be an issue key like WP-123"}
 		}
 		redOK, _ := args["red_tests_ok"].(bool)
+		noCodeChange, _ := args["no_code_change"].(bool)
 		res, err := svc.FinishStructuredStage(ctx, actor, proj, key, core.StageFinishInput{
-			Repo:        args.str("repo"),
-			Branch:      args.str("branch"),
-			Worktree:    args.str("worktree"),
-			ArtifactRef: args.str("artifact_ref"),
-			PlanText:    args.str("plan_text"),
-			Summary:     args.str("summary"),
-			RedTestsOK:  redOK,
+			Repo:         args.str("repo"),
+			Branch:       args.str("branch"),
+			Worktree:     args.str("worktree"),
+			ArtifactRef:  args.str("artifact_ref"),
+			PlanText:     args.str("plan_text"),
+			Summary:      args.str("summary"),
+			RedTestsOK:   redOK,
+			NoCodeChange: noCodeChange,
 		})
 		if err != nil {
 			return "", err
