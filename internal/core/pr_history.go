@@ -536,7 +536,9 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 			s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })
 		}
 		if old.Mergeable != nil && !*old.Mergeable && !old.Outside {
-			s.goBG(func() { s.requestPRAudit(bg, old.ID) })
+			if deferred, derr := s.prAuditDeferred(ctx, old.ID); derr == nil && deferred {
+				s.goBG(func() { s.requestPRAudit(bg, old.ID) })
+			}
 		}
 	}
 	if !*fp.Mergeable {

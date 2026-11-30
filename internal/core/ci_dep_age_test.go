@@ -142,8 +142,11 @@ func TestBabysitHasItDistinguishesDepAgeRestFromPersonHandoff(t *testing.T) {
 	if strings.Contains(msg, "handed it to a person") {
 		t.Fatalf("dep-age rest must not say 'handed it to a person': %q", msg)
 	}
-	if !strings.Contains(msg, "dependency age gate") || !strings.Contains(msg, "pin an older dependency version") {
-		t.Fatalf("expected dep-age wait message with pin hint from babysitHasIt, got: %q", msg)
+	if strings.Contains(msg, "pin an older") || strings.Contains(msg, "downgrade") {
+		t.Fatalf("dep-age rest must not contradict dependencyAgeRule by telling agent to downgrade/pin: %q", msg)
+	}
+	if !strings.Contains(msg, "dependency age gate") || !strings.Contains(msg, "leave dependency versions alone") {
+		t.Fatalf("expected dep-age wait message consistent with dependencyAgeRule, got: %q", msg)
 	}
 }
 
@@ -232,11 +235,8 @@ func TestAuditOwedSkipsConflictedAndCheckingPRAndAuditsWhenCleared(t *testing.T)
 	be.auditBox()
 	pr := be.openMine()
 	be.auditOn()
-	if !be.owes(pr) {
-		t.Fatal("clean unaudited PR should owe an audit")
-	}
 	// Audit 2475.4: freshly pushed/opened PR with mergeable=false is in
-	// checking=true state (within 90s); auditOwed must still defer it.
+	// checking=true state (within 90s); auditOwed and requestPRAudit must defer it.
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0, head_at = ?, mergeable_since = ?, mergeable_read_at = ? WHERE id = ?`,
 		now.UnixMilli(), now.UnixMilli(), now.UnixMilli(), pr.ID); err != nil {
 		t.Fatal(err)
@@ -244,6 +244,11 @@ func TestAuditOwedSkipsConflictedAndCheckingPRAndAuditsWhenCleared(t *testing.T)
 	pr = be.pr(pr.Number)
 	if be.owes(pr) {
 		t.Fatal("checking (mergeable=false) PR must not owe a head audit until mergeability is confirmed true")
+	}
+	// Trigger ready while mergeable=false -> audit is deferred, not started.
+	be.ready(pr)
+	if got := be.audits(); len(got) != 0 {
+		t.Fatalf("checking PR marked ready with mergeable=false must not start audit immediately, got %v", got)
 	}
 	// Confirmed conflict (past mergeConfirmAfter).
 	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET mergeable = 0, head_at = NULL, mergeable_since = NULL WHERE id = ?`, pr.ID); err != nil {
@@ -253,8 +258,8 @@ func TestAuditOwedSkipsConflictedAndCheckingPRAndAuditsWhenCleared(t *testing.T)
 	if be.owes(pr) {
 		t.Fatal("conflicted PR must not owe a head audit until conflicts are resolved")
 	}
-	// Audit 2475.3: when an unarmed PR's conflict clears via refreshPR,
-	// Waypoint must request its head audit automatically.
+	// Audit 2475.3: when an unarmed PR whose ready/open audit was deferred clears
+	// its conflict via refreshPR, Waypoint must request its head audit automatically.
 	fp := ForgePR{
 		Number:    pr.Number,
 		Title:     pr.Title,
@@ -269,12 +274,59 @@ func TestAuditOwedSkipsConflictedAndCheckingPRAndAuditsWhenCleared(t *testing.T)
 		t.Fatal(err)
 	}
 	be.s.Wait()
-	var nAudits int
-	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM code_audits WHERE pr_id = ? AND purpose = ''`, pr.ID).Scan(&nAudits); err != nil {
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("expected 1 head audit requested after deferred unarmed PR conflict cleared, got %v", got)
+	}
+}
+
+// Audit 2499.1: an ordinary push to an unarmed PR whose forge transiently
+// reports mergeable=false (checking) and then mergeable=true must NOT start a
+// PR head audit (only open, ready, or the merge line ask for one).
+func TestPushMergeableFalseThenTrueDoesNotStartPRAudit(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := time.Date(2026, 11, 30, 16, 0, 0, 0, time.UTC)
+	be.setClock(now)
+	be.auditBox()
+	be.auditOn()
+	pr := be.openMine()
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("audits after open: %v", got)
+	}
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.HeadSHA = "8888888bbbb"
+	p.Mergeable = ptr(false)
+	if _, err := be.s.recordPR(be.ctx, be.f, pr.Repo, &p, true); err != nil {
 		t.Fatal(err)
 	}
-	if nAudits != 1 {
-		t.Fatalf("expected 1 head audit requested after unarmed PR conflict cleared, got %d", nAudits)
+	be.s.Wait()
+	be.drain()
+	be.s.Wait()
+	// Forge finishes checking and reports mergeable=true on the same pushed head.
+	p.Mergeable = ptr(true)
+	if _, err := be.s.recordPR(be.ctx, be.f, pr.Repo, &p, false); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("ordinary push with mergeable false->true via recordPR must not start an audit, got %v", got)
+	}
+	// Repeat via refreshPR on another push.
+	p.HeadSHA = "9999999cccc"
+	p.Mergeable = ptr(false)
+	if _, err := be.s.recordPR(be.ctx, be.f, pr.Repo, &p, true); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.drain()
+	be.s.Wait()
+	p.Mergeable = ptr(true)
+	if err := be.s.refreshPR(be.ctx, be.f, pr.Repo, &p); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("ordinary push with mergeable false->true via refreshPR must not start an audit, got %v", got)
 	}
 }
 

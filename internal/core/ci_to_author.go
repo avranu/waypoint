@@ -466,7 +466,7 @@ func (s *Service) babysitHasIt(ctx context.Context, prID int64, head string) str
 	case b.JobID != 0 && sameSHA(b.RoundSHA, head):
 		return "Waypoint's babysitting sent a round to fix them"
 	case b.State == BabysitResting && strings.HasPrefix(b.Wait, depAgeWaitPrefix):
-		return "Waypoint's babysitting is " + b.Wait + " (pin an older dependency version to land sooner)"
+		return "Waypoint's babysitting is " + b.Wait + " (leave dependency versions alone; Waypoint will re-run automatically)"
 	case b.State == BabysitResting && strings.HasPrefix(b.Wait, depAgeRerunPrefix):
 		return "Waypoint's babysitting is " + b.Wait
 	case b.State == BabysitNeedsPerson, b.State == BabysitResting, b.State == BabysitGaveUp:

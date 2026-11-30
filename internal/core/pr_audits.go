@@ -74,6 +74,24 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 	}
 }
 
+func prAuditDeferredKey(prID int64) string {
+	return fmt.Sprintf("pr_audit_deferred:%d", prID)
+}
+
+func (s *Service) prAuditDeferred(ctx context.Context, prID int64) (bool, error) {
+	v, err := s.serverSetting(ctx, s.db.R, prAuditDeferredKey(prID))
+	if err != nil {
+		return false, err
+	}
+	return v != "", nil
+}
+
+func (s *Service) clearPRAuditDeferred(ctx context.Context, prID int64) {
+	if deferred, err := s.prAuditDeferred(ctx, prID); err == nil && deferred {
+		s.dropSetting(ctx, prAuditDeferredKey(prID))
+	}
+}
+
 // requestPRAudit asks for the audit of a pull request's head, once. It runs
 // on the runner of whoever armed the pull request, else its author, under the
 // runner gate RequestAudit applies; a pull request that gate refuses (a
@@ -83,6 +101,20 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 	if err != nil {
 		return
 	}
+	if !pr.Outside && (pr.State == "open" || pr.State == "draft") && pr.HeadSHA != "" {
+		if conflict, checking := pr.mergeState(s.now()); conflict || checking {
+			if on, err := s.auditsWanted(ctx, pr); err == nil && on {
+				if read, err := s.headAudited(ctx, pr); err == nil && !read {
+					s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
+					if checking {
+						s.scheduleMergeRecheck(ctx, pr.ID)
+					}
+				}
+			}
+			return
+		}
+	}
+	s.clearPRAuditDeferred(ctx, pr.ID)
 	s.askHeadAudit(ctx, pr)
 }
 
@@ -167,6 +199,7 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		return false, nil
 	}
 	if sameSHA(a.Ref, pr.HeadSHA) {
+		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
 		return true, nil
 	}

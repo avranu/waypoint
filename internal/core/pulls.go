@@ -293,7 +293,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			carry = s.carryDecision(ctx, f, repo, prev, fp)
 		}
 	}
-	var mergeableCleared, recheckMergeable bool
+	var mergeableCleared bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		old, err := s.prByNumber(ctx, t, f.ID, repo, fp.Number)
 		if err != nil {
@@ -411,7 +411,6 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			pr.Mergeable = fp.Mergeable
 		}
 		mergeableCleared = live && !pr.Outside && !fp.mergeMute && old != nil && old.Mergeable != nil && !*old.Mergeable && fp.Mergeable != nil && *fp.Mergeable
-		recheckMergeable = live && !pr.Outside && !fp.mergeMute && fp.Mergeable != nil && !*fp.Mergeable
 		if err := s.armByLabel(ctx, t, pr, live); err != nil {
 			return err
 		}
@@ -472,15 +471,14 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		s.goBG(func() { s.dispatch(bg, SystemActor(), later) })
 	}
 	if err == nil && ended && out != nil {
+		s.clearPRAuditDeferred(ctx, out.ID)
 		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
 		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
 	}
-	if err == nil && out != nil {
-		if mergeableCleared {
+	if err == nil && out != nil && mergeableCleared {
+		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {
 			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
-		} else if recheckMergeable {
-			s.scheduleMergeRecheck(ctx, out.ID)
 		}
 	}
 	return out, err
