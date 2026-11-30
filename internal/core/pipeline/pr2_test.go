@@ -545,3 +545,22 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 		}
 	})
 }
+
+// A credential assigned with Go's := or a typed declaration is found as one
+// assigned with = (audit 2467.4).
+func TestScanSecretsFindsShortAndTypedAssignments(t *testing.T) {
+	const v = "Zk3qP9vLm2Xt8RbN4cJw7YsD1fGh6AeU" // wp:allow-secret
+	for _, line := range []string{
+		`clientSecret := "` + v + `"`,
+		`apiKey := ` + "`" + v + "`",
+		`var clientSecret string = "` + v + `"`,
+		`const apiKey: string = "` + v + `"`,
+		`let api_key: &str = "` + v + `";`,
+		`  "client_secret": "` + v + `",`,
+	} {
+		diff := "diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -0,0 +1,1 @@\n+" + line + "\n"
+		if f := ScanSecrets(diff); len(f) != 1 || f[0].Rule != "generic_secret_literal" {
+			t.Errorf("%s: findings = %+v, want one generic_secret_literal", line, f)
+		}
+	}
+}
