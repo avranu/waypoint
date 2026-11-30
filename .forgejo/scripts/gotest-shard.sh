@@ -120,21 +120,34 @@ tmp=$(mktemp -d)
 pool_pids=()
 core_build_pid=
 wp_build_pid=
+# Prints pid and its descendants, children first. The pool's PIDs are
+# subshells whose test binaries (and go test -c's compiler) are their children:
+# signalling only the subshell would leave those running after the job.
+# shellcheck disable=SC2329 # invoked by cleanup
+tree_pids() {
+  local child
+  for child in $(pgrep -P "$1" 2>/dev/null || true); do
+    tree_pids "$child"
+  done
+  echo "$1"
+}
 # shellcheck disable=SC2329 # invoked by trap EXIT
 cleanup() {
-  local alive=0 p
-  local all=("${pool_pids[@]}")
+  local p
+  local all=("${pool_pids[@]}") tree=()
   if [ -n "${core_build_pid:-}" ]; then all+=("$core_build_pid"); fi
   if [ -n "${wp_build_pid:-}" ]; then all+=("$wp_build_pid"); fi
+  # Collect the whole tree before signalling: a child whose parent dies on TERM
+  # is reparented and could no longer be found from it for the KILL pass.
   for p in "${all[@]}"; do
     if kill -0 "$p" 2>/dev/null; then
-      alive=1
-      kill -TERM "$p" 2>/dev/null || true
+      mapfile -t -O "${#tree[@]}" tree < <(tree_pids "$p")
     fi
   done
-  if [ "$alive" -eq 1 ]; then
+  if [ "${#tree[@]}" -gt 0 ]; then
+    kill -TERM "${tree[@]}" 2>/dev/null || true
     sleep 0.2
-    for p in "${all[@]}"; do
+    for p in "${tree[@]}"; do
       if kill -0 "$p" 2>/dev/null; then
         kill -KILL "$p" 2>/dev/null || true
       fi
