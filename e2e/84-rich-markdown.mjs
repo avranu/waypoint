@@ -127,7 +127,6 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
   await insertInto("Esc dash", "- d", "\\- d");
   await insertInto("Esc bullet star", "* d", "\\* d");
   await insertInto("Esc spaced star", "2 * 3 * 4", "2 * 3 * 4");
-  await insertInto("Esc line star", "a\n* b", "a\n\n\\* b");
 
   const writes = async (title, html, want) => {
     const issue = await open(title);
@@ -216,6 +215,11 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
   await writes("Heading break", "<h2>a<br>b</h2>", "## a b");
   await writes("Heading closer", "<h2>Issue #</h2>", "## Issue \\#");
   await writes("Indent", "<p>&nbsp;&nbsp;&nbsp;&nbsp;a<br><br>&nbsp;&nbsp;&nbsp;&nbsp;b<br>&nbsp;&nbsp;&nbsp;&nbsp;c</p>", "a\n\nb\n    c");
+  // A marker starting a line inside a paragraph (after a line break) would
+  // start a list, quote or heading there, so it is escaped; nothing else
+  // changes. (Pasted lines are paragraphs each: the "Esc bullet star" case.)
+  await writes("Esc line star", "<p>a<br>* b</p>", "a\n\\* b");
+  await writes("Esc line markers", "<p>a<br>- b<br>+ c<br>&gt; d<br># e</p>", "a\n\\- b\n\\+ c\n\\> d\n\\# e");
   await writes("Number after blank", "<p>a<br><br>2. b<br>3. c</p>", "a\n\n2\\. b\n3. c");
   await writes("Spaced rule", "<p>-- -<br><br>---</p>", "\\-- -\n\n\\---");
   await writes("Table row", "<p>a | b<br>--- | ---</p>", "a | b\n--- \\| ---");
