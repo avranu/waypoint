@@ -1,0 +1,401 @@
+package core
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+)
+
+// safeGitRef reports whether ref is a safe branch name (no leading dash, no
+// "..", no control/whitespace/shell metacharacters) so RecommendedBase can
+// safely be passed to git rev-parse / worktree add.
+func safeGitRef(ref string) bool {
+	if ref == "" || len(ref) > 255 || strings.HasPrefix(ref, "-") || strings.HasPrefix(ref, "/") || strings.HasSuffix(ref, "/") || strings.HasSuffix(ref, ".") {
+		return false
+	}
+	if strings.Contains(ref, "..") || strings.Contains(ref, "@{") || strings.Contains(ref, "//") {
+		return false
+	}
+	for _, r := range ref {
+		if r <= 0x20 || r == 0x7f || strings.ContainsRune("~^:?*[\\\"", r) {
+			return false
+		}
+	}
+	return true
+}
+
+// GetPreTaskPlan computes the pre-task execution plan for an issue: resolved
+// 3-tier pre-task blocks (with server-side C2 trust evaluation for custom
+// commands), recommended stackable open PR base branch, prep freshness, and
+// actionable baseline notes (WP-2075).
+func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, issueKey, repo string) (*PipelinePreTaskPlan, error) {
+	if actor == nil || actor.User == nil {
+		return nil, ErrUnauthorized
+	}
+	p, err := s.projectByKey(ctx, projectKey)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleViewer); err != nil {
+		return nil, err
+	}
+	issID, err := s.resolveIssueID(ctx, s.db.R, issueKey)
+	if err != nil {
+		return nil, err
+	}
+	iss, err := s.issueByID(ctx, s.db.R, issID, true)
+	if err != nil {
+		return nil, err
+	}
+	if iss.ProjectID != p.ID {
+		return nil, ErrNotFound
+	}
+
+	normRepo := pipeline.NormalizeRepo(repo)
+	resolved, err := s.pipelines.Resolve(ctx, actor.ID(), p.ID, normRepo)
+	if err != nil {
+		return nil, err
+	}
+
+	// Evaluate C2 trust on every custom_command block:
+	// 1) Calling actor must hold RoleEditor or higher (never a demoted viewer).
+	// 2) The user who saved the scope row supplying the custom command must
+	//    STILL be an active (non-disabled) owner of this project or site admin.
+	callerCanExec := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor) == nil
+	projAuthorID, repoAuthorID, err := s.pipelines.ScopeUpdatedBy(ctx, p.ID, normRepo)
+	if err != nil {
+		return nil, err
+	}
+	authorCache := map[int64]struct {
+		ok       bool
+		username string
+	}{}
+	checkOwner := func(uid int64) (bool, string, error) {
+		if uid <= 0 {
+			return false, "", nil
+		}
+		if c, ok := authorCache[uid]; ok {
+			return c.ok, c.username, nil
+		}
+		var username string
+		var isAdmin, disabled int
+		err := s.db.R.QueryRowContext(ctx,
+			`SELECT username, is_admin, disabled FROM users WHERE id = ?`, uid).Scan(&username, &isAdmin, &disabled)
+		if errors.Is(err, sql.ErrNoRows) {
+			authorCache[uid] = struct {
+				ok       bool
+				username string
+			}{}
+			return false, "", nil
+		}
+		if err != nil {
+			return false, "", err
+		}
+		if disabled != 0 {
+			authorCache[uid] = struct {
+				ok       bool
+				username string
+			}{ok: false, username: username}
+			return false, username, nil
+		}
+		ok := isAdmin != 0
+		if !ok {
+			var role string
+			merr := s.db.R.QueryRowContext(ctx,
+				`SELECT role FROM project_members WHERE project_id = ? AND user_id = ?`, p.ID, uid).Scan(&role)
+			if merr != nil && !errors.Is(merr, sql.ErrNoRows) {
+				return false, username, merr
+			}
+			ok = role == "owner"
+		}
+		authorCache[uid] = struct {
+			ok       bool
+			username string
+		}{ok: ok, username: username}
+		return ok, username, nil
+	}
+
+	blocks := make([]PipelinePreTaskBlock, len(resolved.Effective.PreTask))
+	copy(blocks, resolved.Effective.PreTask)
+	for i := range blocks {
+		if blocks[i].Kind != pipeline.PreTaskCustomCommand {
+			continue
+		}
+		blocks[i].Phase = blocks[i].EffectivePhase()
+		if blocks[i].CommandSHA256 == "" {
+			blocks[i].CommandSHA256 = pipeline.CommandDigest(blocks[i].Command)
+		}
+		authorID := projAuthorID
+		if blocks[i].Source == pipeline.SourceRepo {
+			authorID = repoAuthorID
+		}
+		ownerOK, username, err := checkOwner(authorID)
+		if err != nil {
+			return nil, err
+		}
+		blocks[i].ConfiguredBy = username
+		switch {
+		case !callerCanExec:
+			blocks[i].Authorized = false
+			blocks[i].TrustStatus = pipeline.TrustViewerNotAllowed
+			blocks[i].TrustReason = "calling member does not have editor/owner permission on this project"
+		case !ownerOK:
+			blocks[i].Authorized = false
+			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor
+			if username != "" {
+				blocks[i].TrustReason = fmt.Sprintf("configured by %s, who is no longer an active project owner", username)
+			} else {
+				blocks[i].TrustReason = "configured by a deleted or unknown user"
+			}
+		default:
+			blocks[i].Authorized = true
+			blocks[i].TrustStatus = pipeline.TrustOwnerAuthorized
+		}
+	}
+
+	plan := &PipelinePreTaskPlan{
+		ProjectKey:    p.Key,
+		IssueKey:      iss.Key,
+		Repo:          normRepo,
+		Blocks:        blocks,
+		BaselineNotes: []string{},
+	}
+
+	// 1. Stackable base branch detection: check open/draft PRs on blocking,
+	// parent, or followed issues in the same repository.
+	var stackBranch, stackTitle, stackReason string
+	var stackNum int
+	row := s.db.R.QueryRowContext(ctx, `SELECT pr.head_ref, pr.number, pr.title, rel.kind
+		FROM (
+			SELECT source_id AS target_id, 'blocked_by' AS kind FROM issue_relations WHERE target_id = ? AND kind = 'blocks'
+			UNION ALL
+			SELECT target_id AS target_id, 'follows' AS kind FROM issue_relations WHERE source_id = ? AND kind = 'follows'
+			UNION ALL
+			SELECT parent_id AS target_id, 'parent' AS kind FROM issues WHERE id = ? AND parent_id IS NOT NULL
+		) rel
+		JOIN external_links el ON el.issue_id = rel.target_id AND el.kind = 'pull'
+		JOIN pull_requests pr ON (el.url = pr.url OR (el.repo = pr.repo COLLATE NOCASE AND el.number = pr.number))
+			AND pr.state IN ('open', 'draft') AND pr.head_ref != ''
+		WHERE (? = '' OR pr.repo = ? COLLATE NOCASE)
+		ORDER BY CASE rel.kind WHEN 'blocked_by' THEN 0 WHEN 'parent' THEN 1 ELSE 2 END, pr.updated_at DESC
+		LIMIT 1`, iss.ID, iss.ID, iss.ID, normRepo, normRepo)
+	if err := row.Scan(&stackBranch, &stackNum, &stackTitle, &stackReason); err == nil && safeGitRef(stackBranch) {
+		plan.RecommendedBase = stackBranch
+		plan.StackPRNumber = stackNum
+		plan.StackPRTitle = stackTitle
+		plan.StackReason = fmt.Sprintf("open %s PR #%d (%s)", stackReason, stackNum, stackTitle)
+		plan.BaselineNotes = append(plan.BaselineNotes,
+			fmt.Sprintf("Related %s PR #%d (%s) is open on branch %s — stack on origin/%s and ship with --base %s.",
+				stackReason, stackNum, excerpt(stackTitle, 80), stackBranch, stackBranch, stackBranch))
+	} else if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		s.log.WarnContext(ctx, "pre-task plan: stack base lookup failed", "issue", iss.Key, "err", err)
+	}
+
+	// 2. Prep freshness check.
+	staleHours := 24
+	prepRefreshEnabled := true
+	for _, b := range blocks {
+		if b.ID == pipeline.PreTaskPrepRefresh {
+			prepRefreshEnabled = b.Enabled
+			if b.StaleHours > 0 {
+				staleHours = b.StaleHours
+			}
+		}
+	}
+	var prepState, prepHash, prepNotesJSON string
+	var prepUpdated int64
+	err = s.db.R.QueryRowContext(ctx,
+		`SELECT state, text_hash, updated_at, coalesce(notes, '') FROM task_preps WHERE issue_id = ?`,
+		iss.ID).Scan(&prepState, &prepHash, &prepUpdated, &prepNotesJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		plan.PrepMissing = true
+		plan.PrepReason = "no task prep recorded yet"
+	} else if err != nil {
+		s.log.WarnContext(ctx, "pre-task plan: read task_preps", "issue", iss.Key, "err", err)
+	} else {
+		_, _, _, curHash, perr := s.prepText(ctx, iss.ID)
+		if perr != nil {
+			s.log.WarnContext(ctx, "pre-task plan: read prep text", "issue", iss.Key, "err", perr)
+		}
+		age := s.now().Sub(msTime(prepUpdated))
+		switch {
+		case prepState != "ready":
+			plan.PrepStale = true
+			plan.PrepReason = "task prep state is " + prepState
+		case curHash != "" && prepHash != "" && curHash != prepHash:
+			plan.PrepStale = true
+			plan.PrepReason = "task text or comments changed since prep ran"
+		case age > time.Duration(staleHours)*time.Hour:
+			plan.PrepStale = true
+			plan.PrepReason = fmt.Sprintf("task prep is %dh old (limit %dh)", int(age.Hours()), staleHours)
+		}
+	}
+	if (plan.PrepMissing || plan.PrepStale) && !prepRefreshEnabled {
+		plan.BaselineNotes = append(plan.BaselineNotes,
+			fmt.Sprintf("Task prep is stale/missing (%s) and automatic prep_refresh is disabled.", plan.PrepReason))
+	}
+
+	// 3. Baseline notes from escape ledger + prepped hotspot files.
+	var recentEscapes int
+	since30 := s.now().Add(-30 * 24 * time.Hour).UnixMilli()
+	if err := s.db.R.QueryRowContext(ctx,
+		`SELECT count(*) FROM escapes WHERE project_id = ? AND created_at >= ?`,
+		p.ID, since30).Scan(&recentEscapes); err == nil && recentEscapes > 0 {
+		plan.BaselineNotes = append(plan.BaselineNotes,
+			fmt.Sprintf("Project has %d recorded escape(s) in the last 30 days; check `wp code risk` before editing hotspots.", recentEscapes))
+	}
+	if prepNotesJSON != "" {
+		var notes struct {
+			Files []struct {
+				Path string `json:"path"`
+			} `json:"files"`
+		}
+		if json.Unmarshal([]byte(prepNotesJSON), &notes) == nil && len(notes.Files) > 0 {
+			var hotspots []string
+			for _, f := range notes.Files {
+				if f.Path == "" {
+					continue
+				}
+				var hits int
+				if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files WHERE path = ?`, f.Path).Scan(&hits) == nil && hits > 0 {
+					hotspots = append(hotspots, fmt.Sprintf("%s (%d past fix%s)", f.Path, hits, pluralES(hits)))
+					if len(hotspots) >= 4 {
+						break
+					}
+				}
+			}
+			if len(hotspots) > 0 {
+				plan.BaselineNotes = append(plan.BaselineNotes,
+					"Prepped escape-prone files: "+strings.Join(hotspots, ", ")+".")
+			}
+		}
+	}
+
+	return plan, nil
+}
+
+func pluralES(n int) string {
+	if n == 1 {
+		return ""
+	}
+	return "es"
+}
+
+// RecordPreTaskRun persists one pre-task step execution in quality_check_runs
+// and emits an audit event in events (WP-2075, C2). Requires RoleEditor on the
+// project (viewers cannot forge or record runs) and verifies the issue belongs
+// to the project and block_id exists in the resolved pipeline.
+func (s *Service) RecordPreTaskRun(ctx context.Context, actor *Actor, projectKey, issueKey string, in RecordPreTaskRunInput) error {
+	if actor == nil || actor.User == nil {
+		return ErrUnauthorized
+	}
+	p, err := s.projectByKey(ctx, projectKey)
+	if err != nil {
+		return err
+	}
+	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
+		return err
+	}
+	issID, err := s.resolveIssueID(ctx, s.db.R, issueKey)
+	if err != nil {
+		return err
+	}
+	iss, err := s.issueByID(ctx, s.db.R, issID, false)
+	if err != nil {
+		return err
+	}
+	if iss.ProjectID != p.ID {
+		return ErrNotFound
+	}
+
+	blockID := strings.TrimSpace(in.BlockID)
+	if blockID == "" {
+		return invalid("block_id is required")
+	}
+	verdict := strings.TrimSpace(in.Verdict)
+	if !pipeline.ValidPreTaskVerdict(verdict) {
+		return invalid("invalid verdict %q", in.Verdict)
+	}
+	if in.DurationMS < 0 {
+		return invalid("duration_ms cannot be negative")
+	}
+
+	normRepo := pipeline.NormalizeRepo(in.Repo)
+	resolved, err := s.pipelines.Resolve(ctx, actor.ID(), p.ID, normRepo)
+	if err != nil {
+		return err
+	}
+	var matched *PipelinePreTaskBlock
+	for i := range resolved.Effective.PreTask {
+		if resolved.Effective.PreTask[i].ID == blockID {
+			b := resolved.Effective.PreTask[i]
+			matched = &b
+			break
+		}
+	}
+	if matched == nil && !pipeline.IsBuiltInPreTask(blockID) {
+		return invalid("unknown pre-task block %q for project %s", blockID, p.Key)
+	}
+
+	category := pipeline.CategoryPreTask
+	eventKind := "pipeline.pretask.ran"
+	if matched != nil && matched.Kind == pipeline.PreTaskCustomCommand {
+		category = pipeline.CategoryPreTaskCustom
+		eventKind = "pipeline.pretask.custom_command"
+	}
+	phase := strings.TrimSpace(in.Phase)
+	if phase == "" && matched != nil {
+		phase = matched.EffectivePhase()
+	}
+	summary := kernel.TruncateBytes(strings.TrimSpace(in.Summary), 500)
+	iid := iss.ID
+
+	return s.write(ctx, actor, func(t *tx) error {
+		if err := s.pipelines.RecordCheckRunTx(ctx, t, pipeline.CheckRunRecord{
+			ProjectID:  p.ID,
+			Repo:       normRepo,
+			IssueID:    &iid,
+			Phase:      pipeline.PhasePreTask,
+			Category:   category,
+			CheckName:  blockID,
+			Verdict:    verdict,
+			DurationMS: in.DurationMS,
+			Summary:    summary,
+		}); err != nil {
+			return err
+		}
+		data := map[string]any{
+			"issue_key":   iss.Key,
+			"repo":        normRepo,
+			"block_id":    blockID,
+			"phase":       phase,
+			"verdict":     verdict,
+			"duration_ms": in.DurationMS,
+		}
+		if in.CommandSHA256 != "" {
+			data["command_sha256"] = kernel.TruncateBytes(strings.TrimSpace(in.CommandSHA256), 64)
+		}
+		if in.RunnerName != "" {
+			data["runner_name"] = kernel.TruncateBytes(strings.TrimSpace(in.RunnerName), 120)
+		}
+		if in.TrustStatus != "" {
+			data["trust_status"] = kernel.TruncateBytes(strings.TrimSpace(in.TrustStatus), 64)
+		}
+		t.emit(&Event{
+			Kind:      eventKind,
+			ProjectID: p.ID,
+			IssueID:   iid,
+			Field:     blockID,
+			New:       verdict,
+			Data:      data,
+		})
+		return nil
+	})
+}

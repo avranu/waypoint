@@ -135,4 +135,39 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	if code := web.json("GET", "/api/v1/projects/WPA/pipeline/efficacy?days=30", nil, &eff); code != 200 || eff.Days != 30 {
 		t.Fatalf("efficacy: %d %+v", code, eff)
 	}
+
+	// 9. Pre-task plan + audit recording endpoints (WP-2075, C2).
+	var issA map[string]any
+	if code := web.json("POST", "/api/v1/issues", map[string]any{"project": "WPA", "title": "PreTask API issue"}, &issA); code != 200 {
+		t.Fatalf("create WPA issue: %d %v", code, issA)
+	}
+	issKeyA := issA["key"].(string)
+	issKeyB := issB["key"].(string)
+
+	// Cross-project pre-task plan & record return 404.
+	if code, _ := web.do("GET", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyB, nil); code != 404 {
+		t.Fatalf("expected 404 for cross-project pre-task plan, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyB+"/record", core.RecordPreTaskRunInput{
+		BlockID: "git_sync", Verdict: "pass", DurationMS: 10,
+	}); code != 404 {
+		t.Fatalf("expected 404 for cross-project pre-task record, got %d", code)
+	}
+
+	// Owner fetches pre-task plan and records a built-in step run.
+	var prePlan core.PipelinePreTaskPlan
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyA+"?repo=org/repo-a", nil, &prePlan); code != 200 || prePlan.IssueKey != issKeyA || len(prePlan.Blocks) < 4 {
+		t.Fatalf("pre-task plan: %d %+v", code, prePlan)
+	}
+	if code, b := web.do("POST", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyA+"/record", core.RecordPreTaskRunInput{
+		Repo: "org/repo-a", BlockID: "git_sync", Phase: "pre_launch", Verdict: "pass", DurationMS: 15, Summary: "fetched",
+	}); code != 200 {
+		t.Fatalf("record pre-task run: %d %s", code, b)
+	}
+	// Unknown block ID rejected with 400.
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyA+"/record", core.RecordPreTaskRunInput{
+		BlockID: "not_a_block", Verdict: "pass", DurationMS: 5,
+	}); code != 400 {
+		t.Fatalf("expected 400 for unknown pre-task block, got %d", code)
+	}
 }

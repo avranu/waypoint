@@ -123,6 +123,21 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 					CheckName: "tests", Model: "haiku", Runs: 4, ConfirmationRate: 0.75, SettledPrecision: 0.8, Fixed: 4, Rejected: 1, PriorWeight: 0.71, TotalCostUSD: 0.025,
 				}},
 			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/pre-task/WP-42":
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey:      "WP",
+				IssueKey:        "WP-42",
+				Repo:            "org/app",
+				RecommendedBase: "feat/parent",
+				StackReason:     "open parent PR #12 (Parent)",
+				PrepStale:       true,
+				PrepReason:      "task prep is 30h old (limit 24h)",
+				BaselineNotes:   []string{"Related parent PR #12 is open on branch feat/parent."},
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "git_sync", Kind: "git_sync", Phase: "pre_launch", Enabled: true, Source: "system"},
+					{ID: "custom_check", Kind: "custom_command", Phase: "post_worktree", Command: "echo ok", CommandSHA256: core.PipelineCommandDigest("echo ok"), Enabled: true, Blocking: true, Source: "repo", Authorized: true, TrustStatus: "owner_authorized"},
+				},
+			})
 		default:
 			http.NotFound(w, r)
 		}
@@ -186,6 +201,34 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	out.Reset()
 	if code := run([]string{"report", "quality", "pipeline", "-p", "WP"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "settled= 80%") {
 		t.Fatalf("report quality pipeline: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	// wp pipeline pre-task shows recommended base, prep staleness, baseline notes, and local trust hint.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "pre-task", "WP-42", "--repo", "org/app"}, &out, &errb); code != 0 ||
+		!strings.Contains(out.String(), "origin/feat/parent") ||
+		!strings.Contains(out.String(), "local=untrusted") ||
+		!strings.Contains(out.String(), "wp runner trust-pretask --repo org/app --digest") {
+		t.Fatalf("pipeline pre-task: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	// Trust digest locally via CLI, then re-run pre-task and confirm local=trusted; then revoke.
+	digest := core.PipelineCommandDigest("echo ok")
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"runner", "trust-pretask", "--repo", "org/app", "--digest", digest}, &out, &errb); code != 0 {
+		t.Fatalf("runner trust-pretask: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "pre-task", "WP-42", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "local=trusted") {
+		t.Fatalf("pipeline pre-task after trust: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"runner", "trust-pretask", "--revoke", "--repo", "org/app", "--digest", digest}, &out, &errb); code != 0 {
+		t.Fatalf("runner trust-pretask revoke: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 }
 

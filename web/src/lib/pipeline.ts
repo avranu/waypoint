@@ -19,14 +19,63 @@ export interface PipelineCheckOverride {
   model?: string
 }
 
+export interface PipelinePreTaskBlockMeta {
+  id: string
+  kind: string
+  label: string
+  default_phase: 'pre_launch' | 'post_worktree' | string
+  default_enabled: boolean
+  default_stale_hours?: number
+  default_timeout_sec: number
+  description: string
+}
+
+export interface PipelinePreTaskBlock {
+  id: string
+  kind: string
+  label: string
+  phase: 'pre_launch' | 'post_worktree' | string
+  enabled: boolean
+  blocking?: boolean
+  stale_hours?: number
+  timeout_sec?: number
+  command?: string
+  command_sha256?: string
+  source?: PipelineLayerSource
+  authorized?: boolean
+  trust_status?: string
+  trust_reason?: string
+  configured_by?: string
+}
+
+export interface PipelinePreTaskBlockOverride {
+  enabled?: boolean
+  blocking?: boolean
+  stale_hours?: number
+  timeout_sec?: number
+}
+
+export interface PipelineCustomPreTaskCommand {
+  id: string
+  label?: string
+  phase?: 'pre_launch' | 'post_worktree' | ''
+  command: string
+  enabled: boolean
+  blocking?: boolean
+  timeout_sec?: number
+}
+
 export interface PipelineConfig {
   expanded_checks: boolean
   checks: Record<string, PipelineCheckConfig>
+  pre_task: PipelinePreTaskBlock[]
 }
 
 export interface PipelineConfigOverride {
   expanded_checks?: boolean
   checks?: Record<string, PipelineCheckOverride>
+  pre_task?: Record<string, PipelinePreTaskBlockOverride>
+  custom_pre_task?: PipelineCustomPreTaskCommand[]
 }
 
 export interface UserPipelineDefaults {
@@ -51,6 +100,7 @@ export interface SavePipelineOverrideInput {
 export interface PipelineLayerProvenance {
   expanded_checks: PipelineLayerSource
   checks: Record<string, PipelineLayerSource>
+  pre_task: Record<string, PipelineLayerSource>
 }
 
 export interface ResolvedPipeline {
@@ -65,6 +115,7 @@ export interface ResolvedPipeline {
   provenance: PipelineLayerProvenance
   repo_overrides: string[]
   catalog: PipelineCheckMeta[]
+  pre_task_catalog: PipelinePreTaskBlockMeta[]
   updated_at?: string
 }
 

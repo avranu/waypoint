@@ -221,11 +221,17 @@ func (s *Service) BootstrapInvite(ctx context.Context) (*UserLink, error) {
 func (s *Service) Permissions() PermissionCatalog { return s.users.Permissions() }
 
 // Quality pipeline types re-exported so internal/api and cmd/wp import only
-// internal/core (WP-ADR151, WP-2077).
+// internal/core (WP-ADR151, WP-2077, WP-2075).
 type (
 	PipelineCheckMeta             = pipeline.CheckMeta
 	PipelineCheckConfig           = pipeline.CheckConfig
 	PipelineCheckOverride         = pipeline.CheckOverride
+	PipelinePreTaskBlockMeta      = pipeline.PreTaskBlockMeta
+	PipelinePreTaskBlock          = pipeline.PreTaskBlock
+	PipelinePreTaskBlockOverride  = pipeline.PreTaskBlockOverride
+	PipelineCustomPreTaskCommand  = pipeline.CustomPreTaskCommand
+	PipelinePreTaskPlan           = pipeline.PreTaskPlan
+	RecordPreTaskRunInput         = pipeline.RecordPreTaskRunInput
 	PipelineConfig                = pipeline.Config
 	PipelineConfigOverride        = pipeline.ConfigOverride
 	UserPipelineDefaults          = pipeline.UserDefaults
@@ -238,3 +244,10 @@ type (
 	PipelineEfficacyAlarm         = pipeline.EfficacyAlarm
 	PipelineEfficacyReport        = pipeline.EfficacyReport
 )
+
+// PipelineNormalizeRepo normalizes a repository slug ("Owner/Repo.git" -> "owner/repo").
+func PipelineNormalizeRepo(repo string) string { return pipeline.NormalizeRepo(repo) }
+
+// PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom
+// pre-task command (WP-2075, C2).
+func PipelineCommandDigest(cmd string) string { return pipeline.CommandDigest(cmd) }

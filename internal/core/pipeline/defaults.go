@@ -55,6 +55,7 @@ func SystemDefaults() Config {
 	return Config{
 		ExpandedChecks: false,
 		Checks:         checks,
+		PreTask:        DefaultPreTaskBlocks(),
 	}
 }
 
@@ -68,8 +69,18 @@ func NormalizeRepo(repo string) string {
 	return r
 }
 
-// ValidateOverride validates a sparse override before persisting it.
+// ValidateOverride validates a sparse override before persisting it at project
+// or repository scope.
 func ValidateOverride(ov ConfigOverride) error {
+	return validateOverrideScope(ov, true)
+}
+
+// ValidateUserOverride validates a sparse override persisted at user-default scope.
+func ValidateUserOverride(ov ConfigOverride) error {
+	return validateOverrideScope(ov, false)
+}
+
+func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 	if len(ov.Checks) > 64 {
 		return kernel.Invalid("too many check overrides (%d; max 64)", len(ov.Checks))
 	}
@@ -84,7 +95,7 @@ func ValidateOverride(ov ConfigOverride) error {
 			}
 		}
 	}
-	return nil
+	return ValidatePreTaskOverrides(ov, allowCustomPreTask)
 }
 
 // CleanOverride trims model strings and drops completely empty check entries so
@@ -115,6 +126,7 @@ func CleanOverride(ov ConfigOverride) ConfigOverride {
 			out.Checks = cleaned
 		}
 	}
+	out.PreTask, out.CustomPreTask = cleanPreTaskOverrides(ov)
 	return out
 }
 
@@ -164,6 +176,7 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 
 	// User layer: account-level expanded_checks column is the single source of
 	// truth for user ExpandedChecks; overrides_json carries sparse check tweaks.
+	var userPreOv ConfigOverride
 	if user.UserID > 0 {
 		uOv := user.Overrides
 		uOv.ExpandedChecks = nil
@@ -172,9 +185,12 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 			uOv.ExpandedChecks = &t
 		}
 		apply(SourceUser, uOv)
+		userPreOv = user.Overrides
 	}
 	apply(SourceProject, projectOv)
 	apply(SourceRepo, repoOv)
+
+	eff.PreTask, prov.PreTask = mergePreTask(userPreOv, projectOv, repoOv)
 
 	return eff, prov
 }

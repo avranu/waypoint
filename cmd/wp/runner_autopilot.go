@@ -429,7 +429,7 @@ func pastedOnly(box, review string) bool {
 // promptSession gives the fresh session newID (process pid, in pane) the
 // task's wp next answer as its prompt, once it is ready for one. base carries
 // what the restart already has to report; dir is where wp next runs.
-func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilotJob, dir, socket, pane string, pid int, newID string, base autopilotResult) outcome {
+func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilotJob, dir, socket, pane string, pid int, newID string, base autopilotResult, preTaskNotes []string) outcome {
 	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }
 	cleared := func(format string, a ...any) outcome {
 		d := fmt.Sprintf(format, a...)
@@ -459,6 +459,8 @@ func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilo
 		w := "wp next " + in.Key + " failed: " + firstLine(strings.TrimSpace(answer)+" "+nextErr.Error())
 		res.Warning = strings.TrimSpace(res.Warning + " " + w)
 		say("%s", w)
+	} else if noteBlock := formatPreTaskNotes(preTaskNotes); noteBlock != "" {
+		answer = strings.TrimRight(answer, "\n") + noteBlock
 	}
 	prompt := autopilotPrompt(in, answer, nextErr)
 	p.c.notePastedPrompt(newID, in.Key, prompt)

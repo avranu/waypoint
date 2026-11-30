@@ -91,6 +91,18 @@ type State struct {
 	// wp ship uses, by task key (WP-1093).
 	ShipEnds  map[string]*shipEnd     `json:"ship_ends,omitempty"`
 	Summaries map[string]*keptSummary `json:"ship_summaries,omitempty"`
+	// Local machine trust for custom pre-task commands, keyed by normalized
+	// repo slug ("owner/repo"). Never writable from the server or agent shells
+	// (WP-2075, C2).
+	PreTaskTrust map[string]*preTaskRepoTrust `json:"pre_task_trust,omitempty"`
+}
+
+// preTaskRepoTrust records a user's explicit local consent on this machine for
+// custom pre-task shell commands in one repository (WP-2075, C2).
+type preTaskRepoTrust struct {
+	AllCommands bool                 `json:"all_commands,omitempty"`
+	Digests     map[string]time.Time `json:"digests,omitempty"` // sha256 hex -> approved at
+	UpdatedAt   time.Time            `json:"updated_at,omitzero"`
 }
 
 // claim is a task taken with next/batch from one directory, so parallel

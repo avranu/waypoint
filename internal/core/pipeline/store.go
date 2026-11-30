@@ -201,7 +201,7 @@ func (st *Store) GetUserDefaults(ctx context.Context, userID int64) (*UserDefaul
 // SaveUserDefaults writes a user's account-wide defaults with optional CAS.
 func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in SaveUserDefaultsInput) (*UserDefaults, error) {
 	if in.Overrides != nil {
-		if err := ValidateOverride(*in.Overrides); err != nil {
+		if err := ValidateUserOverride(*in.Overrides); err != nil {
 			return nil, err
 		}
 	}
@@ -338,8 +338,41 @@ func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo stri
 		Provenance:      prov,
 		RepoOverrides:   repoList,
 		Catalog:         KnownChecks(),
+		PreTaskCatalog:  KnownPreTaskBlocks(),
 		UpdatedAt:       activeUpd,
 	}, nil
+}
+
+// ScopeUpdatedBy returns the user IDs recorded in quality_pipelines.updated_by
+// for the project-level row and (when repo != "") the repo-level row so callers
+// can verify that custom pre-task command authors remain active project owners
+// (WP-2075, C2).
+func (st *Store) ScopeUpdatedBy(ctx context.Context, projectID int64, repo string) (projUID, repoUID int64, err error) {
+	readUID := func(normRepo string) (int64, error) {
+		var uid sql.NullInt64
+		qerr := st.k.DB.R.QueryRowContext(ctx,
+			`SELECT updated_by FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&uid)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return 0, nil
+		}
+		if qerr != nil {
+			return 0, qerr
+		}
+		if uid.Valid {
+			return uid.Int64, nil
+		}
+		return 0, nil
+	}
+	if projUID, err = readUID(""); err != nil {
+		return 0, 0, err
+	}
+	if nr := NormalizeRepo(repo); nr != "" {
+		if repoUID, err = readUID(nr); err != nil {
+			return 0, 0, err
+		}
+	}
+	return projUID, repoUID, nil
 }
 
 func (st *Store) readScopeRow(ctx context.Context, projectID int64, normRepo string) (ConfigOverride, int, *time.Time, bool, error) {

@@ -187,6 +187,19 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if base.Warning != "" {
 		say("%s", base.Warning)
 	}
+	projKey, _, _ := strings.Cut(in.Key, "-")
+	var preLaunch preTaskOutcome
+	if rl.root != "" {
+		preLaunch = p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
+		if w := preLaunch.warningText(); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
+		if preLaunch.Blocked {
+			say("held: %s", preLaunch.BlockReason)
+			return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: "pre_task_blocked", Detail: preLaunch.BlockReason}}
+		}
+	}
+	preNotes := append([]string{}, preLaunch.Notes...)
 	var unshipped chan []string
 	ended := func(format string, a ...any) outcome {
 		d := fmt.Sprintf(format, a...)
@@ -235,11 +248,13 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		return failed("typed /exit, but Claude Code was still running 30 s later")
 	}
 	worktree := ""
+	worktreeNamePicked := ""
 	if rl.worktree {
 		name := worktreeName(ctx, rl.root, in.Key)
 		if name == "" {
 			return ended("no worktree for this session: every name for %s is taken", in.Key)
 		} else {
+			worktreeNamePicked = name
 			worktree = filepath.Join(rl.root, autopilotWorktrees, name)
 			freeStaleLocks(ctx, rl.root, in.Key, say)
 			rl.args = append([]string{"--worktree", name}, rl.args...)
@@ -253,6 +268,31 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		base.Kept = p.sweepWorktrees(ctx, run, in, rl, spare)
 		unshipped = make(chan []string, 1)
 		go func() { unshipped <- p.noteUnshipped(ctx, run, in, rl) }()
+	}
+	setupRan := false
+	if rl.worktree && worktreeNamePicked != "" {
+		if wt, created, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
+			say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
+		} else if wt != "" {
+			worktree = wt
+			if prepWarn != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+			}
+			if created {
+				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+					base.Warning = strings.TrimSpace(base.Warning + " " + w)
+				}
+				setupRan = true
+			}
+			postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, worktree, projKey, in.Key, preLaunch.StackBase, say)
+			if w := postOut.warningText(); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			}
+			preNotes = append(preNotes, postOut.Notes...)
+			if postOut.Blocked {
+				return ended("pre-task blocked: %s", postOut.BlockReason)
+			}
+		}
 	}
 	line := rl.commandLine()
 	if rl.respawn {
@@ -293,14 +333,16 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if worktree != "" {
 		if waitUntil(ctx, 10*time.Second, func() bool { return dirExists(worktree) }) {
 			dir = worktree
-			if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
-				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			if !setupRan {
+				if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
+					base.Warning = strings.TrimSpace(base.Warning + " " + w)
+				}
 			}
 		} else {
 			return ended("the new session's worktree didn't appear at %s, so it isn't prompted from the checkout", worktree)
 		}
 	}
-	done := p.promptSession(ctx, run, in, dir, socket, pane, next.PID, next.SessionID, base)
+	done := p.promptSession(ctx, run, in, dir, socket, pane, next.PID, next.SessionID, base, dedupeStrings(preNotes))
 	if r, ok := done.Result.(autopilotResult); ok && unshipped != nil {
 		r.Unshipped = <-unshipped
 		done.Result = r

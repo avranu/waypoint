@@ -59,6 +59,7 @@ var persistedKinds = []string{
 	EvExternalPROpened, EvExternalPRMerged, EvExternalPRClosed, EvExternalIssueClose,
 	EvSprintStarted, EvSprintClosed,
 	EvProjectMember,
+	"pipeline.pretask.ran", "pipeline.pretask.custom_command",
 	EvIssueStep,
 }
 

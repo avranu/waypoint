@@ -70,6 +70,12 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 			run:      cmdQualityPipelineReport,
 			examples: []string{"wp pipeline efficacy --days 30"},
 		},
+		{
+			name: "pre-task", args: "KEY [--repo OWNER/NAME] [--json]",
+			summary:  "inspect the resolved pre-task plan, stack base, prep freshness, and custom command trust",
+			run:      cmdPipelinePreTask,
+			examples: []string{"wp pipeline pre-task WP-42", "wp pipeline pre-task WP-42 --repo owner/app"},
+		},
 	},
 }
 
@@ -173,6 +179,113 @@ func cmdPipelineShow(c *cli, args []string) error {
 		chk := res.Effective.Checks[id]
 		src := res.Provenance.Checks[id]
 		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s)\n", onOff(chk.Enabled), id, chk.Model, src)
+	}
+	if len(res.Effective.PreTask) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nPre-task steps:")
+		for _, blk := range res.Effective.PreTask {
+			mode := "advisory"
+			if blk.Blocking {
+				mode = "blocking"
+			}
+			extra := ""
+			if blk.StaleHours > 0 {
+				extra += fmt.Sprintf(" stale=%dh", blk.StaleHours)
+			}
+			if blk.Kind == "custom_command" {
+				extra += fmt.Sprintf(" custom sha256=%.12s", blk.CommandSHA256)
+			}
+			_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s (from %s)%s\n",
+				onOff(blk.Enabled), blk.ID, blk.EffectivePhase(), mode, cmpStr(blk.Source, "system"), extra)
+		}
+	}
+	return nil
+}
+
+func cmdPipelinePreTask(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return c.usage("wp pipeline pre-task requires one issue KEY")
+	}
+	key := strings.ToUpper(strings.TrimSpace(pos[0]))
+	if !keyRE.MatchString(key) {
+		return c.usage("%q isn't an issue key like APP-12", pos[0])
+	}
+	proj, _, _ := strings.Cut(key, "-")
+	if proj == "" {
+		if proj, err = c.pipelineProject(sf); err != nil {
+			return err
+		}
+	}
+	r := strings.TrimSpace(*repo)
+	if r == "" {
+		if dir, err := os.Getwd(); err == nil {
+			r = repoSlugFor(dir)
+		}
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
+	if r != "" {
+		path += "?repo=" + url.QueryEscape(r)
+	}
+	var pl core.PipelinePreTaskPlan
+	if err := c.do("GET", path, nil, &pl); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(pl)
+	}
+	_, _ = fmt.Fprintf(c.out, "Pre-task plan for %s [%s] repo=%s\n", pl.IssueKey, pl.ProjectKey, cmpStr(pl.Repo, "(project)"))
+	if pl.RecommendedBase != "" {
+		_, _ = fmt.Fprintf(c.out, "Recommended base: origin/%s (%s)\n", pl.RecommendedBase, pl.StackReason)
+	} else {
+		_, _ = fmt.Fprintln(c.out, "Recommended base: default branch")
+	}
+	switch {
+	case pl.PrepMissing:
+		_, _ = fmt.Fprintf(c.out, "Task prep: missing (%s)\n", pl.PrepReason)
+	case pl.PrepStale:
+		_, _ = fmt.Fprintf(c.out, "Task prep: stale (%s)\n", pl.PrepReason)
+	default:
+		_, _ = fmt.Fprintln(c.out, "Task prep: fresh")
+	}
+	if len(pl.BaselineNotes) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nBaseline notes:")
+		for _, n := range pl.BaselineNotes {
+			_, _ = fmt.Fprintf(c.out, "  - %s\n", n)
+		}
+	}
+	st := c.loadState()
+	_, _ = fmt.Fprintln(c.out, "\nSteps:")
+	for _, blk := range pl.Blocks {
+		mode := "advisory"
+		if blk.Blocking {
+			mode = "blocking"
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s (from %s)\n",
+			onOff(blk.Enabled), blk.ID, blk.EffectivePhase(), mode, cmpStr(blk.Source, "system"))
+		if blk.Kind == "custom_command" {
+			localTrusted := false
+			if tr := st.PreTaskTrust[core.PipelineNormalizeRepo(pl.Repo)]; tr != nil {
+				if tr.AllCommands {
+					localTrusted = true
+				} else if tr.Digests != nil {
+					_, localTrusted = tr.Digests[strings.ToLower(blk.CommandSHA256)]
+				}
+			}
+			_, _ = fmt.Fprintf(c.out, "        cmd: %s\n", blk.Command)
+			_, _ = fmt.Fprintf(c.out, "        sha256: %s · server=%s · local=%s\n",
+				blk.CommandSHA256, cmpStr(blk.TrustStatus, "unknown"), map[bool]string{true: "trusted", false: "untrusted"}[localTrusted])
+			if !blk.Authorized && blk.TrustReason != "" {
+				_, _ = fmt.Fprintf(c.out, "        refused: %s\n", blk.TrustReason)
+			} else if blk.Authorized && !localTrusted && pl.Repo != "" {
+				_, _ = fmt.Fprintf(c.out, "        trust locally: wp runner trust-pretask --repo %s --digest %s\n", pl.Repo, blk.CommandSHA256)
+			}
+		}
 	}
 	return nil
 }

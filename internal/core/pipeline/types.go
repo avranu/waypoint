@@ -11,15 +11,39 @@ import "time"
 
 // Check phases and categories recorded in quality_check_runs.
 const (
+	PhasePreTask = "pre_task"
 	PhasePreShip = "pre_ship"
 
-	CategoryLLMCheck = "llm_check"
+	CategoryLLMCheck      = "llm_check"
+	CategoryPreTask       = "pre_task"
+	CategoryPreTaskCustom = "pre_task_custom"
 
 	VerdictPass    = "pass"
 	VerdictWarn    = "warn"
 	VerdictFail    = "fail"
 	VerdictSkipped = "skipped"
 	VerdictError   = "error"
+)
+
+// Pre-task execution phases and built-in block kinds (WP-2075).
+const (
+	PreTaskPhasePreLaunch    = "pre_launch"
+	PreTaskPhasePostWorktree = "post_worktree"
+
+	PreTaskGitSync        = "git_sync"
+	PreTaskStackBase      = "stack_base_detect"
+	PreTaskPrepRefresh    = "prep_refresh"
+	PreTaskContextMetrics = "context_metrics_refresh"
+	PreTaskCustomCommand  = "custom_command"
+)
+
+// TrustStatus values for custom pre-task commands (WP-2075, C2).
+const (
+	TrustOwnerAuthorized  = "owner_authorized"
+	TrustRevokedAuthor    = "revoked_author"
+	TrustViewerNotAllowed = "viewer_not_allowed"
+	TrustLocalTrusted     = "local_trusted"
+	TrustLocalUntrusted   = "local_untrusted"
 )
 
 // Inheritance layer names reported in Provenance.
@@ -53,27 +77,131 @@ type CheckOverride struct {
 	Model   *string `json:"model,omitempty"`
 }
 
+// PreTaskBlockMeta describes one built-in pre-task step supported by the runtime.
+type PreTaskBlockMeta struct {
+	ID                string `json:"id"`
+	Kind              string `json:"kind"`
+	Label             string `json:"label"`
+	DefaultPhase      string `json:"default_phase"`
+	DefaultEnabled    bool   `json:"default_enabled"`
+	DefaultStaleHours int    `json:"default_stale_hours,omitempty"`
+	DefaultTimeoutSec int    `json:"default_timeout_sec"`
+	Description       string `json:"description"`
+}
+
+// PreTaskBlock is a resolved effective pre-task step (built-in or custom command).
+type PreTaskBlock struct {
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`
+	Label         string `json:"label"`
+	Phase         string `json:"phase"`
+	Enabled       bool   `json:"enabled"`
+	Blocking      bool   `json:"blocking,omitempty"`
+	StaleHours    int    `json:"stale_hours,omitempty"`
+	TimeoutSec    int    `json:"timeout_sec,omitempty"`
+	Command       string `json:"command,omitempty"`
+	CommandSHA256 string `json:"command_sha256,omitempty"`
+	Source        string `json:"source,omitempty"`
+	// Trust metadata populated by GetPreTaskPlan for custom_command blocks (C2).
+	Authorized   bool   `json:"authorized,omitempty"`
+	TrustStatus  string `json:"trust_status,omitempty"`
+	TrustReason  string `json:"trust_reason,omitempty"`
+	ConfiguredBy string `json:"configured_by,omitempty"`
+}
+
+// EffectivePhase returns the canonical phase for b so default-phase custom
+// commands always run in post_worktree and never fall through (WP-2075, H10).
+func (b PreTaskBlock) EffectivePhase() string {
+	switch b.Phase {
+	case PreTaskPhasePreLaunch, PreTaskPhasePostWorktree:
+		return b.Phase
+	}
+	if b.Kind == PreTaskCustomCommand {
+		return PreTaskPhasePostWorktree
+	}
+	return PreTaskPhasePreLaunch
+}
+
+// PreTaskBlockOverride is a sparse override for one built-in pre-task block.
+type PreTaskBlockOverride struct {
+	Enabled    *bool `json:"enabled,omitempty"`
+	Blocking   *bool `json:"blocking,omitempty"`
+	StaleHours *int  `json:"stale_hours,omitempty"`
+	TimeoutSec *int  `json:"timeout_sec,omitempty"`
+}
+
+// CustomPreTaskCommand is an owner-configured shell command run during pre-task
+// preparation once authorized by an active project owner and trusted locally on
+// the runner (WP-2075, C2).
+type CustomPreTaskCommand struct {
+	ID         string `json:"id"`
+	Label      string `json:"label,omitempty"`
+	Phase      string `json:"phase,omitempty"` // "" or "post_worktree" (default) | "pre_launch"
+	Command    string `json:"command"`
+	Enabled    bool   `json:"enabled"`
+	Blocking   bool   `json:"blocking,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+}
+
+// PreTaskPlan is returned by GET /api/v1/projects/{key}/pipeline/pre-task/{issueKey}.
+type PreTaskPlan struct {
+	ProjectKey      string         `json:"project_key"`
+	IssueKey        string         `json:"issue_key"`
+	Repo            string         `json:"repo,omitempty"`
+	Blocks          []PreTaskBlock `json:"blocks"`
+	RecommendedBase string         `json:"recommended_base,omitempty"`
+	StackPRNumber   int            `json:"stack_pr_number,omitempty"`
+	StackPRTitle    string         `json:"stack_pr_title,omitempty"`
+	StackReason     string         `json:"stack_reason,omitempty"`
+	PrepMissing     bool           `json:"prep_missing,omitempty"`
+	PrepStale       bool           `json:"prep_stale,omitempty"`
+	PrepReason      string         `json:"prep_reason,omitempty"`
+	BaselineNotes   []string       `json:"baseline_notes"`
+}
+
+// RecordPreTaskRunInput is posted by a runner to record and audit one pre-task
+// step execution against an issue (WP-2075).
+type RecordPreTaskRunInput struct {
+	Repo          string `json:"repo,omitempty"`
+	BlockID       string `json:"block_id"`
+	Phase         string `json:"phase,omitempty"`
+	Verdict       string `json:"verdict"`
+	DurationMS    int64  `json:"duration_ms"`
+	Summary       string `json:"summary,omitempty"`
+	CommandSHA256 string `json:"command_sha256,omitempty"`
+	RunnerName    string `json:"runner_name,omitempty"`
+	TrustStatus   string `json:"trust_status,omitempty"`
+}
+
 // Config is the fully resolved effective pipeline configuration for a
 // (user, project, repo) tuple.
 type Config struct {
 	ExpandedChecks bool                   `json:"expanded_checks"`
 	Checks         map[string]CheckConfig `json:"checks"`
+	PreTask        []PreTaskBlock         `json:"pre_task"`
 }
 
 // ConfigOverride is a sparse patch stored at the user, project, or repo layer.
 // Nil fields inherit; explicit non-nil values override (including false to opt out).
 type ConfigOverride struct {
-	ExpandedChecks *bool                    `json:"expanded_checks,omitempty"`
-	Checks         map[string]CheckOverride `json:"checks,omitempty"`
+	ExpandedChecks *bool                           `json:"expanded_checks,omitempty"`
+	Checks         map[string]CheckOverride        `json:"checks,omitempty"`
+	PreTask        map[string]PreTaskBlockOverride `json:"pre_task,omitempty"`
+	CustomPreTask  []CustomPreTaskCommand          `json:"custom_pre_task,omitempty"`
 }
 
 // IsEmpty reports whether the override contains no explicit fields.
 func (o ConfigOverride) IsEmpty() bool {
-	if o.ExpandedChecks != nil {
+	if o.ExpandedChecks != nil || len(o.CustomPreTask) > 0 {
 		return false
 	}
 	for _, c := range o.Checks {
 		if c.Enabled != nil || c.Model != nil {
+			return false
+		}
+	}
+	for _, p := range o.PreTask {
+		if p.Enabled != nil || p.Blocking != nil || p.StaleHours != nil || p.TimeoutSec != nil {
 			return false
 		}
 	}
@@ -107,22 +235,24 @@ type SaveOverrideInput struct {
 type LayerProvenance struct {
 	ExpandedChecks string            `json:"expanded_checks"` // system | user | project | repo
 	Checks         map[string]string `json:"checks"`          // check_id -> system | user | project | repo
+	PreTask        map[string]string `json:"pre_task"`        // block_id -> system | user | project | repo
 }
 
 // ResolvedPipeline is returned by GET/PUT/DELETE /api/v1/projects/{key}/pipeline.
 type ResolvedPipeline struct {
-	ProjectID       int64           `json:"project_id"`
-	Repo            string          `json:"repo"`
-	Source          string          `json:"source"`  // system | user | project | repo
-	Version         int             `json:"version"` // version of the active scope (project or repo; 0 if no row)
-	Effective       Config          `json:"effective"`
-	UserDefaults    UserDefaults    `json:"user_defaults"`
-	ProjectOverride ConfigOverride  `json:"project_override"`
-	RepoOverride    ConfigOverride  `json:"repo_override"`
-	Provenance      LayerProvenance `json:"provenance"`
-	RepoOverrides   []string        `json:"repo_overrides"`
-	Catalog         []CheckMeta     `json:"catalog"`
-	UpdatedAt       *time.Time      `json:"updated_at,omitempty"`
+	ProjectID       int64              `json:"project_id"`
+	Repo            string             `json:"repo"`
+	Source          string             `json:"source"`  // system | user | project | repo
+	Version         int                `json:"version"` // version of the active scope (project or repo; 0 if no row)
+	Effective       Config             `json:"effective"`
+	UserDefaults    UserDefaults       `json:"user_defaults"`
+	ProjectOverride ConfigOverride     `json:"project_override"`
+	RepoOverride    ConfigOverride     `json:"repo_override"`
+	Provenance      LayerProvenance    `json:"provenance"`
+	RepoOverrides   []string           `json:"repo_overrides"`
+	Catalog         []CheckMeta        `json:"catalog"`
+	PreTaskCatalog  []PreTaskBlockMeta `json:"pre_task_catalog"`
+	UpdatedAt       *time.Time         `json:"updated_at,omitempty"`
 }
 
 // CheckRunRecord is one server-derived row in quality_check_runs.

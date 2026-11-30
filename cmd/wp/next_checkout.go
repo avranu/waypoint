@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // fetchTimeout bounds the fetch wp next starts: a hung remote shows as a
@@ -110,11 +112,73 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	if err != nil {
 		return
 	}
-	at := c.ownWorktree(dir, key)
+	plan := c.bestEffortPreTaskPlan(dir, key)
+	stackBase := verifiedStackBase(dir, plan)
+	at := c.ownWorktree(dir, key, stackBase)
 	if text := checkoutReport(at, key, fetchErr); text != "" {
 		c.println()
 		c.print(text)
 	}
+	if plan != nil && len(plan.BaselineNotes) > 0 {
+		c.println("Pre-task notes:")
+		for _, n := range plan.BaselineNotes {
+			if n = strings.TrimSpace(n); n != "" {
+				c.println("  - " + n)
+			}
+		}
+	}
+}
+
+// bestEffortPreTaskPlan fetches the issue's pre-task plan for wp next so
+// interactive/direct sessions also receive stack-base detection and baseline
+// notes (WP-2075). Fail-open on older servers or offline checkouts.
+func (c *cli) bestEffortPreTaskPlan(dir, key string) *core.PipelinePreTaskPlan {
+	if c == nil || c.server() == "" || c.asJSON || key == "" {
+		return nil
+	}
+	proj, _, ok := strings.Cut(key, "-")
+	if !ok || proj == "" {
+		return nil
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
+	if repo := core.PipelineNormalizeRepo(repoSlugFor(dir)); repo != "" {
+		path += "?repo=" + url.QueryEscape(repo)
+	}
+	var pl core.PipelinePreTaskPlan
+	if err := c.do("GET", path, nil, &pl); err != nil {
+		return nil
+	}
+	if pl.IssueKey == "" {
+		return nil
+	}
+	return &pl
+}
+
+// verifiedStackBase returns "origin/<RecommendedBase>" when stack_base_detect
+// is enabled in plan and the remote ref exists in dir's git repo.
+func verifiedStackBase(dir string, plan *core.PipelinePreTaskPlan) string {
+	if plan == nil || plan.RecommendedBase == "" {
+		return ""
+	}
+	enabled := false
+	for _, b := range plan.Blocks {
+		if b.ID == "stack_base_detect" && b.Enabled {
+			enabled = true
+			break
+		}
+	}
+	if !enabled || codeindex.CheckRef(plan.RecommendedBase) != nil {
+		return ""
+	}
+	top := gitTop(dir)
+	if top == "" {
+		return ""
+	}
+	ref := "origin/" + plan.RecommendedBase
+	if _, err := gitIn(top, "rev-parse", "--verify", "--quiet", "refs/remotes/"+ref); err != nil {
+		return ""
+	}
+	return ref
 }
 
 const (

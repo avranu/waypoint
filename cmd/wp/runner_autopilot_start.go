@@ -160,9 +160,44 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	worktree := filepath.Join(rl.root, autopilotWorktrees, name)
 	freeStaleLocks(ctx, rl.root, in.Key, say)
 	base := autopilotResult{Via: "start", Kept: p.sweepWorktrees(ctx, run, in, rl, worktree)}
+	projKey, _, _ := strings.Cut(in.Key, "-")
+	preLaunch := p.runPreTaskPreLaunch(ctx, rl.root, projKey, in.Key, say)
+	if w := preLaunch.warningText(); w != "" {
+		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	}
+	if preLaunch.Blocked {
+		return held("pre_task_blocked", "%s", preLaunch.BlockReason)
+	}
+	preNotes := append([]string{}, preLaunch.Notes...)
 	if !p.stepWanted(ctx, in.Step, run.id) {
 		say("the step no longer wants this job: nothing started")
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
+	}
+	// Prepare the worktree (using RecommendedBase when stack_base_detect found
+	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
+	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
+	setupRan := false
+	if wt, created, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+		say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
+	} else if wt != "" {
+		worktree = wt
+		if prepWarn != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+		}
+		if created {
+			if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			}
+			setupRan = true
+		}
+		postOut := p.runPreTaskPostWorktree(ctx, preLaunch.Plan, worktree, projKey, in.Key, preLaunch.StackBase, say)
+		if w := postOut.warningText(); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
+		preNotes = append(preNotes, postOut.Notes...)
+		if postOut.Blocked {
+			return held("pre_task_blocked", "%s", postOut.BlockReason)
+		}
 	}
 	tmuxName := fmt.Sprintf("%s%s-%d", autopilotStartingPrefix(p.id), name, run.id)
 	args := []string{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxName, "-c", rl.root, "-x", "200", "-y", "50"}
@@ -207,14 +242,16 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	if !waitUntil(ctx, 10*time.Second, func() bool { return dirExists(worktree) }) {
 		return ended("the new session's worktree didn't appear at %s", worktree)
 	}
-	if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
-		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	if !setupRan {
+		if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
 	}
 	if !p.stepWanted(ctx, in.Step, run.id) {
 		say("the step no longer wants this job: closing the new session")
 		return giveUp(autopilotResult{Outcome: "unwanted"})
 	}
-	o := p.promptSession(ctx, run, in, worktree, "", pane, next.PID, next.SessionID, base)
+	o := p.promptSession(ctx, run, in, worktree, "", pane, next.PID, next.SessionID, base, dedupeStrings(preNotes))
 	r, ok := o.Result.(autopilotResult)
 	if ok && (r.Outcome == "cleared" || r.Outcome == "unwanted") {
 		return giveUp(r)
