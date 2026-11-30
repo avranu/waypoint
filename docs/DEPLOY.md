@@ -194,9 +194,11 @@ deploy key in a CI job is readable by whatever runs beside it.
    are dealt out by the seconds in `e2e/weights.txt`; a suite missing from it
    counts as the median one, so refresh the file from a run's
    `e2e/out/timings.txt` now and then. Each e2e shard starts one shared Chromium
-   server, runs `01-signup-flow.mjs` once to seed its database, and copies that
-   database to three parallel lanes (`E2E_LANES`, default 3, each with its own
-   server and database). `SHARDS` in each shard job and its
+   server, runs `01-signup-flow.mjs` once to seed a database, and starts three
+   parallel lanes (`E2E_LANES`, default 3, each with its own server) that take
+   suites from a shared queue. Each suite (or `together` group) starts from a
+   fresh copy of that database, so none sees what another left, whichever lane
+   runs it. `SHARDS` in each shard job and its
    `matrix.shard` list must agree; `internal/cilint/repo_test.go` checks.
    A pull request or main run does each browser suite at one viewport and
    theme (`E2E_LOOKS=one`); a weekly schedule (Sundays 03:17 UTC, or "Run
