@@ -463,7 +463,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	var check int64
 	var passed, unread bool
-	if index < p.cap {
+	// A cap lowered by the pipeline ends the loop sooner, but its last
+	// round's marks are still checked: only past reviewRoundsCap do they
+	// stand unchecked (audit 2467.6).
+	if index < max(p.cap, reviewRoundsCap) {
 		var held string
 		if check, held, passed, unread, err = s.checkMarks(ctx, actor, g, bp, round, audit, own != 0); err != nil || held != "" {
 			return held, "", err
