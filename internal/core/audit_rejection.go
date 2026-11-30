@@ -69,7 +69,11 @@ func found(row *sql.Row) (bool, error) {
 // is left unknown, which strength.Compare counts as the strongest family.
 func findingFinder(ctx context.Context, q queryer, audit int64, n int) (strength.Model, error) {
 	var model, key, lead string
-	err := q.QueryRowContext(ctx, `SELECT a.model, a.request_key, f.lead FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &key, &lead)
+	err := q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model), coalesce(nullif(oa.request_key, ''), a.request_key), f.lead
+		FROM code_audit_findings f
+		JOIN code_audits a ON a.id = f.audit_id
+		LEFT JOIN code_audits oa ON oa.id = f.origin_audit_id
+		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &key, &lead)
 	if err != nil {
 		return strength.Model{}, err
 	}

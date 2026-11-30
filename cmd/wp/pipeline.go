@@ -97,22 +97,53 @@ func (c *cli) emitIndentedJSON(v any) error {
 func cmdPipelineDefaults(c *cli, args []string) error {
 	fs := c.flags()
 	expanded := fs.String("expanded", "", "set the account-wide expanded checks opt-in to `BOOL` (true or false)")
+	multiModel := fs.String("multi-model", "", "set the account-wide multi-model adversarial council opt-in to `BOOL` (true or false)")
 	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
-	var ud core.UserPipelineDefaults
-	if strings.TrimSpace(*expanded) != "" {
-		var val bool
-		switch strings.ToLower(strings.TrimSpace(*expanded)) {
+	parseBoolFlag := func(flagName, raw string) (bool, error) {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "true", "1", "on", "yes":
-			val = true
+			return true, nil
 		case "false", "0", "off", "no":
-			val = false
+			return false, nil
 		default:
-			return c.usage("--expanded must be true or false")
+			return false, c.usage("%s must be true or false", flagName)
 		}
-		in := core.SaveUserPipelineDefaultsInput{ExpandedChecks: &val}
+	}
+	var ud core.UserPipelineDefaults
+	hasExp := strings.TrimSpace(*expanded) != ""
+	hasMM := strings.TrimSpace(*multiModel) != ""
+	if hasExp || hasMM {
+		var in core.SaveUserPipelineDefaultsInput
+		if hasExp {
+			val, err := parseBoolFlag("--expanded", *expanded)
+			if err != nil {
+				return err
+			}
+			in.ExpandedChecks = &val
+		}
+		if hasMM {
+			val, err := parseBoolFlag("--multi-model", *multiModel)
+			if err != nil {
+				return err
+			}
+			// Preserve any existing user overrides while updating multi_model.enabled.
+			if err := c.do("GET", "/api/v1/me/pipeline-defaults", nil, &ud); err != nil {
+				return err
+			}
+			ov := ud.Overrides
+			if ov.MultiModel == nil {
+				ov.MultiModel = &core.PipelineMultiModelOverride{}
+			}
+			ov.MultiModel.Enabled = &val
+			in.Overrides = &ov
+			if *version < 0 {
+				v := ud.Version
+				in.ExpectedVersion = &v
+			}
+		}
 		if *version >= 0 {
 			v := *version
 			in.ExpectedVersion = &v
@@ -132,7 +163,11 @@ func cmdPipelineDefaults(c *cli, args []string) error {
 	if ud.ExpandedChecks {
 		state = "on (applies to all your repos unless a repo opts out)"
 	}
-	_, _ = fmt.Fprintf(c.out, "User quality pipeline defaults (v%d): expanded_checks=%s\n", ud.Version, state)
+	mmState := "off (opt-in)"
+	if ud.Overrides.MultiModel != nil && ud.Overrides.MultiModel.Enabled != nil && *ud.Overrides.MultiModel.Enabled {
+		mmState = "on (applies to all your repos unless a repo opts out)"
+	}
+	_, _ = fmt.Fprintf(c.out, "User quality pipeline defaults (v%d): expanded_checks=%s, multi_model=%s\n", ud.Version, state, mmState)
 	return nil
 }
 
@@ -163,6 +198,9 @@ func cmdPipelineShow(c *cli, args []string) error {
 	_, _ = fmt.Fprintf(c.out, "Loop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v (from %s)\n",
 		res.Effective.Loop.MaxRounds, res.Effective.Loop.YieldFloor, res.Effective.Loop.NeedBase, res.Effective.Loop.NeedGrowth, res.Effective.Loop.DisableProbes, res.Provenance.Loop)
 	_, _ = fmt.Fprintf(c.out, "Aggregator: max_findings=%d (from %s)\n", res.Effective.Aggregator.MaxFindings, res.Provenance.Aggregator)
+	mm := res.Effective.MultiModel
+	_, _ = fmt.Fprintf(c.out, "Multi-model council: enabled=%v families=[%s] trigger_stakes=[%s] first_round_only=%v max_concurrent_gateway=%d report_openllms=%v (from %s)\n",
+		mm.Enabled, strings.Join(mm.Families, ","), strings.Join(mm.TriggerStakes, ","), mm.FirstRoundOnly, mm.MaxConcurrentGateway, mm.ReportOpenLLMs, res.Provenance.MultiModel)
 	if len(res.RepoOverrides) > 0 {
 		_, _ = fmt.Fprintf(c.out, "Repo overrides: %s\n", strings.Join(res.RepoOverrides, ", "))
 	}

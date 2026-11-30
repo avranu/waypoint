@@ -218,8 +218,16 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 				if in.GatewayArm != "" && !gatewayArmRE.MatchString(in.GatewayArm) {
 					return n, "", nil, invalid("%q isn't an arm label", in.GatewayArm)
 				}
+				if in.GatewayTargetFamily != "" {
+					fam := strings.ToLower(strings.TrimSpace(in.GatewayTargetFamily))
+					if !isKnownGatewayFamily(fam) {
+						return n, "", nil, invalid("%q isn't a known gateway model family", in.GatewayTargetFamily)
+					}
+					in.GatewayTargetFamily = fam
+				}
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
+				in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
 			// does, for a job of the gateway's), never the caller's.
@@ -247,6 +255,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude, in.GatewayExclude, in.GatewayWeakest = "", 0, nil, nil, nil, ""
 			in.DiffOver, in.OverPrompt = "", ""
 			in.GatewayPriority, in.GatewayPaid, in.GatewayArm = "", "", ""
+			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 		}
 		switch in.Permission {

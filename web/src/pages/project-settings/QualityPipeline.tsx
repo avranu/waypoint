@@ -10,6 +10,7 @@ import type {
   PipelineDeterministicOverride,
   PipelineLayerSource,
   PipelineLoopPolicyOverride,
+  PipelineMultiModelOverride,
   ResolvedPipeline,
 } from '@/lib/pipeline'
 import type { Project } from '@/lib/types'
@@ -269,6 +270,27 @@ export function QualityPipelineTab({ project }: { project: Project }) {
         delete ov.aggregator
       } else {
         ov.aggregator = { max_findings: val }
+      }
+      return ov
+    })
+  }
+
+  const setMultiModelOverride = (patch: Partial<PipelineMultiModelOverride>) => {
+    updateOverrides((ov) => {
+      const next: PipelineMultiModelOverride = { ...(ov.multi_model ?? {}), ...patch }
+      if (next.enabled === undefined) delete next.enabled
+      if (next.families === undefined) delete next.families
+      if (next.trigger_stakes === undefined) delete next.trigger_stakes
+      if (next.first_round_only === undefined) delete next.first_round_only
+      if (next.max_concurrent_gateway === undefined) delete next.max_concurrent_gateway
+      if (next.report_openllms === undefined) delete next.report_openllms
+      if (next.family_targets !== undefined && Object.keys(next.family_targets).length === 0) {
+        delete next.family_targets
+      }
+      if (Object.keys(next).length === 0) {
+        delete ov.multi_model
+      } else {
+        ov.multi_model = next
       }
       return ov
     })
@@ -749,6 +771,215 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       <option value="off">Enabled</option>
                       <option value="on">Disabled</option>
                     </Select>
+                  </div>
+                </div>
+              </section>
+
+              {/* Multi-Model Adversarial Council (WP-2067) */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-fg">
+                        Multi-model adversarial council
+                      </h3>
+                      <Badge>Council: {data.effective.multi_model?.enabled ? 'On' : 'Off'}</Badge>
+                      <Badge>{sourceLabel(data.provenance.multi_model ?? 'system')}</Badge>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Runs parallel adversarial reviews across configured model families (skipping
+                      the author&apos;s own family), merges findings onto the round&apos;s canonical
+                      audit, and reports verdicts per model family to OpenLLMs for ranking.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">Council reviews</label>
+                    <Select
+                      aria-label="Multi-model council override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.enabled)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          enabled: e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit ({data.effective.multi_model?.enabled ? 'On' : 'Off'})
+                      </option>
+                      <option value="on">Enabled (On)</option>
+                      <option value="off">Disabled (Off)</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">Round scope</label>
+                    <Select
+                      aria-label="Multi-model first round only override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.first_round_only)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          first_round_only:
+                            e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit (
+                        {data.effective.multi_model?.first_round_only
+                          ? 'First round only'
+                          : 'Every round'}
+                        )
+                      </option>
+                      <option value="on">First round only</option>
+                      <option value="off">Every round</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Max concurrent gateway (1–6)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={6}
+                      aria-label="Multi-model max concurrent gateway"
+                      disabled={!owner}
+                      value={draft.overrides.multi_model?.max_concurrent_gateway ?? ''}
+                      placeholder={`Inherit (${data.effective.multi_model?.max_concurrent_gateway ?? 4})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setMultiModelOverride({
+                          max_concurrent_gateway: Number.isFinite(n) ? n : undefined,
+                        })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Report feedback to OpenLLMs
+                    </label>
+                    <Select
+                      aria-label="Multi-model report OpenLLMs override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.report_openllms)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          report_openllms:
+                            e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit ({data.effective.multi_model?.report_openllms ? 'On' : 'Off'})
+                      </option>
+                      <option value="on">Report (On)</option>
+                      <option value="off">Suppress (Off)</option>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-muted">
+                        Model families (
+                        {
+                          (
+                            draft.overrides.multi_model?.families ??
+                            data.effective.multi_model?.families ??
+                            []
+                          ).length
+                        }
+                        )
+                      </span>
+                      {draft.overrides.multi_model?.families !== undefined && owner && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-accent hover:underline"
+                          onClick={() => setMultiModelOverride({ families: undefined })}
+                        >
+                          Inherit
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['grok', 'claude', 'gemini', 'mistral', 'deepseek', 'gpt'] as const).map(
+                        (fam) => {
+                          const activeList =
+                            draft.overrides.multi_model?.families ??
+                            data.effective.multi_model?.families ??
+                            []
+                          const active = activeList.includes(fam)
+                          return (
+                            <button
+                              key={fam}
+                              type="button"
+                              disabled={!owner}
+                              aria-pressed={active}
+                              onClick={() => {
+                                const base = [...activeList]
+                                const next = active ? base.filter((f) => f !== fam) : [...base, fam]
+                                setMultiModelOverride({ families: next })
+                              }}
+                              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                                active
+                                  ? 'border-accent bg-accent/15 text-fg'
+                                  : 'border-line bg-bg text-muted hover:text-fg'
+                              } disabled:cursor-not-allowed disabled:opacity-60`}
+                            >
+                              {fam}
+                            </button>
+                          )
+                        },
+                      )}
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-muted">Trigger stakes</span>
+                      {draft.overrides.multi_model?.trigger_stakes !== undefined && owner && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-accent hover:underline"
+                          onClick={() => setMultiModelOverride({ trigger_stakes: undefined })}
+                        >
+                          Inherit
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['high', 'elevated', 'normal', 'all'] as const).map((tier) => {
+                        const activeList =
+                          draft.overrides.multi_model?.trigger_stakes ??
+                          data.effective.multi_model?.trigger_stakes ??
+                          []
+                        const active = activeList.includes(tier)
+                        return (
+                          <button
+                            key={tier}
+                            type="button"
+                            disabled={!owner}
+                            aria-pressed={active}
+                            onClick={() => {
+                              const base = [...activeList]
+                              const next = active ? base.filter((t) => t !== tier) : [...base, tier]
+                              setMultiModelOverride({ trigger_stakes: next })
+                            }}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              active
+                                ? 'border-accent bg-accent/15 text-fg'
+                                : 'border-line bg-bg text-muted hover:text-fg'
+                            } disabled:cursor-not-allowed disabled:opacity-60`}
+                          >
+                            {tier}
+                          </button>
+                        )
+                      })}
+                    </div>
                   </div>
                 </div>
               </section>

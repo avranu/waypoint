@@ -233,6 +233,8 @@ type (
 	PipelineLoopPolicyOverride    = pipeline.LoopPolicyOverride
 	PipelineAggregatorConfig      = pipeline.AggregatorConfig
 	PipelineAggregatorOverride    = pipeline.AggregatorOverride
+	PipelineMultiModelConfig      = pipeline.MultiModelConfig
+	PipelineMultiModelOverride    = pipeline.MultiModelOverride
 	PipelineConfig                = pipeline.Config
 	PipelineConfigOverride        = pipeline.ConfigOverride
 	UserPipelineDefaults          = pipeline.UserDefaults

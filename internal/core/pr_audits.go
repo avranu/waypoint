@@ -441,7 +441,7 @@ func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int
 // They hold its merge and show in its work packet beside the newest audit,
 // which would otherwise shadow them (WP-1370).
 func (s *Service) carriedAudits(ctx context.Context, prID int64) ([]int64, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND status = ? AND request_key LIKE 'review-round:%' ORDER BY id`, prID, AuditDone)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND status = ? AND request_key LIKE 'review-round:%' AND request_key NOT LIKE ? ORDER BY id`, prID, AuditDone, familyKeyLike)
 	if err != nil {
 		return nil, err
 	}

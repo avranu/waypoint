@@ -83,11 +83,23 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
 			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/me/pipeline-defaults":
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: true, Version: 1})
 		case r.Method == "PATCH" && r.URL.Path == "/api/v1/me/pipeline-defaults":
 			var in core.SaveUserPipelineDefaultsInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			savedExpanded = in.ExpandedChecks
-			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: *in.ExpandedChecks, Version: 1})
+			if in.ExpandedChecks != nil {
+				savedExpanded = in.ExpandedChecks
+			}
+			exp := false
+			if savedExpanded != nil {
+				exp = *savedExpanded
+			}
+			var ov core.PipelineConfigOverride
+			if in.Overrides != nil {
+				ov = *in.Overrides
+			}
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: exp, Overrides: ov, Version: 2})
 		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
 			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
 				ProjectID: 1,
@@ -143,7 +155,12 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") {
+	if code := run([]string{"pipeline", "defaults", "--multi-model=true"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "multi_model=on") {
+		t.Fatalf("pipeline defaults --multi-model: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") || !strings.Contains(out.String(), "Multi-model council:") {
 		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 

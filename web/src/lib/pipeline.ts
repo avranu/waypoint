@@ -68,12 +68,33 @@ export interface PipelineAggregatorOverride {
   max_findings?: number
 }
 
+export interface PipelineMultiModelConfig {
+  enabled: boolean
+  families: string[]
+  family_targets?: Record<string, string>
+  trigger_stakes: string[]
+  first_round_only: boolean
+  max_concurrent_gateway: number
+  report_openllms: boolean
+}
+
+export interface PipelineMultiModelOverride {
+  enabled?: boolean
+  families?: string[]
+  family_targets?: Record<string, string | undefined>
+  trigger_stakes?: string[]
+  first_round_only?: boolean
+  max_concurrent_gateway?: number
+  report_openllms?: boolean
+}
+
 export interface PipelineConfig {
   expanded_checks: boolean
   checks: Record<string, PipelineCheckConfig>
   deterministic: Record<string, PipelineDeterministicConfig>
   loop: PipelineLoopPolicy
   aggregator: PipelineAggregatorConfig
+  multi_model: PipelineMultiModelConfig
 }
 
 export interface PipelineConfigOverride {
@@ -82,6 +103,7 @@ export interface PipelineConfigOverride {
   deterministic?: Record<string, PipelineDeterministicOverride>
   loop?: PipelineLoopPolicyOverride
   aggregator?: PipelineAggregatorOverride
+  multi_model?: PipelineMultiModelOverride
 }
 
 export interface UserPipelineDefaults {
@@ -109,6 +131,7 @@ export interface PipelineLayerProvenance {
   deterministic: Record<string, PipelineLayerSource>
   loop: PipelineLayerSource
   aggregator: PipelineLayerSource
+  multi_model: PipelineLayerSource
 }
 
 export interface ResolvedPipeline {

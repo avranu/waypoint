@@ -544,30 +544,44 @@ func (st *Store) UpdateReusedCheckRunTx(ctx context.Context, exec interface {
 }
 
 // SyncAuditMarksTx updates fixed_count and rejected_count on quality_check_runs
-// for auditID inside MarkAuditFindings's write transaction so efficacy metrics
-// reflect real author verdicts immediately (audit H13).
+// for auditID's LLM panel checks inside MarkAuditFindings's write transaction so
+// efficacy metrics reflect real author verdicts immediately (audit H13).
 func (st *Store) SyncAuditMarksTx(ctx context.Context, exec interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }, auditID int64, byCheck map[string]AuditCheckMarkCounts) error {
 	if auditID <= 0 {
 		return nil
 	}
-	// Reset counts for this audit first so re-marking a finding (e.g. rejected -> fixed)
-	// never leaves stale counts behind.
+	// Reset LLM check counts for this audit first so re-marking a finding
+	// (e.g. rejected -> fixed) never leaves stale counts behind.
 	if _, err := exec.ExecContext(ctx,
-		`UPDATE quality_check_runs SET fixed_count = 0, rejected_count = 0 WHERE audit_id = ?`,
-		auditID); err != nil {
+		`UPDATE quality_check_runs SET fixed_count = 0, rejected_count = 0 WHERE audit_id = ? AND category = ?`,
+		auditID, CategoryLLMCheck); err != nil {
 		return err
 	}
 	for checkName, cnt := range byCheck {
 		if _, err := exec.ExecContext(ctx,
 			`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ?
-			WHERE id = (SELECT id FROM quality_check_runs WHERE audit_id = ? AND check_name = ? ORDER BY created_at DESC, id DESC LIMIT 1)`,
-			cnt.Fixed, cnt.Rejected, auditID, checkName); err != nil {
+			WHERE id = (SELECT id FROM quality_check_runs WHERE audit_id = ? AND category = ? AND check_name = ? ORDER BY created_at DESC, id DESC LIMIT 1)`,
+			cnt.Fixed, cnt.Rejected, auditID, CategoryLLMCheck, checkName); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// SyncAuditMultiModelMarksTx updates fixed_count and rejected_count on
+// multi_model council quality_check_runs rows for auditID (WP-2067).
+func (st *Store) SyncAuditMultiModelMarksTx(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, auditID int64, fixed, rejected int) error {
+	if auditID <= 0 {
+		return nil
+	}
+	_, err := exec.ExecContext(ctx,
+		`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ? WHERE audit_id = ? AND category = ?`,
+		fixed, rejected, auditID, CategoryMultiModel)
+	return err
 }
 
 // ListCheckRuns queries recent server-derived check runs using static SQL.

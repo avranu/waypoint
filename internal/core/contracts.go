@@ -279,6 +279,12 @@ type AgentJob struct {
 	GatewayPriority string `json:"gateway_priority,omitempty"`
 	GatewayPaid     string `json:"gateway_paid,omitempty"`
 	GatewayArm      string `json:"gateway_arm,omitempty"`
+	// GatewayTargetFamily isolates multi-model council gateway routing and
+	// refusal cooldowns to one canonical model family (WP-2067).
+	GatewayTargetFamily string `json:"gateway_target_family,omitempty"`
+	// GatewayNoFeedback suppresses OpenLLMs /feedback reporting for this task
+	// when multi_model.report_openllms is explicitly disabled (WP-2067).
+	GatewayNoFeedback bool `json:"gateway_no_feedback,omitempty"`
 	// Helpers, for an audit: the Haiku checks the runner runs around its
 	// model in the same checkout (WP-1320, review_helpers.go); nil: none.
 	Helpers *AuditHelpers `json:"helpers,omitempty"`

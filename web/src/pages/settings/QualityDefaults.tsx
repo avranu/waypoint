@@ -28,6 +28,30 @@ export function QualityDefaultsTab() {
     )
   }
 
+  const toggleMultiModel = (next: boolean) => {
+    if (!defQ.data) return
+    const nextOverrides = structuredClone(defQ.data.overrides ?? {})
+    nextOverrides.multi_model = { ...(nextOverrides.multi_model ?? {}), enabled: next }
+    save.mutate(
+      {
+        expected_version: defQ.data.version,
+        overrides: nextOverrides,
+      },
+      {
+        onSuccess: (res) => {
+          toast(
+            res.overrides?.multi_model?.enabled
+              ? 'Opted in to multi-model adversarial reviews across all your repos'
+              : 'Opted out of multi-model adversarial reviews by default',
+          )
+        },
+        onError: toastError,
+      },
+    )
+  }
+
+  const multiModelOn = !!defQ.data?.overrides?.multi_model?.enabled
+
   return (
     <div className="space-y-6">
       <section className="overflow-hidden rounded-xl border border-line bg-panel">
@@ -51,25 +75,49 @@ export function QualityDefaultsTab() {
           </div>
         )}
         {defQ.data && (
-          <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-            <div className="space-y-1">
-              <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
-                <span>Enable expanded quality checks by default</span>
-                <Badge className="shrink-0 whitespace-nowrap">
-                  {defQ.data.expanded_checks ? 'Opted in' : 'Opt-in (Off)'}
-                </Badge>
+          <div className="divide-y divide-line">
+            <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
+                  <span>Enable expanded quality checks by default</span>
+                  <Badge className="shrink-0 whitespace-nowrap">
+                    {defQ.data.expanded_checks ? 'Opted in' : 'Opt-in (Off)'}
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted">
+                  Turning this on opts in all of your repositories at once. You can still opt out or
+                  customize checks for any single repository without affecting the rest.
+                </p>
               </div>
-              <p className="text-xs text-muted">
-                Turning this on opts in all of your repositories at once. You can still opt out or
-                customize checks for any single repository without affecting the rest.
-              </p>
+              <Switch
+                label="Enable expanded quality checks by default"
+                checked={defQ.data.expanded_checks}
+                disabled={save.isPending || defQ.isFetching}
+                onChange={toggleExpanded}
+              />
             </div>
-            <Switch
-              label="Enable expanded quality checks by default"
-              checked={defQ.data.expanded_checks}
-              disabled={save.isPending || defQ.isFetching}
-              onChange={toggleExpanded}
-            />
+
+            <div className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
+              <div className="space-y-1">
+                <div className="flex flex-wrap items-center gap-2 text-sm font-medium text-fg">
+                  <span>Enable multi-model adversarial reviews by default</span>
+                  <Badge className="shrink-0 whitespace-nowrap">
+                    {multiModelOn ? 'Opted in' : 'Opt-in (Off)'}
+                  </Badge>
+                </div>
+                <p className="text-xs text-muted">
+                  Runs adversarial reviews from each configured model family (grok, claude, gemini,
+                  mistral, deepseek) on high and elevated first review rounds and reports findings
+                  to OpenLLMs to rank each model.
+                </p>
+              </div>
+              <Switch
+                label="Enable multi-model adversarial reviews by default"
+                checked={multiModelOn}
+                disabled={save.isPending || defQ.isFetching}
+                onChange={toggleMultiModel}
+              />
+            </div>
           </div>
         )}
       </section>

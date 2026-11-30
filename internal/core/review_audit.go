@@ -207,14 +207,15 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 }
 
 // cancelRoundAudits cancels the queued or running audits asked for a round
-// that was replaced: its audit and its reviewer's (WP-1325). The sweep would
-// cancel them in time (cancelOrphanReviewAudits); this stops them at once.
+// that was replaced: its audit, its reviewer's, and any multi-model council
+// siblings (WP-1325, WP-2067). The sweep would cancel them in time
+// (cancelOrphanReviewAudits); this stops them at once.
 func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ?
+		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
 			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
-		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundID)
+		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
 
@@ -363,6 +364,8 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			return reviewPlan{}, fmt.Errorf("round %d changed while its audit was asked for: %w", review.id, ErrConflict)
 		}
 		ra.id, ra.at = id, now
+		// Launch multi-model council sibling audits in parallel when configured (WP-2067).
+		s.ensureCouncilSiblings(ctx, st, review, first, id, now)
 	}
 	a, err := s.auditRow(ctx, ra.id)
 	if errors.Is(err, ErrNotFound) {
@@ -383,12 +386,21 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if err := s.loadFindings(ctx, a); err != nil {
 			return reviewPlan{}, err
 		}
-		if a.readNothing() {
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, a, now); cerr != nil {
+			return reviewPlan{}, cerr
+		} else if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if a.readNothing() && len(a.Findings) == 0 {
 			return fallback(fmt.Sprintf("%s audit #%d found nothing to read in the change", upperFirst(who), a.ID), false)
 		}
 		s.dropReviewer(ctx, rv)
 		return s.planFromFindings(ctx, review, a, first, now)
 	case AuditQueued, AuditRunning:
+		// Relaunch any deferred or floor-retryable council siblings while waiting (WP-2067 H11).
+		if now < review.createdAt+reviewAuditPatience.Milliseconds() {
+			s.ensureCouncilSiblings(ctx, st, review, first, a.ID, now)
+		}
 		running := a.Status == AuditRunning && a.JobState == "running"
 		job, err := s.auditJobInfo(ctx, a)
 		if err != nil {
@@ -979,15 +991,17 @@ func (s *Service) roundEndedAudit(ctx context.Context, roundID int64) (id int64,
 // none of these yet): waiting in a queue for them doesn't use up what the
 // round may wait for a session's screen (WP-820).
 func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
-	var at, rv sql.NullInt64
+	var at, rv, fam sql.NullInt64
 	var note string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at, (SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?)
-		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundID).
-		Scan(&at, &note, &created, &rv); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
+		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
+		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
+		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
-	end := max(at.Int64, rv.Int64)
+	end := max(at.Int64, rv.Int64, fam.Int64)
 	if strings.HasPrefix(note, roundAuditOutwaited) && !rv.Valid {
 		end = max(end, created+reviewAuditPatience.Milliseconds())
 	}
@@ -1174,6 +1188,9 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))
 	}
 	if b != nil {
+		if key == reviewAuditKey && !isNamed {
+			in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, b.Repo, model, in.chain)
+		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -1188,6 +1205,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		if id, err := s.prAuditAtHead(ctx, pr, model, bar, roundAsks(in.reviewText, in.roundContext)); err != nil || id != 0 {
 			return id, err
 		}
+		in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, pr.Repo, model, in.chain)
 	}
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
@@ -1511,9 +1529,23 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 		return
 	}
 	now := s.nowMS()
+	// If a round's primary audit failed at the floor bar with no_model_at_bar,
+	// cancel queued sibling council audits so they don't hit the same empty bar.
+	var status, reqKey, weakest, errText string
+	if s.db.R.QueryRowContext(ctx, `SELECT status, coalesce(request_key, ''), coalesce(weakest, ''), coalesce(error, '') FROM code_audits WHERE id = ?`, id).
+		Scan(&status, &reqKey, &weakest, &errText) == nil &&
+		status == AuditFailed && (weakest == "" || weakest == reviewFloorBar) &&
+		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
+		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
+			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+			s.cancelAuditRows(ctx, rows, rerr, "cancel council siblings after no_model_at_bar")
+		}
+	}
 	if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE state = ? AND reason = ? AND due_at > ?
 		AND review_id IN (SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ?
-			UNION SELECT `+reviewerRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike); err != nil {
+			UNION SELECT `+reviewerRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?
+			UNION SELECT `+familyRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike, id, familyKeyLike); err != nil {
 		s.log.WarnContext(ctx, "wake the rounds waiting on a settled audit; the sweep does", "audit", id, "err", err)
 	}
 }
@@ -1546,7 +1578,9 @@ func (s *Service) cancelOrphanReviewAudits(ctx context.Context) {
 		AND NOT (a.created_at > ? AND `+roundAuditOutlives+`)
 		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+`
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
-		LIMIT 20`, AuditReview, s.nowMS()-handOverWithin.Milliseconds(), roundAuditOutwaited+"%", roundCancelledBy+"%", AuditReview, reviewerKeyLike)
+		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+`
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
+		LIMIT 20`, AuditReview, s.nowMS()-handOverWithin.Milliseconds(), roundAuditOutwaited+"%", roundCancelledBy+"%", AuditReview, reviewerKeyLike, AuditReview, familyKeyLike)
 	s.cancelAuditRows(ctx, rows, err, "cancel an orphaned audit")
 }
 
