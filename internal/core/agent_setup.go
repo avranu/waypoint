@@ -435,7 +435,8 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 					t[k] = redacted
 				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
 					t[k] = redacted
-				case k == "command" && isStr(val):
+				// command, discoveryCommand, callCommand, serverCommand...
+				case strings.HasSuffix(strings.ToLower(k), "command") && isStr(val):
 					t[k] = redactCommand(val.(string))
 				case isSetupURLKey(k) && isStr(val):
 					t[k] = redactSetupURL(val.(string))
@@ -454,6 +455,12 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 				}
 			}
 			return t
+		case string:
+			// A URL under any key (otlpEndpoint, an MCP server's tcp) keeps
+			// neither its credentials nor its query.
+			if strings.Contains(t, "://") {
+				return redactSetupURL(t)
+			}
 		case []any:
 			for i := range t {
 				if under == "hooks" {

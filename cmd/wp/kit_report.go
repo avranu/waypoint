@@ -361,7 +361,8 @@ func redactJSONRoot(raw, startUnder string) string {
 					}
 				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
 					t[k] = "•••"
-				case k == "command" && isStr(val):
+				// command, discoveryCommand, callCommand, serverCommand...
+				case strings.HasSuffix(strings.ToLower(k), "command") && isStr(val):
 					t[k] = redactCommand(val.(string))
 				case isURLKey(k) && isStr(val):
 					t[k] = redactURL(val.(string))
@@ -380,6 +381,12 @@ func redactJSONRoot(raw, startUnder string) string {
 				}
 			}
 			return t
+		case string:
+			// A URL under any key (otlpEndpoint, an MCP server's tcp) keeps
+			// neither its credentials nor its query.
+			if strings.Contains(t, "://") {
+				return redactURL(t)
+			}
 		case []any:
 			for i := range t {
 				if under == "hooks" {

@@ -892,3 +892,18 @@ func TestRedactArgsBareAssignAndNonString(t *testing.T) {
 		t.Fatalf("got %v", got)
 	}
 }
+
+// Audit 2501.7: Gemini settings name their URLs and commands freely.
+func TestRedactSettingsAnyURLAndCommandKey(t *testing.T) {
+	out, _ := redactSettings(`{"telemetry":{"otlpEndpoint":"https://u:pw@collector"},"tools":{"discoveryCommand":"API_TOKEN=abc ./d"},"mcpServers":{"a":{"tcp":"ws://h/?token=zz"}},"list":["https://h/?sig=q1"]}`)
+	for _, leak := range []string{"pw", "abc", "zz", "q1"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"collector", "./d", "ws://h"} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
+		}
+	}
+}

@@ -320,3 +320,18 @@ func TestKitReportMultiHarness(t *testing.T) {
 		t.Fatalf("expected hooks_antigravity=ok after install: %+v", r2.Checks)
 	}
 }
+
+// Audit 2501.7: Gemini settings name their URLs and commands freely.
+func TestRedactJSONAnyURLAndCommandKey(t *testing.T) {
+	out := redactJSON(`{"telemetry":{"otlpEndpoint":"https://u:pw@collector"},"tools":{"discoveryCommand":"API_TOKEN=abc ./d"},"mcpServers":{"a":{"tcp":"ws://h/?token=zz"}},"list":["https://h/?sig=q1"]}`)
+	for _, leak := range []string{"pw", "abc", "zz", "q1"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"collector", "./d", "ws://h"} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
+		}
+	}
+}
