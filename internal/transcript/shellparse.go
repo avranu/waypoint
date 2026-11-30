@@ -19,9 +19,9 @@ type ShellCmd struct {
 	// HeredocExpands: a heredoc's delimiter was unquoted (<<EOF, not
 	// <<'EOF'), so the shell expands $ and substitutions in its text.
 	HeredocExpands bool
-	RedirIn bool // stdin redirected from other than a heredoc (<, <<<, <&)
-	PipeIn  bool
-	AndIn   bool
+	RedirIn        bool // stdin redirected from other than a heredoc (<, <<<, <&)
+	PipeIn         bool
+	AndIn          bool
 
 	Detached bool
 

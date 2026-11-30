@@ -532,7 +532,9 @@ func IsProtectedConfigPath(p, home string, getenv func(string) string) bool {
 			withinDir(filepath.Join(geminiDir, "plugins"), p) ||
 			withinDir(filepath.Join(geminiDir, "extensions"), p) ||
 			withinDir(filepath.Join(geminiDir, "policies"), p) ||
-			withinDir(filepath.Join(geminiDir, "antigravity"), p) ||
+			// Antigravity's settings, skills and workflows, but not brain/,
+			// where each conversation's agent writes its task and plan.
+			withinDir(filepath.Join(geminiDir, "antigravity"), p) && !withinDir(filepath.Join(geminiDir, "antigravity", "brain"), p) ||
 			(dir == geminiDir && strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json")) ||
 			(dir == filepath.Join(geminiDir, "config") && strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json")) {
 			return true

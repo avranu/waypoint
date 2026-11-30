@@ -426,6 +426,8 @@ func TestIsProtectedConfigPath(t *testing.T) {
 		"/repo/.codex/hooks.json",
 		"/home/alice/.cursor/hooks.json",
 		"/home/alice/.config/opencode/opencode.jsonc",
+		"/home/alice/.gemini/antigravity/mcp_config.json",
+		"/home/alice/.gemini/antigravity/global_workflows/ship.md",
 	} {
 		if !IsProtectedConfigPath(p, home, g) {
 			t.Errorf("expected %q to be protected", p)
@@ -435,6 +437,9 @@ func TestIsProtectedConfigPath(t *testing.T) {
 		"/repo/main.go",
 		"/home/alice/code/app/settings.json",
 		"/repo/docs/hooks.json",
+		// Antigravity's agent writes its task list and plan here every conversation.
+		"/home/alice/.gemini/antigravity/brain/0d5c/task.md",
+		"/home/alice/.gemini/antigravity/brain/0d5c/implementation_plan.md",
 	} {
 		if IsProtectedConfigPath(p, home, g) {
 			t.Errorf("expected %q NOT to be protected", p)
