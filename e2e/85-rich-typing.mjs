@@ -471,10 +471,18 @@ for (const [width, scheme] of looks(
     async () => {
       await type("a ![p](/favicon.svg)");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/\ufeff/g, ""));
-      ok(t.trim() === "a ![p](/favicon.svg)", `${tag} undo after an image is the literal text (${JSON.stringify(t)})`);
+      const literal = /^<p>a !\[p\]\(\/favicon\.svg\)<\/p>$/;
+      let h = await shape(richBox);
+      ok(literal.test(h), `${tag} undo after an image is the literal text (${h})`);
+      // Redo puts the image back, and undo takes it back again: neither
+      // undoes more of what was typed.
+      await press("Control+Shift+z");
+      h = await shape(richBox);
+      ok(/^<p>a <img src="\/favicon\.svg" alt="p"><\/p>$/.test(h), `${tag} redo after undoing an image is the image (${h})`);
+      await press("Control+z");
+      h = await shape(richBox);
+      ok(literal.test(h), `${tag} undo after that redo is the literal text again (${h})`);
     },
-    // Taking the rule back is not a history step to redo: the text stays text.
     "a ![p\\](/favicon.svg)",
     (h) => !/<img/.test(h),
   );
@@ -533,6 +541,8 @@ for (const [width, scheme] of looks(
       const t = await richBox.evaluate((el) => el.innerText.replace(/\ufeff/g, ""));
       ok(t.trim() === "**b**", `${tag} undo after the closing ** is the literal text (${JSON.stringify(t)})`);
       await press("Control+Shift+z");
+      // The other redo key does the same: nothing more to redo, nothing undone.
+      await press("Control+y");
     },
     "**b**",
     /<strong>b<\/strong>/,

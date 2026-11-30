@@ -334,6 +334,53 @@ export const Typing = Extension.create<{ openLink: () => void }>({
   },
   addKeyboardShortcuts() {
     const { editor } = this
+    // Undo straight after a rule gives back what was typed, as a new change,
+    // so the history has nothing to redo then: redo right after it puts the
+    // rule back, and undo then takes it back again. Each holds only while the
+    // text is as the last of them left it.
+    type Swap = { at: PMNode; back: PMNode; caret: number }
+    let undone: Swap | null = null
+    let redone: Swap | null = null
+    const swap = (s: Swap | null): Swap | null => {
+      const { state, view } = editor
+      if (!s || state.doc !== s.at) return null
+      const start = s.at.content.findDiffStart(s.back.content)
+      const end = s.at.content.findDiffEnd(s.back.content)
+      if (start == null || !end) return null
+      let { a, b } = end
+      const overlap = start - Math.min(a, b)
+      if (overlap > 0) {
+        a += overlap
+        b += overlap
+      }
+      const tr = state.tr.replace(start, a, s.back.slice(start, b))
+      view.dispatch(tr.setSelection(TextSelection.create(tr.doc, s.caret)).scrollIntoView())
+      return { at: editor.state.doc, back: s.at, caret: state.selection.from }
+    }
+    const undo = () => {
+      const again = swap(redone)
+      redone = null
+      if (again) {
+        undone = again
+        return true
+      }
+      const before = editor.state
+      if (editor.commands.undoInputRule()) {
+        undone = { at: editor.state.doc, back: before.doc, caret: before.selection.from }
+        return true
+      }
+      undone = null
+      return editor.commands.undo()
+    }
+    const redo = () => {
+      const again = swap(undone)
+      undone = null
+      redone = again
+      if (!again) editor.commands.redo()
+      // Taken either way: with Shift held, a "z" no binding took falls back
+      // to Mod-z (ProseMirror's keymap), so an empty redo would undo.
+      return true
+    }
     return {
       'Mod-k': () => {
         this.options.openLink()
@@ -345,11 +392,9 @@ export const Typing = Extension.create<{ openLink: () => void }>({
       // the key is swallowed: it must not take focus out of the editor.
       Tab: () => listTab(editor, true),
       'Shift-Tab': () => listTab(editor, false),
-      'Mod-z': () =>
-        editor.commands.first(({ commands }) => [
-          () => commands.undoInputRule(),
-          () => commands.undo(),
-        ]),
+      'Mod-z': undo,
+      'Shift-Mod-z': redo,
+      'Mod-y': redo,
       // Backspace first takes back a rule just applied; at the start of a
       // block it then turns the block into a paragraph.
       Backspace: () => {
