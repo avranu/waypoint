@@ -168,8 +168,11 @@ func EvaluateStrategy(signals StrategySignals, cfg StrategyConfig) StrategyDecis
 	}
 	if signals.QueryMatched {
 		score += 3.0
-		dec.OverrideBy = "rule"
 		dec.Reasons = append(dec.Reasons, "matched strategy query rule")
+		dec.RiskScore = round1(score)
+		dec.Strategy = StrategyStructured
+		dec.Stages = enabled
+		return dec
 	}
 
 	threshold := cfg.RiskThreshold
@@ -223,7 +226,7 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 		fmt.Fprintf(&b, "\nCurrent artifact reference: %s\n", stage.ArtifactRef)
 	}
 	if stage.AllowRedTests {
-		b.WriteString("\nNote: Failing tests that prove the missing behavior are expected and required for this deliverable; commit them on the branch once they compile and fail for the right reason.\n")
+		b.WriteString("\nNote: Failing tests that prove the missing behavior are expected and required for this deliverable; commit and push them on your feature branch once they compile and fail for the right reason, then pass `--red-tests` when finishing.\n")
 	}
 
 	// Inject private Reflexion ledger entries during revision rounds so every
@@ -249,10 +252,15 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 		b.WriteString("\nAddress every item above thoroughly, verify your fixes, and re-submit when completely done.\n")
 	}
 
-	if stage.StageID == "ship" {
-		fmt.Fprintf(&b, "\nWhen completely finished and verified, run `wp ship --review -m \"what you did\" --summary \"your reply\"` for %s.\n", issueKey)
+	isFinalShip := stage.StageID == "ship" || (totalStages > 0 && stage.StageIndex == totalStages-1 && !stage.ReviewEnabled)
+	if isFinalShip {
+		fmt.Fprintf(&b, "\nWhen completely finished and verified, run `wp ship -m \"what you did\" --summary \"your reply\"` for %s.\n", issueKey)
 	} else {
-		fmt.Fprintf(&b, "\nOwn this deliverable completely as final work. When it fully meets the done condition, run `wp stage done %s -m \"brief summary of what you completed\"`.\n", issueKey)
+		redFlag := ""
+		if stage.AllowRedTests {
+			redFlag = " --red-tests"
+		}
+		fmt.Fprintf(&b, "\nOwn this deliverable completely as final work. When it fully meets the done condition, run `wp stage done %s%s -m \"brief summary of what you completed\"`.\n", issueKey, redFlag)
 	}
 	return b.String()
 }

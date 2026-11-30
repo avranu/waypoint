@@ -892,11 +892,15 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	}
 	switch a.Target {
 	case "repo":
-		b.WriteString("The checkout is the whole repository")
-		if a.Ref != "" {
-			b.WriteString(" at " + a.Ref)
+		if a.Purpose == AuditStageReview {
+			b.WriteString("The checkout is the repository at its default branch for verifying the stage deliverable/plan below against the live codebase. Audit ONLY the deliverable/plan itself: check whether every referenced file, symbol, schema, invariant, security boundary, edge case, and done condition holds. Do NOT report unrelated pre-existing bugs in untouched code.\n\n")
+		} else {
+			b.WriteString("The checkout is the whole repository")
+			if a.Ref != "" {
+				b.WriteString(" at " + a.Ref)
+			}
+			b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 		}
-		b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 	case "pr":
 		if a.Purpose == AuditFootprint {
 			b.WriteString("The checkout is the pull request's head. Read what the rounds changed in the checkout, enough to tell what each change is for.\n\n")
@@ -918,6 +922,8 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 		b.WriteString("What to look for: " + a.Instructions + "\n\n")
 	case AuditCheck:
 		b.WriteString("What to check: " + a.Instructions + "\n\n" + a.claims)
+	case AuditStageReview:
+		b.WriteString("What to verify: " + a.Instructions + "\n\n")
 	default:
 		b.WriteString("What to look for: " + a.Instructions + " Report other serious problems you come across too.\n\n")
 	}

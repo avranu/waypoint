@@ -74,10 +74,12 @@ type AgentTask struct {
 	// session may be changing the same thing (WP-232 and WP-233 were).
 	Nearby []GraphHit
 	// StructuredStage is the active blind structured workflow stage for this
-	// task (WP-2076), and StagePrompt is its rendered prompt (including any
-	// Reflexion findings during revision).
-	StructuredStage *StructuredStageRun
-	StagePrompt     string
+	// task (WP-2076), StagePrompt is its rendered prompt (including any
+	// Reflexion findings during revision), and StructuredFinalStage is true
+	// when this stage is the final ship/non-reviewed stage.
+	StructuredStage      *StructuredStageRun
+	StagePrompt          string
+	StructuredFinalStage bool
 }
 
 // namedMax caps the tasks listed as named in a task's text; namedLookups
@@ -200,7 +202,7 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 				return nil, err
 			}
 		}
-		t, err := s.agentTaskWith(ctx, actor, iid, true, "")
+		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", !q.Peek)
 		if err != nil {
 			return nil, err
 		}
@@ -250,7 +252,7 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 		if q.Peek {
 			via = ""
 		}
-		t, err := s.agentTaskWith(ctx, actor, i.ID, true, via)
+		t, err := s.agentTaskOpts(ctx, actor, i.ID, true, via, !q.Peek)
 		if t != nil {
 			t.Why, t.Skipped = why, skipped
 		}
@@ -954,6 +956,10 @@ func (s *Service) agentTask(ctx context.Context, actor *Actor, issueID int64) (*
 // context arm is drawn only when nearby is true (WP-1035); via is how the
 // agent got the task (next, take).
 func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string) (*AgentTask, error) {
+	return s.agentTaskOpts(ctx, actor, issueID, nearby, via, nearby && via != "")
+}
+
+func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string, evaluateStrategy bool) (*AgentTask, error) {
 	d, err := s.GetIssue(ctx, actor, itoa64(issueID))
 	if err != nil {
 		return nil, err
@@ -979,10 +985,20 @@ func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64
 	}
 	t.Resume = s.strandedFor(ctx, s.db.R, issueID)
 	t.ParentText = s.parentText(ctx, actor, d)
-	if nearby {
+	if evaluateStrategy {
 		if activeStage, totalStages := s.ensureTaskStrategy(ctx, actor, d.Issue, ""); activeStage != nil {
+			// Bind the claiming/resuming session to the active stage so fresh-session
+			// restarts automatically attach the new session ID (2465.3).
+			if actor != nil && actor.Session > 0 && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+				sid := actor.Session
+				activeStage.SessionID = &sid
+				if _, uerr := s.stages.UpdateStage(ctx, SystemActor(), *activeStage, "bind_session", activeStage.State); uerr != nil {
+					s.log.WarnContext(ctx, "structured stage: bind claiming session", "issue_id", issueID, "session", sid, "err", uerr)
+				}
+			}
 			t.StructuredStage = activeStage
 			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, totalStages)
+			t.StructuredFinalStage = activeStage.StageID == "ship" || (totalStages > 0 && activeStage.StageIndex == totalStages-1 && !activeStage.ReviewEnabled)
 		}
 	} else if s.stages != nil {
 		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
@@ -992,6 +1008,7 @@ func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64
 			}
 			t.StructuredStage = activeStage
 			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, len(runs))
+			t.StructuredFinalStage = activeStage.StageID == "ship" || (len(runs) > 0 && activeStage.StageIndex == len(runs)-1 && !activeStage.ReviewEnabled)
 		}
 	}
 	return t, nil
@@ -1088,6 +1105,13 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 	if in.Usage != nil {
 		if err := in.Usage.check(); err != nil {
 			return nil, err
+		}
+	}
+	if s.stages != nil {
+		if pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false); perr == nil && pre != nil {
+			if gate := s.checkStructuredShipGate(ctx, pre.ID, pre.Key); gate != "" {
+				return nil, invalid("%s", gate)
+			}
 		}
 	}
 	res := &AgentResult{}

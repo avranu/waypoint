@@ -2148,3 +2148,65 @@ export interface GraphPath {
   path: GraphEdge[] | null
   nodes: GraphNode[] | null
 }
+
+/** One configurable stage in an adaptive blind structured workflow (WP-2076). */
+export interface StructuredStageSpec {
+  id: string
+  name: string
+  enabled: boolean
+  fresh_session: boolean
+  blind: boolean
+  allow_red_tests?: boolean
+  non_diff_review?: boolean
+  instructions: string
+  done_condition?: string
+  review_enabled: boolean
+  first_review_model?: string
+  followup_review_model?: string
+  max_review_rounds: number
+}
+
+/** Strategy configuration controlling one-shot vs blind structured multi-stage execution (WP-2076). */
+export interface StructuredStrategyConfig {
+  mode: 'adaptive' | 'oneshot' | 'structured'
+  risk_threshold: number
+  escalate_on_prior_failure: boolean
+  escalate_on_subtasks: boolean
+  escalate_on_high_risk: boolean
+  match_query?: string
+  stages: StructuredStageSpec[]
+}
+
+/** Effective strategy configuration resolved for a project or repo. */
+export interface ResolvedStructuredConfig {
+  project_id: number
+  repo: string
+  source: 'system' | 'project' | 'repo'
+  version: number
+  config: StructuredStrategyConfig
+  repo_overrides: string[]
+  updated_at?: string
+}
+
+/** Measured outcome metrics for one strategy (oneshot or structured). */
+export interface StrategyOutcomeBucket {
+  strategy: string
+  total: number
+  shipped: number
+  failed: number
+  aborted: number
+  released: number
+  in_flight: number
+  ship_rate: number
+  avg_risk_score: number
+  avg_review_rounds: number
+  total_findings: number
+}
+
+/** Evidence-based strategy comparison report for a project. */
+export interface StrategyOutcomeReport {
+  days: number
+  repo?: string
+  total: number
+  buckets: StrategyOutcomeBucket[]
+}

@@ -53,6 +53,11 @@ const (
 const (
 	EvConfigUpdated = "structured.config_updated"
 	EvStageUpdated  = "structured.stage_updated"
+
+	// DefaultMaxReviewRounds and DefaultFirstReviewModel are the shared default
+	// stage review settings used across config defaults, validation, and runtime (2465.41).
+	DefaultMaxReviewRounds  = 3
+	DefaultFirstReviewModel = "cursor/grok-4.7-high"
 )
 
 // StageSpec defines one configurable stage in a structured workflow.
@@ -64,6 +69,8 @@ type StageSpec struct {
 	Blind               bool   `json:"blind"`
 	AllowRedTests       bool   `json:"allow_red_tests,omitempty"`
 	NonDiffReview       bool   `json:"non_diff_review,omitempty"`
+	FromWorkflow        bool   `json:"from_workflow,omitempty"`
+	StageAgent          string `json:"stage_agent,omitempty"`
 	Instructions        string `json:"instructions"`
 	DoneCondition       string `json:"done_condition,omitempty"`
 	ReviewEnabled       bool   `json:"review_enabled"`
@@ -168,6 +175,8 @@ type StageRun struct {
 	Blind               bool             `json:"blind"`
 	AllowRedTests       bool             `json:"allow_red_tests,omitempty"`
 	NonDiffReview       bool             `json:"non_diff_review,omitempty"`
+	FromWorkflow        bool             `json:"from_workflow,omitempty"`
+	StageAgent          string           `json:"stage_agent,omitempty"`
 	ReviewEnabled       bool             `json:"review_enabled"`
 	FirstReviewModel    string           `json:"first_review_model,omitempty"`
 	FollowupReviewModel string           `json:"followup_review_model,omitempty"`
@@ -226,6 +235,7 @@ type OutcomeReport struct {
 // without importing internal/core (WP-ADR151).
 type WorkflowStepSpec struct {
 	Name                string
+	Agent               string
 	Instructions        string
 	FreshSession        bool
 	Blind               bool
@@ -255,9 +265,9 @@ func DefaultConfig() StrategyConfig {
 				Blind:            true,
 				NonDiffReview:    true,
 				ReviewEnabled:    true,
-				FirstReviewModel: "cursor/grok-4.7-high",
-				MaxReviewRounds:  3,
-				Instructions:     "Analyze the issue, read the relevant files, and produce a complete, concrete implementation plan covering architecture, edge cases, risks, files to change, and explicit verification criteria. Do not implement production code yet.",
+				FirstReviewModel: DefaultFirstReviewModel,
+				MaxReviewRounds:  DefaultMaxReviewRounds,
+				Instructions:     "Analyze the issue, read the relevant files, and produce a complete, concrete implementation plan covering architecture, edge cases, risks, files to change, and explicit verification criteria. Record the plan in a linked plan page or pass it via `--plan FILE`. Do not implement production code yet.",
 				DoneCondition:    "A thorough, verified plan covering scope, edge cases, risks, and explicit acceptance checks is recorded and ready to execute.",
 			},
 			{
@@ -268,10 +278,10 @@ func DefaultConfig() StrategyConfig {
 				Blind:            true,
 				AllowRedTests:    true,
 				ReviewEnabled:    true,
-				FirstReviewModel: "cursor/grok-4.7-high",
-				MaxReviewRounds:  3,
-				Instructions:     "Following the plan, write behavioral tests against the public/package surface that specify the required behavior and fail cleanly on the current code before implementation. Commit the failing tests on the branch without implementing the fix yet.",
-				DoneCondition:    "Behavioral tests compile cleanly, fail for the exact missing behavior (not syntax or setup errors), and are committed on the branch.",
+				FirstReviewModel: DefaultFirstReviewModel,
+				MaxReviewRounds:  DefaultMaxReviewRounds,
+				Instructions:     "Following the plan, write behavioral tests against the public/package surface that specify the required behavior and fail cleanly on the current code before implementation. Commit and push the failing tests on a feature branch without implementing the fix yet.",
+				DoneCondition:    "Behavioral tests compile cleanly, fail for the exact missing behavior (not syntax or setup errors), and are committed and pushed on the branch.",
 			},
 			{
 				ID:               "implement",
@@ -280,10 +290,10 @@ func DefaultConfig() StrategyConfig {
 				FreshSession:     true,
 				Blind:            true,
 				ReviewEnabled:    true,
-				FirstReviewModel: "cursor/grok-4.7-high",
-				MaxReviewRounds:  3,
-				Instructions:     "Implement the full solution completely against the plan and make all tests and quality checks pass without shortcuts, placeholders, or partial work. Commit the complete implementation on the branch.",
-				DoneCondition:    "All plan requirements are implemented cleanly, all existing and new tests pass, and scoped checks succeed.",
+				FirstReviewModel: DefaultFirstReviewModel,
+				MaxReviewRounds:  DefaultMaxReviewRounds,
+				Instructions:     "Implement the full solution completely against the plan and make all tests and quality checks pass without shortcuts, placeholders, or partial work. Commit and push the complete implementation on the branch.",
+				DoneCondition:    "All plan requirements are implemented cleanly, all existing and new tests pass, scoped checks succeed, and commits are pushed on the branch.",
 			},
 			{
 				ID:               "test_coverage",
@@ -292,10 +302,10 @@ func DefaultConfig() StrategyConfig {
 				FreshSession:     true,
 				Blind:            true,
 				ReviewEnabled:    true,
-				FirstReviewModel: "cursor/grok-4.7-high",
-				MaxReviewRounds:  3,
-				Instructions:     "Audit the implementation and add complete test coverage for edge cases, error paths, authorization boundaries, concurrency, and regressions. Verify all tests pass and commit them on the branch.",
-				DoneCondition:    "Every new code path, boundary condition, and error case has passing behavioral test coverage.",
+				FirstReviewModel: DefaultFirstReviewModel,
+				MaxReviewRounds:  DefaultMaxReviewRounds,
+				Instructions:     "Audit the implementation and add complete test coverage for edge cases, error paths, authorization boundaries, concurrency, and regressions. Verify all tests pass and commit and push them on the branch.",
+				DoneCondition:    "Every new code path, boundary condition, and error case has passing behavioral test coverage pushed on the branch.",
 			},
 			{
 				ID:              "ship",
@@ -395,14 +405,14 @@ func ValidateConfig(in StrategyConfig) (StrategyConfig, error) {
 			return cfg, kernel.Invalid("stage %q max_review_rounds must be between 0 and 10", st.ID)
 		}
 		if st.ReviewEnabled && st.MaxReviewRounds == 0 {
-			st.MaxReviewRounds = 3
+			st.MaxReviewRounds = DefaultMaxReviewRounds
 		}
 	}
 	return cfg, nil
 }
 
 // FromWorkflowSteps converts an issue's Workflow steps into StageSpecs when
-// those steps configure structured execution (H15).
+// those steps configure structured execution (H15, 2465.10, 2465.12, 2465.25).
 func FromWorkflowSteps(steps []WorkflowStepSpec) []StageSpec {
 	out := make([]StageSpec, 0, len(steps))
 	seen := map[string]bool{}
@@ -414,16 +424,20 @@ func FromWorkflowSteps(steps []WorkflowStepSpec) []StageSpec {
 		seen[id] = true
 		maxRounds := s.MaxReviewRounds
 		if s.ReviewEnabled && maxRounds <= 0 {
-			maxRounds = 3
+			maxRounds = DefaultMaxReviewRounds
 		}
+		isPlan := id == "plan" || strings.HasPrefix(id, "plan_") || strings.HasSuffix(id, "_plan") || strings.Contains(id, "design")
+		isRedTDD := strings.Contains(id, "tdd") || strings.Contains(id, "failing_test")
 		out = append(out, StageSpec{
 			ID:                  id,
 			Name:                strings.TrimSpace(s.Name),
 			Enabled:             true,
 			FreshSession:        s.FreshSession,
 			Blind:               s.Blind,
-			NonDiffReview:       id == "plan",
-			AllowRedTests:       id == "tdd_tests" || id == "tdd",
+			NonDiffReview:       isPlan,
+			AllowRedTests:       isRedTDD,
+			FromWorkflow:        true,
+			StageAgent:          strings.TrimSpace(s.Agent),
 			Instructions:        strings.TrimSpace(s.Instructions),
 			DoneCondition:       strings.TrimSpace(s.DoneCondition),
 			ReviewEnabled:       s.ReviewEnabled,

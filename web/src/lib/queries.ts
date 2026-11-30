@@ -44,9 +44,11 @@ import type {
   PendingInvite,
   Project,
   ProjectRepo,
+  ResolvedStructuredConfig,
   SearchResult,
   Session,
   Sprint,
+  StrategyOutcomeReport,
   TimeEntry,
   WorkLog,
   GraphPath,
@@ -1229,3 +1231,28 @@ export function useStopExperiment() {
     onSettled: () => qc.invalidateQueries({ queryKey: ['experiments'] }),
   })
 }
+
+/** Project or repo adaptive structured workflow strategy config (WP-2076). */
+export const structuredConfigQuery = (project: string, repo = '') =>
+  queryOptions({
+    queryKey: ['structured-config', project, repo],
+    queryFn: () =>
+      api.get<ResolvedStructuredConfig>(
+        `/projects/${enc(project)}/structured/config${qs({ repo: repo || undefined })}`,
+      ),
+    staleTime: 2 * MIN,
+  })
+
+/** Measured one-shot vs structured workflow outcomes for a project (WP-2076). */
+export const structuredOutcomesQuery = (project: string, repo = '', days = 30) =>
+  queryOptions({
+    queryKey: ['structured-outcomes', project, repo, days],
+    queryFn: () =>
+      api.get<StrategyOutcomeReport>(
+        `/projects/${enc(project)}/structured/outcomes${qs({
+          repo: repo || undefined,
+          days,
+        })}`,
+      ),
+    staleTime: 2 * MIN,
+  })

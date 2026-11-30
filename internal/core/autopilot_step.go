@@ -368,9 +368,10 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 		return fmt.Sprintf("Autopilot is off: %s's adversarial review still runs here, and nothing starts after it.", owed), nil
 	}
 	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON
-	// (H8), hold autopilot from moving the session to a different task while an
-	// active structured stage is in progress or awaiting review.
-	if s.stages != nil && issueID > 0 {
+	// and the issue was not released (H8, 2465.16), hold autopilot from moving the
+	// session to a different task while an active structured stage is in progress
+	// or awaiting review.
+	if s.stages != nil && issueID > 0 && !released {
 		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil {
 			return fmt.Sprintf("Autopilot: %s is in structured stage %q (%s); holding session for stage progression.", key, activeStage.StageName, activeStage.State), nil
 		}
@@ -1180,6 +1181,7 @@ func (s *Service) autopilotSessionNote(ctx context.Context, sessionID, orProject
 // RunAutopilot moves on the steps that are due: each in its own write.
 func (s *Service) RunAutopilot(ctx context.Context) {
 	s.sweepTypedPrompts(ctx)
+	s.reconcileReviewingStages(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE state IN (?, ?) AND due_at <= ? AND session_id IS NOT NULL ORDER BY due_at LIMIT 50`,
 		StepDue, StepWaiting, s.nowMS())
 	if err != nil {
@@ -1808,14 +1810,31 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return nil
 	}
 	actor := &Actor{User: user, Agent: agent, Session: x.ID}
-	next, waitDetail, err := s.pickAutopilotTask(ctx, actor, st, x, lim)
-	if err != nil {
-		if err := s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't pick the next task: "+err.Error(), now+autopilotNothingRetry.Milliseconds()); err != nil {
-			if readFault(err) {
-				s.log.WarnContext(ctx, "step update failed", "step", st.id, "err", err)
+	var next *Issue
+	var waitDetail string
+	var pinnedWorktree string
+	var freshStage *StructuredStageRun
+	if s.stages != nil {
+		if fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID); ferr != nil {
+			s.log.WarnContext(ctx, "structured stage: check pending fresh stage", "session", x.ID, "err", ferr)
+		} else if fs != nil {
+			if iss, ierr := s.issueByID(ctx, s.db.R, fs.IssueID, false); ierr == nil && iss != nil && !iss.Closed() {
+				next = iss
+				pinnedWorktree = fs.Worktree
+				freshStage = fs
 			}
 		}
-		return err
+	}
+	if next == nil {
+		next, waitDetail, err = s.pickAutopilotTask(ctx, actor, st, x, lim)
+		if err != nil {
+			if err := s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't pick the next task: "+err.Error(), now+autopilotNothingRetry.Milliseconds()); err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "step update failed", "step", st.id, "err", err)
+				}
+			}
+			return err
+		}
 	}
 	if next == nil {
 		if waitDetail != "" {
@@ -1848,11 +1867,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if heldErr != nil {
 		s.log.WarnContext(ctx, "autopilot: what other sessions hold", "step", st.id, "err", heldErr)
 	}
-	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Key: next.Key, Title: excerpt(next.Title, 200), Done: doneKey, Agent: agent, Step: st.id, Prompt: prompt, Held: held, HeldUnknown: heldErr != nil})
+	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Worktree: pinnedWorktree, Key: next.Key, Title: excerpt(next.Title, 200), Done: doneKey, Agent: agent, Step: st.id, Prompt: prompt, Held: held, HeldUnknown: heldErr != nil})
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilot, OwnerID: st.userID, Label: x.Machine, Input: raw,
 		Source: autopilotSource, SourceID: st.id, ProjectID: st.projectID})
 	if err != nil {
-		s.releaseReserved(ctx, next.ID, agent)
+		if freshStage == nil {
+			s.releaseReserved(ctx, next.ID, agent)
+		}
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "couldn't queue the runner job: "+err.Error(), now+autopilotNothingRetry.Milliseconds())
 	}
 	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = ?, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
@@ -1860,7 +1881,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if n == 0 && freshStage == nil {
 		s.releaseReserved(ctx, next.ID, agent)
 	}
 	return nil
@@ -2233,8 +2254,6 @@ func (s *Service) pickAutopilotTask(ctx context.Context, actor *Actor, st *stepR
 			return nil, "", err
 		}
 		if picked != nil {
-			// Evaluate adaptive task strategy when autopilot picks a task (WP-2076, C5).
-			s.ensureTaskStrategy(ctx, actor, picked, "")
 			return picked, "", nil
 		}
 	}
@@ -2586,13 +2605,21 @@ func (s *Service) autopilotHeld(ctx context.Context, x *AgentSession) ([]Autopil
 	}
 	// Preserve worktrees owned by active structured workflow stages across clean
 	// session boundaries so sweepWorktrees never deletes them (WP-2076, H8).
+	// Scope strictly to projects visible to x's owner (2465.38).
 	if s.stages != nil {
 		activeWTs, err := s.stages.ActiveWorktrees(ctx, 0)
 		if err != nil {
 			return nil, err
 		}
-		for _, w := range activeWTs {
-			out = append(out, AutopilotHeld{Key: w.IssueKey, Cwd: w.Worktree})
+		if len(activeWTs) > 0 {
+			user, uerr := s.userByID(ctx, s.db.R, x.userID)
+			if uerr != nil {
+				return nil, uerr
+			}
+			visible := s.filterVisibleWorktrees(ctx, &Actor{User: user}, activeWTs)
+			for _, w := range visible {
+				out = append(out, AutopilotHeld{Key: w.IssueKey, Cwd: w.Worktree})
+			}
 		}
 	}
 	return out, nil
@@ -2682,6 +2709,12 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
+		if st.nextIssue.Valid {
+			// Hand off active structured stage session ownership to the newly restarted session (2465.3).
+			s.writeLogged(ctx, "rebind active structured stage session after fresh-session restart",
+				`UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE issue_id = ? AND session_id = ? AND state IN ('working', 'revising')`,
+				next, now, st.nextIssue.Int64, st.sessionID)
+		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE task_summaries SET autopilot = 1 WHERE run_id = ?`, st.runID.Int64)
 		var project sql.NullInt64
 		project.Int64, project.Valid = st.projectID, true

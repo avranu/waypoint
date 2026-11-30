@@ -91,7 +91,12 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		if t.Step != nil && t.Step.Blind {
 			wf = nil
 		}
-		return map[string]any{"task": t.Issue, "workflow": wf, "step": t.Step, "structured_stage": t.StructuredStage, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
+		stageOut := t.StructuredStage
+		if stageOut != nil && stageOut.Blind {
+			sanitized := core.SanitizeBlindStage(*stageOut)
+			stageOut = &sanitized
+		}
+		return map[string]any{"task": t.Issue, "workflow": wf, "step": t.Step, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
 			"resume": t.Resume, "answered_requests": answered, "warning": warning}, nil
 	}
 	note := ""
@@ -304,7 +309,7 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 			b.WriteString("  " + issueLine(i) + "\n")
 		}
 	}
-	if t.StructuredStage == nil || t.StructuredStage.StageID == "ship" {
+	if t.StructuredStage == nil || t.StructuredFinalStage {
 		b.WriteString("\n" + taskClosing(d, o, time.Now()) + "\n")
 	}
 	return b.String()

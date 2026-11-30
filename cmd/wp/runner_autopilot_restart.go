@@ -239,13 +239,8 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		name := ""
 		// Reuse a pinned structured stage worktree when it already exists under
 		// .claude/worktrees/ so clean-session transitions stay on the same branch (WP-2076).
-		if in.Worktree != "" && dirExists(in.Worktree) {
-			wtBase := filepath.Join(rl.root, autopilotWorktrees)
-			if rel, err := filepath.Rel(wtBase, in.Worktree); err == nil && rel != "" && !strings.HasPrefix(rel, "..") && !strings.ContainsRune(rel, filepath.Separator) {
-				if !lockedByOther(ctx, rl.root, in.Worktree) {
-					name = rel
-				}
-			}
+		if in.Worktree != "" {
+			name = resolvePinnedWorktreeName(ctx, rl.root, in.Worktree, say)
 		}
 		if name == "" {
 			name = worktreeName(ctx, rl.root, in.Key)
@@ -349,4 +344,34 @@ func waitUntil(ctx context.Context, limit time.Duration, ok func() bool) bool {
 			return false
 		}
 	}
+}
+
+// resolvePinnedWorktreeName validates a pinned structured stage worktree path
+// against <root>/.claude/worktrees/<single-child> and returns its name if it
+// exists and is unlocked, logging why it falls back otherwise (2465.26, 2465.27).
+func resolvePinnedWorktreeName(ctx context.Context, root, pinned string, say func(string, ...any)) string {
+	if pinned == "" {
+		return ""
+	}
+	if !dirExists(pinned) {
+		if say != nil {
+			say("pinned worktree %s does not exist; creating a fresh worktree", pinned)
+		}
+		return ""
+	}
+	wtBase := filepath.Join(root, autopilotWorktrees)
+	rel, err := filepath.Rel(wtBase, pinned)
+	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		if say != nil {
+			say("pinned worktree %s is outside %s; creating a fresh worktree", pinned, wtBase)
+		}
+		return ""
+	}
+	if lockedByOther(ctx, root, pinned) {
+		if say != nil {
+			say("pinned worktree %s is locked by another process; creating a fresh worktree", pinned)
+		}
+		return ""
+	}
+	return rel
 }

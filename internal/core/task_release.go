@@ -44,7 +44,7 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 		return nil, err
 	}
 	res := &ReleaseResult{}
-	var projectID int64
+	var projectID, issueID int64
 	err = s.write(ctx, actor, func(t *tx) error {
 		i, _, err := s.getIssueFor(ctx, t, actor, ref, RoleEditor, false)
 		if err != nil {
@@ -53,7 +53,7 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 		if i.ClaimedBy != id {
 			return invalid("%s isn't claimed by %s", i.Key, id)
 		}
-		res.Key, projectID = i.Key, i.ProjectID
+		res.Key, projectID, issueID = i.Key, i.ProjectID, i.ID
 		c := strings.TrimSpace(in.Comment)
 		if c != "" {
 			if _, err := s.addComment(ctx, t, actor, i, c); err != nil {
@@ -100,6 +100,9 @@ func (s *Service) AgentRelease(ctx context.Context, actor *Actor, ref string, in
 	})
 	if err != nil {
 		return nil, err
+	}
+	if issueID > 0 {
+		s.recordReleasedOutcome(ctx, issueID)
 	}
 	if actor.Session != 0 && s.autopilotSessionNote(ctx, actor.Session, projectID) != "" {
 		res.Message += " Autopilot starts the next task after this session stops."

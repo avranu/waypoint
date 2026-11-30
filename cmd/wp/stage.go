@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/url"
 	"os"
+	"os/exec"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -22,12 +23,13 @@ var stageCmd = &command{
   wp stage abort KEY [-m ...] abort an active structured workflow (person only)
   wp stage settle KEY         manually settle a reviewing stage (person only)
   wp stage eval KEY           evaluate one-shot vs structured strategy for an issue
-  wp stage config PROJECT     show structured workflow strategy config
+  wp stage config PROJECT     show or update structured workflow strategy config
   wp stage stats PROJECT      show measured one-shot vs structured outcomes`,
 	examples: []string{
 		"wp stage status WP-123",
-		`wp stage done WP-123 -m "Plan written and verified against code"`,
+		`wp stage done WP-123 -m "Plan written and verified against code" --plan plan.md`,
 		"wp stage eval WP-123",
+		"wp stage config set WP --mode adaptive --threshold 3.0",
 		"wp stage stats WP --days 30",
 	},
 }
@@ -51,7 +53,7 @@ func init() {
 		{
 			name:     "done",
 			aliases:  []string{"finish"},
-			args:     "<KEY> [-m SUMMARY] [--artifact REF] [--repo OWNER/REPO] [--branch BRANCH] [--worktree DIR] [--red-tests]",
+			args:     "<KEY> [-m SUMMARY] [--plan FILE] [--artifact REF] [--repo OWNER/REPO] [--branch BRANCH] [--worktree DIR] [--red-tests] [--no-push]",
 			summary:  "complete the active stage and launch its independent adversarial review",
 			examples: []string{`wp stage done WP-123 -m "Added failing TDD tests for auth check" --red-tests`},
 			run:      cmdStageDone,
@@ -79,9 +81,9 @@ func init() {
 		},
 		{
 			name:     "config",
-			args:     "<PROJECT> [--repo OWNER/REPO]",
-			summary:  "show effective structured workflow config for a project or repo",
-			examples: []string{"wp stage config WP --repo Jess/waypoint"},
+			args:     "<PROJECT|set PROJECT|reset PROJECT> [--repo OWNER/REPO] [--mode adaptive|oneshot|structured] [--threshold N]",
+			summary:  "show, update, or reset structured workflow config for a project or repo",
+			examples: []string{"wp stage config WP --repo Jess/waypoint", "wp stage config set WP --mode structured --threshold 2.5", "wp stage config reset WP"},
 			run:      cmdStageConfig,
 		},
 		{
@@ -101,6 +103,41 @@ func stageProjectKey(issueKey string) (string, string, error) {
 		return "", "", fmt.Errorf("expected an issue key like WP-123, got %q", issueKey)
 	}
 	return proj, k, nil
+}
+
+func isDefaultStageBranch(br string) bool {
+	b := strings.ToLower(strings.TrimSpace(br))
+	return b == "" || b == "main" || b == "master" || b == "trunk"
+}
+
+// stageGitPush pushes a non-default feature branch to origin before diff-based
+// stage review so the independent branch audit sees the latest commits (2465.5).
+// Replaced in unit tests.
+var stageGitPush = defaultStageGitPush
+
+func defaultStageGitPush(dir, branch string) error {
+	if dir == "" || isDefaultStageBranch(branch) {
+		return nil
+	}
+	// Only push when origin remote exists and local branch has commits not on origin/<branch>.
+	if err := exec.Command("git", "-C", dir, "remote", "get-url", "origin").Run(); err != nil { // #nosec G204 -- fixed git subcommand
+		return nil
+	}
+	needPush := false
+	// Check if origin/<branch> exists; if not, push it.
+	if err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/remotes/origin/"+branch).Run(); err != nil { // #nosec G204 -- fixed git subcommand
+		needPush = true
+	} else if out, err := exec.Command("git", "-C", dir, "rev-list", "--count", "refs/remotes/origin/"+branch+"..HEAD").Output(); err == nil && strings.TrimSpace(string(out)) != "0" { // #nosec G204 -- fixed git subcommand
+		needPush = true
+	}
+	if !needPush {
+		return nil
+	}
+	out, err := exec.Command("git", "-C", dir, "push", "--set-upstream", "origin", branch).CombinedOutput() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return fmt.Errorf("git push origin %s failed: %s (%w)", branch, strings.TrimSpace(string(out)), err)
+	}
+	return nil
 }
 
 func cmdStageStatus(c *cli, args []string) error {
@@ -204,11 +241,13 @@ func cmdStageStart(c *cli, args []string) error {
 func cmdStageDone(c *cli, args []string) error {
 	fs := c.flags()
 	msg := fs.String("m", "", "brief summary of what this stage completed")
+	planFile := fs.String("plan", "", "path to a plan markdown file to attach for non-diff plan review")
 	artifact := fs.String("artifact", "", "plan page key, commit SHA, or artifact reference")
 	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
 	branch := fs.String("branch", "", "git branch carrying this stage's commits")
 	worktree := fs.String("worktree", "", "git worktree directory")
 	redTests := fs.Bool("red-tests", false, "mark failing TDD tests as verified red before implementation")
+	noPush := fs.Bool("no-push", false, "skip automatically pushing the feature branch to origin")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -220,9 +259,22 @@ func cmdStageDone(c *cli, args []string) error {
 	if err != nil {
 		return c.usage("%v", err)
 	}
+	var planText string
+	if p := strings.TrimSpace(*planFile); p != "" {
+		b, rerr := os.ReadFile(p) // #nosec G304 -- user-supplied plan file path
+		if rerr != nil {
+			return fmt.Errorf("read --plan file %q: %w", p, rerr)
+		}
+		if len(b) > 64*1024 {
+			b = b[:64*1024]
+		}
+		planText = string(b)
+	}
 	r, br, wt := *repo, *branch, *worktree
+	localBranch := ""
 	if dir, derr := os.Getwd(); derr == nil {
 		gr, gb, _ := gitInfo(dir)
+		localBranch = gb
 		if r == "" {
 			r = gr
 		}
@@ -233,11 +285,19 @@ func cmdStageDone(c *cli, args []string) error {
 			wt = dir
 		}
 	}
+	// Automatically push local feature-branch commits before launching diff-based
+	// review so the independent branch audit sees the current HEAD (2465.5).
+	if !*noPush && planText == "" && br != "" && !isDefaultStageBranch(br) && (localBranch == "" || br == localBranch) {
+		if err := stageGitPush(wt, br); err != nil {
+			return err
+		}
+	}
 	in := core.StageFinishInput{
 		Repo:        r,
 		Branch:      br,
 		Worktree:    wt,
 		ArtifactRef: *artifact,
+		PlanText:    planText,
 		Summary:     *msg,
 		RedTestsOK:  *redTests,
 	}
@@ -350,6 +410,12 @@ func cmdStageEval(c *cli, args []string) error {
 }
 
 func cmdStageConfig(c *cli, args []string) error {
+	if len(args) > 0 && args[0] == "set" {
+		return cmdStageConfigSet(c, args[1:])
+	}
+	if len(args) > 0 && args[0] == "reset" {
+		return cmdStageConfigReset(c, args[1:])
+	}
 	fs := c.flags()
 	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
 	pos, err := c.parse(fs, args)
@@ -357,7 +423,7 @@ func cmdStageConfig(c *cli, args []string) error {
 		return err
 	}
 	if len(pos) != 1 {
-		return c.usage("wp stage config PROJECT [--repo OWNER/REPO]")
+		return c.usage("wp stage config <PROJECT|set PROJECT|reset PROJECT> [--repo OWNER/REPO]")
 	}
 	q := ""
 	if *repo != "" {
@@ -371,19 +437,109 @@ func cmdStageConfig(c *cli, args []string) error {
 	if err := json.Unmarshal(raw, &cfg); err != nil {
 		return err
 	}
-	return c.emit(raw, func() string {
-		var b strings.Builder
-		fmt.Fprintf(&b, "Structured config (source=%s version=%d mode=%s threshold=%.1f):\n", cfg.Source, cfg.Version, cfg.Config.Mode, cfg.Config.RiskThreshold)
-		for i, st := range cfg.Config.Stages {
-			status := "enabled"
-			if !st.Enabled {
-				status = "disabled"
-			}
-			fmt.Fprintf(&b, "  %d. %-14s %-8s fresh=%v blind=%v review=%v(max=%d first=%s)\n",
-				i+1, st.ID, status, st.FreshSession, st.Blind, st.ReviewEnabled, st.MaxReviewRounds, cmpStr(st.FirstReviewModel, "auto"))
-		}
-		return b.String()
+	return c.emit(raw, func() string { return formatStageConfig(cfg) })
+}
+
+func cmdStageConfigSet(c *cli, args []string) error {
+	fs := c.flags()
+	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
+	mode := fs.String("mode", "", "strategy mode: adaptive, oneshot, or structured")
+	threshold := fs.Float64("threshold", -1, "risk score threshold for adaptive escalation (0.5..20)")
+	matchQuery := fs.String("match-query", "", "optional WQL rule to escalate matching issues")
+	setMatchQuery := fs.Bool("clear-match-query", false, "clear the WQL match_query rule")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return c.usage("wp stage config set PROJECT [--repo OWNER/REPO] [--mode adaptive|oneshot|structured] [--threshold N]")
+	}
+	q := ""
+	if *repo != "" {
+		q = "?repo=" + url.QueryEscape(*repo)
+	}
+	curRaw, err := c.call("GET", fmt.Sprintf("/api/v1/projects/%s/structured/config%s", esc(pos[0]), q), nil)
+	if err != nil {
+		return err
+	}
+	var cur core.ResolvedStructuredConfig
+	if err := json.Unmarshal(curRaw, &cur); err != nil {
+		return err
+	}
+	cfg := cur.Config
+	if *mode != "" {
+		cfg.Mode = *mode
+	}
+	if *threshold >= 0 {
+		cfg.RiskThreshold = *threshold
+	}
+	if *setMatchQuery {
+		cfg.MatchQuery = ""
+	} else if *matchQuery != "" {
+		cfg.MatchQuery = *matchQuery
+	}
+	putURL := fmt.Sprintf("/api/v1/projects/%s/structured/config", esc(pos[0]))
+	if *repo != "" {
+		putURL += "?repo=" + url.QueryEscape(*repo)
+	}
+	// Pass expected_version only when updating an existing record at the same scope.
+	var expected *int
+	sameScope := (*repo == "" && cur.Source == "project") || (*repo != "" && cur.Source == "repo")
+	if sameScope && cur.Version > 0 {
+		v := cur.Version
+		expected = &v
+	}
+	raw, err := c.call("PUT", putURL, core.SaveStructuredConfigIn{
+		ExpectedVersion: expected,
+		Config:          cfg,
 	})
+	if err != nil {
+		return err
+	}
+	var saved core.ResolvedStructuredConfig
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return err
+	}
+	return c.emit(raw, func() string { return "Updated " + formatStageConfig(saved) })
+}
+
+func cmdStageConfigReset(c *cli, args []string) error {
+	fs := c.flags()
+	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return c.usage("wp stage config reset PROJECT [--repo OWNER/REPO]")
+	}
+	q := ""
+	if *repo != "" {
+		q = "?repo=" + url.QueryEscape(*repo)
+	}
+	raw, err := c.call("DELETE", fmt.Sprintf("/api/v1/projects/%s/structured/config%s", esc(pos[0]), q), nil)
+	if err != nil {
+		return err
+	}
+	var cfg core.ResolvedStructuredConfig
+	if err := json.Unmarshal(raw, &cfg); err != nil {
+		return err
+	}
+	return c.emit(raw, func() string { return "Reset to " + formatStageConfig(cfg) })
+}
+
+func formatStageConfig(cfg core.ResolvedStructuredConfig) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "Structured config (source=%s version=%d mode=%s threshold=%.1f):\n", cfg.Source, cfg.Version, cfg.Config.Mode, cfg.Config.RiskThreshold)
+	for i, st := range cfg.Config.Stages {
+		status := "enabled"
+		if !st.Enabled {
+			status = "disabled"
+		}
+		fmt.Fprintf(&b, "  %d. %-14s %-8s fresh=%v blind=%v review=%v(max=%d first=%s)\n",
+			i+1, st.ID, status, st.FreshSession, st.Blind, st.ReviewEnabled, st.MaxReviewRounds, cmpStr(st.FirstReviewModel, "auto"))
+	}
+	return b.String()
 }
 
 func cmdStageStats(c *cli, args []string) error {
@@ -426,11 +582,20 @@ func cmdStageStats(c *cli, args []string) error {
 // tidyActiveStage queries Waypoint once for active structured stage worktrees
 // and returns a matcher used by tidyScan so clean-session stage worktrees and
 // branches are never removed while a stage is working, reviewing, or revising (H8).
+// Fails closed when Waypoint is configured and the API call fails (2465.29).
 func (c *cli) tidyActiveStage() func(path, branch string) string {
 	var resp struct {
 		Worktrees []core.ActiveStageWorktree `json:"worktrees"`
 	}
-	if err := c.do("GET", "/api/v1/stages/active", nil, &resp); err != nil || len(resp.Worktrees) == 0 {
+	if err := c.do("GET", "/api/v1/stages/active", nil, &resp); err != nil {
+		if c.server() != "" && c.token() != "" {
+			return func(_, _ string) string {
+				return "cannot verify active structured stages (Waypoint API unreachable); keeping worktree"
+			}
+		}
+		return nil
+	}
+	if len(resp.Worktrees) == 0 {
 		return nil
 	}
 	byPath := map[string]core.ActiveStageWorktree{}

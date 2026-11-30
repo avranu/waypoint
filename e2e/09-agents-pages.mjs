@@ -272,6 +272,33 @@ async function run(width, scheme) {
   await shot("workflows");
   await api("DELETE", `/workflows/${wf.id}`);
 
+  // Adaptive multi-stage strategy panel (WP-2076): save mode + threshold, verify via API, then reset.
+  await page.getByRole("heading", { name: "Adaptive multi-stage strategy" }).waitFor();
+  await page.getByRole("combobox", { name: "Structured strategy mode" }).click();
+  await page.getByRole("option", { name: /Structured \(always multi-stage\)/ }).click();
+  await page.getByRole("button", { name: "Save strategy" }).click();
+  let scfg = await until(
+    () => api("GET", "/projects/WAYP/structured/config"),
+    (x) => x.source === "project" && x.config?.mode === "structured",
+  );
+  ok(
+    scfg.source === "project" && scfg.config?.mode === "structured",
+    `${tag} adaptive structured strategy saved from project settings`,
+  );
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
+  );
+  ok(!overflow, `${tag} workflows + adaptive strategy tab has no horizontal overflow`);
+  await page.getByRole("button", { name: "Reset" }).click();
+  scfg = await until(
+    () => api("GET", "/projects/WAYP/structured/config"),
+    (x) => x.source === "system",
+  );
+  ok(
+    scfg.source === "system",
+    `${tag} adaptive structured strategy reset to system defaults`,
+  );
+
   await page.goto(`${base}/settings?tab=tokens`);
   await page.getByRole("button", { name: "New token" }).click();
   await page.getByPlaceholder("Claude Code").fill(`bot ${tag}`);

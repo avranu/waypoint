@@ -215,6 +215,26 @@ func (s *Store) RecordDecision(ctx context.Context, actor *kernel.Actor, dec Str
 	return id, err
 }
 
+func updateDecisionOutcomeTx(ctx context.Context, t *kernel.Tx, targetID int64, outcome string, addRounds, addFindings int, now int64) error {
+	if targetID <= 0 {
+		return nil
+	}
+	if outcome != "" {
+		_, err := t.ExecContext(ctx, `UPDATE structured_decisions
+			SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
+				review_rounds = review_rounds + ?,
+				findings_total = findings_total + ?,
+				completed_at = coalesce(completed_at, ?)
+			WHERE id = ?`, outcome, addRounds, addFindings, now, targetID)
+		return err
+	}
+	_, err := t.ExecContext(ctx, `UPDATE structured_decisions
+		SET review_rounds = review_rounds + ?,
+			findings_total = findings_total + ?
+		WHERE id = ?`, addRounds, addFindings, targetID)
+	return err
+}
+
 // RecordOutcome updates the latest uncompleted strategy decision for an issue
 // (or a specific decisionID when non-zero) with its outcome and review metrics (H9).
 func (s *Store) RecordOutcome(ctx context.Context, actor *kernel.Actor, issueID int64, decisionID int64, outcome string, addRounds, addFindings int) error {
@@ -231,20 +251,26 @@ func (s *Store) RecordOutcome(ctx context.Context, actor *kernel.Actor, issueID 
 				return err
 			}
 		}
-		if outcome != "" {
-			_, err := t.ExecContext(ctx, `UPDATE structured_decisions
-				SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
-					review_rounds = review_rounds + ?,
-					findings_total = findings_total + ?,
-					completed_at = coalesce(completed_at, ?)
-				WHERE id = ?`, outcome, addRounds, addFindings, now, targetID)
+		return updateDecisionOutcomeTx(ctx, t, targetID, outcome, addRounds, addFindings, now)
+	})
+}
+
+// RecordReleasedOneshotOutcome marks an undecided one-shot decision as released
+// without clobbering an active structured workflow's decision (2465.24).
+func (s *Store) RecordReleasedOneshotOutcome(ctx context.Context, actor *kernel.Actor, issueID int64) error {
+	now := s.k.NowMS()
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var targetID int64
+		err := t.QueryRowContext(ctx, `SELECT id FROM structured_decisions
+			WHERE issue_id = ? AND strategy = ? AND outcome = '' ORDER BY decided_at DESC, id DESC LIMIT 1`,
+			issueID, StrategyOneshot).Scan(&targetID)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
 			return err
 		}
-		_, err := t.ExecContext(ctx, `UPDATE structured_decisions
-			SET review_rounds = review_rounds + ?,
-				findings_total = findings_total + ?
-			WHERE id = ?`, addRounds, addFindings, targetID)
-		return err
+		return updateDecisionOutcomeTx(ctx, t, targetID, OutcomeReleased, 0, 0, now)
 	})
 }
 
@@ -339,10 +365,15 @@ func (s *Store) OutcomeStats(ctx context.Context, projectID int64, repo string, 
 // InitStages atomically creates the enabled stage rows for an issue inside a
 // single write transaction. Concurrent calls return the existing active stage
 // runs without duplicating rows (H8). Refuses when all stages are disabled (H8).
-func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, decisionID *int64, repo string, specs []StageSpec, branch, worktree string, sessionID *int64) ([]StageRun, bool, error) {
+// startIndex lets workflow-backed runs begin at the issue's current step (2465.10).
+func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, decisionID *int64, repo string, specs []StageSpec, branch, worktree string, sessionID *int64, startIndex ...int) ([]StageRun, bool, error) {
 	enabled := EnabledStages(specs)
 	if len(enabled) == 0 {
 		return nil, false, kernel.Invalid("cannot start structured workflow: all stages are disabled")
+	}
+	startIdx := 0
+	if len(startIndex) > 0 && startIndex[0] > 0 && startIndex[0] < len(enabled) {
+		startIdx = startIndex[0]
 	}
 	normRepo := NormalizeRepo(repo)
 	now := s.k.NowMS()
@@ -359,25 +390,30 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 		}
 		for i, st := range enabled {
 			state := StatePending
-			var startedAt any
-			if i == 0 {
+			var startedAt, finishedAt any
+			switch {
+			case i < startIdx:
+				state = StateDone
+				startedAt = now
+				finishedAt = now
+			case i == startIdx:
 				state = StateWorking
 				startedAt = now
 			}
 			maxR := st.MaxReviewRounds
 			if st.ReviewEnabled && maxR <= 0 {
-				maxR = 3
+				maxR = DefaultMaxReviewRounds
 			}
 			if _, err := t.ExecContext(ctx, `INSERT INTO structured_stage_runs
 				(project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
-				 fresh_session, blind, allow_red_tests, non_diff_review, review_enabled,
+				 fresh_session, blind, allow_red_tests, non_diff_review, from_workflow, stage_agent, review_enabled,
 				 first_review_model, followup_review_model, done_condition, instructions,
-				 review_round, max_rounds, session_id, branch, worktree, reflexion_json, started_at, updated_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				 review_round, max_rounds, session_id, branch, worktree, reflexion_json, started_at, finished_at, updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 				projectID, issueID, decisionID, normRepo, i, st.ID, st.Name, state,
-				boolInt(st.FreshSession), boolInt(st.Blind), boolInt(st.AllowRedTests), boolInt(st.NonDiffReview), boolInt(st.ReviewEnabled),
+				boolInt(st.FreshSession), boolInt(st.Blind), boolInt(st.AllowRedTests), boolInt(st.NonDiffReview), boolInt(st.FromWorkflow), st.StageAgent, boolInt(st.ReviewEnabled),
 				st.FirstReviewModel, st.FollowupReviewModel, st.DoneCondition, st.Instructions,
-				0, maxR, sessionID, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, now); err != nil {
+				0, maxR, sessionID, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, finishedAt, now); err != nil {
 				return err
 			}
 		}
@@ -387,7 +423,7 @@ func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, 
 			ProjectID: projectID,
 			IssueID:   issueID,
 			Field:     "started",
-			New:       enabled[0].ID,
+			New:       enabled[startIdx].ID,
 			Data:      map[string]any{"stage_count": len(enabled), "repo": normRepo},
 		})
 		return nil
@@ -425,36 +461,61 @@ func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, erro
 	return scanStages(rows)
 }
 
-// FailStage marks a stage run as failed, skips any remaining pending stages in
-// the same workflow batch, and records OutcomeFailed on the decision (C5).
-func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun, reason string, addRounds, addFindings int) error {
+// FailStage marks a stage run as failed (optimistically guarding its current
+// state so concurrent aborts cannot be overwritten), skips remaining pending
+// stages in the same batch, and records OutcomeFailed on the decision (C5, 2465.17).
+func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun, reason string, addRounds, addFindings int, expectedStates ...string) (bool, error) {
 	ref := st.Reflexion
 	if ref == nil {
 		ref = []ReflexionEntry{}
 	}
 	refJSON, err := json.Marshal(ref)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := s.k.NowMS()
-	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+	updated := false
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var (
+			res sql.Result
+			err error
+		)
+		if len(expectedStates) > 0 {
+			var curState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			matched := false
+			for _, es := range expectedStates {
+				if curState == es {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+		res, err = t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 			state = ?, last_summary = ?, reflexion_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
-			WHERE id = ?`, StateFailed, strings.TrimSpace(reason), string(refJSON), now, now, st.ID); err != nil {
+			WHERE id = ?`, StateFailed, strings.TrimSpace(reason), string(refJSON), now, now, st.ID)
+		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		updated = true
 		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
 			state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
 			WHERE issue_id = ? AND state = ? AND stage_index > ?`, StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex); err != nil {
 			return err
 		}
 		if st.DecisionID != nil && *st.DecisionID > 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE structured_decisions SET
-				outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
-				review_rounds = review_rounds + ?,
-				findings_total = findings_total + ?,
-				completed_at = coalesce(completed_at, ?)
-				WHERE id = ?`, OutcomeFailed, addRounds, addFindings, now, *st.DecisionID); err != nil {
+			if err := updateDecisionOutcomeTx(ctx, t, *st.DecisionID, OutcomeFailed, addRounds, addFindings, now); err != nil {
 				return err
 			}
 		}
@@ -468,6 +529,7 @@ func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun,
 		})
 		return nil
 	})
+	return updated, err
 }
 
 // ActiveStage returns the currently active (working, reviewing, or revising)
@@ -494,10 +556,39 @@ func (s *Store) StageByAuditID(ctx context.Context, auditID int64) (*StageRun, e
 	return st, err
 }
 
-// ActiveWorktrees lists every active structured stage that carries a worktree
-// or branch, optionally filtered by projectID (0 = all projects). Used by
-// autopilotHeld and `wp tidy` so clean-session transitions never sweep an
-// in-progress stage's worktree (H8).
+// ReconcilableReviewingStages returns reviewing stages whose linked code_audits
+// row has already reached a terminal state, so a sweep reconciles any missed
+// live events (2465.18).
+func (s *Store) ReconcilableReviewingStages(ctx context.Context) ([]StageRun, error) {
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT `+prefixedStageCols+` FROM structured_stage_runs s
+		JOIN code_audits a ON a.id = s.audit_id
+		WHERE s.state = ? AND s.audit_id IS NOT NULL AND a.status NOT IN ('queued', 'running')
+		ORDER BY s.updated_at ASC LIMIT 50`, StateReviewing)
+	if err != nil {
+		return nil, err
+	}
+	return scanStages(rows)
+}
+
+// PendingFreshStageForSession returns the next working stage (stage_index > 0)
+// waiting for a clean fresh-session restart on sessionID, or nil (2465.3).
+func (s *Store) PendingFreshStageForSession(ctx context.Context, sessionID int64) (*StageRun, error) {
+	if sessionID <= 0 {
+		return nil, nil
+	}
+	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		WHERE session_id = ? AND state = ? AND fresh_session = 1 AND stage_index > 0
+		ORDER BY updated_at DESC, id DESC LIMIT 1`, sessionID, StateWorking)
+	st, err := scanStage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return st, err
+}
+
+// ActiveWorktrees lists every active structured stage on an open issue that
+// carries a worktree or branch, optionally filtered by projectID (0 = all
+// projects). Excludes closed/canceled issues so finished work is swept (2465.16).
 func (s *Store) ActiveWorktrees(ctx context.Context, projectID int64) ([]ActiveWorktree, error) {
 	var (
 		rows *sql.Rows
@@ -507,15 +598,19 @@ func (s *Store) ActiveWorktrees(ctx context.Context, projectID int64) ([]ActiveW
 		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT s.issue_id, p.key || '-' || i.number, s.stage_id, s.state, s.branch, s.worktree, s.project_id
 			FROM structured_stage_runs s
 			JOIN issues i ON i.id = s.issue_id
+			JOIN statuses st ON st.id = i.status_id
 			JOIN projects p ON p.id = s.project_id
-			WHERE s.project_id = ? AND s.state IN (?, ?, ?) AND (s.worktree != '' OR s.branch != '')
+			WHERE s.project_id = ? AND s.state IN (?, ?, ?) AND st.category NOT IN ('done', 'canceled')
+			  AND (s.worktree != '' OR s.branch != '')
 			ORDER BY s.updated_at DESC`, projectID, StateWorking, StateReviewing, StateRevising)
 	} else {
 		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT s.issue_id, p.key || '-' || i.number, s.stage_id, s.state, s.branch, s.worktree, s.project_id
 			FROM structured_stage_runs s
 			JOIN issues i ON i.id = s.issue_id
+			JOIN statuses st ON st.id = i.status_id
 			JOIN projects p ON p.id = s.project_id
-			WHERE s.state IN (?, ?, ?) AND (s.worktree != '' OR s.branch != '')
+			WHERE s.state IN (?, ?, ?) AND st.category NOT IN ('done', 'canceled')
+			  AND (s.worktree != '' OR s.branch != '')
 			ORDER BY s.updated_at DESC`, StateWorking, StateReviewing, StateRevising)
 	}
 	if err != nil {
@@ -533,15 +628,17 @@ func (s *Store) ActiveWorktrees(ctx context.Context, projectID int64) ([]ActiveW
 	return out, rows.Err()
 }
 
-// UpdateStage updates a StageRun row atomically and emits EvStageUpdated.
-func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRun, eventField string) error {
+// UpdateStage updates a StageRun row atomically, persisting review config fields
+// (2465.23) and optionally enforcing expectedStates so concurrent aborts or
+// duplicate audit events cannot overwrite newer transitions (2465.17).
+func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRun, eventField string, expectedStates ...string) (bool, error) {
 	ref := st.Reflexion
 	if ref == nil {
 		ref = []ReflexionEntry{}
 	}
 	refJSON, err := json.Marshal(ref)
 	if err != nil {
-		return err
+		return false, err
 	}
 	now := s.k.NowMS()
 	var startedMS, finishedMS any
@@ -551,18 +648,44 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 	if st.FinishedAt != nil {
 		finishedMS = st.FinishedAt.UnixMilli()
 	}
-	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
-			repo = ?, state = ?, review_round = ?, audit_id = ?, session_id = ?,
+	updated := false
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		if len(expectedStates) > 0 {
+			var curState string
+			if err := t.QueryRowContext(ctx, `SELECT state FROM structured_stage_runs WHERE id = ?`, st.ID).Scan(&curState); err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
+			}
+			matched := false
+			for _, es := range expectedStates {
+				if curState == es {
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				return nil
+			}
+		}
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			repo = ?, state = ?, review_enabled = ?, first_review_model = ?, followup_review_model = ?,
+			review_round = ?, max_rounds = ?, audit_id = ?, session_id = ?,
 			branch = ?, worktree = ?, artifact_ref = ?, last_summary = ?,
 			reflexion_json = ?, started_at = ?, finished_at = ?, updated_at = ?
 			WHERE id = ?`,
-			NormalizeRepo(st.Repo), st.State, st.ReviewRound, st.AuditID, st.SessionID,
+			NormalizeRepo(st.Repo), st.State, boolInt(st.ReviewEnabled), st.FirstReviewModel, st.FollowupReviewModel,
+			st.ReviewRound, st.MaxRounds, st.AuditID, st.SessionID,
 			strings.TrimSpace(st.Branch), strings.TrimSpace(st.Worktree), strings.TrimSpace(st.ArtifactRef),
 			strings.TrimSpace(st.LastSummary), string(refJSON), startedMS, finishedMS, now, st.ID)
 		if err != nil {
 			return err
 		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		updated = true
 		if eventField != "" {
 			t.Emit(&kernel.Event{
 				Kind:      EvStageUpdated,
@@ -575,18 +698,35 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 		}
 		return nil
 	})
+	return updated, err
 }
 
-// AbortStages transitions every non-terminal stage of an issue to aborted and
-// records the abort outcome on its strategy decision. Returns any active
-// audit IDs that should be cancelled by the caller.
+// AbortStages transitions every active, pending, failed, or skipped stage of
+// the issue's latest workflow batch to aborted and records OutcomeAborted
+// (2465.4). Returns any active audit IDs that should be cancelled by the caller.
 func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, reason string) (abortedCount int, auditIDs []int64, err error) {
 	now := s.k.NowMS()
 	var decisionID int64
 	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		rows, err := t.QueryContext(ctx, `SELECT id, decision_id, audit_id FROM structured_stage_runs
-			WHERE issue_id = ? AND state IN (?, ?, ?, ?)`,
-			issueID, StatePending, StateWorking, StateReviewing, StateRevising)
+		var latestID int64
+		var latestDec sql.NullInt64
+		if err := t.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
+			WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, issueID).Scan(&latestID, &latestDec); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			return err
+		}
+		var rows *sql.Rows
+		if latestDec.Valid {
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
+				WHERE issue_id = ? AND decision_id = ? AND state IN (?, ?, ?, ?, ?, ?)`,
+				issueID, latestDec.Int64, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped)
+		} else {
+			rows, err = t.QueryContext(ctx, `SELECT id, decision_id, audit_id, state FROM structured_stage_runs
+				WHERE issue_id = ? AND decision_id IS NULL AND state IN (?, ?, ?, ?, ?, ?)`,
+				issueID, StatePending, StateWorking, StateReviewing, StateRevising, StateFailed, StateSkipped)
+		}
 		if err != nil {
 			return err
 		}
@@ -594,7 +734,8 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		for rows.Next() {
 			var id int64
 			var did, aid sql.NullInt64
-			if err := rows.Scan(&id, &did, &aid); err != nil {
+			var stState string
+			if err := rows.Scan(&id, &did, &aid, &stState); err != nil {
 				rows.Close()
 				return err
 			}
@@ -602,7 +743,7 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 			if did.Valid && decisionID == 0 {
 				decisionID = did.Int64
 			}
-			if aid.Valid && aid.Int64 > 0 {
+			if stState == StateReviewing && aid.Valid && aid.Int64 > 0 {
 				auditIDs = append(auditIDs, aid.Int64)
 			}
 		}
@@ -624,10 +765,7 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 		}
 		abortedCount = len(ids)
 		if decisionID > 0 {
-			if _, err := t.ExecContext(ctx, `UPDATE structured_decisions
-				SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
-				    completed_at = coalesce(completed_at, ?)
-				WHERE id = ?`, OutcomeAborted, now, decisionID); err != nil {
+			if err := updateDecisionOutcomeTx(ctx, t, decisionID, OutcomeAborted, 0, 0, now); err != nil {
 				return err
 			}
 		}
@@ -645,20 +783,26 @@ func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID,
 }
 
 const stageCols = `id, project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
-	fresh_session, blind, allow_red_tests, non_diff_review, review_enabled,
+	fresh_session, blind, allow_red_tests, non_diff_review, from_workflow, stage_agent, review_enabled,
 	first_review_model, followup_review_model, done_condition, instructions,
 	review_round, max_rounds, audit_id, session_id, branch, worktree, artifact_ref,
 	last_summary, reflexion_json, started_at, finished_at, updated_at`
 
+const prefixedStageCols = `s.id, s.project_id, s.issue_id, s.decision_id, s.repo, s.stage_index, s.stage_id, s.stage_name, s.state,
+	s.fresh_session, s.blind, s.allow_red_tests, s.non_diff_review, s.from_workflow, s.stage_agent, s.review_enabled,
+	s.first_review_model, s.followup_review_model, s.done_condition, s.instructions,
+	s.review_round, s.max_rounds, s.audit_id, s.session_id, s.branch, s.worktree, s.artifact_ref,
+	s.last_summary, s.reflexion_json, s.started_at, s.finished_at, s.updated_at`
+
 func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
 	var st StageRun
 	var decID, audID, sessID, startMS, finMS sql.NullInt64
-	var fresh, blind, red, nonDiff, revEn int
+	var fresh, blind, red, nonDiff, fromWF, revEn int
 	var refJSON string
 	var updMS int64
 	if err := sc.Scan(
 		&st.ID, &st.ProjectID, &st.IssueID, &decID, &st.Repo, &st.StageIndex, &st.StageID, &st.StageName, &st.State,
-		&fresh, &blind, &red, &nonDiff, &revEn,
+		&fresh, &blind, &red, &nonDiff, &fromWF, &st.StageAgent, &revEn,
 		&st.FirstReviewModel, &st.FollowupReviewModel, &st.DoneCondition, &st.Instructions,
 		&st.ReviewRound, &st.MaxRounds, &audID, &sessID, &st.Branch, &st.Worktree, &st.ArtifactRef,
 		&st.LastSummary, &refJSON, &startMS, &finMS, &updMS,
@@ -669,6 +813,7 @@ func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
 	st.Blind = blind != 0
 	st.AllowRedTests = red != 0
 	st.NonDiffReview = nonDiff != 0
+	st.FromWorkflow = fromWF != 0
 	st.ReviewEnabled = revEn != 0
 	if decID.Valid {
 		v := decID.Int64

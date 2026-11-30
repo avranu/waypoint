@@ -50,6 +50,8 @@ CREATE TABLE structured_stage_runs (
 	blind INTEGER NOT NULL DEFAULT 1,
 	allow_red_tests INTEGER NOT NULL DEFAULT 0,
 	non_diff_review INTEGER NOT NULL DEFAULT 0,
+	from_workflow INTEGER NOT NULL DEFAULT 0,
+	stage_agent TEXT NOT NULL DEFAULT '',
 	review_enabled INTEGER NOT NULL DEFAULT 1,
 	first_review_model TEXT NOT NULL DEFAULT '',
 	followup_review_model TEXT NOT NULL DEFAULT '',

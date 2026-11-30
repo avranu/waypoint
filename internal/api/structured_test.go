@@ -101,4 +101,69 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 	if code := web.json("GET", "/api/v1/projects/STR/structured/outcomes?days=30", nil, &outcomes); code != 200 || outcomes.Total != 1 {
 		t.Fatalf("outcomes: code=%d %+v", code, outcomes)
 	}
+
+	// Config save, CAS conflict (409), non-int expected_version (400), and DELETE reset (2465.60).
+	cfg.Config.Mode = core.StrategyStructured
+	var savedCfg core.ResolvedStructuredConfig
+	if code := web.json("PUT", "/api/v1/projects/STR/structured/config", core.SaveStructuredConfigIn{Config: cfg.Config}, &savedCfg); code != 200 || savedCfg.Version != 1 || savedCfg.Source != "project" {
+		t.Fatalf("save config: code=%d cfg=%+v", code, savedCfg)
+	}
+	staleVer := 99
+	if code, _ := web.do("PUT", "/api/v1/projects/STR/structured/config", core.SaveStructuredConfigIn{ExpectedVersion: &staleVer, Config: cfg.Config}); code != 409 {
+		t.Fatalf("expected 409 for stale expected_version, got %d", code)
+	}
+	if code, _ := web.do("DELETE", "/api/v1/projects/STR/structured/config?expected_version=notanint", nil); code != 400 {
+		t.Fatalf("expected 400 for non-int expected_version on DELETE, got %d", code)
+	}
+	var resetCfg core.ResolvedStructuredConfig
+	if code := web.json("DELETE", "/api/v1/projects/STR/structured/config", nil, &resetCfg); code != 200 || resetCfg.Source != "system" {
+		t.Fatalf("reset config: code=%d cfg=%+v", code, resetCfg)
+	}
+
+	// Blind stage isolation over HTTP API: agent GET /stages and POST /agent/next
+	// hide upcoming stages, review config, and closing `wp ship` text (2465.20, 2465.51).
+	var blindIss struct {
+		Key string `json:"key"`
+	}
+	if code := web.json("POST", "/api/v1/issues", map[string]any{
+		"project": "STR", "title": "Blind stage HTTP test", "agent": "any",
+	}, &blindIss); code != 200 {
+		t.Fatalf("create blind issue: %d", code)
+	}
+	if code, b := web.do("POST", "/api/v1/projects/STR/issues/"+blindIss.Key+"/stages/start", map[string]any{
+		"branch": "feat/blind", "worktree": "/tmp/.claude/worktrees/blind-1",
+	}); code != 200 {
+		t.Fatalf("start blind stages: %d %s", code, b)
+	}
+	var agentStages struct {
+		Stages []core.StructuredStageRun `json:"stages"`
+	}
+	if code := agentClient.json("GET", "/api/v1/projects/STR/issues/"+blindIss.Key+"/stages", nil, &agentStages); code != 200 {
+		t.Fatalf("agent get stages: %d", code)
+	}
+	if len(agentStages.Stages) != 1 || agentStages.Stages[0].FirstReviewModel != "" || agentStages.Stages[0].MaxRounds != 0 || agentStages.Stages[0].ReviewEnabled {
+		t.Fatalf("2465.20: agent GET /stages leaked blind review/upcoming metadata: %+v", agentStages.Stages)
+	}
+
+	var nextJSON struct {
+		Task            *core.IssueDetail        `json:"task"`
+		Workflow        *core.Workflow           `json:"workflow"`
+		StructuredStage *core.StructuredStageRun `json:"structured_stage"`
+		StagePrompt     string                   `json:"stage_prompt"`
+	}
+	if code := agentClient.json("POST", "/api/v1/agent/next?format=json", map[string]any{"project": "STR", "query": "key:" + blindIss.Key}, &nextJSON); code != 200 {
+		t.Fatalf("agent next json: %d", code)
+	}
+	if nextJSON.StructuredStage == nil || nextJSON.StructuredStage.FirstReviewModel != "" || nextJSON.StructuredStage.MaxRounds != 0 || nextJSON.StagePrompt == "" {
+		t.Fatalf("2465.20/2465.51: agent next JSON leaked blind metadata or missed stage_prompt: %+v", nextJSON)
+	}
+
+	code, body := agentClient.do("POST", "/api/v1/agent/next", map[string]any{"project": "STR", "query": "key:" + blindIss.Key})
+	if code != 200 {
+		t.Fatalf("agent next text: %d %s", code, body)
+	}
+	bodyText := string(body)
+	if !strings.Contains(bodyText, "wp stage done "+blindIss.Key) || strings.Contains(bodyText, "wp ship") {
+		t.Fatalf("2465.51: blind agent next text should show stage done and omit wp ship:\n%s", bodyText)
+	}
 }
