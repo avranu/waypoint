@@ -1,0 +1,330 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func openTestDB(t *testing.T) *DB {
+	t.Helper()
+	ctx := context.Background()
+	d, err := OpenFresh(ctx, filepath.Join(t.TempDir(), "waypoint.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	if _, err := d.W.ExecContext(ctx, `CREATE TABLE notes(id INTEGER PRIMARY KEY, body TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO notes(body) VALUES ('hello')`); err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func writeFakeBackup(t *testing.T, dir, name string, size int, modTime time.Time) {
+	t.Helper()
+	p := filepath.Join(dir, name)
+	if err := os.WriteFile(p, bytes.Repeat([]byte("x"), size), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(p, modTime, modTime); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func listNames(t *testing.T, dir string) []string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+	return names
+}
+
+func TestBackupAtomicAndNoClobber(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	out := filepath.Join(dir, "pre-deploy-v1.0.0.db")
+
+	if err := d.Backup(ctx, out); err != nil {
+		t.Fatalf("first backup: %v", err)
+	}
+	fi, err := os.Stat(out)
+	if err != nil {
+		t.Fatalf("stat backup: %v", err)
+	}
+	if fi.Mode().Perm() != 0o600 {
+		t.Errorf("mode = %v, want 0600", fi.Mode().Perm())
+	}
+	if names := listNames(t, dir); !slices.Equal(names, []string{"pre-deploy-v1.0.0.db"}) {
+		t.Errorf("unexpected leftover files: %v", names)
+	}
+
+	// Copy opens as a consistent database with the written row.
+	copied, err := OpenExistingForTest(ctx, out)
+	if err != nil {
+		t.Fatalf("open backup: %v", err)
+	}
+	var body string
+	if err := copied.R.QueryRowContext(ctx, `SELECT body FROM notes WHERE id = 1`).Scan(&body); err != nil || body != "hello" {
+		t.Errorf("row in backup = %q, %v; want hello", body, err)
+	}
+	_ = copied.Close()
+
+	// Second backup to the same path must fail with ErrExist and leave no temp files.
+	if err := d.Backup(ctx, out); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second backup err = %v, want os.ErrExist", err)
+	}
+	if names := listNames(t, dir); !slices.Equal(names, []string{"pre-deploy-v1.0.0.db"}) {
+		t.Errorf("temp files left after ErrExist: %v", names)
+	}
+}
+
+func TestBackupCleansUpOnFailure(t *testing.T) {
+	d := openTestDB(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	out := filepath.Join(dir, "pre-deploy-v1.0.0.db")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := d.Backup(ctx, out); err == nil {
+		t.Fatal("expected cancelled backup to fail")
+	}
+	if names := listNames(t, dir); len(names) != 0 {
+		t.Errorf("failed backup left partial/temp files behind: %v", names)
+	}
+}
+
+func TestManagedBackupPrunesNewestAndPreservesDaily(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	for i, ver := range []string{"v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"} {
+		writeFakeBackup(t, dir, "pre-deploy-"+ver+".db", 1024, base.Add(time.Duration(i)*time.Hour))
+	}
+	writeFakeBackup(t, dir, "waypoint-2026-11-28.db", 2048, base)
+	writeFakeBackup(t, dir, "waypoint-2026-11-29.db", 2048, base.Add(24*time.Hour))
+
+	out := filepath.Join(dir, "pre-deploy-v0.1.5.db")
+	res, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+		Path:        out,
+		PrunePrefix: PreDeployBackupPrefix,
+		Keep:        3,
+	})
+	if err != nil {
+		t.Fatalf("ManagedBackup: %v", err)
+	}
+	if res.PruneErr != nil {
+		t.Fatalf("PruneErr: %v", res.PruneErr)
+	}
+	if len(res.Pruned) != 3 {
+		t.Errorf("pruned = %v, want 3 oldest pre-deploy files", res.Pruned)
+	}
+	want := []string{
+		"pre-deploy-v0.1.3.db",
+		"pre-deploy-v0.1.4.db",
+		"pre-deploy-v0.1.5.db",
+		"waypoint-2026-11-28.db",
+		"waypoint-2026-11-29.db",
+	}
+	if got := listNames(t, dir); !slices.Equal(got, want) {
+		t.Errorf("remaining files = %v, want %v", got, want)
+	}
+}
+
+func TestManagedBackupSpaceCheckPrePrunesAndFailsWhenShort(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	dbSize := d.diskFootprint()
+	headroom := int64(10 << 10) // 10 KiB for deterministic math
+	need := dbSize + headroom
+
+	// Case 1: tight space, recoverable by pruning excess beyond Keep-1.
+	t.Run("prunes excess before copying", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "backups")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+		chunk := int(need)
+		for i, ver := range []string{"v1.0.0", "v1.0.1", "v1.0.2", "v1.0.3"} {
+			writeFakeBackup(t, dir, "pre-deploy-"+ver+".db", chunk, base.Add(time.Duration(i)*time.Hour))
+		}
+		totalCap := int64(4*chunk) + need/2
+		diskFree := func(d string) (int64, int64, error) {
+			st, err := BackupDirStats(d)
+			if err != nil {
+				return 0, 0, err
+			}
+			used := st.PreDeploy.Bytes + st.Daily.Bytes + st.Other.Bytes
+			return totalCap - used, totalCap, nil
+		}
+		out := filepath.Join(dir, "pre-deploy-v1.0.4.db")
+		res, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path:          out,
+			PrunePrefix:   PreDeployBackupPrefix,
+			Keep:          3,
+			CheckSpace:    true,
+			HeadroomBytes: headroom,
+			DiskFree:      diskFree,
+		})
+		if err != nil {
+			t.Fatalf("expected pre-prune to recover space, got: %v", err)
+		}
+		if len(res.Pruned) != 2 {
+			t.Errorf("pruned = %v, want 2 oldest files", res.Pruned)
+		}
+		want := []string{"pre-deploy-v1.0.2.db", "pre-deploy-v1.0.3.db", "pre-deploy-v1.0.4.db"}
+		if got := listNames(t, dir); !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v", got, want)
+		}
+	})
+
+	// Case 2: very tight space, recoverable only by dropping below Keep-1.
+	t.Run("drops below keep-1 when reclaimable suffices", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "backups")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+		chunk := int(need)
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.0.db", chunk, base)
+		writeFakeBackup(t, dir, "pre-deploy-v2.0.1.db", chunk, base.Add(time.Hour))
+		totalCap := int64(2*chunk) + 1024 // only 1 KiB free initially
+		diskFree := func(d string) (int64, int64, error) {
+			st, err := BackupDirStats(d)
+			if err != nil {
+				return 0, 0, err
+			}
+			return totalCap - st.PreDeploy.Bytes, totalCap, nil
+		}
+		out := filepath.Join(dir, "pre-deploy-v2.0.2.db")
+		res, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path:          out,
+			PrunePrefix:   PreDeployBackupPrefix,
+			Keep:          3,
+			CheckSpace:    true,
+			HeadroomBytes: headroom,
+			DiskFree:      diskFree,
+		})
+		if err != nil {
+			t.Fatalf("expected dropping oldest retained backup to recover space: %v", err)
+		}
+		if !slices.Equal(res.Pruned, []string{"pre-deploy-v2.0.0.db"}) {
+			t.Errorf("pruned = %v, want [pre-deploy-v2.0.0.db]", res.Pruned)
+		}
+		want := []string{"pre-deploy-v2.0.1.db", "pre-deploy-v2.0.2.db"}
+		if got := listNames(t, dir); !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v", got, want)
+		}
+	})
+
+	// Case 3: unrecoverable disk full must fail without deleting remaining backups for nothing.
+	t.Run("fails without destroying last backup when still short", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "backups")
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+		writeFakeBackup(t, dir, "pre-deploy-v3.0.0.db", 2048, base)
+		writeFakeBackup(t, dir, "waypoint-2026-11-29.db", int(need*2), base)
+		diskFree := func(string) (int64, int64, error) { return 1024, need * 4, nil }
+
+		out := filepath.Join(dir, "pre-deploy-v3.0.1.db")
+		_, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+			Path:          out,
+			PrunePrefix:   PreDeployBackupPrefix,
+			Keep:          3,
+			CheckSpace:    true,
+			HeadroomBytes: headroom,
+			DiskFree:      diskFree,
+		})
+		if err == nil || !strings.Contains(err.Error(), "not enough free space") {
+			t.Fatalf("err = %v, want not enough free space error", err)
+		}
+		want := []string{"pre-deploy-v3.0.0.db", "waypoint-2026-11-29.db"}
+		if got := listNames(t, dir); !slices.Equal(got, want) {
+			t.Errorf("files = %v, want %v (last pre-deploy and daily untouched)", got, want)
+		}
+	})
+}
+
+func TestManagedBackupUniqueSuffix(t *testing.T) {
+	ctx := context.Background()
+	d := openTestDB(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	out := filepath.Join(dir, "pre-deploy-v1.2.3.db")
+
+	now := time.Date(2026, 11, 29, 19, 45, 0, 0, time.UTC)
+	if _, err := d.ManagedBackup(ctx, ManagedBackupOptions{Path: out, UniqueSuffix: true, Now: func() time.Time { return now }}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := d.ManagedBackup(ctx, ManagedBackupOptions{
+		Path:         out,
+		UniqueSuffix: true,
+		PrunePrefix:  PreDeployBackupPrefix,
+		Keep:         3,
+		Now:          func() time.Time { return now },
+	})
+	if err != nil {
+		t.Fatalf("second unique backup: %v", err)
+	}
+	wantPath := filepath.Join(dir, "pre-deploy-v1.2.3-20261129T194500Z.db")
+	if res.Path != wantPath {
+		t.Errorf("path = %q, want %q", res.Path, wantPath)
+	}
+	if _, err := os.Stat(wantPath); err != nil {
+		t.Errorf("unique backup missing: %v", err)
+	}
+}
+
+func TestBackupDirStats(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "does-not-exist")
+	st, err := BackupDirStats(missing)
+	if err != nil || st != (BackupStats{}) {
+		t.Fatalf("missing dir stats = %+v, %v; want zero, nil", st, err)
+	}
+
+	dir := t.TempDir()
+	now := time.Now()
+	writeFakeBackup(t, dir, "waypoint-2026-11-28.db", 100, now)
+	writeFakeBackup(t, dir, "waypoint-2026-11-29.db", 250, now)
+	writeFakeBackup(t, dir, "pre-deploy-v0.1.0.db", 400, now)
+	writeFakeBackup(t, dir, "pre-deploy-v0.1.1.db", 500, now)
+	writeFakeBackup(t, dir, "pre-deploy-v0.1.2.db", 600, now)
+	writeFakeBackup(t, dir, "manual-copy.db", 77, now)
+	if err := os.Mkdir(filepath.Join(dir, "subdir"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	st, err = BackupDirStats(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := BackupStats{
+		Daily:     BackupKindStats{Files: 2, Bytes: 350},
+		PreDeploy: BackupKindStats{Files: 3, Bytes: 1500},
+		Other:     BackupKindStats{Files: 1, Bytes: 77},
+	}
+	if st != want {
+		t.Errorf("stats = %+v, want %+v", st, want)
+	}
+}

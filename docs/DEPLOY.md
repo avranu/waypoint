@@ -51,7 +51,7 @@ create the admin account. Lost it? Run `waypoint invite --admin` (in Docker:
 waypoint                          # serve
 waypoint invite [--admin] [email] # print a signup link (7 days); flags before the email
 waypoint reset-password <user>    # print a password reset link (48h)
-waypoint backup <file>            # consistent copy of the database (VACUUM INTO)
+waypoint backup [flags] <file>    # consistent copy of the database (VACUUM INTO; --check-space, --prune-prefix, --keep, --unique)
 waypoint healthcheck              # exit 0 if the local server answers /healthz
 waypoint version
 ```
@@ -300,8 +300,14 @@ status: 0 done; 1 refused or failed before changing anything; 2 the new
 version never became healthy and the previous one is running again (the bad
 tree stays in `~/waypoint.failed`); 3 failed and the previous one could not
 be restored: Waypoint may be down, look at `docker compose -p waypoint logs`.
-Waypoint doesn't prune the `pre-deploy-*.db` copies; delete old ones from the
-volume now and then.
+Before copying, `remote-deploy.sh` checks free space in `/data/backups` against
+the database size plus headroom, pruning older `pre-deploy-*.db` copies first
+when space is tight, writes the copy via a temporary file (removing partial
+files on failure), and keeps only the newest 3 (`WAYPOINT_DEPLOY_BACKUP_KEEP`,
+default `3`; the server's hourly backup job also prunes `pre-deploy-*.db` to 3).
+If the backup fails or free space is still short after pruning, the deploy stops
+with exit 1 before changing anything instead of deploying migrations without a
+backup.
 
 **Pausing**: `ssh $DEPLOY_HOST bin/waypoint-deployer pause WHY` stops deploys
 (an incident, a by-hand deploy you want to keep); `… resume` starts them
@@ -536,9 +542,12 @@ image to a registry the cluster can pull from, then
 ## Backups and restore
 
 Daily backups land in `WAYPOINT_BACKUP_DIR` as `waypoint-YYYY-MM-DD.db`
-(the first one is written at startup). They contain password hashes and
-integration tokens, so keep the directory private and copy it off the machine
-(restic, rclone, …).
+(the first one is written at startup; `WAYPOINT_BACKUP_KEEP` keeps the newest
+14). Pre-deploy copies land in the same directory as `pre-deploy-VERSION.db`
+and are pruned to the newest 3. All copies are written via a temporary file and
+moved into place with mode `0600` (failed copies are removed). They contain
+password hashes and integration tokens, so keep the directory private and copy
+it off the machine (restic, rclone, …).
 
 The transcript archive (`WAYPOINT_TRANSCRIPT_DIR`) is not in these backups: the
 database holds only an index of it. Copy that directory off the machine too,
@@ -654,7 +663,8 @@ autopilot), so the `wp` they run stays as it is too.
   separate warm-up phase beyond migrations, which finish before the listener
   starts). The JSON includes the build `version`, which CD polls to see a deploy land.
 - `GET /metrics` — Prometheus: request counts/latency by route, live clients,
-  automation runs, webhook deliveries, Go runtime. Scrape with
+  automation runs, webhook deliveries, backup directory bytes and file counts
+  (`waypoint_backup_bytes`, `waypoint_backup_files` by `kind`), Go runtime. Scrape with
   `authorization: { credentials: <WAYPOINT_METRICS_TOKEN> }`.
 - Logs are JSON on stderr: one line per failed request, automation failures,
   webhook failures, sync problems. Docker keeps them with its default log

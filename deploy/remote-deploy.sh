@@ -4,6 +4,7 @@ set -euo pipefail
 ROOT=${WAYPOINT_DEPLOY_ROOT:-$HOME}
 DOCKER=${WAYPOINT_DEPLOY_DOCKER:-docker}
 HEALTH_WAIT=${WAYPOINT_DEPLOY_HEALTH_WAIT:-180}
+PRE_DEPLOY_KEEP=${WAYPOINT_DEPLOY_BACKUP_KEEP:-3}
 MAX_TARBALL=$((512 * 1024 * 1024))
 PROJECT=waypoint
 LIVE=$ROOT/waypoint
@@ -83,14 +84,39 @@ warn_schema() {
 }
 
 pre_deploy_backup() {
-  local out="/data/backups/pre-deploy-$1.db"
-  if compose "$LIVE" ps --status running --services 2>/dev/null | grep -qx waypoint; then
-    if compose "$LIVE" exec -T waypoint /waypoint backup "$out" >/dev/null 2>&1; then
+  local version=$1
+  local out="/data/backups/pre-deploy-${version}.db"
+  [[ $PRE_DEPLOY_KEEP =~ ^[1-9][0-9]*$ ]] || die "WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive integer"
+  if ! compose "$LIVE" ps --status running --services 2>/dev/null | grep -qx waypoint; then
+    say "waypoint is not running; skipping pre-deploy database copy"
+    return 0
+  fi
+  local msg line rc=0
+  msg=$(compose "$LIVE" exec -T waypoint /waypoint backup \
+    --check-space --prune-prefix pre-deploy- --keep "$PRE_DEPLOY_KEEP" --unique "$out" 2>&1) || rc=$?
+  if ((rc == 0)); then
+    while IFS= read -r line; do
+      [[ -n $line ]] && say "$line"
+    done <<<"$msg"
+    return 0
+  fi
+  # One-time fallback when deploying from a newer script against an older
+  # running container whose /waypoint backup accepts only <file>.
+  if [[ $msg == *"usage: waypoint backup <file>"* ]]; then
+    say "running container predates backup pruning; taking plain pre-deploy copy (will prune on next deploy)"
+    rc=0
+    msg=$(compose "$LIVE" exec -T waypoint /waypoint backup "$out" 2>&1) || rc=$?
+    if ((rc == 0)); then
       say "database copied to $out in the data volume"
-    else
-      say "no pre-deploy database copy (already exists, or backup failed); continuing"
+      return 0
+    fi
+    if [[ $msg == *"already exists"* ]]; then
+      say "pre-deploy database copy $out already exists; keeping it"
+      return 0
     fi
   fi
+  [[ -n $msg ]] && printf '%s\n' "$msg" >&2
+  die "pre-deploy database backup failed; aborting deploy before changing anything"
 }
 
 show_logs() { compose "$1" logs --no-color --tail 40 waypoint 2>&1 || true; }

@@ -1,0 +1,429 @@
+package db
+
+import (
+	"context"
+	"crypto/rand"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+)
+
+const (
+	// DailyBackupPrefix is the filename prefix for scheduled daily backups.
+	DailyBackupPrefix = "waypoint-"
+	// PreDeployBackupPrefix is the filename prefix for pre-deploy backups.
+	PreDeployBackupPrefix = "pre-deploy-"
+	// DefaultPreDeployBackupKeep is how many pre-deploy backups are kept.
+	DefaultPreDeployBackupKeep = 3
+
+	defaultBackupHeadroomBytes = int64(64 << 20)
+)
+
+// Backup writes a consistent copy of the database to path (which must not
+// exist) without blocking readers or writers for long.
+//
+// It writes to a private temporary file in the same directory, sets mode 0600,
+// and moves it into place atomically without overwriting an existing file. A
+// failed or interrupted copy removes its temporary file rather than leaving a
+// partial copy behind.
+func (d *DB) Backup(ctx context.Context, path string) error {
+	path = filepath.Clean(path)
+	if _, err := os.Lstat(path); err == nil {
+		return fmt.Errorf("backup target %s already exists: %w", path, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o750); err != nil { // #nosec G703 -- backup destination is operator-chosen
+		return err
+	}
+	tmp, err := backupTempPath(path)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = os.Remove(tmp) // #nosec G703 -- temp file created in backup dir
+			_ = os.Remove(tmp + "-wal")
+			_ = os.Remove(tmp + "-shm")
+		}
+	}()
+
+	c, err := sql.Open("sqlite", dsn(d.path, false))
+	if err != nil {
+		return err
+	}
+	defer func() { _ = c.Close() }()
+	c.SetMaxOpenConns(1)
+	if _, err := c.ExecContext(ctx, `VACUUM INTO ?`, tmp); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o600); err != nil { // #nosec G703 -- private backup copy
+		return err
+	}
+	if err := linkNoClobber(tmp, path); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func backupTempPath(dest string) (string, error) {
+	var b [8]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return "", err
+	}
+	return filepath.Join(filepath.Dir(dest), "."+filepath.Base(dest)+".tmp-"+hex.EncodeToString(b[:])), nil
+}
+
+// linkNoClobber atomically places tmp at path without overwriting an existing
+// file, falling back to Lstat+Rename on filesystems without hard links.
+func linkNoClobber(tmp, path string) error {
+	err := os.Link(tmp, path)
+	if err == nil {
+		_ = os.Remove(tmp) // #nosec G703 -- removing temp link after hardlink succeeded
+		return nil
+	}
+	if errors.Is(err, os.ErrExist) {
+		return fmt.Errorf("backup target %s already exists: %w", path, os.ErrExist)
+	}
+	if _, statErr := os.Lstat(path); statErr == nil {
+		return fmt.Errorf("backup target %s already exists: %w", path, os.ErrExist)
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return statErr
+	}
+	return os.Rename(tmp, path) // #nosec G703 -- fallback when hard links are unsupported
+}
+
+// ManagedBackupOptions configures DB.ManagedBackup.
+type ManagedBackupOptions struct {
+	// Path is the desired backup output path.
+	Path string
+	// UniqueSuffix, when true and Path already exists, appends a UTC timestamp
+	// before the extension instead of failing with os.ErrExist.
+	UniqueSuffix bool
+	// PrunePrefix selects <PrunePrefix>*.db files in filepath.Dir(Path) to prune
+	// when Keep > 0. Must not contain path separators.
+	PrunePrefix string
+	// Keep is how many matching backups to retain (including the newly written
+	// one). Zero disables pruning.
+	Keep int
+	// CheckSpace checks available disk space before copying, pruning old
+	// matching backups first when needed, and stops if space is still short.
+	CheckSpace bool
+	// HeadroomBytes overrides the free-space headroom above the database size
+	// when positive. When zero or negative, max(64 MiB, dbSize/4) is used.
+	HeadroomBytes int64
+	// DiskFree overrides DiskSpace in tests.
+	DiskFree func(dir string) (free, total int64, err error)
+	// Now overrides time.Now in tests.
+	Now func() time.Time
+}
+
+// ManagedBackupResult reports what DB.ManagedBackup wrote and pruned.
+type ManagedBackupResult struct {
+	Path     string
+	Pruned   []string
+	PruneErr error
+}
+
+// ManagedBackup checks space (optionally pruning to make room), writes a
+// consistent backup, and prunes old backups matching PrunePrefix down to Keep.
+func (d *DB) ManagedBackup(ctx context.Context, opts ManagedBackupOptions) (ManagedBackupResult, error) {
+	if strings.TrimSpace(opts.Path) == "" {
+		return ManagedBackupResult{}, errors.New("backup path is empty")
+	}
+	if opts.Keep < 0 {
+		return ManagedBackupResult{}, fmt.Errorf("backup keep count must be non-negative (got %d)", opts.Keep)
+	}
+	if opts.Keep > 0 && opts.PrunePrefix == "" {
+		return ManagedBackupResult{}, errors.New("backup --keep requires --prune-prefix")
+	}
+	if strings.ContainsAny(opts.PrunePrefix, `/\`) {
+		return ManagedBackupResult{}, fmt.Errorf("invalid prune prefix %q", opts.PrunePrefix)
+	}
+
+	dest := filepath.Clean(opts.Path)
+	dir := filepath.Dir(dest)
+	if err := os.MkdirAll(dir, 0o750); err != nil { // #nosec G703 -- backup destination is operator-chosen
+		return ManagedBackupResult{}, err
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	if opts.UniqueSuffix {
+		var err error
+		dest, err = uniqueBackupPath(dest, nowFn())
+		if err != nil {
+			return ManagedBackupResult{}, err
+		}
+	}
+
+	var res ManagedBackupResult
+	res.Path = dest
+
+	if opts.CheckSpace {
+		diskFree := opts.DiskFree
+		if diskFree == nil {
+			diskFree = DiskSpace
+		}
+		pruned, err := d.ensureBackupSpace(dir, opts, diskFree)
+		res.Pruned = append(res.Pruned, pruned...)
+		if err != nil {
+			return res, err
+		}
+	}
+
+	if err := d.Backup(ctx, dest); err != nil {
+		return res, err
+	}
+
+	if opts.Keep > 0 {
+		pruned, err := pruneBackupsExcluding(dir, opts.PrunePrefix, opts.Keep, filepath.Base(dest))
+		res.Pruned = append(res.Pruned, pruned...)
+		res.PruneErr = err
+	}
+	return res, nil
+}
+
+func (d *DB) diskFootprint() int64 {
+	var total int64
+	for _, p := range []string{d.path, d.path + "-wal"} {
+		if fi, err := os.Stat(p); err == nil {
+			total += fi.Size()
+		}
+	}
+	return total
+}
+
+func (d *DB) ensureBackupSpace(dir string, opts ManagedBackupOptions, diskFree func(string) (int64, int64, error)) ([]string, error) {
+	dbBytes := d.diskFootprint()
+	headroom := opts.HeadroomBytes
+	if headroom <= 0 {
+		headroom = max(defaultBackupHeadroomBytes, dbBytes/4)
+	}
+	need := dbBytes + headroom
+	free, _, err := diskFree(dir)
+	if err != nil {
+		return nil, fmt.Errorf("check free space in %s: %w", dir, err)
+	}
+	var pruned []string
+	if free < need && opts.Keep > 0 && opts.PrunePrefix != "" {
+		// First drop anything beyond Keep-1 (which would be removed after the
+		// new backup succeeds anyway).
+		if p, _ := pruneBackupsExcluding(dir, opts.PrunePrefix, opts.Keep-1, ""); len(p) > 0 {
+			pruned = append(pruned, p...)
+		}
+		if free, _, err = diskFree(dir); err != nil {
+			return pruned, fmt.Errorf("check free space in %s: %w", dir, err)
+		}
+		// If still short, check whether dropping the remaining matching backups
+		// would actually make enough room; never delete the last backups if the
+		// filesystem would still be too full to write the new one.
+		if free < need {
+			rem, listErr := listMatchingBackups(dir, opts.PrunePrefix)
+			if listErr == nil {
+				var reclaimable int64
+				for _, f := range rem {
+					reclaimable += f.size
+				}
+				if free+reclaimable >= need {
+					for _, f := range rem {
+						if err := os.Remove(filepath.Join(dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+							continue
+						}
+						pruned = append(pruned, f.name)
+						if free, _, err = diskFree(dir); err != nil {
+							return pruned, fmt.Errorf("check free space in %s: %w", dir, err)
+						}
+						if free >= need {
+							break
+						}
+					}
+				}
+			}
+		}
+	}
+	if free < need {
+		return pruned, fmt.Errorf("not enough free space in %s for backup: %s free, need at least %s (database %s + %s headroom)",
+			dir, formatBytes(free), formatBytes(need), formatBytes(dbBytes), formatBytes(headroom))
+	}
+	return pruned, nil
+}
+
+func uniqueBackupPath(path string, now time.Time) (string, error) {
+	if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) {
+		return path, nil
+	} else if err != nil {
+		return "", err
+	}
+	ext := filepath.Ext(path)
+	stem := strings.TrimSuffix(path, ext)
+	stamp := now.UTC().Format("20060102T150405Z")
+	cand := stem + "-" + stamp + ext
+	if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
+		return cand, nil
+	} else if err != nil {
+		return "", err
+	}
+	for i := 1; i <= 1000; i++ {
+		cand = fmt.Sprintf("%s-%s-%d%s", stem, stamp, i, ext)
+		if _, err := os.Lstat(cand); errors.Is(err, os.ErrNotExist) {
+			return cand, nil
+		} else if err != nil {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("backup target %s already exists: %w", path, os.ErrExist)
+}
+
+type backupEntry struct {
+	name    string
+	size    int64
+	modTime time.Time
+}
+
+func listMatchingBackups(dir, prefix string) ([]backupEntry, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var out []backupEntry
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".db") {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		out = append(out, backupEntry{name: name, size: fi.Size(), modTime: fi.ModTime()})
+	}
+	// Oldest first; tie-break by name so same-timestamp files prune
+	// deterministically (and YYYY-MM-DD names sort chronologically).
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].modTime.Equal(out[j].modTime) {
+			return out[i].modTime.Before(out[j].modTime)
+		}
+		return out[i].name < out[j].name
+	})
+	return out, nil
+}
+
+// PruneBackups removes the oldest <prefix>*.db files in dir so at most keep
+// remain, returning the names of files removed.
+func PruneBackups(dir, prefix string, keep int) ([]string, error) {
+	return pruneBackupsExcluding(dir, prefix, keep, "")
+}
+
+func pruneBackupsExcluding(dir, prefix string, keep int, excludeBase string) ([]string, error) {
+	if prefix == "" || strings.ContainsAny(prefix, `/\`) {
+		return nil, fmt.Errorf("invalid prune prefix %q", prefix)
+	}
+	if keep < 0 {
+		return nil, fmt.Errorf("keep must be non-negative (got %d)", keep)
+	}
+	files, err := listMatchingBackups(dir, prefix)
+	if err != nil {
+		return nil, err
+	}
+	if len(files) <= keep {
+		return nil, nil
+	}
+	excess := len(files) - keep
+	var removed []string
+	var errs []error
+	for _, f := range files {
+		if excess <= 0 {
+			break
+		}
+		if excludeBase != "" && f.name == excludeBase {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, f.name)); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove %s: %w", f.name, err))
+			}
+		} else {
+			removed = append(removed, f.name)
+		}
+		excess--
+	}
+	return removed, errors.Join(errs...)
+}
+
+// BackupKindStats holds the file count and byte size for one kind of backup.
+type BackupKindStats struct {
+	Files int
+	Bytes int64
+}
+
+// BackupStats summarizes the files in a backup directory by kind.
+type BackupStats struct {
+	Daily     BackupKindStats
+	PreDeploy BackupKindStats
+	Other     BackupKindStats
+}
+
+// BackupDirStats scans dir and totals files and bytes for daily
+// (waypoint-*.db), pre-deploy (pre-deploy-*.db), and any other files.
+func BackupDirStats(dir string) (BackupStats, error) {
+	var stats BackupStats
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return stats, nil
+		}
+		return stats, err
+	}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil {
+			continue
+		}
+		name := e.Name()
+		switch {
+		case strings.HasPrefix(name, DailyBackupPrefix) && strings.HasSuffix(name, ".db"):
+			stats.Daily.Files++
+			stats.Daily.Bytes += fi.Size()
+		case strings.HasPrefix(name, PreDeployBackupPrefix) && strings.HasSuffix(name, ".db"):
+			stats.PreDeploy.Files++
+			stats.PreDeploy.Bytes += fi.Size()
+		default:
+			stats.Other.Files++
+			stats.Other.Bytes += fi.Size()
+		}
+	}
+	return stats, nil
+}
+
+func formatBytes(n int64) string {
+	const unit = 1024
+	if n < unit {
+		return fmt.Sprintf("%d B", n)
+	}
+	div, exp := int64(unit), 0
+	for m := n / unit; m >= unit; m /= unit {
+		div *= unit
+		exp++
+	}
+	return fmt.Sprintf("%.1f %ciB", float64(n)/float64(div), "KMGTPE"[exp])
+}

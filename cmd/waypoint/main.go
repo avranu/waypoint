@@ -3,7 +3,7 @@
 //	waypoint                        serve (default)
 //	waypoint invite [--admin] [email]  print a signup link
 //	waypoint reset-password <user>  print a password reset link
-//	waypoint backup <file>          write a consistent copy of the database
+//	waypoint backup [flags] <file>  write a consistent copy of the database
 //	waypoint healthcheck             exit 0 if the local server answers /healthz
 //	waypoint version
 //
@@ -15,6 +15,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -202,19 +203,7 @@ func run(args []string) error {
 		fmt.Println(link.URL)
 		return nil
 	case "backup":
-		if len(args) != 1 {
-			return errors.New("usage: waypoint backup <file>")
-		}
-		_, d, err := open(ctx, log, nil)
-		if err != nil {
-			return err
-		}
-		defer func() { _ = d.Close() }()
-		if err := d.Backup(ctx, args[0]); err != nil {
-			return err
-		}
-		fmt.Println("wrote", args[0])
-		return nil
+		return runBackup(ctx, args)
 	case "reset-password":
 		if len(args) != 1 {
 			return errors.New("usage: waypoint reset-password <username>")
@@ -241,6 +230,53 @@ func run(args []string) error {
 		return fmt.Errorf("no user %q", args[0])
 	}
 	return fmt.Errorf("unknown command %q (serve, invite, reset-password, backup, healthcheck, version)", cmd)
+}
+
+func runBackup(ctx context.Context, args []string) error {
+	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	checkSpace := fs.Bool("check-space", false, "verify free disk space before writing, pruning old matching backups first if needed")
+	prunePrefix := fs.String("prune-prefix", "", "filename prefix of *.db backups in the output directory to prune (required with --keep)")
+	keep := fs.Int("keep", 0, "how many backups matching --prune-prefix to keep (including the new one)")
+	headroomMB := fs.Int("headroom-mb", 0, "free-space headroom in MiB above the database size (0: automatic)")
+	unique := fs.Bool("unique", false, "if <file> already exists, append a UTC timestamp instead of failing")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 1 {
+		return errors.New("usage: waypoint backup [--check-space] [--prune-prefix PREFIX --keep N] [--headroom-mb N] [--unique] <file>")
+	}
+	if *headroomMB < 0 {
+		return errors.New("--headroom-mb must be non-negative")
+	}
+	path := env("WAYPOINT_DB", "data/waypoint.db")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { // #nosec G703 -- WAYPOINT_DB is operator config
+		return err
+	}
+	d, err := db.Open(ctx, path)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = d.Close() }()
+	res, err := d.ManagedBackup(ctx, db.ManagedBackupOptions{
+		Path:          fs.Arg(0),
+		UniqueSuffix:  *unique,
+		PrunePrefix:   *prunePrefix,
+		Keep:          *keep,
+		CheckSpace:    *checkSpace,
+		HeadroomBytes: int64(*headroomMB) << 20,
+	})
+	if err != nil {
+		return err
+	}
+	fmt.Println("wrote", res.Path)
+	if len(res.Pruned) > 0 {
+		fmt.Printf("pruned %d old %s backup(s)\n", len(res.Pruned), *prunePrefix)
+	}
+	if res.PruneErr != nil {
+		fmt.Fprintf(os.Stderr, "waypoint: warning: prune backup: %v\n", res.PruneErr)
+	}
+	return nil
 }
 
 // healthcheck probes the local server, for container health checks

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/db"
 )
 
 func jsonUnmarshal(b []byte, v any) error { return json.Unmarshal(b, v) }
@@ -455,12 +457,19 @@ func (s *Service) runHealthWatchdog(ctx context.Context) {
 	}
 }
 
-// dailyBackup writes waypoint-YYYY-MM-DD.db once a day and prunes old ones.
+// dailyBackup writes waypoint-YYYY-MM-DD.db once a day and prunes old daily
+// and pre-deploy copies.
 func (s *Service) dailyBackup(ctx context.Context) error {
 	if err := os.MkdirAll(s.cfg.BackupDir, 0o750); err != nil {
 		return err
 	}
-	path := filepath.Join(s.cfg.BackupDir, "waypoint-"+s.now().UTC().Format(dateLayout)+".db")
+	defer s.recordBackupMetrics()
+	if removed, err := db.PruneBackups(s.cfg.BackupDir, db.PreDeployBackupPrefix, db.DefaultPreDeployBackupKeep); err != nil {
+		s.log.WarnContext(ctx, "prune pre-deploy backup", "err", err)
+	} else if len(removed) > 0 {
+		s.log.InfoContext(ctx, "pruned old pre-deploy backups", "count", len(removed))
+	}
+	path := filepath.Join(s.cfg.BackupDir, db.DailyBackupPrefix+s.now().UTC().Format(dateLayout)+".db")
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
@@ -479,7 +488,7 @@ func (s *Service) dailyBackup(ctx context.Context) error {
 	}
 	var names []string
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "waypoint-") && strings.HasSuffix(e.Name(), ".db") {
+		if strings.HasPrefix(e.Name(), db.DailyBackupPrefix) && strings.HasSuffix(e.Name(), ".db") {
 			names = append(names, e.Name())
 		}
 	}
