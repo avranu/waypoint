@@ -91,7 +91,7 @@ if [ "${1:-}" = --shard ]; then
     for ext in -wal -shm; do
       [ -f "$DIR/seed/wp.db$ext" ] && cp "$DIR/seed/wp.db$ext" "$DIR/lane$j/wp.db$ext" || true
     done
-    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
+    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" E2E_SEED_DIR="$DIR/seed" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
     pids+=($!)
   done
   fail=0
@@ -134,7 +134,8 @@ run_suite() {
 }
 if [ -n "${E2E_QUEUE_DIR:-}" ]; then
   # Each positional arg is one queue item: a single suite or a space-separated
-  # `together` group that must execute sequentially on one lane's database.
+  # `together` group that must execute sequentially on one database.
+  used=
   for item in "$@"; do
     claim_key=${item// /+}
     if ! mkdir "$E2E_QUEUE_DIR/$claim_key" 2>/dev/null; then
@@ -144,6 +145,16 @@ if [ -n "${E2E_QUEUE_DIR:-}" ]; then
       echo "FATAL: cannot claim queue item $claim_key in $E2E_QUEUE_DIR" >&2
       exit 2
     fi
+    # Which lane takes an item, and after which others, changes from run to run,
+    # so each item starts from the seed's database: a suite that sees what
+    # another left behind fails only in some runs.
+    if [ -n "$used" ]; then
+      ./server.sh stop
+      rm -f "$DIR"/wp.db*
+      cp "${E2E_SEED_DIR:?}"/wp.db* "$DIR/"
+      ./server.sh start
+    fi
+    used=1
     read -r -a group <<<"$item"
     for f in "${group[@]}"; do
       if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
