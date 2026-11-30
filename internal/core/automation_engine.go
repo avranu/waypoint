@@ -392,14 +392,22 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		case row.Attempts == 0:
 			row.Attempts = 1
 		case row.Status == "waiting":
+			// A step stays parked while anything it waits for hasn't come: a
+			// wakeup of the run that isn't its own (a parallel sibling's)
+			// must not run its action again, which would redo what it did
+			// before it waited, such as arming a merge a person took off (2463.1).
+			open, oerr := x.s.openStepWait(ctx, x.run.ID, id, iter)
+			if oerr != nil {
+				return fail(fmt.Errorf("read what the step was waiting for: %w", oerr))
+			}
+			if open != 0 {
+				return &parked{waitID: open}
+			}
 			w, rerr := x.s.stepWait(ctx, x.run.ID, id, iter, retrySeq(row.Attempts))
 			if rerr != nil {
 				return fail(fmt.Errorf("read what the step was waiting for: %w", rerr))
 			}
 			if w != nil {
-				if w.resolvedAt == nil {
-					return &parked{waitID: w.id}
-				}
 				row.Attempts++
 			}
 		}
@@ -624,10 +632,8 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	var firstErr error
 	var budgetErr error
 	cancelled := ctx.Err() != nil
-	okCount, failCount := 0, 0
 	for _, err := range errs {
 		if err == nil {
-			okCount++
 			continue
 		}
 		if errors.Is(err, errCancelled) {
@@ -644,11 +650,26 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 			waitIDs = append(waitIDs, p.allWaitIDs()...)
 			continue
 		}
-		failCount++
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
+	// Count branches by how their steps ended, not by what stepExec returned:
+	// a branch that failed under on_error=continue returns nil (2463.6).
+	okCount, failCount := 0, 0
+	x.mu.Lock()
+	for ci, child := range st.Steps {
+		if crow := x.rows[rowKey(stepID(child, ci, id), 1)]; crow != nil {
+			switch crow.Status {
+			case "succeeded", "would_run":
+				okCount++
+			case "failed":
+				failCount++
+			}
+		}
+	}
+	x.mu.Unlock()
+	outputs := map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "FailedBranches": failCount}
 	// Preserve running/cancelled state on shutdown or cancellation so
 	// resumeRuns re-runs unfinished branches instead of marking failed or
 	// swallowing cancellation under on_error=continue (audit 2383.2).
@@ -656,7 +677,14 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		return errCancelled
 	}
 	// Never swallow action-budget exhaustion even under on_error=continue (Sonnet #6).
+	// The run ends failed: so does the block, rather than staying "running".
 	if budgetErr != nil {
+		now := x.s.now().UTC()
+		x.mu.Lock()
+		row.Status, row.Error, row.FinishedAt = "failed", excerpt(budgetErr.Error(), 500), &now
+		row.Outputs = outputs
+		x.mu.Unlock()
+		x.save(row)
 		return budgetErr
 	}
 	// Always park when any sibling branch is waiting before settling failures
@@ -672,7 +700,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		now := x.s.now().UTC()
 		x.mu.Lock()
 		row.Status, row.Error, row.FinishedAt = "failed", excerpt(firstErr.Error(), 500), &now
-		row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
+		row.Outputs = outputs
 		x.mu.Unlock()
 		x.save(row)
 		x.adopt(id, row, true)
@@ -687,7 +715,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	if x.dry {
 		row.Status = "would_run"
 	}
-	row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
+	row.Outputs = outputs
 	x.mu.Unlock()
 	x.save(row)
 	x.adopt(id, row, true)
@@ -1073,6 +1101,18 @@ func (s *Service) stepWait(ctx context.Context, runID int64, step string, iter, 
 		w.resolvedAt = &res.Int64
 	}
 	return &w, nil
+}
+
+// openStepWait is the id of a wait of the step's iteration that hasn't
+// ended, 0 when none is open.
+func (s *Service) openStepWait(ctx context.Context, runID int64, step string, iter int) (int64, error) {
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM automation_waits WHERE run_id = ? AND step_id = ? AND iteration = ? AND resolved_at IS NULL ORDER BY id DESC LIMIT 1`,
+		runID, step, iter).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 func jsonOr(v any, def string) string {

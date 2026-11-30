@@ -591,6 +591,57 @@ func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
 		if st.Status == "waiting" {
 			t.Fatalf("step %s abandoned in waiting state after run finished", st.StepID)
 		}
+		// The branch that failed under on_error=continue counts as failed,
+		// not succeeded, and the count isn't the record's Failed bool (2463.6).
+		if st.StepID == "fan" {
+			rec := stepRecord(st)
+			if rec["Succeeded"] != float64(2) || rec["FailedBranches"] != float64(1) || rec["Failed"] != true {
+				t.Fatalf("parallel block outputs: want 2 succeeded, 1 failed branch, Failed true; got %v", rec)
+			}
+		}
+	}
+}
+
+// A branch still waiting for its own event isn't run again when a sibling's
+// wait ends: running it again redoes what it did before it waited (2463.1).
+func TestParallelBranchStaysParkedOnSiblingWakeup(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "WP", "kanban")
+	key := "parked-" + t.Name()
+	rule := Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{
+		Type: "parallel", ID: "fan",
+		Steps: []Action{
+			{Type: "test_wait_count", ID: "slow", Extra: map[string]any{"key": key}},
+			{Type: "delay", ID: "quick", Extra: map[string]any{"duration": "1m"}},
+		},
+	}}}
+	auto, err := e.s.CreateAutomation(e.ctx, e.admin, p.Key, AutomationInput{Name: strPtr("Parked branch"), Rule: &rule, Enabled: boolPtr(true)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	run, err := e.s.RunAutomationNow(e.ctx, e.admin, auto.ID, nil, "manual")
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := func() int {
+		flakyMu.Lock()
+		defer flakyMu.Unlock()
+		return flakyCalls[key]
+	}
+	e.s.DrainAutomationRuns(e.ctx)
+	if run = e.run(run.ID); run.Status != RunWaiting || calls() != 1 {
+		t.Fatalf("first pass: want waiting after 1 call, got %s after %d (%s)", run.Status, calls(), run.Error)
+	}
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	e.s.DrainAutomationRuns(e.ctx)
+	if run = e.run(run.ID); run.Status != RunWaiting || calls() != 1 {
+		t.Fatalf("after the sibling's wakeup: want still waiting after 1 call, got %s after %d (%s)", run.Status, calls(), run.Error)
+	}
+	e.setClock(e.clockNow().Add(2 * time.Hour))
+	e.s.DrainAutomationRuns(e.ctx)
+	if run = e.run(run.ID); run.Status != RunSucceeded || calls() != 2 {
+		t.Fatalf("after its own wait ended: want succeeded after 2 calls, got %s after %d (%s)", run.Status, calls(), run.Error)
 	}
 }
 
@@ -726,6 +777,10 @@ func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
 	var berr budgetError
 	if err := xBud.walk(ctx); !errors.As(err, &berr) {
 		t.Fatalf("expected budgetError not to be swallowed by parallel(on_error=continue), got %v", err)
+	}
+	// The run ends failed, so the block mustn't be left running (2463.9).
+	if row := xBud.rows[rowKey("pb", 1)]; row == nil || row.Status != "failed" || row.FinishedAt == nil {
+		t.Fatalf("parallel block over budget must end failed: %+v", row)
 	}
 }
 

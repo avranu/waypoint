@@ -292,7 +292,8 @@ func registerActions() {
 		Outputs: []OutputDef{
 			{Name: "Branches", Type: "number"},
 			{Name: "Succeeded", Type: "number"},
-			{Name: "Failed", Type: "number"},
+			// Not "Failed": every step's record has that bool (stepRecord).
+			{Name: "FailedBranches", Type: "number", Doc: "branches whose step failed, on_error=continue included"},
 		},
 		Run: func(c *StepCtx) error {
 			return fmt.Errorf("a parallel block is run by the engine")
