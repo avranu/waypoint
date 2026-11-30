@@ -59,10 +59,11 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
-  // Edits made while a save or reset is in flight, as field-level operations,
-  // so they can be replayed on top of whatever that write stored (null when no
-  // write is in flight).
-  const editsInFlight = useRef<OverrideEdit[] | null>(null)
+  // Edits made to the scope a save or reset is writing while it is in flight,
+  // as field-level operations, so they can be replayed on top of whatever that
+  // write stored (null when no write is in flight). Edits to any other scope
+  // are not recorded: they belong to that scope's draft, never this write's.
+  const editsInFlight = useRef<{ scope: string; edits: OverrideEdit[] } | null>(null)
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
@@ -131,13 +132,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     if (pendingRepo === null) return
     const target = pendingRepo
     setPendingRepo(null)
+    // The edits being discarded may include ones made while a write to this
+    // scope is in flight; they must not come back when it settles.
+    if (editsInFlight.current) editsInFlight.current.edits = []
     setDraft(null)
     setRepo(target)
   }
 
   const updateOverrides = (mut: OverrideEdit) => {
     if (!draft || draft.scopeRepo !== repo) return
-    editsInFlight.current?.push(mut)
+    if (editsInFlight.current?.scope === repo) editsInFlight.current.edits.push(mut)
     setDraft({
       ...draft,
       overrides: mut(structuredClone(draft.overrides)),
@@ -191,7 +195,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   // on top (still unsaved). Replaying the edits, not keeping the old draft,
   // matters for reset: fields it cleared must stay cleared.
   const settleWrite = (scope: string, res: ResolvedPipeline) => {
-    const edits = editsInFlight.current ?? []
+    const edits = editsInFlight.current?.scope === scope ? editsInFlight.current.edits : []
     editsInFlight.current = null
     setDraft((prev) => {
       if (prev && prev.scopeRepo !== scope) return prev
@@ -214,7 +218,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleSave = () => {
     if (!canSave || !draft) return
     const saveScope = repo
-    editsInFlight.current = []
+    editsInFlight.current = { scope: saveScope, edits: [] }
     save.mutate(
       {
         expected_version: draft.version,
@@ -233,7 +237,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleReset = () => {
     setConfirmReset(false)
     const resetScope = repo
-    editsInFlight.current = []
+    editsInFlight.current = { scope: resetScope, edits: [] }
     reset.mutate(undefined, {
       onSuccess: (res) => {
         settleWrite(resetScope, res)
