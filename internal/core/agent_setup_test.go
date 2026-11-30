@@ -76,6 +76,8 @@ func TestAgentFileKinds(t *testing.T) {
 	}
 	// settingsHooks also parses Antigravity's named-group hooks.json format.
 	agyHooks := `{
+		"$schema": "https://example.invalid/hooks.schema.json",
+		"version": 1,
 		"waypoint": {
 			"enabled": true,
 			"SessionStart": [{"type": "command", "command": "/usr/local/bin/wp hook run --harness antigravity --kind event"}],

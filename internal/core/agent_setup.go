@@ -210,11 +210,17 @@ func settingsHooks(raw string) []AgentComponent {
 	// Antigravity hooks.json: top-level keys are hook names mapping to
 	// event arrays (flat for SessionStart/PreInvocation/Stop, grouped for
 	// PreToolUse/PostToolUse).
-	var top map[string]map[string]json.RawMessage
+	// Each hook group on its own: a value beside them that isn't one (a
+	// "$schema" or "version": 1) doesn't hide the rest.
+	var top map[string]json.RawMessage
 	if json.Unmarshal([]byte(raw), &top) != nil {
 		return out
 	}
-	for _, spec := range top {
+	for _, rawGroup := range top {
+		var spec map[string]json.RawMessage
+		if json.Unmarshal(rawGroup, &spec) != nil {
+			continue
+		}
 		if enabledRaw, ok := spec["enabled"]; ok {
 			var enabled bool
 			if json.Unmarshal(enabledRaw, &enabled) == nil && !enabled {
