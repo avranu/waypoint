@@ -873,31 +873,29 @@ func TestLeftOutHeader(t *testing.T) {
 	}
 }
 
-// WP-2101: a gateway audit wedged in queued is cancelled so Waypoint can fail
-// over to a local model, an "unknown" answer in between not starting the wait
-// again. A running one is left to the gateway, which counts no tokens until an
-// attempt ends.
+// WP-2101: a gateway audit wedged in queued is cancelled once it waited the
+// job's GatewayQueueMax, so Waypoint can go on to a local model, an "unknown"
+// answer in between not starting the wait again. A job without that bound
+// (no model to go on to, or a prep trial) waits as long as it has; a running
+// task is left to the gateway, which counts no tokens until an attempt ends.
 func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 	quickGatewayPolls(t)
-	prevQueue := gatewayQueueStallMax
-	t.Cleanup(func() { gatewayQueueStallMax = prevQueue })
-	gatewayQueueStallMax = 30 * time.Millisecond
-
-	runCase := func(t *testing.T, relay *fakeRelay) (outcome, map[string]any, int) {
+	runCase := func(t *testing.T, relay *fakeRelay, queueMax int64) (outcome, map[string]any, int) {
 		t.Helper()
 		relay.serve(t)
 		work := t.TempDir()
 		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		run := newRun(5 * time.Second)
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		run := newRun(10 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
 		p := newTestProc(t)
 		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		o := p.execGatewayAudit(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it."}, work, nil, map[string]any{"cli": gatewayCLI})
+		in := agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: queueMax}
+		o := p.execGatewayAudit(ctx, run, in, work, nil, map[string]any{"cli": gatewayCLI})
 		res, _ := o.Result.(map[string]any)
 		_, _, cancels := relay.counts()
 		return o, res, cancels
@@ -912,21 +910,28 @@ func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
 	}
 	queued := gatewayTaskView{ID: "task_q", Status: "queued"}
 
-	for name, views := range map[string][]gatewayTaskView{
+	for name, polls := range map[string][]any{
 		"stuck queued":                {queued},
-		"queued with unknown between": {queued, {ID: "task_q", Status: "unknown"}},
+		"queued with unknown between": times(2000, queued, gatewayTaskView{ID: "task_q", Status: "unknown"}),
 	} {
 		t.Run(name, func(t *testing.T) {
-			o, res, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: times(100, views...)})
-			if o.State != "failed" || res["gateway_error"] != "timeout" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
+			o, res, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: polls}, 1)
+			if o.State != "failed" || res["gateway_error"] != "queued_too_long" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
 				t.Fatalf("outcome=%+v res=%v cancels=%d", o, res, cancels)
 			}
 		})
 	}
 
-	t.Run("running with no tokens counted yet", func(t *testing.T) {
+	t.Run("no bound waits in the queue", func(t *testing.T) {
+		o, _, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: times(300, queued)}, 0)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("running past the bound with no tokens counted yet", func(t *testing.T) {
 		running := gatewayTaskView{ID: "task_r", Status: "running"}
-		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(30, running)})
+		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(300, running)}, 1)
 		if o.State != "done" || cancels != 0 {
 			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
 		}

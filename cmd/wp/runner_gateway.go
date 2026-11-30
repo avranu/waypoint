@@ -51,16 +51,8 @@ const (
 	gatewayJSONMax   = 180 << 10
 )
 
-// gatewayPollEvery is how often a job asks Waypoint how its task goes, and
-// gatewayQueueStallMax how long the task may stay queued before the runner
-// cancels it, so Waypoint can fail over to a local model (WP-2101). A running
-// task has no such bound here: the gateway counts its tokens only as an
-// attempt ends, so they don't show progress, and it ends a stalled agent
-// itself (OpenLLMs ADR 0079).
-var (
-	gatewayPollEvery     = 10 * time.Second
-	gatewayQueueStallMax = 20 * time.Minute
-)
+// gatewayPollEvery is how often a job asks Waypoint how its task goes.
+var gatewayPollEvery = 10 * time.Second
 
 // gatewayTaskView is Waypoint's answer about the job's task.
 type gatewayTaskView struct {
@@ -183,7 +175,13 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 
 		said, misses := view.Status, 0
 		// When the task was first seen queued, zero once it runs; an
-		// "unknown" answer in between doesn't start the wait again.
+		// "unknown" answer in between doesn't start the wait again. Only a
+		// job whose audit has a model to go on to bounds the wait
+		// (GatewayQueueMax, WP-2101). A running task has no such bound here:
+		// the gateway counts its tokens only as an attempt ends, so they
+		// don't show progress, and it ends a stalled agent itself (OpenLLMs
+		// ADR 0079).
+		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
 		var queuedSince time.Time
 		if view.Status == "queued" {
 			queuedSince = time.Now()
@@ -226,9 +224,9 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 				if queuedSince.IsZero() {
 					queuedSince = time.Now()
 				}
-				if waited := time.Since(queuedSince); gatewayQueueStallMax > 0 && waited >= gatewayQueueStallMax {
+				if waited := time.Since(queuedSince); queueMax > 0 && waited >= queueMax {
 					p.gatewayCancel(run)
-					return gave(view, "timeout", "The audit stayed queued at the gateway for %s without starting and was stopped.", waited.Round(time.Second))
+					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
 				}
 			}
 		}

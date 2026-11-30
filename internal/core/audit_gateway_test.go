@@ -1888,3 +1888,131 @@ func TestGatewayAuditFailsOverToLocalClaudeSonnet(t *testing.T) {
 }
 
 func (zeroReader) Read(b []byte) (int, error) { clear(b); return len(b), nil }
+
+// WP-2101, audit #2488: the local fallback keeps to what the audit allows,
+// and a gateway it left behind is still tried again.
+func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
+	setup := func(t *testing.T, clis ...string) (*agentEnv, *Runner) {
+		ae := newAgentEnv(t)
+		taskGateway(t, ae.s)
+		box := ae.runner(ae.admin, "box", func(r *RunnerRegistration) {
+			r.CLIs = nil
+			for _, c := range clis {
+				r.CLIs = append(r.CLIs, RunnerCLI{Name: c})
+			}
+			r.Features = []string{FeatureConfine, FeatureAudit, FeatureGatewayAudit}
+		})
+		return ae, box
+	}
+	// gatewayJob fails the Cursor entries and answers the gateway's job.
+	gatewayJob := func(ae *agentEnv, box *Runner) *RunnerClaim {
+		ae.t.Helper()
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		ae.finish(ae.takeOn(box).ID, "failed", map[string]any{}, "out of usage")
+		c := ae.takeOn(box)
+		if job := agentJobOf(ae.t, c); job.CLI != GatewayCLI {
+			ae.t.Fatalf("expected the gateway's job, got %+v", job)
+		}
+		return c
+	}
+	noMoreJobs := func(ae *agentEnv, box *Runner) {
+		ae.t.Helper()
+		ae.work()
+		if w := ae.rpoll(ae.admin, box); w.Job != nil {
+			ae.t.Fatalf("a job was queued: %+v", agentJobOf(ae.t, w.Job))
+		}
+	}
+
+	t.Run("a Claude author's code isn't audited by claude/sonnet", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: reviewFloorBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := gatewayJob(ae, box)
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != 0 {
+			t.Fatalf("a gateway job with nowhere to go is bounded in the queue: %+v", job)
+		}
+		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": "excluded_model"}, "The gateway ran the audit on a Claude model.")
+		noMoreJobs(ae, box)
+		if got := ae.audit(a.ID); got.Status == AuditDone || got.Status == AuditQueued || !slices.Equal(got.Models, a.Models) {
+			t.Fatalf("audit = %s models=%v attempts=%+v", got.Status, got.Models, got.Attempts)
+		}
+	})
+
+	t.Run("an admin's own chain gets no fallback", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		chain := auditModelNames(ae.s.builtInAuditChain(ae.ctx))
+		if _, err := ae.s.SetAuditModelSettings(ae.ctx, ae.admin, AuditModelSettingsInput{Models: &chain}); err != nil {
+			t.Fatal(err)
+		}
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "rate_limit"}, "The gateway is busy.")
+		if got := ae.audit(a.ID); got.Status != AuditQueued || got.RetryAt == nil || !slices.Equal(got.Models, a.Models) {
+			t.Fatalf("audit = %s retry=%v models=%v attempts=%+v", got.Status, got.RetryAt, got.Models, got.Attempts)
+		}
+	})
+
+	t.Run("a backed-up gateway with no fallback is tried again later", func(t *testing.T) {
+		ae, box := setup(t, "cursor")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := gatewayJob(ae, box)
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != 0 {
+			t.Fatalf("a gateway job with nowhere to go is bounded in the queue: %+v", job)
+		}
+		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": gatewayQueuedTooLong}, "The audit stayed queued at the gateway.")
+		if got := ae.audit(a.ID); got.Status != AuditQueued || got.RetryAt == nil {
+			t.Fatalf("audit = %s retry=%v attempts=%+v", got.Status, got.RetryAt, got.Attempts)
+		}
+	})
+
+	t.Run("a failed fallback leaves a busy gateway to be tried again", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		gw := gatewayJob(ae, box)
+		if job := agentJobOf(t, gw); job.GatewayQueueMax != int64(gatewayQueueMax/time.Second) {
+			t.Fatalf("a gateway job with a fallback waits unbounded in the queue: %+v", job)
+		}
+		ae.finish(gw.ID, "failed", map[string]any{"gateway_error": gatewayQueuedTooLong}, "The audit stayed queued at the gateway.")
+		local := ae.takeOn(box)
+		if job := agentJobOf(t, local); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected the claude/sonnet fallback, got %+v", job)
+		}
+		ae.finish(local.ID, "failed", map[string]any{}, "claude: invalid prompt")
+		got := ae.audit(a.ID)
+		if got.Status != AuditQueued || got.RetryAt == nil {
+			t.Fatalf("audit = %s retry=%v attempts=%+v", got.Status, got.RetryAt, got.Attempts)
+		}
+		if n := len(got.Attempts); n < 2 || got.Attempts[n-2].FellBackTo != "claude/sonnet" || got.Attempts[n-1].Outcome != "error" {
+			t.Fatalf("the gateway's attempt doesn't say it fell back: %+v", got.Attempts)
+		}
+	})
+
+	t.Run("a rerun keeps a claude/sonnet that was asked for", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		asked := append(auditModelNames(ae.s.builtInAuditChain(ae.ctx)), "claude/sonnet")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: asked})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 502 from gateway")
+		local := ae.takeOn(box)
+		ae.finish(local.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		again, err := ae.s.RerunAudit(ae.ctx, ae.admin, a.ID, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Equal(again.Models, asked) {
+			t.Fatalf("rerun asks %v, want %v", again.Models, asked)
+		}
+	})
+}

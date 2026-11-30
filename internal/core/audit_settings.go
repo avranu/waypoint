@@ -133,17 +133,9 @@ func (s *Service) resolvedAuditChain(ctx context.Context) []AgentModel {
 }
 
 func (s *Service) isDefaultAuditModels(ctx context.Context, models []string) bool {
-	if len(models) == 0 || s.isDefaultAuditChain(ctx, models) {
+	if len(models) == 0 {
 		return true
 	}
-	// A default chain that fell back to the local model (tryLocalAuditFallback)
-	// is still the default one: run again, it takes the order as it is then.
-	n := len(models) - 1
-	return n > 0 && models[n] == auditModelName(claudeSonnetAuditModel) &&
-		models[n-1] == auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) && s.isDefaultAuditChain(ctx, models[:n])
-}
-
-func (s *Service) isDefaultAuditChain(ctx context.Context, models []string) bool {
 	cursor := auditModelNames(cursorAuditChain)
 	withGW := append(slices.Clone(cursor), auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))
 	if slices.Equal(models, cursor) || slices.Equal(models, withGW) {
