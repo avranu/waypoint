@@ -54,13 +54,14 @@ type shellParser struct {
 	open    bool
 	cut     bool
 	fd      string // the descriptor number just read before a redirect (2 in 2> F)
+	scan    int    // the bytes arithEnd may still look at
 }
 
 const shellMaxNest = 12
 
 // ParseShell reads a command line into simple commands.
 func ParseShell(s string) []*ShellCmd {
-	p := &shellParser{s: s}
+	p := &shellParser{s: s, scan: 4*len(s) + 1024}
 	out := p.list(0)
 	if p.cut {
 		if len(out) == 0 {
@@ -118,6 +119,7 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 	var groups []int
 	var grp *ShellGroup
 	var outer []*ShellGroup
+	math := false // a (( )) command was read, which cur holds no word of
 	flush := func(nextPipe bool) bool {
 		added := false
 		// A command of only an input redirect is kept too: $(< F) reads F.
@@ -125,10 +127,12 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			cur.PipeIn, cur.AndIn, cur.Group = pipe, and, grp
 			out = append(out, cur)
 			pipe, and, added = nextPipe, false, true
+		} else if math {
+			pipe, added = nextPipe, true // && and | follow it as any command
 		} else if !nextPipe {
 			pipe = false
 		}
-		cur = &ShellCmd{}
+		cur, math = &ShellCmd{}, false
 		return added
 	}
 	if p.nest > shellMaxNest {
@@ -184,6 +188,8 @@ func (p *shellParser) list(end byte) []*ShellCmd {
 			default:
 				flush(true)
 			}
+		case c == '(' && p.arithCommand(cur):
+			math = true
 		case c == '(':
 			p.i++
 			flush(false)
@@ -382,10 +388,7 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			quoted = true
 			p.i++
 			p.dquote(&b, cur)
-		case c == '$' && p.peek(1) == '(':
-			p.i += 2
-			cur.Subs = append(cur.Subs, p.list(')'))
-			b.WriteString(ShellSubPlaceholder)
+		case p.substitution(&b, cur):
 			open = true
 		case c == '$' && p.peek(1) == '\'':
 			quoted = true
@@ -396,11 +399,6 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			open = true
 			b.WriteString("$$")
 			p.i += 2
-		case c == '$' && p.peek(1) == '{' && isFunsub(p.peek(2)):
-			p.i += 3
-			cur.Subs = append(cur.Subs, p.list('}'))
-			b.WriteString(ShellSubPlaceholder)
-			open = true
 		case c == '$' && p.peek(1) == '{':
 			braces++
 			open = true
@@ -410,11 +408,6 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			braces--
 			b.WriteByte(c)
 			p.i++
-		case c == '`' && p.end != '`':
-			p.i++
-			cur.Subs = append(cur.Subs, p.list('`'))
-			b.WriteString(ShellSubPlaceholder)
-			open = true
 		case (c == '<' || c == '>') && p.peek(1) == '(' && b.Len() == 0:
 			p.i += 2
 			cur.Subs = append(cur.Subs, p.list(')'))
@@ -451,18 +444,7 @@ func (p *shellParser) dquote(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case c == '$' && p.peek(1) == '(':
-			p.i += 2
-			cur.Subs = append(cur.Subs, p.list(')'))
-			b.WriteString(ShellSubPlaceholder)
-		case c == '`' && p.end != '`':
-			p.i++
-			cur.Subs = append(cur.Subs, p.list('`'))
-			b.WriteString(ShellSubPlaceholder)
-		case c == '$' && p.peek(1) == '{' && isFunsub(p.peek(2)):
-			p.i += 3
-			cur.Subs = append(cur.Subs, p.list('}'))
-			b.WriteString(ShellSubPlaceholder)
+		case p.substitution(b, cur):
 		case c == '$' && p.peek(1) == '{':
 			b.WriteString("${")
 			p.i += 2
@@ -500,24 +482,125 @@ func (p *shellParser) braced(b *strings.Builder, cur *ShellCmd) {
 				b.WriteByte(n)
 			}
 			p.i += 2
-		case c == '$' && p.peek(1) == '(':
-			p.i += 2
-			cur.Subs = append(cur.Subs, p.list(')'))
-			b.WriteString(ShellSubPlaceholder)
-		case c == '`' && p.end != '`':
-			p.i++
-			cur.Subs = append(cur.Subs, p.list('`'))
-			b.WriteString(ShellSubPlaceholder)
-		case c == '$' && p.peek(1) == '{' && isFunsub(p.peek(2)):
-			p.i += 3
-			cur.Subs = append(cur.Subs, p.list('}'))
-			b.WriteString(ShellSubPlaceholder)
+		case p.substitution(b, cur):
 		case c == '$' && p.peek(1) == '{':
 			depth++
 			b.WriteString("${")
 			p.i += 2
 		default:
 			b.WriteByte(c)
+			p.i++
+		}
+	}
+}
+
+// substitution reads the substitution that starts at p.i, if one does: $( ),
+// backticks, ${ cmd; } or $(( )). The code it runs goes into cur.Subs and the
+// placeholder into b.
+func (p *shellParser) substitution(b *strings.Builder, cur *ShellCmd) bool {
+	var end byte
+	switch c := p.s[p.i]; {
+	case c == '$' && p.peek(1) == '(':
+		if p.peek(2) == '(' {
+			if j := p.arithEnd(p.i + 3); j >= 0 {
+				p.i += 3
+				p.arith(cur, j)
+				b.WriteString(ShellSubPlaceholder)
+				return true
+			}
+		}
+		p.i, end = p.i+2, ')'
+	case c == '$' && p.peek(1) == '{' && isFunsub(p.peek(2)):
+		p.i, end = p.i+3, '}'
+	case c == '`' && p.end != '`':
+		p.i, end = p.i+1, '`'
+	default:
+		return false
+	}
+	cur.Subs = append(cur.Subs, p.list(end))
+	b.WriteString(ShellSubPlaceholder)
+	return true
+}
+
+// arithCommand reads (( a > b )) or the (( ;; )) of a for, if one starts at
+// p.i where a command would: there < and > compare and << shifts.
+func (p *shellParser) arithCommand(cur *ShellCmd) bool {
+	begins := len(cur.Words) == 0 || len(cur.Words) == 1 && cur.Words[0] == "for"
+	if !begins || p.peek(1) != '(' {
+		return false
+	}
+	j := p.arithEnd(p.i + 2)
+	if j < 0 {
+		return false
+	}
+	p.i += 2
+	p.arith(cur, j)
+	return true
+}
+
+// arithEnd is where the "))" stands that closes the (( or $(( whose inside
+// begins at i. -1 says this is no arithmetic: as bash reads it, the ) that
+// matches the second ( must have the other right after it, else the two open
+// a group each ($((cd d && ls) | wc)). -1 too where the end isn't plain (a
+// comment, $'…', a backtick inside backticks) and past the parser's allowance
+// of bytes to look at, which keeps a line of many (( linear: the text is then
+// read as commands, which hides none.
+func (p *shellParser) arithEnd(i int) int {
+	depth := 0
+	var quote byte
+	for ; i < len(p.s) && p.scan > 0; i++ {
+		p.scan--
+		c := p.s[i]
+		switch {
+		case c == '`' && p.end == '`':
+			return -1
+		case c == '\\' && quote != '\'':
+			i++
+		case quote != 0:
+			if c == quote {
+				quote = 0
+			}
+		case c == '$' && i+1 < len(p.s) && p.s[i+1] == '\'':
+			return -1
+		case c == '\'' || c == '"':
+			quote = c
+		case c == '#' && strings.IndexByte(" \t\n;&|(", p.s[i-1]) >= 0:
+			return -1
+		case c == '(':
+			depth++
+		case c == ')' && depth > 0:
+			depth--
+		case c == ')':
+			if i+1 < len(p.s) && p.s[i+1] == ')' {
+				return i
+			}
+			return -1
+		}
+	}
+	return -1
+}
+
+// arith reads an arithmetic expression, from p.i to the "))" at end. Nothing
+// in it is a command or a redirect, but its substitutions run (quotes don't
+// stop them), so those are read into cur.Subs.
+func (p *shellParser) arith(cur *ShellCmd, end int) {
+	full := p.s
+	p.s = full[:end] // a substitution inside ends where the expression does
+	p.nest++
+	defer func() {
+		p.s, p.i = full, end+2
+		p.nest--
+	}()
+	if p.nest > shellMaxNest {
+		p.cut = true
+		return
+	}
+	var b strings.Builder // the value is a number: the text is not kept
+	for p.i < len(p.s) {
+		switch {
+		case p.s[p.i] == '\\':
+			p.i += 2
+		case !p.substitution(&b, cur):
 			p.i++
 		}
 	}
