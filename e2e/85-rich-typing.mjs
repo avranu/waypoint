@@ -8,7 +8,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { formattedSwitch, toolbarOf, shape, navigationAbort } from "./editor.mjs";
+import { formattedSwitch, toolbarOf, shape, navigationAbort, shownText } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -523,7 +523,7 @@ for (const [width, scheme] of looks(
     async () => {
       await type("a `code`");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/​/g, ""));
+      const t = await shownText(richBox);
       ok(t.trim() === "a `code`", `${tag} undo after the closing backtick is the literal text (${JSON.stringify(t)})`);
       await press("End");
       await type("!");
@@ -536,7 +536,7 @@ for (const [width, scheme] of looks(
     async () => {
       await type("**b**");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/\ufeff/g, ""));
+      const t = await shownText(richBox);
       ok(t.trim() === "**b**", `${tag} undo after the closing ** is the literal text (${JSON.stringify(t)})`);
       await press("Control+Shift+z");
       // The other redo key does the same: nothing more to redo, nothing undone.

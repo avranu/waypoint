@@ -451,6 +451,43 @@ for (const [width, scheme] of looks([
     `${tag} a file named with "$&" lands as its own link: ${JSON.stringify(dd)}`,
   );
   await settleClose();
+
+  // A ] or [ in a file's name can't end its placeholder's label: in markdown
+  // it is escaped, in the formatted editor it is text (escaped when saved).
+  const brk = await make("Upload brackets", "pic");
+  await page.goto(`${base}/issue/${brk.key}`);
+  await page.getByText("pic", { exact: true }).click();
+  await mdBox.waitFor();
+  await slow(1500);
+  await pasteFiles(mdBox, [{ name: "a]b [c].png", type: "image/png", b64: PNG }], { atEnd: true });
+  const brkHeld = await mdBox.inputValue();
+  ok(
+    brkHeld.includes("[Uploading a\\]b \\[c\\].png…]()"),
+    `${tag} a placeholder in markdown escapes the brackets in the file's name: ${JSON.stringify(brkHeld)}`,
+  );
+  const brkd = await waitDesc(brk.key, (d) => /attachments\/\d+\//.test(d) && !d.includes("Uploading"));
+  ok(
+    /^pic\n!\[[^\n]*\]\(\/api\/v1\/attachments\/\d+\/[^\n]*\)\s*$/.test(brkd),
+    `${tag} ...and the upload's link takes its place: ${JSON.stringify(brkd)}`,
+  );
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await settleClose();
+  await page.evaluate(() => localStorage.setItem("wp.editor.mode", "rich"));
+  const brkr = await make("Upload brackets rich", "pic");
+  await openRich(brkr.key, "pic");
+  await slow(1500);
+  const brkShown = await pastePng("a]b.png");
+  ok(
+    brkShown.includes("[Uploading a]b.png…]()"),
+    `${tag} the formatted editor shows the name as it is: ${JSON.stringify(brkShown)}`,
+  );
+  const brkrd = await waitDesc(brkr.key, (d) => /attachments\/\d+\//.test(d) && !d.includes("Uploading"));
+  ok(
+    /^pic\s*!\[[^\n]*\]\(\/api\/v1\/attachments\/\d+\/[^\n]*\)\s*$/.test(brkrd),
+    `${tag} ...and the upload's link takes its place there too: ${JSON.stringify(brkrd)}`,
+  );
+  await page.unrouteAll({ behavior: "ignoreErrors" });
+  await settleClose();
   await page.evaluate(() => localStorage.setItem("wp.editor.mode", "rich"));
 
   const ue = await make("Upload escape", "pic");

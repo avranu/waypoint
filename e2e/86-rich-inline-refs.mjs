@@ -5,7 +5,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { shape, navigationAbort, caretToStart } from "./editor.mjs";
+import { shape, navigationAbort, caretToStart, shownText } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -278,10 +278,10 @@ for (const [width, scheme] of looks(
     const at = await caretText();
     ok(at === `ab ${text}`, `${tag} ${name}: caret is right after it (${JSON.stringify(at)})`);
     await press("Backspace");
-    const gone = await richBox.evaluate((el) => el.textContent);
+    const gone = await shownText(richBox);
     ok((await pieceCount()) === 0 && gone.replace(/\s+/g, " ").trim() === "ab cd", `${tag} ${name}: Backspace deletes the whole piece (${JSON.stringify(gone)})`);
     await press("Control+z");
-    const restored = await richBox.evaluate((el) => el.textContent);
+    const restored = await shownText(richBox);
     ok((await pieceCount()) === 1 && restored.trim() === `ab ${text} cd`, `${tag} ${name}: one undo restores it (${JSON.stringify(restored)})`);
     await press("Escape");
   }
@@ -404,15 +404,15 @@ for (const [width, scheme] of looks(
     await type(" [[Fresh]]");
     ok((await pieceCount()) === 1, `${tag} typing the closing ]] makes a piece`);
     await press("Control+z");
-    const lit = await richBox.evaluate((el) => el.textContent.trim());
+    const lit = (await shownText(richBox)).trim();
     ok((await pieceCount()) === 0 && lit === "Start [[Fresh]]", `${tag} one undo gives back the typed text (${JSON.stringify(lit)})`);
   }
   {
-    await openSmall("Typed piece Backspace", "Start");
+    const i = await openSmall("Typed piece Backspace", "Start");
     await press("Control+End");
     await type(" [[Again]]");
     await press("Backspace");
-    const shown = () => richBox.evaluate((el) => el.textContent.replace(/[\ufeff\u00a0]/g, " ").trim());
+    const shown = async () => (await shownText(richBox)).trim();
     // Backspace right after a rule takes the rule back (WP-ADR159: as for every
     // typed rule, suite 85's "[ ] " among them), so the typed [[Again]] is text
     // again, no piece; the next Backspace deletes one character of it. A piece
@@ -423,6 +423,13 @@ for (const [width, scheme] of looks(
     await press("Backspace");
     const next = await shown();
     ok((await pieceCount()) === 0 && next === "Start [[Again]", `${tag} the next Backspace deletes one character of the typed text (${JSON.stringify(next)}, ${await pieceCount()} piece(s))`);
+    // What is saved, read where no editor's characters can be: the view shows
+    // the same text, and no wikilink.
+    // Done closes the editor once its save has landed.
+    await done.click();
+    await richBox.waitFor({ state: "detached" });
+    const v = await viewed(i.key);
+    ok(v.wikilinks.length === 0 && v.text === "Start [[Again]", `${tag} ...and it is saved as that text (${JSON.stringify(v)})`);
   }
   {
     const i = await openSmall("Typed mention", "Start");

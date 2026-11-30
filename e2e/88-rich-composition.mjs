@@ -19,7 +19,7 @@
 import { chromium } from "playwright";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { shape } from "./editor.mjs";
+import { shape, shownText } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -163,7 +163,7 @@ for (const [width, scheme] of looks(
     const h = await html();
     if (dom) {
       // What the editor shows, as text: no-break spaces plain, parking characters gone.
-      const shown = await richBox.evaluate((el) => el.textContent.replace(/\u00a0/g, " ").replace(/\ufeff/g, ""));
+      const shown = await shownText(richBox);
       const good = typeof dom === "function" ? dom(h, shown) : dom.test(h);
       ok(good, `${tag} ${name}: editor DOM (${h.replace(/﻿/g, "·").slice(0, 160)})`);
     }

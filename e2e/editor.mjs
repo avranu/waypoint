@@ -125,6 +125,18 @@ export async function pasteText(box, text, { html, literal } = {}) {
 }
 
 /**
+ * The formatted editor's text as a person reads it: no-break spaces plain,
+ * the zero-width characters an editor parks a caret on (U+200B, U+FEFF) gone.
+ * Exact-text checks read this, never raw textContent, so one of those
+ * characters can't fail them or be counted as a space.
+ */
+export async function shownText(box) {
+  return box
+    .first()
+    .evaluate((el) => el.textContent.replace(/\u00a0/g, " ").replace(/[\u200b\ufeff]/g, ""));
+}
+
+/**
  * Pastes files into a box (a formatted editor or a markdown textarea) with a
  * synthetic ClipboardEvent; files are [{ name, type, b64 }]. atEnd puts a
  * textarea's caret at its end first. Returns the box's textContent as the
