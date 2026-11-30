@@ -13,7 +13,8 @@ var prBabysitCmd = &command{
 	summary: "watch the pull request until it merges, fixing failures and comments",
 	about: `Watches a pull request until merge and dispatches fresh sessions for failed
 checks, conflicts and review comments (escalating model, then assessor if
-needed). wp ship starts this automatically. --notify wakes you on merge too;
+needed). Running it on a resting, parked or backing-off babysit resumes it.
+wp ship starts this automatically. --notify wakes you on merge too;
 --blocking wakes you within minutes (if other work waits on it); --stop ends it.`,
 	examples: []string{"wp pr babysit 12 --model opus", "wp pr babysit 12 --status", "wp pr babysit 12 --stop"},
 	run:      cmdPRBabysit,

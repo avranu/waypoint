@@ -159,8 +159,8 @@ deploy key in a CI job is readable by whatever runs beside it.
 
 1. `backend`, `lint` (Go, workflow and web checks), `e2e` run as on any
    change. A pull request titled `WIP: …` (a draft, how agents open them,
-   WP-158) gets the fast tier: no race detector, no e2e, no gosec,
-   govulncheck, npm audit or web build. Dropping `WIP: ` runs the full suite
+   WP-158) gets the fast tier: no race detector, no e2e, no
+   govulncheck, npm audit or web build (gosec still runs). Dropping `WIP: ` runs the full suite
    once. A pull request that changes only docs skips the tests. A merge whose
    tree is exactly its pull request's head, where that head passed the full
    suite, skips the checks on main and goes straight to `release` (its

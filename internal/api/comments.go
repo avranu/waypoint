@@ -6,10 +6,11 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core"
 )
 
-// Handling review comments end to end (WP-130): list, reply, react, resolve.
+// Handling review comments end to end (WP-130): list, comment, reply, react, resolve.
 func (s *Server) commentRoutes(mux *http.ServeMux) {
 	a := s.authed
 	mux.HandleFunc("GET /api/v1/pulls/{id}/comments", a(s.listReviewComments))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/comments", a(s.postPRComment))
 	mux.HandleFunc("POST /api/v1/review-comments/{id}/reply", a(s.replyComment))
 	mux.HandleFunc("POST /api/v1/review-comments/{id}/react", a(s.reactComment))
 	mux.HandleFunc("POST /api/v1/review-comments/resolve", a(s.resolveComments))
@@ -22,6 +23,20 @@ func (s *Server) listReviewComments(w http.ResponseWriter, r *http.Request) (any
 		return nil, err
 	}
 	return s.svc.ListReviewComments(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) postPRComment(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in struct {
+		Body string `json:"body"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.CommentOnPullRequest(r.Context(), actorFrom(r), id, in.Body)
 }
 
 func (s *Server) replyComment(w http.ResponseWriter, r *http.Request) (any, error) {
