@@ -171,6 +171,7 @@ export function SkillPage({
                 onSave={save}
                 autoFocus
                 rows={16}
+                preview={(t) => <SkillDoc assistantId={id} content={t} known={known} />}
               />
               <EditorActions
                 onCancel={() => setEditing(false)}

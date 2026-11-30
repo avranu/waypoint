@@ -327,6 +327,7 @@ function MemoryFile({
             onSave={save}
             autoFocus
             hint="A line with only § separates entries."
+            preview={(t) => <EntryList entries={parseEntries(t)} />}
           />
           <EditorActions
             onCancel={() => setEdit(null)}
@@ -447,6 +448,19 @@ function MemoryFile({
         onConfirm={() => writeFile(draft)}
       />
     </Section>
+  )
+}
+
+/** Entries as they read: one block each, a rule between. */
+function EntryList({ entries }: { entries: string[] }) {
+  return (
+    <ul className="divide-y divide-line">
+      {entries.map((e, i) => (
+        <li key={i} className="py-2 first:pt-0 last:pb-0">
+          <Markdown text={e} className="!text-[13px]" />
+        </li>
+      ))}
+    </ul>
   )
 }
 
