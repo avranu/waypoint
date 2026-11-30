@@ -1225,7 +1225,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	if b != nil {
 		if key == reviewAuditKey && !isNamed {
 			in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, b.Repo, model, in.chain)
-		} else if key == reviewOtherAuditKey {
+		} else if key == reviewAuditKey || key == reviewOtherAuditKey {
 			_, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, b.Repo, model, nil)
 		}
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
@@ -1243,7 +1243,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 			return id, err
 		}
 		in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, pr.Repo, model, in.chain)
-	} else if key == reviewOtherAuditKey {
+	} else if key == reviewAuditKey || key == reviewOtherAuditKey {
 		_, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, pr.Repo, model, nil)
 	}
 	in.PRID = pr.ID

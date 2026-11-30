@@ -706,6 +706,12 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		return "", err
 	}
 	if settled.Valid {
+		// Another caller already committed settlement: reload primary so this
+		// caller sees any promoted/reopened findings and summary (Audit #2533.3).
+		if err := s.loadFindings(ctx, primary); err != nil {
+			return "", err
+		}
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(summary, '') FROM code_audits WHERE id = ?`, primary.ID).Scan(&primary.Summary)
 		return "", nil
 	}
 
@@ -924,7 +930,6 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 	kept, dropped := pipeline.AggregateCouncilFindings(rawInputs, maxFindings)
 
-	settledByUs := false
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		// Atomic idempotency guard: guarantees merge + telemetry run once even
 		// when siblings produced 0 findings (WP-2067 H12).
@@ -935,9 +940,8 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		settledByUs = true
 
-		var syncedSibAudits []int64
+		syncedSibAudits := []int64{primary.ID}
 		for _, cl := range kept {
 			var canonID int64
 			var propagateFromPrimary bool
@@ -1007,9 +1011,12 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 						    issue_id = (SELECT issue_id FROM code_audit_findings WHERE id = ?),
 						    decided_by = (SELECT decided_by FROM code_audit_findings WHERE id = ?),
 						    decided_agent = (SELECT decided_agent FROM code_audit_findings WHERE id = ?),
+						    decided_model = (SELECT decided_model FROM code_audit_findings WHERE id = ?),
+						    decided_effort = (SELECT decided_effort FROM code_audit_findings WHERE id = ?),
+						    decided_strength = (SELECT decided_strength FROM code_audit_findings WHERE id = ?),
 						    decided_at = (SELECT decided_at FROM code_audit_findings WHERE id = ?)
 						WHERE id = ? AND state = 'open'`,
-						canonID, canonID, canonID, canonID, canonID, canonID, canonID, m.FindingID); uerr != nil {
+						canonID, canonID, canonID, canonID, canonID, canonID, canonID, canonID, canonID, canonID, m.FindingID); uerr != nil {
 						return uerr
 					}
 					if !slices.Contains(syncedSibAudits, m.AuditID) {
@@ -1085,12 +1092,12 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 	if err != nil {
 		return "", err
 	}
-	if settledByUs {
-		if err := s.loadFindings(ctx, primary); err != nil {
-			return "", err
-		}
-		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(summary, '') FROM code_audits WHERE id = ?`, primary.ID).Scan(&primary.Summary)
+	// Reload primary findings and summary whether we committed settlement or
+	// lost a concurrent race so callers never inspect pre-merge state (Audit #2533.3).
+	if err := s.loadFindings(ctx, primary); err != nil {
+		return "", err
 	}
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(summary, '') FROM code_audits WHERE id = ?`, primary.ID).Scan(&primary.Summary)
 	return "", nil
 }
 

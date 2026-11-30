@@ -1917,4 +1917,113 @@ func TestMultiModelCouncilAudit2518Regressions(t *testing.T) {
 			t.Fatalf("2518.5 violated: :other retry excluded launched sibling family mistral: %v", aj.GatewayExclude)
 		}
 	})
+
+	// 2533.3, 2533.4, 2533.6: concurrent caller reloads merged findings,
+	// pre-marked primary counts sync to council telemetry + decided_model
+	// propagates to siblings, and named gateway reviewer honors report_openllms=false.
+	t.Run("audit_2533_reload_telemetry_decided_model_and_named_nofeedback", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2533 regressions", Agent: "claude"})
+		a.grokPR(iss.ID, 83, "sha83")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 83`).Scan(&forgeID)
+
+		// 2533.3 & 2533.4
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Done.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+500)
+		pID, _ := pRes.LastInsertId()
+		sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/deepseek/deepseek-r2', 'deepseek', 'Done.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now, now+500)
+		sID, _ := sRes.LastInsertId()
+
+		// Pre-marked primary finding with decided_model/effort/strength populated.
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, decided_agent, decided_model, decided_effort, decided_strength, decided_at, note)
+			VALUES (?, 1, 'Race in session cache', 'internal/cache.go', 12, 'high', 'Concurrent map write.', 'rejected', 'claude/opus', 'claude-opus-5-5', 'high', 'stronger', ?, 'locked')`, pID, now+100)
+		// Sibling has matching finding + a unique high finding.
+		sf1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 1, 'Race in session cache', 'internal/cache.go', 13, 'high', 'Concurrent map write in cache.', 'open')`, sID)
+		sf1ID, _ := sf1Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 2, 'Unchecked error on close', 'internal/file.go', 90, 'high', 'Close error dropped.', 'open')`, sID)
+
+		// Load TWO independent primary structs BEFORE settlement (simulating concurrent callers).
+		winner, _ := a.s.auditRow(a.ctx, pID)
+		_ = a.s.loadFindings(a.ctx, winner)
+		loser, _ := a.s.auditRow(a.ctx, pID)
+		_ = a.s.loadFindings(a.ctx, loser)
+
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, winner, now, now+600); err != nil || waitMsg != "" {
+			t.Fatalf("winner settle = %q, %v", waitMsg, err)
+		}
+		// 2533.3: second caller (already settled) MUST reload loser.Findings so it sees the promoted sibling finding!
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, loser, now, now+650); err != nil || waitMsg != "" {
+			t.Fatalf("loser settle = %q, %v", waitMsg, err)
+		}
+		if len(loser.Findings) != 2 {
+			t.Fatalf("2533.3 violated: losing concurrent caller still had stale pre-merge findings (%d, want 2)", len(loser.Findings))
+		}
+
+		// 2533.4: primary's pre-marked rejection MUST be synced on council_gemini telemetry,
+		// and sibling's propagated row MUST carry decided_model/effort/strength!
+		var primRej int
+		if err := a.s.db.R.QueryRow(`SELECT rejected_count FROM quality_check_runs WHERE category = ? AND issue_id = ? AND check_name = 'council_gemini'`,
+			pipeline.CategoryMultiModel, iss.ID).Scan(&primRej); err != nil {
+			t.Fatal(err)
+		}
+		if primRej != 1 {
+			t.Fatalf("2533.4 violated: pre-marked primary rejection missing from council_gemini telemetry (rejected_count=%d, want 1)", primRej)
+		}
+		var sfModel, sfEffort, sfStrength string
+		_ = a.s.db.R.QueryRow(`SELECT coalesce(decided_model, ''), coalesce(decided_effort, ''), coalesce(decided_strength, '') FROM code_audit_findings WHERE id = ?`, sf1ID).
+			Scan(&sfModel, &sfEffort, &sfStrength)
+		if sfModel != "claude-opus-5-5" || sfEffort != "high" || sfStrength != "stronger" {
+			t.Fatalf("2533.4 violated: propagated sibling lost decider metadata: (%q, %q, %q)", sfModel, sfEffort, sfStrength)
+		}
+
+		// 2533.6: named gateway reviewer model honors report_openllms=false when council triggers.
+		on, off := true, false
+		fams := []string{"gemini", "mistral"}
+		stakes := []string{"high"}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				Enabled: &on, Families: &fams, TriggerStakes: &stakes, ReportOpenLLMs: &off,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+			Merge:  true,
+			Limits: AutopilotLimits{ReviewModel: ptrOf("gateway/audit")},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		iss2 := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2533 named reviewer", Agent: "claude"})
+		a.grokPR(iss2.ID, 84, "sha84")
+		r2Res, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss2.ID, now+1000, now+1000)
+		r2ID, _ := r2Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'sha84', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
+			r2ID, iss2.ID, a.p.ID)
+		namedID, err := a.s.auditForRound(a.ctx, st, &roundRow{id: r2ID, issueID: iss2.ID, key: iss2.Key, createdAt: now + 1000}, nil, reviewAuditKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var namedNoFB int
+		_ = a.s.db.R.QueryRow(`SELECT no_openllms_feedback FROM code_audits WHERE id = ?`, namedID).Scan(&namedNoFB)
+		if namedNoFB != 1 {
+			t.Fatalf("2533.6 violated: named gateway reviewer ignored report_openllms=false (no_openllms_feedback=%d)", namedNoFB)
+		}
+	})
 }
