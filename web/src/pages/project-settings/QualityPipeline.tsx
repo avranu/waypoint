@@ -175,6 +175,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     isDirty &&
     !pipeQ.isFetching &&
     !save.isPending &&
+    !reset.isPending &&
     draft !== null &&
     draft.scopeRepo === repo
 
@@ -211,18 +212,21 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleReset = () => {
     setConfirmReset(false)
     const resetScope = repo
+    const sent = draft?.overrides
     reset.mutate(undefined, {
       onSuccess: (res) => {
-        setDraft((prev) =>
-          prev && prev.scopeRepo !== resetScope
-            ? prev
-            : {
-                scopeRepo: resetScope,
-                version: res.version,
-                overrides: activeOverrideForScope(res, resetScope),
-                dirty: false,
-              },
-        )
+        setDraft((prev) => {
+          if (prev && prev.scopeRepo !== resetScope) return prev
+          // As in handleSave: edits made while the reset was in flight stay,
+          // unsaved, on top of the version the reset wrote.
+          if (prev && prev.overrides !== sent) return { ...prev, version: res.version }
+          return {
+            scopeRepo: resetScope,
+            version: res.version,
+            overrides: activeOverrideForScope(res, resetScope),
+            dirty: false,
+          }
+        })
         toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
       },
       onError: toastError,

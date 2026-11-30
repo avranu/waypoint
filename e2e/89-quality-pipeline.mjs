@@ -139,6 +139,37 @@ try {
     await page.getByRole("button", { name: "Saved" }).waitFor();
     await page.getByText("Effective: Off").waitFor();
 
+    // Likewise for an edit made while a reset is in flight.
+    let releaseReset;
+    const heldReset = new Promise((r) => (releaseReset = r));
+    await page.route(pipelinePut, async (route) => {
+      if (route.request().method() === "DELETE") await heldReset;
+      await route.continue();
+    });
+    await page.getByRole("button", { name: "Reset project override" }).click();
+    const deleted = page.waitForRequest(
+      (r) => r.method() === "DELETE" && r.url().includes("/pipeline"),
+    );
+    await page.getByRole("button", { name: "Reset override" }).click();
+    await deleted;
+    await expanded.click();
+    await page.getByRole("option", { name: "Opt in (On)" }).click();
+    ok(
+      !(await page.getByRole("button", { name: "Save override" }).isEnabled()),
+      `save is blocked while a reset is in flight (${tag})`,
+    );
+    releaseReset();
+    await page.getByText("Cleared project override").waitFor();
+    await page.getByText("Effective: On").waitFor();
+    ok(
+      (await expanded.innerText()).includes("Opt in") &&
+        (await page.getByRole("button", { name: "Save override" }).isEnabled()),
+      `kept an edit made while resetting, still unsaved (${tag})`,
+    );
+    await page.unroute(pipelinePut);
+    await page.getByRole("button", { name: "Save override" }).click();
+    await page.getByRole("button", { name: "Saved" }).waitFor();
+
     // Efficacy & Check Runs tabs
     await page.getByRole("button", { name: "Efficacy" }).click();
     await page.getByText("Check Runs (30d)").waitFor();
