@@ -154,6 +154,11 @@ func worktreeNameForPID(ctx context.Context, root, key string, ignorePID int) st
 			name = fmt.Sprintf("%s-%d", slug, i)
 		}
 		if p := filepath.Join(root, autopilotWorktrees, name); dirExists(p) {
+			// Skip stray unregistered folders so we never run git operations
+			// that walk up to the main checkout (audit 2516.2).
+			if !isRegisteredWorktree(ctx, root, p) {
+				continue
+			}
 			if lockedByOtherExcept(ctx, root, p, ignorePID) {
 				continue
 			}

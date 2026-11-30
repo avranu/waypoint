@@ -119,6 +119,19 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		return ok, username, nil
 	}
 
+	// Check whether caller-supplied repo is attached to this project so
+	// unattached/other-project repos cannot receive authorized custom commands
+	// or probe other repos' PRs / fix_trace_files history (audit 2481.1, 2516.5).
+	repoAttached := false
+	if normRepo != "" {
+		var attached int
+		if err := s.db.R.QueryRowContext(ctx,
+			`SELECT count(*) FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE`,
+			p.ID, normRepo).Scan(&attached); err == nil {
+			repoAttached = attached > 0
+		}
+	}
+
 	blocks := make([]PipelinePreTaskBlock, len(resolved.Effective.PreTask))
 	copy(blocks, resolved.Effective.PreTask)
 	for i := range blocks {
@@ -141,6 +154,10 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustViewerNotAllowed
 			blocks[i].TrustReason = "calling member does not have editor/owner permission on this project"
+		case normRepo != "" && !repoAttached:
+			blocks[i].Authorized = false
+			blocks[i].TrustStatus = pipeline.TrustRepoNotAttached
+			blocks[i].TrustReason = fmt.Sprintf("repository %q is not attached to project %s", normRepo, p.Key)
 		case blocks[i].AuthorID <= 0:
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor
@@ -165,24 +182,6 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		Repo:          normRepo,
 		Blocks:        blocks,
 		BaselineNotes: []string{},
-	}
-
-	// 1. Stackable base branch detection: check same-repo (non-fork) open/draft
-	// PRs on blocking, parent, or followed issues (audit 2455.13).
-	// Do not inject a blanket "ship with --base X" baseline note here: the
-	// runner and `wp next` emit that note ONLY when the worktree was actually
-	// created on origin/X (audit 2455.7).
-	// Check whether caller-supplied repo is attached to this project so
-	// cross-project/unattached repo slugs cannot probe other repos' PRs or
-	// fix_trace_files history (audit 2481.1).
-	repoAttached := false
-	if normRepo != "" {
-		var attached int
-		if err := s.db.R.QueryRowContext(ctx,
-			`SELECT count(*) FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE`,
-			p.ID, normRepo).Scan(&attached); err == nil {
-			repoAttached = attached > 0
-		}
 	}
 
 	// 1. Stack-base detection: only query when stack_base_detect is enabled (2455.7).

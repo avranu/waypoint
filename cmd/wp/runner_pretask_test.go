@@ -684,12 +684,21 @@ func TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed(t *testing.T) {
 // TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes proves
 // 2481.2, 2481.4, 2481.5, 2481.9, and 2481.12.
 func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *testing.T) {
-	// 2481.2 & 2503.1: shared pre-task budget + pre-/exit guard leave >= 6m
-	// below the server's 12m autopilotJobStuck for worst-case post-/exit waits (~5m45s).
-	const worstPostExitWait = 5*time.Minute + 45*time.Second
-	if maxPreTaskPhaseBudget+worstPostExitWait >= 12*time.Minute || restartPreExitMaxElapsed+worstPostExitWait >= 12*time.Minute {
-		t.Fatalf("2503.1 regression: pre-task budgets (%v / %v) + worst post-exit waits (%v) can reach 12m autopilotJobStuck",
-			maxPreTaskPhaseBudget, restartPreExitMaxElapsed, worstPostExitWait)
+	// 2481.2, 2503.1, 2516.3, 2516.9: pre-task budget honors full 600s timeouts
+	// while pre-/exit guards keep total worst-case runtime (including 8m05s
+	// post-/exit waits and 10m setup) strictly below the 30m autopilotRunningJobMax.
+	const worstPostExitWait = 8*time.Minute + 5*time.Second
+	const runningJobMax = 30 * time.Minute
+	if maxPreTaskPhaseBudget < 600*time.Second {
+		t.Fatalf("2516.3 regression: maxPreTaskPhaseBudget (%v) clips valid 600s timeouts", maxPreTaskPhaseBudget)
+	}
+	if restartPreExitMaxElapsed+worstPostExitWait >= runningJobMax {
+		t.Fatalf("2516.9 regression: restartPreExitMaxElapsed (%v) + worstPostExitWait (%v) >= %v",
+			restartPreExitMaxElapsed, worstPostExitWait, runningJobMax)
+	}
+	if restartPreExitMaxNoSetup+autopilotSetupLimit+worstPostExitWait >= runningJobMax {
+		t.Fatalf("2516.9 regression: restartPreExitMaxNoSetup (%v) + setup (%v) + worstPostExitWait (%v) >= %v",
+			restartPreExitMaxNoSetup, autopilotSetupLimit, worstPostExitWait, runningJobMax)
 	}
 
 	// 2481.4: worktreeNameForPID reuses a worktree locked by the restarting session's own PID.
@@ -845,12 +854,121 @@ func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *t
 	}
 	t.Cleanup(func() { _ = os.Chdir(oldWD) })
 	var nextOut bytes.Buffer
-	cn := &cli{dir: t.TempDir(), out: &nextOut, err: &nextOut}
+	cn := &cli{dir: t.TempDir(), agent: "anthropic/claude-code", out: &nextOut, err: &nextOut}
 	cn.printCheckout("APP-9", func() error { return nil })
-	if !strings.Contains(nextOut.String(), "blocking stack_base_detect requires origin/feat/missing-remote-ref") {
-		t.Fatalf("2503.3 regression: printCheckout did not warn on missing blocking stack base:\n%s", nextOut.String())
+	if !strings.Contains(nextOut.String(), "blocking stack_base_detect requires origin/feat/missing-remote-ref") ||
+		!strings.Contains(nextOut.String(), "STOP before editing") {
+		t.Fatalf("2503.3/2516.7 regression: printCheckout did not emit STOP warning on missing blocking stack base:\n%s", nextOut.String())
 	}
-	if dirExists(filepath.Join(repoNext, ".waypoint", "worktrees", "app-9")) || dirExists(filepath.Join(repoNext, ".claude", "worktrees", "app-9")) {
-		t.Fatalf("2503.3 regression: printCheckout created an unstacked worktree despite missing blocking stack base")
+	if !dirExists(filepath.Join(repoNext, ".claude", "worktrees", "app-9")) {
+		t.Fatalf("2516.7 regression: printCheckout left agent in main checkout instead of isolating worktree")
+	}
+}
+
+// TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase proves 2516.2,
+// 2516.4, and 2516.6.
+func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
+	// 2516.2: a leftover unregistered folder under .claude/worktrees must NOT
+	// fast-forward the person's main checkout, and worktreeNameForPID skips it.
+	repo := newTidyFixture(t).repo
+	// Push one commit ahead on origin/main while keeping local main behind.
+	tmpClone := t.TempDir()
+	origURL := runGitOrFail(t, repo, "remote", "get-url", "origin")
+	runGitOrFail(t, tmpClone, "clone", origURL, ".")
+	runGitOrFail(t, tmpClone, "config", "user.name", "Test")
+	runGitOrFail(t, tmpClone, "config", "user.email", "test@example.com")
+	if err := os.WriteFile(filepath.Join(tmpClone, "ahead.txt"), []byte("ahead\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, tmpClone, "add", "ahead.txt")
+	runGitOrFail(t, tmpClone, "commit", "-m", "Ahead on origin")
+	runGitOrFail(t, tmpClone, "push", "origin", "main")
+	runGitOrFail(t, repo, "fetch", "origin")
+	headBefore := runGitOrFail(t, repo, "rev-parse", "HEAD")
+
+	stray := filepath.Join(repo, ".claude", "worktrees", "app-1")
+	if err := os.MkdirAll(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	p := newTestProc(t, repo)
+	if _, _, _, _, err := p.prepareAutopilotWorktree(context.Background(), repo, "app-1", "", func(string, ...any) {}); err == nil {
+		t.Fatal("2516.2 regression: prepareAutopilotWorktree accepted unregistered folder as worktree")
+	}
+	if headAfter := runGitOrFail(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
+		t.Fatalf("2516.2 regression: main checkout HEAD moved from %s to %s", headBefore, headAfter)
+	}
+	if picked := worktreeNameForPID(context.Background(), repo, "APP-1", 0); picked == "app-1" {
+		t.Fatalf("2516.2 regression: worktreeNameForPID picked stray unregistered folder %q", picked)
+	}
+
+	// 2516.4: git worktree add must not execute repo-controlled core.hooksPath hooks.
+	repoHook := newTidyFixture(t).repo
+	pHook := newTestProc(t, repoHook)
+	hookMarker := filepath.Join(t.TempDir(), "hook-ran")
+	hooksDir := filepath.Join(repoHook, ".hooks")
+	if err := os.MkdirAll(hooksDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	hookScript := "#!/bin/sh\necho ran > " + hookMarker + "\n"
+	if err := os.WriteFile(filepath.Join(hooksDir, "post-checkout"), []byte(hookScript), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, repoHook, "config", "core.hooksPath", ".hooks")
+	runGitOrFail(t, repoHook, "add", ".hooks/post-checkout")
+	runGitOrFail(t, repoHook, "commit", "-m", "Add post-checkout hook")
+	runGitOrFail(t, repoHook, "push", "origin", "main")
+	if _, _, _, _, err := pHook.prepareAutopilotWorktree(context.Background(), repoHook, "app-hook", "", func(string, ...any) {}); err != nil {
+		t.Fatalf("prepareAutopilotWorktree failed: %v", err)
+	}
+	if _, err := os.Stat(hookMarker); err == nil {
+		t.Fatal("2516.4 regression: repo post-checkout hook ran during runner git worktree add")
+	}
+
+	// 2516.6: a clean worktree branched from origin/feat/parent with its own
+	// commit cleanly rebases onto origin/feat/parent when the parent advances.
+	x6 := newStartFixture(t, true)
+	runGitOrFail(t, x6.repo, "checkout", "-b", "feat/parent-adv")
+	if err := os.WriteFile(filepath.Join(x6.repo, "parent1.txt"), []byte("p1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x6.repo, "add", "parent1.txt")
+	runGitOrFail(t, x6.repo, "commit", "-m", "Parent commit 1")
+	runGitOrFail(t, x6.repo, "push", "origin", "feat/parent-adv")
+	runGitOrFail(t, x6.repo, "checkout", "main")
+	bindFakeOriginSlug(t, x6.repo, "acme/app")
+
+	// Create stacked worktree from origin/feat/parent-adv and add a child commit.
+	wt, created, stacked, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", func(string, ...any) {})
+	if err != nil || !created || !stacked {
+		t.Fatalf("initial stacked worktree failed: wt=%s created=%v stacked=%v err=%v", wt, created, stacked, err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "child.txt"), []byte("child\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, wt, "add", "child.txt")
+	runGitOrFail(t, wt, "commit", "-m", "Child work")
+
+	// Advance feat/parent-adv on origin with a second non-conflicting commit.
+	runGitOrFail(t, x6.repo, "checkout", "feat/parent-adv")
+	if err := os.WriteFile(filepath.Join(x6.repo, "parent2.txt"), []byte("p2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x6.repo, "add", "parent2.txt")
+	runGitOrFail(t, x6.repo, "commit", "-m", "Parent commit 2")
+	runGitOrFail(t, x6.repo, "push", "origin", "feat/parent-adv")
+	runGitOrFail(t, x6.repo, "checkout", "main")
+	runGitOrFail(t, x6.repo, "branch", "-D", "feat/parent-adv")
+	runGitOrFail(t, x6.repo, "fetch", "origin")
+
+	// Reusing the stacked worktree must cleanly rebase onto updated origin/feat/parent-adv.
+	_, created2, stacked2, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", func(string, ...any) {})
+	if err != nil || created2 || !stacked2 {
+		t.Fatalf("2516.6 regression: stacked worktree did not rebase onto advanced parent: created=%v stacked=%v err=%v", created2, stacked2, err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "parent2.txt")); err != nil {
+		t.Fatalf("expected parent2.txt after rebase: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(wt, "child.txt")); err != nil {
+		t.Fatalf("expected child.txt preserved after rebase: %v", err)
 	}
 }

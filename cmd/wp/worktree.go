@@ -379,8 +379,14 @@ func makeWorktreeIn(ctx context.Context, repo *worktreeRepo, slug, branch, from 
 		note("note: couldn't keep %s out of git status: %v", autopilotWorktrees, err)
 	}
 	worktreeAddHook()
-	if _, err := tidyGit(ctx, repo.root, gitArgs...); err != nil {
-		return madeWorktree{}, err
+	// Run git worktree add with hooks disabled and a scrubbed environment so
+	// repo-controlled post-checkout hooks cannot run with runner secrets when
+	// checking out a branch or open PR stack base (audit 2516.4).
+	addArgs := append([]string{"-C", repo.root, "-c", "core.hooksPath=/dev/null"}, gitArgs...)
+	addCmd := exec.CommandContext(ctx, "git", addArgs...) // #nosec G204 G702 -- fixed git subcommand with validated worktree args
+	addCmd.Env = runnerScrubbedGitEnv()
+	if out, err := addCmd.CombinedOutput(); err != nil {
+		return madeWorktree{}, fmt.Errorf("git %s: %w: %s", strings.Join(gitArgs, " "), err, strings.TrimSpace(string(out)))
 	}
 	return madeWorktree{path: path, made: made}, nil
 }

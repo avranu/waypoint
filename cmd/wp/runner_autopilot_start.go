@@ -203,11 +203,15 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
 			preNotes = append(preNotes, note)
 		}
-		if created {
-			if w := runWorktreeSetup(preTaskCtx, run, worktree, "", in.Agent); w != "" {
+		// Run worktree setup under the job's ctx (not preTaskCtx) so it keeps
+		// its full 10-minute autopilotSetupLimit, and only mark setupRan when
+		// it succeeds so retries/post-launch can recover a failed setup (2516.1).
+		if created || fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+			if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			} else {
+				setupRan = true
 			}
-			setupRan = true
 		}
 		postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
 		if w := postOut.warningText(); w != "" {

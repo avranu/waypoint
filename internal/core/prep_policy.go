@@ -622,6 +622,15 @@ func (s *Service) prepPolicyApply(ctx context.Context, a *Actor, i *Issue, p *Ta
 		return
 	}
 	agent, model, _ := s.agentPrepNotes(ctx, i.ID)
+	// Never draw a brand-new arm while a refresh is pending/failed (text_hash
+	// has moved ahead of any agentic trial, which would bias the draw away from
+	// prepArmAgent; audit 2516.11).
+	if got == nil && p.State != "ready" {
+		if p.HeldOut {
+			p.Notes = nil
+		}
+		return
+	}
 	if got == nil && !p.HeldOut {
 		if got, err = s.prepDrawArm(ctx, a, i, p.Notes, agent); err != nil {
 			s.log.WarnContext(ctx, "prep policy: draw the task's arm", "issue", i.ID, "err", err)
@@ -639,6 +648,21 @@ func (s *Service) prepPolicyApply(ctx context.Context, a *Actor, i *Issue, p *Ta
 	if got == nil {
 		return
 	}
+	// For the agent arm during a pending/failed refresh after a text change,
+	// agentPrepNotes cannot match the new text_hash; do not record agentic
+	// exposure while returning chat notes (audit 2516.11).
+	if got.Arm == prepArmAgent && (agent == nil || p.Notes == nil || len(prepPickFiles(agent)) == 0) {
+		if p.State != "ready" {
+			p.Notes = nil
+			return
+		}
+		if exposed && !got.Exposed {
+			if _, err := s.db.W.ExecContext(ctx, `UPDATE prep_assignments SET exposed_at = ? WHERE issue_id = ? AND exposed_at IS NULL`, s.nowMS(), i.ID); err != nil {
+				s.log.WarnContext(ctx, "prep policy: note the exposure", "issue", i.ID, "err", err)
+			}
+		}
+		return
+	}
 	if exposed && !got.Exposed {
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE prep_assignments SET exposed_at = ? WHERE issue_id = ? AND exposed_at IS NULL`, s.nowMS(), i.ID); err != nil {
 			s.log.WarnContext(ctx, "prep policy: note the exposure", "issue", i.ID, "err", err)
@@ -648,9 +672,6 @@ func (s *Service) prepPolicyApply(ctx context.Context, a *Actor, i *Issue, p *Ta
 	case prepArmNone:
 		p.Notes, p.HeldOut = nil, true
 	case prepArmAgent:
-		if agent == nil || p.Notes == nil || len(prepPickFiles(agent)) == 0 {
-			return
-		}
 		notes := *p.Notes
 		notes.Files, notes.Symbols, notes.Tests, notes.Questions = agent.Files, agent.Symbols, agent.Tests, agent.Questions
 		p.Notes, p.Source = &notes, prepArmAgent

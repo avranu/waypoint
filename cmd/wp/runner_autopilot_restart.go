@@ -253,11 +253,15 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
 				preNotes = append(preNotes, note)
 			}
-			if created {
-				if w := runWorktreeSetup(preTaskCtx, run, worktree, "", in.Agent); w != "" {
+			// Run worktree setup under the job's ctx (not preTaskCtx) so it
+			// keeps its full 10m autopilotSetupLimit, and only mark setupRan
+			// on success so failed setups are retried (audit 2516.1).
+			if created || fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
 					base.Warning = strings.TrimSpace(base.Warning + " " + w)
+				} else {
+					setupRan = true
 				}
-				setupRan = true
 			}
 			postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
 			if w := postOut.warningText(); w != "" {
@@ -271,9 +275,15 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		preTaskRan = true
 	}
 
-	// Refuse to type /exit if pre-task work left too little time before the
-	// server's 12m autopilotJobStuck cancellation window (audit 2481.2).
-	if time.Since(jobStart) >= restartPreExitMaxElapsed {
+	// Refuse to type /exit if pre-task/setup work left too little time before
+	// the server's 30m autopilotRunningJobMax cutoff (leaving 9m for ~8m05s
+	// post-/exit waits when setup already ran, or 19m when setup still needs
+	// to run after /exit; audit 2481.2, 2503.1, 2516.9).
+	preExitLimit := restartPreExitMaxElapsed
+	if worktree != "" && !setupRan && fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+		preExitLimit = restartPreExitMaxNoSetup
+	}
+	if time.Since(jobStart) >= preExitLimit {
 		return held("pre_task_timeout", "pre-task preparation left too little time before the autopilot job deadline to restart safely")
 	}
 

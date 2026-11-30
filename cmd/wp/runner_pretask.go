@@ -20,17 +20,44 @@ import (
 )
 
 const (
-	// maxPreTaskPhaseBudget bounds total pre-task + worktree-prep work inside
-	// a single autopilot start/restart job, and restartPreExitMaxElapsed caps
-	// pre-/exit elapsed time so even worst-case post-/exit waits (~5m45s:
-	// gone 30s + dead/shell 20s + findPaneSession 60s + worktree 10s +
-	// waitReady 90s + wp next 2m + waitBusy 15s) finish well before the
-	// server's 12-minute autopilotJobStuck cutoff (audit 2481.2, 2503.1).
-	maxPreTaskPhaseBudget    = 4 * time.Minute
-	restartPreExitMaxElapsed = 4*time.Minute + 30*time.Second
+	// maxPreTaskPhaseBudget gives pre-task steps enough room to honor configured
+	// block timeouts up to 600s without clipping (audit 2516.3), while staying
+	// well under the server's 30m autopilotRunningJobMax ceiling alongside
+	// worktree-setup (10m) and worst-case restart post-/exit waits (~8m05s:
+	// gone 30s + dead/shell 20s + sweep 2m + findPaneSession 60s + worktree 10s
+	// + waitRegistered 20s + waitReady 90s + wp next 2m + waitBusy 15s;
+	// audit 2516.1, 2516.9).
+	maxPreTaskPhaseBudget    = 11 * time.Minute
+	restartPreExitMaxElapsed = 21 * time.Minute // leaves 9m for ~8m05s post-/exit waits when setup already ran
+	restartPreExitMaxNoSetup = 11 * time.Minute // leaves 19m for 10m retry setup + ~8m05s post-/exit waits
 	prepRefreshWaitMax       = 30 * time.Second
 	prepRefreshPoll          = time.Second
 )
+
+// runnerScrubbedGitEnv returns a scrubbed environment for git operations that
+// can check out or merge repository content, stripping WAYPOINT_* tokens,
+// *_API_KEY secrets, and SSH_AUTH_SOCK (audit 2516.4).
+func runnerScrubbedGitEnv() []string {
+	return append(jobEnv(os.Environ(), nil, false), "GIT_TERMINAL_PROMPT=0", "LC_ALL=C", "GIT_OPTIONAL_LOCKS=0")
+}
+
+// isRegisteredWorktree reports whether path is an actual linked git worktree
+// registered under root (has a .git entry, differs from root, and appears in
+// `git worktree list`), preventing stray folders from resolving git commands
+// against the person's main checkout (audit 2516.2).
+func isRegisteredWorktree(ctx context.Context, root, path string) bool {
+	if path == "" || root == "" || tidyReal(path) == tidyReal(root) {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(path, ".git")); err != nil { // #nosec G703 -- checking .git marker inside local worktree path
+		return false
+	}
+	repo, err := worktreeRepoAt(ctx, root)
+	if err != nil {
+		return false
+	}
+	return repo.find(path) != nil
+}
 
 var sha256HexRE = lazyre.New(`^[0-9a-f]{64}$`)
 
@@ -348,25 +375,49 @@ func (p *runnerProc) waitPrepReady(ctx context.Context, issueKey string) string 
 func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, stackBase string, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
 	target := filepath.Join(root, autopilotWorktrees, name)
 	if dirExists(target) {
+		// Never treat a stray non-worktree directory as a git worktree: running
+		// git -C target would walk up to the main checkout (audit 2516.2).
+		if !isRegisteredWorktree(ctx, root, target) {
+			return "", false, false, "", fmt.Errorf("path %s exists but is not a registered git worktree", target)
+		}
 		// If a previous held attempt left behind an untouched clean worktree
 		// whose HEAD is strictly behind the freshly fetched target base
-		// (stackBase or origin's default branch), fast-forward it cleanly so
-		// retries pick up pushed fixes and never stay stuck on stale commits
-		// (audit 2481.5).
+		// (stackBase or origin's default branch), fast-forward it cleanly with
+		// hooks disabled and a scrubbed env (audit 2481.5, 2516.4).
+		defaultBase := defaultOriginRef(ctx, root)
 		desiredBase := stackBase
 		if desiredBase == "" {
-			desiredBase = defaultOriginRef(ctx, root)
+			desiredBase = defaultBase
 		}
+		clean := gitWorktreeClean(ctx, target)
 		if desiredBase != "" && codeindex.CheckRef(desiredBase) == nil &&
-			gitWorktreeClean(ctx, target) && gitHeadStrictlyBehind(ctx, target, desiredBase) {
-			ff := exec.CommandContext(ctx, "git", "-C", target, "merge", "--ff-only", desiredBase) // #nosec G204 -- validated git ref
-			ff.Env = runnerGitEnv(os.Environ())
+			clean && gitHeadStrictlyBehind(ctx, target, desiredBase) {
+			ff := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "merge", "--ff-only", desiredBase) // #nosec G204 -- validated git ref
+			ff.Env = runnerScrubbedGitEnv()
 			if err := ff.Run(); err == nil {
 				say("fast-forwarded clean existing worktree %s to %s", target, desiredBase)
 			}
 		}
 		if stackBase != "" {
 			stacked = gitRefIsAncestor(ctx, target, stackBase)
+			// If a clean worktree was already stacked on stackBase (shares
+			// commits from stackBase beyond defaultBase) and stackBase advanced
+			// with new commits, cleanly rebase onto the updated stackBase
+			// instead of holding forever (audit 2516.6).
+			if !stacked && clean && codeindex.CheckRef(stackBase) == nil &&
+				gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultBase) {
+				rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
+				rb.Env = runnerScrubbedGitEnv()
+				if err := rb.Run(); err == nil {
+					stacked = gitRefIsAncestor(ctx, target, stackBase)
+					say("rebased stacked worktree %s onto updated %s", target, stackBase)
+				} else {
+					abort := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", "--abort") // #nosec G204 -- fixed git subcommand
+					abort.Env = runnerScrubbedGitEnv()
+					_ = abort.Run()
+					say("couldn't cleanly rebase stacked worktree %s onto %s (aborted rebase)", target, stackBase)
+				}
+			}
 			if !stacked {
 				say("reused existing worktree %s (not rebased onto %s)", target, stackBase)
 			}
@@ -428,6 +479,42 @@ func gitHeadStrictlyBehind(ctx context.Context, dir, ref string) bool {
 		return false
 	}
 	return strings.TrimSpace(string(hOut)) != strings.TrimSpace(string(rOut))
+}
+
+// gitWorktreeDescendsFromStack reports whether dir's HEAD shares history with
+// stackBase beyond defaultBase (meaning it was previously branched from
+// stackBase before stackBase received newer commits; audit 2516.6).
+func gitWorktreeDescendsFromStack(ctx context.Context, dir, stackBase, defaultBase string) bool {
+	if stackBase == "" || codeindex.CheckRef(stackBase) != nil {
+		return false
+	}
+	mbStackCmd := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "HEAD", stackBase) // #nosec G204 -- validated git ref
+	mbStackCmd.Env = runnerGitEnv(os.Environ())
+	mbStackOut, err := mbStackCmd.Output()
+	if err != nil {
+		return false
+	}
+	mbStack := strings.TrimSpace(string(mbStackOut))
+	if mbStack == "" {
+		return false
+	}
+	if defaultBase == "" || codeindex.CheckRef(defaultBase) != nil {
+		return false
+	}
+	mbDefCmd := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "HEAD", defaultBase) // #nosec G204 -- validated git ref
+	mbDefCmd.Env = runnerGitEnv(os.Environ())
+	mbDefOut, err := mbDefCmd.Output()
+	if err != nil {
+		return false
+	}
+	mbDef := strings.TrimSpace(string(mbDefOut))
+	if mbDef == "" || mbStack == mbDef {
+		return false
+	}
+	// Confirm mbDef is an ancestor of mbStack so mbStack is genuinely ahead of defaultBase.
+	anc := exec.CommandContext(ctx, "git", "-C", dir, "merge-base", "--is-ancestor", mbDef, mbStack) // #nosec G204 -- commit SHAs from merge-base
+	anc.Env = runnerGitEnv(os.Environ())
+	return anc.Run() == nil
 }
 
 func defaultOriginRef(ctx context.Context, root string) string {

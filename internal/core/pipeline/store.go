@@ -668,10 +668,10 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		sum(findings_count), sum(confirmed_count), sum(fixed_count), sum(rejected_count),
 		avg(duration_ms), sum(cost_usd)
 		FROM quality_check_runs
-		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
+		WHERE project_id = ? AND created_at >= ? AND phase != ? AND (? = '' OR repo = ?)
 		GROUP BY check_name, phase, category, model
 		ORDER BY count(*) DESC, check_name ASC`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, PhasePreTask, normRepo, normRepo)
 	if err != nil {
 		return nil, err
 	}

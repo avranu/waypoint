@@ -115,10 +115,11 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	plan := c.bestEffortPreTaskPlan(dir, key)
 	stackBase := verifiedStackBase(dir, plan)
 	blockingStackMissing := plan != nil && plan.RecommendedBase != "" && stackBase == "" && hasBlockingStackBase(plan)
-	at := dir
-	if !blockingStackMissing {
-		at = c.ownWorktree(dir, key, stackBase)
-	}
+	// Always isolate the agent in the task's own worktree (or reuse an existing
+	// one for key) rather than leaving it in the main checkout or another task's
+	// worktree, while emitting an unmistakable STOP warning when a blocking
+	// stack base ref is missing locally (audit 2503.3, 2516.7).
+	at := c.ownWorktree(dir, key, stackBase)
 	if text := checkoutReport(at, key, fetchErr); text != "" {
 		c.println()
 		c.print(text)
@@ -130,9 +131,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		notes := append([]string{}, plan.BaselineNotes...)
 		switch {
 		case blockingStackMissing:
-			// Never silently create an unstacked worktree when stack_base_detect
-			// is blocking and the recommended ref is missing locally (audit 2503.3).
-			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; skipped creating an unstacked worktree (run `git fetch origin` first).", plan.RecommendedBase, plan.StackReason))
+			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
 		case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
 			// Only emit the stacking note when the active checkout actually sits on
 			// stackBase (audit 2455.7).
@@ -140,7 +139,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 				notes = append(notes, note)
 			}
 		case stackBase != "" && hasBlockingStackBase(plan):
-			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it.", plan.RecommendedBase, plan.StackReason, at))
+			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
 		}
 		if len(notes) > 0 {
 			c.println("Pre-task notes:")

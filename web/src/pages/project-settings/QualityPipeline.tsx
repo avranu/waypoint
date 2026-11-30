@@ -220,8 +220,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const addCustomPreTask = () => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      let n = list.length + 1
-      while (list.some((c) => c.id === `custom_step_${n}`)) n++
+      const taken = new Set<string>([
+        ...list.map((c) => c.id),
+        ...(data?.project_override?.custom_pre_task ?? []).map((c) => c.id),
+        ...(data?.effective?.pre_task ?? []).map((b) => b.id),
+      ])
+      let n = 1
+      while (taken.has(`custom_step_${n}`)) n++
       list.push({
         id: `custom_step_${n}`,
         label: `Custom step ${n}`,
@@ -856,11 +861,22 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         const effBlk = data.effective.pre_task?.find(
                           (b) => b.kind === 'custom_command' && b.id === cmd.id,
                         )
+                        const overridesProjectCmd =
+                          Boolean(repo) &&
+                          (data.project_override?.custom_pre_task ?? []).some(
+                            (p) => p.id === cmd.id,
+                          )
                         return (
                           <div
                             key={idx}
                             className="space-y-2.5 rounded-lg border border-line bg-bg/40 p-3"
                           >
+                            {overridesProjectCmd && (
+                              <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300">
+                                Overrides project-scope custom command{' '}
+                                <code className="font-mono">{cmd.id}</code> for this repository.
+                              </div>
+                            )}
                             <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
                               <div className="sm:col-span-3">
                                 <label className="mb-1 block text-[11px] text-subtle">

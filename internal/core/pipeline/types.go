@@ -42,6 +42,7 @@ const (
 	TrustOwnerAuthorized  = "owner_authorized"
 	TrustRevokedAuthor    = "revoked_author"
 	TrustViewerNotAllowed = "viewer_not_allowed"
+	TrustRepoNotAttached  = "repo_not_attached"
 	TrustLocalTrusted     = "local_trusted"
 	TrustLocalUntrusted   = "local_untrusted"
 )

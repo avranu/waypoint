@@ -40,9 +40,7 @@ func TestWorktreeName(t *testing.T) {
 	if got := worktreeName(ctx, f.repo, "APP-2"); got != "app-2-2" {
 		t.Errorf("leftover branch: %s", got)
 	}
-	if err := os.MkdirAll(filepath.Join(f.repo, autopilotWorktrees, "app-2"), 0o700); err != nil {
-		t.Fatal(err)
-	}
+	tgit(t, f.repo, "worktree", "add", filepath.Join(f.repo, autopilotWorktrees, "app-2"), autopilotWorktreeBranch("app-2"))
 	if got := worktreeName(ctx, f.repo, "APP-2"); got != "app-2" {
 		t.Errorf("existing worktree: %s", got)
 	}

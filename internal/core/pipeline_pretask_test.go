@@ -537,4 +537,63 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	if noAutoPlan.PrepMissing || noAutoPlan.PrepStale {
 		t.Fatalf("2481.8 regression: AutoPrep=false project marked PrepMissing/PrepStale: %+v", noAutoPlan)
 	}
+
+	// Audit 2516.5: custom command on a project where normRepo is NOT attached
+	// must NOT be authorized (prevents another project's owner from running
+	// commands inside a locally --all-commands trusted checkout).
+	if _, err := e.s.SavePipeline(e.ctx, e.admin, pB.Key, "", SavePipelineOverrideInput{
+		Overrides: PipelineConfigOverride{
+			CustomPreTask: []PipelineCustomPreTaskCommand{
+				{ID: "sneaky_cmd", Command: "echo sneaky", Enabled: true},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	unattachedCustomPlan, err := e.s.GetPreTaskPlan(e.ctx, e.admin, pB.Key, otherIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blk := range unattachedCustomPlan.Blocks {
+		if blk.ID == "sneaky_cmd" && (blk.Authorized || blk.TrustStatus != pipeline.TrustRepoNotAttached) {
+			t.Fatalf("2516.5 regression: custom command authorized for unattached repo: %+v", blk)
+		}
+	}
+
+	// Audit 2516.10: pre_task check runs must NOT pollute PipelineEfficacy.
+	eff, err := e.s.PipelineEfficacy(e.ctx, e.admin, pA.Key, "acme/app", 30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stat := range eff.ByCheck {
+		if stat.Phase == pipeline.PhasePreTask {
+			t.Fatalf("2516.10 regression: pre_task row leaked into PipelineEfficacy: %+v", stat)
+		}
+	}
+
+	// Audit 2516.11: agent-arm task with pending prep after text change must
+	// NOT record exposed_at while returning chat notes.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE prep_assignments SET arm = 'agent', exposed_at = NULL WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE task_preps SET state = 'pending', text_hash = 'changed-hash-no-trial', held_out = 0 WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
+	}
+	agentPendingPrep, err := e.s.GetPrep(e.ctx, agentEditor, childIss.Key, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if agentPendingPrep.Notes != nil {
+		t.Fatalf("2516.11 regression: pending agent-arm prep returned chat notes: %+v", agentPendingPrep)
+	}
+	var exposedAt *int64
+	if err := e.s.db.R.QueryRowContext(e.ctx,
+		`SELECT exposed_at FROM prep_assignments WHERE issue_id = ?`, childIss.ID).Scan(&exposedAt); err != nil {
+		t.Fatal(err)
+	}
+	if exposedAt != nil {
+		t.Fatalf("2516.11 regression: pending agent-arm prep recorded exposed_at=%d without agent notes", *exposedAt)
+	}
 }
