@@ -179,11 +179,27 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 	return eff, prov
 }
 
-// FormatSummary returns a compact human-readable summary of a resolved config.
+// Runs reports whether check id runs under c: it is enabled and, if it is an
+// expanded check, expanded checks are on. An enabled expanded check doesn't
+// run while they are off (core's roundHelpers), so a listing of what runs
+// must not call it on (2463.2).
+func (c Config) Runs(id string) bool {
+	chk, ok := c.Checks[id]
+	return ok && chk.Enabled && (c.ExpandedChecks || !knownCheckSet[id].Expanded)
+}
+
+// GatedOff reports whether check id is enabled but doesn't run because it is
+// an expanded check and expanded checks are off.
+func (c Config) GatedOff(id string) bool {
+	return c.Checks[id].Enabled && !c.Runs(id)
+}
+
+// FormatSummary returns a compact human-readable summary of a resolved config:
+// checks counts the ones that run.
 func (c Config) FormatSummary() string {
 	enabled := 0
-	for _, chk := range c.Checks {
-		if chk.Enabled {
+	for id := range c.Checks {
+		if c.Runs(id) {
 			enabled++
 		}
 	}

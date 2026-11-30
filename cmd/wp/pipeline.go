@@ -182,7 +182,12 @@ func cmdPipelineShow(c *cli, args []string) error {
 	for _, id := range names {
 		chk := res.Effective.Checks[id]
 		src := res.Provenance.Checks[id]
-		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s)\n", onOff(chk.Enabled), id, chk.Model, src)
+		// An enabled expanded check doesn't run while expanded checks are off.
+		note := ""
+		if res.Effective.GatedOff(id) {
+			note = ", expanded checks off"
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s%s)\n", onOff(res.Effective.Runs(id)), id, chk.Model, src, note)
 	}
 	return nil
 }

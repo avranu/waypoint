@@ -390,3 +390,26 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 		t.Fatalf("expected isolated org/b report with 1 run and 0 alarms, got %+v %v", repB, err)
 	}
 }
+
+// An enabled expanded check doesn't run while expanded checks are off, and the
+// summary counts what runs (2463.2).
+func TestConfigRunsGatesExpandedChecks(t *testing.T) {
+	cfg := SystemDefaults()
+	if cfg.Runs("security") || !cfg.GatedOff("security") || !cfg.Runs("tests") || cfg.GatedOff("tests") {
+		t.Fatalf("expanded off: security must be gated off and tests run")
+	}
+	if got := cfg.FormatSummary(); got != "expanded=off checks=9/12" {
+		t.Fatalf("summary with expanded off: %q", got)
+	}
+	cfg.ExpandedChecks = true
+	if !cfg.Runs("security") || cfg.GatedOff("security") {
+		t.Fatalf("expanded on: security must run")
+	}
+	if got := cfg.FormatSummary(); got != "expanded=on checks=12/12" {
+		t.Fatalf("summary with expanded on: %q", got)
+	}
+	cfg.Checks["security"] = CheckConfig{Enabled: false}
+	if cfg.Runs("security") || cfg.GatedOff("security") {
+		t.Fatalf("a disabled check neither runs nor is gated off")
+	}
+}
