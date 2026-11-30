@@ -480,6 +480,8 @@ for (const [width, scheme] of looks([
   const uf = await make("Upload escape fail", "pic");
   await openRich(uf.key, "pic");
   if (routedUploads) {
+    let refused;
+    const failure = new Promise((r) => (refused = r));
     await page.route(/\/api\/v1\/attachments\?/, async (route) => {
       await new Promise((r) => setTimeout(r, 1500));
       await route.fulfill({
@@ -487,18 +489,24 @@ for (const [width, scheme] of looks([
         contentType: "application/json",
         body: '{"error":"nope"}',
       });
+      refused();
     });
     await pastePng("bad.png");
     await field.press("Escape");
     const ufp = await waitDesc(uf.key, (d) => d.includes("Uploading bad.png"));
-    ok(
-      ufp.includes("Uploading bad.png"),
-      `${tag} Escape during an upload saves its placeholder first: ${JSON.stringify(ufp)}`,
-    );
+    const saved = ufp.includes("Uploading bad.png");
+    ok(saved, `${tag} Escape during an upload saves its placeholder first: ${JSON.stringify(ufp)}`);
+    // The placeholder goes only once the upload has failed: wait for the
+    // failure, then for the text without it. A placeholder never saved (the
+    // check above) leaves nothing for this one to see go, so it fails too.
+    const failed = await Promise.race([
+      failure.then(() => true),
+      new Promise((r) => setTimeout(() => r(false), 10000)),
+    ]);
     const ufd = await waitDesc(uf.key, (d) => !d.includes("Uploading"));
     ok(
-      !ufd.includes("Uploading") && !ufd.includes("bad.png"),
-      `${tag} an upload failing after Escape leaves no placeholder saved: ${JSON.stringify(ufd)}`,
+      saved && failed && !ufd.includes("Uploading") && !ufd.includes("bad.png"),
+      `${tag} an upload failing after Escape leaves no placeholder saved (failed: ${failed}): ${JSON.stringify(ufd)}`,
     );
     await page.unrouteAll({ behavior: "ignoreErrors" });
   }
