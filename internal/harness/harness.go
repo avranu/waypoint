@@ -604,7 +604,10 @@ var errConfigChanged = errors.New("changed while wp was updating it, so it was l
 
 // writeJSONFile replaces path with v, atomically. prev is the content Install
 // read (nil when the file did not exist); if the file no longer holds it, a
-// concurrent save would be lost, so nothing is written.
+// concurrent save would be lost, so nothing is written. The check runs just
+// before the rename, with the new content already on disk, but it isn't a
+// lock: the harnesses save these files without taking one, so a save that
+// lands between the check and the rename is still replaced.
 func writeJSONFile(path string, v any, prev []byte) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
