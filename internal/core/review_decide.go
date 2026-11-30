@@ -100,6 +100,12 @@ type roundIn struct {
 	CLIUndelivered bool
 	SinceQueued    time.Duration
 	CLI            string
+	// ExistingPR and ClaimHeld: this round is on an already-open PR (or a PR
+	// opened by unreviewed failover) while the task is still claimed by this
+	// round's own agent (not released or taken by another agent), so session
+	// end or moving on releases and disarms rather than interrupting and
+	// lifting reviewHold on an armed PR (WP-2094, Audit 2511.1).
+	ExistingPR, ClaimHeld bool
 }
 
 // outcome kinds.
@@ -226,6 +232,12 @@ func endOf(in roundIn) (roundOut, bool) {
 	switch {
 	case in.State == RoundRunning && in.RunOpen && in.Check != checkAbsent:
 		return roundOut{}, false
+	case in.Unshipped && in.State == RoundRunning && in.ExistingPR && in.ClaimHeld && (!in.RunOpen || in.SessionEnded):
+		why := "the session ended during the review"
+		if !in.RunOpen && !in.SessionEnded {
+			why = "the session moved on during the review"
+		}
+		return roundOut{Do: doRelease, Why: why}, true
 	case in.Unshipped && !in.RunOpen && in.State == RoundPending:
 		return roundOut{Do: doEnd, To: RoundSkipped, Why: "the run ended before the review started"}, true
 	case in.Unshipped && !in.RunOpen && in.State == RoundRunning:
@@ -466,13 +478,25 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
 		in.Unshipped = true
 		in.Halted = bp.ShipStop != ""
-		// A --review round scheduled on an already-open PR (bp.Existing) must
-		// not treat that pre-existing PR as a newly opened PR that finishes
-		// the round while its run is still open; once the run has ended, the
-		// open PR still leaves the round alone in decideEnded (WP-2094).
-		if !bp.Existing || !in.RunOpen {
-			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
-				return in, err
+		var hasOpenPR bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&hasOpenPR); err != nil {
+			return in, err
+		}
+		// A --review round scheduled on an already-open PR (bp.Existing) or a
+		// PR opened by failover itself (bp.FailoverOpened) must not treat that
+		// PR as a newly opened PR that finishes the round while its run is
+		// still open; once the run has ended, the open PR still leaves an
+		// ended round alone in decideEnded (WP-2094).
+		if (!bp.Existing && !bp.FailoverOpened) || !in.RunOpen {
+			in.PROpen = hasOpenPR
+		}
+		if (bp.Existing || bp.FailoverOpened) && hasOpenPR {
+			in.ExistingPR = true
+			if r.issueID != 0 {
+				var claimedBy string
+				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(claimed_by, '') FROM issues WHERE id = ?`, r.issueID).Scan(&claimedBy) == nil && claimedBy != "" && claimedBy == s.shipAgent(ctx, r, "", r.sessionID.Int64) {
+					in.ClaimHeld = true
+				}
 			}
 		}
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('merged', 'closed')

@@ -96,6 +96,10 @@ type beforePR struct {
 	// of the same second apart.
 	HeadTime int64  `json:"head_time,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	// FailoverOpened is set when Waypoint's unreviewed failover itself opened
+	// the PR, so retries after carry/disarm failure don't take doFinish and a
+	// later plain wp ship holds on undecided carried findings (WP-2094).
+	FailoverOpened bool `json:"failover_opened,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -519,7 +523,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateFor(ctx, actor, cmp(in.For, in.Issue), intent != ShipSkip, intent == ShipReview)
+	take := intent != ShipSkip && (!existing || intent != ShipAuto)
+	g, err := s.gateFor(ctx, actor, cmp(in.For, in.Issue), take, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -527,6 +532,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if g.no != "" {
 		switch {
 		case existing && intent == ShipAuto:
+			if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+				return false, held, "", nil
+			}
 			return true, "", "", nil
 		case intent == ShipSkip:
 			issueID := g.issueID
@@ -566,8 +574,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	// review round, but if a review round is already Pending or Running for
 	// this run it must go through the active review gate (reviewAgain /
 	// checkMarks) instead of bypassing it and arming auto-merge unchecked
-	// (WP-2094, Audit 2491.2).
+	// (WP-2094, Audit 2491.2). If a prior unreviewed failover opened the PR
+	// unarmed with undecided carried findings, hold and show them instead of
+	// silently arming it (Audit 2511.4).
 	if existing && intent == ShipAuto && state != RoundPending && state != RoundRunning {
+		if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+			return false, held, "", nil
+		}
 		return true, "", "", nil
 	}
 	asked, stacked := strings.TrimSpace(in.Base), ""
@@ -815,6 +828,60 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	return false, waitHeld(), notice, nil
+}
+
+// failoverHoldForExistingPR checks whether an already-open, currently unarmed
+// PR on (repo, branch) was opened/disarmed by an unreviewed failover whose
+// carried findings are still undecided (or where no review ran at all), so a
+// later plain `wp ship` shows those findings and holds instead of silently
+// arming the PR (WP-2094, Audit 2511.4).
+func (s *Service) failoverHoldForExistingPR(ctx context.Context, repo, branch, taskKey string) string {
+	prID := s.openPROfBranch(ctx, &beforePR{Repo: repo, Branch: branch})
+	if prID == 0 {
+		return ""
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || pr == nil || pr.ArmedAt != nil {
+		return ""
+	}
+	var issueID int64
+	if strings.TrimSpace(taskKey) != "" {
+		var rerr error
+		if issueID, rerr = s.resolveIssueID(ctx, s.db.R, taskKey); readFault(rerr) && !missingOrDenied(rerr) {
+			s.log.WarnContext(ctx, "failover hold: resolve issue", "task", taskKey, "err", rerr)
+		}
+	}
+	if issueID == 0 {
+		if keys, kerr := s.pullTaskKeys(ctx, pr.Repo, pr.Number); kerr == nil && len(keys) > 0 {
+			taskKey = keys[0]
+			var rerr error
+			if issueID, rerr = s.resolveIssueID(ctx, s.db.R, taskKey); readFault(rerr) && !missingOrDenied(rerr) {
+				s.log.WarnContext(ctx, "failover hold: resolve linked issue", "task", taskKey, "err", rerr)
+			}
+		}
+	}
+	if issueID == 0 {
+		return ""
+	}
+	var roundID int64
+	var state string
+	var failoverOpened bool
+	err = s.db.R.QueryRowContext(ctx, `SELECT id, state, coalesce(json_extract(before_pr, '$.failover_opened'), 0)
+		FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != ''
+		AND json_extract(before_pr, '$.branch') = ? ORDER BY id DESC LIMIT 1`, issueID, branch).Scan(&roundID, &state, &failoverOpened)
+	if err != nil || !failoverOpened || state != RoundSkipped {
+		return ""
+	}
+	if ra, err := s.roundAuditOf(ctx, roundID); err == nil && ra.id != 0 {
+		todo, lines, err := s.againTodoLines(ctx, ra.id)
+		if err != nil || len(todo) == 0 {
+			return ""
+		}
+		return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --pr` to arm it as is).",
+			pr.Repo, pr.Number, cmp(taskKey, "this task"), ra.id, plural1(len(todo), "finding"), lines, markHint(todo[0], "why"))
+	}
+	return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint without an adversarial review for %s. Run `wp ship --review` to review it (or `wp ship --pr` to arm it without reviewing).",
+		pr.Repo, pr.Number, cmp(taskKey, "this task"))
 }
 
 // shipAudited is a plain wp ship (or --pr, the same) of a task whose round is

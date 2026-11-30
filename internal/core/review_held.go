@@ -138,6 +138,7 @@ type shipRun struct {
 	notes            []string
 	armed, babysat   bool
 	disarmErr        error
+	carryErr         error
 	pin              string
 }
 
@@ -428,6 +429,13 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if res.Pull == nil {
 		return true, errors.New("no pull request came back")
 	}
+	if !reviewed {
+		// Record failover_opened immediately so a retry after a carry or disarm
+		// failure does not see PROpen -> doFinish -> shipReviewed and arm the
+		// PR (WP-2094, Audit 2511.3), and a later plain wp ship can hold on
+		// undecided carried findings (Audit 2511.4).
+		s.writeLogged(ctx, "mark failover-opened pull request on round", `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_opened', json('true')) WHERE id = ? AND before_pr != ''`, r.id)
+	}
 	sh.res = res
 	return false, nil
 }
@@ -461,6 +469,14 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 					notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
 				default:
 					notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+				}
+				if cerr := s.carryAuditsErr(ctx, r.id, pr.ID, pr.Number); cerr != nil {
+					// Fail closed BEFORE moving the task to In Review (which
+					// ends the run) or ending the round, so retry keeps the
+					// open run and reviewHold active (WP-2094, Audits 2502.1, 2511.3).
+					sh.carryErr = cerr
+					sh.notes, sh.armed, sh.babysat = notes, armed, babysat
+					return
 				}
 			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())
@@ -531,8 +547,8 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 			return err
 		}
 	} else {
-		var carryErr error
-		if res.Pull != nil {
+		carryErr := sh.carryErr
+		if carryErr == nil && res.Pull != nil && (sh.bp.Draft || (res.Pull.State == "draft" && !res.Pull.WipAuto) || len(res.OtherTasks) > 0) {
 			carryErr = s.carryAuditsErr(ctx, r.id, res.Pull.ID, res.Pull.Number)
 		}
 		if sh.disarmErr != nil || carryErr != nil {
