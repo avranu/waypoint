@@ -181,23 +181,26 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const handleSave = () => {
     if (!canSave || !draft) return
     const saveScope = repo
+    const sent = draft.overrides
     save.mutate(
       {
         expected_version: draft.version,
-        overrides: draft.overrides,
+        overrides: sent,
       },
       {
         onSuccess: (res) => {
-          setDraft((prev) =>
-            prev && prev.scopeRepo !== saveScope
-              ? prev
-              : {
-                  scopeRepo: saveScope,
-                  version: res.version,
-                  overrides: activeOverrideForScope(res, saveScope),
-                  dirty: false,
-                },
-          )
+          setDraft((prev) => {
+            if (prev && prev.scopeRepo !== saveScope) return prev
+            // Edits made while the save was in flight stay, unsaved, on top of
+            // the version just written.
+            if (prev && prev.overrides !== sent) return { ...prev, version: res.version }
+            return {
+              scopeRepo: saveScope,
+              version: res.version,
+              overrides: activeOverrideForScope(res, saveScope),
+              dirty: false,
+            }
+          })
           toast(`Saved quality pipeline override (${saveScope || 'project scope'})`)
         },
         onError: toastError,

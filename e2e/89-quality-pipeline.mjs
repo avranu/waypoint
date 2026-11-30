@@ -107,6 +107,38 @@ try {
     await page.getByText("Effective: Off").waitFor();
     ok(true, `persisted sparse opt-out override across reload (${tag})`);
 
+    // An edit made while a save is in flight stays in the form, unsaved.
+    let release;
+    const held = new Promise((r) => (release = r));
+    const pipelinePut = (u) => u.pathname.endsWith(`/projects/${key}/pipeline`);
+    await page.route(pipelinePut, async (route) => {
+      if (route.request().method() === "PUT") await held;
+      await route.continue();
+    });
+    const expanded = page.getByLabel("Expanded quality checks override");
+    await expanded.click();
+    await page.getByRole("option", { name: "Opt in (On)" }).click();
+    const sent = page.waitForRequest(
+      (r) => r.method() === "PUT" && r.url().includes("/pipeline"),
+    );
+    await page.getByRole("button", { name: "Save override" }).click();
+    await sent;
+    await expanded.click();
+    await page.getByRole("option", { name: /^Inherit/ }).click();
+    release();
+    await page.getByText("Effective: On").waitFor();
+    ok(
+      (await expanded.innerText()).includes("Inherit") &&
+        (await page.getByRole("button", { name: "Save override" }).isEnabled()),
+      `kept an edit made while saving, still unsaved (${tag})`,
+    );
+    await page.unroute(pipelinePut);
+    await expanded.click();
+    await page.getByRole("option", { name: "Opt out (Off)" }).click();
+    await page.getByRole("button", { name: "Save override" }).click();
+    await page.getByRole("button", { name: "Saved" }).waitFor();
+    await page.getByText("Effective: Off").waitFor();
+
     // Efficacy & Check Runs tabs
     await page.getByRole("button", { name: "Efficacy" }).click();
     await page.getByText("Check Runs (30d)").waitFor();

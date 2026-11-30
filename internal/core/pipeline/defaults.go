@@ -8,7 +8,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
-// defaultModelName matches core's helperModel ("claude-haiku-4-5" / "haiku" alias).
+// defaultHelperModel matches core's helperModel.
 const defaultHelperModel = "haiku"
 
 // modelSlugRE rejects whitespace, shell metacharacters, and leading hyphens
