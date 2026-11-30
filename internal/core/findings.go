@@ -628,13 +628,13 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		if it.msg != "" {
 			already := false
 			if isFixReplyMsg(it.msg) {
-				// Avoid duplicate "Fixed in" / "Fixed and checked" replies, but
-				// still allow distinct closing messages (such as dismissal notes)
-				// on threads that had an earlier Waypoint comment (WP-2090).
+				// Avoid duplicate replies for the same fix (or "Fixed and checked"),
+				// while still allowing a fresh "Fixed in <new-sha>" if a finding
+				// regressed and was fixed again, or distinct closing notes (WP-2090).
 				already = threadHasWaypointReplyMatching(th, func(body string) bool {
-					return strings.Contains(body, "Fixed in ") || strings.Contains(body, "Fixed and checked")
+					return strings.Contains(body, it.msg) || strings.Contains(body, "Fixed and checked")
 				})
-				if !already {
+				if !already && !found {
 					var n int
 					if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comments WHERE finding_id = ? AND reply_id != ''`, fnd.ID).Scan(&n); err == nil && n > 0 {
 						already = true

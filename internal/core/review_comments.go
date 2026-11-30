@@ -693,7 +693,7 @@ func (s *Service) answerVerifiedBatch(ctx context.Context, pr *PullRequest, list
 	}
 	findThread := func(rc *PRReviewComment) (ReviewThread, bool) {
 		for _, t := range threads {
-			if t.ID == rc.threadID || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID == rc.extID }) {
+			if (t.ID != "" && t.ID == rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == rc.extID }) {
 				return t, true
 			}
 		}
@@ -1258,7 +1258,7 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 				continue
 			}
 			for _, t := range threads {
-				if t.ID == e.rc.threadID || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID == e.rc.extID }) {
+				if (t.ID != "" && t.ID == e.rc.threadID) || slices.ContainsFunc(t.Comments, func(c ThreadComment) bool { return c.ID != "" && c.ID == e.rc.extID }) {
 					if threadHasWaypointReplyMatching(t, func(body string) bool {
 						return strings.Contains(body, strings.TrimSuffix(e.body, "\n<!-- waypoint-reply -->"))
 					}) {
@@ -1267,11 +1267,12 @@ func (s *Service) preBatchVerdictReplies(ctx context.Context, items []struct {
 					}
 					if t.Path != "" && t.Line > 0 {
 						if t.ID != "" {
-							if slot, dup := threadSlot[t.ID]; dup {
+							key := t.ID + "\x00" + e.body
+							if slot, dup := threadSlot[key]; dup {
 								grouped[slot] = append(grouped[slot], e.rc)
 								break
 							}
-							threadSlot[t.ID] = len(batch)
+							threadSlot[key] = len(batch)
 						}
 						batch = append(batch, ThreadReply{Thread: t, Body: e.body})
 						grouped = append(grouped, []*PRReviewComment{e.rc})

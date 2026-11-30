@@ -610,27 +610,34 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 			}
 			rows, rerr := t.QueryContext(ctx, `SELECT automation_id, diff_hash, summary, content_sha, content_at FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`,
 				pr.ID, pr.HeadSHA)
-			if rerr == nil {
-				type rh struct {
-					aid       int64
-					hash, sum string
-					csha      string
-					cat       int64
+			if rerr != nil {
+				return rerr
+			}
+			type rh struct {
+				aid       int64
+				hash, sum string
+				csha      string
+				cat       int64
+			}
+			var copied []rh
+			for rows.Next() {
+				var it rh
+				if err := rows.Scan(&it.aid, &it.hash, &it.sum, &it.csha, &it.cat); err != nil {
+					rows.Close()
+					return err
 				}
-				var copied []rh
-				for rows.Next() {
-					var it rh
-					if rows.Scan(&it.aid, &it.hash, &it.sum, &it.csha, &it.cat) == nil {
-						copied = append(copied, it)
-					}
-				}
+				copied = append(copied, it)
+			}
+			if err := rows.Err(); err != nil {
 				rows.Close()
-				for _, it := range copied {
-					useHash := cmp(retroHash, it.hash)
-					if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
-						VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, useHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
-						return err
-					}
+				return err
+			}
+			rows.Close()
+			for _, it := range copied {
+				useHash := cmp(retroHash, it.hash)
+				if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+					VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, useHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
+					return err
 				}
 			}
 		}

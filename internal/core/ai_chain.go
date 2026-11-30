@@ -381,9 +381,9 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 		budget := perCall * time.Duration(min(len(asked), maxCallsPerRequest))
 		if useTools {
 			// A multi-turn tool loop makes several chat requests plus forge reads;
-			// double the single-request budget (capped at 12m) so legitimate lookups
-			// do not time out prematurely (WP-2086).
-			budget = min(budget*2, 12*time.Minute)
+			// extend the single-request budget up to 12m (never shortening a larger
+			// configured budget) so legitimate lookups do not time out (WP-2086).
+			budget = max(budget, min(budget*2, 12*time.Minute))
 		}
 		cctx, cancel := context.WithTimeout(ctx, budget)
 		cctx, usage := withUsageSink(cctx)

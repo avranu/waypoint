@@ -128,14 +128,13 @@ func (s *Service) noteAuditHeadDiff(ctx context.Context, pr *PullRequest) {
 	s.noteReviewedHead(context.WithoutCancel(ctx), pr.ID, auditCarryRuleID, pr.HeadSHA, udiff.ChangeHash(diff), "", pr.contentHeadSHA(), since)
 }
 
-// reviewedWhole: every chunk the diff was split into got a model answer,
-// finished without hitting its output cap, and had its findings saved.
-// Deterministic size caps (chunkDiff dropping files past reviewMaxChunks or
-// trimming a >60KB file) still carry (WP-2088): re-reviewing the exact same
-// oversized diff on a merge-only or renumber push would drop the same files
-// again. Transient failures (failedChunks > 0 where every model failed on a
-// chunk, a truncated answer, or unsaved findings) are not carried so the next
-// head can retry.
+// reviewedWhole: every chunk the diff was split into got a model answer
+// (failedChunks == 0), finished without hitting its output cap
+// (salvagedAnswers == 0), and had its findings saved (!unsaved). Deterministic
+// input size caps (chunkDiff dropping files past reviewMaxChunks or trimming a
+// >60KB file via o.cut) still carry (WP-2088): re-reviewing the exact same
+// oversized diff on a merge-only or renumber push would trim the same files
+// again.
 func reviewedWhole(o reviewOutcome) bool {
 	return o.failedChunks == 0 && o.salvagedAnswers == 0 && !o.unsaved
 }

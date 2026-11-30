@@ -80,7 +80,7 @@ func TestForgejoReplyToThreadsBatchesIntoOneReview(t *testing.T) {
 		{Thread: ReviewThread{ID: "2", Path: "b.go", Line: 20, Comments: []ThreadComment{{ID: "2", SHA: "abc1234"}}}, Body: "Fixed in `abc`.\n<!-- waypoint-reply -->"},
 		{Thread: ReviewThread{ID: "3", Path: "c.go", Line: 30, Comments: []ThreadComment{{ID: "3", SHA: "abc1234"}}}, Body: "Fixed in `abc`.\n<!-- waypoint-reply -->"},
 	}
-	ids, err := cl.ReplyToThreads(context.Background(), f, "jess/waypoint", pr, replies)
+	ids, err := cl.ReplyToThreads(context.Background(), f, "robin/app", pr, replies)
 	if err != nil {
 		t.Fatalf("ReplyToThreads: %v", err)
 	}
@@ -155,7 +155,7 @@ func TestCloseFindingThreadsSkipsDuplicateAndMarksReplied(t *testing.T) {
 	}
 
 	// A distinct dismissal note IS still posted even when an earlier waypoint-reply exists.
-	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Dismissed in Waypoint by jess: false positive.", resolve: false}})
+	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Dismissed in Waypoint by robin: false positive.", resolve: false}})
 	if len(mf.postedBodies) != 2 || !strings.Contains(mf.postedBodies[1], "Dismissed in Waypoint") {
 		t.Errorf("expected dismissal note to still be posted, got %v", mf.postedBodies)
 	}
