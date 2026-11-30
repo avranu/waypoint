@@ -156,6 +156,9 @@ type RunnerCapacity struct {
 	Agents        int    `json:"agents,omitempty"`
 	AgentSlots    int    `json:"agent_slots,omitempty"`
 	AgentsStopped string `json:"agents_stopped,omitempty"`
+	// DrainingFor is the release this runner is waiting to restart onto (""
+	// when taking new jobs).
+	DrainingFor string `json:"draining_for,omitempty"`
 	// At is when the server got it.
 	At time.Time `json:"at"`
 }
@@ -177,6 +180,7 @@ func (c *RunnerCapacity) clean() bool {
 	c.Agents = min(max(c.Agents, 0), MaxRunnerJobs)
 	c.AgentSlots = min(max(c.AgentSlots, 0), c.Agents)
 	c.AgentsStopped = cleanReport(c.AgentsStopped)
+	c.DrainingFor = cleanReport(c.DrainingFor)
 	c.CPUs = min(max(c.CPUs, 0), 4096)
 	c.Load = min(max(c.Load, 0), 1000)
 	c.MemFree = min(max(c.MemFree, 0), 1)
@@ -199,6 +203,14 @@ func (s *Service) noteCapacity(id int64, c *RunnerCapacity) {
 		s.runners.capacity = map[int64]RunnerCapacity{}
 	}
 	s.runners.capacity[id] = *c
+}
+
+// clearCapacity forgets a runner's last report when it polls without one
+// (for example, a governorless runner that finished draining and restarted).
+func (s *Service) clearCapacity(id int64) {
+	s.runners.mu.Lock()
+	delete(s.runners.capacity, id)
+	s.runners.mu.Unlock()
 }
 
 // capacityOf is a runner's last report, while it is fresh.

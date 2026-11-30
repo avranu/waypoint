@@ -195,6 +195,9 @@ func (s *Service) runnerBusyWith(ctx context.Context, r *Runner, j *RunnerJobInf
 		return "", err
 	}
 	c := s.capacityOf(r.ID)
+	if c != nil && c.DrainingFor != "" {
+		return fmt.Sprintf("%s is draining to restart on wp %s and takes no new jobs until its running work finishes.", r.Name, c.DrainingFor), nil
+	}
 	places := sideLaneSlots(lane)
 	switch lane {
 	case LaneAgent:
