@@ -21,10 +21,13 @@ import (
 
 const (
 	// maxPreTaskPhaseBudget bounds total pre-task + worktree-prep work inside
-	// a single autopilot start/restart job so it always finishes well before
-	// the server's 12-minute autopilotJobStuck cutoff (audit 2481.2).
-	maxPreTaskPhaseBudget    = 7 * time.Minute
-	restartPreExitMaxElapsed = 8 * time.Minute
+	// a single autopilot start/restart job, and restartPreExitMaxElapsed caps
+	// pre-/exit elapsed time so even worst-case post-/exit waits (~5m45s:
+	// gone 30s + dead/shell 20s + findPaneSession 60s + worktree 10s +
+	// waitReady 90s + wp next 2m + waitBusy 15s) finish well before the
+	// server's 12-minute autopilotJobStuck cutoff (audit 2481.2, 2503.1).
+	maxPreTaskPhaseBudget    = 4 * time.Minute
+	restartPreExitMaxElapsed = 4*time.Minute + 30*time.Second
 	prepRefreshWaitMax       = 30 * time.Second
 	prepRefreshPoll          = time.Second
 )

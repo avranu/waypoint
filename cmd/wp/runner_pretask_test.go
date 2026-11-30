@@ -684,10 +684,12 @@ func TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed(t *testing.T) {
 // TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes proves
 // 2481.2, 2481.4, 2481.5, 2481.9, and 2481.12.
 func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *testing.T) {
-	// 2481.2: shared pre-task budget stays well below the server's 12m autopilotJobStuck.
-	if maxPreTaskPhaseBudget >= 10*time.Minute || restartPreExitMaxElapsed >= 10*time.Minute {
-		t.Fatalf("2481.2 regression: pre-task budgets (%v / %v) do not leave headroom below 12m autopilotJobStuck",
-			maxPreTaskPhaseBudget, restartPreExitMaxElapsed)
+	// 2481.2 & 2503.1: shared pre-task budget + pre-/exit guard leave >= 6m
+	// below the server's 12m autopilotJobStuck for worst-case post-/exit waits (~5m45s).
+	const worstPostExitWait = 5*time.Minute + 45*time.Second
+	if maxPreTaskPhaseBudget+worstPostExitWait >= 12*time.Minute || restartPreExitMaxElapsed+worstPostExitWait >= 12*time.Minute {
+		t.Fatalf("2503.1 regression: pre-task budgets (%v / %v) + worst post-exit waits (%v) can reach 12m autopilotJobStuck",
+			maxPreTaskPhaseBudget, restartPreExitMaxElapsed, worstPostExitWait)
 	}
 
 	// 2481.4: worktreeNameForPID reuses a worktree locked by the restarting session's own PID.
@@ -810,5 +812,45 @@ func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *t
 	}
 	if !foundHandled {
 		t.Fatalf("2481.12 regression: autopilotEnv missing WP_PRETASK_HANDLED=1: %v", env)
+	}
+
+	// 2503.3: wp next printCheckout refuses to silently create an unstacked
+	// worktree when stack_base_detect is blocking and the remote ref is missing.
+	repoNext := newTidyFixture(t).repo
+	bindFakeOriginSlug(t, repoNext, "acme/app")
+	srvNext := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.Contains(r.URL.Path, "/pipeline/pre-task/") {
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{
+				ProjectKey: "APP", IssueKey: "APP-9", Repo: "acme/app",
+				RecommendedBase: "feat/missing-remote-ref",
+				StackReason:     "open blocked_by PR #55",
+				Blocks: []core.PipelinePreTaskBlock{
+					{ID: "stack_base_detect", Kind: "stack_base_detect", Phase: "pre_launch", Enabled: true, Blocking: true},
+				},
+			})
+			return
+		}
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	t.Cleanup(srvNext.Close)
+	t.Setenv("WAYPOINT_SERVER", srvNext.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WP_PRETASK_HANDLED", "")
+	oldWD, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chdir(repoNext); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chdir(oldWD) })
+	var nextOut bytes.Buffer
+	cn := &cli{dir: t.TempDir(), out: &nextOut, err: &nextOut}
+	cn.printCheckout("APP-9", func() error { return nil })
+	if !strings.Contains(nextOut.String(), "blocking stack_base_detect requires origin/feat/missing-remote-ref") {
+		t.Fatalf("2503.3 regression: printCheckout did not warn on missing blocking stack base:\n%s", nextOut.String())
+	}
+	if dirExists(filepath.Join(repoNext, ".waypoint", "worktrees", "app-9")) || dirExists(filepath.Join(repoNext, ".claude", "worktrees", "app-9")) {
+		t.Fatalf("2503.3 regression: printCheckout created an unstacked worktree despite missing blocking stack base")
 	}
 }

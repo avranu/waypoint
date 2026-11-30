@@ -489,6 +489,16 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	if strings.Contains(strings.Join(heldPlan.BaselineNotes, "\n"), "internal/hot.go") {
 		t.Fatalf("2481.7 regression: held_out prep leaked file pick to agent in BaselineNotes: %v", heldPlan.BaselineNotes)
 	}
+	// Audit 2503.2: a runner fetching the pre-task plan with a plain user token
+	// (actor.IsAgent() == false) must ALSO not receive held-out / 'none'-arm
+	// file hints in BaselineNotes.
+	runnerHeldPlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "acme/app")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(strings.Join(runnerHeldPlan.BaselineNotes, "\n"), "internal/hot.go") {
+		t.Fatalf("2503.2 regression: held_out prep leaked file pick to runner user token in BaselineNotes: %v", runnerHeldPlan.BaselineNotes)
+	}
 
 	// Audit 2481.6: GetPrep on a pending refresh with preserved prior notes still
 	// applies prepPolicyApply (hiding 'none' arm & recording shown_at/exposed_at).

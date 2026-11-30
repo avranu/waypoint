@@ -114,7 +114,11 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	}
 	plan := c.bestEffortPreTaskPlan(dir, key)
 	stackBase := verifiedStackBase(dir, plan)
-	at := c.ownWorktree(dir, key, stackBase)
+	blockingStackMissing := plan != nil && plan.RecommendedBase != "" && stackBase == "" && hasBlockingStackBase(plan)
+	at := dir
+	if !blockingStackMissing {
+		at = c.ownWorktree(dir, key, stackBase)
+	}
 	if text := checkoutReport(at, key, fetchErr); text != "" {
 		c.println()
 		c.print(text)
@@ -124,12 +128,19 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	// not duplicated (audit 2481.12).
 	if plan != nil && os.Getenv("WP_PRETASK_HANDLED") == "" {
 		notes := append([]string{}, plan.BaselineNotes...)
-		// Only emit the stacking note when the active checkout actually sits on
-		// stackBase (audit 2455.7).
-		if stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase) {
+		switch {
+		case blockingStackMissing:
+			// Never silently create an unstacked worktree when stack_base_detect
+			// is blocking and the recommended ref is missing locally (audit 2503.3).
+			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; skipped creating an unstacked worktree (run `git fetch origin` first).", plan.RecommendedBase, plan.StackReason))
+		case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
+			// Only emit the stacking note when the active checkout actually sits on
+			// stackBase (audit 2455.7).
 			if note := stackNoteForWorktree(plan, true); note != "" {
 				notes = append(notes, note)
 			}
+		case stackBase != "" && hasBlockingStackBase(plan):
+			notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it.", plan.RecommendedBase, plan.StackReason, at))
 		}
 		if len(notes) > 0 {
 			c.println("Pre-task notes:")

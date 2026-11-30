@@ -280,18 +280,17 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 			fmt.Sprintf("Task prep is stale/missing (%s) and automatic prep_refresh is disabled.", plan.PrepReason))
 	}
 
-	// Suppress prepped-file hints for agents on held-out or 'none'-arm tasks so
-	// comparison arms never receive prep file picks (audit 2481.7).
-	hidePrepNotes := false
-	if actor != nil && actor.IsAgent() {
-		if prepHeldOut {
+	// Suppress prepped-file hints in BaselineNotes whenever the task's prep is
+	// held out or assigned to the 'none' arm — regardless of whether the caller
+	// is an agent directly or an autopilot runner fetching on the agent's behalf
+	// with a plain user token — so comparison arms never receive prep file picks
+	// (audit 2481.7, 2503.2).
+	hidePrepNotes := prepHeldOut
+	if !hidePrepNotes {
+		var arm string
+		if aerr := s.db.R.QueryRowContext(ctx,
+			`SELECT arm FROM prep_assignments WHERE issue_id = ?`, iss.ID).Scan(&arm); aerr == nil && arm == prepArmNone {
 			hidePrepNotes = true
-		} else {
-			var arm string
-			if aerr := s.db.R.QueryRowContext(ctx,
-				`SELECT arm FROM prep_assignments WHERE issue_id = ?`, iss.ID).Scan(&arm); aerr == nil && arm == prepArmNone {
-				hidePrepNotes = true
-			}
 		}
 	}
 
