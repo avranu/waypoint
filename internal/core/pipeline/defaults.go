@@ -118,8 +118,11 @@ func CleanOverride(ov ConfigOverride) ConfigOverride {
 	return out
 }
 
-// Merge computes the effective Config and exact per-field LayerProvenance from
+// Merge computes the effective Config and its LayerProvenance from
 // SystemDefaults -> UserDefaults -> ProjectOverride -> RepoOverride.
+// Provenance is per check, not per field: a check's source is the most
+// specific layer that set any of its fields (enabled or model), which is what
+// the settings page's per-check Source column shows.
 //
 // Because every override field is a pointer, nil inherits cleanly while an
 // explicit false (e.g. opting a single repo out of expanded checks) wins.

@@ -1042,7 +1042,11 @@ func (s *Service) mirrorReusedHelperCheckRun(ctx context.Context, t *tx, auditID
 	var origModel string
 	var origCost float64
 	var origMS int64
-	_ = t.QueryRowContext(ctx, `SELECT coalesce(model, ''), cost_usd, ms FROM audit_helper_runs WHERE id = ?`, r.Row).Scan(&origModel, &origCost, &origMS)
+	// The caller has just updated this row in the same transaction, so a
+	// failed read is a real error, not a missing row to paper over with zeros.
+	if err := t.QueryRowContext(ctx, `SELECT coalesce(model, ''), cost_usd, ms FROM audit_helper_runs WHERE id = ?`, r.Row).Scan(&origModel, &origCost, &origMS); err != nil {
+		return fmt.Errorf("read reused helper run %d for its check-run backfill: %w", r.Row, err)
+	}
 	if origModel == "" {
 		origModel = r.Model
 	}

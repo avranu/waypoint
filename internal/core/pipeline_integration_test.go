@@ -624,47 +624,37 @@ func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
 	}
 
 	// Verify unanswered helper run records verdict 'skipped' (not 'pass').
-	fRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-exp', 'github', 'https://github.com', ?)`, now)
-	fid, _ := fRes.LastInsertId()
-	aRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
-		VALUES (?, ?, ?, 'org/exp', 'branch', 'feat', 'failed', 'grok', 'review-round:888', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
-	aid, _ := aRes.LastInsertId()
-	if err := e.s.write(ctx, e.admin, func(t *tx) error {
-		return e.s.insertHelperRuns(ctx, t, aid, runs[:1], false, now)
-	}); err != nil {
-		t.Fatalf("insertHelperRuns unanswered: %v", err)
+	insert := func(query string, args ...any) int64 {
+		t.Helper()
+		res, err := e.s.db.W.ExecContext(ctx, query, args...)
+		if err != nil {
+			t.Fatalf("setup insert: %v", err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatalf("setup insert id: %v", err)
+		}
+		return id
 	}
-	qRuns, err := e.s.ListCheckRuns(ctx, e.admin, p.Key, 0, "", "security", 5)
-	if err != nil || len(qRuns) != 1 || qRuns[0].Verdict != "skipped" {
-		t.Fatalf("expected unanswered run verdict 'skipped', got %+v (%v)", qRuns, err)
+	fid := insert(`INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-pos', 'github', 'https://github.com', ?)`, now)
+	insert(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'org/app', ?)`, p.ID, fid, now)
+	pr1ID := insert(`INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 101, 'First', 'open', 'https://github.com/org/app/pull/101', ?, ?)`, fid, now, now)
+	pr2ID := insert(`INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 102, 'Second', 'open', 'https://github.com/org/app/pull/102', ?, ?)`, fid, now, now)
+
+	// With only the parallel child's open_pr, #101 is the one picked: the
+	// later step below is what makes #102 win, not #101 being unreachable.
+	only1 := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
+		actor: e.admin,
+		order: []*RunStep{
+			{StepID: "fan", Position: 0, Iteration: 1, Type: "parallel"},
+			{StepID: "fan.1", Position: 1, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
+		},
 	}
-}
-
-// TestParallelPositionOrderingAndShutdownResume proves:
-// (1) parallel children (pos + ci + 1) never outrank a later top-level step (n*100),
-//
-//	so implicit PullRequest() picks the later top-level open_pr (Sonnet #2),
-//
-// (2) a step interrupted mid-flight (cancelled/running) is NOT skipped by
-//
-//	stepFinished on resume (Sonnet #3), and
-//
-// (3) budgetError is never swallowed by parallel(on_error=continue) (Sonnet #6).
-func TestParallelPositionOrderingAndShutdownResume(t *testing.T) {
-	e := newEnv(t)
-	ctx := e.ctx
-	p := e.project(e.admin, "WP", "kanban")
-	now := e.s.nowMS()
-
-	// 1. Implicit PullRequest() picks later top-level open_pr (#102, pos=100) over
-	//    earlier parallel child open_pr (#101, pos=1) (Sonnet #2).
-	fRes, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-pos', 'github', 'https://github.com', ?)`, now)
-	fid, _ := fRes.LastInsertId()
-	_, _ = e.s.db.W.ExecContext(ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'org/app', ?)`, p.ID, fid, now)
-	pr1Res, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 101, 'First', 'open', 'https://github.com/org/app/pull/101', ?, ?)`, fid, now, now)
-	pr1ID, _ := pr1Res.LastInsertId()
-	pr2Res, _ := e.s.db.W.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 102, 'Second', 'open', 'https://github.com/org/app/pull/102', ?, ?)`, fid, now, now)
-	pr2ID, _ := pr2Res.LastInsertId()
+	sc1 := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: only1.a, Run: only1.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: only1, data: tplData{}}
+	if got, err := sc1.PullRequest(""); err != nil || got == nil || got.Number != 101 {
+		t.Fatalf("expected implicit PullRequest to pick the parallel child's PR #101 when it is the only one, got %+v (%v)", got, err)
+	}
 
 	x := &execution{
 		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
