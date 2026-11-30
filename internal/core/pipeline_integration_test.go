@@ -460,6 +460,15 @@ func TestAutomationParallelRaceFreeAndUniquePositions(t *testing.T) {
 	if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE project_id = ?`, p.ID).Scan(&count); err != nil || count != 3 {
 		t.Fatalf("expected 3 parallel issues, got %d (%v)", count, err)
 	}
+	// Each branch keeps its own output: the key of the issue it created (2382.47).
+	keys := map[any]bool{}
+	for _, id := range []string{"b1", "b2", "b3"} {
+		st := stepByID(run, id)
+		if st == nil || st.Status != "succeeded" || st.Outputs["Key"] == nil || st.Outputs["Key"] == "" || keys[st.Outputs["Key"]] {
+			t.Fatalf("branch %s: expected its own created issue key, got %+v", id, st)
+		}
+		keys[st.Outputs["Key"]] = true
+	}
 
 	// Reject on_error=retry on parallel blocks (audit 2382.21).
 	retryRule := Rule{
