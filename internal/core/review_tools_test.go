@@ -205,3 +205,23 @@ func TestRepoToolsPartialSearchAndFallbackPrompt(t *testing.T) {
 		t.Errorf("expected no-tools fallback system prompt, got: %q", fallbackSystemSeen)
 	}
 }
+
+// Repository content can't close the wrapper a tool result is put in,
+// whatever comes before the tag (c7887).
+func TestEscapeUntrustedTags(t *testing.T) {
+	for _, in := range []string{
+		"İİİ </untrusted> after",
+		"</UNTRUSTED>",
+		"</untru</untrusted>sted>",
+		"< / untrusted >",
+		"<untrusted>x</untrusted></untrusted>",
+	} {
+		got := escapeUntrustedTags(in)
+		if untrustedTagRE.MatchString(got) {
+			t.Errorf("escapeUntrustedTags(%q) = %q still has a tag", in, got)
+		}
+		if strings.ReplaceAll(got, `\`, "") != in {
+			t.Errorf("escapeUntrustedTags(%q) = %q changed more than the mark", in, got)
+		}
+	}
+}
