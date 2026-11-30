@@ -683,17 +683,45 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 		t.Fatalf("2541.2 regression: GitLab fork MR (head_repo='') recommended as stack base: %+v", glPlan)
 	}
 
-	// Audit 2541.5: SSH host subdomain (ssh.git.example.com) and bare SSH alias
-	// ("work-alias") still match attached forge git.example.com.
-	for _, host := range []string{"ssh.git.example.com", "work-alias"} {
+	// Audit 2541.5 & 2549.1: SSH subdomain (ssh.git.example.com), sibling SSH
+	// domain (git-ssh.corp.example / gitea.corp), and bare alias ("work-alias")
+	// all match when acme/app is unambiguously attached to a single forge.
+	for _, host := range []string{"ssh.git.example.com", "git-ssh.corp.example", "gitea.corp", "work-alias"} {
 		hPlan, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", host)
 		if err != nil {
 			t.Fatal(err)
 		}
 		for _, blk := range hPlan.Blocks {
 			if blk.ID == "host_cmd" && !blk.Authorized {
-				t.Fatalf("2541.5 regression: SSH host %q should match attached forge, got %+v", host, blk)
+				t.Fatalf("2541.5/2549.1 regression: SSH host %q should match unambiguously attached single-forge repo, got %+v", host, blk)
 			}
+		}
+	}
+
+	// Audit 2549.2: once a second forge (9002) ALSO carries acme/app in
+	// project_repos, a bare alias ("work-alias") or ambiguous sibling host
+	// fails closed (repo_not_attached) while the exact forge host still passes.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, 9002, 'acme/app', ?)`,
+		pB.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	ambigBarePlan, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", "work-alias")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blk := range ambigBarePlan.Blocks {
+		if blk.ID == "host_cmd" && (blk.Authorized || blk.TrustStatus != pipeline.TrustRepoNotAttached) {
+			t.Fatalf("2549.2 regression: bare alias authorized across 2 forges carrying acme/app: %+v", blk)
+		}
+	}
+	exactStillOK, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", "git.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blk := range exactStillOK.Blocks {
+		if blk.ID == "host_cmd" && !blk.Authorized {
+			t.Fatalf("expected exact forge host git.example.com to remain authorized with 2 forges: %+v", blk)
 		}
 	}
 

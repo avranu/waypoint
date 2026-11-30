@@ -127,44 +127,75 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 	}
 
 	// Check whether caller-supplied repo (and optional remoteHost) is attached
-	// to this project so unattached/other-project or different-forge repos
-	// cannot receive authorized custom commands or probe PR/hotspot history
-	// (audit 2481.1, 2516.5, 2530.2), while still allowing SSH host subdomains
-	// (e.g. ssh.github.com / ssh.git.example.com) and bare ~/.ssh/config
-	// aliases (audit 2541.5).
+	// to this project (audit 2481.1, 2516.5, 2530.2, 2541.5, 2549.1, 2549.2):
+	//  1. (p.ID, normRepo) must exist in project_repos.
+	//  2. When normHost is provided:
+	//     - If normHost matches an attached forge's base_url host (or *.host): attached.
+	//     - If normHost matches a DIFFERENT forge's base_url host (or *.host): refused.
+	//     - Otherwise (sibling SSH domain, IP base_url, or bare SSH alias): attached
+	//       ONLY when normRepo is unambiguously attached to a single forge across
+	//       Waypoint; when 2+ distinct forges carry normRepo, fail closed unless
+	//       normHost explicitly matches this project's attached forge.
 	normHost := strings.ToLower(strings.TrimSpace(remoteHost))
 	repoAttached := false
 	if normRepo != "" {
+		attachedForgeIDs := map[int64]bool{}
+		hostMatchesAttached := false
 		rows, rerr := s.db.R.QueryContext(ctx,
-			`SELECT coalesce(f.base_url, '') FROM project_repos prp
+			`SELECT prp.forge_id, coalesce(f.base_url, '') FROM project_repos prp
 			LEFT JOIN forges f ON f.id = prp.forge_id
 			WHERE prp.project_id = ? AND prp.repo = ? COLLATE NOCASE`,
 			p.ID, normRepo)
 		if rerr == nil {
 			for rows.Next() {
+				var fid int64
 				var baseURL string
-				if rows.Scan(&baseURL) != nil {
+				if rows.Scan(&fid, &baseURL) != nil {
 					continue
 				}
+				attachedForgeIDs[fid] = true
 				if normHost == "" {
-					repoAttached = true
-					break
+					hostMatchesAttached = true
+					continue
 				}
-				if u, uerr := url.Parse(strings.TrimSpace(baseURL)); uerr == nil {
-					fhost := strings.ToLower(u.Hostname())
-					if fhost != "" && (fhost == normHost || strings.HasSuffix(normHost, "."+fhost)) {
-						repoAttached = true
-						break
-					}
-					// Bare ~/.ssh/config alias (no dot, e.g. "work-gh"): allow if
-					// it does not name another forge in Waypoint (audit 2541.5).
-					if !strings.Contains(normHost, ".") {
-						repoAttached = true
-						break
-					}
+				if forgeHostMatches(baseURL, normHost) {
+					hostMatchesAttached = true
 				}
 			}
 			_ = rows.Close()
+		}
+		switch {
+		case len(attachedForgeIDs) == 0:
+			repoAttached = false
+		case hostMatchesAttached:
+			repoAttached = true
+		default:
+			// Check whether normHost matches a different configured forge, or
+			// whether normRepo is attached on multiple distinct forges.
+			matchesOtherForge := false
+			frows, ferr := s.db.R.QueryContext(ctx, `SELECT id, coalesce(base_url, '') FROM forges`)
+			if ferr == nil {
+				for frows.Next() {
+					var fid int64
+					var baseURL string
+					if frows.Scan(&fid, &baseURL) != nil {
+						continue
+					}
+					if !attachedForgeIDs[fid] && forgeHostMatches(baseURL, normHost) {
+						matchesOtherForge = true
+						break
+					}
+				}
+				_ = frows.Close()
+			}
+			if !matchesOtherForge {
+				var distinctForges int
+				if qerr := s.db.R.QueryRowContext(ctx,
+					`SELECT count(DISTINCT forge_id) FROM project_repos WHERE repo = ? COLLATE NOCASE`,
+					normRepo).Scan(&distinctForges); qerr == nil && distinctForges == 1 {
+					repoAttached = true
+				}
+			}
 		}
 	}
 
@@ -377,6 +408,18 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 	}
 
 	return plan, nil
+}
+
+func forgeHostMatches(baseURL, normHost string) bool {
+	if normHost == "" {
+		return true
+	}
+	u, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	fhost := strings.ToLower(u.Hostname())
+	return fhost != "" && (fhost == normHost || strings.HasSuffix(normHost, "."+fhost))
 }
 
 func pluralES(n int) string {
