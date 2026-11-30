@@ -9,6 +9,7 @@ import {
   issueTarget,
   refreshAttachments,
   uploadAttachment,
+  markdownLabel,
   uploadPlaceholder,
 } from '@/lib/attachments'
 import type { UserRef } from '@/lib/types'
@@ -28,9 +29,6 @@ type Props = Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | '
   deferUploads?: (file: File) => string
   autoGrow?: boolean
 }
-
-/** A markdown link label: brackets and backslashes escaped, one line. */
-const labelText = (name: string) => name.replace(/[\\[\]]/g, '\\$&').replace(/\s+/g, ' ')
 
 export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function MarkdownInput(
   { value, onValueChange, issueKey, attachTo, deferUploads, onKeyDown, className, ...rest },
@@ -95,7 +93,7 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
       if (!deferUploads) return
       const tokens = files.map((f) => {
         const url = deferUploads(f)
-        const name = labelText(f.name || 'pasted file')
+        const name = markdownLabel(f.name || 'pasted file')
         const media = f.type.startsWith('image/') || f.type.startsWith('video/')
         return `${media ? '!' : ''}[${name}](${url})`
       })

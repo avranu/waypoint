@@ -42,16 +42,22 @@ export const PREVIEW_BYTES = 256 * 1024
 
 export const downloadURL = (a: Attachment) => `${a.url}?download=1`
 
+/** A file name as a markdown link label: brackets and backslashes escaped, one line. */
+export const markdownLabel = (name: string) => name.replace(/[\\[\]]/g, '\\$&').replace(/\s+/g, ' ')
+
 const uploading = new Set<string>()
 
 /**
  * The text that holds a file's place while it uploads. No two uploads under way
  * share one, so files of one name don't take each other's place; call done once
- * the place has been filled.
+ * the place has been filled. It is markdown, the name escaped so a ] in it
+ * can't end the label; `asText` gives it as the text a formatted editor shows
+ * (which escapes it when it writes it out).
  */
-export function uploadPlaceholder(name: string) {
-  let text = `[Uploading ${name}…]()`
-  for (let n = 2; uploading.has(text); n++) text = `[Uploading ${name} (${n})…]()`
+export function uploadPlaceholder(name: string, { asText = false } = {}) {
+  const shown = asText ? name.replace(/\s+/g, ' ') : markdownLabel(name)
+  let text = `[Uploading ${shown}…]()`
+  for (let n = 2; uploading.has(text); n++) text = `[Uploading ${shown} (${n})…]()`
   uploading.add(text)
   return { text, done: () => void uploading.delete(text) }
 }

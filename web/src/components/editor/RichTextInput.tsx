@@ -281,7 +281,7 @@ export function RichTextInput({
       ed.chain().focus().insertContent(content).run()
       return
     }
-    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image'))
+    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image', { asText: true }))
     const placeholders = held.map((h) => h.text)
     ed.chain()
       .focus()
