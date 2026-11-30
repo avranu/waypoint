@@ -772,3 +772,35 @@ func TestRepoMoveRecordsReplacedPipelineOverride(t *testing.T) {
 		t.Fatalf("audit entry doesn't say what the replaced override held: %q", detail)
 	}
 }
+
+// A step the hourly long-step limit stops never ran, so it gives back the
+// action budget it took (c7983): parallel branches share that budget.
+func TestLongStepLimitRefundsActionBudget(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "Limits", "")
+	a := e.addAuto(p, "Many", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "test_flaky", Extra: map[string]any{"key": "refund"}}}})
+	for range longStepsPerHour {
+		e.manual(a, nil)
+		e.s.DrainAutomationRuns(e.ctx)
+	}
+	n := 5
+	x := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "refund-test", ProjectID: p.ID},
+		rule: &Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{
+			{Type: "test_flaky", ID: "long", OnError: "continue", Extra: map[string]any{"key": "refund"}},
+		}},
+		ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	if err := x.walk(e.ctx); err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	row := x.rows[rowKey("long", 1)]
+	if row == nil || row.Status != "failed" || !strings.Contains(row.Error, "limit reached") {
+		t.Fatalf("the long step should have hit the hourly limit: %+v", row)
+	}
+	if n != 5 {
+		t.Fatalf("budget = %d after a step that never ran, want 5", n)
+	}
+}
