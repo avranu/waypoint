@@ -161,11 +161,14 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	freeStaleLocks(ctx, rl.root, in.Key, say)
 	base := autopilotResult{Via: "start", Kept: p.sweepWorktrees(ctx, run, in, rl, worktree)}
 	projKey, _, _ := strings.Cut(in.Key, "-")
-	// Share one pre-task + worktree-prep budget across both phases so total
-	// runtime stays well under the server's 12m autopilotJobStuck cutoff (2481.2).
-	preTaskCtx, preTaskCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
-	defer preTaskCancel()
-	preLaunch := p.runPreTaskPreLaunch(preTaskCtx, rl.root, projKey, in.Key, say)
+	// Track pre-task budget separately from worktree-setup time so a slow
+	// .waypoint/worktree-setup never starves a blocking 600s post_worktree
+	// custom command (audit 2530.1).
+	preLaunchStart := time.Now()
+	preLaunchCtx, preLaunchCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+	preLaunch := p.runPreTaskPreLaunch(preLaunchCtx, rl.root, projKey, in.Key, say)
+	preLaunchCancel()
+	preTaskSpent := time.Since(preLaunchStart)
 	if w := preLaunch.warningText(); w != "" {
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
 	}
@@ -181,7 +184,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
 	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
 	setupRan := false
-	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(preTaskCtx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, say); prepErr != nil {
 		// Fail closed if any blocking post_worktree or blocking stack_base step
 		// depends on the prepared worktree (audit 2455.5).
 		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
@@ -213,7 +216,10 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 				setupRan = true
 			}
 		}
-		postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+		postBudget := max(maxPreTaskPhaseBudget-preTaskSpent, 0)
+		postCtx, postCancel := context.WithTimeout(ctx, postBudget)
+		postOut := p.runPreTaskPostWorktree(postCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+		postCancel()
 		if w := postOut.warningText(); w != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + w)
 		}

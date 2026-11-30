@@ -596,4 +596,53 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	if exposedAt != nil {
 		t.Fatalf("2516.11 regression: pending agent-arm prep recorded exposed_at=%d without agent notes", *exposedAt)
 	}
+
+	// Audit 2530.2: same-named repo on a DIFFERENT forge host must NOT authorize
+	// custom pre-task commands (only git.example.com is attached to pA).
+	if _, err := e.s.SavePipeline(e.ctx, e.admin, pA.Key, "acme/app", SavePipelineOverrideInput{
+		Overrides: PipelineConfigOverride{
+			CustomPreTask: []PipelineCustomPreTaskCommand{
+				{ID: "host_cmd", Command: "echo host-ok", Enabled: true},
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	sameHostPlan, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", "git.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherHostPlan, err := e.s.GetPreTaskPlanWithHost(e.ctx, e.admin, pA.Key, childIss.Key, "acme/app", "mirror.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, blk := range sameHostPlan.Blocks {
+		if blk.ID == "host_cmd" && !blk.Authorized {
+			t.Fatalf("expected matching forge host to authorize custom command, got %+v", blk)
+		}
+	}
+	for _, blk := range otherHostPlan.Blocks {
+		if blk.ID == "host_cmd" && (blk.Authorized || blk.TrustStatus != pipeline.TrustRepoNotAttached) {
+			t.Fatalf("2530.2 regression: different forge host authorized custom command: %+v", blk)
+		}
+	}
+
+	// Audit 2530.3: ListCheckRuns with phase="checks" excludes pre_task rows
+	// while phase="pre_task" returns them.
+	checksOnly, err := e.s.ListCheckRuns(e.ctx, e.admin, pA.Key, 0, "checks", "", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range checksOnly {
+		if r.Phase == pipeline.PhasePreTask {
+			t.Fatalf("2530.3 regression: phase=checks returned pre_task run: %+v", r)
+		}
+	}
+	preTaskOnly, err := e.s.ListCheckRuns(e.ctx, e.admin, pA.Key, 0, pipeline.PhasePreTask, "", 40)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(preTaskOnly) == 0 {
+		t.Fatal("expected phase=pre_task to return recorded pre-task runs")
+	}
 }

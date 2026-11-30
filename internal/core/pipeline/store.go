@@ -606,10 +606,10 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 		LEFT JOIN projects p ON p.id = i.project_id
 		WHERE q.project_id = ?
 		  AND (? = 0 OR q.issue_id = ?)
-		  AND (? = '' OR q.phase = ?)
+		  AND (? = '' OR (? = 'checks' AND q.phase != 'pre_task') OR q.phase = ?)
 		  AND (? = '' OR q.check_name = ?)
 		ORDER BY q.created_at DESC, q.id DESC LIMIT ?`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, checkName, checkName, limit)
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, phase, checkName, checkName, limit)
 	if err != nil {
 		return nil, err
 	}

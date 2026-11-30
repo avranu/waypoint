@@ -194,13 +194,16 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	}
 	jobStart := time.Now()
 	projKey, _, _ := strings.Cut(in.Key, "-")
-	// Share one pre-task + worktree-prep budget across both phases so total
-	// runtime stays well under the server's 12m autopilotJobStuck cutoff (2481.2).
-	preTaskCtx, preTaskCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
-	defer preTaskCancel()
+	// Track pre-task budget separately from worktree-setup time so a slow
+	// .waypoint/worktree-setup never starves a blocking 600s post_worktree
+	// custom command (audit 2530.1).
+	preLaunchStart := time.Now()
+	preLaunchCtx, preLaunchCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
 	// Always resolve the pre-task plan even when rl.root is empty so blocking
 	// pre-task gates and server errors fail closed before /exit (audit 2472.2).
-	preLaunch := p.runPreTaskPreLaunch(preTaskCtx, rl.root, projKey, in.Key, say)
+	preLaunch := p.runPreTaskPreLaunch(preLaunchCtx, rl.root, projKey, in.Key, say)
+	preLaunchCancel()
+	preTaskSpent := time.Since(preLaunchStart)
 	preTaskRan := preLaunch.Plan != nil
 	if w := preLaunch.warningText(); w != "" {
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
@@ -225,15 +228,15 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	}
 	if rl.worktree {
 		// Allow reusing the idle session's own locked worktree before /exit (audit 2481.4).
-		worktreeNamePicked = worktreeNameForPID(preTaskCtx, rl.root, in.Key, s.PID)
+		worktreeNamePicked = worktreeNameForPID(ctx, rl.root, in.Key, s.PID)
 		if worktreeNamePicked == "" {
 			return held("no_worktree", "no worktree for this session: every name for %s is taken", in.Key)
 		}
 		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
 		if rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended) {
-			freeStaleLocks(preTaskCtx, rl.root, in.Key, say)
+			freeStaleLocks(ctx, rl.root, in.Key, say)
 		}
-		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(preTaskCtx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, say); prepErr != nil {
 			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
 				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
 			}
@@ -263,7 +266,10 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 					setupRan = true
 				}
 			}
-			postOut := p.runPreTaskPostWorktree(preTaskCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+			postBudget := max(maxPreTaskPhaseBudget-preTaskSpent, 0)
+			postCtx, postCancel := context.WithTimeout(ctx, postBudget)
+			postOut := p.runPreTaskPostWorktree(postCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+			postCancel()
 			if w := postOut.warningText(); w != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + w)
 			}

@@ -103,14 +103,19 @@ func (p *runnerProc) runPreTaskPreLaunch(ctx context.Context, root, projectKey, 
 		return out
 	}
 	localRepo := ""
+	localHost := ""
 	if root != "" {
 		localRepo = core.PipelineNormalizeRepo(repoSlugFor(root))
+		localHost = repoHostFor(root)
 	}
 	out.LocalRepo = localRepo
 
 	q := url.Values{}
 	if localRepo != "" {
 		q.Set("repo", localRepo)
+	}
+	if localHost != "" {
+		q.Set("host", localHost)
 	}
 	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(projectKey), url.PathEscape(issueKey))
 	if enc := q.Encode(); enc != "" {
@@ -734,6 +739,38 @@ func repoSlugFor(dir string) string {
 		return ""
 	}
 	return parseRepoSlug(strings.TrimSpace(string(out)))
+}
+
+func repoHostFor(dir string) string {
+	out, err := exec.Command("git", "-C", dir, "config", "--get", "remote.origin.url").Output() // #nosec G204 -- fixed git subcommand with local checkout directory
+	if err != nil {
+		return ""
+	}
+	return parseRepoHost(strings.TrimSpace(string(out)))
+}
+
+func parseRepoHost(remote string) string {
+	remote = strings.TrimSpace(remote)
+	if remote == "" {
+		return ""
+	}
+	if strings.Contains(remote, "://") {
+		if u, err := url.Parse(remote); err == nil {
+			return strings.ToLower(u.Hostname())
+		}
+		return ""
+	}
+	// SCP-style git@host:owner/repo.git
+	if colon := strings.Index(remote, ":"); colon > 0 {
+		hostPart := remote[:colon]
+		if at := strings.LastIndex(hostPart, "@"); at >= 0 {
+			hostPart = hostPart[at+1:]
+		}
+		if !strings.Contains(hostPart, "/") {
+			return strings.ToLower(strings.TrimSpace(hostPart))
+		}
+	}
+	return ""
 }
 
 func parseRepoSlug(remote string) string {

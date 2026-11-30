@@ -971,4 +971,16 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(wt, "child.txt")); err != nil {
 		t.Fatalf("expected child.txt preserved after rebase: %v", err)
 	}
+
+	// 2530.2: parseRepoHost extracts hostnames from HTTPS, SSH URL, and SCP-style remotes.
+	for remote, want := range map[string]string{
+		"https://git.example.com/acme/app.git":       "git.example.com",
+		"ssh://git@mirror.example.com:2222/acme/app": "mirror.example.com",
+		"git@forge.internal:acme/app.git":            "forge.internal",
+		"/tmp/bare-local-path.git":                   "",
+	} {
+		if got := parseRepoHost(remote); got != want {
+			t.Fatalf("parseRepoHost(%q) = %q, want %q", remote, got, want)
+		}
+	}
 }

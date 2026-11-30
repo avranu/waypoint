@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 	"time"
 
@@ -36,6 +37,14 @@ func safeGitRef(ref string) bool {
 // commands), recommended stackable open PR base branch, prep freshness, and
 // actionable baseline notes (WP-2075).
 func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, issueKey, repo string) (*PipelinePreTaskPlan, error) {
+	return s.GetPreTaskPlanWithHost(ctx, actor, projectKey, issueKey, repo, "")
+}
+
+// GetPreTaskPlanWithHost is GetPreTaskPlan additionally matching remoteHost
+// (from the runner's local remote.origin.url) against the attached forge's
+// base_url host so same-named repos on different forges cannot cross-authorize
+// custom pre-task commands (audit 2530.2).
+func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, projectKey, issueKey, repo, remoteHost string) (*PipelinePreTaskPlan, error) {
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
@@ -119,16 +128,34 @@ func (s *Service) GetPreTaskPlan(ctx context.Context, actor *Actor, projectKey, 
 		return ok, username, nil
 	}
 
-	// Check whether caller-supplied repo is attached to this project so
-	// unattached/other-project repos cannot receive authorized custom commands
-	// or probe other repos' PRs / fix_trace_files history (audit 2481.1, 2516.5).
+	// Check whether caller-supplied repo (and optional remoteHost) is attached
+	// to this project so unattached/other-project or different-forge repos
+	// cannot receive authorized custom commands or probe PR/hotspot history
+	// (audit 2481.1, 2516.5, 2530.2).
+	normHost := strings.ToLower(strings.TrimSpace(remoteHost))
 	repoAttached := false
 	if normRepo != "" {
-		var attached int
-		if err := s.db.R.QueryRowContext(ctx,
-			`SELECT count(*) FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE`,
-			p.ID, normRepo).Scan(&attached); err == nil {
-			repoAttached = attached > 0
+		rows, rerr := s.db.R.QueryContext(ctx,
+			`SELECT coalesce(f.base_url, '') FROM project_repos prp
+			LEFT JOIN forges f ON f.id = prp.forge_id
+			WHERE prp.project_id = ? AND prp.repo = ? COLLATE NOCASE`,
+			p.ID, normRepo)
+		if rerr == nil {
+			for rows.Next() {
+				var baseURL string
+				if rows.Scan(&baseURL) != nil {
+					continue
+				}
+				if normHost == "" {
+					repoAttached = true
+					break
+				}
+				if u, uerr := url.Parse(strings.TrimSpace(baseURL)); uerr == nil && strings.EqualFold(u.Hostname(), normHost) {
+					repoAttached = true
+					break
+				}
+			}
+			_ = rows.Close()
 		}
 	}
 

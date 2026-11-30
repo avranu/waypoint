@@ -80,7 +80,8 @@ func (s *Server) pipelineEfficacy(_ http.ResponseWriter, r *http.Request) (any, 
 }
 
 func (s *Server) getPreTaskPlan(_ http.ResponseWriter, r *http.Request) (any, error) {
-	return s.svc.GetPreTaskPlan(r.Context(), actorFrom(r), r.PathValue("key"), r.PathValue("issueKey"), r.URL.Query().Get("repo"))
+	q := r.URL.Query()
+	return s.svc.GetPreTaskPlanWithHost(r.Context(), actorFrom(r), r.PathValue("key"), r.PathValue("issueKey"), q.Get("repo"), q.Get("host"))
 }
 
 func (s *Server) recordPreTaskRun(_ http.ResponseWriter, r *http.Request) (any, error) {

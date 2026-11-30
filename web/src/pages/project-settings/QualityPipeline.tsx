@@ -70,6 +70,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [pendingRepo, setPendingRepo] = useState<string | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
+  const [runsPhase, setRunsPhase] = useState<'checks' | 'pre_task'>('checks')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
   // Edits made while a save or reset is in flight, as field-level operations,
   // so they can be replayed on top of whatever that write stored (null when no
@@ -79,7 +80,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
   const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
-  const runsQ = useQuery(q.pipelineRuns(project.key, { limit: 40 }))
+  const runsQ = useQuery(q.pipelineRuns(project.key, { phase: runsPhase, limit: 40 }))
 
   const save = useSavePipeline(project.key, repo)
   const reset = useResetPipeline(project.key, repo)
@@ -1101,11 +1102,44 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
       {subTab === 'runs' && (
         <div className="rounded-xl border border-line bg-panel p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg border border-line bg-bg/50 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setRunsPhase('checks')}
+                className={`rounded-md px-2.5 py-1 transition-colors ${
+                  runsPhase === 'checks'
+                    ? 'bg-panel font-medium text-fg shadow-xs'
+                    : 'text-muted hover:text-fg'
+                }`}
+              >
+                Quality checks
+              </button>
+              <button
+                type="button"
+                onClick={() => setRunsPhase('pre_task')}
+                className={`rounded-md px-2.5 py-1 transition-colors ${
+                  runsPhase === 'pre_task'
+                    ? 'bg-panel font-medium text-fg shadow-xs'
+                    : 'text-muted hover:text-fg'
+                }`}
+              >
+                Pre-task steps
+              </button>
+            </div>
+          </div>
           {runsQ.isError && <LoadError what="Check Runs" error={runsQ.error} />}
           {runsQ.isPending && <Skeleton className="h-40" />}
           {runsQ.data && runsQ.data.length === 0 && (
-            <Empty icon={<Activity />} title="No quality check runs yet">
-              Runs appear here automatically as pre-ship review checks execute.
+            <Empty
+              icon={<Activity />}
+              title={
+                runsPhase === 'pre_task' ? 'No pre-task runs yet' : 'No quality check runs yet'
+              }
+            >
+              {runsPhase === 'pre_task'
+                ? 'Pre-task preparation runs appear here as autopilot prepares tasks.'
+                : 'Runs appear here automatically as pre-ship review checks execute.'}
             </Empty>
           )}
           {runsQ.data && runsQ.data.length > 0 && (
