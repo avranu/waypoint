@@ -30,46 +30,54 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 	subs: []*command{
 		{
 			name: "defaults", args: "[--expanded=true|false]",
-			summary: "show or update your account-wide quality pipeline defaults",
-			run:     cmdPipelineDefaults,
+			summary:  "show or update your account-wide quality pipeline defaults",
+			run:      cmdPipelineDefaults,
+			examples: []string{"wp pipeline defaults", "wp pipeline defaults --expanded=true"},
 		},
 		{
 			name: "show", args: "[--repo OWNER/NAME] [--json]",
-			summary: "show the resolved 3-tier quality pipeline and provenance",
-			run:     cmdPipelineShow,
+			summary:  "show the resolved 3-tier quality pipeline and provenance",
+			run:      cmdPipelineShow,
+			examples: []string{"wp pipeline show", "wp pipeline show --repo owner/app"},
 		},
 		{
 			name: "export", args: "[--repo OWNER/NAME]",
-			summary: "print the sparse JSON override for lossless import",
-			run:     cmdPipelineExport,
+			summary:  "print the sparse JSON override for lossless import",
+			run:      cmdPipelineExport,
+			examples: []string{"wp pipeline export --repo owner/app > override.json"},
 		},
 		{
 			name: "import", args: "-f FILE [--repo OWNER/NAME] [--version N]",
-			summary: "save a sparse JSON override (accepts export or show --json)",
-			run:     cmdPipelineImport,
+			summary:  "save a sparse JSON override (accepts export or show --json)",
+			run:      cmdPipelineImport,
+			examples: []string{"wp pipeline import -f override.json --repo owner/app"},
 		},
 		{
 			name: "reset", args: "[--repo OWNER/NAME]",
-			summary: "remove the override for this project or repository scope",
-			run:     cmdPipelineReset,
+			summary:  "remove the override for this project or repository scope",
+			run:      cmdPipelineReset,
+			examples: []string{"wp pipeline reset --repo owner/app"},
 		},
 		{
 			name: "runs", args: "[--issue KEY] [--check NAME] [--limit N]",
-			summary: "list server-derived quality check runs",
-			run:     cmdPipelineRuns,
+			summary:  "list server-derived quality check runs",
+			run:      cmdPipelineRuns,
+			examples: []string{"wp pipeline runs --issue WP-12 --check claims"},
 		},
 		{
 			name: "efficacy", args: "[--repo OWNER/NAME] [--days 30]",
-			summary: "show check confirmation rate, settled precision, priors, and alarms",
-			run:     cmdQualityPipelineReport,
+			summary:  "show check confirmation rate, settled precision, priors, and alarms",
+			run:      cmdQualityPipelineReport,
+			examples: []string{"wp pipeline efficacy --days 30"},
 		},
 	},
 }
 
 var qualityPipelineCmd = &command{
 	name: "pipeline", args: "[--repo OWNER/NAME] [--days 30]",
-	summary: "quality pipeline efficacy scorecard by check and model",
-	run:     cmdQualityPipelineReport,
+	summary:  "quality pipeline efficacy scorecard by check and model",
+	run:      cmdQualityPipelineReport,
+	examples: []string{"wp report quality pipeline --days 30", "wp report quality pipeline --repo owner/app"},
 }
 
 func (c *cli) pipelineProject(sf scopeFlags) (string, error) {
@@ -88,8 +96,8 @@ func (c *cli) emitIndentedJSON(v any) error {
 
 func cmdPipelineDefaults(c *cli, args []string) error {
 	fs := c.flags()
-	expanded := fs.String("expanded", "", "set account-wide expanded checks opt-in (true|false)")
-	version := fs.Int("version", -1, "expected version for compare-and-swap")
+	expanded := fs.String("expanded", "", "set the account-wide expanded checks opt-in to `BOOL` (true or false)")
+	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -131,7 +139,7 @@ func cmdPipelineDefaults(c *cli, args []string) error {
 func cmdPipelineShow(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	repo := fs.String("repo", "", "repository slug (owner/name)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -172,7 +180,7 @@ func cmdPipelineShow(c *cli, args []string) error {
 func cmdPipelineExport(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	repo := fs.String("repo", "", "repository slug (owner/name)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -257,9 +265,9 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 func cmdPipelineImport(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	file := fs.String("f", "", "JSON sparse override file (- for stdin)")
-	repo := fs.String("repo", "", "repository slug (owner/name)")
-	version := fs.Int("version", -1, "expected version for compare-and-swap")
+	file := fs.String("f", "", "JSON sparse override `FILE` (- for stdin)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -307,7 +315,7 @@ func cmdPipelineImport(c *cli, args []string) error {
 func cmdPipelineReset(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	repo := fs.String("repo", "", "repository slug (owner/name)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -334,10 +342,10 @@ func cmdPipelineReset(c *cli, args []string) error {
 func cmdPipelineRuns(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	issue := fs.String("issue", "", "filter by issue key")
-	phase := fs.String("phase", "", "filter by phase")
-	check := fs.String("check", "", "filter by check name")
-	limit := fs.Int("limit", 30, "max rows")
+	issue := fs.String("issue", "", "filter by issue `KEY`")
+	phase := fs.String("phase", "", "filter by `PHASE`")
+	check := fs.String("check", "", "filter by check `NAME`")
+	limit := fs.Int("limit", 30, "at most `N` rows")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -378,8 +386,8 @@ func cmdPipelineRuns(c *cli, args []string) error {
 func cmdQualityPipelineReport(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	days := fs.Int("days", 30, "lookback window in days")
-	repo := fs.String("repo", "", "repository slug")
+	days := fs.Int("days", 30, "look back `N` days")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
