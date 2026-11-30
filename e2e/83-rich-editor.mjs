@@ -774,9 +774,13 @@ for (const [width, scheme] of looks([
     .click();
   await richBox.waitFor();
   // An empty editor holds one empty paragraph, and the hint is that paragraph's ::before.
-  const prompt = await richBox.evaluate(
-    (el) => getComputedStyle(el.firstElementChild, "::before").content,
-  );
+  const prompt = await richBox.evaluate((el) => {
+    const p = el.firstElementChild;
+    const c = getComputedStyle(p, "::before").content;
+    // Firefox reports content: attr(x) unresolved; what it shows is x's value.
+    const m = /^attr\(([\w-]+)\)$/.exec(c);
+    return m ? JSON.stringify(p.getAttribute(m[1]) ?? "") : c;
+  });
   ok(prompt !== "none" && prompt.length > 2, `${tag} an empty editor shows its prompt: ${prompt}`);
   ok(
     !prompt.replace(/^["']/, "").startsWith("Add a description"),
