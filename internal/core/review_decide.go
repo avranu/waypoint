@@ -468,8 +468,9 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		in.Halted = bp.ShipStop != ""
 		// A --review round scheduled on an already-open PR (bp.Existing) must
 		// not treat that pre-existing PR as a newly opened PR that finishes
-		// the round before its findings are decided (WP-2094).
-		if !bp.Existing {
+		// the round while its run is still open; once the run has ended, the
+		// open PR still leaves the round alone in decideEnded (WP-2094).
+		if !bp.Existing || !in.RunOpen {
 			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 				return in, err
 			}

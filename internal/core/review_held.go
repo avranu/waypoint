@@ -288,8 +288,11 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 						case wasArmed:
 							disarmText = "Its existing auto-merge was disarmed"
 						}
-						s.carryAudits(ctx, r.id, id, pr.Number)
-						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. %s and any undecided review findings were carried to its review gate.", r.key, pr.Repo, pr.Number, why, disarmText)
+						carryText := "any undecided review findings were carried to its review gate"
+						if cerr := s.carryAuditsErr(ctx, r.id, id, pr.Number); cerr != nil {
+							carryText = "Waypoint couldn't carry all review findings to its review gate (" + cerr.Error() + ")"
+						}
+						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. %s, and %s.", r.key, pr.Repo, pr.Number, why, disarmText, carryText)
 						return true, s.stopShipWith(ctx, r, in, body, "review failover stopped on open pull request", why)
 					}
 				}
@@ -1058,30 +1061,52 @@ func (l release) Comment(url string, existing bool) string {
 // request's newest finished audit): the round's own and the check of its
 // marks.
 func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int) {
+	if err := s.carryAuditsErr(ctx, round, prID, number); err != nil {
+		s.log.WarnContext(ctx, "carry round audits to pull request", "round", round, "pr", prID, "err", err)
+	}
+}
+
+// carryAuditsErr is carryAudits returning any handover error so callers that
+// report the outcome (such as shipAuthorize on a stopped failover) don't claim
+// findings were carried when an audit handover failed (WP-2094).
+func (s *Service) carryAuditsErr(ctx context.Context, round, prID int64, number int) error {
+	var errs []error
 	if r, _ := roundByID(ctx, s.db.R, round); r != nil {
 		for _, e := range s.loopRounds(ctx, r) {
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}
-			if ra, err := s.roundAuditOf(ctx, e); err == nil && ra.id != 0 {
+			if ra, err := s.roundAuditOf(ctx, e); err != nil {
+				s.log.WarnContext(ctx, "read an earlier round's audit to carry", "round", e, "err", err)
+				errs = append(errs, err)
+			} else if ra.id != 0 {
 				s.reopenUnverified(ctx, ra.id)
 				if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
 					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", ra.id, "err", err)
+					errs = append(errs, err)
 				}
 			}
 		}
 	}
-	if ra, err := s.roundAuditOf(ctx, round); err == nil && ra.id != 0 {
+	if ra, err := s.roundAuditOf(ctx, round); err != nil {
+		s.log.WarnContext(ctx, "read a round's audit to carry", "round", round, "err", err)
+		errs = append(errs, err)
+	} else if ra.id != 0 {
 		if s.checkDidntRun(ctx, round) != "" {
 			s.reopenUnverified(ctx, ra.id)
 		}
 		if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
 			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", ra.id, "err", err)
+			errs = append(errs, err)
 		}
 	}
 	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&id) != nil {
-		return
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&id); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read a round's check to carry", "round", round, "err", err)
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE code_audits SET purpose = '', pr_id = ?, pr_number = ? WHERE id = ? AND purpose = ?`, prID, number, id, AuditCheck)
@@ -1099,9 +1124,11 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "carry a round's check to its pull request", "round", round, "audit", id, "err", err)
-		return
+		errs = append(errs, err)
+		return errors.Join(errs...)
 	}
 	s.log.InfoContext(ctx, "round's check carried to its pull request", "round", round, "audit", id, "pr", prID)
+	return errors.Join(errs...)
 }
 
 // uncheckedNote starts the note of a rejection nobody checked.

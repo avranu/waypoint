@@ -1228,3 +1228,162 @@ func TestExpireOrphanNewsCancelsEndedSessionReviewMessage(t *testing.T) {
 		t.Fatalf("unrelated note:999 state = %q, want %q", noteState, MessageQueued)
 	}
 }
+
+// WP-2094 (Audit 2484.2): Releasing a task whose CLI --review round ran on an
+// already-open PR that has no external_link to the task must NOT fall through
+// decideEnded into releaseEnded/shipRound (which would disarm auto-merge,
+// start babysitting, and move the released task to In Review).
+func TestCLIReviewOnUnlinkedOpenPRReleasedDoesNotDisarmOrShip(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-unlinked-release-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI unlinked open PR release", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-unlinked-openpr", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial OpenPullRequest = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatalf("MergePR arm: %v", err)
+	}
+	// Remove the pull external link so in.Linked is false in decideEnded.
+	if _, err := a.s.db.W.Exec(`DELETE FROM external_links WHERE issue_id = ?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-unlinked-openpr", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Stale finding', 'internal/a.go', 1, 'high', 'Old.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	// Release the task without another agent claiming it: run ends, round becomes
+	// Interrupted, and decideEnded must leave the already-open PR alone.
+	if _, err := a.s.AgentRelease(a.ctx, ag, task.Key, ReleaseInput{Comment: "releasing"}); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+	a.tick(reviewAuditRecheck + time.Second)
+
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt == nil {
+		t.Fatalf("unlinked open PR %d was disarmed after task release", prID)
+	}
+	var status string
+	if err := a.s.db.R.QueryRow(`SELECT s.name FROM issues i JOIN statuses s ON s.id = i.status_id WHERE i.id = ?`, task.ID).Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status == "In Review" {
+		t.Fatalf("released task moved to In Review unexpectedly")
+	}
+}
+
+// WP-2094 (Audit 2484.1): When failover stops on an open PR and carrying the
+// round's audit to the PR fails, the recorded body/notice must report the carry
+// failure rather than claiming findings were carried to its review gate.
+func TestCLIReviewStopOnOpenPRReportsCarryFailure(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-openpr-carryfail-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI open PR carry fail", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-carryfail", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial OpenPullRequest = %+v, err=%v", opened, err)
+	}
+	if _, err := a.s.MergePR(a.ctx, ag, opened.Pull.ID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-carryfail", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Bug', 'internal/a.go', 1, 'high', 'Broken.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	// Force handOverRoundAudit's UPDATE on code_audits to fail, and revoke ship
+	// authority so shipAuthorize takes the stopped-failover path.
+	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_audit_carry BEFORE UPDATE ON code_audits WHEN NEW.pr_id IS NOT NULL BEGIN SELECT RAISE(ABORT, 'audit carry blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE issues SET claimed_by = 'other/agent' WHERE id = ?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+
+	var body string
+	if err := a.s.db.R.QueryRow(`SELECT body FROM work_log WHERE id = ?`, roundID).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(body, "were carried to its review gate") || !strings.Contains(body, "couldn't carry all review findings to its review gate") {
+		t.Fatalf("round body misreported carry failure:\n%s", body)
+	}
+}
