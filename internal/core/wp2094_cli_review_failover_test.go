@@ -1680,3 +1680,97 @@ func TestCLIReviewMarkedOutsideQueueDoesNotReturnStalePromptOnNextWait(t *testin
 		t.Fatalf("AwaitShipNews after marking outside queue returned outcome=%q (text=%q), want %q", news.Outcome, news.Text, ShipNewsWaiting)
 	}
 }
+
+// WP-2094 (Audit 2502.1): If DisarmMerge fails during failover on an armed
+// open PR, shipRecord must NOT end the round (which would lift reviewHold
+// while the PR is still armed); it must keep the round Running and retry once
+// disarm succeeds.
+func TestCLIReviewFailoverFailedDisarmKeepsRoundRunningAndReviewHold(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-disarm-fail-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI disarm fail fail-closed", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-disarm-fail", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial open = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-disarm-fail", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 critical', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Critical bug', 'internal/a.go', 1, 'critical', 'Bad.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	// Force DisarmMerge to fail transiently.
+	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_pr_disarm BEFORE UPDATE ON pull_requests WHEN OLD.armed_at IS NOT NULL AND NEW.armed_at IS NULL BEGIN SELECT RAISE(ABORT, 'disarm blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+
+	// Because disarm failed, the round must stay Running (keeping reviewHold
+	// active while the PR is still armed).
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundRunning {
+		t.Fatalf("round state after failed disarm = %q, want %q (must keep reviewHold active)", state, RoundRunning)
+	}
+
+	// Drop the trigger and tick past backoff: retry succeeds, disarms the PR,
+	// carries the audit, and ends the round Skipped.
+	if _, err := a.s.db.W.Exec(`DROP TRIGGER fail_pr_disarm`); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(5 * time.Minute)
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("PR %d remained armed after retry succeeded", prID)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundSkipped {
+		t.Fatalf("round state after retry succeeded = %q, want %q", state, RoundSkipped)
+	}
+}

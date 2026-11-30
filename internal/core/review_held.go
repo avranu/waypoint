@@ -137,6 +137,7 @@ type shipRun struct {
 	res              *OpenPRResult
 	notes            []string
 	armed, babysat   bool
+	disarmErr        error
 	pin              string
 }
 
@@ -249,7 +250,10 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 // It tries actor first (when non-nil) and falls back to SystemActor on ErrForbidden.
 func (s *Service) disarmUnreviewedPR(ctx context.Context, actor *Actor, prID int64) (wasArmed bool, err error) {
 	cur, perr := s.prByID(ctx, s.db.R, prID)
-	if perr != nil || cur.ArmedAt == nil {
+	if perr != nil {
+		return false, perr
+	}
+	if cur.ArmedAt == nil {
 		return false, nil
 	}
 	if actor != nil {
@@ -280,12 +284,12 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil {
 					if keys, kerr := s.pullTaskKeys(ctx, pr.Repo, pr.Number); kerr == nil && slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
 						wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, id)
-						disarmText := "It was left unarmed"
-						switch {
-						case wasArmed && derr != nil:
+						if derr != nil {
 							s.log.WarnContext(ctx, "disarm open PR after stopped unreviewed failover", "round", r.id, "pr", id, "err", derr)
-							disarmText = "Waypoint couldn't disarm its existing auto-merge (" + derr.Error() + ")"
-						case wasArmed:
+							return true, fmt.Errorf("disarm open PR %s#%d before stopping review failover: %w", pr.Repo, pr.Number, derr)
+						}
+						disarmText := "It was left unarmed"
+						if wasArmed {
 							disarmText = "Its existing auto-merge was disarmed"
 						}
 						carryText := "any undecided review findings were carried to its review gate"
@@ -446,13 +450,16 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				// or timed-out pre-PR review opens the PR so work isn't lost,
 				// but never arms auto-merge — and disarms any existing arm on
 				// the branch's PR so it cannot auto-merge unreviewed.
-				if wasArmed, err := s.disarmUnreviewedPR(ctx, actor, pr.ID); wasArmed {
-					if err != nil {
-						notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+err.Error())
-					} else {
-						notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
-					}
-				} else {
+				wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, pr.ID)
+				sh.disarmErr = derr
+				switch {
+				case derr != nil:
+					notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+derr.Error())
+					sh.notes, sh.armed, sh.babysat = notes, armed, babysat
+					return
+				case wasArmed:
+					notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+				default:
 					notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
 				}
 			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
@@ -524,8 +531,15 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 			return err
 		}
 	} else {
+		var carryErr error
 		if res.Pull != nil {
-			s.carryAudits(ctx, r.id, res.Pull.ID, res.Pull.Number)
+			carryErr = s.carryAuditsErr(ctx, r.id, res.Pull.ID, res.Pull.Number)
+		}
+		if sh.disarmErr != nil || carryErr != nil {
+			// Fail closed: keep the round active (reviewHold stays in place on
+			// an armed PR) and return the error so advanceRound retries with
+			// backoff instead of lifting the merge hold (WP-2094, Audit 2502.1).
+			return errors.Join(sh.disarmErr, carryErr)
 		}
 		if err := s.endRoundUnreviewed(ctx, actor, r, in.session, in.why); err != nil {
 			return err
