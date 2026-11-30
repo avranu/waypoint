@@ -799,7 +799,7 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 	var out []Finding
 	repeated := 0
 	for _, f := range found {
-		if slices.ContainsFunc(earlier, func(p prior) bool {
+		if at := slices.IndexFunc(earlier, func(p prior) bool {
 			if p.path != f.File && !strings.HasSuffix(p.path, "/"+f.File) {
 				return false
 			}
@@ -823,7 +823,10 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 				return shared >= 3 && ratio >= 0.50
 			}
 			return (shared >= 2 && ratio >= 0.45) || (shared >= 3 && ratio >= 0.30)
-		}) {
+		}); at >= 0 {
+			// The run only counts these: say which, so a wrong match can be traced.
+			s.log.InfoContext(ctx, "a finding was left out as already raised", "pr", prID, "file", f.File, "line", f.Line,
+				"claim", excerpt(f.Claim, 300), "earlier_line", earlier[at].line, "earlier", excerpt(earlier[at].text, 300))
 			repeated++
 			continue
 		}

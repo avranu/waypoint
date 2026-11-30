@@ -186,7 +186,9 @@ func (s *Service) isRenumberCommit(ctx context.Context, prID int64, sha string) 
 //     hashes the same; OR
 //   - a Waypoint merge-queue renumber commit (WP-2088): one parent equal to
 //     old.HeadSHA and recorded as a Waypoint renumber commit in pr_events.
-//     Its diff hash changes because filenames changed, so we record the new
+//     Its diff hash changes because Waypoint renamed files and rewrote the
+//     mentions of their names (renumberEdits), so it isn't compared with the
+//     reviewed one: the commit is trusted as Waypoint's own. We record the new
 //     diff hash on the carried head (so a subsequent base merge also carries),
 //     and carry contentHeadSHA/contentSince for audits even if no review rule
 //     applied yet.
