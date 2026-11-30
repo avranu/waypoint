@@ -450,6 +450,11 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 	pj.runs = runs
 }
 
+// leadsDue says whether a run's leads are for a second read: a done check's,
+// and the kept ones of a partial run (its judge left some candidates
+// undecided), which would otherwise reach the session unread (audit 2467.1).
+func (r helperRun) leadsDue() bool { return r.State == "done" || r.State == "partial" }
+
 // secondReads is the panel's stage b: each lead (worst first, in the checks'
 // order within a severity) goes to its own Haiku read of the code, under
 // helperReadBudget. A lead the read confirms stays in its run's Leads, with
@@ -461,7 +466,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 	type ref struct{ run, lead int }
 	var refs []ref
 	for i := range runs {
-		if runs[i].State != "done" {
+		if !runs[i].leadsDue() {
 			continue
 		}
 		for n := range runs[i].Leads {
@@ -522,7 +527,7 @@ func (e *helperEnv) secondReads(ctx context.Context, runs []helperRun) {
 	timedOut := ctx.Err() == nil
 	for i := range runs {
 		r := &runs[i]
-		if r.State != "done" {
+		if !r.leadsDue() {
 			continue
 		}
 		var kept []panelLead

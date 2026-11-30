@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -182,5 +183,38 @@ func TestPreflightBeforePushScansCommitHistoryAndIgnoresColorUI(t *testing.T) {
 	err = c.preflightBeforePush("WP", "owner/app", "feat/history-secret", "main", "main", nil, "WP-1", "", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "pre-ship quality gate blocked before push") {
 		t.Fatalf("expected commit-history secret scan to block commit-then-delete secret, got: %v", err)
+	}
+}
+
+// A judge that leaves a candidate undecided must not send the ones it kept to
+// the session unread: they still get their second read (audit 2467.1).
+func TestPanelReadsKeptLeadsWhenTheJudgeOmitsACandidate(t *testing.T) {
+	checks := []panelCheck{{Name: "improve", Ask: "propose", JudgePrompt: "merge bar", JudgeModel: "sonnet"}}
+	var reads atomic.Int32
+	env := &helperEnv{
+		h:    &auditHelpers{Model: "haiku", Panel: checks},
+		work: t.TempDir(),
+		exec: func(_ context.Context, _, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+			if schema == panelLeadSchema {
+				return json.RawMessage(`{"leads":[{"title":"Kept","path":"","line":0,"severity":"high","problem":"p1"},{"title":"Skipped","path":"","line":0,"severity":"high","problem":"p2"}]}`), 0.001, nil
+			}
+			reads.Add(1)
+			return json.RawMessage(`{"verdict":"refuted","evidence":"the code says otherwise","severity":"high","title":"","path":"","line":0,"problem":""}`), 0.001, nil
+		},
+		execModel: func(context.Context, string, string, string, time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"decisions":[{"id":"c1","keep":true,"severity":"high","reason":"r","followup":false}]}`), 0.001, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("second reads = %d, want 1 (the kept candidate)", n)
+	}
+	if len(pj.leads) != 0 {
+		t.Fatalf("a lead the second read refuted must not reach the session, got %+v", pj.leads)
+	}
+	if r := pj.runs[0]; r.State != "partial" || len(r.Cut) != 2 {
+		t.Fatalf("run = %+v, want partial with both candidates cut", r)
 	}
 }

@@ -618,7 +618,11 @@ func (s *Service) currentPanelRuns(ctx context.Context, round int64) (runs []Aud
 	newest := map[string]roundRun{}
 	var order []string
 	for _, r := range all {
-		if !livePanelRun(r.AuditHelperRun) || r.From != from || r.To != to {
+		// A partial panel run (its judge left candidates undecided) isn't
+		// reused, but what its second read confirmed reached the session as
+		// a done run's did (audit 2467.1).
+		partial := r.State == "partial" && r.Check != helperVerify && r.Check != helperCombine
+		if (!livePanelRun(r.AuditHelperRun) && !partial) || r.From != from || r.To != to {
 			continue
 		}
 		if _, seen := newest[r.Check]; !seen {
