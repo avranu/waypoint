@@ -848,7 +848,7 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		} else if waitCouncil != "" {
 			return false, "", nil
 		}
-		in.ReadNothing = a.readNothing()
+		in.ReadNothing = a.readNothing() && len(a.Findings) == 0
 		todo = s.roundTodo(ctx, a)
 		in.Undecided = len(todo)
 	}

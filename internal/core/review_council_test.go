@@ -869,7 +869,7 @@ func TestMultiModelCouncilExcludesAndRouting(t *testing.T) {
 	_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
 		VALUES (?, ?, ?, 'acme/app', 'sha64', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
 		roundID, iss.ID, a.p.ID)
-	tf, _ := a.s.councilPrimarySettings(a.ctx, &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}, &roundRow{id: roundID, issueID: iss.ID}, "acme/app", "gpt-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
+	tf, _, _ := a.s.councilPrimarySettings(a.ctx, &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}, &roundRow{id: roundID, issueID: iss.ID}, "acme/app", "gpt-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
 	if tf != "claude" {
 		t.Fatalf("2459.10: gateway-only primary chain must skip grok and pin claude (first gateway-capable non-author family), got %q", tf)
 	}
@@ -1531,7 +1531,7 @@ func TestMultiModelCouncilAudit2493Regressions(t *testing.T) {
 		a.s.gatewayRefused.Store(gatewayRefusalKey(gatewayAuditModel, "gemini"), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: "gemini down"})
 		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
 		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
-		tf, noFB := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
+		tf, _, noFB := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
 		if tf != "mistral" || !noFB {
 			t.Fatalf("2493.10: expected cooled-down gemini skipped and mistral pinned with noFB=true, got (%q, %v)", tf, noFB)
 		}
@@ -2024,6 +2024,244 @@ func TestMultiModelCouncilAudit2518Regressions(t *testing.T) {
 		_ = a.s.db.R.QueryRow(`SELECT no_openllms_feedback FROM code_audits WHERE id = ?`, namedID).Scan(&namedNoFB)
 		if namedNoFB != 1 {
 			t.Fatalf("2533.6 violated: named gateway reviewer ignored report_openllms=false (no_openllms_feedback=%d)", namedNoFB)
+		}
+	})
+}
+
+// TestMultiModelCouncilAudit2545Regressions covers behavioral regressions from
+// Audit #2545:
+//   - 2545.5: sibling that finishes concurrently while settlement cancels timed-out
+//     siblings must not lose its findings.
+//   - 2545.6: shipAudited must not treat a primary with merged council findings as
+//     readNothing.
+//   - 2545.7: explicit family_targets gateway/<model> must be honored when that
+//     family is assigned to the primary reviewer.
+//   - 2545.8: marks committed between loadFindings and the settlement transaction
+//     must propagate to linked siblings and trigger escalation reopen while keeping note.
+func TestMultiModelCouncilAudit2545Regressions(t *testing.T) {
+	t.Run("2545_5_sibling_finishes_during_cancel_retains_findings", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2545.5 race", Agent: "claude"})
+		a.grokPR(iss.ID, 85, "sha85")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 85`).Scan(&forgeID)
+
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Clean.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+500)
+		pID, _ := pRes.LastInsertId()
+
+		// Sibling 1: actively running audit cancelled past patience.
+		s1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '', 'mistral', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "mistral"), a.admin.User.ID, now)
+		s1ID, _ := s1Res.LastInsertId()
+		j1Res, jerr := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, state, input, timeout, created_at) VALUES (?, 'audit', 'running', '{}', 60, ?)`, a.admin.User.ID, now)
+		if jerr != nil {
+			t.Fatal(jerr)
+		}
+		j1ID, _ := j1Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j1ID, s1ID)
+
+		// Sibling 2: actively running job at initial SELECT; completes concurrently
+		// right when CancelAudit cancels Sibling 1 (before CancelAudit runs on Sibling 2).
+		s2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'running', '', 'deepseek', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now)
+		s2ID, _ := s2Res.LastInsertId()
+		j2Res, j2err := a.s.db.W.Exec(`INSERT INTO runner_jobs(owner_id, kind, state, input, timeout, created_at) VALUES (?, 'audit', 'running', '{}', 60, ?)`, a.admin.User.ID, now)
+		if j2err != nil {
+			t.Fatal(j2err)
+		}
+		j2ID, _ := j2Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`UPDATE code_audits SET job_id = ? WHERE id = ?`, j2ID, s2ID)
+
+		// Deterministic concurrency trigger: when CancelAudit cancels s1, s2 finishes
+		// with a critical finding before the next CancelAudit call reaches s2.
+		trigSQL := fmt.Sprintf(`CREATE TRIGGER test_2545_5_complete_s2 AFTER UPDATE OF status ON code_audits
+			WHEN NEW.id = %d AND NEW.status = 'cancelled'
+			BEGIN
+				UPDATE code_audits SET status = 'done', model = 'gateway/deepseek/deepseek-r2', summary = 'Found critical bug.', finished_at = %d WHERE id = %d;
+				INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+				VALUES (%d, 1, 'SQL injection in search filter', 'internal/search.go', 44, 'critical', 'Unsanitized query parameter concatenated into SQL.', 'open');
+			END`, s1ID, now+700, s2ID, s2ID)
+		if _, err := a.s.db.W.Exec(trigSQL); err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _, _ = a.s.db.W.Exec(`DROP TRIGGER IF EXISTS test_2545_5_complete_s2`) }()
+
+		prim, _ := a.s.auditRow(a.ctx, pID)
+		_ = a.s.loadFindings(a.ctx, prim)
+		pastPatience := now + (2 * time.Hour).Milliseconds()
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, prim, now, pastPatience); err != nil || waitMsg != "" {
+			t.Fatalf("settleCouncilSiblings = %q, %v", waitMsg, err)
+		}
+		var s2Status string
+		_ = a.s.db.R.QueryRow(`SELECT status FROM code_audits WHERE id = ?`, s2ID).Scan(&s2Status)
+		if s2Status != AuditDone {
+			t.Fatalf("test setup bug: expected trigger to mark s2 done before CancelAudit(s2), got %q", s2Status)
+		}
+		if len(prim.Findings) != 1 || !strings.Contains(prim.Findings[0].Title, "SQL injection in search filter") {
+			t.Fatalf("2545.5 violated: concurrently finished sibling's critical finding was dropped during cancel (findings=%+v)", prim.Findings)
+		}
+	})
+
+	t.Run("2545_6_ship_audited_not_read_nothing_when_council_merged_findings", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2545.6 readNothing", Agent: "claude"})
+		a.grokPR(iss.ID, 86, "sha86")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 86`).Scan(&forgeID)
+
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		attemptsJSON, _ := json.Marshal([]AuditAttempt{{Model: "gateway/google/gemini-3-pro", Outcome: "nothing", At: now + 400}})
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, attempts, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', ?, 'Read nothing.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, string(attemptsJSON), fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+500)
+		pID, _ := pRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`UPDATE work_log SET audit_id = ?, audit_at = ? WHERE id = ?`, pID, now, roundID)
+
+		sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/deepseek/deepseek-r2', 'deepseek', 'Found bug.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now, now+500)
+		sID, _ := sRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 1, 'Missing CSRF check', 'internal/api/auth.go', 22, 'high', 'POST handler skips CSRF token validation.', 'open')`, sID)
+
+		// Settle first, then mark the merged finding as fixed.
+		prim, _ := a.s.auditRow(a.ctx, pID)
+		_ = a.s.loadFindings(a.ctx, prim)
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, prim, now, now+600); err != nil || waitMsg != "" {
+			t.Fatalf("settleCouncilSiblings = %q, %v", waitMsg, err)
+		}
+		if len(prim.Findings) != 1 {
+			t.Fatalf("expected 1 merged finding, got %d", len(prim.Findings))
+		}
+		if _, err := a.s.MarkAuditFindings(a.ctx, a.admin, MarkFindings{IDs: []string{prim.Findings[0].ID}, State: "fixed", Note: "added CSRF middleware"}); err != nil {
+			t.Fatal(err)
+		}
+
+		gate := &reviewGate{issueID: iss.ID, key: iss.Key, x: &AgentSession{userID: a.admin.User.ID}}
+		closed, msg, err := a.s.shipAudited(a.ctx, a.admin, gate, roundID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !closed {
+			t.Fatalf("2545.6 violated: shipAudited refused to close round with marked merged sibling finding because primary had readNothing (closed=%v, msg=%q)", closed, msg)
+		}
+	})
+
+	t.Run("2545_7_family_targets_model_honored_on_primary", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		on := true
+		fams := []string{"gemini", "mistral"}
+		stakes := []string{"high"}
+		targets := map[string]*string{"gemini": ptrOf("gateway/google/gemini-3.5-pro")}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{
+				Enabled: &on, Families: &fams, TriggerStakes: &stakes, FamilyTargets: targets,
+			}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2545.7 primary family_target", Agent: "claude"})
+		a.grokPR(iss.ID, 87, "sha87")
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'sha87', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
+			roundID, iss.ID, a.p.ID)
+
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		primID, err := a.s.auditForRound(a.ctx, st, &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}, nil, reviewAuditKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prim, err := a.s.auditRow(a.ctx, primID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !slices.Contains(prim.Models, "gateway/google/gemini-3.5-pro") {
+			t.Fatalf("2545.7 violated: family_targets.gemini model was ignored on primary reviewer (targetFamily=%q, models=%v)", prim.targetFamily, prim.Models)
+		}
+	})
+
+	t.Run("2545_8_concurrent_mark_during_settlement_propagates_and_reopens_preserving_note", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Audit 2545.8 concurrent mark", Agent: "claude"})
+		a.grokPR(iss.ID, 88, "sha88")
+		var forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT forge_id FROM pull_requests WHERE number = 88`).Scan(&forgeID)
+
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		pRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/google/gemini-3-pro', 'gemini', 'Done.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(reviewAuditKey, roundID), a.admin.User.ID, now, now+500)
+		pID, _ := pRes.LastInsertId()
+		pf1Res, _ := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 1, 'Missing auth check on export', 'internal/export.go', 30, 'medium', 'Export handler skips auth check.', 'open')`, pID)
+		pf1ID, _ := pf1Res.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 2, 'Nil pointer deref in parser', 'internal/parse.go', 80, 'high', 'Parser dereferences nil token.', 'open')`, pID)
+
+		sRes, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, target_family, summary, request_key, purpose, owner_id, created_at, finished_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'done', 'gateway/deepseek/deepseek-r2', 'deepseek', 'Done.', ?, 'review', ?, ?, ?)`,
+			a.p.ID, forgeID, fmt.Sprintf(familyAuditKey, roundID, "deepseek"), a.admin.User.ID, now, now+500)
+		sID, _ := sRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 1, 'Critical missing auth check on export', 'internal/export.go', 31, 'critical', 'Export handler skips auth check exposing all rows.', 'open')`, sID)
+		sf2Res, _ := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state)
+			VALUES (?, 2, 'Nil pointer deref in parser', 'internal/parse.go', 81, 'high', 'Parser dereferences nil token on EOF.', 'open')`, sID)
+		sf2ID, _ := sf2Res.LastInsertId()
+
+		// Load primary while both findings are still open (stale snapshot).
+		stalePrim, _ := a.s.auditRow(a.ctx, pID)
+		_ = a.s.loadFindings(a.ctx, stalePrim)
+
+		// Concurrently mark both primary findings AFTER loadFindings and BEFORE settleCouncilSiblings!
+		if _, err := a.s.MarkAuditFindings(a.ctx, a.admin, MarkFindings{IDs: []string{stalePrim.Findings[0].ID}, State: "rejected", Note: "thought route was internal"}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.MarkAuditFindings(a.ctx, a.admin, MarkFindings{IDs: []string{stalePrim.Findings[1].ID}, State: "fixed", Note: "guarded nil token"}); err != nil {
+			t.Fatal(err)
+		}
+
+		rev := &roundRow{id: roundID, issueID: iss.ID, key: iss.Key, createdAt: now}
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		if waitMsg, err := a.s.settleCouncilSiblings(a.ctx, st, rev, nil, stalePrim, now, now+600); err != nil || waitMsg != "" {
+			t.Fatalf("settleCouncilSiblings = %q, %v", waitMsg, err)
+		}
+
+		var pf1State, pf1Sev, pf1Note string
+		_ = a.s.db.R.QueryRow(`SELECT state, severity, coalesce(note, '') FROM code_audit_findings WHERE id = ?`, pf1ID).
+			Scan(&pf1State, &pf1Sev, &pf1Note)
+		if pf1State != "open" || pf1Sev != "critical" {
+			t.Fatalf("2545.8 violated: concurrently marked finding was not reopened on escalation: state=%q sev=%q", pf1State, pf1Sev)
+		}
+		if pf1Note != "thought route was internal" {
+			t.Fatalf("2545.8 violated: reopen erased session's prior note (got %q)", pf1Note)
+		}
+		var sf2State string
+		_ = a.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE id = ?`, sf2ID).Scan(&sf2State)
+		if sf2State != "fixed" {
+			t.Fatalf("2545.8 violated: concurrent primary mark did not propagate to newly linked sibling (sf2State=%q)", sf2State)
 		}
 	})
 }

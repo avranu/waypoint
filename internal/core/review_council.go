@@ -221,23 +221,24 @@ func (s *Service) primaryChainLandsOnGateway(ctx context.Context, ownerID int64,
 
 // councilPrimarySettings returns the targetFamily (when the primary audit will
 // run on gateway/audit so it claims a deterministic gateway-capable family
-// without duplicating siblings) and noFeedback flag for the primary audit of a
-// council round (WP-2067, Audit #2459.8, #2459.10, #2493.10).
-func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, review *roundRow, repo, authorModel string, chain []AgentModel) (targetFamily string, noFeedback bool) {
+// without duplicating siblings), any explicit gateway/<model> family_targets
+// override for that family (Audit #2545.7), and the noFeedback flag for the
+// primary audit of a council round (WP-2067, Audit #2459.8, #2459.10, #2493.10).
+func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, review *roundRow, repo, authorModel string, chain []AgentModel) (targetFamily string, overrideModel AgentModel, noFeedback bool) {
 	if st == nil || review == nil {
-		return "", false
+		return "", AgentModel{}, false
 	}
 	mm, _, ok := s.councilConfigFor(ctx, st.userID, st.projectID, repo)
 	if !ok {
-		return "", false
+		return "", AgentModel{}, false
 	}
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
 		s.log.WarnContext(ctx, "multi-model council: read round risk for primary", "round", review.id, "err", err)
-		return "", false
+		return "", AgentModel{}, false
 	}
 	if !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
-		return "", false
+		return "", AgentModel{}, false
 	}
 	noFeedback = !mm.ReportOpenLLMs
 	if s.primaryChainLandsOnGateway(ctx, st.userID, chain) {
@@ -248,22 +249,28 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 				continue
 			}
 			// Only assign a family that routes through the gateway.
+			gwModel := gatewayAuditModel
+			var explicit AgentModel
 			if t := strings.TrimSpace(mm.FamilyTargets[f]); t != "" {
-				cli, _, _ := strings.Cut(t, "/")
-				if cli != GatewayCLI {
+				m, perr := parseAuditModel(t)
+				if perr != nil || m.CLI != GatewayCLI {
 					continue
+				}
+				gwModel = m.Model
+				if m.Model != gatewayAuditModel {
+					explicit = m
 				}
 			} else if grokGatewayUnsupported(f) {
 				continue
 			}
 			// Skip families currently cooled down on the gateway (Audit #2493.10).
-			if s.gatewayAuditWhyFor(ctx, gatewayAuditModel, f) != "" {
+			if s.gatewayAuditWhyFor(ctx, gwModel, f) != "" {
 				continue
 			}
-			return f, noFeedback
+			return f, explicit, noFeedback
 		}
 	}
-	return "", noFeedback
+	return "", AgentModel{}, noFeedback
 }
 
 // ensureCouncilSiblings launches missing multi-model council sibling audits for
@@ -751,7 +758,7 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		return "", err
 	}
 
-	var runningIDs []int64
+	var runningIdx []int
 	var waitingNames []string
 	for i := range sibs {
 		si := &sibs[i]
@@ -762,18 +769,37 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		// auditRunnerWait) so they don't block a finished review until patience
 		// (Audit #2493.11).
 		if sa, aerr := s.auditRow(ctx, si.id); aerr == nil && sa != nil {
+			if sa.Status != si.status {
+				si.status = sa.Status
+				if sa.Model != "" {
+					si.model = sa.Model
+				}
+				if si.status != AuditQueued && si.status != AuditRunning {
+					continue
+				}
+			}
 			if job, jerr := s.auditJobInfo(ctx, sa); jerr == nil && (sa.Status != AuditRunning || sa.JobState != "running") {
 				if why := s.auditQueueFault(ctx, sa, job, sa.CreatedAt.UnixMilli(), now, si.family); why != "" {
 					s.log.Info("multi-model council: cancelling stalled queued sibling", "round", review.id, "audit", si.id, "family", si.family, "why", why)
 					if _, cerr := s.CancelAudit(ctx, SystemActor(), si.id); cerr != nil {
 						s.log.Info("multi-model council: cancel stalled sibling", "round", review.id, "audit", si.id, "err", cerr)
+						// Re-read live status: if the sibling finished concurrently
+						// before CancelAudit acquired the lock, preserve AuditDone so
+						// its findings are merged instead of dropped (Audit #2545.5).
+						if cur, rerr := s.auditRow(ctx, si.id); rerr == nil && cur != nil {
+							si.status = cur.Status
+							if cur.Model != "" {
+								si.model = cur.Model
+							}
+						}
+					} else {
+						si.status = AuditCancelled
 					}
-					si.status = AuditCancelled
 					continue
 				}
 			}
 		}
-		runningIDs = append(runningIDs, si.id)
+		runningIdx = append(runningIdx, i)
 		if !slices.Contains(waitingNames, si.family) {
 			waitingNames = append(waitingNames, si.family)
 		}
@@ -794,12 +820,21 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 	}
 
 	// Past patience: cancel any still-queued/running siblings so they don't
-	// linger as orphans after the council settles.
-	if len(runningIDs) > 0 {
-		for _, id := range runningIDs {
-			if _, cerr := s.CancelAudit(ctx, SystemActor(), id); cerr != nil {
-				s.log.Info("multi-model council: cancel timed-out sibling", "round", review.id, "audit", id, "err", cerr)
+	// linger as orphans after the council settles. If CancelAudit fails because
+	// a sibling finished concurrently ("has ended"), re-read its status/model
+	// so its completed findings are merged instead of dropped (Audit #2545.5).
+	for _, idx := range runningIdx {
+		si := &sibs[idx]
+		if _, cerr := s.CancelAudit(ctx, SystemActor(), si.id); cerr != nil {
+			s.log.Info("multi-model council: cancel timed-out sibling", "round", review.id, "audit", si.id, "err", cerr)
+			if cur, rerr := s.auditRow(ctx, si.id); rerr == nil && cur != nil {
+				si.status = cur.Status
+				if cur.Model != "" {
+					si.model = cur.Model
+				}
 			}
+		} else {
+			si.status = AuditCancelled
 		}
 	}
 
@@ -941,6 +976,22 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 			return nil
 		}
 
+		// Re-read primary finding states inside the settlement write lock so any
+		// mark committed between loadFindings and this transaction is seen
+		// atomically for both escalation reopen and sibling propagation
+		// (Audit #2545.8).
+		livePrimaryState := make(map[int64]string, len(primaryByID))
+		if pRows, perr := t.QueryContext(ctx, `SELECT id, state FROM code_audit_findings WHERE audit_id = ?`, primary.ID); perr == nil {
+			for pRows.Next() {
+				var fid int64
+				var fstate string
+				if pRows.Scan(&fid, &fstate) == nil {
+					livePrimaryState[fid] = fstate
+				}
+			}
+			_ = pRows.Close()
+		}
+
 		syncedSibAudits := []int64{primary.ID}
 		for _, cl := range kept {
 			var canonID int64
@@ -948,24 +999,28 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 			if cl.PrimaryFindingID > 0 {
 				canonID = cl.PrimaryFindingID
 				orig := primaryByID[canonID]
+				liveState := orig.State
+				if ls, ok := livePrimaryState[canonID]; ok {
+					liveState = ls
+				}
 				newTitle := formatCouncilTitle(cl.Title, cl.Families, cl.Consensus, true)
 				newConfirm := cmp(strings.TrimSpace(orig.Confirm), strings.TrimSpace(cl.Confirm))
 				newRefers := cmp(strings.TrimSpace(orig.RefersTo), strings.TrimSpace(cl.RefersTo))
 				sevEscalated := cl.Severity != orig.Severity && councilSeverityRank(cl.Severity) < councilSeverityRank(orig.Severity)
-				if orig.State != "open" && sevEscalated {
+				if liveState != "open" && sevEscalated {
 					// A sibling escalated an already-marked primary finding to a
-					// worse severity: reopen it so the session sees and re-evaluates
-					// the escalated claim (Audit #2518.3).
-					if _, rerr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open', decided_by = NULL, decided_agent = '', decided_at = NULL, note = '' WHERE id = ?`, canonID); rerr != nil {
+					// worse severity: reopen it while preserving the session's prior
+					// note so it can re-evaluate the escalated claim (Audit #2518.3, #2545.8).
+					if _, rerr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open', decided_by = NULL, decided_agent = '', decided_model = '', decided_effort = '', decided_strength = '', decided_at = NULL WHERE id = ?`, canonID); rerr != nil {
 						return rerr
 					}
 					if !slices.Contains(syncedSibAudits, primary.ID) {
 						syncedSibAudits = append(syncedSibAudits, primary.ID)
 					}
-				} else if orig.State != "open" {
+				} else if liveState != "open" {
 					// Primary was already marked before settlement with no severity
 					// escalation: propagate its verdict onto newly linked sibling
-					// rows so OpenLLMs /feedback stays accurate (Audit #2518.3).
+					// rows so OpenLLMs /feedback stays accurate (Audit #2518.3, #2545.8).
 					propagateFromPrimary = true
 				}
 				if cl.Severity != orig.Severity || cl.Consensus > 1 ||

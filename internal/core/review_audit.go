@@ -1222,12 +1222,24 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))
 	}
-	if b != nil {
+	applyCouncilPrimary := func(repo string) {
 		if key == reviewAuditKey && !isNamed {
-			in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, b.Repo, model, in.chain)
+			var overrideModel AgentModel
+			in.targetFamily, overrideModel, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
+			if overrideModel.CLI != "" {
+				in.chain = slices.Clone(in.chain)
+				for i, m := range in.chain {
+					if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
+						in.chain[i] = overrideModel
+					}
+				}
+			}
 		} else if key == reviewAuditKey || key == reviewOtherAuditKey {
-			_, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, b.Repo, model, nil)
+			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
 		}
+	}
+	if b != nil {
+		applyCouncilPrimary(b.Repo)
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -1242,10 +1254,8 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		if id, err := s.prAuditAtHead(ctx, pr, model, bar, roundAsks(in.reviewText, in.roundContext)); err != nil || id != 0 {
 			return id, err
 		}
-		in.targetFamily, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, pr.Repo, model, in.chain)
-	} else if key == reviewAuditKey || key == reviewOtherAuditKey {
-		_, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, pr.Repo, model, nil)
 	}
+	applyCouncilPrimary(pr.Repo)
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
 }
