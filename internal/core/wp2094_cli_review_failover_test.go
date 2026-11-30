@@ -2110,3 +2110,360 @@ func TestPlainShipOnExistingPRWithNoActiveReviewDoesNotClaimOrOpenRun(t *testing
 		t.Fatalf("plain ShipAuto on existing PR opened a new run (%d -> %d)", runsBefore, runsAfter)
 	}
 }
+
+// WP-2094 (Audit 2527.1): When the round's first audit failed/slowed (setting
+// audit_note) and the fallback reviewer audit (review-round:<id>:sonnet)
+// produced findings, undelivered failover must carry the :sonnet reviewer audit
+// to the PR review gate, and a later plain wp ship must hold on its findings.
+func TestCLIReviewFailoverCarriesSonnetReviewerAuditAndHoldsPlainShip(t *testing.T) {
+	a, g, ag, task, roundID, firstAuditID := cliReviewEnv(t, "ag-sonnet-carry-1")
+
+	now := a.s.nowMS()
+	// Mark the first audit failed with audit_note set, and insert the finished
+	// review-round:<id>:sonnet reviewer audit with a critical finding.
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'failed', finished_at = ? WHERE id = ?`, now, firstAuditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET audit_note = 'first audit failed' WHERE id = ?`, roundID); err != nil {
+		t.Fatal(err)
+	}
+	resAud, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, owner_id, instructions, status, purpose, request_key, model, summary, created_at, finished_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'wp-cli-failover', 'main', ?, 'review', 'done', ?, ?, 'claude/sonnet', 'Found 1 critical', ?, ?)`,
+		a.p.ID, a.admin.User.ID, AuditReview, "review-round:"+itoa64(roundID)+":sonnet", now, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sonnetAuditID, err := resAud.LastInsertId()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Sonnet critical bug', 'internal/core/review.go', 77, 'critical', 'Critical defect.')`, sonnetAuditID); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("expected 1 failover PR, got %d", len(created))
+	}
+	var prID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE head_ref = 'wp-cli-failover' ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	var carriedPR int64
+	var purpose string
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0), purpose FROM code_audits WHERE id = ?`, sonnetAuditID).Scan(&carriedPR, &purpose); err != nil {
+		t.Fatal(err)
+	}
+	if carriedPR != prID || purpose != "" {
+		t.Fatalf("sonnet reviewer audit %d = (pr_id=%d, purpose=%q), want (pr_id=%d, purpose=\"\")", sonnetAuditID, carriedPR, purpose, prID)
+	}
+
+	// Plain wp ship after failover must hold and show the Sonnet reviewer's finding.
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Held == "" || res.Pull != nil || !strings.Contains(res.Held, "Sonnet critical bug") {
+		t.Fatalf("plain wp ship after sonnet failover = %+v; want held listing 'Sonnet critical bug'", res)
+	}
+}
+
+// WP-2094 (Audit 2527.2): Even when autopilot Review is off by default, plain
+// wp ship (ShipAuto) on an open PR with an active --review round must still go
+// through the active review gate instead of bypassing it and arming the PR.
+func TestCLIReviewPlainShipOnOpenPRStillHoldsWhenReviewsOffByDefault(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{
+		Merge:  true,
+		Limits: AutopilotLimits{Review: ptrOf(false)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-revoff-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI review off default", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-revoff", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial open = %+v, err=%v", opened, err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-revoff", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Hidden defect', 'internal/a.go', 1, 'high', 'Broken.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-revoff", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Held == "" || res2.Pull != nil || !strings.Contains(res2.Held, "Hidden defect") {
+		t.Fatalf("plain ShipAuto with Review=false and active --review round = %+v; want held listing 'Hidden defect'", res2)
+	}
+}
+
+// WP-2094 (Audit 2527.3): When a CLI session ends or moves on to another task
+// while its --review round on an armed open PR is still Pending (audit still
+// running), Waypoint must keep reviewHold active until it disarms the PR.
+func TestCLIReviewPendingOnOpenPRSessionEndOrMovedOnDisarmsPR(t *testing.T) {
+	setup := func(t *testing.T, cliID, branch string) (*apEnv, *Actor, *IssueDetail, int64) {
+		t.Helper()
+		a, _, _ := firstEnv(t)
+		_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+		ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+		sid := a.s.EnsureCLISession(a.ctx, ag, cliID, "laptop", "antigravity", "/work/app")
+		if sid == 0 {
+			t.Fatal("EnsureCLISession returned 0")
+		}
+		ag.Session = sid
+		task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI pending abandon " + cliID, Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: branch, Title: task.Title, Body: "Initial.",
+			Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+			HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || opened.Pull == nil {
+			t.Fatalf("initial open = %+v, err=%v", opened, err)
+		}
+		prID := opened.Pull.ID
+		if _, err := a.s.db.W.Exec(`UPDATE external_links SET kind = 'pull', repo = ?, number = ? WHERE issue_id = ?`, opened.Pull.Repo, opened.Pull.Number, task.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+			Project: a.p.Key, Head: branch, Title: task.Title, Body: "Updated.",
+			Issue: task.Key, For: task.Key, Review: ShipReview,
+			HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+		})
+		if err != nil || res.Held == "" {
+			t.Fatalf("ShipReview = %+v, err=%v", res, err)
+		}
+		// Tick 1s so audit is queued/running while round stays RoundPending.
+		a.tick(time.Second)
+		return a, ag, task, prID
+	}
+
+	t.Run("session_end", func(t *testing.T) {
+		a, ag, _, prID := setup(t, "ag-pend-end-1", "wp-cli-pend-end")
+		if _, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{
+			SessionID: "ag-pend-end-1", Machine: "laptop", CLI: "antigravity", Cwd: "/work/app", Event: "SessionEnd",
+		}}); err != nil {
+			t.Fatal(err)
+		}
+		pr, err := a.s.prByID(a.ctx, a.s.db.R, prID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pr.ArmedAt != nil {
+			if why, _, herr := a.s.reviewHold(a.ctx, pr); herr != nil || why == "" {
+				t.Fatalf("after SessionEnd on Pending round, armed PR %d lost reviewHold before disarm", prID)
+			}
+		}
+		a.tick(time.Minute)
+		var armedAt *int64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("PR %d remained armed after SessionEnd on Pending round", prID)
+		}
+	})
+
+	t.Run("moved_on", func(t *testing.T) {
+		a, ag, _, prID := setup(t, "ag-pend-move-1", "wp-cli-pend-move")
+		other := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Other task", Agent: "google/antigravity"})
+		if _, err := a.s.AgentTake(a.ctx, ag, other.Key, ""); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(4 * time.Minute)
+		var armedAt *int64
+		if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+			t.Fatal(err)
+		}
+		if armedAt != nil {
+			t.Fatalf("PR %d remained armed after moving on during Pending round", prID)
+		}
+	})
+}
+
+// WP-2094 (Audit 2527.4): After a no-audit-runner failover leaves the round
+// Failed and opens the PR unarmed, a later plain wp ship must hold rather than
+// silently arming the unreviewed PR.
+func TestCLIReviewNoRunnerFailoverHoldsLaterPlainShip(t *testing.T) {
+	a, _, g := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-norunner-hold-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI no-runner hold", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-norunner-hold", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, err=%v", res, err)
+	}
+	// Take the audit runner offline and advance past heldNoRunnerWait without
+	// reviving runners (a.tick updates runners.last_seen_at).
+	a.s.Wait()
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(heldNoRunnerWait + 2*time.Minute))
+	a.s.RunAutopilot(a.ctx)
+	a.s.Wait()
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("expected 1 PR opened on no-runner failover, got %d", len(created))
+	}
+
+	res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-norunner-hold", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Held == "" || res2.Pull != nil {
+		t.Fatalf("plain ShipAuto after no-runner failover = %+v; want held", res2)
+	}
+}
+
+// WP-2094 (Audit 2527.5): No-runner failover on an already-open armed PR must
+// disarm auto-merge BEFORE marking the Pending round Failed (lifting reviewHold),
+// and keep the round Pending if disarm fails.
+func TestCLIReviewNoRunnerFailoverOnArmedOpenPRDisarmsBeforeEndingRound(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-norunner-arm-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI no-runner armed PR", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-norunner-arm", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial open = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.db.W.Exec(`UPDATE external_links SET kind = 'pull', repo = ?, number = ? WHERE issue_id = ?`, opened.Pull.Repo, opened.Pull.Number, task.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	if res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-norunner-arm", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	}); err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	var roundID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Take audit runner offline and block disarm transiently (don't call a.tick,
+	// which refreshes runners.last_seen_at).
+	a.s.Wait()
+	if _, err := a.s.db.W.Exec(`UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`CREATE TRIGGER fail_norunner_disarm BEFORE UPDATE ON pull_requests WHEN OLD.armed_at IS NOT NULL AND NEW.armed_at IS NULL BEGIN SELECT RAISE(ABORT, 'disarm blocked'); END`); err != nil {
+		t.Fatal(err)
+	}
+
+	a.setClock(a.clockNow().Add(heldNoRunnerWait + 2*time.Minute))
+	a.s.RunAutopilot(a.ctx)
+	a.s.Wait()
+
+	// Because disarm failed, the Pending round must stay Pending so reviewHold
+	// stays active while the PR is still armed.
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundPending {
+		t.Fatalf("round state after failed no-runner disarm = %q, want %q", state, RoundPending)
+	}
+
+	// Drop trigger and advance clock past retry without reviving runners:
+	// PR disarms and round ends.
+	if _, err := a.s.db.W.Exec(`DROP TRIGGER fail_norunner_disarm`); err != nil {
+		t.Fatal(err)
+	}
+	a.setClock(a.clockNow().Add(5 * time.Minute))
+	a.s.RunAutopilot(a.ctx)
+	a.s.Wait()
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("PR %d remained armed after no-runner disarm retry", prID)
+	}
+}

@@ -232,7 +232,7 @@ func endOf(in roundIn) (roundOut, bool) {
 	switch {
 	case in.State == RoundRunning && in.RunOpen && in.Check != checkAbsent:
 		return roundOut{}, false
-	case in.Unshipped && in.State == RoundRunning && in.ExistingPR && in.ClaimHeld && (!in.RunOpen || in.SessionEnded):
+	case in.Unshipped && (in.State == RoundRunning || in.State == RoundPending) && in.ExistingPR && in.ClaimHeld && (!in.RunOpen || in.SessionEnded):
 		why := "the session ended during the review"
 		if !in.RunOpen && !in.SessionEnded {
 			why = "the session moved on during the review"

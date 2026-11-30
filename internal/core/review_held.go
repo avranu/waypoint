@@ -1141,6 +1141,30 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 	}
 }
 
+// roundEffectiveAuditID returns the ID of the audit whose findings were handed
+// to the session for round: work_log.audit_id when audit_note is empty, else
+// the finished review-round:<round>:sonnet reviewer audit (matching
+// againReviewerSQL, WP-2094 / Audit 2527.1).
+func (s *Service) roundEffectiveAuditID(ctx context.Context, round int64) (int64, error) {
+	ra, err := s.roundAuditOf(ctx, round)
+	if err != nil {
+		return 0, err
+	}
+	if ra.note == "" {
+		return ra.id, nil
+	}
+	var id int64
+	err = s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`,
+		fmt.Sprintf(reviewerAuditKey, round), AuditDone).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return id, nil
+}
+
 // carryAuditsErr is carryAudits returning any handover error so callers that
 // report the outcome (such as shipAuthorize on a stopped failover) don't claim
 // findings were carried when an audit handover failed (WP-2094).
@@ -1151,27 +1175,27 @@ func (s *Service) carryAuditsErr(ctx context.Context, round, prID int64, number 
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}
-			if ra, err := s.roundAuditOf(ctx, e); err != nil {
+			if aid, err := s.roundEffectiveAuditID(ctx, e); err != nil {
 				s.log.WarnContext(ctx, "read an earlier round's audit to carry", "round", e, "err", err)
 				errs = append(errs, err)
-			} else if ra.id != 0 {
-				s.reopenUnverified(ctx, ra.id)
-				if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", ra.id, "err", err)
+			} else if aid != 0 {
+				s.reopenUnverified(ctx, aid)
+				if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", aid, "err", err)
 					errs = append(errs, err)
 				}
 			}
 		}
 	}
-	if ra, err := s.roundAuditOf(ctx, round); err != nil {
+	if aid, err := s.roundEffectiveAuditID(ctx, round); err != nil {
 		s.log.WarnContext(ctx, "read a round's audit to carry", "round", round, "err", err)
 		errs = append(errs, err)
-	} else if ra.id != 0 {
+	} else if aid != 0 {
 		if s.checkDidntRun(ctx, round) != "" {
-			s.reopenUnverified(ctx, ra.id)
+			s.reopenUnverified(ctx, aid)
 		}
-		if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", ra.id, "err", err)
+		if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
 			errs = append(errs, err)
 		}
 	}

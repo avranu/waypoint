@@ -529,6 +529,27 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, "", "", err
 	}
 	g.byWaypoint = in.byWaypoint
+	// On an already-open PR, even when default pre-PR reviews are off or no
+	// runner is currently online (g.no != ""), a plain wp ship (ShipAuto) must
+	// still go through the active review gate if a Pending/Running --review
+	// round is already open for this run (WP-2094, Audit 2527.2).
+	if g.no != "" && existing && intent == ShipAuto && g.x != nil && g.issueID != 0 {
+		run := g.run
+		if run == 0 {
+			var rerr error
+			if run, rerr = s.openRunIn(ctx, s.db.R, g.x.ID, g.issueID); rerr != nil {
+				return false, "", "", rerr
+			}
+		}
+		if run != 0 {
+			if _, st, _, _, rerr := s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, run, head); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+				return false, "", "", rerr
+			} else if st == RoundPending || st == RoundRunning {
+				g.run = run
+				g.no = ""
+			}
+		}
+	}
 	if g.no != "" {
 		switch {
 		case existing && intent == ShipAuto:
@@ -869,16 +890,28 @@ func (s *Service) failoverHoldForExistingPR(ctx context.Context, repo, branch, t
 	err = s.db.R.QueryRowContext(ctx, `SELECT id, state, coalesce(json_extract(before_pr, '$.failover_opened'), 0)
 		FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != ''
 		AND json_extract(before_pr, '$.branch') = ? ORDER BY id DESC LIMIT 1`, issueID, branch).Scan(&roundID, &state, &failoverOpened)
-	if err != nil || !failoverOpened || state != RoundSkipped {
+	if err != nil || !failoverOpened || state == RoundPending || state == RoundRunning {
 		return ""
 	}
-	if ra, err := s.roundAuditOf(ctx, roundID); err == nil && ra.id != 0 {
-		todo, lines, err := s.againTodoLines(ctx, ra.id)
-		if err != nil || len(todo) == 0 {
+	if auditID, err := s.roundEffectiveAuditID(ctx, roundID); err == nil && auditID != 0 {
+		if a, aerr := s.auditRow(ctx, auditID); aerr == nil && a.Status == AuditDone {
+			todo, lines, err := s.againTodoLines(ctx, auditID)
+			if err != nil {
+				return ""
+			}
+			if len(todo) > 0 {
+				return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
+					pr.Repo, pr.Number, cmp(taskKey, "this task"), auditID, plural1(len(todo), "finding"), lines, markHint(todo[0], "why"))
+			}
+			var checkID int64
+			if cerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, roundID), AuditDone).Scan(&checkID); cerr == nil && checkID != 0 {
+				if ctodo, clines, terr := s.againTodoLines(ctx, checkID); terr == nil && len(ctodo) > 0 {
+					return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
+						pr.Repo, pr.Number, cmp(taskKey, "this task"), checkID, plural1(len(ctodo), "finding"), clines, markHint(ctodo[0], "why"))
+				}
+			}
 			return ""
 		}
-		return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
-			pr.Repo, pr.Number, cmp(taskKey, "this task"), ra.id, plural1(len(todo), "finding"), lines, markHint(todo[0], "why"))
 	}
 	return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint without an adversarial review for %s. Run `wp ship --review` to review it (or `wp ship --skip-review WHY` to arm it without reviewing).",
 		pr.Repo, pr.Number, cmp(taskKey, "this task"))

@@ -477,27 +477,28 @@ func (s *Service) endStepRound(ctx context.Context, t *tx, roundID int64, why st
 	if roundID == 0 {
 		return nil
 	}
+	if interrupt && s.existingPRReviewNeedsDisarm(ctx, t, roundID) {
+		// Leave an existing-PR Pending/Running round whose task is still
+		// claimed by its own agent active so reviewHold stays in place until
+		// shipSettledRounds disarms the open PR and carries its audit
+		// (WP-2094, Audits 2511.1, 2527.3).
+		return nil
+	}
 	if _, err := s.setRound(ctx, t, roundID, []string{RoundPending}, RoundSkipped, why); err != nil {
 		return err
 	}
 	if interrupt {
-		// Leave an existing-PR Running round whose task is still claimed by
-		// its own agent in RoundRunning so reviewHold stays active until
-		// shipSettledRounds disarms the open PR and carries its audit
-		// (WP-2094, Audit 2511.1).
-		if s.existingPRReviewNeedsDisarm(ctx, t, roundID) {
-			return nil
-		}
 		_, err := s.setRound(ctx, t, roundID, []string{RoundRunning}, RoundInterrupted, why)
 		return err
 	}
 	return nil
 }
 
-// existingPRReviewNeedsDisarm reports whether roundID is a Running review
-// scheduled on an already-open (or failover-opened) PR whose task is still
-// claimed by that round's own agent, so stopping its step must not interrupt
-// it and drop reviewHold before failover disarms the PR (WP-2094, Audit 2511.1).
+// existingPRReviewNeedsDisarm reports whether roundID is a Pending or Running
+// review scheduled on an already-open (or failover-opened) PR whose task is
+// still claimed by that round's own agent, so stopping its step must not end
+// it and drop reviewHold before failover disarms the PR (WP-2094, Audits
+// 2511.1, 2527.3).
 func (s *Service) existingPRReviewNeedsDisarm(ctx context.Context, q queryer, roundID int64) bool {
 	var state, rawBP, agent, sessAgent, claimedBy string
 	var issueID int64
@@ -506,7 +507,7 @@ func (s *Service) existingPRReviewNeedsDisarm(ctx context.Context, q queryer, ro
 		WHERE w.id = ? AND w.kind = 'review'`, roundID).Scan(&state, &rawBP, &agent, &sessAgent, &issueID, &claimedBy) != nil {
 		return false
 	}
-	if state != RoundRunning || rawBP == "" || claimedBy == "" {
+	if (state != RoundPending && state != RoundRunning) || rawBP == "" || claimedBy == "" {
 		return false
 	}
 	owner := cmp(agent, sessAgent)

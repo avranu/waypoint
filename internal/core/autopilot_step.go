@@ -1501,6 +1501,19 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
 	}
 	var early *reviewPlan
+	if pending != nil && roundBeforePR(ctx, s.db.R, pending.id) != nil {
+		if in, rerr := s.roundInOf(ctx, pending.id); rerr != nil {
+			return rerr
+		} else if !in.RunOpen {
+			if out := decideRound(in); out.Do == doRelease {
+				if _, serr := s.shipOwed(ctx, pending.id); serr != nil {
+					s.log.WarnContext(ctx, "autopilot: release pending review after session moved on", "step", st.id, "round", pending.id, "err", serr)
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't release "+pending.key+"'s review, trying again: "+forgeSaid(serr), now+autopilotRetry.Milliseconds())
+				}
+				return s.stepUpdate(ctx, st.id, StepStopped, "moved", out.Why, 0)
+			}
+		}
+	}
 	if pending != nil {
 		plan, waits, err := s.reviewWorkFirst(ctx, st, x, pending, prompted, now)
 		if err != nil || waits {
@@ -1647,6 +1660,17 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			why := fmt.Sprintf("no runner was online on %s to start it for %d minutes", x.Machine, int(heldNoRunnerWait.Minutes()))
 			if cliPolled {
 				why = fmt.Sprintf("no audit runner was online to review it for %d minutes", int(heldNoRunnerWait.Minutes()))
+			}
+			// On an already-open PR, disarm auto-merge BEFORE marking the
+			// Pending round Failed (which lifts reviewHold), failing closed
+			// if disarm fails (WP-2094, Audit 2527.5).
+			if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil && bp.Existing {
+				if prID := s.openPROfBranch(ctx, bp); prID != 0 {
+					if _, derr := s.disarmUnreviewedPR(ctx, nil, prID); derr != nil {
+						s.log.WarnContext(ctx, "autopilot: disarm open pull request before releasing held review", "round", review.id, "task", review.key, "pr", prID, "err", derr)
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't disarm "+review.key+"'s pull request before releasing its review: "+derr.Error(), now+autopilotRetry.Milliseconds())
+					}
+				}
 			}
 			s.setRoundNow(ctx, review.id, []string{RoundPending}, RoundFailed, why)
 			s.dropReviewCompact(ctx, user, review.id)
