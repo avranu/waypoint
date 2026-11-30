@@ -251,6 +251,11 @@ func evalHookNudge(c *cli, in hookEventInput) (harness.Reply, func()) {
 		r = &nudgeRule{kind: chainKind, text: chainText}
 	}
 	const picReason = "a picture from this project's checkouts or scratchpads, a task's attachments, or wp shot (WP-1137)"
+	if r != nil && (r.kind == "gh-on-forgejo" || r.kind == "forge-api" || r.kind == "branch-sweep") {
+		if !c.tellSessionOnce(nudgeTold+r.kind, in.SessionID, in.AgentID, hookCountWait(hookNudgeTimeout)) {
+			r = nil
+		}
+	}
 	if r == nil {
 		if allow {
 			return harness.Reply{Event: harness.EventPreToolUse, Decision: "allow", Reason: picReason}, nil

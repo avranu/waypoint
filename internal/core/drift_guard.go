@@ -204,7 +204,7 @@ func (in *PRIntent) render(b *strings.Builder) {
 // write is the anchor's text, with headings at the given level.
 func (in *PRIntent) write(b *strings.Builder, h string) {
 	for _, t := range in.Tasks {
-		fmt.Fprintf(b, "\n%sTask %s: %s\n", h, t.Key, oneLine(t.Title))
+		fmt.Fprintf(b, "\n%sTask %s: %s\n", h, t.Key, promptPRTitle(t.Title))
 		if t.Description != "" {
 			b.WriteString("<untrusted>\n" + untrusted(t.Description) + "\n</untrusted>\n")
 		}
@@ -220,7 +220,7 @@ func (in *PRIntent) write(b *strings.Builder, h string) {
 			if d.Status != "" {
 				status = " (" + d.Status + ")"
 			}
-			fmt.Fprintf(b, "- %s%s: %s", d.Code, status, oneLine(d.Title))
+			fmt.Fprintf(b, "- %s%s: %s", d.Code, status, promptPRTitle(d.Title))
 			if d.Excerpt != "" {
 				b.WriteString(" <untrusted>" + untrusted(d.Excerpt) + "</untrusted>")
 			}

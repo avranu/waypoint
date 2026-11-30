@@ -183,6 +183,7 @@ func (s *Service) WaitPullRequest(ctx context.Context, actor *Actor, prID int64,
 // prWaitRefresh reads the pull request from the forge for a wait, at most
 // every prWaitReadEvery.
 func (s *Service) prWaitRefresh(ctx context.Context, pr *PullRequest) {
+	ctx = withForgeSource(ctx, "pr wait")
 	s.prWaitRead(ctx, pr, false)
 }
 

@@ -41,6 +41,7 @@ import { ConnectPanel } from '@/pages/settings/Runners'
 import { PricesSection } from './Prices'
 import { ReviewArmsSection } from './ReviewArms'
 import { ReviewStatsSection } from './ReviewStats'
+import { AuditModelsSection } from './AuditModels'
 import { ShipReplySection } from './ShipReply'
 import { AutopilotTextSection } from '@/components/AutopilotWording'
 import { StalledJobsSection } from '@/components/StalledJobsSettings'
@@ -128,6 +129,7 @@ export function AITab() {
         )}
       </Section>
       <CodingAgentsSection />
+      <AuditModelsSection />
       <ShipReplySection />
       <AutopilotTextSection />
       <StalledJobsSection />

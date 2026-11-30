@@ -146,8 +146,10 @@ func (c *cli) machineReport() machineReport {
 		}
 		body := string(b)
 		switch {
-		case rel == ".claude.json":
+		case rel == ".claude.json" || rel == ".gemini/config/mcp_config.json":
 			body = mcpNamesOnly(body)
+		case rel == ".gemini/config/hooks.json" || rel == ".agents/hooks.json" || rel == ".agent/hooks.json":
+			body = redactAntigravityHooks(body)
 		case strings.HasSuffix(rel, ".json"):
 			body = redactJSON(body)
 		case strings.HasPrefix(rel, ".claude/hooks/"):
@@ -196,9 +198,33 @@ func (c *cli) machineReport() machineReport {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
 		add(".codex/hooks.json", filepath.Join(home, ".codex", "hooks.json"))
+		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
-		add(".gemini/config/hooks.json", filepath.Join(home, ".gemini", "config", "hooks.json"))
 		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
+		add(".gemini/config/hooks.json", filepath.Join(geminiCfg, "hooks.json"))
+		add(".gemini/config/mcp_config.json", filepath.Join(geminiCfg, "mcp_config.json"))
+		for _, sub := range []string{"rules", "agents"} {
+			root := filepath.Join(geminiCfg, sub)
+			var found []string
+			_ = filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+				if err != nil || d.IsDir() || !strings.HasSuffix(p, ".md") {
+					return nil
+				}
+				found = append(found, p)
+				return nil
+			})
+			sort.Strings(found)
+			for _, p := range found {
+				rel, _ := filepath.Rel(geminiCfg, p)
+				add(".gemini/config/"+filepath.ToSlash(rel), p)
+			}
+		}
+		if skills, err := filepath.Glob(filepath.Join(geminiCfg, "skills", "*", "SKILL.md")); err == nil {
+			sort.Strings(skills)
+			for _, p := range skills {
+				add(".gemini/config/skills/"+filepath.Base(filepath.Dir(p))+"/SKILL.md", p)
+			}
+		}
 	}
 	r.Checks = append(r.Checks, hooksCheck())
 	for _, a := range harness.NonClaude() {
@@ -303,7 +329,14 @@ var secretKeyCLI = lazyre.New(`(?i)(token|secret|password|passwd|api[_-]?key|api
 
 // redactJSON replaces every env value, header and secret-looking value with
 // •••; text that isn't JSON isn't sent.
-func redactJSON(raw string) string {
+func redactJSON(raw string) string { return redactJSONRoot(raw, "") }
+
+// redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
+// keys are named hook groups (e.g. "waypoint") mapping directly to event names
+// (e.g. "SessionStart") without a wrapping "hooks" object.
+func redactAntigravityHooks(raw string) string { return redactJSONRoot(raw, "hooksRoot") }
+
+func redactJSONRoot(raw, startUnder string) string {
 	var v any
 	if json.Unmarshal([]byte(raw), &v) != nil {
 		return ""
@@ -315,6 +348,9 @@ func redactJSON(raw string) string {
 			for k, val := range t {
 				m, isMap := val.(map[string]any)
 				switch {
+				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
+					// A hook group; an env or headers object beside them is masked.
+					t[k] = walk(val, "hooks")
 				case k == "env" || k == "headers" || under == "env":
 					if isMap {
 						for ek := range m {
@@ -331,7 +367,9 @@ func redactJSON(raw string) string {
 					t[k] = redactURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
-				case under != "hooks" && secretKeyCLI.MatchString(k):
+				// Under hooks, event names ("SessionStart") hold lists of
+				// handlers; anything else with a secret's name is masked.
+				case (under != "hooks" || !isArr(val)) && secretKeyCLI.MatchString(k):
 					if isMap {
 						t[k] = walk(val, "env")
 					} else {
@@ -354,7 +392,7 @@ func redactJSON(raw string) string {
 		}
 		return x
 	}
-	b, err := json.MarshalIndent(walk(v, ""), "", "  ")
+	b, err := json.MarshalIndent(walk(v, startUnder), "", "  ")
 	if err != nil {
 		return ""
 	}

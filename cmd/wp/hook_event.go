@@ -26,12 +26,16 @@ import (
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
+// hookHTTPTimeout is how long a hook waits for one request. A var so a test
+// that needs its send to arrive can give it longer: a loaded CI runner under
+// -race can take more than this for one write.
+var hookHTTPTimeout = 3 * time.Second
+
 const (
-	hookHTTPTimeout = 3 * time.Second
-	endHTTPTimeout  = 1200 * time.Millisecond
-	maxStopAwait    = 8
-	outboxMax       = 200
-	outboxMaxAge    = 24 * time.Hour
+	endHTTPTimeout = 1200 * time.Millisecond
+	maxStopAwait   = 8
+	outboxMax      = 200
+	outboxMaxAge   = 24 * time.Hour
 )
 
 // hookEventInput is the canonical hook event input used across all Waypoint
@@ -575,6 +579,9 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 	}
 	c.trackAgentsLocally(in)
+	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && (in.Source == "compact" || in.Source == "clear")) {
+		c.clearSessionTold(in.SessionID, hookCountWait(eventHookTimeout(in.HookEventName)))
+	}
 	if c.server() == "" || c.token() == "" {
 		if slash != "" {
 			return harness.Reply{
@@ -746,6 +753,16 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
+			if in.Source == "resume" {
+				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
+					return harness.Reply{
+						Event:    harness.EventSessionStart,
+						RawEvent: in.RawEvent,
+						Context:  truncateUTF8(text, maxSessionContext),
+					}, nil
+				}
+				return harness.Reply{}, nil
+			}
 			return harness.Reply{
 				Event:    harness.EventSessionStart,
 				RawEvent: in.RawEvent,
@@ -764,6 +781,19 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		text := c.withTidyHint(res.Text, in)
 		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
+		if in.Source == "resume" {
+			// The server sends a resumed session only the instructions it
+			// hasn't had yet (deliverInstructions), so they go through; the
+			// kit is already in the restored context.
+			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
+				return harness.Reply{
+					Event:    harness.EventSessionStart,
+					RawEvent: in.RawEvent,
+					Context:  truncateUTF8(text, maxSessionContext),
+				}, nil
+			}
+			return harness.Reply{}, nil
+		}
 		return harness.Reply{
 			Event:    harness.EventSessionStart,
 			RawEvent: in.RawEvent,

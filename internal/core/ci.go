@@ -305,18 +305,21 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 }
 
 // refreshPRChecks reads the checks on a pull request's head now.
-func (s *Service) refreshPRChecks(ctx context.Context, prID int64) {
+// Reports whether the forge read succeeded.
+func (s *Service) refreshPRChecks(ctx context.Context, prID int64) bool {
 	pr, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil || pr.HeadSHA == "" {
-		return
+		return false
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return
+		return false
 	}
 	if err := s.refreshHead(ctx, f, pr.Repo, pr.HeadSHA); err != nil {
 		s.log.Debug("read checks", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return false
 	}
+	return true
 }
 
 // liveHeadSQL: the ci_heads row h is the current head of an open or draft
@@ -369,9 +372,11 @@ func (s *Service) PollCI(ctx context.Context) {
 }
 
 // pruneCI forgets heads older than a month, CI hosts' job usage older
-// than two months, and old CI evidence.
+// than two months, and old CI evidence. An open pull request's head that has
+// had a manual re-run stays: forgetting it would give its re-runs back
+// (WP-1661).
 func (s *Service) pruneCI(ctx context.Context) {
-	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_heads WHERE seen_at < ?`, s.nowMS()-30*24*time.Hour.Milliseconds()); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_heads AS h WHERE h.seen_at < ? AND NOT (h.manual_reruns > 0 AND `+liveHeadSQL+`)`, s.nowMS()-30*24*time.Hour.Milliseconds()); err != nil {
 		s.log.WarnContext(ctx, "best-effort write failed", "err", err)
 	}
 	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM ci_job_usage WHERE started_at < ?`, s.nowMS()-ciUsageKeep.Milliseconds()); err != nil {

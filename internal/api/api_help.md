@@ -163,27 +163,27 @@ The CI board (WP-225): Forgejo Actions on the attached repos, with ETAs:
                                       per day or week jobs, failures, runner time, runner wait, full-run
                                       time, merges and time per merge; the last 7 days against the 7 before;
                                       each full-tier job's p50 now and before (?repo=OWNER/NAME, ?days=N
-                                      up to 730, default 30; ?bucket=day|week; ?format=text: wp ci history)
+                                      up to 730, default 30; ?bucket=day|week; ?format=text: wp report ci history)
     GET  /ci/line                     each merge line (WP-1658): its armed pull requests in order with their
                                       babysit and live stack or batch; per UTC day the stacks and batches
                                       started, by state and why they ended, merges and how many used one,
                                       full-tier runs per merge (?repo=OWNER/NAME, ?days=N up to 90,
-                                      default 7; ?format=text: wp ci line)
+                                      default 7; ?format=text: wp report ci line)
     GET  /ci/tests                    from the backend test jobs' evidence (WP-704): flaky tests (passed and
                                       failed on one commit, with a score), the slowest tests and packages,
                                       tests failing on the default branch (?repo, ?view=flaky|slow|failing,
-                                      ?days=N up to 30, ?package=P, ?limit=N; ?format=text: wp ci tests)
+                                      ?days=N up to 30, ?package=P, ?limit=N; ?format=text: wp report ci tests)
     GET  /ci/coverage                 a commit's coverage, shards merged: per package, or ?path= a directory,
                                       package or file; the default branch's trend (?repo, ?sha=PREFIX;
-                                      default the default branch's newest; ?format=text: wp ci coverage)
+                                      default the default branch's newest; ?format=text: wp report ci coverage)
     GET  /ci/suppressions             the default branch's #nosec, //nolint and //wplint:ignore comments:
                                       count by rule, added and removed (?repo, ?days=N default 30, ?all=1
-                                      lists them; ?format=text: wp ci suppressions)
+                                      lists them; ?format=text: wp report ci suppressions)
 
 The escape ledger (WP-705, WP-ADR68): bug fixes traced to the change that introduced them.
 
     GET  /escapes/stats               escapes per week, median lifetime, stage found and detector split, reopens, proofs,
-                                      fixes of fixes (?project=KEY, ?repo=OWNER/NAME, ?days=N; ?format=text: wp escapes)
+                                      fixes of fixes (?project=KEY, ?repo=OWNER/NAME, ?days=N; ?format=text: wp report quality escapes)
     GET  /escapes                     the rows, newest first (same filters, ?key=KEY-N, ?limit=N; ?format=text)
     GET  /escapes/files?repo=O/N      per-file counts that wp code risk scores with, and the repo's total
     GET  /escapes/due                 merged bug fixes not traced yet (?machine=NAME, ?repo=O/N, ?limit=N; runners)
@@ -359,7 +359,7 @@ does (issues created or closed, comments, pages, requests, runs) is recorded on 
     GET  /sessions/{id}/usage        what that session used, joined from the usage tables by person, machine
                                      and CLI session id: {has_data, private, totals, models, kinds (the session
                                      and its subagents), tools, bash (command heads), refusals}. Usage is the
-                                     owner's (and admins'); others get {private:true}; agents are refused
+                                     owner's (and admins'); others get {private:true}; an agent reads its own person's sessions only
 
 ## Agents overview (WP-D16)
 
@@ -655,7 +655,7 @@ lists carry "uses" (90 days) and "last_used_at".
 
 ## Usage analytics (WP-D20)
 
-`wp usage sync` (from the Claude Code hooks, a runner, or by hand) uploads what Claude Code sessions
+`wp record usage --from-transcripts` (from the Claude Code hooks, a runner, or by hand) uploads what Claude Code sessions
 used, read from their transcripts; `wp statusline` uploads the subscription quota. One person's
 data: they and admins read it back, never agents or project members. Uploads are idempotent by
 chunk id (one per transcript file range), so repeating one counts it once; negative counts are
@@ -687,6 +687,7 @@ differences (a message written again with more tokens). Cost is API-equivalent, 
     GET  /usage/feature?ref=KEY|VERSION&window=30&repo=OWNER/NAME&…   tasks whose runs had a release against those
                                     whose runs didn't, from what each run recorded (WP-256): had, before, partial, unknown
     GET  /usage/task/KEY            one task's usage, each run's versions, the tools it used and (admins) its experiment arms
+    GET  /usage/no-task             spend no task was found for, split into carry-over to earlier runs and sessions that never had one (?days=N&user=)
     GET  /usage/summary             this week's tokens, cache hit rate and quota, for the overview page
     GET  /usage/breakdown?by=repo|machine|session|kind|model&limit=100   more rows than the overview shows
     GET  /usage/refusals?before=ID&limit=25     older refused calls, with their excerpts
@@ -721,7 +722,8 @@ differences (a message written again with more tokens). Cost is API-equivalent, 
                                     complete (no hole), sizes, whether every piece was redacted, and redactions (values blanked,
                                     with redaction_rules by rule; null when any piece predates the counts)
     GET  /usage/transcript?session=ID&file=main|PATH&machine=&user=&gen=   one file's JSONL, whole lines in order;
-                                    a person only (an agent's shell is refused). A stored piece that fails its
+                                    your own person's, also from an agent that holds the transcripts.read permission (a person's own login has it; the Read only
+                                    preset does not) but never an automation; `user=` another person or `all` is for admin people only. A stored piece that fails its
                                     check after bytes went out breaks the connection instead of ending the body
     POST /slot-holds?machine=&pending=&oldest=&dropped=   {"holds":[...]} up to 500 test slot holds a machine recorded
                                     (WP-1646); pending, oldest (queued_at ms) and dropped are the machine's outbox state, kept
@@ -950,7 +952,7 @@ steers or clears one in effect.
                                      admins only; days up to 730; ?format=text: wp pr review-stats)
     GET  /mistakes?project=KEY       recurring mistakes filed as check tasks (WP-710): key, label, issue,
                                      state (open, landed, declined), instances, recurred since the
-                                     check landed (?format=text: wp mistakes)
+                                     check landed (?format=text: wp report quality mistakes)
     GET  /projects/{key}/templates   POST /projects/{key}/templates {"name","type","title",
                                      "description","labels":[],"points","subtasks":[]}
     PATCH|DELETE /projects/{key}/templates/{id}
@@ -1056,6 +1058,10 @@ steers or clears one in effect.
                                      union of the holds' armed time after their head first passed CI
     POST /pulls/{id}/check           read its threads and checks from the forge now, re-evaluate the gate;
                                      returns the detail (editors; what "@waypoint check" does)
+    POST /pulls/{id}/rerun[?job=NAME] re-run the failed and cancelled jobs of the head's runs, without a push
+                                     (editors, agents too; at most twice per head; job: only that failed job,
+                                     Forgejo only; blank is refused) → {jobs[], runs, run_url, head, count, max,
+                                     partial, unrecorded}
     GET /pulls/{id}/readiness        {ready, reasons[], only_waiting, checking}: open, not a draft, mergeable, every
                                      check passed, the repo's required checks passed, gate green (if on), no
                                      person asked for changes; when armed, also reviews settled and quiet
@@ -1068,8 +1074,9 @@ steers or clears one in effect.
                                      repo's; delete_branch defaults to true; the head it checked is passed to
                                      the forge; with head, only if that is still its head). With when_ready it
                                      is armed instead and merged the moment it is ready. → {merged, armed,
-                                     reasons[], sha}. Editors; agents only for pull requests they wrote. Audited
-    DELETE /pulls/{id}/merge         take merge-when-ready off
+                                     reasons[], sha}. Editors (agents too) may arm with when_ready; agents
+                                     merge immediately only pull requests they wrote. Audited
+    DELETE /pulls/{id}/merge         take merge-when-ready off (editors, agents too)
     POST|DELETE /pulls/{id}/after/{number}?repo=owner/name
                                      merge only after pull request {number} (its own repo by default, same
                                      forge) has merged, or drop that (WP-912; wp pr after) → the detail, with
@@ -1106,8 +1113,12 @@ steers or clears one in effect.
     POST /pulls/{id}/babysit {model, via}
                                      start babysitting it (editors, agents too; wp ship does): Waypoint watches it until it merges
                                      and hands each round of failed checks, conflicts and review comments to a fresh Claude Code
-                                     session on the starter's runner (model default sonnet). Starting one that is going returns it
+                                     session on the starter's runner (model default sonnet). Starting one that is resting, waiting on
+                                     a person (parked included) or backing off after a rate limit or runner fault
+                                     resumes it (not when an automation starts it); starting one that is running
+                                     returns it (one making no progress is running: its next round is the assessor's)
     DELETE /pulls/{id}/babysit       stop it (and a round's job in progress); clears one that gave up
+    POST /pulls/{id}/comments {body} post a conversation comment on the pull request on the forge (editors, agents too)
     GET /pulls/{id}/todo             the work packet: {checks[] (failed, with excerpts), conflict, rebase, comments[] (not dealt
                                      with, each with code: ±4 lines at the head), text}. Reads the review comments from the forge
     POST /review-comments/ack {ids, verdict, note}
@@ -1416,6 +1427,10 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
                                     with; {models} names the models ("" restores the default)
     GET|PUT /admin/ship-reply {"reply"}   the template wp ship gives an agent for its last
                                     message; {task} {pr} {url} ("" restores the default)
+    GET|PUT /admin/audit-models {"allow_claude_sonnet","claude_sonnet_first","models","reset"}
+                                    default model fallback order for adversarial audits (admins;
+                                    PUT people only): turn on Claude Code Sonnet fallback/first or
+                                    set an explicit cli/model chain without editing code
     GET /admin/pr-bodies?days=30&show=N   PR descriptions both ways: the template's Summary
                                     and a free model's, counts, unsupported names, the last N
                                     pairs (WP-55)

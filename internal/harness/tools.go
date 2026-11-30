@@ -116,6 +116,17 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 			out["limit"] = end
 		}
 		return ToolRead, marshalCanonical(out, rawArgs)
+	case "grep_search", "grep", "ripgrep":
+		return ToolGrep, rawArgs
+	case "find_by_name", "list_dir", "find_files", "glob":
+		return ToolGlob, rawArgs
+	case "notebook_edit":
+		out := map[string]any{}
+		if p := firstString(args, "NotebookPath", "notebook_path", "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["notebook_path"] = p
+			out["file_path"] = p
+		}
+		return ToolNotebookEdit, marshalCanonical(out, rawArgs)
 	case "edit_file", "replace_file_content", "multi_replace_file_content":
 		out := map[string]any{}
 		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
@@ -242,6 +253,10 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 			out["limit"] = lim
 		}
 		return ToolRead, marshalCanonical(out, rawArgs)
+	case "grep_search", "search_file_content", "grep":
+		return ToolGrep, rawArgs
+	case "glob", "list_directory", "find_by_name":
+		return ToolGlob, rawArgs
 	case "write_file", "write":
 		out := map[string]any{}
 		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {

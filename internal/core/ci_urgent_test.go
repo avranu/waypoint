@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"slices"
 	"strings"
 	"testing"
@@ -151,9 +152,18 @@ func TestPRUrgent(t *testing.T) {
 		t.Errorf("existing made urgent: %+v %v", again, err)
 	}
 
+	// Another agent with edit rights on the project can toggle ci-urgent too.
 	other := &Actor{User: e.admin.User, Agent: "openai/gpt-6"}
-	if _, err := e.s.SetPRUrgent(e.ctx, other, res.Pull.ID, false); err == nil {
-		t.Error("another agent took the label off")
+	if d, err := e.s.SetPRUrgent(e.ctx, other, res.Pull.ID, false); err != nil || d.Urgent {
+		t.Errorf("another agent took the label off: %+v %v", d, err)
+	}
+	if d, err := e.s.SetPRUrgent(e.ctx, other, res.Pull.ID, true); err != nil || !d.Urgent {
+		t.Errorf("another agent put the label on: %+v %v", d, err)
+	}
+	// A token without pulls.write is refused.
+	readOnlyPerm := &Actor{User: e.admin.User, Agent: "openai/gpt-6", Permissions: PermissionSet{PermPullsRead: true}}
+	if _, err := e.s.SetPRUrgent(e.ctx, readOnlyPerm, res.Pull.ID, false); !errors.Is(err, ErrForbidden) {
+		t.Errorf("without pulls.write: %v, want forbidden", err)
 	}
 	if _, err := e.s.SetPRUrgent(e.ctx, e.admin, res.Pull.ID, false); err != nil {
 		t.Errorf("a person took the label off: %v", err)

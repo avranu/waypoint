@@ -461,7 +461,7 @@ func (c *cli) runSetup(p *setupPlan) error {
 }
 
 // cliLabels name the coding-agent CLIs as people know them.
-var cliLabels = map[string]string{"claude": "Claude Code", "codex": "Codex", "opencode": "opencode", "cursor": "Cursor"}
+var cliLabels = map[string]string{"claude": "Claude Code", "codex": "Codex", "opencode": "opencode", "cursor": "Cursor", "antigravity": "Antigravity"}
 
 // agentCLISummary says which coding agents the runner found and whether each
 // is signed in, so a subscription that isn't connected yet shows here, with

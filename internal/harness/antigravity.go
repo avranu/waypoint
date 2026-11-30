@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -13,10 +14,12 @@ import (
 const (
 	antigravityHookKey    = "waypoint"
 	antigravityHookSchema = 1
-	// Antigravity tool matcher covering shell (including interactive task input),
-	// file read/edit/write, subagent, and user-question tools.
-	antigravityPreToolMatcher  = "run_command|manage_task|send_command_input|read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|invoke_subagent|ask_question"
-	antigravityPostToolMatcher = "run_command|read_file|view_file|edit_file|write_file|write_to_file|replace_file_content|multi_replace_file_content|ask_question"
+	// Match every tool on PreToolUse so read-only runner jobs deny MCP tools,
+	// subagents, and future tools too (non-read-only sessions fast-path
+	// unwatched tools to {}). Match every tool on PostToolUse so the burn
+	// meter and pause pull see every tool completion.
+	antigravityPreToolMatcher  = "*"
+	antigravityPostToolMatcher = "*"
 )
 
 type antigravityAdapter struct{}
@@ -68,6 +71,7 @@ func (antigravityAdapter) Installed(home string, getenv func(string) string, loo
 	}
 	if dirExists(filepath.Join(home, ".gemini", "config")) ||
 		dirExists(filepath.Join(home, ".gemini", "antigravity")) ||
+		dirExists(filepath.Join(home, ".gemini", "antigravity-cli")) ||
 		dirExists(filepath.Join(home, ".t3", "userdata", "providers", "antigravity")) {
 		return true
 	}
@@ -98,6 +102,17 @@ type antigravityWire struct {
 	} `json:"toolCall"`
 }
 
+func antigravityWorkspacePath(u string) string {
+	u = strings.TrimSpace(u)
+	if strings.HasPrefix(u, "file://") {
+		if parsed, err := url.Parse(u); err == nil && parsed.Path != "" {
+			return parsed.Path
+		}
+		return strings.TrimPrefix(u, "file://")
+	}
+	return u
+}
+
 func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 	var w antigravityWire
 	if err := json.Unmarshal(raw, &w); err != nil {
@@ -105,16 +120,24 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 	}
 	cwd := strings.TrimSpace(w.Cwd)
 	if cwd == "" && len(w.WorkspacePaths) > 0 {
-		cwd = strings.TrimSpace(w.WorkspacePaths[0])
+		cwd = antigravityWorkspacePath(w.WorkspacePaths[0])
+	}
+	model := strings.TrimSpace(w.ModelName)
+	if strings.EqualFold(model, "auto") {
+		model = ""
+	}
+	sess := ""
+	if s := strings.TrimSpace(w.ConversationID); s != "" {
+		sess = SanitizeSessionID(s)
 	}
 	ev := Event{
 		Harness:         "antigravity",
 		Event:           w.HookEventName,
 		RawEvent:        w.HookEventName,
-		SessionID:       w.ConversationID,
+		SessionID:       sess,
 		TranscriptPath:  w.TranscriptPath,
 		Cwd:             cwd,
-		Model:           w.ModelName,
+		Model:           model,
 		Prompt:          w.LastUserInput,
 		StopHookActive:  w.ContinuationActive,
 		Reason:          w.TerminationReason,
@@ -129,10 +152,15 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 		ev.ToolName, ev.ToolInput = NormalizeTool("antigravity", w.ToolCall.Name, w.ToolCall.Args)
 	}
 	// fullyIdle belongs to Stop; a payload without hookEventName is still one.
-	if (w.HookEventName == EventStop || w.HookEventName == "") && w.FullyIdle != nil && !*w.FullyIdle {
-		// Signal to Waypoint that background tasks are still running so the
-		// session is not treated as idle/finished prematurely.
-		ev.BackgroundTasks = json.RawMessage(`[{"type":"background","status":"running","description":"background task"}]`)
+	if (w.HookEventName == EventStop || w.HookEventName == "") && w.FullyIdle != nil {
+		if *w.FullyIdle {
+			ev.BackgroundTasks = json.RawMessage(`[]`)
+			ev.SessionCrons = json.RawMessage(`[]`)
+		} else {
+			// Signal to Waypoint that background tasks are still running so the
+			// session is not treated as idle/finished prematurely.
+			ev.BackgroundTasks = json.RawMessage(`[{"type":"background","status":"running","description":"background task"}]`)
+		}
 	}
 	return ev, nil
 }
@@ -366,4 +394,29 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 		res.Backup = backup
 	}
 	return res, writeJSONFile(path, doc, raw)
+}
+
+// AntigravityHookEnabled reports whether the "waypoint" hook group in path is
+// present and enabled (i.e. not explicitly `"enabled": false`).
+func AntigravityHookEnabled(path string) bool {
+	raw, err := os.ReadFile(configTarget(path)) // #nosec G304 -- the user's Antigravity hooks.json
+	if err != nil {
+		return false
+	}
+	var doc map[string]json.RawMessage
+	if json.Unmarshal(raw, &doc) != nil {
+		return false
+	}
+	rawEntry, ok := doc[antigravityHookKey]
+	if !ok {
+		return false
+	}
+	var entry map[string]any
+	if json.Unmarshal(rawEntry, &entry) != nil {
+		return false
+	}
+	if en, ok := entry["enabled"].(bool); ok {
+		return en
+	}
+	return true
 }

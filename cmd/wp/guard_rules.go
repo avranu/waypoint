@@ -115,21 +115,30 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		return nil
 	}
 	fetch := false
+	pipeInstalled := false
 	for i, c := range cmds {
 		first := i == 0
-		if !c.pipeIn {
+		if !c.PipeIn {
 			fetch = false
-		}
-		if !c.andIn && (!g.inherit || !first) {
+			if c.AndIn && pipeInstalled {
+				g.installs = true
+			} else if !c.AndIn && (!g.inherit || !first) {
+				g.installs = false
+			}
+			pipeInstalled = false
+		} else {
+			if g.installs {
+				pipeInstalled = true
+			}
 			g.installs = false
 		}
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if h := g.child(sub, depth+1); h != nil {
 				return h
 			}
 		}
 		dir, lost := g.dir, g.lost
-		rest, h := g.unwrap(c.words)
+		rest, h := g.unwrap(c.Words)
 		if h != nil {
 			return h
 		}
@@ -140,15 +149,15 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			name, args = path.Base(rest[0]), rest[1:]
 		}
 		if isFetcher(name) {
-			for _, w := range c.words[:len(c.words)-len(rest)] {
+			for _, w := range c.Words[:len(c.Words)-len(rest)] {
 				if h := fetchHomeHit(w); h != nil {
 					return h
 				}
 			}
 		}
 		prev := g.open
-		if n := len(c.words) - len(args); len(args) > 0 && len(c.open) == len(c.words) {
-			g.open = c.open[n:]
+		if n := len(c.Words) - len(args); len(args) > 0 && len(c.Open) == len(c.Words) {
+			g.open = c.Open[n:]
 		} else {
 			g.open = nil
 		}
@@ -164,7 +173,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		switch {
 		case isFetcher(name):
 			fetch = true
-		case fetch && c.pipeIn && readsStdinAsCode(name, args):
+		case fetch && c.PipeIn && readsStdinAsCode(name, args):
 			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
 				return h
 			}
@@ -201,12 +210,12 @@ func isFetcher(name string) bool { return fetchers[name] }
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
 		dir, lost := g.dir, g.lost
-		rest, _ := g.unwrap(c.words)
+		rest, _ := g.unwrap(c.Words)
 		g.dir, g.lost = dir, lost
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if g.hasFetcher(sub) {
 				return true
 			}
@@ -284,15 +293,39 @@ func (g *guard) assignHit(w string) *guardHit {
 
 // fetchSettingsVar: a variable that makes curl, wget, httpie or xh read
 // settings from elsewhere (a body, a method, more addresses) or send
-// everything through a proxy (WP-749 review). no_proxy only narrows.
+// everything through a proxy (WP-749 review), including a package manager's
+// own proxy settings (npm_config_https_proxy, CARGO_HTTP_PROXY, YARN_PROXY).
+// Other app-specific *_PROXY variables, like WAYPOINT_TRUST_PROXY, are not
+// proxy settings for a fetch. no_proxy only narrows.
 func fetchSettingsVar(name string) bool {
 	l := strings.ToLower(name)
 	switch l {
 	case "curl_home", "wgetrc", "httpie_config_dir", "xh_config_dir":
 		return true
 	}
-	return strings.HasSuffix(l, "_proxy") && l != "no_proxy"
+	if strings.HasSuffix(l, "no_proxy") || strings.HasSuffix(l, "noproxy") {
+		return false
+	}
+	for _, s := range proxySchemeVars {
+		if l == s || strings.HasSuffix(l, "_"+s) {
+			return true
+		}
+	}
+	for _, pre := range pkgProxyPrefixes {
+		if strings.HasPrefix(l, pre) && strings.HasSuffix(l, "proxy") {
+			return true
+		}
+	}
+	return false
 }
+
+// proxySchemeVars are the proxy variables HTTP and download clients read,
+// bare or behind a tool's prefix (GIT_HTTP_PROXY, CARGO_HTTP_PROXY).
+var proxySchemeVars = []string{"http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "socks_proxy", "socks5_proxy", "rsync_proxy", "grpc_proxy"}
+
+// pkgProxyPrefixes are package managers whose settings come from
+// environment variables, so their PROXY settings route installs.
+var pkgProxyPrefixes = []string{"npm_config_", "yarn_", "pnpm_", "bun_", "pip_", "uv_", "poetry_", "cargo_", "bundle_", "gem_", "composer_"}
 
 // fetchHomeHit: HOME or XDG_CONFIG_HOME set for a fetch, or exported, which
 // moves where it reads its settings from (fetchSettingsVar).
@@ -495,13 +528,13 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 			return h
 		}
 	}
-	if shellNames[name] && c.heredoc != "" {
-		if h := g.child(parseShell(c.heredoc), depth+1); h != nil {
+	if shellNames[name] && c.Heredoc != "" {
+		if h := g.child(parseShell(c.Heredoc), depth+1); h != nil {
 			return h
 		}
 	}
 	if (codeRunners[name] || rePython.MatchString(name)) && runsSub(name, args) {
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if g.hasFetcher(sub) {
 				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
 					return h
@@ -551,9 +584,9 @@ func (g *guard) findExec(args []string, depth int) *guardHit {
 			for j < len(args) && args[j] != ";" && args[j] != "+" {
 				j++
 			}
-			c := &guardCmd{words: args[i+1 : j]}
+			c := &guardCmd{Words: args[i+1 : j]}
 			if len(g.open) == len(args) {
-				c.open = g.open[i+1 : j]
+				c.Open = g.open[i+1 : j]
 			}
 			if h := g.child([]*guardCmd{c}, depth+1); h != nil {
 				return h
@@ -769,7 +802,15 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		}
 	case "docker", "podman":
 		sc := scanArgs(args, "")
-		if len(sc.pos) > 0 && sc.pos[0] == "pull" || len(sc.pos) > 1 && sc.pos[0] == "image" && sc.pos[1] == "pull" || len(sc.pos) > 1 && sc.pos[0] == "compose" && sc.pos[1] == "pull" {
+		if len(sc.pos) > 0 && sc.pos[0] == "pull" {
+			if !g.trustedImageRefs(sc.pos[1:]) {
+				return h()
+			}
+		} else if len(sc.pos) > 1 && sc.pos[0] == "image" && sc.pos[1] == "pull" {
+			if !g.trustedImageRefs(sc.pos[2:]) {
+				return h()
+			}
+		} else if len(sc.pos) > 1 && sc.pos[0] == "compose" && sc.pos[1] == "pull" {
 			return h()
 		}
 	default:
@@ -785,6 +826,38 @@ func (g *guard) installHit(name string, args []string) *guardHit {
 		}
 	}
 	return nil
+}
+
+func (g *guard) trustedImageRefs(refs []string) bool {
+	if len(refs) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		slash := strings.IndexByte(ref, '/')
+		if slash <= 0 {
+			return false
+		}
+		reg := ref[:slash]
+		if !strings.ContainsAny(reg, ".:") && !strings.EqualFold(reg, "localhost") {
+			return false
+		}
+		if !g.hostOK(g.urlHost("https://" + reg)) {
+			return false
+		}
+	}
+	return true
+}
+
+func agentCLIReadOnly(name string, args []string) bool {
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-v" || args[0] == "-h" || args[0] == "--help") {
+		return true
+	}
+	if name == "claude" && len(args) == 2 && !strings.HasPrefix(args[0], "-") {
+		if args[1] == "--help" || args[1] == "-h" || (args[0] == "auto-mode" && args[1] == "defaults") {
+			return true
+		}
+	}
+	return false
 }
 
 // pipAddsPackages: a pip install names packages, not only the repo's own
@@ -1265,11 +1338,14 @@ func (g *guard) looseHit(name string, args []string) *guardHit {
 			}
 		}
 	case "claude":
-		if len(args) == 1 && (args[0] == "--version" || args[0] == "-v" || args[0] == "-h" || args[0] == "--help") {
+		if agentCLIReadOnly(name, args) {
 			return nil
 		}
 		return hit(ruleGuard, "starting another agent, which the guard does not watch", name, firstWords(args, 3))
 	case "codex", "cursor-agent", "gemini", "aider", "goose", "opencode":
+		if agentCLIReadOnly(name, args) {
+			return nil
+		}
 		return hit(ruleGuard, "starting another agent, which the guard does not watch (llm-task is fine)", name, firstWords(args, 3))
 	case "git":
 		for i, a := range args {
@@ -1487,9 +1563,18 @@ func (g *guard) gitHit(args []string) *guardHit {
 // writes checks where a command writes: redirects and the files the usual
 // writers name.
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
-	targets := append([]string(nil), c.redirs...)
+	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
 	for _, t := range targets {
+		if t == "" || t == "-" || strings.HasPrefix(t, "/dev/") {
+			continue
+		}
+		if g.lost && !fromRoot(t) {
+			if h := g.keep(hit(ruleGuard, "writing to a relative path after a cd the guard lost track of", cmpStr(name, "write"), t)); h != nil {
+				return h
+			}
+			continue
+		}
 		p := g.site.resolve(g.dir, t)
 		if p == "" || strings.HasPrefix(p, "/dev/") {
 			continue
@@ -1510,8 +1595,8 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	switch {
 	case len(args) > 0:
 		patch = args[0]
-	case !c.redirIn:
-		patch = c.heredoc
+	case !c.RedirIn:
+		patch = c.Heredoc
 	}
 	unread := hit(ruleGuard, "a patch the guard can't read", name)
 	paths := harness.ExtractPatchPaths(patch)

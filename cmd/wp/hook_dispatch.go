@@ -1,8 +1,10 @@
 package main
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -20,6 +22,9 @@ import (
 var harnessInstalledFn = func(a harness.Adapter) bool {
 	if a.Name() == "claude" {
 		return claudeInstalled()
+	}
+	if a.Name() == "antigravity" {
+		return antigravityInstalled()
 	}
 	home, _ := os.UserHomeDir()
 	return a.Installed(home, os.Getenv, exec.LookPath)
@@ -123,6 +128,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			if why == nil {
 				why = fmt.Errorf("it is over %d MB", maxBytes>>20)
 			}
+			if os.Getenv(runnerReadOnlyEnv) != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{
+					Event:    harness.EventPreToolUse,
+					Decision: "deny",
+					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+				})
+				return
+			}
 			rep, post := c.evalGuardUnreadable(why)
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
@@ -132,7 +145,16 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	ev, err := adapter.Decode(raw)
 	if err != nil {
 		if kind == harness.KindPreTool {
-			rep, post := c.evalGuardUnreadable(fmt.Errorf("it isn't JSON: %w", err))
+			why := fmt.Errorf("it isn't JSON: %w", err)
+			if os.Getenv(runnerReadOnlyEnv) != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{
+					Event:    harness.EventPreToolUse,
+					Decision: "deny",
+					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+				})
+				return
+			}
+			rep, post := c.evalGuardUnreadable(why)
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
 		}
@@ -140,6 +162,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	}
 	harness.FillEventFromKind(adapter, &ev, kind)
 	in := hookEventInputFrom(ev)
+	// Keep one canonical transcript file per Antigravity conversation so read
+	// offsets, burn metering, task usage reports, and usage sync never diverge.
+	if adapter.Name() == "antigravity" && in.TranscriptPath != "" {
+		in.TranscriptPath = canonicalAntigravityUsagePath(in.TranscriptPath)
+	}
 	caps := adapter.Caps()
 	if c.agent == "" {
 		if _, set := c.explicitAgent(); !set {
@@ -257,6 +284,26 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 	case harness.KindPreTool:
 		rep := harness.Reply{Event: harness.EventPreToolUse, RawEvent: in.RawEvent}
+		if os.Getenv(runnerReadOnlyEnv) != "" {
+			if in.ToolName == "" {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job, and this call names no tool."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+			if !readJobTool(in.ToolName) {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job: only reading and searching files is allowed, not " + cmpStr(ev.RawToolName, in.ToolName) + "."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+		}
+		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
+		// tool; in normal sessions, unwatched tools fast-path to silence.
+		if in.ToolName == "" || !preToolWatched(in.ToolName) {
+			writeAdapterReply(stdout, adapter, rep)
+			return
+		}
 		var notes []string
 		var postFns []func()
 
@@ -383,27 +430,55 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(postFns...)
 
 	case harness.KindStop:
-		c.pauseTaskClock(in.SessionID, in.Cwd)
+		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		if rep.Decision == "continue" && rep.Reason != "" {
 			c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
+		} else {
+			c.clearHarnessPrompt(in.SessionID)
 		}
 		if !caps.AsyncHooks {
-			c.detachUsageSync()
+			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(post)
 		c.refreshHarnessHooks(adapter)
 
 	case harness.KindSessionEnd:
-		c.pauseTaskClock(in.SessionID, in.Cwd)
+		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		if !caps.AsyncHooks {
-			c.detachUsageSync()
+			c.detachUsageSync(in.SessionID, in.TranscriptPath)
 		}
 		writeAdapterReply(stdout, adapter, rep)
 		runPostWrite(post)
 	}
+}
+
+func preToolWatched(name string) bool {
+	switch name {
+	case harness.ToolBash, harness.ToolRead, harness.ToolEdit, harness.ToolWrite,
+		harness.ToolMultiEdit, harness.ToolNotebookEdit, harness.ToolAgent,
+		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor:
+		return true
+	}
+	return false
+}
+
+// reportTaskUsage reports incremental transcript usage to any task claimed in
+// cwd and pauses its clock (or simply pauses the clock when no transcript path
+// is available).
+func (c *cli) reportTaskUsage(sessionID, transcriptPath, cwd string) {
+	if transcriptPath != "" && sessionID != "" {
+		inBytes, _ := json.Marshal(map[string]string{
+			"session_id":      sessionID,
+			"transcript_path": transcriptPath,
+			"cwd":             cwd,
+		})
+		hookClaudeReport(c, bytes.NewReader(inBytes))
+		return
+	}
+	c.pauseTaskClock(sessionID, cwd)
 }
 
 func writeAdapterReply(stdout io.Writer, adapter harness.Adapter, r harness.Reply) bool {
@@ -538,6 +613,18 @@ func (c *cli) rememberHarnessPrompt(sessionID, promptKey string) {
 	})
 }
 
+func (c *cli) clearHarnessPrompt(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	if c.loadState().HarnessPrompts[sessionID] == "" {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		delete(s.HarnessPrompts, sessionID)
+	})
+}
+
 func (c *cli) setHarnessContinuation(sessionID, digest string) {
 	if sessionID == "" || digest == "" || c.dir == "" {
 		return
@@ -614,15 +701,33 @@ func (c *cli) detachPausePullIfDue() {
 
 // detachUsageSync spawns a detached `wp usage sync --hook` for synchronous-only
 // harnesses so Stop hooks archive transcripts without blocking the agent.
-func (c *cli) detachUsageSync() {
+func (c *cli) detachUsageSync(sessionID, transcriptPath string) {
 	if c.server() == "" || c.token() == "" || c.dir == "" {
+		return
+	}
+	if transcriptPath == "" || !strings.HasSuffix(transcriptPath, ".jsonl") {
 		return
 	}
 	exe, err := selfExe()
 	if err != nil || throwawayBuild(exe) {
 		return
 	}
-	backgroundStart(exe, "usage", "sync", "--hook")
+	payload, _ := json.Marshal(map[string]string{
+		"session_id":      sessionID,
+		"transcript_path": transcriptPath,
+	})
+	cmd := exec.Command(exe, "usage", "sync", "--hook") // #nosec G204 -- our own binary
+	cmd.SysProcAttr = detachedProc()
+	inPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		return
+	}
+	_, _ = inPipe.Write(payload)
+	_ = inPipe.Close()
+	_ = cmd.Process.Release()
 }
 
 func (c *cli) recordHarnessHooks(name, path string, res harness.InstallResult, exe string, uninstall bool) {

@@ -10,7 +10,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -69,7 +71,36 @@ func autoUpdateOff() bool {
 	return v != "" && v != "0" && v != "false"
 }
 
-var downloadClient = &http.Client{Timeout: 5 * time.Minute}
+var downloadClient = &http.Client{
+	Timeout: 5 * time.Minute,
+	CheckRedirect: func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return errors.New("stopped after 10 redirects")
+		}
+		if len(via) > 0 {
+			orig := via[0].URL
+			if orig.Scheme == "https" && req.URL.Scheme != "https" {
+				return fmt.Errorf("refusing redirect downgrade from https to %s", req.URL.Scheme)
+			}
+			if !strings.EqualFold(req.URL.Host, orig.Host) {
+				return fmt.Errorf("refusing cross-host redirect from %s to %s", orig.Host, req.URL.Host)
+			}
+		}
+		return nil
+	},
+}
+
+func isLoopbackHost(host string) bool {
+	if h, _, err := net.SplitHostPort(host); err == nil {
+		host = h
+	}
+	host = strings.Trim(host, "[]")
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
 
 // cliAsset is the server's file name for this computer's wp.
 func cliAsset() string {
@@ -81,11 +112,19 @@ func cliAsset() string {
 }
 
 // fetchPublic GETs a path of the server that needs no sign-in (/healthz,
-// /cli/…) into w, at most limit bytes. No token is sent.
+// /cli/…) into w, at most limit bytes. No token is sent. Non-loopback
+// downloads require HTTPS to protect binary updates from MITM tampering.
 func (c *cli) fetchPublic(ctx context.Context, path string, w io.Writer, limit int64) error {
 	server := c.server()
 	if server == "" {
 		return errors.New("no server set: wp config server https://your-waypoint")
+	}
+	u, err := url.Parse(server + path)
+	if err != nil {
+		return err
+	}
+	if u.Scheme != "https" && !isLoopbackHost(u.Host) {
+		return fmt.Errorf("refusing insecure %s download from non-loopback host %s (use https)", u.Scheme, u.Host)
 	}
 	req, err := http.NewRequestWithContext(ctx, "GET", server+path, nil) // #nosec G704 -- the configured server
 	if err != nil {
@@ -357,7 +396,7 @@ func (c *cli) autoUpdate(ctx context.Context, sv string, err error) {
 // release doesn't overwrite another wp's fresh claim on another: that
 // download still runs, and its claim keeps others from starting a third.
 func (c *cli) recordUpdate(sv, result string, claim bool) {
-	_ = c.updateState(func(s *State) {
+	_ = c.claimStateWithin(5*time.Second, func(s *State) {
 		if u := s.Update; !claim && sv != "" && claimLive(u) && u.Server != "" && u.Server != sv {
 			return
 		}
@@ -484,7 +523,7 @@ var backgroundStart = func(exe string, args ...string) bool {
 // was cut short (the runner stopped), so a wp command may start it again at
 // once. A record of any other version, or with a result, stays.
 func (c *cli) releaseUpdateClaim(sv string) {
-	_ = c.updateState(func(s *State) {
+	_ = c.claimStateWithin(5*time.Second, func(s *State) {
 		if u := s.Update; u != nil && u.Server == sv && u.Result == "started" {
 			s.Update = nil
 		}

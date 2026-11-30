@@ -275,7 +275,13 @@ func (t *scopedTest) run() error {
 	rec.label = t.label()
 	var dropped []string
 	var verdict string
-	code, err := c.runInSlotDo("tests", defaultSlots(), slotRun{key: "wp test", shown: "wp test"}, slotRunCmdFor("wp test"), rec.started, func(ctx context.Context, env []string) (int, error) {
+	slotKey := "wp test"
+	sr := slotRun{key: slotKey, shown: slotKey}
+	if t.all {
+		slotKey = "wp test --all"
+		sr = slotRun{key: slotKey, shown: slotKey, whole: true, all: true}
+	}
+	code, err := c.runInSlotDo("tests", defaultSlots(), sr, slotRunCmdFor(slotKey), rec.started, func(ctx context.Context, env []string) (int, error) {
 		env, dropped = testEnv(env, nil)
 		if t.script != "" {
 			return t.runScript(ctx, env, rec, &verdict)

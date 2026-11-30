@@ -355,33 +355,25 @@ func TestAuthorHandoffClearsWhenChecksPass(t *testing.T) {
 // the ack, and the ack delivers it through the ship.
 func TestAwaitShipChecksReturnsTheHandedFailure(t *testing.T) {
 	be, pr, task := authorEnv(t)
-	type res struct {
-		n   *ShipNews
-		err error
-	}
-	out := make(chan res, 1)
-	// The wait is open before the failure comes, so the hand-off happens
-	// whether the call below has started or not (it finds the held news first).
+	// The wait is open before the failure comes, so the hand-off happens, and
+	// the call below finds the held news. It runs after be.ci, not beside it:
+	// the call starts background work, which must not race be.s.Wait.
 	end := be.openWait(pr.ID)
 	defer end(false)
-	go func() {
-		n, err := be.s.AwaitShipChecks(be.ctx, be.agent, "cli-1", "m1", task.Key, pr.ID, "7777777aaaa", 20*time.Second)
-		out <- res{n, err}
-	}()
 	be.ci("7777777aaaa", CheckFailed)
-	r := <-out
-	if r.err != nil || r.n.Outcome != ShipNewsChecksFailed || !r.n.Checks || len(r.n.IDs) != 1 ||
-		!strings.Contains(r.n.Text, `wp pr log 7 --check 'ci / test'`) || !strings.Contains(r.n.Text, "checks of your pull request failed") {
-		t.Fatalf("got %+v, %v", r.n, r.err)
+	n0, err := be.s.AwaitShipChecks(be.ctx, be.agent, "cli-1", "m1", task.Key, pr.ID, "7777777aaaa", 20*time.Second)
+	if err != nil || n0.Outcome != ShipNewsChecksFailed || !n0.Checks || len(n0.IDs) != 1 ||
+		!strings.Contains(n0.Text, `wp pr log 7 --check 'ci / test'`) || !strings.Contains(n0.Text, "checks of your pull request failed") {
+		t.Fatalf("got %+v, %v", n0, err)
 	}
 	if n := be.ciNews(pr.ID); len(n) != 1 || n[0] != MessageQueued || len(be.jobs()) != 0 {
 		t.Fatalf("before the ack: news %v jobs %v", n, be.jobs())
 	}
-	if err := be.s.AckShipNews(be.ctx, be.agent, "cli-1", "m1", task.Key, r.n.IDs); err != nil {
+	if err := be.s.AckShipNews(be.ctx, be.agent, "cli-1", "m1", task.Key, n0.IDs); err != nil {
 		t.Fatal(err)
 	}
 	var via string
-	_ = be.s.db.R.QueryRow(`SELECT via FROM session_messages WHERE id = ?`, r.n.IDs[0]).Scan(&via)
+	_ = be.s.db.R.QueryRow(`SELECT via FROM session_messages WHERE id = ?`, n0.IDs[0]).Scan(&via)
 	if n := be.ciNews(pr.ID); n[0] != "delivered" || via != "ship" {
 		t.Fatalf("after the ack: %v via %q", n, via)
 	}

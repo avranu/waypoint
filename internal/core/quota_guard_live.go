@@ -43,8 +43,8 @@ const (
 	guardTripsSpan = 6 * time.Hour
 	guardTripsFor  = 2 * time.Hour
 	guardBurstFor  = time.Hour
-	// A pace hold lasts while the limits hold autopilot back; each sweep
-	// that still finds it renews it this far.
+	// A pace hold lasts this long; the week rising past the line again while
+	// the limits hold autopilot back starts another.
 	guardPaceFor = 15 * time.Minute
 	// guardPaceSpend: automation must still be spending (dollars since the
 	// over phase began) for a pace hold; the rise is shared out by spend,
@@ -767,6 +767,9 @@ func (s *Service) guardBaseline(ctx context.Context, uid int64, now time.Time) (
 				sessions[k] += c
 			}
 		}
+		for k := range h.jobSessions {
+			sessions[k] += h.sources[k]
+		}
 		for m, c := range h.models {
 			b.Models[m] += c
 			modelTotal += c
@@ -1067,7 +1070,7 @@ func (s *Service) notifyQuotaGuardLive(ctx context.Context, e *Event) {
 	switch e.Kind {
 	case EvQuotaGuardHold:
 		s.notifyURL(ctx, e.UserID, e, NotifyQuota, "Quota guard: automation held back",
-			strings.TrimSpace(e.New)+". Autopilot starts nothing and running automation sessions wind down until it passes; wp usage guard lift ends it.", "/agents?tab=autopilot")
+			strings.TrimSpace(e.New)+". Autopilot starts nothing and running automation sessions wind down until it passes; wp guard lift ends it.", "/agents?tab=autopilot")
 	case EvQuotaGuardStop:
 		title := "Quota guard stopped a session"
 		if t, _ := e.Data["title"].(string); t != "" {

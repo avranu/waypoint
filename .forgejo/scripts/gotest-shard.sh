@@ -131,6 +131,7 @@ plain_build_flags=()
 run_flags=()
 has_cover=0
 has_timeout=0
+has_race=0
 argv=("$@")
 skip_next=0
 for idx in "${!argv[@]}"; do
@@ -188,6 +189,16 @@ for idx in "${!argv[@]}"; do
     has_cover=1
     build_flags+=("$arg")
     ;;
+  -race | -race=1 | -race=t | -race=T | -race=true | -race=TRUE | -race=True)
+    has_race=1
+    build_flags+=("$arg")
+    plain_build_flags+=("$arg")
+    ;;
+  -race=0 | -race=f | -race=F | -race=false | -race=FALSE | -race=False)
+    has_race=0
+    build_flags+=("$arg")
+    plain_build_flags+=("$arg")
+    ;;
   *)
     build_flags+=("$arg")
     plain_build_flags+=("$arg")
@@ -203,6 +214,8 @@ fi
 
 status=0
 core_build_pid=
+core_build_status=0
+core_build_waited=0
 core_lanes=${CORE_LANES:-3}
 wp_lanes=${WP_LANES:-2}
 
@@ -246,13 +259,20 @@ fan_out_binary() {
 }
 
 # Start compiling the test-augmented internal/core binary immediately so it
-# overlaps with cmd/wp and rest. When both cmd/wp and a rest package (e.g.
+# overlaps with cmd/wp and rest. Under -race, wait for it before launching
+# cmd/wp and rest: the -race compile of internal/core takes ~4 GB and
+# overlapping it with cmd/wp and internal/wplint (~5 GB) OOM-kills the
+# compiler on CI runners. When both cmd/wp and a rest package (e.g.
 # internal/api or cmd/waypoint) import plain internal/core, pre-warm plain
 # internal/core once into GOCACHE before launching both so they don't duplicate
 # that compile concurrently.
-if [ -n "${run[internal/core]:-}" ] && [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; then
+if [ -n "${run[internal/core]:-}" ] && { { [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; } || [ "$has_race" -eq 1 ]; }; then
   go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/core.test" ./internal/core >"$tmp/core-build.out" 2>&1 &
   core_build_pid=$!
+  if [ "$has_race" -eq 1 ]; then
+    wait "$core_build_pid" || core_build_status=$?
+    core_build_waited=1
+  fi
 fi
 
 if [ -n "${run[cmd/wp]:-}" ] && [ ${#mine[@]} -gt 0 ] &&
@@ -287,8 +307,14 @@ fi
 
 if [ -n "${run[internal/core]:-}" ]; then
   if [ -n "$core_build_pid" ]; then
-    if wait "$core_build_pid"; then
-      fan_out_binary "internal/core" "$tmp/core.test" "internal-core" "$core_lanes" "${core_weighted[@]}" || status=1
+    if [ "$core_build_waited" -eq 0 ]; then
+      wait "$core_build_pid" || core_build_status=$?
+    fi
+    if [ "$core_build_status" -eq 0 ]; then
+      lanes=$core_lanes
+      if [ "${#core_weighted[@]}" -lt "$lanes" ]; then lanes=${#core_weighted[@]}; fi
+      if [ "$lanes" -lt 1 ]; then lanes=1; fi
+      fan_out_binary "internal/core" "$tmp/core.test" "internal-core" "$lanes" "${core_weighted[@]}" || status=1
     else
       cat "$tmp/core-build.out" >&2
       printf 'FAIL\t%s/internal/core [build failed]\n' "$mod" >"$tmp/internal-core-pkg.out"

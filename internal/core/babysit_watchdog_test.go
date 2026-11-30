@@ -219,7 +219,11 @@ func TestWatchdogLeavesAlone(t *testing.T) {
 // A babysit whose checks seem to have stopped reads them again, hourly: a
 // stale read kept a pull request saying "checks running" for good.
 func TestWatchdogReadsStaleChecks(t *testing.T) {
-	for _, wait := range []string{checksWait + " on 7777777", "checks haven't been read yet"} {
+	for _, wait := range []string{
+		checksWait + " on 7777777",
+		"checks haven't been read yet",
+		joinLineWait + "main" + joinLineChecksError,
+	} {
 		t.Run(wait, func(t *testing.T) { testWatchdogReadsStaleChecks(t, wait) })
 	}
 }
@@ -462,4 +466,145 @@ func TestWatchdogPassesOverALockedBabysit(t *testing.T) {
 	if _, ok := be.s.staleChecksRead.Load(prs[1].ID); !ok {
 		t.Error("the babysit after the locked one was not handled")
 	}
+}
+
+// A pull request stuck at the merge-line join gate with CINone and no Actions
+// run on its head moves to needs_person instead of waiting silently forever.
+func TestWatchdogAlertsWhenNoCIRunStarted(t *testing.T) {
+	wait := joinLineWait + "main" + joinLineChecksError
+	setup := func(t *testing.T, withHistory bool, runs []ActionRun) *bsEnv {
+		t.Helper()
+		be := startRested(t, BabysitWatching, wait, 2*time.Hour)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET kind = 'forgejo' WHERE id = ?`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET state = 'draft', wip_auto = 1, ci_state = ?, ci_sha = head_sha WHERE id = ?`, CINone, be.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE ci_heads SET state = ? WHERE sha = '7777777aaaa'`, CINone); err != nil {
+			t.Fatal(err)
+		}
+		be.setClock(be.clockNow().Add(2 * time.Hour))
+		be.sg.setChecks("7777777aaaa")
+		if withHistory {
+			pr := be.pr(7)
+			id, err := be.s.trackHead(be.ctx, pr.ForgeID, pr.Repo, "olderhead111")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE ci_heads SET state = ? WHERE id = ?`, CIPassed, id); err != nil {
+				t.Fatal(err)
+			}
+		}
+		rf := newRunsAtForge(be.sg)
+		rf.runs = runs
+		be.s.Forges = rf
+		return be
+	}
+
+	t.Run("alerts when repo has CI and forge has no run", func(t *testing.T) {
+		be := setup(t, true, nil)
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "no CI run started on 7777777") {
+			t.Fatalf("babysit = %s %q, want needs_person about missing CI run", b.State, b.Wait)
+		}
+		// A later babysit sweep on the same head must preserve needs_person.
+		be.step()
+		b = be.babysit()
+		if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "no CI run started on 7777777") {
+			t.Fatalf("after step, babysit = %s %q, want needs_person preserved", b.State, b.Wait)
+		}
+	})
+
+	t.Run("stays watching when a CI run exists", func(t *testing.T) {
+		be := setup(t, true, []ActionRun{{ID: 1, CommitSHA: "7777777aaaa", Status: "waiting"}})
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitWatching {
+			t.Fatalf("babysit = %s %q, want watching", b.State, b.Wait)
+		}
+	})
+
+	t.Run("stays watching when repo has no CI history or required checks", func(t *testing.T) {
+		be := setup(t, false, nil)
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitWatching {
+			t.Fatalf("babysit = %s %q, want watching", b.State, b.Wait)
+		}
+	})
+
+	t.Run("alerts on github forge without calling ActionRunsAt", func(t *testing.T) {
+		be := setup(t, true, nil)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET kind = 'github' WHERE id = ?`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Forges = be.sg // plain shipForge without ActionRunsAt
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "no CI run started on 7777777") {
+			t.Fatalf("babysit = %s %q, want needs_person on github forge", b.State, b.Wait)
+		}
+	})
+
+	t.Run("does not treat a pending head as CI history", func(t *testing.T) {
+		be := setup(t, false, nil)
+		pr := be.pr(7)
+		if _, err := be.s.trackHead(be.ctx, pr.ForgeID, pr.Repo, "pendinghead111"); err != nil {
+			t.Fatal(err)
+		}
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitWatching {
+			t.Fatalf("babysit = %s %q, want watching when only pending head exists", b.State, b.Wait)
+		}
+	})
+
+	t.Run("does not alert when check refresh fails", func(t *testing.T) {
+		be := setup(t, true, nil)
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE forges SET kind = 'github' WHERE id = ?`, be.f.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Forges = checksErrForge{be.sg}
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitWatching {
+			t.Fatalf("babysit = %s %q, want watching when check read failed", b.State, b.Wait)
+		}
+	})
+
+	t.Run("alerts on repos with required checks and recovers on late CI pass", func(t *testing.T) {
+		be := setup(t, false, nil)
+		if err := be.s.SetRepoMergePolicy(be.ctx, be.admin, be.p.Key, be.repo.ID, MergePolicyInput{RequiredChecks: &[]string{"ci / test"}}); err != nil {
+			t.Fatal(err)
+		}
+		be.setBabysitState(BabysitWatching, "required check ci / test hasn't reported", false)
+		be.rested(2 * time.Hour)
+		be.revive()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "no CI run started on 7777777") {
+			t.Fatalf("babysit = %s %q, want needs_person on repo with required checks", b.State, b.Wait)
+		}
+		// Periodic sweep while still CINone keeps needs_person.
+		be.step()
+		if b = be.babysit(); b.State != BabysitNeedsPerson {
+			t.Fatalf("after step while CINone, babysit = %s %q, want needs_person", b.State, b.Wait)
+		}
+		// After an hour, checks pass without a pending webhook; revive re-reads
+		// checks even from needs_person and moves the PR back to watching/queued.
+		be.sg.setChecks("7777777aaaa", CommitCheck{Name: "ci / test", State: CheckSuccess})
+		be.setClock(be.clockNow().Add(2 * time.Hour))
+		be.revive()
+		be.s.Wait()
+		be.drain()
+		be.step()
+		b = be.babysit()
+		if b.State == BabysitNeedsPerson {
+			t.Fatalf("after late CI pass, babysit stuck in needs_person: %s %q", b.State, b.Wait)
+		}
+		if !slices.Contains(queueStates, b.State) && b.State != BabysitMerged {
+			t.Fatalf("after late CI pass, babysit state = %q, want queued or merged", b.State)
+		}
+	})
 }

@@ -399,3 +399,37 @@ func TestURLHeadDropsQueryFragmentAndUserinfo(t *testing.T) {
 		}
 	}
 }
+
+// A tool whose input has a non-string content (an MCP tool's content list) is
+// not an undecoded field: nothing is lost, as only the Write tool reads it.
+func TestNonStringContentInToolInputIsNotUndecoded(t *testing.T) {
+	rec := j(m{"type": "assistant", "uuid": "u-mcp", "timestamp": ts(1), "requestId": "req-mcp",
+		"message": m{"id": "mm", "model": "model-a", "usage": m{"output_tokens": 2},
+			"content": []m{toolUse("tm", "mcp__x__y", m{"content": []any{m{"type": "text"}}})}}})
+	r := parse(t, "main", rec)
+	if r.Ignored["undecoded/tool_input"] != 0 {
+		t.Errorf("ignored: %v", r.Ignored)
+	}
+	if len(r.ToolCalls) != 1 {
+		t.Errorf("tool calls %d, want 1", len(r.ToolCalls))
+	}
+}
+
+// A Write whose content is no text is counted undecoded, and the script it
+// saved writes what is not known: running it is not a call that wrote
+// nothing (c7406).
+func TestWriteWithNonStringContent(t *testing.T) {
+	r := parse(t, "main",
+		withCwd(assistant("m1", 1, m{"output_tokens": 1}, toolUse("w1", "Write", m{"file_path": "/r/e.py", "content": "open('/r/a.go','w').write('x')"})), "/r"),
+		withCwd(assistant("m2", 2, m{"output_tokens": 1}, toolUse("w2", "Write", m{"file_path": "/r/e.py", "content": []any{m{"type": "text"}}})), "/r"),
+		withCwd(assistant("m3", 3, m{"output_tokens": 1}, toolUse("b1", "Bash", m{"command": "python3 /r/e.py"})), "/r"),
+	)
+	if r.Ignored["undecoded/write_content"] != 1 {
+		t.Errorf("ignored: %v", r.Ignored)
+	}
+	for _, c := range r.ToolCalls {
+		if c.ToolUseID == "b1" && c.ShellWrite != nil {
+			t.Errorf("running a script whose text was not read: shell write %v, want unknown", *c.ShellWrite)
+		}
+	}
+}

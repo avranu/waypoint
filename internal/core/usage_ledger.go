@@ -7,6 +7,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/transcript"
 )
 
 // LedgerStats is what a set of calls looked like.
@@ -101,7 +103,7 @@ type UsageLedger struct {
 	// agent that took it, held out (made, not shown), or none.
 	Prep []LedgerPrepGroup `json:"prep"`
 	// Unmeasured: usage from before the ledger existed that hasn't been read
-	// again yet (run `wp usage sync`).
+	// again yet (run `wp record usage --from-transcripts`).
 	Unmeasured int64 `json:"unmeasured_messages"`
 	Truncated  bool  `json:"truncated,omitempty"`
 }
@@ -691,7 +693,7 @@ func (s *Service) ledgerPrep(ctx context.Context, sc *usageScope, closed map[int
 	}
 	where, args := sc.where("hour")
 	// #nosec G202 -- where is built from fixed conditions; values are bound
-	trows, err := s.db.R.QueryContext(ctx, `SELECT machine, session, sum(calls) FROM tool_hours WHERE `+where+` GROUP BY machine, session`, args...)
+	trows, err := s.db.R.QueryContext(ctx, `SELECT machine, session, sum(calls) FROM tool_hours WHERE kind NOT IN (?, ?, ?) AND `+where+` GROUP BY machine, session`, append([]any{transcript.ShellEditKind, transcript.ShellNoneKind, transcript.ShellUnknownKind}, args...)...)
 	if err != nil {
 		return nil, err
 	}

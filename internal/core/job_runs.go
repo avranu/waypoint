@@ -542,6 +542,7 @@ func (s *Service) job(ctx context.Context, name string, period time.Duration, f 
 // few seconds: their traces would bury the rest.
 func (s *Service) untracedJob(ctx context.Context, name string, period time.Duration, f func(context.Context)) {
 	run := s.jobs.start(name, period, s.now())
+	ctx = withForgeSource(ctx, name)
 	ctx = context.WithValue(ctx, logSourceKey{}, &logSource{name: name, run: run})
 	defer func() {
 		p := recover()
@@ -593,7 +594,7 @@ func (l *jobLedger) jobsRunning() []JobStatus {
 func (l *jobLedger) lastTook(name string) time.Duration {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if st := l.jobs[name]; st != nil && st.ended {
+	if st := l.jobs[name]; st != nil && !st.lastEnd.IsZero() {
 		return time.Duration(st.lastMS) * time.Millisecond
 	}
 	return 0

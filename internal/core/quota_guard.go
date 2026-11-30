@@ -10,6 +10,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/quota"
 )
 
 // EvQuotaGuard: a daily check found automation used quota its limits should
@@ -30,7 +32,7 @@ const (
 	quotaGuardSpendSlack = 15 * time.Minute
 	quotaGuardKeep       = 90 * 24 * time.Hour
 	quotaGuardMaxDays    = 7
-	quotaWeek            = 7 * 24 * time.Hour
+	quotaWeek            = quota.Week
 )
 
 // The phases of the week an hour falls in, as autopilot's gates saw it at
@@ -57,6 +59,11 @@ type QuotaGuardCheck struct {
 	ResetsAt    *time.Time `json:"resets_at,omitempty"`
 	WeekPercent *float64   `json:"week_percent,omitempty"`
 	WeekEven    *float64   `json:"week_even,omitempty"`
+	// Resets are the allowance resets inside the window (WP-1881). A check
+	// stored without them has none (null); they are read for it, and ResetNote
+	// says its figures are kept as stored when the window held one.
+	Resets    []QuotaGuardReset `json:"resets"`
+	ResetNote string            `json:"reset_note,omitempty"`
 	// Points: how far the week's readings rose in the window. Unexplained:
 	// the part that fell where no usage was reported, so nobody's.
 	Points      float64 `json:"points"`
@@ -71,8 +78,13 @@ type QuotaGuardCheck struct {
 	EarlySpend    []QuotaGuardStart  `json:"early_spend"`
 	Sources       []QuotaGuardSource `json:"sources"`
 	Hours         []QuotaGuardHour   `json:"hours"`
-	Breach        bool               `json:"breach"`
-	Reasons       []string           `json:"reasons"`
+	// Path says which computation made the figures above: "stored" (the
+	// daily check, kept when it ran) or "now" (computed for this request).
+	Path string `json:"path,omitempty"`
+	// Split is cost_usd by source, recomputed when read (QuotaGuardSplit).
+	Split   *QuotaGuardSplit `json:"split,omitempty"`
+	Breach  bool             `json:"breach"`
+	Reasons []string         `json:"reasons"`
 }
 
 // QuotaGuardLimits is what the check held automation to: the loosest of
@@ -97,6 +109,8 @@ type QuotaGuardHour struct {
 	Automation    float64   `json:"automation"`
 	CostUSD       float64   `json:"cost_usd"`
 	AutomationUSD float64   `json:"automation_usd"`
+	// Split is CostUSD by source, recomputed when read.
+	Split []QuotaGuardPart `json:"split,omitempty"`
 }
 
 // QuotaGuardSource is a session or runner job automation spent through.
@@ -158,6 +172,7 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 			continue
 		}
 		c.ID = id
+		c.Path = GuardPathStored
 		rep.Checks = append(rep.Checks, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -166,6 +181,20 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 	if fresh {
 		to := s.now().UTC().Truncate(time.Hour).Add(-quotaGuardLag)
 		if rep.Now, err = s.quotaGuardCheck(ctx, uid, to.Add(-quotaGuardEvery), to); err != nil {
+			return nil, err
+		}
+		rep.Now.Path = GuardPathNow
+	}
+	for _, c := range append(append([]*QuotaGuardCheck{}, rep.Checks...), rep.Now) {
+		if c == nil {
+			continue
+		}
+		if c.Resets == nil {
+			if err := s.guardResetsOnRead(ctx, uid, c); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.guardSplitInto(ctx, uid, c); err != nil {
 			return nil, err
 		}
 	}
@@ -244,86 +273,17 @@ func (s *Service) storeQuotaGuard(ctx context.Context, uid int64, c *QuotaGuardC
 
 // quotaGuardText is the notification's body: the window, then each reason.
 func quotaGuardText(c *QuotaGuardCheck) string {
-	return fmt.Sprintf("%s to %s: %s. See wp usage guard.", c.From.UTC().Format("Jan 2 15:04"), c.To.UTC().Format("Jan 2 15:04 UTC"), strings.Join(c.Reasons, "; "))
+	return fmt.Sprintf("%s to %s: %s. See wp report usage guard.", c.From.UTC().Format("Jan 2 15:04"), c.To.UTC().Format("Jan 2 15:04 UTC"), strings.Join(c.Reasons, "; "))
 }
 
 func (s *Service) notifyQuotaGuard(ctx context.Context, e *Event) {
 	s.notifyURL(ctx, e.UserID, e, NotifyQuota, "Automation used quota its limits should have saved", strings.TrimSpace(e.New), "/agents?tab=autopilot")
 }
 
-// quotaKnot is the week's high-water mark at a time.
-type quotaKnot struct {
-	at  int64
-	pct float64
-}
-
-// quotaWeekLine is one week's readings, as a rising line from 0 at its start.
-type quotaWeekLine struct {
-	start, reset int64
-	knots        []quotaKnot
-}
-
-// at is the week's mark at t: the line between the readings around t, the
-// last reading after them.
-func (w *quotaWeekLine) at(t int64) float64 {
-	k := w.knots
-	for i := 1; i < len(k); i++ {
-		if t <= k[i].at {
-			span := float64(k[i].at - k[i-1].at)
-			if span <= 0 {
-				return k[i].pct
-			}
-			return k[i-1].pct + (k[i].pct-k[i-1].pct)*float64(t-k[i-1].at)/span
-		}
-	}
-	return k[len(k)-1].pct
-}
-
-// seen is the latest reading taken by t, as the gates had it then.
-func (w *quotaWeekLine) seen(t int64) (quotaKnot, bool) {
-	for i := len(w.knots) - 1; i >= 1; i-- {
-		if w.knots[i].at <= t {
-			return w.knots[i], true
-		}
-	}
-	return quotaKnot{}, false
-}
-
 // quotaWeekLines reads the person's seven_day readings from since to before
-// as weeks. Readings of one week can name resets a little apart; one more
-// than an hour from the week's is the next week, and a stale one naming an
-// earlier week is left out.
-func (s *Service) quotaWeekLines(ctx context.Context, uid, since, before int64) ([]*quotaWeekLine, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT at, percent, resets_at FROM quota_samples WHERE user_id = ? AND span = 'seven_day' AND at >= ? AND at < ? ORDER BY at, id`,
-		uid, since, before)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var weeks []*quotaWeekLine
-	var cur *quotaWeekLine
-	hour := time.Hour.Milliseconds()
-	for rows.Next() {
-		var at, reset int64
-		var pct float64
-		if err := rows.Scan(&at, &pct, &reset); err != nil {
-			return nil, err
-		}
-		switch {
-		case cur != nil && reset < cur.reset-hour:
-			continue
-		case cur == nil || reset > cur.reset+hour:
-			cur = &quotaWeekLine{start: reset - quotaWeek.Milliseconds(), reset: reset}
-			cur.knots = []quotaKnot{{cur.start, 0}}
-			weeks = append(weeks, cur)
-		}
-		if at < cur.start {
-			continue
-		}
-		last := cur.knots[len(cur.knots)-1]
-		cur.knots = append(cur.knots, quotaKnot{at, max(last.pct, pct)})
-	}
-	return weeks, rows.Err()
+// as weeks.
+func (s *Service) quotaWeekLines(ctx context.Context, uid, since, before int64) ([]*quota.Line, error) {
+	return quotaLines(ctx, s.db.R, uid, "seven_day", since, before)
 }
 
 // guardHour is an hour's spending, by who.
@@ -331,6 +291,13 @@ type guardHour struct {
 	cost, auto float64
 	sources    map[string]float64
 	models     map[string]float64
+	// machines is the cost of CLI sessions by the machine that reported
+	// them ("" is a row that names none); jobs is the runner jobs' cost.
+	machines map[string]float64
+	jobs     float64
+	// jobSessions are the sources (job:N) of runner jobs whose cost came from
+	// their session's usage hours, so a baseline counts each as a session.
+	jobSessions map[string]bool
 }
 
 // quotaGuardCheck judges [from, to): whole hours.
@@ -367,18 +334,18 @@ func (s *Service) quotaGuardCheck(ctx context.Context, uid int64, from, to time.
 	}
 	kept := weeks[:0]
 	for _, w := range weeks {
-		if w.reset > fromMS {
+		if w.Reset > fromMS {
 			kept = append(kept, w)
 		}
 	}
 	weeks = kept
-	five, err := s.fiveReadings(ctx, uid, fromMS-quotaFresh.Milliseconds(), toMS)
+	five, err := quotaLines(ctx, s.db.R, uid, "five_hour", fromMS-quota.Fresh.Milliseconds(), toMS)
 	if err != nil {
 		return nil, err
 	}
 	first := fromMS
 	for _, w := range weeks {
-		first = min(first, w.start)
+		first = min(first, w.Start)
 	}
 	first -= first % hourMS
 	hours, err := s.guardSpending(ctx, uid, first, until, fromMS, toMS)
@@ -389,24 +356,24 @@ func (s *Service) quotaGuardCheck(ctx context.Context, uid int64, from, to time.
 	pts := make([]float64, n)
 	unexp := make([]float64, n)
 	for _, w := range weeks {
-		for i := 1; i < len(w.knots); i++ {
-			a, b := w.knots[i-1], w.knots[i]
-			rise := b.pct - a.pct
-			if rise <= 0 || b.at <= fromMS || a.at >= toMS {
+		for i := 1; i < len(w.Knots); i++ {
+			a, b := w.Knots[i-1], w.Knots[i]
+			rise := w.Rise(i)
+			if rise <= 0 || b.At <= fromMS || a.At >= toMS {
 				continue
 			}
 			total := 0.0
-			for h := a.at - a.at%hourMS; h < b.at; h += hourMS {
+			for h := a.At - a.At%hourMS; h < b.At; h += hourMS {
 				if g := hours[h]; g != nil {
-					total += g.cost * spanOverlap(h, h+hourMS, a.at, b.at) / float64(hourMS)
+					total += g.cost * spanOverlap(h, h+hourMS, a.At, b.At) / float64(hourMS)
 				}
 			}
-			for h := max(fromMS, a.at-a.at%hourMS); h < min(toMS, b.at); h += hourMS {
+			for h := max(fromMS, a.At-a.At%hourMS); h < min(toMS, b.At); h += hourMS {
 				idx := int((h - fromMS) / hourMS)
-				ov := spanOverlap(h, h+hourMS, a.at, b.at)
+				ov := spanOverlap(h, h+hourMS, a.At, b.At)
 				if total <= 0 {
-					if b.at > a.at {
-						unexp[idx] += rise * ov / float64(b.at-a.at)
+					if b.At > a.At {
+						unexp[idx] += rise * ov / float64(b.At-a.At)
 					}
 					continue
 				}
@@ -454,12 +421,13 @@ func (s *Service) quotaGuardCheck(ctx context.Context, uid int64, from, to time.
 	c.Person = c.Points - c.Unexplained - c.Automation
 	if len(weeks) > 0 {
 		w := weeks[len(weeks)-1]
-		if w.reset > toMS-hourMS && len(w.knots) > 1 {
-			c.ResetsAt = ptrOf(msTime(w.reset).UTC())
-			c.WeekPercent = ptrOf(round1(w.at(toMS)))
-			c.WeekEven = ptrOf(round1(weekEvenAt(w, toMS)))
+		if w.Reset > toMS-hourMS && len(w.Knots) > 1 {
+			c.ResetsAt = ptrOf(msTime(w.Reset).UTC())
+			c.WeekPercent = ptrOf(round1(w.At(toMS)))
+			c.WeekEven = ptrOf(round1(w.Even(w.FromAt(toMS), toMS)))
 		}
 	}
+	c.Resets = quotaResetsIn(weeks, from, to)
 	if err := s.guardEarlySpend(ctx, uid, c, weeks, spendEnd); err != nil {
 		return nil, err
 	}
@@ -532,70 +500,47 @@ func (s *Service) quotaGuardLimits(ctx context.Context, uid int64) (lim Autopilo
 	return lim, spendEnd, rows[0].quotaOffUntil, nil
 }
 
-// fiveReadings are the person's five_hour readings in [since, before).
-func (s *Service) fiveReadings(ctx context.Context, uid, since, before int64) ([]fiveReading, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT at, percent, resets_at FROM quota_samples WHERE user_id = ? AND span = 'five_hour' AND at >= ? AND at < ? ORDER BY at, id`, uid, since, before)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []fiveReading
-	for rows.Next() {
-		var f fiveReading
-		if err := rows.Scan(&f.at, &f.pct, &f.reset); err != nil {
-			return nil, err
-		}
-		out = append(out, f)
-	}
-	return out, rows.Err()
-}
-
 // guardOff is when the person had the quota limits off: [from, until), from
 // 0 when it isn't known (turned off before it was recorded).
 type guardOff struct{ from, until int64 }
 
-// fiveReading is one five_hour reading.
-type fiveReading struct {
-	at, reset int64
-	pct       float64
-}
-
 // guardPhase is the phase of the week at h, as autopilot's gates read it
 // then (quotaPaused): from the latest readings taken by h, with the week's
 // even pace when its reading was taken, and nothing from a reading older
-// than quotaFresh. It returns the week's percent and even pace it went by.
-func guardPhase(lim AutopilotLimits, off guardOff, weeks []*quotaWeekLine, five []fiveReading, h int64) (string, *float64, *float64) {
+// than quota.Fresh. It returns the week's percent and even pace it went by.
+func guardPhase(lim AutopilotLimits, off guardOff, weeks, five []*quota.Line, h int64) (string, *float64, *float64) {
 	if h < off.until && h >= off.from {
 		return GuardPhaseOff, nil, nil
 	}
-	var w *quotaWeekLine
+	var w *quota.Line
 	for _, x := range weeks {
-		if h >= x.start && h < x.reset {
+		if h >= x.Start && h < x.Reset {
 			w = x
 		}
 	}
 	if w == nil {
 		return GuardPhaseUnknown, nil, nil
 	}
-	k, ok := w.seen(h)
-	if !ok || h-k.at >= quotaFresh.Milliseconds() {
+	k, ok := w.Seen(h)
+	if !ok || h-k.At >= quota.Fresh.Milliseconds() {
 		return GuardPhaseUnknown, nil, nil
 	}
-	pct, even := k.pct, weekEvenAt(w, k.at)
+	pct, even := k.Pct, w.Even(k.From, k.At)
 	now := msTime(h)
-	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.reset))}
+	m := &AutopilotMeter{WeekResetsAt: ptrOf(msTime(w.Reset))}
 	p, e := ptrOf(round1(pct)), ptrOf(round1(even))
-	for i := len(five) - 1; i >= 0; i-- {
-		f := five[i]
-		if f.at > h {
-			continue
+	var f *quota.Line
+	for _, x := range five {
+		if h >= x.Start && h < x.Reset {
+			f = x
 		}
-		if f.reset > h && h-f.at < quotaFresh.Milliseconds() {
-			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && f.pct >= c {
+	}
+	if f != nil {
+		if k, ok := f.Seen(h); ok && h-k.At < quota.Fresh.Milliseconds() {
+			if c := weekEndRamp(valueOf(lim.FiveHourMax), m, lim, now); c > 0 && k.Pct >= c {
 				return GuardPhaseOver, p, e
 			}
 		}
-		break
 	}
 	if c := weekCap(m, lim, now); c > 0 && pct >= c {
 		return GuardPhaseOver, p, e
@@ -603,18 +548,13 @@ func guardPhase(lim AutopilotLimits, off guardOff, weeks []*quotaWeekLine, five 
 	if ahead := valueOf(lim.WeekAhead); ahead > 0 && pct-even > ahead {
 		return GuardPhaseOver, p, e
 	}
-	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.reset-h) < 2*end*float64(time.Hour.Milliseconds()) {
+	if end := valueOf(lim.WeekEndHours); end > 0 && float64(w.Reset-h) < 2*end*float64(time.Hour.Milliseconds()) {
 		return GuardPhaseEnd, p, e
 	}
 	if pct >= even {
 		return GuardPhaseAhead, p, e
 	}
 	return GuardPhaseUnder, p, e
-}
-
-// weekEvenAt is an even pace's share of the week at t.
-func weekEvenAt(w *quotaWeekLine, t int64) float64 {
-	return max(0, min(100, 100*float64(t-w.start)/float64(quotaWeek.Milliseconds())))
 }
 
 // spanOverlap is how many ms [a, b) and [c, d) share.
@@ -636,10 +576,75 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	get := func(h int64) *guardHour {
 		g := out[h]
 		if g == nil {
-			g = &guardHour{sources: map[string]float64{}, models: map[string]float64{}}
+			g = &guardHour{sources: map[string]float64{}, models: map[string]float64{}, machines: map[string]float64{}}
 			out[h] = g
 		}
 		return g
+	}
+	jobs, err := s.guardJobs(ctx, uid, first, before)
+	if err != nil {
+		return nil, err
+	}
+	// CLI session id -> the runner jobs that ran it, oldest first: a resumed
+	// session is run by more than one job.
+	bySess := map[string][]guardJob{}
+	for _, j := range jobs {
+		if j.session != "" {
+			bySess[j.session] = append(bySess[j.session], j)
+		}
+	}
+	for _, list := range bySess {
+		sort.SliceStable(list, func(a, b int) bool { return list[a].start < list[b].start })
+	}
+	// A session's jobs count as the larger of their cost_usd and the
+	// session's priced hours: the hours carry what they can, and what they do
+	// not cover (a model with no price, hours not uploaded yet) is added from
+	// cost_usd below. sessCost is the part of each job's cost_usd the hours
+	// cover, the oldest job's first, so jobs sharing a session do not each
+	// subtract (or fail to subtract) the same hours. They are the session's
+	// hours anywhere, not the range this call reads, so the check and the
+	// split decide it alike.
+	sessCost := map[int64]float64{}
+	for sess, list := range bySess {
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+			FROM usage_hours WHERE user_id = ? AND session = ? GROUP BY model`, uid, sess)
+		if err != nil {
+			return nil, err
+		}
+		hours := 0.0
+		for mrows.Next() {
+			var model string
+			var in, outT, cw5, cw1, cr int64
+			if err := mrows.Scan(&model, &in, &outT, &cw5, &cw1, &cr); err != nil {
+				_ = mrows.Close()
+				return nil, err
+			}
+			if p, ok := book.find(model); ok {
+				hours += p.Cost(in, outT, cw5, cw1, cr)
+			}
+		}
+		if err := mrows.Close(); err != nil {
+			return nil, err
+		}
+		if err := mrows.Err(); err != nil {
+			return nil, err
+		}
+		for _, j := range list {
+			covered := min(max(j.cost, 0), hours)
+			sessCost[j.id] = covered
+			hours -= covered
+		}
+	}
+	// jobOf is the job a session's hour is counted under: the last of its
+	// jobs started by the end of that hour, else its first.
+	jobOf := func(list []guardJob, hour int64) int64 {
+		id := list[0].id
+		for _, j := range list {
+			if j.start < hour+time.Hour.Milliseconds() {
+				id = j.id
+			}
+		}
+		return id
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -669,6 +674,30 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			continue
 		}
 		get(hour).cost += cost
+		if list, ok := bySess[session]; ok {
+			id := jobOf(list, hour)
+			// A runner job's session reports its hours like any other, and
+			// the job's own cost_usd is the same dollars: count them once,
+			// here, as the job's, and leave the session out of the CLI part
+			// and out of autoShare (the job is already automation's).
+			g := get(hour)
+			g.auto += cost
+			g.jobs += cost
+			key := fmt.Sprintf("job:%d", id)
+			g.sources[key] += cost
+			if hour >= from && hour < to {
+				// Inside the window it is also a session and a model of
+				// automation's, as the CLI sessions below are (guardBaseline
+				// reads both).
+				g.models[model] += cost
+				if g.jobSessions == nil {
+					g.jobSessions = map[string]bool{}
+				}
+				g.jobSessions[key] = true
+			}
+			continue
+		}
+		get(hour).machines[machine] += cost
 		if hour < from || hour >= to {
 			continue
 		}
@@ -699,25 +728,14 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g.models[sh.model] += sh.cost * share
 		}
 	}
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0) FROM runner_jobs
-		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
-		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
-		uid, JobAgent, JobReview, JobAudit, before, first)
-	if err != nil {
-		return nil, err
-	}
-	defer jrows.Close()
-	for jrows.Next() {
-		var id, start, end int64
-		var cost float64
-		if err := jrows.Scan(&id, &start, &end, &cost); err != nil {
-			return nil, err
-		}
+	for _, j := range jobs {
+		start, end := j.start, j.end
+		cost := j.cost - sessCost[j.id]
 		if cost <= 0 {
 			continue
 		}
 		end = max(end, start+1)
-		key := fmt.Sprintf("job:%d", id)
+		key := fmt.Sprintf("job:%d", j.id)
 		for h := start - start%hourMS; h < end; h += hourMS {
 			if h < first || h >= before {
 				continue
@@ -726,10 +744,39 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g := get(h)
 			g.cost += part
 			g.auto += part
+			g.jobs += part
 			g.sources[key] += part
 		}
 	}
-	return out, jrows.Err()
+	return out, nil
+}
+
+// guardJob is a runner job that ran Claude for automation.
+type guardJob struct {
+	id, start, end int64
+	cost           float64
+	session        string // the CLI session id the runner recorded in the result; "" on older jobs
+}
+
+// guardJobs is the automation's claude runner jobs that overlap [first, before).
+func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0), coalesce(json_extract(result, '$.session_id'), '') FROM runner_jobs
+		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
+		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
+		uid, JobAgent, JobReview, JobAudit, before, first)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []guardJob
+	for rows.Next() {
+		var j guardJob
+		if err := rows.Scan(&j.id, &j.start, &j.end, &j.cost, &j.session); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }
 
 // sessionOwner is who a session worked for from at on.
@@ -865,7 +912,7 @@ func nonEmpty(parts ...string) []string {
 // guardEarlySpend lists use-what's-left starts in the window made before
 // the week's last spendEnd hours (with a little slack for the reading the
 // sweep went by).
-func (s *Service) guardEarlySpend(ctx context.Context, uid int64, c *QuotaGuardCheck, weeks []*quotaWeekLine, spendEnd float64) error {
+func (s *Service) guardEarlySpend(ctx context.Context, uid int64, c *QuotaGuardCheck, weeks []*quota.Line, spendEnd float64) error {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT st.created_at, coalesce(p.key || '-' || i.number, '') FROM autopilot_steps st
 		LEFT JOIN issues i ON i.id = st.next_issue LEFT JOIN projects p ON p.id = i.project_id WHERE st.user_id = ? AND st.spend = 1 AND st.created_at >= ? AND st.created_at < ? ORDER BY st.created_at`, uid, c.From.UnixMilli(), c.To.UnixMilli())
 	if err != nil {
@@ -878,16 +925,16 @@ func (s *Service) guardEarlySpend(ctx context.Context, uid int64, c *QuotaGuardC
 		if err := rows.Scan(&at, &key); err != nil {
 			return err
 		}
-		var w *quotaWeekLine
+		var w *quota.Line
 		for _, x := range weeks {
-			if at >= x.start && at < x.reset {
+			if at >= x.Start && at < x.Reset {
 				w = x
 			}
 		}
 		if w == nil {
 			continue
 		}
-		left := time.Duration(w.reset-at) * time.Millisecond
+		left := time.Duration(w.Reset-at) * time.Millisecond
 		if left > time.Duration(spendEnd*float64(time.Hour))+quotaGuardSpendSlack {
 			c.EarlySpend = append(c.EarlySpend, QuotaGuardStart{At: msTime(at).UTC(), Issue: key, HoursLeft: round1(left.Hours())})
 		}

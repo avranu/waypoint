@@ -200,8 +200,9 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 			about: `Adds a "waypoint" hook group to ~/.gemini/config/hooks.json (preserving
 your other hooks, with a backup) and upgrades an older install; wp setup
 does this too. Hooks report sessions, deliver instructions and review
-continuations, enforce unattended guards, queue nudges/wait hints for
-PreInvocation, handle /wp commands, and detach transcript syncing on Stop.`,
+continuations, enforce unattended guards and read-only runner jobs, queue
+nudges/wait hints for PreInvocation, handle /wp commands, report task usage,
+and detach transcript syncing on Stop.`,
 			examples: []string{"wp hook antigravity", "wp hook antigravity --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "antigravity", args) }},
 		{name: "gemini", aliases: []string{"gemini-cli"}, args: "[--uninstall] [--no-prompts]",
@@ -224,6 +225,49 @@ rewrite Codex hooks automatically in the background.`,
 			run:      hookAllCmd},
 		{name: "run", hidden: true, summary: "unified hook runner (run by Antigravity, Gemini CLI, Codex)",
 			run: hookRunCmd},
+		// Legacy Antigravity hook subcommands kept as forwarding shims into the
+		// unified hook runner until existing hooks.json files refresh.
+		{name: "antigravity-event", hidden: true, summary: "legacy Antigravity session hook shim",
+			run: func(c *cli, args []string) error {
+				fs := c.flags()
+				noPrompts := fs.Bool("no-prompts", false, "")
+				if _, err := c.parse(fs, args); err != nil {
+					_, _ = c.out.Write([]byte("{}\n"))
+					return nil
+				}
+				hookAntigravityEvent(c, os.Stdin, c.out, *noPrompts)
+				return nil
+			}},
+		{name: "antigravity-guard", hidden: true, summary: "legacy Antigravity guard hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravityGuard(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-nudge", hidden: true, summary: "legacy Antigravity nudge hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravityNudge(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-burn", hidden: true, summary: "legacy Antigravity burn hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravityBurn(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-report", hidden: true, summary: "legacy Antigravity usage report hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravityReport(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-resume", hidden: true, summary: "legacy Antigravity clock resume hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravityResume(c, os.Stdin, c.out)
+				return nil
+			}},
+		{name: "antigravity-sync", hidden: true, summary: "legacy Antigravity usage sync hook shim",
+			run: func(c *cli, args []string) error {
+				hookAntigravitySync(c, os.Stdin, c.out)
+				return nil
+			}},
 	}
 }
 
@@ -688,6 +732,15 @@ type transcriptUsage struct {
 // tokens: cache reads are re-reads of the same context on every turn and
 // would swamp the real cost.
 func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since time.Time) (transcriptUsage, error) {
+	// A file shorter than what was read was rewritten: read it again from the
+	// start; seen keeps what was counted from counting twice.
+	end, err := r.Seek(0, io.SeekEnd)
+	if err != nil {
+		return transcriptUsage{offset: offset}, err
+	}
+	if end < offset {
+		offset = 0
+	}
 	u := transcriptUsage{offset: offset}
 	known := map[string]bool{}
 	for _, id := range seen {
@@ -713,6 +766,32 @@ func readTranscriptUsage(r io.ReadSeeker, offset int64, seen []string, since tim
 		line, err := br.ReadBytes('\n')
 		if len(line) > 0 && line[len(line)-1] == '\n' {
 			u.offset += int64(len(line))
+			if isAntigravityTranscriptLine(line) {
+				var agy agyTranscriptLine
+				if json.Unmarshal(line, &agy) == nil && agy.Type == "PLANNER_RESPONSE" {
+					ts, _ := time.Parse(time.RFC3339Nano, agy.CreatedAt)
+					if n := agy.InputTokens + agy.CacheReadTokens; n > 0 {
+						u.context = n
+					}
+					if (agy.InputTokens+agy.OutputTokens+agy.ThinkingTokens) > 0 && !ts.Before(since) {
+						id := fmt.Sprintf("agy-step-%d", agy.StepIndex)
+						if !known[id] {
+							if _, ok := latest[id]; !ok {
+								order = append(order, id)
+							}
+							latest[id] = usage{
+								Input:     agy.InputTokens,
+								Output:    agy.out(),
+								CacheRead: agy.CacheReadTokens,
+							}
+						}
+						if agy.Model != "" {
+							u.model = agy.Model
+						}
+					}
+					continue
+				}
+			}
 			var entry struct {
 				Type      string    `json:"type"`
 				Timestamp time.Time `json:"timestamp"`

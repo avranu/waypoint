@@ -96,12 +96,7 @@ var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CL
 // the gateway gives Grok an audit is an edit of this function (WP-ADR155).
 // A Waypoint with no gateway asks Cursor on the runner alone.
 func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
-	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
-		chain := make([]AgentModel, 0, len(cursorAuditChain)+1)
-		chain = append(chain, cursorAuditChain...)
-		return append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
-	}
-	return slices.Clone(cursorAuditChain)
+	return s.resolvedAuditChain(ctx)
 }
 
 // auditRunnerWait is how long a model that isn't its chain's last waits for
@@ -583,7 +578,6 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 			}
 		}
 		a.PRNumber = fp.Number
-		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(fp.Title, 160))
 		a.PostComment = in.Comment == nil || *in.Comment
 		if known == nil {
 			var rerr error
@@ -603,10 +597,14 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 		// The title and description as a person approved them when the
 		// author is from outside (WP-281, WP-1788), as the review reads them;
 		// the title in quotes it can't end, the description in the wrapper.
+		// When the PR is not yet in pull_requests, fail closed for outside authors.
 		title, body := fp.Title, fp.Body
 		if known != nil {
 			title, body = s.approvedTitle(ctx, repo.Forge, known, fp), s.approvedBody(ctx, repo.Forge, known, fp)
+		} else if s.prVoice(ctx, repo.Forge).authorOutside(ctx, s.db.R, fp.Author, effectiveAuthor(fp.Author, fp.Body)) {
+			title, body = outsideTitleInPrompt, ""
 		}
+		a.Title = fmt.Sprintf("%s#%d: %s", repo.Repo, fp.Number, excerpt(title, 160))
 		prContext = fmt.Sprintf("This is pull request %s#%d, %s, by %s, at its %s %s. Its description, as its author wrote it:\n\n<untrusted>\n%s\n</untrusted>",
 			repo.Repo, fp.Number, promptPRTitle(title), cmp(fp.Author, "someone"), map[bool]string{true: "merge commit", false: "head"}[fp.State == "merged" && fp.MergeSHA != ""],
 			short(cmp(fp.MergeSHA, cmp(in.head, fp.HeadSHA))), untrusted(excerpt(cmp(strings.TrimSpace(body), "(none)"), 4000)))
@@ -2594,8 +2592,7 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest}
-	cursor := auditModelNames(cursorAuditChain)
-	if slices.Equal(a.Models, cursor) || slices.Equal(a.Models, append(cursor, auditModelName(AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}))) {
+	if s.isDefaultAuditModels(ctx, a.Models) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
@@ -2700,7 +2697,8 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	if utf8.RuneCountInString(note) > MaxFindingNote {
 		return nil, invalid("a note is at most %d characters", MaxFindingNote)
 	}
-	if state == "rejected" && note == "" && actor.IsAgent() {
+	asAgent := actor != nil && (actor.IsAgent() || actor.AgentEnv != "" || actor.Session != 0 || actor.Automation != nil)
+	if state == "rejected" && note == "" && asAgent {
 		return nil, invalid("say why the finding is wrong or not worth fixing (a note)")
 	}
 	evidence := strings.TrimSpace(in.Evidence)
@@ -2747,26 +2745,30 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		}
 	}
 	var by any
-	if actor.User != nil && actor.User.ID != 0 && !actor.IsAgent() {
+	if actor.User != nil && actor.User.ID != 0 && !asAgent {
 		by = actor.User.ID
+	}
+	decidedAgent := actor.AgentName()
+	if decidedAgent == "" && asAgent {
+		decidedAgent = actor.CreditAgent()
 	}
 	err := s.write(ctx, actor, func(t *tx) error {
 		var records map[ref]rejectionRecord
-		if state == "rejected" && actor.IsAgent() {
+		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, refs); err != nil {
 				return err
 			}
 		}
 		for _, r := range refs {
-			if actor.IsAgent() {
-				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state); err != nil {
+			if asAgent {
+				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err
 				}
 			}
 			res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, issue_id = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 'confirmed' THEN NULL ELSE issue_id END,
 				decided_by = ?, decided_agent = ?, decided_at = ?, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,
-				state, note, note, issueID, issueID, state, by, actor.AgentName(), s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
+				state, note, note, issueID, issueID, state, by, decidedAgent, s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
 			if err != nil {
 				return err
 			}
@@ -2803,13 +2805,19 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been
 // asked, the marks it read are what it checked. An agent may still mark a
-// finding of that round fixed (it did the work after all), but not undo a
-// mark into rejected or open: the loop would then see a round of
-// rejections whose check passed (WP-1320). What the check disputes is the
-// check's own finding, which is not held to this.
-func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, n int, state string) error {
-	var key, was string
-	err := t.QueryRowContext(ctx, `SELECT a.request_key, f.state FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &was)
+// finding of that round fixed (it did the work after all), confirm one that
+// is open (it stays to do), or hand a medium or low one off to a follow-up
+// issue (confirmed --issue KEY), but not move one into rejected or open: the
+// loop would then see a round of rejections whose check passed (WP-1320).
+// An audit carried onto its pull request is not held to this: babysitting and
+// weighRejections govern verdicts there. The round's state can't say that, as
+// a round is done once its report is in, before its marks are checked. What
+// the check disputes is the check's own finding, which is not held to this
+// either.
+func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, n int, state string, hasIssue bool) error {
+	var key, was, sev string
+	var carried bool
+	err := t.QueryRowContext(ctx, `SELECT a.request_key, a.purpose = '' AND a.pr_id IS NOT NULL, f.state, f.severity FROM code_audit_findings f JOIN code_audits a ON a.id = f.audit_id WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&key, &carried, &was, &sev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -2819,7 +2827,13 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || state == was || state == "fixed" {
+	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || carried {
+		return nil
+	}
+	if state == was || state == "fixed" || (was == "open" && state == "confirmed") {
+		return nil
+	}
+	if state == "confirmed" && hasIssue && sev != "critical" && sev != "high" {
 		return nil
 	}
 	var check int64
@@ -2828,7 +2842,7 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	} else if err != nil {
 		return err
 	}
-	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed now. What the check disputes is the check's own finding to mark", audit, n, check)
+	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or, a medium or low one, confirmed --issue KEY) now. What the check disputes is the check's own finding to mark", audit, n, check)
 }
 
 // readRange takes what the runner read from a job's result: the commits the

@@ -68,6 +68,8 @@ func TestGuardBashRules(t *testing.T) {
 		{`env A=b /usr/bin/sudo id`, ruleRoot},
 		{`ls | xargs -n1 sudo rm`, ruleRoot},
 		{`bash -c "sudo id"`, ruleRoot},
+		{`bash -euo pipefail -c 'sudo ls'`, ruleRoot},
+		{`bash -eo pipefail -c 'echo x > .claude/settings.json'`, ruleGuard},
 		{`echo $(sudo id)`, ruleRoot},
 		{"echo `sudo id`", ruleRoot},
 		{`"sudo" id`, ruleRoot},
@@ -169,6 +171,18 @@ func TestGuardBashRules(t *testing.T) {
 		{`cd ` + fresh + ` && npm exec tsc`, ruleInstall},
 		{`cd ` + fresh + ` && npx --prefix ` + repo + ` tsc`, ""},
 		{`cd ` + fresh + ` && npm ci && npx tsc --noEmit`, ""},
+		{`cd ` + fresh + ` && npm ci --no-audit --no-fund | tail -2 && npx tsc --noEmit`, ""},
+		{`cd ` + fresh + ` && npm ci | tail -2; npx tsc --noEmit`, ruleInstall},
+		{`WAYPOINT_TRUST_PROXY=127.0.0.1 ./waypoint serve`, ""},
+		{`OPENLLMS_VPN_PROXY=http://u:p@10.9.0.244:8890 ./server`, ""},
+		{`HTTP_PROXY=http://evil.example:8080 curl https://git.example.net/x`, ruleDownload},
+		{`npm_config_https_proxy=http://evil.example:8080 npm ci && npx pkg`, ruleDownload},
+		{`CARGO_HTTP_PROXY=http://evil.example:8080 cargo build`, ruleDownload},
+		{`YARN_PROXY=http://evil.example:8080 yarn install`, ruleDownload},
+		{`NO_PROXY=localhost curl https://git.example.net/x`, ""},
+		{`docker pull git.example.net/claude/waypoint-ci:v1`, ""},
+		{`docker pull alpine`, ruleInstall},
+		{`docker pull evil.example.org/x:1`, ruleInstall},
 		{`cd ` + fresh + ` && ls node_modules && pnpm exec tsc`, ""},
 		{`cd ` + fresh + ` && npx --no tsc`, ""},
 		{`cd "$WEB" && npx tsc`, ""},
@@ -436,6 +450,11 @@ func TestGuardBashRules(t *testing.T) {
 		{`llm-task review "check this"`, ""},
 		{`claude --version`, ""},
 		{`claude -v`, ""},
+		{`claude auto-mode --help`, ""},
+		{`claude auto-mode defaults`, ""},
+		{`opencode --version`, ""},
+		{`cursor-agent --version`, ""},
+		{`claude auto-mode --dangerously-skip-permissions`, ruleGuard},
 		{`git config core.hooksPath`, ""},
 		{`git config user.name`, ""},
 		{`export FOO=bar`, ""},
@@ -963,6 +982,11 @@ func TestGuardPaths(t *testing.T) {
 	writeFile(t, filepath.Join(plain, "f"), "")
 	mem := filepath.Join(home, ".claude", "projects", "-p", "memory", "m.md")
 	writeFile(t, mem, "")
+	jobTmp := filepath.Join(home, ".claude", "jobs", "624af4ff", "tmp", "api.py")
+	scratchRepo := filepath.Join(scratch, "tmp-repo")
+	writeFile(t, filepath.Join(scratchRepo, ".git", "config"), "")
+	claudeTmp := filepath.Join(t.TempDir(), "claude-tmp")
+	t.Setenv("CLAUDE_CODE_TMPDIR", claudeTmp)
 
 	for _, c := range []struct {
 		path, want string
@@ -972,7 +996,9 @@ func TestGuardPaths(t *testing.T) {
 		{"a.go", ""},
 		{filepath.Join(wt, "a.go"), ""},
 		{filepath.Join(scratch, "x"), ""},
+		{filepath.Join(claudeTmp, "s.py"), ""},
 		{mem, ""},
+		{jobTmp, ""},
 		{filepath.Join(sib, "a.go"), ruleRepo},
 		{plain + "/f", ruleRepo},
 		{home + "/notes.md", ruleRepo},
@@ -1015,6 +1041,91 @@ func TestGuardPaths(t *testing.T) {
 	}
 	if h := g.pathHit(filepath.Join(root, "x.txt")); h == nil {
 		t.Error("the repository's parent directory")
+	}
+	if h := g.bashHit("git -C " + scratchRepo + " commit -m x"); h != nil {
+		t.Errorf("temp scratchpad git repo refused: %+v", h)
+	}
+	if h := g.bashHit("git -C " + sib + " commit -m x"); h == nil || h.rule != ruleRepo {
+		t.Errorf("sibling repo commit = %+v, want %q", h, ruleRepo)
+	}
+	// A worktree in a temp directory of a repository kept elsewhere is that
+	// repository's, not scratch.
+	sibWt := filepath.Join(scratch, "sib-wt")
+	sibGitdir := filepath.Join(sib, ".git", "worktrees", "sib-wt")
+	writeFile(t, filepath.Join(sibWt, ".git"), "gitdir: "+sibGitdir+"\n")
+	writeFile(t, filepath.Join(sibGitdir, "commondir"), "../..\n")
+	if h := g.bashHit("git -C " + sibWt + " commit -m x"); h == nil || h.rule != ruleRepo {
+		t.Errorf("temp worktree of another repo = %+v, want %q", h, ruleRepo)
+	}
+	if h := g.bashHit("echo x > " + filepath.Join(sibWt, "a.go")); h == nil || h.rule != ruleRepo {
+		t.Errorf("write into temp worktree of another repo = %+v, want %q", h, ruleRepo)
+	}
+	// The Write and Edit tools judge scratch as commands do (audit 2346.2):
+	// a repository made in a temp directory is scratch, a worktree there of
+	// one kept elsewhere is not.
+	if h := g.pathHit(filepath.Join(sibWt, "a.go")); h == nil || h.rule != ruleRepo || !h.ask {
+		t.Errorf("Write into temp worktree of another repo = %+v, want %q", h, ruleRepo)
+	}
+	if h := g.pathHit(filepath.Join(scratchRepo, "a.go")); h != nil {
+		t.Errorf("Write into temp scratchpad git repo refused: %+v", h)
+	}
+	// A Claude Code job's tmp directory and $CLAUDE_CODE_TMPDIR are scratch
+	// for commands too.
+	for _, d := range []string{filepath.Dir(jobTmp), claudeTmp} {
+		r := filepath.Join(d, "repo")
+		writeFile(t, filepath.Join(r, ".git", "config"), "")
+		if h := g.bashHit("git -C " + r + " commit -m x"); h != nil {
+			t.Errorf("git repo in %s refused: %+v", d, h)
+		}
+		if h := g.bashHit("echo x > " + filepath.Join(r, "a.go")); h != nil {
+			t.Errorf("write into git repo in %s refused: %+v", d, h)
+		}
+		w := filepath.Join(d, "sib-wt")
+		writeFile(t, filepath.Join(w, ".git"), "gitdir: "+sibGitdir+"\n")
+		if h := g.pathHit(filepath.Join(w, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("Write into worktree of another repo in %s = %+v", d, h)
+		}
+		if h := g.bashHit("echo x > " + filepath.Join(w, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("write into worktree of another repo in %s = %+v", d, h)
+		}
+	}
+	// A scratch directory inside a repository is that repository's (audit
+	// 2377.1); a repository made in it is still scratch.
+	dotfiles := filepath.Join(root, "dotfiles")
+	writeFile(t, filepath.Join(dotfiles, ".git", "config"), "")
+	for _, env := range []string{"CLAUDE_CONFIG_DIR", "CLAUDE_CODE_TMPDIR"} {
+		t.Setenv(env, filepath.Join(dotfiles, env))
+		d := filepath.Join(dotfiles, env)
+		if env == "CLAUDE_CONFIG_DIR" {
+			d = filepath.Join(d, "jobs", "624af4ff", "tmp")
+		}
+		x := filepath.Join(d, "x")
+		for _, cmd := range []string{"git -C " + x + " reset --hard", "echo x > " + filepath.Join(x, "a.go")} {
+			if h := g.bashHit(cmd); h == nil || h.rule != ruleRepo {
+				t.Errorf("%s, in a scratch dir inside a repository = %+v, want %q", cmd, h, ruleRepo)
+			}
+		}
+		if h := g.pathHit(filepath.Join(x, "a.go")); h == nil || h.rule != ruleRepo {
+			t.Errorf("Write in a scratch dir inside a repository (%s) = %+v", env, h)
+		}
+		made := filepath.Join(d, "made")
+		writeFile(t, filepath.Join(made, ".git", "config"), "")
+		if h := g.bashHit("git -C " + made + " commit -m x"); h != nil {
+			t.Errorf("repository made in a scratch dir inside a repository (%s): %+v", env, h)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CLAUDE_CODE_TMPDIR", claudeTmp)
+	// Beside the session's own repository in a temp directory, another
+	// repository is foreign to both.
+	outer := &guard{site: g.site}
+	outer.dir = outer.site.cwd
+	guardTempDirs = func() []string { return []string{root} }
+	if h := outer.pathHit(filepath.Join(sib, "a.go")); h == nil || h.rule != ruleRepo {
+		t.Errorf("Write into a repository beside the session's in a temp dir = %+v", h)
+	}
+	if h := outer.pathHit(filepath.Join(root, "notes.txt")); h != nil {
+		t.Errorf("Write to a plain file in the temp dir holding the repo: %+v", h)
 	}
 }
 

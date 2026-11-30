@@ -10,6 +10,8 @@ package harness
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +46,8 @@ const (
 const (
 	ToolBash            = "Bash"
 	ToolRead            = "Read"
+	ToolGrep            = "Grep"
+	ToolGlob            = "Glob"
 	ToolEdit            = "Edit"
 	ToolWrite           = "Write"
 	ToolMultiEdit       = "MultiEdit"
@@ -266,7 +270,9 @@ var (
 			Name:          "antigravity",
 			Label:         "Antigravity",
 			AgentIdentity: "google/antigravity",
-			Detect:        func(g func(string) string) bool { return g("ANTIGRAVITY_AGENT") != "" },
+			Detect: func(g func(string) string) bool {
+				return g("ANTIGRAVITY_AGENT") != "" || g("ANTIGRAVITY_CONVERSATION_ID") != ""
+			},
 		},
 		{
 			Name:          "gemini-cli",
@@ -384,8 +390,8 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 	}
 	// Prefer native IDs that match what the harness passes to hooks on stdin.
 	if cliName == "antigravity" {
-		if raw := sanitizeSessionToken(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
-			return raw, cliName
+		if raw := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
+			return SanitizeSessionID(raw), cliName
 		}
 	}
 	if cliName == "gemini-cli" {
@@ -408,6 +414,31 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 		}
 	}
 	return "", cliName
+}
+
+// SanitizeSessionID normalizes an external harness session ID so it always
+// satisfies Waypoint's transcript/session identifier rule (`^[A-Za-z0-9._-]{1,128}$`)
+// and agrees identically across hooks, CLI commands, and usage archiving.
+func SanitizeSessionID(raw string) string {
+	var b strings.Builder
+	for _, r := range raw {
+		switch {
+		case r >= 'A' && r <= 'Z', r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '.', r == '_', r == '-':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
+		}
+	}
+	s := strings.Trim(b.String(), "._-")
+	if s == "" {
+		sum := sha256.Sum256([]byte(raw))
+		return "s-" + hex.EncodeToString(sum[:8])
+	}
+	if len(s) > 128 {
+		sum := sha256.Sum256([]byte(raw))
+		s = s[:111] + "-" + hex.EncodeToString(sum[:8])
+	}
+	return s
 }
 
 func sanitizeSessionToken(raw string) string {

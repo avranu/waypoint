@@ -34,6 +34,9 @@ type Config struct {
 	// BackupKeep copies are kept.
 	BackupDir  string
 	BackupKeep int
+	// PreDeployBackupKeep is how many pre-deploy copies in BackupDir are kept
+	// (WAYPOINT_DEPLOY_BACKUP_KEEP); 0 means db.DefaultPreDeployBackupKeep.
+	PreDeployBackupKeep int
 	// TranscriptDir holds the transcript archive's compressed pieces
 	// (WAYPOINT_TRANSCRIPT_DIR, WP-1466); empty keeps no archive.
 	TranscriptDir string
@@ -123,6 +126,7 @@ type Service struct {
 	footprintUnknown sync.Map
 
 	baseMerged     sync.Map
+	baseGen        atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
 	baseRed        sync.Map
 	rerunRefusedAt sync.Map
 	stackOpt       sync.Map
@@ -212,6 +216,15 @@ type Service struct {
 	ciLimits         workflowLimitCache
 	envs             *envRunner
 
+	// Webhook-driven re-reads of a pull request, coalesced (pr_sync.go).
+	prSyncMu    sync.Mutex
+	prSyncs     map[int64]*prSyncState
+	prNews      map[int64]uint64 // review news no sync has recorded yet
+	prApplied   map[int64]uint64 // the read of the reviews recorded last
+	prSeq       atomic.Uint64    // numbers reads of the reviews and their news
+	prSyncDelay time.Duration
+	prSyncAfter func(time.Duration) <-chan time.Time // tests; time.After if nil
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 }
@@ -222,10 +235,11 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		log = slog.Default()
 	}
 	s := &Service{
-		db:   d,
-		cfg:  cfg,
-		http: cfg.Egress.client(15 * time.Second),
-		Hub:  NewHub(),
+		db:          d,
+		cfg:         cfg,
+		http:        cfg.Egress.client(15 * time.Second),
+		Hub:         NewHub(),
+		prSyncDelay: prSyncDelay,
 	}
 	s.jobs = newJobLedger(cfg.Logs, func() time.Time { return s.now() })
 	s.log = slog.New(&sourceHandler{ledger: s.jobs, next: log.Handler()})

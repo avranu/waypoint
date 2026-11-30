@@ -301,8 +301,10 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 	}
 	ours := s.waypointPosters(ctx, f)
 	var in []rcIn
+	var seq uint64 // which read of the forge this is
 	if th, ok := s.Forges.(ForgeThreads); ok {
-		threads, err := th.ReviewThreads(ctx, f, pr.Repo, pr.Number)
+		var threads []ReviewThread
+		threads, seq, err = s.reviewThreads(ctx, th, f, pr, false)
 		if err != nil {
 			return 0, fmt.Errorf("read review threads: %w", err)
 		}
@@ -316,6 +318,9 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 					bot: isBotLogin(c.Author) || ours.botText(c.Author, c.Body), at: c.At.UnixMilli(), updated: c.At.UnixMilli()})
 			}
 		}
+	}
+	if seq == 0 {
+		seq = s.prSeq.Add(1)
 	}
 	if nt, ok := s.Forges.(ForgeReviewNotes); ok {
 		notes, err := nt.PRNotes(ctx, f, pr.Repo, pr.Number)
@@ -428,7 +433,12 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 		fix, author string
 	}
 	var held []heldFix
+	overtaken := false
+	var unapply func()
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
+		if overtaken = s.reviewsOvertaken(pr.ID, seq); overtaken {
+			return nil
+		}
 		have := map[string]int64{}
 		rows, err := t.QueryContext(ctx, `SELECT id, kind, ext_id, verdict, body, fix_sha FROM review_comments WHERE pr_id = ? AND gone_at IS NULL`, pr.ID)
 		if err != nil {
@@ -537,11 +547,16 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			}
 			t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, New: "comments", Data: map[string]any{"pr_id": pr.ID}})
 		}
+		unapply = s.noteReviewsApplied(pr.ID, seq)
 		return nil
 	})
-	if err != nil {
+	if err != nil && unapply != nil {
+		unapply() // the commit failed
+	}
+	if err != nil || overtaken {
 		return 0, err
 	}
+	s.noteReviewsRead(pr.ID, seq)
 	for _, h := range held {
 		if s.fixOnHead(ctx, f, pr, h.fix) {
 			continue
@@ -1269,13 +1284,18 @@ func (s *Service) assessorPacket(ctx context.Context, pr *PullRequest) (*PRTodo,
 func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, all bool, listed func(*PRReviewComment) bool) (*PRTodo, error) {
 	t := &PRTodo{PRID: pr.ID, Repo: pr.Repo, Number: pr.Number, URL: pr.URL, HeadRef: pr.HeadRef, BaseRef: pr.BaseRef, HeadSHA: pr.HeadSHA,
 		Checks: []CheckLog{}, Comments: []TodoComment{}, Findings: []TodoFinding{}}
-	if pr.ciSHA == pr.HeadSHA && pr.CIState == CIFailed {
+	failedCI := pr.ciSHA == pr.HeadSHA && pr.CIState == CIFailed
+	// While the head's CI still runs, the checks failed so far are in it
+	// too: an early round carries them (WP-ADR163).
+	if failedCI || pr.ciSHA != pr.HeadSHA || pr.CIState == "" || pr.CIState == CIPending {
 		logs, err := s.PRCheckLogs(ctx, actor, pr.ID, "", false)
 		if err != nil {
 			s.log.WarnContext(ctx, "read failed checks' logs", "pr", pr.ID, "err", err)
 		} else {
 			t.Checks = logs.Checks
 		}
+	}
+	if failedCI {
 		t.Ejected = s.candEjectText(ctx, pr)
 	}
 	if s.packetConflict(pr) {

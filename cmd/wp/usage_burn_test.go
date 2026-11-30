@@ -186,7 +186,7 @@ func TestBurnHookFiresOnceThenOnDoubling(t *testing.T) {
 	if err := json.Unmarshal([]byte(out), &o); err != nil || o.S.Name != "PostToolUse" {
 		t.Fatalf("output %q: %v", out, err)
 	}
-	if !strings.HasPrefix(o.S.Ctx, "Unusual spend: this session and 2 agents are running at $146/h (avg context ") || !strings.Contains(o.S.Ctx, "`wp burn` shows which.") {
+	if !strings.HasPrefix(o.S.Ctx, "Unusual spend: this session and 2 agents are running at $146/h (avg context ") || !strings.Contains(o.S.Ctx, "`wp report usage --session` shows which.") {
 		t.Fatalf("line: %s", o.S.Ctx)
 	}
 	if got := burnRun(t, c, "fast", main, now.Add(time.Minute)); got != "" {
@@ -306,5 +306,15 @@ func TestBurnHookIsFast(t *testing.T) {
 	}
 	if best > 50*time.Millisecond {
 		t.Errorf("a hook with nothing new took %v", best)
+	}
+}
+
+func TestBurnSkipsSyntheticRecords(t *testing.T) {
+	main, t0 := burnFixture(t)
+	appendBurn(t, main, burnLine("repl_1", "<synthetic>", t0.Add(30*time.Second), 0, 0, 0, 0, 0))
+	tree := newBurnTree()
+	tree.update(burnFiles(main), nil)
+	if m := tree.Agents["main"]; m.Calls != 2 || !near(m.Cost, 0.30008) {
+		t.Fatalf("a synthetic record is not a call and has no cost: %d calls, $%.5f", m.Calls, m.Cost)
 	}
 }

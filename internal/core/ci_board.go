@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"slices"
 	"strconv"
@@ -23,6 +24,18 @@ const (
 	ciBucket        = 15 * time.Minute
 	ciReadParallel  = 6
 	ciPoolKey       = "ci_pool"
+
+	// A repo with no CI activity is not asked for its runs and tasks again
+	// (WP-1980): readCIRepo and RecordCIHistory make do with what they last
+	// read of it until something marks it active (a forge webhook, a read that found unfinished runs
+	// or running tasks, Waypoint re-running a job), and for ciActiveFor
+	// after. An idle repo is still read in full about every ciIdleReread,
+	// which covers scheduled workflows and repos with no webhook; each
+	// repo's due time is brought forward by up to ciIdleSpread, by a hash
+	// of its key, so the repos' full reads fall in different sweeps.
+	ciActiveFor  = 15 * time.Minute
+	ciIdleReread = 30 * time.Minute
+	ciIdleSpread = 10 * time.Minute
 )
 
 // CIBoard is the page (and wp ci status).
@@ -216,18 +229,90 @@ type ciBoardCache struct {
 	mu         sync.Mutex
 	at         time.Time
 	retryAfter time.Time
+	staleWhy   error // why the last read failed, while snap stands in for it
 	snap       *ciSnapshot
 	history    map[string]*ciHistory
 	runners    map[int64]ciRunners
 	stall      map[string]ciStall
 	tests      map[string][]string
+	gate       map[string]*ciGate
 	building   *ciBuild
 }
 
+// ciBuild is a snapshot being read: the readers wait on done for snap and
+// err, or staleWhy when snap is an earlier read standing in (WP-1851).
 type ciBuild struct {
-	done chan struct{}
-	snap *ciSnapshot
-	err  error
+	done     chan struct{}
+	snap     *ciSnapshot
+	err      error
+	staleWhy error
+}
+
+// ciGate is what readCIRepo and RecordCIHistory know of a repo's CI
+// activity, to leave an idle repo alone (WP-1980).
+type ciGate struct {
+	activeAt time.Time   // last sign of CI activity
+	readAt   time.Time   // last full read by readCIRepo
+	histAt   time.Time   // last history read by RecordCIHistory
+	data     *ciRepoData // the last read, reused while the repo is idle
+}
+
+func ciGateKey(forgeID int64, repo string) string {
+	return strconv.FormatInt(forgeID, 10) + "|" + strings.ToLower(repo)
+}
+
+// noteCIActive marks a repo as having CI activity now.
+func (s *Service) noteCIActive(forgeID int64, repo string) {
+	if repo == "" {
+		return
+	}
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.gateFor(ciGateKey(forgeID, repo)).activeAt = s.now()
+}
+
+// gateFor needs c.mu held.
+func (c *ciBoardCache) gateFor(key string) *ciGate {
+	if c.gate == nil {
+		c.gate = map[string]*ciGate{}
+	}
+	g := c.gate[key]
+	if g == nil {
+		g = &ciGate{}
+		c.gate[key] = g
+	}
+	return g
+}
+
+// idle: the repo showed no CI activity for ciActiveFor nor since its last
+// read (the board's when board is true, else the history's) began, that
+// read didn't fail, and it is less than its share of ciIdleReread old.
+// Needs c.mu held.
+func (c *ciBoardCache) idle(key string, now time.Time, board bool) bool {
+	g := c.gate[key]
+	if g == nil {
+		return false
+	}
+	at := g.histAt
+	if board {
+		at = g.readAt
+		if g.data == nil || g.data.err != nil {
+			return false
+		}
+		// a read that found work is never reused, however long ago the
+		// last sweep was: its runs have moved on since
+		if len(g.data.active) > 0 || len(g.data.running) > 0 {
+			return false
+		}
+	}
+	if at.IsZero() || g.activeAt.After(at) || now.Sub(g.activeAt) < ciActiveFor {
+		return false
+	}
+	h := fnv.New32a()
+	_, _ = h.Write([]byte(key))
+	due := ciIdleReread - time.Duration(h.Sum32())%ciIdleSpread
+	return now.Sub(at) < due
 }
 
 type ciRunners struct {
@@ -245,6 +330,10 @@ type ciHistory struct {
 	waits     map[int64]int64
 	whole     time.Time
 	draftRuns map[int64]bool
+	// reach: tasks holds every task the forge lists that was created since
+	// reach (zero: all it lists), as far as the next pass may rely on
+	// (WP-1980).
+	reach time.Time
 }
 
 // tierOf is the tier of a task's run: a task doesn't say, and its title is
@@ -317,73 +406,106 @@ var (
 	ciReadRetry   = 15 * time.Second
 )
 
-// ciSnapshot returns a snapshot no older than ciBoardFresh; one reader
-// builds it while the others wait. If a rebuild fails or times out and a prior
-// snapshot is available, the prior snapshot is returned (with a retry backoff)
-// so diagnostics degrade gracefully instead of timing out callers. A cancelled
+// ciSnapshot returns a snapshot no older than ciBoardFresh, or the last one
+// read when a rebuild fails; see ciSnapshotRead.
+func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+	snap, staleWhy, err := s.ciSnapshotRead(ctx)
+	if staleWhy != nil { // the build logged it; the caller asked for any read
+		s.log.DebugContext(ctx, "ci snapshot: an earlier read stands in", "err", staleWhy)
+	}
+	return snap, err
+}
+
+// ciSnapshotRead returns a snapshot no older than ciBoardFresh; one read
+// builds it while the others wait. The read goes on in the background when its
+// caller's context ends first (the caller gets that error), so a viewer who
+// leaves or a deadline doesn't throw away what the others wait for, and a
+// slow forge can't hold a caller past its own time (WP-1851). Callers waiting
+// on a shared read get its result rather than each retrying. If a rebuild fails
+// or times out and a prior snapshot is available, the prior snapshot is
+// returned (with a retry backoff) and staleWhy says why, so diagnostics
+// degrade gracefully and can say that what they show is old. A cancelled
 // caller context always returns ctx.Err() so downstream layout never sees a
 // dead context with err == nil.
-func (s *Service) ciSnapshot(ctx context.Context) (*ciSnapshot, error) {
+func (s *Service) ciSnapshotRead(ctx context.Context) (snap *ciSnapshot, staleWhy, err error) {
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	c := &s.ciBoard
 	c.mu.Lock()
 	now := s.now()
 	if c.snap != nil && (now.Sub(c.at) < ciBoardFresh || now.Before(c.retryAfter)) {
-		snap := c.snap
+		snap, why := c.snap, c.staleWhy
 		c.mu.Unlock()
-		return snap, nil
+		return snap, why, nil
 	}
 	b := c.building
 	if b == nil {
 		b = &ciBuild{done: make(chan struct{})}
 		c.building = b
-		c.mu.Unlock()
-		go func() {
-			var snap *ciSnapshot
-			var err error
-			completed := false
-			defer func() {
-				if !completed && err == nil {
-					err = errors.New("ci snapshot build panicked")
-				}
-				c.mu.Lock()
-				if err == nil && snap != nil {
-					c.snap, c.at, c.retryAfter = snap, s.now(), time.Time{}
-					b.snap = snap
-				} else if c.snap != nil {
-					c.retryAfter = s.now().Add(ciReadRetry)
-					b.snap = c.snap
-				} else {
-					b.err = err
-				}
-				if c.building == b {
-					c.building = nil
-				}
-				close(b.done)
-				c.mu.Unlock()
-			}()
-			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), ciReadTimeout)
-			defer cancel()
-			snap, err = s.readCI(rctx)
-			if err == nil {
-				s.notePoolSaturation(snap)
-			}
-			completed = true
-		}()
-	} else {
-		c.mu.Unlock()
+		go s.buildCISnapshot(context.WithoutCancel(ctx), b)
 	}
+	c.mu.Unlock()
 	select {
 	case <-b.done:
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-		return b.snap, b.err
+		return b.snap, b.staleWhy, b.err
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, nil, ctx.Err()
 	}
+}
+
+// buildCISnapshot reads the snapshot for b, within ciReadTimeout.
+func (s *Service) buildCISnapshot(ctx context.Context, b *ciBuild) {
+	c := &s.ciBoard
+	start := time.Now()
+	var snap *ciSnapshot
+	var err error
+	completed := false
+	defer func() {
+		if !completed && err == nil {
+			err = errors.New("ci snapshot build panicked")
+		}
+		if ms := time.Since(start).Milliseconds(); ms >= 5000 || err != nil {
+			s.log.InfoContext(ctx, "ci snapshot read", "ms", ms, "err", err)
+		}
+		c.mu.Lock()
+		if err == nil && snap != nil {
+			c.snap, c.at, c.retryAfter, c.staleWhy = snap, s.now(), time.Time{}, nil
+			b.snap = snap
+		} else if c.snap != nil {
+			c.retryAfter, c.staleWhy = s.now().Add(ciReadRetry), err
+			b.snap, b.staleWhy = c.snap, err
+		} else {
+			b.err = err
+		}
+		if c.building == b {
+			c.building = nil
+		}
+		close(b.done)
+		c.mu.Unlock()
+	}()
+	rctx, cancel := context.WithTimeout(ctx, ciReadTimeout)
+	defer cancel()
+	snap, err = s.readCI(rctx)
+	if err == nil {
+		s.notePoolSaturation(snap) // WP-509
+	}
+	completed = true
+}
+
+// staleCISnapshot is the last snapshot read, however old, and its age; nil
+// when none was read yet.
+func (s *Service) staleCISnapshot() (*ciSnapshot, time.Duration) {
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.snap == nil {
+		return nil, 0
+	}
+	return c.snap, s.now().Sub(c.at)
 }
 
 // ciVisibleRepos are the CI repos actor can see (a project of theirs
@@ -521,7 +643,7 @@ func (s *Service) ciForgeRunners(ctx context.Context, cl ForgeActions, f *Forge)
 // readCIRepo reads a repo's unfinished runs and their jobs, its running
 // tasks, and (when stale) its history.
 func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData, sem chan struct{}) {
-	f, repo := d.ref.forge, d.ref.repo
+	f, repo, ref := d.ref.forge, d.ref.repo, d.ref
 	call := func(fn func() error) error {
 		select {
 		case sem <- struct{}{}:
@@ -531,6 +653,23 @@ func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData
 		defer func() { <-sem }()
 		return fn()
 	}
+	key := ciGateKey(f.ID, repo)
+	c := &s.ciBoard
+	start := s.now()
+	c.mu.Lock()
+	// a history read that failed since is read again, so the board says so
+	// rather than showing the repo with jobs missing
+	if h := c.history[key]; c.idle(key, start, true) && (h == nil || h.err == nil || noActions(h.err)) {
+		*d = *c.gate[key].data
+		d.ref = ref
+		if h != nil && h.err == nil {
+			d.hist = h
+		}
+		c.mu.Unlock()
+		return
+	}
+	c.mu.Unlock()
+	defer func() { s.noteCIRead(key, start, d) }()
 	err := call(func() (err error) {
 		d.active, err = cl.ActionRuns(ctx, f, repo, []string{"waiting", "running", "blocked"}, 1, 50)
 		return err
@@ -545,20 +684,36 @@ func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData
 	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return !ciPending(r.Status) })
 	d.jobs = map[int64][]ActionJob{}
 	gone := map[int64]bool{}
+	// Each active run needs its own job list. They are read side by side,
+	// ciReadParallel at a time (the semaphore), not one after the other
+	// (WP-1851).
+	var mu sync.Mutex
+	var wg sync.WaitGroup
 	for _, r := range d.active {
-		var jobs []ActionJob
-		err := call(func() (err error) { jobs, err = cl.ActionJobs(ctx, f, repo, r.ID); return err })
-		if noActions(err) {
-			gone[r.ID] = true
-			continue
-		}
-		if err != nil {
-			d.err = err
-			return
-		}
-		d.jobs[r.ID] = jobs
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			var jobs []ActionJob
+			err := call(func() (err error) { jobs, err = cl.ActionJobs(ctx, f, repo, r.ID); return err })
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case noActions(err):
+				gone[r.ID] = true // deleted since the list was read: nothing to show (WP-236)
+			case err != nil:
+				if d.err == nil {
+					d.err = err
+				}
+			default:
+				d.jobs[r.ID] = jobs
+			}
+		}()
 	}
+	wg.Wait()
 	d.active = slices.DeleteFunc(d.active, func(r ActionRun) bool { return gone[r.ID] })
+	if d.err != nil {
+		return
+	}
 	var running []ActionTask
 	err = call(func() (err error) {
 		running, err = cl.ActionTasks(ctx, f, repo, []string{"running"}, 1, 50)
@@ -586,18 +741,77 @@ func (s *Service) readCIRepo(ctx context.Context, cl ForgeActions, d *ciRepoData
 	}
 }
 
+// noteCIRead keeps a read of a repo, begun at start, for the gate; one that
+// found unfinished runs or running tasks marks the repo active.
+func (s *Service) noteCIRead(key string, start time.Time, d *ciRepoData) {
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.gateFor(key)
+	g.readAt = start
+	cp := *d
+	g.data = &cp
+	if len(d.active) > 0 || len(d.running) > 0 {
+		g.activeSince(start)
+	}
+}
+
+// activeSince records a sign of CI activity at at, keeping a later one.
+func (g *ciGate) activeSince(at time.Time) {
+	if at.After(g.activeAt) {
+		g.activeAt = at
+	}
+}
+
+// noteCIHistoryRead tells the gate of a history read RecordCIHistory is done
+// with. It is dated when the forge was asked, which a memoized read's was a
+// while ago; one that found an unfinished run or task marks the repo active.
+// With work left over, the read doesn't count: the next pass reads again.
+func (s *Service) noteCIHistoryRead(key string, h *ciHistory, workLeft bool) {
+	pending := slices.ContainsFunc(h.tasks, func(t ActionTask) bool { return ciPending(t.Status) })
+	for _, r := range h.runs {
+		pending = pending || ciPending(r.Status)
+	}
+	c := &s.ciBoard
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	g := c.gateFor(key)
+	g.histAt = h.at
+	if workLeft {
+		g.histAt = time.Time{}
+	}
+	if pending {
+		g.activeSince(h.at)
+	}
+}
+
 func (s *Service) ciRepoHistory(ctx context.Context, cl ForgeActions, f *Forge, repo string, call func(func() error) error) *ciHistory {
 	c := &s.ciBoard
-	key := strconv.FormatInt(f.ID, 10) + "|" + strings.ToLower(repo)
+	key := ciGateKey(f.ID, repo)
 	c.mu.Lock()
 	h := c.history[key]
 	c.mu.Unlock()
 	if h != nil && h.err == nil && s.now().Sub(h.at) < ciHistoryFresh {
 		return h
 	}
+	prev := h
 	h = &ciHistory{at: s.now(), runs: map[int64]ActionRun{}}
 	since := s.now().Add(-ciHistoryWindow)
 	var oldest time.Time
+	// A finished task doesn't change, so a pass that meets the finished
+	// tasks the last one read stops there and carries the older ones on
+	// (WP-1980).
+	known, pending := map[int64]bool{}, []int64(nil)
+	if prev != nil && prev.err == nil {
+		for _, t := range prev.tasks {
+			if ciPending(t.Status) {
+				pending = append(pending, t.ID)
+			} else {
+				known[t.ID] = true
+			}
+		}
+	}
+	carried := false
 	for page := 1; page <= ciTaskPages; page++ {
 		var list []ActionTask
 		if h.err = call(func() (err error) { list, err = cl.ActionTasks(ctx, f, repo, nil, page, 50); return err }); h.err != nil {
@@ -612,7 +826,15 @@ func (s *Service) ciRepoHistory(ctx context.Context, cl ForgeActions, f *Forge, 
 		if oldest.Before(since) {
 			break
 		}
+		if ciMetKnown(list, known, pending) {
+			carried, oldest = true, prev.reach
+			break
+		}
 	}
+	if carried {
+		h.tasks = ciCarryTasks(h.tasks, prev.tasks, since.Add(-ciTaskLongest))
+	}
+	h.reach = oldest
 	var runs []ActionRun
 	if h.err == nil {
 		h.err = call(func() (err error) { runs, err = cl.ActionRuns(ctx, f, repo, nil, 1, 50); return err })
@@ -643,6 +865,31 @@ func (s *Service) ciRepoHistory(ctx context.Context, cl ForgeActions, f *Forge, 
 	c.history[key] = h
 	c.mu.Unlock()
 	return h
+}
+
+// ciMetKnown: a page of tasks, newest first, has reached a finished task the
+// last read had, so every task older than it is in that read too; unless one
+// the last read saw unfinished is older than the page's end, which may have
+// finished since and is read again by going on.
+func ciMetKnown(list []ActionTask, known map[int64]bool, pending []int64) bool {
+	if !slices.ContainsFunc(list, func(t ActionTask) bool { return known[t.ID] }) {
+		return false
+	}
+	end := list[len(list)-1].ID
+	return !slices.ContainsFunc(pending, func(id int64) bool { return id < end })
+}
+
+// ciCarryTasks adds the finished tasks of the last read that are older than
+// every one just read, as far back as keep.
+func ciCarryTasks(read, prev []ActionTask, keep time.Time) []ActionTask {
+	end := read[len(read)-1].ID
+	out := slices.Clone(read)
+	for _, t := range prev {
+		if t.ID < end && !ciPending(t.Status) && !t.Created.Before(keep) {
+			out = append(out, t)
+		}
+	}
+	return out
 }
 
 // ciPullRequests finds the pull requests the runs are for, by head.

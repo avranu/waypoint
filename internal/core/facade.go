@@ -9,8 +9,13 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
+
+// MeaningHealth is the meaning service's health snapshot, re-exported so
+// internal/api imports only internal/core (WP-ADR151).
+type MeaningHealth = meaning.Health
 
 type (
 	Actor           = kernel.Actor
@@ -98,6 +103,7 @@ const (
 	PermAIUse             = kernel.PermAIUse
 	PermAIManage          = kernel.PermAIManage
 	PermUsageRead         = kernel.PermUsageRead
+	PermTranscriptsRead   = kernel.PermTranscriptsRead
 	PermAuditRead         = kernel.PermAuditRead
 	PermServerRead        = kernel.PermServerRead
 	PermForgesManage      = kernel.PermForgesManage

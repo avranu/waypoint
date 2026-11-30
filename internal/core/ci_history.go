@@ -217,17 +217,34 @@ func (s *Service) RecordCIHistory(ctx context.Context) {
 		if r.forge.token == "" || ctx.Err() != nil {
 			continue
 		}
-		h := s.ciRepoHistory(ctx, cl, r.forge, r.repo, direct)
-		if h.err != nil {
-			if !errors.Is(h.err, ErrNotFound) {
-				s.log.Debug("CI history: read", "repo", r.repo, "err", h.err)
+		key := ciGateKey(r.forge.ID, r.repo)
+		s.ciBoard.mu.Lock()
+		idle := s.ciBoard.idle(key, s.now(), false)
+		s.ciBoard.mu.Unlock()
+		// Where nothing has run, the forge isn't asked for runs and tasks
+		// until ciIdleReread (WP-1980). What the kept jobs still owe (their
+		// logs, the limits) goes on every pass; it asks nothing when
+		// nothing is owed.
+		var h *ciHistory
+		if !idle {
+			h = s.ciRepoHistory(ctx, cl, r.forge, r.repo, direct)
+			if h.err != nil {
+				if noActions(h.err) {
+					s.noteCIHistoryRead(key, h, false)
+				}
+				if !errors.Is(h.err, ErrNotFound) {
+					s.log.Debug("CI history: read", "repo", r.repo, "err", h.err)
+				}
+				continue
 			}
-			continue
 		}
 		if err := s.readStepFailed(ctx, r.forge, r.repo); err != nil && ctx.Err() == nil {
 			s.log.Debug("CI history: read cancelled jobs' logs", "repo", r.repo, "err", err)
 		}
-		s.checkBaseFaults(ctx, r.forge, r.repo, h.runs)
+		if h != nil {
+			// a base branch still owed a re-run or a task keeps its repo read
+			s.noteCIHistoryRead(key, h, s.checkBaseFaults(ctx, r.forge, r.repo, h.runs))
+		}
 		if err := s.readCIEvidence(ctx, r.forge, r.repo); err != nil && ctx.Err() == nil {
 			s.log.Debug("CI history: read jobs' evidence", "repo", r.repo, "err", err)
 		}
@@ -484,6 +501,9 @@ type CIHistoryStats struct {
 	// before it when later, to its merge (as wp ci doctor reckons it).
 	Merges   int    `json:"merges"`
 	MergeP50 *int64 `json:"merge_p50"`
+	// OpenMergeP50 is opened to merged, whole: what a pull request waited
+	// from its opening, `wp pr flow` splits it by stage (WP-1910).
+	OpenMergeP50 *int64 `json:"open_merge_p50"`
 }
 
 // CIHistoryPoint is one bucket.
@@ -508,8 +528,8 @@ type CIHistoryJobDiff struct {
 
 // ciStatsAcc gathers one bucket's samples.
 type ciStatsAcc struct {
-	st                 CIHistoryStats
-	waits, runs, merge []float64
+	st                       CIHistoryStats
+	waits, runs, merge, open []float64
 }
 
 func (a *ciStatsAcc) done() CIHistoryStats {
@@ -517,6 +537,11 @@ func (a *ciStatsAcc) done() CIHistoryStats {
 	st.WaitP50, st.WaitP90 = pctPtr(a.waits, 50), pctPtr(a.waits, 90)
 	st.RunP50, st.RunP90 = pctPtr(a.runs, 50), pctPtr(a.runs, 90)
 	st.MergeP50 = pctPtr(a.merge, 50)
+	if len(a.open) > 0 {
+		// The quantile wp pr flow prints, so the two agree.
+		v := flowQuantile(a.open, .5)
+		st.OpenMergeP50 = &v
+	}
 	return st
 }
 
@@ -794,6 +819,7 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 			continue
 		}
 		line := strconv.FormatInt(fid, 10) + "|" + strings.ToLower(repo) + "|" + base
+		openedAt := opened
 		begin := stdcmp.Or(start, opened)
 		if prev, ok := last[line]; ok && prev > begin {
 			begin = prev
@@ -807,6 +833,9 @@ func (s *Service) ciHistoryMerges(ctx context.Context, from time.Time, want func
 			a.st.Merges++
 			if merged > begin {
 				a.merge = append(a.merge, float64(merged-begin)/1000)
+			}
+			if merged > openedAt {
+				a.open = append(a.open, float64(merged-openedAt)/1000)
 			}
 		}
 	}

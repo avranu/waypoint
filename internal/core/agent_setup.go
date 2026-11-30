@@ -49,9 +49,9 @@ func agentFileKind(p string) string {
 		return fileInstructions
 	case p == ".mcp.json":
 		return fileMCP
-	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
+	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
 		return fileSettings
-	case strings.HasPrefix(p, ".claude/agents/") && strings.HasSuffix(p, ".md"):
+	case (strings.HasPrefix(p, ".claude/agents/") || strings.HasPrefix(p, ".agents/agents/")) && strings.HasSuffix(p, ".md"):
 		return fileAgent
 	case strings.HasPrefix(p, ".claude/commands/") && strings.HasSuffix(p, ".md"):
 		return fileCommand
@@ -66,18 +66,24 @@ func agentFileKind(p string) string {
 }
 
 // machineFileKind says what kind of agent file a path in a machine's home
-// folder is (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/config/hooks.json, …); "" when it isn't one.
+// folder is (~/.claude/CLAUDE.md, ~/.codex/AGENTS.md, ~/.gemini/config/…); ""
+// when it isn't one.
 func machineFileKind(p string) string {
-	switch p {
-	case ".claude/CLAUDE.md", ".codex/AGENTS.md", ".gemini/GEMINI.md":
+	switch {
+	case p == ".claude/CLAUDE.md" || p == ".codex/AGENTS.md" || p == ".gemini/GEMINI.md":
 		return fileInstructions
-	case ".claude.json":
+	case p == ".claude.json" || p == ".gemini/config/mcp_config.json":
 		return fileMCP
-	case ".gemini/config/hooks.json", ".gemini/settings.json", ".codex/hooks.json":
+	case p == ".gemini/config/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
 		return fileSettings
-	}
-	if strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3 {
+	case strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3:
 		return fileHookScript
+	case strings.HasPrefix(p, ".gemini/config/rules/") && strings.HasSuffix(p, ".md"):
+		return fileInstructions
+	case strings.HasPrefix(p, ".gemini/config/agents/") && strings.HasSuffix(p, ".md"):
+		return fileAgent
+	case strings.HasPrefix(p, ".gemini/config/skills/") && path.Base(p) == "SKILL.md" && len(strings.Split(p, "/")) == 5:
+		return fileSkill
 	}
 	return agentFileKind(p)
 }
@@ -130,7 +136,7 @@ func componentsOf(files map[string]string, kinds map[string]string) []AgentCompo
 			dir := path.Base(path.Dir(p))
 			out = append(out, AgentComponent{Kind: "skill", Name: cmp(fm["name"], dir), Detail: fm["description"], Path: p})
 		case fileSettings:
-			for _, h := range settingsHooks(body) {
+			for _, h := range settingsHooks(p, body) {
 				h.Path = p
 				out = append(out, h)
 			}
@@ -163,7 +169,7 @@ func sortComponents(cs []AgentComponent) {
 // matcher and command: "PreToolUse Bash · wp hook claude". Supports both
 // {"hooks": {"Event": [...]}} (Claude Code, Gemini CLI, Codex) and
 // Antigravity's named-group hooks.json format ({"name": {"PreToolUse": [...]}}).
-func settingsHooks(raw string) []AgentComponent {
+func settingsHooks(p, raw string) []AgentComponent {
 	type hookEntry struct {
 		Type    string `json:"type"`
 		Command string `json:"command"`
@@ -177,13 +183,13 @@ func settingsHooks(raw string) []AgentComponent {
 		Hooks map[string][]hookGroup `json:"hooks"`
 	}
 	out := []AgentComponent{}
-	if raw == "" || json.Unmarshal([]byte(raw), &sf) != nil {
+	if raw == "" {
 		return out
 	}
 	seen := map[string]bool{}
-	add := func(ev, matcher string, h hookEntry) {
-		what := hookCommandName(h.Command)
-		if h.Type == "prompt" || (h.Command == "" && h.Prompt != "") {
+	add := func(ev, matcher, typ, cmd, prompt string) {
+		what := hookCommandName(cmd)
+		if typ == "prompt" || (cmd == "" && prompt != "") {
 			what = "prompt"
 		}
 		name := ev
@@ -195,63 +201,63 @@ func settingsHooks(raw string) []AgentComponent {
 			return
 		}
 		seen[name] = true
-		out = append(out, AgentComponent{Kind: "hook", Name: name, Detail: excerpt(cmp(h.Command, h.Prompt), 300)})
+		out = append(out, AgentComponent{Kind: "hook", Name: name, Detail: excerpt(cmp(cmd, prompt), 300)})
 	}
-	for ev, groups := range sf.Hooks {
-		for _, g := range groups {
-			for _, h := range g.Hooks {
-				add(ev, g.Matcher, h)
+	// The path picks the format: a hook group of agy's may be named "hooks".
+	if !isAntigravityHooksPath(p) {
+		if json.Unmarshal([]byte(raw), &sf) != nil {
+			return out
+		}
+		for ev, groups := range sf.Hooks {
+			for _, g := range groups {
+				for _, h := range g.Hooks {
+					add(ev, g.Matcher, h.Type, h.Command, h.Prompt)
+				}
 			}
 		}
-	}
-	if len(out) > 0 {
 		return out
 	}
-	// Antigravity hooks.json: top-level keys are hook names mapping to
-	// event arrays (flat for SessionStart/PreInvocation/Stop, grouped for
-	// PreToolUse/PostToolUse).
+	// Antigravity hooks.json: top-level hook name -> event -> flat handlers or matcher groups.
 	// Each hook group on its own: a value beside them that isn't one (a
-	// "$schema" or "version": 1) doesn't hide the rest.
-	var top map[string]json.RawMessage
-	if json.Unmarshal([]byte(raw), &top) != nil {
+	// "version": 1) doesn't hide the rest.
+	var groups map[string]json.RawMessage
+	if json.Unmarshal([]byte(raw), &groups) != nil {
 		return out
 	}
-	for _, rawGroup := range top {
-		var spec map[string]json.RawMessage
-		if json.Unmarshal(rawGroup, &spec) != nil {
+	for _, rawGroup := range groups {
+		var events map[string]json.RawMessage
+		if json.Unmarshal(rawGroup, &events) != nil {
 			continue
 		}
-		if enabledRaw, ok := spec["enabled"]; ok {
+		if rawEnabled, ok := events["enabled"]; ok {
 			var enabled bool
-			if json.Unmarshal(enabledRaw, &enabled) == nil && !enabled {
+			if json.Unmarshal(rawEnabled, &enabled) == nil && !enabled {
 				continue
 			}
 		}
-		for ev, evRaw := range spec {
+		for ev, body := range events {
 			if ev == "enabled" {
 				continue
 			}
-			var groups []hookGroup
-			if json.Unmarshal(evRaw, &groups) == nil {
-				matchedGroup := false
-				for _, g := range groups {
-					if len(g.Hooks) > 0 {
-						matchedGroup = true
-						for _, h := range g.Hooks {
-							add(ev, g.Matcher, h)
+			var items []struct {
+				Matcher string      `json:"matcher"`
+				Type    string      `json:"type"`
+				Command string      `json:"command"`
+				Prompt  string      `json:"prompt"`
+				Hooks   []hookEntry `json:"hooks"`
+			}
+			if json.Unmarshal(body, &items) != nil {
+				continue
+			}
+			for _, it := range items {
+				if len(it.Hooks) > 0 {
+					for _, h := range it.Hooks {
+						if h.Command != "" || h.Prompt != "" {
+							add(ev, it.Matcher, h.Type, h.Command, h.Prompt)
 						}
 					}
-				}
-				if matchedGroup {
-					continue
-				}
-			}
-			var flat []hookEntry
-			if json.Unmarshal(evRaw, &flat) == nil {
-				for _, h := range flat {
-					if h.Command != "" || h.Prompt != "" {
-						add(ev, "", h)
-					}
+				} else if it.Command != "" || it.Prompt != "" {
+					add(ev, it.Matcher, it.Type, it.Command, it.Prompt)
 				}
 			}
 		}
@@ -390,10 +396,21 @@ const redacted = "•••"
 
 var secretKeyRE = lazyre.New(`(?i)(token|secret|password|passwd|api[_-]?key|apikey|auth|credential|private|cookie|session)|(^|[^a-z])(key|pat|jwt|bearer)([^a-z]|$)`)
 
+// isAntigravityHooksPath reports whether p is an Antigravity hooks.json file.
+func isAntigravityHooksPath(p string) bool {
+	return p == ".gemini/config/hooks.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json"
+}
+
 // redactSettings blanks what a settings file shouldn't send: every env
 // value, every value under a key that sounds secret, apiKeyHelper. Not JSON:
 // nothing of it is kept.
-func redactSettings(raw string) (string, bool) {
+func redactSettings(raw string) (string, bool) { return redactSettingsRoot(raw, "") }
+
+// redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
+// keys are named hook groups mapping directly to event names (like SessionStart).
+func redactAntigravityHooks(raw string) (string, bool) { return redactSettingsRoot(raw, "hooksRoot") }
+
+func redactSettingsRoot(raw, startUnder string) (string, bool) {
 	var v any
 	if json.Unmarshal([]byte(raw), &v) != nil {
 		return "", false
@@ -403,7 +420,11 @@ func redactSettings(raw string) (string, bool) {
 		switch t := x.(type) {
 		case map[string]any:
 			for k, val := range t {
+				_, isMap := val.(map[string]any)
 				switch {
+				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
+					// A hook group; an env or headers object beside them is masked.
+					t[k] = walk(val, "hooks")
 				case k == "env" || under == "env" || k == "headers":
 					if m, ok := val.(map[string]any); ok {
 						for ek := range m {
@@ -420,8 +441,10 @@ func redactSettings(raw string) (string, bool) {
 					t[k] = redactSetupURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
-				case under != "hooks" && secretKeyRE.MatchString(k):
-					if _, isMap := val.(map[string]any); !isMap {
+				// Under hooks, event names ("SessionStart") hold lists of
+				// handlers; anything else with a secret's name is masked.
+				case (under != "hooks" || !isArr(val)) && secretKeyRE.MatchString(k):
+					if !isMap {
 						t[k] = redacted
 						continue
 					}
@@ -443,7 +466,7 @@ func redactSettings(raw string) (string, bool) {
 		}
 		return x
 	}
-	v = walk(v, "")
+	v = walk(v, startUnder)
 	b, err := json.MarshalIndent(v, "", "  ")
 	if err != nil {
 		return "", false

@@ -311,6 +311,11 @@ func recordRequests(t *testing.T) func() string {
 }
 
 func TestOutboxDropsAreCountedAndReported(t *testing.T) {
+	// The first send must arrive: a slow one is retried later by design, and
+	// the counts below would not be on the server yet.
+	old := hookHTTPTimeout
+	hookHTTPTimeout = time.Minute
+	t.Cleanup(func() { hookHTTPTimeout = old })
 	s := newSessionEnv(t)
 	s.asAgent()
 	up := os.Getenv("WAYPOINT_SERVER")
@@ -333,6 +338,16 @@ func TestOutboxDropsAreCountedAndReported(t *testing.T) {
 	}
 	if n := c.state.Drops["unqueued/PostToolUse"]; n != 1 {
 		t.Errorf("unqueued counted %d (%v)", n, c.state.Drops)
+	}
+	// Overflow and unqueued counts are verified above. Keep the expired entry
+	// plus two fresh ones so the hook send doesn't blast 200 SQLite writes
+	// inside the 3s hookHTTPTimeout on a loaded -race CI runner.
+	if err := c.updateState(func(st *State) {
+		if len(st.Outbox) > 3 {
+			st.Outbox = st.Outbox[:3]
+		}
+	}); err != nil {
+		t.Fatal(err)
 	}
 
 	t.Setenv("WAYPOINT_SERVER", up)
