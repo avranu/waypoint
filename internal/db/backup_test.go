@@ -266,7 +266,11 @@ func TestManagedBackupSpaceCheckPrePrunesAndFailsWhenShort(t *testing.T) {
 			t.Fatal(err)
 		}
 		base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
-		writeFakeBackup(t, dir, "pre-deploy-v3.0.0.db", 2048, base)
+		// More than Keep-1 old copies: a refused backup still deletes none.
+		old := []string{"pre-deploy-v2.9.7.db", "pre-deploy-v2.9.8.db", "pre-deploy-v2.9.9.db", "pre-deploy-v3.0.0.db"}
+		for _, name := range old {
+			writeFakeBackup(t, dir, name, 16, base)
+		}
 		writeFakeBackup(t, dir, "waypoint-2026-11-29.db", int(need*2), base)
 		diskFree := func(string) (int64, int64, error) { return 1024, need * 4, nil }
 
@@ -282,11 +286,76 @@ func TestManagedBackupSpaceCheckPrePrunesAndFailsWhenShort(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "not enough free space") {
 			t.Fatalf("err = %v, want not enough free space error", err)
 		}
-		want := []string{"pre-deploy-v3.0.0.db", "waypoint-2026-11-29.db"}
+		want := append(slices.Clone(old), "waypoint-2026-11-29.db")
 		if got := listNames(t, dir); !slices.Equal(got, want) {
-			t.Errorf("files = %v, want %v (last pre-deploy and daily untouched)", got, want)
+			t.Errorf("files = %v, want %v (nothing deleted)", got, want)
 		}
 	})
+}
+
+func TestManagedBackupExistingTargetPrunesNothing(t *testing.T) {
+	d := openTestDB(t)
+	dir := t.TempDir()
+	base := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	names := []string{"pre-deploy-v1.0.0.db", "pre-deploy-v1.0.1.db"}
+	for i, name := range names {
+		writeFakeBackup(t, dir, name, 2048, base.Add(time.Duration(i)*time.Hour))
+	}
+	_, err := d.ManagedBackup(context.Background(), ManagedBackupOptions{
+		Path:        filepath.Join(dir, names[1]),
+		PrunePrefix: PreDeployBackupPrefix,
+		Keep:        1,
+		CheckSpace:  true,
+		DiskFree: func(string) (int64, int64, error) {
+			t.Error("space checked for a target that already exists")
+			return 0, 0, nil
+		},
+	})
+	if !errors.Is(err, os.ErrExist) {
+		t.Fatalf("err = %v, want os.ErrExist", err)
+	}
+	if got := listNames(t, dir); !slices.Equal(got, names) {
+		t.Errorf("files = %v, want %v", got, names)
+	}
+}
+
+func TestRemoveStaleBackupTemps(t *testing.T) {
+	dir := t.TempDir()
+	now := time.Date(2026, 11, 20, 12, 0, 0, 0, time.UTC)
+	old := now.Add(-staleBackupTempAge - time.Minute)
+	stale := []string{
+		".pre-deploy-v1.0.0.db.tmp-0123456789abcdef",
+		".pre-deploy-v1.0.0.db.tmp-0123456789abcdef-journal",
+		".waypoint-2026-11-19.db.tmp-fedcba9876543210",
+	}
+	for _, name := range stale {
+		writeFakeBackup(t, dir, name, 8, old)
+	}
+	running, err := backupTempPath(filepath.Join(dir, "pre-deploy-v1.0.1.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeFakeBackup(t, dir, filepath.Base(running), 8, now.Add(-time.Minute))
+	// Old files that aren't a daily or pre-deploy copy's temporary file.
+	writeFakeBackup(t, dir, ".manual.db.tmp-0123456789abcdef", 8, old)
+	writeFakeBackup(t, dir, "pre-deploy-v0.9.0.db", 8, old)
+	kept := []string{".manual.db.tmp-0123456789abcdef", filepath.Base(running), "pre-deploy-v0.9.0.db"}
+	slices.Sort(kept)
+
+	removed, err := RemoveStaleBackupTemps(dir, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	slices.Sort(removed)
+	if !slices.Equal(removed, stale) {
+		t.Errorf("removed = %v, want %v", removed, stale)
+	}
+	if got := listNames(t, dir); !slices.Equal(got, kept) {
+		t.Errorf("files = %v, want %v", got, kept)
+	}
+	if removed, err := RemoveStaleBackupTemps(filepath.Join(dir, "missing"), now); err != nil || removed != nil {
+		t.Errorf("missing dir = %v, %v; want nil, nil", removed, err)
+	}
 }
 
 func TestManagedBackupUniqueSuffix(t *testing.T) {

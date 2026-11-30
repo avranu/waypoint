@@ -464,7 +464,16 @@ func (s *Service) dailyBackup(ctx context.Context) error {
 		return err
 	}
 	defer s.recordBackupMetrics()
-	if removed, err := db.PruneBackups(s.cfg.BackupDir, db.PreDeployBackupPrefix, db.DefaultPreDeployBackupKeep); err != nil {
+	if removed, err := db.RemoveStaleBackupTemps(s.cfg.BackupDir, s.now()); err != nil {
+		s.log.WarnContext(ctx, "remove stale backup temp files", "err", err)
+	} else if len(removed) > 0 {
+		s.log.InfoContext(ctx, "removed stale backup temp files", "count", len(removed))
+	}
+	preKeep := s.cfg.PreDeployBackupKeep
+	if preKeep <= 0 {
+		preKeep = db.DefaultPreDeployBackupKeep
+	}
+	if removed, err := db.PruneBackups(s.cfg.BackupDir, db.PreDeployBackupPrefix, preKeep); err != nil {
 		s.log.WarnContext(ctx, "prune pre-deploy backup", "err", err)
 	} else if len(removed) > 0 {
 		s.log.InfoContext(ctx, "pruned old pre-deploy backups", "count", len(removed))

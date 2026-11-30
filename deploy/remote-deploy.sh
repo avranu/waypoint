@@ -4,7 +4,6 @@ set -euo pipefail
 ROOT=${WAYPOINT_DEPLOY_ROOT:-$HOME}
 DOCKER=${WAYPOINT_DEPLOY_DOCKER:-docker}
 HEALTH_WAIT=${WAYPOINT_DEPLOY_HEALTH_WAIT:-180}
-PRE_DEPLOY_KEEP=${WAYPOINT_DEPLOY_BACKUP_KEEP:-3}
 MAX_TARBALL=$((512 * 1024 * 1024))
 PROJECT=waypoint
 LIVE=$ROOT/waypoint
@@ -85,8 +84,11 @@ warn_schema() {
 
 pre_deploy_backup() {
   local version=$1
-  local out="/data/backups/pre-deploy-${version}.db"
-  [[ $PRE_DEPLOY_KEEP =~ ^[1-9][0-9]*$ ]] || die "WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive integer"
+  local out="/data/backups/pre-deploy-${version}.db" keep
+  # As compose reads it for the server, which prunes these copies too: the
+  # environment first, then deploy/.env.
+  keep=${WAYPOINT_DEPLOY_BACKUP_KEEP:-$(env_get "$LIVE" WAYPOINT_DEPLOY_BACKUP_KEEP 3)}
+  [[ $keep =~ ^[1-9][0-9]*$ ]] || die "WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive integer"
   # A first deploy has only deploy/.env here, so there is nothing to ask about.
   if [[ ! -f $LIVE/deploy/compose.yaml ]]; then
     say "no deployed tree yet; skipping pre-deploy database copy"
@@ -101,7 +103,7 @@ pre_deploy_backup() {
   fi
   local msg line rc=0
   msg=$(compose "$LIVE" exec -T waypoint /waypoint backup \
-    --check-space --prune-prefix pre-deploy- --keep "$PRE_DEPLOY_KEEP" --unique "$out" 2>&1) || rc=$?
+    --check-space --prune-prefix pre-deploy- --keep "$keep" --unique "$out" 2>&1) || rc=$?
   if ((rc == 0)); then
     while IFS= read -r line; do
       [[ -n $line ]] && say "$line"

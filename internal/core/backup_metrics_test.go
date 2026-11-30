@@ -32,6 +32,25 @@ func gatheredGauge(t *testing.T, metricName, kind string) (float64, bool) {
 	return 0, false
 }
 
+func TestDailyBackupKeepsConfiguredPreDeployCopies(t *testing.T) {
+	e := newEnv(t)
+	dir := t.TempDir()
+	e.s.cfg.BackupDir = dir
+	e.s.cfg.PreDeployBackupKeep = 5
+	for _, ver := range []string{"v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4", "v0.1.5"} {
+		if err := os.WriteFile(filepath.Join(dir, "pre-deploy-"+ver+".db"), []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.s.dailyBackup(e.ctx); err != nil {
+		t.Fatalf("dailyBackup: %v", err)
+	}
+	left, err := filepath.Glob(filepath.Join(dir, "pre-deploy-*.db"))
+	if err != nil || len(left) != 5 {
+		t.Errorf("pre-deploy copies left = %v (%v), want 5", left, err)
+	}
+}
+
 func TestDailyBackupPrunesPreDeployAndUpdatesMetrics(t *testing.T) {
 	e := newEnv(t)
 	dir := filepath.Join(t.TempDir(), "backups")
@@ -57,6 +76,8 @@ func TestDailyBackupPrunesPreDeployAndUpdatesMetrics(t *testing.T) {
 	// and still prunes old pre-deploy copies.
 	writeFile(todayFile, 512, now)
 	writeFile("manual.db", 64, now)
+	// Left by a killed backup: removed.
+	writeFile(".pre-deploy-v0.0.9.db.tmp-0123456789abcdef", 32, now.Add(-24*time.Hour))
 	for i, ver := range []string{"v0.1.0", "v0.1.1", "v0.1.2", "v0.1.3", "v0.1.4"} {
 		writeFile("pre-deploy-"+ver+".db", 200, now.Add(-time.Duration(5-i)*time.Hour))
 	}

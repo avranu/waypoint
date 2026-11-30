@@ -142,6 +142,38 @@ exit 99
 	}
 }
 
+// WAYPOINT_DEPLOY_BACKUP_KEEP in deploy/.env, which compose hands the server,
+// is what the deploy prunes by too; the environment wins over it.
+func TestRemoteDeployBackupKeep(t *testing.T) {
+	for _, tc := range []struct{ name, env, want string }{
+		{"from deploy/.env", "", "--keep 7 "},
+		{"environment first", "5", "--keep 5 "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			script, root, callsLog := setupRemoteDeployFixture(t, `
+case "$*" in
+  *"ps --status running --services"*)
+    echo "waypoint"
+    exit 0
+    ;;
+esac
+exit 1
+`)
+			if err := os.WriteFile(filepath.Join(root, "waypoint/deploy/.env"), []byte("WAYPOINT_DEPLOY_BACKUP_KEEP=7\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			t.Setenv("WAYPOINT_DEPLOY_BACKUP_KEEP", tc.env)
+			cmd := exec.Command("bash", script, "deploy", "v0.162.2", "--staged")
+			cmd.Env = os.Environ()
+			out, _ := cmd.CombinedOutput() // the fake docker fails the backup
+			calls, _ := os.ReadFile(callsLog)
+			if !strings.Contains(string(calls), tc.want) {
+				t.Errorf("backup not run with %q:\n%s\noutput:\n%s", tc.want, calls, out)
+			}
+		})
+	}
+}
+
 // If docker can't say whether waypoint is running, the deploy must stop rather
 // than skip the pre-deploy copy and go on to the migrations.
 func TestRemoteDeployAbortsWhenPsFails(t *testing.T) {

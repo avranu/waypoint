@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -87,5 +88,20 @@ func TestRunBackupCLI(t *testing.T) {
 	}
 	if err := runBackup(context.Background(), []string{"--keep", "3", out}); err == nil {
 		t.Error("expected --keep without --prune-prefix to fail")
+	}
+	// 2^43 MiB would wrap to a negative byte count and read as "automatic".
+	err = runBackup(context.Background(), []string{"--headroom-mb", "8796093022208", filepath.Join(backups, "huge.db")})
+	if err == nil || !strings.Contains(err.Error(), "--headroom-mb") {
+		t.Errorf("huge --headroom-mb: err = %v, want it refused", err)
+	}
+}
+
+func TestPreDeployBackupKeep(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for value, want := range map[string]int{"": 3, "10": 10, "1": 1, "0": 3, "-2": 3, "ten": 3} {
+		t.Setenv("WAYPOINT_DEPLOY_BACKUP_KEEP", value)
+		if got := preDeployBackupKeep(log); got != want {
+			t.Errorf("preDeployBackupKeep(%q) = %d, want %d", value, got, want)
+		}
 	}
 }

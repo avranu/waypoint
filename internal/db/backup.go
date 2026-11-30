@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -23,7 +24,15 @@ const (
 	DefaultPreDeployBackupKeep = 3
 
 	defaultBackupHeadroomBytes = int64(64 << 20)
+	// staleBackupTempAge is how long a temporary copy goes unwritten before it
+	// is taken to be left over from a killed backup.
+	staleBackupTempAge = 6 * time.Hour
 )
+
+// backupTempName matches the files Backup writes a daily or pre-deploy copy
+// through (see backupTempPath), with SQLite's side files.
+var backupTempName = regexp.MustCompile(`^\.(` + DailyBackupPrefix + `|` + PreDeployBackupPrefix +
+	`).*\.db\.tmp-[0-9a-f]{16}(-journal|-wal|-shm)?$`)
 
 // Backup writes a consistent copy of the database to path (which must not
 // exist) without blocking readers or writers for long.
@@ -178,6 +187,11 @@ func (d *DB) ManagedBackup(ctx context.Context, opts ManagedBackupOptions) (Mana
 		if err != nil {
 			return ManagedBackupResult{}, err
 		}
+	} else if _, err := os.Lstat(dest); err == nil {
+		// Refuse before making room: Backup would only fail after the pruning.
+		return ManagedBackupResult{}, fmt.Errorf("backup target %s already exists: %w", dest, os.ErrExist)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return ManagedBackupResult{}, err
 	}
 
 	var res ManagedBackupResult
@@ -230,38 +244,27 @@ func (d *DB) ensureBackupSpace(dir string, opts ManagedBackupOptions, diskFree f
 	}
 	var pruned []string
 	if free < need && opts.Keep > 0 && opts.PrunePrefix != "" {
-		// First drop anything beyond Keep-1 (which would be removed after the
-		// new backup succeeds anyway), but not the last one: that waits for the
-		// check below.
-		if p, _ := pruneBackupsExcluding(dir, opts.PrunePrefix, max(opts.Keep-1, 1), ""); len(p) > 0 {
-			pruned = append(pruned, p...)
+		files, err := listMatchingBackups(dir, opts.PrunePrefix)
+		if err != nil {
+			return nil, fmt.Errorf("list old backups in %s: %w", dir, err)
 		}
-		if free, _, err = diskFree(dir); err != nil {
-			return pruned, fmt.Errorf("check free space in %s: %w", dir, err)
+		var reclaimable int64
+		for _, f := range files {
+			reclaimable += f.size
 		}
-		// If still short, check whether dropping the remaining matching backups
-		// would actually make enough room; never delete the last backups if the
-		// filesystem would still be too full to write the new one.
-		if free < need {
-			rem, listErr := listMatchingBackups(dir, opts.PrunePrefix)
-			if listErr == nil {
-				var reclaimable int64
-				for _, f := range rem {
-					reclaimable += f.size
+		// A refused backup must leave the old copies alone, so delete only if
+		// that can make enough room: oldest first, and no more than it takes.
+		if free+reclaimable >= need {
+			for _, f := range files {
+				if err := os.Remove(filepath.Join(dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
+					continue
 				}
-				if free+reclaimable >= need {
-					for _, f := range rem {
-						if err := os.Remove(filepath.Join(dir, f.name)); err != nil && !errors.Is(err, os.ErrNotExist) {
-							continue
-						}
-						pruned = append(pruned, f.name)
-						if free, _, err = diskFree(dir); err != nil {
-							return pruned, fmt.Errorf("check free space in %s: %w", dir, err)
-						}
-						if free >= need {
-							break
-						}
-					}
+				pruned = append(pruned, f.name)
+				if free, _, err = diskFree(dir); err != nil {
+					return pruned, fmt.Errorf("check free space in %s: %w", dir, err)
+				}
+				if free >= need {
+					break
 				}
 			}
 		}
@@ -377,6 +380,39 @@ func pruneBackupsExcluding(dir, prefix string, keep int, excludeBase string) ([]
 			removed = append(removed, f.name)
 		}
 		excess--
+	}
+	return removed, errors.Join(errs...)
+}
+
+// RemoveStaleBackupTemps removes the temporary files that killed daily and
+// pre-deploy backups left in dir (a backup that fails removes its own),
+// returning their names. Files written recently may belong to a running backup
+// and stay.
+func RemoveStaleBackupTemps(dir string, now time.Time) ([]string, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	var removed []string
+	var errs []error
+	for _, e := range entries {
+		if e.IsDir() || !backupTempName.MatchString(e.Name()) {
+			continue
+		}
+		fi, err := e.Info()
+		if err != nil || now.Sub(fi.ModTime()) < staleBackupTempAge {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, e.Name())); err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("remove %s: %w", e.Name(), err))
+			}
+			continue
+		}
+		removed = append(removed, e.Name())
 	}
 	return removed, errors.Join(errs...)
 }

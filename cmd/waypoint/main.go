@@ -87,9 +87,12 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 	}
 	go core.WarmLogin()
 	svc := core.New(d, core.Config{
-		BaseURL:         env("WAYPOINT_BASE_URL", "http://localhost:8080"),
-		BackupDir:       backupDir(path),
-		BackupKeep:      keep,
+		BaseURL:    env("WAYPOINT_BASE_URL", "http://localhost:8080"),
+		BackupDir:  backupDir(path),
+		BackupKeep: keep,
+
+		PreDeployBackupKeep: preDeployBackupKeep(log),
+
 		TranscriptDir:   transcriptDir(path),
 		TranscriptMaxMB: transcriptMaxMB(log),
 		Egress:          core.EgressPolicy{BlockPrivate: envBool("WAYPOINT_EGRESS_BLOCK_PRIVATE")},
@@ -105,6 +108,19 @@ func open(ctx context.Context, log *slog.Logger, logs *core.LogRing) (*core.Serv
 		MeaningToken: os.Getenv("WAYPOINT_AI_MEANING_TOKEN"),
 	}, log)
 	return svc, d, nil
+}
+
+// preDeployBackupKeep reads WAYPOINT_DEPLOY_BACKUP_KEEP, which
+// deploy/remote-deploy.sh prunes pre-deploy copies by too.
+func preDeployBackupKeep(log *slog.Logger) int {
+	v := env("WAYPOINT_DEPLOY_BACKUP_KEEP", strconv.Itoa(db.DefaultPreDeployBackupKeep))
+	keep, err := strconv.Atoi(v)
+	if err != nil || keep < 1 {
+		log.Warn("WAYPOINT_DEPLOY_BACKUP_KEEP must be a positive number; keeping the default",
+			"value", v, "keep", db.DefaultPreDeployBackupKeep)
+		return db.DefaultPreDeployBackupKeep
+	}
+	return keep
 }
 
 // maxAttachmentMB reads WAYPOINT_MAX_ATTACHMENT_MB, the size limit of one
@@ -232,6 +248,10 @@ func run(args []string) error {
 	return fmt.Errorf("unknown command %q (serve, invite, reset-password, backup, healthcheck, version)", cmd)
 }
 
+// maxHeadroomMB (1 PiB) keeps --headroom-mb in bytes, added to the database's
+// size, well inside an int64.
+const maxHeadroomMB = 1 << 30
+
 func runBackup(ctx context.Context, args []string) error {
 	fs := flag.NewFlagSet("backup", flag.ContinueOnError)
 	fs.SetOutput(io.Discard)
@@ -246,8 +266,8 @@ func runBackup(ctx context.Context, args []string) error {
 	if fs.NArg() != 1 {
 		return errors.New("usage: waypoint backup [--check-space] [--prune-prefix PREFIX --keep N] [--headroom-mb N] [--unique] <file>")
 	}
-	if *headroomMB < 0 {
-		return errors.New("--headroom-mb must be non-negative")
+	if *headroomMB < 0 || *headroomMB > maxHeadroomMB {
+		return fmt.Errorf("--headroom-mb must be between 0 and %d", maxHeadroomMB)
 	}
 	path := env("WAYPOINT_DB", "data/waypoint.db")
 	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil { // #nosec G703 -- WAYPOINT_DB is operator config

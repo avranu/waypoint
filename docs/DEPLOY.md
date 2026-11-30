@@ -12,6 +12,7 @@ All configuration is environment variables.
 | `WAYPOINT_TRUST_PROXY` | off | which reverse proxies to believe: `1` trusts loopback and private addresses (10/8, 172.16/12, 192.168/16, fc00::/7), or give a comma list of addresses and CIDRs (`10.0.0.1, 2001:db8::/64`). Only a request arriving *from* a trusted proxy has its `X-Forwarded-For` read, from the right, skipping trusted hops (anything further left is client-supplied), and its `X-Forwarded-Proto: https` marks cookies Secure. Anyone else's headers are ignored, so the port being reachable directly from the internet can't be used to forge an address and dodge the login rate limit. A host *inside* a trusted range is believed like a proxy: with `1`, any machine on the private network that can reach the port directly can name any address and get a fresh sign-in count for each. Where other hosts share that network, give the proxy's own address instead of `1`, or bind the port where only the proxy reaches it |
 | `WAYPOINT_BACKUP_DIR` | `backups/` next to the database (Docker image: `/data/backups`) | a consistent copy of the DB is written there daily (mode 0600); `off` disables backups |
 | `WAYPOINT_BACKUP_KEEP` | `14` | how many daily backups to keep |
+| `WAYPOINT_DEPLOY_BACKUP_KEEP` | `3` | how many `pre-deploy-*.db` copies to keep, for `remote-deploy.sh` and the server's hourly backup job alike; set it in `deploy/.env` |
 | `WAYPOINT_MAX_ATTACHMENT_MB` | `25` | the size limit of one attached file (issues, pages, design notes, comments, requests, sessions); 1 to 1024. A reverse proxy needs a body limit at least this large (nginx: `client_max_body_size`) |
 | `WAYPOINT_METRICS_TOKEN` | none | if set, `/metrics` requires `Authorization: Bearer <token>`. Without it, `/metrics` only answers direct (not proxied) requests from loopback or private addresses |
 | `WAYPOINT_EGRESS_BLOCK_PRIVATE` | off | webhooks, Gotify and automation calls never reach loopback or link-local (cloud metadata) addresses and never follow redirects; `1` also blocks private networks (LAN, Tailscale). Off by default because self-hosted Gotify and Kestra usually live on the LAN |
@@ -301,12 +302,13 @@ version never became healthy and the previous one is running again (the bad
 tree stays in `~/waypoint.failed`); 3 failed and the previous one could not
 be restored: Waypoint may be down, look at `docker compose -p waypoint logs`.
 Before copying, `remote-deploy.sh` checks free space in `/data/backups` against
-the database size plus headroom, pruning older `pre-deploy-*.db` copies first
-when space is tight, writes the copy via a temporary file (removing partial
-files on failure), and keeps only the newest 3 (`WAYPOINT_DEPLOY_BACKUP_KEEP`,
-default `3`; the server's hourly backup job also prunes `pre-deploy-*.db` to 3).
-If the backup fails, free space is still short after pruning, or Docker can't say
-whether Waypoint is running, the deploy stops with exit 1 before changing
+the database size plus headroom. When space is short it deletes the oldest
+`pre-deploy-*.db` copies, only as many as it takes (all of them if need be), and
+none if even that wouldn't make room. It writes the copy via a temporary file
+(removing partial files on failure) and keeps the newest
+`WAYPOINT_DEPLOY_BACKUP_KEEP` (default `3`; the server's hourly backup job
+prunes to the same number). If the backup fails, free space is short, or Docker
+can't say whether Waypoint is running, the deploy stops with exit 1 before changing
 anything instead of deploying migrations without a backup. A Waypoint that isn't
 running is not copied.
 
@@ -545,8 +547,10 @@ image to a registry the cluster can pull from, then
 Daily backups land in `WAYPOINT_BACKUP_DIR` as `waypoint-YYYY-MM-DD.db`
 (the first one is written at startup; `WAYPOINT_BACKUP_KEEP` keeps the newest
 14). Pre-deploy copies land in the same directory as `pre-deploy-VERSION.db`
-and are pruned to the newest 3. All copies are written via a temporary file and
-moved into place with mode `0600` (failed copies are removed). They contain
+and are pruned to the newest `WAYPOINT_DEPLOY_BACKUP_KEEP` (3). All copies are
+written via a temporary file and moved into place with mode `0600` (failed
+copies are removed, and the hourly job removes a killed backup's temporary file
+once it has gone 6 hours unwritten). They contain
 password hashes and integration tokens, so keep the directory private and copy
 it off the machine (restic, rclone, …).
 
