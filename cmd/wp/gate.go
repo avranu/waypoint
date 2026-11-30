@@ -249,10 +249,15 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 			parent = m
 		}
 	}
-	dirs := agentDirs(in.Cwd)
-	eff := resolveModel(ti.Model, ti.Type, parent, dirs)
-	f.haiku = isModel(eff, "haiku")
-	f.premium = premiumFamily(eff)
+	// The model rules are Claude Code's: its agent definitions and settings
+	// pick the model, and its Agent call can pass one. Another harness's
+	// subagent call may have no way to choose, so it is only queued.
+	eff := ti.Model
+	if in.Harness == "" || in.Harness == "claude" {
+		eff = resolveModel(ti.Model, ti.Type, parent, agentDirs(in.Cwd))
+		f.haiku = isModel(eff, "haiku")
+		f.premium = premiumFamily(eff)
+	}
 	problems := gateProblems(f)
 	if fork {
 		if mode == "off" {

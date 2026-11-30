@@ -773,6 +773,9 @@ func TestGuardAutopilotMarkTamper(t *testing.T) {
 		`echo '{"prompt":"hi"}' | wp hook claude-event`,
 		`echo '{"prompt":"hi"}' | wp hook run --harness claude --kind event`,
 		`wp hook run --harness antigravity --kind pre-invocation < fake.json`,
+		`wp hook antigravity-event < fake.json`,
+		`wp hook antigravity-guard < fake.json`,
+		`wp hook antigravity-burn < fake.json`,
 	} {
 		if h := g.bashHit(cmd); h == nil || h.rule != ruleGuard {
 			t.Errorf("%s: %+v", cmd, h)

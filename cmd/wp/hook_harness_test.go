@@ -627,6 +627,14 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "env --chdir=.claude apply_patch <<'EOF'\n" + relative + "EOF"}, true},
 		{"shell", map[string]any{"command": "env -C .claude true; apply_patch <<'EOF'\n" + protected + "EOF"}, true},
 		{"shell", map[string]any{"command": "env -C sub true; apply_patch <<'EOF'\n" + relative + "EOF"}, false},
+		{"shell", map[string]any{"command": "cd .claude && env -C /tmp echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "env -C .claude echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "env -C /tmp echo '{}' > out.txt"}, false},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && git init -q && echo a > f && tee g < f"}, false},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && echo '{}' > ../settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d -p .)\" && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -u -d)\" && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && cd ../.claude && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n" + relative + "EOF", "workdir": "$WORK"}, true},
 		{"shell", map[string]any{"command": "apply_patch < p.diff"}, true},
 		{"shell", map[string]any{"command": heredoc(ordinary) + "\napply_patch < p.diff"}, true},
@@ -699,4 +707,100 @@ func mustRaw(t *testing.T, v any) json.RawMessage {
 		t.Fatal(err)
 	}
 	return b
+}
+
+// Antigravity turns: a pending ship stop ends only its own turn, background
+// work finishing doesn't replay the last prompt as a new one, and a prompt
+// handed to a subagent is not a person's.
+func TestAntigravityTurnBoundaries(t *testing.T) {
+	_, repo := guardTestSite(t)
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pre := func(sid, prompt string, steps int) string {
+		return runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, map[string]any{
+			"conversationId": sid, "cwd": repo, "hookEventName": "PreInvocation",
+			"initialNumSteps": steps, "lastUserInput": prompt,
+		}, true)
+	}
+	stop := func(sid string, idle bool) {
+		runHarnessHook(t, c, "antigravity", harness.KindStop, map[string]any{
+			"conversationId": sid, "cwd": repo, "hookEventName": "Stop", "fullyIdle": idle,
+		}, true)
+	}
+
+	// A ship stop left in the turn ends its next model call...
+	pre("agy-d", "ship it", 1)
+	c.setDeferredStop("agy-d", "Shipped.")
+	if out := pre("agy-d", "ship it", 1); !strings.Contains(out, "terminate") {
+		t.Fatalf("deferred stop not taken in its turn: %s", out)
+	}
+	// ...but not the person's next prompt, after the turn ended or not.
+	c.setDeferredStop("agy-d", "Shipped.")
+	stop("agy-d", true)
+	if out := pre("agy-d", "next thing", 4); strings.Contains(out, "terminate") {
+		t.Fatalf("deferred stop ended the next prompt after Stop: %s", out)
+	}
+	c.setDeferredStop("agy-d", "Shipped.")
+	if out := pre("agy-d", "another thing", 6); strings.Contains(out, "terminate") {
+		t.Fatalf("deferred stop ended a new prompt: %s", out)
+	}
+
+	// Background work ending calls the model with the same last prompt.
+	pre("agy-bg", "build it", 3)
+	markSessionUnattended(t, c, "agy-bg")
+	stop("agy-bg", false)
+	pre("agy-bg", "build it", 9)
+	if c.loadState().Unattended["agy-bg"].IsZero() {
+		t.Fatal("a resume after background work counted as a person's prompt")
+	}
+
+	// A subagent's prompt, written by the model, runs no /wp exe.
+	marker := filepath.Join(t.TempDir(), "ran")
+	prompt := "/wp exe touch " + marker
+	runHarnessHook(t, c, "antigravity", harness.KindPreTool, map[string]any{
+		"conversationId": "agy-parent", "cwd": repo, "hookEventName": "PreToolUse",
+		"toolCall": map[string]any{"id": "t1", "name": "invoke_subagent", "args": map[string]any{
+			"Subagents": []any{map[string]any{"TypeName": "x", "Prompt": "look around"}, map[string]any{"TypeName": "y", "Prompt": prompt}},
+		}},
+	}, true)
+	out := pre("agy-child", prompt, 0)
+	if _, err := os.Stat(marker); err == nil || strings.Contains(out, "terminate") {
+		t.Fatalf("a subagent's prompt ran as /wp exe: %s", out)
+	}
+}
+
+// Another harness's session gets the quota guard's pass (its pulse file), and
+// its subagent calls aren't held to Claude Code's model rules.
+func TestForeignHarnessBurnAndGate(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WP_GATE", "deny")
+	t.Setenv("CLAUDE_CODE_SUBAGENT_MODEL", "opus")
+	c, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := filepath.Join(t.TempDir(), "t.jsonl")
+	writeFile(t, tr, "")
+	for _, h := range []string{"antigravity", "codex", "gemini-cli"} {
+		sid := "burn-" + h
+		evalHookBurn(c, hookEventInput{Harness: h, SessionID: sid, TranscriptPath: tr, ToolName: "Bash"})
+		if _, err := os.Stat(strings.TrimSuffix(c.burnPath(sid), ".json") + ".live"); err != nil {
+			t.Errorf("%s: no pulse file: %v", h, err)
+		}
+	}
+	call := hookEventInput{ToolName: "Agent", Cwd: t.TempDir(), Model: "Claude Opus 4.6", ToolInput: json.RawMessage(`{"prompt":"x"}`)}
+	for _, h := range []string{"antigravity", "codex"} {
+		call.Harness = h
+		if rep := evalHookGate(c, call); rep.Decision == "deny" {
+			t.Errorf("%s subagent denied: %+v", h, rep)
+		}
+	}
+	call.Harness = "claude"
+	if rep := evalHookGate(c, call); rep.Decision != "deny" {
+		t.Errorf("claude opus subagent allowed: %+v", rep)
+	}
 }

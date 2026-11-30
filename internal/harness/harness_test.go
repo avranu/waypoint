@@ -690,3 +690,13 @@ func TestUninstallKeepsUsersEmptyGroup(t *testing.T) {
 		}
 	}
 }
+
+func TestAntigravitySubagentPrompts(t *testing.T) {
+	got := AntigravitySubagentPrompts(json.RawMessage(`{"Prompt":"a","Subagents":[{"Prompt":"b"},{"Role":"r"},{"prompt":"c"}]}`))
+	if strings.Join(got, ",") != "a,b,c" {
+		t.Errorf("prompts = %q", got)
+	}
+	if AntigravitySubagentPrompts(json.RawMessage(`[`)) != nil {
+		t.Error("prompts from unreadable args")
+	}
+}

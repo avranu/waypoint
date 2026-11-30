@@ -203,17 +203,6 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(post)
 
 	case harness.KindPreInvocation:
-		// Flush any pending deferred turn stop (e.g. from wp ship in PostToolUse).
-		if stopReason := c.takeDeferredStop(in.SessionID); stopReason != "" {
-			writeAdapterReply(stdout, adapter, harness.Reply{
-				Event:      harness.EventPreInvocation,
-				RawEvent:   in.RawEvent,
-				StopTurn:   true,
-				StopReason: stopReason,
-			})
-			return
-		}
-
 		// Antigravity fires PreInvocation before every model call in a turn.
 		// Report UserPromptSubmit once per distinct turn using (initialNumSteps,
 		// sha256(lastUserInput)) — never storing raw prompt text — and suppress
@@ -239,6 +228,24 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 		}
 		isNewPrompt := !isContinuation && in.SessionID != "" && promptKey != "" && c.isNewHarnessPrompt(in.SessionID, promptKey)
+		// A pending turn stop (wp ship's, from PostToolUse) ends the turn it
+		// was set in; a person's new prompt starts another, which it doesn't.
+		if stopReason := c.takeDeferredStop(in.SessionID); stopReason != "" && !isNewPrompt {
+			writeAdapterReply(stdout, adapter, harness.Reply{
+				Event:      harness.EventPreInvocation,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: stopReason,
+			})
+			return
+		}
+		// A subagent's first prompt was written by the model that started it:
+		// no /wp command in it runs, and it isn't a person's prompt.
+		if isNewPrompt && c.isSubagentPrompt(pHash) {
+			c.clearHarnessContinuation(in.SessionID)
+			c.rememberHarnessPrompt(in.SessionID, promptKey)
+			isNewPrompt = false
+		}
 		if isNewPrompt {
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessPrompt(in.SessionID, promptKey)
@@ -307,6 +314,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		var notes []string
 		var postFns []func()
 
+		if adapter.Name() == "antigravity" && ev.RawToolName == "invoke_subagent" {
+			c.noteSubagentPrompts(harness.AntigravitySubagentPrompts(ev.RawToolInput))
+		}
 		guardRep, guardPost := evalHookGuard(c, in)
 		if guardPost != nil {
 			postFns = append(postFns, guardPost)
@@ -432,9 +442,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	case harness.KindStop:
 		c.reportTaskUsage(in.SessionID, in.TranscriptPath, in.Cwd)
 		rep, post := evalHookEvent(c, in, noPrompts)
-		if rep.Decision == "continue" && rep.Reason != "" {
+		// The turn is over: a stop wp ship left for it has nothing to end.
+		_ = c.takeDeferredStop(in.SessionID)
+		switch {
+		case rep.Decision == "continue" && rep.Reason != "":
 			c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
-		} else {
+		case ev.FullyIdle != nil && !*ev.FullyIdle:
+			// Background work still runs: Antigravity calls the model again
+			// when it ends, with the same last prompt, which is no new one.
+			if _, h, ok := strings.Cut(c.lastHarnessPrompt(in.SessionID), "|"); ok {
+				c.setHarnessContinuation(in.SessionID, h)
+			}
+		default:
 			c.clearHarnessPrompt(in.SessionID)
 		}
 		if !caps.AsyncHooks {
@@ -577,6 +596,46 @@ func (c *cli) takeDeferredStop(sessionID string) string {
 		delete(s.DeferredStops, sessionID)
 	})
 	return reason
+}
+
+// noteSubagentPrompts keeps the digests of prompts handed to subagents, for
+// an hour, at most 50.
+func (c *cli) noteSubagentPrompts(prompts []string) {
+	if len(prompts) == 0 || c.dir == "" {
+		return
+	}
+	now := time.Now()
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.SubagentPrompts == nil {
+			s.SubagentPrompts = map[string]time.Time{}
+		}
+		for k, at := range s.SubagentPrompts {
+			if now.Sub(at) > time.Hour {
+				delete(s.SubagentPrompts, k)
+			}
+		}
+		for _, p := range prompts {
+			if d := promptDigest(p); d != "" {
+				s.SubagentPrompts[d] = now
+			}
+		}
+		for k := range s.SubagentPrompts {
+			if len(s.SubagentPrompts) <= 50 {
+				break
+			}
+			delete(s.SubagentPrompts, k)
+		}
+	})
+}
+
+// isSubagentPrompt says whether digest is a prompt handed to a subagent in
+// the last hour. It stays known for later calls in the subagent's own turns.
+func (c *cli) isSubagentPrompt(digest string) bool {
+	if digest == "" {
+		return false
+	}
+	at, ok := c.loadState().SubagentPrompts[digest]
+	return ok && time.Since(at) <= time.Hour
 }
 
 func (c *cli) lastHarnessPrompt(sessionID string) string {

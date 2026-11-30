@@ -148,6 +148,7 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 	}
 	if w.ToolCall != nil {
 		ev.RawToolName = w.ToolCall.Name
+		ev.RawToolInput = w.ToolCall.Args
 		ev.ToolUseID = w.ToolCall.ID
 		ev.ToolName, ev.ToolInput = NormalizeTool("antigravity", w.ToolCall.Name, w.ToolCall.Args)
 	}

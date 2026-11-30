@@ -67,8 +67,12 @@ type State struct {
 	// reason per session so the resulting continuation is not mistaken for a
 	// person typing a new prompt.
 	HarnessContinuation map[string]string `json:"harness_continuation,omitempty"`
-	Runner              *runnerInstalled  `json:"runner,omitempty"`
-	Update              *updateCheck      `json:"update,omitempty"`
+	// SubagentPrompts holds the sha256 digests of the prompts an Antigravity
+	// session handed its subagents, so a subagent conversation's first
+	// prompt, which its model wrote, is not taken for a person's.
+	SubagentPrompts map[string]time.Time `json:"subagent_prompts,omitempty"`
+	Runner          *runnerInstalled     `json:"runner,omitempty"`
+	Update          *updateCheck         `json:"update,omitempty"`
 	// How many times each nudge was shown (WP-47), and the SessionStart
 	// tidy hint's daily count by repo (WP-136).
 	Nudges map[string]*nudgeStat `json:"nudges,omitempty"`

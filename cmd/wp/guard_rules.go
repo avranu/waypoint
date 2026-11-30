@@ -161,7 +161,12 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		} else {
 			g.open = nil
 		}
-		h = g.simple(c, name, args, depth)
+		// The shell opens the redirects in its own directory, before env -C
+		// moves the command's.
+		h = g.writePaths(name, c.Redirs, dir, lost)
+		if h == nil {
+			h = g.simple(c, name, args, depth)
+		}
 		g.open = prev
 		if envDir {
 			// env -C moved only this command.
@@ -517,7 +522,7 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 
 // simple checks one simple command whose name and arguments are given.
 func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
-	if h := g.writes(c, name, args); h != nil {
+	if h := g.writePaths(name, writeTargets(name, args), g.dir, g.lost); h != nil {
 		return h
 	}
 	if name == "" {
@@ -558,7 +563,7 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	case name == "find":
 		return g.findExec(args, depth)
 	case name == "cd" || name == "pushd":
-		g.chdir(args)
+		g.chdir(c, args)
 	case name == "git":
 		return g.keep(g.gitHit(args))
 	}
@@ -597,14 +602,63 @@ func (g *guard) findExec(args []string, depth int) *guardHit {
 	return nil
 }
 
-func (g *guard) chdir(args []string) {
+func (g *guard) chdir(c *guardCmd, args []string) {
 	g.installs = false
 	sc := scanArgs(args, "")
 	target := g.site.home
 	if len(sc.pos) > 0 {
 		target = sc.pos[0]
 	}
+	if target == subPlaceholder && len(c.Subs) == 1 && makesTempDir(c.Subs[0]) {
+		g.dir, g.lost = freshDir, true
+		return
+	}
 	g.moveTo(target)
+}
+
+// freshDir stands for the directory a cd "$(mktemp -d)" lands in: the guard
+// doesn't know where it is, but it was made empty just now, so a plain
+// relative path under it names nothing the guard protects.
+const freshDir = "/(a new temporary directory)"
+
+// makesTempDir: the substitution is a bare mktemp -d, which makes a new
+// directory and prints its path. Not with -u, which makes nothing, nor with
+// a template naming where it goes.
+func makesTempDir(sub []*guardCmd) bool {
+	if len(sub) != 1 || len(sub[0].Words) == 0 || path.Base(sub[0].Words[0]) != "mktemp" ||
+		len(sub[0].Redirs) > 0 || len(sub[0].Subs) > 0 {
+		return false
+	}
+	dir := false
+	for _, a := range sub[0].Words[1:] {
+		switch {
+		case a == "-d" || a == "--directory":
+			dir = true
+		case a == "-q" || a == "--quiet" || a == "-t":
+		case strings.HasPrefix(a, "-"):
+			if len(a) > 2 && a[1] != '-' && strings.Trim(a[1:], "dqt") == "" {
+				dir = dir || strings.Contains(a, "d")
+				continue
+			}
+			return false
+		case strings.ContainsAny(a, "/$") || strings.HasPrefix(a, "~") || a == "." || a == "..":
+			return false
+		}
+	}
+	return dir
+}
+
+// plainRel: raw is a relative path that stays under its directory.
+func plainRel(raw string) bool {
+	if raw == "" || fromRoot(raw) || strings.ContainsAny(raw, "$`") || strings.Contains(raw, subPlaceholder) {
+		return false
+	}
+	for _, part := range strings.Split(raw, "/") {
+		if part == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 // moveTo follows a change of directory to target; one the guard can't
@@ -625,16 +679,23 @@ func (g *guard) moveTo(target string) {
 // session hook a made-up prompt (WP-277).
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
+// sessionHooks are the hook subcommands that take a made-up event into the
+// session hook, which could clear autopilot's mark: Claude Code's, the other
+// harnesses' runner, and the old Antigravity names that forward to it.
+var sessionHooks = map[string]bool{
+	strings.TrimPrefix(hookEvent, "hook "): true, "run": true,
+	"antigravity-event": true, "antigravity-guard": true, "antigravity-burn": true,
+}
+
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run a session hook by hand (claude-event, or the other harnesses' `run`),
-// which could clear autopilot's mark.
+// run a session hook by hand.
 func wpHit(args []string) *guardHit {
 	if len(args) > 0 && args[0] == "hook" {
 		for _, a := range args[1:] {
 			if a == "--uninstall" || a == "-uninstall" {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
-			if a == strings.TrimPrefix(hookEvent, "hook ") || a == "run" {
+			if sessionHooks[a] {
 				return hit(ruleGuard, stateWhy, "wp hook", a)
 			}
 		}
@@ -1560,22 +1621,24 @@ func (g *guard) gitHit(args []string) *guardHit {
 	return h
 }
 
-// writes checks where a command writes: redirects and the files the usual
-// writers name.
-func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
-	targets := append([]string(nil), c.Redirs...)
-	targets = append(targets, writeTargets(name, args)...)
+// writePaths checks where a command writes, from dir: its redirects (from
+// the shell's directory) or the files the usual writers name (from the
+// command's).
+func (g *guard) writePaths(name string, targets []string, dir string, lost bool) *guardHit {
 	for _, t := range targets {
 		if t == "" || t == "-" || strings.HasPrefix(t, "/dev/") {
 			continue
 		}
-		if g.lost && !fromRoot(t) {
+		if lost && !fromRoot(t) {
+			if dir == freshDir && plainRel(t) {
+				continue
+			}
 			if h := g.keep(hit(ruleGuard, "writing to a relative path after a cd the guard lost track of", cmpStr(name, "write"), t)); h != nil {
 				return h
 			}
 			continue
 		}
-		p := g.site.resolve(g.dir, t)
+		p := g.site.resolve(dir, t)
 		if p == "" || strings.HasPrefix(p, "/dev/") {
 			continue
 		}

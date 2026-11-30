@@ -114,6 +114,7 @@ type Event struct {
 	LastMessage     string
 	ToolName        string          // canonical tool name (ToolBash, ToolRead, ...)
 	RawToolName     string          // original harness tool name
+	RawToolInput    json.RawMessage // the tool's arguments as the harness sent them
 	ToolInput       json.RawMessage // canonicalized tool_input JSON
 	ToolUseID       string
 	ToolResponse    json.RawMessage

@@ -176,6 +176,30 @@ func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, 
 	}
 }
 
+// AntigravitySubagentPrompts are the prompts an invoke_subagent call hands its
+// subagents: the call's own, and each of its Subagents[].
+func AntigravitySubagentPrompts(rawArgs json.RawMessage) []string {
+	var args map[string]any
+	if json.Unmarshal(rawArgs, &args) != nil {
+		return nil
+	}
+	var out []string
+	if p := firstString(args, "Prompt", "prompt"); p != "" {
+		out = append(out, p)
+	}
+	for _, key := range []string{"Subagents", "subagents"} {
+		list, _ := args[key].([]any)
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if p := firstString(m, "Prompt", "prompt"); p != "" {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
 // antigravityInput is text typed into a running command, judged as a shell
 // call. With no input under a known key it stays one, with no command, so the
 // guard refuses what it can't read.

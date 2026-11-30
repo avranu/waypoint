@@ -997,7 +997,7 @@ func rememberSession(c *cli, in hookEventInput) {
 // returns the running totals, the context its last call carried (WP-34)
 // and the prompt-cache tier its calls last wrote (WP-192).
 func sessionTotals(c *cli, in hookEventInput) (inTok, outTok, ctxTok int64, ttl string) {
-	if in.TranscriptPath == "" || (in.Harness != "" && in.Harness != "claude") {
+	if in.TranscriptPath == "" {
 		return 0, 0, 0, ""
 	}
 	sess := sessionState{}

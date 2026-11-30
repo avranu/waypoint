@@ -663,12 +663,13 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 	burn, stop := c.burnText(&in)
 	if stop != "" {
-		var post func()
-		if in.Harness == "" || in.Harness == "claude" {
-			post = func() {
+		post := func() {
+			// endBackgroundSession runs `claude stop`; another harness's
+			// session can't be ended that way, but its package still ends.
+			if in.Harness == "" || in.Harness == "claude" {
 				endBackgroundSession(in.SessionID)
-				fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
 			}
+			fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
 		}
 		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post
 	}
@@ -715,10 +716,11 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // burnText is the burn meter's part of the hook: "" unless the tree burns
 // fast, or a fan-out package's session reached its budget; stop, when it
 // must stop now.
+//
+// Every harness runs it: the meter prices what it can read of the transcript
+// (Claude Code's and Antigravity's), and the quota guard's hold and hours
+// rules and the .live file for its pulse need no prices.
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
-	if in.Harness != "" && in.Harness != "claude" {
-		return "", ""
-	}
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
 	if in.SessionID == "" || !filepath.IsAbs(in.TranscriptPath) {
 		return "", ""
