@@ -30,9 +30,13 @@ export async function tryLoadEditor(): Promise<EditorModule | null> {
   try {
     return await loadEditor()
   } catch {
-    // Several boxes on a page fail together: one toast.
-    if (Date.now() - toldAt > 6000) toastError(new Error(EDITOR_FAILED))
-    toldAt = Date.now()
+    // Several boxes on a page fail together: one toast. The window runs from
+    // the toast, not the latest failure, so failures a few seconds apart
+    // still toast again once it has passed.
+    if (Date.now() - toldAt > 6000) {
+      toastError(new Error(EDITOR_FAILED))
+      toldAt = Date.now()
+    }
     return null
   }
 }
