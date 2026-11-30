@@ -569,27 +569,10 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 		}
 		return
 	}
-	// If the webhook already updated pull_requests.head_sha to sha, pre-fetch
-	// the renumbered diff hash outside the write transaction so subsequent base
-	// merges can also carry.
-	var retroHash string
-	var curHead, curCarried string
-	if s.db.R.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&curHead, &curCarried) == nil && sameSHA(curHead, sha) && curCarried == "" {
-		if cl, ok := s.Forges.(ForgePRs); ok {
-			if f, ferr := s.forgeByID(ctx, pr.ForgeID); ferr == nil {
-				rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-				fp := &ForgePR{Number: pr.Number, HeadSHA: sha, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef}
-				if cur, gerr := cl.GetPR(rctx, f, pr.Repo, pr.Number); gerr == nil && cur != nil && sameSHA(cur.HeadSHA, sha) {
-					if diff, derr := cl.PRDiff(rctx, f, pr.Repo, fp); derr == nil {
-						if cur2, gerr2 := cl.GetPR(rctx, f, pr.Repo, pr.Number); gerr2 == nil && cur2 != nil && sameSHA(cur2.HeadSHA, sha) {
-							retroHash = udiff.ChangeHash(diff)
-						}
-					}
-				}
-				cancel()
-			}
-		}
-	}
+	// Whether the transaction below finds the push webhook already recorded
+	// sha is only known inside it, so the renumbered diff's hash is read after
+	// it, for the heads it carried (c7836, c7918).
+	retro := false
 	row := prEventRow{kind: "renumbered", actor: "Waypoint", bot: true, own: true, sha: sha, body: body, extID: "renumber:" + sha, at: s.nowMS()}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		if err := s.savePREvents(ctx, t, pr, []prEventRow{row}, project, false); err != nil {
@@ -634,20 +617,61 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 			}
 			rows.Close()
 			for _, it := range copied {
-				// Use retroHash directly (empty if the renumbered diff could not be
-				// read) so we never store the stale pre-renumber diff_hash.
+				// No diff hash yet, never the pre-renumber one: renumberedHash
+				// fills it in once the transaction is done.
 				if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
-					VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, retroHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
+					VALUES (?,?,?,'',?,?,?,1,?,?)`, pr.ID, it.aid, sha, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
 					return err
 				}
 			}
+			retro = len(copied) > 0
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: project, New: row.kind, Data: map[string]any{"pr_id": pr.ID}})
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "record a renumber in a pull request's history", "pr", pr.ID, "err", err)
+	} else if retro {
+		s.renumberedHash(ctx, pr, sha)
 	}
 	if pr.ArmedAt != nil {
 		s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
+	}
+}
+
+// renumberedHash records the renumbered diff's hash on the heads
+// recordRenumber carried to sha after the push webhook beat it, so a later
+// clean base merge carries too, as it does after carryDecision's renumber
+// carry. The diff is read by pull request, so only while the forge has the
+// pull request at sha; otherwise the hash stays empty and that merge reviews.
+func (s *Service) renumberedHash(ctx context.Context, pr *PullRequest, sha string) {
+	cl, ok := s.Forges.(ForgePRs)
+	if !ok {
+		return
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	atSHA := func() bool {
+		cur, err := cl.GetPR(rctx, f, pr.Repo, pr.Number)
+		return err == nil && cur != nil && sameSHA(cur.HeadSHA, sha)
+	}
+	if !atSHA() {
+		return
+	}
+	diff, err := cl.PRDiff(rctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: sha, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
+	if err != nil || !atSHA() {
+		s.log.InfoContext(ctx, "a renumbered head carries without its diff hash", "pr", pr.ID, "head", short(sha), "err", err)
+		return
+	}
+	hash := udiff.ChangeHash(diff)
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE reviewed_heads SET diff_hash = ? WHERE pr_id = ? AND head_sha = ? AND carried = 1 AND from_sha = ? AND diff_hash = ''`,
+			hash, pr.ID, sha, pr.HeadSHA)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "record a renumbered head's diff hash", "pr", pr.ID, "head", short(sha), "err", err)
 	}
 }

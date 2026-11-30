@@ -6,6 +6,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 // WP-2088: a review that hit deterministic size caps (a file cut to fit, files
@@ -118,8 +120,8 @@ func TestRenumberWebhookRaceStillCarriesReview(t *testing.T) {
 	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
 	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
 	renumberedDiff := strings.ReplaceAll(sampleDiff, "app/login.go", "app/0228_login.go")
-	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": renumberedDiff}
-	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}}
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": renumberedDiff, "3333333cccc": renumberedDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}, "3333333cccc": {"2222222bbbb", "basebase01"}}
 
 	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
 	pe.pullHook("opened", pr)
@@ -142,6 +144,21 @@ func TestRenumberWebhookRaceStillCarriesReview(t *testing.T) {
 	}
 	if len(pe.llm.calls) != calls {
 		t.Errorf("raced renumber push called a model: %v", pe.llm.calls[calls:])
+	}
+	// The carried head has the renumbered diff's hash, however the webhook
+	// and recordRenumber interleaved (c7918), so a clean base merge on top of
+	// it carries too.
+	var hash string
+	if err := pe.s.db.R.QueryRow(`SELECT diff_hash FROM reviewed_heads WHERE head_sha = '2222222bbbb' AND carried = 1 LIMIT 1`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if want := udiff.ChangeHash(renumberedDiff); hash != want {
+		t.Errorf("raced renumber carried diff_hash %q, want %q", hash, want)
+	}
+	pr.HeadSHA = "3333333cccc"
+	pe.pullHook("synchronize", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "skipped" || len(pe.llm.calls) != calls {
+		t.Fatalf("merge after a raced renumber was not carried: %+v, calls=%d", got, len(pe.llm.calls)-calls)
 	}
 }
 
