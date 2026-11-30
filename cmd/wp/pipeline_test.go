@@ -25,14 +25,15 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 		ExpandedChecks: &f,
 		Checks:         map[string]core.PipelineCheckOverride{"tests": {Model: &sonnet}},
 	})
-	ov, ver, err := decodePipelineOverride(rawSparse, true)
-	if err != nil || ver != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
+	ov, ver, from, err := decodePipelineOverride(rawSparse, true)
+	if err != nil || ver != nil || from != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
 		t.Fatalf("direct sparse decode failed: ov=%+v ver=%v err=%v", ov, ver, err)
 	}
 
 	// 2. Output of `wp pipeline show --json` piped into `wp pipeline import`
 	rawResolved, _ := json.Marshal(core.ResolvedPipeline{
-		Repo: "org/app",
+		ProjectID: 1,
+		Repo:      "org/app",
 		Effective: core.PipelineConfig{
 			ExpandedChecks: false,
 		},
@@ -41,8 +42,8 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 			Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &sonnet}},
 		},
 	})
-	ov2, _, err := decodePipelineOverride(rawResolved, true)
-	if err != nil || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
+	ov2, _, from2, err := decodePipelineOverride(rawResolved, true)
+	if err != nil || from2 == nil || *from2 != (pipelineScope{ProjectID: 1, Repo: "org/app"}) || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
 		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
 	}
 
@@ -55,7 +56,7 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 		`{"overrides":{"check":{}}}`,
 		`{"effective":{},"project_overrid":{"expanded_checks":false}}`,
 	} {
-		if _, _, err := decodePipelineOverride([]byte(bad), false); err == nil {
+		if _, _, _, err := decodePipelineOverride([]byte(bad), false); err == nil {
 			t.Fatalf("expected decodePipelineOverride to reject %s", bad)
 		}
 	}
@@ -66,16 +67,17 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 		Effective:       core.PipelineConfig{ExpandedChecks: true},
 		ProjectOverride: core.PipelineConfigOverride{ExpandedChecks: &f},
 	})
-	if _, _, err := decodePipelineOverride(projResolved, true); err == nil {
+	if _, _, _, err := decodePipelineOverride(projResolved, true); err == nil {
 		t.Fatalf("expected error importing project-scope show JSON into repo scope")
 	}
-	if _, _, err := decodePipelineOverride(rawResolved, false); err == nil {
+	if _, _, _, err := decodePipelineOverride(rawResolved, false); err == nil {
 		t.Fatalf("expected error importing repo-scope show JSON into project scope")
 	}
 }
 
 func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	var savedExpanded *bool
+	puts := 0
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -102,6 +104,7 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 				},
 			})
 		case r.Method == "PUT" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			puts++
 			var in core.SavePipelineOverrideInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
@@ -142,6 +145,35 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	out.Reset()
 	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") {
 		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	off := false
+	// show --json output only imports into the scope it was taken from
+	// (c7913): another repository's or another project's is refused before
+	// anything is written; the same repository, however it is spelled, is not.
+	for _, tc := range []struct {
+		name   string
+		from   core.ResolvedPipeline
+		wantOK bool
+	}{
+		{"another repository", core.ResolvedPipeline{ProjectID: 1, Repo: "org/other"}, false},
+		{"another project", core.ResolvedPipeline{ProjectID: 2, Repo: "org/app"}, false},
+		{"the same repository", core.ResolvedPipeline{ProjectID: 1, Repo: "Org/App"}, true},
+	} {
+		tc.from.RepoOverride = core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}}
+		showFile := filepath.Join(cfgDir, "show.json")
+		raw, _ := json.Marshal(tc.from)
+		_ = os.WriteFile(showFile, raw, 0o600)
+		puts = 0
+		out.Reset()
+		errb.Reset()
+		code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", showFile}, &out, &errb)
+		if (code == 0) != tc.wantOK || (puts == 1) != tc.wantOK {
+			t.Fatalf("import show --json from %s into org/app: code=%d puts=%d out=%s err=%s", tc.name, code, puts, out.String(), errb.String())
+		}
+		if !tc.wantOK && !strings.Contains(errb.String(), "wp pipeline export") {
+			t.Fatalf("refusal for %s should point at wp pipeline export: %s", tc.name, errb.String())
+		}
 	}
 
 	ovFile := filepath.Join(cfgDir, "ov.json")
