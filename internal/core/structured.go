@@ -432,16 +432,14 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	} else if cur.Repo == "" {
 		cur.Repo = s.resolveIssueRepo(ctx, p.ID, iss.ID, "")
 	}
-	// Lock branch ONLY once a non-default feature branch is bound on a diff-based
-	// stage; planning on `main` or creating a feature branch for TDD must never
-	// trap later diff stages (2465.13, 2507.1).
+	// Lock branch ONLY once a diff-based stage has submitted a non-default feature
+	// branch for review or completed; planning on `main` or a worktree branch must
+	// never prevent the first diff-based stage from creating its feature branch
+	// (2465.13, 2507.1, 2520.1).
 	if br := strings.TrimSpace(in.Branch); br != "" {
-		if cur.NonDiffReview {
-			if !isDefaultBranchName(br) && cur.Branch == "" {
-				cur.Branch = br
-			}
-		} else {
-			if cur.Branch != "" && !isDefaultBranchName(cur.Branch) && cur.Branch != br {
+		if !cur.NonDiffReview {
+			branchLocked := cur.Branch != "" && !isDefaultBranchName(cur.Branch) && (cur.ReviewRound > 0 || hasCompletedDiffStage(runs, activeIdx))
+			if branchLocked && cur.Branch != br {
 				return nil, kernel.Invalid("stage branch is locked to %q; cannot switch to %q", cur.Branch, br)
 			}
 			cur.Branch = br
@@ -906,8 +904,8 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			nxt := runs[j]
 			nxt.State = stages.StateWorking
 			nxt.Repo = kernel.FirstNonEmpty(nxt.Repo, cur.Repo)
-			if !isDefaultBranchName(cur.Branch) {
-				nxt.Branch = kernel.FirstNonEmpty(nxt.Branch, cur.Branch)
+			if !cur.NonDiffReview && !isDefaultBranchName(cur.Branch) {
+				nxt.Branch = cur.Branch
 			}
 			nxt.Worktree = kernel.FirstNonEmpty(nxt.Worktree, cur.Worktree)
 			nxt.ArtifactRef = kernel.FirstNonEmpty(nxt.ArtifactRef, cur.ArtifactRef)
@@ -1422,6 +1420,15 @@ func (s *Service) repoAttachedToProject(ctx context.Context, projectID int64, no
 func isDefaultBranchName(branch string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	return b == "" || b == "main" || b == "master" || b == "trunk"
+}
+
+func hasCompletedDiffStage(runs []StructuredStageRun, beforeIdx int) bool {
+	for i := 0; i < beforeIdx && i < len(runs); i++ {
+		if !runs[i].NonDiffReview && runs[i].State == stages.StateDone {
+			return true
+		}
+	}
+	return false
 }
 
 // staleOneshotOutcome checks whether an ended agent_run or task_release happened

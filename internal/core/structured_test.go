@@ -1029,7 +1029,8 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 		t.Fatalf("2507.7: agentCanTake must return false while structured stage is reviewing")
 	}
 
-	// Pass plan review -> advance to tdd_tests; finishing on 'feat/tdd-branch' MUST succeed (2507.1)!
+	// Pass plan review -> advance to tdd_tests; finishing on 'feat/tdd-branch' MUST succeed
+	// even if plan started on another feature/worktree branch (2507.1, 2520.1)!
 	e.s.endAudit(e.ctx, audPlan, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
 	e.s.Wait()
 	finTDD, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss1.Key, StageFinishInput{Branch: "feat/tdd-branch", RedTestsOK: true, Summary: "red tests"})
@@ -1037,6 +1038,34 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 		t.Fatalf("2507.1: expected feature branch after planning on main to succeed, got %+v err=%v", finTDD, err)
 	}
 	e.s.Wait()
+
+	// 2520.1: Planning on a non-default worktree branch 'wt/plan-branch' must NOT lock later diff stages,
+	// while once a diff stage submits on 'feat/impl-branch', switching branches on revision MUST be refused!
+	issBranch := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan on worktree branch then create feature branch", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issBranch.Key, "jess/app", "wt/plan-branch", "/tmp/wt-br"); err != nil {
+		t.Fatalf("start on wt/plan-branch: %v", err)
+	}
+	finPlanBr, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issBranch.Key, StageFinishInput{Branch: "wt/plan-branch", PlanText: "## Plan\nImplement feature on dedicated branch."})
+	if err != nil || finPlanBr.AuditID == 0 {
+		t.Fatalf("finish plan on wt/plan-branch: %+v err=%v", finPlanBr, err)
+	}
+	e.s.Wait()
+	audPlanBr, _ := e.s.auditRow(e.ctx, finPlanBr.AuditID)
+	e.s.endAudit(e.ctx, audPlanBr, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
+	e.s.Wait()
+	finTDDBr, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issBranch.Key, StageFinishInput{Branch: "feat/impl-branch", RedTestsOK: true, Summary: "TDD on new feature branch"})
+	if err != nil || finTDDBr.AuditID == 0 {
+		t.Fatalf("2520.1: first diff stage must be allowed to bind feat/impl-branch after planning on wt/plan-branch, got %+v err=%v", finTDDBr, err)
+	}
+	e.s.Wait()
+	audTDDBr, _ := e.s.auditRow(e.ctx, finTDDBr.AuditID)
+	e.s.endAudit(e.ctx, audTDDBr, AuditDone, "cursor/grok-4.7-high", &auditAnswer{
+		Findings: []CodeAuditFinding{{Severity: "high", Path: "a_test.go", Line: 10, Title: "Missing assertion"}},
+	})
+	e.s.Wait()
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issBranch.Key, StageFinishInput{Branch: "feat/other-bypass", RedTestsOK: true, Summary: "try switching branch"}); err == nil {
+		t.Fatalf("2465.13/2520.1: switching branch after diff stage submitted round 1 must be refused")
+	}
 
 	// 2507.4 & 2507.6 & 2507.12: Single-stage reviewed 'ship' config:
 	// - ship gate blocks while ReviewEnabled=true on 'ship' (2507.12)
