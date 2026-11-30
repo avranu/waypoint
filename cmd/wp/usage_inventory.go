@@ -6,9 +6,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"os"
+	"path"
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 type usageInventoryItem struct {
@@ -77,6 +80,9 @@ func collectInventory(root string, cwds []string) []usageInventoryItem {
 		collectDir(b, filepath.Join(dir, ".claude"), scope, "")
 	}
 	collectPlugins(b, root, asMap(settings["enabledPlugins"]))
+	if filepath.Base(root) == ".claude" {
+		collectAntigravityInventory(b, filepath.Join(filepath.Dir(root), ".gemini", "config"))
+	}
 	sort.Slice(b.items, func(i, j int) bool {
 		x, y := b.items[i], b.items[j]
 		return x.Kind+"\x00"+x.Name+"\x00"+x.Scope < y.Kind+"\x00"+y.Name+"\x00"+y.Scope
@@ -251,21 +257,121 @@ func collectHooks(b *inventoryBuilder, settings map[string]any, scope string) {
 				if cmd == "" {
 					continue
 				}
-				b.add("hook", event+": "+hookName(cmd), scope, "")
+				b.add("hook", hookItem(event, cmd), scope, "")
 			}
 		}
 	}
 }
 
-// hookName is the program of a hook command, and the script it runs.
+// collectAntigravityInventory reads Antigravity customizations under
+// ~/.gemini/config (mcp_config.json, skills/, agents/, plugins/, hooks.json).
+func collectAntigravityInventory(b *inventoryBuilder, cfgDir string) {
+	if !exists(cfgDir) {
+		return
+	}
+	var mcp struct {
+		Servers map[string]any `json:"mcpServers"`
+	}
+	_ = readJSON(filepath.Join(cfgDir, "mcp_config.json"), &mcp)
+	for name := range mcp.Servers {
+		b.add("mcp", name, "antigravity", "")
+	}
+	collectDir(b, cfgDir, "antigravity", "")
+	var hooks map[string]any
+	if readJSON(filepath.Join(cfgDir, "hooks.json"), &hooks) == nil {
+		for _, rawGroup := range hooks {
+			gm := asMap(rawGroup)
+			if enabled, ok := gm["enabled"].(bool); ok && !enabled {
+				continue
+			}
+			for ev, rawList := range gm {
+				if ev == "enabled" {
+					continue
+				}
+				list, _ := rawList.([]any)
+				for _, item := range list {
+					im := asMap(item)
+					if inner, ok := im["hooks"].([]any); ok {
+						for _, h := range inner {
+							if cmd, _ := asMap(h)["command"].(string); cmd != "" {
+								b.add("hook", hookItem(ev, cmd), "antigravity", "")
+							}
+						}
+					} else if cmd, _ := im["command"].(string); cmd != "" {
+						b.add("hook", hookItem(ev, cmd), "antigravity", "")
+					}
+				}
+			}
+		}
+	}
+}
+
+var (
+	envNameRE = lazyre.New(`^\s*[A-Za-z_][A-Za-z0-9_]*\+?=`)
+	envWordRE = lazyre.New(`^\s*[A-Za-z_][A-Za-z0-9_]*\+?=(?:'[^']*'|"(?:\\.|[^"\\])*"|\\.|[^\s'"\\])*(?:\s+|$)`)
+)
+
+// dropEnvAssignments removes the VAR=value words a command starts with, whose
+// values can be secrets. One whose end can't be told (an open quote, a command
+// substitution) leaves "".
+func dropEnvAssignments(cmd string) string {
+	for envNameRE.MatchString(cmd) {
+		w := envWordRE.FindString(cmd)
+		if w == "" || strings.Contains(w, "$(") || strings.Contains(w, "`") {
+			return ""
+		}
+		cmd = cmd[len(w):]
+	}
+	return cmd
+}
+
+// plainPathRE is a word that is only a path: no URL, query, credentials or
+// assignment that could carry a secret into the name.
+var plainPathRE = lazyre.New(`^[A-Za-z0-9_./~+-]+$`)
+
+// pathVarRE is a variable a path starts from ("$HOME", "${DIR}", quoted or
+// not), and a Windows drive: neither holds the value of anything.
+var pathVarRE = lazyre.New(`^(?:"?\$(?:[A-Za-z_][A-Za-z0-9_]*|\{[A-Za-z_][A-Za-z0-9_]*\})"?|[A-Za-z]:)`)
+
+// plainPath is the path a word names, if it names only a path: quotes
+// around it, and a variable or drive it starts from, are taken off.
+func plainPath(w string) (string, bool) {
+	if len(w) >= 2 && (w[0] == '\'' || w[0] == '"') && w[len(w)-1] == w[0] && !strings.ContainsRune(w[1:len(w)-1], rune(w[0])) {
+		w = w[1 : len(w)-1]
+	}
+	if v := pathVarRE.FindString(w); v != "" && len(w) > len(v) && strings.ContainsAny(w[len(v):len(v)+1], "/\\") {
+		w = w[len(v):]
+	}
+	w = strings.ReplaceAll(w, "\\", "/")
+	return w, plainPathRE.MatchString(w)
+}
+
+// hookItem names a hook in the inventory: its event and program, or a
+// placeholder when the program isn't a plain path that can be shown.
+func hookItem(event, cmd string) string {
+	name := hookName(cmd)
+	if name == "" {
+		name = "(command not shown)"
+	}
+	return event + ": " + name
+}
+
+// hookName is the program of a hook command, and the script it runs. Only
+// words that are plain paths are kept: the inventory is uploaded unredacted.
 func hookName(cmd string) string {
-	words := strings.Fields(cmd)
+	words := strings.Fields(dropEnvAssignments(cmd))
 	if len(words) == 0 {
 		return ""
 	}
-	name := filepath.Base(words[0])
-	if len(words) > 1 && !strings.HasPrefix(words[1], "-") && (strings.Contains(words[1], "/") || strings.Contains(words[1], ".")) {
-		name += " " + filepath.Base(words[1])
+	prog, ok := plainPath(words[0])
+	if !ok {
+		return ""
+	}
+	name := path.Base(prog)
+	if len(words) > 1 && !strings.HasPrefix(words[1], "-") {
+		if arg, ok := plainPath(words[1]); ok && strings.ContainsAny(arg, "/.") {
+			name += " " + path.Base(arg)
+		}
 	}
 	return name
 }

@@ -393,10 +393,11 @@ func (s *Service) repoChecks(ctx context.Context, r setupRepo, ar *AgentRepo, ki
 	if ar.Head != "" {
 		_, hasC := files["CLAUDE.md"]
 		_, hasA := files["AGENTS.md"]
-		if hasC || hasA {
+		_, hasG := files["GEMINI.md"]
+		if hasC || hasA || hasG {
 			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkOK})
 		} else {
-			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkFail, Note: "no CLAUDE.md or AGENTS.md at the root: agents start without the repo's rules"})
+			out = append(out, SetupCheck{Key: "instructions", Label: "Root instruction file", State: checkFail, Note: "no CLAUDE.md, AGENTS.md or GEMINI.md at the root: agents start without the repo's rules"})
 		}
 	}
 	note := ""
@@ -622,8 +623,14 @@ func (s *Service) ReportMachine(ctx context.Context, actor *Actor, in MachineRep
 		}
 		body := f.Content
 		switch {
-		case p == ".claude.json":
+		case p == ".claude.json" || p == ".gemini/config/mcp_config.json":
 			body = mcpOnly(body)
+		case isAntigravityHooksPath(p):
+			r, ok := redactAntigravityHooks(body)
+			if !ok {
+				r = ""
+			}
+			body = r
 		case strings.HasSuffix(p, ".json"):
 			r, ok := redactSettings(body)
 			if !ok {

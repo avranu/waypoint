@@ -609,7 +609,7 @@ func (s *Service) AddProjectRepo(ctx context.Context, actor *Actor, projectRef s
 	}
 	if syncIssues {
 		s.goBG(func() {
-			if err := s.SyncRepo(context.Background(), id); err != nil {
+			if err := s.SyncRepo(withForgeSource(context.Background(), "initial repo sync"), id); err != nil {
 				s.log.WarnContext(ctx, "initial repo sync failed", "repo", repo, "err", err)
 			}
 		})
@@ -1053,6 +1053,7 @@ func (s *Service) applyLinkState(ctx context.Context, linkURL string, item *Forg
 
 // HandleForgeWebhook verifies and processes a webhook from a forge.
 func (s *Service) HandleForgeWebhook(ctx context.Context, forgeID int64, h http.Header, body []byte) error {
+	ctx = withForgeSource(ctx, "webhook")
 	f, err := s.forgeByID(ctx, forgeID)
 	if err != nil {
 		return err
@@ -1089,6 +1090,7 @@ func (s *Service) HandleForgeWebhook(ctx context.Context, forgeID int64, h http.
 		return nil
 	}
 	s.noteHookDelivery(ctx, f, ev.repo, ev.org)
+	s.noteCIActive(f.ID, ev.repo) // any event may start CI (WP-1980)
 	return s.handleForgeEvent(ctx, f, ev)
 }
 
@@ -1791,6 +1793,7 @@ func (s *Service) pushIssueState(ctx context.Context, e *Event) {
 type httpForgeClient struct {
 	http, patient *http.Client
 	glJobs        glJobCache
+	ahead         aheadCache
 }
 
 func apiBase(f *Forge) string {
@@ -1830,7 +1833,7 @@ func (c *httpForgeClient) do(ctx context.Context, f *Forge, method, path string,
 			req.Header.Set("Authorization", "token "+f.token)
 		}
 	}
-	resp, err := c.client(ctx).Do(req)
+	resp, err := c.send(f, req)
 	if err != nil {
 		return err
 	}

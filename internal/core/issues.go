@@ -2023,7 +2023,20 @@ func textWritten(actor *Actor, author string) (sets []string, args []any) {
 }
 
 // agentTools are identities that name a coding tool, not the model in it.
-var agentTools = map[string]bool{"anthropic/claude-code": true, "google/gemini-cli": true, "openai/codex": true, "opencode": true}
+var agentTools = map[string]bool{"anthropic/claude-code": true, "google/gemini-cli": true, "google/antigravity": true, "openai/codex": true, "opencode": true}
+
+// antigravityModelAgent is the identity of a model Antigravity runs: its
+// maker's, as Antigravity also runs other companies' models
+// (anthropic/claude-sonnet-5-5-medium, google/gemini-4-neon-high).
+func antigravityModelAgent(model string) string {
+	switch low := strings.ToLower(model); {
+	case strings.HasPrefix(low, "claude-"):
+		return "anthropic/" + model
+	case strings.HasPrefix(low, "gpt-"):
+		return "openai/" + model
+	}
+	return "google/" + model
+}
 
 // authorAgent is the agent an issue's provenance names (WP-242): for a
 // tool's identity, the model its session reported (anthropic/claude-code
@@ -2047,6 +2060,9 @@ func authorAgent(ctx context.Context, t *tx, actor *Actor) string {
 		return a
 	case strings.Contains(model, "/"):
 		return model
+	}
+	if a == "google/antigravity" {
+		return antigravityModelAgent(model)
 	}
 	if p, _, ok := strings.Cut(a, "/"); ok {
 		return p + "/" + model

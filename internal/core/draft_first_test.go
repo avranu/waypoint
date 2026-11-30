@@ -675,6 +675,17 @@ func TestEditPullRequest(t *testing.T) {
 	if err := be.s.EditPullRequest(be.ctx, outsider, pr.ID, EditPRInput{Title: &title}); err == nil {
 		t.Error("an outsider edited it")
 	}
+	// Another agent with edit rights on the project can edit it too.
+	otherAgent := agentActorFor(be.admin, "openai/codex")
+	newTitle := "Add CSV export v2"
+	if err := be.s.EditPullRequest(be.ctx, otherAgent, pr.ID, EditPRInput{Title: &newTitle}); err != nil {
+		t.Errorf("another agent edited it: %v", err)
+	}
+	// A token lacking pulls.write is refused.
+	noPerm := &Actor{User: be.admin.User, Agent: "openai/codex", Permissions: PermissionSet{PermPullsRead: true}}
+	if err := be.s.EditPullRequest(be.ctx, noPerm, pr.ID, EditPRInput{Title: &title}); !errors.Is(err, ErrForbidden) {
+		t.Errorf("without pulls.write: %v, want forbidden", err)
+	}
 }
 
 // Marked ready in a repo whose CI doesn't run on the edit, it merges on the

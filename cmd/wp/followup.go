@@ -137,15 +137,16 @@ func harnessSessionID(getenv func(string) string, cwd string) (id, cliName strin
 	if cliName == "" || cliName == "claude" {
 		return "", ""
 	}
+	// agy's hooks and transcripts name a session by the conversation id:
+	// cleaned the way usage sync cleans it, so the three agree.
+	if cliName == "antigravity" {
+		if raw := strings.TrimSpace(getenv("ANTIGRAVITY_CONVERSATION_ID")); raw != "" {
+			return sanitizeTranscriptSession(raw), cliName
+		}
+	}
 	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
 		if raw := strings.TrimSpace(getenv(k)); raw != "" {
-			var clean strings.Builder
-			for _, r := range raw {
-				if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
-					clean.WriteRune(r)
-				}
-			}
-			if s := clean.String(); s != "" {
+			if s := cleanSessionID(raw); s != "" {
 				out := cliName + "-" + s
 				if len(out) > 96 {
 					out = out[:96]
@@ -159,6 +160,17 @@ func harnessSessionID(getenv func(string) string, cwd string) (id, cliName strin
 	}
 	sum := sha256.Sum256([]byte(cliName + "|" + cwd))
 	return cliName + "-" + hex.EncodeToString(sum[:8]), cliName
+}
+
+// cleanSessionID keeps the letters, digits, - and _ of a harness's own id.
+func cleanSessionID(raw string) string {
+	var clean strings.Builder
+	for _, r := range strings.TrimSpace(raw) {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			clean.WriteRune(r)
+		}
+	}
+	return clean.String()
 }
 
 // followupErr explains a refusal: follow-ups are for people, and wp runs as

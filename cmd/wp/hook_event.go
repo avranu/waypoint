@@ -73,6 +73,9 @@ type hookEventInput struct {
 	// versions that don't say.
 	BackgroundTasks json.RawMessage `json:"background_tasks"`
 	SessionCrons    json.RawMessage `json:"session_crons"`
+	// Harness names the non-Claude harness when invoked via an adapter
+	// (e.g. "antigravity"); empty defaults to "claude".
+	Harness string `json:"-"`
 }
 
 // effortLevel is the effort level of a payload: its `effort.level`, "" when
@@ -503,6 +506,13 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil || in.SessionID == "" || in.HookEventName == "" {
 		return
 	}
+	hookEventRun(c, in, stdout, noPrompts)
+}
+
+func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
+	if in.SessionID == "" || in.HookEventName == "" {
+		return
+	}
 	raw := in.Prompt
 	if in.HookEventName == "UserPromptSubmit" {
 		in.Prompt = core.UnwrapPasted(in.Prompt)
@@ -552,13 +562,16 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 		}
 	}
 	c.trackAgentsLocally(in)
+	if in.HookEventName == "PostCompact" || (in.HookEventName == "SessionStart" && (in.Source == "compact" || in.Source == "clear")) {
+		c.clearSessionTold(in.SessionID, hookCountWait(eventHookTimeout(in.HookEventName)))
+	}
 	if c.server() == "" || c.token() == "" {
 		if slash != "" {
 			_, _ = stdout.Write(promptStop("Waypoint: this machine isn't logged in (`wp login`), so /wp " + slash + " did nothing."))
 		}
 		return
 	}
-	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: "claude", Cwd: in.Cwd,
+	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cmpStr(in.Harness, "claude"), Cwd: in.Cwd,
 		Task: taskBinding()}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
@@ -707,7 +720,13 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
-			_, _ = stdout.Write(sessionStartOutput(c.withTidyHint("", in), kit))
+			if in.Source == "resume" {
+				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
+					_, _ = stdout.Write(hookContext("SessionStart", truncateUTF8(text, maxSessionContext)))
+				}
+			} else {
+				_, _ = stdout.Write(sessionStartOutput(c.withTidyHint("", in), kit))
+			}
 		}
 		if shipText != "" {
 			_, _ = stdout.Write(hookContext("UserPromptSubmit", shipText))
@@ -721,7 +740,16 @@ func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) 
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		text := c.withTidyHint(res.Text, in)
 		text = joinParts(c.pauseTell(in.SessionID, hookLateAfter(hookSessionStartTimeout)), text)
-		_, _ = stdout.Write(sessionStartOutput(joinParts(res.Instructions, text), kit))
+		if in.Source == "resume" {
+			// The server sends a resumed session only the instructions it
+			// hasn't had yet (deliverInstructions), so they go through; the
+			// kit is already in the restored context.
+			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
+				_, _ = stdout.Write(hookContext("SessionStart", truncateUTF8(text, maxSessionContext)))
+			}
+		} else {
+			_, _ = stdout.Write(sessionStartOutput(joinParts(res.Instructions, text), kit))
+		}
 	case "SubagentStart":
 		if res.Instructions != "" {
 			_, _ = stdout.Write(hookContext("SubagentStart", truncateUTF8(res.Instructions, maxSessionContext)))

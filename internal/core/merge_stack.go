@@ -47,7 +47,12 @@ const (
 	stackRunMax = 2 * time.Hour
 	// stackRunCeiling: a candidate this old fails whatever its run is doing.
 	stackRunCeiling = 6 * time.Hour
-	stackOptTTL     = 10 * time.Minute
+	// stackMergeCeiling: a passed candidate this old that the base doesn't
+	// hold whole yet is dropped, so it can't keep its places for ever. It is
+	// later than stackRunCeiling by stackRunMax: counted from the same start,
+	// one that passed late in its run would be dropped before it could merge.
+	stackMergeCeiling = stackRunCeiling + stackRunMax
+	stackOptTTL       = 10 * time.Minute
 	// stackTreeMark starts the log line where the run says what tree it built.
 	stackTreeMark = "waypoint-stack-tree "
 )

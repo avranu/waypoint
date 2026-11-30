@@ -12,6 +12,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -190,6 +191,10 @@ func discoverTranscripts(root string, since time.Duration, only []string) ([]usa
 	}
 	if len(only) > 0 {
 		for _, p := range only {
+			if af, ok := antigravityUsageFileOfPath(p); ok {
+				add(af)
+				continue
+			}
 			addSession(p)
 		}
 		return files, nil
@@ -364,14 +369,54 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 	var files []usageFile
 	if !o.OnlyFiles || len(o.Files) > 0 {
 		var err error
-		if files, err = discoverTranscripts(root, o.Since, o.Files); err != nil {
-			if !shouldArchiveHarnesses(o, root) || !hasHarnessTranscriptSources() {
+		files, err = discoverTranscripts(root, o.Since, o.Files)
+		var agyFiles []usageFile
+		if len(o.Files) == 0 && shouldArchiveHarnesses(o, root) {
+			if home, herr := harnessHomeFn(); herr == nil && home != "" {
+				agyFiles = discoverAntigravityUsageFiles(home, o.Since)
+			}
+		}
+		if err != nil {
+			if len(agyFiles) == 0 && (!shouldArchiveHarnesses(o, root) || !hasHarnessTranscriptSources()) {
 				return nil, err
 			}
 			files = nil
 		}
+		files = append(files, agyFiles...)
 	}
 	st := loadUsageState(c.dir)
+	for i := range files {
+		if files[i].Harness != "antigravity" || st.Files[files[i].Path] != nil {
+			continue
+		}
+		// If an earlier sync already tracked the sibling file (transcript_full.jsonl
+		// vs transcript.jsonl), keep using that sibling to prevent double-counting.
+		var sibling string
+		switch filepath.Base(files[i].Path) {
+		case "transcript.jsonl":
+			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript_full.jsonl")
+		case "transcript_full.jsonl":
+			sibling = filepath.Join(filepath.Dir(files[i].Path), "transcript.jsonl")
+		}
+		if sibling != "" && st.Files[sibling] != nil {
+			if fi, err := os.Lstat(sibling); err == nil && fi.Mode().IsRegular() {
+				files[i].Path = sibling
+			} else {
+				// The tracked sibling is gone: this file takes over what was
+				// counted under it, so its steps aren't counted again.
+				st.Files[files[i].Path] = agyMovedState(*st.Files[sibling])
+				delete(st.Files, sibling)
+			}
+		}
+	}
+	// Naming both siblings, or one file twice, leaves two entries on one
+	// path; each would be parsed from the same state and counted again.
+	seen := map[string]bool{}
+	files = slices.DeleteFunc(files, func(f usageFile) bool {
+		dup := seen[f.Path]
+		seen[f.Path] = true
+		return dup
+	})
 	if !o.OnlyFiles {
 		files = append(files, outdatedTranscripts(root, &st, files)...)
 	}
@@ -406,7 +451,7 @@ func usageSync(c *cli, o usageSyncOptions) (*usageSyncResult, error) {
 			defer wg.Done()
 			for f := range jobs {
 				prev := prevs[f.Path]
-				if fi, err := os.Stat(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size() && prev.Size == fi.Size() && !prev.outdated() {
+				if fi, err := os.Stat(f.Path); err == nil && prev.FP != "" && prev.Off == fi.Size() && prev.Size == fi.Size() && !prev.outdated() && !prev.metaOutdated(f) {
 					results <- &usageParsed{File: f, State: prev, From: prev.Off, To: prev.Off}
 					continue
 				}
@@ -590,7 +635,7 @@ type usageTokenSums struct {
 	CacheRead  int64 `json:"cache_read"`
 }
 
-var errUsageBusy = errors.New("another wp usage sync is running")
+var errUsageBusy = errors.New("another wp record usage --from-transcripts is running")
 
 // outdated says this wp would count rows the last read of the file didn't.
 func (s *usageFileState) outdated() bool {
@@ -630,6 +675,9 @@ func chunkID(machine string, p *usageParsed) string {
 	}
 	if p.TraceOnly {
 		key += fmt.Sprintf("|trace%d", usageTraceVersion)
+	}
+	if p.MetaOnly {
+		key += "|meta|" + p.State.Cwd + "|" + p.State.Title
 	}
 	sum := sha256.Sum256([]byte(key))
 	return hex.EncodeToString(sum[:12])

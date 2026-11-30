@@ -35,9 +35,11 @@ func init() {
 		{name: "check", args: "[N...]", summary: "re-read threads and checks from the forge and update the gate",
 			examples: []string{"wp pr check 12"}, run: cmdPRCheck},
 		prWaitCmd,
+		prRerunCmd,
 		prLogCmd,
 		prTodoCmd,
 		prCommentsCmd,
+		prCommentCmd,
 		prReplyCmd,
 		prReactCmd,
 		prResolveCmd,
@@ -61,6 +63,7 @@ func init() {
 		prReviewStatsCmd,
 		prBodiesCmd,
 		prTimelineCmd,
+		prFlowCmd,
 	}
 }
 

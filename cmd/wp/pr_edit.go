@@ -8,7 +8,7 @@ import (
 var prEditCmd = &command{
 	name: "edit", args: "[N] [--title T] [--body-file FILE] [--base BRANCH]",
 	summary: "change a pull request's title, description or base",
-	about: `Whoever may merge the pull request may edit it (an agent: its own). A
+	about: `Any editor of the pull request's project (including agents) may edit it. A
 draft keeps its "WIP: " prefix. --base moves it to merge into another
 branch, keeping its number and reviews.`,
 	examples: []string{`wp pr edit 41 --title "Fix the redirect loop"`, `wp pr edit 41 --base egre-24-gate-go`},
