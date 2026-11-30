@@ -599,12 +599,14 @@ for (const [width, scheme] of looks([
     `${tag} an upload whose placeholder was remade shows in the editor`,
   );
   await field.pressSequentially("!");
+  // The typed "!", not the one that starts the image's own markdown.
+  const typedBang = (d) => d.replace(/!\[/g, "").includes("!");
   const urd = await waitDesc(
     ur.key,
-    (d) => link("remade.png").test(d) && d.includes("!"),
+    (d) => link("remade.png").test(d) && typedBang(d),
   );
   ok(
-    link("remade.png").test(urd) && !urd.includes("Uploading"),
+    link("remade.png").test(urd) && typedBang(urd) && !urd.includes("Uploading"),
     `${tag} ...and keeps its link after the next keystroke: ${JSON.stringify(urd)}`,
   );
   await page.unrouteAll({ behavior: "ignoreErrors" });
