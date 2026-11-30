@@ -6,7 +6,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { formattedSwitch, pasteText, shape, toolbarOf, caretToStart, navigationAbort } from "./editor.mjs";
+import { formattedSwitch, pasteText, shape, toolbarOf, caretToStart, navigationAbort, comesTo } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -175,9 +175,13 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     await open("Pasted address");
     await richBox.waitFor();
     await pasteText(richBox, null, { html: "<p>at https://example.com/x now</p>" });
-    const linked = richBox.locator('a[href="https://example.com/x"]');
-    await linked.first().waitFor({ timeout: 5000 }).catch(() => {});
-    ok((await linked.count()) === 1, `${tag} a pasted bare address becomes a link`);
+    ok(
+      await comesTo(richBox, ([el]) => {
+        const a = el.querySelectorAll('a[href="https://example.com/x"]');
+        return a.length === 1 && a[0].textContent === "https://example.com/x" && el.textContent.includes("now");
+      }),
+      `${tag} a pasted bare address becomes a link: ${await shape(richBox)}`,
+    );
     await settleClose();
   }
   {

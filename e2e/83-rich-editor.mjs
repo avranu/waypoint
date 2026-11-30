@@ -6,7 +6,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { formattedSwitch, toolbarOf, navigationAbort, pasteText } from "./editor.mjs";
+import { formattedSwitch, toolbarOf, navigationAbort, pasteText, comesTo, shape } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -295,9 +295,8 @@ for (const [width, scheme] of looks([
   await field.press("Control+Home");
   const bb = await richBox.boundingBox();
   await richBox.click({ position: { x: bb.width - 12, y: 14 } });
-  await menu.waitFor({ timeout: 3000 }).catch(() => {});
   ok(
-    await menu.isVisible(),
+    await menu.waitFor({ timeout: 3000 }).then(() => true, () => false),
     `${tag} clicking the caret into @rob reopens the menu`,
   );
   await field.press("Escape");
@@ -595,17 +594,22 @@ for (const [width, scheme] of looks([
   await openRich(prose.key, "x");
   await field.press("Control+a");
   await pasteText(richBox, "x**2 + y**2");
+  // The pasted text shows as typed (bold would show "x2 + y2"), and no bold.
   ok(
-    (await richBox.locator("strong").count()) === 0,
-    `${tag} exponents in pasted prose are not read as bold`,
+    await comesTo(richBox, ([el]) => el.textContent.includes("x**2 + y**2") && !el.querySelector("strong")),
+    `${tag} exponents in pasted prose are not read as bold: ${await shape(richBox)}`,
   );
   await field.press("Control+a");
   await pasteText(richBox, "1. see label", {
     html: '<p>1. see <a href="https://example.com/">label</a></p>',
   });
-  const kept = richBox.locator('a[href="https://example.com/"]');
-  await kept.first().waitFor({ timeout: 5000 }).catch(() => {});
-  ok((await kept.count()) === 1, `${tag} pasted HTML keeps its link when its text looks like markdown`);
+  ok(
+    await comesTo(richBox, ([el]) => {
+      const a = el.querySelectorAll('a[href="https://example.com/"]');
+      return a.length === 1 && a[0].textContent === "label" && el.textContent.includes("see label");
+    }),
+    `${tag} pasted HTML keeps its link when its text looks like markdown: ${await shape(richBox)}`,
+  );
   await settleClose();
 
   if (routedUploads) {

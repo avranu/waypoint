@@ -115,6 +115,23 @@ export async function pasteText(box, text, { html, literal } = {}) {
   );
 }
 
+/**
+ * Whether `pred([el, arg])` comes to hold for the box's element within
+ * `timeout` ms, polled in the page. The wait is the check: a paste or upload
+ * still being read in is waited for, one that never lands is false, and
+ * nothing is swallowed and then read again.
+ */
+export async function comesTo(box, pred, arg = null, timeout = 5000) {
+  const el = await box.first().elementHandle();
+  return box
+    .page()
+    .waitForFunction(pred, [el, arg], { timeout })
+    .then(
+      () => true,
+      () => false,
+    );
+}
+
 /** The "Edit formatted" button under one markdown textarea that stands in for the editor. */
 export function formattedSwitch(textarea) {
   return textarea
