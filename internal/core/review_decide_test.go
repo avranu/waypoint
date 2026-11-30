@@ -175,6 +175,9 @@ func TestDecideRoundCells(t *testing.T) {
 		{"superseded, still within the wait: waits", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: time.Minute}, doWait},
 		{"superseded and the wait is over: shipped, not a wait with no time left", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doShipCarried},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
+		{"CLI-polled review undelivered within grace window: waits", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", AuditID: 42, Undecided: 3, SinceQueued: 5 * time.Minute}, doWait},
+		{"CLI-polled review undelivered past grace window: releases", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", AuditID: 42, Undecided: 3, SinceQueued: cliReviewUndeliveredWait}, doRelease},
+		{"CLI-polled check disagreed undelivered past grace window: releases", roundIn{State: RoundRunning, Check: checkDisagreed, CheckMarks: 2, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: cliReviewUndeliveredWait}, doRelease},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {

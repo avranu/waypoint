@@ -637,6 +637,9 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 		if n, _ := res.RowsAffected(); n > 0 {
 			s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 		}
+		if _, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", r.id)); cerr != nil {
+			s.log.WarnContext(ctx, "cancel queued review message of reviewed round", "round", r.id, "err", cerr)
+		}
 		return s.endShippedStep(ctx, t, r.id)
 	})
 }

@@ -290,6 +290,11 @@ func (s *Service) setRound(ctx context.Context, t *tx, id int64, from []string, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return false, nil
 	}
+	if state != RoundPending && state != RoundRunning {
+		if _, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", id)); cerr != nil {
+			s.log.WarnContext(ctx, "cancel queued review message of ended round", "round", id, "state", state, "err", cerr)
+		}
+	}
 	var issue int64
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, id).Scan(&issue); err == nil {
 		s.emitWorkLog(ctx, t, issue, id, state)

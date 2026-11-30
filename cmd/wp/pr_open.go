@@ -330,6 +330,11 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		if err := c.emit(withTested(raw, o.tested), func() string { return o.heldText() + o.tested.text() }); err != nil {
 			return false, err
 		}
+		if *so.noWait && !factAsks(o.HeldNeedsAgent) && !c.asJSON {
+			if h := c.cliPolledHarness(); h != "" {
+				c.println(fmt.Sprintf("Warning: --no-wait skips waiting for pre-PR review findings in %s sessions (which don't receive tmux prompts). Run `wp ship` without --no-wait to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after 15 minutes with findings carried to its review gate.", h))
+			}
+		}
 		if len(f.also) > 0 && !c.asJSON {
 			c.println("Waypoint links " + strings.Join(f.also, ", ") + " to the pull request when it opens, and moves them In Review; if one isn't linked after, run wp link KEY URL.")
 		}

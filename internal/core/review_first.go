@@ -567,6 +567,12 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	}
+	if cliPolledSession(g.x) {
+		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do. Run `wp ship` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after %d minutes with findings carried to its review gate.", head, g.key, int(cliReviewUndeliveredWait.Minutes()))
+		if existing {
+			wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends. Run `wp ship` (without --no-wait) to receive findings here.", head, g.key)
+		}
+	}
 	var assessed *triageRow
 	bp.facts = in.facts
 	waitHeld := func() string { bp.facts.idleHeld(); return wait }

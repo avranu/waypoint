@@ -92,6 +92,14 @@ type roundIn struct {
 	// Ages: since the round started, and since the thing it waits on last changed
 	// (the check settled, the round ended, the audit ended).
 	SinceStart, SinceChange time.Duration
+	// CLIUndelivered: a non-Claude CLI session has queued review:<round> or
+	// check:<audit> findings in session_messages that haven't been picked up yet
+	// and no AwaitShipNews wait is currently polling for them (WP-2094).
+	// SinceQueued is how long the message has waited undelivered; CLI is the
+	// harness name ("antigravity", "codex", etc.).
+	CLIUndelivered bool
+	SinceQueued    time.Duration
+	CLI            string
 }
 
 // outcome kinds.
@@ -238,6 +246,12 @@ func endOf(in roundIn) (roundOut, bool) {
 // stops waiting on it.
 const readWait = heldScreenWait
 
+// cliReviewUndeliveredWait is how long a queued review:<round> or check:<audit>
+// message for a non-Claude CLI session (cliPolledSession) waits undelivered with
+// no active AwaitShipNews poller before Waypoint fails over and opens the pull
+// request unarmed with findings carried to its review gate (WP-2094).
+const cliReviewUndeliveredWait = 15 * time.Minute
+
 // decideRound is the one decision of whether a round's pull request opens,
 // and the one reader of a round's review (roundInOf). It never returns
 // doNothing for an open run whose pull request isn't open, and no wait or tell
@@ -307,6 +321,14 @@ func decideRound(in roundIn) roundOut {
 		}
 		return roundOut{Do: doWait, For: "the check of the marks", Until: left(checkPatience+heldScreenWait, in.SinceChange)}
 	case checkDisagreed:
+		if in.CLIUndelivered {
+			if in.SinceQueued >= cliReviewUndeliveredWait {
+				return roundOut{Do: doRelease, Why: fmt.Sprintf("the check of its marks disagreed with %s, and the %s session didn't pick it up within %d minutes", plural1(in.CheckMarks, "mark"), cmp(in.CLI, "CLI"), int(cliReviewUndeliveredWait.Minutes()))}
+			}
+			if in.Session && in.SinceChange < heldScreenWait {
+				return roundOut{Do: doTell, For: "the CLI session to pick up the marks the check disagrees with", Until: min(left(cliReviewUndeliveredWait, in.SinceQueued), left(heldScreenWait, in.SinceChange))}
+			}
+		}
 		if in.Session && in.SinceChange < heldScreenWait {
 			return roundOut{Do: doTell, For: "the session to decide the marks the check disagrees with", Until: left(heldScreenWait, in.SinceChange)}
 		}
@@ -322,6 +344,20 @@ func decideRound(in roundIn) roundOut {
 		}
 		if in.Check == checkDidnt {
 			return roundOut{Do: doShipCarried, Why: "the check of its marks didn't run"}
+		}
+		if in.CLIUndelivered {
+			if in.SinceQueued >= cliReviewUndeliveredWait {
+				why := fmt.Sprintf("the %s session didn't pick up the adversarial review findings within %d minutes", cmp(in.CLI, "CLI"), int(cliReviewUndeliveredWait.Minutes()))
+				if in.AuditID != 0 {
+					why = fmt.Sprintf("%s%d, %s), but the %s session didn't pick up its findings within %d minutes",
+						heldReviewEnded, in.AuditID, plural1(in.Undecided, "finding"), cmp(in.CLI, "CLI"), int(cliReviewUndeliveredWait.Minutes()))
+				}
+				return roundOut{Do: doRelease, Why: why}
+			}
+			if in.SinceStart >= reviewRunMax+autopilotNothingRetry {
+				return roundOut{Do: doRelease, Why: "no report came back"}
+			}
+			return roundOut{Do: doWait, For: "the CLI session to pick up the review findings", Until: min(left(cliReviewUndeliveredWait, in.SinceQueued), left(reviewRunMax+autopilotNothingRetry, in.SinceStart))}
 		}
 		if in.SinceStart >= reviewRunMax+autopilotNothingRetry {
 			return roundOut{Do: doRelease, Why: "no report came back"}
@@ -435,9 +471,10 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 			return in, err
 		}
 	}
+	var sessionCLI string
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
 		var live bool
-		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live) == nil {
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, coalesce(cli, '') FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live, &sessionCLI) == nil {
 			in.Session, in.SessionEnded = live, !live
 		}
 	}
@@ -485,14 +522,38 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	case !errors.Is(err, sql.ErrNoRows):
 		return in, err
 	}
+	checkCLI := sessionCLI
 	if cid != 0 && checkSession == 0 {
 		in.Session = false
+		checkCLI = ""
 	} else if cid != 0 && checkSession != r.sessionID.Int64 {
 		var live bool
-		in.Session = s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live) == nil && live
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, coalesce(cli, '') FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live, &checkCLI) == nil {
+			in.Session = live
+		} else {
+			in.Session = false
+			checkCLI = ""
+		}
 	}
 	if err := s.reviewFacts(ctx, id, &in); err != nil {
 		return in, err
+	}
+	if in.Check == checkDisagreed && cid != 0 && checkSession != 0 && checkCLI != "" && checkCLI != "claude" {
+		var queuedAt int64
+		if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM session_messages WHERE session_id = ? AND step_key LIKE ? AND state = 'queued' ORDER BY id DESC LIMIT 1`,
+			checkSession, fmt.Sprintf("check:%d:%%", cid)).Scan(&queuedAt) == nil && !s.shipWaits.held(checkSession, r.issueID, s.now()) {
+			in.CLIUndelivered = true
+			in.SinceQueued = time.Duration(max(now-queuedAt, 0)) * time.Millisecond
+			in.CLI = checkCLI
+		}
+	} else if r.state == RoundRunning && in.Check == checkAbsent && r.sessionID.Valid && r.sessionID.Int64 != 0 && sessionCLI != "" && sessionCLI != "claude" && in.Decided == 0 {
+		var queuedAt int64
+		if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued' LIMIT 1`,
+			r.sessionID.Int64, fmt.Sprintf("review:%d", r.id)).Scan(&queuedAt) == nil && !s.shipWaits.held(r.sessionID.Int64, r.issueID, s.now()) {
+			in.CLIUndelivered = true
+			in.SinceQueued = time.Duration(max(now-queuedAt, 0)) * time.Millisecond
+			in.CLI = sessionCLI
+		}
 	}
 	return in, nil
 }
@@ -793,8 +854,8 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		if err == nil && r != nil && r.state == RoundRunning {
 			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key LIKE 'check:%' AND session_id = ?`, r.sessionID.Int64); cerr != nil {
-				s.log.WarnContext(ctx, "drop the check news of a released round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`, fmt.Sprintf("review:%d", id), r.sessionID.Int64); cerr != nil {
+				s.log.WarnContext(ctx, "drop the queued news of a released round", "round", id, "session", r.sessionID.Int64, "err", cerr)
 			}
 		}
 	}

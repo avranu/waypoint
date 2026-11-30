@@ -257,10 +257,14 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			s.log.InfoContext(ctx, "session message not posted", "session", sessionID, "queued", n, "why", why)
 		}
 	}
-	var cli, machine, state, agent string
+	var cli, harness, machine, state, agent string
 	var user int64
 	var stopped sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, machine, state, user_id, agent, stopped_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &machine, &state, &user, &agent, &stopped); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, coalesce(cli, ''), machine, state, user_id, agent, stopped_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &harness, &machine, &state, &user, &agent, &stopped); err != nil {
+		return
+	}
+	if harness != "" && harness != "claude" {
+		skip("non-Claude CLI sessions don't take socket messages")
 		return
 	}
 	if waiting && state == SessionWorking && stopped.Valid {

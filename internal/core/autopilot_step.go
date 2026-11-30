@@ -1645,19 +1645,31 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			s.unwarmReview(ctx, x.ID)
 		case review.state == RoundRunning:
 			if cliPolled {
-				// Non-Claude CLI sessions never send a Stop hook and keep working
+				// Non-Claude CLI sessions may not send a Stop hook and keep working
 				// while addressing findings delivered via AwaitShipNews. Evaluate
-				// decideRound without Idle=true so the round stays Running until
-				// the agent re-ships, the session ends, or reviewRunMax elapses.
+				// decideRound without Idle=true so the round stays Running while
+				// waiting on the agent or a marks check, and advances to shipOwed
+				// once the session ends, the undelivered grace window or
+				// reviewRunMax elapses, or the check settles (WP-2094).
 				in, err := s.roundInOf(ctx, review.id)
 				if err != nil {
 					return err
 				}
 				out := decideRound(in)
-				if out.Do != doEnd {
-					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.key+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
+				switch out.Do {
+				case doWait, doTell:
+					detail := "waiting for " + x.CLI + " session to address " + review.key + "'s adversarial review findings"
+					if in.CLIUndelivered {
+						detail = "waiting for " + x.CLI + " session to pick up " + review.key + "'s adversarial review findings"
+					}
+					due := now + reviewAuditRecheck.Milliseconds()
+					if out.Until > 0 && out.Until < reviewAuditRecheck {
+						due = now + out.Until.Milliseconds()
+					}
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, detail, due)
+				case doEnd:
+					s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				}
-				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				break
 			}
 			out, err := s.decideIdle(ctx, review.id)

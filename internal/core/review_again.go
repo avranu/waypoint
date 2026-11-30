@@ -442,6 +442,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				return "", "", err
 			}
 			s.recordShipHold(ctx, actor, g.issueID, audit, round, holdRound, len(todo))
+			// Handing findings back directly on wp ship delivers any queued
+			// CLI review:<round> message so undelivered failover does not fire
+			// while the session is actively working on them (WP-2094).
+			s.writeLogged(ctx, "mark queued review message delivered by ship hold", `UPDATE session_messages SET state = 'delivered', via = 'ship', delivered_at = ?, batch_until = NULL WHERE session_id = ? AND step_key = ? AND state = 'queued'`, s.nowMS(), g.x.ID, fmt.Sprintf("review:%d", round))
 			return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
 				g.key, audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
 		}
