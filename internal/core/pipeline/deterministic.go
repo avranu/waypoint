@@ -37,6 +37,7 @@ type DeterministicInput struct {
 	Diff           string
 	Numstat        string
 	Paths          []string
+	Domains        []string // pre-computed diff-content domains when Diff is unavailable (e.g. held PR open)
 	Clipped        bool
 	HasLinkedIssue bool
 	IssueKey       string
@@ -78,8 +79,9 @@ type DeterministicReport struct {
 // --- Secret Scanner (unbounded, zero test/doc exemptions, redacted output) ---
 
 type secretPattern struct {
-	name string
-	re   *lazyre.Regexp
+	name        string
+	mustContain string
+	re          *lazyre.Regexp
 }
 
 var secretPatterns = []secretPattern{
@@ -94,7 +96,7 @@ var secretPatterns = []secretPattern{
 	{name: "openai_key", re: lazyre.New(`\bsk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{48,}\b`)},
 	{name: "google_api_key", re: lazyre.New(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{name: "slack_token", re: lazyre.New(`\bxox[baprs]-[0-9A-Za-z-]{16,}\b`)},
-	{name: "slack_webhook", re: lazyre.New(`https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`)},
+	{name: "slack_webhook", mustContain: "https://hooks.slack.com/services/", re: lazyre.New(`services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`)},
 	{name: "stripe_live_key", re: lazyre.New(`\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b`)},
 	{name: "sendgrid_key", re: lazyre.New(`\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)},
 	{name: "twilio_key", re: lazyre.New(`\bSK[0-9a-f]{32}\b`)},
@@ -219,10 +221,10 @@ func looksLikePlaceholder(s string) bool {
 
 func redactMatch(s string) string {
 	s = strings.TrimSpace(s)
-	if len(s) <= 8 {
+	if len(s) <= 16 {
 		return "[REDACTED]"
 	}
-	return s[:4] + "…" + s[len(s)-2:]
+	return s[:3] + "…" + s[len(s)-2:]
 }
 
 // addedDiffLine is one added line in a unified diff with its file path and new-file line number.
@@ -341,6 +343,9 @@ func ScanSecrets(diff string) []DeterministicFinding {
 				continue
 			}
 			for _, sp := range secretPatterns {
+				if sp.mustContain != "" && !strings.Contains(al.text, sp.mustContain) {
+					continue
+				}
 				if (sp.name == "aws_secret_key_unquoted" || sp.name == "generic_secret_unquoted") && !isCfg {
 					continue
 				}
@@ -546,6 +551,22 @@ func EvalDeterministic(cfg Config, in DeterministicInput) DeterministicReport {
 		uiGlobs = dc.UIGlobs
 	}
 	prof := ClassifyDiff(in.Paths, in.Diff, in.Numstat, uiGlobs)
+	if len(in.Domains) > 0 {
+		have := make(map[string]bool, len(prof.Domains)+len(in.Domains))
+		for _, d := range prof.Domains {
+			have[d] = true
+		}
+		for _, d := range in.Domains {
+			have[d] = true
+		}
+		merged := make([]string, 0, len(have))
+		for _, d := range AllDomains {
+			if have[d] {
+				merged = append(merged, d)
+			}
+		}
+		prof.Domains = merged
+	}
 	rep := DeterministicReport{Profile: prof}
 
 	modeOf := func(id, def string) string {

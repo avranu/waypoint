@@ -330,7 +330,9 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		c := checks[i]
 		start := time.Now()
 		model := e.h.Model
-		if m := strings.TrimSpace(c.Model); m != "" && !strings.HasPrefix(m, "-") {
+		// Another model needs execModel; without it the default runs, and the
+		// run record must name the model that ran (2382.38).
+		if m := strings.TrimSpace(c.Model); m != "" && !strings.HasPrefix(m, "-") && e.execModel != nil {
 			model = m
 		}
 		var out json.RawMessage

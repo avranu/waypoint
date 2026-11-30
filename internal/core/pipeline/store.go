@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -695,7 +696,7 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 				Severity: "medium",
 				Kind:     "low_precision",
 				Target:   c.CheckName,
-				Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, cmpStr(c.Model, "default"), c.SettledPrecision*100, c.Fixed, settled),
+				Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, cmp.Or(c.Model, "default"), c.SettledPrecision*100, c.Fixed, settled),
 			})
 		}
 	}
@@ -715,11 +716,4 @@ func nullInt64Ptr(p *int64) any {
 		return nil
 	}
 	return *p
-}
-
-func cmpStr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }

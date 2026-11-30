@@ -493,4 +493,55 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 			t.Fatalf("pre-work agent-uploaded bug image must NOT satisfy ui_screenshots; results=%+v", rep.Results)
 		}
 	})
+
+	t.Run("c8011/c8012/c8013 & CodeQL: deleted code file not tests_only, preserved domains, short password redaction, slack webhook", func(t *testing.T) {
+		delCodeDiff := strings.Join([]string{
+			"diff --git a/internal/core/deleted_prod.go b/internal/core/deleted_prod.go",
+			"deleted file mode 100644",
+			"--- a/internal/core/deleted_prod.go",
+			"+++ /dev/null",
+			"@@ -1,2 +0,0 @@",
+			"-package core",
+			"-func Gone() {}",
+			"diff --git a/internal/core/deleted_prod_test.go b/internal/core/deleted_prod_test.go",
+			"--- a/internal/core/deleted_prod_test.go",
+			"+++ b/internal/core/deleted_prod_test.go",
+			"@@ -1,1 +1,2 @@",
+			" package core",
+			"+// updated test",
+		}, "\n") + "\n"
+		prof := ClassifyDiff(nil, delCodeDiff, "0\t2\tinternal/core/deleted_prod.go\n1\t0\tinternal/core/deleted_prod_test.go\n", nil)
+		if prof.DiffType == DiffTestsOnly {
+			t.Fatalf("deleting production code alongside a test edit must NOT classify as tests_only, got %q", prof.DiffType)
+		}
+
+		// c8012: stored domains are preserved when Diff is absent.
+		repDom := EvalDeterministic(SystemDefaults(), DeterministicInput{
+			Paths:   []string{"internal/core/service.go"},
+			Domains: []string{DomainConcurrency, DomainDataPersistence},
+		})
+		if !repDom.Profile.HasDomain(DomainConcurrency) || !repDom.Profile.HasDomain(DomainDataPersistence) {
+			t.Fatalf("EvalDeterministic dropped input Domains: got %v", repDom.Profile.Domains)
+		}
+
+		// c8013 + CodeQL slack_webhook: short password fully redacted; slack webhook detected without unanchored host regex.
+		secDiff := strings.Join([]string{
+			"diff --git a/config.env b/config.env",
+			"--- a/config.env",
+			"+++ b/config.env",
+			"@@ -0,0 +1,2 @@",
+			"+DB_URL=postgres://admin:myPass1234@prod-db.internal:5432/app",
+			"+SLACK_HOOK=https://hooks.slack.com/services/T12345678/B12345678/abcdefghijklmnopqrstuvwx",
+		}, "\n") + "\n"
+		sf := ScanSecrets(secDiff)
+		if len(sf) != 2 {
+			t.Fatalf("got %d secret findings, want 2 (db_url_credentials + slack_webhook): %+v", len(sf), sf)
+		}
+		if strings.Contains(sf[0].Message, "myPa") || !strings.Contains(sf[0].Message, "[REDACTED]") {
+			t.Fatalf("short DB password must be fully [REDACTED], got %q", sf[0].Message)
+		}
+		if sf[1].Rule != "slack_webhook" {
+			t.Fatalf("expected slack_webhook finding, got %+v", sf[1])
+		}
+	})
 }

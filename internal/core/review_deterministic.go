@@ -100,8 +100,9 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 	// back to the branch's latest stored review_triage paths (never crossing
 	// branches) so UI/coverage/test checks still evaluate accurately.
 	if change == nil && issueID > 0 && strings.TrimSpace(branch) != "" {
-		if paths, _ := s.latestBranchDiffMetadata(ctx, issueID, repo, branch); len(paths) > 0 {
+		if paths, domains := s.latestBranchDiffMetadata(ctx, issueID, repo, branch); len(paths) > 0 || len(domains) > 0 {
 			detIn.Paths = paths
+			detIn.Domains = domains
 		}
 	}
 

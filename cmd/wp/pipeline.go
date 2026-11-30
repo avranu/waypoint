@@ -3,8 +3,10 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
@@ -94,6 +96,16 @@ func (c *cli) emitIndentedJSON(v any) error {
 	return enc.Encode(v)
 }
 
+// pipelinePath is the API path of a project's pipeline, at repository
+// scope when repo is set.
+func pipelinePath(proj, repo string) string {
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if repo != "" {
+		path += "?repo=" + url.QueryEscape(repo)
+	}
+	return path
+}
+
 func cmdPipelineDefaults(c *cli, args []string) error {
 	fs := c.flags()
 	expanded := fs.String("expanded", "", "set the account-wide expanded checks opt-in to `BOOL` (true or false)")
@@ -147,10 +159,7 @@ func cmdPipelineShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -212,10 +221,7 @@ func cmdPipelineExport(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -239,7 +245,10 @@ type pipelineScope struct {
 // Unknown JSON keys are rejected so typos never silently wipe an existing override.
 // For show output it also returns the scope the file names, which the caller
 // must match against the import target (checkImportScope); the other two
-// shapes name no scope and return nil.
+// shapes name no scope and return nil. Show output also records the version
+// of the override it read, which is returned as the expected version so the
+// import fails instead of overwriting an override saved since (c7982), as
+// the wrapper's expected_version does; a bare sparse override names neither.
 func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOverride, *int, *pipelineScope, error) {
 	strictUnmarshal := func(b []byte, dst any) error {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -281,12 +290,12 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 			if from.Repo == "" {
 				return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import project-scope `wp pipeline show` output into a repository override; export the repository scope or pass a sparse override file")
 			}
-			return res.RepoOverride, nil, from, nil
+			return res.RepoOverride, &res.Version, from, nil
 		}
 		if from.Repo != "" {
 			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import repository-scope `wp pipeline show --repo %s` output into project scope; pass --repo or export project scope", res.Repo)
 		}
-		return res.ProjectOverride, nil, from, nil
+		return res.ProjectOverride, &res.Version, from, nil
 	}
 	// Case 3: direct sparse PipelineConfigOverride
 	var ov core.PipelineConfigOverride
@@ -347,10 +356,7 @@ func cmdPipelineImport(c *cli, args []string) error {
 		v := *version
 		in.ExpectedVersion = &v
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	if from != nil {
 		var target core.ResolvedPipeline
 		if err := c.do("GET", path, nil, &target); err != nil {
@@ -362,6 +368,10 @@ func cmdPipelineImport(c *cli, args []string) error {
 	}
 	var res core.ResolvedPipeline
 	if err := c.do("PUT", path, in, &res); err != nil {
+		var ae *apiError
+		if from != nil && *version < 0 && errors.As(err, &ae) && ae.status == http.StatusConflict {
+			return fmt.Errorf("%w: the override changed after this `wp pipeline show --json` output was taken: show it again, or pass --version N to overwrite version N", err)
+		}
 		return err
 	}
 	if c.asJSON {
@@ -383,10 +393,7 @@ func cmdPipelineReset(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("DELETE", path, nil, &res); err != nil {
 		return err

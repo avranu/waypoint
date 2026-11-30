@@ -342,6 +342,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			return nil
 		}
 	}
+	// refund gives back the budget a step took when it ends before it runs
+	// (c7983): the budget counts actions run, and parallel branches share it.
+	refund := func() {}
 	if fresh && !x.dry {
 		if x.budget != nil {
 			cost := max(1, len(st.Titles))
@@ -354,6 +357,11 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			if !ok {
 				return budgetError{}
 			}
+			refund = func() {
+				automationBudgetMu.Lock()
+				*x.budget += cost
+				automationBudgetMu.Unlock()
+			}
 		}
 	}
 	if fresh && !x.dry && def.Long {
@@ -361,10 +369,12 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		n, lerr := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour))
 		if lerr != nil {
 			longStepLimitMu.Unlock()
+			refund()
 			return fail(lerr)
 		}
 		if n >= longStepsPerHour {
 			longStepLimitMu.Unlock()
+			refund()
 			return fail(fmt.Errorf("limit reached: at most %d long steps an hour in a project", longStepsPerHour))
 		}
 		now := x.s.now().UTC()
