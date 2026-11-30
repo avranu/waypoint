@@ -15,6 +15,8 @@ func TestCommandHeads(t *testing.T) {
 		{"cd /tmp && git status | head -5", []string{"cd", "git status", "head"}},
 		{"FOO=1 BAR='a b' go test ./... -run X", []string{"go test"}},
 		{"sudo -u root systemctl restart nginx", []string{"systemctl restart"}},
+		{"chrt -f 10 make test", []string{"make test"}},
+		{"chrt -d -T 1000 -P 2000 0 go build ./...", []string{"go build"}},
 		{"time nohup make check > out.log 2>&1 &", []string{"make check"}},
 		{"git -C /repo log --oneline", []string{"git log"}},
 		{"kubectl -n prod get pods -o wide", []string{"kubectl get"}},
