@@ -628,11 +628,11 @@ func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, item
 		if it.msg != "" {
 			already := false
 			if isFixReplyMsg(it.msg) {
-				// Avoid duplicate replies for the same fix (or "Fixed and checked"),
-				// while still allowing a fresh "Fixed in <new-sha>" if a finding
-				// regressed and was fixed again, or distinct closing notes (WP-2090).
+				// Avoid duplicate replies for the same fix, while still allowing
+				// a fresh "Fixed in <new-sha>" if a finding regressed and was fixed
+				// again, or distinct closing notes (WP-2090).
 				already = threadHasWaypointReplyMatching(th, func(body string) bool {
-					return strings.Contains(body, it.msg) || strings.Contains(body, "Fixed and checked")
+					return strings.Contains(body, it.msg)
 				})
 				if !already && !found {
 					var n int

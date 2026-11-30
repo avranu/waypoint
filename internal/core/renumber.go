@@ -634,9 +634,10 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 			}
 			rows.Close()
 			for _, it := range copied {
-				useHash := cmp(retroHash, it.hash)
+				// Use retroHash directly (empty if the renumbered diff could not be
+				// read) so we never store the stale pre-renumber diff_hash.
 				if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
-					VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, useHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
+					VALUES (?,?,?,?,?,?,?,1,?,?)`, pr.ID, it.aid, sha, retroHash, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
 					return err
 				}
 			}
