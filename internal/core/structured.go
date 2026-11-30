@@ -296,9 +296,23 @@ func SanitizeBlindStage(r StructuredStageRun) StructuredStageRun {
 	return r
 }
 
+// SanitizeBlindStep strips review-configuration metadata from a blind WorkflowStep
+// before returning it to an agent caller (2507.10).
+func SanitizeBlindStep(st WorkflowStep) WorkflowStep {
+	if !st.Blind {
+		return st
+	}
+	st.ReviewEnabled = false
+	st.FirstReviewModel = ""
+	st.FollowupReviewModel = ""
+	st.MaxReviewRounds = 0
+	return st
+}
+
 // StartStructuredWorkflow initializes a blind structured multi-stage workflow
 // on an issue if none is currently active. Enforces project scoping (C3),
-// concurrent-start uniqueness (H8), and refuses all-disabled stages (H8).
+// concurrent-start uniqueness (H8), failed-batch human gating (2507.6),
+// and refuses all-disabled stages (H8).
 func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, projectKey, issueKey, repo, branch, worktree string) ([]StructuredStageRun, error) {
 	p, iss, err := s.resolveProjectIssue(ctx, actor, projectKey, issueKey, PermIssuesEdit, RoleEditor, true, true)
 	if err != nil {
@@ -309,6 +323,25 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 	} else if active != nil {
 		return s.stages.ListStages(ctx, iss.ID)
 	}
+	// If the latest structured batch has a failed stage, only a direct human
+	// may restart the workflow so an agent cannot self-reset round counters (2507.6).
+	if prevRuns, err := s.stages.ListStages(ctx, iss.ID); err == nil && len(prevRuns) > 0 {
+		hasFailed := false
+		for _, r := range prevRuns {
+			if r.State == stages.StateFailed {
+				hasFailed = true
+				break
+			}
+		}
+		if hasFailed {
+			if err := actor.RequirePersonDirect("restarting a structured workflow after a failed stage"); err != nil {
+				return nil, err
+			}
+			if _, _, err := s.stages.AbortStages(ctx, actor, p.ID, iss.ID, "restarted by person after failed stage"); err != nil {
+				return nil, err
+			}
+		}
+	}
 
 	if r := stages.NormalizeRepo(repo); r != "" {
 		if !s.repoAttachedToProject(ctx, p.ID, r) {
@@ -316,6 +349,12 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 		}
 	}
 	normRepo := s.resolveIssueRepo(ctx, p.ID, iss.ID, repo)
+	// Never lock a default branch (main/master/trunk) at workflow start so a later
+	// diff-based stage can bind its feature branch cleanly (2507.1).
+	initBranch := strings.TrimSpace(branch)
+	if isDefaultBranchName(initBranch) {
+		initBranch = ""
+	}
 	resolved, err := s.stages.ResolveConfig(ctx, p.ID, normRepo)
 	if err != nil {
 		return nil, err
@@ -346,7 +385,7 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 		v := actor.Session
 		sid = &v
 	}
-	runs, _, err := s.stages.InitStages(ctx, actor, p.ID, iss.ID, &decID, normRepo, specs, branch, worktree, sid, startIdx)
+	runs, _, err := s.stages.InitStages(ctx, actor, p.ID, iss.ID, &decID, normRepo, specs, initBranch, worktree, sid, startIdx)
 	return runs, err
 }
 
@@ -393,11 +432,20 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	} else if cur.Repo == "" {
 		cur.Repo = s.resolveIssueRepo(ctx, p.ID, iss.ID, "")
 	}
+	// Lock branch ONLY once a non-default feature branch is bound on a diff-based
+	// stage; planning on `main` or creating a feature branch for TDD must never
+	// trap later diff stages (2465.13, 2507.1).
 	if br := strings.TrimSpace(in.Branch); br != "" {
-		if cur.Branch != "" && cur.Branch != br {
-			return nil, kernel.Invalid("stage branch is locked to %q; cannot switch to %q", cur.Branch, br)
+		if cur.NonDiffReview {
+			if !isDefaultBranchName(br) && cur.Branch == "" {
+				cur.Branch = br
+			}
+		} else {
+			if cur.Branch != "" && !isDefaultBranchName(cur.Branch) && cur.Branch != br {
+				return nil, kernel.Invalid("stage branch is locked to %q; cannot switch to %q", cur.Branch, br)
+			}
+			cur.Branch = br
 		}
-		cur.Branch = br
 	}
 	if strings.TrimSpace(in.Worktree) != "" {
 		cur.Worktree = strings.TrimSpace(in.Worktree)
@@ -475,6 +523,20 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 		if !cur.NonDiffReview && isDefaultBranchName(cur.Branch) {
 			return nil, kernel.Invalid("stage %q requires commits pushed to a feature branch (got %q)", cur.StageName, cur.Branch)
 		}
+		// Non-diff plan stages MUST resolve concrete plan text (via --plan, --artifact,
+		// or a linked plan page on the issue) so plan review never passes on empty air (2507.2).
+		planBody := strings.TrimSpace(in.PlanText)
+		if cur.NonDiffReview {
+			if planBody == "" && cur.ArtifactRef != "" {
+				planBody = s.loadStagePlanArtifact(ctx, actor, p.Key, cur.ArtifactRef)
+			}
+			if planBody == "" {
+				planBody = s.loadLinkedIssuePlan(ctx, actor, iss.ID)
+			}
+			if planBody == "" {
+				return nil, kernel.Invalid("stage %q requires plan text for verification: pass --plan FILE, pass --artifact PAGE_KEY, or link a plan page to %s", cur.StageName, iss.Key)
+			}
+		}
 		if cur.ReviewRound >= maxRounds {
 			reason := fmt.Sprintf("stage %q exceeded max review rounds (%d/%d) without passing", cur.StageName, cur.ReviewRound, maxRounds)
 			if _, err := s.stages.FailStage(ctx, actor, cur, reason, 0, 0, origState); err != nil {
@@ -484,7 +546,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 			return &StageFinishResult{Stage: &cur, Message: reason}, nil
 		}
 		nextRound := cur.ReviewRound + 1
-		audit, reviewerLabel, err := s.launchStageReviewAudit(ctx, actor, p, iss, &cur, nextRound, in.PlanText, authorSummary, in.RedTestsOK)
+		audit, reviewerLabel, err := s.launchStageReviewAudit(ctx, actor, p, iss, &cur, nextRound, planBody, authorSummary, in.RedTestsOK)
 		if err != nil {
 			return nil, fmt.Errorf("launch adversarial review for stage %q: %w", cur.StageName, err)
 		}
@@ -783,6 +845,13 @@ func (s *Service) applyStageReviewResult(ctx context.Context, actor *Actor, p *P
 			cur.State = stages.StateFailed
 			cur.FinishedAt = &now
 			cur.LastSummary = reason
+			// Wake the stalled authoring session and notify the issue reporter so
+			// failed stages never stall silently (2507.4).
+			failMsg := fmt.Sprintf("%s Stop working on %s and wait for a person to review or abort (`wp stage abort %s`).", reason, iss.Key, iss.Key)
+			s.deliverStageMessage(ctx, iss, cur, failMsg, fmt.Sprintf("stage:%d:failed", cur.ID))
+			if iss.Reporter.ID > 0 {
+				s.notifyURL(ctx, iss.Reporter.ID, nil, NotifyAutopilot, fmt.Sprintf("Structured stage failed on %s", iss.Key), reason, "/issue/"+iss.Key)
+			}
 			return &StageFinishResult{
 				Stage:   &cur,
 				Message: reason,
@@ -837,7 +906,9 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			nxt := runs[j]
 			nxt.State = stages.StateWorking
 			nxt.Repo = kernel.FirstNonEmpty(nxt.Repo, cur.Repo)
-			nxt.Branch = kernel.FirstNonEmpty(nxt.Branch, cur.Branch)
+			if !isDefaultBranchName(cur.Branch) {
+				nxt.Branch = kernel.FirstNonEmpty(nxt.Branch, cur.Branch)
+			}
 			nxt.Worktree = kernel.FirstNonEmpty(nxt.Worktree, cur.Worktree)
 			nxt.ArtifactRef = kernel.FirstNonEmpty(nxt.ArtifactRef, cur.ArtifactRef)
 			if nxt.SessionID == nil {
@@ -868,8 +939,14 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			}
 		}
 		if s.stageRequiresDifferentAgent(ctx, iss, *nextStage) {
-			// Release current claim so a different matching agent picks up the next step (2465.10).
+			// End the current agent run as done and clear the claim so agentEligible's
+			// "different" check sees the completed run and prevents self-retake (2465.10, 2507.8).
 			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				if iss.ClaimedBy != "" {
+					if err := s.endRun(ctx, t, iss.ID, iss.ClaimedBy, "done", nil); err != nil {
+						return err
+					}
+				}
 				_, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ?`, iss.ID)
 				return err
 			}); err != nil {
@@ -888,6 +965,10 @@ func (s *Service) advanceAfterStagePassed(ctx context.Context, actor *Actor, p *
 			Message:   fmt.Sprintf("Stage %q complete; advanced to %q.", cur.StageName, nextStage.StageName),
 		}, nil
 	}
+	// Last stage passed (e.g. ship disabled or final stage reviewed): wake the
+	// waiting session so it ships the completed work instead of stalling (2507.4).
+	doneMsg := fmt.Sprintf("Stage %q passed verification. All structured stages are complete — run `wp ship -m \"what you did\" --summary \"your reply\"` for %s.", cur.StageName, iss.Key)
+	s.deliverStageMessage(ctx, iss, cur, doneMsg, fmt.Sprintf("stage:%d:complete", cur.ID))
 	return &StageFinishResult{
 		Stage:   &cur,
 		Message: fmt.Sprintf("Stage %q complete; ready to ship via `wp ship`.", cur.StageName),
@@ -1012,6 +1093,23 @@ func (s *Service) loadStagePlanArtifact(ctx context.Context, actor *Actor, proje
 	return ""
 }
 
+// loadLinkedIssuePlan loads the body of a plan page linked to issueID when
+// --plan and --artifact were not explicitly passed (2507.2).
+func (s *Service) loadLinkedIssuePlan(ctx context.Context, actor *Actor, issueID int64) string {
+	refs, err := s.issuePages(ctx, actor, issueID)
+	if err != nil || len(refs) == 0 {
+		return ""
+	}
+	for _, r := range refs {
+		if strings.EqualFold(r.Category, "plan") {
+			if pg, err := s.GetPage(ctx, actor, r.ID); err == nil && pg != nil && strings.TrimSpace(pg.Body) != "" {
+				return pg.Body
+			}
+		}
+	}
+	return ""
+}
+
 func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun, round int, authorModel string) (chain []AgentModel, weakest, label string) {
 	authorIsClaude := isClaudeModel(authorModel)
 	hasGateway := false
@@ -1025,9 +1123,10 @@ func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun,
 				chain = append(chain, m)
 				label = auditModelName(m)
 				// Add competent fallbacks if the preferred Round 1 CLI isn't on a runner.
-				// Skip same-family claude/sonnet when authoring model is Claude and another
-				// independent family (cursor or gateway) is present (2465.34).
-				if m.CLI != "claude" && (!authorIsClaude || (!hasGateway && m.CLI == "")) {
+				// Skip same-family claude/sonnet when authoring model is Claude AND a
+				// gateway is configured; when no gateway exists, keep claude/sonnet as
+				// fallback so Claude-only runners are never trapped (2465.34, 2507.3).
+				if m.CLI != "claude" && (!authorIsClaude || !hasGateway) {
 					chain = append(chain, AgentModel{CLI: "claude", Model: "sonnet"})
 				}
 				if m.CLI == GatewayCLI {
@@ -1204,7 +1303,20 @@ func (s *Service) ensureTaskStrategy(ctx context.Context, actor *Actor, iss *Iss
 		return nil, 0
 	}
 	if latest, err := s.stages.LatestDecision(ctx, iss.ID); err == nil && latest != nil && latest.Outcome == "" {
-		return nil, 0
+		// If a previous one-shot attempt ended via expiry, timeout, failure, or
+		// sweep/hold release without updating structured_decisions.outcome, close
+		// it now and re-evaluate so EscalateOnPriorFailure triggers (2507.5).
+		if latest.Strategy == stages.StrategyOneshot {
+			if closedOutcome := s.staleOneshotOutcome(ctx, iss.ID, latest.DecidedAt.UnixMilli()); closedOutcome != "" {
+				if err := s.stages.RecordOutcome(ctx, SystemActor(), iss.ID, latest.ID, closedOutcome, 0, 0); err != nil {
+					s.log.WarnContext(ctx, "structured strategy: close stale oneshot decision", "issue", iss.Key, "err", err)
+				}
+			} else {
+				return nil, 0
+			}
+		} else {
+			return nil, 0
+		}
 	}
 
 	p, err := s.projectByID(ctx, s.db.R, iss.ProjectID)
@@ -1312,8 +1424,49 @@ func isDefaultBranchName(branch string) bool {
 	return b == "" || b == "main" || b == "master" || b == "trunk"
 }
 
+// staleOneshotOutcome checks whether an ended agent_run or task_release happened
+// for issueID at or after decidedAtMS, returning OutcomeFailed or OutcomeReleased
+// so an unfinished one-shot decision does not suppress re-evaluation (2507.5).
+func (s *Service) staleOneshotOutcome(ctx context.Context, issueID, decidedAtMS int64) string {
+	var runOutcome string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT outcome FROM agent_runs
+		WHERE issue_id = ? AND ended_at IS NOT NULL AND ended_at >= ?
+		ORDER BY ended_at DESC, id DESC LIMIT 1`, issueID, decidedAtMS).Scan(&runOutcome); err == nil && runOutcome != "" {
+		switch runOutcome {
+		case "expired", "timeout", "failed":
+			return stages.OutcomeFailed
+		case "released":
+			return stages.OutcomeReleased
+		}
+	}
+	var relCount int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM task_releases WHERE issue_id = ? AND released_at >= ?`, issueID, decidedAtMS).Scan(&relCount); err == nil && relCount > 0 {
+		return stages.OutcomeReleased
+	}
+	return ""
+}
+
+// stageBlocksTake reports whether an issue's latest structured workflow batch is
+// currently awaiting review or failed, so the work queue does not hand it to
+// another session and hijack its review feedback (2507.7).
+func (s *Service) stageBlocksTake(ctx context.Context, issueID int64) bool {
+	if s.stages == nil || issueID == 0 {
+		return false
+	}
+	runs, err := s.stages.ListStages(ctx, issueID)
+	if err != nil || len(runs) == 0 {
+		return false
+	}
+	for _, r := range runs {
+		if r.State == stages.StateReviewing || r.State == stages.StateFailed {
+			return true
+		}
+	}
+	return false
+}
+
 // checkStructuredShipGate blocks premature `wp ship` or `wp done` while an
-// issue is still in an earlier structured workflow stage (C5, 2465.15, 2465.28).
+// issue is still in an earlier structured workflow stage (C5, 2465.15, 2465.28, 2507.12).
 func (s *Service) checkStructuredShipGate(ctx context.Context, issueID int64, issueKey string) string {
 	if s.stages == nil || issueID == 0 {
 		return ""
@@ -1326,8 +1479,8 @@ func (s *Service) checkStructuredShipGate(ctx context.Context, issueID int64, is
 	for _, r := range runs {
 		switch r.State {
 		case stages.StateWorking, stages.StateRevising:
-			// Allow shipping when on the final stage with no remaining stage review.
-			if r.StageID == "ship" || (r.StageIndex == lastIdx && !r.ReviewEnabled) {
+			// Allow shipping only on the final stage when stage review is disabled (2507.12).
+			if (r.StageID == "ship" || r.StageIndex == lastIdx) && !r.ReviewEnabled {
 				return ""
 			}
 			if r.Blind {
@@ -1344,7 +1497,7 @@ func (s *Service) checkStructuredShipGate(ctx context.Context, issueID int64, is
 }
 
 // recordShippedOutcome marks the final stage done (if present) and records
-// OutcomeShipped on the issue's latest strategy decision (H9, 2465.28).
+// OutcomeShipped on the issue's latest strategy decision (H9, 2465.28, 2507.12).
 func (s *Service) recordShippedOutcome(ctx context.Context, issueID int64) {
 	if s.stages == nil || issueID == 0 {
 		return
@@ -1353,7 +1506,7 @@ func (s *Service) recordShippedOutcome(ctx context.Context, issueID int64) {
 	if runs, err := s.stages.ListStages(ctx, issueID); err == nil && len(runs) > 0 {
 		lastIdx := len(runs) - 1
 		for _, r := range runs {
-			if stages.IsActiveState(r.State) && (r.StageID == "ship" || (r.StageIndex == lastIdx && !r.ReviewEnabled)) {
+			if stages.IsActiveState(r.State) && (r.StageID == "ship" || r.StageIndex == lastIdx) && !r.ReviewEnabled {
 				now := s.now().UTC()
 				prevState := r.State
 				r.State = stages.StateDone

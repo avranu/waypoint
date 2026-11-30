@@ -8,6 +8,7 @@
 package stages
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"time"
@@ -416,21 +417,29 @@ func ValidateConfig(in StrategyConfig) (StrategyConfig, error) {
 func FromWorkflowSteps(steps []WorkflowStepSpec) []StageSpec {
 	out := make([]StageSpec, 0, len(steps))
 	seen := map[string]bool{}
-	for _, s := range steps {
-		id := slugStageID(s.Name)
-		if id == "" || seen[id] {
-			continue
+	for idx, s := range steps {
+		base := slugStageID(s.Name)
+		if base == "" {
+			base = fmt.Sprintf("step_%d", idx+1)
+		}
+		id := base
+		for n := 2; seen[id]; n++ {
+			id = fmt.Sprintf("%s_%d", base, n)
 		}
 		seen[id] = true
 		maxRounds := s.MaxReviewRounds
 		if s.ReviewEnabled && maxRounds <= 0 {
 			maxRounds = DefaultMaxReviewRounds
 		}
-		isPlan := id == "plan" || strings.HasPrefix(id, "plan_") || strings.HasSuffix(id, "_plan") || strings.Contains(id, "design")
-		isRedTDD := strings.Contains(id, "tdd") || strings.Contains(id, "failing_test")
+		isPlan := base == "plan" || strings.HasPrefix(base, "plan_") || strings.HasSuffix(base, "_plan") || strings.Contains(base, "design")
+		isRedTDD := strings.Contains(base, "tdd") || strings.Contains(base, "failing_test")
+		name := strings.TrimSpace(s.Name)
+		if name == "" {
+			name = id
+		}
 		out = append(out, StageSpec{
 			ID:                  id,
-			Name:                strings.TrimSpace(s.Name),
+			Name:                name,
 			Enabled:             true,
 			FreshSession:        s.FreshSession,
 			Blind:               s.Blind,

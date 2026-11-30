@@ -252,7 +252,7 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 		b.WriteString("\nAddress every item above thoroughly, verify your fixes, and re-submit when completely done.\n")
 	}
 
-	isFinalShip := stage.StageID == "ship" || (totalStages > 0 && stage.StageIndex == totalStages-1 && !stage.ReviewEnabled)
+	isFinalShip := (stage.StageID == "ship" || (totalStages > 0 && stage.StageIndex == totalStages-1)) && !stage.ReviewEnabled
 	if isFinalShip {
 		fmt.Fprintf(&b, "\nWhen completely finished and verified, run `wp ship -m \"what you did\" --summary \"your reply\"` for %s.\n", issueKey)
 	} else {

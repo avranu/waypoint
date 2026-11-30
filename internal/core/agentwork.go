@@ -372,7 +372,7 @@ func (s *Service) agentCanTake(ctx context.Context, i *Issue, id string, now int
 	if handed, err := s.handedOn(ctx, s.db.R, i); handed || err != nil {
 		return false
 	}
-	if s.fanoutOf(ctx, i.ID) != 0 || !s.agentEligible(ctx, i, id, now) {
+	if s.fanoutOf(ctx, i.ID) != 0 || s.stageBlocksTake(ctx, i.ID) || !s.agentEligible(ctx, i, id, now) {
 		return false
 	}
 	d, _ := s.safetyWait(ctx, s.db.R, i)
@@ -988,8 +988,9 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 	if evaluateStrategy {
 		if activeStage, totalStages := s.ensureTaskStrategy(ctx, actor, d.Issue, ""); activeStage != nil {
 			// Bind the claiming/resuming session to the active stage so fresh-session
-			// restarts automatically attach the new session ID (2465.3).
-			if actor != nil && actor.Session > 0 && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+			// restarts automatically attach the new session ID (2465.3), but never
+			// rebind a stage currently in reviewing state (2507.7).
+			if actor != nil && actor.Session > 0 && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
 				sid := actor.Session
 				activeStage.SessionID = &sid
 				if _, uerr := s.stages.UpdateStage(ctx, SystemActor(), *activeStage, "bind_session", activeStage.State); uerr != nil {
@@ -998,7 +999,7 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 			}
 			t.StructuredStage = activeStage
 			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, totalStages)
-			t.StructuredFinalStage = activeStage.StageID == "ship" || (totalStages > 0 && activeStage.StageIndex == totalStages-1 && !activeStage.ReviewEnabled)
+			t.StructuredFinalStage = (activeStage.StageID == "ship" || (totalStages > 0 && activeStage.StageIndex == totalStages-1)) && !activeStage.ReviewEnabled
 		}
 	} else if s.stages != nil {
 		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
@@ -1008,7 +1009,7 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 			}
 			t.StructuredStage = activeStage
 			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, len(runs))
-			t.StructuredFinalStage = activeStage.StageID == "ship" || (len(runs) > 0 && activeStage.StageIndex == len(runs)-1 && !activeStage.ReviewEnabled)
+			t.StructuredFinalStage = (activeStage.StageID == "ship" || (len(runs) > 0 && activeStage.StageIndex == len(runs)-1)) && !activeStage.ReviewEnabled
 		}
 	}
 	return t, nil

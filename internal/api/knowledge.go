@@ -332,7 +332,20 @@ func (s *Server) agentTakeKey(w http.ResponseWriter, r *http.Request) (any, erro
 	s.svc.NoteCrossProject(r.Context(), actorFrom(r), in.CrossProject, t)
 	warning := s.svc.TaskSessionWarning(r.Context(), actorFrom(r), t, sessionHint(r))
 	if wantsJSON(r) {
-		return map[string]any{"task": t.Issue, "workflow": t.Workflow, "step": t.Step, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "why": t.Why, "design": t.Design, "comments": t.Comments, "warning": warning}, nil
+		wf := t.Workflow
+		stepOut := t.Step
+		if stepOut != nil && stepOut.Blind {
+			wf = nil
+			sanStep := core.SanitizeBlindStep(*stepOut)
+			stepOut = &sanStep
+		}
+		stageOut := t.StructuredStage
+		if stageOut != nil && stageOut.Blind {
+			wf = nil
+			sanStage := core.SanitizeBlindStage(*stageOut)
+			stageOut = &sanStage
+		}
+		return map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "why": t.Why, "design": t.Design, "comments": t.Comments, "warning": warning}, nil
 	}
 	return textResponse(agentTaskText(t, s.taskTextFor(r, t, s.onlyClaim(r, t))) + warningText(warning)), nil
 }

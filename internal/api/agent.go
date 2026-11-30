@@ -88,15 +88,19 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 			return map[string]any{"task": nil, "answered_requests": answered}, nil
 		}
 		wf := t.Workflow
-		if t.Step != nil && t.Step.Blind {
+		stepOut := t.Step
+		if stepOut != nil && stepOut.Blind {
 			wf = nil
+			sanStep := core.SanitizeBlindStep(*stepOut)
+			stepOut = &sanStep
 		}
 		stageOut := t.StructuredStage
 		if stageOut != nil && stageOut.Blind {
+			wf = nil
 			sanitized := core.SanitizeBlindStage(*stageOut)
 			stageOut = &sanitized
 		}
-		return map[string]any{"task": t.Issue, "workflow": wf, "step": t.Step, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
+		return map[string]any{"task": t.Issue, "workflow": wf, "step": stepOut, "structured_stage": stageOut, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
 			"resume": t.Resume, "answered_requests": answered, "warning": warning}, nil
 	}
 	note := ""

@@ -166,4 +166,62 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 	if !strings.Contains(bodyText, "wp stage done "+blindIss.Key) || strings.Contains(bodyText, "wp ship") {
 		t.Fatalf("2465.51: blind agent next text should show stage done and omit wp ship:\n%s", bodyText)
 	}
+
+	// 2507.10: Blind workflow step over BOTH /agent/next?format=json and /agent/take/{key}?format=json
+	// hides workflow AND strips review settings from step & structured_stage!
+	var wfResp struct {
+		ID   int64  `json:"id"`
+		Name string `json:"name"`
+	}
+	if code := web.json("POST", "/api/v1/workflows", map[string]any{
+		"project": "STR",
+		"name":    "Blind Take Flow",
+		"steps": []map[string]any{
+			{"name": "Plan", "blind": true, "review_enabled": true, "first_review_model": "cursor/grok-4.7-high", "max_review_rounds": 3},
+			{"name": "Ship", "blind": true, "review_enabled": false},
+		},
+	}, &wfResp); code != 200 {
+		t.Fatalf("create blind workflow: %d", code)
+	}
+	var takeIss struct {
+		Key string `json:"key"`
+	}
+	if code := web.json("POST", "/api/v1/issues", map[string]any{
+		"project": "STR", "title": "Blind take JSON test", "agent": "any", "workflow": wfResp.Name,
+	}, &takeIss); code != 200 {
+		t.Fatalf("create blind take issue: %d", code)
+	}
+	var takeJSON struct {
+		Workflow        *core.Workflow           `json:"workflow"`
+		Step            *core.WorkflowStep       `json:"step"`
+		StructuredStage *core.StructuredStageRun `json:"structured_stage"`
+		StagePrompt     string                   `json:"stage_prompt"`
+	}
+	if code := agentClient.json("POST", "/api/v1/agent/take/"+takeIss.Key+"?format=json", map[string]any{}, &takeJSON); code != 200 {
+		t.Fatalf("agent take json: %d", code)
+	}
+	if takeJSON.Workflow != nil || takeJSON.Step == nil || takeJSON.Step.ReviewEnabled || takeJSON.Step.FirstReviewModel != "" || takeJSON.Step.MaxReviewRounds != 0 || takeJSON.StructuredStage == nil || takeJSON.StructuredStage.FirstReviewModel != "" || takeJSON.StagePrompt == "" {
+		t.Fatalf("2507.10: agent take JSON leaked blind workflow/step metadata or missed stage_prompt: %+v", takeJSON)
+	}
+
+	// 2507.9: MCP finish_stage tool is registered and works for MCP-only agents!
+	var mcpToolsResp struct {
+		Result struct {
+			Tools []struct {
+				Name string `json:"name"`
+			} `json:"tools"`
+		} `json:"result"`
+	}
+	if code := agentClient.json("POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, &mcpToolsResp); code != 200 {
+		t.Fatalf("mcp tools/list: %d", code)
+	}
+	hasFinishStage := false
+	for _, tl := range mcpToolsResp.Result.Tools {
+		if tl.Name == "finish_stage" {
+			hasFinishStage = true
+		}
+	}
+	if !hasFinishStage {
+		t.Fatalf("2507.9: expected finish_stage tool in MCP tools/list")
+	}
 }

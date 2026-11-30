@@ -325,6 +325,29 @@ func TestWorkflowConversionQueryMatchAndPrompts(t *testing.T) {
 		t.Fatalf("expected Failing TDD Tests AllowRedTests+StageAgent=different, got %+v", specs[1])
 	}
 
+	// Non-Latin and colliding step names are never silently dropped (2507.11).
+	colliding := FromWorkflowSteps([]WorkflowStepSpec{
+		{Name: "Build", Blind: true},
+		{Name: "検証", Blind: true},
+		{Name: "Build!", Blind: true},
+	})
+	if len(colliding) != 3 || colliding[0].ID != "build" || colliding[1].ID != "step_2" || colliding[2].ID != "build_2" {
+		t.Fatalf("2507.11: expected 3 unique stage specs for non-Latin & colliding names, got %+v", colliding)
+	}
+
+	// Ship stage with ReviewEnabled=true MUST emit `wp stage done`, not `wp ship` (2507.12).
+	reviewedShipPrompt := BuildStagePrompt(StageRun{
+		StageIndex:    4,
+		StageID:       "ship",
+		StageName:     "Ship",
+		State:         StateWorking,
+		Blind:         true,
+		ReviewEnabled: true,
+	}, "WP-54", 5)
+	if !strings.Contains(reviewedShipPrompt, "wp stage done WP-54") || strings.Contains(reviewedShipPrompt, "wp ship ") {
+		t.Fatalf("2507.12: reviewed ship stage must require wp stage done, got:\n%s", reviewedShipPrompt)
+	}
+
 	// QueryMatched does NOT set OverrideBy = "rule" (2465.31).
 	cfg := DefaultConfig()
 	cfg.MatchQuery = "label:security"

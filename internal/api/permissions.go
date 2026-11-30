@@ -680,6 +680,7 @@ var mcpToolPermissions = map[string]core.Permission{
 	"batch_tasks":       core.PermTasksWork,
 	"take_task":         core.PermTasksWork,
 	"finish_task":       core.PermTasksWork,
+	"finish_stage":      core.PermIssuesEdit,
 	"release_task":      core.PermTasksWork,
 	"decline_task":      core.PermTasksWork,
 	"hold_task":         core.PermIssuesEdit,

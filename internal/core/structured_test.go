@@ -102,6 +102,7 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 	fin1, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{
 		Summary:     "Drafted plan for OAuth token validation",
 		ArtifactRef: "PL42",
+		PlanText:    "## Plan\nValidate OAuth callback state nonce and PKCE verifier.",
 	})
 	if err != nil {
 		t.Fatalf("finish round 1: %v", err)
@@ -153,7 +154,8 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 
 	// Round 2 (final round): finish plan again -> launches follow-up model (claude/sonnet).
 	fin2, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{
-		Summary: "Updated plan with nonce validation",
+		Summary:  "Updated plan with nonce validation",
+		PlanText: "## Plan v2\nBind OAuth state nonce to session and verify on callback.",
 	})
 	if err != nil {
 		t.Fatalf("finish round 2: %v", err)
@@ -215,7 +217,7 @@ func TestStructuredStageAuthFreshSessionAndCrossProject(t *testing.T) {
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "jess/app", "wp-auth", "/tmp/.claude/worktrees/wp-auth"); err != nil {
 		t.Fatalf("start workflow: %v", err)
 	}
-	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{Summary: "Plan done"}); err != nil {
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{Summary: "Plan done", PlanText: "## Plan\nMigrate auth tokens cleanly."}); err != nil {
 		t.Fatalf("finish plan: %v", err)
 	}
 
@@ -294,7 +296,7 @@ func TestStructuredRepoOverrideAndAbort(t *testing.T) {
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issStrict.Key, "jess/strict-repo", "feat/strict", "/tmp/wt-strict"); err != nil {
 		t.Fatalf("start strict workflow: %v", err)
 	}
-	finStrict, err := e.s.FinishStructuredStage(e.ctx, e.admin, a.p.Key, issStrict.Key, StageFinishInput{Summary: "Plan ready"})
+	finStrict, err := e.s.FinishStructuredStage(e.ctx, e.admin, a.p.Key, issStrict.Key, StageFinishInput{Summary: "Plan ready", PlanText: "## Plan\nStrict repo rollout steps."})
 	if err != nil || finStrict.AuditID == 0 {
 		t.Fatalf("finish strict stage: %+v err=%v", finStrict, err)
 	}
@@ -678,7 +680,7 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issMulti.Key, "", "feat/multi", "/tmp/wt-multi"); err != nil {
 		t.Fatalf("start multi-repo workflow with empty repo: %v", err)
 	}
-	finMulti, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issMulti.Key, StageFinishInput{Repo: "jess/lax-repo", Summary: "Try bypass"})
+	finMulti, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issMulti.Key, StageFinishInput{Repo: "jess/lax-repo", Summary: "Try bypass", PlanText: "## Plan\nMulti-repo plan."})
 	if err != nil {
 		t.Fatalf("finish multi-repo stage: %v", err)
 	}
@@ -768,12 +770,16 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 		t.Fatalf("2465.18: expected reconcileReviewingStages to settle stuck reviewing stage, got %q", afterRecon[1].State)
 	}
 
-	// Verify stageReviewChain excludes same-family claude/sonnet when author is Claude and cursor/gateway exists (2465.34).
+	// Verify stageReviewChain includes claude/sonnet fallback when no gateway exists so Claude-only runners work (2507.3).
 	chain, _, _ := e.s.stageReviewChain(e.ctx, &StructuredStageRun{FirstReviewModel: "cursor/grok-4.7-high"}, 1, "anthropic/claude-opus-5-5")
+	hasClaudeFallback := false
 	for _, m := range chain {
 		if m.CLI == "claude" {
-			t.Fatalf("2465.34: expected same-family claude fallback excluded when author is Claude and cursor reviewer is configured, got %+v", chain)
+			hasClaudeFallback = true
 		}
+	}
+	if !hasClaudeFallback || len(chain) < 2 || chain[0].CLI != "cursor" {
+		t.Fatalf("2507.3: expected [cursor/grok-4.7-high, claude/sonnet] fallback chain without gateway, got %+v", chain)
 	}
 }
 
@@ -955,5 +961,185 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 		if h.Key == privIss.Key || h.Cwd == "/tmp/.claude/worktrees/secret-wt" {
 			t.Fatalf("2465.38: private project's stage worktree leaked to another user's autopilotHeld: %+v", bobHeld)
 		}
+	}
+}
+
+// TestStructuredAudit2507Fixes proves behavioral fixes for Audit #2507:
+//   - 2507.1: Starting/finishing plan on 'main' never locks 'main' for later diff stages.
+//   - 2507.2: Plan review refuses empty plan when --plan/--artifact/linked plan page are all absent,
+//     and auto-loads a linked plan page on the issue.
+//   - 2507.4: Final reviewed stage passing AND stage failure both queue session messages (never stall silently).
+//   - 2507.5: Expired one-shot run closes stale decision and re-evaluates into structured workflow.
+//   - 2507.6: Agent cannot restart via StartStructuredWorkflow after a failed stage (human-only).
+//   - 2507.7: Queue (agentCanTake) excludes reviewing and failed structured issues.
+//   - 2507.8: "different" agent handoff ends the previous agent run as done so the same agent cannot retake.
+//   - 2507.12: Enabling review on the 'ship' stage gates wp ship until reviewed.
+func TestStructuredAudit2507Fixes(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
+	attachTestRepo(t, e, a.p, "jess/app")
+
+	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "a2507", Agent: "anthropic/claude-sonnet-5-5"})
+	if err != nil {
+		t.Fatalf("create token: %v", err)
+	}
+	agentActor, err := e.s.TokenActor(e.ctx, tok)
+	if err != nil {
+		t.Fatalf("token actor: %v", err)
+	}
+	agentActor.Session = a.session
+
+	// 2507.1 & 2507.2: Start on 'main', refuse empty plan, auto-load linked plan page,
+	// settle plan, then finish TDD on a new feature branch 'feat/tdd-branch' cleanly!
+	iss1 := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan on main then feature branch", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss1.Key, "jess/app", "main", "/tmp/wt-1"); err != nil {
+		t.Fatalf("start on main: %v", err)
+	}
+	// Empty plan MUST be refused (2507.2).
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss1.Key, StageFinishInput{Branch: "main", Summary: "done"}); err == nil {
+		t.Fatalf("2507.2: expected plan review without --plan/--artifact/linked page to be refused")
+	}
+	// Link a plan page to iss1 -> FinishStructuredStage MUST auto-load it (2507.2)!
+	pg, err := e.s.CreatePage(e.ctx, e.admin, PageInput{
+		Project:  Opt[string]{Set: true, Value: ptr(a.p.Key)},
+		Title:    ptr("Linked Plan"),
+		Category: ptr("plan"),
+		Body:     ptr("## Linked Plan\nStep 1: Add auth tests."),
+		Issues:   &[]string{iss1.Key},
+	})
+	if err != nil {
+		t.Fatalf("create linked plan page: %v", err)
+	}
+	_ = pg
+	finPlan, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss1.Key, StageFinishInput{Branch: "main", Summary: "linked plan ready"})
+	if err != nil || finPlan.AuditID == 0 {
+		t.Fatalf("2507.2: expected linked plan page to satisfy plan review, got %+v err=%v", finPlan, err)
+	}
+	e.s.Wait()
+	audPlan, _ := e.s.auditRow(e.ctx, finPlan.AuditID)
+	if !strings.Contains(audPlan.prompt, "Step 1: Add auth tests.") {
+		t.Fatalf("2507.2: expected linked plan page body in audit prompt, got:\n%s", audPlan.prompt)
+	}
+
+	// 2507.7: While stage is reviewing, agentCanTake MUST return false!
+	iss1Row, _ := e.s.issueByID(e.ctx, e.s.db.R, iss1.ID, false)
+	if e.s.agentCanTake(e.ctx, iss1Row, "openai/codex", e.s.nowMS()) {
+		t.Fatalf("2507.7: agentCanTake must return false while structured stage is reviewing")
+	}
+
+	// Pass plan review -> advance to tdd_tests; finishing on 'feat/tdd-branch' MUST succeed (2507.1)!
+	e.s.endAudit(e.ctx, audPlan, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
+	e.s.Wait()
+	finTDD, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss1.Key, StageFinishInput{Branch: "feat/tdd-branch", RedTestsOK: true, Summary: "red tests"})
+	if err != nil || finTDD.AuditID == 0 {
+		t.Fatalf("2507.1: expected feature branch after planning on main to succeed, got %+v err=%v", finTDD, err)
+	}
+	e.s.Wait()
+
+	// 2507.4 & 2507.6 & 2507.12: Single-stage reviewed 'ship' config:
+	// - ship gate blocks while ReviewEnabled=true on 'ship' (2507.12)
+	// - when final stage fails review, session gets failure message (2507.4) AND agent cannot restart (2507.6)
+	// - when final stage passes review, session gets completion message to run wp ship (2507.4)
+	shipRevCfg := stages.DefaultConfig()
+	shipRevCfg.Stages = []StructuredStageSpec{{
+		ID: "ship", Name: "Ship", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 1, NonDiffReview: true,
+		FirstReviewModel: "cursor/grok-4.7-high", Instructions: "Review before shipping.",
+	}}
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: shipRevCfg}); err != nil {
+		t.Fatalf("save reviewed-ship config: %v", err)
+	}
+	issShip := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Reviewed ship stage", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); err != nil {
+		t.Fatalf("start reviewed ship: %v", err)
+	}
+	if gate := e.s.checkStructuredShipGate(e.ctx, issShip.ID, issShip.Key); gate == "" {
+		t.Fatalf("2507.12: ship stage with ReviewEnabled=true must gate wp ship")
+	}
+	finShipFail, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issShip.Key, StageFinishInput{PlanText: "## Release checklist\nVerify migrations."})
+	if err != nil || finShipFail.AuditID == 0 {
+		t.Fatalf("finish reviewed ship: %+v err=%v", finShipFail, err)
+	}
+	e.s.Wait()
+	audShipFail, _ := e.s.auditRow(e.ctx, finShipFail.AuditID)
+	e.s.endAudit(e.ctx, audShipFail, AuditDone, "cursor/grok-4.7-high", &auditAnswer{
+		Findings: []CodeAuditFinding{{Severity: "high", Path: "a.go", Line: 1, Title: "Broken check"}},
+	})
+	e.s.Wait()
+	// Session must have received a stage:*:failed message (2507.4).
+	var failMsgCount int
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE 'stage:%:failed'`, a.session).Scan(&failMsgCount)
+	if failMsgCount == 0 {
+		t.Fatalf("2507.4: expected session failure notification on failed stage")
+	}
+	// Agent cannot restart a failed batch via StartStructuredWorkflow (2507.6).
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("2507.6: agent restarting failed workflow must return ErrForbidden, got %v", err)
+	}
+	// Direct human CAN restart after failed stage, and passing final reviewed stage notifies session (2507.4, 2507.6).
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); err != nil {
+		t.Fatalf("2507.6: direct human restart after failed stage failed: %v", err)
+	}
+	finShipPass, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issShip.Key, StageFinishInput{PlanText: "## Release checklist v2\nFixed check."})
+	if err != nil || finShipPass.AuditID == 0 {
+		t.Fatalf("finish reviewed ship pass: %+v err=%v", finShipPass, err)
+	}
+	e.s.Wait()
+	audShipPass, _ := e.s.auditRow(e.ctx, finShipPass.AuditID)
+	e.s.endAudit(e.ctx, audShipPass, AuditDone, "cursor/grok-4.7-high", &auditAnswer{Summary: "Clean"})
+	e.s.Wait()
+	var completeMsgCount int
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key LIKE 'stage:%:complete'`, a.session).Scan(&completeMsgCount)
+	if completeMsgCount == 0 {
+		t.Fatalf("2507.4: expected session completion message when final reviewed stage passes")
+	}
+
+	// 2507.5: Unfinished one-shot decision followed by expired agent_run re-evaluates and escalates!
+	if _, err := e.s.ResetStructuredConfig(e.ctx, e.admin, a.p.Key, "", nil); err != nil {
+		t.Fatalf("reset config to adaptive: %v", err)
+	}
+	issExp := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Routine task that expires", Agent: "any"})
+	t1, err := e.s.AgentTake(e.ctx, agentActor, issExp.Key, "")
+	if err != nil || t1.StructuredStage != nil {
+		t.Fatalf("initial routine take should be oneshot, got %+v err=%v", t1, err)
+	}
+	// Simulate the one-shot run expiring without calling AgentRelease/dropClaim.
+	now := e.s.nowMS()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE agent_runs SET outcome = 'expired', ended_at = ? WHERE issue_id = ?`, now+1000, issExp.ID); err != nil {
+		t.Fatalf("expire run: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL WHERE id = ?`, issExp.ID); err != nil {
+		t.Fatalf("clear claim: %v", err)
+	}
+	t2, err := e.s.AgentTake(e.ctx, agentActor, issExp.Key, "")
+	if err != nil || t2.StructuredStage == nil {
+		t.Fatalf("2507.5: expired one-shot attempt must re-evaluate and escalate to structured workflow, got %+v err=%v", t2, err)
+	}
+
+	// 2507.8: "different" agent handoff ends the open run as 'done' so same agent cannot retake!
+	wfDiff, err := e.s.CreateWorkflow(e.ctx, e.admin, a.p.Key, WorkflowInput{
+		Name: ptr("Two-Eye Flow"),
+		Steps: &[]WorkflowStep{
+			{Name: "Write", Blind: true, ReviewEnabled: false},
+			{Name: "Verify", Agent: "different", Blind: true, ReviewEnabled: false},
+		},
+	})
+	if err != nil {
+		t.Fatalf("create different workflow: %v", err)
+	}
+	issDiff := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Two eyes required", Agent: "any", Workflow: wfDiff.Name})
+	if _, err := e.s.AgentTake(e.ctx, agentActor, issDiff.Key, ""); err != nil {
+		t.Fatalf("take issDiff: %v", err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issDiff.Key, StageFinishInput{Summary: "wrote code"}); err != nil {
+		t.Fatalf("finish Write step: %v", err)
+	}
+	issDiffRow, _ := e.s.issueByID(e.ctx, e.s.db.R, issDiff.ID, false)
+	if e.s.agentEligible(e.ctx, issDiffRow, agentActor.Agent, e.s.nowMS()) {
+		t.Fatalf("2507.8: same agent must NOT be eligible for 'different' next step after handoff")
+	}
+	if !e.s.agentEligible(e.ctx, issDiffRow, "openai/codex", e.s.nowMS()) {
+		t.Fatalf("2507.8: a different agent MUST be eligible for 'different' next step")
 	}
 }
