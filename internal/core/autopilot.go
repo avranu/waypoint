@@ -295,10 +295,14 @@ type AutopilotOverview struct {
 
 // AutopilotMeter is what the limits read now.
 type AutopilotMeter struct {
-	HourlyUSD     float64    `json:"hourly_usd"`
-	WeekPercent   *float64   `json:"week_percent,omitempty"`
-	WeekEven      *float64   `json:"week_even,omitempty"`
-	WeekResetsAt  *time.Time `json:"week_resets_at,omitempty"`
+	HourlyUSD    float64    `json:"hourly_usd"`
+	WeekPercent  *float64   `json:"week_percent,omitempty"`
+	WeekEven     *float64   `json:"week_even,omitempty"`
+	WeekResetsAt *time.Time `json:"week_resets_at,omitempty"`
+	// WeekReset: the allowance was reset part-way through the week, at this
+	// time, from WeekResetWas percent; WeekEven runs from then.
+	WeekReset     *time.Time `json:"week_reset_at,omitempty"`
+	WeekResetWas  *float64   `json:"week_reset_was,omitempty"`
 	WeekCap       *float64   `json:"week_cap,omitempty"` // the week ceiling now, by the default limits
 	FiveCap       *float64   `json:"five_cap,omitempty"` // the five-hour ceiling now, likewise
 	FiveHour      *float64   `json:"five_hour_percent,omitempty"`
@@ -698,6 +702,12 @@ func (s *Service) autopilotMeter(ctx context.Context, uid int64) (*AutopilotMete
 		k := week.Last()
 		even := week.Even(k.From, week.SeenAt)
 		m.WeekPercent, m.WeekEven, m.WeekResetsAt, m.QuotaSampled = ptrOf(k.Pct), ptrOf(math.Round(even*10)/10), ptrOf(msTime(week.Reset)), ptrOf(msTime(week.SeenAt))
+		// The even pace runs from the week's last allowance reset when there
+		// was one; say when, and from what level (WP-1881).
+		if rs := quotaResetsOf(week); len(rs) > 0 {
+			last := rs[len(rs)-1]
+			m.WeekReset, m.WeekResetWas = &last.At, &last.WasPercent
+		}
 	} else {
 		m.QuotaUnknown = true
 	}
@@ -793,8 +803,12 @@ func quotaPaused(m *AutopilotMeter, l AutopilotLimits, now time.Time) (why strin
 			return fmt.Sprintf("the week's quota is at %.0f%% (the limit is %.0f%% now)", *m.WeekPercent, max), now.Add(15 * time.Minute)
 		}
 		if ahead := valueOf(l.WeekAhead); ahead > 0 && *m.WeekPercent-*m.WeekEven > ahead {
-			return fmt.Sprintf("the week's quota is at %.0f%%, %.0f points ahead of an even pace (%.0f%%; the limit is %.0f ahead)",
-				*m.WeekPercent, *m.WeekPercent-*m.WeekEven, *m.WeekEven, ahead), now.Add(15 * time.Minute)
+			since := ""
+			if m.WeekReset != nil {
+				since = " since the allowance reset at " + m.WeekReset.UTC().Format("Jan 2 15:04 UTC")
+			}
+			return fmt.Sprintf("the week's quota is at %.0f%%, %.0f points ahead of an even pace (%.0f%%%s; the limit is %.0f ahead)",
+				*m.WeekPercent, *m.WeekPercent-*m.WeekEven, *m.WeekEven, since, ahead), now.Add(15 * time.Minute)
 		}
 	}
 	return "", time.Time{}
