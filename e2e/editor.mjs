@@ -181,11 +181,23 @@ export async function comesTo(box, pred, arg = null, timeout = 5000) {
     );
 }
 
+/**
+ * The box a markdown textarea stands in for the editor in: its nearest
+ * ancestor holding an "Edit formatted" button, whatever its layout classes
+ * (MarkdownEditor's description, a MarkdownField's form field). Its notes
+ * (role=status) are in it too. A box with no such button matches nothing: the
+ * nearest ancestor with one then holds another textarea too, so it isn't this
+ * textarea's box.
+ */
+export function markdownBoxOf(textarea) {
+  return textarea.locator(
+    "xpath=ancestor::div[.//button[normalize-space(.)='Edit formatted']][1][count(.//textarea)=1]",
+  );
+}
+
 /** The "Edit formatted" button under one markdown textarea that stands in for the editor. */
 export function formattedSwitch(textarea) {
-  return textarea
-    .locator("xpath=ancestor::div[contains(concat(' ',normalize-space(@class),' '),' space-y-2 ')][1]")
-    .getByRole("button", { name: "Edit formatted" });
+  return markdownBoxOf(textarea).getByRole("button", { name: "Edit formatted" });
 }
 
 /**

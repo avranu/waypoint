@@ -6,7 +6,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
-import { formattedSwitch, toolbarOf, navigationAbort, pasteText, pasteFiles, comesTo, shape } from "./editor.mjs";
+import { formattedSwitch, markdownBoxOf, toolbarOf, navigationAbort, pasteText, pasteFiles, comesTo, shape } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -874,8 +874,8 @@ for (const [width, scheme] of looks([
     // The same in a form field: the new-comment box (MarkdownField).
     const cbox = npage.locator("textarea[aria-label=Comment]");
     await cbox.waitFor();
-    const cfield = cbox.locator("xpath=ancestor::div[2]");
-    await cfield.getByRole("button", { name: "Edit formatted" }).click();
+    const cfield = markdownBoxOf(cbox);
+    await formattedSwitch(cbox).click();
     ok(
       await cfield
         .getByRole("status")
