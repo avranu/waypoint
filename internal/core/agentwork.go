@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 // ClaimLease is how long a claim lasts without being finished or renewed.
@@ -71,6 +73,11 @@ type AgentTask struct {
 	// of the task that the answer doesn't already list (WP-385): another
 	// session may be changing the same thing (WP-232 and WP-233 were).
 	Nearby []GraphHit
+	// StructuredStage is the active blind structured workflow stage for this
+	// task (WP-2076), and StagePrompt is its rendered prompt (including any
+	// Reflexion findings during revision).
+	StructuredStage *StructuredStageRun
+	StagePrompt     string
 }
 
 // namedMax caps the tasks listed as named in a task's text; namedLookups
@@ -621,7 +628,8 @@ func (s *Service) stepSpec(ctx context.Context, i *Issue) (spec, rule string) {
 // dropClaim ends a claim that no longer fits (the issue closed, stopped
 // being delegated or shipped), with the run's outcome.
 func (s *Service) dropClaim(ctx context.Context, actor *Actor, issueID int64, id, outcome string) error {
-	return s.write(ctx, actor, func(t *tx) error {
+	dropped := false
+	err := s.write(ctx, actor, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, issueID, id)
 		if err != nil {
 			return err
@@ -629,8 +637,13 @@ func (s *Service) dropClaim(ctx context.Context, actor *Actor, issueID int64, id
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
+		dropped = true
 		return s.endRun(ctx, t, issueID, id, outcome, nil)
 	})
+	if err == nil && dropped && outcome == "released" {
+		s.recordReleasedOutcome(ctx, issueID)
+	}
+	return err
 }
 
 var errAlreadyClaimed = errors.New("claimed by another agent")
@@ -966,6 +979,21 @@ func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64
 	}
 	t.Resume = s.strandedFor(ctx, s.db.R, issueID)
 	t.ParentText = s.parentText(ctx, actor, d)
+	if nearby {
+		if activeStage, totalStages := s.ensureTaskStrategy(ctx, actor, d.Issue, ""); activeStage != nil {
+			t.StructuredStage = activeStage
+			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, totalStages)
+		}
+	} else if s.stages != nil {
+		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
+			runs, lerr := s.stages.ListStages(ctx, issueID)
+			if lerr != nil {
+				s.log.WarnContext(ctx, "structured stage: list stages for task view", "issue_id", issueID, "err", lerr)
+			}
+			t.StructuredStage = activeStage
+			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, len(runs))
+		}
+	}
 	return t, nil
 }
 
@@ -1161,6 +1189,7 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 		}
 	case res.Finished:
 		res.Message = fmt.Sprintf("%s done (%s).", res.Key, res.Status)
+		s.recordShippedOutcome(ctx, issueID)
 	default:
 		res.Message = fmt.Sprintf("%s moved to step %s and released for the next agent.", res.Key, res.Step)
 	}

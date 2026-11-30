@@ -236,7 +236,20 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	}
 	worktree := ""
 	if rl.worktree {
-		name := worktreeName(ctx, rl.root, in.Key)
+		name := ""
+		// Reuse a pinned structured stage worktree when it already exists under
+		// .claude/worktrees/ so clean-session transitions stay on the same branch (WP-2076).
+		if in.Worktree != "" && dirExists(in.Worktree) {
+			wtBase := filepath.Join(rl.root, autopilotWorktrees)
+			if rel, err := filepath.Rel(wtBase, in.Worktree); err == nil && rel != "" && !strings.HasPrefix(rel, "..") && !strings.ContainsRune(rel, filepath.Separator) {
+				if !lockedByOther(ctx, rl.root, in.Worktree) {
+					name = rel
+				}
+			}
+		}
+		if name == "" {
+			name = worktreeName(ctx, rl.root, in.Key)
+		}
 		if name == "" {
 			return ended("no worktree for this session: every name for %s is taken", in.Key)
 		} else {

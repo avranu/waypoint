@@ -21,6 +21,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
@@ -85,6 +86,7 @@ type Service struct {
 	k      *kernel.Kernel
 	mailer *email.Mailer // no access checks: automation sends through it
 	users  *users.Store  // no access checks: sign-in, and what other domains need
+	stages *stages.Store // no access checks: structured multi-stage workflows (WP-2076)
 
 	afterTranscriptFile func()
 
@@ -254,6 +256,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.stages = stages.NewStore(s.k)
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)
 	s.k.OnEmit(stampEvent)

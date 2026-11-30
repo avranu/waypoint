@@ -87,7 +87,11 @@ func (s *Server) agentTake(w http.ResponseWriter, r *http.Request, batch bool) (
 		if t == nil {
 			return map[string]any{"task": nil, "answered_requests": answered}, nil
 		}
-		return map[string]any{"task": t.Issue, "workflow": t.Workflow, "step": t.Step, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
+		wf := t.Workflow
+		if t.Step != nil && t.Step.Blind {
+			wf = nil
+		}
+		return map[string]any{"task": t.Issue, "workflow": wf, "step": t.Step, "structured_stage": t.StructuredStage, "stage_prompt": t.StagePrompt, "related": t.Related, "resumed": t.Resumed, "skipped": t.Skipped, "design": t.Design, "why": t.Why, "comments": t.Comments, "named": t.Named,
 			"resume": t.Resume, "answered_requests": answered, "warning": warning}, nil
 	}
 	note := ""
@@ -250,10 +254,19 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 	comments := taskComments(d.Key, t.Comments)
 	b.WriteString(comments)
 	b.WriteString(parentSection(d, t.ParentText, own+len(comments)))
-	if t.Step != nil {
-		fmt.Fprintf(&b, "\nStep %d/%d of %s: %s\n", t.StepNo, len(t.Workflow.Steps), t.Workflow.Name, t.Step.Name)
+	if t.StagePrompt != "" {
+		b.WriteString("\n" + t.StagePrompt)
+	} else if t.Step != nil {
+		if t.Step.Blind {
+			fmt.Fprintf(&b, "\nDeliverable: %s\n", t.Step.Name)
+		} else {
+			fmt.Fprintf(&b, "\nStep %d/%d of %s: %s\n", t.StepNo, len(t.Workflow.Steps), t.Workflow.Name, t.Step.Name)
+		}
 		if t.Step.Instructions != "" {
 			b.WriteString(t.Step.Instructions + "\n")
+		}
+		if t.Step.DoneCondition != "" {
+			b.WriteString("Done condition: " + t.Step.DoneCondition + "\n")
 		}
 	}
 	if len(d.Children) > 0 {
@@ -291,7 +304,9 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 			b.WriteString("  " + issueLine(i) + "\n")
 		}
 	}
-	b.WriteString("\n" + taskClosing(d, o, time.Now()) + "\n")
+	if t.StructuredStage == nil || t.StructuredStage.StageID == "ship" {
+		b.WriteString("\n" + taskClosing(d, o, time.Now()) + "\n")
+	}
 	return b.String()
 }
 

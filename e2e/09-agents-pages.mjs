@@ -246,16 +246,29 @@ async function run(width, scheme) {
     .getByRole("textbox", { name: "Name", exact: true })
     .fill(`Review flow ${tag}`);
   await page.getByLabel("Step 1 name").fill("Write");
+  await page.getByLabel("Step 1 done condition").fill("All invariants verified");
   await page.getByLabel("Step 2 name").fill("Review");
   await page.getByRole("combobox", { name: "Step 2 agent" }).click();
   await page
     .getByRole("option", { name: "A different agent than before" })
     .click();
+  await page.getByRole("checkbox", { name: "Fresh session" }).first().check();
+  await page.getByRole("checkbox", { name: "Blind (hide upcoming steps)" }).first().check();
+  await page.getByRole("checkbox", { name: "Adversarial review loop" }).first().check();
+  await page.getByLabel("Step 1 first review model").fill("cursor/grok-4.7-high");
   await page.getByRole("button", { name: "Save workflow" }).click();
   await page.getByText(`Review flow ${tag}`).waitFor();
   const wfs = await api("GET", "/workflows?project=WAYP");
   const wf = wfs.find((w) => w.name === `Review flow ${tag}`);
-  ok(wf?.steps[1]?.agent === "different", `${tag} project workflow saved`);
+  ok(
+    wf?.steps[1]?.agent === "different" &&
+      wf?.steps[0]?.fresh_session === true &&
+      wf?.steps[0]?.blind === true &&
+      wf?.steps[0]?.review_enabled === true &&
+      wf?.steps[0]?.first_review_model === "cursor/grok-4.7-high" &&
+      wf?.steps[0]?.done_condition === "All invariants verified",
+    `${tag} project workflow saved with structured step fields`,
+  );
   await shot("workflows");
   await api("DELETE", `/workflows/${wf.id}`);
 

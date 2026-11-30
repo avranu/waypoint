@@ -487,7 +487,7 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 		}
 	}
 	head, text, _ := s.shipWords(ctx, sh)
-	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
+	err := s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ? AND before_pr != '' AND coalesce(json_extract(before_pr, '$.ship_done'), 0) = 0`, r.id)
 		if err != nil {
 			return err
@@ -498,6 +498,10 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 		_, err = t.storeNotice(ctx, in.userID, NotifyAutopilot, head, text, "/agents?tab=autopilot")
 		return err
 	})
+	if err == nil {
+		s.recordShippedOutcome(ctx, r.issueID)
+	}
+	return err
 }
 
 // shipWords is what the person is told (and the session, when it is still

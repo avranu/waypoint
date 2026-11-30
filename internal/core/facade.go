@@ -10,12 +10,46 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
 
 // MeaningHealth is the meaning service's health snapshot, re-exported so
 // internal/api imports only internal/core (WP-ADR151).
 type MeaningHealth = meaning.Health
+
+// Structured multi-stage workflow types re-exported from internal/core/stages (WP-2076).
+type (
+	StructuredStageSpec      = stages.StageSpec
+	StructuredStrategyConfig = stages.StrategyConfig
+	SaveStructuredConfigIn   = stages.SaveConfigInput
+	ResolvedStructuredConfig = stages.ResolvedConfig
+	StrategySignals          = stages.StrategySignals
+	StrategyDecision         = stages.StrategyDecision
+	StageReflexionEntry      = stages.ReflexionEntry
+	StructuredStageRun       = stages.StageRun
+	ActiveStageWorktree      = stages.ActiveWorktree
+	StrategyOutcomeBucket    = stages.StrategyBucket
+	StrategyOutcomeReport    = stages.OutcomeReport
+)
+
+const (
+	StrategyAdaptive   = stages.StrategyAdaptive
+	StrategyOneshot    = stages.StrategyOneshot
+	StrategyStructured = stages.StrategyStructured
+
+	StructuredStagePending   = stages.StatePending
+	StructuredStageWorking   = stages.StateWorking
+	StructuredStageReviewing = stages.StateReviewing
+	StructuredStageRevising  = stages.StateRevising
+	StructuredStageDone      = stages.StateDone
+	StructuredStageSkipped   = stages.StateSkipped
+	StructuredStageFailed    = stages.StateFailed
+	StructuredStageAborted   = stages.StateAborted
+
+	EvStructuredConfig = stages.EvConfigUpdated
+	EvStructuredStage  = stages.EvStageUpdated
+)
 
 type (
 	Actor           = kernel.Actor

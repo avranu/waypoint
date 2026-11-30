@@ -198,6 +198,14 @@ type WorkflowStep struct {
 	// "same" means only that one.
 	Agent        string `json:"agent,omitempty"`
 	Instructions string `json:"instructions,omitempty"`
+	// Structured blind execution & adversarial review loop settings (WP-2076, H15).
+	FreshSession        bool   `json:"fresh_session,omitempty"`
+	Blind               bool   `json:"blind,omitempty"`
+	ReviewEnabled       bool   `json:"review_enabled,omitempty"`
+	FirstReviewModel    string `json:"first_review_model,omitempty"`
+	FollowupReviewModel string `json:"followup_review_model,omitempty"`
+	MaxReviewRounds     int    `json:"max_review_rounds,omitempty"`
+	DoneCondition       string `json:"done_condition,omitempty"`
 }
 
 // Workflow is an ordered list of steps an issue moves through.
@@ -342,7 +350,12 @@ func (in WorkflowInput) apply(w *Workflow) error {
 	if in.Steps != nil {
 		w.Steps = nil
 		for _, st := range *in.Steps {
-			st.Name, st.Agent, st.Instructions = strings.TrimSpace(st.Name), strings.TrimSpace(st.Agent), strings.TrimSpace(st.Instructions)
+			st.Name = strings.TrimSpace(st.Name)
+			st.Agent = strings.TrimSpace(st.Agent)
+			st.Instructions = strings.TrimSpace(st.Instructions)
+			st.FirstReviewModel = strings.TrimSpace(st.FirstReviewModel)
+			st.FollowupReviewModel = strings.TrimSpace(st.FollowupReviewModel)
+			st.DoneCondition = strings.TrimSpace(st.DoneCondition)
 			if l := strings.ToLower(st.Agent); l == "same" || l == "different" {
 				st.Agent = l
 			}
@@ -366,6 +379,12 @@ func (in WorkflowInput) apply(w *Workflow) error {
 			return invalid("step %q appears twice", st.Name)
 		case len(st.Instructions) > 4000 || len(st.Agent) > 100:
 			return invalid("step %q is too long", st.Name)
+		case len(st.DoneCondition) > 2000:
+			return invalid("step %q done_condition can be at most 2000 characters", st.Name)
+		case len(st.FirstReviewModel) > 100 || len(st.FollowupReviewModel) > 100:
+			return invalid("step %q review model can be at most 100 characters", st.Name)
+		case st.MaxReviewRounds < 0 || st.MaxReviewRounds > 10:
+			return invalid("step %q max_review_rounds must be between 0 and 10", st.Name)
 		}
 		seen[strings.ToLower(st.Name)] = true
 	}

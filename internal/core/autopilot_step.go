@@ -153,11 +153,14 @@ const JobAutopilotStart = "autopilot_start"
 type AutopilotJob struct {
 	CLIID string `json:"cli_id"` // the session to restart
 	Dir   string `json:"dir"`    // where wp next runs
-	Key   string `json:"key"`    // the task to start
-	Title string `json:"title"`
-	Done  string `json:"done"`  // the task the session finished
-	Agent string `json:"agent"` // the identity wp next takes it as
-	Step  int64  `json:"step"`  // the step, for AutopilotStepWanted
+	// Worktree pins a specific existing worktree directory for clean-session
+	// structured stage continuity (WP-2076).
+	Worktree string `json:"worktree,omitempty"`
+	Key      string `json:"key"` // the task to start
+	Title    string `json:"title"`
+	Done     string `json:"done"`  // the task the session finished
+	Agent    string `json:"agent"` // the identity wp next takes it as
+	Step     int64  `json:"step"`  // the step, for AutopilotStepWanted
 	// Prompt is the template of what to paste (WP-308): the project's
 	// wording, else the admins', else DefaultAutopilotPrompt. The runner
 	// fills in {key}, {title}, {done} and {next}.
@@ -363,6 +366,14 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 			return "", err
 		}
 		return fmt.Sprintf("Autopilot is off: %s's adversarial review still runs here, and nothing starts after it.", owed), nil
+	}
+	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON
+	// (H8), hold autopilot from moving the session to a different task while an
+	// active structured stage is in progress or awaiting review.
+	if s.stages != nil && issueID > 0 {
+		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil {
+			return fmt.Sprintf("Autopilot: %s is in structured stage %q (%s); holding session for stage progression.", key, activeStage.StageName, activeStage.State), nil
+		}
 	}
 	mine, err := autopilotOwns(ctx, t, x.ID)
 	if err != nil {
@@ -2222,6 +2233,8 @@ func (s *Service) pickAutopilotTask(ctx context.Context, actor *Actor, st *stepR
 			return nil, "", err
 		}
 		if picked != nil {
+			// Evaluate adaptive task strategy when autopilot picks a task (WP-2076, C5).
+			s.ensureTaskStrategy(ctx, actor, picked, "")
 			return picked, "", nil
 		}
 	}
@@ -2570,6 +2583,17 @@ func (s *Service) autopilotHeld(ctx context.Context, x *AgentSession) ([]Autopil
 			return nil, err
 		}
 		out = append(out, AutopilotHeld{Key: i.Key, Cwd: h.cwd})
+	}
+	// Preserve worktrees owned by active structured workflow stages across clean
+	// session boundaries so sweepWorktrees never deletes them (WP-2076, H8).
+	if s.stages != nil {
+		activeWTs, err := s.stages.ActiveWorktrees(ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		for _, w := range activeWTs {
+			out = append(out, AutopilotHeld{Key: w.IssueKey, Cwd: w.Worktree})
+		}
 	}
 	return out, nil
 }

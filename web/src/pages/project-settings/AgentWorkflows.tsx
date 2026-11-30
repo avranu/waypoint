@@ -272,6 +272,78 @@ function WorkflowDialog({
                     aria-label={`Step ${i + 1} instructions`}
                   />
                 </div>
+                <div className="mt-2 space-y-2 sm:pl-7">
+                  <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 text-xs text-muted">
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        className="accent-accent"
+                        checked={!!s.fresh_session}
+                        onChange={(e) => set(i, { fresh_session: e.target.checked })}
+                      />
+                      <span>Fresh session</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        className="accent-accent"
+                        checked={!!s.blind}
+                        onChange={(e) => set(i, { blind: e.target.checked })}
+                      />
+                      <span>Blind (hide upcoming steps)</span>
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-1.5">
+                      <input
+                        type="checkbox"
+                        className="accent-accent"
+                        checked={!!s.review_enabled}
+                        onChange={(e) =>
+                          set(i, {
+                            review_enabled: e.target.checked,
+                            max_review_rounds: e.target.checked
+                              ? s.max_review_rounds || 3
+                              : s.max_review_rounds,
+                          })
+                        }
+                      />
+                      <span>Adversarial review loop</span>
+                    </label>
+                  </div>
+                  <Input
+                    value={s.done_condition ?? ''}
+                    onChange={(e) => set(i, { done_condition: e.target.value })}
+                    placeholder="Done condition (optional: concrete criteria before completing this step)"
+                    aria-label={`Step ${i + 1} done condition`}
+                  />
+                  {s.review_enabled && (
+                    <div className="grid gap-2 sm:grid-cols-3">
+                      <Input
+                        value={s.first_review_model ?? ''}
+                        onChange={(e) => set(i, { first_review_model: e.target.value })}
+                        placeholder="Round 1 model (e.g. cursor/grok-4.7-high)"
+                        aria-label={`Step ${i + 1} first review model`}
+                      />
+                      <Input
+                        value={s.followup_review_model ?? ''}
+                        onChange={(e) => set(i, { followup_review_model: e.target.value })}
+                        placeholder="Follow-up model (default chain)"
+                        aria-label={`Step ${i + 1} follow-up review model`}
+                      />
+                      <Input
+                        type="number"
+                        min={1}
+                        max={10}
+                        value={s.max_review_rounds ?? 3}
+                        onChange={(e) => {
+                          const n = parseInt(e.target.value, 10)
+                          set(i, { max_review_rounds: Number.isNaN(n) ? 3 : n })
+                        }}
+                        placeholder="Max rounds (3)"
+                        aria-label={`Step ${i + 1} max review rounds`}
+                      />
+                    </div>
+                  )}
+                </div>
               </li>
             ))}
           </ol>

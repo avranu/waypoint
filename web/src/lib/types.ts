@@ -741,6 +741,13 @@ export interface WorkflowStep {
   /** an agent spec, or "different"/"same" relative to the previous step */
   agent?: string
   instructions?: string
+  fresh_session?: boolean
+  blind?: boolean
+  review_enabled?: boolean
+  first_review_model?: string
+  followup_review_model?: string
+  max_review_rounds?: number
+  done_condition?: string
 }
 
 export interface Workflow {

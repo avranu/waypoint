@@ -143,6 +143,7 @@ func (s *Service) subscriptionPlan() subscriptionPlan {
 				{"workLog", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onWorkLogEvent(ctx, e) }},
 				{"checkSettled", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onCheckSettled(ctx, e) }},
 				{"reviewAudit", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onReviewAudit(ctx, e) }},
+				{"stageAudit", kinds(EvCodeAudit), func(ctx context.Context, _ *Actor, e *Event) { s.onStageAuditEvent(ctx, e) }},
 				{"fanout", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onFanoutEvent(ctx, e) }},
 				{"goalDrift", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onGoalDriftEvent(ctx, e) }},
 				{"mergeOrder", nil, func(ctx context.Context, _ *Actor, e *Event) { s.onMergeOrderEvent(ctx, e) }},

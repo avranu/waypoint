@@ -1,0 +1,737 @@
+package stages
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+)
+
+// Store owns SQLite persistence for structured_configs, structured_decisions,
+// and structured_stage_runs. Access checks belong in package core.
+type Store struct {
+	k *kernel.Kernel
+}
+
+// NewStore creates a structured-workflow Store backed by k.
+func NewStore(k *kernel.Kernel) *Store {
+	return &Store{k: k}
+}
+
+// ResolveConfig returns the effective StrategyConfig for (projectID, repo):
+// repo override > project override > system defaults.
+func (s *Store) ResolveConfig(ctx context.Context, projectID int64, repo string) (*ResolvedConfig, error) {
+	normRepo := NormalizeRepo(repo)
+	res := &ResolvedConfig{
+		ProjectID:     projectID,
+		Repo:          normRepo,
+		Source:        SourceSystem,
+		Config:        DefaultConfig(),
+		RepoOverrides: []string{},
+	}
+
+	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT repo, config_json, version, updated_at
+		FROM structured_configs WHERE project_id = ? ORDER BY repo ASC`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var (
+		hasProject bool
+		projCfg    StrategyConfig
+		projVer    int
+		projAt     time.Time
+
+		hasRepo bool
+		repoCfg StrategyConfig
+		repoVer int
+		repoAt  time.Time
+	)
+
+	for rows.Next() {
+		var rSlug, raw string
+		var ver int
+		var atMS int64
+		if err := rows.Scan(&rSlug, &raw, &ver, &atMS); err != nil {
+			return nil, err
+		}
+		var parsed StrategyConfig
+		if err := json.Unmarshal([]byte(raw), &parsed); err != nil {
+			return nil, fmt.Errorf("parse structured config for repo %q: %w", rSlug, err)
+		}
+		if rSlug == "" {
+			hasProject = true
+			projCfg = parsed
+			projVer = ver
+			projAt = time.UnixMilli(atMS).UTC()
+		} else {
+			res.RepoOverrides = append(res.RepoOverrides, rSlug)
+			if normRepo != "" && rSlug == normRepo {
+				hasRepo = true
+				repoCfg = parsed
+				repoVer = ver
+				repoAt = time.UnixMilli(atMS).UTC()
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+
+	if hasRepo {
+		res.Source = SourceRepo
+		res.Config = repoCfg
+		res.Version = repoVer
+		res.UpdatedAt = &repoAt
+	} else if hasProject {
+		res.Source = SourceProject
+		res.Config = projCfg
+		res.Version = projVer
+		res.UpdatedAt = &projAt
+	}
+	return res, nil
+}
+
+// SaveConfig validates and persists a project or per-repo StrategyConfig with
+// optimistic concurrency (expected_version) and emits EvConfigUpdated.
+func (s *Store) SaveConfig(ctx context.Context, actor *kernel.Actor, projectID int64, repo string, in SaveConfigInput) (*ResolvedConfig, error) {
+	normRepo := NormalizeRepo(repo)
+	validated, err := ValidateConfig(in.Config)
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(validated)
+	if err != nil {
+		return nil, err
+	}
+	now := s.k.NowMS()
+	var updatedBy any
+	if actor != nil && actor.User != nil && actor.User.ID > 0 {
+		updatedBy = actor.User.ID
+	}
+
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curVer int
+		err := t.QueryRowContext(ctx, `SELECT version FROM structured_configs WHERE project_id = ? AND repo = ?`, projectID, normRepo).Scan(&curVer)
+		exists := err == nil
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if in.ExpectedVersion != nil && *in.ExpectedVersion != curVer {
+			return fmt.Errorf("structured config version mismatch (have %d, expected %d): %w", curVer, *in.ExpectedVersion, kernel.ErrConflict)
+		}
+		nextVer := curVer + 1
+		if exists {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_configs SET config_json = ?, version = ?, updated_by = ?, updated_at = ? WHERE project_id = ? AND repo = ?`,
+				string(raw), nextVer, updatedBy, now, projectID, normRepo); err != nil {
+				return err
+			}
+		} else {
+			if _, err := t.ExecContext(ctx, `INSERT INTO structured_configs(project_id, repo, config_json, version, updated_by, created_at, updated_at) VALUES (?,?,?,?,?,?,?)`,
+				projectID, normRepo, string(raw), nextVer, updatedBy, now, now); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvConfigUpdated,
+			ProjectID: projectID,
+			Field:     "strategy_config",
+			New:       validated.Mode,
+			Data:      map[string]any{"repo": normRepo, "version": nextVer},
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.ResolveConfig(ctx, projectID, normRepo)
+}
+
+// ResetConfig deletes a project or per-repo override so it inherits defaults.
+func (s *Store) ResetConfig(ctx context.Context, actor *kernel.Actor, projectID int64, repo string, expectedVersion *int) (*ResolvedConfig, error) {
+	normRepo := NormalizeRepo(repo)
+	err := s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curVer int
+		err := t.QueryRowContext(ctx, `SELECT version FROM structured_configs WHERE project_id = ? AND repo = ?`, projectID, normRepo).Scan(&curVer)
+		if errors.Is(err, sql.ErrNoRows) {
+			if expectedVersion != nil && *expectedVersion != 0 {
+				return fmt.Errorf("structured config version mismatch (have 0, expected %d): %w", *expectedVersion, kernel.ErrConflict)
+			}
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if expectedVersion != nil && *expectedVersion != curVer {
+			return fmt.Errorf("structured config version mismatch (have %d, expected %d): %w", curVer, *expectedVersion, kernel.ErrConflict)
+		}
+		if _, err := t.ExecContext(ctx, `DELETE FROM structured_configs WHERE project_id = ? AND repo = ?`, projectID, normRepo); err != nil {
+			return err
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvConfigUpdated,
+			ProjectID: projectID,
+			Field:     "strategy_config_reset",
+			Data:      map[string]any{"repo": normRepo},
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return s.ResolveConfig(ctx, projectID, normRepo)
+}
+
+// RecordDecision inserts a strategy decision row and returns its ID.
+func (s *Store) RecordDecision(ctx context.Context, actor *kernel.Actor, dec StrategyDecision) (int64, error) {
+	sigJSON, err := json.Marshal(dec.Signals)
+	if err != nil {
+		return 0, err
+	}
+	reasons := dec.Reasons
+	if reasons == nil {
+		reasons = []string{}
+	}
+	reasonJSON, err := json.Marshal(reasons)
+	if err != nil {
+		return 0, err
+	}
+	now := s.k.NowMS()
+	var id int64
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		return t.QueryRowContext(ctx, `INSERT INTO structured_decisions
+			(project_id, issue_id, repo, strategy, risk_score, signals_json, reasons_json, override_by, outcome, review_rounds, findings_total, decided_at)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			dec.ProjectID, dec.IssueID, NormalizeRepo(dec.Repo), dec.Strategy, dec.RiskScore,
+			string(sigJSON), string(reasonJSON), dec.OverrideBy, dec.Outcome, dec.ReviewRounds, dec.FindingsTotal, now).Scan(&id)
+	})
+	return id, err
+}
+
+// RecordOutcome updates the latest uncompleted strategy decision for an issue
+// (or a specific decisionID when non-zero) with its outcome and review metrics (H9).
+func (s *Store) RecordOutcome(ctx context.Context, actor *kernel.Actor, issueID int64, decisionID int64, outcome string, addRounds, addFindings int) error {
+	now := s.k.NowMS()
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		targetID := decisionID
+		if targetID == 0 {
+			err := t.QueryRowContext(ctx, `SELECT id FROM structured_decisions
+				WHERE issue_id = ? AND outcome = '' ORDER BY decided_at DESC, id DESC LIMIT 1`, issueID).Scan(&targetID)
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+		}
+		if outcome != "" {
+			_, err := t.ExecContext(ctx, `UPDATE structured_decisions
+				SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
+					review_rounds = review_rounds + ?,
+					findings_total = findings_total + ?,
+					completed_at = coalesce(completed_at, ?)
+				WHERE id = ?`, outcome, addRounds, addFindings, now, targetID)
+			return err
+		}
+		_, err := t.ExecContext(ctx, `UPDATE structured_decisions
+			SET review_rounds = review_rounds + ?,
+				findings_total = findings_total + ?
+			WHERE id = ?`, addRounds, addFindings, targetID)
+		return err
+	})
+}
+
+// LatestDecision returns the most recent StrategyDecision for an issue, or nil.
+func (s *Store) LatestDecision(ctx context.Context, issueID int64) (*StrategyDecision, error) {
+	row := s.k.DB.R.QueryRowContext(ctx, `SELECT d.id, d.project_id, d.issue_id, p.key || '-' || i.number,
+		d.repo, d.strategy, d.risk_score, d.signals_json, d.reasons_json, d.override_by,
+		d.outcome, d.review_rounds, d.findings_total, d.decided_at, d.completed_at
+		FROM structured_decisions d
+		JOIN issues i ON i.id = d.issue_id
+		JOIN projects p ON p.id = d.project_id
+		WHERE d.issue_id = ? ORDER BY d.decided_at DESC, d.id DESC LIMIT 1`, issueID)
+	d, err := scanDecision(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return d, err
+}
+
+// OutcomeStats aggregates measured outcomes by strategy over the last `days` days.
+func (s *Store) OutcomeStats(ctx context.Context, projectID int64, repo string, days int) (*OutcomeReport, error) {
+	if days <= 0 {
+		days = 30
+	}
+	if days > 365 {
+		days = 365
+	}
+	normRepo := NormalizeRepo(repo)
+	cutoff := s.k.Now().AddDate(0, 0, -days).UnixMilli()
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if normRepo != "" {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT strategy,
+			count(*),
+			sum(CASE WHEN outcome = 'shipped' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'aborted' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'released' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = '' THEN 1 ELSE 0 END),
+			coalesce(avg(risk_score), 0),
+			coalesce(avg(review_rounds), 0),
+			coalesce(sum(findings_total), 0)
+			FROM structured_decisions
+			WHERE project_id = ? AND repo = ? AND decided_at >= ?
+			GROUP BY strategy ORDER BY strategy ASC`, projectID, normRepo, cutoff)
+	} else {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT strategy,
+			count(*),
+			sum(CASE WHEN outcome = 'shipped' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'failed' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'aborted' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = 'released' THEN 1 ELSE 0 END),
+			sum(CASE WHEN outcome = '' THEN 1 ELSE 0 END),
+			coalesce(avg(risk_score), 0),
+			coalesce(avg(review_rounds), 0),
+			coalesce(sum(findings_total), 0)
+			FROM structured_decisions
+			WHERE project_id = ? AND decided_at >= ?
+			GROUP BY strategy ORDER BY strategy ASC`, projectID, cutoff)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	rep := &OutcomeReport{
+		Days:    days,
+		Repo:    normRepo,
+		Buckets: []StrategyBucket{},
+	}
+	for rows.Next() {
+		var b StrategyBucket
+		if err := rows.Scan(&b.Strategy, &b.Total, &b.Shipped, &b.Failed, &b.Aborted, &b.Released, &b.InFlight,
+			&b.AvgRiskScore, &b.AvgReviewRounds, &b.TotalFindings); err != nil {
+			return nil, err
+		}
+		settled := b.Total - b.InFlight
+		if settled > 0 {
+			b.ShipRate = math.Round(float64(b.Shipped)/float64(settled)*1000) / 1000
+		}
+		b.AvgRiskScore = math.Round(b.AvgRiskScore*100) / 100
+		b.AvgReviewRounds = math.Round(b.AvgReviewRounds*100) / 100
+		rep.Total += b.Total
+		rep.Buckets = append(rep.Buckets, b)
+	}
+	return rep, rows.Err()
+}
+
+// InitStages atomically creates the enabled stage rows for an issue inside a
+// single write transaction. Concurrent calls return the existing active stage
+// runs without duplicating rows (H8). Refuses when all stages are disabled (H8).
+func (s *Store) InitStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, decisionID *int64, repo string, specs []StageSpec, branch, worktree string, sessionID *int64) ([]StageRun, bool, error) {
+	enabled := EnabledStages(specs)
+	if len(enabled) == 0 {
+		return nil, false, kernel.Invalid("cannot start structured workflow: all stages are disabled")
+	}
+	normRepo := NormalizeRepo(repo)
+	now := s.k.NowMS()
+	created := false
+
+	err := s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var activeCount int
+		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM structured_stage_runs
+			WHERE issue_id = ? AND state IN (?, ?, ?, ?)`, issueID, StatePending, StateWorking, StateReviewing, StateRevising).Scan(&activeCount); err != nil {
+			return err
+		}
+		if activeCount > 0 {
+			return nil
+		}
+		for i, st := range enabled {
+			state := StatePending
+			var startedAt any
+			if i == 0 {
+				state = StateWorking
+				startedAt = now
+			}
+			maxR := st.MaxReviewRounds
+			if st.ReviewEnabled && maxR <= 0 {
+				maxR = 3
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO structured_stage_runs
+				(project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
+				 fresh_session, blind, allow_red_tests, non_diff_review, review_enabled,
+				 first_review_model, followup_review_model, done_condition, instructions,
+				 review_round, max_rounds, session_id, branch, worktree, reflexion_json, started_at, updated_at)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+				projectID, issueID, decisionID, normRepo, i, st.ID, st.Name, state,
+				boolInt(st.FreshSession), boolInt(st.Blind), boolInt(st.AllowRedTests), boolInt(st.NonDiffReview), boolInt(st.ReviewEnabled),
+				st.FirstReviewModel, st.FollowupReviewModel, st.DoneCondition, st.Instructions,
+				0, maxR, sessionID, strings.TrimSpace(branch), strings.TrimSpace(worktree), "[]", startedAt, now); err != nil {
+				return err
+			}
+		}
+		created = true
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: projectID,
+			IssueID:   issueID,
+			Field:     "started",
+			New:       enabled[0].ID,
+			Data:      map[string]any{"stage_count": len(enabled), "repo": normRepo},
+		})
+		return nil
+	})
+	if err != nil {
+		return nil, false, err
+	}
+	runs, err := s.ListStages(ctx, issueID)
+	return runs, created, err
+}
+
+// ListStages returns the latest structured workflow batch of stage runs for an issue.
+func (s *Store) ListStages(ctx context.Context, issueID int64) ([]StageRun, error) {
+	var latestID int64
+	var decID sql.NullInt64
+	err := s.k.DB.R.QueryRowContext(ctx, `SELECT id, decision_id FROM structured_stage_runs
+		WHERE issue_id = ? ORDER BY id DESC LIMIT 1`, issueID).Scan(&latestID, &decID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return []StageRun{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	var rows *sql.Rows
+	if decID.Valid {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+			WHERE issue_id = ? AND decision_id = ? ORDER BY stage_index ASC, id ASC`, issueID, decID.Int64)
+	} else {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+			WHERE issue_id = ? AND decision_id IS NULL ORDER BY stage_index ASC, id ASC`, issueID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return scanStages(rows)
+}
+
+// FailStage marks a stage run as failed, skips any remaining pending stages in
+// the same workflow batch, and records OutcomeFailed on the decision (C5).
+func (s *Store) FailStage(ctx context.Context, actor *kernel.Actor, st StageRun, reason string, addRounds, addFindings int) error {
+	ref := st.Reflexion
+	if ref == nil {
+		ref = []ReflexionEntry{}
+	}
+	refJSON, err := json.Marshal(ref)
+	if err != nil {
+		return err
+	}
+	now := s.k.NowMS()
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			state = ?, last_summary = ?, reflexion_json = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+			WHERE id = ?`, StateFailed, strings.TrimSpace(reason), string(refJSON), now, now, st.ID); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			state = ?, finished_at = coalesce(finished_at, ?), updated_at = ?
+			WHERE issue_id = ? AND state = ? AND stage_index > ?`, StateSkipped, now, now, st.IssueID, StatePending, st.StageIndex); err != nil {
+			return err
+		}
+		if st.DecisionID != nil && *st.DecisionID > 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_decisions SET
+				outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
+				review_rounds = review_rounds + ?,
+				findings_total = findings_total + ?,
+				completed_at = coalesce(completed_at, ?)
+				WHERE id = ?`, OutcomeFailed, addRounds, addFindings, now, *st.DecisionID); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: st.ProjectID,
+			IssueID:   st.IssueID,
+			Field:     "failed",
+			New:       StateFailed,
+			Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound, "reason": reason},
+		})
+		return nil
+	})
+}
+
+// ActiveStage returns the currently active (working, reviewing, or revising)
+// stage run for an issue, or nil if none is active.
+func (s *Store) ActiveStage(ctx context.Context, issueID int64) (*StageRun, error) {
+	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		WHERE issue_id = ? AND state IN (?, ?, ?) ORDER BY stage_index ASC, id ASC LIMIT 1`,
+		issueID, StateWorking, StateReviewing, StateRevising)
+	st, err := scanStage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return st, err
+}
+
+// StageByAuditID returns the stage run waiting on a specific code_audits.id, or nil.
+func (s *Store) StageByAuditID(ctx context.Context, auditID int64) (*StageRun, error) {
+	row := s.k.DB.R.QueryRowContext(ctx, `SELECT `+stageCols+` FROM structured_stage_runs
+		WHERE audit_id = ? AND state = ? ORDER BY id DESC LIMIT 1`, auditID, StateReviewing)
+	st, err := scanStage(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return st, err
+}
+
+// ActiveWorktrees lists every active structured stage that carries a worktree
+// or branch, optionally filtered by projectID (0 = all projects). Used by
+// autopilotHeld and `wp tidy` so clean-session transitions never sweep an
+// in-progress stage's worktree (H8).
+func (s *Store) ActiveWorktrees(ctx context.Context, projectID int64) ([]ActiveWorktree, error) {
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if projectID > 0 {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT s.issue_id, p.key || '-' || i.number, s.stage_id, s.state, s.branch, s.worktree, s.project_id
+			FROM structured_stage_runs s
+			JOIN issues i ON i.id = s.issue_id
+			JOIN projects p ON p.id = s.project_id
+			WHERE s.project_id = ? AND s.state IN (?, ?, ?) AND (s.worktree != '' OR s.branch != '')
+			ORDER BY s.updated_at DESC`, projectID, StateWorking, StateReviewing, StateRevising)
+	} else {
+		rows, err = s.k.DB.R.QueryContext(ctx, `SELECT s.issue_id, p.key || '-' || i.number, s.stage_id, s.state, s.branch, s.worktree, s.project_id
+			FROM structured_stage_runs s
+			JOIN issues i ON i.id = s.issue_id
+			JOIN projects p ON p.id = s.project_id
+			WHERE s.state IN (?, ?, ?) AND (s.worktree != '' OR s.branch != '')
+			ORDER BY s.updated_at DESC`, StateWorking, StateReviewing, StateRevising)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ActiveWorktree
+	for rows.Next() {
+		var w ActiveWorktree
+		if err := rows.Scan(&w.IssueID, &w.IssueKey, &w.StageID, &w.State, &w.Branch, &w.Worktree, &w.ProjectID); err != nil {
+			return nil, err
+		}
+		out = append(out, w)
+	}
+	return out, rows.Err()
+}
+
+// UpdateStage updates a StageRun row atomically and emits EvStageUpdated.
+func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRun, eventField string) error {
+	ref := st.Reflexion
+	if ref == nil {
+		ref = []ReflexionEntry{}
+	}
+	refJSON, err := json.Marshal(ref)
+	if err != nil {
+		return err
+	}
+	now := s.k.NowMS()
+	var startedMS, finishedMS any
+	if st.StartedAt != nil {
+		startedMS = st.StartedAt.UnixMilli()
+	}
+	if st.FinishedAt != nil {
+		finishedMS = st.FinishedAt.UnixMilli()
+	}
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET
+			repo = ?, state = ?, review_round = ?, audit_id = ?, session_id = ?,
+			branch = ?, worktree = ?, artifact_ref = ?, last_summary = ?,
+			reflexion_json = ?, started_at = ?, finished_at = ?, updated_at = ?
+			WHERE id = ?`,
+			NormalizeRepo(st.Repo), st.State, st.ReviewRound, st.AuditID, st.SessionID,
+			strings.TrimSpace(st.Branch), strings.TrimSpace(st.Worktree), strings.TrimSpace(st.ArtifactRef),
+			strings.TrimSpace(st.LastSummary), string(refJSON), startedMS, finishedMS, now, st.ID)
+		if err != nil {
+			return err
+		}
+		if eventField != "" {
+			t.Emit(&kernel.Event{
+				Kind:      EvStageUpdated,
+				ProjectID: st.ProjectID,
+				IssueID:   st.IssueID,
+				Field:     eventField,
+				New:       st.State,
+				Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound},
+			})
+		}
+		return nil
+	})
+}
+
+// AbortStages transitions every non-terminal stage of an issue to aborted and
+// records the abort outcome on its strategy decision. Returns any active
+// audit IDs that should be cancelled by the caller.
+func (s *Store) AbortStages(ctx context.Context, actor *kernel.Actor, projectID, issueID int64, reason string) (abortedCount int, auditIDs []int64, err error) {
+	now := s.k.NowMS()
+	var decisionID int64
+	err = s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		rows, err := t.QueryContext(ctx, `SELECT id, decision_id, audit_id FROM structured_stage_runs
+			WHERE issue_id = ? AND state IN (?, ?, ?, ?)`,
+			issueID, StatePending, StateWorking, StateReviewing, StateRevising)
+		if err != nil {
+			return err
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			var did, aid sql.NullInt64
+			if err := rows.Scan(&id, &did, &aid); err != nil {
+				rows.Close()
+				return err
+			}
+			ids = append(ids, id)
+			if did.Valid && decisionID == 0 {
+				decisionID = did.Int64
+			}
+			if aid.Valid && aid.Int64 > 0 {
+				auditIDs = append(auditIDs, aid.Int64)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		rows.Close()
+		if len(ids) == 0 {
+			return nil
+		}
+		for _, id := range ids {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_stage_runs
+				SET state = ?, last_summary = CASE WHEN ? != '' THEN ? ELSE last_summary END,
+				    finished_at = coalesce(finished_at, ?), updated_at = ?
+				WHERE id = ?`, StateAborted, reason, reason, now, now, id); err != nil {
+				return err
+			}
+		}
+		abortedCount = len(ids)
+		if decisionID > 0 {
+			if _, err := t.ExecContext(ctx, `UPDATE structured_decisions
+				SET outcome = CASE WHEN outcome = '' THEN ? ELSE outcome END,
+				    completed_at = coalesce(completed_at, ?)
+				WHERE id = ?`, OutcomeAborted, now, decisionID); err != nil {
+				return err
+			}
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: projectID,
+			IssueID:   issueID,
+			Field:     "aborted",
+			New:       StateAborted,
+			Data:      map[string]any{"aborted_stages": abortedCount, "reason": reason},
+		})
+		return nil
+	})
+	return abortedCount, auditIDs, err
+}
+
+const stageCols = `id, project_id, issue_id, decision_id, repo, stage_index, stage_id, stage_name, state,
+	fresh_session, blind, allow_red_tests, non_diff_review, review_enabled,
+	first_review_model, followup_review_model, done_condition, instructions,
+	review_round, max_rounds, audit_id, session_id, branch, worktree, artifact_ref,
+	last_summary, reflexion_json, started_at, finished_at, updated_at`
+
+func scanStage(sc interface{ Scan(...any) error }) (*StageRun, error) {
+	var st StageRun
+	var decID, audID, sessID, startMS, finMS sql.NullInt64
+	var fresh, blind, red, nonDiff, revEn int
+	var refJSON string
+	var updMS int64
+	if err := sc.Scan(
+		&st.ID, &st.ProjectID, &st.IssueID, &decID, &st.Repo, &st.StageIndex, &st.StageID, &st.StageName, &st.State,
+		&fresh, &blind, &red, &nonDiff, &revEn,
+		&st.FirstReviewModel, &st.FollowupReviewModel, &st.DoneCondition, &st.Instructions,
+		&st.ReviewRound, &st.MaxRounds, &audID, &sessID, &st.Branch, &st.Worktree, &st.ArtifactRef,
+		&st.LastSummary, &refJSON, &startMS, &finMS, &updMS,
+	); err != nil {
+		return nil, err
+	}
+	st.FreshSession = fresh != 0
+	st.Blind = blind != 0
+	st.AllowRedTests = red != 0
+	st.NonDiffReview = nonDiff != 0
+	st.ReviewEnabled = revEn != 0
+	if decID.Valid {
+		v := decID.Int64
+		st.DecisionID = &v
+	}
+	if audID.Valid {
+		v := audID.Int64
+		st.AuditID = &v
+	}
+	if sessID.Valid {
+		v := sessID.Int64
+		st.SessionID = &v
+	}
+	if startMS.Valid {
+		t := time.UnixMilli(startMS.Int64).UTC()
+		st.StartedAt = &t
+	}
+	if finMS.Valid {
+		t := time.UnixMilli(finMS.Int64).UTC()
+		st.FinishedAt = &t
+	}
+	st.UpdatedAt = time.UnixMilli(updMS).UTC()
+	if refJSON != "" && refJSON != "[]" {
+		_ = json.Unmarshal([]byte(refJSON), &st.Reflexion)
+	}
+	return &st, nil
+}
+
+func scanStages(rows *sql.Rows) ([]StageRun, error) {
+	defer rows.Close()
+	out := []StageRun{}
+	for rows.Next() {
+		st, err := scanStage(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *st)
+	}
+	return out, rows.Err()
+}
+
+func scanDecision(sc interface{ Scan(...any) error }) (*StrategyDecision, error) {
+	var d StrategyDecision
+	var sigJSON, reasonJSON string
+	var decMS int64
+	var compMS sql.NullInt64
+	if err := sc.Scan(&d.ID, &d.ProjectID, &d.IssueID, &d.IssueKey, &d.Repo, &d.Strategy, &d.RiskScore,
+		&sigJSON, &reasonJSON, &d.OverrideBy, &d.Outcome, &d.ReviewRounds, &d.FindingsTotal, &decMS, &compMS); err != nil {
+		return nil, err
+	}
+	_ = json.Unmarshal([]byte(sigJSON), &d.Signals)
+	_ = json.Unmarshal([]byte(reasonJSON), &d.Reasons)
+	d.DecidedAt = time.UnixMilli(decMS).UTC()
+	if compMS.Valid {
+		t := time.UnixMilli(compMS.Int64).UTC()
+		d.CompletedAt = &t
+	}
+	return &d, nil
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
