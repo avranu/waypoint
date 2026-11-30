@@ -282,6 +282,31 @@ func TestAggregateCouncilFindingsC4AndH11(t *testing.T) {
 	if len(keptNeg) != 5 {
 		t.Fatalf("2493.30: expected all 5 negative-case findings to remain separate, got %d", len(keptNeg))
 	}
+
+	// Audit #2509.2: merged cluster verdict uses conservative precedence
+	// (confirmed > unrefuted > refuted) so one sibling's refutation never masks
+	// another family's confirmed or unrefuted assertion.
+	refThenUnref, _ := AggregateCouncilFindings([]CouncilFinding{
+		{FindingID: 90, AuditID: 900, Family: "mistral", Path: "internal/v.go", Line: 30, Severity: "high", Verdict: "refuted", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
+		{FindingID: 91, AuditID: 901, Family: "deepseek", Path: "internal/v.go", Line: 31, Severity: "high", Verdict: "", Title: "Missing lock on cache map", Problem: "Concurrent write to cache map without mutex."},
+	}, 10)
+	if len(refThenUnref) != 1 || refThenUnref[0].Verdict != "" {
+		t.Fatalf("2509.2: refuted+unrefuted should clear refuted verdict, got %+v", refThenUnref)
+	}
+	refThenConf, _ := AggregateCouncilFindings([]CouncilFinding{
+		{FindingID: 92, AuditID: 902, Family: "mistral", Path: "internal/v.go", Line: 40, Severity: "high", Verdict: "refuted", Title: "Unchecked close error", Problem: "File close error discarded on write."},
+		{FindingID: 93, AuditID: 903, Family: "gemini", Path: "internal/v.go", Line: 41, Severity: "high", Verdict: "confirmed", Title: "Unchecked close error", Problem: "File close error discarded on write."},
+	}, 10)
+	if len(refThenConf) != 1 || refThenConf[0].Verdict != "confirmed" {
+		t.Fatalf("2509.2: refuted+confirmed should become confirmed, got %+v", refThenConf)
+	}
+	bothRef, _ := AggregateCouncilFindings([]CouncilFinding{
+		{FindingID: 94, AuditID: 904, Family: "mistral", Path: "internal/v.go", Line: 50, Severity: "high", Verdict: "refuted", Title: "Stale cache key", Problem: "Cache key omits tenant prefix."},
+		{FindingID: 95, AuditID: 905, Family: "gemini", Path: "internal/v.go", Line: 51, Severity: "high", Verdict: "refuted", Title: "Stale cache key", Problem: "Cache key omits tenant prefix."},
+	}, 10)
+	if len(bothRef) != 1 || bothRef[0].Verdict != "refuted" {
+		t.Fatalf("2509.2: refuted+refuted should stay refuted, got %+v", bothRef)
+	}
 }
 
 // TestMultiModelValidationBoundariesCleanAndTrigger proves Audits #2493.22,

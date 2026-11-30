@@ -393,6 +393,12 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		if ref := strings.TrimSpace(raw.RefersTo); ref != "" && dst.RefersTo == "" {
 			dst.RefersTo = ref
 		}
+		// Merge verifier verdicts conservatively: confirmed > unrefuted > refuted
+		// so one sibling's refutation never labels a finding that another family
+		// asserted (or the verifier confirmed) as refuted (Audit #2509.2).
+		if councilVerdictRank(raw.Verdict) < councilVerdictRank(dst.Verdict) {
+			dst.Verdict = strings.TrimSpace(raw.Verdict)
+		}
 		if ev := strings.TrimSpace(raw.Evidence); ev != "" && !strings.Contains(dst.Evidence, ev) {
 			if dst.Evidence == "" {
 				dst.Evidence = ev
@@ -444,6 +450,17 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		return a.origOrder - b.origOrder
 	})
 	return kept, dropped
+}
+
+func councilVerdictRank(verdict string) int {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case "confirmed":
+		return 0
+	case "refuted":
+		return 2
+	default:
+		return 1
+	}
 }
 
 func canMergeCouncil(dst CouncilCluster, auditID int64, normPath string, line int, title, problem string) bool {

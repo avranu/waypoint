@@ -948,9 +948,10 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 				if cl.Severity != orig.Severity || cl.Consensus > 1 ||
 					strings.TrimSpace(cl.Problem) != strings.TrimSpace(orig.Problem) ||
 					newConfirm != strings.TrimSpace(orig.Confirm) ||
-					newRefers != strings.TrimSpace(orig.RefersTo) {
-					if _, perr := t.ExecContext(ctx, `UPDATE code_audit_findings SET severity = ?, title = ?, problem = ?, confirm = ?, refers_to = ? WHERE id = ?`,
-						cl.Severity, excerpt(newTitle, 200), excerpt(cl.Problem, 4000), excerpt(newConfirm, 2000), excerpt(newRefers, 200), canonID); perr != nil {
+					newRefers != strings.TrimSpace(orig.RefersTo) ||
+					strings.TrimSpace(cl.Verdict) != strings.TrimSpace(orig.Verdict) {
+					if _, perr := t.ExecContext(ctx, `UPDATE code_audit_findings SET severity = ?, title = ?, problem = ?, confirm = ?, refers_to = ?, verdict = ? WHERE id = ?`,
+						cl.Severity, excerpt(newTitle, 200), excerpt(cl.Problem, 4000), excerpt(newConfirm, 2000), excerpt(newRefers, 200), cl.Verdict, canonID); perr != nil {
 						return perr
 					}
 				}
