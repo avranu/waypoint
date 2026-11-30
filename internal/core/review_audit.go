@@ -1685,9 +1685,12 @@ func (s *Service) cancelOrphanReviewAudits(ctx context.Context) {
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
 		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+`
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
+		AND NOT (a.created_at > ? AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
+			AND coalesce(w.reason, '') NOT LIKE ?
+			AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done')))
 		LIMIT 20`, AuditReview, cutoff, roundAuditOutwaited+"%", roundCancelledBy+"%",
 		AuditReview, cutoff, roundCancelledBy+"%",
-		AuditReview, reviewerKeyLike, AuditReview, familyKeyLike)
+		AuditReview, reviewerKeyLike, AuditReview, familyKeyLike, cutoff, roundCancelledBy+"%")
 	s.cancelAuditRows(ctx, rows, err, "cancel an orphaned audit")
 }
 
@@ -1765,7 +1768,7 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 		AND `+reviewerOutlives+`
 		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
-		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ? AND a.request_key LIKE ?
 		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
 		AND coalesce(w.reason, '') NOT LIKE ?
 		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))

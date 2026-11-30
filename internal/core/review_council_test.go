@@ -1819,6 +1819,27 @@ func TestMultiModelCouncilAudit2518Regressions(t *testing.T) {
 		if closed || !strings.Contains(msg, "Critical SSRF in webhook fetcher") {
 			t.Fatalf("2518.2 violated: shipAudited closed round or hid sibling critical finding: closed=%v msg=%q", closed, msg)
 		}
+
+		// 2528.1: when a round ends done before council settles while a sibling is
+		// still running, cancelOrphanReviewAudits MUST NOT cancel it and
+		// handOverRoundAudits hands the running sibling over to the PR!
+		r4Res, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'done', ?, ?)`, iss.ID, now, now)
+		r4ID, _ := r4Res.LastInsertId()
+		s4Res, _ := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, model, target_family, request_key, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', ?, 'running', '', 'deepseek', ?, 'review', ?, ?)`,
+			a.p.ID, forgeID, prID, fmt.Sprintf(familyAuditKey, r4ID, "deepseek"), a.admin.User.ID, now)
+		s4ID, _ := s4Res.LastInsertId()
+		a.s.cancelOrphanReviewAudits(a.ctx)
+		var s4Status, s4Purpose string
+		_ = a.s.db.R.QueryRow(`SELECT status, purpose FROM code_audits WHERE id = ?`, s4ID).Scan(&s4Status, &s4Purpose)
+		if s4Status != AuditRunning {
+			t.Fatalf("2528.1 violated: cancelOrphanReviewAudits cancelled running unsettled sibling (status=%q)", s4Status)
+		}
+		a.s.handOverRoundAudits(a.ctx)
+		_ = a.s.db.R.QueryRow(`SELECT status, purpose FROM code_audits WHERE id = ?`, s4ID).Scan(&s4Status, &s4Purpose)
+		if s4Status != AuditRunning || s4Purpose != "" {
+			t.Fatalf("2528.1 violated: handOverRoundAudits did not hand over running unsettled sibling to PR (status=%q purpose=%q)", s4Status, s4Purpose)
+		}
 	})
 
 	// 2518.4 & 2518.5: targeted primary failure triggers untargeted :other retry,
