@@ -552,7 +552,7 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	}
 	if in.Check == checkDisagreed && cid != 0 {
 		s.setCLIUndelivered(ctx, &in, checkSession, r.issueID, checkCLI, fmt.Sprintf("check:%d:%%", cid), true, now)
-	} else if r.state == RoundRunning && in.Check == checkAbsent && r.sessionID.Valid && in.Decided == 0 {
+	} else if r.state == RoundRunning && in.Check == checkAbsent && r.sessionID.Valid {
 		s.setCLIUndelivered(ctx, &in, r.sessionID.Int64, r.issueID, sessionCLI, fmt.Sprintf("review:%d", r.id), false, now)
 	}
 	return in, nil

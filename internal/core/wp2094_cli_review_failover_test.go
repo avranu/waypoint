@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -940,14 +941,19 @@ func TestCLIReviewSessionModelReportHoldMarksDelivered(t *testing.T) {
 	}
 	// deliverCLIReview queues review:<round> with the session-review prompt.
 	a.tick(time.Second)
+	var queuedBody string
+	if err := a.s.db.R.QueryRow(`SELECT body FROM session_messages WHERE session_id = ? AND step_key LIKE 'review:%' AND state = 'queued' ORDER BY id DESC LIMIT 1`, ag.Session).Scan(&queuedBody); err != nil {
+		t.Fatal(err)
+	}
 
-	// Re-run wp ship: reviewAgain returns reportHold (needReport).
+	// Re-run wp ship: reviewAgain returns reportHold (needReport) AND includes
+	// the queued review brief so it is not lost when marked delivered (2491.4).
 	res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
 		Project: a.p.Key, Head: "wp-cli-sess-model", Title: task.Title, Body: "Changes.",
 		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
 	})
-	if err != nil || !strings.Contains(res2.Held, "wp audit report") {
-		t.Fatalf("re-ship reportHold = %+v, err=%v", res2, err)
+	if err != nil || !strings.Contains(res2.Held, "wp audit report") || !strings.Contains(res2.Held, queuedBody) {
+		t.Fatalf("re-ship reportHold missing queued brief or report instructions: err=%v\nheld=%s", err, res2.Held)
 	}
 
 	// Past the 15m undelivered window: PR must NOT open because reportHold
@@ -1385,5 +1391,292 @@ func TestCLIReviewStopOnOpenPRReportsCarryFailure(t *testing.T) {
 	}
 	if strings.Contains(body, "were carried to its review gate") || !strings.Contains(body, "couldn't carry all review findings to its review gate") {
 		t.Fatalf("round body misreported carry failure:\n%s", body)
+	}
+}
+
+// WP-2094 (Audit 2491.1): A transient forge error during failover must NOT
+// commit the round as Skipped or stop its step before CreatePR succeeds:
+// plain wp ship must keep holding, and once the forge recovers, retry must
+// open the PR unarmed with findings carried.
+func TestCLIReviewFailoverForgeErrorRetriesAndStillHoldsPlainShip(t *testing.T) {
+	a, g, ag, task, roundID, auditID := cliReviewEnv(t, "ag-forge-err-1")
+
+	g.sm.Lock()
+	g.createErr = errors.New("forge 503 unavailable")
+	g.sm.Unlock()
+
+	// Failover attempt past 15m fails transiently on CreatePR.
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 0 {
+		t.Fatalf("expected 0 PRs while forge failing, got %d", len(created))
+	}
+	var state string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if state != RoundRunning {
+		t.Fatalf("round state after transient forge error = %q, want %q", state, RoundRunning)
+	}
+	// While the round is still waiting to retry, plain wp ship must still hold
+	// instead of bypassing the review and arming an unreviewed PR.
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" || res.Pull != nil {
+		t.Fatalf("plain wp ship after transient failover error = %+v, err=%v; want held", res, err)
+	}
+
+	// Re-queue review:<round> (re-ship delivered it) or test recovery directly:
+	// let's check a fresh undelivered round's retry recovery in a subtest too.
+	g.sm.Lock()
+	g.createErr = nil
+	g.sm.Unlock()
+
+	// Re-tick past retry backoff on a second round where no re-ship intervened.
+	a2, g2, _, _, round2, audit2 := cliReviewEnv(t, "ag-forge-err-2")
+	g2.sm.Lock()
+	g2.createErr = errors.New("forge 503 unavailable")
+	g2.sm.Unlock()
+	a2.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+	g2.sm.Lock()
+	g2.createErr = nil
+	g2.sm.Unlock()
+	a2.tick(5 * time.Minute)
+	if created, _, _, _ := g2.snapshot(); len(created) != 1 {
+		t.Fatalf("after forge recovered, created %d PRs for round %d, want 1", len(created), round2)
+	}
+	var carriedPR int64
+	if err := a2.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, audit2).Scan(&carriedPR); err != nil {
+		t.Fatal(err)
+	}
+	if carriedPR == 0 {
+		t.Fatalf("recovered failover did not carry audit %d (initial audit %d)", audit2, auditID)
+	}
+}
+
+// WP-2094 (Audit 2491.2): On an already-open PR with an active --review round,
+// both `wp ship --review` and plain `wp ship` (ShipAuto) must route through
+// reviewAgain / checkMarks rather than saying "under way" or bypassing the
+// review hold and arming auto-merge unchecked.
+func TestCLIReviewOnOpenPRCanReportMarksViaPlainOrReviewShip(t *testing.T) {
+	for _, intent := range []string{ShipReview, ShipAuto} {
+		t.Run("intent_"+intent, func(t *testing.T) {
+			a, _, _ := firstEnv(t)
+			_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+			ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+			cliID := "ag-openpr-report-" + intent
+			sid := a.s.EnsureCLISession(a.ctx, ag, cliID, "laptop", "antigravity", "/work/app")
+			if sid == 0 {
+				t.Fatal("EnsureCLISession returned 0")
+			}
+			ag.Session = sid
+
+			task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI open PR report " + intent, Agent: "google/antigravity"})
+			if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+				t.Fatal(err)
+			}
+			branch := "wp-cli-openpr-report-" + intent
+			opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Initial.",
+				Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+				HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || opened.Pull == nil {
+				t.Fatalf("initial open = %+v, err=%v", opened, err)
+			}
+			res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Updated.",
+				Issue: task.Key, For: task.Key, Review: ShipReview,
+				HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || res.Held == "" {
+				t.Fatalf("ShipReview = %+v, err=%v", res, err)
+			}
+			a.tick(time.Second)
+			var roundID, auditID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+				t.Fatal(err)
+			}
+			if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+				VALUES (?, 1, 'Missing nil check', 'internal/a.go', 1, 'high', 'Nil deref.')`, auditID); err != nil {
+				t.Fatal(err)
+			}
+			a.tick(reviewAuditRecheck + time.Second)
+
+			news, err := a.s.AwaitShipNews(a.ctx, ag, cliID, "laptop", task.Key, 50*time.Millisecond)
+			if err != nil || news.Outcome != ShipNewsFindings {
+				t.Fatalf("AwaitShipNews = %+v, err=%v", news, err)
+			}
+			if err := a.s.AckShipNews(a.ctx, ag, cliID, "laptop", task.Key, news.IDs); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.s.MarkAuditFindings(a.ctx, ag, MarkFindings{
+				IDs: []string{itoa64(auditID) + ".1"}, State: "rejected", Note: "guarded by caller",
+			}); err != nil {
+				t.Fatal(err)
+			}
+
+			// Report marks via intent (ShipReview or ShipAuto): must hold for
+			// the marks check and request a check audit (not "under way" and
+			// not returning Pull with no check!).
+			res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+				Project: a.p.Key, Head: branch, Title: task.Title, Body: "Updated.",
+				Issue: task.Key, For: task.Key, Review: intent,
+				HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+			})
+			if err != nil || res2.Held == "" || res2.Pull != nil {
+				t.Fatalf("report ship (%s) = %+v, err=%v; want held for marks check", intent, res2, err)
+			}
+			if strings.Contains(res2.Held, "under way") {
+				t.Fatalf("report ship (%s) stuck on 'under way': %s", intent, res2.Held)
+			}
+			var checkID int64
+			if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)+":check").Scan(&checkID); err != nil || checkID == 0 {
+				t.Fatalf("report ship (%s) did not request marks check audit: id=%d err=%v", intent, checkID, err)
+			}
+		})
+	}
+}
+
+// WP-2094 (Audit 2491.3): During failover on an already-open armed PR, auto-merge
+// must be disarmed and the audit must be carried to the PR BEFORE the round ends
+// (lifting reviewHold), so there is no window where an armed PR has neither hold.
+func TestCLIReviewFailoverOnArmedOpenPRDisarmsAndCarriesBeforeEndingRound(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-openpr-order-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI open PR disarm order", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-order", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial open = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-order", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview = %+v, err=%v", res, err)
+	}
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 critical', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Critical bug', 'internal/a.go', 1, 'critical', 'Bad.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	// Observe the exact moment the round ends (EvWorkLog -> RoundSkipped/RoundFailed):
+	// both disarm and audit carryover MUST already be committed!
+	sawRoundEnd := false
+	var armedWhenEnded *int64
+	var carriedWhenEnded int64
+	a.s.Hub.observe = func(e *Event) {
+		if e.Kind == EvIssueWorkLog && e.New != RoundPending && e.New != RoundRunning {
+			if id, ok := e.Data["entry"].(int64); ok && id == roundID {
+				sawRoundEnd = true
+				_ = a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedWhenEnded)
+				_ = a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&carriedWhenEnded)
+			}
+		}
+	}
+	defer func() { a.s.Hub.observe = nil }()
+
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+	if !sawRoundEnd {
+		t.Fatalf("did not observe EvWorkLog ending round %d", roundID)
+	}
+	if armedWhenEnded != nil {
+		t.Fatalf("PR %d was STILL ARMED at the moment round %d ended (reviewHold lifted before disarm)", prID, roundID)
+	}
+	if carriedWhenEnded != prID {
+		t.Fatalf("audit %d had pr_id=%d at the moment round %d ended, want %d (reviewHold lifted before carry)", auditID, carriedWhenEnded, roundID, prID)
+	}
+}
+
+// WP-2094 (Audit 2491.5): Having one finding already decided (e.g. dismissed on
+// the web audit page or marked before delivery) must NOT disable 15-minute
+// undelivered failover while review:<round> remains queued with no poller.
+func TestCLIReviewUndeliveredWithOneFindingDecidedStillFailsOver(t *testing.T) {
+	a, g, _, _, _, auditID := cliReviewEnv(t, "ag-partial-decided-1")
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 2, 'Second finding', 'internal/core/client.go', 99, 'high', 'Also broken.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	// Person dismisses finding 1 on the audit page while review:<round> stays
+	// queued and un-acked for the CLI session.
+	if _, err := a.s.MarkAuditFindings(a.ctx, a.admin, MarkFindings{
+		IDs: []string{itoa64(auditID) + ".1"}, State: "rejected", Note: "person dismissed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	a.tick(CLIReviewUndeliveredWait + 2*time.Minute)
+	if created, _, _, _ := g.snapshot(); len(created) != 1 {
+		t.Fatalf("created %d PRs with 1 finding already decided, want 1", len(created))
+	}
+}
+
+// WP-2094 (Audit 2491.6): When a CLI session reads and marks all findings
+// outside the queue (without acking review:<round>) and then runs wp ship
+// (which starts the marks check), review:<round> must be marked delivered so
+// the next AwaitShipNews does not immediately return the stale review prompt.
+func TestCLIReviewMarkedOutsideQueueDoesNotReturnStalePromptOnNextWait(t *testing.T) {
+	a, _, ag, task, _, auditID := cliReviewEnv(t, "ag-outside-queue-1")
+
+	if _, err := a.s.MarkAuditFindings(a.ctx, ag, MarkFindings{
+		IDs: []string{itoa64(auditID) + ".1"}, State: "fixed", Note: "fixed it",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-failover", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, err=%v", res, err)
+	}
+
+	news, err := a.s.AwaitShipNews(a.ctx, ag, "ag-outside-queue-1", "laptop", task.Key, 50*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if news.Outcome != ShipNewsWaiting {
+		t.Fatalf("AwaitShipNews after marking outside queue returned outcome=%q (text=%q), want %q", news.Outcome, news.Text, ShipNewsWaiting)
 	}
 }

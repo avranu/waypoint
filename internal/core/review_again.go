@@ -431,15 +431,15 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	p := s.againPolicy()
 	audit, own := in.AuditID, in.OwnID
 	in.ShipOpens, in.Session = true, true
+	var sid int64
+	if g.x != nil {
+		sid = g.x.ID
+	}
 	switch out := decideRound(in); out.Do {
 	case doWait:
 		bp.facts.idleHeld()
 		return fmt.Sprintf("audit #%d, %s's adversarial review round, is still going: end your turn, and Waypoint carries the round on when it ends: it opens the pull request itself, or gives you what it found. Nothing more to run.", audit, g.key), "", nil
 	case doTell:
-		var sid int64
-		if g.x != nil {
-			sid = g.x.ID
-		}
 		if out.Need == needMarks {
 			todo, lines, err := s.againTodoLines(ctx, audit)
 			if err != nil || len(todo) == 0 {
@@ -453,19 +453,21 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
 				g.key, audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
 		}
-		// Handing report instructions back directly on wp ship also delivers any
-		// queued CLI review:<round> prompt (e.g. review_model=session) so
-		// undelivered failover does not fire while the session runs its review
-		// (WP-2094).
-		s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
-		return reportHold(g.key, index, bp.Base), "", nil
-	case doEnd:
-		var sid int64
-		if g.x != nil {
-			sid = g.x.ID
+		// Handing report instructions back directly on wp ship delivers any
+		// queued CLI review:<round> prompt (e.g. review_model=session) and
+		// includes the prompt body so the agent receives the full brief rather
+		// than losing it (WP-2094, Audit 2491.4).
+		hold := reportHold(g.key, index, bp.Base)
+		if body := s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false); body != "" {
+			return body + "\n\n" + hold, "", nil
 		}
-		s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
-		return reportHold(g.key, index, bp.Base), "", nil
+		return hold, "", nil
+	case doEnd:
+		hold := reportHold(g.key, index, bp.Base)
+		if body := s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false); body != "" {
+			return body + "\n\n" + hold, "", nil
+		}
+		return hold, "", nil
 	case doRelease:
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
 		if bp.facts != nil {
@@ -473,6 +475,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 		return "", "", nil
 	}
+	// The agent is reporting this round (all findings decided outside the
+	// queue): deliver any still-queued review:<round> prompt so subsequent
+	// AwaitShipNews waits for the marks check or next round instead of
+	// immediately returning stale findings (WP-2094, Audit 2491.6).
+	s.markShipHoldDelivered(ctx, actor, sid, g.issueID, fmt.Sprintf("review:%d", round), false)
 	if audit == 0 {
 		return "", "", nil
 	}
@@ -639,6 +646,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			if n, _ := res.RowsAffected(); n == 0 {
 				return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.key, ErrConflict)
 			}
+			s.cancelQueuedReviewMessage(ctx, t, round)
 			s.emitWorkLog(ctx, t, g.issueID, round, RoundDone)
 		case RoundDone:
 			if own != 0 {
@@ -685,6 +693,7 @@ func (s *Service) roundReported(ctx context.Context, t *tx, issueID, round int64
 		return err
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
+		s.cancelQueuedReviewMessage(ctx, t, round)
 		s.emitWorkLog(ctx, t, issueID, round, RoundDone)
 	}
 	return nil
@@ -1703,6 +1712,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			return 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.",
 				g.key, check, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
 		}
+		if g.x != nil {
+			s.markShipHoldDelivered(ctx, actor, g.x.ID, g.issueID, fmt.Sprintf("check:%d:%%", check), true)
+		}
 		return check, "", false, false, nil
 	case AuditQueued, AuditRunning:
 		if s.now().Sub(time.UnixMilli(created)) < checkPatience {
@@ -1727,11 +1739,14 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 // markShipHoldDelivered delivers any queued review:<round> or check:<audit>:%
 // session messages when a wp ship hold hands those findings or review
 // instructions back directly to the session, using the same task-binding check,
-// EvSessionMessage event, and session publish as AckShipNews (WP-2094).
-func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessionID, taskID int64, key string, like bool) {
+// EvSessionMessage event, and session publish as AckShipNews (WP-2094). It
+// returns the delivered queued message bodies (joined by blank lines) so
+// callers like reportHold can include an unseen review prompt in the hold text.
+func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessionID, taskID int64, key string, like bool) string {
 	if sessionID == 0 || key == "" {
-		return
+		return ""
 	}
+	var bodies []string
 	delivered := false
 	err := s.write(ctx, actor, func(t *tx) error {
 		x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, sessionID), s.nowMS())
@@ -1741,9 +1756,9 @@ func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessi
 			}
 			return err
 		}
-		q := `SELECT id, step_key FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued'`
+		q := `SELECT id, step_key, body FROM session_messages WHERE session_id = ? AND step_key = ? AND state = 'queued' ORDER BY id`
 		if like {
-			q = `SELECT id, step_key FROM session_messages WHERE session_id = ? AND step_key LIKE ? AND state = 'queued'`
+			q = `SELECT id, step_key, body FROM session_messages WHERE session_id = ? AND step_key LIKE ? AND state = 'queued' ORDER BY id`
 		}
 		rows, err := t.QueryContext(ctx, q, sessionID, key)
 		if err != nil {
@@ -1752,11 +1767,12 @@ func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessi
 		type queuedMsg struct {
 			id      int64
 			stepKey string
+			body    string
 		}
 		var msgs []queuedMsg
 		for rows.Next() {
 			var m queuedMsg
-			if err := rows.Scan(&m.id, &m.stepKey); err != nil {
+			if err := rows.Scan(&m.id, &m.stepKey, &m.body); err != nil {
 				_ = rows.Close()
 				return err
 			}
@@ -1784,6 +1800,9 @@ func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessi
 				continue
 			}
 			delivered = true
+			if b := strings.TrimSpace(m.body); b != "" {
+				bodies = append(bodies, b)
+			}
 			s.log.InfoContext(ctx, "session message delivered by ship hold", "message", m.id, "session", sessionID, "step_key", m.stepKey)
 			t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.id, "via": "ship"}))
 		}
@@ -1791,11 +1810,12 @@ func (s *Service) markShipHoldDelivered(ctx context.Context, actor *Actor, sessi
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "mark queued message delivered by ship hold", "session", sessionID, "task", taskID, "step_key", key, "err", err)
-		return
+		return ""
 	}
 	if delivered {
 		s.publishSession(ctx, sessionID)
 	}
+	return strings.Join(bodies, "\n\n")
 }
 
 // checkingText is what a ship is told while its marks are checked, whether

@@ -39,13 +39,14 @@ type OpenPRInput struct {
 	// its pull request (WP-688): ShipAuto, ShipReview, ShipPR (the same as
 	// ShipAuto) or ShipSkip (Reason says why). "" is a CLI from before intents: a held pull
 	// request is its error. Force reviews again a change already reviewed.
-	Review     string
-	Reason     string
-	noSweep    bool
-	facts      *shipFacts
-	byWaypoint bool
-	stillMay   func(context.Context) string
-	Force      bool
+	Review         string
+	Reason         string
+	noSweep        bool
+	facts          *shipFacts
+	byWaypoint     bool
+	skipReviewGate bool
+	stillMay       func(context.Context) string
+	Force          bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
 	// to tell whether anything was committed since a review finished.
 	HeadTime int64
@@ -195,7 +196,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
 		}
-		if in.Review == ShipReview || in.Review == ShipSkip {
+		if !in.skipReviewGate && (in.Review == ShipReview || in.Review == ShipSkip || in.Review == ShipAuto || in.Review == "") {
 			pr, err := s.prByID(ctx, s.db.R, existing)
 			if err != nil {
 				return nil, err
@@ -247,17 +248,21 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		if !in.Urgent && s.heldUrgent(ctx, actor, cmp(in.For, in.Issue), in.Head) {
 			in.Urgent, res.UrgentHeld = true, true
 		}
-		open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, false)
-		if err != nil {
-			return nil, err
-		}
-		if !open {
-			if in.Review == "" {
-				return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
+		if !in.skipReviewGate {
+			open, held, notice, err := s.reviewFirstOnce(ctx, actor, p, in, pick.Repo, in.Head, base, false)
+			if err != nil {
+				return nil, err
 			}
-			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}, nil
+			if !open {
+				if in.Review == "" {
+					return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
+				}
+				return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}, nil
+			}
+			res.Notice = joinNotes(stackNote, notice)
+		} else if stackNote != "" {
+			res.Notice = stackNote
 		}
-		res.Notice = joinNotes(stackNote, notice)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {
 			if run, err := s.openRunIn(ctx, s.db.R, actor.Session, id); err != nil {
 				s.log.WarnContext(ctx, "read the session's open run", "session", actor.Session, "err", err)

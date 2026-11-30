@@ -512,9 +512,6 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	}
 	switch intent {
 	case ShipAuto, ShipReview:
-		if existing && intent != ShipReview {
-			return true, "", "", nil
-		}
 	case ShipSkip:
 		if strings.TrimSpace(in.Reason) == "" {
 			return false, "", "", invalid("say why the review is skipped")
@@ -529,6 +526,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	g.byWaypoint = in.byWaypoint
 	if g.no != "" {
 		switch {
+		case existing && intent == ShipAuto:
+			return true, "", "", nil
 		case intent == ShipSkip:
 			issueID := g.issueID
 			if issueID == 0 {
@@ -562,6 +561,14 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", err
+	}
+	// On an already-open PR, plain wp ship (ShipAuto) never starts a new
+	// review round, but if a review round is already Pending or Running for
+	// this run it must go through the active review gate (reviewAgain /
+	// checkMarks) instead of bypassing it and arming auto-merge unchecked
+	// (WP-2094, Audit 2491.2).
+	if existing && intent == ShipAuto && state != RoundPending && state != RoundRunning {
+		return true, "", "", nil
 	}
 	asked, stacked := strings.TrimSpace(in.Base), ""
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
@@ -773,6 +780,14 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
+		if existing && roundDecidable(state, started) {
+			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+			held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+			if err != nil || held != "" {
+				return false, held, notice, err
+			}
+			return true, "", notice, nil
+		}
 		bp.facts.idleHeld()
 		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.key),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil

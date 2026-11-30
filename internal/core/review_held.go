@@ -387,7 +387,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
 		}
 	} else {
-		in2.Review, in2.Reason = ShipSkip, in.why
+		in2.Review, in2.Reason, in2.skipReviewGate = ShipSkip, in.why, true
 		lead := "without an adversarial review"
 		if ran {
 			lead = "before its adversarial review was settled"
@@ -523,6 +523,13 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 		if err := s.endRoundReviewed(ctx, r, unchecked, res.Existing); err != nil {
 			return err
 		}
+	} else {
+		if res.Pull != nil {
+			s.carryAudits(ctx, r.id, res.Pull.ID, res.Pull.Number)
+		}
+		if err := s.endRoundUnreviewed(ctx, actor, r, in.session, in.why); err != nil {
+			return err
+		}
 	}
 	head, text, _ := s.shipWords(ctx, sh)
 	return s.endHeldRunWith(ctx, actor, r.issueID, in.agent, func(t *tx) error {
@@ -589,7 +596,7 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 func (s *Service) shipTell(ctx context.Context, sh *shipRun) {
 	r, in, reviewed, res := sh.r, sh.in, sh.reviewed, sh.res
 	pr := res.Pull
-	if reviewed && sh.unchecked != "" || !reviewed {
+	if reviewed && sh.unchecked != "" {
 		s.carryAudits(ctx, r.id, pr.ID, pr.Number)
 	}
 	if !reviewed {
@@ -631,6 +638,39 @@ func (s *Service) shippedText(key string, pr *PRDetail, armed, babysat, existing
 		b.WriteString("\n\nThe summary you left with your ship:\n" + t)
 	}
 	return b.String()
+}
+
+// endRoundUnreviewed transitions a Pending or Running round to Skipped (and
+// stops its autopilot step and cancels queued review messages) AFTER shipOpen,
+// shipArm (disarm), and carryAudits have completed. Keeping this after PR
+// creation and disarm/carry prevents both transient forge errors from stranding
+// the round Skipped (2491.1) and reviewHold from lifting before disarm/carry
+// (2491.3) (WP-2094).
+func (s *Service) endRoundUnreviewed(ctx context.Context, actor *Actor, r *roundRow, sessionID int64, why string) error {
+	if r.state == RoundPending || r.state == RoundRunning {
+		skipWhy := "Waypoint opened the pull request without it: " + strings.TrimSpace(why)
+		return s.write(ctx, actor, func(t *tx) error {
+			moved, err := s.setRound(ctx, t, r.id, []string{RoundPending, RoundRunning}, RoundSkipped, skipWhy)
+			if err != nil || !moved {
+				return err
+			}
+			if sessionID != 0 {
+				if err := s.stopRoundStep(ctx, t, sessionID, r.id, skipReviewStep); err != nil {
+					return err
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhyAgentSkip, r.id); err != nil {
+				return err
+			}
+			return nil
+		})
+	}
+	if roundDecidable(r.state, r.startedAt.Valid) && r.state != RoundRunning {
+		if g, err := s.gateFor(ctx, actor, r.key, false, false); err == nil && g != nil && g.x != nil {
+			s.noteUnscored(ctx, actor, g, r.id, why, true)
+		}
+	}
+	return nil
 }
 
 // endRoundReviewed ends a round the server shipped for as reviewed: done,
