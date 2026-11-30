@@ -16,6 +16,9 @@ type ShellCmd struct {
 	NotOut  []string
 	Ins     []string // files it reads with <
 	Heredoc string
+	// HeredocExpands: a heredoc's delimiter was unquoted (<<EOF, not
+	// <<'EOF'), so the shell expands $ and substitutions in its text.
+	HeredocExpands bool
 	RedirIn bool // stdin redirected from other than a heredoc (<, <<<, <&)
 	PipeIn  bool
 	AndIn   bool
@@ -285,7 +288,8 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 			p.i++
 		}
 		p.skipSpaces()
-		d, _ := p.word(cur)
+		d, quoted := p.word(cur)
+		cur.HeredocExpands = cur.HeredocExpands || !quoted
 		p.pending = append(p.pending, shellHeredoc{cmd: cur, delim: d, strip: strip})
 		return
 	case c == '<' && p.peek(0) == '&':

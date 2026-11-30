@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -41,12 +42,19 @@ func hit(rule, reason string, words ...string) *guardHit {
 // guard is one call's check. dir follows `cd` through the command; lost is
 // set once a `cd` goes where the guard can't tell ($DIR, -).
 type guard struct {
-	site      guardSite
-	dir       string
-	server    string
-	origin    func() string
-	orig      *string
-	lost      bool
+	site   guardSite
+	dir    string
+	server string
+	origin func() string
+	orig   *string
+	lost   bool
+	// fresh: the shell may instead be in a directory cd "$(mktemp -d)" just
+	// made (or a plain subdirectory of it). dir stays where the shell was,
+	// since the mktemp may have failed and the cd gone nowhere.
+	fresh bool
+	// tmpdirSet: the command names TMPDIR, so where mktemp puts a new
+	// directory may be the command's choice.
+	tmpdirSet bool
 	installs  bool
 	inherit   bool
 	contained bool
@@ -104,6 +112,7 @@ func (g *guard) hostOK(host string) bool {
 
 // bashHit checks a Bash command; nil lets it through.
 func (g *guard) bashHit(command string) *guardHit {
+	g.tmpdirSet = g.tmpdirSet || strings.Contains(command, "TMPDIR")
 	return g.script(parseShell(command), 0)
 }
 
@@ -137,12 +146,12 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				return h
 			}
 		}
-		dir, lost := g.dir, g.lost
+		dir, lost, fresh := g.dir, g.lost, g.fresh
 		rest, h := g.unwrap(c.Words)
 		if h != nil {
 			return h
 		}
-		envDir := g.dir != dir || g.lost != lost
+		envDir := g.dir != dir || g.lost != lost || g.fresh != fresh
 		var name string
 		var args []string
 		if len(rest) > 0 {
@@ -163,14 +172,14 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		// The shell opens the redirects in its own directory, before env -C
 		// moves the command's.
-		h = g.writePaths(name, c.Redirs, dir, lost)
+		h = g.writePaths(name, c.Redirs, dir, lost, fresh)
 		if h == nil {
 			h = g.simple(c, name, args, depth)
 		}
 		g.open = prev
 		if envDir {
 			// env -C moved only this command.
-			g.dir, g.lost = dir, lost
+			g.dir, g.lost, g.fresh = dir, lost, fresh
 		}
 		if h != nil {
 			return h
@@ -190,10 +199,10 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 // child checks commands a child shell runs ($( ), bash -c, a heredoc
 // script, find -exec): its cd and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
-	dir, lost, installs := g.dir, g.lost, g.installs
+	dir, lost, fresh, installs := g.dir, g.lost, g.fresh, g.installs
 	inherit := g.inherit
 	g.inherit = true
-	defer func() { g.dir, g.lost, g.installs, g.inherit = dir, lost, installs, inherit }()
+	defer func() { g.dir, g.lost, g.fresh, g.installs, g.inherit = dir, lost, fresh, installs, inherit }()
 	return g.script(cmds, depth)
 }
 
@@ -214,9 +223,9 @@ func isFetcher(name string) bool { return fetchers[name] }
 // hasFetcher: a command of cmds, or of the substitutions in them, downloads.
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
-		dir, lost := g.dir, g.lost
+		dir, lost, fresh := g.dir, g.lost, g.fresh
 		rest, _ := g.unwrap(c.Words)
-		g.dir, g.lost = dir, lost
+		g.dir, g.lost, g.fresh = dir, lost, fresh
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
@@ -522,7 +531,7 @@ func scanArgs(args []string, shortVal string, longVal ...string) argScan {
 
 // simple checks one simple command whose name and arguments are given.
 func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guardHit {
-	if h := g.writePaths(name, writeTargets(name, args), g.dir, g.lost); h != nil {
+	if h := g.writePaths(name, writeTargets(name, args), g.dir, g.lost, g.fresh); h != nil {
 		return h
 	}
 	if name == "" {
@@ -564,6 +573,9 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		return g.findExec(args, depth)
 	case name == "cd" || name == "pushd":
 		g.chdir(c, args)
+	case name == "popd":
+		// Back to a directory pushd saved, which the guard doesn't keep.
+		g.moveTo("-")
 	case name == "git":
 		return g.keep(g.gitHit(args))
 	}
@@ -609,21 +621,28 @@ func (g *guard) chdir(c *guardCmd, args []string) {
 	if len(sc.pos) > 0 {
 		target = sc.pos[0]
 	}
-	if target == subPlaceholder && len(c.Subs) == 1 && makesTempDir(c.Subs[0]) {
-		g.dir, g.lost = freshDir, true
-		return
+	if target == subPlaceholder && len(c.Subs) == 1 {
+		switch {
+		case makesTempDir(c.Subs[0]) && !g.tmpdirSet:
+			// The shell lands in a new, empty directory, or, if mktemp
+			// fails, stays where it is (cd "" goes nowhere): dir stays, and
+			// only a path that can't leave the new directory is judged
+			// from it.
+			g.fresh = true
+			return
+		case printsTopLevel(c.Subs[0]) && !g.lost && !g.fresh:
+			if top, ok := findRepo(g.dir); ok {
+				g.dir = top.root
+				return
+			}
+		}
 	}
 	g.moveTo(target)
 }
 
-// freshDir stands for the directory a cd "$(mktemp -d)" lands in: the guard
-// doesn't know where it is, but it was made empty just now, so a plain
-// relative path under it names nothing the guard protects.
-const freshDir = "/(a new temporary directory)"
-
 // makesTempDir: the substitution is a bare mktemp -d, which makes a new
-// directory and prints its path. Not with -u, which makes nothing, nor with
-// a template naming where it goes.
+// directory under the temporary directory and prints its path. Not with -u,
+// which makes nothing, nor with a template or -p naming where it goes.
 func makesTempDir(sub []*guardCmd) bool {
 	if len(sub) != 1 || len(sub[0].Words) == 0 || path.Base(sub[0].Words[0]) != "mktemp" ||
 		len(sub[0].Redirs) > 0 || len(sub[0].Subs) > 0 {
@@ -648,6 +667,16 @@ func makesTempDir(sub []*guardCmd) bool {
 	return dir
 }
 
+// printsTopLevel: the substitution is a bare git rev-parse --show-toplevel,
+// the top of the repository the shell is in.
+func printsTopLevel(sub []*guardCmd) bool {
+	if len(sub) != 1 || len(sub[0].Redirs) > 0 || len(sub[0].Subs) > 0 {
+		return false
+	}
+	w := sub[0].Words
+	return len(w) == 3 && path.Base(w[0]) == "git" && w[1] == "rev-parse" && w[2] == "--show-toplevel"
+}
+
 // plainRel: raw is a relative path that stays under its directory.
 func plainRel(raw string) bool {
 	if raw == "" || fromRoot(raw) || strings.ContainsAny(raw, "$`") || strings.Contains(raw, subPlaceholder) {
@@ -662,16 +691,24 @@ func plainRel(raw string) bool {
 }
 
 // moveTo follows a change of directory to target; one the guard can't
-// resolve ($DIR, -) loses it.
+// resolve ($DIR, -) loses it. A cd to a path that doesn't depend on the
+// directory finds it again.
 func (g *guard) moveTo(target string) {
 	if target == "-" {
 		g.lost = true
 		return
 	}
-	if p := g.site.resolve(g.dir, target); p != "" {
-		g.dir = p
-	} else {
+	p := g.site.resolve(g.dir, target)
+	switch {
+	case p == "":
 		g.lost = true
+	case fromRoot(target):
+		g.dir, g.lost, g.fresh = p, false, false
+	case g.fresh && !plainRel(target):
+		// From the new directory, .. leads somewhere the guard can't see.
+		g.dir, g.lost = p, true
+	default:
+		g.dir = p
 	}
 }
 
@@ -690,9 +727,13 @@ var sessionHooks = map[string]bool{
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
 // run a session hook by hand.
 func wpHit(args []string) *guardHit {
-	if len(args) > 0 && args[0] == "hook" {
-		for _, a := range args[1:] {
-			if a == "--uninstall" || a == "-uninstall" {
+	if len(args) == 0 {
+		return nil
+	}
+	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
+	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
+		for _, a := range words[1:] {
+			if setsBoolFlag(a, "uninstall") {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
 			if sessionHooks[a] {
@@ -701,6 +742,26 @@ func wpHit(args []string) *guardHit {
 		}
 	}
 	return nil
+}
+
+// setsBoolFlag: a is Go's boolean flag name, set (-name, --name) or given a
+// value other than false (-name=true, --name=1).
+func setsBoolFlag(a, name string) bool {
+	f, ok := strings.CutPrefix(a, "--")
+	if !ok {
+		if f, ok = strings.CutPrefix(a, "-"); !ok {
+			return false
+		}
+	}
+	k, v, hasValue := strings.Cut(f, "=")
+	if k != name {
+		return false
+	}
+	if !hasValue {
+		return true
+	}
+	b, err := strconv.ParseBool(v)
+	return err != nil || b
 }
 
 // wpWriteTargets are the files a wp command writes where it's told to:
@@ -1624,15 +1685,12 @@ func (g *guard) gitHit(args []string) *guardHit {
 // writePaths checks where a command writes, from dir: its redirects (from
 // the shell's directory) or the files the usual writers name (from the
 // command's).
-func (g *guard) writePaths(name string, targets []string, dir string, lost bool) *guardHit {
+func (g *guard) writePaths(name string, targets []string, dir string, lost, fresh bool) *guardHit {
 	for _, t := range targets {
 		if t == "" || t == "-" || strings.HasPrefix(t, "/dev/") {
 			continue
 		}
-		if lost && !fromRoot(t) {
-			if dir == freshDir && plainRel(t) {
-				continue
-			}
+		if !fromRoot(t) && (lost || fresh && !plainRel(t)) {
 			if h := g.keep(hit(ruleGuard, "writing to a relative path after a cd the guard lost track of", cmpStr(name, "write"), t)); h != nil {
 				return h
 			}
@@ -1655,11 +1713,12 @@ func (g *guard) writePaths(name string, targets []string, dir string, lost bool)
 // path after a cd the guard lost track of.
 func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	patch := ""
+	literal := false // the shell expands nothing in the patch's text
 	switch {
 	case len(args) > 0:
 		patch = args[0]
 	case !c.RedirIn:
-		patch = c.Heredoc
+		patch, literal = c.Heredoc, !c.HeredocExpands
 	}
 	unread := hit(ruleGuard, "a patch the guard can't read", name)
 	paths := harness.ExtractPatchPaths(patch)
@@ -1667,8 +1726,18 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 		return unread
 	}
 	for _, raw := range paths {
+		if literal {
+			// apply_patch takes the name as written: $ is part of it.
+			if !path.IsAbs(raw) && (g.lost || g.fresh && (raw == ".." || strings.HasPrefix(raw, "../") || strings.Contains(raw, "/../"))) {
+				return unread
+			}
+			if h := g.keep(g.fileHit(g.site.resolveLiteral(g.dir, raw))); h != nil {
+				return h
+			}
+			continue
+		}
 		p := g.site.resolve(g.dir, raw)
-		if p == "" || strings.Contains(raw, "`") || g.lost && !fromRoot(raw) {
+		if p == "" || strings.Contains(raw, "`") || !fromRoot(raw) && (g.lost || g.fresh && !plainRel(raw)) {
 			return unread
 		}
 		if h := g.keep(g.fileHit(p)); h != nil {

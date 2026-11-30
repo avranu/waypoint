@@ -635,6 +635,28 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "cd \"$(mktemp -d -p .)\" && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "cd \"$(mktemp -u -d)\" && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && cd ../.claude && echo '{}' > settings.json"}, true},
+		// A temporary-directory cd never stands for where the shell is: it
+		// may have failed, been undone or run in a subshell (Audit 2501.1-3).
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\"; cd -; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\"; cd \"$OLDPWD\"; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "pushd \"$(mktemp -d)\"; popd; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "(cd \"$(mktemp -d)\" && make); echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "true || cd \"$(mktemp -d)\"; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" | cat; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d x)\"; echo '{}' > .claude/settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\"; tee .claude/settings.json < f"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && apply_patch <<'EOF'\n" + protected + "EOF"}, true},
+		{"shell", map[string]any{"command": "export TMPDIR=.claude; cd \"$(mktemp -d)\" && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "pushd /tmp; popd; echo '{}' > out.txt"}, true},
+		// Places the guard does know again (Audit 2501.8).
+		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && go test ./... > out.log"}, false},
+		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && cd .claude && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$X\"; cd " + repo + " && echo ok > f"}, false},
+		{"shell", map[string]any{"command": "cd \"$X\"; cd sub && echo ok > f"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && mkdir sub && cd sub && echo a > f"}, false},
+		// A quoted heredoc's patch names its files as written (Audit 2501.11).
+		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: app/routes/posts.$id.tsx\n+x\n*** End Patch\nEOF"}, false},
+		{"shell", map[string]any{"command": "cd .claude && apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: settings$x/../settings.json\n+{}\n*** End Patch\nEOF"}, true},
 		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n" + relative + "EOF", "workdir": "$WORK"}, true},
 		{"shell", map[string]any{"command": "apply_patch < p.diff"}, true},
 		{"shell", map[string]any{"command": heredoc(ordinary) + "\napply_patch < p.diff"}, true},
