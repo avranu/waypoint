@@ -37,15 +37,27 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	case c.data.PR != nil:
 		pr, err = c.S.prByID(c.Ctx, c.S.db.R, c.data.PR.ID)
 	default:
-		for i := len(c.x.order) - 1; i >= 0; i-- {
-			row := c.x.order[i]
+		// Guard against parallel sibling mutations and select deterministically
+		// by declaration position (highest Position, then Iteration) rather than
+		// goroutine start order (audits 2382.12, 2382.19, 2383.10).
+		var bestID int64
+		bestPos, bestIter := -1, -1
+		c.x.mu.Lock()
+		for _, row := range c.x.order {
 			if row.Type != "open_pr" || row.Outputs == nil {
 				continue
 			}
-			if id, ok := anyFloat(row.Outputs["ID"]); ok && id > 0 {
-				pr, err = c.S.prByID(c.Ctx, c.S.db.R, int64(id))
-				break
+			id, ok := anyFloat(row.Outputs["ID"])
+			if !ok || id <= 0 {
+				continue
 			}
+			if row.Position > bestPos || (row.Position == bestPos && row.Iteration >= bestIter) {
+				bestPos, bestIter, bestID = row.Position, row.Iteration, int64(id)
+			}
+		}
+		c.x.mu.Unlock()
+		if bestID > 0 {
+			pr, err = c.S.prByID(c.Ctx, c.S.db.R, bestID)
 		}
 		if pr == nil && err == nil {
 			err = invalid("%s needs a pull request: name one, or open one in an earlier step", c.def.Name)

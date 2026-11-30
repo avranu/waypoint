@@ -1,9 +1,12 @@
 package core
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"testing"
+	"time"
 )
 
 func boolPtr(v bool) *bool    { return &v }
@@ -32,6 +35,31 @@ func TestRoundHelpersHonors3TierPipelineConfig(t *testing.T) {
 	}
 	sessID, _ := sRes.LastInsertId()
 
+	// 0. Before opt-in (system default expanded_checks=false): expanded checks MUST be absent.
+	mkRound := func(repo string) *roundRow {
+		bp := ""
+		if repo != "" {
+			bp = fmt.Sprintf(`{"repo":%q,"branch":"feat"}`, repo)
+		}
+		wRes, werr := e.s.db.W.ExecContext(ctx,
+			`INSERT INTO work_log(issue_id, session_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, 'review', 'pending', ?, ?, ?)`,
+			iss.ID, sessID, bp, now, now)
+		if werr != nil {
+			t.Fatalf("insert work_log: %v", werr)
+		}
+		rid, _ := wRes.LastInsertId()
+		row := &roundRow{id: rid, issueID: iss.ID}
+		row.sessionID.Int64, row.sessionID.Valid = sessID, true
+		return row
+	}
+	hDefault, err := e.s.roundHelpers(ctx, mkRound("org/repo-a"), "context")
+	if err != nil {
+		t.Fatalf("roundHelpers default: %v", err)
+	}
+	if slices.ContainsFunc(hDefault.Panel, func(c PanelCheck) bool { return c.Name == "security" }) {
+		t.Fatalf("expected expanded check 'security' absent under default expanded_checks=false")
+	}
+
 	// 1. User opts in globally + sets default model "sonnet" for "design".
 	if _, err := e.s.SaveUserPipelineDefaults(ctx, e.admin, SaveUserPipelineDefaultsInput{
 		ExpandedChecks: boolPtr(true),
@@ -56,27 +84,18 @@ func TestRoundHelpersHonors3TierPipelineConfig(t *testing.T) {
 		t.Fatalf("SavePipeline repo-b: %v", err)
 	}
 
-	mkRound := func(repo string) *roundRow {
-		bp := fmt.Sprintf(`{"repo":%q,"branch":"feat"}`, repo)
-		wRes, werr := e.s.db.W.ExecContext(ctx,
-			`INSERT INTO work_log(issue_id, session_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, 'review', 'pending', ?, ?, ?)`,
-			iss.ID, sessID, bp, now, now)
-		if werr != nil {
-			t.Fatalf("insert work_log: %v", werr)
-		}
-		rid, _ := wRes.LastInsertId()
-		row := &roundRow{id: rid, issueID: iss.ID}
-		row.sessionID.Int64, row.sessionID.Valid = sessID, true
-		return row
-	}
-
-	// On Repo B: "claims" MUST be omitted, "design" MUST carry inherited Model="sonnet".
+	// On Repo B: "claims" AND expanded checks MUST be omitted; "design" inherits Model="sonnet".
 	hB, err := e.s.roundHelpers(ctx, mkRound("Org/Repo-B"), "context")
 	if err != nil {
 		t.Fatalf("roundHelpers repo-b: %v", err)
 	}
 	if slices.ContainsFunc(hB.Panel, func(c PanelCheck) bool { return c.Name == "claims" }) {
 		t.Fatalf("expected 'claims' disabled for org/repo-b, got panel: %+v", hB.Panel)
+	}
+	if slices.ContainsFunc(hB.Panel, func(c PanelCheck) bool {
+		return c.Name == "security" || c.Name == "concurrency" || c.Name == "error_handling"
+	}) {
+		t.Fatalf("expected expanded checks opted out for org/repo-b, got panel: %+v", hB.Panel)
 	}
 	var designModel string
 	for _, c := range hB.Panel {
@@ -88,13 +107,98 @@ func TestRoundHelpersHonors3TierPipelineConfig(t *testing.T) {
 		t.Fatalf("expected 'design' to inherit user model 'sonnet' on repo-b, got %q", designModel)
 	}
 
-	// On Repo A (no repo override): "claims" MUST be present and "design" inherits "sonnet".
+	// On Repo A (no repo override): "claims" AND all 3 expanded checks MUST be present.
 	hA, err := e.s.roundHelpers(ctx, mkRound("org/repo-a"), "context")
 	if err != nil {
 		t.Fatalf("roundHelpers repo-a: %v", err)
 	}
-	if !slices.ContainsFunc(hA.Panel, func(c PanelCheck) bool { return c.Name == "claims" }) {
-		t.Fatalf("expected 'claims' enabled for org/repo-a")
+	for _, want := range []string{"claims", "security", "concurrency", "error_handling"} {
+		if !slices.ContainsFunc(hA.Panel, func(c PanelCheck) bool { return c.Name == want }) {
+			t.Fatalf("expected %q enabled for org/repo-a under user opt-in", want)
+		}
+	}
+
+	// 3. Open-PR round with no before_pr resolves repo from the open PR (org/repo-b),
+	// NOT from agent_sessions.repo (org/repo-a) (audit 2383.14).
+	if _, err := e.s.db.W.ExecContext(ctx, `UPDATE agent_sessions SET repo = 'org/repo-a' WHERE id = ?`, sessID); err != nil {
+		t.Fatalf("set session repo: %v", err)
+	}
+	fRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-open', 'github', 'https://github.com', ?)`, now)
+	if err != nil {
+		t.Fatalf("insert forge: %v", err)
+	}
+	fid, _ := fRes.LastInsertId()
+	if _, err := e.s.db.W.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, url, head_sha, created_at, updated_at)
+		VALUES (?, 'org/repo-b', 42, 'PR in B', 'open', 'https://github.com/org/repo-b/pull/42', 'deadbeef', ?, ?)`, fid, now, now); err != nil {
+		t.Fatalf("insert pr: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(ctx, `INSERT INTO external_links(issue_id, kind, url, repo, number, created_at)
+		VALUES (?, 'pull', 'https://github.com/org/repo-b/pull/42', 'org/repo-b', 42, ?)`, iss.ID, now); err != nil {
+		t.Fatalf("link pr: %v", err)
+	}
+	hOpenPR, err := e.s.roundHelpers(ctx, mkRound(""), "context")
+	if err != nil {
+		t.Fatalf("roundHelpers open PR: %v", err)
+	}
+	if slices.ContainsFunc(hOpenPR.Panel, func(c PanelCheck) bool { return c.Name == "claims" || c.Name == "security" }) {
+		t.Fatalf("expected open-PR round to apply org/repo-b opt-out/disable, got panel: %+v", hOpenPR.Panel)
+	}
+
+	// 4. Disabling one once-per-run check ('efficacy') must NOT cause 'goals'/'design'
+	// to re-run on round 2 (audit 2383.5).
+	if _, err := e.s.SavePipeline(ctx, e.admin, p.Key, "", SavePipelineOverrideInput{
+		Overrides: PipelineConfigOverride{
+			Checks: map[string]PipelineCheckOverride{"efficacy": {Enabled: boolPtr(false)}},
+		},
+	}); err != nil {
+		t.Fatalf("disable efficacy: %v", err)
+	}
+	arRes, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO agent_runs(session_id, issue_id, agent, started_at) VALUES (?, ?, 'claude', ?)`,
+		sessID, iss.ID, now)
+	if err != nil {
+		t.Fatalf("insert agent_run: %v", err)
+	}
+	runID, _ := arRes.LastInsertId()
+	w1Res, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO work_log(issue_id, session_id, run_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, ?, 'review', 'done', '{"repo":"org/repo-a"}', ?, ?)`,
+		iss.ID, sessID, runID, now, now)
+	if err != nil {
+		t.Fatalf("insert round 1: %v", err)
+	}
+	r1ID, _ := w1Res.LastInsertId()
+	a1Res, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at) VALUES (?, ?, ?, 'org/repo-a', 'branch', 'feat', 'done', 'grok', ?, 'review', ?)`,
+		p.ID, fid, e.admin.ID(), fmt.Sprintf("review-round:%d", r1ID), now)
+	if err != nil {
+		t.Fatalf("insert audit 1: %v", err)
+	}
+	a1ID, _ := a1Res.LastInsertId()
+	for _, chk := range []string{"goals", "design"} {
+		if _, err := e.s.db.W.ExecContext(ctx,
+			`INSERT INTO audit_helper_runs(audit_id, check_name, state, answered, created_at) VALUES (?, ?, 'done', 1, ?)`,
+			a1ID, chk, now); err != nil {
+			t.Fatalf("insert helper %s: %v", chk, err)
+		}
+	}
+	w2Res, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO work_log(issue_id, session_id, run_id, kind, state, before_pr, created_at, updated_at) VALUES (?, ?, ?, 'review', 'pending', '{"repo":"org/repo-a"}', ?, ?)`,
+		iss.ID, sessID, runID, now, now)
+	if err != nil {
+		t.Fatalf("insert round 2: %v", err)
+	}
+	r2ID, _ := w2Res.LastInsertId()
+	r2 := &roundRow{id: r2ID, issueID: iss.ID}
+	r2.runID.Int64, r2.runID.Valid = runID, true
+	r2.sessionID.Int64, r2.sessionID.Valid = sessID, true
+	hR2, err := e.s.roundHelpers(ctx, r2, "context")
+	if err != nil {
+		t.Fatalf("roundHelpers round 2: %v", err)
+	}
+	for _, onceName := range []string{"goals", "design", "efficacy"} {
+		if slices.ContainsFunc(hR2.Panel, func(c PanelCheck) bool { return c.Name == onceName }) {
+			t.Fatalf("expected once-check %q absent on round 2 when efficacy disabled", onceName)
+		}
 	}
 }
 
@@ -113,24 +217,28 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}
 	fid, _ := fRes.LastInsertId()
 	aRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
-		VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'done', 'grok', 'review-round:1', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'done', 'grok', 'review-round:999', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
 	if err != nil {
 		t.Fatalf("insert audit: %v", err)
 	}
 	aid, _ := aRes.LastInsertId()
 
-	// Insert answered helper run: 3 confirmed leads + 1 cut lead = 4 raised, 3 confirmed.
+	// Insert answered helper run: 2 confirmed leads + 1 cutJoined confirmed lead
+	// + 1 refuted lead + 1 pruned lead = 4 raised (pruned excluded), 3 confirmed (audit 2383.7).
 	if err := e.s.write(ctx, e.admin, func(t *tx) error {
 		return e.s.insertHelperRuns(ctx, t, aid, []AuditHelperRun{{
 			Check: "tests",
 			State: "done",
 			Model: "claude-sonnet-5-5",
 			Leads: []PanelLead{
-				{ID: "tests.1", Title: "Missing error test", Severity: "high", Problem: "p1"},
-				{ID: "tests.2", Title: "Missing boundary test", Severity: "medium", Problem: "p2"},
-				{ID: "tests.3", Title: "Missing nil test", Severity: "low", Problem: "p3"},
+				{ID: "tests.1", Title: "Missing error test", Severity: "high", Problem: "p1", Confirmed: true},
+				{ID: "tests.2", Title: "Missing boundary test", Severity: "medium", Problem: "p2", Confirmed: true},
 			},
-			Cut:     []PanelLead{{Title: "Refuted lead", Why: "refuted", Severity: "low", Problem: "p4"}},
+			Cut: []PanelLead{
+				{Title: "Joined lead", Why: "confirmed, the same as R1", Severity: "high", Problem: "p3"},
+				{Title: "Refuted lead", Why: "refuted", Severity: "low", Problem: "p4"},
+				{Title: "Pruned lead", Why: "pruned", Severity: "low", Problem: "p5"},
+			},
 			CostUSD: 0.012,
 			MS:      1500,
 		}}, true, now)
@@ -138,7 +246,7 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 		t.Fatalf("insertHelperRuns: %v", err)
 	}
 
-	// Insert 3 findings attributed to tests.1..tests.3.
+	// Insert 3 findings attributed to tests.1..tests.3 + 1 medium finding for filing check.
 	for i := 1; i <= 3; i++ {
 		if _, err := e.s.db.W.ExecContext(ctx,
 			`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, lead) VALUES (?, ?, 'Finding', 'a.go', ?, 'high', 'p', 'open', ?)`,
@@ -146,14 +254,31 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 			t.Fatalf("insert finding %d: %v", i, err)
 		}
 	}
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, lead) VALUES (?, 4, 'Filed medium', 'a.go', 40, 'medium', 'p', 'open', 'tests.4')`,
+		aid); err != nil {
+		t.Fatalf("insert finding 4: %v", err)
+	}
+	followUp, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: p.Key, Title: "Follow-up for medium finding"})
+	if err != nil {
+		t.Fatalf("CreateIssue followUp: %v", err)
+	}
 
-	// Mark 1 & 2 fixed, 3 rejected via MarkAuditFindings.
+	// Mark 1 fixed, 2 confirmed (no issue -> counts as Fixed/held), 3 rejected,
+	// and 4 confirmed --issue followUp (filed medium -> excluded from Fixed/Rejected; audit 2383.8).
 	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
-		IDs:   []string{fmt.Sprintf("%d.1", aid), fmt.Sprintf("%d.2", aid)},
+		IDs:   []string{fmt.Sprintf("%d.1", aid)},
 		State: "fixed",
 		Note:  "Added tests",
 	}); err != nil {
 		t.Fatalf("MarkAuditFindings fixed: %v", err)
+	}
+	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
+		IDs:   []string{fmt.Sprintf("%d.2", aid)},
+		State: "confirmed",
+		Note:  "Will fix shortly",
+	}); err != nil {
+		t.Fatalf("MarkAuditFindings confirmed: %v", err)
 	}
 	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
 		IDs:   []string{fmt.Sprintf("%d.3", aid)},
@@ -162,6 +287,14 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("MarkAuditFindings rejected: %v", err)
 	}
+	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
+		IDs:   []string{fmt.Sprintf("%d.4", aid)},
+		State: "confirmed",
+		Issue: followUp.Key,
+		Note:  "Filed for later",
+	}); err != nil {
+		t.Fatalf("MarkAuditFindings filed: %v", err)
+	}
 
 	rep, err := e.s.PipelineEfficacy(ctx, e.admin, p.Key, "org/app", 30)
 	if err != nil || rep.TotalRuns != 1 || len(rep.ByCheck) != 1 {
@@ -169,13 +302,23 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}
 	st := rep.ByCheck[0]
 	if st.Findings != 4 || st.Confirmed != 3 || st.Fixed != 2 || st.Rejected != 1 {
-		t.Fatalf("unexpected counts: %+v", st)
+		t.Fatalf("unexpected counts (filed medium must not inflate Fixed; unfiled confirmed must count): %+v", st)
 	}
 	if st.ConfirmationRate != 0.75 || st.SettledPrecision != 0.667 || st.PriorWeight != 0.6 {
 		t.Fatalf("unexpected rates: %+v", st)
 	}
 
-	// Re-mark finding 3 from rejected -> fixed: rejected count must drop to 0.
+	// reopenUnverified moves rejected high finding 3 back to open and syncs rejected_count -> 0 (audit 2383.16).
+	e.s.reopenUnverified(ctx, aid)
+	repReopen, err := e.s.PipelineEfficacy(ctx, e.admin, p.Key, "org/app", 30)
+	if err != nil {
+		t.Fatalf("PipelineEfficacy after reopenUnverified: %v", err)
+	}
+	if repReopen.ByCheck[0].Fixed != 2 || repReopen.ByCheck[0].Rejected != 0 {
+		t.Fatalf("reopenUnverified left stale rejected count: %+v", repReopen.ByCheck[0])
+	}
+
+	// Re-mark finding 3 fixed -> Fixed=3, Rejected=0.
 	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
 		IDs:   []string{fmt.Sprintf("%d.3", aid)},
 		State: "fixed",
@@ -189,6 +332,65 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}
 	if rep2.ByCheck[0].Fixed != 3 || rep2.ByCheck[0].Rejected != 0 || rep2.ByCheck[0].SettledPrecision != 1.0 {
 		t.Fatalf("re-mark left stale counts: %+v", rep2.ByCheck[0])
+	}
+
+	// Reused helper run on :sonnet audit must NOT double-count, must preserve model/duration,
+	// fold in re-read cost, and link issue_id via request_key (audits 2382.4, 2383.9, 2383.15).
+	issReuse, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: p.Key, Title: "Reuse test issue"})
+	if err != nil {
+		t.Fatalf("CreateIssue reuse: %v", err)
+	}
+	wRes, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`,
+		issReuse.ID, now, now)
+	if err != nil {
+		t.Fatalf("insert round for reuse: %v", err)
+	}
+	roundID, _ := wRes.LastInsertId()
+	aUnRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/reuse', 'branch', 'feat', 'failed', 'grok', ?, 'review', ?)`,
+		p.ID, fid, e.admin.ID(), fmt.Sprintf("review-round:%d", roundID), now)
+	if err != nil {
+		t.Fatalf("insert unanswered audit: %v", err)
+	}
+	aUnID, _ := aUnRes.LastInsertId()
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aUnID, []AuditHelperRun{{
+			Check: "security", State: "done", Model: "sonnet", CostUSD: 0.020, MS: 2400, From: "aaa", To: "bbb",
+			Leads: []PanelLead{{ID: "security.1", Title: "Missing auth check", Severity: "high", Confirmed: true}},
+		}}, false, now)
+	}); err != nil {
+		t.Fatalf("insert unanswered helper run: %v", err)
+	}
+	var helperRowID int64
+	if err := e.s.db.R.QueryRowContext(ctx, `SELECT id FROM audit_helper_runs WHERE audit_id = ? AND check_name = 'security'`, aUnID).Scan(&helperRowID); err != nil {
+		t.Fatalf("read helperRowID: %v", err)
+	}
+	aSonnetRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/reuse', 'branch', 'feat', 'done', 'claude/sonnet', ?, 'review', ?)`,
+		p.ID, fid, e.admin.ID(), fmt.Sprintf("review-round:%d:sonnet", roundID), now)
+	if err != nil {
+		t.Fatalf("insert sonnet audit: %v", err)
+	}
+	aSonnetID, _ := aSonnetRes.LastInsertId()
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aSonnetID, []AuditHelperRun{{
+			Check: "security", State: "done", Reused: true, Row: helperRowID, CostUSD: 0.002,
+			Cut: []PanelLead{{Title: "Joined", Why: "confirmed, same as R1", Severity: "high"}},
+		}}, true, now)
+	}); err != nil {
+		t.Fatalf("insert reused helper run: %v", err)
+	}
+	reuseRuns, err := e.s.ListCheckRuns(ctx, e.admin, p.Key, issReuse.ID, "", "security", 10)
+	if err != nil {
+		t.Fatalf("ListPipelineRuns reuse: %v", err)
+	}
+	if len(reuseRuns) != 1 {
+		t.Fatalf("expected exactly 1 mirrored row (no double counting), got %d: %+v", len(reuseRuns), reuseRuns)
+	}
+	rr := reuseRuns[0]
+	if rr.Model != "sonnet" || rr.DurationMS != 2400 || rr.ConfirmedCount != 1 || rr.FindingsCount != 1 || rr.Verdict != "fail" || rr.CostUSD < 0.0219 || rr.IssueID == nil || *rr.IssueID != issReuse.ID {
+		t.Fatalf("reused row lost original attributes or issue attribution: %+v", rr)
 	}
 }
 
@@ -256,5 +458,123 @@ func TestAutomationParallelRaceFreeAndUniquePositions(t *testing.T) {
 	var count int
 	if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE project_id = ?`, p.ID).Scan(&count); err != nil || count != 3 {
 		t.Fatalf("expected 3 parallel issues, got %d (%v)", count, err)
+	}
+
+	// Reject on_error=retry on parallel blocks (audit 2382.21).
+	retryRule := Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type:    "parallel",
+			OnError: "retry",
+			Retries: 2,
+			Steps:   []Action{{Type: "create_issue", Title: "x"}},
+		}},
+	}
+	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
+		Name: strPtr("Bad parallel retry"), Rule: &retryRule, Enabled: boolPtr(true),
+	}); err == nil {
+		t.Fatalf("expected parallel with on_error=retry to fail validation")
+	}
+}
+
+// TestAutomationParallelCancelWaitJoinAndResume verifies:
+// (1) context cancel during parallel returns errCancelled without marking failed
+//
+//	(even under on_error=continue; audit 2383.2),
+//
+// (2) mixed failing + parked/waiting branches park until wait resolves and join
+//
+//	cleanly (audits 2382.1, 2383.4),
+//
+// (3) resuming a finished parallel block restores child outputs into x.steps
+//
+//	for subsequent templated steps (audit 2383.6).
+func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "WP", "kanban")
+
+	// 1. Cancelled context with on_error=continue MUST return errCancelled and NOT save "failed".
+	cancelRule := &Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type:    "parallel",
+			ID:      "p_cancel",
+			OnError: "continue",
+			Steps: []Action{
+				{Type: "create_issue", ID: "c1", Title: "Should not run"},
+				{Type: "create_issue", ID: "c2", Title: "Should not run 2"},
+			},
+		}},
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	n := automationBudget
+	xCancel := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "cancel-test", ProjectID: p.ID},
+		rule: cancelRule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	if err := xCancel.walk(cctx); !errors.Is(err, errCancelled) {
+		t.Fatalf("expected errCancelled on cancelled context with on_error=continue, got %v", err)
+	}
+	if row := xCancel.rows[rowKey("p_cancel", 1)]; row != nil && row.Status == "failed" {
+		t.Fatalf("cancelled parallel block must not be marked failed: %+v", row)
+	}
+
+	// 2. Mixed failing branch + waiting branch (on_error=continue) parks until wait resolves,
+	// then resumes and runs downstream step referencing sibling output (audits 2382.1, 2383.4, 2383.6).
+	mixRule := Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type:    "parallel",
+				ID:      "fan",
+				OnError: "continue",
+				Steps: []Action{
+					{Type: "create_issue", ID: "good", Title: "Parallel created"},
+					{Type: "comment", ID: "bad", Message: "No issue to comment on"},
+					{Type: "delay", ID: "delay", Extra: map[string]any{"duration": "1m"}},
+				},
+			},
+			{
+				Type:  "create_issue",
+				ID:    "after",
+				Title: "After {{.Steps.good.Key}}",
+			},
+		},
+	}
+	auto, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
+		Name: strPtr("Parallel wait+fail+resume"), Rule: &mixRule, Enabled: boolPtr(true),
+	})
+	if err != nil {
+		t.Fatalf("CreateAutomation mix: %v", err)
+	}
+	run, err := e.s.RunAutomationNow(ctx, e.admin, auto.ID, nil, "manual")
+	if err != nil {
+		t.Fatalf("RunAutomationNow mix: %v", err)
+	}
+	e.s.DrainAutomationRuns(ctx)
+	run = e.run(run.ID)
+	if run.Status != RunWaiting {
+		t.Fatalf("expected run to park in waiting while delay sibling is pending (not finish early on sibling failure), got %s (%s)", run.Status, run.Error)
+	}
+	// Resolve the wait and resume: finished parallel block must adopt child 'good' outputs.
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	e.s.DrainAutomationRuns(ctx)
+	run = e.run(run.ID)
+	if run.Status != RunSucceeded {
+		t.Fatalf("expected run to succeed after wait resolved, got %s (%s)", run.Status, run.Error)
+	}
+	// Verify child output {{.Steps.good.Key}} was adopted on resume!
+	var afterTitle string
+	if err := e.s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE project_id = ? AND title LIKE 'After WP-%'`, p.ID).Scan(&afterTitle); err != nil {
+		t.Fatalf("expected downstream step to receive adopted parallel child output {{.Steps.good.Key}}: %v", err)
+	}
+	// Verify no step row was abandoned in 'waiting'.
+	for _, st := range run.Steps {
+		if st.Status == "waiting" {
+			t.Fatalf("step %s abandoned in waiting state after run finished", st.StepID)
+		}
 	}
 }

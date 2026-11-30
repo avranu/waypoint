@@ -45,6 +45,30 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 	if err != nil || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
 		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
 	}
+
+	// 3. Reject unknown keys so typos never silently wipe overrides (audit 2383.12).
+	for _, bad := range []string{
+		`{"check":{"tests":{"enabled":false}}}`,
+		`{"expandedChecks":false}`,
+		`{"overrides":{"check":{}}}`,
+	} {
+		if _, _, err := decodePipelineOverride([]byte(bad), false); err == nil {
+			t.Fatalf("expected decodePipelineOverride to reject %s", bad)
+		}
+	}
+
+	// 4. Reject scope mismatch when importing `wp pipeline show --json` (audit 2382.18).
+	projResolved, _ := json.Marshal(core.ResolvedPipeline{
+		Repo:            "",
+		Effective:       core.PipelineConfig{ExpandedChecks: true},
+		ProjectOverride: core.PipelineConfigOverride{ExpandedChecks: &f},
+	})
+	if _, _, err := decodePipelineOverride(projResolved, true); err == nil {
+		t.Fatalf("expected error importing project-scope show JSON into repo scope")
+	}
+	if _, _, err := decodePipelineOverride(rawResolved, false); err == nil {
+		t.Fatalf("expected error importing repo-scope show JSON into project scope")
+	}
 }
 
 func TestPipelineCLICommandsEndToEnd(t *testing.T) {

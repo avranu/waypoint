@@ -41,9 +41,9 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("create WPB issue: %d %v", code, issB)
 	}
 
-	// 1. Catalog
+	// 1. Catalog (9 baseline + 3 opt-in expanded checks)
 	var catalog []core.PipelineCheckMeta
-	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 9 {
+	if code := web.json("GET", "/api/v1/pipeline/catalog", nil, &catalog); code != 200 || len(catalog) != 12 {
 		t.Fatalf("catalog: %d len=%d", code, len(catalog))
 	}
 
@@ -103,10 +103,21 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("expected 409 Conflict on stale repo override, got %d", code)
 	}
 
-	// 5. Reset repo-b -> cleanly inherits user opt-in again.
+	// 5. Reset repo-b -> cleanly inherits user opt-in again with monotonic version (audit 2383.17).
 	var resetB core.ResolvedPipeline
-	if code := web.json("DELETE", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", nil, &resetB); code != 200 || !resetB.Effective.ExpandedChecks || resetB.Version != 0 {
+	if code := web.json("DELETE", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", nil, &resetB); code != 200 || !resetB.Effective.ExpandedChecks || resetB.Version != 2 {
 		t.Fatalf("reset repo-b: %d %+v", code, resetB)
+	}
+	if code, _ := web.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", core.SavePipelineOverrideInput{
+		ExpectedVersion: intPtr(1),
+		Overrides:       core.PipelineConfigOverride{ExpandedChecks: boolPtr(false)},
+	}); code != 409 {
+		t.Fatalf("expected 409 Conflict on stale pre-reset version, got %d", code)
+	}
+
+	// 5b. Unknown project key returns 404, not 500 (audit 2383.18).
+	if code, _ := web.do("GET", "/api/v1/projects/NOPE/pipeline", nil); code != 404 {
+		t.Fatalf("expected 404 for unknown project key, got %d", code)
 	}
 
 	// 6. Cross-project issue query on /runs returns 404 (C3).

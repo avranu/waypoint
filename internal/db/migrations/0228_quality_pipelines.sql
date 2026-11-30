@@ -28,8 +28,9 @@ CREATE TABLE quality_check_runs (
 	id INTEGER PRIMARY KEY AUTOINCREMENT,
 	project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
 	repo TEXT NOT NULL DEFAULT '',
-	issue_id INTEGER REFERENCES issues(id) ON DELETE CASCADE,
-	audit_id INTEGER REFERENCES code_audits(id) ON DELETE CASCADE,
+	issue_id INTEGER REFERENCES issues(id) ON DELETE SET NULL,
+	audit_id INTEGER REFERENCES code_audits(id) ON DELETE SET NULL,
+	helper_run_id INTEGER REFERENCES audit_helper_runs(id) ON DELETE SET NULL,
 	phase TEXT NOT NULL,
 	category TEXT NOT NULL,
 	check_name TEXT NOT NULL,
@@ -48,3 +49,6 @@ CREATE TABLE quality_check_runs (
 CREATE INDEX idx_qcr_project_created ON quality_check_runs(project_id, created_at DESC);
 CREATE INDEX idx_qcr_audit ON quality_check_runs(audit_id);
 CREATE INDEX idx_qcr_issue ON quality_check_runs(issue_id);
+CREATE UNIQUE INDEX idx_qcr_helper_run ON quality_check_runs(helper_run_id) WHERE helper_run_id IS NOT NULL;
+
+ALTER TABLE audit_helper_runs ADD COLUMN model TEXT NOT NULL DEFAULT '';

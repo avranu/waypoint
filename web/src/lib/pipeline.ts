@@ -4,6 +4,7 @@ export interface PipelineCheckMeta {
   id: string
   label: string
   every_round: boolean
+  expanded?: boolean
   default_model: string
   description: string
 }

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/kernel/kerneltest"
@@ -222,5 +224,116 @@ func TestStoreCRUDCASAuthAndServerDerivedEfficacy(t *testing.T) {
 	// ConfirmationRate = 3/4 = 0.75; SettledPrecision = 2/(2+1) = 0.667; PriorWeight = (1+2)/(2+3) = 0.6
 	if chk.ConfirmationRate != 0.75 || chk.SettledPrecision != 0.667 || chk.PriorWeight != 0.6 {
 		t.Fatalf("unexpected precision math: %+v", chk)
+	}
+}
+
+func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
+	ctx := context.Background()
+	env := kerneltest.New(t)
+	admin := env.User("admin", true)
+	nowMS := env.K.NowMS()
+	res, err := env.K.DB.W.ExecContext(ctx,
+		`INSERT INTO projects(key, name, created_at, updated_at) VALUES ('WP', 'Waypoint', ?, ?)`, nowMS, nowMS)
+	if err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	pid, _ := res.LastInsertId()
+	st, svc := New(env.K, RoleChecker{
+		ProjectIDByKey: func(_ context.Context, key string) (int64, error) {
+			if key == "WP" {
+				return pid, nil
+			}
+			return 0, kernel.ErrNotFound
+		},
+		RequireRead:  func(_ context.Context, _ *kernel.Actor, _ int64) error { return nil },
+		RequireOwner: func(_ context.Context, _ *kernel.Actor, _ int64) error { return nil },
+	})
+
+	// 1. Monotonic ResetOverride CAS + listRepoOverrides excludes reset repos (audit 2383.17).
+	if _, err := svc.SavePipeline(ctx, admin, "WP", "org/a", SaveOverrideInput{
+		ExpectedVersion: ptrInt(0),
+		Overrides:       ConfigOverride{ExpandedChecks: ptrBool(true)},
+	}); err != nil {
+		t.Fatalf("save v1: %v", err)
+	}
+	resAfterReset, err := svc.ResetPipeline(ctx, admin, "WP", "org/a")
+	if err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if resAfterReset.Version != 2 || len(resAfterReset.RepoOverrides) != 0 {
+		t.Fatalf("expected monotonic v2 and empty RepoOverrides after reset, got v=%d repos=%v", resAfterReset.Version, resAfterReset.RepoOverrides)
+	}
+	if _, err := svc.SavePipeline(ctx, admin, "WP", "org/a", SaveOverrideInput{
+		ExpectedVersion: ptrInt(1),
+		Overrides:       ConfigOverride{ExpandedChecks: ptrBool(false)},
+	}); !errors.Is(err, kernel.ErrConflict) {
+		t.Fatalf("expected ErrConflict for stale pre-reset v1, got %v", err)
+	}
+
+	// 2. UTF-8 multi-byte summary truncation stays valid UTF-8 (audit 2382.15).
+	longUTF8 := ""
+	for i := 0; i < 400; i++ {
+		longUTF8 += "語"
+	}
+	if err := st.RecordCheckRunTx(ctx, env.K.DB.W, CheckRunRecord{
+		ProjectID: pid, Repo: "org/a", Phase: PhasePreShip, Category: CategoryLLMCheck,
+		CheckName: "quality", Model: "haiku", Verdict: VerdictError, Summary: longUTF8,
+	}); err != nil {
+		t.Fatalf("RecordCheckRunTx UTF-8: %v", err)
+	}
+	runs, err := st.ListCheckRuns(ctx, pid, 0, "", "quality", 5)
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("ListPipelineRuns: %v %+v", err, runs)
+	}
+	if len(runs[0].Summary) > 1000 || !utf8.ValidString(runs[0].Summary) {
+		t.Fatalf("summary truncation corrupted UTF-8 (len=%d valid=%v)", len(runs[0].Summary), utf8.ValidString(runs[0].Summary))
+	}
+
+	// 3. Alarms (check_errors & low_precision) + repo filter + days window (audit 2382.26).
+	now := env.K.Now()
+	for i := 0; i < 9; i++ {
+		_ = st.RecordCheckRunTx(ctx, env.K.DB.W, CheckRunRecord{
+			ProjectID: pid, Repo: "org/a", Phase: PhasePreShip, Category: CategoryLLMCheck,
+			CheckName: "quality", Model: "haiku", Verdict: VerdictError, CostUSD: 0.001, CreatedAt: now,
+		})
+	}
+	// 12 settled findings on "claims" with only 2 fixed / 10 rejected (16.7% < 30%) -> low_precision alarm.
+	_ = st.RecordCheckRunTx(ctx, env.K.DB.W, CheckRunRecord{
+		ProjectID: pid, Repo: "org/a", Phase: PhasePreShip, Category: CategoryLLMCheck,
+		CheckName: "claims", Model: "haiku", Verdict: VerdictFail,
+		FindingsCount: 12, ConfirmedCount: 12, FixedCount: 2, RejectedCount: 10, CreatedAt: now,
+	})
+	// Old run (45 days ago) on org/a and fresh run on org/b must be isolated by filters.
+	_ = st.RecordCheckRunTx(ctx, env.K.DB.W, CheckRunRecord{
+		ProjectID: pid, Repo: "org/a", Phase: PhasePreShip, Category: CategoryLLMCheck,
+		CheckName: "design", Model: "haiku", Verdict: VerdictPass, CreatedAt: now.Add(-45 * 24 * time.Hour),
+	})
+	_ = st.RecordCheckRunTx(ctx, env.K.DB.W, CheckRunRecord{
+		ProjectID: pid, Repo: "org/b", Phase: PhasePreShip, Category: CategoryLLMCheck,
+		CheckName: "tests", Model: "sonnet", Verdict: VerdictPass, CreatedAt: now,
+	})
+
+	repA, err := svc.PipelineEfficacy(ctx, admin, "WP", "org/a", 30)
+	if err != nil {
+		t.Fatalf("PipelineEfficacy org/a: %v", err)
+	}
+	if repA.TotalRuns != 11 {
+		t.Fatalf("expected 11 runs in 30d window for org/a (excluding 45d old and org/b), got %d", repA.TotalRuns)
+	}
+	var gotErrAlarm, gotPrecAlarm bool
+	for _, al := range repA.Alarms {
+		if al.Kind == "check_errors" && al.Target == "quality" {
+			gotErrAlarm = true
+		}
+		if al.Kind == "low_precision" && al.Target == "claims" {
+			gotPrecAlarm = true
+		}
+	}
+	if !gotErrAlarm || !gotPrecAlarm {
+		t.Fatalf("expected check_errors and low_precision alarms, got %+v", repA.Alarms)
+	}
+	repB, err := svc.PipelineEfficacy(ctx, admin, "WP", "org/b", 30)
+	if err != nil || repB.TotalRuns != 1 || len(repB.Alarms) != 0 {
+		t.Fatalf("expected isolated org/b report with 1 run and 0 alarms, got %+v %v", repB, err)
 	}
 }

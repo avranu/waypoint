@@ -1094,6 +1094,11 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 		if reopened+marked == 0 {
 			return nil
 		}
+		if reopened > 0 && s.pipelines != nil {
+			if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
+				return err
+			}
+		}
 		var projectID int64
 		if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, auditID).Scan(&projectID); err != nil {
 			return err

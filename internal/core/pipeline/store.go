@@ -193,6 +193,7 @@ func (st *Store) GetUserDefaults(ctx context.Context, userID int64) (*UserDefaul
 		if err := json.Unmarshal([]byte(raw), &out.Overrides); err != nil {
 			return nil, fmt.Errorf("decode user pipeline defaults: %w", err)
 		}
+		out.Overrides.ExpandedChecks = nil
 	}
 	return out, nil
 }
@@ -238,6 +239,8 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 		if in.Overrides != nil {
 			nextOv = CleanOverride(*in.Overrides)
 		}
+		// Keep expanded_checks column as the single source of truth for user defaults.
+		nextOv.ExpandedChecks = nil
 		ovBytes, err := json.Marshal(nextOv)
 		if err != nil {
 			return err
@@ -367,7 +370,7 @@ func (st *Store) readScopeRow(ctx context.Context, projectID int64, normRepo str
 
 func (st *Store) listRepoOverrides(ctx context.Context, projectID int64) ([]string, error) {
 	rows, err := st.k.DB.R.QueryContext(ctx,
-		`SELECT repo FROM quality_pipelines WHERE project_id = ? AND repo != '' ORDER BY repo ASC`,
+		`SELECT repo FROM quality_pipelines WHERE project_id = ? AND repo != '' AND overrides_json != '{}' ORDER BY repo ASC`,
 		projectID)
 	if err != nil {
 		return nil, err
@@ -442,13 +445,19 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 	})
 }
 
-// ResetOverride removes the override row for (projectID, normRepo) only.
+// ResetOverride clears the overrides for (projectID, normRepo) while
+// monotonically incrementing version so stale clients cannot bypass CAS.
 func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string) error {
 	normRepo := NormalizeRepo(repo)
+	now := st.k.NowMS()
+	var updatedBy any
+	if actor != nil && actor.User != nil {
+		updatedBy = actor.ID()
+	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		if _, err := t.ExecContext(ctx,
-			`DELETE FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo); err != nil {
+			`UPDATE quality_pipelines SET overrides_json = '{}', version = version + 1, updated_by = ?, updated_at = ? WHERE project_id = ? AND repo = ?`,
+			updatedBy, now, projectID, normRepo); err != nil {
 			return err
 		}
 		t.Emit(&kernel.Event{
@@ -472,15 +481,47 @@ func (st *Store) RecordCheckRunTx(ctx context.Context, exec interface {
 		now = rec.CreatedAt.UnixMilli()
 	}
 	_, err := exec.ExecContext(ctx, `INSERT INTO quality_check_runs(
-		project_id, repo, issue_id, audit_id, phase, category, check_name, model,
+		project_id, repo, issue_id, audit_id, helper_run_id, phase, category, check_name, model,
 		verdict, findings_count, confirmed_count, fixed_count, rejected_count,
 		cost_usd, duration_ms, summary, created_at
-	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		rec.ProjectID, NormalizeRepo(rec.Repo), nullInt64Ptr(rec.IssueID), nullInt64Ptr(rec.AuditID),
-		rec.Phase, rec.Category, rec.CheckName, rec.Model,
+		nullInt64Ptr(rec.HelperRunID), rec.Phase, rec.Category, rec.CheckName, rec.Model,
 		rec.Verdict, rec.FindingsCount, rec.ConfirmedCount, rec.FixedCount, rec.RejectedCount,
-		rec.CostUSD, rec.DurationMS, clip(rec.Summary, 1000), now)
+		rec.CostUSD, rec.DurationMS, kernel.TruncateBytes(rec.Summary, 1000), now)
 	return err
+}
+
+// UpdateReusedCheckRunTx updates the existing quality_check_runs row for a
+// reused audit_helper_runs row, preserving its original model and duration
+// while folding in any re-read cost and answered counts (never double-counting).
+// Returns updated=false when no prior row exists for helperRunID.
+func (st *Store) UpdateReusedCheckRunTx(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, helperRunID, auditID int64, issueID *int64, answered bool, verdict string, findings, confirmed int, addedCost float64) (bool, error) {
+	if helperRunID <= 0 {
+		return false, nil
+	}
+	res, err := exec.ExecContext(ctx, `UPDATE quality_check_runs SET
+		audit_id = CASE WHEN ? THEN ? ELSE audit_id END,
+		issue_id = COALESCE(issue_id, ?),
+		verdict = CASE WHEN ? THEN ? ELSE verdict END,
+		findings_count = CASE WHEN ? THEN ? ELSE findings_count END,
+		confirmed_count = CASE WHEN ? THEN ? ELSE confirmed_count END,
+		cost_usd = cost_usd + ?
+		WHERE helper_run_id = ?`,
+		answered, auditID,
+		nullInt64Ptr(issueID),
+		answered, verdict,
+		answered, findings,
+		answered, confirmed,
+		max(addedCost, 0),
+		helperRunID)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 // SyncAuditMarksTx updates fixed_count and rejected_count on quality_check_runs
@@ -501,7 +542,8 @@ func (st *Store) SyncAuditMarksTx(ctx context.Context, exec interface {
 	}
 	for checkName, cnt := range byCheck {
 		if _, err := exec.ExecContext(ctx,
-			`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ? WHERE audit_id = ? AND check_name = ?`,
+			`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ?
+			WHERE id = (SELECT id FROM quality_check_runs WHERE audit_id = ? AND check_name = ? ORDER BY created_at DESC, id DESC LIMIT 1)`,
 			cnt.Fixed, cnt.Rejected, auditID, checkName); err != nil {
 			return err
 		}
@@ -516,7 +558,7 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 	}
 	const query = `SELECT q.id, q.project_id, q.repo, q.issue_id,
 		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
-		q.audit_id, q.phase, q.category, q.check_name, q.model, q.verdict,
+		q.audit_id, q.helper_run_id, q.phase, q.category, q.check_name, q.model, q.verdict,
 		q.findings_count, q.confirmed_count, q.fixed_count, q.rejected_count,
 		q.cost_usd, q.duration_ms, q.summary, q.created_at
 		FROM quality_check_runs q
@@ -535,10 +577,10 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 	out := []CheckRunRecord{}
 	for rows.Next() {
 		var r CheckRunRecord
-		var iid, aid sql.NullInt64
+		var iid, aid, hrid sql.NullInt64
 		var created int64
 		if err := rows.Scan(&r.ID, &r.ProjectID, &r.Repo, &iid, &r.IssueKey,
-			&aid, &r.Phase, &r.Category, &r.CheckName, &r.Model, &r.Verdict,
+			&aid, &hrid, &r.Phase, &r.Category, &r.CheckName, &r.Model, &r.Verdict,
 			&r.FindingsCount, &r.ConfirmedCount, &r.FixedCount, &r.RejectedCount,
 			&r.CostUSD, &r.DurationMS, &r.Summary, &created); err != nil {
 			return nil, err
@@ -551,6 +593,10 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 			v := aid.Int64
 			r.AuditID = &v
 		}
+		if hrid.Valid {
+			v := hrid.Int64
+			r.HelperRunID = &v
+		}
 		r.CreatedAt = time.UnixMilli(created).UTC()
 		out = append(out, r)
 	}
@@ -558,7 +604,7 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 }
 
 // Efficacy computes per-check confirmation rate, author-settled precision,
-// Bayesian prior weight, latency, cost, and automatic alarms.
+// Bayesian prior weight, latency, cost, and on-read threshold alarms.
 func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, days int) (*EfficacyReport, error) {
 	if days <= 0 || days > 365 {
 		days = 30
@@ -655,11 +701,4 @@ func cmpStr(a, b string) string {
 		return a
 	}
 	return b
-}
-
-func clip(s string, maxLen int) string {
-	if len(s) <= maxLen {
-		return s
-	}
-	return s[:maxLen]
 }

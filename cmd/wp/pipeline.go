@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -196,8 +197,20 @@ func cmdPipelineExport(c *cli, args []string) error {
 
 // decodePipelineOverride accepts either a sparse PipelineConfigOverride JSON,
 // a SavePipelineOverrideInput wrapper, or the output of `wp pipeline show --json`
-// so piping show/export into import is always lossless (audit H16).
+// so piping show/export into import is always lossless (audit H16, 2383.12, 2382.18).
+// Unknown JSON keys are rejected so typos never silently wipe an existing override.
 func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOverride, *int, error) {
+	strictUnmarshal := func(b []byte, dst any) error {
+		dec := json.NewDecoder(bytes.NewReader(b))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(dst); err != nil {
+			return err
+		}
+		if err := dec.Decode(&struct{}{}); err != io.EOF {
+			return fmt.Errorf("unexpected trailing JSON token")
+		}
+		return nil
+	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: %w", err)
@@ -205,7 +218,7 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 	// Case 1: SavePipelineOverrideInput {"overrides": {...}, "expected_version": N}
 	if _, hasOv := probe["overrides"]; hasOv {
 		var in core.SavePipelineOverrideInput
-		if err := json.Unmarshal(raw, &in); err != nil {
+		if err := strictUnmarshal(raw, &in); err != nil {
 			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: %w", err)
 		}
 		return in.Overrides, in.ExpectedVersion, nil
@@ -217,13 +230,19 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid resolved pipeline JSON: %w", err)
 		}
 		if isRepoScope {
+			if strings.TrimSpace(res.Repo) == "" {
+				return core.PipelineConfigOverride{}, nil, fmt.Errorf("cannot import project-scope `wp pipeline show` output into a repository override; export the repository scope or pass a sparse override file")
+			}
 			return res.RepoOverride, nil, nil
+		}
+		if strings.TrimSpace(res.Repo) != "" {
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("cannot import repository-scope `wp pipeline show --repo %s` output into project scope; pass --repo or export project scope", res.Repo)
 		}
 		return res.ProjectOverride, nil, nil
 	}
 	// Case 3: direct sparse PipelineConfigOverride
 	var ov core.PipelineConfigOverride
-	if err := json.Unmarshal(raw, &ov); err != nil {
+	if err := strictUnmarshal(raw, &ov); err != nil {
 		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid sparse override JSON: %w", err)
 	}
 	return ov, nil, nil

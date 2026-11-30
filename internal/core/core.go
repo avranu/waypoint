@@ -11,6 +11,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
@@ -261,6 +262,9 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
 			p, err := s.projectByKey(ctx, key)
 			if err != nil {
+				if errors.Is(err, sql.ErrNoRows) {
+					return 0, ErrNotFound
+				}
 				return 0, err
 			}
 			return p.ID, nil

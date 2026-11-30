@@ -57,6 +57,16 @@ var panelChecks = []panelCheck{
 	{name: "quality", every: true, ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
 }
 
+// expandedPanelChecks are opt-in checks enabled when the resolved quality
+// pipeline has ExpandedChecks=true (user account-wide opt-in, project override,
+// or per-repo override; WP-2077, WP-2068). Keeping them separate from
+// panelChecks preserves baseline behavior when ExpandedChecks is false.
+var expandedPanelChecks = []panelCheck{
+	{name: "security", every: true, ask: "Check the change for security and trust-boundary defects: missing or bypassed authorization/role checks, cross-project or cross-tenant data access, SQL/command/CLI-flag/path/template injection, secret exposure in logs or responses, and untrusted input accepted without validation. Trace each entry point to its enforcement check and report confirmed holes."},
+	{name: "concurrency", every: true, ask: "Check the change for concurrency, cancellation, and lifecycle defects: unsynchronized reads or writes to shared memory, lock-ordering deadlocks, goroutines or timers leaked on context cancel or error, non-deterministic ordering across parallel branches, lost wakeups, and stale reads across transactions. Trace the concurrent code paths and report confirmed bugs."},
+	{name: "error_handling", every: true, ask: "Check the change for error handling, recovery, and state-integrity defects: errors silently swallowed or misclassified (e.g. 500 instead of 404/409, cancellation treated as failure), partial writes outside transactions, stale derived counters after updates/reopens/resets, and retries that duplicate side effects. Trace each error path and report confirmed defects."},
+}
+
 // panelRules close every check's ask. The problems a check reports are read
 // again by another run and then stand as findings, so each is verified
 // before it is reported, and the severity here is only the check's first
@@ -138,7 +148,7 @@ func (h *AuditHelpers) extraTimeout() int {
 // once in the round's run (helpersRanInRun); with the check of findings.
 // roundContext is the round's (roundContext): the task and earlier findings.
 func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundContext string) (*AuditHelpers, error) {
-	once, err := s.helpersRanInRun(ctx, review)
+	ranOnce, err := s.onceHelpersRanInRun(ctx, review)
 	if err != nil {
 		return nil, err
 	}
@@ -158,6 +168,13 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 	if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil {
 		repo = bp.Repo
 	}
+	if repo == "" && review.issueID > 0 {
+		if pr, err := s.roundOpenPR(ctx, review.issueID); err != nil {
+			return nil, fmt.Errorf("read open pull request repo for helpers: %w", err)
+		} else if pr != nil {
+			repo = pr.Repo
+		}
+	}
 	if repo == "" {
 		repo = sessRepo
 	}
@@ -170,9 +187,13 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		cfg = resolved.Effective
 	}
 
+	candidates := slices.Clone(panelChecks)
+	if cfg.ExpandedChecks {
+		candidates = append(candidates, expandedPanelChecks...)
+	}
 	h := &AuditHelpers{Verify: true, CLI: helperCLI, Model: helperModel}
-	for _, c := range panelChecks {
-		if !c.every && once {
+	for _, c := range candidates {
+		if !c.every && ranOnce[c.name] {
 			continue
 		}
 		var modelOverride string
@@ -273,12 +294,14 @@ func (s *Service) panelOrder(ctx context.Context, checks []PanelCheck, round int
 	return out
 }
 
-// helpersRanInRun: every first-round check (panelChecks' not every) has a
-// done run in an audit of an earlier round of the same run. A round with
-// no run (a pull request's round) is its own run.
-func (s *Service) helpersRanInRun(ctx context.Context, review *roundRow) (bool, error) {
+// onceHelpersRanInRun returns the set of first-round-only checks that already
+// have a done answered run in an earlier round of the same run. Checking per
+// check (instead of all-or-nothing) ensures disabling one once-check does not
+// cause the remaining once-checks to re-run on every round (audit 2383.5).
+func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (map[string]bool, error) {
+	ran := map[string]bool{}
 	if !review.runID.Valid {
-		return false, nil
+		return ran, nil
 	}
 	var once []string
 	for _, c := range panelChecks {
@@ -287,13 +310,39 @@ func (s *Service) helpersRanInRun(ctx context.Context, review *roundRow) (bool, 
 		}
 	}
 	names, _ := json.Marshal(once)
-	var n int
-	err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT h.check_name) FROM work_log w JOIN code_audits a ON a.request_key IN (
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w JOIN code_audits a ON a.request_key IN (
 			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
 		JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
 		WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`,
-		review.runID.Int64, review.id, string(names)).Scan(&n)
-	return n == len(once), err
+		review.runID.Int64, review.id, string(names))
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return nil, err
+		}
+		ran[name] = true
+	}
+	return ran, rows.Err()
+}
+
+// helpersRanInRun: every first-round check (panelChecks' not every) has a
+// done run in an audit of an earlier round of the same run. A round with
+// no run (a pull request's round) is its own run.
+func (s *Service) helpersRanInRun(ctx context.Context, review *roundRow) (bool, error) {
+	ran, err := s.onceHelpersRanInRun(ctx, review)
+	if err != nil {
+		return false, err
+	}
+	for _, c := range panelChecks {
+		if !c.every && !ran[c.name] {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // priorPanel is the round's panel runs a job for an audit of the round can
@@ -823,20 +872,21 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
 				s.log.WarnContext(ctx, "a reused helper run that isn't a run of this round's reviewer audits; ignored", "audit", auditID, "row", r.Row, "check", r.Check, "round", round)
-			} else if answered && s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
-				if err := s.mirrorHelperCheckRun(ctx, t, auditID, r, at); err != nil {
+			} else if s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+				if err := s.mirrorReusedHelperCheckRun(ctx, t, auditID, r, answered, at); err != nil {
 					return err
 				}
 			}
 			continue
 		}
 		from, to := helperRange(r.From, r.To)
-		if _, err := t.ExecContext(ctx, `INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, at); err != nil {
+		var helperRowID int64
+		if err := t.QueryRowContext(ctx, `INSERT INTO audit_helper_runs(audit_id, check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, from_sha, to_sha, model, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, r.Model, at).Scan(&helperRowID); err != nil {
 			return err
 		}
-		if answered && s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
-			if err := s.mirrorHelperCheckRun(ctx, t, auditID, r, at); err != nil {
+		if s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+			if err := s.mirrorHelperCheckRun(ctx, t, auditID, helperRowID, r, answered, at); err != nil {
 				return err
 			}
 		}
@@ -844,54 +894,159 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 	return nil
 }
 
-// mirrorHelperCheckRun records one answered panel check run into
-// quality_check_runs inside insertHelperRuns's transaction so efficacy metrics
-// are 100% server-derived (WP-2077, audit H13).
-func (s *Service) mirrorHelperCheckRun(ctx context.Context, t *tx, auditID int64, r AuditHelperRun, at int64) error {
-	var projectID int64
-	var repo string
-	if err := t.QueryRowContext(ctx, `SELECT project_id, coalesce(repo, '') FROM code_audits WHERE id = ?`, auditID).Scan(&projectID, &repo); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
+// helperRunCounts computes raised and confirmed problem counts matching
+// againHelperStats's exact definition (excluding pruned leads that never got
+// a second read, and including confirmed leads joined to reviewer findings via
+// cutJoined; audit 2383.7).
+func helperRunCounts(r AuditHelperRun) (raised, confirmed int) {
+	raised = len(r.Leads)
+	for _, l := range r.Leads {
+		if l.Confirmed {
+			confirmed++
 		}
-		return err
 	}
-	var issueID *int64
+	for _, c := range r.Cut {
+		switch {
+		case strings.HasPrefix(c.Why, cutJoined):
+			raised++
+			confirmed++
+		case strings.HasPrefix(c.Why, "refuted"),
+			strings.HasPrefix(c.Why, "unsupported"),
+			strings.HasPrefix(c.Why, "check failed"),
+			strings.HasPrefix(c.Why, "not checked"):
+			raised++
+		}
+	}
+	return raised, confirmed
+}
+
+func helperCheckVerdict(state string, answered bool, leads, confirmed int) string {
+	switch state {
+	case "failed", "stopped":
+		return pipeline.VerdictError
+	case "skipped":
+		return pipeline.VerdictSkipped
+	default:
+		if answered && (confirmed > 0 || leads > 0) {
+			return pipeline.VerdictFail
+		}
+		return pipeline.VerdictPass
+	}
+}
+
+func (s *Service) helperAuditContext(ctx context.Context, t *tx, auditID int64) (projectID int64, repo string, issueID *int64, ok bool, err error) {
+	var key string
+	if err := t.QueryRowContext(ctx, `SELECT project_id, coalesce(repo, ''), coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&projectID, &repo, &key); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, "", nil, false, nil
+		}
+		return 0, "", nil, false, err
+	}
 	var wlIssue sql.NullInt64
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE kind = 'review' AND audit_id = ? LIMIT 1`, auditID).Scan(&wlIssue); err == nil && wlIssue.Valid && wlIssue.Int64 > 0 {
 		v := wlIssue.Int64
 		issueID = &v
-	}
-	verdict := pipeline.VerdictPass
-	switch r.State {
-	case "failed", "stopped":
-		verdict = pipeline.VerdictError
-	case "skipped":
-		verdict = pipeline.VerdictSkipped
-	default:
-		if len(r.Leads) > 0 {
-			verdict = pipeline.VerdictFail
+	} else if round := roundOfKey(key); round > 0 {
+		// :sonnet and replaced audits are linked by request_key review-round:N[:...]
+		// rather than work_log.audit_id (audit 2383.15).
+		if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ? AND kind = 'review' LIMIT 1`, round).Scan(&wlIssue); err == nil && wlIssue.Valid && wlIssue.Int64 > 0 {
+			v := wlIssue.Int64
+			issueID = &v
 		}
 	}
+	return projectID, repo, issueID, true, nil
+}
+
+// mirrorHelperCheckRun records one panel check run into quality_check_runs
+// inside insertHelperRuns's transaction so efficacy metrics are 100%
+// server-derived (WP-2077, audit H13, 2382.9, 2383.7, 2383.15).
+func (s *Service) mirrorHelperCheckRun(ctx context.Context, t *tx, auditID, helperRowID int64, r AuditHelperRun, answered bool, at int64) error {
+	projectID, repo, issueID, ok, err := s.helperAuditContext(ctx, t, auditID)
+	if err != nil || !ok {
+		return err
+	}
+	var raised, confirmed int
+	if answered {
+		raised, confirmed = helperRunCounts(r)
+	}
+	verdict := helperCheckVerdict(r.State, answered, len(r.Leads), confirmed)
 	model := r.Model
 	if model == "" {
 		model = helperModel
 	}
 	aid := auditID
+	var hrid *int64
+	if helperRowID > 0 {
+		v := helperRowID
+		hrid = &v
+	}
 	return s.pipelines.RecordCheckRunTx(ctx, t, pipeline.CheckRunRecord{
 		ProjectID:      projectID,
 		Repo:           repo,
 		IssueID:        issueID,
 		AuditID:        &aid,
+		HelperRunID:    hrid,
 		Phase:          pipeline.PhasePreShip,
 		Category:       pipeline.CategoryLLMCheck,
 		CheckName:      r.Check,
 		Model:          model,
 		Verdict:        verdict,
-		FindingsCount:  len(r.Leads) + len(r.Cut),
-		ConfirmedCount: len(r.Leads),
+		FindingsCount:  raised,
+		ConfirmedCount: confirmed,
 		CostUSD:        max(r.CostUSD, 0),
 		DurationMS:     max(r.MS, 0),
+		Summary:        r.Error,
+		CreatedAt:      time.UnixMilli(at).UTC(),
+	})
+}
+
+// mirrorReusedHelperCheckRun updates the existing quality_check_runs row for a
+// reused audit_helper_runs row instead of inserting a duplicate, preserving
+// original model and duration while folding in re-read cost and answered counts
+// (audit 2382.4, 2383.9).
+func (s *Service) mirrorReusedHelperCheckRun(ctx context.Context, t *tx, auditID int64, r AuditHelperRun, answered bool, at int64) error {
+	projectID, repo, issueID, ok, err := s.helperAuditContext(ctx, t, auditID)
+	if err != nil || !ok {
+		return err
+	}
+	var raised, confirmed int
+	if answered {
+		raised, confirmed = helperRunCounts(r)
+	}
+	verdict := helperCheckVerdict(r.State, answered, len(r.Leads), confirmed)
+	updated, err := s.pipelines.UpdateReusedCheckRunTx(ctx, t, r.Row, auditID, issueID, answered, verdict, raised, confirmed, r.CostUSD)
+	if err != nil || updated {
+		return err
+	}
+	// Legacy helper row created before migration 0228 had no quality_check_runs
+	// mirror yet: backfill once using its stored model, duration, and total cost.
+	var origModel string
+	var origCost float64
+	var origMS int64
+	_ = t.QueryRowContext(ctx, `SELECT coalesce(model, ''), cost_usd, ms FROM audit_helper_runs WHERE id = ?`, r.Row).Scan(&origModel, &origCost, &origMS)
+	if origModel == "" {
+		origModel = r.Model
+	}
+	if origModel == "" {
+		origModel = helperModel
+	}
+	aid := auditID
+	hrid := r.Row
+	return s.pipelines.RecordCheckRunTx(ctx, t, pipeline.CheckRunRecord{
+		ProjectID:      projectID,
+		Repo:           repo,
+		IssueID:        issueID,
+		AuditID:        &aid,
+		HelperRunID:    &hrid,
+		Phase:          pipeline.PhasePreShip,
+		Category:       pipeline.CategoryLLMCheck,
+		CheckName:      r.Check,
+		Model:          origModel,
+		Verdict:        verdict,
+		FindingsCount:  raised,
+		ConfirmedCount: confirmed,
+		CostUSD:        max(origCost, 0),
+		DurationMS:     max(origMS, 0),
 		Summary:        r.Error,
 		CreatedAt:      time.UnixMilli(at).UTC(),
 	})
@@ -928,7 +1083,7 @@ func unjoined(r AuditHelperRun) AuditHelperRun {
 
 // helperRuns reads an audit's helper runs.
 func (s *Service) helperRuns(ctx context.Context, auditID int64) ([]AuditHelperRun, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT check_name, state, error, leads, cut, dropped, cost_usd, ms, answered, id, from_sha, to_sha, coalesce(model, '') FROM audit_helper_runs WHERE audit_id = ? ORDER BY id`, auditID)
 	if err != nil {
 		return nil, err
 	}
@@ -937,7 +1092,7 @@ func (s *Service) helperRuns(ctx context.Context, auditID int64) ([]AuditHelperR
 	for rows.Next() {
 		var r AuditHelperRun
 		var leads, cut string
-		if err := rows.Scan(&r.Check, &r.State, &r.Error, &leads, &cut, &r.Dropped, &r.CostUSD, &r.MS, &r.Answered, &r.Row, &r.From, &r.To); err != nil {
+		if err := rows.Scan(&r.Check, &r.State, &r.Error, &leads, &cut, &r.Dropped, &r.CostUSD, &r.MS, &r.Answered, &r.Row, &r.From, &r.To, &r.Model); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(leads), &r.Leads)
@@ -1004,9 +1159,9 @@ func cleanVerdict(v string) string {
 
 // A check's leads are numbered from 1 with no cap on how many (the runner
 // cuts none to a count), so the number runs to helperLeadsKeep.
-var leadIDRE = lazyre.New(`^[a-z]+\.[0-9]{1,3}$`)
+var leadIDRE = lazyre.New(`^[a-z][a-z0-9_]*\.[0-9]{1,3}$`)
 
-// cleanLead keeps a lead id of the panel's form (goals.1), else "".
+// cleanLead keeps a lead id of the panel's form (goals.1, error_handling.2), else "".
 func cleanLead(v string) string {
 	v = strings.ToLower(strings.Trim(strings.TrimSpace(v), "`\"'[]()"))
 	if !leadIDRE.MatchString(v) {
@@ -1014,6 +1169,11 @@ func cleanLead(v string) string {
 	}
 	name, _, _ := strings.Cut(v, ".")
 	for _, c := range panelChecks {
+		if c.name == name {
+			return v
+		}
+	}
+	for _, c := range expandedPanelChecks {
 		if c.name == name {
 			return v
 		}
@@ -1225,6 +1385,11 @@ func (s *Service) againHelperStats(ctx context.Context, ivis string, iargs []any
 	}
 	var out []AgainHelperStat
 	for _, c := range panelChecks {
+		if st := by[c.name]; st != nil {
+			out = append(out, *st)
+		}
+	}
+	for _, c := range expandedPanelChecks {
 		if st := by[c.name]; st != nil {
 			out = append(out, *st)
 		}

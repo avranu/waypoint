@@ -66,12 +66,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const reset = useResetPipeline(project.key, repo)
 
   // Synchronize draft strictly to the loaded scope so a newly selected repo can
-  // NEVER inherit the previous repo's unsaved draft (audit C7).
+  // NEVER inherit the previous repo's unsaved draft (audit C7), while never
+  // silently discarding dirty edits on a background refetch (audit 2383.19).
   useEffect(() => {
     const data = pipeQ.data
     if (!data || data.repo !== repo.toLowerCase()) return
     setDraft((prev) => {
-      if (prev && prev.scopeRepo === repo && prev.dirty && prev.version === data.version) {
+      if (prev && prev.scopeRepo === repo && prev.dirty) {
         return prev
       }
       return {
@@ -84,6 +85,22 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   }, [pipeQ.data, repo])
 
   const isDirty = !!draft?.dirty && draft.scopeRepo === repo
+  const versionStale =
+    isDirty &&
+    !!pipeQ.data &&
+    pipeQ.data.repo === repo.toLowerCase() &&
+    draft!.version !== pipeQ.data.version
+
+  const reloadLatest = () => {
+    const d = pipeQ.data
+    if (!d || d.repo !== repo.toLowerCase()) return
+    setDraft({
+      scopeRepo: repo,
+      version: d.version,
+      overrides: activeOverrideForScope(d, repo),
+      dirty: false,
+    })
+  }
 
   // Guard against losing unsaved changes on tab/route navigation or browser close.
   const navBlocker = useBlocker({
@@ -307,6 +324,21 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
       {pipeQ.isError && <LoadError what="Quality Pipeline" error={pipeQ.error} />}
 
+      {versionStale && data && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-fg"
+        >
+          <span>
+            This scope was updated elsewhere (now v{data.version}; your unsaved edits are based on v
+            {draft?.version}). Saving will conflict unless you reload the latest version.
+          </span>
+          <Button size="sm" variant="ghost" onClick={reloadLatest}>
+            Reload latest
+          </Button>
+        </div>
+      )}
+
       {subTab === 'config' && (
         <>
           {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
@@ -365,12 +397,17 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     const eff = data.effective.checks[meta.id]
                     const prov = data.provenance.checks[meta.id] ?? 'system'
                     const ov = draft.overrides.checks?.[meta.id]
+                    const gatedOff = !!meta.expanded && !data.effective.expanded_checks
+                    const effLabel = gatedOff ? 'Off (expanded off)' : eff?.enabled ? 'On' : 'Off'
                     return (
                       <div key={meta.id} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-medium text-xs text-fg">{meta.label}</div>
+                          <div className="flex flex-wrap items-center gap-1.5 font-medium text-xs text-fg">
+                            <span>{meta.label}</span>
+                            {meta.expanded && <Badge>Expanded</Badge>}
+                          </div>
                           <div className="flex items-center gap-1.5">
-                            <Badge>{eff?.enabled ? 'On' : 'Off'}</Badge>
+                            <Badge>{effLabel}</Badge>
                             <span className="text-[11px] text-muted">{sourceLabel(prov)}</span>
                           </div>
                         </div>
@@ -422,14 +459,23 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         const eff = data.effective.checks[meta.id]
                         const prov = data.provenance.checks[meta.id] ?? 'system'
                         const ov = draft.overrides.checks?.[meta.id]
+                        const gatedOff = !!meta.expanded && !data.effective.expanded_checks
+                        const effLabel = gatedOff
+                          ? 'Off (expanded off)'
+                          : eff?.enabled
+                            ? 'On'
+                            : 'Off'
                         return (
                           <tr key={meta.id}>
                             <td className="py-2.5 pr-3">
-                              <div className="font-medium text-fg">{meta.label}</div>
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
+                                <span>{meta.label}</span>
+                                {meta.expanded && <Badge>Expanded</Badge>}
+                              </div>
                               <div className="text-[11px] text-muted">{meta.description}</div>
                             </td>
                             <td className="py-2.5 pr-3 whitespace-nowrap">
-                              <Badge>{eff?.enabled ? 'On' : 'Off'}</Badge>
+                              <Badge>{effLabel}</Badge>
                             </td>
                             <td className="py-2.5 pr-3 whitespace-nowrap text-muted">
                               {sourceLabel(prov)}

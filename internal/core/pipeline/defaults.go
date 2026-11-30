@@ -28,6 +28,9 @@ func KnownChecks() []CheckMeta {
 		{ID: "efficacy", Label: "Efficacy & Real Impact", EveryRound: false, DefaultModel: defaultHelperModel, Description: "Checks whether the change genuinely solves the underlying problem rather than symptoms."},
 		{ID: "design", Label: "Design & Architecture", EveryRound: false, DefaultModel: defaultHelperModel, Description: "Checks alignment with repository architecture, ADRs, and domain boundaries."},
 		{ID: "quality", Label: "Code Quality & Bugs", EveryRound: true, DefaultModel: defaultHelperModel, Description: "Checks for logic errors, off-by-ones, nil/empty cases, dropped errors, races, and repo rules."},
+		{ID: "security", Label: "Security & Boundaries", EveryRound: true, Expanded: true, DefaultModel: defaultHelperModel, Description: "Expanded check: auth, permissions, injection, secret handling, and boundary checks across callers."},
+		{ID: "concurrency", Label: "Concurrency & Lifecycle", EveryRound: true, Expanded: true, DefaultModel: defaultHelperModel, Description: "Expanded check: races, lock ordering, shared mutable state, cancellation, retries, and cleanup."},
+		{ID: "error_handling", Label: "Error Handling & Recovery", EveryRound: true, Expanded: true, DefaultModel: defaultHelperModel, Description: "Expanded check: swallowed errors, partial writes, transaction boundaries, and surfaced failure states."},
 	}
 }
 
@@ -156,9 +159,11 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 		}
 	}
 
-	// User layer: account-level expanded_checks opt-in + any sparse user overrides.
+	// User layer: account-level expanded_checks column is the single source of
+	// truth for user ExpandedChecks; overrides_json carries sparse check tweaks.
 	if user.UserID > 0 {
 		uOv := user.Overrides
+		uOv.ExpandedChecks = nil
 		if user.ExpandedChecks {
 			t := true
 			uOv.ExpandedChecks = &t

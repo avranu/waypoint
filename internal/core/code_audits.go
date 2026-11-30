@@ -2810,28 +2810,32 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 }
 
 // syncAuditCheckRunMarks recomputes author-settled fixed/rejected counts per
-// panel check for auditID inside MarkAuditFindings's write transaction so
-// quality_check_runs efficacy stays accurate immediately (WP-2077, audit H13).
+// panel check for auditID inside the caller's write transaction so
+// quality_check_runs efficacy stays accurate immediately (WP-2077, audit H13,
+// 2383.8, 2382.6). Matches againHelperStats: filed findings (findingFiledSQL)
+// are tracked separately from Fixed, while fixed and unfiled confirmed findings
+// count as Fixed (held).
 func (s *Service) syncAuditCheckRunMarks(ctx context.Context, t *tx, auditID int64) error {
-	rows, err := t.QueryContext(ctx, `SELECT state, coalesce(lead, ''), issue_id IS NOT NULL FROM code_audit_findings WHERE audit_id = ?`, auditID)
+	// #nosec G202 -- findingFiledSQL is a package constant; only auditID is bound.
+	rows, err := t.QueryContext(ctx, `SELECT f.state, coalesce(f.lead, ''), `+findingFiledSQL+` FROM code_audit_findings f WHERE f.audit_id = ? AND f.lead != ''`, auditID)
 	if err != nil {
 		return err
 	}
 	byCheck := map[string]pipeline.AuditCheckMarkCounts{}
 	for rows.Next() {
 		var st, lead string
-		var hasIssue bool
-		if err := rows.Scan(&st, &lead, &hasIssue); err != nil {
+		var filed bool
+		if err := rows.Scan(&st, &lead, &filed); err != nil {
 			_ = rows.Close()
 			return err
-		}
-		if lead == "" {
-			continue
 		}
 		for _, chk := range PanelChecksOf(lead) {
 			c := byCheck[chk]
 			switch {
-			case st == "fixed" || (st == "confirmed" && hasIssue):
+			case filed:
+				// Filed for later (confirmed + valid non-void issue on medium/low):
+				// excluded from Fixed/Rejected to match againHelperStats.
+			case st == "fixed" || st == "confirmed":
 				c.Fixed++
 			case st == "rejected":
 				c.Rejected++

@@ -280,7 +280,7 @@ func (e *helperEnv) reuse(r *auditRange) (todo []panelCheck, reused []helperRun)
 			continue
 		}
 		p := e.h.Prior[i]
-		reused = append(reused, helperRun{Check: p.Check, State: "done", Leads: p.Leads, Cut: p.Cut, Dropped: p.Dropped, From: p.From, To: p.To, Reused: true, Row: p.Row})
+		reused = append(reused, helperRun{Check: p.Check, Model: p.Model, State: "done", Leads: p.Leads, Cut: p.Cut, Dropped: p.Dropped, From: p.From, To: p.To, Reused: true, Row: p.Row})
 	}
 	return todo, reused
 }

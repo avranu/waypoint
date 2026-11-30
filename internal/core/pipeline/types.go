@@ -35,6 +35,7 @@ type CheckMeta struct {
 	ID           string `json:"id"`
 	Label        string `json:"label"`
 	EveryRound   bool   `json:"every_round"`
+	Expanded     bool   `json:"expanded,omitempty"`
 	DefaultModel string `json:"default_model"`
 	Description  string `json:"description"`
 }
@@ -132,6 +133,7 @@ type CheckRunRecord struct {
 	IssueID        *int64    `json:"issue_id,omitempty"`
 	IssueKey       string    `json:"issue_key,omitempty"`
 	AuditID        *int64    `json:"audit_id,omitempty"`
+	HelperRunID    *int64    `json:"helper_run_id,omitempty"`
 	Phase          string    `json:"phase"`
 	Category       string    `json:"category"`
 	CheckName      string    `json:"check_name"`
