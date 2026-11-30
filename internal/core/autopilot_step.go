@@ -1590,10 +1590,10 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			paceLater = false
 		}
 	}
-	// A CLI-polled step whose audit is already finished (or whose round is
-	// already Running/ended) only delivers findings or fails over to an unarmed
-	// PR, spending no model quota; never strand it behind a quota pause (WP-2094).
-	cliNoQuota := cliPolled && st.reviewID.Valid && (pending == nil || s.roundHasFinishedAudit(ctx, pending.id))
+	// A CLI-polled step whose round is already Running or ended (not Pending)
+	// only waits on existing findings or fails over to an unarmed PR, spending
+	// no model quota; never strand it behind a quota pause (WP-2094).
+	cliNoQuota := cliPolled && st.reviewID.Valid && pending == nil
 	if why != "" && !paceLater && !cliNoQuota {
 		return s.pauseStep(ctx, st, why, recheck)
 	}

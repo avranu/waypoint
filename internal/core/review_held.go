@@ -256,6 +256,25 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 		return true, err
 	}
 	if why != "" {
+		if !reviewed {
+			if id := s.openPROfBranch(ctx, bp); id != 0 {
+				var repo string
+				var number int
+				var armedAt sql.NullInt64
+				if qerr := s.db.R.QueryRowContext(ctx, `SELECT repo, number, armed_at FROM pull_requests WHERE id = ?`, id).Scan(&repo, &number, &armedAt); qerr == nil {
+					if keys, kerr := s.pullTaskKeys(ctx, repo, number); kerr == nil && slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+						if armedAt.Valid {
+							if derr := s.DisarmMerge(ctx, SystemActor(), id); derr != nil {
+								s.log.WarnContext(ctx, "disarm open PR after stopped unreviewed failover", "round", r.id, "pr", id, "err", derr)
+							}
+						}
+						s.carryAudits(ctx, r.id, id, number)
+						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. Its existing auto-merge was disarmed and undecided review findings were carried to its review gate.", r.key, repo, number, why)
+						return true, s.stopShipWith(ctx, r, in, body, "review failover stopped on open pull request", why)
+					}
+				}
+			}
+		}
 		return true, s.stopShip(ctx, r, in, why)
 	}
 	if id := s.openPROfBranch(ctx, bp); id != 0 {

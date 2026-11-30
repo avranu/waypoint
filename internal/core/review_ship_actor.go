@@ -104,6 +104,9 @@ func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn,
 			body, now, readDone, readByRules, now, now, why, r.id); err != nil {
 			return err
 		}
+		if _, cerr := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", r.id)); cerr != nil {
+			s.log.WarnContext(ctx, "cancel queued review message of stopped ship", "round", r.id, "err", cerr)
+		}
 		s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 		who := in.userID
 		if in.user != nil {

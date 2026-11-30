@@ -515,3 +515,162 @@ func TestCLIReviewUndeliveredFailsOverWhileAutopilotPaused(t *testing.T) {
 		t.Fatalf("step state = %q, want %q", stepState, StepStopped)
 	}
 }
+
+// WP-2094 (Audit 2453.1): When failover runs on an already-open, armed PR
+// after ship authority has gone (e.g. another agent claimed the task),
+// shipAuthorize must still disarm auto-merge, carry undecided audit findings
+// to the open PR's review gate, cancel the stale review message, and report
+// that failover stopped on the open PR rather than saying no PR was opened.
+func TestCLIReviewOnOpenPRDisarmsAndCarriesAuditWhenAuthorityGone(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-openpr-noauth-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI review open PR no auth", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	opened, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-noauth", Title: task.Title, Body: "Initial.",
+		Issue: task.Key, For: task.Key, Review: ShipSkip, Reason: "initial open",
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || opened.Pull == nil {
+		t.Fatalf("initial OpenPullRequest = %+v, err=%v", opened, err)
+	}
+	prID := opened.Pull.ID
+	if _, err := a.s.MergePR(a.ctx, ag, prID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatalf("MergePR arm: %v", err)
+	}
+
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-openpr-noauth", Title: task.Title, Body: "Updated.",
+		Issue: task.Key, For: task.Key, Review: ShipReview,
+		HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("ShipReview on open PR = %+v, err=%v", res, err)
+	}
+
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = 'Found 1 critical issue', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem)
+		VALUES (?, 1, 'Auth bypass', 'internal/api/auth.go', 10, 'critical', 'Missing permission check.')`, auditID); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewAuditRecheck + time.Second)
+
+	// Revoke ship authority by moving the task claim to another agent.
+	if _, err := a.s.db.W.Exec(`UPDATE issues SET claimed_by = 'other/agent' WHERE id = ?`, task.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Past grace window: failover stops on missing authority, but MUST still
+	// disarm the open PR, carry the audit to its review gate, and cancel the
+	// stale queued review message.
+	a.tick(cliReviewUndeliveredWait + 2*time.Minute)
+
+	var armedAt *int64
+	if err := a.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt != nil {
+		t.Fatalf("open PR %d remained armed after authority-stopped failover", prID)
+	}
+	var carriedPR int64
+	if err := a.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, auditID).Scan(&carriedPR); err != nil {
+		t.Fatal(err)
+	}
+	if carriedPR != prID {
+		t.Fatalf("audit %d pr_id = %d, want %d (carried to open PR)", auditID, carriedPR, prID)
+	}
+	var msgState string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, "review:"+itoa64(roundID)).Scan(&msgState); err != nil {
+		t.Fatal(err)
+	}
+	if msgState != "cancelled" {
+		t.Fatalf("stale review message state = %q, want cancelled", msgState)
+	}
+	if notice := a.lastNotice(); strings.Contains(notice, "did not open the pull request") || !strings.Contains(notice, "open pull request") {
+		t.Errorf("notice = %q, want open pull request failover notice", notice)
+	}
+}
+
+// WP-2094 (Audit 2453.2): While autopilot is paused on a quota limit, a
+// Pending CLI-polled review whose first audit ended without usable findings
+// (e.g. read-nothing) must stay paused instead of entering planReview and
+// queueing a second paid reviewer audit.
+func TestCLIReviewPendingRoundDoesNotStartPaidAuditWhileAutopilotPaused(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	_, _ = a.s.db.W.Exec(`DELETE FROM runners WHERE name = 'box'`)
+
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	sid := a.s.EnsureCLISession(a.ctx, ag, "ag-pending-paused-1", "laptop", "antigravity", "/work/app")
+	if sid == 0 {
+		t.Fatal("EnsureCLISession returned 0")
+	}
+	ag.Session = sid
+
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "CLI pending paused test", Agent: "google/antigravity"})
+	if _, err := a.s.AgentTake(a.ctx, ag, task.Key, ""); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cli-pending-paused", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil || res.Held == "" {
+		t.Fatalf("OpenPullRequest = %+v, err=%v", res, err)
+	}
+
+	// Queue the first audit, then mark it done with read_nothing (0 tool calls,
+	// empty summary) so planReview would normally request a fallback paid audit.
+	a.tick(time.Second)
+	var roundID, auditID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM work_log WHERE kind = 'review' AND issue_id = ? ORDER BY id DESC LIMIT 1`, task.ID).Scan(&roundID); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, "review-round:"+itoa64(roundID)).Scan(&auditID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE code_audits SET status = 'done', model = 'cursor/test', summary = '', attempts = '[{"outcome":"nothing"}]', finished_at = ? WHERE id = ?`, a.s.nowMS(), auditID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Now trigger a five-hour autopilot quota pause BEFORE the next step tick.
+	a.exec2(`INSERT INTO quota_samples(user_id, at, span, percent, resets_at, machine) VALUES (?,?,?,?,?,?)`,
+		a.admin.User.ID, a.clockNow().UnixMilli(), "five_hour", 99.0, a.clockNow().Add(4*time.Hour).UnixMilli(), "laptop")
+
+	a.tick(reviewAuditRecheck + time.Second)
+
+	var audits int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key LIKE ?`, "review-round:"+itoa64(roundID)+"%").Scan(&audits); err != nil {
+		t.Fatal(err)
+	}
+	if audits != 1 {
+		t.Fatalf("queued %d audits for pending round while autopilot was paused, want 1", audits)
+	}
+	var stepReason string
+	if err := a.s.db.R.QueryRow(`SELECT reason FROM autopilot_steps WHERE review_id = ? ORDER BY id DESC LIMIT 1`, roundID).Scan(&stepReason); err != nil {
+		t.Fatal(err)
+	}
+	if stepReason != PauseFiveHour {
+		t.Fatalf("step reason = %q, want %q", stepReason, PauseFiveHour)
+	}
+}
