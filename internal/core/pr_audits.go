@@ -163,7 +163,11 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false, nil
 	}
-	return sameSHA(a.Ref, pr.HeadSHA), nil
+	if sameSHA(a.Ref, pr.HeadSHA) {
+		s.noteAuditHeadDiff(ctx, pr)
+		return true, nil
+	}
+	return false, nil
 }
 
 // auditedBefore is the earlier head a later head's audit follows up (WP-1938):
@@ -253,12 +257,11 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 }
 
 // sameChangeHeads are the commits an audit of which covers pr's head: the
-// head, and, when it only merged the base in over an earlier head, cleanly,
-// every head known to carry the same diff. The record is WP-1808's carry, made
-// when the head was first seen (carryDecision: two parents, the first the old
-// head, the diff's hash equal), so a base merge a round made to resolve
-// conflicts changes the diff and isn't carried. Without a review rule to carry
-// (a project whose bots are off) nothing is recorded (WP-1852).
+// head, and, when it only merged the base in cleanly or was a Waypoint
+// merge-queue renumber commit, every head known to carry the same change
+// (WP-1808, WP-1852, WP-2088). Projects with AuditPRs on and no review rules
+// record a sentinel diff-hash row in reviewed_heads (auditCarryRuleID) so
+// clean base merges carry audits there too.
 func (s *Service) sameChangeHeads(ctx context.Context, pr *PullRequest) ([]string, error) {
 	heads := []string{pr.HeadSHA}
 	from := pr.contentHeadSHA()

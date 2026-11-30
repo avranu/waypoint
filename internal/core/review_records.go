@@ -5,7 +5,9 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"math/rand/v2"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -88,11 +90,15 @@ var (
 	strategyDiffFiles = reviewStrategy{name: "diff+files", template: promptEvidence + promptFiles + promptFilesCut}
 )
 
-// promptVersion is the first 12 hex digits of a hash over the system prompt
-// and the strategy's prompt text. Any edit to either changes it.
+// promptVersion is the first 12 hex digits of a hash over the review system
+// prompts and the strategy's prompt text. Any edit to any of them changes it.
 func (st reviewStrategy) promptVersion() string {
 	h := sha256.New()
 	h.Write([]byte(reviewSystem))
+	h.Write([]byte{0})
+	h.Write([]byte(reviewSystemWithTools))
+	h.Write([]byte{0})
+	h.Write([]byte(reviewSystemRunner))
 	h.Write([]byte{0})
 	h.Write([]byte(reviewPromptTemplate()))
 	h.Write([]byte{0})
@@ -125,6 +131,14 @@ const (
 	promptFilesCut     = "A file marked as cut shows only the changed parts and the lines around them.\n"
 )
 
+// headFileResult caches a deterministic read outcome (content, not-found, or
+// size-limit error); transient network errors are not cached so later reads
+// (such as evidence checks) can retry (WP-2086).
+type headFileResult struct {
+	text string
+	err  error
+}
+
 // headFiles reads files at a pull request's head once each.
 type headFiles struct {
 	ctx  context.Context
@@ -133,26 +147,41 @@ type headFiles struct {
 	repo string
 	head string
 	mu   sync.Mutex
-	m    map[string]string
+	m    map[string]headFileResult
 }
 
 func newHeadFiles(ctx context.Context, cl ForgePRs, f *Forge, repo, head string) *headFiles {
-	return &headFiles{ctx: ctx, cl: cl, f: f, repo: repo, head: head, m: map[string]string{}}
+	return &headFiles{ctx: ctx, cl: cl, f: f, repo: repo, head: head, m: map[string]headFileResult{}}
 }
 
 // get is the file's text at the head, "" when it can't be read.
 func (h *headFiles) get(path string) string {
-	h.mu.Lock()
-	defer h.mu.Unlock()
-	if c, ok := h.m[path]; ok {
-		return c
-	}
-	text, err := h.cl.FileAt(h.ctx, h.f, h.repo, path, h.head)
+	text, err := h.getWithErr(path)
 	if err != nil {
-		text = ""
+		return ""
 	}
-	h.m[path] = text
 	return text
+}
+
+// getWithErr reads path at the PR head without holding the mutex across I/O.
+// Deterministic outcomes (success, ErrNotFound, 404, errDiffTooLarge) are
+// cached; transient errors are returned without poisoning the cache.
+func (h *headFiles) getWithErr(path string) (string, error) {
+	h.mu.Lock()
+	if c, ok := h.m[path]; ok {
+		h.mu.Unlock()
+		return c.text, c.err
+	}
+	h.mu.Unlock()
+
+	text, err := h.cl.FileAt(h.ctx, h.f, h.repo, path, h.head)
+	cacheable := err == nil || errors.Is(err, ErrNotFound) || errors.Is(err, errDiffTooLarge) || isStatus(err, http.StatusNotFound)
+	if cacheable {
+		h.mu.Lock()
+		h.m[path] = headFileResult{text: text, err: err}
+		h.mu.Unlock()
+	}
+	return text, err
 }
 
 // contextWindow is how many lines around a changed hunk a file over budget keeps.

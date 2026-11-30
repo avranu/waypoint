@@ -169,7 +169,7 @@ func TestReviewRecordsKept(t *testing.T) {
 func TestReviewRecordsDiffStrategyAndSkip(t *testing.T) {
 	re := newReviewEnv(t)
 	re.pinArm(t, "diff/none")
-	re.llm.answers[museModel] = loginFinding
+	re.llm.answers[museModel] = loginMediumFinding // high/critical findings are always verified (WP-2086)
 	re.llm.answers[mimoModel] = `{"verdicts":[]}`
 	run := re.review(t)
 	f := run.Findings[0]
