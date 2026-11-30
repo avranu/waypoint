@@ -128,10 +128,12 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				return h
 			}
 		}
+		dir, lost := g.dir, g.lost
 		rest, h := g.unwrap(c.words)
 		if h != nil {
 			return h
 		}
+		envDir := g.dir != dir || g.lost != lost
 		var name string
 		var args []string
 		if len(rest) > 0 {
@@ -152,6 +154,10 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		h = g.simple(c, name, args, depth)
 		g.open = prev
+		if envDir {
+			// env -C moved only this command.
+			g.dir, g.lost = dir, lost
+		}
 		if h != nil {
 			return h
 		}
@@ -194,7 +200,9 @@ func isFetcher(name string) bool { return fetchers[name] }
 // hasFetcher: a command of cmds, or of the substitutions in them, downloads.
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
+		dir, lost := g.dir, g.lost
 		rest, _ := g.unwrap(c.words)
+		g.dir, g.lost = dir, lost
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
@@ -386,7 +394,18 @@ func (g *guard) unwrapEnv(args []string) ([]string, *guardHit) {
 				return nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env", w)
 			}
 			i++
-		case w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string":
+		case w == "-C" || w == "--chdir":
+			if i+1 < len(args) {
+				g.moveTo(args[i+1])
+			}
+			i += 2
+		case strings.HasPrefix(w, "--chdir="):
+			g.moveTo(strings.TrimPrefix(w, "--chdir="))
+			i++
+		case strings.HasPrefix(w, "-C") && len(w) > 2:
+			g.moveTo(w[2:])
+			i++
+		case w == "-S" || w == "--split-string":
 			i += 2
 		case strings.HasPrefix(w, "-"):
 			i++
@@ -552,6 +571,12 @@ func (g *guard) chdir(args []string) {
 	if len(sc.pos) > 0 {
 		target = sc.pos[0]
 	}
+	g.moveTo(target)
+}
+
+// moveTo follows a change of directory to target; one the guard can't
+// resolve ($DIR, -) loses it.
+func (g *guard) moveTo(target string) {
 	if target == "-" {
 		g.lost = true
 		return
@@ -1478,7 +1503,8 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 
 // patchHit checks the files a patch fed to apply_patch (Codex's patch
 // command) names: the patch is its argument, or else a heredoc. One the guard
-// can't read (a file, a pipe, a variable) is refused.
+// can't read (a file, a pipe, a variable) is refused, and so is a relative
+// path after a cd the guard lost track of.
 func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	patch := ""
 	switch {
@@ -1494,7 +1520,7 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 	}
 	for _, raw := range paths {
 		p := g.site.resolve(g.dir, raw)
-		if p == "" || strings.Contains(raw, "`") {
+		if p == "" || strings.Contains(raw, "`") || g.lost && !fromRoot(raw) {
 			return unread
 		}
 		if h := g.keep(g.fileHit(p)); h != nil {
@@ -1502,6 +1528,12 @@ func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
 		}
 	}
 	return nil
+}
+
+// fromRoot: raw names a path that doesn't depend on the directory.
+func fromRoot(raw string) bool {
+	return path.IsAbs(raw) || raw == "~" || strings.HasPrefix(raw, "~/") ||
+		strings.HasPrefix(raw, "$HOME") || strings.HasPrefix(raw, "${HOME}")
 }
 
 // writeHit checks one path a command writes.

@@ -628,7 +628,7 @@ func TestCodexArgvForms(t *testing.T) {
 		tool, raw := NormalizeTool("codex", c.tool, json.RawMessage(c.args))
 		var got canon
 		_ = json.Unmarshal(raw, &got)
-		if tool != c.wantTool || (c.wantCmd != "" && got.Command != c.wantCmd) || strings.Join(got.FilePaths, ",") != strings.Join(c.wantPaths, ",") {
+		if tool != c.wantTool || got.Command != c.wantCmd || strings.Join(got.FilePaths, ",") != strings.Join(c.wantPaths, ",") {
 			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
 		}
 	}
