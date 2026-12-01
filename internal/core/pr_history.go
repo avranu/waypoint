@@ -530,9 +530,16 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 	if err := s.noteMergeable(ctx, s.db.W, old, false, fp.Mergeable); err != nil {
 		return err
 	}
-	if *fp.Mergeable && (old.Mergeable == nil || !*old.Mergeable) && old.ArmedAt != nil {
+	if *fp.Mergeable && (old.Mergeable == nil || !*old.Mergeable) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
-		s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })
+		if old.ArmedAt != nil {
+			s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })
+		}
+		if old.Mergeable != nil && !*old.Mergeable && !old.Outside {
+			if deferred, derr := s.prAuditDeferred(ctx, old.ID); derr == nil && deferred {
+				s.goBG(func() { s.requestPRAudit(bg, old.ID) })
+			}
+		}
 	}
 	if !*fp.Mergeable {
 		s.scheduleMergeRecheck(ctx, old.ID)

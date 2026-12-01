@@ -293,6 +293,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			carry = s.carryDecision(ctx, f, repo, prev, fp)
 		}
 	}
+	var mergeableCleared bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		old, err := s.prByNumber(ctx, t, f.ID, repo, fp.Number)
 		if err != nil {
@@ -409,6 +410,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if fp.Mergeable != nil {
 			pr.Mergeable = fp.Mergeable
 		}
+		mergeableCleared = live && !pr.Outside && !fp.mergeMute && old != nil && old.Mergeable != nil && !*old.Mergeable && fp.Mergeable != nil && *fp.Mergeable
 		if err := s.armByLabel(ctx, t, pr, live); err != nil {
 			return err
 		}
@@ -469,8 +471,15 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		s.goBG(func() { s.dispatch(bg, SystemActor(), later) })
 	}
 	if err == nil && ended && out != nil {
+		s.clearPRAuditDeferred(ctx, out.ID)
 		bg, merged := withoutLineLocks(context.WithoutCancel(ctx)), out
 		s.goBG(func() { s.nudgeMergeWaiters(bg, merged) })
+	}
+	if err == nil && out != nil && mergeableCleared {
+		if deferred, derr := s.prAuditDeferred(ctx, out.ID); derr == nil && deferred {
+			bg, prID := withoutLineLocks(context.WithoutCancel(ctx)), out.ID
+			s.goBG(func() { s.requestPRAudit(bg, prID) })
+		}
 	}
 	return out, err
 }
@@ -1422,7 +1431,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	} else if err != nil {
 		return res, err
 	}
-	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA)
+	private, err := s.privatePaths(ctx, cl, f, pr.Repo, fp.HeadSHA, cmp(fp.BaseRef, pr.BaseRef))
 	if err != nil {
 		return res, err
 	}
@@ -1450,7 +1459,6 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			s.log.WarnContext(ctx, "pr findings failed", "pr", pr.ID, "err", rerr)
 		}
 	}
-	conversation := reviewConversation(earlier, sr.threads)
 	paths := make([]string, len(files))
 	for i, fd := range files {
 		paths[i] = fd.path
@@ -1470,8 +1478,21 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	rec := &runRecord{set: true, arm: arms[0].key(), strategy: arms[0].strategy.name, promptVersion: arms[0].strategy.promptVersion()}
 	defer func() { s.saveRunRecord(context.WithoutCancel(ctx), r.ID, rec) }()
 	hf := newHeadFiles(ctx, cl, f, pr.Repo, fp.HeadSHA)
+	rt := newRepoTools(hf, cl, f, pr.Repo, fp.HeadSHA, files, private)
+	reviewToolCfg := &llmToolConfig{
+		tools:        rt.defs(),
+		exec:         rt.exec,
+		toolSystem:   reviewSystemWithTools,
+		runnerSystem: reviewSystemRunner,
+	}
+	verifyToolCfg := &llmToolConfig{
+		tools:        rt.defs(),
+		exec:         rt.exec,
+		toolSystem:   verifyNewSystemWithTools,
+		runnerSystem: verifyNewSystemRunner,
+	}
 	budget := s.reviewFileBudget(ctx).Chars
-	var noEvidence []droppedFinding
+	var noEvidence, nonDefect []droppedFinding
 	show := opts.MaxFindings
 	if show <= 0 || show > findingsGuard {
 		show = reviewDefaultShown
@@ -1488,11 +1509,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	answered := 0
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
+		conversation := reviewConversationFor(earlier, sr.threads, ch.files)
 		prompts := make([]string, len(chains))
 		for i := range chains {
 			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 		}
-		answers := s.reviewChunk(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), chains, prompts)
+		answers := s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
 		reviewed := false
 		for i, a := range answers {
 			res.log = append(res.log, a.log...)
@@ -1521,6 +1543,11 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				if a.requestID != "" {
 					fnd.Requests = []string{a.requestID}
 				}
+				if severityRank(fnd.Severity) > severityRank("high") && isNonDefectClaim(fnd.Claim) {
+					fnd.Verify, fnd.VerifyReason = VerifyDropped, nonDefectReason
+					nonDefect = append(nonDefect, droppedFinding{Finding: fnd, reason: nonDefectReason})
+					continue
+				}
 				if fnd.Evidence != "" {
 					path := fnd.File
 					if fd, ok := resolvePath(fnd.File, files); ok {
@@ -1545,6 +1572,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			if providersDown(answers) {
 				return res, &errProvidersDown{noBar: anyNoBar(answers)}
 			}
+			o.failedChunks++
 			for _, fd := range ch.files {
 				o.dropped = append(o.dropped, fd.path)
 			}
@@ -1567,31 +1595,59 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		return res, err
 	}
 	found = s.markTrusted(ctx, found)
-	switch {
-	case len(found) > 0 && !arms[0].verify:
-		found = markVerify(found, VerifySkipped)
-	case len(found) > 0 && arms[0].verify:
-		v := s.verifyNewIn(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), vchain, hf, pr.Repo, fp.HeadSHA, found, files)
+	runVerify := func(toVerify []Finding) []Finding {
+		v := s.verifyNewIn(withLLMTools(withGatewayRouting(aiContext(ctx, "verify_review"), verifyRouting(r.ID)), verifyToolCfg), vchain, hf, pr.Repo, fp.HeadSHA, toVerify, files)
 		res.log = append(res.log, v.log...)
-		rec.verified = len(v.models) > 0
+		rec.verified = rec.verified || len(v.models) > 0
 		if ctx.Err() != nil {
-			return res, ctx.Err()
+			return toVerify
 		}
-		found, o.verifiers = v.kept, v.models
-		o.unverified = v.unchecked
+		o.verifiers = v.models
+		o.unverified += v.unchecked
+		kept := v.kept
 		dropPost := s.serverNumber(ctx, settingDropPost, defaultDropPost)
 		for _, d := range v.dropped {
 			if s.draw() < dropPost {
-				found = append(found, d.Finding)
+				kept = append(kept, d.Finding)
 				o.doubted++
 				continue
 			}
 			o.verifyDropped = append(o.verifyDropped, d)
 		}
+		return kept
+	}
+	switch {
+	case len(found) > 0 && !arms[0].verify && len(vchain) > 0 && !opts.NoVerify:
+		// Even on a no-verifier arm, critical/high (P0/P1) findings are always
+		// verified when a verifier chain is configured (WP-2086, WP-ADR168).
+		var mustVerify, canSkip []Finding
+		for _, fnd := range found {
+			if severityRank(fnd.Severity) <= severityRank("high") {
+				mustVerify = append(mustVerify, fnd)
+			} else {
+				canSkip = append(canSkip, fnd)
+			}
+		}
+		canSkip = markVerify(canSkip, VerifySkipped)
+		if len(mustVerify) > 0 {
+			mustVerify = runVerify(mustVerify)
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+		}
+		found = append(mustVerify, canSkip...)
+	case len(found) > 0 && !arms[0].verify:
+		found = markVerify(found, VerifySkipped)
+	case len(found) > 0 && arms[0].verify:
+		found = runVerify(found)
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
 	default:
 		found = markVerify(found, VerifyUnchecked)
 	}
 	o.noEvidence = len(noEvidence)
+	o.nonDefect = len(nonDefect)
 	var lowered int
 	found, lowered = atLeast(found, o.minSev)
 	o.belowMin = below + lowered
@@ -1636,7 +1692,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		}
 		res.reviewURL = posted.URL
 	}
-	if err := s.saveFindings(ctx, r, fp.HeadSHA, o.placed, append(slices.Clone(o.verifyDropped), noEvidence...), o.emptyRequests, private); err != nil {
+	droppedAll := append(slices.Clone(o.verifyDropped), noEvidence...)
+	droppedAll = append(droppedAll, nonDefect...)
+	if err := s.saveFindings(ctx, r, fp.HeadSHA, o.placed, droppedAll, o.emptyRequests, private); err != nil {
 		s.log.ErrorContext(ctx, "save findings", "run", r.ID, "err", err)
 		o.unsaved = true
 		// An earlier review of this head (or one carried to it) no longer
@@ -1679,6 +1737,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if o.noEvidence > 0 {
 		res.summary += fmt.Sprintf("; %d dropped: %s", o.noEvidence, evidenceMissing)
 	}
+	if o.nonDefect > 0 {
+		res.summary += fmt.Sprintf("; %d dropped: %s", o.nonDefect, nonDefectReason)
+	}
 	if o.unverified > 0 {
 		res.summary += fmt.Sprintf("; %d not verified", o.unverified)
 	}
@@ -1692,8 +1753,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		res.summary += fmt.Sprintf("; %d below %s not posted", o.belowMin, priority(o.minSev))
 	}
 	res.summary += verified.summary()
-	// A review that left part of the diff unreviewed isn't one a later head
-	// carries (WP-1808): see reviewedWhole.
+	// A review that suffered transient chunk failures, truncated answers, or
+	// unsaved findings isn't one a later head carries (WP-1808, WP-2088);
+	// deterministic size-cap drops still carry: see reviewedWhole.
 	// The diff read at the start must still be the head's: the forge is asked
 	// again, as the diff isn't pinned to a head.
 	if cur, err := s.prByID(ctx, s.db.R, pr.ID); err == nil && reviewedWhole(o) && cur.HeadSHA == fp.HeadSHA {
@@ -1716,21 +1778,30 @@ const signedOffSummary = "No issues found"
 
 // privatePaths are the paths a mirror keeps off the forge it copies a repo
 // to: the forge's own list (Admin → Forges) and, on Forgejo, the `private`
-// list in the repo's .forgejo/sync.toml at the head. None without a mirror.
-func (s *Service) privatePaths(ctx context.Context, cl ForgePRs, f *Forge, repo, sha string) (globSet, error) {
+// list in the repo's .forgejo/sync.toml at the head and at the base. The
+// base's counts too: a pull request that drops or empties the file at its
+// head doesn't open what the base keeps private to the review, its repo
+// tools or its findings (2417.1). base may be "" where none is known. None
+// without a mirror.
+func (s *Service) privatePaths(ctx context.Context, cl ForgePRs, f *Forge, repo, head, base string) (globSet, error) {
 	globs := slices.Clone(f.MirrorPrivate)
 	if f.Kind == "forgejo" {
-		toml, err := cl.FileAt(ctx, f, repo, ".forgejo/sync.toml", sha)
-		switch {
-		case errors.Is(err, ErrNotFound):
-		case err != nil:
-			return nil, fmt.Errorf("read .forgejo/sync.toml: %w", err)
-		default:
-			more, err := syncPrivate(toml)
-			if err != nil {
-				return nil, &errSkip{"can't read .forgejo/sync.toml (" + err.Error() + "), so findings might reach the mirror; not reviewing"}
+		for i, ref := range []string{head, base} {
+			if ref == "" || (i == 1 && ref == head) {
+				continue
 			}
-			globs = append(globs, more...)
+			toml, err := cl.FileAt(ctx, f, repo, ".forgejo/sync.toml", ref)
+			switch {
+			case errors.Is(err, ErrNotFound):
+			case err != nil:
+				return nil, fmt.Errorf("read .forgejo/sync.toml: %w", err)
+			default:
+				more, err := syncPrivate(toml)
+				if err != nil {
+					return nil, &errSkip{"can't read .forgejo/sync.toml (" + err.Error() + "), so findings might reach the mirror; not reviewing"}
+				}
+				globs = append(globs, more...)
+			}
 		}
 	}
 	if len(globs) == 0 {
