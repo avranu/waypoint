@@ -13,7 +13,15 @@ import {
 
 export { normalizeRepoSlug, verdictTone }
 
-export const COUNCIL_FAMILIES = ['grok', 'gemini', 'claude', 'mistral', 'deepseek', 'gpt'] as const
+export const COUNCIL_FAMILIES = [
+  'grok',
+  'gemini',
+  'claude',
+  'mistral',
+  'deepseek',
+  'gpt',
+  'muse',
+] as const
 export const TRIGGER_STAKES = ['high', 'elevated', 'normal', 'all'] as const
 
 const DEFAULT_COUNCIL_FAMILIES = ['grok', 'gemini', 'claude', 'mistral', 'deepseek']

@@ -19,10 +19,14 @@ interface TraceGroup {
   runs: PipelineCheckRunRecord[]
   totalMs: number
   totalCost: number
-  findings: number
-  confirmed: number
-  fixed: number
-  rejected: number
+  panelFindings: number
+  panelConfirmed: number
+  panelFixed: number
+  panelRejected: number
+  councilFindings: number
+  councilFixed: number
+  councilRejected: number
+  detFindings: number
 }
 
 const RUNS_TRACE_LIMIT = 100
@@ -70,10 +74,14 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
           runs: [],
           totalMs: 0,
           totalCost: 0,
-          findings: 0,
-          confirmed: 0,
-          fixed: 0,
-          rejected: 0,
+          panelFindings: 0,
+          panelConfirmed: 0,
+          panelFixed: 0,
+          panelRejected: 0,
+          councilFindings: 0,
+          councilFixed: 0,
+          councilRejected: 0,
+          detFindings: 0,
         }
         byKey.set(k, grp)
         order.push(k)
@@ -81,10 +89,18 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
       grp.runs.push(r)
       grp.totalMs += r.duration_ms
       grp.totalCost += r.cost_usd
-      grp.findings += r.findings_count
-      grp.confirmed += r.confirmed_count
-      grp.fixed += r.fixed_count
-      grp.rejected += r.rejected_count
+      if (r.category === 'llm_check') {
+        grp.panelFindings += r.findings_count
+        grp.panelConfirmed += r.confirmed_count
+        grp.panelFixed += r.fixed_count
+        grp.panelRejected += r.rejected_count
+      } else if (r.category === 'multi_model') {
+        grp.councilFindings += r.findings_count
+        grp.councilFixed += r.fixed_count
+        grp.councilRejected += r.rejected_count
+      } else if (r.category === 'deterministic') {
+        grp.detFindings += r.findings_count
+      }
     }
     return order.map((k) => {
       const g = byKey.get(k)!
@@ -207,17 +223,17 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
 
       {runsQ.data && filtered.length > 0 && truncated && (
         <p className="mb-3 rounded-lg border border-line bg-bg/50 px-3 py-2 text-xs text-muted">
-          Showing the latest {RUNS_TRACE_LIMIT} matching runs; totals on the oldest trace group may
-          be partial. Narrow the repository, search, or verdict filter to inspect older runs.
+          Showing the latest {RUNS_TRACE_LIMIT} matching runs; trace groups whose runs extend past
+          this window may have partial step counts and totals. Narrow the repository, search, or
+          verdict filter to inspect older runs.
         </p>
       )}
 
       {runsQ.data && filtered.length > 0 && viewMode === 'trace' && (
         <div className="space-y-3">
-          {traces.map((tr, idx) => {
+          {traces.map((tr) => {
             const open = expandedKeys[tr.key] ?? true
             const maxStepMs = Math.max(1, ...tr.runs.map((r) => r.duration_ms))
-            const isBoundaryGroup = truncated && idx === traces.length - 1
             return (
               <div key={tr.key} className="rounded-lg border border-line bg-bg/40">
                 <button
@@ -235,13 +251,24 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
                     <span className="font-semibold text-fg">{tr.issueKey}</span>
                     {tr.auditId && <Badge>Audit #{tr.auditId}</Badge>}
                     <Badge>{tr.runs.length} steps</Badge>
-                    {isBoundaryGroup && <Badge>Partial</Badge>}
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
-                    <span>
-                      Raised {tr.findings} → Conf {tr.confirmed} → Fix {tr.fixed} / Rej{' '}
-                      {tr.rejected}
-                    </span>
+                    {tr.panelFindings > 0 ? (
+                      <span>
+                        Panel: Raised {tr.panelFindings} → Conf {tr.panelConfirmed} → Fix{' '}
+                        {tr.panelFixed} / Rej {tr.panelRejected}
+                      </span>
+                    ) : tr.councilFindings > 0 ? (
+                      <span>
+                        Council: {tr.councilFindings} findings → Fix {tr.councilFixed} / Rej{' '}
+                        {tr.councilRejected}
+                      </span>
+                    ) : null}
+                    {tr.detFindings > 0 && (
+                      <span>
+                        {tr.detFindings} det flag{tr.detFindings === 1 ? '' : 's'}
+                      </span>
+                    )}
                     <span>{tr.totalMs}ms</span>
                     {tr.totalCost > 0 && <span>${tr.totalCost.toFixed(4)}</span>}
                   </div>

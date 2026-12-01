@@ -4,7 +4,7 @@ import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Settings2, Workflow } from 'lucide-react'
 import { q } from '@/lib/queries'
 import { normalizeRepoSlug, verdictTone } from '@/lib/pipeline'
-import { Badge } from '@/components/ui/misc'
+import { Badge, LoadError } from '@/components/ui/misc'
 
 const ISSUE_STRIP_LIMIT = 500
 
@@ -70,10 +70,24 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
       },
     }
     const seenLatest = new Set<string>()
-    let findings = 0
-    let confirmed = 0
-    let fixed = 0
-    let rejected = 0
+    const auditsWithPanel = new Set<number>()
+    for (const r of runs) {
+      if (r.category === 'llm_check' && r.audit_id != null) {
+        auditsWithPanel.add(r.audit_id)
+      }
+    }
+    // Keep LLM panel funnel, council-only totals, and deterministic flags
+    // separate so council rows sharing an audit_id with panel rows never
+    // double-count findings/fixes, and deterministic flags never distort
+    // confirmed/fixed ratios.
+    let panelFindings = 0
+    let panelConfirmed = 0
+    let panelFixed = 0
+    let panelRejected = 0
+    let councilFindings = 0
+    let councilFixed = 0
+    let councilRejected = 0
+    let detFindings = 0
     let cost = 0
     let totalMs = 0
 
@@ -100,24 +114,50 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
         else b.latestSkipped++
       }
 
-      findings += r.findings_count
-      confirmed += r.confirmed_count
-      fixed += r.fixed_count
-      rejected += r.rejected_count
+      if (bucketKey === 'llm_check') {
+        panelFindings += r.findings_count
+        panelConfirmed += r.confirmed_count
+        panelFixed += r.fixed_count
+        panelRejected += r.rejected_count
+      } else if (
+        bucketKey === 'multi_model' &&
+        (r.audit_id == null || !auditsWithPanel.has(r.audit_id))
+      ) {
+        councilFindings += r.findings_count
+        councilFixed += r.fixed_count
+        councilRejected += r.rejected_count
+      } else if (bucketKey === 'deterministic') {
+        detFindings += r.findings_count
+      }
       cost += r.cost_usd
       totalMs += r.duration_ms
     }
 
     return {
       phases: Object.values(phases).filter((p) => p.total > 0),
-      findings,
-      confirmed,
-      fixed,
-      rejected,
+      panelFindings,
+      panelConfirmed,
+      panelFixed,
+      panelRejected,
+      councilFindings,
+      councilFixed,
+      councilRejected,
+      detFindings,
       cost,
       totalMs,
     }
   }, [runs])
+
+  if (runsQ.isError) {
+    return (
+      <section
+        aria-label="Issue quality pipeline summary"
+        className={`rounded-xl border border-line bg-surface/70 p-2 ${className}`}
+      >
+        <LoadError what="Quality Pipeline" error={runsQ.error} />
+      </section>
+    )
+  }
 
   if (runs.length === 0) return null
 
@@ -163,9 +203,16 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
             })}
           </div>
           <span className="text-[11px] text-muted">
-            {summary.findings > 0
-              ? `${summary.confirmed}/${summary.findings} conf · ${summary.fixed} fix / ${summary.rejected} rej`
-              : `${truncated ? `${ISSUE_STRIP_LIMIT}+` : runs.length} run${runs.length === 1 ? '' : 's'}`}
+            {summary.panelFindings > 0
+              ? `${summary.panelConfirmed}/${summary.panelFindings} conf · ${summary.panelFixed} fix / ${summary.panelRejected} rej`
+              : summary.councilFindings > 0
+                ? `${summary.councilFindings} council · ${summary.councilFixed} fix / ${summary.councilRejected} rej`
+                : summary.detFindings > 0
+                  ? `${summary.detFindings} det flag${summary.detFindings === 1 ? '' : 's'}`
+                  : `${truncated ? `${ISSUE_STRIP_LIMIT}+` : runs.length} run${runs.length === 1 ? '' : 's'}`}
+            {summary.detFindings > 0 && (summary.panelFindings > 0 || summary.councilFindings > 0)
+              ? ` · ${summary.detFindings} det`
+              : ''}
             {summary.cost > 0 ? ` · $${summary.cost.toFixed(3)}` : ''}
             {truncated ? ` (latest ${ISSUE_STRIP_LIMIT})` : ''}
           </span>

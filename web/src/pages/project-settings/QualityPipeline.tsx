@@ -334,21 +334,39 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     return { id: newId, index: newIndex }
   }
 
-  const updateCustomPreTask = (index: number, patch: Partial<PipelineCustomPreTaskCommand>) => {
+  const resolveCustomIndex = (
+    list: PipelineCustomPreTaskCommand[],
+    index: number,
+    expectedId?: string,
+  ): number => {
+    if (expectedId !== undefined) {
+      if (index >= 0 && index < list.length && list[index].id === expectedId) return index
+      return list.findIndex((c) => c.id === expectedId)
+    }
+    return index >= 0 && index < list.length ? index : -1
+  }
+
+  const updateCustomPreTask = (
+    index: number,
+    patch: Partial<PipelineCustomPreTaskCommand>,
+    expectedId?: string,
+  ) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      if (index < 0 || index >= list.length) return ov
-      list[index] = { ...list[index], ...patch }
+      const target = resolveCustomIndex(list, index, expectedId)
+      if (target < 0) return ov
+      list[target] = { ...list[target], ...patch }
       ov.custom_pre_task = list
       return ov
     })
   }
 
-  const removeCustomPreTask = (index: number) => {
+  const removeCustomPreTask = (index: number, expectedId?: string) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      if (index < 0 || index >= list.length) return ov
-      list.splice(index, 1)
+      const target = resolveCustomIndex(list, index, expectedId)
+      if (target < 0) return ov
+      list.splice(target, 1)
       if (list.length === 0) {
         delete ov.custom_pre_task
       } else {
@@ -358,13 +376,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     })
   }
 
-  const reorderCustomPreTask = (fromIdx: number, toIdx: number) => {
-    if (fromIdx === toIdx) return
+  const reorderCustomPreTask = (fromIdx: number, toIdx: number, fromId?: string, toId?: string) => {
+    if (fromIdx === toIdx && fromId === toId) return
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return ov
-      const [item] = list.splice(fromIdx, 1)
-      list.splice(toIdx, 0, item)
+      const from = resolveCustomIndex(list, fromIdx, fromId)
+      const to = resolveCustomIndex(list, toIdx, toId)
+      if (from < 0 || to < 0 || from === to) return ov
+      const [item] = list.splice(from, 1)
+      list.splice(to, 0, item)
       ov.custom_pre_task = list
       return ov
     })
@@ -1559,7 +1579,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   value={cmd.id}
                                   maxLength={48}
                                   placeholder="e.g. deps_check"
-                                  onChange={(e) => updateCustomPreTask(idx, { id: e.target.value })}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(idx, { id: e.target.value }, cmd.id)
+                                  }
                                 />
                               </div>
                               <div className="sm:col-span-3">
@@ -1569,9 +1591,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.phase || 'post_worktree'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
-                                      phase: e.target.value as 'pre_launch' | 'post_worktree',
-                                    })
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        phase: e.target.value as 'pre_launch' | 'post_worktree',
+                                      },
+                                      cmd.id,
+                                    )
                                   }
                                 >
                                   <option value="post_worktree">After worktree (default)</option>
@@ -1585,9 +1611,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.enabled ? 'on' : 'off'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
-                                      enabled: e.target.value === 'on',
-                                    })
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        enabled: e.target.value === 'on',
+                                      },
+                                      cmd.id,
+                                    )
                                   }
                                 >
                                   <option value="on">Enabled</option>
@@ -1603,9 +1633,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.blocking ? 'block' : 'warn'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
-                                      blocking: e.target.value === 'block',
-                                    })
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        blocking: e.target.value === 'block',
+                                      },
+                                      cmd.id,
+                                    )
                                   }
                                 >
                                   <option value="warn">Advisory</option>
@@ -1619,7 +1653,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                     variant="ghost"
                                     icon={<Trash2 className="size-3.5" />}
                                     aria-label={`Remove custom step ${idx + 1}`}
-                                    onClick={() => removeCustomPreTask(idx)}
+                                    onClick={() => removeCustomPreTask(idx, cmd.id)}
                                   >
                                     Remove
                                   </Button>
@@ -1639,7 +1673,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   placeholder="e.g. make generate-check"
                                   className="font-mono text-xs"
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, { command: e.target.value })
+                                    updateCustomPreTask(idx, { command: e.target.value }, cmd.id)
                                   }
                                 />
                               </div>
@@ -1657,9 +1691,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   placeholder="120"
                                   onChange={(e) => {
                                     const n = parseInt(e.target.value, 10)
-                                    updateCustomPreTask(idx, {
-                                      timeout_sec: Number.isFinite(n) ? n : undefined,
-                                    })
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        timeout_sec: Number.isFinite(n) ? n : undefined,
+                                      },
+                                      cmd.id,
+                                    )
                                   }}
                                 />
                               </div>

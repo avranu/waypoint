@@ -76,9 +76,13 @@ interface Props {
   onMultiModelChange: (patch: Partial<PipelineMultiModelOverride>) => void
   onPreTaskChange: (blockId: string, patch: Partial<PipelinePreTaskBlockOverride>) => void
   onAddCustomPreTask: () => { id: string; index: number }
-  onUpdateCustomPreTask: (index: number, patch: Partial<PipelineCustomPreTaskCommand>) => void
-  onRemoveCustomPreTask: (index: number) => void
-  onReorderCustomPreTask: (fromIdx: number, toIdx: number) => void
+  onUpdateCustomPreTask: (
+    index: number,
+    patch: Partial<PipelineCustomPreTaskCommand>,
+    expectedId?: string,
+  ) => void
+  onRemoveCustomPreTask: (index: number, expectedId?: string) => void
+  onReorderCustomPreTask: (fromIdx: number, toIdx: number, fromId?: string, toId?: string) => void
   onOpenSimulator: () => void
 }
 
@@ -1553,7 +1557,7 @@ function InspectorBody({
               variant="ghost"
               icon={<Trash2 className="size-3.5" />}
               onClick={() => {
-                onRemoveCustomPreTask(idx)
+                onRemoveCustomPreTask(idx, cmd.id)
                 setSelected({ kind: 'pre_task_stage' })
               }}
             >
@@ -1584,7 +1588,7 @@ function InspectorBody({
                 disabled={!owner}
                 value={cmd.id}
                 maxLength={48}
-                onChange={(e) => onUpdateCustomPreTask(idx, { id: e.target.value })}
+                onChange={(e) => onUpdateCustomPreTask(idx, { id: e.target.value }, cmd.id)}
               />
             </div>
             <div className="space-y-1">
@@ -1595,7 +1599,7 @@ function InspectorBody({
                 value={cmd.label ?? ''}
                 maxLength={80}
                 placeholder={cmd.id || 'Display label'}
-                onChange={(e) => onUpdateCustomPreTask(idx, { label: e.target.value })}
+                onChange={(e) => onUpdateCustomPreTask(idx, { label: e.target.value }, cmd.id)}
               />
             </div>
           </div>
@@ -1606,7 +1610,7 @@ function InspectorBody({
               disabled={!owner}
               value={cmd.command}
               placeholder="e.g. go generate ./..."
-              onChange={(e) => onUpdateCustomPreTask(idx, { command: e.target.value })}
+              onChange={(e) => onUpdateCustomPreTask(idx, { command: e.target.value }, cmd.id)}
             />
           </div>
           <div className="grid grid-cols-2 gap-2">
@@ -1617,9 +1621,13 @@ function InspectorBody({
                 disabled={!owner}
                 value={cmd.phase || 'post_worktree'}
                 onChange={(e) =>
-                  onUpdateCustomPreTask(idx, {
-                    phase: e.target.value as 'pre_launch' | 'post_worktree',
-                  })
+                  onUpdateCustomPreTask(
+                    idx,
+                    {
+                      phase: e.target.value as 'pre_launch' | 'post_worktree',
+                    },
+                    cmd.id,
+                  )
                 }
               >
                 <option value="post_worktree">After worktree</option>
@@ -1633,7 +1641,7 @@ function InspectorBody({
                 disabled={!owner}
                 value={cmd.blocking ? 'block' : 'warn'}
                 onChange={(e) =>
-                  onUpdateCustomPreTask(idx, { blocking: e.target.value === 'block' })
+                  onUpdateCustomPreTask(idx, { blocking: e.target.value === 'block' }, cmd.id)
                 }
               >
                 <option value="warn">Advisory</option>
@@ -1648,7 +1656,9 @@ function InspectorBody({
                 aria-label="Inspector custom step enabled"
                 disabled={!owner}
                 value={cmd.enabled ? 'on' : 'off'}
-                onChange={(e) => onUpdateCustomPreTask(idx, { enabled: e.target.value === 'on' })}
+                onChange={(e) =>
+                  onUpdateCustomPreTask(idx, { enabled: e.target.value === 'on' }, cmd.id)
+                }
               >
                 <option value="on">Enabled</option>
                 <option value="off">Disabled</option>
@@ -1666,7 +1676,11 @@ function InspectorBody({
                 placeholder="120"
                 onChange={(e) => {
                   const n = parseInt(e.target.value, 10)
-                  onUpdateCustomPreTask(idx, { timeout_sec: Number.isFinite(n) ? n : undefined })
+                  onUpdateCustomPreTask(
+                    idx,
+                    { timeout_sec: Number.isFinite(n) ? n : undefined },
+                    cmd.id,
+                  )
                 }}
               />
             </div>
@@ -2078,7 +2092,9 @@ function InspectorBody({
                 }}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={() => {
-                  if (dragCustomIdx !== null) onReorderCustomPreTask(dragCustomIdx, idx)
+                  if (dragCustomIdx !== null) {
+                    onReorderCustomPreTask(dragCustomIdx, idx, customs[dragCustomIdx]?.id, c.id)
+                  }
                   setDragCustomIdx(null)
                 }}
                 onDragEnd={() => setDragCustomIdx(null)}
@@ -2100,7 +2116,9 @@ function InspectorBody({
                       type="button"
                       aria-label={`Move ${c.id || `custom step ${idx + 1}`} up`}
                       disabled={idx === 0}
-                      onClick={() => onReorderCustomPreTask(idx, idx - 1)}
+                      onClick={() =>
+                        onReorderCustomPreTask(idx, idx - 1, c.id, customs[idx - 1]?.id)
+                      }
                       className="rounded p-1 text-muted hover:bg-hover disabled:opacity-30"
                     >
                       <ArrowUp className="size-3" />
@@ -2109,7 +2127,9 @@ function InspectorBody({
                       type="button"
                       aria-label={`Move ${c.id || `custom step ${idx + 1}`} down`}
                       disabled={idx === customs.length - 1}
-                      onClick={() => onReorderCustomPreTask(idx, idx + 1)}
+                      onClick={() =>
+                        onReorderCustomPreTask(idx, idx + 1, c.id, customs[idx + 1]?.id)
+                      }
                       className="rounded p-1 text-muted hover:bg-hover disabled:opacity-30"
                     >
                       <ArrowDown className="size-3" />
