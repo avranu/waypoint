@@ -393,6 +393,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		s.log.WarnContext(ctx, "read the project to push a held change", "repo", pr.Repo, "number", pr.Number, "err", err)
 		projectID = 0
 	}
+	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,
 		Timeout: 10 * 60, ProjectID: projectID})
 	if err != nil {

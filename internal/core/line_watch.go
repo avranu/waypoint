@@ -73,6 +73,12 @@ func (s *Service) resumeBabysit(ctx context.Context, prID int64) bool {
 	if ok {
 		if owner = b.ownerID; owner == 0 {
 			owner = s.babysitOwnerFor(ctx, pr)
+		} else if b.Via != "automation" || b.StartedBy == "" {
+			if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+				if resolved, err := s.resolveBabysitRunnerOwner(ctx, projectID, owner); err == nil && resolved != 0 {
+					owner = resolved
+				}
+			}
 		}
 		ok = owner != 0 && (b.Model == "" || modelRE.MatchString(b.Model))
 	}
@@ -111,7 +117,19 @@ func (s *Service) resumable(ctx context.Context, prID int64) (*Babysit, *PullReq
 		}
 	case BabysitNeedsPerson:
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
-			return nil, nil, false
+			if s.babysitSessionActive(ctx, b.sessionID) {
+				return nil, nil, false
+			}
+			ok, err := s.canRecoverSessionRound(ctx, b, pr, b.Rounds[n-1])
+			if err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "read runners to check session-round resume", "pr", prID, "err", err)
+				}
+				return nil, nil, false
+			}
+			if !ok {
+				return nil, nil, false
+			}
 		}
 		if parkedOn(b, pr.HeadSHA) {
 			return nil, nil, false

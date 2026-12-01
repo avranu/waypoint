@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -66,8 +67,36 @@ func (s *Service) authorWaiting(ctx context.Context, b *Babysit, pr *PullRequest
 }
 
 func (s *Service) sessionLive(ctx context.Context, session int64) bool {
-	var live bool
-	return s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, session).Scan(&live) == nil && live
+	if session == 0 {
+		return false
+	}
+	var endedAt sql.NullInt64
+	var state string
+	var lastSeen int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT ended_at, state, last_seen_at FROM agent_sessions WHERE id = ?`, session).Scan(&endedAt, &state, &lastSeen); err != nil {
+		return false
+	}
+	return !endedAt.Valid && sessionState(state, lastSeen, s.nowMS()) != SessionEnded
+}
+
+// babysitSessionActive reports whether session exists and is actively running
+// (neither ended nor idle). A session that has ended, gone idle without
+// pushing, or never existed cannot be expected to pick up a handed-over round.
+func (s *Service) babysitSessionActive(ctx context.Context, session int64) bool {
+	if session == 0 {
+		return false
+	}
+	var endedAt sql.NullInt64
+	var state string
+	var lastSeen int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT ended_at, state, last_seen_at FROM agent_sessions WHERE id = ?`, session).Scan(&endedAt, &state, &lastSeen); err != nil {
+		return false
+	}
+	if endedAt.Valid {
+		return false
+	}
+	st := sessionState(state, lastSeen, s.nowMS())
+	return st != SessionEnded && st != SessionIdle
 }
 
 // handToAuthor is the decision babysitting makes before it sends a round for

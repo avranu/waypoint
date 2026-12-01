@@ -315,6 +315,29 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if actor.Automation != nil {
 		owner, via = actor.Automation.RunnerOwner(), "automation"
 	}
+	if owner == 0 {
+		return nil, invalid("a babysit needs a person whose runner does its rounds")
+	}
+	if pr.State == "merged" || pr.State == "closed" {
+		return nil, invalid("this pull request is %s", pr.State)
+	}
+	if pr.Outside {
+		return nil, invalid("this pull request is from outside and must be approved by a person before babysitting")
+	}
+	if actor.Automation == nil {
+		if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+			if resolved, err := s.resolveBabysitRunnerOwner(ctx, projectID, owner); err == nil && resolved != 0 {
+				owner = resolved
+			}
+		}
+	}
+	prospective := &Babysit{ownerID: owner, Via: via, Agent: actor.Agent}
+	if actor.User != nil && actor.User.ID != 0 {
+		prospective.StartedBy = actor.User.Username
+	}
+	if why, transient := s.babysitGateFor(ctx, prospective, pr); why != "" && !transient {
+		return nil, invalid("%s", why)
+	}
 	return s.startBabysitOpts(ctx, actor, pr, owner, strings.TrimSpace(in.Model), via, in.Notify || in.Blocking, in.Blocking, actor.Automation == nil)
 }
 
@@ -351,6 +374,33 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 		}
 		if b != nil {
 			now := s.nowMS()
+			sessionHandover := lastRound(b) != nil && lastRound(b).To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA)
+			needsResume := resume && b.JobID == 0 && (b.State == BabysitResting || b.State == BabysitNeedsPerson || b.limitedUntil > now || sessionHandover)
+			// When a person or agent explicitly starts/resumes an existing
+			// babysit whose owner has 0 registered runners (or that is being
+			// resumed), adopt the caller's resolved runner owner (WP-2152).
+			if resume && b.JobID == 0 && owner != 0 && owner != b.ownerID {
+				var oldRunners int
+				_ = t.QueryRowContext(ctx, `SELECT count(*) FROM runners WHERE owner_id = ?`, b.ownerID).Scan(&oldRunners)
+				if oldRunners == 0 || needsResume {
+					if _, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ?`, owner, now, b.ID); err != nil {
+						return err
+					}
+					b.ownerID = owner
+					b.Owner.ID = owner
+					if u, err := s.userByID(ctx, t, owner); err == nil {
+						b.Owner = u.Ref()
+					}
+				}
+			}
+			// Record explicit person opt-in on an existing automation- or
+			// agent-started babysit so the runner gate honors it (WP-2152).
+			if !actor.IsAgent() && actor.Automation == nil && actor.User != nil && actor.User.ID != 0 && (b.StartedBy == "" || b.Agent != "") {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET started_by = ?, started_agent = '', started_via = ?, updated_at = ? WHERE id = ?`, actor.User.ID, via, now, b.ID); err != nil {
+					return err
+				}
+				b.StartedBy, b.Agent, b.Via = actor.User.Username, "", via
+			}
 			// A babysit that arming a merge started has no session (the system
 			// started it), and one whose session ended has nobody to tell: the
 			// session that ships it now is the one its news goes to. A live
@@ -379,16 +429,20 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 				b.Blocking = true
 			}
-			if resume && b.JobID == 0 && (b.State == BabysitResting || b.State == BabysitNeedsPerson || b.limitedUntil > now) {
+			if needsResume {
 				if r := lastRound(b); r != nil && r.Parked != "" && r.Reply == "" {
 					r.Reply = "Resumed by " + actorName(actor) + "."
 					cp := *r
 					unparked = &cp
 				}
+				roundSHA := b.RoundSHA
+				if sessionHandover {
+					roundSHA = ""
+				}
 				rawRounds, _ := json.Marshal(b.Rounds)
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, rounds = ?,
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET state = ?, wait = 'resumed', wait_at = ?, updated_at = ?, round_sha = ?, rounds = ?,
 					streaks = '{}', fault_reruns = '', flake_rerun = '', limited_until = 0, limited_tries = 0 WHERE id = ?`,
-					BabysitWatching, now, now, string(rawRounds), b.ID); err != nil {
+					BabysitWatching, now, now, roundSHA, string(rawRounds), b.ID); err != nil {
 					return err
 				}
 				if strings.HasPrefix(pr.armedNote, mergeFailedNote) {
@@ -397,7 +451,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 					}
 				}
 				oldState := b.State
-				b.State, b.Wait, b.WaitSince = BabysitWatching, "resumed", msTime(now)
+				b.State, b.Wait, b.WaitSince, b.RoundSHA = BabysitWatching, "resumed", msTime(now), roundSHA
 				b.streaks, b.limitedUntil, b.limitTries = map[string]int{}, 0, 0
 				resumed = true
 				if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
@@ -1016,28 +1070,43 @@ func (s *Service) babysitOwnerFor(ctx context.Context, pr *PullRequest) int64 {
 }
 
 // babysitOwnerErr is babysitOwnerFor, also reporting a failed read (not
-// "nobody may own it").
+// "nobody may own it"). When the primary owner (armer or project-member
+// author) has 0 registered runners, it falls back to an active project owner
+// who has a registered runner (WP-2152).
 func (s *Service) babysitOwnerErr(ctx context.Context, pr *PullRequest) (int64, error) {
+	projectID, projErr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+	var candidate int64
 	if pr.armedBy != nil {
 		u, err := s.userByID(ctx, s.db.R, *pr.armedBy)
 		if err != nil && !errors.Is(err, ErrNotFound) {
 			return 0, err
 		}
 		if err == nil && !u.Disabled {
-			return u.ID, nil
+			candidate = u.ID
 		}
 	}
-	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
-	if err != nil || pr.Author == "" {
-		return 0, err
+	if candidate == 0 {
+		if projErr != nil {
+			return 0, projErr
+		}
+		author := cmp(pr.forgeAuthor, pr.Author)
+		if author == "" {
+			return 0, nil
+		}
+		id, err := s.memberByForgeAuthor(ctx, projectID, author)
+		if err != nil || id == 0 {
+			return id, err
+		}
+		candidate = id
 	}
-	var id int64
-	err = s.db.R.QueryRowContext(ctx, `SELECT u.id FROM project_members m JOIN users u ON u.id = m.user_id
-		WHERE m.project_id = ? AND m.role IN ('owner','editor') AND u.disabled = 0 AND u.username = ? COLLATE NOCASE`, projectID, pr.Author).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
+	if projErr == nil && projectID != 0 {
+		resolved, err := s.resolveBabysitRunnerOwner(ctx, projectID, candidate)
+		if err != nil {
+			return 0, err
+		}
+		return resolved, nil
 	}
-	return id, err
+	return candidate, nil
 }
 
 // armedOwnerFor is babysitOwnerFor, else an owner of the repo's project for a
@@ -1053,6 +1122,11 @@ func (s *Service) armedOwnerFor(ctx context.Context, pr *PullRequest) int64 {
 	}
 	if pr.Outside || !s.openedByWaypoint(ctx, pr) {
 		return 0
+	}
+	if projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+		if id, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude"); err == nil && id != 0 {
+			return id
+		}
 	}
 	return s.repoProjectOwner(ctx, pr.ForgeID, pr.Repo)
 }
@@ -1696,29 +1770,49 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	stuck := false
+	recoveringSession := false
 	if forced == nil && sameSHA(b.RoundSHA, pr.HeadSHA) && !newWorkSince(b, pr.HeadSHA, failed, conflict, comments, findings) {
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
-			s.setState(ctx, b, pr, b.State, fmt.Sprintf("round %d went to a session (%s) and nothing new has come on %s: waiting for its push or new work", b.Rounds[n-1].N, b.Rounds[n-1].Why, short(pr.HeadSHA)))
-			return
-		}
-		if n := len(b.Rounds); n > 0 && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
-			return
-		}
-		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].Pushed {
-			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", b.Round))
-			return
-		}
-		if n := len(b.Rounds); n > 0 {
-			if files, ok := protectedRefusal(b.Rounds[n-1]); ok {
-				s.protectedHandoff(ctx, b, pr, &b.Rounds[n-1], files, what)
-				if pr.QueuedAt != nil {
-					s.leaveQueueWhy(ctx, pr, b.Wait)
-					s.nudgeLine(ctx, pr)
+			last := b.Rounds[n-1]
+			if !s.babysitSessionActive(ctx, b.sessionID) {
+				ok, err := s.canRecoverSessionRound(ctx, b, pr, last)
+				if err != nil {
+					if readFault(err) {
+						s.log.WarnContext(ctx, "read runners to recover session round", "pr", pr.ID, "owner", b.ownerID, "err", err)
+					}
+					return
 				}
+				if ok {
+					recoveringSession = true
+				} else {
+					s.setState(ctx, b, pr, BabysitNeedsPerson, s.strandedSessionWait(ctx, b, pr, last))
+					return
+				}
+			} else {
+				s.setState(ctx, b, pr, b.State, fmt.Sprintf("round %d went to a session (%s) and nothing new has come on %s: waiting for its push or new work", last.N, last.Why, short(pr.HeadSHA)))
 				return
 			}
 		}
-		stuck = true
+		if !recoveringSession {
+			if n := len(b.Rounds); n > 0 && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+				return
+			}
+			if n := len(b.Rounds); n > 0 && b.Rounds[n-1].Pushed {
+				s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("waiting for round %d's push to arrive", b.Round))
+				return
+			}
+			if n := len(b.Rounds); n > 0 {
+				if files, ok := protectedRefusal(b.Rounds[n-1]); ok {
+					s.protectedHandoff(ctx, b, pr, &b.Rounds[n-1], files, what)
+					if pr.QueuedAt != nil {
+						s.leaveQueueWhy(ctx, pr, b.Wait)
+						s.nudgeLine(ctx, pr)
+					}
+					return
+				}
+			}
+			stuck = true
+		}
 	}
 	if forced == nil && len(failed) == 0 && len(findings) == 0 && s.packetEmpty(ctx, pr) {
 		if b.early != nil {
@@ -1733,7 +1827,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 	worst, worstN := "", 0
 	for _, c := range failed {
 		streaks[c] = b.streaks[c] + 1
-		if stuck {
+		if stuck || recoveringSession {
 			streaks[c] = b.streaks[c]
 		}
 		if streaks[c] > worstN {
@@ -1771,7 +1865,11 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
 			return
 		case d.transient:
-			wait = s.runnerWaitFor(b)
+			runners, err := s.ownerRunners(ctx, b.ownerID)
+			if err != nil && readFault(err) {
+				s.log.WarnContext(ctx, "read runners for transient wait", "pr", pr.ID, "owner", b.ownerID, "err", err)
+			}
+			wait = s.runnerWaitFor(b, runners)
 		}
 	}
 	if wait != "" && b.early != nil {
@@ -1822,7 +1920,11 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		s.setState(ctx, b, pr, BabysitWorking, s.roundWait(ctx, round.N, jobID))
 		return
 	}
-	s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d handed over: %s", round.N, why))
+	if s.sessionLive(ctx, b.sessionID) {
+		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d handed over: %s", round.N, why))
+	} else {
+		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d needs a person (no live session): %s", round.N, why))
+	}
 	s.babysitTell(ctx, b, pr, fmt.Sprintf("handed@%d", round.N), fmt.Sprintf(
 		"%s#%d needs work (round %d: %s), and Waypoint can't hand it to an agent on a runner: %s. `wp pr todo %d` has the work packet; Waypoint carries on from the next push.",
 		pr.Repo, pr.Number, round.N, what, why, pr.Number))
@@ -2113,29 +2215,7 @@ func (s *Service) babysitGate(ctx context.Context, pr *PullRequest) string {
 // failed read of the forge: that says nothing about whether a runner may take
 // the pull request, and a retry may well clear it.
 func (s *Service) babysitGateRead(ctx context.Context, pr *PullRequest) (why string, transient bool) {
-	f, err := s.forgeByID(ctx, pr.ForgeID)
-	cl, ok := s.Forges.(ForgePRs)
-	if err != nil || !ok {
-		return "Waypoint can't read the pull request from its forge to check who wrote it", true
-	}
-	fp, err := cl.GetPR(ctx, f, pr.Repo, pr.Number)
-	if err != nil {
-		return "Waypoint couldn't read the pull request from its forge to check who wrote it", true
-	}
-	if pr.Agent != "" {
-		if fp.HeadRepo == "" || !strings.EqualFold(fp.HeadRepo, pr.Repo) {
-			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
-		}
-		return "", false
-	}
-	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
-	if err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read the project to check a pull request's runner", "repo", pr.Repo, "number", pr.Number, "err", err)
-		}
-		return "Waypoint couldn't read which project the pull request belongs to, to check its runner", true
-	}
-	return s.runnerGate(ctx, projectID, pr.Repo, fp), false
+	return s.babysitGateFor(ctx, nil, pr)
 }
 
 // babysitRunnerGrace is how long a round waits for its owner's runner to
@@ -2145,7 +2225,7 @@ const babysitRunnerGrace = 30 * time.Minute
 // claudeReady: the runner is online with Claude Code signed in (or its
 // sign-in unknown), so it can take a round.
 func claudeReady(r *Runner) bool {
-	return r.Online && slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "claude" && (c.SignedIn == nil || *c.SignedIn) })
+	return runnerCLIReady(r, "claude")
 }
 
 // roundRunnerWait says what a round waits for when its owner has runners
@@ -2161,24 +2241,25 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 	if wait := cmp(s.faultWait(ctx, b), s.limitWait(ctx, b)); wait != "" {
 		return wait
 	}
-	if why, transient := s.babysitGateRead(ctx, pr); why != "" && !transient {
+	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
 		return ""
 	}
+	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	hasClaude := func(r *Runner) bool {
-		return slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "claude" })
+		return runnerHasCLI(r, "claude")
 	}
 	if err == nil && (!slices.ContainsFunc(runners, hasClaude) || slices.ContainsFunc(runners, claudeReady)) {
 		return ""
 	}
-	return s.runnerWaitFor(b)
+	return s.runnerWaitFor(b, runners)
 }
 
 // runnerWaitFor is the wait message for a round that can't go to a runner
 // yet, or "" once it has waited babysitRunnerGrace.
-func (s *Service) runnerWaitFor(b *Babysit) string {
-	wait := "waiting for a runner of " + cmp(b.Owner.DisplayName, "its owner") + " with Claude Code signed in to take the next round"
-	if b.State == BabysitWatching && b.Wait == wait && s.now().Sub(b.WaitSince) >= babysitRunnerGrace {
+func (s *Service) runnerWaitFor(b *Babysit, runners []*Runner) string {
+	wait := claudeRunnerWaitText(cmp(b.Owner.DisplayName, "its owner"), runners)
+	if b.State == BabysitWatching && isRunnerWait(b.Wait) && s.now().Sub(b.WaitSince) >= babysitRunnerGrace {
 		return ""
 	}
 	return wait
@@ -2199,18 +2280,17 @@ type dispatched struct {
 // task, on the plan's rung, which the round's ledger may raise.
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan) dispatched {
 	n := round.N
-	if why, transient := s.babysitGateRead(ctx, pr); why != "" {
+	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
 		return dispatched{why: why, transient: transient}
 	}
+	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	if err != nil {
 		return dispatched{why: err.Error()}
 	}
 	if !slices.ContainsFunc(runners, claudeReady) {
-		why := "no runner of " + cmp(b.Owner.DisplayName, "its owner") + " is online with Claude Code signed in"
-		if slices.ContainsFunc(runners, func(r *Runner) bool {
-			return slices.ContainsFunc(r.CLIs, func(c RunnerCLI) bool { return c.Name == "claude" })
-		}) {
+		why := claudeRunnerUnavailableWhy(cmp(b.Owner.DisplayName, "its owner"), runners)
+		if slices.ContainsFunc(runners, func(r *Runner) bool { return runnerHasCLI(r, "claude") }) {
 			why += fmt.Sprintf(" (waited %d minutes for one)", int(babysitRunnerGrace.Minutes()))
 		}
 		return dispatched{why: why}
@@ -2465,7 +2545,8 @@ func (s *Service) setState(ctx context.Context, b *Babysit, pr *PullRequest, sta
 	since := s.now()
 	if b.State == state && (isFullRunReason(b.Wait) && isFullRunReason(wait) ||
 		IsQueuedRoundWait(b.Wait) && IsQueuedRoundWait(wait) ||
-		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait))) {
+		(isLiveSessionWait(b.Wait) && isLiveSessionWait(wait)) ||
+		(isRunnerWait(b.Wait) && isRunnerWait(wait))) {
 		since = b.WaitSince
 	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -2546,7 +2627,7 @@ func (s *Service) babysitTell(ctx context.Context, b *Babysit, pr *PullRequest, 
 		}
 	}
 	b.told = key
-	if b.sessionID != 0 {
+	if b.sessionID != 0 && s.sessionLive(ctx, b.sessionID) {
 		quiet := babysitQuiet(b, key)
 		m, err := s.storeMessage(ctx, b.sessionID, text, "babysit:"+strconv.FormatInt(b.ID, 10)+":"+key, messageFrom{}, quiet)
 		if err != nil {
@@ -2568,7 +2649,15 @@ func (s *Service) babysitTell(ctx context.Context, b *Babysit, pr *PullRequest, 
 		}
 	}
 	title := fmt.Sprintf("Babysitting %s#%d: %s", pr.Repo, pr.Number, babysitHeadline(key))
-	s.notifyURL(ctx, b.ownerID, nil, NotifyPR, title, text, fmt.Sprintf("/agents?tab=pulls&pr=%d", pr.ID))
+	link := fmt.Sprintf("/agents?tab=pulls&pr=%d", pr.ID)
+	s.notifyURL(ctx, b.ownerID, nil, NotifyPR, title, text, link)
+	if !babysitQuiet(b, key) {
+		if runners, err := s.ownerRunners(ctx, b.ownerID); err == nil && len(runners) == 0 {
+			if projOwner := s.repoProjectOwner(ctx, pr.ForgeID, pr.Repo); projOwner != 0 && projOwner != b.ownerID {
+				s.notifyURL(ctx, projOwner, nil, NotifyPR, title, text, link)
+			}
+		}
+	}
 }
 
 func babysitHeadline(key string) string {
