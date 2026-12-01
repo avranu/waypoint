@@ -94,6 +94,9 @@ type Capabilities struct {
 	// approval (e.g. Codex /hooks) when hook commands are added or modified,
 	// meaning Waypoint must not silently rewrite hooks on background refresh.
 	RequiresHookTrust bool
+	// SubagentHooks reports whether the harness fires SubagentStart/SubagentStop
+	// lifecycle hooks so Waypoint's concurrency queue reservations are reclaimed.
+	SubagentHooks bool
 }
 
 // Event is a canonical hook invocation decoded from a harness's stdin JSON.
@@ -191,6 +194,7 @@ type InstallResult struct {
 	Path      string
 	Changed   bool
 	Present   bool
+	Disabled  bool
 	NoPrompts bool
 	Backup    string
 	Notes     []string
@@ -397,11 +401,6 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 	}
 	if cliName == "gemini-cli" {
 		if raw := sanitizeSessionToken(getenv("GEMINI_SESSION_ID")); raw != "" {
-			return raw, cliName
-		}
-	}
-	if cliName == "codex" {
-		if raw := sanitizeSessionToken(getenv("CODEX_THREAD_ID")); raw != "" {
 			return raw, cliName
 		}
 	}

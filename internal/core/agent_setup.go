@@ -2,7 +2,6 @@ package core
 
 import (
 	"encoding/json"
-	"net/url"
 	"path"
 	"regexp"
 	"slices"
@@ -10,6 +9,7 @@ import (
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/redact"
 )
 
 // Kinds of agent file.
@@ -59,7 +59,7 @@ func agentFileKind(p string) string {
 		return fileSkill
 	case strings.HasPrefix(p, ".agents/rules/") && strings.HasSuffix(p, ".md"):
 		return fileInstructions
-	case (strings.HasPrefix(p, ".claude/hooks/") || strings.HasPrefix(p, ".agents/hooks/")) && len(segs) == 3:
+	case (strings.HasPrefix(p, ".claude/hooks/") || strings.HasPrefix(p, ".agents/hooks/") || strings.HasPrefix(p, ".gemini/hooks/")) && len(segs) == 3:
 		return fileHookScript
 	}
 	return ""
@@ -74,7 +74,7 @@ func machineFileKind(p string) string {
 		return fileInstructions
 	case p == ".claude.json" || p == ".gemini/config/mcp_config.json":
 		return fileMCP
-	case p == ".gemini/config/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
+	case p == ".gemini/config/hooks.json":
 		return fileSettings
 	case strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3:
 		return fileHookScript
@@ -392,9 +392,7 @@ func rootInstructionFile(claude string, hasClaude bool, agents string, hasAgents
 }
 
 // redacted stands in for a value a machine's settings keep secret.
-const redacted = "•••"
-
-var secretKeyRE = lazyre.New(`(?i)(token|secret|password|passwd|api[_-]?key|apikey|auth|credential|private|cookie|session)|(^|[^a-z])(key|pat|jwt|bearer)([^a-z]|$)`)
+const redacted = redact.Placeholder
 
 // isAntigravityHooksPath reports whether p is an Antigravity hooks.json file.
 func isAntigravityHooksPath(p string) bool {
@@ -404,172 +402,16 @@ func isAntigravityHooksPath(p string) bool {
 // redactSettings blanks what a settings file shouldn't send: every env
 // value, every value under a key that sounds secret, apiKeyHelper. Not JSON:
 // nothing of it is kept.
-func redactSettings(raw string) (string, bool) { return redactSettingsRoot(raw, "") }
+func redactSettings(raw string) (string, bool) { return redact.JSON(raw) }
 
 // redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
 // keys are named hook groups mapping directly to event names (like SessionStart).
-func redactAntigravityHooks(raw string) (string, bool) { return redactSettingsRoot(raw, "hooksRoot") }
+func redactAntigravityHooks(raw string) (string, bool) { return redact.AntigravityHooks(raw) }
 
-func redactSettingsRoot(raw, startUnder string) (string, bool) {
-	var v any
-	if json.Unmarshal([]byte(raw), &v) != nil {
-		return "", false
-	}
-	var walk func(x any, under string) any
-	walk = func(x any, under string) any {
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				_, isMap := val.(map[string]any)
-				switch {
-				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
-					// A hook group; an env or headers object beside them is masked.
-					t[k] = walk(val, "hooks")
-				case k == "env" || under == "env" || k == "headers":
-					if m, ok := val.(map[string]any); ok {
-						for ek := range m {
-							m[ek] = redacted
-						}
-						continue
-					}
-					t[k] = redacted
-				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
-					t[k] = redacted
-				// command, discoveryCommand, callCommand, serverCommand...
-				case strings.HasSuffix(strings.ToLower(k), "command") && isStr(val):
-					t[k] = redactCommand(val.(string))
-				case isSetupURLKey(k) && isStr(val):
-					t[k] = redactSetupURL(val.(string))
-				case k == "args" && isArr(val):
-					t[k] = redactArgs(val.([]any))
-				// Under hooks, event names ("SessionStart") hold lists of
-				// handlers; anything else with a secret's name is masked.
-				case (under != "hooks" || !isArr(val)) && secretKeyRE.MatchString(k):
-					if !isMap {
-						t[k] = redacted
-						continue
-					}
-					t[k] = walk(val, "env")
-				default:
-					t[k] = walk(val, k)
-				}
-			}
-			return t
-		case string:
-			// A URL under any key (otlpEndpoint, an MCP server's tcp) keeps
-			// neither its credentials nor its query.
-			if strings.Contains(t, "://") {
-				return redactSetupURL(t)
-			}
-		case []any:
-			for i := range t {
-				if under == "hooks" {
-					t[i] = walk(t[i], "hook")
-				} else {
-					t[i] = walk(t[i], under)
-				}
-			}
-			return t
-		}
-		return x
-	}
-	v = walk(v, startUnder)
-	b, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		return "", false
-	}
-	return string(b) + "\n", true
-}
+func redactGeminiSettings(raw string) (string, bool) { return redact.JSONWithMCPNamesOnly(raw) }
 
-// secretAssignRE finds NAME=value (quoted or bare) and --flag value pairs in a
-// command line; only those whose name sounds secret are blanked.
-var secretAssignRE = lazyre.New(`([A-Za-z_][A-Za-z0-9_-]*)=('[^']*'|"(?:\\.|[^"\\])*"|\S*)`)
-var secretFlagRE = lazyre.New(`(--?[A-Za-z][A-Za-z0-9_-]*)(\s+)('[^']*'|"(?:\\.|[^"\\])*"|[^\s-]\S*)`)
-
-// attachedHeaderRE finds a header glued to its flag: -H'Authorization: x'.
-var attachedHeaderRE = lazyre.New(`(^|\s)-H('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
-
-// redactCommand blanks secrets typed inline in a command (API_TOKEN='a b' wp
-// hook, --token abc), keeping the rest.
-func redactCommand(s string) string {
-	s = attachedHeaderRE.ReplaceAllString(s, "${1}-H"+redacted)
-	s = secretAssignRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretAssignRE.FindStringSubmatch(m)
-		if secretKeyRE.MatchString(sub[1]) || sub[1] == "header" {
-			return sub[1] + "=" + redacted
-		}
-		return m
-	})
-	return secretFlagRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretFlagRE.FindStringSubmatch(m)
-		if secretKeyRE.MatchString(sub[1]) || sub[1] == "-H" || sub[1] == "--header" {
-			return sub[1] + sub[2] + redacted
-		}
-		return m
-	})
-}
-
-// redactArgs blanks the value after a secret-looking flag (--api-key X) and
-// the value of --flag=value ones.
-func redactArgs(args []any) []any {
-	hide := false
-	for i, a := range args {
-		s, ok := a.(string)
-		if !ok {
-			if hide {
-				args[i], hide = redacted, false
-			}
-			continue
-		}
-		switch {
-		case hide:
-			args[i], hide = redacted, false
-		case strings.HasPrefix(s, "-H") && len(s) > 2 && !strings.HasPrefix(s, "--"):
-			args[i] = "-H" + redacted
-		case strings.HasPrefix(s, "-") && strings.Contains(s, "="):
-			k, v, _ := strings.Cut(s, "=")
-			switch {
-			case secretKeyRE.MatchString(k) || k == "--header":
-				args[i] = k + "=" + redacted
-			case strings.Contains(v, "://"):
-				args[i] = k + "=" + redactSetupURL(v)
-			}
-		case strings.HasPrefix(s, "-") && (secretKeyRE.MatchString(s) || s == "--header" || s == "-H"):
-			hide = true
-		case strings.Contains(s, "://"):
-			args[i] = redactSetupURL(s)
-		case strings.Contains(s, "="):
-			if k, _, _ := strings.Cut(s, "="); secretKeyRE.MatchString(k) {
-				args[i] = k + "=" + redacted
-			}
-		}
-	}
-	return args
-}
-
-// redactSetupURL drops a URL's query string, credentials and path (webhook
-// URLs carry secrets there).
-func redactSetupURL(s string) string {
-	u, err := url.Parse(s)
-	if err != nil {
-		return redacted
-	}
-	if u.RawQuery == "" && u.Fragment == "" && u.RawFragment == "" && u.User == nil && (u.Path == "" || u.Path == "/") {
-		return s
-	}
-	u.RawQuery, u.Fragment, u.RawFragment, u.User, u.Path, u.RawPath = "", "", "", nil, "", ""
-	return u.String()
-}
-
-func isStr(v any) bool { _, ok := v.(string); return ok }
-func isArr(v any) bool { _, ok := v.([]any); return ok }
-func isSetupURLKey(k string) bool {
-	switch strings.ToLower(k) {
-	case "url", "httpurl", "serverurl", "sseurl", "endpoint":
-		return true
-	}
-	return false
-}
+func redactCommand(s string) string { return redact.Command(s) }
+func redactArgs(args []any) []any   { return redact.Args(args) }
 
 // mcpOnly keeps the MCP servers of a ~/.claude.json, by name only: the
 // rest of it is Claude Code's own state, and servers carry keys.

@@ -664,6 +664,43 @@ func TestCodexArgvForms(t *testing.T) {
 			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
 		}
 	}
+
+	// Upgrading from an older narrow matcher removes the stale matcher key
+	// and fixes a string-typed timeout to a JSON number.
+	legacy := `{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","name":"waypoint-before-tool","command":"/usr/local/bin/wp hook run --harness gemini-cli --kind pre-tool","timeout":"10000"}]}]}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resUp, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || !resUp.Changed {
+		t.Fatalf("gemini upgrade = %+v (%v)", resUp, err)
+	}
+	upBody := string(readFile(t, path))
+	if strings.Contains(upBody, `"matcher"`) || strings.Contains(upBody, `"10000"`) {
+		t.Fatalf("stale matcher or string timeout left after upgrade:\n%s", upBody)
+	}
+	// GEMINI_CLI_HOME is honored for ConfigPath.
+	if got := a.ConfigPath("/home/u", func(k string) string {
+		if k == "GEMINI_CLI_HOME" {
+			return "/custom/gem"
+		}
+		return ""
+	}); got != filepath.Join("/custom/gem", ".gemini", "settings.json") {
+		t.Errorf("GEMINI_CLI_HOME ConfigPath = %q", got)
+	}
+	// read_file start_line/end_line, read_many_files, ask_user, invoke_agent normalize cleanly.
+	if tool, raw := NormalizeTool("gemini-cli", "read_file", json.RawMessage(`{"file_path":"a.go","start_line":10,"end_line":29}`)); tool != ToolRead || !strings.Contains(string(raw), `"offset":10`) || !strings.Contains(string(raw), `"limit":20`) {
+		t.Errorf("gemini read_file start/end = %s %s", tool, raw)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "read_many_files", json.RawMessage(`{}`)); tool != ToolRead {
+		t.Errorf("read_many_files = %q, want Read", tool)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "ask_user", json.RawMessage(`{}`)); tool != ToolAskUserQuestion {
+		t.Errorf("ask_user = %q, want AskUserQuestion", tool)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "invoke_agent", json.RawMessage(`{"agent_name":"research","prompt":"go"}`)); tool != ToolAgent {
+		t.Errorf("invoke_agent = %q, want Agent", tool)
+	}
 }
 
 // Uninstalling drops the groups that held only Waypoint's hooks; a group the

@@ -65,7 +65,7 @@ func firstBool(m map[string]any, keys ...string) (bool, bool) {
 
 func marshalCanonical(m map[string]any, fallback json.RawMessage) json.RawMessage {
 	if len(m) == 0 {
-		return fallback
+		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {
@@ -270,13 +270,19 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
 			out["file_path"] = p
 		}
-		if off, ok := firstInt(args, "offset"); ok {
+		if off, ok := firstInt(args, "offset", "start_line"); ok {
 			out["offset"] = off
-		}
-		if lim, ok := firstInt(args, "limit"); ok {
+			if lim, ok2 := firstInt(args, "limit"); ok2 {
+				out["limit"] = lim
+			} else if end, ok2 := firstInt(args, "end_line"); ok2 && end >= off {
+				out["limit"] = end - off + 1
+			}
+		} else if lim, ok := firstInt(args, "limit", "end_line"); ok {
 			out["limit"] = lim
 		}
 		return ToolRead, marshalCanonical(out, rawArgs)
+	case "read_many_files":
+		return ToolRead, rawArgs
 	case "grep_search", "search_file_content", "grep":
 		return ToolGrep, rawArgs
 	case "glob", "list_directory", "find_by_name":
@@ -293,6 +299,17 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 			out["file_path"] = p
 		}
 		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "ask_user":
+		return ToolAskUserQuestion, rawArgs
+	case "invoke_agent", "delegate_to_agent":
+		out := map[string]any{}
+		if t := firstString(args, "agent_name", "agent", "type", "subagent_type"); t != "" {
+			out["subagent_type"] = t
+		}
+		if p := firstString(args, "prompt", "query", "task", "message"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}

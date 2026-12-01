@@ -10,10 +10,8 @@ import (
 )
 
 const (
-	geminiHookSchema      = 2
-	geminiHookMarker      = "hook run --harness gemini-cli"
-	geminiToolMatcher     = "run_shell_command|read_file|write_file|replace"
-	geminiPostToolMatcher = "run_shell_command|read_file|write_file|replace"
+	geminiHookSchema = 3
+	geminiHookMarker = "hook run --harness gemini-cli"
 )
 
 type geminiAdapter struct{}
@@ -30,8 +28,20 @@ func (geminiAdapter) Caps() Capabilities {
 		AsyncHooks:          false,
 		PreToolContext:      false, // Gemini CLI BeforeTool does not accept additionalContext
 		PostToolContext:     true,  // AfterTool accepts hookSpecificOutput.additionalContext
-		DeferredContextHook: true,  // BeforeTool advisory notes are flushed on AfterTool / BeforeAgent
+		DeferredContextHook: false, // BeforeTool notes defer to AfterTool/BeforeAgent via PostToolContext
 	}
+}
+
+func geminiHomeDir(home string, getenv func(string) string) string {
+	if getenv != nil {
+		if d := strings.TrimSpace(getenv("GEMINI_CLI_HOME")); d != "" {
+			return filepath.Join(d, ".gemini")
+		}
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".gemini")
 }
 
 func (geminiAdapter) ConfigPath(home string, getenv func(string) string) string {
@@ -40,10 +50,11 @@ func (geminiAdapter) ConfigPath(home string, getenv func(string) string) string 
 			return p
 		}
 	}
-	if home == "" {
+	dir := geminiHomeDir(home, getenv)
+	if dir == "" {
 		return ""
 	}
-	return filepath.Join(home, ".gemini", "settings.json")
+	return filepath.Join(dir, "settings.json")
 }
 
 func (geminiAdapter) Installed(home string, getenv func(string) string, lookPath func(string) (string, error)) bool {
@@ -57,7 +68,8 @@ func (geminiAdapter) Installed(home string, getenv func(string) string, lookPath
 			return true
 		}
 	}
-	return home != "" && fileExists(filepath.Join(home, ".gemini", "settings.json"))
+	dir := geminiHomeDir(home, getenv)
+	return dir != "" && fileExists(filepath.Join(dir, "settings.json"))
 }
 
 // geminiWire matches Gemini CLI's stdin hook JSON contract.
@@ -114,11 +126,15 @@ func (geminiAdapter) Decode(raw []byte) (Event, error) {
 		return Event{}, err
 	}
 	canon := geminiCanonicalEvent(w.HookEventName)
+	sid := strings.TrimSpace(w.SessionID)
+	if sid != "" {
+		sid = SanitizeSessionID(sid)
+	}
 	ev := Event{
 		Harness:        "gemini-cli",
 		Event:          canon,
 		RawEvent:       w.HookEventName,
-		SessionID:      w.SessionID,
+		SessionID:      sid,
 		TranscriptPath: w.TranscriptPath,
 		Cwd:            w.Cwd,
 		Source:         w.Source,
@@ -132,6 +148,7 @@ func (geminiAdapter) Decode(raw []byte) (Event, error) {
 	}
 	if w.ToolName != "" {
 		ev.RawToolName = w.ToolName
+		ev.RawToolInput = w.ToolInput
 		ev.ToolName, ev.ToolInput = NormalizeTool("gemini-cli", w.ToolName, w.ToolInput)
 	}
 	return ev, nil
@@ -142,6 +159,15 @@ func (geminiAdapter) Encode(r Reply) []byte {
 		return []byte("{}\n")
 	}
 	if r.StopTurn {
+		// On BeforeAgent (UserPromptSubmit), decision:"deny" prevents Gemini CLI
+		// from adding the handled /wp command or refused prompt to model history.
+		if r.Event == EventUserPromptSubmit {
+			b, _ := json.Marshal(map[string]any{
+				"decision": "deny",
+				"reason":   r.StopReason,
+			})
+			return append(b, '\n')
+		}
 		b, _ := json.Marshal(map[string]any{
 			"continue":   false,
 			"stopReason": r.StopReason,
@@ -194,14 +220,14 @@ type hookEntrySpec struct {
 	prompts   bool
 }
 
-// geminiHookSpecs: AfterTool runs the burn meter (20 s) and then the wait
-// for messages (5 s), which Claude Code runs as two hooks. BeforeTool sees no
-// subagent call, so it needs only the guard's 10 s.
+// geminiHookSpecs: BeforeTool and AfterTool omit matcher so every tool (including
+// MCP tools, ask_user, invoke_agent, and read_many_files) reaches read-only
+// enforcement, guard checks, burn metering, and pause/wait hooks.
 var geminiHookSpecs = []hookEntrySpec{
 	{event: "SessionStart", name: "waypoint-session-start", kind: KindEvent, timeoutMS: 10000},
 	{event: "BeforeAgent", name: "waypoint-before-agent", kind: KindEvent, timeoutMS: 300000, prompts: true},
-	{event: "BeforeTool", name: "waypoint-before-tool", kind: KindPreTool, matcher: geminiToolMatcher, timeoutMS: 10000},
-	{event: "AfterTool", name: "waypoint-after-tool", kind: KindPostTool, matcher: geminiPostToolMatcher, timeoutMS: 25000},
+	{event: "BeforeTool", name: "waypoint-before-tool", kind: KindPreTool, timeoutMS: 10000},
+	{event: "AfterTool", name: "waypoint-after-tool", kind: KindPostTool, timeoutMS: 25000},
 	{event: "AfterAgent", name: "waypoint-after-agent", kind: KindStop, timeoutMS: 20000},
 	{event: "SessionEnd", name: "waypoint-session-end", kind: KindSessionEnd, timeoutMS: 2000},
 }
@@ -257,8 +283,12 @@ func installGroupedJSONHooks(path string, opts InstallOpts, spec groupedInstallS
 		}
 	} else {
 		// Support existing files that already wrap under "hooks" or place events at root.
-		if existing, ok := doc["hooks"].(map[string]any); ok {
-			hooks = existing
+		if existing, ok := doc["hooks"]; ok && existing != nil {
+			m, ok := existing.(map[string]any)
+			if !ok {
+				return res, fmt.Errorf("%s: \"hooks\" isn't an object, so it was left alone", path)
+			}
+			hooks = m
 			spec.wrapHooks = true
 		} else {
 			hooks = doc
@@ -350,9 +380,10 @@ func upsertGroupedHook(hooks map[string]any, event, command, marker string, e ho
 		list, _ := gm["hooks"].([]any)
 		// If Waypoint shares this group with user hooks and the matcher differs,
 		// split Waypoint into its own group rather than altering the user's matcher.
+		curMatcher, _ := gm["matcher"].(string)
 		var rest []any
 		splitFromShared := false
-		if e.matcher != "" && gm["matcher"] != e.matcher {
+		if curMatcher != e.matcher {
 			hasWP, hasUser := false, false
 			for _, h := range list {
 				if hm, ok := h.(map[string]any); ok && strings.Contains(fmt.Sprint(hm["command"]), marker) {
@@ -380,14 +411,21 @@ func upsertGroupedHook(hooks map[string]any, event, command, marker string, e ho
 			if hm["command"] != command {
 				hm["command"], changed = command, true
 			}
-			if e.timeoutMS != 0 && fmt.Sprint(hm["timeout"]) != fmt.Sprint(e.timeoutMS) {
-				hm["timeout"], changed = e.timeoutMS, true
+			if e.timeoutMS != 0 {
+				if f, ok := hm["timeout"].(float64); !ok || f != float64(e.timeoutMS) {
+					hm["timeout"], changed = e.timeoutMS, true
+				}
 			}
 			if includeName && e.name != "" && hm["name"] != e.name {
 				hm["name"], changed = e.name, true
 			}
-			if e.matcher != "" && gm["matcher"] != e.matcher {
-				gm["matcher"], changed = e.matcher, true
+			if curMatcher != e.matcher {
+				if e.matcher == "" {
+					delete(gm, "matcher")
+				} else {
+					gm["matcher"] = e.matcher
+				}
+				changed = true
 			}
 		}
 	}

@@ -137,7 +137,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			rep, post := c.evalGuardUnreadable(why)
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
+			return
 		}
+		writeAdapterReply(stdout, adapter, harness.Reply{})
 		return
 	}
 	ev, err := adapter.Decode(raw)
@@ -155,7 +157,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			rep, post := c.evalGuardUnreadable(why)
 			writeAdapterReply(stdout, adapter, rep)
 			runPostWrite(post)
+			return
 		}
+		writeAdapterReply(stdout, adapter, harness.Reply{})
 		return
 	}
 	harness.FillEventFromKind(adapter, &ev, kind)
@@ -202,30 +206,29 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 
 	case harness.KindPreInvocation:
 		// Antigravity fires PreInvocation before every model call in a turn.
-		// Report UserPromptSubmit once per distinct turn using (initialNumSteps,
-		// sha256(lastUserInput)) — never storing raw prompt text — and suppress
-		// Stop-hook continuations so they never clear unattended state or rerun
-		// /wp commands.
+		// initialNumSteps grows with trajectory steps inside one turn, so key
+		// turn deduplication on sha256(lastUserInput) alone (never storing raw
+		// prompt text) and clear it on Stop; suppress Stop-hook continuations
+		// so they never clear unattended state or rerun /wp commands.
 		var parts []string
 		var postFns []func()
 		pHash := promptDigest(in.Prompt)
-		promptKey := ""
-		if pHash != "" {
-			promptKey = fmt.Sprintf("%d|%s", ev.InitialNumSteps, pHash)
-		}
 		isContinuation := false
 		if in.SessionID != "" && pHash != "" {
-			prevKey := c.lastHarnessPrompt(in.SessionID)
-			_, prevHash, _ := strings.Cut(prevKey, "|")
-			if (ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && prevHash == pHash {
+			prevHash := c.lastHarnessPrompt(in.SessionID)
+			if _, h, ok := strings.Cut(prevHash, "|"); ok {
+				prevHash = h
+			}
+			if c.consumeMatchingContinuation(in.SessionID, pHash) ||
+				((ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && (prevHash == pHash || prevHash == "")) {
 				isContinuation = true
 				c.clearHarnessContinuation(in.SessionID)
-				if promptKey != prevKey {
-					c.rememberHarnessPrompt(in.SessionID, promptKey)
+				if prevHash != pHash {
+					c.rememberHarnessPrompt(in.SessionID, pHash)
 				}
 			}
 		}
-		isNewPrompt := !isContinuation && in.SessionID != "" && promptKey != "" && c.isNewHarnessPrompt(in.SessionID, promptKey)
+		isNewPrompt := !isContinuation && in.SessionID != "" && pHash != "" && c.isNewHarnessPrompt(in.SessionID, pHash)
 		// A pending turn stop (wp ship's, from PostToolUse) ends the turn it
 		// was set in; a person's new prompt starts another, which it doesn't.
 		if stopReason := c.takeDeferredStop(in.SessionID); stopReason != "" && !isNewPrompt {
@@ -241,12 +244,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// no /wp command in it runs, and it isn't a person's prompt.
 		if isNewPrompt && c.isSubagentPrompt(pHash) {
 			c.clearHarnessContinuation(in.SessionID)
-			c.rememberHarnessPrompt(in.SessionID, promptKey)
+			c.rememberHarnessPrompt(in.SessionID, pHash)
 			isNewPrompt = false
 		}
 		if isNewPrompt {
 			c.clearHarnessContinuation(in.SessionID)
-			c.rememberHarnessPrompt(in.SessionID, promptKey)
 			promptIn := in
 			promptIn.HookEventName = harness.EventUserPromptSubmit
 			slashRep := evalHookSlash(c, promptIn)
@@ -255,19 +257,25 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				writeAdapterReply(stdout, adapter, slashRep)
 				return
 			}
-			if slashRep.Context != "" {
-				parts = append(parts, slashRep.Context)
-			}
 			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
 			evRep, evPost := evalHookEvent(c, promptIn, noPrompts)
 			if evPost != nil {
 				postFns = append(postFns, evPost)
 			}
 			if evRep.StopTurn {
+				// Preserve any /wp btw/exe note consumed by evalHookSlash so it
+				// is not lost when evalHookEvent stops the turn.
+				if slashRep.Context != "" {
+					c.addDeferredHookNote(in.SessionID, slashRep.Context)
+				}
 				evRep.Event = harness.EventPreInvocation
 				writeAdapterReply(stdout, adapter, evRep)
 				runPostWrite(postFns...)
 				return
+			}
+			c.rememberHarnessPrompt(in.SessionID, pHash)
+			if slashRep.Context != "" {
+				parts = append(parts, slashRep.Context)
 			}
 			if evRep.Context != "" {
 				parts = append(parts, evRep.Context)
@@ -366,7 +374,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			combined := strings.Join(notes, "\n\n")
 			if caps.PreToolContext {
 				rep.Context = combined
-			} else if caps.DeferredContextHook {
+			} else if caps.DeferredContextHook || caps.PostToolContext {
 				c.addDeferredHookNote(in.SessionID, combined)
 			}
 		}
@@ -378,7 +386,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if in.ToolName == harness.ToolRead {
 			c.keepScreenshot(in)
 		}
-		if in.ToolName == harness.ToolAskUserQuestion {
+		if in.ToolName == harness.ToolAskUserQuestion || (in.ToolName == harness.ToolBash && c.watching(in.SessionID)) {
 			_, evPost := evalHookEvent(c, in, noPrompts)
 			if evPost != nil {
 				postFns = append(postFns, evPost)
@@ -450,17 +458,20 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		case ev.FullyIdle != nil && !*ev.FullyIdle:
 			// Background work still runs: Antigravity calls the model again
 			// when it ends, with the same last prompt, which is no new one.
-			if _, h, ok := strings.Cut(c.lastHarnessPrompt(in.SessionID), "|"); ok {
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
+				if _, after, ok := strings.Cut(h, "|"); ok {
+					h = after
+				}
 				c.setHarnessContinuation(in.SessionID, h)
 			}
 		default:
 			c.clearHarnessPrompt(in.SessionID)
 		}
-		// Harnesses whose Stop reply carries only decision/reason (Antigravity)
-		// cannot show a standalone SystemMessage banner; defer it to the next
-		// PreInvocation so quota-guard notices and server notes aren't dropped.
-		if caps.DeferredContextHook && rep.SystemMessage != "" && rep.Decision != "continue" {
-			c.addDeferredHookNote(in.SessionID, rep.SystemMessage)
+		if rep.Event == "" {
+			rep.Event = harness.EventStop
+		}
+		if rep.RawEvent == "" {
+			rep.RawEvent = in.RawEvent
 		}
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)

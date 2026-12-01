@@ -292,6 +292,8 @@ func (c *cli) checkHooks(add addCheck) {
 		switch {
 		case err != nil:
 			add(checkWarn, label, "%v", err)
+		case res.Disabled:
+			add(checkWarn, label, "installed but disabled in %s: wp hook %s", res.Path, a.Name())
 		case !res.Changed:
 			if a.Caps().RequiresHookTrust {
 				add(checkOK, label, "installed in %s (approve with /hooks in %s if edited)", res.Path, a.Label())
