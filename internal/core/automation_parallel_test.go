@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -37,19 +38,21 @@ func TestAutomationParallelRaceFreeAndUniquePositions(t *testing.T) {
 		t.Fatalf("expected nested parallel block to fail validation")
 	}
 
-	// Reject on_error=retry on parallel block.
+	// Reject on_error=retry on parallel block (Retries=1 bypasses the generic
+	// retry-count check so we prove the parallel-specific guard fires).
 	badRetry := Rule{
 		Trigger: Trigger{Event: "manual"},
 		Actions: []Action{{
 			Type:    "parallel",
 			OnError: "retry",
+			Retries: 1,
 			Steps:   []Action{{Type: "create_issue", Title: "branch"}},
 		}},
 	}
 	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
 		Name: parallelStrPtr("Bad retry"), Rule: &badRetry, Enabled: parallelBoolPtr(true),
-	}); err == nil {
-		t.Fatalf("expected parallel block with on_error=retry to fail validation")
+	}); err == nil || !strings.Contains(err.Error(), "parallel blocks do not support on_error=retry") {
+		t.Fatalf("expected parallel retry-specific error, got: %v", err)
 	}
 
 	// Create valid parallel automation with 6 concurrent create_issue branches.
@@ -784,5 +787,178 @@ func TestAutomationParallelStopFailureResumeAndBudgetCleanup(t *testing.T) {
 	r2 := Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "parallel", Steps: []Action{{Type: "review"}, {Type: "comment", Body: "hi"}}}}}
 	if !r1.isDurable() || !r2.isDurable() {
 		t.Fatalf("expected both parallel([comment, review]) and parallel([review, comment]) to be durable: r1=%v r2=%v", r1.isDurable(), r2.isDurable())
+	}
+}
+
+type dupHeadForge struct {
+	*shipForge
+	dupMu  sync.Mutex
+	opened map[string]bool
+	gate   chan struct{}
+	hits   int
+}
+
+func (g *dupHeadForge) CreatePR(ctx context.Context, f *Forge, repo string, in NewPR) (*ForgePR, error) {
+	key := repo + "|" + in.Head
+	g.dupMu.Lock()
+	g.hits++
+	first := !g.opened[key]
+	if first {
+		g.opened[key] = true
+		g.dupMu.Unlock()
+		fp, err := g.shipForge.CreatePR(ctx, f, repo, in)
+		close(g.gate)
+		return fp, err
+	}
+	g.dupMu.Unlock()
+	// Wait until the winning branch has created the PR on the fake forge
+	// (before it may have recorded it in DB), then reject as duplicate.
+	<-g.gate
+	return nil, errors.New("pull request already exists for head " + in.Head)
+}
+
+// TestParallelOpenPRDuplicateHeadAdoptsExisting proves two parallel open_pr
+// branches racing to open the same head branch both succeed by adopting the
+// open pull request when the forge rejects the duplicate CreatePR call.
+func TestParallelOpenPRDuplicateHeadAdoptsExisting(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "DupPR", "")
+	sf := &dupHeadForge{shipForge: newShipForge(), opened: map[string]bool{}, gate: make(chan struct{})}
+	e.s.Forges = sf
+	f := e.forge("forgejo", "https://git.example.com", false)
+	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "me/app", false); err != nil {
+		t.Fatal(err)
+	}
+	a := e.addAuto(p, "ParallelOpenPR", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan",
+			Steps: []Action{
+				{Type: "open_pr", ID: "pr1", Extra: map[string]any{"head": "feat/same", "title": "Same PR 1"}},
+				{Type: "open_pr", ID: "pr2", Extra: map[string]any{"head": "feat/same", "title": "Same PR 2"}},
+			},
+		}},
+	})
+	run := e.manual(a, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	got := e.run(run.ID)
+	if got.Status != RunSucceeded {
+		t.Fatalf("parallel duplicate open_pr run = %s (%s), want succeeded", got.Status, got.Error)
+	}
+	s1, s2 := stepByID(got, "pr1"), stepByID(got, "pr2")
+	if s1 == nil || s2 == nil || s1.Status != "succeeded" || s2.Status != "succeeded" {
+		t.Fatalf("expected both open_pr branches succeeded: s1=%+v s2=%+v", s1, s2)
+	}
+	if s1.Outputs["URL"] == "" || s1.Outputs["URL"] != s2.Outputs["URL"] {
+		t.Fatalf("expected both branches to reference the same PR URL: s1=%v s2=%v", s1.Outputs, s2.Outputs)
+	}
+	ex1, _ := s1.Outputs["Existing"].(bool)
+	ex2, _ := s2.Outputs["Existing"].(bool)
+	if ex1 == ex2 {
+		t.Fatalf("expected one opener (Existing=false) and one adopter (Existing=true), got ex1=%v ex2=%v", ex1, ex2)
+	}
+}
+
+// TestParallelLongStepQuotaCheckedBeforeBudget proves a long branch denied by
+// the hourly long-step quota never reserves (and transiently starves) the last
+// action-budget slot from a short sibling branch.
+func TestParallelLongStepQuotaCheckedBeforeBudget(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "QuotaOrder", "")
+	// Fill the project's hourly long-step quota (60/60).
+	now := e.s.nowMS()
+	aSeed := e.addAuto(p, "QuotaSeed", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{Type: "delay", Extra: map[string]any{"duration": "1m"}}},
+	})
+	seedRun := e.manual(aSeed, nil)
+	for i := range longStepsPerHour {
+		if _, err := e.s.db.W.ExecContext(e.ctx,
+			`INSERT INTO automation_run_steps(run_id, step_id, iteration, position, type, status, long, started_at, finished_at) VALUES (?,?,?,?,?,?,1,?,?)`,
+			seedRun.ID, fmt.Sprintf("seed_%d", i), 1, i+1, "delay", "succeeded", now-1000, now-500); err != nil {
+			t.Fatalf("seed long step %d: %v", i, err)
+		}
+	}
+	// Run parallel([delay, create_issue]) with exactly 1 action budget remaining.
+	// delay must fail the hourly long-step quota without touching the 1 budget
+	// slot so create_issue always succeeds.
+	budget := 1
+	a := e.addAuto(p, "QuotaVsShort", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan", OnError: "continue",
+			Steps: []Action{
+				{Type: "delay", ID: "long_b", Extra: map[string]any{"duration": "5m"}},
+				{Type: "create_issue", ID: "short_b", Title: "Must not starve"},
+			},
+		}},
+	})
+	x := &execution{
+		s: e.s, run: &AutomationRun{ID: seedRun.ID, ProjectID: p.ID}, a: a,
+		rule: &a.Rule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &budget,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	if err := x.walk(e.ctx); err != nil {
+		t.Fatalf("walk failed: %v", err)
+	}
+	if sb := x.rows[rowKey("short_b", 1)]; sb == nil || sb.Status != "succeeded" {
+		t.Fatalf("short sibling must succeed without budget starvation: %+v", sb)
+	}
+	if lb := x.rows[rowKey("long_b", 1)]; lb == nil || lb.Status != "failed" || !strings.Contains(lb.Error, "limit reached") {
+		t.Fatalf("long sibling must fail on hourly limit: %+v", lb)
+	}
+	if budget != 0 {
+		t.Fatalf("remaining budget = %d, want 0 (spent only by short_b)", budget)
+	}
+}
+
+// TestReconcileWaitingRunsRecoversStrandedWait proves reconcileWaitingRuns
+// requeues a waiting run whose step wait resolved without requeuing (e.g. after
+// a failed requeue write in endDurable) and does NOT spuriously requeue a
+// legitimately waiting run whose remaining waiting step still has an open wait.
+func TestReconcileWaitingRunsRecoversStrandedWait(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Reconcile", "")
+	a := e.addAuto(p, "TwoDelays", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan",
+			Steps: []Action{
+				{Type: "delay", ID: "d_short", Extra: map[string]any{"duration": "5m"}},
+				{Type: "delay", ID: "d_long", Extra: map[string]any{"duration": "1h"}},
+			},
+		}},
+	})
+	run := e.manual(a, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(run.ID); got.Status != RunWaiting {
+		t.Fatalf("initial status = %s, want waiting", got.Status)
+	}
+	// Simulate d_short's wait resolving while the run's requeue write failed:
+	// automation_waits.resolved_at is set, but automation_runs stays 'waiting'.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE automation_waits SET resolved_at = ?, outcome = 'timeout' WHERE run_id = ? AND step_id = 'd_short'`,
+		e.s.nowMS(), run.ID); err != nil {
+		t.Fatalf("resolve d_short wait directly: %v", err)
+	}
+	// Reconciler must requeue the stranded run; draining completes d_short and
+	// leaves the run parked on d_long.
+	e.s.reconcileWaitingRuns(e.ctx)
+	if got := e.run(run.ID); got.Status != RunQueued {
+		t.Fatalf("after reconcileWaitingRuns: status = %s, want queued", got.Status)
+	}
+	e.s.DrainAutomationRuns(e.ctx)
+	mid := e.run(run.ID)
+	if mid.Status != RunWaiting {
+		t.Fatalf("after draining reconciled run: status = %s, want waiting (for d_long)", mid.Status)
+	}
+	if ds := stepByID(mid, "d_short"); ds == nil || ds.Status != "succeeded" {
+		t.Fatalf("d_short = %+v, want succeeded", ds)
+	}
+	// Calling reconcileWaitingRuns again while d_short is succeeded and d_long's
+	// wait is still open must NOT spuriously requeue the run.
+	e.s.reconcileWaitingRuns(e.ctx)
+	if got := e.run(run.ID); got.Status != RunWaiting {
+		t.Fatalf("legitimately waiting run was spuriously requeued: status = %s, want waiting", got.Status)
 	}
 }

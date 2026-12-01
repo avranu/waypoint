@@ -388,10 +388,44 @@ func (s *Service) RunAutomationRuns(ctx context.Context) {
 }
 
 // resumeRuns queues the runs a restart interrupted; their finished steps are
-// read back and the one in progress runs again.
+// read back and the one in progress runs again. It also reconciles any waiting
+// runs whose waits already resolved before a requeue write succeeded.
 func (s *Service) resumeRuns(ctx context.Context) {
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued' WHERE status = 'running'`); err != nil {
 		s.log.ErrorContext(ctx, "requeue automation runs", "err", err)
+	}
+	s.reconcileWaitingRuns(ctx)
+}
+
+// reconcileWaitingRuns requeues waiting runs that have a waiting step whose
+// waits have all resolved (e.g. if a requeue write failed after a wait
+// resolved while the run was still parking).
+func (s *Service) reconcileWaitingRuns(ctx context.Context) {
+	res, err := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0
+		WHERE status = 'waiting'
+		  AND EXISTS (
+		    SELECT 1 FROM automation_run_steps st
+		    WHERE st.run_id = automation_runs.id
+		      AND st.status = 'waiting'
+		      AND EXISTS (
+		        SELECT 1 FROM automation_waits w
+		        WHERE w.run_id = st.run_id AND w.step_id = st.step_id AND w.iteration = st.iteration
+		          AND w.resolved_at IS NOT NULL AND w.outcome != 'cancelled'
+		      )
+		      AND NOT EXISTS (
+		        SELECT 1 FROM automation_waits w
+		        WHERE w.run_id = st.run_id AND w.step_id = st.step_id AND w.iteration = st.iteration
+		          AND w.resolved_at IS NULL
+		      )
+		  )`)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.ErrorContext(ctx, "reconcile waiting automation runs", "err", err)
+		}
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.kickRuns()
 	}
 }
 
@@ -530,7 +564,10 @@ func (s *Service) endDurable(ctx context.Context, x *execution, run *AutomationR
 		for _, wid := range p.allWaitIDs() {
 			var resolved sql.NullInt64
 			if s.db.R.QueryRowContext(ctx, `SELECT resolved_at FROM automation_waits WHERE id = ?`, wid).Scan(&resolved) == nil && resolved.Valid {
-				_, _ = s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID)
+				if _, rerr := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID); rerr != nil {
+					s.log.ErrorContext(ctx, "requeue automation run", "run", run.ID, "wait", wid, "err", rerr)
+					continue
+				}
 				s.kickRuns()
 				break
 			}
@@ -793,6 +830,7 @@ func (s *Service) ExpireAutomationWaits(ctx context.Context) {
 	for _, w := range due {
 		s.resolveWait(ctx, w, "timeout", nil)
 	}
+	s.reconcileWaitingRuns(ctx)
 }
 
 // startWatch begins watching for the event that should follow this one; if

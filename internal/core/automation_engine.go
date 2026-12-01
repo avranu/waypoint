@@ -480,39 +480,35 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			return nil
 		}
 	}
-	// refund gives back the budget a step took when it ends before it runs:
-	// the budget counts actions run, and parallel branches share it.
-	refund := func() {}
-	if fresh && !x.dry {
-		if x.budget != nil {
-			cost := max(1, len(st.Titles))
-			automationBudgetMu.Lock()
-			ok := *x.budget >= cost
-			if ok {
-				*x.budget -= cost
-			}
-			automationBudgetMu.Unlock()
-			if !ok {
-				now := x.s.now().UTC()
-				x.mu.Lock()
-				row.Status, row.Error, row.FinishedAt = "failed", excerpt(budgetError{}.Error(), 500), &now
-				x.mu.Unlock()
-				x.save(row)
-				return budgetError{}
-			}
-			refund = func() {
-				automationBudgetMu.Lock()
-				*x.budget += cost
-				automationBudgetMu.Unlock()
-			}
+	// reserveBudget consumes this step's action-budget slots before it runs.
+	// For long steps, the hourly long-step quota is checked first so a
+	// quota-denied long branch never transiently starves a short sibling.
+	reserveBudget := func() error {
+		if x.budget == nil {
+			return nil
 		}
+		cost := max(1, len(st.Titles))
+		automationBudgetMu.Lock()
+		ok := *x.budget >= cost
+		if ok {
+			*x.budget -= cost
+		}
+		automationBudgetMu.Unlock()
+		if !ok {
+			now := x.s.now().UTC()
+			x.mu.Lock()
+			row.Status, row.Error, row.FinishedAt = "failed", excerpt(budgetError{}.Error(), 500), &now
+			x.mu.Unlock()
+			x.save(row)
+			return budgetError{}
+		}
+		return nil
 	}
 	if fresh && !x.dry && def.Long {
 		longStepLimitMu.Lock()
 		n, lerr := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour))
 		if lerr != nil {
 			longStepLimitMu.Unlock()
-			refund()
 			if ctx.Err() != nil {
 				return x.handleStepCancel(ctx, row)
 			}
@@ -520,8 +516,11 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		}
 		if n >= longStepsPerHour {
 			longStepLimitMu.Unlock()
-			refund()
 			return fail(fmt.Errorf("limit reached: at most %d long steps an hour in a project", longStepsPerHour))
+		}
+		if berr := reserveBudget(); berr != nil {
+			longStepLimitMu.Unlock()
+			return berr
 		}
 		now := x.s.now().UTC()
 		x.mu.Lock()
@@ -534,6 +533,11 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		x.save(row)
 		longStepLimitMu.Unlock()
 	} else {
+		if fresh && !x.dry {
+			if berr := reserveBudget(); berr != nil {
+				return berr
+			}
+		}
 		switch {
 		case row.Attempts == 0:
 			row.Attempts = 1
