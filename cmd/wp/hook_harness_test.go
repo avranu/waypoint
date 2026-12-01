@@ -630,7 +630,13 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "cd .claude && env -C /tmp echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "env -C .claude echo '{}' > .claude/settings.json"}, true},
 		{"shell", map[string]any{"command": "env -C /tmp echo '{}' > out.txt"}, false},
-		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && git init -q && echo a > f && tee g < f"}, false},
+		// A cd to a command's output is lost: mktemp's TMPDIR and
+		// rev-parse's GIT_WORK_TREE can be set where the guard can't see,
+		// in this call or an earlier one (Audit 2553.1).
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && git init -q && echo a > f && tee g < f"}, true},
+		{"shell", map[string]any{"command": "export TMP\"\"DIR=.claude; cd \"$(mktemp -d)\" && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && echo '{}' > settings.json"}, true},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && echo '{}' > /tmp/out.json"}, false},
 		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && echo '{}' > ../settings.json"}, true},
 		{"shell", map[string]any{"command": "cd \"$(mktemp -d -p .)\" && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "cd \"$(mktemp -u -d)\" && echo '{}' > settings.json"}, true},
@@ -648,12 +654,14 @@ func TestCodexShellArgvAndPatchGuarded(t *testing.T) {
 		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && apply_patch <<'EOF'\n" + protected + "EOF"}, true},
 		{"shell", map[string]any{"command": "export TMPDIR=.claude; cd \"$(mktemp -d)\" && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "pushd /tmp; popd; echo '{}' > out.txt"}, true},
+		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && go test ./... > out.log"}, true},
+		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && go test ./..."}, false},
 		// Places the guard does know again (Audit 2501.8).
-		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && go test ./... > out.log"}, false},
+		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\"; cd " + repo + " && go test ./... > out.log"}, false},
 		{"shell", map[string]any{"command": "cd \"$(git rev-parse --show-toplevel)\" && cd .claude && echo '{}' > settings.json"}, true},
 		{"shell", map[string]any{"command": "cd \"$X\"; cd " + repo + " && echo ok > f"}, false},
 		{"shell", map[string]any{"command": "cd \"$X\"; cd sub && echo ok > f"}, true},
-		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && mkdir sub && cd sub && echo a > f"}, false},
+		{"shell", map[string]any{"command": "cd \"$(mktemp -d)\" && mkdir sub && cd sub && echo a > f"}, true},
 		// A quoted heredoc's patch names its files as written (Audit 2501.11).
 		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: app/routes/posts.$id.tsx\n+x\n*** End Patch\nEOF"}, false},
 		{"shell", map[string]any{"command": "cd .claude && apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: settings$x/../settings.json\n+{}\n*** End Patch\nEOF"}, true},
