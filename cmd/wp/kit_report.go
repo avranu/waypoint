@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/redact"
+	wpredact "git.jmann.me/claude/waypoint/internal/redact"
 )
 
 var kitReportCmd = &command{
@@ -309,17 +309,19 @@ func (c *cli) kitMarketplaceCheck() (machineCheck, bool) {
 
 // The client cleans settings before they leave the machine; the server
 // cleans them again using the same internal/redact rules.
+var secretKeyCLI = wpredact.SecretKeyRE
+
 func redactJSON(raw string) string {
-	out, _ := redact.JSON(raw)
+	out, _ := wpredact.JSON(raw)
 	return out
 }
 
 func redactAntigravityHooks(raw string) string {
-	out, _ := redact.AntigravityHooks(raw)
+	out, _ := wpredact.AntigravityHooks(raw)
 	return out
 }
 
-func redactCommand(s string) string { return redact.Command(s) }
+func redactCommand(s string) string { return wpredact.Command(s) }
 
 // mcpNamesOnly keeps ~/.claude.json's MCP server names: the rest is Claude
 // Code's own state, and servers carry keys.
