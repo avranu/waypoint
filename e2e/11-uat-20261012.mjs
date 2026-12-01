@@ -105,9 +105,11 @@ async function run(width, scheme) {
   await page.getByRole("button", { name: "Cancel" }).click();
   ok((await newStatus.count()) === 0, `${tag} cancel hides the form again`);
 
+  // The fastest of up to three opens: a busy CI runner can stall one past the
+  // limit (407 ms there, 82 ms alone), but a slow picker is slow every time.
+  // No open may fetch the lists the picker shows.
   const openLocally = async (what, trigger, ready) => {
     await trigger.waitFor();
-    await page.waitForTimeout(300);
     const apiCalls = [];
     const onReq = (req) => {
       const url = req.url();
@@ -115,24 +117,29 @@ async function run(width, scheme) {
         apiCalls.push(url);
       }
     };
-    page.on("request", onReq);
-    try {
-      const t0 = Date.now();
-      await trigger.click();
-      await ready.waitFor();
-      const ms = Date.now() - t0;
-      await page.evaluate(
-        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
-      );
-      timings.push(`${what} ${width}: ${ms} ms`);
-      ok(
-        apiCalls.length === 0 && ms < 2500,
-        `${tag} ${what} opened locally in ${ms} ms (calls: ${apiCalls.join(", ") || "none"})`,
-      );
+    let ms = Infinity;
+    for (let tries = 0; tries < 3 && ms >= 400; tries++) {
+      await page.waitForTimeout(300);
+      page.on("request", onReq);
+      try {
+        const t0 = Date.now();
+        await trigger.click();
+        await ready.waitFor();
+        ms = Math.min(ms, Date.now() - t0);
+        await page.evaluate(
+          () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+        );
+      } finally {
+        page.off("request", onReq);
+      }
       await page.keyboard.press("Escape");
-    } finally {
-      page.off("request", onReq);
+      await ready.waitFor({ state: "hidden" });
     }
+    timings.push(`${what} ${width}: ${ms} ms`);
+    ok(
+      apiCalls.length === 0 && ms < 400,
+      `${tag} ${what} opened locally in ${ms} ms (calls: ${apiCalls.join(", ") || "none"})`,
+    );
   };
   await openLocally(
     "status category",
