@@ -256,6 +256,20 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 		t.Fatalf("expected headerless diff hygiene warning, got %q", gatesNoHunk["diff_hygiene"].TriggeredHint)
 	}
 
+	// 1b. Diff with valid +++ / @@ header whose +count is shorter than the body must NOT claim clean (2590.2).
+	shortHunk := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,0 +1,1 @@\n+package a\n+const k = \"ghp_1234567890abcdef1234567890abcdef1234\"\n" // wp:allow-secret
+	resShort := SimulateConfig(eff, prov, SimulateOptions{Diff: shortHunk, Round: 1, HumanTask: true})
+	gatesShort := map[string]SimulatedDeterministicGate{}
+	for _, g := range resShort.Deterministic {
+		gatesShort[g.ID] = g
+	}
+	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line(s) were skipped") {
+		t.Fatalf("expected short-hunk secrets warning, got %q", gatesShort["secrets"].TriggeredHint)
+	}
+	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line(s) were skipped") {
+		t.Fatalf("expected short-hunk hygiene warning, got %q", gatesShort["diff_hygiene"].TriggeredHint)
+	}
+
 	// 2. Valid unified diff with clean code reports clean on supplied diff.
 	cleanDiff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,0 +1,2 @@\n+package a\n+func ok() int { return 1 }\n"
 	resClean := SimulateConfig(eff, prov, SimulateOptions{

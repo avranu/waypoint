@@ -415,9 +415,35 @@ func preTaskCondition(blk PreTaskBlock) string {
 	}
 }
 
+// unscannedAddedDiffLines returns how many raw '+' added lines in diff (outside
+// "+++ " headers) were not consumed by parseDiffHunks (e.g. when a pasted diff
+// has an @@ header whose +count is shorter than its body; audit 2590.2).
+func unscannedAddedDiffLines(diff string, hunks []diffHunk) int {
+	rawAdded := 0
+	for _, line := range strings.Split(diff, "\n") {
+		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ ") && line != "+++" {
+			rawAdded++
+		}
+	}
+	parsedAdded := 0
+	for _, h := range hunks {
+		parsedAdded += len(h.added)
+	}
+	if rawAdded > parsedAdded {
+		return rawAdded - parsedAdded
+	}
+	return 0
+}
+
 func deterministicHint(id string, prof DiffProfile, diff string) string {
 	hasDiff := strings.TrimSpace(diff) != ""
-	hasHunks := hasDiff && len(parseDiffHunks(diff)) > 0
+	var hunks []diffHunk
+	unscanned := 0
+	if hasDiff {
+		hunks = parseDiffHunks(diff)
+		unscanned = unscannedAddedDiffLines(diff, hunks)
+	}
+	hasHunks := len(hunks) > 0
 	switch id {
 	case "secrets":
 		if hasDiff {
@@ -426,6 +452,9 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 			}
 			if findings := ScanSecrets(diff); len(findings) > 0 {
 				return fmt.Sprintf("would flag %d potential secret(s): %s", len(findings), findings[0].Rule)
+			}
+			if unscanned > 0 {
+				return fmt.Sprintf("0 secret findings in scanned hunks, but %d added line(s) were skipped because @@ hunk line counts were short or missing", unscanned)
 			}
 			return "clean on supplied diff (0 secret findings)"
 		}
@@ -440,6 +469,9 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 			}
 			if findings := scanDiffHygiene(diff); len(findings) > 0 {
 				return fmt.Sprintf("would flag %d hygiene finding(s): %s", len(findings), findings[0].Rule)
+			}
+			if unscanned > 0 {
+				return fmt.Sprintf("0 hygiene findings in scanned hunks, but %d added line(s) were skipped because @@ hunk line counts were short or missing", unscanned)
 			}
 			return "clean on supplied diff (0 hygiene findings)"
 		}

@@ -25,6 +25,8 @@ interface TraceGroup {
   rejected: number
 }
 
+const RUNS_TRACE_LIMIT = 100
+
 export function PipelineRunsTrace({ projectKey, repo }: Props) {
   const [runsPhase, setRunsPhase] = useState<'checks' | 'pre_task'>('checks')
   const [verdictFilter, setVerdictFilter] = useState<string>('all')
@@ -41,11 +43,12 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
       phase: runsPhase,
       verdict: verdictFilter !== 'all' ? verdictFilter : undefined,
       q: trimmedQuery || undefined,
-      limit: 100,
+      limit: RUNS_TRACE_LIMIT,
     }),
   )
 
   const filtered = runsQ.data ?? []
+  const truncated = filtered.length >= RUNS_TRACE_LIMIT
 
   const traces = useMemo<TraceGroup[]>(() => {
     const byKey = new Map<string, TraceGroup>()
@@ -202,11 +205,19 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
         </Empty>
       )}
 
+      {runsQ.data && filtered.length > 0 && truncated && (
+        <p className="mb-3 rounded-lg border border-line bg-bg/50 px-3 py-2 text-xs text-muted">
+          Showing the latest {RUNS_TRACE_LIMIT} matching runs; totals on the oldest trace group may
+          be partial. Narrow the repository, search, or verdict filter to inspect older runs.
+        </p>
+      )}
+
       {runsQ.data && filtered.length > 0 && viewMode === 'trace' && (
         <div className="space-y-3">
-          {traces.map((tr) => {
+          {traces.map((tr, idx) => {
             const open = expandedKeys[tr.key] ?? true
             const maxStepMs = Math.max(1, ...tr.runs.map((r) => r.duration_ms))
+            const isBoundaryGroup = truncated && idx === traces.length - 1
             return (
               <div key={tr.key} className="rounded-lg border border-line bg-bg/40">
                 <button
@@ -224,6 +235,7 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
                     <span className="font-semibold text-fg">{tr.issueKey}</span>
                     {tr.auditId && <Badge>Audit #{tr.auditId}</Badge>}
                     <Badge>{tr.runs.length} steps</Badge>
+                    {isBoundaryGroup && <Badge>Partial</Badge>}
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
                     <span>
