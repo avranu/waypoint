@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -1037,5 +1038,83 @@ func TestEffectiveRoundAuditID(t *testing.T) {
 		if got, err := e.s.effectiveRoundAuditID(e.ctx, e.s.db.R, c.round); err != nil || got != c.want {
 			t.Errorf("effectiveRoundAuditID(%d) = %d, %v, want %d", c.round, got, err, c.want)
 		}
+	}
+}
+
+// WP-2119 (review c8059): once a round's decision scheduled the next round on
+// the session's step, what the finished round's tick ends (its stop, or its
+// unshipped stop) leaves that step to the next round.
+func TestReviewLineageFinishedRoundLeavesNextRoundsStep(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	st := e.step()
+	if r2 == 0 || st.reviewID.Int64 != r2 || st.state != StepDue {
+		t.Fatalf("step = %+v after round 2 (%d) was scheduled, want due for it", st, r2)
+	}
+	old := *st
+	old.reviewID = sql.NullInt64{Int64: r1, Valid: true}
+	if !e.s.stepMovedOn(e.ctx, &old) {
+		t.Error("stepMovedOn = false for round 1's reading, want true")
+	}
+	if e.s.stepMovedOn(e.ctx, st) {
+		t.Error("stepMovedOn = true for round 2's reading, want false")
+	}
+	if err := e.s.stepEndRound(e.ctx, st.id, r1, "reviewed", "the adversarial review finished"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.step(); got.state != StepDue || got.reviewID.Int64 != r2 {
+		t.Fatalf("step after round 1's stop = %s (%s) for round %d, want due for round %d", got.state, got.reason, got.reviewID.Int64, r2)
+	}
+	if r := roundByIDOrFail(t, e, r2); r.state != RoundPending {
+		t.Fatalf("round 2 = %s after round 1's stop, want pending", r.state)
+	}
+	if err := e.s.stepEndRound(e.ctx, st.id, r2, "reviewed", "the adversarial review finished"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.step(); got.state != StepStopped {
+		t.Fatalf("step after round 2's own stop = %s, want stopped", got.state)
+	}
+}
+
+func roundByIDOrFail(t *testing.T, e *loopEnv, id int64) *roundRow {
+	t.Helper()
+	r, err := roundByID(e.ctx, e.s.db.R, id)
+	if err != nil || r == nil {
+		t.Fatalf("round %d: %v", id, err)
+	}
+	return r
+}
+
+// WP-2119 (review c8061): a later held ship's --urgent is kept on the round
+// it ships, so Waypoint's ship after the mark check and the next round have
+// it; a ship after that which leaves it out doesn't take it back.
+func TestReviewLineageLaterUrgentIsKept(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Urgent = lineageSHA2, true })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || !bp.Urgent {
+		t.Fatalf("round 1 before_pr = %+v after an urgent ship, want urgent", bp)
+	}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || !bp.Urgent {
+		t.Fatalf("round 1 before_pr = %+v after a ship without --urgent, want still urgent", bp)
+	}
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r2); bp == nil || !bp.Urgent {
+		t.Fatalf("round 2 before_pr = %+v, want urgent", bp)
 	}
 }

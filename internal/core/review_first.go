@@ -139,8 +139,9 @@ func (f *shipFacts) noticeAsksAgent(notice string) bool {
 // (WP-1370). The title and body are replaced when the ship has them (a new
 // body takes its body inputs with it); message and summary follow the
 // ship's flags: nil is not given and keeps what the round holds, a given
-// empty one clears it. The branch, base and flags stay as the round was
-// scheduled with them. Best effort: a failure leaves the older words, which
+// empty one clears it. --draft or --ready replaces both flags, --urgent sets
+// Urgent and its absence keeps it, and the commit shipped is recorded with
+// its time. The branch and base stay as the round was scheduled with them. Best effort: a failure leaves the older words, which
 // still open a pull request.
 func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, fresh beforePR, message, summary *string) {
 	err := s.write(ctx, actor, func(t *tx) error {
@@ -167,6 +168,9 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		if fresh.Draft || fresh.Ready {
 			next.Draft, next.Ready = fresh.Draft, fresh.Ready
 		}
+		// --urgent from any ship of the round holds, as nextRoundBeforePR
+		// carries it: a later ship that leaves it out doesn't take it back.
+		next.Urgent = next.Urgent || fresh.Urgent
 		if message != nil {
 			next.Message = *message
 		}
