@@ -256,6 +256,7 @@ var (
 	adapters = []Adapter{
 		claudeAdapter{},
 		antigravityAdapter{},
+		geminiAdapter{},
 	}
 
 	envSpecs = []EnvSpec{

@@ -106,9 +106,9 @@ var claudeHooks = []claudeHook{
 const hookMarker = "hook claude-"
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity|all [--uninstall]",
+	name: "hook", group: "Hooks", args: "claude|antigravity|gemini|all [--uninstall]",
 	summary:  "install coding-agent hooks for Waypoint",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook all", "wp hook antigravity --uninstall"},
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook gemini", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -205,6 +205,12 @@ nudges/wait hints for PreInvocation, handle /wp commands, report task usage,
 and detach transcript syncing on Stop.`,
 			examples: []string{"wp hook antigravity", "wp hook antigravity --uninstall"},
 			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "antigravity", args) }},
+		{name: "gemini", aliases: []string{"gemini-cli"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install Gemini CLI hooks in ~/.gemini/settings.json",
+			about: `Adds Waypoint hooks to ~/.gemini/settings.json (preserving your other
+settings and hooks, with a backup) and upgrades an older install.`,
+			examples: []string{"wp hook gemini", "wp hook gemini --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "gemini-cli", args) }},
 		{name: "all", args: "[--uninstall] [--no-prompts]",
 			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
 			examples: []string{"wp hook all", "wp hook all --uninstall"},

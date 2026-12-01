@@ -199,6 +199,7 @@ func (c *cli) machineReport() machineReport {
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
 		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
+		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
 		add(".gemini/config/hooks.json", filepath.Join(geminiCfg, "hooks.json"))
 		add(".gemini/config/mcp_config.json", filepath.Join(geminiCfg, "mcp_config.json"))
 		for _, sub := range []string{"rules", "agents"} {

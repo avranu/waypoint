@@ -222,7 +222,9 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "")
 
 	agyHooks := filepath.Join(home, ".gemini", "config", "hooks.json")
+	geminiSettings := filepath.Join(home, ".gemini", "settings.json")
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", agyHooks)
+	t.Setenv("WP_GEMINI_SETTINGS", geminiSettings)
 	swapHookExe(t, "/usr/local/bin/wp")
 
 	oldInstalled, oldClaude, oldCLIs, oldSvc := harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn
@@ -230,7 +232,7 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	detectCLIsFn = func(context.Context) []runnerCLI { return nil }
 	runnerServiceFn = func() (bool, bool, string) { return false, false, "" }
 	harnessInstalledFn = func(a harness.Adapter) bool {
-		return a.Name() == "antigravity"
+		return a.Name() == "antigravity" || a.Name() == "gemini-cli"
 	}
 	t.Cleanup(func() {
 		harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn = oldInstalled, oldClaude, oldCLIs, oldSvc
@@ -238,13 +240,13 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 
 	// Doctor warns before install.
 	docBefore := e.wp("doctor", "setup")
-	if !strings.Contains(docBefore, "antigravity hooks") || !strings.Contains(docBefore, "not installed") {
+	if !strings.Contains(docBefore, "antigravity hooks") || !strings.Contains(docBefore, "not installed") || !strings.Contains(docBefore, "gemini-cli hooks") {
 		t.Fatalf("doctor before install:\n%s", docBefore)
 	}
 
-	// wp setup --yes --no-runner installs Antigravity hooks.
+	// wp setup --yes --no-runner installs both Antigravity and Gemini CLI hooks.
 	setupOut := e.wp("setup", "--yes", "--no-runner")
-	for _, want := range []string{"Antigravity", "Done."} {
+	for _, want := range []string{"Antigravity", "Gemini CLI", "Done."} {
 		if !strings.Contains(setupOut, want) {
 			t.Errorf("setup output lacks %q:\n%s", want, setupOut)
 		}
@@ -252,10 +254,13 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	if _, err := os.Stat(agyHooks); err != nil {
 		t.Fatalf("antigravity hooks.json not created: %v", err)
 	}
+	if _, err := os.Stat(geminiSettings); err != nil {
+		t.Fatalf("gemini settings.json not created: %v", err)
+	}
 
 	// Doctor reports OK after setup.
 	docAfter := e.wp("doctor", "setup")
-	if !strings.Contains(docAfter, "ok    antigravity hooks") {
+	if !strings.Contains(docAfter, "ok    antigravity hooks") || !strings.Contains(docAfter, "ok    gemini-cli hooks") {
 		t.Fatalf("doctor after install:\n%s", docAfter)
 	}
 
@@ -455,7 +460,7 @@ func TestForeignHarnessBurnAndGate(t *testing.T) {
 	}
 	tr := filepath.Join(t.TempDir(), "t.jsonl")
 	writeFile(t, tr, "")
-	for _, h := range []string{"antigravity"} {
+	for _, h := range []string{"antigravity", "gemini-cli"} {
 		sid := "burn-" + h
 		evalHookBurn(c, hookEventInput{Harness: h, SessionID: sid, TranscriptPath: tr, ToolName: "Bash"})
 		if _, err := os.Stat(strings.TrimSuffix(c.burnPath(sid), ".json") + ".live"); err != nil {
@@ -463,7 +468,7 @@ func TestForeignHarnessBurnAndGate(t *testing.T) {
 		}
 	}
 	call := hookEventInput{ToolName: "Agent", Cwd: t.TempDir(), Model: "Claude Opus 4.6", ToolInput: json.RawMessage(`{"prompt":"x"}`)}
-	for _, h := range []string{"antigravity"} {
+	for _, h := range []string{"antigravity", "gemini-cli"} {
 		call.Harness = h
 		if rep := evalHookGate(c, call); rep.Decision == "deny" {
 			t.Errorf("%s subagent denied: %+v", h, rep)
@@ -472,5 +477,87 @@ func TestForeignHarnessBurnAndGate(t *testing.T) {
 	call.Harness = "claude"
 	if rep := evalHookGate(c, call); rep.Decision != "deny" {
 		t.Errorf("claude opus subagent allowed: %+v", rep)
+	}
+}
+
+func TestGeminiCLIHooks(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "multi-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	gStart := runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"model":           "gemini-2.5-pro",
+		"hook_event_name": "SessionStart",
+	}, false)
+	if !strings.Contains(gStart, `"additionalContext"`) || !strings.Contains(gStart, "wp ask") {
+		t.Fatalf("gemini SessionStart = %s", gStart)
+	}
+	gNudge := runHarnessHook(t, newC(), "gemini-cli", harness.KindPreTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"hook_event_name": "BeforeTool",
+		"tool_name":       "run_shell_command",
+		"tool_input":      map[string]any{"command": "while true; do sleep 30; wp pr status 1; done"},
+	}, false)
+	if strings.Contains(gNudge, "additionalContext") {
+		t.Fatalf("gemini BeforeTool should defer context, got %s", gNudge)
+	}
+	gAfter := runHarnessHook(t, newC(), "gemini-cli", harness.KindPostTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"hook_event_name": "AfterTool",
+		"tool_name":       "run_shell_command",
+		"tool_input":      map[string]any{"command": "while true; do sleep 30; wp pr status 1; done"},
+	}, false)
+	if !strings.Contains(gAfter, `"hookEventName":"AfterTool"`) || !strings.Contains(gAfter, "wp pr wait") {
+		t.Fatalf("gemini AfterTool deferred nudge = %s", gAfter)
+	}
+	gBtw := runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"hook_event_name": "BeforeAgent",
+		"prompt":          "/wp btw check edge cases",
+	}, false)
+	if !strings.Contains(gBtw, `"continue":false`) {
+		t.Fatalf("gemini /wp btw = %s", gBtw)
+	}
+	gPrompt := runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"hook_event_name": "BeforeAgent",
+		"prompt":          "proceed with tests",
+	}, false)
+	if !strings.Contains(gPrompt, "check edge cases") {
+		t.Fatalf("gemini /wp btw note lost on next prompt: %s", gPrompt)
+	}
+	gDeny := runHarnessHook(t, newC(), "gemini-cli", harness.KindPreTool, map[string]any{
+		"session_id":      "gem-1",
+		"cwd":             cwd,
+		"hook_event_name": "BeforeTool",
+		"tool_name":       "run_shell_command",
+		"tool_input":      map[string]any{"command": "pgrep -f waypoint"},
+	}, false)
+	if !strings.Contains(gDeny, `"decision":"deny"`) {
+		t.Fatalf("gemini BeforeTool deny = %s", gDeny)
+	}
+
+	gemSess, err := e.svc.CurrentAgentSession(context.Background(), me, "gem-1", "multi-box")
+	if err != nil {
+		t.Fatalf("CurrentAgentSession(gem-1) = %v", err)
+	}
+	if gemSess.CLI != "gemini-cli" || gemSess.Agent != "google/gemini-cli" {
+		t.Fatalf("gemini session = %+v", gemSess)
 	}
 }

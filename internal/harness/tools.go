@@ -14,6 +14,8 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return rawTool, rawArgs
 	case "antigravity":
 		return normalizeAntigravityTool(rawTool, rawArgs)
+	case "gemini-cli":
+		return normalizeGeminiTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
@@ -242,5 +244,53 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 		return rawArgs
 	}
 	return b
+}
+
+func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "run_shell_command", "shell", "bash":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "CommandLine"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "dir_path", "directory", "cwd", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "is_background", "run_in_background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read_file", "read":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		if off, ok := firstInt(args, "offset"); ok {
+			out["offset"] = off
+		}
+		if lim, ok := firstInt(args, "limit"); ok {
+			out["limit"] = lim
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "grep_search", "search_file_content", "grep":
+		return ToolGrep, rawArgs
+	case "glob", "list_directory", "find_by_name":
+		return ToolGlob, rawArgs
+	case "write_file", "write":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "replace", "edit_file", "edit":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
 }
 
