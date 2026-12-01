@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -117,11 +118,11 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	pipeInstalled := false
 	for i, c := range cmds {
 		first := i == 0
-		if !c.pipeIn {
+		if !c.PipeIn {
 			fetch = false
-			if c.andIn && pipeInstalled {
+			if c.AndIn && pipeInstalled {
 				g.installs = true
-			} else if !c.andIn && (!g.inherit || !first) {
+			} else if !c.AndIn && (!g.inherit || !first) {
 				g.installs = false
 			}
 			pipeInstalled = false
@@ -131,12 +132,12 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 			g.installs = false
 		}
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if h := g.child(sub, depth+1); h != nil {
 				return h
 			}
 		}
-		rest, h := g.unwrap(c.words)
+		rest, h := g.unwrap(c.Words)
 		if h != nil {
 			return h
 		}
@@ -146,15 +147,15 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			name, args = path.Base(rest[0]), rest[1:]
 		}
 		if isFetcher(name) {
-			for _, w := range c.words[:len(c.words)-len(rest)] {
+			for _, w := range c.Words[:len(c.Words)-len(rest)] {
 				if h := fetchHomeHit(w); h != nil {
 					return h
 				}
 			}
 		}
 		prev := g.open
-		if n := len(c.words) - len(args); len(args) > 0 && len(c.open) == len(c.words) {
-			g.open = c.open[n:]
+		if n := len(c.Words) - len(args); len(args) > 0 && len(c.Open) == len(c.Words) {
+			g.open = c.Open[n:]
 		} else {
 			g.open = nil
 		}
@@ -166,7 +167,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		switch {
 		case isFetcher(name):
 			fetch = true
-		case fetch && c.pipeIn && readsStdinAsCode(name, args):
+		case fetch && c.PipeIn && readsStdinAsCode(name, args):
 			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", name)); h != nil {
 				return h
 			}
@@ -202,11 +203,11 @@ func isFetcher(name string) bool { return fetchers[name] }
 // hasFetcher: a command of cmds, or of the substitutions in them, downloads.
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
-		rest, _ := g.unwrap(c.words)
+		rest, _ := g.unwrap(c.Words)
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if g.hasFetcher(sub) {
 				return true
 			}
@@ -503,13 +504,13 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	if name == "" {
 		return nil
 	}
-	if shellNames[name] && c.heredoc != "" {
-		if h := g.child(parseShell(c.heredoc), depth+1); h != nil {
+	if shellNames[name] && c.Heredoc != "" {
+		if h := g.child(parseShell(c.Heredoc), depth+1); h != nil {
 			return h
 		}
 	}
 	if (codeRunners[name] || rePython.MatchString(name)) && runsSub(name, args) {
-		for _, sub := range c.subs {
+		for _, sub := range c.Subs {
 			if g.hasFetcher(sub) {
 				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", name, "$(curl …)")); h != nil {
 					return h
@@ -559,9 +560,9 @@ func (g *guard) findExec(args []string, depth int) *guardHit {
 			for j < len(args) && args[j] != ";" && args[j] != "+" {
 				j++
 			}
-			c := &guardCmd{words: args[i+1 : j]}
+			c := &guardCmd{Words: args[i+1 : j]}
 			if len(g.open) == len(args) {
-				c.open = g.open[i+1 : j]
+				c.Open = g.open[i+1 : j]
 			}
 			if h := g.child([]*guardCmd{c}, depth+1); h != nil {
 				return h
@@ -595,19 +596,46 @@ func (g *guard) chdir(args []string) {
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run the session hook by hand, which could clear autopilot's mark.
+// run any hidden hook handler by hand (which could clear autopilot's mark,
+// reset burn/quota state, or execute /wp exe commands).
 func wpHit(args []string) *guardHit {
-	if len(args) > 0 && args[0] == "hook" {
-		for _, a := range args[1:] {
-			if a == "--uninstall" || a == "-uninstall" {
-				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
+	if len(args) == 0 {
+		return nil
+	}
+	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
+	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
+		if len(words) > 1 {
+			if s := hookCmd.sub(words[1]); s != nil && s.hidden {
+				return hit(ruleGuard, stateWhy, "wp hook", words[1])
 			}
-			if a == strings.TrimPrefix(hookEvent, "hook ") {
-				return hit(ruleGuard, stateWhy, "wp hook", a)
+		}
+		for _, a := range words[1:] {
+			if setsBoolFlag(a, "uninstall") {
+				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
 		}
 	}
 	return nil
+}
+
+// setsBoolFlag: a is Go's boolean flag name, set (-name, --name) or given a
+// value other than false (-name=true, --name=1).
+func setsBoolFlag(a, name string) bool {
+	f, ok := strings.CutPrefix(a, "--")
+	if !ok {
+		if f, ok = strings.CutPrefix(a, "-"); !ok {
+			return false
+		}
+	}
+	k, v, hasValue := strings.Cut(f, "=")
+	if k != name {
+		return false
+	}
+	if !hasValue {
+		return true
+	}
+	b, err := strconv.ParseBool(v)
+	return err != nil || b
 }
 
 // wpWriteTargets are the files a wp command writes where it's told to:
@@ -1531,7 +1559,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 // writes checks where a command writes: redirects and the files the usual
 // writers name.
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
-	targets := append([]string(nil), c.redirs...)
+	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
 	for _, t := range targets {
 		p := g.site.resolve(g.dir, t)

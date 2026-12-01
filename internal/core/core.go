@@ -34,6 +34,9 @@ type Config struct {
 	// BackupKeep copies are kept.
 	BackupDir  string
 	BackupKeep int
+	// PreDeployBackupKeep is how many pre-deploy copies in BackupDir are kept
+	// (WAYPOINT_DEPLOY_BACKUP_KEEP); 0 means db.DefaultPreDeployBackupKeep.
+	PreDeployBackupKeep int
 	// TranscriptDir holds the transcript archive's compressed pieces
 	// (WAYPOINT_TRANSCRIPT_DIR, WP-1466); empty keeps no archive.
 	TranscriptDir string

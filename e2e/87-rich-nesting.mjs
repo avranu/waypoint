@@ -55,16 +55,11 @@ const nestedMd = {
   ],
 };
 
-for (const [width, scheme] of looks(
-  [
-    [1280, "light"],
-    [390, "dark"],
-  ],
-  [0, 1],
-)) {
+async function runLook([width, scheme]) {
   const tag = `w${width}`;
   const height = width < 500 ? 844 : 800;
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
+  try {
   const page = await login(ctx);
   page.on("pageerror", (e) => navigationAbort(e.message) || fail(`${tag} pageerror: ${e.message}`));
   const make = async (title, description) =>
@@ -77,8 +72,9 @@ for (const [width, scheme] of looks(
   const desc = async (key) =>
     (await (await page.request.get(base + `/api/v1/issues/${key}`, { headers: H })).json())
       .description;
+  const slow = Number(process.env.E2E_SLOW ?? (process.env.CI ? 3 : 1)) || 1;
   const waitDesc = async (key, want, ms = 10000) => {
-    const end = Date.now() + ms;
+    const end = Date.now() + ms * slow;
     let d = await desc(key);
     while (d !== want && Date.now() < end) {
       // wplint:ignore e2e-wait polling a value or proving a negative: there is nothing to wait on
@@ -535,10 +531,28 @@ for (const [width, scheme] of looks(
     );
     await press("Escape");
   }
-  await ctx.close();
+  } finally {
+    await ctx.close();
+  }
 }
 
-await browser.close();
+const selectedLooks = looks(
+  [
+    [1280, "light"],
+    [390, "dark"],
+  ],
+  [0, 1],
+);
+try {
+  if (process.env.RICH_TYPING_BROWSER && process.env.RICH_TYPING_BROWSER !== "chromium") {
+    for (const look of selectedLooks) await runLook(look);
+  } else {
+    const results = await Promise.allSettled(selectedLooks.map(runLook));
+    for (const r of results) if (r.status === "rejected") fail(String(r.reason?.stack || r.reason));
+  }
+} finally {
+  await browser.close();
+}
 if (errors.length) {
   console.log(`\n${errors.length} failure(s)`);
   process.exit(1);

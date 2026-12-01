@@ -82,6 +82,10 @@ type agentJob struct {
 	// server didn't say (gatewayArchiveFallback, gatewayFileFallback).
 	GatewayArchiveMax int64 `json:"gateway_archive_max,omitempty"`
 	GatewayFileMax    int64 `json:"gateway_file_max,omitempty"`
+	// GatewayQueueMax (seconds), for such an audit: how long its task may
+	// wait queued at the gateway before the runner stops it, so Waypoint
+	// can go on to a local model (WP-2101); 0: as long as the job has.
+	GatewayQueueMax int64 `json:"gateway_queue_max,omitempty"`
 	// Helpers, for an audit: the Haiku checks run around its model in the
 	// same checkout (runner_helpers.go, WP-1320).
 	Helpers *auditHelpers `json:"helpers,omitempty"`
