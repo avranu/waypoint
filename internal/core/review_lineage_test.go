@@ -714,6 +714,86 @@ func TestReviewLineageNewerCommitWithoutSHADropsOldSHA(t *testing.T) {
 	}
 }
 
+// WP-2119: a ship that names a new commit without its time doesn't keep the
+// time an earlier ship recorded for another commit.
+func TestReviewLineageNewSHAWithoutTimeDropsOldTime(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	at := e.clockNow().Unix()
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA2, at+10 })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA3, 0 })
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !sameSHA(bp.ShippedHeadSHA, lineageSHA3) || bp.ShippedHeadTime != 0 {
+		t.Fatalf("round 1 before_pr = %+v, want shipped %s with no time", bp, lineageSHA3)
+	}
+}
+
+// WP-2119 (audits 2554.17, 2554.32): every place the next round's head and
+// its time are taken from different records pairs a time only with the
+// commit it was sent with. Each case below fails if its guard is removed.
+func TestNextRoundBeforePRPairsHeadAndTime(t *testing.T) {
+	prev := beforePR{HeadSHA: lineageSHA1, HeadTime: 10, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20}
+	noShipped := beforePR{HeadSHA: lineageSHA1, HeadTime: 10}
+	for _, c := range []struct {
+		name      string
+		bp, prev  beforePR
+		checkHead string
+		head      string
+		time      int64
+	}{
+		{"older wp, no time: the shipped commit and its time", beforePR{}, prev, "", lineageSHA2, 20},
+		{"older wp, the shipped commit's time", beforePR{HeadTime: 20}, prev, "", lineageSHA2, 20},
+		{"older wp, a newer commit's time: no SHA", beforePR{HeadTime: 30}, prev, "", "", 30},
+		{"older wp, the scheduled commit's time: that commit", beforePR{HeadTime: 10}, prev, "", lineageSHA1, 10},
+		{"older wp, nothing shipped, a newer time: no SHA", beforePR{HeadTime: 30}, noShipped, "", "", 30},
+		{"older wp, nothing shipped, no time: the scheduled commit", beforePR{}, noShipped, "", lineageSHA1, 10},
+		{"check read the shipped commit: its time", beforePR{}, prev, lineageSHA2, lineageSHA2, 20},
+		{"check read another commit: no time", beforePR{}, prev, lineageSHA3, lineageSHA3, 0},
+		{"check read the scheduled commit: its time", beforePR{}, noShipped, lineageSHA1, lineageSHA1, 10},
+		{"ship names a new commit without time: no time", beforePR{HeadSHA: lineageSHA3}, prev, "", lineageSHA3, 0},
+		{"ship names its commit and time", beforePR{HeadSHA: lineageSHA3, HeadTime: 40}, prev, "", lineageSHA3, 40},
+	} {
+		p := c.prev
+		got := nextRoundBeforePR(c.bp, &p, false, "", c.checkHead)
+		if got.HeadSHA != c.head || got.HeadTime != c.time {
+			t.Errorf("%s: head %q at %d, want %q at %d", c.name, got.HeadSHA, got.HeadTime, c.head, c.time)
+		}
+	}
+}
+
+// WP-2119 with WP-2064: the next round keeps the diff's paths and domains a
+// ship without its diff (Waypoint's own) didn't send, and takes a session
+// ship's newer ones.
+func TestNextRoundBeforePRCarriesPaths(t *testing.T) {
+	prev := &beforePR{Paths: []string{"a.go"}, Domains: []string{"backend"}}
+	if got := nextRoundBeforePR(beforePR{}, prev, false, "", ""); !reflect.DeepEqual(got.Paths, prev.Paths) || !reflect.DeepEqual(got.Domains, prev.Domains) {
+		t.Errorf("session ship with no diff: paths %v domains %v, want the round's", got.Paths, got.Domains)
+	}
+	own := beforePR{Paths: []string{"b.ts"}, Domains: []string{"frontend"}}
+	if got := nextRoundBeforePR(own, prev, false, "", ""); !reflect.DeepEqual(got.Paths, own.Paths) || !reflect.DeepEqual(got.Domains, own.Domains) {
+		t.Errorf("session ship with its diff: paths %v domains %v, want its own", got.Paths, got.Domains)
+	}
+	if got := nextRoundBeforePR(own, prev, true, "", ""); !reflect.DeepEqual(got.Paths, prev.Paths) {
+		t.Errorf("Waypoint's ship: paths %v, want the round's", got.Paths)
+	}
+}
+
+// WP-2119: shipOpen sends the time a later ship recorded only with that
+// ship's commit; any other pinned commit goes with the round's own time.
+func TestOpenHeadTimePairsShippedTimeWithItsCommit(t *testing.T) {
+	bp := &beforePR{HeadSHA: lineageSHA1, HeadTime: 10, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20}
+	for _, c := range []struct {
+		head string
+		want int64
+	}{{lineageSHA2, 20}, {lineageSHA1, 10}, {lineageSHA3, 10}, {"", 10}} {
+		if got := openHeadTime(bp, c.head); got != c.want {
+			t.Errorf("openHeadTime(%q) = %d, want %d", c.head, got, c.want)
+		}
+	}
+	if got := openHeadTime(&beforePR{HeadTime: 10, ShippedHeadSHA: lineageSHA2}, lineageSHA2); got != 10 {
+		t.Errorf("openHeadTime with no shipped time = %d, want the round's 10", got)
+	}
+}
+
 // WP-2119: reviewedHead takes the mark check's commit only from a check that
 // finished, agreed on every mark, marked none of its own findings fixed, and
 // read the commit the session shipped; else the round's review's commit; and
