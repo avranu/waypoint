@@ -72,6 +72,14 @@ func (geminiAdapter) Installed(home string, getenv func(string) string, lookPath
 	return dir != "" && fileExists(filepath.Join(dir, "settings.json"))
 }
 
+func fileExists(p string) bool {
+	if p == "" {
+		return false
+	}
+	fi, err := os.Stat(p)
+	return err == nil && !fi.IsDir()
+}
+
 // geminiWire matches Gemini CLI's stdin hook JSON contract.
 type geminiWire struct {
 	SessionID      string          `json:"session_id"`
