@@ -616,8 +616,11 @@ const (
 // prompt), never to continue a stop by themselves, but along with what does
 // continue it (WP-209): that turn is paid for anyway. Work for the agent
 // ("tell it what's next") waits for its start or its stop, not a prompt it
-// is already answering. Batched news goes with any of them, but news held
-// because the agent needn't see it quickly doesn't continue a stop alone.
+// is already answering — except unheld review/audit/check findings for
+// CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI), which have
+// no tmux prompt-typing and otherwise stay stranded if wp ship's wait drops
+// (WP-2139). Batched news goes with any of them, but news held because the
+// agent needn't see it quickly doesn't continue a stop alone.
 func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string) ([]*SessionMessage, error) {
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
@@ -625,6 +628,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 		}
 	}
 	passiveOK, activeOK := true, via != "prompt"
+	cliPromptReview := via == "prompt" && cliPolledSession(x)
 	// The round's news a wp ship waits for is that wait's (WP-1669), and is
 	// left out before the count, so what a wait holds doesn't keep the
 	// messages behind it back: the queue is read on until hookTakeMax others
@@ -633,7 +637,9 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	var out []*SessionMessage
 	for after, more := int64(0), true; more && len(out) < hookTakeMax; {
 		rows, err := t.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-			WHERE m.session_id = ? AND m.state = 'queued' AND ((m.passive = 0 AND ?) OR (m.passive = 1 AND ?)) AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, passiveOK, after, hookTakePage)
+			WHERE m.session_id = ? AND m.state = 'queued'
+			AND ((m.passive = 0 AND (? OR (? AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')))) OR (m.passive = 1 AND ?))
+			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, cliPromptReview, passiveOK, after, hookTakePage)
 		if err != nil {
 			return nil, err
 		}

@@ -573,3 +573,100 @@ func TestHookTakesMessagesAcrossReadsOfTheQueue(t *testing.T) {
 		t.Errorf("took %d more", len(rest))
 	}
 }
+
+// Non-Claude CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI)
+// don't receive tmux prompt-typing, so if wp ship's AwaitShipNews wait drops
+// (e.g. --no-wait or a server restart), queued review/audit/check findings
+// must be delivered when the user resumes the thread via UserPromptSubmit —
+// without stealing from an active AwaitShipNews wait, delivering unrelated
+// active work messages, or changing Claude Code's prompt behavior (WP-2139).
+func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
+	a, held, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "review findings for round", reviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	auditKey := a.queueNews(t, "audit:", round, "audit findings for round")
+	checkKey := a.queueNews(t, "check:", round, "mark check disagreed")
+	otherKey := "work:next-task"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "unrelated active work", otherKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	promptHook := func(cliID, cliName, prompt string) *HookResult {
+		t.Helper()
+		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+			Event:     "UserPromptSubmit",
+			SessionID: cliID,
+			Machine:   "box",
+			CLI:       cliName,
+			Prompt:    prompt,
+			At:        a.clockNow().UnixMilli(),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// 1. While an AwaitShipNews wait holds this task's round news, UserPromptSubmit
+	// must NOT steal it.
+	endWait := a.s.openShipWait(a.session, held.ID)
+	resHeld := promptHook(a.cli, "antigravity", "status?")
+	for _, k := range []string{reviewKey, auditKey, checkKey, otherKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("while ship wait is open, %s became %s (text=%q)", k, st, resHeld.Text)
+		}
+	}
+	if resHeld.Text != "" {
+		t.Fatalf("expected empty prompt text while ship wait is open, got %q", resHeld.Text)
+	}
+
+	// 2. Once the wait ends and its linger elapses (as after --no-wait or a server
+	// restart), UserPromptSubmit delivers review/audit/check findings for the
+	// CLI-polled session while leaving unrelated active work queued.
+	endWait()
+	a.setClock(a.clockNow().Add(shipWaitLinger + time.Second))
+	res := promptHook(a.cli, "antigravity", "continue")
+	for _, want := range []string{"review findings for round", "audit findings for round", "mark check disagreed"} {
+		if !strings.Contains(res.Text, want) {
+			t.Fatalf("expected prompt text to include %q, got %q", want, res.Text)
+		}
+	}
+	if strings.Contains(res.Text, "unrelated active work") {
+		t.Fatalf("unrelated active work should stay queued on prompt, got %q", res.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, via := a.messageState(k); st != MessageDelivered || via != "prompt" {
+			t.Errorf("%s: got state=%s via=%q, want delivered via prompt", k, st, via)
+		}
+	}
+	if st, _ := a.messageState(otherKey); st != MessageQueued {
+		t.Errorf("unrelated active work %s became %s, want queued", otherKey, st)
+	}
+
+	// 3. Claude Code sessions keep existing behavior: active review/audit messages
+	// wait for start/stop/tmux, not UserPromptSubmit.
+	a2, _, round2 := shipNewsEnv(t)
+	claudeAudit := a2.queueNews(t, "audit:", round2, "claude audit findings")
+	resClaude, err := a2.s.SessionHook(a2.ctx, a2.ag, []HookEvent{{
+		Event:     "UserPromptSubmit",
+		SessionID: a2.cli,
+		Machine:   "box",
+		CLI:       "claude",
+		Prompt:    "continue",
+		At:        a2.clockNow().UnixMilli(),
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(resClaude.Text, "claude audit findings") {
+		t.Fatalf("claude session should not take active audit news on prompt, got %q", resClaude.Text)
+	}
+	if st, _ := a2.messageState(claudeAudit); st != MessageQueued {
+		t.Errorf("claude audit news became %s, want queued", st)
+	}
+}
