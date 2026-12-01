@@ -182,6 +182,7 @@ export function PipelineFlowCanvas({
   const [paletteQuery, setPaletteQuery] = useState('')
   const [dragFamilyIdx, setDragFamilyIdx] = useState<number | null>(null)
   const [dragCustomIdx, setDragCustomIdx] = useState<number | null>(null)
+  const [lastDetModes, setLastDetModes] = useState<Record<string, DeterministicGateMode>>({})
 
   const eff = useMemo(
     () => previewEffectiveConfig(data, overrides, repo, isDirty),
@@ -510,15 +511,24 @@ export function PipelineFlowCanvas({
                         aria-label={`Toggle ${dm.label}`}
                         disabled={!owner}
                         onClick={() => {
-                          const targetMode: DeterministicGateMode = enabled
-                            ? 'off'
-                            : sharedInhMode !== 'off'
-                              ? sharedInhMode
-                              : inhMode !== 'off'
-                                ? inhMode
-                                : dm.default_mode !== 'off'
-                                  ? dm.default_mode
-                                  : 'warn'
+                          if (enabled) {
+                            setLastDetModes((prev) => ({ ...prev, [dm.id]: mode }))
+                            onDeterministicChange(dm.id, {
+                              mode: collapseIfShared('off', inhMode, sharedInhMode),
+                            })
+                            return
+                          }
+                          const remembered = lastDetModes[dm.id]
+                          const targetMode: DeterministicGateMode =
+                            remembered && remembered !== 'off'
+                              ? remembered
+                              : sharedInhMode !== 'off'
+                                ? sharedInhMode
+                                : inhMode !== 'off'
+                                  ? inhMode
+                                  : dm.default_mode !== 'off'
+                                    ? dm.default_mode
+                                    : 'warn'
                           onDeterministicChange(dm.id, {
                             mode: collapseIfShared(targetMode, inhMode, sharedInhMode),
                           })
