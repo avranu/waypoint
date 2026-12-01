@@ -110,9 +110,13 @@ func transientMergeRefusal(err error) bool {
 }
 
 // wantsMergeable: someone depends on the forge's answer about this pull
-// request: it is armed, babysat, or a wait is held on it.
+// request: it is armed, babysat, a wait is held on it, or an opened/ready PR
+// audit was deferred while waiting for mergeability to clear.
 func (s *Service) wantsMergeable(ctx context.Context, pr *PullRequest) bool {
 	if pr.ArmedAt != nil || s.prWait.waiting(pr.ID) {
+		return true
+	}
+	if deferred, err := s.prAuditDeferred(ctx, pr.ID); err == nil && deferred {
 		return true
 	}
 	var n int

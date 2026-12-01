@@ -9,7 +9,8 @@ useDefault = true
 # with no key body, "hunter2", "abcd1234wxyz", "Authorization: Bearer abc123def456",
 # "xapp-1-A0123-4567-abcdef", "wpt_0123456789abcdefSECRET". These are the transcript
 # archive's tests (usage_archive*), the session heads and OTel export tests, and wp
-# testsum's output redaction tests (testsum*). Only these rules, only these files.
+# testsum's output redaction tests (testsum*, and audit_fixes, whose PEM header with a
+# stub body halted main's mirror from 2026-11-29). Only these rules, only these files.
 # Agents keep adding test files and moving lines (a comment cleanup in #581 halted
 # main's mirror from 2026-11-25, WP-2009), so the files are matched by pattern instead
 # of listing line numbers in .gitleaksignore, which shift with every edit. Any other
@@ -17,4 +18,4 @@ useDefault = true
 [[allowlists]]
 description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
-paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*)_test\.go$''']
+paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
