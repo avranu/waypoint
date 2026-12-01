@@ -21,8 +21,10 @@ import (
 )
 
 const (
-	// maxPreTaskPhaseBudget gives pre-task steps enough room to honor configured
-	// block timeouts up to 600s without clipping (audit 2516.3), while staying
+	// maxPreTaskPhaseBudget gives one block its full configured timeout, up to
+	// 600s, without clipping (audit 2516.3). All blocks, pre_launch and
+	// post_worktree together, share it, so blocks whose timeouts add up to more
+	// are cut at it (audit 2540.15, .22). It stays
 	// well under the server's 30m autopilotRunningJobMax ceiling alongside
 	// worktree-setup (10m) and worst-case restart post-/exit waits (~8m05s:
 	// gone 30s + dead/shell 20s + sweep 2m + findPaneSession 60s + worktree 10s
