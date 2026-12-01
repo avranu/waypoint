@@ -31,6 +31,12 @@ const (
 	// maxGatewayWait is the longest Retry-After believed: a key's day ends
 	// within a day, so a longer one is a fault and counts as no wait.
 	maxGatewayWait = 24 * time.Hour
+	// maxBusyWait caps how long a non-quota Retry-After ("busy": 503 cooling
+	// down, no_model_at_bar, rate limits) parks asks before Waypoint probes
+	// the gateway again. Multi-hour breaker/upstream rests can end early on a
+	// gateway deploy, breaker reset, new free model, or pacing upgrade, and an
+	// hourly probe is negligible against the gateway's daily limit (WP-2159).
+	maxBusyWait = time.Hour
 )
 
 // keyUsageLLM is an LLM client that can read a gateway key's limits.
@@ -202,6 +208,9 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 	if wait <= 0 || (le.status != 429 && le.status < 500) {
 		return nil
 	}
+	if wait > maxBusyWait {
+		wait = maxBusyWait
+	}
 	until := now.Add(wait)
 	s.parkAsk(pid, names, priorityOf(ctx), aiTaskOf(ctx), until)
 	return &aiWaitError{until: until, why: "busy"}
@@ -268,9 +277,11 @@ func (s *Service) askParked(pid int64, names, priority string) *aiWaitError {
 	return w
 }
 
-// normalWaits says whether the gateway has asked any normal request to
+// normalWaits says whether the gateway has asked any normal chat request to
 // provider pid to wait, or the key's day is spent: free capacity is short
 // now, so surplus work isn't sent (WP-906), whatever the gateway would say.
+// The decision model's own wait (jev-latest) is separate from chat capacity
+// and does not hold surplus chat work (WP-2159).
 func (s *Service) normalWaits(pid int64) bool {
 	now := s.now()
 	b := &s.aib
@@ -280,7 +291,7 @@ func (s *Service) normalWaits(pid int64) bool {
 		return true
 	}
 	for k, bp := range b.busy {
-		if k.pid == pid && k.priority == "" && now.Before(bp.until) {
+		if k.pid == pid && k.priority == "" && k.names != jevModel && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
 			return true
 		}
 	}

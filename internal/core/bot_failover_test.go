@@ -565,3 +565,328 @@ func TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails(t *testing.T) {
 		t.Fatalf("admin's runner must never take a fallback job for bob's rule, got %+v", w.Job)
 	}
 }
+
+// TestLongGatewayBusyWaitIsCappedAtMaxBusyWait proves WP-2159:
+// (1) a 503 no_model_at_bar with a 5h+ Retry-After (as OpenLLMs sends when
+// persisted escalated cooldowns cover every review candidate) is capped at 1h
+// rather than parking asks and bot_runs blindly for 5+ hours, so recovery
+// succeeds on the next hourly probe, and (2) surplus refusals with multi-hour
+// Retry-After are bounded the same way.
+func TestLongGatewayBusyWaitIsCappedAtMaxBusyWait(t *testing.T) {
+	clearModelLists(t)
+	pe := newShipEnv(t, "forgejo")
+	pe.gate("P2")
+	pe.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(30), QuietMinutes: ptr(0)})
+
+	var mu sync.Mutex
+	busy := true
+	reqs := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}, {"id": "free", "free": true}, {"id": "prep", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		case "/v1/chat/completions":
+			mu.Lock()
+			reqs++
+			isBusy := busy
+			mu.Unlock()
+			if isBusy {
+				w.Header().Set("Retry-After", "19015") // 5h16m55s (18:32Z -> 23:49Z)
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar (weakest=deepseek-v4.1-flash) could answer; all 12 candidate models failed (0 tried, 12 skipped while cooling down or at a limit)","type":"api_error","code":"no_model_at_bar"}}`))
+				return
+			}
+			w.Header().Set("Content-Type", "text/event-stream")
+			_, _ = w.Write([]byte("data: {\"model\":\"gw-review\",\"choices\":[{\"delta\":{\"content\":\"{\\\"findings\\\":[]}\"}}]}\n\ndata: [DONE]\n\n"))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "free"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "verify_review", 0, "", nil); err != nil {
+		t.Fatal(err)
+	}
+
+	start := pe.clockNow()
+	pe.pullHook("opened", ForgePR{Number: 71, Title: "Long 503 cap", Author: "sam", HeadRef: "cap", HeadSHA: "aaaaaaa1111", State: "open"})
+	done := pe.drain()
+	if len(done) != 1 || done[0].Status != "queued" || done[0].Attempts != 0 {
+		t.Fatalf("after 5h+ 503: %+v", done)
+	}
+	maxExpected := start.Add(time.Hour + 10*time.Minute) // 1h busy cap + <=9.5m jitter
+	if gotAt := time.UnixMilli(done[0].notBefore); gotAt.After(maxExpected) {
+		t.Fatalf("not_before = %v (wait %v), want capped near 1h (<= %v), not 5h+", gotAt, gotAt.Sub(start), maxExpected)
+	}
+
+	// Gateway recovers well before 5h17m (after 1h15m); the review must wake and succeed.
+	mu.Lock()
+	busy = false
+	mu.Unlock()
+	pe.setClock(start.Add(75 * time.Minute))
+	done = pe.drain()
+	if len(done) != 1 || done[0].Status != "done" {
+		t.Fatalf("after 1h busy-wait cap elapsed and gateway recovered: %+v", done)
+	}
+
+	// Surplus refusal with a 5h+ Retry-After is also capped at 1h.
+	mu.Lock()
+	busy = true
+	mu.Unlock()
+	var prepOut map[string]any
+	chain := []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "prep"}}
+	_, _, err := pe.s.runChain(withGatewayRouting(aiContext(pe.ctx, "prep"), surplusRouting("prep-")), chain, "s", "p", map[string]any{"type": "object"}, &prepOut, time.Minute)
+	var wait *aiWaitError
+	if !errors.As(err, &wait) || wait.why != "surplus" {
+		t.Fatalf("surplus refusal = %v, want surplus aiWaitError", err)
+	}
+	if got := wait.until.Sub(pe.clockNow()); got > time.Hour {
+		t.Fatalf("surplus refusal wait = %v, want <= 1h", got)
+	}
+}
+
+// TestDecisionModelBusyWaitDoesNotBlockSurplusChatWork proves WP-2159:
+// when jev-latest (/v1/systemone) returns a long Retry-After (e.g. 15.5h),
+// its wait is capped at 1h and never blocks surplus chat work (surplusAllowed)
+// while chat models are healthy.
+func TestDecisionModelBusyWaitDoesNotBlockSurplusChatWork(t *testing.T) {
+	clearModelLists(t)
+	e, g := newBudgetEnv(t)
+	g.set(func(g *budgetGateway) {
+		g.busy = "55800" // 15h30m
+		g.jevBusy = true
+	})
+
+	start := e.clockNow()
+	_, _, err := e.s.decide(e.ctx, "task_safety", "{}", map[string]jevQuestion{"q": {Type: "noul"}})
+	var wait *aiWaitError
+	if !errors.As(err, &wait) || wait.why != "busy" {
+		t.Fatalf("decide with 15.5h Retry-After = %v, want busy wait", err)
+	}
+	if got := wait.until.Sub(start); got > time.Hour {
+		t.Fatalf("jev-latest busy wait = %v, want capped at <= 1h", got)
+	}
+	if !e.s.surplusAllowed(e.ctx) {
+		t.Fatal("surplusAllowed = false when only decision model (jev-latest) is waiting; chat capacity is healthy")
+	}
+}
+
+// TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain proves WP-2159:
+// (1) when all eligible local confined runners are draining (taking no new
+// jobs), review failover does not enqueue doomed runner jobs that block workers
+// for 15-30m; instead it defers the bot run for ~botRetryAfter (10m) even when
+// the gateway returned a multi-hour 503, (2) once the runner finishes draining,
+// the deferred run immediately fails over without re-hitting the parked gateway
+// and delivers the inline PR review, and (3) if one runner is draining while
+// another matching runner is ready, failover immediately uses the ready runner.
+func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
+	clearModelLists(t)
+	oldPoll := runnerPollEvery
+	runnerPollEvery = 5 * time.Millisecond
+	t.Cleanup(func() { runnerPollEvery = oldPoll })
+
+	pe := newPREnv(t, "forgejo")
+	var mu sync.Mutex
+	gwReqs := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}, {"id": "free", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			mu.Lock()
+			gwReqs++
+			mu.Unlock()
+			w.Header().Set("Retry-After", "19015")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	pe.s.LLM = gatewayClient()
+	if err := pe.s.EnsureLLMGateway(pe.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	if err := pe.s.SetAITask(pe.ctx, pe.admin, "review", pe.s.gatewayID(pe.ctx), "review", []ChainModel{{ProviderID: pe.s.gatewayID(pe.ctx), Model: "free"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	box1, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "draining-box",
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
+		Features: []string{FeatureConfine},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Mark box1 draining via real RunnerPoll heartbeat.
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner:   box1.ID,
+		Free:     ptr(0),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm", DrainingFor: "v0.166.2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	start := pe.clockNow()
+	pe.pullHook("opened", ForgePR{
+		Number:   81,
+		Title:    "Drain deferral",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "drain",
+		HeadRepo: "me/app",
+		HeadSHA:  "aaaaaaa1111",
+		State:    "open",
+	})
+	done := pe.drain()
+	if len(done) != 1 || done[0].Status != "queued" || done[0].Attempts != 0 {
+		t.Fatalf("while runner is draining: %+v, want queued with attempts=0", done)
+	}
+	var jobCount int
+	if err := pe.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = 'bot_run' AND source_id = ?`, done[0].ID).Scan(&jobCount); err != nil {
+		t.Fatal(err)
+	}
+	if jobCount != 0 {
+		t.Fatalf("enqueued %d runner_jobs on a draining runner, want 0", jobCount)
+	}
+	if gotAt := time.UnixMilli(done[0].notBefore); gotAt.After(start.Add(botRetryAfter + 10*time.Minute)) {
+		t.Fatalf("draining runner deferral not_before = %v (+%v), want ~botRetryAfter (10m + jitter)", gotAt, gotAt.Sub(start))
+	}
+	mu.Lock()
+	reqsBeforeWake := gwReqs
+	mu.Unlock()
+
+	// box1 finishes draining and comes back online; advance past botRetryAfter + jitter
+	// (still inside the gateway's 1h busy park) and let box1 take the review job.
+	pe.setClock(start.Add(botRetryAfter + 10*time.Minute))
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner:   box1.ID,
+		Free:     ptr(1),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resJSON, _ := json.Marshal(map[string]any{
+		"structured": map[string]any{
+			"findings": []any{
+				map[string]any{
+					"file":       "app/login.go",
+					"line":       11,
+					"severity":   "high",
+					"claim":      "The nil check is inverted.",
+					"suggestion": "Check user == nil.",
+				},
+			},
+		},
+	})
+	stop := make(chan struct{})
+	claimsCh := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claimsCh <- claims }()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+				Runner:   box1.ID,
+				Wait:     ptr(0.0),
+				Capacity: &RunnerCapacity{Level: "calm"},
+			})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: resJSON})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	done = pe.drain()
+	close(stop)
+	claims := <-claimsCh
+	if len(done) != 1 || done[0].Status != "done" {
+		t.Fatalf("after runner stopped draining: %+v, want done", done)
+	}
+	if len(claims) != 1 {
+		t.Fatalf("expected 1 runner claim after drain ended, got %d", len(claims))
+	}
+	mu.Lock()
+	reqsAfterWake := gwReqs
+	mu.Unlock()
+	if reqsAfterWake != reqsBeforeWake {
+		t.Fatalf("gateway was re-hit during its 1h park: %d -> %d requests", reqsBeforeWake, reqsAfterWake)
+	}
+	if reviews := pe.fg.reviewsOn(pe.f, "me/app", 81); len(reviews) != 1 || !strings.Contains(reviews[0], "claude sonnet (runner)") {
+		t.Fatalf("expected inline review from claude sonnet (runner), got %+v", reviews)
+	}
+
+	// Partial drain: box1 draining (claude+opencode), box2 ready (claude only)
+	// -> immediately fails over to box2 on claude without waiting on box1.
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner:   box1.ID,
+		Free:     ptr(0),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm", DrainingFor: "v0.166.3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	box2, err := pe.s.RegisterRunner(pe.ctx, pe.admin, RunnerRegistration{
+		Name:     "ready-box",
+		CLIs:     []RunnerCLI{{Name: "claude"}},
+		Features: []string{FeatureConfine},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	stop2 := make(chan struct{})
+	claims2Ch := make(chan []*RunnerClaim, 1)
+	go func() {
+		var claims []*RunnerClaim
+		defer func() { claims2Ch <- claims }()
+		for {
+			select {
+			case <-stop2:
+				return
+			default:
+			}
+			w, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{Runner: box2.ID, Wait: ptr(0.0)})
+			if err == nil && w != nil && w.Job != nil {
+				claims = append(claims, w.Job)
+				empty, _ := json.Marshal(map[string]any{"structured": map[string]any{"findings": []any{}}})
+				_, _ = pe.s.FinishRunnerJob(pe.ctx, pe.admin, w.Job.ID, RunnerFinish{State: "done", Result: empty})
+				continue
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}()
+	pe.pullHook("opened", ForgePR{
+		Number:   82,
+		Title:    "Partial drain",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "partial",
+		HeadRepo: "me/app",
+		HeadSHA:  "bbbbbbb2222",
+		State:    "open",
+	})
+	done2 := pe.drain()
+	close(stop2)
+	claims2 := <-claims2Ch
+	if len(done2) != 1 || done2[0].Status != "done" || len(claims2) != 1 {
+		t.Fatalf("partial drain failover: done=%+v claims=%d, want done with 1 claim on ready-box", done2, len(claims2))
+	}
+}

@@ -1609,7 +1609,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				return res, ctx.Err()
 			}
 			if !reviewed && !fallbackFailed {
-				if cands, ownerID, ok := s.localReviewFallback(ctx, cur, chains); ok {
+				cands, ownerID, draining := s.localReviewFallback(ctx, cur, chains)
+				if len(cands) > 0 {
 					if fbCtx == nil || fbOwnerID != ownerID {
 						fbCtx = withRunnerFallback(ctx, ownerID)
 						fbOwnerID = ownerID
@@ -1628,6 +1629,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 						useFallback = true
 					} else {
 						fallbackFailed = true
+					}
+				} else if draining {
+					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
+						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
+					if w := quotaWait(answers); w != nil && w.until.After(s.now().Add(botRetryAfter)) && (w.why == "busy" || s.now().Sub(r.CreatedAt) < botBusyWaitMax) {
+						return res, &aiWaitError{until: s.now().Add(botRetryAfter), why: "busy"}
 					}
 				}
 			}

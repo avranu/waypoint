@@ -54,7 +54,7 @@ func (s *Service) noteSurplusRefusal(pid int64, err error) *aiWaitError {
 	wait := surplusRetry
 	var le *llmError
 	if errors.As(err, &le) && le.retryAfter > 0 && le.retryAfter <= maxGatewayWait {
-		wait = le.retryAfter
+		wait = min(le.retryAfter, maxBusyWait)
 	}
 	until := s.now().Add(wait)
 	s.parkAsk(pid, "", prioritySurplus, "surplus", until)
