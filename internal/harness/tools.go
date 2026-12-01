@@ -243,4 +243,3 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 	}
 	return b
 }
-
