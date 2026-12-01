@@ -1070,3 +1070,30 @@ func TestRoundPromptNamesFiledMark(t *testing.T) {
 		t.Errorf("packet = %q", b.String())
 	}
 }
+
+// A pipeline that allows one review round still has that round's marks
+// checked before the pull request opens (audit 2467.6).
+func TestOneReviewRoundStillChecksItsMarks(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	one := 1
+	if _, err := e.s.SavePipeline(e.ctx, e.admin, e.p.Key, "", SavePipelineOverrideInput{
+		Overrides: PipelineConfigOverride{Loop: &PipelineLoopPolicyOverride{MaxRounds: &one}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	r1 := e.review("Merge loses an update")
+	e.mark(r1, "rejected")
+	res, err := e.ship(e.task.Key, ShipAuto)
+	if err != nil || res.Pull != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("ship = %+v, %v; want it held while the marks are checked", res, err)
+	}
+	e.stopWith("Waiting for the check of my marks.")
+	e.endCheck(e.box, "done")
+	e.s.Wait()
+	if res, err = e.ship(e.task.Key, ShipAuto); err != nil {
+		t.Fatal(err)
+	}
+	if arm, _, _, _, next := e.decision(r1); next != 0 || res.Pull == nil {
+		t.Fatalf("ship = %+v; arm %s next %d, want the pull request and no further round", res, arm, next)
+	}
+}

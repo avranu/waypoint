@@ -337,7 +337,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
-		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
+		Issue: r.key, For: r.key, Also: bp.Also, HeadSHA: bp.HeadSHA, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed {
 		in2.Review, in2.Body = ShipAuto, body
@@ -1093,6 +1093,11 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 		marked, _ := res.RowsAffected()
 		if reopened+marked == 0 {
 			return nil
+		}
+		if reopened > 0 && s.pipelines != nil {
+			if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
+				return err
+			}
 		}
 		var projectID int64
 		if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, auditID).Scan(&projectID); err != nil {

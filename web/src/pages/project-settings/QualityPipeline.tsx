@@ -1,0 +1,1069 @@
+import { useEffect, useState } from 'react'
+import { useBlocker } from '@tanstack/react-router'
+import { useQuery } from '@tanstack/react-query'
+import { Activity, AlertTriangle, BarChart3, Layers, RotateCcw, Save } from 'lucide-react'
+import { q, useResetPipeline, useSavePipeline } from '@/lib/queries'
+import type {
+  DeterministicGateMode,
+  PipelineCheckOverride,
+  PipelineConfigOverride,
+  PipelineDeterministicOverride,
+  PipelineLayerSource,
+  PipelineLoopPolicyOverride,
+  ResolvedPipeline,
+} from '@/lib/pipeline'
+import { checkStateLabel } from '@/lib/pipeline'
+import type { Project } from '@/lib/types'
+import { Button } from '@/components/ui/button'
+import { Confirm } from '@/components/ui/dialog'
+import { Input, Select } from '@/components/ui/input'
+import { Badge, Empty, LoadError, Skeleton } from '@/components/ui/misc'
+import { toast, toastError } from '@/components/ui/toast'
+import { ReadOnlyNote, TabIntro } from './shared'
+
+type SubTab = 'config' | 'efficacy' | 'runs'
+
+interface ScopedDraft {
+  scopeRepo: string
+  version: number
+  overrides: PipelineConfigOverride
+  uiGlobsText: string
+  dirty: boolean
+}
+
+function sourceLabel(src: PipelineLayerSource): string {
+  switch (src) {
+    case 'repo':
+      return 'Repo override'
+    case 'project':
+      return 'Project override'
+    case 'user':
+      return 'User default'
+    default:
+      return 'System default'
+  }
+}
+
+function tierLabel(tier: string): string {
+  switch (tier) {
+    case 'two_stage':
+      return 'Two-stage'
+    case 'propose_judge':
+      return 'Propose→Judge'
+    case 'judgment':
+      return 'Judgment'
+    default:
+      return ''
+  }
+}
+
+function detModeLabel(mode: DeterministicGateMode | undefined): string {
+  switch (mode) {
+    case 'block':
+      return 'Block'
+    case 'warn':
+      return 'Warn'
+    case 'off':
+      return 'Off'
+    default:
+      return 'Warn'
+  }
+}
+
+function triState(v: boolean | undefined): '' | 'on' | 'off' {
+  return v === undefined ? '' : v ? 'on' : 'off'
+}
+
+function activeOverrideForScope(res: ResolvedPipeline, repo: string): PipelineConfigOverride {
+  const src = repo ? res.repo_override : res.project_override
+  return structuredClone(src ?? {})
+}
+
+export function QualityPipelineTab({ project }: { project: Project }) {
+  const admin = !!useQuery(q.me()).data?.is_admin
+  const owner = project.role === 'owner' || admin
+
+  const [repo, setRepo] = useState('')
+  const [pendingRepo, setPendingRepo] = useState<string | null>(null)
+  const [confirmReset, setConfirmReset] = useState(false)
+  const [subTab, setSubTab] = useState<SubTab>('config')
+  const [draft, setDraft] = useState<ScopedDraft | null>(null)
+
+  const reposQ = useQuery(q.repos(project.key))
+  const pipeQ = useQuery(q.pipeline(project.key, repo))
+  const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
+  const runsQ = useQuery(q.pipelineRuns(project.key, { limit: 40 }))
+
+  const save = useSavePipeline()
+  const reset = useResetPipeline()
+  const writing = save.isPending || reset.isPending
+
+  // Synchronize draft strictly to the loaded scope so a newly selected repo can
+  // NEVER inherit the previous repo's unsaved draft (audit C7), while never
+  // silently discarding dirty edits on a background refetch (audit 2383.19).
+  useEffect(() => {
+    const data = pipeQ.data
+    if (!data || data.repo !== repo.toLowerCase()) return
+    setDraft((prev) => {
+      if (prev && prev.scopeRepo === repo && prev.dirty) {
+        return prev
+      }
+      const loaded = activeOverrideForScope(data, repo)
+      return {
+        scopeRepo: repo,
+        version: data.version,
+        overrides: loaded,
+        uiGlobsText: (loaded.deterministic?.ui_screenshots?.ui_globs ?? []).join(', '),
+        dirty: false,
+      }
+    })
+  }, [pipeQ.data, repo])
+
+  const isDirty = !!draft?.dirty && draft.scopeRepo === repo
+  const versionStale =
+    isDirty &&
+    !!pipeQ.data &&
+    pipeQ.data.repo === repo.toLowerCase() &&
+    draft!.version !== pipeQ.data.version
+
+  const reloadLatest = () => {
+    const d = pipeQ.data
+    if (!d || d.repo !== repo.toLowerCase()) return
+    const loaded = activeOverrideForScope(d, repo)
+    setDraft({
+      scopeRepo: repo,
+      version: d.version,
+      overrides: loaded,
+      uiGlobsText: (loaded.deterministic?.ui_screenshots?.ui_globs ?? []).join(', '),
+      dirty: false,
+    })
+  }
+
+  // Guard against losing unsaved changes on tab/route navigation or browser close.
+  const navBlocker = useBlocker({
+    disabled: !isDirty,
+    shouldBlockFn: () => isDirty,
+    enableBeforeUnload: () => isDirty,
+    withResolver: true,
+  })
+
+  const requestRepoSwitch = (nextRepo: string) => {
+    if (writing || nextRepo === repo) return
+    if (isDirty) {
+      setPendingRepo(nextRepo)
+      return
+    }
+    setDraft(null)
+    setRepo(nextRepo)
+  }
+
+  const confirmRepoSwitch = () => {
+    if (writing || pendingRepo === null) return
+    const target = pendingRepo
+    setPendingRepo(null)
+    setDraft(null)
+    setRepo(target)
+  }
+
+  const updateOverrides = (
+    mut: (ov: PipelineConfigOverride) => PipelineConfigOverride,
+    fields?: Pick<ScopedDraft, 'uiGlobsText'>,
+  ) => {
+    if (writing || !draft || draft.scopeRepo !== repo) return
+    setDraft({
+      ...draft,
+      ...fields,
+      overrides: mut(structuredClone(draft.overrides)),
+      dirty: true,
+    })
+  }
+
+  const setExpandedOverride = (val: boolean | undefined) => {
+    updateOverrides((ov) => {
+      if (val === undefined) {
+        delete ov.expanded_checks
+      } else {
+        ov.expanded_checks = val
+      }
+      return ov
+    })
+  }
+
+  const setCheckOverride = (checkId: string, patch: Partial<PipelineCheckOverride>) => {
+    updateOverrides((ov) => {
+      const checks = { ...(ov.checks ?? {}) }
+      const next: PipelineCheckOverride = { ...(checks[checkId] ?? {}), ...patch }
+      if (next.enabled === undefined) delete next.enabled
+      if (next.model === undefined || next.model.trim() === '') {
+        delete next.model
+      } else {
+        next.model = next.model.trim()
+      }
+      if (next.judge_model === undefined || next.judge_model.trim() === '') {
+        delete next.judge_model
+      } else {
+        next.judge_model = next.judge_model.trim()
+      }
+      if (
+        next.enabled === undefined &&
+        next.model === undefined &&
+        next.judge_model === undefined
+      ) {
+        delete checks[checkId]
+      } else {
+        checks[checkId] = next
+      }
+      if (Object.keys(checks).length === 0) {
+        delete ov.checks
+      } else {
+        ov.checks = checks
+      }
+      return ov
+    })
+  }
+
+  const setDeterministicOverride = (
+    detId: string,
+    patch: Partial<PipelineDeterministicOverride>,
+    fields?: Pick<ScopedDraft, 'uiGlobsText'>,
+  ) => {
+    updateOverrides((ov) => {
+      const det = { ...(ov.deterministic ?? {}) }
+      const next: PipelineDeterministicOverride = { ...(det[detId] ?? {}), ...patch }
+      if (next.mode === undefined || (next.mode as string) === '') delete next.mode
+      if (next.ui_globs === undefined) delete next.ui_globs
+      if (next.mode === undefined && next.ui_globs === undefined) {
+        delete det[detId]
+      } else {
+        det[detId] = next
+      }
+      if (Object.keys(det).length === 0) {
+        delete ov.deterministic
+      } else {
+        ov.deterministic = det
+      }
+      return ov
+    }, fields)
+  }
+
+  const setLoopOverride = (patch: Partial<PipelineLoopPolicyOverride>) => {
+    updateOverrides((ov) => {
+      const next: PipelineLoopPolicyOverride = { ...(ov.loop ?? {}), ...patch }
+      if (next.max_rounds === undefined) delete next.max_rounds
+      if (next.yield_floor === undefined) delete next.yield_floor
+      if (next.need_base === undefined) delete next.need_base
+      if (next.need_growth === undefined) delete next.need_growth
+      if (next.disable_probes === undefined) delete next.disable_probes
+      if (Object.keys(next).length === 0) {
+        delete ov.loop
+      } else {
+        ov.loop = next
+      }
+      return ov
+    })
+  }
+
+  const setMaxFindingsOverride = (val: number | undefined) => {
+    updateOverrides((ov) => {
+      if (val === undefined) {
+        delete ov.aggregator
+      } else {
+        ov.aggregator = { max_findings: val }
+      }
+      return ov
+    })
+  }
+
+  // Save is strictly gated on matching scopeRepo and non-fetching state (C7).
+  const canSave =
+    owner && isDirty && !pipeQ.isFetching && !writing && draft !== null && draft.scopeRepo === repo
+
+  // Controls and scope switching stay disabled while a write is in flight, so
+  // the settled draft always matches what the server stored for `scope`.
+  const settleWrite = (scope: string, res: ResolvedPipeline) => {
+    setDraft((prev) => {
+      if (!prev || prev.scopeRepo !== scope) return prev
+      const stored = activeOverrideForScope(res, scope)
+      return {
+        scopeRepo: scope,
+        version: res.version,
+        overrides: stored,
+        uiGlobsText: (stored.deterministic?.ui_screenshots?.ui_globs ?? []).join(', '),
+        dirty: false,
+      }
+    })
+  }
+
+  const handleSave = () => {
+    if (!canSave || !draft) return
+    const saveScope = repo
+    save.mutate(
+      {
+        projectKey: project.key,
+        repo: saveScope,
+        input: {
+          expected_version: draft.version,
+          overrides: draft.overrides,
+        },
+      },
+      {
+        onSuccess: (res) => {
+          settleWrite(saveScope, res)
+          toast(`Saved quality pipeline override (${saveScope || 'project scope'})`)
+        },
+        onError: toastError,
+      },
+    )
+  }
+
+  const handleReset = () => {
+    setConfirmReset(false)
+    const resetScope = repo
+    // The version the page shows: an override saved since is a conflict, not
+    // erased unseen.
+    const version = draft?.scopeRepo === repo ? draft.version : data?.version
+    if (version === undefined) return
+    reset.mutate(
+      {
+        projectKey: project.key,
+        repo: resetScope,
+        version,
+      },
+      {
+        onSuccess: (res) => {
+          settleWrite(resetScope, res)
+          toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
+        },
+        onError: toastError,
+      },
+    )
+  }
+
+  const attachedRepos = reposQ.data ?? []
+  const data = pipeQ.data && pipeQ.data.repo === repo.toLowerCase() ? pipeQ.data : null
+  const scopeHasRow = !!data && data.version > 0
+
+  // Inherited expanded_checks value shown inside the "Inherit (...)" option label.
+  const inheritedExpanded = data
+    ? repo
+      ? (data.project_override.expanded_checks ?? data.user_defaults.expanded_checks)
+      : data.user_defaults.expanded_checks
+    : false
+
+  return (
+    <div className="space-y-4">
+      <TabIntro
+        title="Quality Pipeline"
+        actions={
+          owner && (
+            <div className="flex flex-wrap items-center gap-2">
+              {scopeHasRow && (
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  icon={<RotateCcw className="size-3.5" />}
+                  disabled={reset.isPending || save.isPending || pipeQ.isFetching}
+                  onClick={() => setConfirmReset(true)}
+                >
+                  Reset {repo ? 'repo override' : 'project override'}
+                </Button>
+              )}
+              <Button
+                size="sm"
+                variant="primary"
+                icon={<Save className="size-3.5" />}
+                disabled={!canSave}
+                onClick={handleSave}
+              >
+                {save.isPending ? 'Saving…' : isDirty ? 'Save override' : 'Saved'}
+              </Button>
+            </div>
+          )
+        }
+      >
+        Sparse 3-tier quality pipeline overrides: System defaults → User opt-in defaults → Project
+        override → Per-repo override. Only settings explicitly overridden here are stored.
+      </TabIntro>
+
+      {!owner && (
+        <ReadOnlyNote>
+          Only project owners can edit quality pipeline overrides directly (agents cannot weaken
+          pipeline settings).
+        </ReadOnlyNote>
+      )}
+
+      {/* Scope & Sub-Navigation Bar */}
+      <div className="flex flex-col gap-3 rounded-xl border border-line bg-panel p-3 sm:flex-row sm:items-center sm:justify-between">
+        <div className="flex min-w-0 flex-wrap items-center gap-2">
+          <div className="w-56 max-w-full">
+            <Select
+              aria-label="Pipeline repository scope"
+              disabled={writing}
+              value={repo}
+              onChange={(e) => requestRepoSwitch(e.target.value)}
+            >
+              <option value="">Project scope (all repos)</option>
+              {attachedRepos.map((r) => {
+                const norm = r.repo.toLowerCase()
+                const customized = data?.repo_overrides?.includes(norm)
+                return (
+                  <option key={r.id} value={norm}>
+                    {r.repo}
+                    {customized ? ' (customized)' : ''}
+                  </option>
+                )
+              })}
+            </Select>
+          </div>
+          {data && (
+            <Badge className="shrink-0 whitespace-nowrap">
+              Active source: {sourceLabel(data.source)}
+              {data.version > 0 ? ` · v${data.version}` : ''}
+            </Badge>
+          )}
+        </div>
+
+        <div className="flex shrink-0 flex-wrap gap-1">
+          {(
+            [
+              { id: 'config', label: 'Overrides', icon: Layers },
+              { id: 'efficacy', label: 'Efficacy', icon: BarChart3 },
+              { id: 'runs', label: 'Check Runs', icon: Activity },
+            ] as const
+          ).map((t) => (
+            <button
+              key={t.id}
+              type="button"
+              onClick={() => setSubTab(t.id)}
+              className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
+                subTab === t.id
+                  ? 'bg-accent-soft text-accent'
+                  : 'text-muted hover:bg-hover hover:text-fg'
+              }`}
+            >
+              <t.icon className="size-3.5" />
+              {t.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {pipeQ.isError && <LoadError what="Quality Pipeline" error={pipeQ.error} />}
+
+      {versionStale && data && (
+        <div
+          role="alert"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-500/40 bg-amber-500/10 px-4 py-2.5 text-xs text-fg"
+        >
+          <span>
+            This scope was updated elsewhere (now v{data.version}; your unsaved edits are based on v
+            {draft?.version}). Saving will conflict unless you reload the latest version.
+          </span>
+          <Button size="sm" variant="ghost" onClick={reloadLatest}>
+            Reload latest
+          </Button>
+        </div>
+      )}
+
+      {subTab === 'config' && (
+        <>
+          {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
+            <Skeleton className="h-64" />
+          ) : (
+            <fieldset disabled={!owner || writing} className="min-w-0 space-y-4">
+              {/* Expanded Quality Checks Opt-In / Opt-Out */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-fg">Expanded quality checks</h3>
+                      <Badge>
+                        {data.effective.expanded_checks ? 'Effective: On' : 'Effective: Off'}
+                      </Badge>
+                      <Badge>{sourceLabel(data.provenance.expanded_checks)}</Badge>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Effective values below reflect your personal defaults from User Settings →
+                      Quality Pipeline (reviews use the session owner&apos;s defaults). Set to
+                      &ldquo;Opt out (Off)&rdquo; here to disable expanded checks for this{' '}
+                      {repo ? 'repository' : 'project'} alone.
+                    </p>
+                  </div>
+                  <div className="w-52 shrink-0">
+                    <Select
+                      aria-label="Expanded quality checks override"
+                      value={triState(draft.overrides.expanded_checks)}
+                      onChange={(e) =>
+                        setExpandedOverride(
+                          e.target.value === '' ? undefined : e.target.value === 'on',
+                        )
+                      }
+                    >
+                      <option value="">Inherit ({inheritedExpanded ? 'On' : 'Off'})</option>
+                      <option value="on">Opt in (On)</option>
+                      <option value="off">Opt out (Off)</option>
+                    </Select>
+                  </div>
+                </div>
+              </section>
+
+              {/* Deterministic Pre-Ship Gates (WP-2069) */}
+              {data.deterministic_catalog && data.deterministic_catalog.length > 0 && (
+                <section className="rounded-xl border border-line bg-panel p-4">
+                  <div className="mb-3 space-y-1">
+                    <h3 className="text-sm font-semibold text-fg">Deterministic pre-ship gates</h3>
+                    <p className="text-xs text-muted">
+                      Zero-token checks enforced on every ship path before opening or updating pull
+                      requests (and pre-push in <code className="font-mono">wp ship</code>).
+                    </p>
+                  </div>
+                  <div className="divide-y divide-line">
+                    {data.deterministic_catalog.map((dm) => {
+                      const eff = data.effective.deterministic?.[dm.id]
+                      const prov = data.provenance.deterministic?.[dm.id] ?? 'system'
+                      const ov = draft.overrides.deterministic?.[dm.id]
+                      return (
+                        <div
+                          key={dm.id}
+                          className="flex flex-col gap-2.5 py-3 first:pt-0 last:pb-0 sm:flex-row sm:items-center sm:justify-between"
+                        >
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-1.5 text-xs font-medium text-fg">
+                              <span>{dm.label}</span>
+                              <Badge>{detModeLabel(eff?.mode ?? dm.default_mode)}</Badge>
+                              <span className="text-[11px] font-normal text-muted">
+                                {sourceLabel(prov)}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-muted">{dm.description}</p>
+                            {dm.id === 'ui_screenshots' && (
+                              <div className="pt-1">
+                                <Input
+                                  aria-label="UI screenshot custom path globs"
+                                  value={draft.uiGlobsText}
+                                  placeholder={
+                                    eff?.ui_globs && eff.ui_globs.length > 0
+                                      ? `Inherit (${eff.ui_globs.join(', ')})`
+                                      : 'UI globs, e.g. web/src/**/*.tsx'
+                                  }
+                                  onChange={(e) => {
+                                    const raw = e.target.value
+                                    const parts = raw
+                                      .split(',')
+                                      .map((s) => s.trim())
+                                      .filter(Boolean)
+                                    setDeterministicOverride(
+                                      dm.id,
+                                      { ui_globs: parts.length > 0 ? parts : undefined },
+                                      { uiGlobsText: raw },
+                                    )
+                                  }}
+                                />
+                              </div>
+                            )}
+                          </div>
+                          <div className="w-40 shrink-0">
+                            <Select
+                              aria-label={`${dm.label} mode override`}
+                              value={ov?.mode ?? ''}
+                              onChange={(e) =>
+                                setDeterministicOverride(dm.id, {
+                                  mode:
+                                    e.target.value === ''
+                                      ? undefined
+                                      : (e.target.value as DeterministicGateMode),
+                                })
+                              }
+                            >
+                              <option value="">Inherit ({detModeLabel(eff?.mode)})</option>
+                              <option value="off">Off</option>
+                              <option value="warn">Warn</option>
+                              <option value="block">Block</option>
+                            </Select>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                </section>
+              )}
+
+              {/* Review Loop Policy & Panel Aggregator (WP-2068 / WP-2066) */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-fg">
+                        Review loop policy &amp; panel aggregator
+                      </h3>
+                      <Badge>Loop: {sourceLabel(data.provenance.loop ?? 'system')}</Badge>
+                      <Badge>
+                        Aggregator: {sourceLabel(data.provenance.aggregator ?? 'system')}
+                      </Badge>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Controls pre-PR adversarial review round caps, medium-finding growth, yield
+                      stop floor, probes, and the maximum deduplicated panel findings sent to the
+                      agent (only low ones are left out past it). Leave any field blank to inherit.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Max review rounds (1–20)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={20}
+                      aria-label="Max review rounds"
+                      value={draft.overrides.loop?.max_rounds ?? ''}
+                      placeholder={`Inherit (${data.effective.loop?.max_rounds ?? 10})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setLoopOverride({ max_rounds: Number.isFinite(n) ? n : undefined })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Yield stop floor (0–1)
+                    </label>
+                    <Input
+                      type="number"
+                      step="0.05"
+                      min={0}
+                      max={1}
+                      aria-label="Yield stop floor"
+                      value={draft.overrides.loop?.yield_floor ?? ''}
+                      placeholder={`Inherit (${data.effective.loop?.yield_floor ?? 0.25})`}
+                      onChange={(e) => {
+                        const n = parseFloat(e.target.value)
+                        setLoopOverride({ yield_floor: Number.isFinite(n) ? n : undefined })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Max panel findings (1–100)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={100}
+                      aria-label="Max panel findings"
+                      value={draft.overrides.aggregator?.max_findings ?? ''}
+                      placeholder={`Inherit (${data.effective.aggregator?.max_findings ?? 25})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setMaxFindingsOverride(Number.isFinite(n) ? n : undefined)
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Medium need base (1–10)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={10}
+                      aria-label="Medium need base"
+                      value={draft.overrides.loop?.need_base ?? ''}
+                      placeholder={`Inherit (${data.effective.loop?.need_base ?? 1})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setLoopOverride({ need_base: Number.isFinite(n) ? n : undefined })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Medium need growth (1–5)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={5}
+                      aria-label="Medium need growth"
+                      value={draft.overrides.loop?.need_growth ?? ''}
+                      placeholder={`Inherit (${data.effective.loop?.need_growth ?? 2})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setLoopOverride({ need_growth: Number.isFinite(n) ? n : undefined })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">Under-bar probes</label>
+                    <Select
+                      aria-label="Disable review probes override"
+                      value={triState(draft.overrides.loop?.disable_probes)}
+                      onChange={(e) =>
+                        setLoopOverride({
+                          disable_probes:
+                            e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit ({data.effective.loop?.disable_probes ? 'Disabled' : 'Enabled'})
+                      </option>
+                      <option value="off">Enabled</option>
+                      <option value="on">Disabled</option>
+                    </Select>
+                  </div>
+                </div>
+              </section>
+
+              {/* Per-Check Sparse Overrides */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 space-y-1">
+                  <h3 className="text-sm font-semibold text-fg">Pre-ship panel checks</h3>
+                  <p className="text-xs text-muted">
+                    Toggle individual checks on/off or override the model for this{' '}
+                    {repo ? 'repository' : 'project'}. Leaving a field blank inherits from the layer
+                    above.
+                  </p>
+                </div>
+                {/* Mobile stacked rows */}
+                <div className="divide-y divide-line sm:hidden">
+                  {data.catalog.map((meta) => {
+                    const eff = data.effective.checks[meta.id]
+                    const prov = data.provenance.checks[meta.id] ?? 'system'
+                    const ov = draft.overrides.checks?.[meta.id]
+                    const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
+                    return (
+                      <div key={meta.id} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1.5 font-medium text-xs text-fg">
+                            <span>{meta.label}</span>
+                            {meta.expanded && <Badge>Expanded</Badge>}
+                            {tierLabel(meta.tier) && <Badge>{tierLabel(meta.tier)}</Badge>}
+                            {meta.human_only && <Badge>Human tasks</Badge>}
+                          </div>
+                          <div className="flex items-center gap-1.5">
+                            <Badge>{effLabel}</Badge>
+                            <span className="text-[11px] text-muted">{sourceLabel(prov)}</span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-muted">{meta.description}</p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Select
+                            aria-label={`${meta.label} enabled override (mobile)`}
+                            value={triState(ov?.enabled)}
+                            onChange={(e) =>
+                              setCheckOverride(meta.id, {
+                                enabled:
+                                  e.target.value === '' ? undefined : e.target.value === 'on',
+                              })
+                            }
+                          >
+                            <option value="">Inherit</option>
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                          </Select>
+                          <Input
+                            aria-label={`${meta.label} model override (mobile)`}
+                            value={ov?.model ?? ''}
+                            placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                            maxLength={80}
+                            onChange={(e) => setCheckOverride(meta.id, { model: e.target.value })}
+                          />
+                        </div>
+                        {(meta.tier === 'two_stage' || meta.tier === 'propose_judge') && (
+                          <Input
+                            aria-label={`${meta.label} judge model override (mobile)`}
+                            value={ov?.judge_model ?? ''}
+                            placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                            maxLength={80}
+                            onChange={(e) =>
+                              setCheckOverride(meta.id, { judge_model: e.target.value })
+                            }
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Desktop table */}
+                <div className="hidden overflow-x-auto sm:block">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-line text-[11px] text-subtle">
+                      <tr>
+                        <th className="py-2 pr-3">Check</th>
+                        <th className="py-2 pr-3">Effective (for you)</th>
+                        <th className="py-2 pr-3">Source</th>
+                        <th className="py-2 pr-3">Enabled override</th>
+                        <th className="py-2">Model override</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {data.catalog.map((meta) => {
+                        const eff = data.effective.checks[meta.id]
+                        const prov = data.provenance.checks[meta.id] ?? 'system'
+                        const ov = draft.overrides.checks?.[meta.id]
+                        const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
+                        return (
+                          <tr key={meta.id}>
+                            <td className="py-2.5 pr-3">
+                              <div className="flex flex-wrap items-center gap-1.5 font-medium text-fg">
+                                <span>{meta.label}</span>
+                                {meta.expanded && <Badge>Expanded</Badge>}
+                                {tierLabel(meta.tier) && <Badge>{tierLabel(meta.tier)}</Badge>}
+                                {meta.human_only && <Badge>Human tasks</Badge>}
+                              </div>
+                              <div className="text-[11px] text-muted">{meta.description}</div>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <Badge>{effLabel}</Badge>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap text-muted">
+                              {sourceLabel(prov)}
+                            </td>
+                            <td className="w-36 py-2.5 pr-3">
+                              <Select
+                                aria-label={`${meta.label} enabled override`}
+                                value={triState(ov?.enabled)}
+                                onChange={(e) =>
+                                  setCheckOverride(meta.id, {
+                                    enabled:
+                                      e.target.value === '' ? undefined : e.target.value === 'on',
+                                  })
+                                }
+                              >
+                                <option value="">Inherit</option>
+                                <option value="on">On</option>
+                                <option value="off">Off</option>
+                              </Select>
+                            </td>
+                            <td className="w-44 py-2.5">
+                              <div className="space-y-1.5">
+                                <Input
+                                  aria-label={`${meta.label} model override`}
+                                  value={ov?.model ?? ''}
+                                  placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                                  maxLength={80}
+                                  onChange={(e) =>
+                                    setCheckOverride(meta.id, { model: e.target.value })
+                                  }
+                                />
+                                {(meta.tier === 'two_stage' || meta.tier === 'propose_judge') && (
+                                  <Input
+                                    aria-label={`${meta.label} judge model override`}
+                                    value={ov?.judge_model ?? ''}
+                                    placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                                    maxLength={80}
+                                    onChange={(e) =>
+                                      setCheckOverride(meta.id, { judge_model: e.target.value })
+                                    }
+                                  />
+                                )}
+                              </div>
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            </fieldset>
+          )}
+        </>
+      )}
+
+      {subTab === 'efficacy' && (
+        <div className="space-y-4">
+          {effQ.isError && <LoadError what="Pipeline Efficacy" error={effQ.error} />}
+          {effQ.isPending && <Skeleton className="h-48" />}
+          {effQ.data && (
+            <>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
+                <div className="rounded-xl border border-line bg-panel p-3.5">
+                  <div className="text-[11px] text-subtle">Check Runs ({effQ.data.days}d)</div>
+                  <div className="mt-1 text-xl font-semibold text-fg">{effQ.data.total_runs}</div>
+                </div>
+                <div className="rounded-xl border border-line bg-panel p-3.5">
+                  <div className="text-[11px] text-subtle">Total Check Cost</div>
+                  <div className="mt-1 text-xl font-semibold text-fg">
+                    ${effQ.data.total_cost_usd.toFixed(3)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-line bg-panel p-3.5">
+                  <div className="text-[11px] text-subtle">Active Efficacy Alarms</div>
+                  <div className="mt-1 text-xl font-semibold text-fg">
+                    {effQ.data.alarms.length}
+                  </div>
+                </div>
+              </div>
+
+              {effQ.data.alarms.length > 0 && (
+                <div className="space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-500">
+                    <AlertTriangle className="size-4" />
+                    Active Efficacy Alarms
+                  </div>
+                  {effQ.data.alarms.map((a, idx) => (
+                    <div key={idx} className="text-xs text-fg">
+                      <span className="font-medium uppercase">[{a.severity}]</span> {a.message}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              <div className="rounded-xl border border-line bg-panel p-4">
+                {effQ.data.by_check.length === 0 ? (
+                  <Empty icon={<BarChart3 />} title="No server-derived check runs yet">
+                    Check confirmation rates, author-settled precision, and Bayesian priors appear
+                    here automatically as pre-ship reviews run and findings are marked.
+                  </Empty>
+                ) : (
+                  <div className="overflow-x-auto">
+                    <table className="w-full text-left text-xs">
+                      <thead className="border-b border-line text-[11px] text-subtle">
+                        <tr>
+                          <th className="py-2 pr-3">Check</th>
+                          <th className="py-2 pr-3">Model</th>
+                          <th className="py-2 pr-3">Runs</th>
+                          <th className="py-2 pr-3">Verifier Conf.</th>
+                          <th className="py-2 pr-3">Settled Precision</th>
+                          <th className="py-2 pr-3">Fixed / Rej</th>
+                          <th className="py-2 pr-3">Prior</th>
+                          <th className="py-2">Cost</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line">
+                        {effQ.data.by_check.map((c) => (
+                          <tr
+                            key={`${c.check_name}-${c.phase}-${c.category}-${c.model}-${c.judge_model ?? ''}-${c.diff_type ?? ''}`}
+                          >
+                            <td className="py-2 pr-3 font-medium text-fg">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span>{c.check_name}</span>
+                                {c.category === 'deterministic' && <Badge>Deterministic</Badge>}
+                                {c.diff_type && <Badge>{c.diff_type}</Badge>}
+                              </div>
+                            </td>
+                            <td className="py-2 pr-3 text-muted">
+                              {c.model ||
+                                (c.category === 'deterministic' ? 'zero-token' : 'default')}
+                              {c.judge_model ? ` → ${c.judge_model}` : ''}
+                            </td>
+                            <td className="py-2 pr-3">{c.runs}</td>
+                            <td className="py-2 pr-3">
+                              {c.findings > 0 ? `${Math.round(c.confirmation_rate * 100)}%` : '—'}
+                            </td>
+                            <td className="py-2 pr-3">
+                              {c.fixed + c.rejected > 0
+                                ? `${Math.round(c.settled_precision * 100)}%`
+                                : '—'}
+                            </td>
+                            <td className="py-2 pr-3">
+                              {c.fixed} / {c.rejected}
+                            </td>
+                            <td className="py-2 pr-3">{c.prior_weight.toFixed(2)}</td>
+                            <td className="py-2">${c.total_cost_usd.toFixed(3)}</td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {subTab === 'runs' && (
+        <div className="rounded-xl border border-line bg-panel p-4">
+          {runsQ.isError && <LoadError what="Check Runs" error={runsQ.error} />}
+          {runsQ.isPending && <Skeleton className="h-40" />}
+          {runsQ.data && runsQ.data.length === 0 && (
+            <Empty icon={<Activity />} title="No quality check runs yet">
+              Runs appear here automatically as pre-ship review checks execute.
+            </Empty>
+          )}
+          {runsQ.data && runsQ.data.length > 0 && (
+            <div className="overflow-x-auto">
+              <table className="w-full text-left text-xs">
+                <thead className="border-b border-line text-[11px] text-subtle">
+                  <tr>
+                    <th className="py-2 pr-3">Issue</th>
+                    <th className="py-2 pr-3">Check</th>
+                    <th className="py-2 pr-3">Model</th>
+                    <th className="py-2 pr-3">Verdict</th>
+                    <th className="py-2 pr-3">Conf / Raised</th>
+                    <th className="py-2 pr-3">Fixed / Rej</th>
+                    <th className="py-2">Latency</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-line">
+                  {runsQ.data.map((r) => (
+                    <tr key={r.id}>
+                      <td className="py-2 pr-3 font-medium text-fg">{r.issue_key || '—'}</td>
+                      <td className="py-2 pr-3 font-medium text-fg">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span>{r.check_name}</span>
+                          {r.category === 'deterministic' && <Badge>Deterministic</Badge>}
+                          {r.diff_type && <Badge>{r.diff_type}</Badge>}
+                        </div>
+                      </td>
+                      <td className="py-2 pr-3 text-muted">
+                        {r.model || (r.category === 'deterministic' ? 'zero-token' : 'default')}
+                        {r.judge_model ? ` → ${r.judge_model}` : ''}
+                      </td>
+                      <td className="py-2 pr-3">
+                        <Badge>{r.verdict}</Badge>
+                      </td>
+                      <td className="py-2 pr-3">
+                        {r.confirmed_count} / {r.findings_count}
+                      </td>
+                      <td className="py-2 pr-3">
+                        {r.fixed_count} / {r.rejected_count}
+                      </td>
+                      <td className="py-2 text-muted">{r.duration_ms}ms</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+      )}
+
+      <Confirm
+        open={confirmReset}
+        onClose={() => setConfirmReset(false)}
+        onConfirm={handleReset}
+        title={`Reset ${repo ? `${repo} override` : 'project override'}?`}
+        body={`This clears all explicit overrides for ${repo ? repo : 'this project'} and reverts to inherited settings${isDirty ? ' (your unsaved edits will also be discarded)' : ''}.`}
+        confirmLabel="Reset override"
+        danger
+      />
+
+      <Confirm
+        open={pendingRepo !== null}
+        onClose={() => setPendingRepo(null)}
+        onConfirm={confirmRepoSwitch}
+        title="Discard unsaved override changes?"
+        body={`You have unsaved changes for ${repo || 'project scope'}. Switching repositories will discard them.`}
+        confirmLabel="Discard and switch"
+        cancelLabel="Stay"
+      />
+
+      <Confirm
+        open={navBlocker.status === 'blocked'}
+        onClose={() => navBlocker.reset?.()}
+        onConfirm={() => navBlocker.proceed?.()}
+        title="Leave without saving?"
+        body={`You have unsaved quality pipeline changes for ${repo || 'project scope'}.`}
+        confirmLabel="Leave"
+        cancelLabel="Stay"
+      />
+    </div>
+  )
+}

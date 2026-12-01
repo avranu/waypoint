@@ -5,6 +5,7 @@ import {
   Bell,
   Bot,
   KeyRound,
+  Layers,
   Lock,
   MonitorSmartphone,
   Palette,
@@ -21,6 +22,7 @@ import { TokensTab } from './settings/Tokens'
 import { ConnectionsTab } from './settings/Connections'
 import { SessionsTab } from './settings/Sessions'
 import { ClaudeCodeTab } from './settings/ClaudeCode'
+import { QualityDefaultsTab } from './settings/QualityDefaults'
 import { RunnersTab } from './settings/Runners'
 
 type Tab =
@@ -29,6 +31,7 @@ type Tab =
   | 'password'
   | 'sessions'
   | 'claude'
+  | 'quality'
   | 'notifications'
   | 'tokens'
   | 'connections'
@@ -40,6 +43,7 @@ const TABS: TabDef<Tab>[] = [
   { id: 'password', label: 'Password', icon: <Lock /> },
   { id: 'sessions', label: 'Sessions', icon: <MonitorSmartphone /> },
   { id: 'claude', label: 'Claude Code', icon: <Bot /> },
+  { id: 'quality', label: 'Quality Pipeline', icon: <Layers /> },
   { id: 'notifications', label: 'Notifications', icon: <Bell /> },
   { id: 'tokens', label: 'API tokens', icon: <KeyRound /> },
   { id: 'connections', label: 'Connections', icon: <Plug /> },
@@ -73,6 +77,8 @@ export function SettingsPage() {
             <SessionsTab />
           ) : tab === 'claude' ? (
             <ClaudeCodeTab me={me} />
+          ) : tab === 'quality' ? (
+            <QualityDefaultsTab />
           ) : tab === 'notifications' ? (
             <NotificationsTab me={me} />
           ) : tab === 'tokens' ? (
