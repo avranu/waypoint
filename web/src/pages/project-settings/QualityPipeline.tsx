@@ -366,19 +366,22 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     })
   }
 
-  const updateCustomPreTask = (index: number, patch: Partial<PipelineCustomPreTaskCommand>) => {
+  const updateCustomPreTask = (targetId: string, patch: Partial<PipelineCustomPreTaskCommand>) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      if (!list[index]) return ov
+      const index = list.findIndex((c) => c.id === targetId)
+      if (index < 0) return ov
       list[index] = { ...list[index], ...patch }
       ov.custom_pre_task = list
       return ov
     })
   }
 
-  const removeCustomPreTask = (index: number) => {
+  const removeCustomPreTask = (targetId: string) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
+      const index = list.findIndex((c) => c.id === targetId)
+      if (index < 0) return ov
       list.splice(index, 1)
       if (list.length === 0) {
         delete ov.custom_pre_task
@@ -1505,7 +1508,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   value={cmd.id}
                                   maxLength={48}
                                   placeholder="e.g. deps_check"
-                                  onChange={(e) => updateCustomPreTask(idx, { id: e.target.value })}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, { id: e.target.value })
+                                  }
                                 />
                               </div>
                               <div className="sm:col-span-3">
@@ -1515,7 +1520,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.phase || 'post_worktree'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
+                                    updateCustomPreTask(cmd.id, {
                                       phase: e.target.value as 'pre_launch' | 'post_worktree',
                                     })
                                   }
@@ -1531,7 +1536,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.enabled ? 'on' : 'off'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, { enabled: e.target.value === 'on' })
+                                    updateCustomPreTask(cmd.id, {
+                                      enabled: e.target.value === 'on',
+                                    })
                                   }
                                 >
                                   <option value="on">Enabled</option>
@@ -1547,7 +1554,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.blocking ? 'block' : 'warn'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
+                                    updateCustomPreTask(cmd.id, {
                                       blocking: e.target.value === 'block',
                                     })
                                   }
@@ -1563,7 +1570,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                     variant="ghost"
                                     icon={<Trash2 className="size-3.5" />}
                                     aria-label={`Remove custom step ${idx + 1}`}
-                                    onClick={() => removeCustomPreTask(idx)}
+                                    onClick={() => removeCustomPreTask(cmd.id)}
                                   >
                                     Remove
                                   </Button>
@@ -1583,7 +1590,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   placeholder="e.g. make generate-check"
                                   className="font-mono text-xs"
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, { command: e.target.value })
+                                    updateCustomPreTask(cmd.id, { command: e.target.value })
                                   }
                                 />
                               </div>
@@ -1599,7 +1606,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.timeout_sec ?? 120}
                                   onChange={(e) =>
-                                    updateCustomPreTask(idx, {
+                                    updateCustomPreTask(cmd.id, {
                                       timeout_sec: Number(e.target.value) || 120,
                                     })
                                   }

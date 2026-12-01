@@ -226,15 +226,19 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if !rl.worktree && preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan) {
 		return held("pre_task_blocked", "blocking stack_base_detect requires a worktree to stack onto %s", preLaunch.StackBase)
 	}
+	pinnedWorktree := false
 	if rl.worktree {
 		// Reuse a pinned structured stage worktree when it already exists under
 		// .claude/worktrees/ so clean-session transitions stay on the same branch
 		// without clobbering unpushed stage commits (WP-2076 + WP-2075).
-		pinnedWorktree := false
 		if in.Worktree != "" {
-			if picked := resolvePinnedWorktreeName(ctx, rl.root, in.Worktree, s.PID, say); picked != "" {
+			picked, fallbackReason := resolvePinnedWorktreeNameForPID(ctx, rl.root, in.Worktree, s.PID, say)
+			if picked != "" {
 				worktreeNamePicked = picked
 				pinnedWorktree = true
+			} else if fallbackReason != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + fallbackReason)
+				preNotes = append(preNotes, fallbackReason)
 			}
 		}
 		if worktreeNamePicked == "" {
@@ -245,8 +249,12 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			return held("no_worktree", "no worktree for this session: every name for %s is taken", in.Key)
 		}
 		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
-		if !pinnedWorktree && (rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended)) {
-			freeStaleLocks(ctx, rl.root, in.Key, say)
+		// Always clear dead-owner locks and missing-folder records before
+		// preparing; freeStaleLocks only unlocks locks whose owner PID is gone
+		// so s.PID's own live lock is never disturbed here.
+		freeStaleLocks(ctx, rl.root, in.Key, say)
+		if pinnedWorktree {
+			freeStaleWorktreeLock(ctx, rl.root, worktree, say)
 		}
 		prepOpts := worktreePrepOpts{
 			StackBase:     preLaunch.StackBase,
@@ -263,6 +271,9 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			worktree = wt
 			if prepWarn != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+				if pinnedWorktree {
+					preNotes = append(preNotes, prepWarn)
+				}
 			}
 			if !pinnedWorktree && preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
 				return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
@@ -379,6 +390,15 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if !waitUntil(ctx, 30*time.Second, gone) {
 		return failed("typed /exit, but Claude Code was still running 30 s later")
 	}
+	// Always lift stale locks after the old session has exited (including any
+	// lock left by s.PID or a crashed earlier stage on a pinned worktree) so
+	// Claude Code's --worktree never meets an orphaned lock.
+	if rl.root != "" {
+		freeStaleLocks(ctx, rl.root, in.Key, say)
+		if pinnedWorktree && worktree != "" {
+			freeStaleWorktreeLock(ctx, rl.root, worktree, say)
+		}
+	}
 	if rl.worktree && worktreeNamePicked != "" {
 		rl.args = append([]string{"--worktree", worktreeNamePicked}, rl.args...)
 	}
@@ -477,40 +497,57 @@ func waitUntil(ctx context.Context, limit time.Duration, ok func() bool) bool {
 	}
 }
 
-// resolvePinnedWorktreeName validates a pinned structured stage worktree path
-// against <root>/.claude/worktrees/<single-child> and returns its name if it
-// is a registered git worktree unlocked by other processes (ignoring allowPID,
-// the restarting session itself), logging why it falls back otherwise
+// resolvePinnedWorktreeNameForPID validates a pinned structured stage worktree
+// path against <root>/.claude/worktrees/<single-child> and returns its name if
+// it is a registered git worktree unlocked by other processes (ignoring
+// allowPID, the restarting session itself). When it falls back, fallbackReason
+// explains why so both the run log and the next stage's prompt record it
 // (WP-2076, WP-2075).
-func resolvePinnedWorktreeName(ctx context.Context, root, pinned string, allowPID int, say func(string, ...any)) string {
+func resolvePinnedWorktreeNameForPID(ctx context.Context, root, pinned string, allowPID int, say func(string, ...any)) (name, fallbackReason string) {
 	if pinned == "" {
-		return ""
+		return "", ""
+	}
+	fallback := func(format string, a ...any) (string, string) {
+		msg := fmt.Sprintf(format, a...)
+		if say != nil {
+			say("%s", msg)
+		}
+		return "", msg
 	}
 	if !dirExists(pinned) {
-		if say != nil {
-			say("pinned worktree %s does not exist; creating a fresh worktree", pinned)
-		}
-		return ""
+		return fallback("pinned worktree %s does not exist; falling back to a fresh worktree", pinned)
 	}
 	wtBase := filepath.Join(root, autopilotWorktrees)
 	rel, err := filepath.Rel(tidyReal(wtBase), tidyReal(pinned))
 	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
-		if say != nil {
-			say("pinned worktree %s is outside %s; creating a fresh worktree", pinned, wtBase)
-		}
-		return ""
+		return fallback("pinned worktree %s is outside %s; falling back to a fresh worktree", pinned, wtBase)
 	}
 	if !isRegisteredWorktree(ctx, root, pinned) {
-		if say != nil {
-			say("pinned worktree %s is not a registered git worktree; creating a fresh worktree", pinned)
-		}
-		return ""
+		return fallback("pinned worktree %s is not a registered git worktree; falling back to a fresh worktree", pinned)
 	}
 	if lockedByOtherExcept(ctx, root, pinned, allowPID) {
-		if say != nil {
-			say("pinned worktree %s is locked by another process; creating a fresh worktree", pinned)
-		}
-		return ""
+		return fallback("pinned worktree %s is locked by another process; falling back to a fresh worktree", pinned)
 	}
-	return rel
+	return rel, ""
+}
+
+// freeStaleWorktreeLock unlocks path if it is a registered worktree whose lock
+// owner PID is dead (WP-1370, WP-2076), without touching live locks.
+func freeStaleWorktreeLock(ctx context.Context, root, path string, say func(format string, a ...any)) {
+	if root == "" || path == "" {
+		return
+	}
+	repo, err := worktreeRepoAt(ctx, root)
+	if err != nil {
+		return
+	}
+	want := tidyReal(path)
+	_, held := reclaimWhere(ctx, repo, root, func(w tidyWorktree) bool {
+		return tidyReal(w.path) == want
+	}, "")
+	for _, t := range held.taken {
+		if say != nil {
+			say("took over %s: the agent that locked it is gone", t)
+		}
+	}
 }

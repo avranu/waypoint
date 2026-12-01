@@ -571,6 +571,41 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 			ov.MultiModel = nil
 		}
 	}
+	// Account defaults may only tighten built-in pre-task steps (enabling an
+	// opt-in step, upgrading advisory -> blocking, or shortening stale_hours),
+	// never disable default-on steps or add custom shell commands in another
+	// owner's project (WP-2075 + audit 2467.5).
+	ov.CustomPreTask = nil
+	if len(ov.PreTask) > 0 {
+		pre := make(map[string]PreTaskBlockOverride, len(ov.PreTask))
+		for id, p := range ov.PreTask {
+			def, ok := knownPreTaskSet[id]
+			if !ok {
+				continue
+			}
+			var entry PreTaskBlockOverride
+			if p.Enabled != nil && *p.Enabled {
+				v := true
+				entry.Enabled = &v
+			}
+			if p.Blocking != nil && *p.Blocking {
+				v := true
+				entry.Blocking = &v
+			}
+			if p.StaleHours != nil && def.DefaultStaleHours > 0 && *p.StaleHours > 0 && *p.StaleHours <= def.DefaultStaleHours {
+				v := *p.StaleHours
+				entry.StaleHours = &v
+			}
+			if entry.Enabled != nil || entry.Blocking != nil || entry.StaleHours != nil {
+				pre[id] = entry
+			}
+		}
+		if len(pre) > 0 {
+			ov.PreTask = pre
+		} else {
+			ov.PreTask = nil
+		}
+	}
 	return ov
 }
 
@@ -596,6 +631,24 @@ func validateUserOverride(ov ConfigOverride) error {
 		}
 		if m := strings.ToLower(strings.TrimSpace(*d.Mode)); m != "" && modeStrength[m] < modeStrength[base.Deterministic[id].Mode] {
 			return kernel.Invalid("account defaults can only make %s stricter than %s: weaken it on a project or repository", id, base.Deterministic[id].Mode)
+		}
+	}
+	for id, p := range ov.PreTask {
+		def, ok := knownPreTaskSet[id]
+		if !ok {
+			continue
+		}
+		if p.Enabled != nil && !*p.Enabled {
+			return kernel.Invalid("account defaults can only enable pre-task steps: disable %s on a project or repository", id)
+		}
+		if p.Blocking != nil && !*p.Blocking {
+			return kernel.Invalid("account defaults can only make pre-task steps blocking: weaken %s on a project or repository", id)
+		}
+		if p.StaleHours != nil && def.DefaultStaleHours > 0 && *p.StaleHours > def.DefaultStaleHours {
+			return kernel.Invalid("account defaults can only make %s stale_hours stricter than %dh: loosen it on a project or repository", id, def.DefaultStaleHours)
+		}
+		if p.TimeoutSec != nil {
+			return kernel.Invalid("account defaults can't set pre-task timeout_sec: set it on a project or repository")
 		}
 	}
 	return nil
@@ -747,8 +800,9 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 			t := true
 			uOv.ExpandedChecks = &t
 		}
-		apply(SourceUser, tightenOnly(uOv, eff))
-		userPreOv = user.Overrides
+		uTight := tightenOnly(uOv, eff)
+		apply(SourceUser, uTight)
+		userPreOv = uTight
 	}
 	apply(SourceProject, projectOv)
 	apply(SourceRepo, repoOv)

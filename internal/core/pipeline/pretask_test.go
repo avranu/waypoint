@@ -140,3 +140,67 @@ func TestValidatePreTaskOverridesRejectsInvalidInputs(t *testing.T) {
 		})
 	}
 }
+
+func TestPreTaskUserDefaultsTightenOnly(t *testing.T) {
+	bTrue := true
+	bFalse := false
+	stale6 := 6
+	stale720 := 720
+	timeout30 := 30
+
+	// Weakening pre-task values at user scope must be rejected by ValidateUserOverride.
+	for name, bad := range map[string]ConfigOverride{
+		"disable stack_base": {PreTask: map[string]PreTaskBlockOverride{PreTaskStackBase: {Enabled: &bFalse}}},
+		"weaken blocking":    {PreTask: map[string]PreTaskBlockOverride{PreTaskGitSync: {Blocking: &bFalse}}},
+		"loosen stale_hours": {PreTask: map[string]PreTaskBlockOverride{PreTaskPrepRefresh: {StaleHours: &stale720}}},
+		"set timeout_sec":    {PreTask: map[string]PreTaskBlockOverride{PreTaskGitSync: {TimeoutSec: &timeout30}}},
+	} {
+		if err := ValidateUserOverride(bad); err == nil {
+			t.Fatalf("ValidateUserOverride should reject %s", name)
+		}
+	}
+
+	// Tightening pre-task values at user scope must be accepted.
+	good := ConfigOverride{
+		PreTask: map[string]PreTaskBlockOverride{
+			PreTaskGitSync:     {Enabled: &bTrue, Blocking: &bTrue},
+			PreTaskPrepRefresh: {StaleHours: &stale6},
+		},
+	}
+	if err := ValidateUserOverride(good); err != nil {
+		t.Fatalf("ValidateUserOverride rejected tightening override: %v", err)
+	}
+
+	// Even if a stored user override carries weak values, Merge must strip them
+	// so another owner's project setting only stack_base_detect.blocking=true
+	// keeps enabled=true and default stale_hours.
+	user := UserDefaults{
+		UserID: 9,
+		Overrides: ConfigOverride{
+			PreTask: map[string]PreTaskBlockOverride{
+				PreTaskStackBase:   {Enabled: &bFalse},
+				PreTaskGitSync:     {Enabled: &bFalse},
+				PreTaskPrepRefresh: {StaleHours: &stale720},
+			},
+		},
+	}
+	proj := ConfigOverride{
+		PreTask: map[string]PreTaskBlockOverride{
+			PreTaskStackBase: {Blocking: &bTrue},
+		},
+	}
+	eff, prov := Merge(user, proj, ConfigOverride{})
+	byID := map[string]PreTaskBlock{}
+	for _, b := range eff.PreTask {
+		byID[b.ID] = b
+	}
+	if !byID[PreTaskStackBase].Enabled || !byID[PreTaskStackBase].Blocking || prov.PreTask[PreTaskStackBase] != SourceProject {
+		t.Fatalf("user default weakened project stack_base_detect: %+v prov=%q", byID[PreTaskStackBase], prov.PreTask[PreTaskStackBase])
+	}
+	if !byID[PreTaskGitSync].Enabled || prov.PreTask[PreTaskGitSync] != SourceSystem {
+		t.Fatalf("user default disabled git_sync: %+v prov=%q", byID[PreTaskGitSync], prov.PreTask[PreTaskGitSync])
+	}
+	if byID[PreTaskPrepRefresh].StaleHours != 24 || prov.PreTask[PreTaskPrepRefresh] != SourceSystem {
+		t.Fatalf("user default loosened prep_refresh stale_hours: %+v prov=%q", byID[PreTaskPrepRefresh], prov.PreTask[PreTaskPrepRefresh])
+	}
+}

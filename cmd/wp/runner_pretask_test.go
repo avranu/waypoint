@@ -1081,14 +1081,15 @@ func TestPreTaskPinnedStageWorktreeSafety(t *testing.T) {
 		BlockingStack: true,
 		Pinned:        true,
 	}, func(string, ...any) {})
-	if err != nil || createdPin || stackedPin || !strings.Contains(warnPin, "left untouched") {
+	if err != nil || createdPin || !stackedPin || !strings.Contains(warnPin, "rebase onto origin/feat/stage-parent before merging") {
 		t.Fatalf("pinned advanced-parent worktree: created=%v stacked=%v warn=%q err=%v", createdPin, stackedPin, warnPin, err)
 	}
 	if afterSHA := runGitOrFail(t, wt, "rev-parse", "HEAD"); afterSHA != stageSHA {
 		t.Fatalf("WP-2076 regression: pinned stage worktree commit rewritten from %s to %s", stageSHA, afterSHA)
 	}
 
-	// 3. Also prove a clean behind pinned worktree is NOT fast-forwarded.
+	// 3. Also prove a clean behind pinned worktree is NOT fast-forwarded, and when
+	// asked about an unrelated stack base it stays untouched with stacked=false and warning.
 	wtBehind, _, _, _, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-behind", worktreePrepOpts{}, func(string, ...any) {})
 	if err != nil {
 		t.Fatalf("create stage-behind: %v", err)
@@ -1101,31 +1102,54 @@ func TestPreTaskPinnedStageWorktreeSafety(t *testing.T) {
 	runGitOrFail(t, x.repo, "commit", "-m", "Main ahead")
 	runGitOrFail(t, x.repo, "push", "origin", "main")
 	runGitOrFail(t, x.repo, "fetch", "origin")
-	if _, _, _, _, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-behind", worktreePrepOpts{Pinned: true}, func(string, ...any) {}); err != nil {
-		t.Fatalf("pinned behind worktree failed: %v", err)
+	_, _, stackedUnrel, warnUnrel, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-behind", worktreePrepOpts{
+		StackBase:     "origin/feat/stage-parent",
+		BlockingStack: true,
+		Pinned:        true,
+	}, func(string, ...any) {})
+	if err != nil || stackedUnrel || !strings.Contains(warnUnrel, "not based on origin/feat/stage-parent") {
+		t.Fatalf("pinned behind worktree: stacked=%v warn=%q err=%v", stackedUnrel, warnUnrel, err)
 	}
 	if afterBehind := runGitOrFail(t, wtBehind, "rev-parse", "HEAD"); afterBehind != behindSHA {
 		t.Fatalf("WP-2076 regression: pinned clean worktree fast-forwarded from %s to %s", behindSHA, afterBehind)
 	}
 
-	// 4. resolvePinnedWorktreeName: accepts own-PID lock, rejects other live PID,
-	// rejects unregistered folder, and rejects symlink escaping .claude/worktrees.
+	// 4. resolvePinnedWorktreeNameForPID: accepts own-PID lock, rejects other live PID,
+	// rejects unregistered folder, rejects escaping symlink, and returns fallback reasons.
 	selfPID := os.Getpid()
 	runGitOrFail(t, x.repo, "worktree", "lock", "--reason", fmt.Sprintf("claude session test (pid %d)", selfPID), wt)
-	if got := resolvePinnedWorktreeName(ctx, x.repo, wt, selfPID, nil); got != "stage-wt" {
-		t.Fatalf("resolvePinnedWorktreeName rejected self-locked worktree: got %q, want stage-wt", got)
+	if got, why := resolvePinnedWorktreeNameForPID(ctx, x.repo, wt, selfPID, nil); got != "stage-wt" || why != "" {
+		t.Fatalf("resolvePinnedWorktreeNameForPID rejected self-locked worktree: got=%q why=%q", got, why)
 	}
-	if got := resolvePinnedWorktreeName(ctx, x.repo, wt, selfPID+1, nil); got != "" {
-		t.Fatalf("resolvePinnedWorktreeName accepted worktree locked by another PID: got %q", got)
+	if got, why := resolvePinnedWorktreeNameForPID(ctx, x.repo, wt, selfPID+1, nil); got != "" || !strings.Contains(why, "locked") {
+		t.Fatalf("resolvePinnedWorktreeNameForPID accepted worktree locked by another PID: got=%q why=%q", got, why)
+	}
+	// freeStaleWorktreeLock leaves live locks intact, and unlocks dead-PID locks (M2).
+	freeStaleWorktreeLock(ctx, x.repo, wt, nil)
+	if !lockedByOtherExcept(ctx, x.repo, wt, selfPID+1) {
+		t.Fatalf("freeStaleWorktreeLock unlocked a live lock")
 	}
 	runGitOrFail(t, x.repo, "worktree", "unlock", wt)
+
+	origLookup, origClock, origHost := lockProcLookup, lockClock, lockHost
+	t.Cleanup(func() { lockProcLookup, lockClock, lockHost = origLookup, origClock, origHost })
+	lockHost = func() string { return "testhost" }
+	lockClock = func() (time.Time, time.Duration, error) { return time.Now(), time.Hour, nil }
+	lockProcLookup = func(int) (lockProc, bool, error) { return lockProc{}, false, nil }
+	runGitOrFail(t, x.repo, "worktree", "lock", "--reason", "claude session dead (pid 999999 start 100 host testhost)", wt)
+	freeStaleWorktreeLock(ctx, x.repo, wt, nil)
+	if repoAfter, err := worktreeRepoAt(ctx, x.repo); err != nil {
+		t.Fatal(err)
+	} else if w := repoAfter.find(wt); w == nil || w.locked {
+		t.Fatalf("M2 regression: freeStaleWorktreeLock did not unlock dead-PID pinned worktree: %+v", w)
+	}
 
 	stray := filepath.Join(x.repo, autopilotWorktrees, "stray-dir")
 	if err := os.MkdirAll(stray, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolvePinnedWorktreeName(ctx, x.repo, stray, selfPID, nil); got != "" {
-		t.Fatalf("resolvePinnedWorktreeName accepted unregistered directory: got %q", got)
+	if got, why := resolvePinnedWorktreeNameForPID(ctx, x.repo, stray, selfPID, nil); got != "" || !strings.Contains(why, "not a registered") {
+		t.Fatalf("resolvePinnedWorktreeNameForPID accepted unregistered directory: got=%q why=%q", got, why)
 	}
 
 	outside := t.TempDir()
@@ -1133,7 +1157,7 @@ func TestPreTaskPinnedStageWorktreeSafety(t *testing.T) {
 	if err := os.Symlink(outside, escapeLink); err != nil {
 		t.Fatal(err)
 	}
-	if got := resolvePinnedWorktreeName(ctx, x.repo, escapeLink, selfPID, nil); got != "" {
-		t.Fatalf("resolvePinnedWorktreeName accepted escaping symlink: got %q", got)
+	if got, why := resolvePinnedWorktreeNameForPID(ctx, x.repo, escapeLink, selfPID, nil); got != "" || !strings.Contains(why, "outside") {
+		t.Fatalf("resolvePinnedWorktreeNameForPID accepted escaping symlink: got=%q why=%q", got, why)
 	}
 }

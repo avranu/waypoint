@@ -409,8 +409,15 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name st
 		if opts.Pinned {
 			if stackBase != "" {
 				stacked = gitRefIsAncestor(ctx, target, stackBase)
-				if !stacked {
-					warn = fmt.Sprintf("pinned stage worktree %s left untouched (not rebased onto %s)", target, stackBase)
+				if !stacked && codeindex.CheckRef(stackBase) == nil &&
+					gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultOriginRef(ctx, root)) {
+					// Keep stacked=true so the agent still gets the --base note and
+					// WP_PRETASK_BASE, while leaving unpushed stage commits untouched.
+					stacked = true
+					warn = fmt.Sprintf("pinned stage worktree %s has commits on an older %s (left untouched to preserve stage history; rebase onto %s before merging)", target, stackBase, stackBase)
+					say("%s", warn)
+				} else if !stacked {
+					warn = fmt.Sprintf("pinned stage worktree %s is not based on %s (left untouched to preserve stage history)", target, stackBase)
 					say("%s", warn)
 				}
 			}
