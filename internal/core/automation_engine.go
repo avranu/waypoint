@@ -126,8 +126,9 @@ func (p *parked) allWaitIDs() []int64 {
 }
 
 var (
-	errIssueGone = errors.New("the issue was deleted")
-	errCancelled = errors.New("the run was cancelled")
+	errIssueGone          = errors.New("the issue was deleted")
+	errCancelled          = errors.New("the run was cancelled")
+	errRunCancelledByUser = errors.New("cancelled by user")
 )
 
 // budgetError ends a run: one change set off too many actions.
@@ -253,16 +254,44 @@ func (x *execution) adopt(id string, row *RunStep, updatePrev bool) {
 }
 
 // adoptParallelChildren merges finished child outputs of a parallel block into
-// x.steps in declaration order without clobbering x.prev.
+// x.steps in declaration order without clobbering x.prev. In dry runs, child
+// steps have status "would_run" and are adopted as well so downstream templates
+// and only_if checks match sequential dry runs.
 func (x *execution) adoptParallelChildren(st Action, id string) {
 	for ci, child := range st.Steps {
 		cid := stepID(child, ci, id)
 		x.mu.Lock()
 		crow := x.rows[rowKey(cid, 1)]
 		x.mu.Unlock()
-		if crow != nil && stepFinished(crow.Status) {
+		if crow != nil && (stepFinished(crow.Status) || (x.dry && crow.Status == "would_run")) {
 			x.adopt(cid, crow, false)
 		}
+	}
+}
+
+// handleStepCancel settles a step interrupted by context cancellation:
+//   - user cancel (errRunCancelledByUser): marks the step cancelled and returns errCancelled.
+//   - run deadline (context.DeadlineExceeded): marks the step failed and returns ctx.Err().
+//   - graceful shutdown (any other parent ctx cancel): leaves the step 'running' so
+//     resumeRuns re-executes it after restart, and returns errCancelled.
+func (x *execution) handleStepCancel(ctx context.Context, row *RunStep) error {
+	now := x.s.now().UTC()
+	switch {
+	case errors.Is(context.Cause(ctx), errRunCancelledByUser):
+		x.mu.Lock()
+		row.Status = "cancelled"
+		row.FinishedAt = &now
+		x.mu.Unlock()
+		x.save(row)
+		return errCancelled
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		x.mu.Lock()
+		row.Status, row.Error, row.FinishedAt = "failed", "run timed out", &now
+		x.mu.Unlock()
+		x.save(row)
+		return ctx.Err()
+	default:
+		return errCancelled
 	}
 }
 
@@ -357,6 +386,9 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, pos int, snap *parallelSnapshot) error {
 	inParallel := snap != nil
 	if err := ctx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return err
+		}
 		return errCancelled
 	}
 	key := rowKey(id, iter)
@@ -425,6 +457,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		}
 		return nil
 	} else if err != nil {
+		if ctx.Err() != nil {
+			return x.handleStepCancel(ctx, row)
+		}
 		return fail(err)
 	}
 	if fresh && st.OnlyIf != "" {
@@ -458,6 +493,11 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			}
 			automationBudgetMu.Unlock()
 			if !ok {
+				now := x.s.now().UTC()
+				x.mu.Lock()
+				row.Status, row.Error, row.FinishedAt = "failed", excerpt(budgetError{}.Error(), 500), &now
+				x.mu.Unlock()
+				x.save(row)
 				return budgetError{}
 			}
 			refund = func() {
@@ -473,6 +513,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		if lerr != nil {
 			longStepLimitMu.Unlock()
 			refund()
+			if ctx.Err() != nil {
+				return x.handleStepCancel(ctx, row)
+			}
 			return fail(lerr)
 		}
 		if n >= longStepsPerHour {
@@ -499,6 +542,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			// a wakeup for a parallel sibling must not re-run its action.
 			open, oerr := x.s.openStepWait(ctx, x.run.ID, id, iter)
 			if oerr != nil {
+				if ctx.Err() != nil {
+					return x.handleStepCancel(ctx, row)
+				}
 				return fail(fmt.Errorf("read what the step was waiting for: %w", oerr))
 			}
 			if open != 0 {
@@ -506,6 +552,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			}
 			w, rerr := x.s.stepWait(ctx, x.run.ID, id, iter, retrySeq(row.Attempts))
 			if rerr != nil {
+				if ctx.Err() != nil {
+					return x.handleStepCancel(ctx, row)
+				}
 				return fail(fmt.Errorf("read what the step was waiting for: %w", rerr))
 			}
 			if w != nil {
@@ -540,15 +589,7 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		x.save(row)
 		return runErr
 	case ctx.Err() != nil && runErr != nil:
-		// During server shutdown (bgCtx cancelled), leave the step running so
-		// resumeRuns re-executes it after restart instead of marking cancelled.
-		if x.s.bgCtx == nil || x.s.bgCtx.Err() == nil {
-			x.mu.Lock()
-			row.Status = "cancelled"
-			x.mu.Unlock()
-			x.save(row)
-		}
-		return errCancelled
+		return x.handleStepCancel(ctx, row)
 	case runErr != nil && st.OnError == "retry" && row.Attempts <= st.Retries:
 		delay := defaultRetryWait
 		if st.RetryDelay != "" {
@@ -670,12 +711,28 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 // declaration order on join, and aggregates all parked waits before settling
 // failures so waiting branches are never abandoned.
 func (x *execution) parallel(ctx context.Context, st Action, id string, pos int, row *RunStep) error {
+	params := paramMap(&st, nil)
+	maxConc := parallelMaxConcurrencyDefault
+	if f, ok := anyFloat(params["max_concurrency"]); ok && f >= 1 {
+		maxConc = min(int(f), parallelMaxConcurrencyCap)
+	}
+	inputs := map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
 	if row == nil {
-		row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: "parallel", Label: "Run in parallel", Status: "running"}
+		row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: "parallel", Label: "Run in parallel", Status: "running", Inputs: inputs}
 		now := x.s.now().UTC()
 		row.StartedAt = &now
 		if st.OnlyIf != "" {
 			data, err := x.data(ctx)
+			if errors.Is(err, errIssueGone) {
+				row.Status, row.Log, row.FinishedAt = "skipped", "the issue was deleted", &now
+				x.mu.Lock()
+				x.rows[rowKey(id, 1)] = row
+				x.order = append(x.order, row)
+				x.mu.Unlock()
+				x.save(row)
+				x.adopt(id, row, true)
+				return nil
+			}
 			if err == nil {
 				var ok bool
 				if ok, err = renderOnlyIf(st.OnlyIf, data); err == nil && !ok {
@@ -690,6 +747,9 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 				}
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return x.handleStepCancel(ctx, row)
+				}
 				row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
 				x.mu.Lock()
 				x.rows[rowKey(id, 1)] = row
@@ -697,6 +757,9 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 				x.mu.Unlock()
 				x.save(row)
 				x.adopt(id, row, true)
+				if st.OnError == "continue" {
+					return nil
+				}
 				return fmt.Errorf("parallel: only if: %w", err)
 			}
 		}
@@ -705,13 +768,15 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		x.order = append(x.order, row)
 		x.mu.Unlock()
 		x.save(row)
+	} else {
+		x.mu.Lock()
+		row.Inputs = inputs
+		if row.Status == "waiting" {
+			row.Status = "running"
+		}
+		x.mu.Unlock()
+		x.save(row)
 	}
-	params := paramMap(&st, nil)
-	maxConc := parallelMaxConcurrencyDefault
-	if f, ok := anyFloat(params["max_concurrency"]); ok && f >= 1 {
-		maxConc = min(int(f), parallelMaxConcurrencyCap)
-	}
-	row.Inputs = map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
 
 	// Capture one immutable pre-parallel snapshot before spawning any branch.
 	snap := x.snapshotForParallel(pos)
@@ -783,6 +848,15 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	}
 	x.mu.Unlock()
 	outputs := map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "FailedBranches": failCount}
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		now := x.s.now().UTC()
+		x.mu.Lock()
+		row.Status, row.Error, row.FinishedAt = "failed", "run timed out", &now
+		row.Outputs = outputs
+		x.mu.Unlock()
+		x.save(row)
+		return ctx.Err()
+	}
 	if cancelled {
 		return errCancelled
 	}

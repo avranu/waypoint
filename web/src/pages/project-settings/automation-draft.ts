@@ -364,6 +364,8 @@ export function stepProblem(s: DStep, cat: Catalog, nested = false): string | nu
       break
     case 'parallel':
       if (nested) return 'A parallel block can’t be nested inside another repeat or parallel block'
+      if (a.on_error === 'retry')
+        return 'Parallel blocks don’t support retry; set retry on individual branch steps instead'
       if (s.kids.length === 0) return 'Add the steps to run in parallel'
       break
   }

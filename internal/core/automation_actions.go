@@ -287,7 +287,8 @@ func registerActions() {
 	registerAction(ActionDef{Name: "parallel", Label: "Run in parallel", Group: "Flow", Phrase: "run these steps in parallel",
 		Doc: "Run the child steps concurrently up to `max_concurrency` (1–8) and join before moving to the next step",
 		Params: []ParamDef{
-			{Name: "max_concurrency", Label: "Max concurrent", Type: PNumber, Default: 4, Min: f64(1), Max: f64(8)},
+			{Name: "max_concurrency", Label: "Max concurrent", Type: PNumber, Default: 4, Min: f64(1), Max: f64(8),
+				Help: "Limits branches running at the same time; parked waits (like delay or wait_for) release their slot while waiting."},
 		},
 		Outputs: []OutputDef{
 			{Name: "Branches", Type: "number"},

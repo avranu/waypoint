@@ -374,19 +374,27 @@ func flatSteps(steps []Action) []Action {
 // or retry, so a worker carries its runs rather than the request that
 // triggered them.
 func (r *Rule) isDurable() bool {
-	steps := flatSteps(r.Actions)
-	for n, a := range steps {
-		if a.OnError == "retry" {
-			return true
+	var check func(steps []Action, nested bool) bool
+	check = func(steps []Action, nested bool) bool {
+		for n, a := range steps {
+			if a.OnError == "retry" {
+				return true
+			}
+			// A review inside repeat or parallel joins into the parent block's
+			// aggregate outputs, so it is always durable regardless of branch order.
+			if a.Type == "review" && (nested || n < len(steps)-1) {
+				return true
+			}
+			if d := actionDef(a.Type); d != nil && d.Long {
+				return true
+			}
+			if len(a.Steps) > 0 && check(a.Steps, true) {
+				return true
+			}
 		}
-		if a.Type == "review" && n < len(steps)-1 {
-			return true
-		}
-		if d := actionDef(a.Type); d != nil && d.Long {
-			return true
-		}
+		return false
 	}
-	return false
+	return check(r.Actions, false)
 }
 
 // concurrency is the policy a run uses: the rule's, else skip for schedules

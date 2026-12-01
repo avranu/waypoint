@@ -433,10 +433,12 @@ const autoRunTimeout = 2 * time.Hour
 // executeRun walks a durable run's steps and records where it got to.
 func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	s.autoRuns.init()
-	ctx, cancel := context.WithTimeout(ctx, autoRunTimeout)
-	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, autoRunTimeout)
+	defer cancelTimeout()
+	ctx, cancelUser := context.WithCancelCause(ctx)
+	defer cancelUser(nil)
 	s.autoRuns.mu.Lock()
-	s.autoRuns.cancels[run.ID] = cancel
+	s.autoRuns.cancels[run.ID] = func() { cancelUser(errRunCancelledByUser) }
 	s.autoRuns.mu.Unlock()
 	defer func() {
 		s.autoRuns.mu.Lock()
@@ -484,7 +486,9 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 		x.order = append(x.order, st)
 	}
 	err = x.walk(ctx)
-	if s.bgCtx.Err() != nil {
+	// Graceful server shutdown cancels the signal ctx before svc.Close()
+	// cancels bgCtx; leave the run 'running' so resumeRuns picks it up on restart.
+	if s.bgCtx.Err() != nil || (ctx.Err() != nil && !errors.Is(context.Cause(ctx), errRunCancelledByUser) && !errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 		return
 	}
 	s.endDurable(done, x, run, err)
@@ -540,6 +544,9 @@ func (s *Service) endDurable(ctx context.Context, x *execution, run *AutomationR
 		return
 	}
 	if _, uerr := s.db.W.ExecContext(ctx, `UPDATE automation_waits SET resolved_at = ?, outcome = 'cancelled' WHERE run_id = ? AND resolved_at IS NULL`, now, run.ID); uerr != nil {
+		s.log.WarnContext(ctx, "best-effort write failed", "err", uerr)
+	}
+	if _, uerr := s.db.W.ExecContext(ctx, `UPDATE automation_run_steps SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('running','waiting')`, now, run.ID); uerr != nil {
 		s.log.WarnContext(ctx, "best-effort write failed", "err", uerr)
 	}
 	s.cancelRunMessages(ctx, run.ID)

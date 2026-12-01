@@ -256,7 +256,8 @@ func TestParallelBranchSnapshotIsolation(t *testing.T) {
 	p := e.project(e.admin, "WP", "kanban")
 
 	// 1. Sibling outputs stay invisible during parallel execution even when
-	// max_concurrency=1 forces branch b to start after branch a finishes.
+	// max_concurrency=1 serializes the two branches (whichever runs second
+	// must not see the first branch's outputs or Previous).
 	a := e.addAuto(p, "Siblings", Rule{
 		Trigger: Trigger{Event: "manual"},
 		Actions: []Action{
@@ -265,7 +266,7 @@ func TestParallelBranchSnapshotIsolation(t *testing.T) {
 				Type: "parallel", ID: "fan",
 				Extra: map[string]any{"max_concurrency": 1},
 				Steps: []Action{
-					{Type: "create_issue", ID: "first", Title: "Branch A"},
+					{Type: "create_issue", ID: "first", Title: "pre={{.Steps.pre.Key}} prev={{.Previous.Key}} sib={{.Steps.second.Key}}"},
 					{Type: "create_issue", ID: "second", Title: "pre={{.Steps.pre.Key}} prev={{.Previous.Key}} sib={{.Steps.first.Key}}"},
 				},
 			},
@@ -277,22 +278,26 @@ func TestParallelBranchSnapshotIsolation(t *testing.T) {
 	if run.Status != RunSucceeded {
 		t.Fatalf("run %s: %s", run.Status, run.Error)
 	}
-	var preKey, secondKey string
+	var preKey, firstKey, secondKey string
 	for _, st := range run.Steps {
 		switch st.StepID {
 		case "pre":
 			preKey, _ = st.Outputs["Key"].(string)
+		case "first":
+			firstKey, _ = st.Outputs["Key"].(string)
 		case "second":
 			secondKey, _ = st.Outputs["Key"].(string)
 		}
 	}
-	gotIss, err := e.s.GetIssue(ctx, e.admin, secondKey)
-	if err != nil {
-		t.Fatalf("GetIssue(%s): %v", secondKey, err)
-	}
 	wantTitle := fmt.Sprintf("pre=%s prev=%s sib=", preKey, preKey)
-	if gotIss.Title != wantTitle {
-		t.Fatalf("branch B saw %q, want %q (must see pre-parallel snapshot only, never sibling output)", gotIss.Title, wantTitle)
+	for _, pair := range []struct{ name, key string }{{"first", firstKey}, {"second", secondKey}} {
+		gotIss, err := e.s.GetIssue(ctx, e.admin, pair.key)
+		if err != nil {
+			t.Fatalf("GetIssue(%s): %v", pair.key, err)
+		}
+		if gotIss.Title != wantTitle {
+			t.Fatalf("branch %s saw %q, want %q (must see pre-parallel snapshot only, never sibling output)", pair.name, gotIss.Title, wantTitle)
+		}
 	}
 
 	// 2. Snapshot open_pr isolation (including resume when a sibling's open_pr
@@ -353,6 +358,9 @@ func TestParallelBranchStaysParkedOnSiblingWakeup(t *testing.T) {
 	e := newEnv(t)
 	p := e.project(e.admin, "Wake", "")
 	key := t.Name()
+	flakyMu.Lock()
+	flakyCalls[key] = 0
+	flakyMu.Unlock()
 	calls := func() int {
 		flakyMu.Lock()
 		defer flakyMu.Unlock()
@@ -416,5 +424,333 @@ func TestLongStepLimitRefundsActionBudget(t *testing.T) {
 	}
 	if n != 5 {
 		t.Fatalf("budget = %d after a step that never ran, want 5", n)
+	}
+}
+
+// TestAutomationParallelDryRunAdoptsBranchOutputs proves TestAutomation (dry
+// run) adopts "would_run" parallel branch outputs so downstream only_if checks
+// match sequential dry runs.
+func TestAutomationParallelDryRunAdoptsBranchOutputs(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "DryPar", "")
+	a := e.addAuto(p, "DryParallel", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{
+					{Type: "create_issue", ID: "b1", Title: "Branch 1"},
+				},
+			},
+			{
+				Type:   "create_issue",
+				ID:     "after",
+				OnlyIf: "{{.Steps.b1.OK}}",
+				Title:  "After dry parallel",
+			},
+		},
+	})
+	res, err := e.s.TestAutomation(e.ctx, e.admin, a.ID, TestInput{})
+	if err != nil {
+		t.Fatalf("TestAutomation: %v", err)
+	}
+	after := stepByID(&AutomationRun{Steps: res.Steps}, "after")
+	if after == nil || after.Status != "would_run" {
+		t.Fatalf("after step in dry run = %+v, want would_run", after)
+	}
+}
+
+// TestAutomationParallelShutdownResumeVsUserCancel proves that cancelling a
+// run's parent context mid-step (as graceful shutdown does before svc.Close
+// cancels bgCtx) leaves the in-flight branch 'running' so resumeRuns re-runs
+// it, whereas user cancel (errRunCancelledByUser) marks it 'cancelled'.
+func TestAutomationParallelShutdownResumeVsUserCancel(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "ShutdownPar", "")
+	key := t.Name()
+	started := make(chan struct{}, 1)
+	flakyMu.Lock()
+	flakyCalls[key] = 0
+	ctxBlockStart[key] = started
+	flakyMu.Unlock()
+	defer func() {
+		flakyMu.Lock()
+		delete(ctxBlockStart, key)
+		flakyMu.Unlock()
+	}()
+
+	a := e.addAuto(p, "ShutdownParallel", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{
+					{Type: "test_ctx_block", ID: "slow", Extra: map[string]any{"key": key}},
+					{Type: "create_issue", ID: "quick", Title: "Quick branch"},
+				},
+			},
+			{Type: "create_issue", ID: "after", Title: "After {{.Steps.fan.Succeeded}}/{{.Steps.fan.Branches}}"},
+		},
+	})
+	run := e.manual(a, nil)
+
+	// Simulate graceful shutdown: cancel the run's parent ctx (NOT bgCtx, NOT user cancel).
+	shutCtx, shutCancel := context.WithCancel(e.ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		r, err := e.s.claimAutomationRun(shutCtx)
+		if err != nil || r == nil {
+			t.Errorf("claimAutomationRun: r=%v err=%v", r, err)
+			return
+		}
+		e.s.executeRun(shutCtx, r)
+	}()
+	<-started
+	shutCancel()
+	<-done
+
+	mid := e.run(run.ID)
+	if mid.Status != RunRunning {
+		t.Fatalf("after shutdown cancel: run status = %s, want running", mid.Status)
+	}
+	if slow := stepByID(mid, "slow"); slow == nil || slow.Status != "running" {
+		t.Fatalf("after shutdown cancel: slow step = %+v, want running (not cancelled)", slow)
+	}
+
+	// Simulate restart: resumeRuns requeues running runs and slow re-executes to completion.
+	e.s.resumeRuns(e.ctx)
+	e.s.DrainAutomationRuns(e.ctx)
+	fin := e.run(run.ID)
+	if fin.Status != RunSucceeded {
+		t.Fatalf("after restart resume: run status = %s (%s), want succeeded", fin.Status, fin.Error)
+	}
+	if slow := stepByID(fin, "slow"); slow == nil || slow.Status != "succeeded" {
+		t.Fatalf("after restart resume: slow step = %+v, want succeeded", slow)
+	}
+	if flakyCount(key) != 2 {
+		t.Fatalf("slow step calls = %d, want 2 (interrupted once, re-executed on resume)", flakyCount(key))
+	}
+	after := stepByID(fin, "after")
+	if after == nil || after.Status != "succeeded" {
+		t.Fatalf("after step = %+v, want succeeded", after)
+	}
+	afterIss, err := e.s.GetIssue(e.ctx, e.admin, after.Outputs["Key"].(string))
+	if err != nil {
+		t.Fatalf("GetIssue(after): %v", err)
+	}
+	if afterIss.Title != "After 2/2" {
+		t.Fatalf("after title = %q, want %q", afterIss.Title, "After 2/2")
+	}
+
+	// Contrast: explicit user cancel (errRunCancelledByUser) marks the step cancelled.
+	keyUser := t.Name() + "_user"
+	startedUser := make(chan struct{}, 1)
+	flakyMu.Lock()
+	flakyCalls[keyUser] = 0
+	ctxBlockStart[keyUser] = startedUser
+	flakyMu.Unlock()
+	defer func() {
+		flakyMu.Lock()
+		delete(ctxBlockStart, keyUser)
+		flakyMu.Unlock()
+	}()
+	userCtx, userCancel := context.WithCancelCause(e.ctx)
+	n := automationBudget
+	xUser := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: a,
+		rule: &Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "test_ctx_block", ID: "u1", Extra: map[string]any{"key": keyUser}}}},
+		ev:   &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	uDone := make(chan error, 1)
+	go func() { uDone <- xUser.walk(userCtx) }()
+	<-startedUser
+	userCancel(errRunCancelledByUser)
+	if err := <-uDone; !errors.Is(err, errCancelled) {
+		t.Fatalf("user cancel walk err = %v, want errCancelled", err)
+	}
+	if row := xUser.rows[rowKey("u1", 1)]; row == nil || row.Status != "cancelled" {
+		t.Fatalf("user-cancelled step = %+v, want status=cancelled", row)
+	}
+}
+
+// TestAutomationParallelStopFailureResumeAndBudgetCleanup verifies:
+// (1) on_error=stop with a failing branch and a waiting sibling still parks,
+//
+//	lets the sibling finish, then fails the block/run;
+//
+// (2) a post-parallel wait/resume restores parallel child outputs via adoptParallelChildren;
+// (3) budget exhaustion settles waiting sibling rows in DB to 'cancelled' and marks
+//
+//	the over-budget branch 'failed';
+//
+// (4) parallel only_if false skips, only_if error honors on_error=continue,
+//
+//	branch-level retry works inside parallel, and Rule.isDurable() is order-independent
+//	for parallel([comment, review]) vs parallel([review, comment]).
+func TestAutomationParallelStopFailureResumeAndBudgetCleanup(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	p := e.project(e.admin, "EdgePar", "")
+
+	// 1. on_error=stop (default) with one failing branch + one waiting branch.
+	aStop := e.addAuto(p, "StopFailWait", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan",
+			Steps: []Action{
+				{Type: "delay", ID: "wait_b", Extra: map[string]any{"duration": "5m"}},
+				{Type: "comment", ID: "fail_b", Body: "no issue"},
+			},
+		}},
+	})
+	rStop := e.manual(aStop, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(rStop.ID); got.Status != RunWaiting {
+		t.Fatalf("stop+wait initial status = %s, want waiting", got.Status)
+	}
+	e.setClock(e.clockNow().Add(10 * time.Minute))
+	e.s.DrainAutomationRuns(e.ctx)
+	gotStop := e.run(rStop.ID)
+	if gotStop.Status != RunFailed {
+		t.Fatalf("stop+wait resumed status = %s, want failed", gotStop.Status)
+	}
+	if wb := stepByID(gotStop, "wait_b"); wb == nil || wb.Status != "succeeded" {
+		t.Fatalf("wait_b must finish before block fails: %+v", wb)
+	}
+
+	// 2. Resume after a completed parallel block restores child outputs into .Steps.
+	aPost := e.addAuto(p, "PostParallelWait", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{{Type: "create_issue", ID: "p1", Title: "Parallel child"}},
+			},
+			{Type: "delay", ID: "pause", Extra: map[string]any{"duration": "5m"}},
+			{Type: "create_issue", ID: "after", OnlyIf: "{{.Steps.p1.OK}}", Title: "Saw {{.Steps.p1.Key}}"},
+		},
+	})
+	rPost := e.manual(aPost, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(rPost.ID); got.Status != RunWaiting {
+		t.Fatalf("post-parallel wait status = %s, want waiting", got.Status)
+	}
+	e.setClock(e.clockNow().Add(10 * time.Minute))
+	e.s.DrainAutomationRuns(e.ctx)
+	gotPost := e.run(rPost.ID)
+	if gotPost.Status != RunSucceeded {
+		t.Fatalf("post-parallel resumed status = %s (%s), want succeeded", gotPost.Status, gotPost.Error)
+	}
+	afterStep := stepByID(gotPost, "after")
+	if afterStep == nil || afterStep.Status != "succeeded" {
+		t.Fatalf("post-parallel after step = %+v, want succeeded", afterStep)
+	}
+
+	// 3. Budget exhaustion alongside a waiting sibling settles the waiting sibling row to 'cancelled'.
+	// Burn 49 of the 50 action budget before parallel (leaving budget=1): delay (cost 1)
+	// always reserves its slot and parks in 'waiting', while create_subtasks (cost 5 > 1)
+	// always hits budgetError regardless of goroutine scheduling order.
+	mkTitles := func(n int) []string {
+		out := make([]string, n)
+		for i := range out {
+			out[i] = fmt.Sprintf("t%d", i)
+		}
+		return out
+	}
+	aBud := e.addAuto(p, "BudgetWithWait", Rule{
+		Trigger: Trigger{Event: "created"},
+		Actions: []Action{
+			{Type: "create_issue", ID: "burn0", Title: "Burn 1"},
+			{Type: "create_subtasks", ID: "burn1", Titles: mkTitles(16)},
+			{Type: "create_subtasks", ID: "burn2", Titles: mkTitles(16)},
+			{Type: "create_subtasks", ID: "burn3", Titles: mkTitles(16)},
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{
+					{Type: "delay", ID: "wait_b", Extra: map[string]any{"duration": "10m"}},
+					{Type: "create_subtasks", ID: "over", Titles: mkTitles(5)},
+				},
+			},
+		},
+	})
+	if _, err := e.s.CreateIssue(e.ctx, e.admin, IssueInput{Project: p.Key, Title: "Trigger budget test"}); err != nil {
+		t.Fatalf("CreateIssue: %v", err)
+	}
+	e.s.Wait()
+	e.s.DrainAutomationRuns(e.ctx)
+	budRuns := e.runs(aBud)
+	if len(budRuns) != 1 {
+		t.Fatalf("expected 1 BudgetWithWait run, got %d", len(budRuns))
+	}
+	gotBud := e.run(budRuns[0].ID)
+	if gotBud.Status != RunFailed {
+		t.Fatalf("budget+wait status = %s, want failed", gotBud.Status)
+	}
+	if wb := stepByID(gotBud, "wait_b"); wb == nil || wb.Status != "cancelled" {
+		t.Fatalf("waiting sibling row must be settled to cancelled after budget failure: %+v", wb)
+	}
+	if ov := stepByID(gotBud, "over"); ov == nil || ov.Status != "failed" {
+		t.Fatalf("over-budget branch must be recorded failed: %+v", ov)
+	}
+
+	// 4. parallel only_if false -> skipped; only_if error with on_error=continue -> continues.
+	aOnly := e.addAuto(p, "OnlyIfPar", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{Type: "parallel", ID: "skip_p", OnlyIf: "false", Steps: []Action{{Type: "create_issue", ID: "s1", Title: "Never"}}},
+			{Type: "parallel", ID: "err_p", OnlyIf: "{{.NoSuchField.Boom}}", OnError: "continue", Steps: []Action{{Type: "create_issue", ID: "s2", Title: "Never"}}},
+			{Type: "create_issue", ID: "done", Title: "Reached end"},
+		},
+	})
+	rOnly := e.manual(aOnly, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	gotOnly := e.run(rOnly.ID)
+	if gotOnly.Status != RunSucceeded {
+		t.Fatalf("only_if parallel status = %s (%s), want succeeded", gotOnly.Status, gotOnly.Error)
+	}
+	if sp := stepByID(gotOnly, "skip_p"); sp == nil || sp.Status != "skipped" {
+		t.Fatalf("skip_p = %+v, want skipped", sp)
+	}
+	if ep := stepByID(gotOnly, "err_p"); ep == nil || ep.Status != "failed" {
+		t.Fatalf("err_p = %+v, want failed", ep)
+	}
+	if dn := stepByID(gotOnly, "done"); dn == nil || dn.Status != "succeeded" {
+		t.Fatalf("done = %+v, want succeeded", dn)
+	}
+
+	// 5. Branch-level on_error=retry inside parallel succeeds after retry wait.
+	retryKey := t.Name() + "_retry"
+	flakyMu.Lock()
+	flakyCalls[retryKey] = 0
+	flakyMu.Unlock()
+	aRetry := e.addAuto(p, "BranchRetry", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan",
+			Steps: []Action{
+				{Type: "test_flaky", ID: "flaky", OnError: "retry", Retries: 2, RetryDelay: "1m", Extra: map[string]any{"key": retryKey, "fail": 1}},
+				{Type: "create_issue", ID: "ok_b", Title: "OK branch"},
+			},
+		}},
+	})
+	rRetry := e.manual(aRetry, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(rRetry.ID); got.Status != RunWaiting {
+		t.Fatalf("branch retry initial status = %s, want waiting", got.Status)
+	}
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(rRetry.ID); got.Status != RunSucceeded {
+		t.Fatalf("branch retry resumed status = %s (%s), want succeeded", got.Status, got.Error)
+	}
+
+	// 6. Rule.isDurable() treats review inside parallel as durable regardless of branch order.
+	r1 := Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "parallel", Steps: []Action{{Type: "comment", Body: "hi"}, {Type: "review"}}}}}
+	r2 := Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "parallel", Steps: []Action{{Type: "review"}, {Type: "comment", Body: "hi"}}}}}
+	if !r1.isDurable() || !r2.isDurable() {
+		t.Fatalf("expected both parallel([comment, review]) and parallel([review, comment]) to be durable: r1=%v r2=%v", r1.isDurable(), r2.isDurable())
 	}
 }

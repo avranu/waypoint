@@ -75,7 +75,7 @@ function earlierSteps(steps: DStep[], step: DStep): DStep[] {
   )
   const block = order.find((s) => s.a.type === 'parallel' && s.kids.some((k) => k.uid === step.uid))
   if (!block) return before
-  const beside = new Set(flat(block.kids).map((s) => s.uid))
+  const beside = new Set([block.uid, ...flat(block.kids).map((s) => s.uid)])
   return before.filter((s) => !beside.has(s.uid))
 }
 
@@ -190,8 +190,11 @@ function StepRow({
     if (!nd) return
     api.change(step.uid, (s) => {
       const na = defaultAction(nd)
-      for (const k of ['id', 'only_if', 'on_error', 'retries', 'retry_delay'] as const)
+      const dropRetry = type === 'parallel' && s.a.on_error === 'retry'
+      for (const k of ['id', 'only_if', 'on_error', 'retries', 'retry_delay'] as const) {
+        if (dropRetry && (k === 'on_error' || k === 'retries' || k === 'retry_delay')) continue
         if (s.a[k] !== undefined) na[k] = s.a[k] as never
+      }
       return { ...s, a: na, kids: type === 'repeat' || type === 'parallel' ? s.kids : [] }
     })
   }
@@ -408,7 +411,9 @@ function StepOptions({ step }: { step: DStep }) {
           >
             <option value="stop">stop the automation</option>
             <option value="continue">carry on with the next step</option>
-            <option value="retry">try again</option>
+            {(a.type !== 'parallel' || a.on_error === 'retry') && (
+              <option value="retry">try again</option>
+            )}
           </Select>
           {a.on_error === 'retry' && (
             <>
