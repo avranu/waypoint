@@ -544,11 +544,52 @@ func findingPlace(f *findingRow) string {
 	return f.Path
 }
 
+type findingThreadClose struct {
+	finding *findingRow
+	msg     string
+	resolve bool
+}
+
+// threadHasWaypointReply reports whether th already contains a Waypoint reply
+// after its root comment (WP-2090).
+func threadHasWaypointReply(th ReviewThread) bool {
+	return threadHasWaypointReplyMatching(th, func(string) bool { return true })
+}
+
+// threadHasWaypointReplyMatching reports whether th already contains a
+// Waypoint reply after its root comment whose body matches pred (WP-2090).
+func threadHasWaypointReplyMatching(th ReviewThread, pred func(string) bool) bool {
+	for i := 1; i < len(th.Comments); i++ {
+		if strings.Contains(th.Comments[i].Body, "<!-- waypoint-reply -->") && pred(th.Comments[i].Body) {
+			return true
+		}
+	}
+	return false
+}
+
 // closeFindingThread replies in a finding's thread and resolves it where
 // the forge lets Waypoint. Best effort: the finding's state is what counts.
 func (s *Service) closeFindingThread(ctx context.Context, pr *PullRequest, fnd *findingRow, msg string, resolve bool) {
+	s.closeFindingThreads(ctx, pr, []findingThreadClose{{finding: fnd, msg: msg, resolve: resolve}})
+}
+
+// closeFindingThreads batches inline replies for one or more findings into a
+// single Forgejo review (ReplyToThreads), skips posting duplicate replies when
+// the thread or linked review_comment already has a Waypoint reply, and marks
+// linked review_comments.reply_id so answerVerified does not double-reply
+// (WP-2090).
+func (s *Service) closeFindingThreads(ctx context.Context, pr *PullRequest, items []findingThreadClose) {
 	cl, ok := s.Forges.(ForgeThreads)
-	if !ok || fnd.threadID == "" {
+	if !ok || len(items) == 0 {
+		return
+	}
+	var active []findingThreadClose
+	for _, it := range items {
+		if it.finding != nil && it.finding.threadID != "" {
+			active = append(active, it)
+		}
+	}
+	if len(active) == 0 {
 		return
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
@@ -556,64 +597,295 @@ func (s *Service) closeFindingThread(ctx context.Context, pr *PullRequest, fnd *
 		return
 	}
 	bf := botForge(f)
-	th := ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
-	if fnd.Line != nil {
-		th.Line = *fnd.Line
-	}
+	byThreadID := map[string]ReviewThread{}
 	if ts, err := cl.ReviewThreads(ctx, f, pr.Repo, pr.Number); err == nil {
 		for _, x := range ts {
-			if x.ID == fnd.threadID {
-				th = x
-			}
+			byThreadID[x.ID] = x
 		}
 	}
 	fp := &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, URL: pr.URL}
-	posted := false
-	if msg != "" {
-		if _, err := cl.ReplyToThread(ctx, bf, pr.Repo, fp, th, msg+"\n<!-- waypoint-reply -->"); err != nil {
-			s.log.Debug("reply in finding thread", "repo", pr.Repo, "number", pr.Number, "err", err)
-		} else {
-			posted = true
+
+	type pendingReply struct {
+		fnd *findingRow
+		th  ReviewThread
+		msg string
+	}
+	var toReply []pendingReply
+	resolved := make([]ReviewThread, 0, len(active))
+	for _, it := range active {
+		fnd := it.finding
+		th, found := byThreadID[fnd.threadID]
+		if !found {
+			th = ReviewThread{ID: fnd.threadID, Path: fnd.Path, Comments: []ThreadComment{{ID: fnd.commentID, SHA: fnd.headSHA}}}
+			if fnd.Line != nil {
+				th.Line = *fnd.Line
+			}
+		}
+		if it.msg != "" {
+			// The same note twice is a duplicate; a new one ("Fixed in <new-sha>"
+			// after a regression, or a dismissal after a fix) still goes
+			// (WP-2090). The thread says what was posted; when it couldn't be
+			// read, the replies recorded for the finding say it (c7894).
+			already := threadHasWaypointReplyMatching(th, func(body string) bool {
+				return strings.Contains(body, it.msg)
+			})
+			if !already && !found {
+				already = s.findingReplyPosted(ctx, fnd, it.msg)
+			}
+			if !already {
+				toReply = append(toReply, pendingReply{fnd: fnd, th: th, msg: it.msg + "\n<!-- waypoint-reply -->"})
+			}
+		}
+		if it.resolve {
+			resolved = append(resolved, th)
 		}
 	}
-	if resolve {
+
+	if len(toReply) > 0 {
+		ids := make([]string, len(toReply))
+		if br, ok := s.Forges.(ForgeBatchReplies); ok {
+			var batch []ThreadReply
+			var batchIdx []int
+			for i, p := range toReply {
+				if p.th.Path != "" && p.th.Line > 0 {
+					batch = append(batch, ThreadReply{Thread: p.th, Body: p.msg})
+					batchIdx = append(batchIdx, i)
+				}
+			}
+			if len(batch) > 0 {
+				bids, rerr := br.ReplyToThreads(ctx, bf, pr.Repo, fp, batch)
+				if rerr != nil {
+					s.log.WarnContext(ctx, "batch reply in finding threads", "repo", pr.Repo, "number", pr.Number, "err", rerr)
+				}
+				for bi, idx := range batchIdx {
+					if bi < len(bids) && bids[bi] != "" {
+						ids[idx] = bids[bi]
+					}
+				}
+			}
+		}
+		// Fallback for non-batch forges, outdated threads (Line==0), or failed
+		// batch items so closing replies are never silently lost.
+		for i, p := range toReply {
+			if ids[i] != "" {
+				continue
+			}
+			id, rerr := cl.ReplyToThread(ctx, bf, pr.Repo, fp, p.th, p.msg)
+			if errors.Is(rerr, ErrUnsupported) {
+				if prc, ok := s.Forges.(ForgePRs); ok {
+					lead := fmt.Sprintf("On `%s`:\n\n%s", findingPlace(p.fnd), p.msg)
+					if c, cerr := prc.PostPRComment(ctx, bf, pr.Repo, pr.Number, lead); cerr == nil && c != nil {
+						id, rerr = cmp(c.ID, "posted"), nil
+					}
+				}
+			}
+			if rerr != nil {
+				s.log.WarnContext(ctx, "reply in finding thread", "repo", pr.Repo, "number", pr.Number, "err", rerr)
+				continue
+			}
+			ids[i] = cmp(id, "posted")
+		}
+		round := s.roundOf(ctx, pr.ID)
+		for i, p := range toReply {
+			if ids[i] == "" {
+				continue
+			}
+			if err := s.recordFindingReply(ctx, pr, p.fnd, ids[i], strings.TrimSuffix(p.msg, "\n<!-- waypoint-reply -->"), round); err != nil {
+				// The forge has the reply: say so, as the record that would stop a
+				// second one is missing (c7897).
+				s.log.WarnContext(ctx, "record a reply in a finding thread", "pr", pr.ID, "finding", p.fnd.ID, "reply", ids[i], "err", err)
+			}
+		}
+	}
+	for _, th := range resolved {
 		if err := cl.ResolveThread(ctx, bf, pr.Repo, fp, th); err != nil && !errors.Is(err, ErrUnsupported) {
 			s.log.Debug("resolve finding thread", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
 	}
-	if posted {
-		_, _ = s.db.W.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, fnd.ID)
+}
+
+// findingThreadComments is where a finding's thread is among the review
+// comments: the comments of the finding that are in its thread (the thread's
+// id, or its root comment's). Another comment linked to the finding, in
+// another thread or none, isn't answered by a reply in this one (c7917).
+const findingThreadComments = `finding_id = ? AND (thread_id = ? OR (ext_id = ? AND ext_id != ''))`
+
+// findingReplyPosted says whether msg was already posted as a reply in the
+// finding's thread, as recordFindingReply records it. Only the same note
+// counts: a later "Fixed in <new-sha>" is a new reply. A read that fails
+// counts as not posted (a duplicate note is the safe side).
+func (s *Service) findingReplyPosted(ctx context.Context, fnd *findingRow, msg string) bool {
+	var n int
+	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_comment_events
+		WHERE comment_id IN (SELECT id FROM review_comments WHERE `+findingThreadComments+`) AND replied = 1 AND instr(note, ?) > 0`,
+		fnd.ID, fnd.threadID, fnd.commentID, excerpt(msg, 2000)).Scan(&n)
+	if err != nil {
+		s.log.WarnContext(ctx, "read replies in a finding thread", "finding", fnd.ID, "err", err)
+		return false
 	}
+	return n > 0
+}
+
+// recordFindingReply records a reply posted in a finding's thread: the
+// finding's reply count, and on the review comments in that thread the reply
+// and a reply event with the note, as recordPostedReply does for other
+// comments (2384.22). The finding's comments in other threads keep their own
+// answers (c7917).
+func (s *Service) recordFindingReply(ctx context.Context, pr *PullRequest, fnd *findingRow, replyID, msg string, round int) error {
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = replies_seen + 1 WHERE id = ?`, fnd.ID); err != nil {
+			return err
+		}
+		rows, err := t.QueryContext(ctx, `SELECT id, verdict FROM review_comments WHERE `+findingThreadComments, fnd.ID, fnd.threadID, fnd.commentID)
+		if err != nil {
+			return err
+		}
+		type rcRow struct {
+			id      int64
+			verdict string
+		}
+		var rcs []rcRow
+		for rows.Next() {
+			var r rcRow
+			if err := rows.Scan(&r.id, &r.verdict); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			rcs = append(rcs, r)
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		for _, r := range rcs {
+			if _, err := t.ExecContext(ctx, `UPDATE review_comments SET reply_id = ? WHERE id = ? AND reply_id = ''`, replyID, r.id); err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, replied, by_kind, by_name, round, note, created_at)
+				VALUES (?,?,?,'',1,'system','waypoint',?,?,?)`, r.id, pr.ID, r.verdict, round, excerpt(msg, 2000), s.nowMS()); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// repeatDedupLines is the same-file line window for deduplicating slightly
+// reworded repeats of earlier Waypoint findings (WP-2087). Kept separate from
+// verifyAgreedLines so tuning verifier agreement doesn't alter dedup.
+const repeatDedupLines = 5
+
+// repeatStopwords are high-frequency English and code words excluded from
+// proximity-dedup overlap so unrelated findings sharing generic terms like
+// "check" or "error" near each other are not suppressed (WP-2087).
+var repeatStopwords = map[string]bool{
+	"this": true, "that": true, "with": true, "from": true, "when": true,
+	"where": true, "which": true, "then": true, "than": true, "have": true,
+	"been": true, "will": true, "would": true, "could": true, "should": true,
+	"does": true, "into": true, "onto": true, "only": true, "also": true,
+	"some": true, "such": true, "more": true, "most": true, "each": true,
+	"both": true, "code": true, "file": true, "line": true, "func": true,
+	"function": true, "method": true, "error": true, "errors": true,
+	"return": true, "returns": true, "returned": true, "value": true,
+	"values": true, "check": true, "checks": true, "checked": true,
+	"true": true, "false": true, "still": true, "never": true, "always": true,
+	"before": true, "after": true, "because": true, "without": true, "using": true,
+	"call": true, "calls": true, "called": true, "case": true, "type": true,
+	"field": true, "name": true, "path": true, "data": true, "state": true,
+	"missing": true, "wrong": true, "invalid": true, "empty": true,
+}
+
+func repeatClaimOverlap(a, b string) (shared int, ratio float64) {
+	filter := func(s string) map[string]bool {
+		raw := claimWords(s)
+		out := make(map[string]bool, len(raw))
+		for w := range raw {
+			if !repeatStopwords[w] {
+				out[w] = true
+			}
+		}
+		return out
+	}
+	wa, wb := filter(a), filter(b)
+	if len(wa) == 0 || len(wb) == 0 {
+		return 0, 0
+	}
+	for w := range wa {
+		if wb[w] {
+			shared++
+		}
+	}
+	return shared, float64(shared) / float64(min(len(wa), len(wb)))
 }
 
 // dropRepeated leaves out findings that restate one already raised on the
 // pull request, in the form the forge shows: open ones, ones a person
 // resolved, dismissed or the bot withdrew (a fixed finding may come back:
-// that is a regression), and other reviewers' open comments.
+// that is a regression), and other reviewers' open comments. Same-file
+// findings within repeatDedupLines of an earlier Waypoint finding also dedup
+// when they share meaningful domain tokens (ignoring stopwords), without
+// letting a low-severity dismissal silently swallow an unrelated P0/P1 finding
+// (WP-2087).
 func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding, threads []ReviewThread) ([]Finding, int, error) {
 	findings, err := s.prFindings(ctx, s.db.R, prID)
 	if err != nil {
 		return nil, 0, err
 	}
-	type prior struct{ path, text string }
+	type prior struct {
+		path, text string
+		line       int
+		severity   string
+		isFinding  bool
+	}
 	var earlier []prior
 	for _, f := range findings {
 		if f.State != FindingFixed {
-			earlier = append(earlier, prior{f.Path, f.Claim})
+			line := 0
+			if f.Line != nil {
+				line = *f.Line
+			}
+			earlier = append(earlier, prior{path: f.Path, text: f.Claim, line: line, severity: f.Severity, isFinding: true})
 		}
 	}
 	for _, th := range threads {
 		if th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
 			continue
 		}
-		earlier = append(earlier, prior{th.Path, th.root().Body})
+		earlier = append(earlier, prior{path: th.Path, text: th.root().Body, line: th.Line})
 	}
 	var out []Finding
 	repeated := 0
 	for _, f := range found {
-		if slices.ContainsFunc(earlier, func(p prior) bool {
-			return (p.path == f.File || strings.HasSuffix(p.path, "/"+f.File)) && similarClaim(p.text, f.Claim)
-		}) {
+		if at := slices.IndexFunc(earlier, func(p prior) bool {
+			if p.path != f.File && !strings.HasSuffix(p.path, "/"+f.File) {
+				return false
+			}
+			if similarClaim(p.text, f.Claim) {
+				return true
+			}
+			if !p.isFinding || p.line <= 0 || f.Line <= 0 {
+				return false
+			}
+			d := p.line - f.Line
+			if d < 0 {
+				d = -d
+			}
+			if d > repeatDedupLines {
+				return false
+			}
+			shared, ratio := repeatClaimOverlap(p.text, f.Claim)
+			// Never let a low-severity dismissal suppress a P0/P1 finding unless
+			// the domain terms overlap strongly.
+			if severityRank(p.severity) > severityRank("medium") && severityRank(f.Severity) <= severityRank("high") {
+				return shared >= 3 && ratio >= 0.50
+			}
+			return (shared >= 2 && ratio >= 0.45) || (shared >= 3 && ratio >= 0.30)
+		}); at >= 0 {
+			// The run only counts these: say which, so a wrong match can be traced.
+			s.log.InfoContext(ctx, "a finding was left out as already raised", "pr", prID, "file", f.File, "line", f.Line,
+				"claim", excerpt(f.Claim, 300), "earlier_line", earlier[at].line, "earlier", excerpt(earlier[at].text, 300))
 			repeated++
 			continue
 		}
@@ -624,14 +896,76 @@ func (s *Service) dropRepeated(ctx context.Context, prID int64, found []Finding,
 
 const conversationMax = 6000
 
-// reviewConversation describes the pull request's earlier findings and
-// other reviewers' open comments, as data for the review prompt; "" when
-// there is nothing to say.
-func reviewConversation(findings []*findingRow, threads []ReviewThread) string {
+// reviewConversationFor scopes earlier findings and open threads to chunkFiles
+// first, with dismissed/withdrawn/open findings and threads on chunkFiles
+// emitted before unrelated files so large PRs with many rounds never truncate
+// away context on the files currently being reviewed (WP-2087).
+func reviewConversationFor(findings []*findingRow, threads []ReviewThread, chunkFiles []fileDiff) string {
+	inChunk := map[string]bool{}
+	for _, fd := range chunkFiles {
+		inChunk[fd.path] = true
+	}
 	byID := map[string]ReviewThread{}
 	for _, th := range threads {
 		byID[th.ID] = th
 	}
+	handled := map[string]bool{}
+	var chunkFindings, otherFindings []*findingRow
+	for _, f := range findings {
+		if f.Placement == "withheld" && f.private {
+			continue
+		}
+		if _, ok := byID[f.threadID]; ok {
+			handled[f.threadID] = true
+		}
+		if len(inChunk) > 0 && inChunk[f.Path] {
+			chunkFindings = append(chunkFindings, f)
+		} else {
+			otherFindings = append(otherFindings, f)
+		}
+	}
+	sortFindings := func(list []*findingRow) {
+		slices.SortStableFunc(list, func(a, b *findingRow) int {
+			aa, ba := 1, 1
+			if a.State != FindingFixed {
+				aa = 0
+			}
+			if b.State != FindingFixed {
+				ba = 0
+			}
+			if aa != ba {
+				return aa - ba
+			}
+			if a.CreatedAt.After(b.CreatedAt) {
+				return -1
+			}
+			if b.CreatedAt.After(a.CreatedAt) {
+				return 1
+			}
+			return int(b.ID - a.ID)
+		})
+	}
+	sortFindings(chunkFindings)
+	sortFindings(otherFindings)
+
+	var chunkThreads, otherThreads []ReviewThread
+	for _, th := range threads {
+		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
+			continue
+		}
+		if len(inChunk) > 0 && inChunk[th.Path] {
+			chunkThreads = append(chunkThreads, th)
+		} else {
+			otherThreads = append(otherThreads, th)
+		}
+	}
+	// Newest threads first (reverse forge order / higher trailing comment ID).
+	sortThreads := func(list []ReviewThread) {
+		slices.Reverse(list)
+	}
+	sortThreads(chunkThreads)
+	sortThreads(otherThreads)
+
 	var b strings.Builder
 	line := func(format string, args ...any) {
 		if b.Len() < conversationMax {
@@ -646,48 +980,52 @@ func reviewConversation(findings []*findingRow, threads []ReviewThread) string {
 		body := strings.TrimSpace(strings.Split(c.Body, "<!--")[0])
 		return fmt.Sprintf("    %s said: %s", who, excerpt(strings.Join(strings.Fields(body), " "), 240))
 	}
-	handled := map[string]bool{}
-	first := true
-	for _, f := range findings {
-		if f.Placement == "withheld" && f.private {
-			continue
+	writeFindings := func(header string, list []*findingRow) {
+		if len(list) == 0 || b.Len() >= conversationMax {
+			return
 		}
-		if first {
-			line("Waypoint's earlier findings on this pull request:")
-			first = false
-		}
-		state := f.State
-		if f.State == FindingFixed && f.checkedSHA != "" {
-			state = "fixed in " + short(f.checkedSHA)
-		}
-		line("- [%s] %s %s: %s", state, priority(f.Severity), findingPlace(f), excerpt(f.Claim, 300))
-		if th, ok := byID[f.threadID]; ok {
-			handled[th.ID] = true
-			for n, c := range th.Comments {
-				if n == 0 {
-					continue
-				}
-				line("%s", say(c))
+		line("%s", header)
+		for _, f := range list {
+			state := f.State
+			if f.State == FindingFixed && f.checkedSHA != "" {
+				state = "fixed in " + short(f.checkedSHA)
 			}
-			if th.Resolved {
-				line("    (a person resolved this thread)")
+			line("- [%s] %s %s: %s", state, priority(f.Severity), findingPlace(f), excerpt(f.Claim, 300))
+			if th, ok := byID[f.threadID]; ok {
+				for n, c := range th.Comments {
+					if n == 0 {
+						continue
+					}
+					line("%s", say(c))
+				}
+				if th.Resolved {
+					line("    (a person resolved this thread)")
+				}
 			}
 		}
 	}
-	firstOther := true
-	for _, th := range threads {
-		if handled[th.ID] || th.Resolved || len(th.Comments) == 0 || isWaypointText(th.root().Body) {
-			continue
+	writeThreads := func(header string, list []ReviewThread) {
+		if len(list) == 0 || b.Len() >= conversationMax {
+			return
 		}
-		if firstOther {
-			line("Other reviewers' open comments:")
-			firstOther = false
+		line("%s", header)
+		for _, th := range list {
+			root := th.root()
+			line("- %s on %s:%d: %s", root.Author, th.Path, th.Line, excerpt(strings.Join(strings.Fields(root.Body), " "), 300))
+			for _, c := range th.Comments[1:] {
+				line("%s", say(c))
+			}
 		}
-		root := th.root()
-		line("- %s on %s:%d: %s", root.Author, th.Path, th.Line, excerpt(strings.Join(strings.Fields(root.Body), " "), 300))
-		for _, c := range th.Comments[1:] {
-			line("%s", say(c))
-		}
+	}
+
+	if len(inChunk) > 0 {
+		writeFindings("Waypoint's earlier findings on files in this part:", chunkFindings)
+		writeThreads("Other reviewers' open comments on files in this part:", chunkThreads)
+		writeFindings("Waypoint's earlier findings on other files:", otherFindings)
+		writeThreads("Other reviewers' open comments on other files:", otherThreads)
+	} else {
+		writeFindings("Waypoint's earlier findings on this pull request:", otherFindings)
+		writeThreads("Other reviewers' open comments:", otherThreads)
 	}
 	if b.Len() == 0 {
 		return ""

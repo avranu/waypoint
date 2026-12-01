@@ -18,28 +18,41 @@ type ForgeDirLister interface {
 	FileAt(ctx context.Context, f *Forge, repo, path, ref string) (string, error)
 }
 
+// ForgeTreeLister is the optional extension of ForgeDirLister that returns
+// both files and subdirectories of a directory at ref (WP-2086).
+type ForgeTreeLister interface {
+	DirEntriesAt(ctx context.Context, f *Forge, repo, path, ref string) (files, dirs []string, err error)
+}
+
 func (c *httpForgeClient) DirAt(ctx context.Context, f *Forge, repo, path, ref string) ([]string, error) {
+	files, _, err := c.DirEntriesAt(ctx, f, repo, path, ref)
+	return files, err
+}
+
+func (c *httpForgeClient) DirEntriesAt(ctx context.Context, f *Forge, repo, path, ref string) (files, dirs []string, err error) {
 	if f.Kind == "gitlab" {
-		return nil, fmt.Errorf("listing a directory isn't done on GitLab")
+		return nil, nil, fmt.Errorf("listing a directory isn't done on GitLab")
 	}
 	var out []struct {
 		Path string `json:"path"`
 		Type string `json:"type"`
 	}
-	err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, escPath(path), url.QueryEscape(ref)), nil, &out)
+	err = c.do(ctx, f, http.MethodGet, fmt.Sprintf("/repos/%s/contents/%s?ref=%s", repo, escPath(path), url.QueryEscape(ref)), nil, &out)
 	if isStatus(err, http.StatusNotFound) {
-		return nil, nil
+		return nil, nil, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	var files []string
 	for _, e := range out {
-		if e.Type == "file" {
+		switch e.Type {
+		case "file":
 			files = append(files, e.Path)
+		case "dir":
+			dirs = append(dirs, e.Path)
 		}
 	}
-	return files, nil
+	return files, dirs, nil
 }
 
 // workflowDirs: where Forgejo looks for workflows, the first that exists.

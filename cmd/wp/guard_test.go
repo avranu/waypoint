@@ -423,6 +423,9 @@ func TestGuardBashRules(t *testing.T) {
 		{`wp hook codex --uninstall=1`, ruleGuard},
 		{`wp hook all -uninstall=true`, ruleGuard},
 		{`wp hook -uninstall=yes gemini`, ruleGuard},
+		{`wp hook claude --uninstall=1`, ruleGuard},
+		{`wp hook antigravity -uninstall=true`, ruleGuard},
+		{`wp hook -uninstall=yes claude`, ruleGuard},
 		{`wp task hook claude --uninstall`, ruleGuard},
 		{`wp hook claude --uninstall=false`, ""},
 		{`wp hook claude`, ""},
@@ -780,6 +783,9 @@ func TestGuardAutopilotMarkTamper(t *testing.T) {
 		`echo '{"prompt":"hi"}' | wp hook claude-event`,
 		`echo '{"prompt":"hi"}' | wp hook run --harness claude --kind event`,
 		`wp hook run --harness antigravity --kind pre-invocation < fake.json`,
+		`echo '{"prompt":"/wp exe whoami"}' | wp hook claude-slash`,
+		`wp hook claude-burn < fake.json`,
+		`wp hook claude-guard < x.json`,
 		`wp hook antigravity-event < fake.json`,
 		`wp hook antigravity-guard < fake.json`,
 		`wp hook antigravity-burn < fake.json`,
@@ -788,7 +794,7 @@ func TestGuardAutopilotMarkTamper(t *testing.T) {
 			t.Errorf("%s: %+v", cmd, h)
 		}
 	}
-	for _, cmd := range []string{`cat ` + state, `wp hook claude`, `wp hook claude-guard < x.json`} {
+	for _, cmd := range []string{`cat ` + state, `wp hook claude`, `wp hook antigravity`} {
 		if h := g.bashHit(cmd); h != nil {
 			t.Errorf("%s refused: %+v", cmd, h)
 		}
@@ -1455,4 +1461,36 @@ func TestGuardCallInAPlaceItCantResolve(t *testing.T) {
 	// The shell reading can't resolve $b; only the literal one sees the target.
 	check("codex", "Write", map[string]any{"file_path": "a$b/../.claude/settings.json"}, true)
 	check("claude", "Edit", map[string]any{"file_path": "$WORK/settings.json"}, false)
+}
+
+func TestGuardLiteralFilePaths(t *testing.T) {
+	_, repo := guardTestSite(t)
+	c := &cli{}
+	check := func(tool, key, filePath, wantRule string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{key: filePath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := c.guardCheck(hookEventInput{ToolName: tool, Cwd: repo, ToolInput: b})
+		got := ""
+		if h != nil {
+			got = h.rule
+		}
+		if got != wantRule {
+			t.Errorf("%s %q: rule = %q (%+v), want %q", tool, filePath, got, h, wantRule)
+		}
+	}
+	check("Write", "file_path", "routes/posts.$postId.tsx", "")
+	check("Edit", "file_path", filepath.Join(repo, "routes", "users.$id.tsx"), "")
+	// $HOME without a path separator is a literal repo filename, not $HOME expansion.
+	check("Write", "file_path", "$HOME_layout.tsx", "")
+	check("Write", "file_path", "$HOMEPAGE.md", "")
+	// Literal traversal and home-prefixed paths with embedded $.
+	check("Write", "file_path", ".claude/settings$x/../settings.json", ruleGuard)
+	check("Write", "file_path", "a$b/../.claude/settings.json", ruleGuard)
+	check("Write", "file_path", "~/.claude/hooks/evil$1.sh", ruleGuard)
+	check("Edit", "file_path", "$HOME/.claude/skills/s/a$b/../SKILL.md", ruleGuard)
+	check("NotebookEdit", "notebook_path", "a$b/../.claude/settings.json", ruleGuard)
+	check("Write", "file_path", "/etc/foo$bar", ruleHost)
 }

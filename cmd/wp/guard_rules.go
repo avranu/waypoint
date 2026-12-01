@@ -644,28 +644,23 @@ func (g *guard) moveTo(target string) {
 // session hook a made-up prompt (WP-277).
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
-// sessionHooks are the hook subcommands that take a made-up event into the
-// session hook, which could clear autopilot's mark: Claude Code's, the other
-// harnesses' runner, and the old Antigravity names that forward to it.
-var sessionHooks = map[string]bool{
-	strings.TrimPrefix(hookEvent, "hook "): true, "run": true,
-	"antigravity-event": true, "antigravity-guard": true, "antigravity-burn": true,
-}
-
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run a session hook by hand.
+// run any hidden hook handler by hand (which could clear autopilot's mark,
+// reset burn/quota state, or execute /wp exe commands).
 func wpHit(args []string) *guardHit {
 	if len(args) == 0 {
 		return nil
 	}
 	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
 	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
+		if len(words) > 1 {
+			if s := hookCmd.sub(words[1]); s != nil && s.hidden {
+				return hit(ruleGuard, stateWhy, "wp hook", words[1])
+			}
+		}
 		for _, a := range words[1:] {
 			if setsBoolFlag(a, "uninstall") {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
-			}
-			if sessionHooks[a] {
-				return hit(ruleGuard, stateWhy, "wp hook", a)
 			}
 		}
 	}
