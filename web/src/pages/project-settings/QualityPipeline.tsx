@@ -33,6 +33,7 @@ import { Badge, LoadError, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 import { ReadOnlyNote, TabIntro } from './shared'
 import {
+  COUNCIL_FAMILIES,
   activeOverrideForScope,
   detModeLabel,
   normalizeRepoSlug,
@@ -1064,35 +1065,33 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {(['grok', 'gemini', 'claude', 'mistral', 'deepseek', 'gpt'] as const).map(
-                        (fam) => {
-                          const activeList =
-                            draft.overrides.multi_model?.families ??
-                            data.effective.multi_model?.families ??
-                            []
-                          const active = activeList.includes(fam)
-                          return (
-                            <button
-                              key={fam}
-                              type="button"
-                              disabled={!owner}
-                              aria-pressed={active}
-                              onClick={() => {
-                                const base = [...activeList]
-                                const next = active ? base.filter((f) => f !== fam) : [...base, fam]
-                                setMultiModelOverride({ families: next })
-                              }}
-                              className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
-                                active
-                                  ? 'border-accent bg-accent/15 text-fg'
-                                  : 'border-line bg-bg text-muted hover:text-fg'
-                              } disabled:cursor-not-allowed disabled:opacity-60`}
-                            >
-                              {fam}
-                            </button>
-                          )
-                        },
-                      )}
+                      {COUNCIL_FAMILIES.map((fam) => {
+                        const activeList =
+                          draft.overrides.multi_model?.families ??
+                          data.effective.multi_model?.families ??
+                          []
+                        const active = activeList.includes(fam)
+                        return (
+                          <button
+                            key={fam}
+                            type="button"
+                            disabled={!owner}
+                            aria-pressed={active}
+                            onClick={() => {
+                              const base = [...activeList]
+                              const next = active ? base.filter((f) => f !== fam) : [...base, fam]
+                              setMultiModelOverride({ families: next })
+                            }}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              active
+                                ? 'border-accent bg-accent/15 text-fg'
+                                : 'border-line bg-bg text-muted hover:text-fg'
+                            } disabled:cursor-not-allowed disabled:opacity-60`}
+                          >
+                            {fam}
+                          </button>
+                        )
+                      })}
                     </div>
                   </div>
 

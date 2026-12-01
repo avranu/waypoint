@@ -329,6 +329,30 @@ export function resolveInheritedConfig(data: ResolvedPipeline, repo: string): Pi
   return mergePipelineLayers(data, projectOv, {})
 }
 
+/**
+ * Returns the effective config inherited from SHARED layers only (System when
+ * editing project scope; System -> Project when editing repo scope), excluding
+ * the viewing user's personal `user_defaults`.
+ *
+ * Flow Builder toggles should only collapse a toggled value back to `undefined`
+ * (inherit) when it matches both `resolveInheritedConfig` and this shared
+ * baseline; collapsing solely because the viewing owner has a personal
+ * `user_defaults` opt-in would clear the project/repo override for other users
+ * who do not have that personal opt-in.
+ */
+export function resolveSharedInheritedConfig(data: ResolvedPipeline, repo: string): PipelineConfig {
+  const projectOv = repo ? data.project_override : {}
+  return mergePipelineLayers(
+    { ...data, user_defaults: { user_id: 0, expanded_checks: false, overrides: {}, version: 0 } },
+    projectOv,
+    {},
+  )
+}
+
+export function collapseIfShared<T>(next: T, inheritedVal: T, sharedVal: T): T | undefined {
+  return next === inheritedVal && next === sharedVal ? undefined : next
+}
+
 export function checkRunsUnder(
   cfg: PipelineConfig,
   checkId: string,

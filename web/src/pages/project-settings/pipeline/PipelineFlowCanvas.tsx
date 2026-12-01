@@ -39,9 +39,11 @@ import {
   COUNCIL_FAMILIES,
   TRIGGER_STAKES,
   checkRunsUnder,
+  collapseIfShared,
   detModeLabel,
   previewEffectiveConfig,
   resolveInheritedConfig,
+  resolveSharedInheritedConfig,
   sourceLabel,
   tierLabel,
   triState,
@@ -186,6 +188,7 @@ export function PipelineFlowCanvas({
     [data, overrides, repo, isDirty],
   )
   const inherited = useMemo(() => resolveInheritedConfig(data, repo), [data, repo])
+  const sharedInherited = useMemo(() => resolveSharedInheritedConfig(data, repo), [data, repo])
 
   const localCustomPreTask = overrides.custom_pre_task ?? []
   const inheritedCustomPreTask = useMemo(() => {
@@ -394,7 +397,13 @@ export function PipelineFlowCanvas({
                 disabled={!owner}
                 onClick={() => {
                   const next = !eff.expanded_checks
-                  onExpandedChange(next === inherited.expanded_checks ? undefined : next)
+                  onExpandedChange(
+                    collapseIfShared(
+                      next,
+                      inherited.expanded_checks,
+                      sharedInherited.expanded_checks,
+                    ),
+                  )
                 }}
                 className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                   eff.expanded_checks ? 'border-accent bg-accent' : 'border-line bg-panel'
@@ -423,6 +432,9 @@ export function PipelineFlowCanvas({
                   const enabled = blk?.enabled ?? m.default_enabled
                   const inhEnabled =
                     inherited.pre_task.find((b) => b.id === m.id)?.enabled ?? m.default_enabled
+                  const sharedInhEnabled =
+                    sharedInherited.pre_task.find((b) => b.id === m.id)?.enabled ??
+                    m.default_enabled
                   return (
                     <div
                       key={`pal-pre-${m.id}`}
@@ -444,7 +456,9 @@ export function PipelineFlowCanvas({
                         disabled={!owner}
                         onClick={() => {
                           const next = !enabled
-                          onPreTaskChange(m.id, { enabled: next === inhEnabled ? undefined : next })
+                          onPreTaskChange(m.id, {
+                            enabled: collapseIfShared(next, inhEnabled, sharedInhEnabled),
+                          })
                         }}
                         className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                           enabled ? 'border-accent bg-accent' : 'border-line bg-panel'
@@ -471,6 +485,8 @@ export function PipelineFlowCanvas({
                 .map((dm) => {
                   const mode = eff.deterministic[dm.id]?.mode ?? dm.default_mode
                   const inhMode = inherited.deterministic[dm.id]?.mode ?? dm.default_mode
+                  const sharedInhMode =
+                    sharedInherited.deterministic[dm.id]?.mode ?? dm.default_mode
                   const enabled = mode !== 'off'
                   return (
                     <div
@@ -496,13 +512,15 @@ export function PipelineFlowCanvas({
                         onClick={() => {
                           const targetMode: DeterministicGateMode = enabled
                             ? 'off'
-                            : inhMode !== 'off'
-                              ? inhMode
-                              : dm.default_mode !== 'off'
-                                ? dm.default_mode
-                                : 'warn'
+                            : sharedInhMode !== 'off'
+                              ? sharedInhMode
+                              : inhMode !== 'off'
+                                ? inhMode
+                                : dm.default_mode !== 'off'
+                                  ? dm.default_mode
+                                  : 'warn'
                           onDeterministicChange(dm.id, {
-                            mode: targetMode === inhMode ? undefined : targetMode,
+                            mode: collapseIfShared(targetMode, inhMode, sharedInhMode),
                           })
                         }}
                         className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
@@ -532,6 +550,7 @@ export function PipelineFlowCanvas({
                   const { runs, gatedOff } = checkRunsUnder(eff, meta.id, meta.expanded)
                   const enabled = eff.checks[meta.id]?.enabled ?? true
                   const inhEnabled = inherited.checks[meta.id]?.enabled ?? true
+                  const sharedInhEnabled = sharedInherited.checks[meta.id]?.enabled ?? true
                   const expandedLocked = Boolean(meta.expanded) && !eff.expanded_checks
                   return (
                     <div
@@ -568,7 +587,7 @@ export function PipelineFlowCanvas({
                         onClick={() => {
                           const next = !enabled
                           onCheckChange(meta.id, {
-                            enabled: next === inhEnabled ? undefined : next,
+                            enabled: collapseIfShared(next, inhEnabled, sharedInhEnabled),
                           })
                         }}
                         className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
@@ -938,7 +957,13 @@ export function PipelineFlowCanvas({
                       disabled={!owner}
                       onClick={() => {
                         const next = !eff.expanded_checks
-                        onExpandedChange(next === inherited.expanded_checks ? undefined : next)
+                        onExpandedChange(
+                          collapseIfShared(
+                            next,
+                            inherited.expanded_checks,
+                            sharedInherited.expanded_checks,
+                          ),
+                        )
                       }}
                       className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                         eff.expanded_checks ? 'border-accent bg-accent' : 'border-line bg-panel'
@@ -1062,7 +1087,11 @@ export function PipelineFlowCanvas({
                         onClick={() => {
                           const next = !eff.multi_model.enabled
                           onMultiModelChange({
-                            enabled: next === inherited.multi_model.enabled ? undefined : next,
+                            enabled: collapseIfShared(
+                              next,
+                              inherited.multi_model.enabled,
+                              sharedInherited.multi_model.enabled,
+                            ),
                           })
                         }}
                         className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
@@ -1175,6 +1204,7 @@ export function PipelineFlowCanvas({
             repo={repo}
             eff={eff}
             inherited={inherited}
+            sharedInherited={sharedInherited}
             inheritedCustomPreTask={inheritedCustomPreTask}
             owner={owner}
             overrides={overrides}
@@ -1211,6 +1241,7 @@ interface InspectorProps extends Omit<Props, 'isDirty' | 'onOpenSimulator'> {
   setSelected: (n: SelectedNode) => void
   eff: ReturnType<typeof previewEffectiveConfig>
   inherited: ReturnType<typeof resolveInheritedConfig>
+  sharedInherited: ReturnType<typeof resolveSharedInheritedConfig>
   inheritedCustomPreTask: PipelineCustomPreTaskCommand[]
   activeFamilies: string[]
   activeStakes: string[]
@@ -1229,6 +1260,7 @@ function InspectorBody({
   repo,
   eff,
   inherited,
+  sharedInherited,
   inheritedCustomPreTask,
   owner,
   overrides,
@@ -1291,7 +1323,15 @@ function InspectorBody({
               <button
                 type="button"
                 className="ml-1.5 font-medium text-accent underline"
-                onClick={() => onExpandedChange(inherited.expanded_checks ? undefined : true)}
+                onClick={() =>
+                  onExpandedChange(
+                    collapseIfShared(
+                      true,
+                      inherited.expanded_checks,
+                      sharedInherited.expanded_checks,
+                    ),
+                  )
+                }
               >
                 Opt in now
               </button>
