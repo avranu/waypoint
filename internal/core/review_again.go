@@ -590,77 +590,15 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		d.arm = AgainProbe
 		why = fmt.Sprintf("the findings scored under the bar for a change of %s stakes (worst %.1f/10, under %.1f), but a new one of medium or worse stood, and rounds after such rounds are still being measured", d.tier, d.worst, bar.worst)
 	}
-	prevBP := roundBeforePR(ctx, s.db.R, round)
-	nextBP := bp
-	if prevBP != nil {
-		if nextBP.Title == "" {
-			nextBP.Title = prevBP.Title
-		}
-		if g.byWaypoint || nextBP.Body == "" {
-			nextBP.Body = prevBP.Body
-			nextBP.BodyInputs = prevBP.BodyInputs
-		}
-		if len(nextBP.Also) == 0 {
-			nextBP.Also = prevBP.Also
-		}
-		if nextBP.TokenID == 0 {
-			nextBP.TokenID = prevBP.TokenID
-		}
-		nextBP.Urgent = nextBP.Urgent || prevBP.Urgent
-		if nextBP.Asked == "" {
-			nextBP.Asked = prevBP.Asked
-		}
-		if nextBP.Stacked == "" && nextBP.Asked == "" && (nextBP.Base == "" || nextBP.Base == prevBP.Base) {
-			nextBP.Stacked = prevBP.Stacked
+	var auditHead, checkHead string
+	if a, err := s.auditRow(ctx, audit); err == nil && a != nil {
+		auditHead = a.ToSHA
+	}
+	if bp.HeadSHA == "" && check != 0 {
+		if ca, err := s.auditRow(ctx, check); err == nil && ca != nil {
+			checkHead = ca.ToSHA
 		}
 	}
-	var prevHead string
-	if a, err := s.auditRow(ctx, audit); err == nil && a != nil && a.ToSHA != "" {
-		prevHead = a.ToSHA
-	} else if prevBP != nil {
-		prevHead = prevBP.HeadSHA
-	}
-	nextHead := bp.HeadSHA
-	if nextHead == "" && check != 0 {
-		if ca, err := s.auditRow(ctx, check); err == nil && ca != nil && ca.ToSHA != "" {
-			nextHead = ca.ToSHA
-		}
-	}
-	if nextHead == "" && prevBP != nil {
-		// Don't pair a stale prevBP SHA with a newer commit timestamp from an
-		// older wp CLI that omitted HeadSHA.
-		if bp.HeadTime == 0 || bp.HeadTime == prevBP.ShippedHeadTime {
-			nextHead = prevBP.ShippedHeadSHA
-		}
-		if nextHead == "" && (bp.HeadTime == 0 || bp.HeadTime == prevBP.HeadTime) {
-			nextHead = prevBP.HeadSHA
-		}
-	}
-	nextHeadTime := bp.HeadTime
-	if nextHeadTime == 0 && prevBP != nil {
-		if prevBP.ShippedHeadTime > 0 && (nextHead == "" || sameSHA(nextHead, prevBP.ShippedHeadSHA)) {
-			nextHeadTime = prevBP.ShippedHeadTime
-		} else if nextHead == "" || sameSHA(nextHead, prevBP.HeadSHA) {
-			nextHeadTime = prevBP.HeadTime
-		}
-	}
-	nextBP.HeadSHA = nextHead
-	nextBP.HeadTime = nextHeadTime
-	nextBP.PrevHeadSHA = prevHead
-	nextBP.ShippedHeadSHA = ""
-	nextBP.ShippedHeadTime = 0
-	nextBP.ShipTries = 0
-	nextBP.ShipFirst = 0
-	nextBP.ShipNext = 0
-	nextBP.ShipTold = false
-	nextBP.ShipErr = ""
-	nextBP.ShipDone = false
-	nextBP.ShipRefused = false
-	nextBP.ShipStop = ""
-	nextBP.TakenBy = 0
-	nextBP.TakenAt = 0
-	nextBP.CheckErr = ""
-	nextBP.facts = nil
 	at := s.nowMS()
 	body := fmt.Sprintf("The session marked the audit's %s (%d fixed, %d rejected, %d filed, %d open) and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).",
 		plural1(total, "finding"), fixed, rejected, filed, open-filed, upperFirst(why), index+1)
@@ -705,22 +643,9 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if err != nil {
 			return err
 		}
-		// Read under the write: a concurrent wp ship records its words and
-		// flags on this round (refreshBeforePR) until the next one exists.
-		// What this ship of the session's gave itself wins; with --draft or
-		// --ready, that one replaces both.
-		nextRound := nextBP
-		if cur := roundBeforePR(ctx, t, round); cur != nil {
-			if g.byWaypoint || nextRound.Message == "" {
-				nextRound.Message = cur.Message
-			}
-			if g.byWaypoint || nextRound.Summary == "" {
-				nextRound.Summary = cur.Summary
-			}
-			if g.byWaypoint || (!nextRound.Draft && !nextRound.Ready) {
-				nextRound.Draft, nextRound.Ready = cur.Draft, cur.Ready
-			}
-		}
+		// Read under the write: a concurrent wp ship records its words, flags
+		// and head on this round (refreshBeforePR) until the next one exists.
+		nextRound := nextRoundBeforePR(bp, roundBeforePR(ctx, t, round), g.byWaypoint, auditHead, checkHead)
 		raw2, err := json.Marshal(nextRound)
 		if err != nil {
 			return err
@@ -2116,6 +2041,89 @@ func (d *againDecision) insert(ctx context.Context, t *tx, at int64) (inserted b
 }
 
 func againRound(v float64) float64 { return math.Round(v*100) / 100 }
+
+// nextRoundBeforePR is the before-PR record of the round reviewAgain
+// schedules after one whose record is prev, read in the same write as the new
+// round's, since a concurrent wp ship records its words, flags and head on
+// prev (refreshBeforePR) until the next round exists (WP-2119). What this
+// ship gave itself wins, and with --draft or --ready both flags are
+// replaced. A ship of Waypoint's gave itself nothing: its words are a copy of
+// prev read before this write (with its title filled from the issue and its
+// body extended), so prev's words and flags are carried. auditHead is
+// the ToSHA of the round's review, checkHead that of its mark check (read
+// only when bp names no head); either may be "".
+func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, checkHead string) beforePR {
+	next := bp
+	if prev != nil {
+		if byWaypoint || next.Title == "" {
+			next.Title = prev.Title
+		}
+		if byWaypoint || next.Body == "" {
+			next.Body, next.BodyInputs = prev.Body, prev.BodyInputs
+		}
+		if byWaypoint || len(next.Also) == 0 {
+			next.Also = prev.Also
+		}
+		if byWaypoint || next.TokenID == 0 {
+			next.TokenID = prev.TokenID
+		}
+		if byWaypoint || next.Message == "" {
+			next.Message = prev.Message
+		}
+		if byWaypoint || next.Summary == "" {
+			next.Summary = prev.Summary
+		}
+		if byWaypoint || (!next.Draft && !next.Ready) {
+			next.Draft, next.Ready = prev.Draft, prev.Ready
+		}
+		next.Urgent = next.Urgent || prev.Urgent
+		if next.Asked == "" {
+			next.Asked = prev.Asked
+		}
+		if next.Stacked == "" && next.Asked == "" && (next.Base == "" || next.Base == prev.Base) {
+			next.Stacked = prev.Stacked
+		}
+	}
+	prevHead := auditHead
+	if prevHead == "" && prev != nil {
+		prevHead = prev.HeadSHA
+	}
+	head := bp.HeadSHA
+	if head == "" {
+		head = checkHead
+	}
+	if head == "" && prev != nil {
+		// Don't pair a stale prev SHA with a newer commit timestamp from an
+		// older wp CLI that omitted HeadSHA.
+		if bp.HeadTime == 0 || bp.HeadTime == prev.ShippedHeadTime {
+			head = prev.ShippedHeadSHA
+		}
+		if head == "" && (bp.HeadTime == 0 || bp.HeadTime == prev.HeadTime) {
+			head = prev.HeadSHA
+		}
+	}
+	headTime := bp.HeadTime
+	if headTime == 0 && prev != nil {
+		if prev.ShippedHeadTime > 0 && (head == "" || sameSHA(head, prev.ShippedHeadSHA)) {
+			headTime = prev.ShippedHeadTime
+		} else if head == "" || sameSHA(head, prev.HeadSHA) {
+			headTime = prev.HeadTime
+		}
+	}
+	next.HeadSHA, next.HeadTime, next.PrevHeadSHA = head, headTime, prevHead
+	next.clearShip()
+	return next
+}
+
+// clearShip drops what a round recorded of its ship and its mark check, for
+// a round that takes the record over: none of it is the new round's.
+func (bp *beforePR) clearShip() {
+	bp.ShippedHeadSHA, bp.ShippedHeadTime = "", 0
+	bp.ShipTries, bp.ShipFirst, bp.ShipNext, bp.ShipTold = 0, 0, 0, false
+	bp.ShipErr, bp.ShipDone, bp.ShipRefused, bp.ShipStop = "", false, false, ""
+	bp.TakenBy, bp.TakenAt, bp.CheckErr = 0, 0, ""
+	bp.facts = nil
+}
 
 // raced runs the test seam beforeRoundWrite, once.
 func (s *Service) raced(ctx context.Context) {

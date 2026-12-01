@@ -1274,10 +1274,7 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 	}
 	var parsed beforePR
 	if json.Unmarshal([]byte(bp), &parsed) == nil {
-		parsed.ShippedHeadSHA, parsed.ShippedHeadTime = "", 0
-		parsed.ShipTries, parsed.ShipFirst, parsed.ShipNext, parsed.ShipTold = 0, 0, 0, false
-		parsed.ShipErr, parsed.ShipDone, parsed.ShipRefused, parsed.ShipStop = "", false, false, ""
-		parsed.TakenBy, parsed.TakenAt, parsed.CheckErr = 0, 0, ""
+		parsed.clearShip()
 		if reason == roundRestarted {
 			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
 		}

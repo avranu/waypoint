@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -642,7 +643,8 @@ func TestReviewLineageWordsShippedDuringHandoffReachNextRound(t *testing.T) {
 	e.stopWith("Waiting for mark check.")
 	e.s.Wait()
 	e.s.beforeRoundWrite = func(ctx context.Context) {
-		e.s.refreshBeforePR(ctx, e.ag, r1, beforePR{Branch: "wp-1-first"}, ptrOf("Newer message"), ptrOf("Newer summary"))
+		e.s.refreshBeforePR(ctx, e.ag, r1, beforePR{Branch: "wp-1-first", Title: "Newer title", Body: "Newer body", Also: []string{"WP-9"}},
+			ptrOf("Newer message"), ptrOf("Newer summary"))
 	}
 	check := e.poll(e.admin, e.box, RunnerPoll{})
 	if check.Job == nil {
@@ -651,8 +653,28 @@ func TestReviewLineageWordsShippedDuringHandoffReachNextRound(t *testing.T) {
 	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
 	_, _, _, _, r2 := e.decision(r1)
 	bp := roundBeforePR(e.ctx, e.s.db.R, r2)
-	if bp == nil || bp.Message != "Newer message" || bp.Summary != "Newer summary" {
-		t.Fatalf("round 2 before_pr = %+v, want the newer message and summary", bp)
+	if bp == nil || bp.Message != "Newer message" || bp.Summary != "Newer summary" ||
+		bp.Title != "Newer title" || bp.Body != "Newer body" || len(bp.Also) != 1 || bp.Also[0] != "WP-9" {
+		t.Fatalf("round 2 before_pr = %+v, want the newer title, body, --also, message and summary", bp)
+	}
+}
+
+// WP-2119: a session's ship carries what it gave itself into the next round
+// and the rest from the round's record as it stands in the write.
+func TestNextRoundBeforePRSessionShipKeepsItsOwnWords(t *testing.T) {
+	prev := &beforePR{Title: "Old title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Old message",
+		Summary: "Old summary", Draft: true, HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20, ShipTries: 3, CheckErr: "x"}
+	got := nextRoundBeforePR(beforePR{Title: "Own title", Message: "Own message", Ready: true}, prev, false, lineageSHA1, "")
+	want := beforePR{Title: "Own title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Own message",
+		Summary: "Old summary", Ready: true, HeadSHA: lineageSHA2, HeadTime: 20, PrevHeadSHA: lineageSHA1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("next round = %+v, want %+v", got, want)
+	}
+	got = nextRoundBeforePR(beforePR{Title: "Issue title", Body: "Old body plus lines", HeadSHA: lineageSHA3}, prev, true, "", "")
+	want = beforePR{Title: "Old title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Old message",
+		Summary: "Old summary", Draft: true, HeadSHA: lineageSHA3, PrevHeadSHA: lineageSHA1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("next round of Waypoint's ship = %+v, want %+v", got, want)
 	}
 }
 
