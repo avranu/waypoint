@@ -804,6 +804,25 @@ async function runLook([width, scheme]) {
     const got = await desc(i.key);
     ok(/^\| .*\|\n\| --- \| --- \|\n\| 1 \| 2 \|$/.test(got) && got.includes("`x`") && got.includes("- # \\`\\`\\` "), `${tag} the table is still a table in the saved markdown (${JSON.stringify(got)})`);
   }
+  // Enter after a fence in a cell opens no block of code either: the backticks
+  // stay the cell's text (Space, Enter and composition share the one rule).
+  {
+    const i = await openDesc("Table fence Enter", "| a |\n| --- |\n| 1 |");
+    await page.locator(".prose-wp td").first().click();
+    await richBox.waitFor();
+    await press("End");
+    await press("Backspace");
+    await type("```js");
+    await press("Enter");
+    const h = await shape(richBox);
+    ok(/<table/.test(h) && !/<pre\b/.test(h) && /<td>[\s\S]*```js/.test(h), `${tag} Enter after a fence in a table cell leaves it text (${h.slice(0, 200)})`);
+    // Backspace joins the line Enter split off back onto it.
+    await press("Backspace");
+    await done.click();
+    await richBox.waitFor({ state: "detached" });
+    const got = await desc(i.key);
+    ok(got === "| a |\n| --- |\n| \\`\\`\\`js |", `${tag} ...and is saved as the cell's text (${JSON.stringify(got)})`);
+  }
 
   // Opening by keyboard puts the caret after a trailing link or code.
   for (const [name, src, want] of [
