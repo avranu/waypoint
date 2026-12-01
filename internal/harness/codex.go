@@ -26,6 +26,7 @@ func (codexAdapter) Caps() Capabilities {
 		AsyncHooks:        false,
 		PreToolContext:    true,
 		PostToolContext:   true,
+		StopMessage:       true,
 		RequiresHookTrust: true, // Codex requires user approval via /hooks after edits
 	}
 }

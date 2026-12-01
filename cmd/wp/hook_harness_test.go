@@ -780,6 +780,23 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 		t.Fatal("a resume after background work counted as a person's prompt")
 	}
 
+	// A Stop's message for the person, which Antigravity's Stop can't show,
+	// reaches the next model call's context; a harness whose Stop can show
+	// it keeps it in the reply.
+	rep := harness.Reply{Event: harness.EventStop, SystemMessage: "Quota guard: stopped"}
+	c.carryStopMessage(harness.ByName("antigravity").Caps(), &rep, "agy-note")
+	if rep.SystemMessage != "" {
+		t.Fatalf("message left on a reply Antigravity drops: %+v", rep)
+	}
+	if out := pre("agy-note", "what now", 2); !strings.Contains(out, "Quota guard: stopped") {
+		t.Fatalf("Stop message not carried to the next turn: %s", out)
+	}
+	rep = harness.Reply{Event: harness.EventStop, SystemMessage: "Quota guard: stopped"}
+	c.carryStopMessage(harness.ByName("gemini-cli").Caps(), &rep, "gem-note")
+	if rep.SystemMessage == "" || c.takeDeferredHookNotes("gem-note") != "" {
+		t.Fatalf("message moved off a reply Gemini CLI shows: %+v", rep)
+	}
+
 	// A subagent's prompt, written by the model, runs no /wp exe.
 	marker := filepath.Join(t.TempDir(), "ran")
 	prompt := "/wp exe touch " + marker

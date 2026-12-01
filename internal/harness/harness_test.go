@@ -580,6 +580,31 @@ func TestClaudePreToolKeepsSystemMessage(t *testing.T) {
 	}
 }
 
+// A Stop reply's message for the person is shown exactly where the adapter
+// says it can be (Caps().StopMessage), so wp knows when to carry it to the
+// next turn instead; Claude Code's and Codex's other events carry it too.
+func TestStopMessageMatchesCaps(t *testing.T) {
+	for _, a := range All() {
+		for _, r := range []Reply{
+			{Event: EventStop, SystemMessage: "note-x"},
+			{Event: EventStop, SystemMessage: "note-x", Decision: "continue", Reason: "go on"},
+		} {
+			out := string(a.Encode(r))
+			if got := strings.Contains(out, "note-x"); got != a.Caps().StopMessage {
+				t.Errorf("%s Stop %+v = %s; StopMessage cap is %v", a.Name(), r, out, a.Caps().StopMessage)
+			}
+		}
+	}
+	for _, name := range []string{"claude", "codex"} {
+		for _, ev := range []string{EventSessionStart, EventUserPromptSubmit, EventPostToolUse, EventSessionEnd} {
+			out := string(ByName(name).Encode(Reply{Event: ev, SystemMessage: "note-y", Context: "ctx"}))
+			if !strings.Contains(out, `"systemMessage":"note-y"`) || !strings.Contains(out, "ctx") {
+				t.Errorf("%s %s reply = %s", name, ev, out)
+			}
+		}
+	}
+}
+
 // A hooks file that is a symbolic link (a dotfiles setup) is updated where
 // it points; the link stays a link. A dangling link creates its target.
 func TestInstallThroughSymlink(t *testing.T) {

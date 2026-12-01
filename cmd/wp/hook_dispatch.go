@@ -459,6 +459,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		default:
 			c.clearHarnessPrompt(in.SessionID)
 		}
+		c.carryStopMessage(caps, &rep, in.SessionID)
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)
 		if !caps.AsyncHooks {
@@ -478,6 +479,19 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		runPostWrite(post)
 	}
+}
+
+// carryStopMessage: a Stop reply's message for the person (a server note,
+// the quota guard's stop) that the harness's Stop can't show goes to the next
+// turn's context instead, so the model can pass it on (Audit 2501.12).
+func (c *cli) carryStopMessage(caps harness.Capabilities, rep *harness.Reply, sessionID string) {
+	if caps.StopMessage || rep.SystemMessage == "" {
+		return
+	}
+	if caps.DeferredContextHook {
+		c.addDeferredHookNote(sessionID, "Waypoint's message when the last turn ended, for the person: "+rep.SystemMessage)
+	}
+	rep.SystemMessage = ""
 }
 
 func preToolWatched(name string) bool {

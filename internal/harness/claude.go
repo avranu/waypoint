@@ -21,6 +21,7 @@ func (claudeAdapter) Caps() Capabilities {
 		AsyncHooks:        true,
 		PreToolContext:    true,
 		PostToolContext:   true,
+		StopMessage:       true,
 		StatusLine:        true,
 		SlashCommandFiles: true,
 	}
@@ -171,19 +172,25 @@ func (claudeAdapter) Encode(r Reply) []byte {
 		b, _ := json.Marshal(out)
 		return append(b, '\n')
 	default:
-		if r.Context == "" {
-			return nil
-		}
 		ev := r.Event
 		if ev == "" {
 			ev = EventSessionStart
 		}
-		b, _ := json.Marshal(map[string]any{
-			"hookSpecificOutput": map[string]string{
+		out := map[string]any{}
+		if r.Context != "" {
+			out["hookSpecificOutput"] = map[string]string{
 				"hookEventName":     ev,
 				"additionalContext": r.Context,
-			},
-		})
+			}
+		}
+		// Every event's output may carry a message for the person.
+		if r.SystemMessage != "" {
+			out["systemMessage"] = r.SystemMessage
+		}
+		if len(out) == 0 {
+			return nil
+		}
+		b, _ := json.Marshal(out)
 		return append(b, '\n')
 	}
 }

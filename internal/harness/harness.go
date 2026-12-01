@@ -85,6 +85,9 @@ type Capabilities struct {
 	// DeferredContextHook reports whether the harness has a PreInvocation hook
 	// that flushes deferred advisory notes before the next model call.
 	DeferredContextHook bool
+	// StopMessage reports whether a Stop reply can show the person a message
+	// (systemMessage). Without it, wp carries the message to the next turn.
+	StopMessage bool
 	// StatusLine reports whether the harness has a statusLine command hook.
 	StatusLine bool
 	// SlashCommandFiles reports whether custom slash commands need command

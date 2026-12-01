@@ -37,6 +37,7 @@ func (antigravityAdapter) Caps() Capabilities {
 		PreToolContext:      false, // PreToolUse only carries decision/reason
 		PostToolContext:     false, // PostToolUse expects {}
 		DeferredContextHook: true,  // PreInvocation injects deferred notes via injectSteps
+		StopMessage:         false, // Stop carries only decision and reason
 	}
 }
 
