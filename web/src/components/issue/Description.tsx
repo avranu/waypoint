@@ -16,6 +16,7 @@ import {
   tryLoadEditor,
 } from '@/components/editor/lazy'
 import { clearDraft, readDraft, tracked, useUnsaved, writeDraft } from '@/lib/drafts'
+import { hasPendingUploads, issueTarget, waitForUploads } from '@/lib/attachments'
 
 // How long typing pauses before an autosave goes out.
 const AUTOSAVE_MS = 1800
@@ -116,8 +117,20 @@ export function MarkdownEditor({
   const refs = batchedRefs ? batchedRefs.refs : own
   const html = useMemo(() => renderMarkdown(shown, { project, refs }), [shown, project, refs])
 
+  const target = attachTo ?? (issueKey ? issueTarget(issueKey) : undefined)
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   const save = async () => {
-    const text = draft
+    if (savingRef.current) return
+    if (hasPendingUploads(target)) {
+      savingRef.current = true
+      setSaving(true)
+      await waitForUploads(target)
+      savingRef.current = false
+      setSaving(false)
+      if (!latest.current.editing) return
+    }
+    const text = latest.current.draft
     setEditing(false)
     if (text === shown) return (forget(), onCancel?.())
     setShown(text)
@@ -376,7 +389,7 @@ export function MarkdownEditor({
           </div>
         ) : (
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="primary" onClick={save}>
+            <Button size="sm" variant="primary" loading={saving} onClick={() => void save()}>
               Save
             </Button>
             <Button size="sm" variant="ghost" onClick={cancel}>

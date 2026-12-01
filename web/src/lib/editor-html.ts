@@ -96,5 +96,5 @@ export function fromEditorHtml(html: string): string {
       next = ul.nextElementSibling
     }
   }
-  return htmlToMarkdown(tpl.innerHTML)
+  return htmlToMarkdown(tpl.innerHTML, { exactCode: true })
 }

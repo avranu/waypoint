@@ -631,7 +631,67 @@ for (const [width, scheme] of looks([
     );
     await page.unrouteAll({ behavior: "ignoreErrors" });
     await settleClose();
+
+    // Literal placeholder text already in the draft is untouched, and Undo
+    // after a finished or failed upload never brings the placeholder back.
+    const lit = await make("Upload literal and undo", "[Uploading report.png…\\]()\n\nend");
+    await openRich(lit.key, "end");
+    await slow(600);
+    await pastePng("report.png");
+    const litd = await waitDesc(lit.key, (d) => link("report.png").test(d));
+    ok(
+      litd.startsWith("[Uploading report.png…\\]()\n\nend") && link("report.png").test(litd),
+      `${tag} an upload leaves earlier literal placeholder text alone: ${JSON.stringify(litd)}`,
+    );
+    await field.press("ControlOrMeta+z");
+    ok(
+      await comesTo(
+        richBox,
+        ([el]) =>
+          !el.querySelector('img[src*="report.png"]') &&
+          el.textContent.replace(/[\u200b\ufeff]/g, "") === "[Uploading report.png…]()end",
+      ),
+      `${tag} Undo after a finished upload removes the image without restoring a placeholder: ${await shape(richBox)}`,
+    );
+    await page.unrouteAll({ behavior: "ignoreErrors" });
+    await settleClose();
+
+    // Submitting a comment while a pasted file is still uploading waits for
+    // the upload and posts the real attachment link, not "[Uploading …]()".
+    const cu = await make("Comment upload submit", "body");
+    await page.goto(`${base}/issue/${cu.key}`);
+    const commentBox = page.locator('[contenteditable="true"][aria-label="Comment"]');
+    await commentBox.waitFor();
+    await commentBox.click();
+    await page.keyboard.type("see ");
+    await slow(1000);
+    await pasteFiles(commentBox, [{ name: "shot.png", type: "image/png", b64: PNG }]);
+    const posted = page.waitForResponse(
+      (r) => r.request().method() === "POST" && r.url().endsWith(`/api/v1/issues/${cu.key}/comments`),
+    );
+    await commentBox.press("ControlOrMeta+Enter");
+    const commentBody = (await (await posted).json()).body;
+    ok(
+      link("shot.png").test(commentBody) && !commentBody.includes("Uploading"),
+      `${tag} submitting a comment mid-upload waits and posts the attachment link: ${JSON.stringify(commentBody)}`,
+    );
+    await page.unrouteAll({ behavior: "ignoreErrors" });
   }
+
+  // A trailing blank line typed in a formatted code block is kept on save.
+  const cb = await make("Code block trailing blank", undefined);
+  await page.goto(`${base}/issue/${cb.key}`);
+  await page.getByRole("button", { name: "Add a description…", exact: true }).click();
+  await richBox.waitFor();
+  await toolbarOf(richBox).getByRole("button", { name: "Code block", exact: true }).click();
+  await field.pressSequentially("hi");
+  await field.press("Enter");
+  const cbd = await waitDesc(cb.key, "```\nhi\n\n```", 6000);
+  ok(
+    cbd === "```\nhi\n\n```",
+    `${tag} a trailing blank line in a code block is kept on save: ${JSON.stringify(cbd)}`,
+  );
+  await settleClose();
 
   const fence = await make("Fence before pieces", "lead\n\n[[Some Page]] and @robin");
   await openRich(fence.key, "lead");
@@ -663,7 +723,8 @@ for (const [width, scheme] of looks([
     `${tag} pasted HTML keeps its link when its text looks like markdown: ${await shape(richBox)}`,
   );
   // A link pasted over a selection keeps where it goes, though its text is
-  // another address (Tiptap's link-on-paste would link to the text's).
+  // another address (Tiptap's link-on-paste would link to the text's), whether
+  // copied from outside or from another ProseMirror editor (data-pm-slice).
   await field.press("Control+a");
   await pasteText(richBox, "https://example.com/", {
     html: '<a href="https://example.org/">https://example.com/</a>',
@@ -674,6 +735,17 @@ for (const [width, scheme] of looks([
       return a.length === 1 && a[0].getAttribute("href") === "https://example.org/";
     }),
     `${tag} a link pasted over a selection keeps its own address: ${await shape(richBox)}`,
+  );
+  await field.press("Control+a");
+  await pasteText(richBox, "https://example.com/", {
+    html: '<p data-pm-slice="1 1 []"><a href="https://example.org/">https://example.com/</a></p>',
+  });
+  ok(
+    await comesTo(richBox, ([el]) => {
+      const a = el.querySelectorAll("a");
+      return a.length === 1 && a[0].getAttribute("href") === "https://example.org/";
+    }),
+    `${tag} a ProseMirror-copied link pasted over a selection keeps its own address: ${await shape(richBox)}`,
   );
   // Markdown holding a definition the editor can't show goes in as text.
   await field.press("Control+a");
@@ -746,6 +818,31 @@ for (const [width, scheme] of looks([
       `${tag} a file pasted into the New issue dialog's markdown box lands on the new issue: ${JSON.stringify(mdAfter)}`,
     );
     await page.evaluate(() => localStorage.setItem("wp.editor.mode", "rich"));
+
+    // A deferred video in the New issue dialog stays a <video> after switching
+    // to markdown and back to formatted mode.
+    await page.goto(`${base}/p/RICH/backlog`);
+    await page.getByLabel("Add to backlog").waitFor();
+    await page.locator("body").press("c");
+    const vidDialog = page.getByRole("dialog");
+    const vidRich = vidDialog.locator('[contenteditable="true"][aria-label="Description"]');
+    await vidRich.waitFor();
+    await vidRich.click();
+    await pasteFiles(vidRich, [{ name: "clip.mp4", type: "video/mp4", b64: PNG }]);
+    ok(
+      await comesTo(vidRich, ([el]) => !!el.querySelector('video[src^="blob:"]')),
+      `${tag} a pasted video in New issue shows as a video`,
+    );
+    await toolbarOf(vidRich).getByRole("button", { name: "Edit as markdown" }).click();
+    const vidArea = vidDialog.locator("textarea[aria-label=Description]");
+    await vidArea.waitFor();
+    await formattedSwitch(vidArea).click();
+    await vidRich.waitFor();
+    ok(
+      await comesTo(vidRich, ([el]) => !!el.querySelector('video[src^="blob:"]') && !el.querySelector('img[src^="blob:"]')),
+      `${tag} a deferred video reopens as a video after switching to markdown and back: ${await shape(vidRich)}`,
+    );
+    await vidDialog.getByRole("button", { name: "Cancel" }).click();
   }
 
   const tools = [

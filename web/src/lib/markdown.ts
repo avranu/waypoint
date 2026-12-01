@@ -1,6 +1,7 @@
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { copyText } from './clipboard'
+import { isDeferredVideo } from './deferredFiles'
 import type { TextRef } from './types'
 
 marked.setOptions({ gfm: true, breaks: true })
@@ -402,6 +403,22 @@ export const isPieceSrc = (src: string) => PIECE_SRC_OK.test(src)
  */
 export function renderMarkdownForEdit(src: string, opts: { blob?: boolean } = {}): string {
   const tpl = sanitized(src, ['contenteditable'], opts.blob)
+  if (opts.blob) {
+    // Deferred videos are written as image markdown pointing at a blob: URL
+    // (which has no file extension); restore them as <video> when reopening
+    // in the formatted editor.
+    for (const img of Array.from(tpl.content.querySelectorAll('img[src^="blob:"]'))) {
+      const href = img.getAttribute('src') ?? ''
+      if (!isDeferredVideo(href)) continue
+      const v = document.createElement('video')
+      v.setAttribute('src', href)
+      v.setAttribute('controls', '')
+      v.setAttribute('preload', 'metadata')
+      v.setAttribute('playsinline', '')
+      v.setAttribute('aria-label', img.getAttribute('alt') ?? '')
+      img.replaceWith(v)
+    }
+  }
   for (const input of Array.from(tpl.content.querySelectorAll('input'))) {
     if (input.getAttribute('type') === 'checkbox' && input.classList.contains('task')) {
       input.setAttribute('contenteditable', 'false')

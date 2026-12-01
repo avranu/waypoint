@@ -1,10 +1,10 @@
-import { useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useDraft } from '@/lib/drafts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
 import { Bot, ChevronRight, MoreHorizontal, Paperclip, Play, Plus, Square } from 'lucide-react'
 import { api, enc } from '@/lib/api'
-import { downloadURL } from '@/lib/attachments'
+import { downloadURL, hasPendingUploads, issueTarget, waitForUploads } from '@/lib/attachments'
 import { q, useTimer } from '@/lib/queries'
 import { refsQuery } from '@/lib/knowledge'
 import { clock, dateTime, duration, relativeTime, safeUrl } from '@/lib/format'
@@ -59,18 +59,47 @@ function Comments({ issue, comments }: { issue: IssueDetail; comments: Comment[]
   const qc = useQueryClient()
   const me = useQuery(q.me()).data
   const [body, setBody, { restored }] = useDraft(`comment:${issue.key}`, '')
+  const bodyRef = useRef(body)
+  bodyRef.current = body
+  const onBodyChange = (v: string) => {
+    bodyRef.current = v
+    setBody(v)
+  }
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
+  const [waiting, setWaiting] = useState(false)
+  const waitingRef = useRef(false)
   const add = useMutation({
     mutationFn: (b: string) => api.post<Comment>(`/issues/${enc(issue.key)}/comments`, { body: b }),
     onSuccess: (c) => {
       qc.setQueryData<Comment[]>(['comments', issue.key], (l) =>
         l?.some((x) => x.id === c.id) ? l : [...(l ?? []), c],
       )
+      bodyRef.current = ''
       setBody('')
       qc.invalidateQueries({ queryKey: ['issue', issue.key] })
     },
     onError: toastError,
   })
-  const submit = () => body.trim() && !add.isPending && add.mutate(body.trim())
+  const submit = async () => {
+    if (waitingRef.current || add.isPending) return
+    const target = issueTarget(issue.key)
+    if (hasPendingUploads(target)) {
+      waitingRef.current = true
+      setWaiting(true)
+      await waitForUploads(target)
+      waitingRef.current = false
+      if (!mounted.current) return
+      setWaiting(false)
+    }
+    const text = bodyRef.current.trim()
+    if (text && !add.isPending) add.mutate(text)
+  }
   const all = useMemo(() => comments.map((c) => c.body).join('\n\n'), [comments])
   const refs = useQuery({
     ...refsQuery(all, issue.key.replace(/-\d+$/, '')),
@@ -97,14 +126,14 @@ function Comments({ issue, comments }: { issue: IssueDetail; comments: Comment[]
           <MarkdownField
             rows={2}
             value={body}
-            onValueChange={setBody}
+            onValueChange={onBodyChange}
             issueKey={issue.key}
             placeholder="Leave a comment… (@mention someone, paste or drop files)"
             aria-label="Comment"
             onKeyDown={(e) => {
               if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
                 e.preventDefault()
-                submit()
+                void submit()
               }
             }}
           />
@@ -112,7 +141,12 @@ function Comments({ issue, comments }: { issue: IssueDetail; comments: Comment[]
             <div className="flex items-center justify-end gap-2">
               {restored && <span className="mr-auto text-xs text-muted">Draft restored</span>}
               <span className="text-xs text-subtle">⌘↵</span>
-              <Button size="sm" variant="primary" loading={add.isPending} onClick={submit}>
+              <Button
+                size="sm"
+                variant="primary"
+                loading={waiting || add.isPending}
+                onClick={() => void submit()}
+              >
                 Comment
               </Button>
             </div>

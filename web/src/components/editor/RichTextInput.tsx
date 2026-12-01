@@ -20,7 +20,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { getMarkRange, type Editor } from '@tiptap/core'
-import { DOMParser, type Schema, type Slice } from '@tiptap/pm/model'
+import { DOMParser, type Node as PMNode, type Schema, type Slice } from '@tiptap/pm/model'
 import { Selection, TextSelection } from '@tiptap/pm/state'
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
 import { q } from '@/lib/queries'
@@ -32,6 +32,7 @@ import { toast, toastError } from '@/components/ui/toast'
 import {
   issueTarget,
   refreshAttachments,
+  trackUpload,
   uploadAttachment,
   uploadPlaceholder,
 } from '@/lib/attachments'
@@ -129,15 +130,19 @@ function hasLink(slice: Slice): boolean {
   return found
 }
 
-function findText(editor: Editor, text: string): number {
+function findTextInRange(doc: PMNode, from: number, to: number, text: string): number {
   let at = -1
-  editor.state.doc.descendants((node, pos) => {
+  doc.nodesBetween(from, to, (node, pos) => {
     if (at >= 0) return false
     if (!node.isTextblock) return true
     // Each inline leaf (a piece, an image, a line break) is one position and
     // one character here, so an index is an offset into the block.
-    const i = node.textBetween(0, node.content.size, undefined, '￼').indexOf(text)
-    if (i >= 0) at = pos + 1 + i
+    const start = Math.max(0, from - (pos + 1))
+    const end = Math.min(node.content.size, to - (pos + 1))
+    if (end > start) {
+      const i = node.textBetween(start, end, undefined, '￼').indexOf(text)
+      if (i >= 0) at = pos + 1 + start + i
+    }
     return false
   })
   return at
@@ -220,6 +225,8 @@ export function RichTextInput({
 
   const editorRef = useRef<Editor | null>(null)
   const pasteLiteral = useRef(false)
+  const pendingUploads = useRef(new Map<number, { from: number; to: number; ph: string }>())
+  const nextUploadId = useRef(1)
 
   const openLink = () => {
     const ed = editorRef.current
@@ -295,31 +302,72 @@ export function RichTextInput({
       ed.chain().focus().insertContent(content).run()
       return
     }
-    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image', { asText: true }))
+    const avoid =
+      (props.current.getValue ? props.current.getValue() : last.current) +
+      '\n' +
+      ed.state.doc.textBetween(0, ed.state.doc.content.size, '\n', '\ufffc')
+    const held = files.map((f) =>
+      uploadPlaceholder(f.name || 'pasted image', { asText: true, avoid }),
+    )
     const placeholders = held.map((h) => h.text)
-    ed.chain()
-      .focus()
-      .insertContent(
-        placeholders.flatMap((p, i) =>
-          i ? [{ type: 'hardBreak' }, { type: 'text', text: p }] : [{ type: 'text', text: p }],
-        ),
-      )
-      .run()
+    // Insert placeholders outside undo history and track each range by upload
+    // id so Undo never restores "[Uploading …]()" and literal placeholder text
+    // earlier in the draft is never overwritten.
+    ed.commands.focus()
+    const tr = ed.state.tr
+    const { schema } = ed.state
+    tr.deleteSelection()
+    let cursor = tr.selection.from
+    if (!tr.doc.resolve(cursor).parent.isTextblock) {
+      tr.insert(cursor, schema.nodes.paragraph.create())
+      cursor += 1
+    }
+    const inCode = !!tr.doc.resolve(cursor).parent.type.spec.code
+    const inserted: { id: number; from: number; to: number; ph: string }[] = []
+    placeholders.forEach((p, i) => {
+      if (i > 0) {
+        if (inCode) {
+          tr.insertText('\n', cursor)
+          cursor += 1
+        } else {
+          const br = schema.nodes.hardBreak.create()
+          tr.insert(cursor, br)
+          cursor += br.nodeSize
+        }
+      }
+      const start = cursor
+      tr.insertText(p, start)
+      cursor = start + p.length
+      inserted.push({ id: nextUploadId.current++, from: start, to: cursor, ph: p })
+    })
+    tr.setSelection(TextSelection.create(tr.doc, cursor)).scrollIntoView()
+    tr.setMeta('addToHistory', false)
+    ed.view.dispatch(tr)
+    for (const rec of inserted) pendingUploads.current.set(rec.id, rec)
     const finish = (i: number, markdown: string | null) => {
-      const ph = placeholders[i]
+      const { id, ph } = inserted[i]
       const cur = editorRef.current
       // While the editor is open its document is the text: the value only
       // follows it, and a change made to the value alone would be written over
       // by the next edit.
       if (mounted.current && cur && !cur.isDestroyed) {
-        const at = findText(cur, ph)
-        if (at < 0) return false
-        const tr = cur.state.tr
-        if (markdown === null) tr.delete(at, at + ph.length)
-        else tr.replaceRange(at, at + ph.length, markdownSlice(cur.schema, markdown))
-        cur.view.dispatch(tr)
+        const rec = pendingUploads.current.get(id)
+        pendingUploads.current.delete(id)
+        if (!rec) return false
+        const { doc } = cur.state
+        if (
+          rec.to > doc.content.size ||
+          doc.textBetween(rec.from, rec.to, undefined, '\ufffc') !== ph
+        )
+          return false
+        cur.view.dispatch(cur.state.tr.delete(rec.from, rec.to).setMeta('addToHistory', false))
+        if (markdown !== null) {
+          const slice = markdownSlice(cur.schema, markdown, !!props.current.deferUploads)
+          cur.view.dispatch(cur.state.tr.replaceRange(rec.from, rec.from, slice))
+        }
         return true
       }
+      pendingUploads.current.delete(id)
       const v = props.current.getValue ? props.current.getValue() : last.current
       const found = [ph, asWritten(ph)].find((p) => v.includes(p))
       if (!found) return false
@@ -329,7 +377,7 @@ export function RichTextInput({
       return true
     }
     files.forEach((f, i) => {
-      uploadAttachment(to, f).then(
+      const p = uploadAttachment(to, f).then(
         (a) => {
           refreshAttachments(qc, to)
           if (!finish(i, a.markdown))
@@ -342,6 +390,7 @@ export function RichTextInput({
           toastError(err)
         },
       )
+      trackUpload(to, p)
     })
   }
   const uploadRef = useRef(upload)
@@ -394,11 +443,10 @@ export function RichTextInput({
         // In a block of code, and on Shift+Ctrl/Cmd+V, what was copied goes in
         // as the text it is: ProseMirror's own plain paste.
         if (view.state.selection.$from.parent.type.spec.code || pasteLiteral.current) return false
-        const html = data.getData('text/html')
-        if (html.includes('data-pm-slice')) return false
-        // Pasted links over a selection replace it as they came: Tiptap's
-        // link-on-paste would otherwise link the selection to the address in
-        // the pasted text, not where the link goes.
+        // Pasted links over a selection replace it as they came (including
+        // editor-to-editor copies with data-pm-slice): Tiptap's link-on-paste
+        // would otherwise link the selection to the address in the pasted text,
+        // not where the link goes.
         if (!view.state.selection.empty && hasLink(slice)) {
           event.preventDefault()
           view.dispatch(
@@ -410,6 +458,8 @@ export function RichTextInput({
           )
           return true
         }
+        const html = data.getData('text/html')
+        if (html.includes('data-pm-slice')) return false
         const text = data.getData('text/plain')
         if (text && looksLikeMarkdown(text) && !hasFormatting(html)) {
           event.preventDefault()
@@ -494,9 +544,36 @@ export function RichTextInput({
     onTransaction: ({ editor: ed, transaction }) => {
       detect(ed)
       if (transaction.docChanged) {
+        const doc = transaction.doc
+        const maxPos = doc.content.size
+        if (pendingUploads.current.size > 0) {
+          for (const [id, rec] of pendingUploads.current) {
+            const innerFrom = Math.min(transaction.mapping.map(rec.from, 1), maxPos)
+            const innerTo = Math.min(
+              Math.max(innerFrom, transaction.mapping.map(rec.to, -1)),
+              maxPos,
+            )
+            if (doc.textBetween(innerFrom, innerTo, undefined, '\ufffc') === rec.ph) {
+              rec.from = innerFrom
+              rec.to = innerTo
+              continue
+            }
+            const outerFrom = Math.min(transaction.mapping.map(rec.from, -1), maxPos)
+            const outerTo = Math.min(
+              Math.max(outerFrom, transaction.mapping.map(rec.to, 1)),
+              maxPos,
+            )
+            const found = findTextInRange(doc, outerFrom, outerTo, rec.ph)
+            if (found >= 0) {
+              rec.from = found
+              rec.to = found + rec.ph.length
+            } else {
+              pendingUploads.current.delete(id)
+            }
+          }
+        }
         setLinking((cur) => {
           if (!cur) return cur
-          const maxPos = ed.state.doc.content.size
           const from = Math.min(transaction.mapping.map(cur.from, 1), maxPos)
           const to = Math.min(Math.max(from, transaction.mapping.map(cur.to, -1)), maxPos)
           if (from === cur.from && to === cur.to) return cur
@@ -524,6 +601,7 @@ export function RichTextInput({
     if (value === last.current) return
     last.current = value
     setLinking(null)
+    const savedPending = [...pendingUploads.current]
     const { from } = editor.state.selection
     editor
       .chain()
@@ -537,6 +615,11 @@ export function RichTextInput({
       })
       .run()
     const { doc } = editor.state
+    pendingUploads.current.clear()
+    for (const [id, rec] of savedPending) {
+      const at = findTextInRange(doc, 0, doc.content.size, rec.ph)
+      if (at >= 0) pendingUploads.current.set(id, { from: at, to: at + rec.ph.length, ph: rec.ph })
+    }
     editor.view.dispatch(
       editor.state.tr.setSelection(
         TextSelection.near(doc.resolve(Math.min(from, doc.content.size))),

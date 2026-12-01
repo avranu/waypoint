@@ -11,6 +11,11 @@ const tokenRe = (url: string) =>
 export const stripBlobTokens = (md: string) =>
   md.replace(/!?\[(?:\\.|[^\]\\])*\]\(<?blob:[^)\s>]*>?\)/g, '')
 
+const deferredVideos = new Set<string>()
+
+/** Whether `url` is an active deferred upload whose file is a video. */
+export const isDeferredVideo = (url: string) => deferredVideos.has(url)
+
 /**
  * Files added to text before anything exists to attach them to (a new issue):
  * each shows at an object URL, and once the target exists the ones the text
@@ -21,6 +26,7 @@ export function deferredFiles() {
   const files = new Map<string, File>()
   const drop = (url: string) => {
     URL.revokeObjectURL(url)
+    deferredVideos.delete(url)
     files.delete(url)
   }
   return {
@@ -28,6 +34,7 @@ export function deferredFiles() {
     add(file: File) {
       const url = URL.createObjectURL(file)
       files.set(url, file)
+      if (file.type.startsWith('video/')) deferredVideos.add(url)
       return url
     },
     // A file whose token leaves the text is kept until attach or clear: undo
@@ -48,7 +55,7 @@ export function deferredFiles() {
       let out = text
       const added: string[] = []
       for (const [url, file] of todo) {
-        if (!out.includes(url)) continue
+        if (!tokenRe(url).test(out)) continue
         try {
           const a = await uploadAttachment(target, file)
           out = out.replace(tokenRe(url), () => a.markdown)
@@ -58,7 +65,10 @@ export function deferredFiles() {
           out = out.replace(tokenRe(url), '')
         }
       }
-      for (const [url] of todo) URL.revokeObjectURL(url)
+      for (const [url] of todo) {
+        URL.revokeObjectURL(url)
+        deferredVideos.delete(url)
+      }
       return { text: stripBlobTokens(out), added }
     },
   }

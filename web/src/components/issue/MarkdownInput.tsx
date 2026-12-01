@@ -8,6 +8,7 @@ import { toastError } from '@/components/ui/toast'
 import {
   issueTarget,
   refreshAttachments,
+  trackUpload,
   uploadAttachment,
   markdownLabel,
   uploadPlaceholder,
@@ -125,11 +126,11 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
       insertAtCaret(lead + tokens.join('\n') + '\n')
       return
     }
-    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image'))
+    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image', { avoid: v0 }))
     const placeholders = held.map((h) => h.text)
     insertAtCaret(lead + placeholders.join('\n') + '\n')
     files.forEach((f, i) => {
-      uploadAttachment(target, f).then(
+      const p = uploadAttachment(target, f).then(
         (a) => {
           fill(placeholders[i], a.markdown)
           held[i].done()
@@ -141,6 +142,7 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
           toastError(err)
         },
       )
+      trackUpload(target, p)
     })
   }
 
@@ -171,7 +173,7 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
         value={value}
         className={clsx(className, dragging && 'border-accent ring-2 ring-accent/20')}
         onChange={(e) => {
-          onValueChange(e.target.value)
+          setValue(e.target.value)
           detect(e.target)
         }}
         onClick={(e) => detect(e.currentTarget)}

@@ -187,7 +187,7 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
   const attachFiles = async (made: IssueDetail, text: string) => {
     const { key } = made
     const filled = await files.attach(`issue:${key}`, text)
-    if (filled.text === stripBlobTokens(text)) return
+    if (!filled.added.length) return
     const url = `/issues/${encodeURIComponent(key)}`
     try {
       // Edited while the files uploaded: they go after what is there now.

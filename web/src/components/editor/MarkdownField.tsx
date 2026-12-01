@@ -114,6 +114,8 @@ export function MarkdownField({
     setJudged(value)
     if (value !== own.current && shown?.mode === 'rich' && mod && !holds(mod, value))
       setPicked({ mode: 'md', note: CANT_KEEP })
+    else if (value !== own.current && value === '' && picked?.note === CANT_KEEP)
+      setPicked(readMode() === 'rich' ? { mode: 'rich', note: null } : { mode: 'md', note: null })
   }
 
   const toRich = async () => {

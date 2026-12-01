@@ -8,8 +8,9 @@ export const SAFE_SRC = /^(?:https?:\/\/|\/(?![/\\]))\S+$/i
 
 // `label`: text inside a link label or image alt, where any bracket would end
 // it early. `cell`: inside a table cell, which is one line (its pipes are
-// escaped once, by table()).
-type Opts = { code?: boolean; label?: boolean; cell?: boolean }
+// escaped once, by table()). `exactCode`: code blocks hold their exact text
+// without marked's trailing structural newline (the editor's export path).
+type Opts = { code?: boolean; label?: boolean; cell?: boolean; exactCode?: boolean }
 
 // Descriptions are read raw by agents, so only what would change meaning when
 // the markdown is rendered again is escaped: backticks and `*` (except a
@@ -167,8 +168,9 @@ function target(url: string) {
 // A code block's text. The browser writes a newline typed in one as <br>, and
 // a <br> at the very end only holds the last line open, so it is no text; the
 // rendered form of a block likewise ends in a newline. Exactly one trailing
-// newline goes, so a blank last line the person made is kept.
-function codeText(node: Node): string {
+// newline goes, so a blank last line the person made is kept (unless the caller
+// already stripped marked's structural newline, as fromEditorHtml does).
+function codeText(node: Node, exact = false): string {
   const text = (n: Node): string =>
     n.nodeType === Node.TEXT_NODE
       ? (n as Text).data
@@ -176,7 +178,7 @@ function codeText(node: Node): string {
         ? '\n'
         : (pieceOf(n) ?? Array.from(n.childNodes).map(text).join(''))
   const all = text(node)
-  return all.endsWith('\n') ? all.slice(0, -1) : all
+  return exact || !all.endsWith('\n') ? all : all.slice(0, -1)
 }
 
 // The markdown of a wikilink or @mention the editor drew, or null. Only one
@@ -249,7 +251,7 @@ function serialize(node: Node, opts: Opts = {}): string {
     case 'pre': {
       const code = el.querySelector('code')
       const lang = (code?.className.match(/(?:^|\s)language-(\S+)/) ?? [])[1] ?? ''
-      const body = codeText(code ?? el)
+      const body = codeText(code ?? el, opts.exactCode)
       if (opts.cell) return codeSpan(oneLine(body))
       const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((r) => r.length))
       const fence = '`'.repeat(Math.max(3, longest + 1))
@@ -506,10 +508,10 @@ function autolinks(md: string) {
 }
 
 /** The markdown behind a rich editor's HTML. */
-export function htmlToMarkdown(html: string): string {
+export function htmlToMarkdown(html: string, opts: { exactCode?: boolean } = {}): string {
   const tpl = document.createElement('template')
   tpl.innerHTML = html
-  return autolinks(tidy(serialize(tpl.content)))
+  return autolinks(tidy(serialize(tpl.content, opts)))
 }
 
 /**
