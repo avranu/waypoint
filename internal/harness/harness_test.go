@@ -244,9 +244,117 @@ func TestAntigravityInstallPreservesUserHooks(t *testing.T) {
 	}
 }
 
+func TestGeminiCodecAndInstall(t *testing.T) {
+	a := ByName("gemini")
+	if a == nil || a.Name() != "gemini-cli" {
+		t.Fatalf("gemini lookup = %v", a)
+	}
+	ev, err := a.Decode([]byte(`{"session_id":"g1","hook_event_name":"BeforeTool","cwd":"/repo","tool_name":"run_shell_command","tool_input":{"command":"ls"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Event != EventPreToolUse || ev.RawEvent != "BeforeTool" || ev.ToolName != ToolBash {
+		t.Fatalf("decoded = %+v", ev)
+	}
+	deny := string(a.Encode(Reply{Event: EventPreToolUse, RawEvent: "BeforeTool", Decision: "deny", Reason: "nope"}))
+	if !strings.Contains(deny, `"decision":"deny"`) || !strings.Contains(deny, `"reason":"nope"`) {
+		t.Fatalf("gemini deny = %s", deny)
+	}
+	ctxOut := string(a.Encode(Reply{Event: EventUserPromptSubmit, Context: "remember"}))
+	if !strings.Contains(ctxOut, `"hookEventName":"BeforeAgent"`) || !strings.Contains(ctxOut, `"additionalContext":"remember"`) {
+		t.Fatalf("gemini context = %s", ctxOut)
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"theme":"dark","hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"my-check"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || !res.Changed {
+		t.Fatalf("gemini install = %+v (%v)", res, err)
+	}
+	body := readFile(t, path)
+	for _, want := range []string{`"theme": "dark"`, `"my-check"`, `"BeforeTool"`, `"BeforeAgent"`, `"AfterAgent"`, `"timeout": 10000`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("missing %q in %s", want, body)
+		}
+	}
+	res2, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
+	if err != nil || !res2.Changed {
+		t.Fatalf("gemini uninstall = %+v (%v)", res2, err)
+	}
+	after := readFile(t, path)
+	if strings.Contains(string(after), geminiHookMarker) || !strings.Contains(string(after), `"my-check"`) {
+		t.Fatalf("after gemini uninstall: %s", after)
+	}
+}
+
+func TestCodexCodecAndInstall(t *testing.T) {
+	a := ByName("codex")
+	if a == nil {
+		t.Fatal("codex adapter missing")
+	}
+	ev, err := a.Decode([]byte(`{"session_id":"cx1","hook_event_name":"PreToolUse","cwd":"/repo","tool_name":"shell_command","tool_input":{"command":"pwd"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Harness != "codex" || ev.ToolName != ToolBash {
+		t.Fatalf("decoded = %+v", ev)
+	}
+	path := filepath.Join(t.TempDir(), "hooks.json")
+	res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || !res.Changed {
+		t.Fatalf("codex install = %+v (%v)", res, err)
+	}
+	if !a.Caps().RequiresHookTrust {
+		t.Fatalf("expected Codex adapter to require hook trust")
+	}
+	stopEmpty := string(a.Encode(Reply{Event: EventStop}))
+	if strings.TrimSpace(stopEmpty) != "{}" {
+		t.Fatalf("codex empty stop = %q, want {}", stopEmpty)
+	}
+	raw := readFile(t, path)
+	for _, want := range []string{`"SubagentStart"`, `"SubagentStop"`, `"SessionEnd"`, `spawn_agent`, `"timeout": 300`} {
+		if !strings.Contains(string(raw), want) {
+			t.Errorf("codex hooks.json missing %q:\n%s", want, raw)
+		}
+	}
+	res2, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || res2.Changed || !res2.Present {
+		t.Fatalf("codex reinstall = %+v (%v)", res2, err)
+	}
+	res3, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
+	if err != nil || !res3.Changed {
+		t.Fatalf("codex uninstall = %+v (%v)", res3, err)
+	}
+}
+
 func TestToolNormalizationSecurityCases(t *testing.T) {
+	// Codex apply_patch extracts every added, updated, deleted, and moved path.
+	patch := "*** Begin Patch\n*** Update File: a.go\n*** Move to: /etc/hosts\n*** Add File: .claude/settings.json\n*** Delete File: old.go\n*** End Patch\n"
+	tool, raw := NormalizeTool("codex", "apply_patch", json.RawMessage(`{"command":`+mustJSON(t, patch)+`}`))
+	if tool != ToolEdit {
+		t.Fatalf("apply_patch tool = %q, want Edit", tool)
+	}
+	var ti struct {
+		FilePath  string   `json:"file_path"`
+		FilePaths []string `json:"file_paths"`
+	}
+	if err := json.Unmarshal(raw, &ti); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"a.go", "/etc/hosts", ".claude/settings.json", "old.go"}
+	if len(ti.FilePaths) != len(want) {
+		t.Fatalf("file_paths = %v, want %v", ti.FilePaths, want)
+	}
+	for i, w := range want {
+		if ti.FilePaths[i] != w {
+			t.Fatalf("file_paths[%d] = %q, want %q", i, ti.FilePaths[i], w)
+		}
+	}
+
 	// Antigravity run_command preserves Cwd; manage_task send_input normalizes to Bash.
-	tool, raw := NormalizeTool("antigravity", "run_command", json.RawMessage(`{"CommandLine":"touch foo","Cwd":"/other/repo"}`))
+	tool, raw = NormalizeTool("antigravity", "run_command", json.RawMessage(`{"CommandLine":"touch foo","Cwd":"/other/repo"}`))
 	if tool != ToolBash || !strings.Contains(string(raw), `"/other/repo"`) {
 		t.Fatalf("run_command cwd = %s %s", tool, raw)
 	}
@@ -287,6 +395,15 @@ func readJSON(t *testing.T, path string) (map[string]any, []byte) {
 		t.Fatalf("%s: %v\n%s", path, err, b)
 	}
 	return doc, b
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
 }
 
 func TestIsProtectedConfigPath(t *testing.T) {
@@ -332,7 +449,7 @@ func TestIsProtectedConfigPath(t *testing.T) {
 
 // A settings file holding a bare null is rewritten, not a panic on a nil map.
 func TestInstallOverNullFile(t *testing.T) {
-	for _, name := range []string{"antigravity", "gemini-cli"} {
+	for _, name := range []string{"antigravity", "gemini-cli", "codex"} {
 		path := filepath.Join(t.TempDir(), "hooks.json")
 		if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -389,6 +506,28 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 	}
 }
 
+func TestExtractPatchPathsUnifiedHeaders(t *testing.T) {
+	patch := strings.Join([]string{
+		"*** Begin Patch",
+		"*** Update File: db/schema.sql",
+		"@@",
+		"--- old comment",
+		"-- kept",
+		"+++ new heading",
+		"*** End Patch",
+		"--- \"a/reports/q 1.txt\"",
+		"+++ \"b/reports/q 1.txt\"",
+		"@@ -1 +1 @@",
+		"--- /dev/null\t2026-01-01",
+		"+++ b/new.go\t2026-01-01",
+	}, "\n")
+	got := ExtractPatchPaths(patch)
+	want := []string{"db/schema.sql", "reports/q 1.txt", "new.go"}
+	if strings.Join(got, "|") != strings.Join(want, "|") {
+		t.Fatalf("paths = %q, want %q", got, want)
+	}
+}
+
 func TestAntigravityEventFromKind(t *testing.T) {
 	a := ByName("antigravity")
 	ev, err := a.Decode([]byte(`{"conversationId":"c1","fullyIdle":false}`))
@@ -406,6 +545,11 @@ func TestAntigravityEventFromKind(t *testing.T) {
 	FillEventFromKind(a, &ev, KindStop)
 	if ev.Event != EventPreToolUse {
 		t.Fatalf("a named event was overwritten: %q", ev.Event)
+	}
+	ev = Event{}
+	FillEventFromKind(ByName("gemini"), &ev, KindEvent)
+	if ev.Event != "" {
+		t.Fatalf("gemini routes several events per kind; got %q", ev.Event)
 	}
 }
 
@@ -439,7 +583,7 @@ func TestClaudePreToolKeepsSystemMessage(t *testing.T) {
 // A hooks file that is a symbolic link (a dotfiles setup) is updated where
 // it points; the link stays a link. A dangling link creates its target.
 func TestInstallThroughSymlink(t *testing.T) {
-	for _, name := range []string{"antigravity", "gemini-cli"} {
+	for _, name := range []string{"antigravity", "gemini-cli", "codex"} {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "dotfiles", "hooks.json")
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
@@ -479,65 +623,46 @@ func TestInstallThroughSymlink(t *testing.T) {
 	}
 }
 
-func TestAntigravitySubagentPrompts(t *testing.T) {
-	got := AntigravitySubagentPrompts(json.RawMessage(`{"Prompt":"a","Subagents":[{"Prompt":"b"},{"Role":"r"},{"prompt":"c"}]}`))
-	if strings.Join(got, ",") != "a,b,c" {
-		t.Errorf("prompts = %q", got)
+// Codex commands and patches sent as argv lists are read, not dropped.
+func TestCodexArgvForms(t *testing.T) {
+	patch := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
+	const passThrough = "\x00as sent"
+	type canon struct {
+		Command   string   `json:"command"`
+		FilePaths []string `json:"file_paths"`
 	}
-	if AntigravitySubagentPrompts(json.RawMessage(`[`)) != nil {
-		t.Error("prompts from unreadable args")
-	}
-}
-
-func TestGeminiCodecAndInstall(t *testing.T) {
-	a := ByName("gemini")
-	if a == nil || a.Name() != "gemini-cli" {
-		t.Fatalf("gemini lookup = %v", a)
-	}
-	ev, err := a.Decode([]byte(`{"session_id":"g1","hook_event_name":"BeforeTool","cwd":"/repo","tool_name":"run_shell_command","tool_input":{"command":"ls"}}`))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ev.Event != EventPreToolUse || ev.RawEvent != "BeforeTool" || ev.ToolName != ToolBash {
-		t.Fatalf("decoded = %+v", ev)
-	}
-	deny := string(a.Encode(Reply{Event: EventPreToolUse, RawEvent: "BeforeTool", Decision: "deny", Reason: "nope"}))
-	if !strings.Contains(deny, `"decision":"deny"`) || !strings.Contains(deny, `"reason":"nope"`) {
-		t.Fatalf("gemini deny = %s", deny)
-	}
-	ctxOut := string(a.Encode(Reply{Event: EventUserPromptSubmit, Context: "remember"}))
-	if !strings.Contains(ctxOut, `"hookEventName":"BeforeAgent"`) || !strings.Contains(ctxOut, `"additionalContext":"remember"`) {
-		t.Fatalf("gemini context = %s", ctxOut)
-	}
-
-	// Gemini routes multiple events per kind, so FillEventFromKind leaves Event empty.
-	empty := Event{}
-	FillEventFromKind(a, &empty, KindEvent)
-	if empty.Event != "" {
-		t.Fatalf("gemini routes several events per kind; got %q", empty.Event)
-	}
-
-	path := filepath.Join(t.TempDir(), "settings.json")
-	if err := os.WriteFile(path, []byte(`{"theme":"dark","hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"my-check"}]}]}}`), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
-	if err != nil || !res.Changed {
-		t.Fatalf("gemini install = %+v (%v)", res, err)
-	}
-	body := readFile(t, path)
-	for _, want := range []string{`"theme": "dark"`, `"my-check"`, `"BeforeTool"`, `"BeforeAgent"`, `"AfterAgent"`, `"timeout": 10000`} {
-		if !strings.Contains(string(body), want) {
-			t.Errorf("missing %q in %s", want, body)
+	for _, c := range []struct {
+		tool, args, wantTool, wantCmd string
+		wantPaths                     []string
+	}{
+		{"shell", `{"command":["bash","-lc","rm -rf ~"]}`, ToolBash, "rm -rf ~", nil},
+		{"shell", `{"command":["ls","-la","my dir"],"workdir":"/w"}`, ToolBash, "ls -la 'my dir'", nil},
+		{"shell", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
+		{"shell", `{"command":["/usr/bin/applypatch","nonsense"]}`, ToolEdit, "", nil},
+		{"shell", `{"command":["apply_patch",` + mustJSON(t, patch) + `],"workdir":"/w"}`, ToolEdit, "", []string{"/w/.claude/settings.json"}},
+		{"shell", `{"command":"apply_patch < p.diff"}`, ToolBash, "apply_patch < p.diff", nil},
+		{"shell", `{"command":"grep -r apply_patch ."}`, ToolBash, "grep -r apply_patch .", nil},
+		// Not read: the arguments go on as sent, which the guard can't
+		// decode, so it refuses the call (TestCodexShellArgvAndPatchGuarded).
+		{"shell", `{"command":["echo",1]}`, ToolBash, passThrough, nil},
+		{"apply_patch", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
+		{"apply_patch", `{"input":` + mustJSON(t, patch) + `}`, ToolEdit, "", []string{".claude/settings.json"}},
+	} {
+		tool, raw := NormalizeTool("codex", c.tool, json.RawMessage(c.args))
+		if c.wantCmd == passThrough {
+			if tool != c.wantTool || string(raw) != c.args {
+				t.Errorf("%s %s = %s %s, want %s with the arguments as sent", c.tool, c.args, tool, raw, c.wantTool)
+			}
+			continue
 		}
-	}
-	res2, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
-	if err != nil || !res2.Changed {
-		t.Fatalf("gemini uninstall = %+v (%v)", res2, err)
-	}
-	after := readFile(t, path)
-	if strings.Contains(string(after), geminiHookMarker) || !strings.Contains(string(after), `"my-check"`) {
-		t.Fatalf("after gemini uninstall: %s", after)
+		var got canon
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Errorf("%s %s: canonical input %s doesn't decode: %v", c.tool, c.args, raw, err)
+			continue
+		}
+		if tool != c.wantTool || got.Command != c.wantCmd || strings.Join(got.FilePaths, ",") != strings.Join(c.wantPaths, ",") {
+			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
+		}
 	}
 }
 
@@ -546,6 +671,7 @@ func TestGeminiCodecAndInstall(t *testing.T) {
 func TestUninstallKeepsUsersEmptyGroup(t *testing.T) {
 	for _, c := range []struct{ name, event, doc string }{
 		{"gemini-cli", "BeforeTool", `{"hooks":{"BeforeTool":[{"matcher":"mine","hooks":[]}]}}`},
+		{"codex", "PreToolUse", `{"hooks":{"PreToolUse":[{"matcher":"mine","hooks":[]}]}}`},
 	} {
 		path := filepath.Join(t.TempDir(), "settings.json")
 		if err := os.WriteFile(path, []byte(c.doc), 0o600); err != nil {
@@ -567,5 +693,34 @@ func TestUninstallKeepsUsersEmptyGroup(t *testing.T) {
 		if g, _ := groups[0].(map[string]any); g["matcher"] != "mine" {
 			t.Fatalf("%s: the user's group was changed: %s", c.name, raw)
 		}
+	}
+}
+
+func TestAntigravitySubagentPrompts(t *testing.T) {
+	got := AntigravitySubagentPrompts(json.RawMessage(`{"Prompt":"a","Subagents":[{"Prompt":"b"},{"Role":"r"},{"prompt":"c"}]}`))
+	if strings.Join(got, ",") != "a,b,c" {
+		t.Errorf("prompts = %q", got)
+	}
+	if AntigravitySubagentPrompts(json.RawMessage(`[`)) != nil {
+		t.Error("prompts from unreadable args")
+	}
+}
+
+func TestCodexWriteStdinIsAShellCall(t *testing.T) {
+	for _, c := range []struct{ args, want, cmd string }{
+		{`{"session_id":1,"chars":"sudo rm -rf /\n"}`, ToolBash, "sudo rm -rf /\n"},
+		{`{"session_id":1,"chars":""}`, "write_stdin", ""},
+		{`{"session_id":1}`, "write_stdin", ""},
+		{`{"session_id":1,"chars":["x"]}`, ToolBash, ""},
+	} {
+		got, in := NormalizeTool("codex", "write_stdin", json.RawMessage(c.args))
+		var v struct{ Command string }
+		_ = json.Unmarshal(in, &v)
+		if got != c.want || got == ToolBash && v.Command != c.cmd {
+			t.Errorf("%s = %s %s", c.args, got, in)
+		}
+	}
+	if !strings.Contains(codexToolMatcher, "write_stdin") {
+		t.Error("the Codex PreToolUse matcher misses write_stdin")
 	}
 }

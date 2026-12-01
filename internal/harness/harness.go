@@ -257,6 +257,7 @@ var (
 		claudeAdapter{},
 		antigravityAdapter{},
 		geminiAdapter{},
+		codexAdapter{},
 	}
 
 	envSpecs = []EnvSpec{

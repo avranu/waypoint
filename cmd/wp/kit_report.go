@@ -197,6 +197,7 @@ func (c *cli) machineReport() machineReport {
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
+		add(".codex/hooks.json", filepath.Join(home, ".codex", "hooks.json"))
 		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
 		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
