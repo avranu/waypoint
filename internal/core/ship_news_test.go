@@ -840,4 +840,49 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 			t.Errorf("claude %s became %s, want queued", k, st)
 		}
 	}
+
+	// 6. Overlapping openWait: stale waiter ending with linger=false must NOT
+	// clobber a newer waiter's active 15s linger, and firstWake on Stop behind
+	// hookTakeMax passive rows must cancel ended-round review:/check: rows rather
+	// than waking on them.
+	a5, held5, round5 := shipNewsEnv(t)
+	end1 := a5.s.openWait(a5.session, held5.ID, 0)
+	end2 := a5.s.openWait(a5.session, held5.ID, 0)
+	end2(true)  // waiter 2 returned findings and set 15s ack linger
+	end1(false) // stale waiter 1 disconnected after waiter 2 returned
+	if !a5.s.shipWaits.held(a5.session, held5.ID, a5.s.now()) {
+		t.Fatal("stale end(false) clobbered overlapping waiter's 15s linger")
+	}
+	a5.setClock(a5.clockNow().Add(shipWaitLinger + time.Second))
+	// RoundDone + undecided check: stays live under cancelEndedRoundNews,
+	// whereas RoundDone + review_again_decisions row is treated as ended.
+	// Place it behind hookTakeMax passive rows so Stop reaches firstWake.
+	for n := range hookTakeMax {
+		if _, err := a5.s.storeMessage(a5.ctx, a5.session, "passive "+itoa64(int64(n)), "passive:"+itoa64(int64(n)), messageFrom{}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveDoneCheck := a5.queueNews(t, "check:", round5, "live done check before decision")
+	if _, err := a5.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round5); err != nil {
+		t.Fatal(err)
+	}
+	r5, err := roundByID(a5.ctx, a5.s.db.R, round5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a5.s.cancelEndedRoundNews(a5.ctx, round5, r5)
+	if st, _ := a5.messageState(liveDoneCheck); st != MessageQueued {
+		t.Fatalf("undecided RoundDone check became %s under cancelEndedRoundNews, want queued", st)
+	}
+	if _, err := a5.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, created_at) VALUES (?, ?, ?, ?)`, round5, held5.ID, AgainEnough, a5.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Stop fills hookTakeMax passive rows and reaches firstWake: it must cancel
+	// the decided RoundDone check and NOT wake the stop.
+	if taken := a5.takeStop(t); len(taken) != 0 {
+		t.Fatalf("firstWake woke stop on stale decided check: %+v", taken)
+	}
+	if st, _ := a5.messageState(liveDoneCheck); st != "cancelled" {
+		t.Errorf("stale decided check %s state = %s, want cancelled", liveDoneCheck, st)
+	}
 }

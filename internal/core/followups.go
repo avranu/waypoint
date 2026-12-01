@@ -650,10 +650,11 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 		if err != nil {
 			return true, nil
 		}
+		var roundID int64
 		var state, rawBP string
-		err = q.QueryRowContext(ctx, `SELECT w.state, w.before_pr
+		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, w.before_pr
 			FROM code_audits c JOIN work_log w ON c.request_key = 'review-round:' || w.id || ':check'
-			WHERE c.id = ? LIMIT 1`, auditID).Scan(&state, &rawBP)
+			WHERE c.id = ? LIMIT 1`, auditID).Scan(&roundID, &state, &rawBP)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return true, nil
@@ -668,7 +669,13 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			if rawBP != "" && json.Unmarshal([]byte(rawBP), &bp) == nil && (bp.ShipStop != "" || bp.ShipDone) {
 				return true, nil
 			}
-			return false, nil
+			// A RoundDone round that already has a review_again_decisions row was
+			// either superseded by a next round or approved for client-side OpenPR.
+			var decided bool
+			if derr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, roundID).Scan(&decided); derr != nil {
+				return false, derr
+			}
+			return decided, nil
 		}
 		return true, nil
 	default:
@@ -807,9 +814,23 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 			return nil, err
 		}
 		for _, m := range page {
-			if after = m.ID; wakes(m) {
-				return m, nil
+			after = m.ID
+			if !wakes(m) {
+				continue
 			}
+			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return nil, err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			return m, nil
 		}
 		if len(page) < hookTakePage {
 			return nil, nil

@@ -195,6 +195,14 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 		}
 		e.checks, e.pr = true, pr
 		e.checksOpen++
+		if e.checksOpen == 1 {
+			e.checksUntil = time.Time{}
+		}
+	} else if e.open == 1 {
+		// Clear any previous review-wait linger when a fresh review waiter takes
+		// ownership so an immediate disconnect (linger=false) releases the hold,
+		// while preserving any active checks linger.
+		e.until = e.checksUntil
 	}
 	w.mu.Unlock()
 	var once sync.Once
@@ -209,10 +217,18 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 			}
 			w.mu.Lock()
 			e.open--
-			e.until = s.now().Add(hold)
+			if hold > 0 {
+				if until := s.now().Add(hold); until.After(e.until) {
+					e.until = until
+				}
+			}
 			if pr != 0 {
 				e.checksOpen--
-				e.checksUntil = e.until
+				if hold > 0 {
+					if until := s.now().Add(hold); until.After(e.checksUntil) {
+						e.checksUntil = until
+					}
+				}
 			} else if e.checksUntil.After(e.until) {
 				e.until = e.checksUntil
 			}
