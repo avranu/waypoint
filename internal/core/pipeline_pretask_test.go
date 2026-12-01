@@ -815,3 +815,48 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 		t.Fatalf("2541.8 regression: agent recorded pre-task run on draft issue, got err=%v", err)
 	}
 }
+
+// 2540.52: a prep already pending, or one that failed lately, isn't redone at
+// each task start; a pending one past prepPendingMax, a failure past
+// prepRetryFailed, or one of text that changed since is.
+func TestPreTaskPlanLeavesAPrepUnderWayAlone(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "App", "")
+	p.Settings.AutoPrep = true
+	if _, err := e.s.UpdateProject(e.ctx, e.admin, p.Key, ProjectInput{Settings: &p.Settings}); err != nil {
+		t.Fatal(err)
+	}
+	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Prep under way"})
+	_, _, _, hash, err := e.s.prepText(e.ctx, iss.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		state, hash string
+		age         time.Duration
+		stale       bool
+		reason      string
+	}{
+		{"pending", hash, 5 * time.Minute, false, "already pending"},
+		{"pending", hash, prepPendingMax + time.Minute, true, "state is pending"},
+		{"pending", "older-text", 5 * time.Minute, true, "text or comments changed"},
+		{"failed", hash, time.Hour, false, "last prep failed"},
+		{"failed", hash, prepRetryFailed + time.Minute, true, "state is failed"},
+		{"ready", hash, time.Hour, false, ""},
+	} {
+		at := e.s.now().Add(-c.age).UnixMilli()
+		if _, err := e.s.db.W.ExecContext(e.ctx,
+			`INSERT INTO task_preps(issue_id, state, bundle, text_hash, created_at, updated_at) VALUES (?, ?, '{}', ?, ?, ?)
+			 ON CONFLICT(issue_id) DO UPDATE SET state = excluded.state, text_hash = excluded.text_hash, updated_at = excluded.updated_at`,
+			iss.ID, c.state, c.hash, at, at); err != nil {
+			t.Fatal(err)
+		}
+		pl, err := e.s.GetPreTaskPlan(e.ctx, e.admin, p.Key, iss.Key, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if pl.PrepStale != c.stale || pl.PrepMissing || !strings.Contains(pl.PrepReason, c.reason) || (c.reason == "") != (pl.PrepReason == "") {
+			t.Errorf("%s prep %s old (hash %s): stale=%v reason %q, want stale=%v and %q", c.state, c.age, c.hash, pl.PrepStale, pl.PrepReason, c.stale, c.reason)
+		}
+	}
+}

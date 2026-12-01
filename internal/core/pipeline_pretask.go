@@ -307,7 +307,7 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 	}
 
 	// 2. Prep freshness check (respecting project Settings.AutoPrep; audit 2481.8).
-	staleHours := 24
+	staleHours := pipeline.DefaultPrepStaleHours
 	prepRefreshEnabled := true
 	for _, b := range blocks {
 		if b.ID == pipeline.PreTaskPrepRefresh {
@@ -336,13 +336,23 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 			s.log.WarnContext(ctx, "pre-task plan: read prep text", "issue", iss.Key, "err", perr)
 		}
 		age := s.now().Sub(msTime(prepUpdated))
+		textChanged := curHash != "" && prepHash != "" && curHash != prepHash
 		switch {
+		case prepWaitsOut(prepState, age) && !textChanged:
+			// Already being prepared, or failed lately, on the task as it
+			// reads now: redoing it would only queue the same work again
+			// (audit 2540.52).
+			if prepState == "pending" {
+				plan.PrepReason = fmt.Sprintf("a prep refresh is already pending (queued %s ago)", age.Round(time.Minute))
+			} else {
+				plan.PrepReason = fmt.Sprintf("the last prep failed %s ago; it is retried %s after a failure", age.Round(time.Minute), prepRetryFailed)
+			}
+		case textChanged:
+			plan.PrepStale = true
+			plan.PrepReason = "task text or comments changed since prep ran"
 		case prepState != "ready":
 			plan.PrepStale = true
 			plan.PrepReason = "task prep state is " + prepState
-		case curHash != "" && prepHash != "" && curHash != prepHash:
-			plan.PrepStale = true
-			plan.PrepReason = "task text or comments changed since prep ran"
 		case age > time.Duration(staleHours)*time.Hour:
 			plan.PrepStale = true
 			plan.PrepReason = fmt.Sprintf("task prep is %dh old (limit %dh)", int(age.Hours()), staleHours)

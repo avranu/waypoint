@@ -345,7 +345,9 @@ func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string,
 				summary = "skipped: runner started with --no-prep"
 			case !pl.PrepMissing && !pl.PrepStale:
 				verdict = "skipped"
-				summary = "task prep is fresh"
+				// A prep already pending, or lately failed, isn't redone: the
+				// plan says which (audit 2540.52).
+				summary = cmpStr(pl.PrepReason, "task prep is fresh")
 			default:
 				if _, err := p.c.prepTask(bctx, dir, issueKey); err != nil {
 					verdict = blockFailVerdict(blk.Blocking)
@@ -518,12 +520,17 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name st
 			if !stacked && codeindex.CheckRef(stackBase) == nil &&
 				gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultBase) {
 				if opts.BlockingStack && clean && !gitWorktreeBranchPushed(ctx, target) && !gitWorktreeHasMergesSince(ctx, target, stackBase) {
-					rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
+					// A rebase writes commits, so it needs a committer: a runner
+					// machine with no git identity gets the runner's own, as its
+					// commits and pushes do.
+					rbArgs := append(append([]string{"-C", target, "-c", "core.hooksPath=/dev/null"}, p.gitIdentity(ctx, target)...), "rebase", stackBase)
+					rb := exec.CommandContext(ctx, "git", rbArgs...) // #nosec G204 -- validated git ref
 					rb.Env = runnerScrubbedGitEnv()
-					if err := rb.Run(); err == nil {
+					if out, err := rb.CombinedOutput(); err == nil {
 						stacked = gitRefIsAncestor(ctx, target, stackBase)
 						say("rebased unpushed stacked worktree %s onto updated %s", target, stackBase)
 					} else {
+						say("git rebase in %s: %s", target, firstLine(strings.TrimSpace(string(out))+" "+err.Error()))
 						abort := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", "--abort") // #nosec G204 -- fixed git subcommand
 						abort.Env = runnerScrubbedGitEnv()
 						_ = abort.Run()
@@ -840,11 +847,14 @@ func (p *runnerProc) recordPreTaskRun(projectKey, repo, issueKey, blockID, phase
 }
 
 func preTaskBlockCtx(parent context.Context, timeoutSec int) (context.Context, context.CancelFunc) {
-	if timeoutSec <= 0 {
-		timeoutSec = 120
-	}
-	if timeoutSec > 600 {
-		timeoutSec = 600
+	// The server's bounds, not copies of them (audit 2540.42).
+	switch {
+	case timeoutSec <= 0:
+		timeoutSec = core.PipelinePreTaskTimeoutDefault
+	case timeoutSec < core.PipelinePreTaskTimeoutMin:
+		timeoutSec = core.PipelinePreTaskTimeoutMin
+	case timeoutSec > core.PipelinePreTaskTimeoutMax:
+		timeoutSec = core.PipelinePreTaskTimeoutMax
 	}
 	return context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
 }
