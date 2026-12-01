@@ -106,9 +106,9 @@ var claudeHooks = []claudeHook{
 const hookMarker = "hook claude-"
 
 var hookCmd = &command{
-	name: "hook", group: "Hooks", args: "claude|antigravity [--uninstall]",
-	summary:  "install coding-agent hooks (Claude Code, Antigravity)",
-	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook claude --uninstall"},
+	name: "hook", group: "Hooks", args: "claude|antigravity|all [--uninstall]",
+	summary:  "install coding-agent hooks for Waypoint",
+	examples: []string{"wp hook claude", "wp hook antigravity", "wp hook all", "wp hook antigravity --uninstall"},
 }
 
 func init() {
@@ -195,12 +195,25 @@ report. Without a server answer a prompt reads as a person's. --uninstall remove
 				c.refreshHooks()
 				return nil
 			}},
-		{name: "antigravity", args: "[--uninstall] [--no-prompts]", summary: "install Antigravity hooks for sessions, guards and usage",
-			about: `Adds a "waypoint" hook group to ~/.gemini/config/hooks.json (a backup is kept)
-and upgrades an older install; wp setup does this too. Other hook groups in
-hooks.json are left alone. --uninstall removes the Waypoint hook group.`,
-			examples: []string{"wp hook antigravity", "wp hook antigravity --uninstall"}, run: hookAntigravity},
-		{name: "antigravity-event", hidden: true, summary: "the session hooks (run by Antigravity)",
+		{name: "antigravity", aliases: []string{"agy", "t3", "t3code"}, args: "[--uninstall] [--no-prompts]",
+			summary: "install Antigravity (Gemini / T3 Code) hooks in ~/.gemini/config/hooks.json",
+			about: `Adds a "waypoint" hook group to ~/.gemini/config/hooks.json (preserving
+your other hooks, with a backup) and upgrades an older install; wp setup
+does this too. Hooks report sessions, deliver instructions and review
+continuations, enforce unattended guards and read-only runner jobs, queue
+nudges/wait hints for PreInvocation, handle /wp commands, report task usage,
+and detach transcript syncing on Stop.`,
+			examples: []string{"wp hook antigravity", "wp hook antigravity --uninstall"},
+			run:      func(c *cli, args []string) error { return hookInstallHarnessCmd(c, "antigravity", args) }},
+		{name: "all", args: "[--uninstall] [--no-prompts]",
+			summary:  "install (or uninstall) hooks for every coding-agent harness found on this machine",
+			examples: []string{"wp hook all", "wp hook all --uninstall"},
+			run:      hookAllCmd},
+		{name: "run", hidden: true, summary: "unified hook runner (run by non-Claude harnesses)",
+			run: hookRunCmd},
+		// Legacy Antigravity hook subcommands kept as forwarding shims into the
+		// unified hook runner until existing hooks.json files refresh.
+		{name: "antigravity-event", hidden: true, summary: "legacy Antigravity session hook shim",
 			run: func(c *cli, args []string) error {
 				fs := c.flags()
 				noPrompts := fs.Bool("no-prompts", false, "")
@@ -211,32 +224,32 @@ hooks.json are left alone. --uninstall removes the Waypoint hook group.`,
 				hookAntigravityEvent(c, os.Stdin, c.out, *noPrompts)
 				return nil
 			}},
-		{name: "antigravity-guard", hidden: true, summary: "the unattended-session guard (run by Antigravity)",
+		{name: "antigravity-guard", hidden: true, summary: "legacy Antigravity guard hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravityGuard(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "antigravity-nudge", hidden: true, summary: "the PreToolUse nudge (run by Antigravity)",
+		{name: "antigravity-nudge", hidden: true, summary: "legacy Antigravity nudge hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravityNudge(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "antigravity-burn", hidden: true, summary: "the burn meter (run by Antigravity)",
+		{name: "antigravity-burn", hidden: true, summary: "legacy Antigravity burn hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravityBurn(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "antigravity-report", hidden: true, summary: "the task usage report hook (run by Antigravity)",
+		{name: "antigravity-report", hidden: true, summary: "legacy Antigravity usage report hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravityReport(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "antigravity-resume", hidden: true, summary: "the prompt hook (run by Antigravity): restarts the task's clock",
+		{name: "antigravity-resume", hidden: true, summary: "legacy Antigravity clock resume hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravityResume(c, os.Stdin, c.out)
 				return nil
 			}},
-		{name: "antigravity-sync", hidden: true, summary: "the background usage sync hook (run by Antigravity)",
+		{name: "antigravity-sync", hidden: true, summary: "legacy Antigravity usage sync hook shim",
 			run: func(c *cli, args []string) error {
 				hookAntigravitySync(c, os.Stdin, c.out)
 				return nil
@@ -828,7 +841,13 @@ func hookClaudeReport(c *cli, stdin io.Reader) {
 		Cwd            string `json:"cwd"`
 	}
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil ||
-		in.TranscriptPath == "" || in.SessionID == "" || !filepath.IsAbs(in.Cwd) {
+		in.SessionID == "" || !filepath.IsAbs(in.Cwd) {
+		return
+	}
+	if in.TranscriptPath == "" {
+		// Another harness's session with no transcript to read: only the
+		// clock pauses (reportTaskUsage, run detached).
+		c.pauseTaskClock(in.SessionID, in.Cwd)
 		return
 	}
 	_, cl := c.state.claimFor(in.Cwd)
@@ -921,6 +940,37 @@ const keepWarmMark = "Waypoint keep-warm"
 // (core.NormalisePrompt), "" if none.
 func harnessPromptMark(prompt string) string { return core.HarnessPromptMark(prompt) }
 
+// pauseTaskClock pauses the clock of any task claimed in cwd for sessionID.
+func (c *cli) pauseTaskClock(sessionID, cwd string) {
+	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
+		return
+	}
+	_, cl := c.state.claimFor(cwd)
+	if cl == nil {
+		return
+	}
+	c.session = sessionID
+	_, _ = c.clock("pause", cl.Key)
+}
+
+// resumeTaskClock restarts the clock of any task claimed in cwd when a real
+// user prompt starts a turn.
+func (c *cli) resumeTaskClock(sessionID, cwd, prompt string) {
+	if sessionID == "" || !filepath.IsAbs(cwd) || c.server() == "" || c.token() == "" {
+		return
+	}
+	prompt = core.UnwrapPasted(prompt)
+	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
+		return
+	}
+	_, cl := c.state.claimFor(cwd)
+	if cl == nil {
+		return
+	}
+	c.session = sessionID
+	_, _ = c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
+}
+
 // hookClaudeResume handles UserPromptSubmit: the session in a directory
 // where a task was taken is working again, so the task's clock restarts.
 // The directory's claim may be one another session there took and left:
@@ -935,26 +985,5 @@ func hookClaudeResume(c *cli, stdin io.Reader) {
 	if err := json.NewDecoder(io.LimitReader(stdin, 1<<20)).Decode(&in); err != nil {
 		return
 	}
-	resumeClock(c, in.SessionID, in.Cwd, in.Prompt)
-}
-
-// resumeClock restarts the clock of the session's claim on a prompt that is
-// real work. The prompt is only looked at here, never sent.
-func resumeClock(c *cli, sessionID, cwd, prompt string) {
-	if !filepath.IsAbs(cwd) {
-		return
-	}
-	prompt = core.UnwrapPasted(prompt)
-	if core.IsKeepWarmPing(prompt) || isSessionCommand(prompt) {
-		return
-	}
-	_, cl := c.state.claimFor(cwd)
-	if cl == nil || c.server() == "" || c.token() == "" {
-		return
-	}
-	if sessionID == "" {
-		return
-	}
-	c.session = sessionID
-	_, _ = c.clockWith("resume", cl.Key, map[string]any{"only_own": true})
+	c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
 }

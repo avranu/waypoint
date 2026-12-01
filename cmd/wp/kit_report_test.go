@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 type machineServer struct {
@@ -42,10 +44,11 @@ func TestKitReport(t *testing.T) {
 	cfg := filepath.Join(home, ".claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
 	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(cfg, "settings.json"))
-	oldInstalled, oldAgy := claudeInstalled, antigravityInstalled
+	oldInstalled, oldAgy, oldHarness := claudeInstalled, antigravityInstalled, harnessInstalledFn
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	t.Cleanup(func() { claudeInstalled, antigravityInstalled = oldInstalled, oldAgy })
+	harnessInstalledFn = func(harness.Adapter) bool { return false }
+	t.Cleanup(func() { claudeInstalled, antigravityInstalled, harnessInstalledFn = oldInstalled, oldAgy, oldHarness })
 
 	write := func(rel, body string) {
 		p := filepath.Join(home, rel)

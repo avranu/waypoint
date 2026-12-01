@@ -594,15 +594,25 @@ func (g *guard) chdir(args []string) {
 // session hook a made-up prompt (WP-277).
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
+// sessionHooks are the hook subcommands that take a made-up event into a
+// session hook, which could clear autopilot's mark.
+var sessionHooks = map[string]bool{
+	strings.TrimPrefix(hookEvent, "hook "): true,
+	"run":                                  true,
+	"antigravity-event":                    true,
+	"antigravity-guard":                    true,
+	"antigravity-burn":                     true,
+}
+
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run the session hook by hand, which could clear autopilot's mark.
+// run a session hook by hand, which could clear autopilot's mark.
 func wpHit(args []string) *guardHit {
 	if len(args) > 0 && args[0] == "hook" {
 		for _, a := range args[1:] {
 			if a == "--uninstall" || a == "-uninstall" {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
-			if a == strings.TrimPrefix(hookEvent, "hook ") {
+			if sessionHooks[a] {
 				return hit(ruleGuard, stateWhy, "wp hook", a)
 			}
 		}
@@ -1551,7 +1561,7 @@ func (g *guard) writeHit(p string) *guardHit {
 	case reDaemonJSON.MatchString(p):
 		return hit(ruleHost, "touching the Docker daemon's configuration", "write", p)
 	case loosensGuard(p):
-		return hit(ruleGuard, "changing Claude Code's settings, hooks or skills", "write", p)
+		return hit(ruleGuard, "changing agent settings, hooks or skills", "write", p)
 	case isWaypointState(p):
 		return hit(ruleGuard, stateWhy, "write", p)
 	case isHostPath(p):

@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // hookWait is the PostToolUse(Bash) hook's command.
@@ -191,14 +192,12 @@ func waitETA(command, cwd, session string) string {
 	return slotQueuedETA(recs, name, holders, slotQueuedAheadOf(dir, name, session), run, true)
 }
 
-// hookClaudeWait handles one PostToolUse event. Silent unless the call went to
-// the background and there is an ETA or outstanding work to say; a server
-// that fails means no outstanding work, never a failed call.
-func hookClaudeWait(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil ||
-		in.HookEventName != "PostToolUse" || in.ToolName != "Bash" || in.SessionID == "" || !waitStarts(in.ToolInput, in.ToolResponse) {
-		return
+// evalHookWait evaluates one PostToolUse(Bash) event for slow background
+// command ETAs and outstanding work, returning a canonical harness.Reply and
+// an optional callback to mark items told after the output is emitted.
+func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
+	if in.HookEventName != "PostToolUse" || in.ToolName != "Bash" || in.SessionID == "" || !waitStarts(in.ToolInput, in.ToolResponse) {
+		return harness.Reply{}, nil
 	}
 	var call struct {
 		Command string `json:"command"`
@@ -234,18 +233,38 @@ func hookClaudeWait(c *cli, stdin io.Reader, stdout io.Writer) {
 		text += "Work of yours to do while it runs (leave anything that needs its result):\n" + lines
 	}
 	if text == "" {
+		return harness.Reply{}, nil
+	}
+	ack := func() {
+		if lines == "" || len(told)+len(named) == 0 {
+			return
+		}
+		left := time.Duration(hookWaitTimeout)*time.Second - 500*time.Millisecond - time.Since(start)
+		if left < waitToldMin {
+			return
+		}
+		c.hookTimeout = min(left, waitHTTPTimeout)
+		_, _ = c.call("POST", "/api/v1/sessions/outstanding/told", struct {
+			Requests []int64  `json:"requests"`
+			Findings []string `json:"findings"`
+		}{told, named})
+	}
+	return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, ack
+}
+
+// hookClaudeWait handles one PostToolUse event. Silent unless the call went to
+// the background and there is an ETA or outstanding work to say; a server
+// that fails means no outstanding work, never a failed call.
+func hookClaudeWait(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil {
 		return
 	}
-	if _, err := stdout.Write(hookContext("PostToolUse", text)); err != nil || lines == "" || len(told)+len(named) == 0 {
+	rep, ack := evalHookWait(c, in)
+	if rep.Empty() {
 		return
 	}
-	left := time.Duration(hookWaitTimeout)*time.Second - 500*time.Millisecond - time.Since(start)
-	if left < waitToldMin {
-		return
+	if writeClaudeReply(stdout, rep) && ack != nil {
+		ack()
 	}
-	c.hookTimeout = min(left, waitHTTPTimeout)
-	_, _ = c.call("POST", "/api/v1/sessions/outstanding/told", struct {
-		Requests []int64  `json:"requests"`
-		Findings []string `json:"findings"`
-	}{told, named})
 }

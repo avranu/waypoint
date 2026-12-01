@@ -11,6 +11,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 var doctorCmd = &command{
@@ -276,22 +278,38 @@ func (c *cli) checkHooks(add addCheck) {
 			}
 		}
 	}
-	if antigravityInstalled() {
-		path, err := antigravityHooksPath()
-		if err != nil {
-			add(checkWarn, "antigravity hooks", "%v", err)
-			return
+	home, _ := os.UserHomeDir()
+	for _, a := range harness.NonClaude() {
+		if !harnessInstalledFn(a) {
+			continue
 		}
-		res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+		path := a.ConfigPath(home, os.Getenv)
+		if path == "" {
+			continue
+		}
+		res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
+		label := a.Name() + " hooks"
 		switch {
 		case err != nil:
-			add(checkWarn, "antigravity hooks", "%v", err)
-		case !res.changed:
-			add(checkOK, "antigravity hooks", "up to date in %s", res.path)
-		case res.present:
-			add(checkWarn, "antigravity hooks", "out of date in %s: wp hook antigravity", res.path)
+			add(checkWarn, label, "%v", err)
+		case !res.Changed:
+			if a.Caps().RequiresHookTrust {
+				add(checkOK, label, "installed in %s (approve with /hooks in %s if edited)", res.Path, a.Label())
+			} else {
+				add(checkOK, label, "up to date in %s", res.Path)
+			}
+		case res.Present:
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "out of date in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+			} else {
+				add(checkWarn, label, "out of date in %s: wp hook %s", res.Path, a.Name())
+			}
 		default:
-			add(checkWarn, "antigravity hooks", "not installed in %s: wp hook antigravity", res.path)
+			if a.Caps().RequiresHookTrust {
+				add(checkWarn, label, "not installed in %s: wp hook %s, then approve with /hooks", res.Path, a.Name())
+			} else {
+				add(checkWarn, label, "not installed in %s: wp hook %s", res.Path, a.Name())
+			}
 		}
 	}
 }
