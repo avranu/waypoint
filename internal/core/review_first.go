@@ -91,6 +91,12 @@ type beforePR struct {
 	// of the same second apart.
 	HeadTime int64  `json:"head_time,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	// Paths and Domains capture the shipped diff's changed file paths (up to
+	// 500) and WP-2064 domains so round 2+ (scheduled by reviewAgain without a
+	// new review_triage row) and held PR opens always see the latest diff's
+	// file types and diff-content domains (WP-2064, WP-2068).
+	Paths   []string `json:"paths,omitempty"`
+	Domains []string `json:"domains,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -143,6 +149,10 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 	}
 	if len(fresh.Also) > 0 {
 		next.Also = fresh.Also
+	}
+	if len(fresh.Paths) > 0 {
+		next.Paths = fresh.Paths
+		next.Domains = fresh.Domains
 	}
 	if message != nil {
 		next.Message = *message
@@ -562,7 +572,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
 		stacked = base
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
+	var bpPaths, bpDomains []string
+	if in.Change != nil {
+		tf := triageFeatures(in.Change)
+		bpPaths = tf.Paths
+		bpDomains = tf.Domains
+	}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
@@ -819,7 +835,25 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		if err := s.loadFindings(ctx, a); err != nil {
 			return false, "", err
 		}
-		in.ReadNothing = a.readNothing()
+		// Never close a pending round via wp ship while multi-model council
+		// siblings are unsettled: wait while siblings are running, or settle
+		// finished siblings onto a before checking roundTodo (Audit #2518.2).
+		// Derive the audit anchor timestamp from work_log/a directly so this
+		// works identically whether a is the primary, :other, or :sonnet audit.
+		var createdAt, auditAt int64
+		var runID sql.NullInt64
+		_ = s.db.R.QueryRowContext(ctx, `SELECT created_at, coalesce(audit_at, 0), run_id FROM work_log WHERE id = ?`, roundID).Scan(&createdAt, &auditAt, &runID)
+		if !a.CreatedAt.IsZero() && a.CreatedAt.UnixMilli() > auditAt {
+			auditAt = a.CreatedAt.UnixMilli()
+		}
+		rev := &roundRow{id: roundID, issueID: g.issueID, key: g.key, createdAt: createdAt, runID: runID}
+		st := &stepRow{userID: g.x.userID, projectID: a.projectID, sessionID: g.x.ID}
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, roundBeforePR(ctx, s.db.R, roundID), a, auditAt, s.nowMS()); cerr != nil {
+			return false, "", cerr
+		} else if waitCouncil != "" {
+			return false, "", nil
+		}
+		in.ReadNothing = a.readNothing() && len(a.Findings) == 0
 		todo = s.roundTodo(ctx, a)
 		in.Undecided = len(todo)
 	}

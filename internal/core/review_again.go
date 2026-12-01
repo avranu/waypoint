@@ -428,7 +428,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", nil
 	}
 	index := len(loop.earlier) + 1
-	p := s.againPolicy()
+	p, err := s.againPolicyFor(ctx, g.x.userID, g.taskPID, bp.Repo)
+	if err != nil {
+		return "", "", err
+	}
 	audit, own := in.AuditID, in.OwnID
 	in.ShipOpens, in.Session = true, true
 	switch out := decideRound(in); out.Do {
@@ -460,7 +463,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	var check int64
 	var passed, unread bool
-	if index < p.cap {
+	// A cap lowered by the pipeline ends the loop sooner, but its last
+	// round's marks are still checked: only past reviewRoundsCap do they
+	// stand unchecked (audit 2467.6).
+	if index < max(p.cap, reviewRoundsCap) {
 		var held string
 		if check, held, passed, unread, err = s.checkMarks(ctx, actor, g, bp, round, audit, own != 0); err != nil || held != "" {
 			return held, "", err
@@ -695,6 +701,35 @@ func reportHold(key string, index int, base string) string {
 
 // againPolicy is the rule's numbers for this server.
 func (s *Service) againPolicy() againPolicy { return defaultAgainPolicy() }
+
+// againPolicyFor resolves the effective LoopPolicy from the 3-tier quality
+// pipeline for (userID, projectID, repo) and applies it to againPolicy (WP-2068,
+// WP-2066).
+func (s *Service) againPolicyFor(ctx context.Context, userID, projectID int64, repo string) (againPolicy, error) {
+	p := s.againPolicy()
+	if s.pipelines == nil || projectID <= 0 {
+		return p, nil
+	}
+	resolved, err := s.pipelines.Resolve(ctx, userID, projectID, repo)
+	if err != nil {
+		return p, fmt.Errorf("resolve loop policy: %w", err)
+	}
+	lp := resolved.Effective.Loop
+	if lp.MaxRounds > 0 {
+		p.cap = lp.MaxRounds
+	}
+	if lp.YieldFloor >= 0 && lp.YieldFloor <= 1 {
+		p.yieldFloor = lp.YieldFloor
+	}
+	if lp.NeedBase > 0 {
+		p.needBase = lp.NeedBase
+	}
+	if lp.NeedGrowth > 0 {
+		p.needGrowth = lp.NeedGrowth
+	}
+	p.disableProbes = lp.DisableProbes
+	return p, nil
+}
 
 // againHistory reads into f what the rule may need of the loop's and the
 // records' history: whether the loop spent its one later round read by
@@ -1469,7 +1504,10 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
-			AND (EXISTS (SELECT 1 FROM work_log w WHERE w.audit_id = a.id AND w.kind = 'review') OR a.request_key LIKE 'review-round:%:sonnet')`, now.Add(-armWindow).UnixMilli(), audit)
+			AND (f.origin_audit_id IS NULL OR f.origin_audit_id = a.id)
+			AND (EXISTS (SELECT 1 FROM work_log w WHERE w.audit_id = a.id AND w.kind = 'review')
+				OR a.request_key LIKE 'review-round:%:sonnet'
+				OR a.request_key LIKE 'review-round:%:family:%')`, now.Add(-armWindow).UnixMilli(), audit)
 	if err != nil {
 		return false, err
 	}

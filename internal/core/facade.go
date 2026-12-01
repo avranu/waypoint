@@ -221,11 +221,20 @@ func (s *Service) BootstrapInvite(ctx context.Context) (*UserLink, error) {
 func (s *Service) Permissions() PermissionCatalog { return s.users.Permissions() }
 
 // Quality pipeline types re-exported so internal/api and cmd/wp import only
-// internal/core (WP-ADR151, WP-2077, WP-2075).
+// internal/core (WP-ADR151, WP-2077, WP-2069, WP-2068, WP-2067, WP-2075).
 type (
 	PipelineCheckMeta             = pipeline.CheckMeta
+	PipelineDeterministicMeta     = pipeline.DeterministicMeta
 	PipelineCheckConfig           = pipeline.CheckConfig
 	PipelineCheckOverride         = pipeline.CheckOverride
+	PipelineDeterministicConfig   = pipeline.DeterministicConfig
+	PipelineDeterministicOverride = pipeline.DeterministicOverride
+	PipelineLoopPolicy            = pipeline.LoopPolicy
+	PipelineLoopPolicyOverride    = pipeline.LoopPolicyOverride
+	PipelineAggregatorConfig      = pipeline.AggregatorConfig
+	PipelineAggregatorOverride    = pipeline.AggregatorOverride
+	PipelineMultiModelConfig      = pipeline.MultiModelConfig
+	PipelineMultiModelOverride    = pipeline.MultiModelOverride
 	PipelinePreTaskBlockMeta      = pipeline.PreTaskBlockMeta
 	PipelinePreTaskBlock          = pipeline.PreTaskBlock
 	PipelinePreTaskBlockOverride  = pipeline.PreTaskBlockOverride
@@ -243,7 +252,24 @@ type (
 	PipelineCheckEfficacyStat     = pipeline.CheckEfficacyStat
 	PipelineEfficacyAlarm         = pipeline.EfficacyAlarm
 	PipelineEfficacyReport        = pipeline.EfficacyReport
+	PipelineDiffProfile           = pipeline.DiffProfile
+	PipelineDeterministicFinding  = pipeline.DeterministicFinding
+	PipelineDeterministicResult   = pipeline.DeterministicResult
+	PipelineDeterministicReport   = pipeline.DeterministicReport
+	PipelineAggregatedFinding     = pipeline.AggregatedFinding
 )
+
+// PipelineScanDiffLeaks scans every added line in a unified diff for leaked
+// credentials (re-exported for cmd/wp pre-push commit-history checks; WP-2069).
+func PipelineScanDiffLeaks(diff string) []PipelineDeterministicFinding {
+	return pipeline.ScanSecrets(diff)
+}
+
+// PipelineAggregateFindings deduplicates, boosts consensus, ranks, and caps
+// panel findings (re-exported for cmd/wp runner combine).
+func PipelineAggregateFindings(in []PipelineAggregatedFinding, maxFindings int) ([]PipelineAggregatedFinding, []PipelineAggregatedFinding) {
+	return pipeline.AggregateFindings(in, maxFindings)
+}
 
 // PipelineNormalizeRepo normalizes a repository slug ("Owner/Repo.git" -> "owner/repo").
 func PipelineNormalizeRepo(repo string) string { return pipeline.NormalizeRepo(repo) }

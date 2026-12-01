@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"maps"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -260,10 +261,15 @@ func (x *execution) walk(ctx context.Context) error {
 
 // step runs one step, or reads it back when it already finished.
 func (x *execution) step(ctx context.Context, st Action, id string, iter, pos int) error {
-	return x.stepExec(ctx, st, id, iter, pos, false)
+	return x.stepExec(ctx, st, id, iter, pos, nil)
 }
 
-func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, pos int, inParallel bool) error {
+// stepExec runs a step. siblings are the ids of the other branches of the
+// parallel block the step is a branch of (nil outside one): they run beside
+// it, so it sees neither their outputs nor their pull requests, which would
+// be there or not depending on which goroutine got further (2463.3).
+func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, pos int, siblings []string) error {
+	inParallel := siblings != nil
 	if err := ctx.Err(); err != nil {
 		return errCancelled
 	}
@@ -316,6 +322,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		return fail(invalid("unknown action %q", st.Type))
 	}
 	data, err := x.data(ctx)
+	for _, sib := range siblings {
+		delete(data.Steps, sib)
+	}
 	if errors.Is(err, errIssueGone) {
 		x.mu.Lock()
 		row.Status, row.Log = "skipped", "the issue was deleted"
@@ -342,6 +351,9 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			return nil
 		}
 	}
+	// refund gives back the budget a step took when it ends before it runs
+	// (c7983): the budget counts actions run, and parallel branches share it.
+	refund := func() {}
 	if fresh && !x.dry {
 		if x.budget != nil {
 			cost := max(1, len(st.Titles))
@@ -354,6 +366,11 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 			if !ok {
 				return budgetError{}
 			}
+			refund = func() {
+				automationBudgetMu.Lock()
+				*x.budget += cost
+				automationBudgetMu.Unlock()
+			}
 		}
 	}
 	if fresh && !x.dry && def.Long {
@@ -361,10 +378,12 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		n, lerr := x.s.longStepsSince(ctx, x.run.ProjectID, x.s.now().Add(-time.Hour))
 		if lerr != nil {
 			longStepLimitMu.Unlock()
+			refund()
 			return fail(lerr)
 		}
 		if n >= longStepsPerHour {
 			longStepLimitMu.Unlock()
+			refund()
 			return fail(fmt.Errorf("limit reached: at most %d long steps an hour in a project", longStepsPerHour))
 		}
 		now := x.s.now().UTC()
@@ -382,14 +401,22 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		case row.Attempts == 0:
 			row.Attempts = 1
 		case row.Status == "waiting":
+			// A step stays parked while anything it waits for hasn't come: a
+			// wakeup of the run that isn't its own (a parallel sibling's)
+			// must not run its action again, which would redo what it did
+			// before it waited, such as arming a merge a person took off (2463.1).
+			open, oerr := x.s.openStepWait(ctx, x.run.ID, id, iter)
+			if oerr != nil {
+				return fail(fmt.Errorf("read what the step was waiting for: %w", oerr))
+			}
+			if open != 0 {
+				return &parked{waitID: open}
+			}
 			w, rerr := x.s.stepWait(ctx, x.run.ID, id, iter, retrySeq(row.Attempts))
 			if rerr != nil {
 				return fail(fmt.Errorf("read what the step was waiting for: %w", rerr))
 			}
 			if w != nil {
-				if w.resolvedAt == nil {
-					return &parked{waitID: w.id}
-				}
 				row.Attempts++
 			}
 		}
@@ -403,6 +430,7 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 		x.save(row)
 	}
 	c := x.stepCtx(ctx, st, def, row, data)
+	c.siblings = siblings
 	if x.dry {
 		return x.dryStep(c, st, id, row, !inParallel)
 	}
@@ -590,12 +618,17 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	row.Inputs = map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
 
 	errs := make([]error, len(st.Steps))
+	ids := make([]string, len(st.Steps))
+	for ci, child := range st.Steps {
+		ids[ci] = stepID(child, ci, id)
+	}
 	sem := make(chan struct{}, maxConc)
 	var wg sync.WaitGroup
 	for ci, child := range st.Steps {
 		wg.Add(1)
-		childID := stepID(child, ci, id)
+		childID := ids[ci]
 		childPos := pos + ci + 1
+		siblings := slices.Concat(ids[:ci:ci], ids[ci+1:])
 		go func(idx int, c Action, cid string, cpos int) {
 			defer wg.Done()
 			select {
@@ -605,7 +638,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 				errs[idx] = errCancelled
 				return
 			}
-			errs[idx] = x.stepExec(ctx, c, cid, 1, cpos, true)
+			errs[idx] = x.stepExec(ctx, c, cid, 1, cpos, siblings)
 		}(ci, child, childID, childPos)
 	}
 	wg.Wait()
@@ -614,10 +647,8 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	var firstErr error
 	var budgetErr error
 	cancelled := ctx.Err() != nil
-	okCount, failCount := 0, 0
 	for _, err := range errs {
 		if err == nil {
-			okCount++
 			continue
 		}
 		if errors.Is(err, errCancelled) {
@@ -634,11 +665,26 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 			waitIDs = append(waitIDs, p.allWaitIDs()...)
 			continue
 		}
-		failCount++
 		if firstErr == nil {
 			firstErr = err
 		}
 	}
+	// Count branches by how their steps ended, not by what stepExec returned:
+	// a branch that failed under on_error=continue returns nil (2463.6).
+	okCount, failCount := 0, 0
+	x.mu.Lock()
+	for _, cid := range ids {
+		if crow := x.rows[rowKey(cid, 1)]; crow != nil {
+			switch crow.Status {
+			case "succeeded", "would_run":
+				okCount++
+			case "failed":
+				failCount++
+			}
+		}
+	}
+	x.mu.Unlock()
+	outputs := map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "FailedBranches": failCount}
 	// Preserve running/cancelled state on shutdown or cancellation so
 	// resumeRuns re-runs unfinished branches instead of marking failed or
 	// swallowing cancellation under on_error=continue (audit 2383.2).
@@ -646,7 +692,14 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		return errCancelled
 	}
 	// Never swallow action-budget exhaustion even under on_error=continue (Sonnet #6).
+	// The run ends failed: so does the block, rather than staying "running".
 	if budgetErr != nil {
+		now := x.s.now().UTC()
+		x.mu.Lock()
+		row.Status, row.Error, row.FinishedAt = "failed", excerpt(budgetErr.Error(), 500), &now
+		row.Outputs = outputs
+		x.mu.Unlock()
+		x.save(row)
 		return budgetErr
 	}
 	// Always park when any sibling branch is waiting before settling failures
@@ -662,7 +715,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		now := x.s.now().UTC()
 		x.mu.Lock()
 		row.Status, row.Error, row.FinishedAt = "failed", excerpt(firstErr.Error(), 500), &now
-		row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
+		row.Outputs = outputs
 		x.mu.Unlock()
 		x.save(row)
 		x.adopt(id, row, true)
@@ -677,7 +730,7 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 	if x.dry {
 		row.Status = "would_run"
 	}
-	row.Outputs = map[string]any{"Branches": len(st.Steps), "Succeeded": okCount, "Failed": failCount}
+	row.Outputs = outputs
 	x.mu.Unlock()
 	x.save(row)
 	x.adopt(id, row, true)
@@ -717,13 +770,14 @@ type StepCtx struct {
 	Iteration  int
 	Attempt    int
 
-	def    *ActionDef
-	x      *execution
-	params map[string]any
-	data   tplData
-	in     map[string]any
-	out    map[string]any
-	log    strings.Builder
+	def      *ActionDef
+	x        *execution
+	siblings []string // the other branches of its parallel block
+	params   map[string]any
+	data     tplData
+	in       map[string]any
+	out      map[string]any
+	log      strings.Builder
 }
 
 func (x *execution) stepCtx(ctx context.Context, st Action, def *ActionDef, row *RunStep, data tplData) *StepCtx {
@@ -1063,6 +1117,18 @@ func (s *Service) stepWait(ctx context.Context, runID int64, step string, iter, 
 		w.resolvedAt = &res.Int64
 	}
 	return &w, nil
+}
+
+// openStepWait is the id of a wait of the step's iteration that hasn't
+// ended, 0 when none is open.
+func (s *Service) openStepWait(ctx context.Context, runID int64, step string, iter int) (int64, error) {
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id FROM automation_waits WHERE run_id = ? AND step_id = ? AND iteration = ? AND resolved_at IS NULL ORDER BY id DESC LIMIT 1`,
+		runID, step, iter).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 func jsonOr(v any, def string) string {

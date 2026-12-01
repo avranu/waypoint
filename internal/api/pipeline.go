@@ -1,7 +1,9 @@
 package api
 
 import (
+	"fmt"
 	"net/http"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -53,7 +55,17 @@ func (s *Server) savePipeline(_ http.ResponseWriter, r *http.Request) (any, erro
 }
 
 func (s *Server) resetPipeline(_ http.ResponseWriter, r *http.Request) (any, error) {
-	return s.svc.ResetPipeline(r.Context(), actorFrom(r), r.PathValue("key"), r.URL.Query().Get("repo"))
+	// version, when sent, is the scope's version the caller read: a reset of
+	// an override saved since is a conflict (2463.5).
+	var expected *int
+	if v := strings.TrimSpace(r.URL.Query().Get("version")); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 0 {
+			return nil, fmt.Errorf("%w: version must be a whole number", errBadRequest)
+		}
+		expected = &n
+	}
+	return s.svc.ResetPipeline(r.Context(), actorFrom(r), r.PathValue("key"), r.URL.Query().Get("repo"), expected)
 }
 
 func (s *Server) listPipelineRuns(_ http.ResponseWriter, r *http.Request) (any, error) {

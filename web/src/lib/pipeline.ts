@@ -1,22 +1,91 @@
 export type PipelineLayerSource = 'system' | 'user' | 'project' | 'repo'
 
+export type DeterministicGateMode = 'off' | 'warn' | 'block'
+
 export interface PipelineCheckMeta {
   id: string
   label: string
   every_round: boolean
   expanded?: boolean
+  tier: 'mechanical' | 'judgment' | 'two_stage' | 'propose_judge' | string
   default_model: string
+  default_judge_model?: string
+  diff_types?: string[]
+  human_only?: boolean
+  description: string
+}
+
+export interface PipelineDeterministicMeta {
+  id: string
+  label: string
+  default_mode: DeterministicGateMode
   description: string
 }
 
 export interface PipelineCheckConfig {
   enabled: boolean
   model?: string
+  judge_model?: string
 }
 
 export interface PipelineCheckOverride {
   enabled?: boolean
   model?: string
+  judge_model?: string
+}
+
+export interface PipelineDeterministicConfig {
+  mode: DeterministicGateMode
+  ui_globs?: string[]
+}
+
+export interface PipelineDeterministicOverride {
+  mode?: DeterministicGateMode
+  ui_globs?: string[]
+}
+
+export interface PipelineLoopPolicy {
+  max_rounds: number
+  yield_floor: number
+  need_base: number
+  need_growth: number
+  disable_probes: boolean
+}
+
+export interface PipelineLoopPolicyOverride {
+  max_rounds?: number
+  yield_floor?: number
+  need_base?: number
+  need_growth?: number
+  disable_probes?: boolean
+}
+
+export interface PipelineAggregatorConfig {
+  max_findings: number
+}
+
+export interface PipelineAggregatorOverride {
+  max_findings?: number
+}
+
+export interface PipelineMultiModelConfig {
+  enabled: boolean
+  families: string[]
+  family_targets?: Record<string, string>
+  trigger_stakes: string[]
+  first_round_only: boolean
+  max_concurrent_gateway: number
+  report_openllms: boolean
+}
+
+export interface PipelineMultiModelOverride {
+  enabled?: boolean
+  families?: string[]
+  family_targets?: Record<string, string | undefined>
+  trigger_stakes?: string[]
+  first_round_only?: boolean
+  max_concurrent_gateway?: number
+  report_openllms?: boolean
 }
 
 export interface PipelinePreTaskBlockMeta {
@@ -68,12 +137,20 @@ export interface PipelineCustomPreTaskCommand {
 export interface PipelineConfig {
   expanded_checks: boolean
   checks: Record<string, PipelineCheckConfig>
+  deterministic: Record<string, PipelineDeterministicConfig>
+  loop: PipelineLoopPolicy
+  aggregator: PipelineAggregatorConfig
+  multi_model: PipelineMultiModelConfig
   pre_task: PipelinePreTaskBlock[]
 }
 
 export interface PipelineConfigOverride {
   expanded_checks?: boolean
   checks?: Record<string, PipelineCheckOverride>
+  deterministic?: Record<string, PipelineDeterministicOverride>
+  loop?: PipelineLoopPolicyOverride
+  aggregator?: PipelineAggregatorOverride
+  multi_model?: PipelineMultiModelOverride
   pre_task?: Record<string, PipelinePreTaskBlockOverride>
   custom_pre_task?: PipelineCustomPreTaskCommand[]
 }
@@ -100,6 +177,10 @@ export interface SavePipelineOverrideInput {
 export interface PipelineLayerProvenance {
   expanded_checks: PipelineLayerSource
   checks: Record<string, PipelineLayerSource>
+  deterministic: Record<string, PipelineLayerSource>
+  loop: PipelineLayerSource
+  aggregator: PipelineLayerSource
+  multi_model: PipelineLayerSource
   pre_task: Record<string, PipelineLayerSource>
 }
 
@@ -115,6 +196,7 @@ export interface ResolvedPipeline {
   provenance: PipelineLayerProvenance
   repo_overrides: string[]
   catalog: PipelineCheckMeta[]
+  deterministic_catalog: PipelineDeterministicMeta[]
   pre_task_catalog: PipelinePreTaskBlockMeta[]
   updated_at?: string
 }
@@ -130,6 +212,8 @@ export interface PipelineCheckRunRecord {
   category: string
   check_name: string
   model?: string
+  judge_model?: string
+  diff_type?: string
   verdict: string
   findings_count: number
   confirmed_count: number
@@ -146,6 +230,8 @@ export interface PipelineCheckEfficacyStat {
   phase: string
   category: string
   model: string
+  judge_model?: string
+  diff_type?: string
   runs: number
   passed: number
   warned: number
