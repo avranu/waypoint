@@ -193,12 +193,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, invalid("the pull request needs a title")
 	}
 	if existing != 0 {
-		if in.holdOnly {
-			return &OpenPRResult{Existing: true}, nil
-		}
 		res.Existing = true
-		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
-			return nil, err
+		if !in.holdOnly {
+			if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
+				return nil, err
+			}
 		}
 		if !in.skipReviewGate && (in.Review == ShipReview || in.Review == ShipSkip || in.Review == ShipAuto || in.Review == ShipPR || in.Review == "") {
 			pr, err := s.prByID(ctx, s.db.R, existing)
@@ -214,17 +213,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 					return nil, invalid("%s", strings.TrimSpace(joinNotes(res.Notice, notice)+" "+held))
 				}
 				hr := &OpenPRResult{Existing: true, Held: held, Notice: joinNotes(res.Notice, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}
-				if in.Urgent {
+				if in.Urgent && !in.holdOnly {
 					if _, err := s.SetPRUrgent(ctx, actor, existing, true); err != nil {
 						hr.Warning = "couldn't put it on the urgent CI lane: " + err.Error()
 					} else {
 						hr.UrgentPR = pr.Number
 					}
 				}
-				hr.ClaimWarning = s.claimPR(ctx, actor, existing)
+				if !in.holdOnly {
+					hr.ClaimWarning = s.claimPR(ctx, actor, existing)
+				}
 				return hr, nil
 			}
 			res.Notice = joinNotes(res.Notice, notice)
+		}
+		if in.holdOnly {
+			return &OpenPRResult{Existing: true}, nil
 		}
 	} else {
 		cl, ok := s.Forges.(ForgeCommitter)

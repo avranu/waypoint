@@ -375,10 +375,32 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 // ship asks for a review of what is pushed now. opened is the pull request
 // that was opened at the wrong commit, if one was (it is left unarmed).
 func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRoundIn, bp *beforePR, opened string) error {
+	// Fail closed on an already-open PR: disarm auto-merge and carry audits
+	// BEFORE interrupting the round (which drops reviewHold), returning any
+	// error so advanceRound retries while reviewHold stays active (WP-2094).
+	var wasArmed bool
+	if prID := s.openPROfBranch(ctx, bp); prID != 0 {
+		var derr error
+		if wasArmed, derr = s.disarmUnreviewedPR(ctx, nil, prID); derr != nil {
+			return derr
+		}
+		if pr, perr := s.prByID(ctx, s.db.R, prID); perr == nil && pr != nil {
+			if cerr := s.carryAuditsErr(ctx, r.id, pr.ID, pr.Number); cerr != nil {
+				return cerr
+			}
+			if opened == "" {
+				opened = fmt.Sprintf("%s#%d", pr.Repo, pr.Number)
+			}
+		}
+	}
 	s.setRoundNow(ctx, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
 	what := "so Waypoint opened no pull request for what the review didn't see."
 	if opened != "" {
-		what = "so " + opened + " is at a commit the review didn't see; Waypoint left it unarmed."
+		if wasArmed {
+			what = "so " + opened + " is at a commit the review didn't see; Waypoint disarmed its auto-merge."
+		} else {
+			what = "so " + opened + " is at a commit the review didn't see; Waypoint left it unarmed."
+		}
 	}
 	s.notifyURL(ctx, in.userID, nil, NotifyAutopilot, r.key+": its branch moved after its review",
 		fmt.Sprintf("%s was pushed to after %s's adversarial review read it, %s Run `wp ship` again and the review starts over on what is pushed now.", bp.Branch, r.key, what), "/agents?tab=autopilot")
@@ -494,6 +516,14 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number))
 	}
 	if res.Stopped != "" && res.Pull != nil {
+		if !reviewed {
+			if _, derr := s.disarmUnreviewedPR(ctx, nil, res.Pull.ID); derr != nil {
+				return true, derr
+			}
+			if cerr := s.carryAuditsErr(ctx, r.id, res.Pull.ID, res.Pull.Number); cerr != nil {
+				return true, cerr
+			}
+		}
 		body := fmt.Sprintf("Waypoint opened %s#%d, then stopped: %s. It is recorded, not armed and not watched; the task was left as it is.", res.Pull.Repo, res.Pull.Number, res.Stopped)
 		return true, s.stopShipWith(ctx, r, in, body, "pull request opened, then stopped", res.Stopped)
 	}

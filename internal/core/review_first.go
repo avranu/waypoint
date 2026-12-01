@@ -572,7 +572,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		if run != 0 {
 			if _, st, _, stStarted, rerr := s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, run, head); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
 				return false, "", "", rerr
-			} else if st == RoundPending || roundDecidable(st, stStarted) {
+			} else if (st == RoundPending && in.Review != ShipPR) || roundDecidable(st, stStarted) {
 				g.run = run
 				g.no = ""
 			}
@@ -629,7 +629,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	// arming auto-merge unchecked (WP-2094, Audits 2491.2, 2539.4). If a prior
 	// unreviewed failover opened the PR unarmed with undecided carried
 	// findings, hold and show them instead of silently arming it (Audit 2511.4).
-	if existing && intent == ShipAuto && state != RoundPending && !roundDecidable(state, started) {
+	if existing && intent == ShipAuto && (state != RoundPending || in.Review == ShipPR) && !roundDecidable(state, started) {
 		if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
 			return false, held, "", nil
 		}
@@ -788,6 +788,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			if behind, err := s.roundBehind(ctx, id, in.HeadTime, in.HeadSHA); err != nil {
 				return false, "", "", err
 			} else if behind {
+				if noSchedule != "" {
+					return false, waitHeld(), "More was committed since " + g.key + "'s adversarial review was asked for, and no new review can be scheduled right now (" + noSchedule + "); the pull request stays held on the existing review.", nil
+				}
 				n, err := startOver()
 				if err != nil {
 					return false, "", "", err
@@ -837,6 +840,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		if behind, err := s.roundBehind(ctx, id, in.HeadTime, in.HeadSHA); err != nil {
 			return false, "", "", err
 		} else if behind {
+			if noSchedule != "" {
+				return false, waitHeld(), "More was committed since " + g.key + "'s adversarial review was asked for, and no new review can be scheduled right now (" + noSchedule + "); the pull request stays held on the existing review.", nil
+			}
 			n, err := startOver()
 			if err != nil {
 				return false, "", "", err
@@ -959,7 +965,7 @@ func (s *Service) failoverHoldForExistingPR(ctx context.Context, repo, branch, t
 		return ""
 	}
 	if auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID); err == nil && auditID != 0 {
-		if a, aerr := s.auditRow(ctx, auditID); aerr == nil && a.Status == AuditDone {
+		if a, aerr := s.auditRow(ctx, auditID); aerr == nil && a.Status == AuditDone && !a.readNothing() {
 			todo, lines, err := s.againTodoLines(ctx, auditID)
 			if err != nil {
 				return ""
