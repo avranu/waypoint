@@ -1601,11 +1601,9 @@ func (s *Service) deliverStageHandoff(ctx context.Context, p *Project, iss *Issu
 
 	// Clean next-stage handoff on the same worktree via real autopilot_steps when
 	// FreshSession is true and autopilot is ON and owns this session (2465.2, 2465.3).
-	fellBack := false
-	if !isRevision && stage.FreshSession {
-		fellBack = true
-	}
-	if !isRevision && stage.FreshSession && !cliPolledSession(x) {
+	// A stage meant for a fresh session that gets none says so in its prompt.
+	fellBack := !isRevision && stage.FreshSession
+	if fellBack && !cliPolledSession(x) {
 		on, _, err := s.autopilotFor(ctx, s.db.R, x.userID, p.ID)
 		mine, oerr := autopilotOwns(ctx, s.db.R, x.ID)
 		if err == nil && on && oerr == nil && mine {
