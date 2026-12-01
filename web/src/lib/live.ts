@@ -47,6 +47,15 @@ export function startLive(qc: QueryClient): () => void {
 
   const handle = (kind: string, e: WEvent) => {
     const pk = projectKey(e.project_id)
+    // Pipeline queries are keyed [name, projectKey, ...]; scope to the event's
+    // project when known so one project's activity doesn't refetch every other.
+    const pipelineKeys = (): unknown[][] =>
+      pk
+        ? [
+            ['pipelineRuns', pk],
+            ['pipelineEfficacy', pk],
+          ]
+        : [['pipelineRuns'], ['pipelineEfficacy']]
     if (kind === 'bot.run') {
       mark(pk ? ['botRuns', pk] : ['botRuns'], ['pulls'], ['agents', 'activity'], OVERVIEW)
       return
@@ -68,16 +77,16 @@ export function startLive(qc: QueryClient): () => void {
     if (kind === 'issue.worklog') {
       if (e.issue_key) mark(['workLog', e.issue_key])
       else mark(['workLog'])
-      mark(['autopilot'], ['pipelineRuns'], ['pipelineEfficacy'])
+      mark(['autopilot'], ...pipelineKeys())
       return
     }
     if (kind === 'code_audit.updated') {
       const id = (e.data as { audit?: number } | undefined)?.audit
-      mark(['audits'], ['pipelineRuns'], ['pipelineEfficacy'], ...(id ? [['audit', id]] : []))
+      mark(['audits'], ...pipelineKeys(), ...(id ? [['audit', id]] : []))
       return
     }
     if (kind.startsWith('pipeline.')) {
-      mark(['pipelineRuns'], ['pipelineEfficacy'])
+      mark(...pipelineKeys())
       return
     }
     if (kind.startsWith('env.')) {

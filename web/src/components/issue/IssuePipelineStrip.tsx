@@ -2,6 +2,7 @@ import { useMemo, useState } from 'react'
 import { Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Settings2, Workflow } from 'lucide-react'
+import { ApiError } from '@/lib/api'
 import { q } from '@/lib/queries'
 import { normalizeRepoSlug, verdictTone } from '@/lib/pipeline'
 import { Badge, LoadError } from '@/components/ui/misc'
@@ -149,6 +150,15 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
   }, [runs])
 
   if (runsQ.isError) {
+    // Viewers who reach the issue through an issue share (not project members)
+    // cannot read the project's pipeline runs; hide the strip for them instead
+    // of showing a load error.
+    if (
+      runsQ.error instanceof ApiError &&
+      (runsQ.error.status === 404 || runsQ.error.status === 403)
+    ) {
+      return null
+    }
     return (
       <section
         aria-label="Issue quality pipeline summary"

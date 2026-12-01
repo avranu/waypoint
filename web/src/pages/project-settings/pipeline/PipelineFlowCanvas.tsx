@@ -86,6 +86,9 @@ interface Props {
   onRemoveCustomPreTask: (index: number, expectedId?: string) => void
   onReorderCustomPreTask: (fromIdx: number, toIdx: number, fromId?: string, toId?: string) => void
   onOpenSimulator: () => void
+  /** remembered gate mode per deterministic check, owned by the page so it outlives this canvas */
+  lastDetModes: Record<string, DeterministicGateMode>
+  onRememberDetMode: (detId: string, mode: DeterministicGateMode) => void
 }
 
 type PaletteCategory = 'all' | 'pre_task' | 'deterministic' | 'llm' | 'council'
@@ -100,14 +103,17 @@ function StageConnector({
   dashed = false,
   mode = 'fan',
   label,
+  maxBranches = 5,
 }: {
   branches?: number
+  /** upper bound on drawn edges; council passes COUNCIL_FAMILIES.length so every family shows */
+  maxBranches?: number
   active?: boolean
   dashed?: boolean
   mode?: 'fan' | 'merge' | 'single'
   label?: string
 }) {
-  const count = mode === 'single' ? 1 : Math.max(2, Math.min(5, branches))
+  const count = mode === 'single' ? 1 : Math.max(2, Math.min(maxBranches, branches))
   const ys =
     count === 1
       ? [70]
@@ -155,6 +161,15 @@ function StageConnector({
   )
 }
 
+/** Non-blocking note: the council is skipped unless at least 2 families are active. */
+function CouncilFamiliesWarning({ count, className = '' }: { count: number; className?: string }) {
+  return (
+    <p role="status" className={`text-[11px] text-amber-500 ${className}`}>
+      The council needs at least 2 model families to run; with {count} selected it will be skipped.
+    </p>
+  )
+}
+
 export function PipelineFlowCanvas({
   data,
   repo,
@@ -175,6 +190,8 @@ export function PipelineFlowCanvas({
   onRemoveCustomPreTask,
   onReorderCustomPreTask,
   onOpenSimulator,
+  lastDetModes,
+  onRememberDetMode,
 }: Props) {
   const [selected, setSelected] = useState<SelectedNode>({ kind: 'llm_stage' })
   const [paletteOpen, setPaletteOpen] = useState(false)
@@ -182,7 +199,6 @@ export function PipelineFlowCanvas({
   const [paletteQuery, setPaletteQuery] = useState('')
   const [dragFamilyIdx, setDragFamilyIdx] = useState<number | null>(null)
   const [dragCustomIdx, setDragCustomIdx] = useState<number | null>(null)
-  const [lastDetModes, setLastDetModes] = useState<Record<string, DeterministicGateMode>>({})
 
   const eff = useMemo(
     () => previewEffectiveConfig(data, overrides, repo, isDirty),
@@ -222,6 +238,11 @@ export function PipelineFlowCanvas({
     return { block, warn, off }
   }, [data.deterministic_catalog, eff.deterministic])
 
+  const expandedCheckCount = useMemo(
+    () => data.catalog.filter((m) => m.expanded).length,
+    [data.catalog],
+  )
+
   const activeChecks = useMemo(
     () => data.catalog.filter((m) => checkRunsUnder(eff, m.id, m.expanded).runs),
     [data.catalog, eff],
@@ -253,6 +274,7 @@ export function PipelineFlowCanvas({
   }
 
   const qLower = paletteQuery.trim().toLowerCase()
+  const councilTooFewFamilies = eff.multi_model.enabled && activeFamilies.length < 2
 
   return (
     <div className="space-y-4">
@@ -383,7 +405,9 @@ export function PipelineFlowCanvas({
           {(paletteCat === 'all' || paletteCat === 'llm') && (
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg/50 px-3 py-2 text-xs">
               <div className="min-w-0">
-                <div className="font-medium text-fg">Expanded quality checks (11 checks)</div>
+                <div className="font-medium text-fg">
+                  Expanded quality checks ({expandedCheckCount} checks)
+                </div>
                 <div className="text-[11px] text-muted">
                   {eff.expanded_checks
                     ? 'Expanded checks are opted in for this scope; toggle individual checks below.'
@@ -512,7 +536,7 @@ export function PipelineFlowCanvas({
                         disabled={!owner}
                         onClick={() => {
                           if (enabled) {
-                            setLastDetModes((prev) => ({ ...prev, [dm.id]: mode }))
+                            onRememberDetMode(dm.id, mode)
                             onDeterministicChange(dm.id, {
                               mode: collapseIfShared('off', inhMode, sharedInhMode),
                             })
@@ -614,6 +638,9 @@ export function PipelineFlowCanvas({
                   )
                 })}
 
+            {(paletteCat === 'all' || paletteCat === 'council') && councilTooFewFamilies && (
+              <CouncilFamiliesWarning count={activeFamilies.length} className="col-span-full" />
+            )}
             {(paletteCat === 'all' || paletteCat === 'council') &&
               COUNCIL_FAMILIES.filter((f) => !qLower || f.includes(qLower)).map((fam) => {
                 const active = activeFamilies.includes(fam)
@@ -958,7 +985,7 @@ export function PipelineFlowCanvas({
                     </Badge>
                   </div>
                   <div className="mb-2 flex items-center justify-between rounded-lg border border-line bg-bg/60 px-2 py-1 text-[11px]">
-                    <span className="text-muted">Expanded (11 checks)</span>
+                    <span className="text-muted">Expanded ({expandedCheckCount} checks)</span>
                     <button
                       type="button"
                       role="switch"
@@ -1062,6 +1089,7 @@ export function PipelineFlowCanvas({
 
                 <StageConnector
                   branches={Math.max(2, eff.multi_model.families.length)}
+                  maxBranches={COUNCIL_FAMILIES.length}
                   active={eff.multi_model.enabled}
                   dashed={!eff.multi_model.enabled}
                   mode="fan"
@@ -1147,6 +1175,7 @@ export function PipelineFlowCanvas({
 
                 <StageConnector
                   branches={Math.max(2, eff.multi_model.families.length)}
+                  maxBranches={COUNCIL_FAMILIES.length}
                   active
                   mode="merge"
                   label="ship"
@@ -1246,7 +1275,10 @@ export function PipelineFlowCanvas({
   )
 }
 
-interface InspectorProps extends Omit<Props, 'isDirty' | 'onOpenSimulator'> {
+interface InspectorProps extends Omit<
+  Props,
+  'isDirty' | 'onOpenSimulator' | 'lastDetModes' | 'onRememberDetMode'
+> {
   selected: SelectedNode
   setSelected: (n: SelectedNode) => void
   eff: ReturnType<typeof previewEffectiveConfig>
@@ -1919,6 +1951,9 @@ function InspectorBody({
               ))}
             </div>
           )}
+          {eff.multi_model.enabled && activeFamilies.length < 2 && (
+            <CouncilFamiliesWarning count={activeFamilies.length} />
+          )}
         </div>
 
         {/* Trigger Stakes */}
@@ -2240,8 +2275,10 @@ function InspectorBody({
         <Badge>{eff.expanded_checks ? 'Expanded On' : 'Baseline Only'}</Badge>
       </div>
       <p className="text-xs text-muted">
-        Runs 9 baseline checks plus 11 opt-in expanded checks in parallel, gated by diff type,
-        round, and task author. Click any check chip on the canvas to override its model or status.
+        Runs {data.catalog.length - data.catalog.filter((m) => m.expanded).length} baseline checks
+        plus {data.catalog.filter((m) => m.expanded).length} opt-in expanded checks in parallel,
+        gated by diff type, round, and task author. Click any check chip on the canvas to override
+        its model or status.
       </p>
       <div className="space-y-1">
         <label className="text-[11px] font-medium text-muted">Expanded quality checks</label>

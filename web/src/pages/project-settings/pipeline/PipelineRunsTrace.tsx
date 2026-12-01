@@ -27,6 +27,8 @@ interface TraceGroup {
   councilFixed: number
   councilRejected: number
   detFindings: number
+  /** the 100-row window may have cut this group's older runs */
+  maybePartial: boolean
 }
 
 const RUNS_TRACE_LIMIT = 100
@@ -82,6 +84,7 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
           councilFixed: 0,
           councilRejected: 0,
           detFindings: 0,
+          maybePartial: false,
         }
         byKey.set(k, grp)
         order.push(k)
@@ -102,12 +105,21 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
         grp.detFindings += r.findings_count
       }
     }
+    // Runs arrive newest-first, so a truncated window drops only runs at or
+    // before its oldest row. A day group is complete unless it is on that
+    // cutoff day; an audit group can only be cut if it was still running then.
+    // Single-run groups are always complete.
+    const cutoffDay = truncated ? filtered[filtered.length - 1]?.created_at.slice(0, 10) : undefined
     return order.map((k) => {
       const g = byKey.get(k)!
+      const maybePartial =
+        cutoffDay !== undefined &&
+        !k.startsWith('run::') &&
+        g.runs.some((r) => r.created_at.slice(0, 10) === cutoffDay)
       // API returns newest-first; show steps inside a trace chronologically.
-      return { ...g, runs: [...g.runs].reverse() }
+      return { ...g, runs: [...g.runs].reverse(), maybePartial }
     })
-  }, [filtered])
+  }, [filtered, truncated])
 
   const hasActiveFilter = Boolean(normRepo || verdictFilter !== 'all' || trimmedQuery)
 
@@ -251,6 +263,18 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
                     <span className="font-semibold text-fg">{tr.issueKey}</span>
                     {tr.auditId && <Badge>Audit #{tr.auditId}</Badge>}
                     <Badge>{tr.runs.length} steps</Badge>
+                    {tr.maybePartial && (
+                      <span
+                        title={`This trace reaches the edge of the latest ${RUNS_TRACE_LIMIT} runs; older steps may be cut off, so its step count and totals may be partial.`}
+                        className="rounded-md border border-amber-500/40 bg-amber-500/10 px-1.5 py-0.5 text-[10px] font-medium text-amber-500"
+                      >
+                        partial
+                        <span className="sr-only">
+                          {' '}
+                          — older steps may be past the {RUNS_TRACE_LIMIT}-run window
+                        </span>
+                      </span>
+                    )}
                   </div>
                   <div className="flex flex-wrap items-center gap-3 text-[11px] text-muted">
                     {tr.panelFindings > 0 ? (

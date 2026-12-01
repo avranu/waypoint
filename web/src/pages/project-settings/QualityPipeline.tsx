@@ -68,6 +68,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('flow')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
+  // Flow Builder's remembered deterministic gate mode (restored when a gate is
+  // toggled off and back on), per repo scope. Held here so it survives the
+  // canvas unmounting on sub-tab switches and remounting per repo.
+  const [lastDetModesByRepo, setLastDetModesByRepo] = useState<
+    Record<string, Record<string, DeterministicGateMode>>
+  >({})
   // Edits made to the scope a save or reset is writing while it is in flight,
   // as field-level operations, so they can be replayed on top of whatever that
   // write stored (null when no write is in flight). Edits to any other scope
@@ -510,6 +516,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   // Inherited config from layers above the active scope, used for all "Inherit (...)" labels.
   const inherited = useMemo(() => (data ? resolveInheritedConfig(data, repo) : null), [data, repo])
   const inheritedExpanded = inherited?.expanded_checks ?? false
+  // Council fields the draft leaves unset (e.g. after "Inherit") come from the
+  // layers above this scope, not data.effective, which still holds this
+  // scope's saved override.
+  const draftFamilies =
+    draft?.overrides.multi_model?.families ?? inherited?.multi_model.families ?? []
+  const draftCouncilEnabled =
+    draft?.overrides.multi_model?.enabled ?? inherited?.multi_model.enabled ?? false
 
   return (
     <div className="space-y-4">
@@ -659,6 +672,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
               onRemoveCustomPreTask={removeCustomPreTask}
               onReorderCustomPreTask={reorderCustomPreTask}
               onOpenSimulator={() => setSubTab('simulate')}
+              lastDetModes={lastDetModesByRepo[repo] ?? {}}
+              onRememberDetMode={(detId, mode) =>
+                setLastDetModesByRepo((prev) => ({
+                  ...prev,
+                  [repo]: { ...prev[repo], [detId]: mode },
+                }))
+              }
             />
           )}
         </>
@@ -1044,15 +1064,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   <div className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-[11px] font-medium text-muted">
-                        Model families (
-                        {
-                          (
-                            draft.overrides.multi_model?.families ??
-                            data.effective.multi_model?.families ??
-                            []
-                          ).length
-                        }
-                        )
+                        Model families ({draftFamilies.length})
                       </span>
                       {draft.overrides.multi_model?.families !== undefined && owner && (
                         <button
@@ -1066,10 +1078,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     </div>
                     <div className="flex flex-wrap gap-1.5">
                       {COUNCIL_FAMILIES.map((fam) => {
-                        const activeList =
-                          draft.overrides.multi_model?.families ??
-                          data.effective.multi_model?.families ??
-                          []
+                        const activeList = draftFamilies
                         const active = activeList.includes(fam)
                         return (
                           <button
@@ -1093,6 +1102,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         )
                       })}
                     </div>
+                    {draftCouncilEnabled && draftFamilies.length < 2 && (
+                      <p role="status" className="text-[11px] text-amber-500">
+                        The council needs at least 2 model families to run; with{' '}
+                        {draftFamilies.length} selected it will be skipped.
+                      </p>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">
@@ -1112,7 +1127,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       {(['high', 'elevated', 'normal', 'all'] as const).map((tier) => {
                         const activeList =
                           draft.overrides.multi_model?.trigger_stakes ??
-                          data.effective.multi_model?.trigger_stakes ??
+                          inherited?.multi_model.trigger_stakes ??
                           []
                         const active = activeList.includes(tier)
                         return (

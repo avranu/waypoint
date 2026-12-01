@@ -402,7 +402,8 @@ try {
     await page.getByText("Saved digest:").waitFor();
     ok(true, `persisted pre-task override and custom command with digest (${tag})`);
 
-    // Record a real pre-task run on a new issue so Efficacy charts, Trace view, and Issue Detail strip render live data (WP-2078)
+    // Record a real pre-task run on a new issue so the Trace view and Issue Detail strip render live data (WP-2078);
+    // the Efficacy charts below are fed by the page.route fixture instead.
     const testIss = await send("POST", "/issues", {
       project: key,
       title: "Pipeline strip verification " + vp.width,
