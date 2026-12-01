@@ -526,8 +526,13 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name st
 				}
 			}
 			if !stacked {
-				say("reused existing worktree %s (not rebased onto %s)", target, stackBase)
+				warn = fmt.Sprintf("reused existing worktree %s is not based on %s (not rebased onto it): check its base before shipping", target, stackBase)
+				say("%s", warn)
 			}
+		} else if defaultBase != "" && !gitRefIsAncestor(ctx, target, defaultBase) {
+			// Dirty or diverged, so not fast-forwarded: say so (audit 2540.8).
+			warn = fmt.Sprintf("reused existing worktree %s doesn't contain the latest %s (left as it is): update it before relying on its code", target, defaultBase)
+			say("%s", warn)
 		}
 		return target, false, stacked, warn, nil
 	}
@@ -553,6 +558,19 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name st
 		say("copied %d ignored file(s) named in .worktreeinclude", n)
 	}
 	return made.path, true, stackBase != "", warn, nil
+}
+
+// setupStillToRun: the repository has a worktree setup script that hasn't run
+// and will after launch. A worktree not made yet is judged by the main
+// checkout's script (audit 2540.20).
+func setupStillToRun(root, worktree string, ran bool) bool {
+	if worktree == "" || ran {
+		return false
+	}
+	if !dirExists(worktree) {
+		worktree = root
+	}
+	return fileExists(filepath.Join(worktree, autopilotSetupFile))
 }
 
 func gitRefIsAncestor(ctx context.Context, dir, ref string) bool {
@@ -745,8 +763,10 @@ func (p *runnerProc) runPreTaskCustomCommand(ctx context.Context, dir, localRepo
 	cmd.Dir = dir
 	cmd.Env = jobEnv(os.Environ(), extra, false)
 	cmd.Stdin = nil
-	var buf bytes.Buffer
-	cmd.Stdout, cmd.Stderr = &buf, &buf
+	// Only the end is kept: a chatty command mustn't grow the runner's memory
+	// without bound (audit 2540.23).
+	buf := &tailBuffer{}
+	cmd.Stdout, cmd.Stderr = buf, buf
 	setProcGroup(cmd)
 	killOnCancel(cmd)
 
@@ -756,7 +776,9 @@ func (p *runnerProc) runPreTaskCustomCommand(ctx context.Context, dir, localRepo
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
 			summary = fmt.Sprintf("custom pre-task %q timed out", blk.ID)
 		} else {
-			summary = fmt.Sprintf("custom pre-task %q failed: %s", blk.ID, excerpt(strings.TrimSpace(buf.String()+" "+err.Error()), 200))
+			out := []rune(strings.Join(strings.Fields(buf.String()), " "))
+			out = out[max(len(out)-150, 0):]
+			summary = fmt.Sprintf("custom pre-task %q failed: %s", blk.ID, excerpt(strings.TrimSpace(string(out)+" "+err.Error()), 200))
 		}
 		say("pre-task %s: %s", blk.ID, summary)
 		return verdict, summary, "local_trusted"

@@ -460,10 +460,8 @@ func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilo
 		w := "wp next " + in.Key + " failed: " + firstLine(strings.TrimSpace(answer)+" "+nextErr.Error())
 		res.Warning = strings.TrimSpace(res.Warning + " " + w)
 		say("%s", w)
-	} else if noteBlock := formatPreTaskNotes(preTaskNotes); noteBlock != "" {
-		answer = strings.TrimRight(answer, "\n") + noteBlock
 	}
-	prompt := autopilotPrompt(in, answer, nextErr)
+	prompt := promptWithPreTaskNotes(in, answer, nextErr, preTaskNotes)
 	p.c.notePastedPrompt(newID, in.Key, prompt)
 	if err := p.noteTyped(ctx, in.Step, run.id, newID, prompt); err != nil {
 		return cleared("its prompt couldn't be recorded with Waypoint, so it wasn't typed: %v", err)
@@ -526,6 +524,20 @@ const defaultAutopilotPrompt = "{next}"
 func autopilotPrompt(in autopilotJob, answer string, nextErr error) string {
 	return kickoffPrompt(kickoff{key: in.Key, title: in.Title, done: in.Done, template: in.Prompt,
 		opener: "Autopilot assigned " + in.Key + " to you"}, answer, nextErr)
+}
+
+// promptWithPreTaskNotes is autopilotPrompt with what the pre-task steps
+// found. A failed wp next's answer isn't in the prompt, so the notes (the
+// --base to ship with among them) then follow it (audit 2540.7).
+func promptWithPreTaskNotes(in autopilotJob, answer string, nextErr error, notes []string) string {
+	block := formatPreTaskNotes(notes)
+	if nextErr != nil {
+		return strings.TrimSpace(autopilotPrompt(in, answer, nextErr) + block)
+	}
+	if block != "" {
+		answer = strings.TrimRight(answer, "\n") + block
+	}
+	return autopilotPrompt(in, answer, nil)
 }
 
 // kickoff is what a session Waypoint starts on a task gets as its first

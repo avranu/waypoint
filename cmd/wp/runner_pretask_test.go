@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1221,5 +1222,53 @@ func TestPreTaskTrustNeedsAPersonAtATerminal(t *testing.T) {
 	}
 	if h := wpHit([]string{"runner", "status"}); h != nil {
 		t.Errorf("guard refuses wp runner status: %+v", h)
+	}
+}
+
+// 2540.7, .20: pre-task notes reach the session when wp next fails, and a
+// setup script counts before its worktree exists.
+func TestPreTaskNotesSurviveFailedNextAndSetupBeforeWorktree(t *testing.T) {
+	in := autopilotJob{Key: "APP-2"}
+	note := "Worktree is stacked on origin/parent — ship with --base parent."
+	for _, nextErr := range []error{nil, errors.New("boom")} {
+		if got := promptWithPreTaskNotes(in, "answer", nextErr, []string{note}); !strings.Contains(got, note) {
+			t.Errorf("next error %v: prompt lost the note:\n%s", nextErr, got)
+		}
+	}
+	root := t.TempDir()
+	script := filepath.Join(root, autopilotSetupFile)
+	if err := os.MkdirAll(filepath.Dir(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(script, []byte("true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if !setupStillToRun(root, filepath.Join(root, "not-yet"), false) || setupStillToRun(root, filepath.Join(root, "not-yet"), true) {
+		t.Fatal("a missing worktree must be judged by the main checkout's setup script")
+	}
+}
+
+// 2540.8: a reused worktree left behind the default branch says so.
+func TestPreTaskReusedBehindWorktreeWarns(t *testing.T) {
+	x := newStartFixture(t, true)
+	prep := func() string {
+		t.Helper()
+		wt, _, _, warn, err := x.p.prepareAutopilotWorktree(context.Background(), x.repo, "app-2", worktreePrepOpts{}, func(string, ...any) {})
+		if err != nil || wt == "" {
+			t.Fatalf("prepare: %q %v", wt, err)
+		}
+		return warn
+	}
+	prep()
+	if err := os.WriteFile(filepath.Join(x.f.worktree, "dirty.txt"), []byte("wip\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if warn := prep(); warn != "" {
+		t.Fatalf("up to date worktree warned: %s", warn)
+	}
+	runGitOrFail(t, x.repo, "commit", "--allow-empty", "-m", "main moves on")
+	runGitOrFail(t, x.repo, "push", "origin", "HEAD:main")
+	if warn := prep(); !strings.Contains(warn, "doesn't contain the latest") {
+		t.Fatalf("behind worktree: warn = %q", warn)
 	}
 }

@@ -188,6 +188,9 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	prepOpts := worktreePrepOpts{
 		StackBase:     preLaunch.StackBase,
 		BlockingStack: hasBlockingStackBase(preLaunch.Plan),
+		// Without git_sync a new worktree would start from stale refs (audit
+		// 2540.14).
+		FetchIfNew: !preLaunch.GitSynced,
 	}
 	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, prepOpts, say); prepErr != nil {
 		// Fail closed if any blocking post_worktree or blocking stack_base step
@@ -200,6 +203,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 		worktree = wt
 		if prepWarn != "" {
 			base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+			preNotes = append(preNotes, prepWarn)
 		}
 		if preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
 			return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
@@ -236,7 +240,7 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// Refuse to launch tmux if pre-task + setup left too little time before the
 	// 30m autopilot job deadline (audit 2541.1).
 	preLaunchLimit := restartPreExitMaxElapsed
-	if worktree != "" && !setupRan && fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+	if setupStillToRun(rl.root, worktree, setupRan) {
 		preLaunchLimit = restartPreExitMaxNoSetup
 	}
 	if time.Since(jobStart) >= preLaunchLimit {

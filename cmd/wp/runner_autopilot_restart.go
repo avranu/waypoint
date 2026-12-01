@@ -271,9 +271,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			worktree = wt
 			if prepWarn != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
-				if pinnedWorktree {
-					preNotes = append(preNotes, prepWarn)
-				}
+				preNotes = append(preNotes, prepWarn)
 			}
 			if !pinnedWorktree && preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
 				return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
@@ -315,7 +313,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	// post-/exit waits when setup already ran, or 19m when setup still needs
 	// to run after /exit; audit 2481.2, 2503.1, 2516.9).
 	preExitLimit := restartPreExitMaxElapsed
-	if worktree != "" && !setupRan && fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+	if setupStillToRun(rl.root, worktree, setupRan) {
 		preExitLimit = restartPreExitMaxNoSetup
 	}
 	if time.Since(jobStart) >= preExitLimit {
