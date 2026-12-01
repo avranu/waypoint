@@ -195,6 +195,23 @@ func newGuardSite(cwd string) guardSite {
 	return s
 }
 
+// expandHomePrefix expands a leading ~, $HOME, or ${HOME} (at a path boundary)
+// using s.home while leaving any later $ literal.
+func (s guardSite) expandHomePrefix(raw string) (string, bool) {
+	if s.home == "" {
+		return raw, false
+	}
+	switch {
+	case raw == "~" || strings.HasPrefix(raw, "~/"):
+		return s.home + raw[1:], true
+	case raw == "$HOME" || strings.HasPrefix(raw, "$HOME/"):
+		return s.home + raw[len("$HOME"):], true
+	case raw == "${HOME}" || strings.HasPrefix(raw, "${HOME}/"):
+		return s.home + raw[len("${HOME}"):], true
+	}
+	return raw, false
+}
+
 // resolveLiteral is raw as a file name no shell expands, from dir.
 func (s guardSite) resolveLiteral(dir, raw string) string {
 	if raw == "" {
@@ -209,15 +226,11 @@ func (s guardSite) resolveLiteral(dir, raw string) string {
 // resolve is raw as an absolute, cleaned, link-resolved path, from dir; ""
 // when it can't be known (it holds a substitution or an unknown variable).
 func (s guardSite) resolve(dir, raw string) string {
-	switch {
-	case strings.Contains(raw, subPlaceholder):
+	if strings.Contains(raw, subPlaceholder) {
 		return ""
-	case raw == "~" || strings.HasPrefix(raw, "~/"):
-		raw = s.home + raw[1:]
-	case strings.HasPrefix(raw, "$HOME"):
-		raw = s.home + raw[len("$HOME"):]
-	case strings.HasPrefix(raw, "${HOME}"):
-		raw = s.home + raw[len("${HOME}"):]
+	}
+	if exp, ok := s.expandHomePrefix(raw); ok {
+		raw = exp
 	}
 	if raw == "" || strings.Contains(raw, "$") {
 		return ""

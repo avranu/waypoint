@@ -177,14 +177,19 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 
 // pathHit checks a file the Write, Edit or NotebookEdit tool is asked to
 // write. No shell expands its path, so a $ in it is part of the name; it is
-// judged that way, and also as the shell would read it (~, $HOME).
+// judged literally, and also with a leading ~/ or $HOME/ expanded in case a
+// tool expands home prefixes (keeping any remaining $ literal).
 func (g *guard) pathHit(raw string) *guardHit {
-	for _, p := range []string{g.site.resolve(g.site.cwd, raw), g.site.resolveLiteral(g.site.cwd, raw)} {
-		if p == "" {
-			continue
-		}
+	if p := g.site.resolveLiteral(g.site.cwd, raw); p != "" {
 		if h := g.keep(g.fileHit(p)); h != nil {
 			return h
+		}
+	}
+	if exp, ok := g.site.expandHomePrefix(raw); ok {
+		if p := g.site.resolveLiteral(g.site.cwd, exp); p != "" {
+			if h := g.keep(g.fileHit(p)); h != nil {
+				return h
+			}
 		}
 	}
 	return nil
