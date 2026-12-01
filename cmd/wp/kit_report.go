@@ -147,6 +147,8 @@ func (c *cli) machineReport() machineReport {
 		switch {
 		case rel == ".claude.json" || rel == ".gemini/config/mcp_config.json":
 			body = mcpNamesOnly(body)
+		case rel == ".gemini/settings.json":
+			body, _ = wpredact.JSONWithMCPNamesOnly(body)
 		case rel == ".gemini/config/hooks.json" || rel == ".agents/hooks.json" || rel == ".agent/hooks.json":
 			body = redactAntigravityHooks(body)
 		case strings.HasSuffix(rel, ".json"):
@@ -196,8 +198,14 @@ func (c *cli) machineReport() machineReport {
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
+		if cx := harness.ByName("codex"); cx != nil {
+			if p := cx.ConfigPath(home, os.Getenv); p != "" {
+				add(".codex/hooks.json", p)
+			}
+		}
 		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
+		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
 		add(".gemini/config/hooks.json", filepath.Join(geminiCfg, "hooks.json"))
 		add(".gemini/config/mcp_config.json", filepath.Join(geminiCfg, "mcp_config.json"))
 		for _, sub := range []string{"rules", "agents"} {

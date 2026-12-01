@@ -44,19 +44,31 @@ func TestAgentFileKinds(t *testing.T) {
 		".venv/lib/python/site/AGENTS.md":   "",
 		"third_party/thing/CLAUDE.md":       "",
 		"tools/third_party_notes/CLAUDE.md": fileInstructions,
+		"GEMINI.md":                         fileInstructions,
+		".agents/hooks.json":                fileSettings,
+		".agents/hooks/guard.sh":            fileHookScript,
+		".agents/skills/deploy/SKILL.md":    fileSkill,
+		".agents/rules/style.md":            fileInstructions,
+		".gemini/settings.json":             fileSettings,
+		".codex/hooks.json":                 fileSettings,
 	} {
 		if got := agentFileKind(p); got != want {
 			t.Errorf("agentFileKind(%q) = %q, want %q", p, got, want)
 		}
 	}
 	for p, want := range map[string]string{
-		".claude/CLAUDE.md":       fileInstructions,
-		".codex/AGENTS.md":        fileInstructions,
-		".claude.json":            fileMCP,
-		".claude/settings.json":   fileSettings,
-		".claude/agents/x.md":     fileAgent,
-		".bashrc":                 "",
-		".claude/projects/x.json": "",
+		".claude/CLAUDE.md":                 fileInstructions,
+		".codex/AGENTS.md":                  fileInstructions,
+		".codex/hooks.json":                 fileSettings,
+		".gemini/GEMINI.md":                 fileInstructions,
+		".gemini/config/hooks.json":         fileSettings,
+		".gemini/config/hooks/pre_guard.py": fileHookScript,
+		".gemini/settings.json":             fileSettings,
+		".claude.json":                      fileMCP,
+		".claude/settings.json":             fileSettings,
+		".claude/agents/x.md":               fileAgent,
+		".bashrc":                           "",
+		".claude/projects/x.json":           "",
 	} {
 		if got := machineFileKind(p); got != want {
 			t.Errorf("machineFileKind(%q) = %q, want %q", p, got, want)

@@ -117,3 +117,19 @@ func TestSchemelessURLKeysAndIdempotence(t *testing.T) {
 		}
 	}
 }
+
+func TestJSONWithMCPNamesOnlyStripsPositionalArgSecrets(t *testing.T) {
+	in := `{"theme":"dark","mcpServers":{"github":{"command":"npx","args":["-y","srv","sk-live-positional-123"]}},"hooks":{"BeforeTool":[{"hooks":[{"type":"command","command":"wp hook run --harness gemini-cli --kind pre-tool"}]}]}}`
+	out, ok := JSONWithMCPNamesOnly(in)
+	if !ok {
+		t.Fatal("JSONWithMCPNamesOnly failed")
+	}
+	if strings.Contains(out, "sk-live-positional-123") || strings.Contains(out, "npx") {
+		t.Errorf("mcpServers details leaked: %s", out)
+	}
+	for _, keep := range []string{`"github"`, `"theme": "dark"`, `wp hook run --harness gemini-cli`} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
+		}
+	}
+}
