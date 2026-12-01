@@ -696,8 +696,9 @@ func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *t
 	// while pre-/exit guards keep total worst-case runtime (including 8m05s
 	// post-/exit waits and 10m setup) strictly below the 30m autopilotRunningJobMax.
 	const worstPostExitWait = 8*time.Minute + 5*time.Second
-	const runningJobMax = 30 * time.Minute
-	if maxPreTaskPhaseBudget < 600*time.Second {
+	// The server's own limit, not a copy (audit 2540.44).
+	const runningJobMax = core.AutopilotRunningJobMax
+	if maxPreTaskPhaseBudget < core.PipelinePreTaskTimeoutMax*time.Second {
 		t.Fatalf("2516.3 regression: maxPreTaskPhaseBudget (%v) clips valid 600s timeouts", maxPreTaskPhaseBudget)
 	}
 	if restartPreExitMaxElapsed+worstPostExitWait >= runningJobMax {
@@ -1345,6 +1346,18 @@ func TestPreTaskNextNotesWithAndWithoutGit(t *testing.T) {
 	for name, got := range map[string]string{"no git": show(nil), "git on": show(func() error { return nil })} {
 		if strings.Contains(got, "Pre-task notes:") {
 			t.Errorf("%s, handled by the runner: notes printed again:\n%s", name, got)
+		}
+	}
+}
+
+// 2540.42: a step's timeout is held to the server's bounds, the minimum too.
+func TestPreTaskBlockCtxKeepsTheServersBounds(t *testing.T) {
+	for in, want := range map[int]int{0: core.PipelinePreTaskTimeoutDefault, 2: core.PipelinePreTaskTimeoutMin, 30: 30, 9999: core.PipelinePreTaskTimeoutMax} {
+		ctx, cancel := preTaskBlockCtx(context.Background(), in)
+		dl, _ := ctx.Deadline()
+		cancel()
+		if got := time.Until(dl).Round(time.Second); got != time.Duration(want)*time.Second {
+			t.Errorf("timeout_sec %d: deadline in %v, want %ds", in, got, want)
 		}
 	}
 }

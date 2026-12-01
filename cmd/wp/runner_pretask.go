@@ -847,11 +847,14 @@ func (p *runnerProc) recordPreTaskRun(projectKey, repo, issueKey, blockID, phase
 }
 
 func preTaskBlockCtx(parent context.Context, timeoutSec int) (context.Context, context.CancelFunc) {
-	if timeoutSec <= 0 {
-		timeoutSec = 120
-	}
-	if timeoutSec > 600 {
-		timeoutSec = 600
+	// The server's bounds, not copies of them (audit 2540.42).
+	switch {
+	case timeoutSec <= 0:
+		timeoutSec = core.PipelinePreTaskTimeoutDefault
+	case timeoutSec < core.PipelinePreTaskTimeoutMin:
+		timeoutSec = core.PipelinePreTaskTimeoutMin
+	case timeoutSec > core.PipelinePreTaskTimeoutMax:
+		timeoutSec = core.PipelinePreTaskTimeoutMax
 	}
 	return context.WithTimeout(parent, time.Duration(timeoutSec)*time.Second)
 }

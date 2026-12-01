@@ -1204,6 +1204,10 @@ const autopilotJobStuck = 12 * time.Minute
 // ~8m in restart waits (audit 2516.1, 2516.3, 2516.9).
 const autopilotRunningJobMax = 30 * time.Minute
 
+// AutopilotRunningJobMax is autopilotRunningJobMax, for the runner's checks
+// that its own budgets fit inside it.
+const AutopilotRunningJobMax = autopilotRunningJobMax
+
 // reviewJobTimeout (seconds): a review job compacts the session first, which
 // takes minutes on a full context; still under autopilotJobStuck.
 const reviewJobTimeout = 600

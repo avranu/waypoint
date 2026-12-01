@@ -204,7 +204,10 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	preLaunch := p.runPreTaskPreLaunch(preLaunchCtx, rl.root, projKey, in.Key, say)
 	preLaunchCancel()
 	preTaskSpent := time.Since(preLaunchStart)
-	preTaskRan := preLaunch.Plan != nil
+	// preparedSinceIdle: pre-task steps or worktree preparation ran since the
+	// session was seen idle, so it is looked at again before /exit (audit
+	// 2540.46).
+	preparedSinceIdle := preLaunch.Plan != nil
 	if w := preLaunch.warningText(); w != "" {
 		base.Warning = strings.TrimSpace(base.Warning + " " + w)
 	}
@@ -305,7 +308,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 				return held(postOut.holdReason(), "%s", postOut.BlockReason)
 			}
 		}
-		preTaskRan = true
+		preparedSinceIdle = true
 	}
 
 	// Refuse to type /exit if pre-task/setup work left too little time before
@@ -323,7 +326,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	// Re-verify session idle status, empty input box, and stepWanted right
 	// before sending /exit whenever pre-task/worktree preparation ran above
 	// (audit 2455.3).
-	if preTaskRan {
+	if preparedSinceIdle {
 		if cur, err := readCCSession(claudeConfigDir(), s.PID); err != nil {
 			return held("gone", "the session exited while pre-task steps ran")
 		} else if cur.Status != "idle" {

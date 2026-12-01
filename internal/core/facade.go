@@ -176,6 +176,13 @@ const CacheWarmCompact = users.CacheWarmCompact
 // PipelinePreTaskStackBase is the stack_base_detect step's ID.
 const PipelinePreTaskStackBase = pipeline.PreTaskStackBase
 
+// The bounds of a pre-task step's timeout, in seconds, and its default.
+const (
+	PipelinePreTaskTimeoutDefault = pipeline.DefaultPreTaskTimeoutSec
+	PipelinePreTaskTimeoutMin     = pipeline.MinPreTaskTimeoutSec
+	PipelinePreTaskTimeoutMax     = pipeline.MaxPreTaskTimeoutSec
+)
+
 // PipelineTrustRevokedAuthor is a custom pre-task command's trust status when
 // its author can no longer authorize it.
 const PipelineTrustRevokedAuthor = pipeline.TrustRevokedAuthor

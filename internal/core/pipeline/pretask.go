@@ -20,6 +20,14 @@ const (
 	maxCustomCommandLen      = 2000
 )
 
+// The bounds of a pre-task step's timeout_sec, and its default, for the
+// runner that enforces them.
+const (
+	DefaultPreTaskTimeoutSec = defaultPreTaskTimeoutSec
+	MinPreTaskTimeoutSec     = minPreTaskTimeoutSec
+	MaxPreTaskTimeoutSec     = maxPreTaskTimeoutSec
+)
+
 // DefaultPrepStaleHours is how old a task prep may grow before prep_refresh
 // redoes it, when the step doesn't say.
 const DefaultPrepStaleHours = defaultPrepStaleHours
