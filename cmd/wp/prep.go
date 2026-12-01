@@ -339,7 +339,8 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 
 // prepSection is the prep printed in a brief: for the agent taking the task
 // (shown records that it was shown), with each picked symbol resolved in ix.
-// Empty when there is no ready prep, or it is held out.
+// Empty when there are no notes, or they are held out. Notes from a prep
+// that is pending, failed or stale still print, marked as prior notes.
 func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
 	path := "/api/v1/issues/" + esc(key) + "/prep"
 	if shown {

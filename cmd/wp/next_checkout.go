@@ -102,17 +102,20 @@ func fetchRemote(top string) string {
 // printCheckout waits for the fetch and prints the checkout report for the
 // task taken. It never fails the command.
 func (c *cli) printCheckout(key string, wait func() error) {
-	if wait == nil {
-		return
-	}
 	if key == "" {
 		return
 	}
-	fetchErr := wait()
 	dir, err := os.Getwd()
 	if err != nil {
 		return
 	}
+	if wait == nil {
+		// Git is off (--no-git, WP_NO_GIT): no worktree is made, but the plan
+		// needs no git, so the session still hears it (audit 2540.50).
+		c.printPreTaskNotesWithoutGit(dir, key)
+		return
+	}
+	fetchErr := wait()
 	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
 	stackBase := verifiedStackBase(dir, plan)
 	blockingStackMissing := plan != nil && plan.RecommendedBase != "" && stackBase == "" && hasBlockingStackBase(plan)
@@ -126,7 +129,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 		c.print(text)
 	}
 	if planErr != nil {
-		c.println(fmt.Sprintf("Pre-task notes:\n  - Warning: the pre-task plan couldn't be fetched (%v): the stack base and any blocking steps are unchecked.", planErr))
+		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
 	}
 	// Autopilot runners append their own verified Pre-task preparation block
 	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so baseline
@@ -155,19 +158,71 @@ func (c *cli) printCheckout(key string, wait func() error) {
 			}
 		}
 		if !handled {
-			if ids := blockingStepsLeftToRunner(plan); len(ids) > 0 {
-				notes = append(notes, fmt.Sprintf("Warning: only a Waypoint runner runs pre-task steps, so these blocking steps have not run here: %s (see `wp pipeline pre-task %s`).", strings.Join(ids, ", "), key))
-			}
+			notes = append(notes, leftToRunnerNote(plan, key)...)
 		}
-		if len(notes) > 0 {
-			c.println("Pre-task notes:")
-			for _, n := range notes {
-				if n = strings.TrimSpace(n); n != "" {
-					c.println("  - " + n)
-				}
-			}
+		c.printPreTaskNotes(notes)
+	}
+}
+
+// printPreTaskNotesWithoutGit is printCheckout's report when git is off: the
+// plan's notes, and the stack base it asks for, which nothing here checked.
+func (c *cli) printPreTaskNotesWithoutGit(dir, key string) {
+	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
+	if planErr != nil {
+		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
+	}
+	if plan == nil || os.Getenv("WP_PRETASK_HANDLED") != "" {
+		return
+	}
+	notes := append([]string(nil), plan.BaselineNotes...)
+	if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
+		n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
+		if hasBlockingStackBase(plan) {
+			n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
+		}
+		notes = append(notes, n)
+	}
+	c.printPreTaskNotes(append(notes, leftToRunnerNote(plan, key)...))
+}
+
+// printPreTaskNotes prints the non-empty notes under one heading.
+func (c *cli) printPreTaskNotes(notes []string) {
+	var kept []string
+	for _, n := range notes {
+		if n = strings.TrimSpace(n); n != "" {
+			kept = append(kept, n)
 		}
 	}
+	if len(kept) == 0 {
+		return
+	}
+	c.println("Pre-task notes:")
+	for _, n := range kept {
+		c.println("  - " + n)
+	}
+}
+
+func planFetchWarning(err error) string {
+	return fmt.Sprintf("Warning: the pre-task plan couldn't be fetched (%v): the stack base and any blocking steps are unchecked.", err)
+}
+
+// leftToRunnerNote names plan's blocking steps that wp next doesn't run.
+func leftToRunnerNote(plan *core.PipelinePreTaskPlan, key string) []string {
+	ids := blockingStepsLeftToRunner(plan)
+	if len(ids) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("Warning: only a Waypoint runner runs pre-task steps, so these blocking steps have not run here: %s (see `wp pipeline pre-task %s`).", strings.Join(ids, ", "), key)}
+}
+
+// stackBaseEnabled says whether plan's stack_base_detect step is on.
+func stackBaseEnabled(plan *core.PipelinePreTaskPlan) bool {
+	for _, b := range plan.Blocks {
+		if b.ID == core.PipelinePreTaskStackBase && b.Enabled {
+			return true
+		}
+	}
+	return false
 }
 
 // blockingStepsLeftToRunner are plan's enabled blocking steps that wp next
@@ -175,7 +230,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 func blockingStepsLeftToRunner(plan *core.PipelinePreTaskPlan) []string {
 	var ids []string
 	for _, b := range plan.Blocks {
-		if b.Enabled && b.Blocking && b.ID != "stack_base_detect" {
+		if b.Enabled && b.Blocking && b.ID != core.PipelinePreTaskStackBase {
 			ids = append(ids, b.ID)
 		}
 	}
@@ -226,14 +281,7 @@ func verifiedStackBase(dir string, plan *core.PipelinePreTaskPlan) string {
 	if plan == nil || plan.RecommendedBase == "" {
 		return ""
 	}
-	enabled := false
-	for _, b := range plan.Blocks {
-		if b.ID == "stack_base_detect" && b.Enabled {
-			enabled = true
-			break
-		}
-	}
-	if !enabled || codeindex.CheckRef(plan.RecommendedBase) != nil {
+	if !stackBaseEnabled(plan) || codeindex.CheckRef(plan.RecommendedBase) != nil {
 		return ""
 	}
 	top := gitTop(dir)

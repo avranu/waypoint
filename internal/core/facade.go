@@ -173,6 +173,13 @@ type (
 
 const CacheWarmCompact = users.CacheWarmCompact
 
+// PipelinePreTaskStackBase is the stack_base_detect step's ID.
+const PipelinePreTaskStackBase = pipeline.PreTaskStackBase
+
+// PipelineTrustRevokedAuthor is a custom pre-task command's trust status when
+// its author can no longer authorize it.
+const PipelineTrustRevokedAuthor = pipeline.TrustRevokedAuthor
+
 func HashPassword(pw string) string      { return users.HashPassword(pw) }
 func CheckPassword(hash, pw string) bool { return users.CheckPassword(hash, pw) }
 func WarmLogin()                         { users.WarmLogin() }

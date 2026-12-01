@@ -165,3 +165,14 @@ func TestPrepAgainstServer(t *testing.T) {
 		t.Errorf("wp prep show:\n%s", out)
 	}
 }
+
+// 2540.32: notes from a prep that isn't ready, or is stale, say they're prior.
+func TestRenderPrepNotesMarksPriorNotes(t *testing.T) {
+	for _, p := range []prepView{{State: "ready"}, {State: "pending"}, {State: "failed"}, {State: "ready", Stale: true}} {
+		p.Notes = &prepNotes{}
+		got := renderPrepNotes(&p, nil, 400, false)
+		if want := p.State != "ready" || p.Stale; strings.Contains(got, "(prior notes; refresh pending or task changed)") != want {
+			t.Errorf("state %q stale %v: prior tag should be %v:\n%s", p.State, p.Stale, want, got)
+		}
+	}
+}

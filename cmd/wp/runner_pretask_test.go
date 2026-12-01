@@ -1301,3 +1301,50 @@ func TestPreTaskNextSaysWhatWasNotChecked(t *testing.T) {
 		}
 	}
 }
+
+// 2540.33, .50: wp next prints the plan's notes with git on or off, the stack
+// base it couldn't check when git is off, and none of the baseline notes when
+// the runner has already handled them (WP_PRETASK_HANDLED).
+func TestPreTaskNextNotesWithAndWithoutGit(t *testing.T) {
+	plan := core.PipelinePreTaskPlan{
+		IssueKey: "APP-9", RecommendedBase: "feat/parent", StackReason: "open blocked_by PR #55",
+		BaselineNotes: []string{"Baseline: 3 flaky tests on main"},
+		Blocks: []core.PipelinePreTaskBlock{
+			{ID: core.PipelinePreTaskStackBase, Kind: "stack_base_detect", Enabled: true, Blocking: true},
+			{ID: "gate", Kind: "custom_command", Enabled: true, Blocking: true},
+		},
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(plan)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_test")
+	show := func(wait func() error) string {
+		var out bytes.Buffer
+		(&cli{dir: t.TempDir(), out: &out, err: &out}).printCheckout("APP-9", wait)
+		return out.String()
+	}
+
+	t.Chdir(newTidyFixture(t).repo)
+	t.Setenv("WP_PRETASK_HANDLED", "")
+	noGit := show(nil)
+	for _, want := range []string{"Pre-task notes:", "Baseline: 3 flaky tests", "git is off here", "origin/feat/parent", "It is blocking: STOP", "blocking steps have not run here: gate"} {
+		if !strings.Contains(noGit, want) {
+			t.Errorf("no git: missing %q in:\n%s", want, noGit)
+		}
+	}
+	withGit := show(func() error { return nil })
+	for _, want := range []string{"Baseline: 3 flaky tests", "requires origin/feat/parent", "STOP before editing", "blocking steps have not run here: gate"} {
+		if !strings.Contains(withGit, want) {
+			t.Errorf("git on: missing %q in:\n%s", want, withGit)
+		}
+	}
+
+	t.Setenv("WP_PRETASK_HANDLED", "1")
+	for name, got := range map[string]string{"no git": show(nil), "git on": show(func() error { return nil })} {
+		if strings.Contains(got, "Pre-task notes:") {
+			t.Errorf("%s, handled by the runner: notes printed again:\n%s", name, got)
+		}
+	}
+}

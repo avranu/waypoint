@@ -265,7 +265,7 @@ func hasBlockingStackBase(pl *core.PipelinePreTaskPlan) bool {
 		return false
 	}
 	for _, blk := range pl.Blocks {
-		if blk.Enabled && blk.Blocking && blk.ID == "stack_base_detect" {
+		if blk.Enabled && blk.Blocking && blk.ID == core.PipelinePreTaskStackBase {
 			return true
 		}
 	}
@@ -313,7 +313,7 @@ func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string,
 				say("pre-task %s: %s", blk.ID, summary)
 			}
 
-		case "stack_base_detect":
+		case core.PipelinePreTaskStackBase:
 			if pl.RecommendedBase == "" {
 				verdict = "skipped"
 				summary = "no blocking, parent, or followed open PR to stack onto"
@@ -732,7 +732,7 @@ func (p *runnerProc) checkCustomCommandTrust(localRepo string, blk core.Pipeline
 	if !blk.Authorized {
 		ts := blk.TrustStatus
 		if ts == "" {
-			ts = "revoked_author"
+			ts = core.PipelineTrustRevokedAuthor
 		}
 		reason := blk.TrustReason
 		if reason == "" {
