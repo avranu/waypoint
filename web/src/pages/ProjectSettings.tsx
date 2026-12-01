@@ -4,6 +4,7 @@ import clsx from 'clsx'
 import {
   Bot,
   FileStack,
+  Layers,
   ListChecks,
   Plug,
   Server,
@@ -18,6 +19,7 @@ import { useProject } from './Project'
 import { GeneralTab } from './project-settings/General'
 import { WorkflowTab } from './project-settings/Workflow'
 import { AgentWorkflowsTab } from './project-settings/AgentWorkflows'
+import { QualityPipelineTab } from './project-settings/QualityPipeline'
 import { LabelsTab } from './project-settings/Labels'
 import { MembersTab } from './project-settings/Members'
 import { AutomationsTab } from './project-settings/Automations'
@@ -32,6 +34,7 @@ const TABS = [
   { id: 'general', label: 'General', icon: Settings2, Component: GeneralTab },
   { id: 'workflow', label: 'Statuses', icon: ListChecks, Component: WorkflowTab },
   { id: 'workflows', label: 'Workflows', icon: Workflow, Component: AgentWorkflowsTab },
+  { id: 'pipeline', label: 'Quality Pipeline', icon: Layers, Component: QualityPipelineTab },
   { id: 'labels', label: 'Tags', icon: Tag, Component: LabelsTab },
   { id: 'templates', label: 'Templates', icon: FileStack, Component: TemplatesTab },
   { id: 'members', label: 'Members', icon: Users, Component: MembersTab },
@@ -101,7 +104,7 @@ export function ProjectSettingsPage() {
           role="tabpanel"
           className="wp-surface wp-pad-lg min-w-0 max-w-3xl flex-1 px-3 py-4 sm:px-5 lg:p-0"
         >
-          <Tab key={current.id} project={project} />
+          <Tab key={`${project.key}:${current.id}`} project={project} />
         </main>
       </div>
     </div>

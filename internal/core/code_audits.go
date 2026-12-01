@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 const (
@@ -288,6 +289,11 @@ type AuditAttempt struct {
 	// Rerun marks the attempt after which a pull request's own audit was
 	// queued to run its whole chain once more (WP-1916).
 	Rerun bool `json:"rerun,omitempty"`
+	// FellBackTo marks the attempt after which Waypoint added this model
+	// (claude/sonnet) to the end of the chain as its local fallback
+	// (tryLocalAuditFallback, WP-2101): the chain's last entry is then
+	// Waypoint's, not what was asked.
+	FellBackTo string `json:"fell_back_to,omitempty"`
 }
 
 // AuditInput asks for an audit.
@@ -962,13 +968,7 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 	ran := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
-			JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
-		if a.SinceAt != nil {
-			in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
-		} else if a.overRef != "" {
-			in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
-		}
+		in := auditJob(a, repo, m)
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -981,6 +981,12 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 			timeout = gatewayAuditTimeout + a.Helpers.extraTimeout()
 			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
 				in.GatewayWeakest = a.Weakest
+			}
+			// Only an audit with a model to go on to stops waiting on a
+			// backed-up gateway; any other waits as long as its job has.
+			later := slices.ContainsFunc(a.chain[a.Slot+1:], func(x AgentModel) bool { return x.CLI != GatewayCLI })
+			if later || a.Slot == len(a.chain)-1 && s.localAuditFallback(ctx, a, repo) {
+				in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
 			}
 		}
 		raw, _ := json.Marshal(in)
@@ -1017,12 +1023,28 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
+	if s.tryLocalAuditFallback(ctx, a, repo) {
+		return
+	}
 	last := a.Attempts[len(a.Attempts)-1].Error
 	if ran {
 		s.endAuditChain(ctx, a, last)
 		return
 	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
+}
+
+// auditJob is the runner job that asks m for the audit, less what only the
+// gateway's takes.
+func auditJob(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
+	in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
+		JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
+	if a.SinceAt != nil {
+		in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
+	} else if a.overRef != "" {
+		in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
+	}
+	return in
 }
 
 func attemptsJSON(list []AuditAttempt) string {
@@ -1209,9 +1231,26 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			rounds = true
 		}
 	}
-	toGateway := m.CLI != GatewayCLI && next < len(a.chain) && slices.ContainsFunc(a.chain[next:], func(x AgentModel) bool { return x.CLI == GatewayCLI })
+	otherCLIIdx := -1
+	for k := next; k < len(a.chain); k++ {
+		if a.chain[k].CLI != m.CLI {
+			otherCLIIdx = k
+			break
+		}
+	}
+	gwErr := anyString(j.Result["gateway_error"])
+	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && gwErr != gatewayNoModelAtBar) || j.State == "expired")
 	switch {
-	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && !toGateway:
+	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
+		if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil) {
+			return
+		}
+		if next >= len(a.chain) && fellBack(a) {
+			// The fallback Waypoint added failed: what the chain met
+			// before it decides, so a busy gateway is still tried again.
+			s.endAuditChain(ctx, a, att.Error)
+			return
+		}
 		s.endAuditFailed(ctx, a, att.Error)
 		return
 	case next < len(a.chain):
@@ -1221,7 +1260,80 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 		return
 	}
+	if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil) {
+		return
+	}
 	s.endAuditChain(ctx, a, att.Error)
+}
+
+// localAuditFallback says whether a's chain, which ends at the gateway, may
+// fall back to claude/sonnet on its owner's own runner when the gateway
+// fails it (WP-2101): only the built-in chain, which no admin replaced and
+// which doesn't name claude/sonnet already, only when Claude's family may
+// audit the code (auditFamilyExclude: not a Claude session's, below the
+// high-stakes bar), and only with a runner online that would take the job.
+// repo is a's, nil to read it.
+func (s *Service) localAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
+	n := len(a.chain)
+	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
+		return false
+	}
+	if gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), auditModelName(claudeSonnetAuditModel)) {
+		return false
+	}
+	st, err := readAuditModelSettings(ctx, s.db.R)
+	if err != nil {
+		s.log.WarnContext(ctx, "read audit model settings for a local fallback", "audit", a.ID, "err", err)
+		return false
+	}
+	if len(st.Models) > 0 || !s.isDefaultAuditModels(ctx, a.Models) {
+		return false
+	}
+	if repo == nil {
+		f, err := s.forgeByID(ctx, a.forgeID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read an audit's forge for its local fallback", "audit", a.ID, "repo", a.Repo, "err", err)
+			return false
+		}
+		repo = &stepRepo{Forge: f, Repo: a.Repo}
+	}
+	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
+	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
+	return s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw)
+}
+
+// tryLocalAuditFallback adds claude/sonnet to the end of a's chain and
+// queues it, when the gateway's failure just ended the chain and
+// localAuditFallback allows, so Waypoint still audits the change rather than
+// failing or skipping it. The attempt that ended the chain says so
+// (FellBackTo).
+func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
+	if len(a.Attempts) == 0 || !s.localAuditFallback(ctx, a, repo) {
+		return false
+	}
+	name := auditModelName(claudeSonnetAuditModel)
+	a.Attempts[len(a.Attempts)-1].FellBackTo = name
+	slot := len(a.chain)
+	a.chain = append(a.chain, claudeSonnetAuditModel)
+	a.Models = append(a.Models, name)
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name)
+	s.requeueAudit(ctx, a, slot, a.Retries, nil)
+	return true
+}
+
+// fellBack says whether the last entry of a's chain is the local fallback
+// Waypoint added (tryLocalAuditFallback), not one that was asked for.
+func fellBack(a *CodeAudit) bool {
+	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo != "" })
+}
+
+// askedModels is a's chain as it was asked for: without the local fallback
+// Waypoint added.
+func askedModels(a *CodeAudit) []string {
+	if fellBack(a) && len(a.Models) > 0 {
+		return a.Models[:len(a.Models)-1]
+	}
+	return a.Models
 }
 
 // unreadableTries counts the audit's answers out of form at its current
@@ -1363,8 +1475,9 @@ func (s *Service) requeueAuditTx(ctx context.Context, t *tx, a *CodeAudit, slot,
 	if at != nil {
 		retryAt = at.UnixMilli()
 	}
-	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ? WHERE id = ? AND status IN (?, ?)`,
-		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, a.ID, AuditRunning, AuditQueued)
+	mb, _ := json.Marshal(a.chain)
+	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ?, models = ? WHERE id = ? AND status IN (?, ?)`,
+		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, string(mb), a.ID, AuditRunning, AuditQueued)
 	if err != nil {
 		return err
 	}
@@ -1687,6 +1800,7 @@ func (s *Service) auditEnded(ctx context.Context, id int64) {
 		if err := s.loadFindings(ctx, a); err != nil {
 			return
 		}
+		s.fileImproveFollowupTickets(ctx, a)
 		if a.PostComment && a.PRNumber > 0 && a.CommentURL == "" && !a.readNothing() && !a.quietWhenClean() {
 			s.postAuditComment(ctx, a)
 		}
@@ -1958,6 +2072,9 @@ Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what yo
 		}
 	}
 	shown := todo[:min(len(todo), AuditShown(a))]
+	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
+		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
+	}
 	writeAuditFindings(&b, shown)
 	if more := len(todo) - len(shown); more > 0 {
 		fmt.Fprintf(&b, "\n%d more finding%s: `wp audit show %d --all` lists them; mark them too.\n", more, plural(more), a.ID)
@@ -1977,9 +2094,18 @@ func writeAuditFindings(b *strings.Builder, findings []CodeAuditFinding) {
 
 // writeAuditFinding writes one finding (within an untrusted block).
 func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
-	fmt.Fprintf(b, "### %s [%s] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	proto := isImproveOnlyFinding(f)
+	if proto {
+		fmt.Fprintf(b, "### %s [%s] [Improvement prototype] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	} else {
+		fmt.Fprintf(b, "### %s [%s] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	}
 	if f.State == "confirmed" {
-		fmt.Fprintf(b, "- Confirmed by %s: it's real, fix it%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		if proto {
+			fmt.Fprintf(b, "- Endorsed by %s: worth addressing (adopt or design a cleaner alternative)%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		} else {
+			fmt.Fprintf(b, "- Confirmed by %s: it's real, fix it%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		}
 		if f.filingVoid() {
 			fmt.Fprintf(b, "- It was filed as %s, which was closed unfixed, so it's to do here: fix it, or reject it with why.\n", f.Issue)
 		}
@@ -1987,7 +2113,12 @@ func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
 	if f.Path != "" {
 		fmt.Fprintf(b, "- Where: %s%s\n", untrusted(f.Path), lineSuffix(f.Line))
 	}
-	fmt.Fprintf(b, "- What goes wrong: %s\n", untrusted(f.Problem))
+	if proto {
+		fmt.Fprintf(b, "- Prototype proposal (cleared judge merge bar): %s\n", untrusted(f.Problem))
+		b.WriteString("- How to treat this: consider this prototype improvement as an idea — adopt it, design a cleaner alternative that solves the underlying concern, or mark it rejected with your reasoning.\n")
+	} else {
+		fmt.Fprintf(b, "- What goes wrong: %s\n", untrusted(f.Problem))
+	}
 	if f.Confirm != "" {
 		fmt.Fprintf(b, "- How to confirm: %s\n", untrusted(f.Confirm))
 	}
@@ -2590,9 +2721,9 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, a.Ref)
 	}
 	comment := a.PostComment
-	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
+	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest}
-	if s.isDefaultAuditModels(ctx, a.Models) {
+	if s.isDefaultAuditModels(ctx, in.Models) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
@@ -2780,6 +2911,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			}
 		}
 		for id, a := range audits {
+			if s.pipelines != nil {
+				if err := s.syncAuditCheckRunMarks(ctx, t, id); err != nil {
+					return err
+				}
+			}
 			t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Field: "findings", Old: a.Status, New: a.Status, Data: map[string]any{"audit": id}})
 		}
 		return nil
@@ -2801,6 +2937,48 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 	}
 	slices.SortFunc(out, func(x, y CodeAuditFinding) int { return strings.Compare(x.ID, y.ID) })
 	return out, nil
+}
+
+// syncAuditCheckRunMarks recomputes author-settled fixed/rejected counts per
+// panel check for auditID inside the caller's write transaction so
+// quality_check_runs efficacy stays accurate immediately (WP-2077, audit H13,
+// 2383.8, 2382.6). Matches againHelperStats: filed findings (findingFiledSQL)
+// are tracked separately from Fixed, while fixed and unfiled confirmed findings
+// count as Fixed (held).
+func (s *Service) syncAuditCheckRunMarks(ctx context.Context, t *tx, auditID int64) error {
+	// #nosec G202 -- findingFiledSQL is a package constant; only auditID is bound.
+	rows, err := t.QueryContext(ctx, `SELECT f.state, coalesce(f.lead, ''), `+findingFiledSQL+` FROM code_audit_findings f WHERE f.audit_id = ? AND f.lead != ''`, auditID)
+	if err != nil {
+		return err
+	}
+	byCheck := map[string]pipeline.AuditCheckMarkCounts{}
+	for rows.Next() {
+		var st, lead string
+		var filed bool
+		if err := rows.Scan(&st, &lead, &filed); err != nil {
+			_ = rows.Close()
+			return err
+		}
+		for _, chk := range PanelChecksOf(lead) {
+			c := byCheck[chk]
+			switch {
+			case filed:
+				// Filed for later (confirmed + valid non-void issue on medium/low):
+				// excluded from Fixed/Rejected to match againHelperStats.
+			case st == "fixed" || st == "confirmed":
+				c.Fixed++
+			case st == "rejected":
+				c.Rejected++
+			}
+			byCheck[chk] = c
+		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return err
+	}
+	_ = rows.Close()
+	return s.pipelines.SyncAuditMarksTx(ctx, t, auditID, byCheck)
 }
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been
