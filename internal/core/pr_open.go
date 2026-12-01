@@ -161,6 +161,30 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if err := s.refuseDiagnoseShip(ctx, actor, append([]string{in.Issue, in.For}, in.Also...)); err != nil {
 		return nil, err
 	}
+	var shipIssueIDs []int64
+	seenShipIssue := map[int64]bool{}
+	var gateKeys []string
+	if taskKey := cmp(in.For, in.Issue); taskKey != "" {
+		gateKeys = append(gateKeys, taskKey)
+	}
+	gateKeys = append(gateKeys, in.Also...)
+	for _, taskKey := range gateKeys {
+		iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
+		// A failed read must not skip the gate; a missing or hidden task is
+		// the later checks' to refuse.
+		if readFault(ierr) && !missingOrDenied(ierr) {
+			return nil, ierr
+		}
+		if ierr == nil {
+			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
+				return nil, invalid("%s", msg)
+			}
+			if !seenShipIssue[iss.ID] {
+				seenShipIssue[iss.ID] = true
+				shipIssueIDs = append(shipIssueIDs, iss.ID)
+			}
+		}
+	}
 	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
 	if err != nil {
 		return nil, err
@@ -402,6 +426,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
+	for _, id := range shipIssueIDs {
+		s.recordShippedOutcome(ctx, id)
+	}
 	return res, nil
 }
 

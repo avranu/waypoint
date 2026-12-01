@@ -358,6 +358,18 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/worklog/stakes", a(s.reviewStakesStats))
 	mux.HandleFunc("POST /api/v1/projects/{key}/test-evidence", a(s.recordTestEvidence))
 
+	mux.HandleFunc("GET /api/v1/stages/active", a(s.activeStageWorktrees))
+	mux.HandleFunc("GET /api/v1/projects/{key}/structured/config", a(s.getStructuredConfig))
+	mux.HandleFunc("PUT /api/v1/projects/{key}/structured/config", a(s.saveStructuredConfig))
+	mux.HandleFunc("DELETE /api/v1/projects/{key}/structured/config", a(s.resetStructuredConfig))
+	mux.HandleFunc("GET /api/v1/projects/{key}/structured/outcomes", a(s.getStrategyOutcomes))
+	mux.HandleFunc("POST /api/v1/projects/{key}/issues/{issue}/stages/evaluate", a(s.evaluateTaskStrategy))
+	mux.HandleFunc("GET /api/v1/projects/{key}/issues/{issue}/stages", a(s.listIssueStages))
+	mux.HandleFunc("POST /api/v1/projects/{key}/issues/{issue}/stages/start", a(s.startStructuredWorkflow))
+	mux.HandleFunc("POST /api/v1/projects/{key}/issues/{issue}/stages/finish", a(s.finishStructuredStage))
+	mux.HandleFunc("POST /api/v1/projects/{key}/issues/{issue}/stages/settle", a(s.settleStructuredStage))
+	mux.HandleFunc("POST /api/v1/projects/{key}/issues/{issue}/stages/abort", a(s.abortStructuredWorkflow))
+
 	mux.HandleFunc("GET /api/v1/timer", a(s.getTimer))
 	mux.HandleFunc("POST /api/v1/timer/start", a(s.startTimer))
 	mux.HandleFunc("POST /api/v1/timer/stop", a(s.stopTimer))
