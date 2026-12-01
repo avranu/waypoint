@@ -134,7 +134,8 @@ type Service struct {
 	baseGen            atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
 	baseRed            sync.Map
 	rerunRefusedAt     sync.Map
-	cancelledDraftRuns sync.Map
+	cancelDraftMu      sync.Mutex
+	cancelledDraftRuns map[string]time.Time
 	stackOpt           sync.Map
 	stackCommits       sync.Map
 	poolSat            sync.Map

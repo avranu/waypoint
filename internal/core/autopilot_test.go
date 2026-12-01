@@ -39,7 +39,6 @@ func newAPEnv(t *testing.T) *apEnv {
 // the results the test sets in a.res looked up for them, until the test
 // ends. Hooks are installed per-Service so tests can run in parallel safely.
 func (a *apEnv) catchJobs() {
-	t := a.t
 	a.s.enqueueJobFn = func(ctx context.Context, s *Service, ac *Actor, in RunnerJobInput) (*RunnerJob, error) {
 		if in.Source == reviewCompactSource {
 			// Fall back to the real enqueue path without re-entering enqueueJobFn.
@@ -68,7 +67,6 @@ func (a *apEnv) catchJobs() {
 		}
 		return &j, nil
 	}
-	t.Cleanup(func() { a.s.enqueueJobFn, a.s.lookupJobFn = nil, nil })
 }
 
 // autopilotStarted records that an earlier step of autopilot's started the

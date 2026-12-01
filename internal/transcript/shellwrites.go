@@ -1038,6 +1038,10 @@ func isScriptIdentByte(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
 
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
 // scriptNameOnlyRead says the string at from..to is all a name is set to
 // (p = '.claude/settings.json') and every other place the script spells the
 // name, at least one, reads it (open(p)). A use that is anything else, or a
@@ -1149,10 +1153,10 @@ func traceScriptExpr(script, expr string, depth int, budget *int) []string {
 	}
 	*budget--
 	var out []string
-	// Match assignments to expr only on lines where expr actually appears as an
-	// identifier, avoiding full-script regex scans across large padded scripts.
-	set := regexp.MustCompile(`(?:^|[;\s])(?:const |let |var )?` + expr + `\s*=\s*([^=\n;][^\n;]*)`)
-	lastLineStart := -1
+	// Match assignments `(?:^|[;\s])(?:const |let |var )?<expr>\s*=\s*([^=\n;][^\n;]*)`
+	// directly in O(len(script)) time without per-identifier regex compilation or
+	// full-script scans. Because const/let/var end with a space, the byte before
+	// expr is always start-of-string, ';', or RE2 whitespace [\t\n\f\r ].
 	for off := 0; off < len(script); {
 		i := strings.Index(script[off:], expr)
 		if i < 0 {
@@ -1161,25 +1165,29 @@ func traceScriptExpr(script, expr string, depth int, budget *int) []string {
 		u0 := off + i
 		u1 := u0 + len(expr)
 		off = u1
-		if (u0 > 0 && isScriptIdentByte(script[u0-1])) || (u1 < len(script) && isScriptIdentByte(script[u1])) {
+		if (u0 > 0 && script[u0-1] != ';' && !isRE2Space(script[u0-1])) || (u1 < len(script) && isScriptIdentByte(script[u1])) {
 			continue
 		}
-		ls := strings.LastIndexByte(script[:u0], '\n') + 1
-		if ls == lastLineStart {
+		j := u1
+		for j < len(script) && isRE2Space(script[j]) {
+			j++
+		}
+		if j >= len(script) || script[j] != '=' {
 			continue
 		}
-		lastLineStart = ls
-		le := len(script)
-		if nl := strings.IndexByte(script[u1:], '\n'); nl >= 0 {
-			le = u1 + nl
+		j++
+		for j < len(script) && isRE2Space(script[j]) {
+			j++
 		}
-		line := script[ls:le]
-		if !strings.Contains(line, "=") {
+		if j >= len(script) || script[j] == '=' || script[j] == '\n' || script[j] == ';' {
 			continue
 		}
-		for _, m := range set.FindAllStringSubmatch(line, -1) {
-			out = append(out, traceScriptExpr(script, m[1], depth+1, budget)...)
+		rhsStart := j
+		for j < len(script) && script[j] != '\n' && script[j] != ';' {
+			j++
 		}
+		off = j
+		out = append(out, traceScriptExpr(script, script[rhsStart:j], depth+1, budget)...)
 	}
 	if strings.Contains(script, "for") {
 		loop := regexp.MustCompile(`\bfor\s+` + expr + `\s+in\s+[\[(]([^\n]*)[\])]\s*:`)

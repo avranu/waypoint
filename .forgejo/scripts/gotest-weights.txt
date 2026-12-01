@@ -6,7 +6,11 @@
 # pass), or from the wp-evidence per-test times of full runs. Stale numbers
 # only unbalance the shards; every test still runs.
 # From the wp-evidence of CI run 4644's four backend shards (full tier,
-# 2026-11-26, normalized across host speeds), every test of 2s or more.
+# 2026-11-26, normalized across host speeds), adjusted on 2026-12-01 for
+# tests sped up or parallelized (TestSessionAndServerShipsReachTheSameOutcome,
+# TestDecideRoundEveryWaitHasTimeLeft, TestDecideEndedRoundNeverStrands,
+# TestReviewAgainBeforePR, TestReviewRoundFallsBack, TestReviewRoundsCheckMarks,
+# TestReviewRoundsUnscoredLater).
 30 internal/core TestSessionAndServerShipsReachTheSameOutcome
 1 cmd/wp TestInitStaysCheap
 45 internal/core TestPrepPolicySimulation

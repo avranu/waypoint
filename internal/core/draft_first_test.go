@@ -996,11 +996,12 @@ func TestPersonsReadyEditBeforeStatusesIsHeld(t *testing.T) {
 type cancelDraftForge struct {
 	*runsAtForge
 	cancelled []int64
+	cancelErr error
 }
 
 func (c *cancelDraftForge) CancelActionRun(_ context.Context, _ *Forge, _ string, runID int64) error {
 	c.cancelled = append(c.cancelled, runID)
-	return nil
+	return c.cancelErr
 }
 
 // When a draft PR is pushed and promoted to ready on the same SHA, Forgejo
@@ -1070,5 +1071,33 @@ func TestRefreshHeadCancelsSupersededDraftRun(t *testing.T) {
 	}
 	if !slices.Equal(rf.cancelled, []int64{53430}) {
 		t.Fatalf("duplicate cancel within cooldown: %v", rf.cancelled)
+	}
+
+	// 5. Another PR sharing the same head SHA must not have its draft run cancelled by PR #7's full run.
+	rf.runs = []ActionRun{
+		{ID: 53431, Index: 5343, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/8/head", CommitSHA: head, Status: "running", Draft: true},
+		{ID: 53440, Index: 5344, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "waiting", Draft: false},
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rf.cancelled, []int64{53430}) {
+		t.Fatalf("cancelled another PR's draft run: %v", rf.cancelled)
+	}
+
+	// 6. A failed cancel backs off instead of retrying on every pending refresh.
+	rf.cancelErr = &forgeAPIError{status: 403, body: "forbidden"}
+	rf.runs = []ActionRun{
+		{ID: 53460, Index: 5346, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "running", Draft: true},
+		{ID: 53470, Index: 5347, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "waiting", Draft: false},
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rf.cancelled, []int64{53430, 53460}) {
+		t.Fatalf("failed cancel did not back off: %v", rf.cancelled)
 	}
 }

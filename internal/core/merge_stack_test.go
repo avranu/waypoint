@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -527,6 +528,20 @@ func TestUnbabysatConflictOnTipDoesNotRejoinLine(t *testing.T) {
 	if se.pr(8).QueuedAt != nil {
 		t.Fatal("queued_at was set despite recorded base conflict")
 	}
+	// Persisted queue_stacks base conflict also prevents rejoining after a server
+	// restart clears in-memory baseUpdated state.
+	se.s.baseUpdated.Range(func(k, _ any) bool { se.s.baseUpdated.Delete(k); return true })
+	headsRaw, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: head8s}})
+	now := se.clockNow().UnixMilli()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, conflict_pr, conflict_ahead, note, created_at, ended_at)
+		VALUES (?, ?, 'main', ?, 'tip-1', ?, -1, 'wp-queue/main/8', 'cand-8', ?, ?, ?, 0, 'conflict', ?, ?)`,
+		pr.ForgeID, pr.Repo, pr.ID, string(headsRaw), stackConflict, endConflict, pr.ID, now-60000, now); err != nil {
+		t.Fatal(err)
+	}
+	if se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR rejoined after restart despite persisted base conflict on tip-1")
+	}
+
 	// Advancing the base tip clears the conflict memory for the old tip, so the PR may rejoin.
 	se.sg.baseTip = "tip-2"
 	if !se.s.joinUnbabysat(se.ctx, se.pr(8)) {

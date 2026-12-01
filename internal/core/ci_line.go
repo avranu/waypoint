@@ -124,8 +124,10 @@ func ciLineReason(state, endReason, note string) string {
 		return "conflict"
 	case endFailed:
 		return "checks failed"
-	case endRefused, endNoMerge:
+	case endRefused:
 		return "refused by the forge"
+	case endNoMerge:
+		return "merge unverified"
 	case endHeadMoved:
 		return "head moved"
 	case endBaseMoved:
@@ -133,9 +135,14 @@ func ciLineReason(state, endReason, note string) string {
 	case endLineChanged:
 		return "line changed"
 	case endLost:
+		if strings.Contains(strings.ToLower(note), "no job log") {
+			return "no CI status"
+		}
 		return "overdue/timed out"
-	case endNoRun, endUnreadable:
+	case endNoRun:
 		return "no CI status"
+	case endUnreadable:
+		return "row unreadable"
 	case endDuplicate:
 		return "duplicate"
 	case endBatchSplit:

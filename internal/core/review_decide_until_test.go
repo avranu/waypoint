@@ -87,10 +87,14 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 	}
 
 	// shipAsks and shipAudited short-circuit at the top of decideRound: sweep
-	// their full input domains and verify invariance to unrelated axes.
+	// their active domains and verify invariance across unrelated axes.
 	wg.Go(func() {
 		var local int64
 		for _, state := range states {
+			rel := ""
+			if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
+				rel = "the review " + state
+			}
 			for _, started := range []bool{false, true} {
 				base := roundIn{State: state, ShipAsks: true, Started: started}
 				want := decideRound(base)
@@ -99,13 +103,22 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 					return
 				}
 				for _, check := range checks {
-					alt := base
-					alt.Read, alt.Audit, alt.Check, alt.SinceStart, alt.SinceChange = readFailed, AuditFailed, check, 48*time.Hour, 48*time.Hour
-					if got := decideRound(alt); got != want {
-						t.Errorf("shipAsks varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
-						return
+					for flags := 0; flags < 8; flags++ {
+						for _, since := range []time.Duration{0, time.Hour, 48 * time.Hour} {
+							alt := base
+							alt.Read, alt.Audit, alt.Check = readFailed, AuditFailed, check
+							alt.Session, alt.RunOpen = flags&1 != 0, flags&2 != 0
+							if flags&4 != 0 {
+								alt.Release = rel
+							}
+							alt.SinceStart, alt.SinceChange = since, since
+							if got := decideRound(alt); got != want {
+								t.Errorf("shipAsks varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
+								return
+							}
+							local++
+						}
 					}
-					local++
 				}
 			}
 			for _, audit := range audits {
@@ -118,13 +131,22 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 							return
 						}
 						for _, check := range checks {
-							alt := base
-							alt.Read, alt.Check, alt.SinceStart, alt.SinceChange = readFailed, check, 48*time.Hour, 48*time.Hour
-							if got := decideRound(alt); got != want {
-								t.Errorf("shipAudited varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
-								return
+							for flags := 0; flags < 8; flags++ {
+								for _, since := range []time.Duration{0, time.Hour, 48 * time.Hour} {
+									alt := base
+									alt.Read, alt.Check = readFailed, check
+									alt.Session, alt.RunOpen = flags&1 != 0, flags&2 != 0
+									if flags&4 != 0 {
+										alt.Release = rel
+									}
+									alt.SinceStart, alt.SinceChange = since, since
+									if got := decideRound(alt); got != want {
+										t.Errorf("shipAudited varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
+										return
+									}
+									local++
+								}
 							}
-							local++
 						}
 					}
 				}
@@ -172,16 +194,26 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 				if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
 					rel = "the review " + state
 				}
-				for _, check := range checks {
-					for _, runOpen := range []bool{false, true} {
-						plainIn := roundIn{State: state, Read: readDone, Audit: AuditDone, Check: check, CheckMarks: 1, RunOpen: runOpen, Release: rel}
-						stopIn := plainIn
-						stopIn.Stopped, stopIn.Subagents = true, subagents
-						if got, want := decideRound(stopIn), decideRound(plainIn); got != want {
-							t.Errorf("%s non-running diverged from plain: %+v -> %+v, want %+v", name, stopIn, got, want)
-							return
+				for _, read := range reads {
+					for _, audit := range audits {
+						for _, check := range checks {
+							for flags := 0; flags < 8; flags++ {
+								for _, since := range []time.Duration{0, 48 * time.Hour} {
+									plainIn := roundIn{
+										State: state, Read: read, Audit: audit, Undecided: flags & 1,
+										Check: check, CheckMarks: 1, Session: flags&2 != 0, RunOpen: flags&4 != 0,
+										Release: rel, SinceStart: since, SinceChange: since,
+									}
+									stopIn := plainIn
+									stopIn.Stopped, stopIn.Subagents = true, subagents
+									if got, want := decideRound(stopIn), decideRound(plainIn); got != want {
+										t.Errorf("%s non-running diverged from plain: %+v -> %+v, want %+v", name, stopIn, got, want)
+										return
+									}
+									local++
+								}
+							}
 						}
-						local++
 					}
 				}
 			}

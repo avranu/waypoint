@@ -233,7 +233,7 @@ func TestDecideRoundReleaseOrHold(t *testing.T) {
 // WP-1325).
 func TestDecideEndedRoundNeverStrands(t *testing.T) {
 	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
-	reads := []string{"", readPending, readDone, readFailed}
+	reads := []string{"", "rules", readPending, readDone, readFailed}
 	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
 	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
 	n := 0
@@ -291,12 +291,18 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 			}
 		}
 	}
-	// Verify ended rounds remain invariant to Read and Check across every state
-	// and audit value so any future coupling fails loudly.
+	// Verify ended rounds remain invariant to Read and Check across every state,
+	// audit value, and representative flag masks across the 11-bit space.
+	sampleMasks := []int{0, 1 << 0, 1 << 9, (1 << 0) | (1 << 9), (1 << 2) | (1 << 3), (1 << 4) | (1 << 9), (1 << 5) | (1 << 6), (1 << 7) | (1 << 8) | (1 << 9), (1 << 10) | (1 << 9), (1 << 11) - 1}
 	for _, state := range states {
 		for _, audit := range audits {
-			for _, unshipped := range []bool{false, true} {
-				base := roundIn{State: state, Read: readDone, Audit: audit, Check: checkAbsent, CheckMarks: 1, Undecided: 1, Unshipped: unshipped, Session: true}
+			for _, mask := range sampleMasks {
+				flag := func(i int) bool { return mask&(1<<i) != 0 }
+				base := roundIn{
+					State: state, Read: readDone, Audit: audit, Check: checkAbsent, CheckMarks: 1, Undecided: 1,
+					Session: flag(0), Superseded: flag(1), Carried: flag(2), PROpen: flag(3), PRGone: flag(4),
+					Resolved: flag(5), Linked: flag(6), Newer: flag(7), Taken: flag(8), Unshipped: flag(9), SessionEnded: flag(10),
+				}
 				if state == RoundSkipped || state == RoundFailed || state == RoundInterrupted {
 					base.Release = "the review " + state
 				}

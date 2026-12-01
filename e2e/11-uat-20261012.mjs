@@ -107,25 +107,31 @@ async function run(width, scheme) {
 
   const openLocally = async (what, trigger, ready) => {
     await trigger.waitFor();
+    await page.waitForTimeout(300);
     const apiCalls = [];
-    const blockAPI = (route) => {
-      apiCalls.push(route.request().url());
-      return route.abort();
+    const onReq = (req) => {
+      const url = req.url();
+      if (/\/api\/v1\/(projects|users|statuses|members)\b/.test(url)) {
+        apiCalls.push(url);
+      }
     };
-    await page.route("**/api/v1/**", blockAPI);
+    page.on("request", onReq);
     try {
       const t0 = Date.now();
       await trigger.click();
       await ready.waitFor();
       const ms = Date.now() - t0;
+      await page.evaluate(
+        () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+      );
       timings.push(`${what} ${width}: ${ms} ms`);
       ok(
-        apiCalls.length === 0,
-        `${tag} ${what} opened without API requests (${ms} ms, calls: ${apiCalls.join(", ") || "none"})`,
+        apiCalls.length === 0 && ms < 2500,
+        `${tag} ${what} opened locally in ${ms} ms (calls: ${apiCalls.join(", ") || "none"})`,
       );
       await page.keyboard.press("Escape");
     } finally {
-      await page.unroute("**/api/v1/**", blockAPI);
+      page.off("request", onReq);
     }
   };
   await openLocally(

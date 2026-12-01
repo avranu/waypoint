@@ -98,7 +98,8 @@ for (const [width, scheme] of looks([
   for (const t of [" one", " two", " three"]) {
     expected += t;
     await field.pressSequentially(t, { delay: 10 });
-    await waitFor(desc, (d) => d === expected);
+    const saved = await waitFor(desc, (d) => d === expected);
+    ok(saved === expected, `${tag} autosaved ${JSON.stringify(t.trim())}`);
   }
   const hist = await api(`/issues/${issue.key}/history`);
   const edits = (hist.events ?? hist).filter(
@@ -117,12 +118,21 @@ for (const [width, scheme] of looks([
     `${tag} a failed save keeps the text: ${JSON.stringify(await field.evaluate((el) => el.textContent ?? ""))}`,
   );
   await page.screenshot({ path: `${out}/failed-${tag}.png` });
+  const patchOk = page.waitForResponse(
+    (r) => r.request().method() === "PATCH" && r.url().includes("/api/v1/issues/") && r.ok(),
+    { timeout: 8000 },
+  );
   await page.unroute("**/api/v1/issues/*");
-  // An automatic retry may clear the button right after unroute; tolerate detach.
-  await retry.click({ timeout: 3000 }).catch(() => {});
+  // Click Retry while it is shown; autosave's 1.8s retry timer may already have cleared it.
+  if (await retry.isVisible()) {
+    await retry.click({ timeout: 1500 }).catch(async (err) => {
+      if (await retry.isVisible()) throw err;
+    });
+  }
+  await patchOk;
   ok(
     (await waitFor(desc, (d) => d.endsWith(" offline"))).endsWith(" offline"),
-    `${tag} retry saves it`,
+    `${tag} failed save recovers on retry`,
   );
 
   await field.pressSequentially("!");

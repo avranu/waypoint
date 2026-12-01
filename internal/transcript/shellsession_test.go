@@ -210,6 +210,20 @@ func TestScriptWritesReadsTheWholeScript(t *testing.T) {
 	if got := ScriptWrites(readOnlyAfterPad); slices.Contains(got, ".claude/settings.json") {
 		t.Errorf("read-only named path past 5000 comment tokens flagged as write: %v", got)
 	}
+	// Multi-line assignments (newline before or after '=') are still traced.
+	multiline := "p = 'out.txt'\np =\n  '.claude/settings.json'\nfs.writeFileSync(p,'x')\n"
+	if got := ScriptWrites(multiline); !slices.Contains(got, ".claude/settings.json") || !slices.Contains(got, "out.txt") {
+		t.Errorf("multi-line assignment missed a path: %v", got)
+	}
+	constMultiline := "const p\n  =\n  '.claude/settings.json'\nfs.writeFileSync(p,'x')\n"
+	if got := ScriptWrites(constMultiline); !slices.Contains(got, ".claude/settings.json") {
+		t.Errorf("const multi-line assignment missed path: %v", got)
+	}
+	// Many same-line occurrences of the traced identifier stay linear, not quadratic.
+	repeated := strings.Repeat("p;", 32<<10) + "p = '.claude/settings.json'; open(p,'w')\n"
+	if got := ScriptWrites(repeated); !slices.Contains(got, ".claude/settings.json") {
+		t.Errorf("repeated single-line identifier missed path: %v", got)
+	}
 }
 
 func TestShellEditRemembersScriptsAcrossCalls(t *testing.T) {
