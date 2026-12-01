@@ -77,7 +77,7 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	e := a.env
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	// Configure a 2-stage workflow with max_review_rounds=2 and explicit Round 1 & Round 2 models.
 	cfg := stages.DefaultConfig()
@@ -113,7 +113,7 @@ func TestStructuredStageLaunchesRealAuditAndAutoSettles(t *testing.T) {
 	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Harden OAuth token flow", Agent: "claude"})
 	agentActor := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: a.session}
 
-	runs, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "jess/app", "feat/oauth", "/tmp/wt-oauth")
+	runs, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "robin/app", "feat/oauth", "/tmp/wt-oauth")
 	if err != nil || len(runs) != 1 || runs[0].ReviewEnabled {
 		t.Fatalf("2525.10: blind agent StartStructuredWorkflow must return 1 sanitized stage, got len=%d runs=%+v err=%v", len(runs), runs, err)
 	}
@@ -236,7 +236,7 @@ func TestStructuredStageAuthFreshSessionAndCrossProject(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	e := a.env
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 	otherProj := e.project(e.admin, "Other", "")
 
 	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Auth migration", Agent: "claude"})
@@ -247,7 +247,7 @@ func TestStructuredStageAuthFreshSessionAndCrossProject(t *testing.T) {
 		t.Fatalf("expected ErrNotFound on cross-project StartStructuredWorkflow, got %v", err)
 	}
 
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "jess/app", "wp-auth", "/tmp/.claude/worktrees/wp-auth"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "robin/app", "wp-auth", "/tmp/.claude/worktrees/wp-auth"); err != nil {
 		t.Fatalf("start workflow: %v", err)
 	}
 	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{Summary: "Plan done", PlanText: "## Plan\nMigrate auth tokens cleanly."}); err != nil {
@@ -302,18 +302,18 @@ func TestStructuredRepoOverrideAndAbort(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	e := a.env
-	attachTestRepo(t, e, a.p, "jess/fast-repo")
-	attachTestRepo(t, e, a.p, "jess/strict-repo")
+	attachTestRepo(t, e, a.p, "robin/fast-repo")
+	attachTestRepo(t, e, a.p, "robin/strict-repo")
 
-	// Repo override disables review on plan for jess/fast-repo.
+	// Repo override disables review on plan for robin/fast-repo.
 	fastCfg := stages.DefaultConfig()
 	fastCfg.Stages[0].ReviewEnabled = false
-	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "jess/fast-repo", SaveStructuredConfigIn{Config: fastCfg}); err != nil {
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "robin/fast-repo", SaveStructuredConfigIn{Config: fastCfg}); err != nil {
 		t.Fatalf("save repo override: %v", err)
 	}
 
 	issFast := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Fast repo task", Agent: "claude"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issFast.Key, "jess/fast-repo", "feat/fast", "/tmp/wt-fast"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issFast.Key, "robin/fast-repo", "feat/fast", "/tmp/wt-fast"); err != nil {
 		t.Fatalf("start fast workflow: %v", err)
 	}
 	fin, err := e.s.FinishStructuredStage(e.ctx, e.admin, a.p.Key, issFast.Key, StageFinishInput{Summary: "Plan done"})
@@ -326,7 +326,7 @@ func TestStructuredRepoOverrideAndAbort(t *testing.T) {
 
 	// Abort on strict-repo cancels the active audit and unblocks checkStructuredShipGate.
 	issStrict := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Strict repo task", Agent: "claude"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issStrict.Key, "jess/strict-repo", "feat/strict", "/tmp/wt-strict"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issStrict.Key, "robin/strict-repo", "feat/strict", "/tmp/wt-strict"); err != nil {
 		t.Fatalf("start strict workflow: %v", err)
 	}
 	finStrict, err := e.s.FinishStructuredStage(e.ctx, e.admin, a.p.Key, issStrict.Key, StageFinishInput{Summary: "Plan ready", PlanText: "## Plan\nStrict repo rollout steps."})
@@ -358,7 +358,7 @@ func TestStructuredAutopilotOffAndSweepProtection(t *testing.T) {
 	registerAuditRunner(a)
 	e := a.env
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
-	attachTestRepo(t, e, a.p, "jess/hold")
+	attachTestRepo(t, e, a.p, "robin/hold")
 	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Stage hold check", Agent: "claude"})
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, iss.Key, "", "feat/hold", "/tmp/.claude/worktrees/wp-hold"); err != nil {
 		t.Fatalf("start workflow: %v", err)
@@ -654,7 +654,7 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 	registerAuditRunner(a)
 	e := a.env
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	// Create a real Waypoint plan page and attach it as ArtifactRef (2465.6).
 	pg, err := e.s.CreatePage(e.ctx, e.admin, PageInput{
@@ -675,12 +675,12 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 		t.Fatalf("2465.13: expected unattached repo to be refused")
 	}
 
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "jess/app", "feat/sec", "/tmp/wt-sec"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss.Key, "robin/app", "feat/sec", "/tmp/wt-sec"); err != nil {
 		t.Fatalf("start workflow: %v", err)
 	}
 
 	// Attempt to switch repo mid-workflow MUST be refused (2465.13).
-	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{Repo: "jess/other", Summary: "swap"}); err == nil {
+	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, iss.Key, StageFinishInput{Repo: "robin/other", Summary: "swap"}); err == nil {
 		t.Fatalf("2465.13: expected switching repo mid-workflow to be refused")
 	}
 
@@ -709,17 +709,17 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 
 	// 2497.1: In a multi-repo project where StartStructuredWorkflow stored repo="",
 	// passing a finish-time --repo pointing at a review-disabled repo override MUST NOT disable review.
-	attachTestRepo(t, e, a.p, "jess/lax-repo")
+	attachTestRepo(t, e, a.p, "robin/lax-repo")
 	laxCfg := stages.DefaultConfig()
 	laxCfg.Stages[0].ReviewEnabled = false
-	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "jess/lax-repo", SaveStructuredConfigIn{Config: laxCfg}); err != nil {
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "robin/lax-repo", SaveStructuredConfigIn{Config: laxCfg}); err != nil {
 		t.Fatalf("save lax repo override: %v", err)
 	}
 	issMulti := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Multi-repo finish lock", Agent: "claude"})
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issMulti.Key, "", "feat/multi", "/tmp/wt-multi"); err != nil {
 		t.Fatalf("start multi-repo workflow with empty repo: %v", err)
 	}
-	finMulti, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issMulti.Key, StageFinishInput{Repo: "jess/lax-repo", Summary: "Try bypass", PlanText: "## Plan\nMulti-repo plan."})
+	finMulti, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issMulti.Key, StageFinishInput{Repo: "robin/lax-repo", Summary: "Try bypass", PlanText: "## Plan\nMulti-repo plan."})
 	if err != nil {
 		t.Fatalf("finish multi-repo stage: %v", err)
 	}
@@ -788,7 +788,7 @@ func TestStructuredAudit2465ReviewEdgeCases(t *testing.T) {
 	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfgDiff}); err != nil {
 		t.Fatalf("save diff config: %v", err)
 	}
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issMain.Key, "jess/app", "main", "/tmp/wt-main"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issMain.Key, "robin/app", "main", "/tmp/wt-main"); err != nil {
 		t.Fatalf("start main workflow: %v", err)
 	}
 	if _, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issMain.Key, StageFinishInput{Summary: "tests", RedTestsOK: true}); err == nil {
@@ -840,7 +840,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	e := a.env
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-gate", Agent: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
@@ -884,7 +884,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	}
 
 	// 3. AgentDone is blocked during early structured stage; ship stage refuses wp stage done (2465.15).
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issOv.Key, "jess/app", "feat/ov", "/tmp/wt-ov"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issOv.Key, "robin/app", "feat/ov", "/tmp/wt-ov"); err != nil {
 		t.Fatalf("start workflow: %v", err)
 	}
 	if _, err := e.s.AgentDone(e.ctx, agentActor, issOv.Key, AgentDoneInput{Comment: "try skipping"}); err == nil {
@@ -911,7 +911,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	// releases claim on "different" agent, and finishes via recordShippedOutcome (2465.10, 2465.11, 2465.12, 2465.28, 2465.52).
 	// Save a repo override with ReviewEnabled=true on all stages to prove FromWorkflow is NOT clobbered (2465.12).
 	repoCfg := stages.DefaultConfig()
-	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "jess/app", SaveStructuredConfigIn{Config: repoCfg}); err != nil {
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "robin/app", SaveStructuredConfigIn{Config: repoCfg}); err != nil {
 		t.Fatalf("save repo config: %v", err)
 	}
 	wf, err := e.s.CreateWorkflow(e.ctx, e.admin, a.p.Key, WorkflowInput{
@@ -927,7 +927,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	}
 	issWF := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Sync step test", Agent: "any", Workflow: wf.Name})
 	// EvaluateTaskStrategy agrees with structured workflow mode (2465.11).
-	decWF, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issWF.Key, "jess/app", "", false)
+	decWF, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issWF.Key, "robin/app", "", false)
 	if err != nil || decWF.Strategy != StrategyStructured {
 		t.Fatalf("2465.11: EvaluateTaskStrategy must return structured for structured workflow, got %+v err=%v", decWF, err)
 	}
@@ -994,7 +994,7 @@ func TestStructuredAudit2465GatesWorkflowSyncReleaseAndScoping(t *testing.T) {
 	otherActor := e.user("bob", false)
 	// Create a private project owned by admin (bob is NOT a member) with an active stage worktree.
 	privProj := e.project(e.admin, "Secret", "")
-	attachTestRepo(t, e, privProj, "jess/secret")
+	attachTestRepo(t, e, privProj, "robin/secret")
 	privIss := e.issue(e.admin, IssueInput{Project: privProj.Key, Title: "Private secret", Agent: "claude"})
 	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, privProj.Key, privIss.Key, "", "feat/secret", "/tmp/.claude/worktrees/secret-wt"); err != nil {
 		t.Fatalf("start private workflow: %v", err)
@@ -1026,7 +1026,7 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 	registerAuditRunner(a)
 	e := a.env
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "a2507", Agent: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
@@ -1041,7 +1041,7 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 	// 2507.1 & 2507.2: Start on 'main', refuse empty plan, auto-load linked plan page,
 	// settle plan, then finish TDD on a new feature branch 'feat/tdd-branch' cleanly!
 	iss1 := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan on main then feature branch", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss1.Key, "jess/app", "main", "/tmp/wt-1"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, iss1.Key, "robin/app", "main", "/tmp/wt-1"); err != nil {
 		t.Fatalf("start on main: %v", err)
 	}
 	// Empty plan MUST be refused (2507.2).
@@ -1090,7 +1090,7 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 	// 2520.1: Planning on a non-default worktree branch 'wt/plan-branch' must NOT lock later diff stages,
 	// while once a diff stage submits on 'feat/impl-branch', switching branches on revision MUST be refused!
 	issBranch := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan on worktree branch then create feature branch", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issBranch.Key, "jess/app", "wt/plan-branch", "/tmp/wt-br"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issBranch.Key, "robin/app", "wt/plan-branch", "/tmp/wt-br"); err != nil {
 		t.Fatalf("start on wt/plan-branch: %v", err)
 	}
 	finPlanBr, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issBranch.Key, StageFinishInput{Branch: "wt/plan-branch", PlanText: "## Plan\nImplement feature on dedicated branch."})
@@ -1130,7 +1130,7 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 		t.Fatalf("save reviewed-ship config: %v", err)
 	}
 	issShip := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Reviewed ship stage", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "robin/app", "feat/ship", "/tmp/wt-ship"); err != nil {
 		t.Fatalf("start reviewed ship: %v", err)
 	}
 	if gate := e.s.checkStructuredShipGate(e.ctx, issShip.ID, issShip.Key); gate == "" {
@@ -1154,11 +1154,11 @@ func TestStructuredAudit2507Fixes(t *testing.T) {
 		t.Fatalf("2507.4: expected session failure notification on failed stage")
 	}
 	// Agent cannot restart a failed batch via StartStructuredWorkflow (2507.6).
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); !errors.Is(err, ErrForbidden) {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issShip.Key, "robin/app", "feat/ship", "/tmp/wt-ship"); !errors.Is(err, ErrForbidden) {
 		t.Fatalf("2507.6: agent restarting failed workflow must return ErrForbidden, got %v", err)
 	}
 	// Direct human CAN restart after failed stage, and passing final reviewed stage notifies session (2507.4, 2507.6).
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issShip.Key, "jess/app", "feat/ship", "/tmp/wt-ship"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, issShip.Key, "robin/app", "feat/ship", "/tmp/wt-ship"); err != nil {
 		t.Fatalf("2507.6: direct human restart after failed stage failed: %v", err)
 	}
 	finShipPass, err := e.s.FinishStructuredStage(e.ctx, agentActor, a.p.Key, issShip.Key, StageFinishInput{PlanText: "## Release checklist v2\nFixed check."})
@@ -1244,7 +1244,7 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 	registerAuditRunner(a)
 	e := a.env
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges, defaultBranch: "develop"}
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	tok, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "a2525", Agent: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
@@ -1271,21 +1271,21 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 
 	// 2525.10: EvaluateTaskStrategy hides blind stages from agent callers, while humans see them.
 	issBlind := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Harden auth migration", Priority: "urgent", Agent: "any"})
-	decAgent, err := e.s.EvaluateTaskStrategy(e.ctx, agentActor, a.p.Key, issBlind.Key, "jess/app", stages.StrategyStructured, false)
+	decAgent, err := e.s.EvaluateTaskStrategy(e.ctx, agentActor, a.p.Key, issBlind.Key, "robin/app", stages.StrategyStructured, false)
 	if err != nil {
 		t.Fatalf("eval agent: %v", err)
 	}
 	if len(decAgent.Stages) != 0 {
 		t.Fatalf("2525.10: EvaluateTaskStrategy leaked %d blind stages to agent caller", len(decAgent.Stages))
 	}
-	decAdmin, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issBlind.Key, "jess/app", stages.StrategyStructured, false)
+	decAdmin, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issBlind.Key, "robin/app", stages.StrategyStructured, false)
 	if err != nil || len(decAdmin.Stages) == 0 {
 		t.Fatalf("expected admin EvaluateTaskStrategy to include stages, got %+v err=%v", decAdmin, err)
 	}
 
 	// 2525.4: Recording a structured evaluation (`wp stage eval --record`) MUST NOT prevent AgentTake from initializing stages.
 	issEval := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Auth token rotation with eval", Priority: "urgent", Agent: "any"})
-	if _, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issEval.Key, "jess/app", stages.StrategyStructured, true); err != nil {
+	if _, err := e.s.EvaluateTaskStrategy(e.ctx, e.admin, a.p.Key, issEval.Key, "robin/app", stages.StrategyStructured, true); err != nil {
 		t.Fatalf("record eval: %v", err)
 	}
 	takeEval, err := e.s.AgentTake(e.ctx, agentActor, issEval.Key, "")
@@ -1319,7 +1319,7 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 		t.Fatalf("save diffCfg: %v", err)
 	}
 	issDev := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Default branch develop check", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issDev.Key, "jess/app", "develop", "/tmp/wt-dev"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issDev.Key, "robin/app", "develop", "/tmp/wt-dev"); err != nil {
 		t.Fatalf("start on develop: %v", err)
 	}
 	// Diff stage on custom default branch "develop" MUST be refused (2525.11).
@@ -1481,7 +1481,7 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 		t.Fatalf("create noedit token: %v", err)
 	}
 	noEditActor, _ := e.s.TokenActor(e.ctx, noEditTok)
-	if ok, why := e.s.canRunStageReview(e.ctx, noEditActor, a.p.ID, "jess/app", stages.DefaultConfig().Stages); ok || !strings.Contains(why, "issues.edit") {
+	if ok, why := e.s.canRunStageReview(e.ctx, noEditActor, a.p.ID, "robin/app", stages.DefaultConfig().Stages); ok || !strings.Contains(why, "issues.edit") {
 		t.Fatalf("2525.2: expected actor lacking issues.edit to fail canRunStageReview, got ok=%v why=%q", ok, why)
 	}
 	noRunnerUser := e.user("norunner", true)
@@ -1490,11 +1490,11 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 		t.Fatalf("create nr token: %v", err)
 	}
 	noRunnerActor, _ := e.s.TokenActor(e.ctx, noRunnerTok)
-	if ok, _ := e.s.canRunStageReview(e.ctx, noRunnerActor, a.p.ID, "jess/app", stages.DefaultConfig().Stages); ok {
+	if ok, _ := e.s.canRunStageReview(e.ctx, noRunnerActor, a.p.ID, "robin/app", stages.DefaultConfig().Stages); ok {
 		t.Fatalf("2525.2: actor with 0 runners must fail canRunStageReview even if gateway configured")
 	}
 	issNoRunner := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Explicit start without runner", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, noRunnerActor, a.p.Key, issNoRunner.Key, "jess/app", "feat/nr", "/tmp/wt-nr"); err == nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, noRunnerActor, a.p.Key, issNoRunner.Key, "robin/app", "feat/nr", "/tmp/wt-nr"); err == nil {
 		t.Fatalf("2542.1: StartStructuredWorkflow with reviewed stages and 0 runners must be refused")
 	}
 
@@ -1503,7 +1503,7 @@ func TestStructuredAudit2525Fixes(t *testing.T) {
 		t.Fatalf("re-save diffCfg: %v", err)
 	}
 	issForgeErr := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Forge default lookup failure", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issForgeErr.Key, "jess/app", "feat/ok", "/tmp/wt-fe"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentActor, a.p.Key, issForgeErr.Key, "robin/app", "feat/ok", "/tmp/wt-fe"); err != nil {
 		t.Fatalf("start issForgeErr: %v", err)
 	}
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges, defaultBranchErr: errors.New("forge unreachable")}
@@ -1534,7 +1534,7 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 	registerAuditRunner(a)
 	e := a.env
 	e.s.Forges = stageCommitterForge{ForgeClient: e.s.Forges}
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 
 	tokA, _, err := e.s.CreateToken(e.ctx, e.admin, TokenSpec{Name: "agent-a", Agent: "anthropic/claude-sonnet-5-5"})
 	if err != nil {
@@ -1583,7 +1583,7 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 	// and diff-stage reviewer; another agent cannot finish agentA's active stage; --no-code-change after
 	// a diff stage targets repo at the stage's feature branch!
 	issPlan := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Plan persistence & ownership", Agent: "any"})
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issPlan.Key, "jess/app", "", "/tmp/wt-plan"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issPlan.Key, "robin/app", "", "/tmp/wt-plan"); err != nil {
 		t.Fatalf("start issPlan: %v", err)
 	}
 	// Claim issPlan as agentA so ownership check tests both ClaimedBy and SessionID.
@@ -1715,7 +1715,7 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 	}
 	cliActor := *agentB
 	cliActor.Session = cliSessID
-	if ok, why := e.s.canRunStageReview(e.ctx, &cliActor, a.p.ID, "jess/app", stages.DefaultConfig().Stages); ok || !strings.Contains(why, "CLI-polled") {
+	if ok, why := e.s.canRunStageReview(e.ctx, &cliActor, a.p.ID, "robin/app", stages.DefaultConfig().Stages); ok || !strings.Contains(why, "CLI-polled") {
 		t.Fatalf("2547.3: expected CLI-polled session to be excluded by canRunStageReview, got ok=%v why=%q", ok, why)
 	}
 	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent)
@@ -1732,7 +1732,7 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 	issFresh := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Fresh stage handoff retry test", Agent: "any"})
 	issOther := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Unrelated ready task", Priority: "urgent", Agent: "any"})
 	_ = issOther
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issFresh.Key, "jess/app", "feat/fresh", "/tmp/wt-fresh"); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agentA, a.p.Key, issFresh.Key, "robin/app", "feat/fresh", "/tmp/wt-fresh"); err != nil {
 		t.Fatalf("start issFresh: %v", err)
 	}
 	freshRuns, _ := e.s.GetIssueStageRuns(e.ctx, e.admin, a.p.Key, issFresh.Key)
@@ -1865,7 +1865,7 @@ func TestStructuredAudit2546ReviewGate(t *testing.T) {
 	a := newAPEnv(t)
 	registerAuditRunner(a)
 	e := a.env
-	attachTestRepo(t, e, a.p, "jess/app")
+	attachTestRepo(t, e, a.p, "robin/app")
 	cfg := stages.DefaultConfig()
 	cfg.Stages = []StructuredStageSpec{
 		{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 3},
@@ -1877,7 +1877,7 @@ func TestStructuredAudit2546ReviewGate(t *testing.T) {
 	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Review gate", Agent: "claude"})
 	agent := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: a.session}
 	e.s.Forges = stageHeadForge{stageCommitterForge: stageCommitterForge{ForgeClient: e.s.Forges}, head: "1111111111111111111111111111111111111111"}
-	if _, err := e.s.StartStructuredWorkflow(e.ctx, agent, a.p.Key, iss.Key, "jess/app", "feat/gate", ""); err != nil {
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agent, a.p.Key, iss.Key, "robin/app", "feat/gate", ""); err != nil {
 		t.Fatalf("start: %v", err)
 	}
 

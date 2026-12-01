@@ -47,7 +47,7 @@ func init() {
 			name:     "start",
 			args:     "<KEY> [--repo OWNER/REPO] [--branch BRANCH] [--worktree DIR]",
 			summary:  "start a structured workflow on an issue",
-			examples: []string{"wp stage start WP-123 --repo Jess/waypoint"},
+			examples: []string{"wp stage start WP-123 --repo Robin/waypoint"},
 			run:      cmdStageStart,
 		},
 		{
@@ -83,7 +83,7 @@ func init() {
 			name:     "config",
 			args:     "<PROJECT|set PROJECT|reset PROJECT> [--repo OWNER/REPO] [--mode adaptive|oneshot|structured] [--threshold N]",
 			summary:  "show, update, or reset structured workflow config for a project or repo",
-			examples: []string{"wp stage config WP --repo Jess/waypoint", "wp stage config set WP --mode structured --threshold 2.5", "wp stage config reset WP"},
+			examples: []string{"wp stage config WP --repo Robin/waypoint", "wp stage config set WP --mode structured --threshold 2.5", "wp stage config reset WP"},
 			run:      cmdStageConfig,
 		},
 		{
@@ -262,9 +262,9 @@ func cmdStageStatus(c *cli, args []string) error {
 
 func cmdStageStart(c *cli, args []string) error {
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository override (OWNER/REPO)")
-	branch := fs.String("branch", "", "git branch for stage continuity")
-	worktree := fs.String("worktree", "", "git worktree path for stage continuity")
+	repo := fs.String("repo", "", "repository override `OWNER/NAME`")
+	branch := fs.String("branch", "", "git `BRANCH` for stage continuity")
+	worktree := fs.String("worktree", "", "git worktree `PATH` for stage continuity")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -315,12 +315,12 @@ func cmdStageStart(c *cli, args []string) error {
 
 func cmdStageDone(c *cli, args []string) error {
 	fs := c.flags()
-	msg := fs.String("m", "", "brief summary of what this stage completed")
-	planFile := fs.String("plan", "", "path to a plan markdown file to attach for non-diff plan review")
-	artifact := fs.String("artifact", "", "plan page key, commit SHA, or artifact reference")
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
-	branch := fs.String("branch", "", "git branch carrying this stage's commits")
-	worktree := fs.String("worktree", "", "git worktree directory")
+	msg := fs.String("m", "", "brief `SUMMARY` of what this stage completed")
+	planFile := fs.String("plan", "", "`PATH` of a plan markdown file to attach for non-diff plan review")
+	artifact := fs.String("artifact", "", "`REF`: plan page key, commit SHA, or artifact reference")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	branch := fs.String("branch", "", "git `BRANCH` carrying this stage's commits")
+	worktree := fs.String("worktree", "", "git worktree `DIR`")
 	redTests := fs.Bool("red-tests", false, "mark failing TDD tests as verified red before implementation")
 	noCodeChange := fs.Bool("no-code-change", false, "submit a stage with no code diff (requires rationale in -m)")
 	noPush := fs.Bool("no-push", false, "skip automatically pushing the feature branch to origin")
@@ -401,7 +401,7 @@ func cmdStageDone(c *cli, args []string) error {
 
 func cmdStageAbort(c *cli, args []string) error {
 	fs := c.flags()
-	reason := fs.String("m", "", "reason for aborting the structured workflow")
+	reason := fs.String("m", "", "`REASON` for aborting the structured workflow")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -427,7 +427,7 @@ func cmdStageAbort(c *cli, args []string) error {
 func cmdStageSettle(c *cli, args []string) error {
 	fs := c.flags()
 	var findings listFlag
-	fs.Var(&findings, "finding", "review finding (repeatable; omit to pass)")
+	fs.Var(&findings, "finding", "review `FINDING` (repeatable; omit to pass)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -452,8 +452,8 @@ func cmdStageSettle(c *cli, args []string) error {
 
 func cmdStageEval(c *cli, args []string) error {
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
-	override := fs.String("override", "", "explicit override (oneshot or structured)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	override := fs.String("override", "", "explicit `OVERRIDE` (oneshot or structured)")
 	record := fs.Bool("record", false, "record this decision in strategy telemetry")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -504,7 +504,7 @@ func cmdStageConfig(c *cli, args []string) error {
 		return cmdStageConfigReset(c, args[1:])
 	}
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -529,10 +529,10 @@ func cmdStageConfig(c *cli, args []string) error {
 
 func cmdStageConfigSet(c *cli, args []string) error {
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
-	mode := fs.String("mode", "", "strategy mode: adaptive, oneshot, or structured")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	mode := fs.String("mode", "", "strategy `MODE`: adaptive, oneshot, or structured")
 	threshold := fs.Float64("threshold", -1, "risk score threshold for adaptive escalation (up to 50; 0 means the default 4.0)")
-	matchQuery := fs.String("match-query", "", "optional WQL rule to escalate matching issues")
+	matchQuery := fs.String("match-query", "", "optional `WQL` rule to escalate matching issues")
 	setMatchQuery := fs.Bool("clear-match-query", false, "clear the WQL match_query rule")
 	pos, err := c.parse(fs, args)
 	if err != nil {
@@ -592,7 +592,7 @@ func cmdStageConfigSet(c *cli, args []string) error {
 
 func cmdStageConfigReset(c *cli, args []string) error {
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -631,7 +631,7 @@ func formatStageConfig(cfg core.ResolvedStructuredConfig) string {
 
 func cmdStageStats(c *cli, args []string) error {
 	fs := c.flags()
-	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	days := fs.Int("days", 30, "lookback window in days")
 	pos, err := c.parse(fs, args)
 	if err != nil {

@@ -194,10 +194,10 @@ func TestStoreConcurrentInitStagesCASAndOutcomes(t *testing.T) {
 	}
 	repoCfg := DefaultConfig()
 	repoCfg.Mode = StrategyOneshot
-	if _, err := st.SaveConfig(ctx, actor, projID, "Jess/Waypoint", SaveConfigInput{Config: repoCfg}); err != nil {
+	if _, err := st.SaveConfig(ctx, actor, projID, "Robin/Waypoint", SaveConfigInput{Config: repoCfg}); err != nil {
 		t.Fatalf("save repo config: %v", err)
 	}
-	resRepo, err := st.ResolveConfig(ctx, projID, "jess/waypoint")
+	resRepo, err := st.ResolveConfig(ctx, projID, "robin/waypoint")
 	if err != nil || resRepo.Source != SourceRepo || resRepo.Config.Mode != StrategyOneshot {
 		t.Fatalf("expected normalized repo override, got %+v err=%v", resRepo, err)
 	}
@@ -207,7 +207,7 @@ func TestStoreConcurrentInitStagesCASAndOutcomes(t *testing.T) {
 		ProjectID: projID,
 		IssueID:   issueID,
 		IssueKey:  "WP-1",
-		Repo:      "jess/waypoint",
+		Repo:      "robin/waypoint",
 		Strategy:  StrategyStructured,
 		RiskScore: 6.5,
 		Reasons:   []string{"high risk"},
@@ -221,7 +221,7 @@ func TestStoreConcurrentInitStagesCASAndOutcomes(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			_, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "jess/waypoint", DefaultConfig().Stages, "wp-1", "/tmp/wt-wp-1", nil)
+			_, _, err := st.InitStages(ctx, actor, projID, issueID, &decID, "robin/waypoint", DefaultConfig().Stages, "wp-1", "/tmp/wt-wp-1", nil)
 			if err != nil {
 				errs <- err
 			}

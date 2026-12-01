@@ -21,7 +21,7 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 	jar, _ := cookiejar.New(nil)
 	web := &client{t: t, base: ts.URL, http: &http.Client{Jar: jar}, web: true}
 	if code := web.json("POST", "/api/v1/auth/invite/"+tok, map[string]any{
-		"username": "jess", "email": "jess@example.com", "password": "correct horse battery",
+		"username": "robin", "email": "robin@example.com", "password": "correct horse battery",
 	}, nil); code != 200 {
 		t.Fatalf("accept invite: %d", code)
 	}
@@ -63,21 +63,21 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 		t.Fatalf("2542.1: expected 400 starting reviewed stages with no repo/runner, got %d", code)
 	}
 
-	// Attach a forge repo + online audit runner for jess so reviewed stages can start cleanly.
+	// Attach a forge repo + online audit runner for robin so reviewed stages can start cleanly.
 	var me core.User
 	if code := web.json("GET", "/api/v1/me", nil, &me); code != 200 {
 		t.Fatalf("get me: %d", code)
 	}
-	jessActor := &core.Actor{User: &me}
+	robinActor := &core.Actor{User: &me}
 	fKind, fURL, fName := "forgejo", "https://git.example.test", "Forgejo"
-	f, err := svc.CreateForge(ctx, jessActor, core.ForgeInput{Kind: &fKind, BaseURL: &fURL, Name: &fName})
+	f, err := svc.CreateForge(ctx, robinActor, core.ForgeInput{Kind: &fKind, BaseURL: &fURL, Name: &fName})
 	if err != nil {
 		t.Fatalf("create forge: %v", err)
 	}
-	if _, err := svc.AddProjectRepo(ctx, jessActor, "STR", f.ID, "jess/str-app", false); err != nil {
+	if _, err := svc.AddProjectRepo(ctx, robinActor, "STR", f.ID, "robin/str-app", false); err != nil {
 		t.Fatalf("add project repo: %v", err)
 	}
-	if _, err := svc.RegisterRunner(ctx, jessActor, core.RunnerRegistration{
+	if _, err := svc.RegisterRunner(ctx, robinActor, core.RunnerRegistration{
 		Name: "str-box", Hostname: "str-box", OS: "linux", Arch: "amd64", Version: "test",
 		Features: []string{core.FeatureAutopilot, "audit", "audit-scope"},
 		CLIs:     []core.RunnerCLI{{Name: "cursor"}, {Name: "claude"}},

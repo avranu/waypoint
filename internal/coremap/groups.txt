@@ -130,6 +130,7 @@ nitpicks: nitpicks.go nitpicks_*.go
 round: round.go round_*.go
 ship: ship.go ship_*.go
 refusals: refusals.go refusals_*.go
+structured: structured.go
 put: put.go put_*.go
 verify: verify.go verify_*.go
 rewrites: rewrites.go rewrites_*.go
