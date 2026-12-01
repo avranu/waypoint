@@ -78,9 +78,16 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		t.Fatalf("expected 409 Conflict on stale user defaults version, got %d", code)
 	}
 
+	// 3b. Reject overrides.expanded_checks on user defaults instead of silently dropping it.
+	if code, _ := web.do("PATCH", "/api/v1/me/pipeline-defaults", map[string]any{
+		"overrides": map[string]any{"expanded_checks": false},
+	}); code != 400 {
+		t.Fatalf("expected 400 when setting overrides.expanded_checks on user defaults, got %d", code)
+	}
+
 	// 4. Repo A inherits expanded=true; Repo B opts out without affecting Repo A.
 	var resA core.ResolvedPipeline
-	if code := web.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/repo-a", nil, &resA); code != 200 || !resA.Effective.ExpandedChecks || resA.Source != "user" {
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/repo-a", nil, &resA); code != 200 || !resA.Effective.ExpandedChecks || resA.Source != "user" || !resA.Effective.Checks["security"].Runs {
 		t.Fatalf("Repo A should inherit user opt-in: %d %+v", code, resA)
 	}
 	var resB core.ResolvedPipeline
@@ -92,8 +99,18 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 				"tests": {Model: strPtr("sonnet")},
 			},
 		},
-	}, &resB); code != 200 || resB.Repo != "org/repo-b" || resB.Effective.ExpandedChecks || resB.Version != 1 {
+	}, &resB); code != 200 || resB.Repo != "org/repo-b" || resB.Effective.ExpandedChecks || resB.Version != 1 || resB.Effective.Checks["security"].Runs || !resB.Effective.Checks["tests"].Runs {
 		t.Fatalf("save repo-b opt-out: %d %+v", code, resB)
+	}
+	// Missing overrides object on PUT must be refused (400), never silently wipe stored overrides.
+	for _, bad := range []map[string]any{{}, {"expected_version": 1}} {
+		if code, _ := web.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", bad); code != 400 {
+			t.Fatalf("expected 400 for PUT missing overrides (%v), got %d", bad, code)
+		}
+	}
+	var afterBad core.ResolvedPipeline
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", nil, &afterBad); code != 200 || afterBad.Version != 1 || afterBad.RepoOverride.ExpandedChecks == nil {
+		t.Fatalf("rejected PUT must leave stored override untouched: %d %+v", code, afterBad)
 	}
 	// Stale version on repo-b -> 409 Conflict.
 	if code, _ := web.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/repo-b", core.SavePipelineOverrideInput{

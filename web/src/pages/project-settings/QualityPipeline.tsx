@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { Activity, AlertTriangle, BarChart3, Layers, RotateCcw, Save } from 'lucide-react'
@@ -19,8 +19,6 @@ import { toast, toastError } from '@/components/ui/toast'
 import { ReadOnlyNote, TabIntro } from './shared'
 
 type SubTab = 'config' | 'efficacy' | 'runs'
-
-type OverrideEdit = (ov: PipelineConfigOverride) => PipelineConfigOverride
 
 interface ScopedDraft {
   scopeRepo: string
@@ -60,19 +58,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
-  // Edits made to the scope a save or reset is writing while it is in flight,
-  // as field-level operations, so they can be replayed on top of whatever that
-  // write stored (null when no write is in flight). Edits to any other scope
-  // are not recorded: they belong to that scope's draft, never this write's.
-  const editsInFlight = useRef<{ scope: string; edits: OverrideEdit[] } | null>(null)
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
   const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
   const runsQ = useQuery(q.pipelineRuns(project.key, { limit: 40 }))
 
-  const save = useSavePipeline(project.key, repo)
-  const reset = useResetPipeline(project.key, repo)
+  const save = useSavePipeline()
+  const reset = useResetPipeline()
+  const writing = save.isPending || reset.isPending
 
   // Synchronize draft strictly to the loaded scope so a newly selected repo can
   // NEVER inherit the previous repo's unsaved draft (audit C7), while never
@@ -120,7 +114,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   })
 
   const requestRepoSwitch = (nextRepo: string) => {
-    if (nextRepo === repo) return
+    if (writing || nextRepo === repo) return
     if (isDirty) {
       setPendingRepo(nextRepo)
       return
@@ -130,19 +124,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   }
 
   const confirmRepoSwitch = () => {
-    if (pendingRepo === null) return
+    if (writing || pendingRepo === null) return
     const target = pendingRepo
     setPendingRepo(null)
-    // The edits being discarded may include ones made while a write to this
-    // scope is in flight; they must not come back when it settles.
-    if (editsInFlight.current) editsInFlight.current.edits = []
     setDraft(null)
     setRepo(target)
   }
 
-  const updateOverrides = (mut: OverrideEdit) => {
-    if (!draft || draft.scopeRepo !== repo) return
-    if (editsInFlight.current?.scope === repo) editsInFlight.current.edits.push(mut)
+  const updateOverrides = (mut: (ov: PipelineConfigOverride) => PipelineConfigOverride) => {
+    if (writing || !draft || draft.scopeRepo !== repo) return
     setDraft({
       ...draft,
       overrides: mut(structuredClone(draft.overrides)),
@@ -183,54 +173,40 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
   // Save is strictly gated on matching scopeRepo and non-fetching state (C7).
   const canSave =
-    owner &&
-    isDirty &&
-    !pipeQ.isFetching &&
-    !save.isPending &&
-    !reset.isPending &&
-    draft !== null &&
-    draft.scopeRepo === repo
+    owner && isDirty && !pipeQ.isFetching && !writing && draft !== null && draft.scopeRepo === repo
 
-  // After a save or reset of `scope` succeeds, the draft becomes what the
-  // server stored, with any edits made while the write was in flight replayed
-  // on top (still unsaved). Replaying the edits, not keeping the old draft,
-  // matters for reset: fields it cleared must stay cleared.
+  // Controls and scope switching stay disabled while a write is in flight, so
+  // the settled draft always matches what the server stored for `scope`.
   const settleWrite = (scope: string, res: ResolvedPipeline) => {
-    const edits = editsInFlight.current?.scope === scope ? editsInFlight.current.edits : []
-    editsInFlight.current = null
     setDraft((prev) => {
       if (!prev || prev.scopeRepo !== scope) return prev
-      const stored = activeOverrideForScope(res, scope)
       return {
         scopeRepo: scope,
         version: res.version,
-        overrides: edits.reduce((ov, edit) => edit(ov), stored),
-        dirty: edits.length > 0,
+        overrides: activeOverrideForScope(res, scope),
+        dirty: false,
       }
     })
-  }
-
-  // The draft already holds every edit on top of what the server still has.
-  const abandonWrite = (err: unknown) => {
-    editsInFlight.current = null
-    toastError(err)
   }
 
   const handleSave = () => {
     if (!canSave || !draft) return
     const saveScope = repo
-    editsInFlight.current = { scope: saveScope, edits: [] }
     save.mutate(
       {
-        expected_version: draft.version,
-        overrides: draft.overrides,
+        projectKey: project.key,
+        repo: saveScope,
+        input: {
+          expected_version: draft.version,
+          overrides: draft.overrides,
+        },
       },
       {
         onSuccess: (res) => {
           settleWrite(saveScope, res)
           toast(`Saved quality pipeline override (${saveScope || 'project scope'})`)
         },
-        onError: abandonWrite,
+        onError: toastError,
       },
     )
   }
@@ -242,14 +218,20 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     // erased unseen.
     const version = draft?.scopeRepo === repo ? draft.version : data?.version
     if (version === undefined) return
-    editsInFlight.current = { scope: resetScope, edits: [] }
-    reset.mutate(version, {
-      onSuccess: (res) => {
-        settleWrite(resetScope, res)
-        toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
+    reset.mutate(
+      {
+        projectKey: project.key,
+        repo: resetScope,
+        version,
       },
-      onError: abandonWrite,
-    })
+      {
+        onSuccess: (res) => {
+          settleWrite(resetScope, res)
+          toast(`Cleared ${resetScope ? `${resetScope} override` : 'project override'}`)
+        },
+        onError: toastError,
+      },
+    )
   }
 
   const attachedRepos = reposQ.data ?? []
@@ -311,6 +293,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
           <div className="w-56 max-w-full">
             <Select
               aria-label="Pipeline repository scope"
+              disabled={writing}
               value={repo}
               onChange={(e) => requestRepoSwitch(e.target.value)}
             >
@@ -382,7 +365,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
           {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
             <Skeleton className="h-64" />
           ) : (
-            <div className="space-y-4">
+            <fieldset disabled={!owner || writing} className="min-w-0 space-y-4">
               {/* Expanded Quality Checks Opt-In / Opt-Out */}
               <section className="rounded-xl border border-line bg-panel p-4">
                 <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
@@ -395,15 +378,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       <Badge>{sourceLabel(data.provenance.expanded_checks)}</Badge>
                     </div>
                     <p className="text-xs text-muted">
-                      Inherits your account-wide opt-in setting from User Settings → Quality
-                      Pipeline. Set to &ldquo;Opt out (Off)&rdquo; here to disable expanded checks
-                      for this {repo ? 'repository' : 'project'} alone.
+                      Effective values below reflect your personal defaults from User Settings →
+                      Quality Pipeline (reviews use the session owner&apos;s defaults). Set to
+                      &ldquo;Opt out (Off)&rdquo; here to disable expanded checks for this{' '}
+                      {repo ? 'repository' : 'project'} alone.
                     </p>
                   </div>
                   <div className="w-52 shrink-0">
                     <Select
                       aria-label="Expanded quality checks override"
-                      disabled={!owner}
                       value={triState(draft.overrides.expanded_checks)}
                       onChange={(e) =>
                         setExpandedOverride(
@@ -452,7 +435,6 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         <div className="grid grid-cols-2 gap-2">
                           <Select
                             aria-label={`${meta.label} enabled override (mobile)`}
-                            disabled={!owner}
                             value={triState(ov?.enabled)}
                             onChange={(e) =>
                               setCheckOverride(meta.id, {
@@ -467,7 +449,6 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                           </Select>
                           <Input
                             aria-label={`${meta.label} model override (mobile)`}
-                            disabled={!owner}
                             value={ov?.model ?? ''}
                             placeholder={`Inherit (${eff?.model || meta.default_model})`}
                             maxLength={80}
@@ -485,7 +466,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <thead className="border-b border-line text-[11px] text-subtle">
                       <tr>
                         <th className="py-2 pr-3">Check</th>
-                        <th className="py-2 pr-3">Effective</th>
+                        <th className="py-2 pr-3">Effective (for you)</th>
                         <th className="py-2 pr-3">Source</th>
                         <th className="py-2 pr-3">Enabled override</th>
                         <th className="py-2">Model override</th>
@@ -515,7 +496,6 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                             <td className="w-36 py-2.5 pr-3">
                               <Select
                                 aria-label={`${meta.label} enabled override`}
-                                disabled={!owner}
                                 value={triState(ov?.enabled)}
                                 onChange={(e) =>
                                   setCheckOverride(meta.id, {
@@ -532,7 +512,6 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                             <td className="w-44 py-2.5">
                               <Input
                                 aria-label={`${meta.label} model override`}
-                                disabled={!owner}
                                 value={ov?.model ?? ''}
                                 placeholder={`Inherit (${eff?.model || meta.default_model})`}
                                 maxLength={80}
@@ -548,7 +527,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   </table>
                 </div>
               </section>
-            </div>
+            </fieldset>
           )}
         </>
       )}

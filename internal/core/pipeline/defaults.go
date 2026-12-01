@@ -49,6 +49,7 @@ func SystemDefaults() Config {
 	for _, c := range KnownChecks() {
 		checks[c.ID] = CheckConfig{
 			Enabled: true,
+			Runs:    !c.Expanded,
 			Model:   c.DefaultModel,
 		}
 	}
@@ -175,6 +176,11 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 	}
 	apply(SourceProject, projectOv)
 	apply(SourceRepo, repoOv)
+
+	for id, chk := range eff.Checks {
+		chk.Runs = eff.Runs(id)
+		eff.Checks[id] = chk
+	}
 
 	return eff, prov
 }

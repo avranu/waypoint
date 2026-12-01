@@ -395,11 +395,21 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 // summary counts what runs (2463.2).
 func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	cfg := SystemDefaults()
-	if cfg.Runs("security") || !cfg.GatedOff("security") || !cfg.Runs("tests") || cfg.GatedOff("tests") {
+	if cfg.Runs("security") || cfg.Checks["security"].Runs || !cfg.GatedOff("security") || !cfg.Runs("tests") || !cfg.Checks["tests"].Runs || cfg.GatedOff("tests") {
 		t.Fatalf("expanded off: security must be gated off and tests run")
 	}
 	if got := cfg.FormatSummary(); got != "expanded=off checks=9/12" {
 		t.Fatalf("summary with expanded off: %q", got)
+	}
+	tVal := true
+	fVal := false
+	mergedOn, _ := Merge(UserDefaults{UserID: 1, ExpandedChecks: true}, ConfigOverride{}, ConfigOverride{})
+	if !mergedOn.Checks["security"].Runs || !mergedOn.Checks["tests"].Runs {
+		t.Fatalf("merged expanded on: security and tests must have Runs=true, got %+v", mergedOn.Checks)
+	}
+	mergedOff, _ := Merge(UserDefaults{UserID: 1, ExpandedChecks: true}, ConfigOverride{ExpandedChecks: &tVal, Checks: map[string]CheckOverride{"security": {Enabled: &fVal}}}, ConfigOverride{})
+	if mergedOff.Checks["security"].Runs || mergedOff.Checks["security"].Enabled {
+		t.Fatalf("merged disabled security must have Runs=false, got %+v", mergedOff.Checks["security"])
 	}
 	cfg.ExpandedChecks = true
 	if !cfg.Runs("security") || cfg.GatedOff("security") {

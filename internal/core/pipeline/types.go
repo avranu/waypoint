@@ -43,6 +43,7 @@ type CheckMeta struct {
 // CheckConfig is the resolved effective setting for one check.
 type CheckConfig struct {
 	Enabled bool   `json:"enabled"`
+	Runs    bool   `json:"runs"`
 	Model   string `json:"model,omitempty"`
 }
 

@@ -197,23 +197,17 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		cfg = resolved.Effective
 	}
 
-	candidates := slices.Clone(panelChecks)
-	if cfg.ExpandedChecks {
-		candidates = append(candidates, expandedPanelChecks...)
-	}
 	h := &AuditHelpers{Verify: true, CLI: helperCLI, Model: helperModel}
-	for _, c := range candidates {
+	for _, c := range allPanelChecks() {
 		if !c.every && ranOnce[c.name] {
 			continue
 		}
+		if !cfg.Runs(c.name) {
+			continue
+		}
 		var modelOverride string
-		if cc, ok := cfg.Checks[c.name]; ok {
-			if !cc.Enabled {
-				continue
-			}
-			if cc.Model != "" && cc.Model != helperModel {
-				modelOverride = cc.Model
-			}
+		if cc, ok := cfg.Checks[c.name]; ok && cc.Model != "" && cc.Model != helperModel {
+			modelOverride = cc.Model
 		}
 		h.Panel = append(h.Panel, PanelCheck{
 			Name:  c.name,
