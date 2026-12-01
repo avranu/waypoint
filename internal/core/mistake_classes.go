@@ -496,13 +496,15 @@ func joinOpenFlakes(list []*mistake) {
 // window is not new), so a test left broken over ten commits counts once. A repo
 // can be attached to several projects and each counts its own, so the
 // instance's id carries the project.
-func (s *Service) testMistakes(ctx context.Context, projectID, since int64) ([]*mistake, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT t.id, t.package, t.name, r.outcome, r.sha, r.at
+const testMistakesSQL = `SELECT t.id, t.package, t.name, r.outcome, r.sha, r.at
 		FROM project_repos pr JOIN ci_tests t ON t.forge_id = pr.forge_id AND t.repo = pr.repo COLLATE NOCASE
 		JOIN ci_test_runs r ON r.test_id = t.id
 		WHERE pr.project_id = ? AND r.on_default = 1 AND r.outcome IN ('pass', 'fail')
 		  AND r.test_id IN (SELECT test_id FROM ci_test_runs WHERE on_default = 1 AND outcome = 'fail' AND at >= ?)
-		ORDER BY t.id, r.at, r.sha`, projectID, since)
+		ORDER BY t.id, r.at, r.sha`
+
+func (s *Service) testMistakes(ctx context.Context, projectID, since int64) ([]*mistake, error) {
+	rows, err := s.db.R.QueryContext(ctx, testMistakesSQL, projectID, since)
 	if err != nil {
 		return nil, err
 	}

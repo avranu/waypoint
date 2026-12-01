@@ -915,3 +915,34 @@ func TestReviewBotToken(t *testing.T) {
 		t.Error("has_bot_token not reported")
 	}
 }
+
+// refFiles serves .forgejo/sync.toml by ref.
+type refFiles struct {
+	ForgePRs
+	byRef map[string]string
+}
+
+func (r *refFiles) FileAt(_ context.Context, _ *Forge, _, path, ref string) (string, error) {
+	if c, ok := r.byRef[ref]; ok && path == ".forgejo/sync.toml" {
+		return c, nil
+	}
+	return "", ErrNotFound
+}
+
+// A pull request that drops .forgejo/sync.toml at its head doesn't open what
+// the base keeps private (2417.1).
+func TestPrivatePathsKeepTheBases(t *testing.T) {
+	pe := newPREnv(t, "forgejo")
+	cl := &refFiles{ForgePRs: pe.fg, byRef: map[string]string{"main": `private = ["deploy/**"]`, "head1": `private = ["ops/**"]`}}
+	gs, err := pe.s.privatePaths(pe.ctx, cl, pe.f, "me/app", "head1", "main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !gs.match("deploy/secret.yaml") || !gs.match("ops/x") || gs.match("app/login.go") {
+		t.Errorf("head and base lists not both kept")
+	}
+	gs, err = pe.s.privatePaths(pe.ctx, cl, pe.f, "me/app", "head2", "main") // the head has no file
+	if err != nil || !gs.match("deploy/secret.yaml") {
+		t.Errorf("the base's list was dropped: %v", err)
+	}
+}

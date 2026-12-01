@@ -53,16 +53,11 @@ async function login(ctx) {
   await ctx.close();
 }
 
-for (const [width, scheme] of looks(
-  [
-    [1280, "light"],
-    [390, "dark"],
-  ],
-  [0, 1],
-)) {
+async function runLook([width, scheme]) {
   const tag = `w${width}`;
   const height = width < 500 ? 844 : 800;
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
+  try {
   // Tasks open on Summary by default (WP-780); ensure standalone runs without
   // guard.mjs also land directly on the Details tab.
   await ctx.addInitScript(() => {
@@ -84,8 +79,9 @@ for (const [width, scheme] of looks(
   const desc = async (key) =>
     (await (await page.request.get(base + `/api/v1/issues/${key}`, { headers: H })).json())
       .description;
+  const slow = Number(process.env.E2E_SLOW ?? (process.env.CI ? 3 : 1)) || 1;
   const waitDesc = async (key, want, ms = 10000) => {
-    const end = Date.now() + ms;
+    const end = Date.now() + ms * slow;
     let d = await desc(key);
     while (d !== want && Date.now() < end) {
       // wplint:ignore e2e-wait polling a value or proving a negative: there is nothing to wait on
@@ -577,10 +573,24 @@ for (const [width, scheme] of looks(
     await type("b");
   }, null, (h) => /a<br>b|<p>a<\/p><p>b<\/p>/.test(h));
 
-  await ctx.close();
+  } finally {
+    await ctx.close();
+  }
 }
 
-await browser.close();
+const selectedLooks = looks(
+  [
+    [1280, "light"],
+    [390, "dark"],
+  ],
+  [0, 1],
+);
+try {
+  const results = await Promise.allSettled(selectedLooks.map(runLook));
+  for (const r of results) if (r.status === "rejected") fail(String(r.reason?.stack || r.reason));
+} finally {
+  await browser.close();
+}
 if (errors.length) {
   console.log(`\n${errors.length} failure(s)`);
   process.exit(1);

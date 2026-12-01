@@ -33,12 +33,13 @@ const (
 // the assessor, the model a round's agent runs (Claude Code's alias), how
 // long a round may take, and how often comments are read again without news.
 const (
-	babysitMaxRounds   = 15
-	babysitMaxRepeats  = 3
-	babysitModel       = "sonnet"
-	babysitJobTimeout  = 60 * 60
-	babysitSource      = "babysit"
-	babysitResyncEvery = 5 * time.Minute
+	babysitMaxRounds       = 15
+	babysitMaxRepeats      = 3
+	babysitModel           = "sonnet"
+	babysitJobTimeout      = 60 * 60
+	babysitSource          = "babysit"
+	babysitResyncEvery     = 5 * time.Minute
+	babysitRestResyncEvery = time.Hour
 )
 
 // Babysit is a pull request's babysitting.
@@ -932,21 +933,20 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 	}
 	ctx = withTipMemo(ctx, &s.baseGen, s.now) // a base shared by many is read once
 	s.enrollArmedTroubled(ctx)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(b.synced_at, 0), coalesce(p.repo, ''), coalesce(p.number, 0)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT b.pr_id, coalesce(p.repo, ''), coalesce(p.number, 0)
 		FROM babysits b LEFT JOIN pull_requests p ON p.id = b.pr_id WHERE b.ended_at IS NULL ORDER BY b.updated_at LIMIT 200`)
 	if err != nil {
 		return
 	}
 	type item struct {
 		pr     int64
-		synced int64
 		repo   string
 		number int
 	}
 	var list []item
 	for rows.Next() {
 		var x item
-		if rows.Scan(&x.pr, &x.synced, &x.repo, &x.number) == nil {
+		if rows.Scan(&x.pr, &x.repo, &x.number) == nil {
 			list = append(list, x)
 		}
 	}
@@ -986,7 +986,7 @@ func (s *Service) CheckBabysits(ctx context.Context) {
 		at := s.now()
 		func() {
 			defer unlock()
-			s.babysitStepHeld(ctx, x.pr, s.nowMS()-x.synced >= babysitResyncEvery.Milliseconds())
+			s.babysitStepHeld(ctx, x.pr, false, true)
 		}()
 		d := s.now().Sub(at)
 		mine := s.babysitSweep.stepDone(sweep, s.now())
@@ -1145,12 +1145,28 @@ func (s *Service) enrollArmedTroubled(ctx context.Context) {
 // ready. With sync, review comments are read from the forge first.
 func (s *Service) babysitStep(ctx context.Context, prID int64, sync bool) {
 	defer s.babysitLocks.lock(prID)()
-	s.babysitStepHeld(ctx, prID, sync)
+	s.babysitStepHeld(ctx, prID, sync, false)
+}
+
+// checkOnlyRest reports whether b is resting on pr's current head over failing
+// checks or a dated dependency-age gate alone (not waiting on review comments
+// or audit findings to be resolved), so the periodic sweep does not re-fetch
+// every forge review thread every few minutes (WP-2106).
+func checkOnlyRest(b *Babysit, pr *PullRequest, now time.Time) bool {
+	if b.State != BabysitResting || pr.HeadSHA == "" || !sameSHA(pr.HeadSHA, b.HeadSHA) {
+		return false
+	}
+	if strings.HasPrefix(b.Wait, depAgeWaitPrefix) {
+		return true
+	}
+	r := lastRound(b)
+	return resting(r) && sameSHA(r.ParkSHA, pr.HeadSHA) && len(r.ParkedChecks) > 0 && len(r.ParkedOn) == 0 && len(r.ParkNamed) == 0 && now.Before(r.RestUntil)
 }
 
 // babysitStepHeld is babysitStep for a caller that holds the pull request's
-// lock.
-func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
+// lock. When periodic is true, a comment resync is requested only once the
+// resync interval has elapsed (longer while resting over checks alone).
+func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodic bool) {
 	b, err := s.activeBabysit(ctx, s.db.R, prID)
 	if err != nil || b == nil {
 		return
@@ -1185,6 +1201,13 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 			return
 		}
 		sync = unread
+	}
+	if periodic && !sync {
+		every := babysitResyncEvery
+		if checkOnlyRest(b, pr, s.now()) {
+			every = babysitRestResyncEvery
+		}
+		sync = s.nowMS()-b.syncedAt >= every.Milliseconds()
 	}
 	if pr.HeadSHA != "" && !sameSHA(pr.HeadSHA, b.HeadSHA) {
 		s.promoteFixing(ctx, pr)
@@ -1297,6 +1320,7 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 		s.flakeProven(ctx, b, pr)
 		s.faultSpellOver(ctx, b, pr)
 		s.sharedTimeoutOver(ctx, b)
+		s.depAgeOver(ctx, b)
 	}
 	s.cancelStaleFootprints(ctx, pr)
 	checks, hold, ok := s.reviewsSettled(ctx, pr)
@@ -1365,6 +1389,9 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync bool) {
 			}
 		}
 		if s.waitOnSharedTimeout(ctx, b, pr) {
+			return
+		}
+		if len(findings) == 0 && s.waitForDepAge(ctx, b, pr, failed) {
 			return
 		}
 		if who, deferring := s.liveSessionOnPR(ctx, b, pr); deferring {

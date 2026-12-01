@@ -74,6 +74,24 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 	}
 }
 
+func prAuditDeferredKey(prID int64) string {
+	return fmt.Sprintf("pr_audit_deferred:%d", prID)
+}
+
+func (s *Service) prAuditDeferred(ctx context.Context, prID int64) (bool, error) {
+	v, err := s.serverSetting(ctx, s.db.R, prAuditDeferredKey(prID))
+	if err != nil {
+		return false, err
+	}
+	return v != "", nil
+}
+
+func (s *Service) clearPRAuditDeferred(ctx context.Context, prID int64) {
+	if deferred, err := s.prAuditDeferred(ctx, prID); err == nil && deferred {
+		s.dropSetting(ctx, prAuditDeferredKey(prID))
+	}
+}
+
 // requestPRAudit asks for the audit of a pull request's head, once. It runs
 // on the runner of whoever armed the pull request, else its author, under the
 // runner gate RequestAudit applies; a pull request that gate refuses (a
@@ -83,6 +101,20 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 	if err != nil {
 		return
 	}
+	if !pr.Outside && (pr.State == "open" || pr.State == "draft") && pr.HeadSHA != "" {
+		if conflict, checking := pr.mergeState(s.now()); conflict || checking {
+			if on, err := s.auditsWanted(ctx, pr); err == nil && on {
+				if read, err := s.headAudited(ctx, pr); err == nil && !read {
+					s.putSetting(ctx, prAuditDeferredKey(pr.ID), "1")
+					if checking {
+						s.scheduleMergeRecheck(ctx, pr.ID)
+					}
+				}
+			}
+			return
+		}
+	}
+	s.clearPRAuditDeferred(ctx, pr.ID)
 	s.askHeadAudit(ctx, pr)
 }
 
@@ -98,6 +130,9 @@ func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error)
 		return 0, nil
 	}
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {
+		return 0, nil
+	}
+	if conflict, checking := pr.mergeState(s.now()); conflict || checking {
 		return 0, nil
 	}
 	if on, err := s.auditsWanted(ctx, pr); err != nil || !on {
@@ -163,7 +198,12 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false, nil
 	}
-	return sameSHA(a.Ref, pr.HeadSHA), nil
+	if sameSHA(a.Ref, pr.HeadSHA) {
+		s.clearPRAuditDeferred(ctx, pr.ID)
+		s.noteAuditHeadDiff(ctx, pr)
+		return true, nil
+	}
+	return false, nil
 }
 
 // auditedBefore is the earlier head a later head's audit follows up (WP-1938):
@@ -253,12 +293,11 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 }
 
 // sameChangeHeads are the commits an audit of which covers pr's head: the
-// head, and, when it only merged the base in over an earlier head, cleanly,
-// every head known to carry the same diff. The record is WP-1808's carry, made
-// when the head was first seen (carryDecision: two parents, the first the old
-// head, the diff's hash equal), so a base merge a round made to resolve
-// conflicts changes the diff and isn't carried. Without a review rule to carry
-// (a project whose bots are off) nothing is recorded (WP-1852).
+// head, and, when it only merged the base in cleanly or was a Waypoint
+// merge-queue renumber commit, every head known to carry the same change
+// (WP-1808, WP-1852, WP-2088). Projects with AuditPRs on and no review rules
+// record a sentinel diff-hash row in reviewed_heads (auditCarryRuleID) so
+// clean base merges carry audits there too.
 func (s *Service) sameChangeHeads(ctx context.Context, pr *PullRequest) ([]string, error) {
 	heads := []string{pr.HeadSHA}
 	from := pr.contentHeadSHA()

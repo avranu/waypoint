@@ -43,7 +43,7 @@ var recordCmd = &command{
 
 var reportUsageCmd = &command{
 	name: "usage", aliases: []string{"cost", "spend", "quota"},
-	args:    "[--since 24h] [--until T] [--dir CLAUDE_CONFIG_DIR] [--top N] [--csv FILE] [--task KEY | --session [ID]]",
+	args:    "[--since 24h] [--until T] [--dir CLAUDE_CONFIG_DIR] [--top N] [--csv FILE] [--task KEY [--user NAME] | --no-task [--days N] [--user NAME] | --session [ID]]",
 	summary: "where this machine's Claude Code spend went in a window, and what looks wasteful",
 	about: `Reads this machine's Claude Code transcripts (main sessions, subagents and
 workflow agents) and prints one report in list-price dollars: totals by
@@ -54,15 +54,24 @@ wp, delegating, waiting, text only), counting the commands of a compound line
 (a command that only filters a pipe doesn't count); what
 woke each call (typed prompt, notification, tool result, compaction); each
 session's spend before and after its first wp ship; the top sessions;
-limit messages and the spend after the first; and what the report cannot
-see. A call is counted once however many records stream it (the largest
+limit incidents with how long each locked calls out and what the record says
+about extra usage; and what the report cannot see. A call is counted once however many records stream it (the largest
 usage wins). --since and --until take a duration ago (24h, 3d) or a time
 (2026-11-24T15:00:00Z, 2026-11-24). --csv writes one row per call.
 
 --task KEY shows what one task used, and what its agents had: its tokens,
 cost, tool calls, edits, time and merged pull requests, each run's versions
 (server, wp, session start, kit, Claude Code, hooks), its experiment arms
-(admins), and the tools, skills and commands it used.
+(admins), and the tools, skills and commands it used. Also its review rounds
+(found, fixed, rejected where counted), the tokens its review audits used, and
+each pull request's state and merge time. Spend in the task's session after its
+run ended, that no other task claimed (a --skip-review ship ends the run; later
+review rounds follow), is printed apart from the cost and is not in it.
+
+--no-task instead splits the spend of the last --days (30) that no task has into
+carry-over (hours after a run ended in a session that had one, by the task it
+follows) and sessions that never had a run, with the same totals as the Trends
+tab. Without --user it is your own spend.
 
 --session [ID] shows one session and its subagents: per agent, kind, model,
 calls, average and largest context per call and cost, then totals and $/hour.
@@ -75,7 +84,7 @@ the server) and wp report usage guard (the quota guard).`,
 	examples: []string{
 		"wp report usage", "wp report usage --since 3d --top 20 --csv calls.csv",
 		"wp report usage --since 2026-11-24T15:00:00Z --until 2026-11-25T15:00:00Z --json",
-		"wp report usage --task WP-192", "wp report usage --session",
+		"wp report usage --task WP-192", "wp report usage --no-task --days 7", "wp report usage --session",
 	},
 	run: cmdReportUsage,
 }
@@ -157,6 +166,7 @@ var behaviorTopics = []string{"cli", "risky", "stalled", "warm", "compact", "del
 var legacyRoutes = func() []legacyRoute {
 	rs := []legacyRoute{
 		{from: "usage where", to: "report usage"},
+		{from: "usage task --none", to: "report usage --no-task"},
 		{from: "usage task", to: "report usage --task"},
 		{from: "usage machines", to: "report usage machines"},
 		{from: "usage guard set", to: "guard set"},
@@ -333,7 +343,15 @@ func cmdReportUsage(c *cli, args []string) error {
 	if err != nil {
 		return c.usage("%v", err)
 	}
+	rest, noTask, err := takeBool(rest, "no-task")
+	if err != nil {
+		return c.usage("%v", err)
+	}
 	switch {
+	case noTask && (hasSess || hasTask):
+		return c.usage("--no-task is its own report: leave out --task and --session")
+	case noTask:
+		return cmdUsageTask(c, append([]string{"--none"}, rest...))
 	case hasSess && hasTask:
 		return c.usage("--session and --task are two reports; give one")
 	case hasSess:

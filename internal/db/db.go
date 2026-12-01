@@ -206,22 +206,3 @@ func apply(ctx context.Context, w *sql.DB, name, body string) error {
 	}
 	return tx.Commit()
 }
-
-// Backup writes a consistent copy of the database to path (which must not
-// exist) without blocking readers or writers for long.
-//
-// It uses its own connection (VACUUM INTO only needs a read transaction, so
-// under WAL writes carry on meanwhile), and the copy is made private: it
-// holds password hashes and integration tokens.
-func (d *DB) Backup(ctx context.Context, path string) error {
-	c, err := sql.Open("sqlite", dsn(d.path, false))
-	if err != nil {
-		return err
-	}
-	defer func() { _ = c.Close() }()
-	c.SetMaxOpenConns(1)
-	if _, err := c.ExecContext(ctx, `VACUUM INTO ?`, path); err != nil {
-		return err
-	}
-	return os.Chmod(path, 0o600)
-}

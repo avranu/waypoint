@@ -343,24 +343,12 @@ type queryBind struct {
 
 func runSQLScan(pass *analysis.Pass) (any, error) {
 	r := newReporter(pass)
-	decls := funcDecls(pass)
+	decls := nonTestFuncDecls(pass)
 	helpers := helperScans(pass, decls)
 	for _, fd := range decls {
-		if isTestFile(pass, fileOf(pass, fd)) {
-			continue
-		}
 		checkScans(pass, r, helpers, fd)
 	}
 	return nil, nil
-}
-
-func fileOf(pass *analysis.Pass, fd *ast.FuncDecl) *ast.File {
-	for _, f := range pass.Files {
-		if f.Pos() <= fd.Pos() && fd.End() <= f.End() {
-			return f
-		}
-	}
-	return pass.Files[0]
 }
 
 func checkScans(pass *analysis.Pass, r *reporter, helpers map[*types.Func]map[int]int, fd *ast.FuncDecl) {
@@ -519,15 +507,29 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 	if !underPkg(pass.Pkg.Path(), "internal/core") {
 		return nil, nil
 	}
-	decls := funcDecls(pass)
 	var mapDecl *ast.FuncDecl
 	hasTests := false
+	nonTest := map[*types.Func]*ast.FuncDecl{}
 	for _, f := range pass.Files {
-		hasTests = hasTests || isTestFile(pass, f)
-	}
-	for fn, fd := range decls {
-		if fn.Name() == "llmSchemas" {
-			mapDecl = fd
+		testFile := isTestFile(pass, f)
+		if testFile {
+			hasTests = true
+		}
+		for _, d := range f.Decls {
+			fd, ok := d.(*ast.FuncDecl)
+			if !ok || fd.Body == nil {
+				continue
+			}
+			fn, ok := pass.TypesInfo.Defs[fd.Name].(*types.Func)
+			if !ok {
+				continue
+			}
+			if fn.Name() == "llmSchemas" {
+				mapDecl = fd
+			}
+			if !testFile {
+				nonTest[fn] = fd
+			}
 		}
 	}
 	if !hasTests {
@@ -550,12 +552,40 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 		idx int
 	}
 	sinks := map[slot]bool{}
-	for fn, fd := range decls {
+	sinkIdxs := map[*types.Func][]int{}
+	addSink := func(s slot) bool {
+		if sinks[s] {
+			return false
+		}
+		sinks[s] = true
+		sinkIdxs[s.fn] = append(sinkIdxs[s.fn], s.idx)
+		return true
+	}
+	for fn, fd := range nonTest {
 		if fn.Name() == "runChain" || fn.Name() == "runChainAt" {
 			if i := paramIndex(fd, "schema"); i >= 0 {
-				sinks[slot{fn, i}] = true
+				addSink(slot{fn, i})
 			}
 		}
+	}
+	type callSite struct {
+		caller *types.Func
+		fd     *ast.FuncDecl
+		callee *types.Func
+		call   *ast.CallExpr
+	}
+	var allCalls []callSite
+	for fn, fd := range nonTest {
+		ast.Inspect(fd.Body, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			if c := callee(pass, call); c != nil && nonTest[c] != nil {
+				allCalls = append(allCalls, callSite{caller: fn, fd: fd, callee: c, call: call})
+			}
+			return true
+		})
 	}
 	type site struct {
 		fd  *ast.FuncDecl
@@ -565,38 +595,25 @@ func runSchemaChain(pass *analysis.Pass) (any, error) {
 	seen := map[slot]bool{}
 	for changed := true; changed; {
 		changed = false
-		for fn, fd := range decls {
-			if isTestFile(pass, fileOf(pass, fd)) {
-				continue
-			}
-			ast.Inspect(fd.Body, func(n ast.Node) bool {
-				call, ok := n.(*ast.CallExpr)
-				if !ok {
-					return true
+		for _, cs := range allCalls {
+			for _, idx := range sinkIdxs[cs.callee] {
+				if idx >= len(cs.call.Args) {
+					continue
 				}
-				c := callee(pass, call)
-				for s := range sinks {
-					if s.fn != c || s.idx >= len(call.Args) {
+				arg := ast.Unparen(cs.call.Args[idx])
+				if id, ok := arg.(*ast.Ident); ok {
+					if i := paramObjectIndex(pass, cs.fd, pass.TypesInfo.Uses[id]); i >= 0 {
+						if addSink(slot{cs.caller, i}) {
+							changed = true
+						}
 						continue
 					}
-					arg := ast.Unparen(call.Args[s.idx])
-					if id, ok := arg.(*ast.Ident); ok {
-						if i := paramObjectIndex(pass, fd, pass.TypesInfo.Uses[id]); i >= 0 {
-							up := slot{fn, i}
-							if !sinks[up] {
-								sinks[up] = true
-								changed = true
-							}
-							continue
-						}
-					}
-					if !seen[slot{c, int(call.Pos())}] {
-						seen[slot{c, int(call.Pos())}] = true
-						sites = append(sites, site{fd, arg})
-					}
 				}
-				return true
-			})
+				if !seen[slot{cs.callee, int(cs.call.Pos())}] {
+					seen[slot{cs.callee, int(cs.call.Pos())}] = true
+					sites = append(sites, site{cs.fd, arg})
+				}
+			}
 		}
 	}
 

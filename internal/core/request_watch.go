@@ -543,13 +543,25 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 // Only questions, permissions and file changes go moot that way: an action
 // or a command is something a person does outside the code (set a key on a
 // server, run a migration), and a merge says nothing about whether it's done.
+const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
+		SELECT r.id, pr.repo, pr.number
+		FROM requests r
+		JOIN external_links l ON l.issue_id = r.issue_id AND l.kind = 'pull'
+		JOIN pull_requests pr ON pr.repo = l.repo COLLATE NOCASE AND pr.number = l.number
+		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.issue_id IS NOT NULL
+		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
+		UNION
+		SELECT r.id, pr.repo, pr.number
+		FROM requests r
+		JOIN agent_sessions x ON x.id = r.session_id
+		JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
+		  AND pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
+		  AND x.branch != pr.base_ref
+	) ORDER BY id LIMIT 200`
+
 func (s *Service) closeStaleRequests(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, pr.repo, pr.number FROM requests r
-		JOIN pull_requests pr ON pr.state = 'merged' AND pr.merged_at IS NOT NULL AND pr.merged_at > r.created_at
-		WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND (
-		  (r.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = r.issue_id AND l.kind = 'pull' AND l.number = pr.number AND lower(l.repo) = lower(pr.repo)))
-		  OR (r.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM agent_sessions x WHERE x.id = r.session_id AND x.branch = pr.head_ref AND x.branch != pr.base_ref AND lower(x.repo) = lower(pr.repo))))
-		ORDER BY r.id LIMIT 200`)
+	rows, err := s.db.R.QueryContext(ctx, closeStaleRequestsSQL)
 	if err != nil {
 		s.log.WarnContext(ctx, "find stale requests", "err", err)
 		return
