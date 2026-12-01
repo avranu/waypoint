@@ -205,7 +205,7 @@ func (c *httpForgeClient) CancelRunsAt(ctx context.Context, f *Forge, repo, sha 
 		if runDone(r.Status) {
 			continue
 		}
-		if err := c.do(ctx, f, http.MethodPost, fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, r.ID), nil, nil); err != nil {
+		if err := c.CancelActionRun(ctx, f, repo, r.ID); err != nil {
 			return n, err
 		}
 		n++

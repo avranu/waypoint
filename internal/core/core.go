@@ -118,6 +118,11 @@ type Service struct {
 
 	failFanoutItems func() error
 
+	// Per-Service test hooks for runner job enqueue/lookup so parallel tests
+	// don't race on the package-level enqueueRunnerJob/lookupRunnerJob vars.
+	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
+	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
+
 	baseUpdated     sync.Map
 	gatewayRefused  sync.Map
 	gatewayLimits   sync.Map
@@ -125,16 +130,17 @@ type Service struct {
 
 	footprintUnknown sync.Map
 
-	baseMerged     sync.Map
-	baseGen        atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
-	baseRed        sync.Map
-	rerunRefusedAt sync.Map
-	stackOpt       sync.Map
-	stackCommits   sync.Map
-	poolSat        sync.Map
-	poolSatReading atomic.Bool
-	workLogReading atomic.Bool
-	prBodyWriting  atomic.Bool
+	baseMerged         sync.Map
+	baseGen            atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
+	baseRed            sync.Map
+	rerunRefusedAt     sync.Map
+	cancelledDraftRuns sync.Map
+	stackOpt           sync.Map
+	stackCommits       sync.Map
+	poolSat            sync.Map
+	poolSatReading     atomic.Bool
+	workLogReading     atomic.Bool
+	prBodyWriting      atomic.Bool
 
 	contains sync.Map
 

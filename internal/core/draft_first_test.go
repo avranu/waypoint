@@ -992,3 +992,83 @@ func TestPersonsReadyEditBeforeStatusesIsHeld(t *testing.T) {
 		t.Fatalf("after the full run: %+v %v ci %q", rd, err, pr.CIState)
 	}
 }
+
+type cancelDraftForge struct {
+	*runsAtForge
+	cancelled []int64
+}
+
+func (c *cancelDraftForge) CancelActionRun(_ context.Context, _ *Forge, _ string, runID int64) error {
+	c.cancelled = append(c.cancelled, runID)
+	return nil
+}
+
+// When a draft PR is pushed and promoted to ready on the same SHA, Forgejo
+// starts a full run behind the draft run in the same concurrency group.
+// refreshHead cancels the superseded draft run once the newer active full run
+// exists, without touching a draft run that has no full successor or a full
+// run followed by another full run (WP-353).
+func TestRefreshHeadCancelsSupersededDraftRun(t *testing.T) {
+	be := newBabysitEnvOn(t, "forgejo")
+	be.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
+	const head = "7777777aaaa"
+	p := bsPR
+	p.Title = "WIP: Add export"
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+
+	// Promote to ready on the same SHA while checks are pending.
+	p.Title = "Add export"
+	be.pullHook("edited", p)
+	be.s.Wait()
+
+	rf := &cancelDraftForge{runsAtForge: newRunsAtForge(be.sg)}
+	be.s.Wait()
+	be.s.Forges = rf
+	repo := be.pr(7).Repo
+	be.sg.setChecks(head, CommitCheck{Name: "ci / lint (pull_request)", State: CheckPending, ID: 1})
+
+	// 1. Draft run alone (no full run yet): must NOT be cancelled.
+	rf.runs = []ActionRun{
+		{ID: 53430, Index: 5343, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "running", Draft: true},
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if len(rf.cancelled) != 0 {
+		t.Fatalf("cancelled draft run before full run existed: %v", rf.cancelled)
+	}
+
+	// 2. Full run followed by another full run (body edit): must NOT cancel the first full run.
+	rf.runs = []ActionRun{
+		{ID: 53440, Index: 5344, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "running", Draft: false},
+		{ID: 53450, Index: 5345, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "waiting", Draft: false},
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if len(rf.cancelled) != 0 {
+		t.Fatalf("cancelled non-draft run on full+full pair: %v", rf.cancelled)
+	}
+
+	// 3. Draft run #5343 superseded by newer active full run #5344 on the same PR/workflow/SHA: cancelled once.
+	rf.runs = []ActionRun{
+		{ID: 53430, Index: 5343, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "running", Draft: true},
+		{ID: 53440, Index: 5344, WorkflowID: "ci.yml", Event: "pull_request", PrettyRef: "refs/pull/7/head", CommitSHA: head, Status: "waiting", Draft: false},
+	}
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rf.cancelled, []int64{53430}) {
+		t.Fatalf("cancelled = %v, want [53430]", rf.cancelled)
+	}
+
+	// 4. Subsequent poll within cooldown must not send duplicate cancel POSTs.
+	if err := be.s.refreshHead(be.ctx, be.f, repo, head); err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(rf.cancelled, []int64{53430}) {
+		t.Fatalf("duplicate cancel within cooldown: %v", rf.cancelled)
+	}
+}

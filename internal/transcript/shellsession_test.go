@@ -204,6 +204,12 @@ func TestScriptWritesReadsTheWholeScript(t *testing.T) {
 	if got := ScriptWrites(padded); !slices.Contains(got, ".claude/settings.json") {
 		t.Errorf("a long script's fourth named write is missing: %v", got)
 	}
+	// A read-only named path past >4096 unrelated identifiers is still recognized
+	// as read-only (not falsely flagged as a write when the identifier scan stops).
+	readOnlyAfterPad := strings.Repeat("# pad\n", 5000) + "r = '.claude/settings.json'\nopen(r)\nopen('out.txt','w').write('x')\n"
+	if got := ScriptWrites(readOnlyAfterPad); slices.Contains(got, ".claude/settings.json") {
+		t.Errorf("read-only named path past 5000 comment tokens flagged as write: %v", got)
+	}
 }
 
 func TestShellEditRemembersScriptsAcrossCalls(t *testing.T) {

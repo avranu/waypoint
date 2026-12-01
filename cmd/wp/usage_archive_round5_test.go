@@ -140,7 +140,7 @@ func TestHookHourCountsStopAtTheirBudget(t *testing.T) {
 		return true
 	}
 	started := time.Now()
-	res, err := usageSync(hookCLI(t), usageSyncOptions{Hook: true, Dir: dir, Files: files})
+	res, err := usageSync(hookCLI(t), usageSyncOptions{Hook: true, NoArchive: true, Dir: dir, Files: files})
 	if err == nil || !strings.Contains(err.Error(), "budget") && posts > 2 {
 		t.Logf("err %v", err)
 	}

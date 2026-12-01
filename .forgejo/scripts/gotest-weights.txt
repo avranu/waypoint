@@ -10,7 +10,7 @@
 30 internal/core TestSessionAndServerShipsReachTheSameOutcome
 1 cmd/wp TestInitStaysCheap
 45 internal/core TestPrepPolicySimulation
-12 internal/core TestDecideRoundEveryWaitHasTimeLeft
+4 internal/core TestDecideRoundEveryWaitHasTimeLeft
 28 cmd/wp TestCLIClaimsAndPrune
 25 internal/core TestReviewAgainBeforePR
 1 cmd/wp TestArchiveUploadHasADeadline
@@ -19,7 +19,7 @@
 1 cmd/wp TestRunnerRecordsItsUpdateInTheSharedState
 10 cmd/wp TestTimedOutAgentKeepsItsCommits
 18 cmd/wp TestCLIPROpenAndShip
-15 internal/core TestDecideEndedRoundNeverStrands
+1 internal/core TestDecideEndedRoundNeverStrands
 14 internal/core TestObjectiveDiagnoseAsk
 13 internal/core TestReviewRoundFallsBack
 13 internal/core TestReviewRoundsCheckMarks

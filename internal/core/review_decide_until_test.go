@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -20,43 +21,58 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 	for _, l := range limits {
 		ages = append(ages, l-1, l, l+1)
 	}
-	asks := []struct {
-		name string
-		set  func(*roundIn)
-	}{
-		{"plain", func(*roundIn) {}},
-		{"superseded", func(in *roundIn) { in.Superseded = true }},
-		{"shipAsks", func(in *roundIn) { in.ShipAsks, in.Started = true, true }},
-		{"shipAudited", func(in *roundIn) { in.ShipAudited = true }},
-		{"stopped", func(in *roundIn) { in.Stopped = true }},
-		{"stoppedWithAgents", func(in *roundIn) { in.Stopped, in.Subagents = true, true }},
+	slices.Sort(ages)
+	ages = slices.Compact(ages)
+
+	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
+	reads := []string{readPending, readDone, readFailed}
+	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
+	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
+
+	checkOut := func(name string, in roundIn, out roundOut) bool {
+		if (out.Do == doWait || out.Do == doTell) && out.Until <= 0 {
+			t.Errorf("%s: a %d with no time left and no end: %+v -> %+v", name, out.Do, in, out)
+			return false
+		}
+		if out.Do == doNothing && out.Settled == "" {
+			t.Errorf("%s: a doNothing with no reason: %+v", name, in)
+			return false
+		}
+		return true
 	}
+
 	var total atomic.Int64
 	var wg sync.WaitGroup
-	for _, ask := range asks {
+
+	// plain and superseded sweep every state, read, audit, check, flags, and
+	// age pair; using a value switch instead of a closure keeps roundIn on the
+	// stack under -race.
+	for _, superseded := range []bool{false, true} {
+		name := "plain"
+		if superseded {
+			name = "superseded"
+		}
 		wg.Go(func() {
 			var local int64
-			for _, state := range []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed} {
-				for _, read := range []string{readPending, readDone, readFailed} {
-					for _, audit := range []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed} {
-						for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
-							for _, flags := range []int{0, 1, 2, 3, 4, 5, 6, 7} {
+			for _, state := range states {
+				rel := ""
+				if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
+					rel = "the review " + state
+				}
+				for _, read := range reads {
+					for _, audit := range audits {
+						for _, check := range checks {
+							for flags := 0; flags < 8; flags++ {
 								for _, since := range ages {
 									for _, change := range ages {
-										in := roundIn{State: state, Read: read, Audit: audit, Undecided: flags & 1, Check: check, CheckMarks: 1,
-											Session: flags&2 != 0, RunOpen: flags&4 != 0, SinceStart: since, SinceChange: change}
-										if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
-											in.Release = "the review " + state
+										in := roundIn{
+											State: state, Read: read, Audit: audit, Undecided: flags & 1,
+											Check: check, CheckMarks: 1, Session: flags&2 != 0, RunOpen: flags&4 != 0,
+											Superseded: superseded, Release: rel, SinceStart: since, SinceChange: change,
 										}
-										ask.set(&in)
 										out := decideRound(in)
 										local++
-										if (out.Do == doWait || out.Do == doTell) && out.Until <= 0 {
-											t.Errorf("%s: a %d with no time left and no end: %+v -> %+v", ask.name, out.Do, in, out)
-											return
-										}
-										if out.Do == doNothing && out.Settled == "" {
-											t.Errorf("%s: a doNothing with no reason: %+v", ask.name, in)
+										if !checkOut(name, in, out) {
 											return
 										}
 									}
@@ -69,6 +85,110 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 			total.Add(local)
 		})
 	}
+
+	// shipAsks and shipAudited short-circuit at the top of decideRound: sweep
+	// their full input domains and verify invariance to unrelated axes.
+	wg.Go(func() {
+		var local int64
+		for _, state := range states {
+			for _, started := range []bool{false, true} {
+				base := roundIn{State: state, ShipAsks: true, Started: started}
+				want := decideRound(base)
+				local++
+				if !checkOut("shipAsks", base, want) {
+					return
+				}
+				for _, check := range checks {
+					alt := base
+					alt.Read, alt.Audit, alt.Check, alt.SinceStart, alt.SinceChange = readFailed, AuditFailed, check, 48*time.Hour, 48*time.Hour
+					if got := decideRound(alt); got != want {
+						t.Errorf("shipAsks varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
+						return
+					}
+					local++
+				}
+			}
+			for _, audit := range audits {
+				for _, readNothing := range []bool{false, true} {
+					for _, undecided := range []int{0, 1} {
+						base := roundIn{State: state, Audit: audit, ReadNothing: readNothing, Undecided: undecided, ShipAudited: true}
+						want := decideRound(base)
+						local++
+						if !checkOut("shipAudited", base, want) {
+							return
+						}
+						for _, check := range checks {
+							alt := base
+							alt.Read, alt.Check, alt.SinceStart, alt.SinceChange = readFailed, check, 48*time.Hour, 48*time.Hour
+							if got := decideRound(alt); got != want {
+								t.Errorf("shipAudited varied on unrelated fields: %+v -> %+v, want %+v", alt, got, want)
+								return
+							}
+							local++
+						}
+					}
+				}
+			}
+		}
+		total.Add(local)
+	})
+
+	// stopped and stoppedWithAgents only diverge from plain when State == RoundRunning;
+	// check all running combinations and verify non-running states match plain.
+	for _, subagents := range []bool{false, true} {
+		name := "stopped"
+		if subagents {
+			name = "stoppedWithAgents"
+		}
+		wg.Go(func() {
+			var local int64
+			for _, read := range reads {
+				for _, audit := range audits {
+					for _, check := range checks {
+						for flags := 0; flags < 8; flags++ {
+							for _, since := range ages {
+								for _, change := range ages {
+									in := roundIn{
+										State: RoundRunning, Read: read, Audit: audit, Undecided: flags & 1,
+										Check: check, CheckMarks: 1, Session: flags&2 != 0, RunOpen: flags&4 != 0,
+										Stopped: true, Subagents: subagents, SinceStart: since, SinceChange: change,
+									}
+									out := decideRound(in)
+									local++
+									if !checkOut(name, in, out) {
+										return
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+			for _, state := range states {
+				if state == RoundRunning {
+					continue
+				}
+				rel := ""
+				if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
+					rel = "the review " + state
+				}
+				for _, check := range checks {
+					for _, runOpen := range []bool{false, true} {
+						plainIn := roundIn{State: state, Read: readDone, Audit: AuditDone, Check: check, CheckMarks: 1, RunOpen: runOpen, Release: rel}
+						stopIn := plainIn
+						stopIn.Stopped, stopIn.Subagents = true, subagents
+						if got, want := decideRound(stopIn), decideRound(plainIn); got != want {
+							t.Errorf("%s non-running diverged from plain: %+v -> %+v, want %+v", name, stopIn, got, want)
+							return
+						}
+						local++
+					}
+				}
+			}
+			total.Add(local)
+		})
+	}
+
 	wg.Wait()
 	for _, since := range ages {
 		for _, spent := range []bool{false, true} {

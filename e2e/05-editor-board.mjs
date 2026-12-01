@@ -321,12 +321,11 @@ await page.unroute("**/api/v1/issues?*");
 
 // 6. Shortcut sheet.
 await page.goto(base + "/");
-await page.waitForTimeout(300);
+await page.getByRole("navigation").first().waitFor();
 await page.keyboard.press("Shift+Slash");
-ok(
-  await page.getByRole("dialog", { name: "Keyboard shortcuts" }).isVisible(),
-  "? opens the shortcut sheet",
-);
+const shortcutsDialog = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+await shortcutsDialog.waitFor();
+ok(await shortcutsDialog.isVisible(), "? opens the shortcut sheet");
 await page.keyboard.press("Escape");
 
 // 7. Sweep the touched pages in every theme and size.

@@ -188,7 +188,7 @@ deploy key in a CI job is readable by whatever runs beside it.
    seconds in `.forgejo/scripts/gotest-weights.txt` (unlisted tests count
    1s), so a new test lands in a shard by itself, and give every other
    package whole to the shard with the least package time; each shard fans
-   `internal/core` (`CORE_LANES`, default 3) and `cmd/wp` (`WP_LANES`, default 2)
+   `internal/core` (`CORE_LANES`, default 9) and `cmd/wp` (`WP_LANES`, default 4)
    across precompiled test binaries alongside its whole packages, reusing a
    migration-keyed SQLite template DB (`WP_DB_TEMPLATE_DIR`) across processes.
    The browser suites (`e2e/shard.mjs`)

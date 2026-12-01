@@ -50,6 +50,9 @@ func init() { enqueueRunnerJob = enqueueOnMachine }
 // enqueueOnMachine: requests name the session's machine in Label; it picks
 // the runner of that name, not a runner label.
 func enqueueOnMachine(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error) {
+	if s.enqueueJobFn != nil {
+		return s.enqueueJobFn(ctx, s, a, in)
+	}
 	if in.RunnerID == 0 && in.Label != "" {
 		r := s.runnerOnMachine(ctx, in.OwnerID, in.Label)
 		if r == nil {
@@ -63,6 +66,9 @@ func enqueueOnMachine(ctx context.Context, s *Service, a *Actor, in RunnerJobInp
 // lookupRunnerJob reads a finished job (its output, exit code and result):
 // the finish event carries only its id and state (tests replace it).
 var lookupRunnerJob = func(ctx context.Context, s *Service, id int64) (*RunnerJob, error) {
+	if s.lookupJobFn != nil {
+		return s.lookupJobFn(ctx, s, id)
+	}
 	var owner int64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT owner_id FROM runner_jobs WHERE id = ?`, id).Scan(&owner); err != nil {
 		return nil, err

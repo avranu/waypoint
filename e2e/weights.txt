@@ -5,7 +5,7 @@
 # A suite missing here counts as the median one, so a new suite still runs.
 # 01-signup-flow is left out: every shard runs it first (run.sh).
 # A line `together a+b` would keep two suites in one shard (none need it today).
-# Refreshed from CI run 5170 (2026-11-29); 85-88 reflect parallel looks.
+# Refreshed from CI runs 5250–5345 (2026-12-01); 85-88 reflect measured post-parallel-looks times.
 64 02-page-sweep
 23 03-timeline-drag
 79 04-review-fixes
@@ -31,7 +31,7 @@
 29 24-review-gate
 37 25-requests
 52 26-runners
-293 27-automations
+316 27-automations
 88 28-environments
 83 29-agents-usage
 40 30-attachments
@@ -106,8 +106,8 @@
 167 83-rich-editor
 210 84-rich-markdown
 24 85-board-sorted-drag
-225 85-rich-typing
+454 85-rich-typing
 120 86-rich-inline-refs
-105 87-rich-nesting
-165 88-rich-composition
+141 87-rich-nesting
+355 88-rich-composition
 12 89-admin-audit-models

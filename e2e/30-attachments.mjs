@@ -145,7 +145,7 @@ async function run(width, scheme) {
     );
   }
   if (!phone) {
-    await page.waitForTimeout(1800);
+    await copy.filter({ hasNotText: "Copied" }).waitFor({ timeout: 5000 });
     ok(
       !(await copy.textContent())?.includes("Copied"),
       `${tag} the Copied message goes away by itself`,

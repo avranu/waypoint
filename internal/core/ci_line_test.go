@@ -9,28 +9,37 @@ import (
 )
 
 func TestCILineReason(t *testing.T) {
-	for _, c := range []struct{ state, note, want string }{
-		{stackMerged, "merged as 3e70000", "merged on it"},
-		{stackMerged, "merged outside its stack", "merged outside its stack"},
-		{stackCancelled, "#7's head moved", "head moved"},
-		{stackCancelled, "#9 merged at another head", "head moved"},
-		{stackCancelled, "#7's base changed", "base moved"},
-		{stackCancelled, "main moved past the stack's heads", "base moved"},
-		{stackCancelled, "#8's checks failed", "checks failed"},
-		{stackFailed, "required check ci / lint (push) didn't pass on it", "checks failed"},
-		{stackConflict, "#7 (abcdef1) doesn't merge cleanly onto the base", "conflict"},
-		{stackCancelled, "#7 left the merge queue", "queue changed"},
-		{stackCancelled, "the queue ahead of it changed", "queue changed"},
-		{stackCancelled, "the stack it builds on (#7's) ended: #7's head moved", "head moved"},
-		{stackCancelled, "the batch it rides (#8's place in it) ended: #9 (abcdef1) doesn't merge cleanly onto the base", "conflict"},
-		{stackFailed, "no job log of its run could be read after 120 minutes", "no CI status"},
-		{stackFailed, "its run was still going after 120 minutes", "overdue/timed out"},
-		{stackFailed, "no CI run started on its branch in 10 minutes; no stacks for a day", "no CI status"},
-		{stackRefused, "the forge refused the merge: 405; no stacks for a day", "refused by the forge"},
-		{stackCancelled, "something new", "other"},
+	for _, c := range []struct{ state, endReason, note, want string }{
+		{stackMerged, "", "merged as 3e70000", "merged on it"},
+		{stackMerged, "", "merged outside its stack", "merged outside its stack"},
+		{stackMerged, endMerged, "merged as 3e70000", "merged on it"},
+		{stackMerged, endMerged, "every head merged", "merged outside its stack"},
+		{stackCancelled, endLineChanged, "the line or the base changed under it", "line changed"},
+		{stackCancelled, endBaseMoved, "the line or the base changed under it", "base moved"},
+		{stackCancelled, endHeadMoved, "#7's head moved", "head moved"},
+		{stackCancelled, endDuplicate, "another candidate tests the same places", "duplicate"},
+		{stackCancelled, endBatchSplit, "split", "batch split"},
+		{stackCancelled, endBaseRed, "base red", "base red"},
+		{stackCancelled, endLost, "its run never came or never ended", "overdue/timed out"},
+		{stackCancelled, "", "#7's head moved", "head moved"},
+		{stackCancelled, "", "#9 merged at another head", "head moved"},
+		{stackCancelled, "", "#7's base changed", "base moved"},
+		{stackCancelled, "", "main moved past the stack's heads", "base moved"},
+		{stackCancelled, "", "#8's checks failed", "checks failed"},
+		{stackFailed, "", "required check ci / lint (push) didn't pass on it", "checks failed"},
+		{stackConflict, "", "#7 (abcdef1) doesn't merge cleanly onto the base", "conflict"},
+		{stackCancelled, "", "#7 left the merge queue", "queue changed"},
+		{stackCancelled, "", "the queue ahead of it changed", "queue changed"},
+		{stackCancelled, "", "the stack it builds on (#7's) ended: #7's head moved", "head moved"},
+		{stackCancelled, "", "the batch it rides (#8's place in it) ended: #9 (abcdef1) doesn't merge cleanly onto the base", "conflict"},
+		{stackFailed, "", "no job log of its run could be read after 120 minutes", "no CI status"},
+		{stackFailed, "", "its run was still going after 120 minutes", "overdue/timed out"},
+		{stackFailed, "", "no CI run started on its branch in 10 minutes; no stacks for a day", "no CI status"},
+		{stackRefused, "", "the forge refused the merge: 405; no stacks for a day", "refused by the forge"},
+		{stackCancelled, "", "something new", "other"},
 	} {
-		if got := ciLineReason(c.state, c.note); got != c.want {
-			t.Errorf("%s %q = %q, want %q", c.state, c.note, got, c.want)
+		if got := ciLineReason(c.state, c.endReason, c.note); got != c.want {
+			t.Errorf("%s %q %q = %q, want %q", c.state, c.endReason, c.note, got, c.want)
 		}
 	}
 }
@@ -152,5 +161,20 @@ func TestCILine(t *testing.T) {
 	}
 	if r, err := se.s.CILine(se.ctx, se.user("sam", false), CILineInput{}); err != nil || len(r.Lines) != 0 {
 		t.Errorf("outsider saw lines: %+v %v", r, err)
+	}
+
+	// WP-1679: a candidate ended with end_reason='line_changed' and the shared
+	// note "the line or the base changed under it" is reported as "line changed",
+	// not mislabeled as "base moved".
+	exec(`INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, note, created_at, ended_at)
+		VALUES (?, ?, 'main', ?, 'tip', ?, -1, 'wp-queue/main/linechg', 'linechg', ?, ?, 'the line or the base changed under it', ?, ?)`,
+		se.pr(7).ForgeID, se.pr(7).Repo, se.pr(9).ID, heads(9), stackCancelled, endLineChanged, day(0, 1), day(0, 1)+60000)
+	rep2, err := se.s.CILine(se.ctx, se.admin, CILineInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	today2 := rep2.Lines[0].Days[6]
+	if today2.Reasons["line changed"] != 1 || today2.Reasons["base moved"] != 0 {
+		t.Errorf("line_changed misclassified: %+v", today2.Reasons)
 	}
 }

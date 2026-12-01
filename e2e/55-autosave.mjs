@@ -59,6 +59,15 @@ for (const [width, scheme] of looks([
     })
   ).json();
   const desc = () => api(`/issues/${issue.key}`).then((i) => i.description);
+  const waitFor = async (fn, pred, timeout = 8000) => {
+    const deadline = Date.now() + timeout;
+    let last = await fn();
+    while (!pred(last) && Date.now() < deadline) {
+      await page.waitForTimeout(150);
+      last = await fn();
+    }
+    return last;
+  };
   const field = page.getByRole("textbox", { name: "Description" });
   const save = page.getByRole("button", { name: "Save", exact: true });
 
@@ -66,8 +75,10 @@ for (const [width, scheme] of looks([
   await page.getByRole("button", { name: "Add a description…" }).click();
   await field.pressSequentially("First thoughts", { delay: 20 });
   ok((await save.count()) === 0, `${tag} the editor has no Save button`);
-  await page.waitForTimeout(2800);
-  ok((await desc()) === "First thoughts", `${tag} a pause in typing saves`);
+  ok(
+    (await waitFor(desc, (d) => d === "First thoughts")) === "First thoughts",
+    `${tag} a pause in typing saves`,
+  );
   await page.screenshot({ path: `${out}/saved-${tag}.png` });
 
   await field.pressSequentially(" and more", { delay: 20 });
@@ -77,16 +88,17 @@ for (const [width, scheme] of looks([
     (await field.evaluate((el) => (el.textContent ?? "").trim())) === "First thoughts and more",
     `${tag} a refresh mid-typing brings the text back`,
   );
-  await page.waitForTimeout(2800);
   ok(
-    (await desc()) === "First thoughts and more",
+    (await waitFor(desc, (d) => d === "First thoughts and more")) === "First thoughts and more",
     `${tag} the restored text autosaves`,
   );
 
   await field.press("Control+End");
+  let expected = "First thoughts and more";
   for (const t of [" one", " two", " three"]) {
+    expected += t;
     await field.pressSequentially(t, { delay: 10 });
-    await page.waitForTimeout(2800);
+    await waitFor(desc, (d) => d === expected);
   }
   const hist = await api(`/issues/${issue.key}/history`);
   const edits = (hist.events ?? hist).filter(
@@ -106,9 +118,12 @@ for (const [width, scheme] of looks([
   );
   await page.screenshot({ path: `${out}/failed-${tag}.png` });
   await page.unroute("**/api/v1/issues/*");
-  await retry.click();
-  await page.waitForTimeout(2800);
-  ok((await desc()).endsWith(" offline"), `${tag} retry saves it`);
+  // An automatic retry may clear the button right after unroute; tolerate detach.
+  await retry.click({ timeout: 3000 }).catch(() => {});
+  ok(
+    (await waitFor(desc, (d) => d.endsWith(" offline"))).endsWith(" offline"),
+    `${tag} retry saves it`,
+  );
 
   await field.pressSequentially("!");
   await field.press("Control+Enter");
@@ -142,8 +157,10 @@ for (const [width, scheme] of looks([
   await page.locator(".prose-wp").first().click({ position: { x: 5, y: 5 } });
   await body.press("Control+End");
   await body.pressSequentially(" More.", { delay: 10 });
-  await page.waitForTimeout(2800);
-  const got = await api(`/pages/${pg.id}`);
+  const got = await waitFor(
+    () => api(`/pages/${pg.id}`),
+    (p) => p.body === "Start. More.",
+  );
   ok(got.body === "Start. More.", `${tag} a page body autosaves: ${JSON.stringify(got.body)}`);
 
   const overflow = await page.evaluate(

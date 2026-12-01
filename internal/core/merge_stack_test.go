@@ -503,3 +503,33 @@ func TestConflictOnTipStartsARoundThroughTheBabysit(t *testing.T) {
 		})
 	}
 }
+
+// An unbabysat armed pull request ejected for a conflict with the base's
+// current tip must not immediately rejoin the merge line on the same head; once
+// its head moves (or the base tip moves), it can rejoin.
+func TestUnbabysatConflictOnTipDoesNotRejoinLine(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head8s, 7)
+	se.s.Wait()
+	pr := se.pr(8)
+	// Simulate an unbabysat armed PR that is outside the line after being
+	// ejected for a base conflict on tip-1 at head8s.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `DELETE FROM babysits WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET queued_at = NULL WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.stackBaseConflict(&queueStack{BaseSHA: "tip-1"}, stackHead{PRID: pr.ID, Number: pr.Number, SHA: head8s})
+	if se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR with recorded base conflict on tip-1 rejoined the line on the same head")
+	}
+	if se.pr(8).QueuedAt != nil {
+		t.Fatal("queued_at was set despite recorded base conflict")
+	}
+	// Advancing the base tip clears the conflict memory for the old tip, so the PR may rejoin.
+	se.sg.baseTip = "tip-2"
+	if !se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR did not rejoin after the base tip moved past the conflicting tip")
+	}
+}

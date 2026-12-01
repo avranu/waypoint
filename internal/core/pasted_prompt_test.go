@@ -305,6 +305,7 @@ var realLookupRunnerJob = lookupRunnerJob
 // counts for it (audit 1287.1, c6035).
 func TestTypedReviewReadsStoredInput(t *testing.T) {
 	a, key, id := clearedReview(t)
+	a.s.lookupJobFn = nil
 	lookupRunnerJob = realLookupRunnerJob
 	r, err := roundByID(a.ctx, a.s.db.R, id)
 	if err != nil || r == nil {

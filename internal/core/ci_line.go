@@ -110,13 +110,43 @@ type CILineExample struct {
 
 var ciLineSHA = regexp.MustCompile(`\b[0-9a-f]{7,64}\b`)
 
-// ciLineReason is the group a row's end belongs to, from its state and note:
-// the numbers, shas and times in a note don't tell reasons apart.
-func ciLineReason(state, note string) string {
+// ciLineReason is the group a row's end belongs to, preferring the structured
+// end_reason written on queue_stacks (WP-1679) and falling back to state and
+// note for older rows whose end_reason is empty.
+func ciLineReason(state, endReason, note string) string {
+	switch endReason {
+	case endMerged:
+		if strings.HasPrefix(note, ciLineMergedPrefix) {
+			return "merged on it"
+		}
+		return "merged outside its stack"
+	case endConflict:
+		return "conflict"
+	case endFailed:
+		return "checks failed"
+	case endRefused, endNoMerge:
+		return "refused by the forge"
+	case endHeadMoved:
+		return "head moved"
+	case endBaseMoved:
+		return "base moved"
+	case endLineChanged:
+		return "line changed"
+	case endLost:
+		return "overdue/timed out"
+	case endNoRun, endUnreadable:
+		return "no CI status"
+	case endDuplicate:
+		return "duplicate"
+	case endBatchSplit:
+		return "batch split"
+	case endBaseRed:
+		return "base red"
+	}
 	n := strings.ToLower(note)
 	n = ciLineSHA.ReplaceAllString(n, "")
 	if i := strings.Index(n, " ended: "); i >= 0 && (strings.HasPrefix(n, "the batch it rides") || strings.HasPrefix(n, "the stack it builds on")) {
-		return ciLineReason(state, n[i+len(" ended: "):])
+		return ciLineReason(state, "", n[i+len(" ended: "):])
 	}
 	has := func(subs ...string) bool {
 		for _, s := range subs {
@@ -285,13 +315,13 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 	}
 
 	type stackRow struct {
-		id, forge, prID, created int64
-		repo, base, branch       string
-		state, note, heads       string
-		pos                      int
-		ended                    bool
+		id, forge, prID, created      int64
+		repo, base, branch            string
+		state, endReason, note, heads string
+		pos                           int
+		ended                         bool
 	}
-	rows, err = s.db.R.QueryContext(ctx, `SELECT id, forge_id, repo, base_ref, pr_id, branch, state, note, heads, pos, created_at, ended_at IS NOT NULL
+	rows, err = s.db.R.QueryContext(ctx, `SELECT id, forge_id, repo, base_ref, pr_id, branch, state, coalesce(end_reason, ''), note, heads, pos, created_at, ended_at IS NOT NULL
 		FROM queue_stacks WHERE created_at >= ? OR ended_at IS NULL ORDER BY id`, from.UnixMilli())
 	if err != nil {
 		return nil, err
@@ -300,7 +330,7 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 	rowsOf := map[string]int{}
 	for rows.Next() {
 		var r stackRow
-		if err := rows.Scan(&r.id, &r.forge, &r.repo, &r.base, &r.prID, &r.branch, &r.state, &r.note, &r.heads, &r.pos, &r.created, &r.ended); err != nil {
+		if err := rows.Scan(&r.id, &r.forge, &r.repo, &r.base, &r.prID, &r.branch, &r.state, &r.endReason, &r.note, &r.heads, &r.pos, &r.created, &r.ended); err != nil {
 			rows.Close()
 			return nil, err
 		}
@@ -347,7 +377,7 @@ func (s *Service) CILine(ctx context.Context, actor *Actor, in CILineInput) (*CI
 		run.rows++
 		run.used = run.used || used
 		if r.ended {
-			reason := ciLineReason(r.state, r.note)
+			reason := ciLineReason(r.state, r.endReason, r.note)
 			day.Reasons[reason]++
 			if a.notes[reason] == nil {
 				a.notes[reason] = map[string]int{}

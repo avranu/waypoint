@@ -37,13 +37,20 @@ func newAPEnv(t *testing.T) *apEnv {
 
 // catchJobs has runner jobs recorded in a.jobs instead of enqueued, and
 // the results the test sets in a.res looked up for them, until the test
-// ends.
+// ends. Hooks are installed per-Service so tests can run in parallel safely.
 func (a *apEnv) catchJobs() {
 	t := a.t
-	oldEnq, oldLook := enqueueRunnerJob, lookupRunnerJob
-	enqueueRunnerJob = func(ctx context.Context, s *Service, ac *Actor, in RunnerJobInput) (*RunnerJob, error) {
+	a.s.enqueueJobFn = func(ctx context.Context, s *Service, ac *Actor, in RunnerJobInput) (*RunnerJob, error) {
 		if in.Source == reviewCompactSource {
-			return oldEnq(ctx, s, ac, in)
+			// Fall back to the real enqueue path without re-entering enqueueJobFn.
+			if in.RunnerID == 0 && in.Label != "" {
+				r := s.runnerOnMachine(ctx, in.OwnerID, in.Label)
+				if r == nil {
+					return nil, ErrNoRunner
+				}
+				in.RunnerID, in.Label = r.ID, ""
+			}
+			return s.EnqueueRunnerJob(ctx, ac, in)
 		}
 		a.jobs = append(a.jobs, in)
 		if err := s.write(ctx, ac, func(t *tx) error {
@@ -53,7 +60,7 @@ func (a *apEnv) catchJobs() {
 		}
 		return &RunnerJob{ID: int64(len(a.jobs)), Kind: in.Kind, State: "queued", Source: in.Source, SourceID: in.SourceID}, nil
 	}
-	lookupRunnerJob = func(ctx context.Context, s *Service, id int64) (*RunnerJob, error) {
+	a.s.lookupJobFn = func(ctx context.Context, s *Service, id int64) (*RunnerJob, error) {
 		j := a.res[id]
 		j.ID = id
 		if id >= 1 && id <= int64(len(a.jobs)) {
@@ -61,7 +68,7 @@ func (a *apEnv) catchJobs() {
 		}
 		return &j, nil
 	}
-	t.Cleanup(func() { enqueueRunnerJob, lookupRunnerJob = oldEnq, oldLook })
+	t.Cleanup(func() { a.s.enqueueJobFn, a.s.lookupJobFn = nil, nil })
 }
 
 // autopilotStarted records that an earlier step of autopilot's started the

@@ -201,6 +201,9 @@ func (s *Service) refreshHead(ctx context.Context, f *Forge, repo, sha string) e
 	if state == CIPassed && s.fullRunOutstanding(ctx, f, repo, sha, checks) {
 		state = CIPending
 	}
+	if state == CIPending {
+		s.cancelSupersededDraftRuns(ctx, f, repo, sha)
+	}
 
 	type prState struct {
 		id        int64

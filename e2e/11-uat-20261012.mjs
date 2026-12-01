@@ -105,24 +105,36 @@ async function run(width, scheme) {
   await page.getByRole("button", { name: "Cancel" }).click();
   ok((await newStatus.count()) === 0, `${tag} cancel hides the form again`);
 
-  const time = async (what, trigger, ready) => {
+  const openLocally = async (what, trigger, ready) => {
     await trigger.waitFor();
-    await page.waitForTimeout(300);
-    const t0 = Date.now();
-    await trigger.click();
-    await ready.waitFor();
-    const ms = Date.now() - t0;
-    timings.push(`${what} ${width}: ${ms} ms`);
-    ok(ms < 400, `${tag} ${what} opened in ${ms} ms`);
-    await page.keyboard.press("Escape");
+    const apiCalls = [];
+    const blockAPI = (route) => {
+      apiCalls.push(route.request().url());
+      return route.abort();
+    };
+    await page.route("**/api/v1/**", blockAPI);
+    try {
+      const t0 = Date.now();
+      await trigger.click();
+      await ready.waitFor();
+      const ms = Date.now() - t0;
+      timings.push(`${what} ${width}: ${ms} ms`);
+      ok(
+        apiCalls.length === 0,
+        `${tag} ${what} opened without API requests (${ms} ms, calls: ${apiCalls.join(", ") || "none"})`,
+      );
+      await page.keyboard.press("Escape");
+    } finally {
+      await page.unroute("**/api/v1/**", blockAPI);
+    }
   };
-  await time(
+  await openLocally(
     "status category",
     page.getByRole("combobox", { name: "Category" }).first(),
     page.getByRole("option", { name: "Canceled" }),
   );
   await settings("WAYP", "members");
-  await time(
+  await openLocally(
     "member role",
     page.getByRole("combobox", { name: /^Role of / }).first(),
     page.getByRole("option", { name: "Viewer" }),

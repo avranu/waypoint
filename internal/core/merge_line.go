@@ -1519,6 +1519,9 @@ func (s *Service) joinUnbabysat(ctx context.Context, pr *PullRequest) bool {
 	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err != nil || b != nil {
 		return false
 	}
+	if s.conflictOnTip(ctx, pr) {
+		return false
+	}
 	if s.lineLeft(ctx, pr) != "" {
 		return false
 	}

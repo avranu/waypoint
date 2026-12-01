@@ -472,6 +472,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 	}
 
 	t.Run("no runner that audits", func(t *testing.T) {
+		t.Parallel()
 		a := reviewAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -481,6 +482,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("failed", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -495,6 +497,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("queued behind others", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -521,6 +524,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("queued past its patience", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -545,6 +549,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("the audit ends first", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -569,6 +574,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("the round ends first", func(t *testing.T) {
+		t.Parallel()
 		a, _ := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -585,6 +591,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("started early", func(t *testing.T) {
+		t.Parallel()
 		for _, c := range []struct {
 			took time.Duration
 			now  bool
@@ -610,6 +617,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("no runs went as long", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		logs := &lockedBuf{}
 		a.s.log = slog.New(slog.NewTextHandler(logs, nil))
@@ -650,7 +658,9 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		long  int
 		early bool
 	}{{reviewerMinRuns - 1, false}, {reviewerMinRuns, true}} {
+		c := c
 		t.Run(fmt.Sprintf("%d runs went as long", c.long), func(t *testing.T) {
+			t.Parallel()
 			a, box := auditAPEnv(t)
 			logs := &lockedBuf{}
 			a.s.log = slog.New(slog.NewTextHandler(logs, nil))
@@ -712,7 +722,9 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		{"other quick failures count", `{"gateway_error":"server"}`, true},
 		{"quick failures with no gateway answer count", "{}", true},
 	} {
+		c := c
 		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
 			a, _ := auditAPEnv(t)
 			at := a.clockNow().UnixMilli()
 			add := func(i int, state string, took time.Duration, result string) {
@@ -737,6 +749,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		})
 	}
 	t.Run("an early reviewer fails", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		at := a.clockNow().UnixMilli()
 		for i := range reviewerMinRuns {
@@ -766,6 +779,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("the hold outlasts the queue", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		start(a)
 		a.tick(61 * time.Second)
@@ -794,6 +808,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("between attempts", func(t *testing.T) {
+		t.Parallel()
 		a, box := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
@@ -828,6 +843,7 @@ func TestReviewRoundFallsBack(t *testing.T) {
 		}
 	})
 	t.Run("not taken", func(t *testing.T) {
+		t.Parallel()
 		a, _ := auditAPEnv(t)
 		id := start(a)
 		a.tick(61 * time.Second)
