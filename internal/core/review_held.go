@@ -1080,17 +1080,26 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 		// Find linked council sibling findings before reopening so sibling
 		// audits (and OpenLLMs /feedback) stay consistent with canonical state.
 		var linkedSibs []struct{ findingID, auditID int64 }
-		if srows, serr := t.QueryContext(ctx, `SELECT l.sibling_finding_id, l.sibling_audit_id
+		srows, serr := t.QueryContext(ctx, `SELECT l.sibling_finding_id, l.sibling_audit_id
 			FROM code_audit_findings cf
 			JOIN code_audit_finding_links l ON l.canonical_finding_id = cf.id
-			WHERE cf.audit_id = ? AND cf.state = 'rejected' AND cf.severity IN ('critical', 'high')`, auditID); serr == nil {
-			for srows.Next() {
-				var x struct{ findingID, auditID int64 }
-				if srows.Scan(&x.findingID, &x.auditID) == nil {
-					linkedSibs = append(linkedSibs, x)
-				}
+			WHERE cf.audit_id = ? AND cf.state = 'rejected' AND cf.severity IN ('critical', 'high')`, auditID)
+		if serr != nil {
+			return serr
+		}
+		defer srows.Close()
+		for srows.Next() {
+			var x struct{ findingID, auditID int64 }
+			if serr := srows.Scan(&x.findingID, &x.auditID); serr != nil {
+				return serr
 			}
-			_ = srows.Close()
+			linkedSibs = append(linkedSibs, x)
+		}
+		if serr := srows.Err(); serr != nil {
+			return serr
+		}
+		if serr := srows.Close(); serr != nil {
+			return serr
 		}
 		res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
 			note = trim(? || note), decided_at = NULL,

@@ -151,38 +151,82 @@ type taskUsageReport struct {
 		Started  time.Time         `json:"started_at"`
 		Features map[string]string `json:"features"`
 	} `json:"runs"`
-	Arms        map[string]string `json:"arms"`
-	RunMinutes  int64             `json:"run_minutes"`
-	ActiveHours int               `json:"active_hours"`
-	Sessions    int               `json:"sessions"`
-	Subagents   int64             `json:"subagents"`
-	ToolCalls   int64             `json:"tool_calls"`
-	ToolErrors  int64             `json:"tool_errors"`
-	Edits       int64             `json:"edits"`
-	PRs         int64             `json:"prs"`
-	Files       int64             `json:"files"`
-	Lines       int64             `json:"lines"`
-	Input       int64             `json:"input"`
-	Output      int64             `json:"output"`
-	CacheWrite  int64             `json:"cache_write"`
-	CacheRead   int64             `json:"cache_read"`
-	CostUSD     float64           `json:"cost_usd"`
-	Used        []struct {
+	Arms           map[string]string `json:"arms"`
+	RunMinutes     int64             `json:"run_minutes"`
+	ActiveHours    int               `json:"active_hours"`
+	Sessions       int               `json:"sessions"`
+	Subagents      int64             `json:"subagents"`
+	ToolCalls      int64             `json:"tool_calls"`
+	ToolErrors     int64             `json:"tool_errors"`
+	Edits          int64             `json:"edits"`
+	ShellEdits     *int64            `json:"shell_edits"`
+	ShellUncounted *int64            `json:"shell_edits_uncounted"`
+	ShellCounted   int64             `json:"shell_edits_counted"` // absent from an older server: 0
+	// Edit-tool calls and writing Bash calls REPL scripts ran: in neither
+	// figure above.
+	ScriptEdits          int64   `json:"script_edits"`
+	ScriptShellEdits     int64   `json:"script_shell_edits"`
+	ScriptShellUncounted int64   `json:"script_shell_uncounted"`
+	PRs                  int64   `json:"prs"`
+	Files                int64   `json:"files"`
+	Lines                int64   `json:"lines"`
+	Input                int64   `json:"input"`
+	Output               int64   `json:"output"`
+	CacheWrite           int64   `json:"cache_write"`
+	CacheRead            int64   `json:"cache_read"`
+	CostUSD              float64 `json:"cost_usd"`
+	Used                 []struct {
 		Kind  string `json:"kind"`
 		Name  string `json:"name"`
 		Calls int64  `json:"calls"`
 	} `json:"used"`
+	AfterRun *struct {
+		CostUSD  float64 `json:"cost_usd"`
+		Sessions int     `json:"sessions"`
+	} `json:"after_run"`
+	Rounds []struct {
+		At       time.Time `json:"at"`
+		State    string    `json:"state"`
+		Found    *int      `json:"found"`
+		Fixed    *int      `json:"fixed"`
+		Rejected *int      `json:"rejected"`
+	} `json:"rounds"`
+	Reviewer *struct {
+		Audits int   `json:"audits"`
+		Input  int64 `json:"input"`
+		Output int64 `json:"output"`
+	} `json:"reviewer"`
+	PullRequests []struct {
+		Repo     string     `json:"repo"`
+		Number   int        `json:"number"`
+		State    string     `json:"state"`
+		MergedAt *time.Time `json:"merged_at"`
+	} `json:"pull_requests"`
 }
 
 func cmdUsageTask(c *cli, args []string) error {
 	fs := c.flags()
 	user := fs.String("user", "", "admins: another person's (`NAME`, or all)")
+	none := fs.Bool("none", false, "the spend no task has, instead of one task's")
+	days := fs.Int("days", 0, "with --no-task: how many days back (default 30)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
 	}
+	if *days < 0 {
+		return c.usage("--days is a number of days back, 1 or more: wp report usage --no-task --days 7")
+	}
+	if *none {
+		if len(pos) != 0 {
+			return c.usage("--no-task is for all spend: leave out the task %s", pos[0])
+		}
+		return cmdUsageNoTask(c, *user, *days)
+	}
+	if *days != 0 {
+		return c.usage("--days goes with --no-task: wp report usage --no-task --days %d", *days)
+	}
 	if len(pos) != 1 {
-		return c.usage("say which task")
+		return c.usage("say which task: wp report usage --task WP-192 (or --no-task for the spend no task has)")
 	}
 	path := "/api/v1/usage/task/" + url.PathEscape(pos[0])
 	if *user != "" {
@@ -204,11 +248,15 @@ func cmdUsageTask(c *cli, args []string) error {
 func taskUsageText(r *taskUsageReport) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s (%s)\n", r.Key, r.Title, r.Who)
-	fmt.Fprintf(&b, "$%.2f, %s tokens (%s cache reads), %s tool calls (%s failed), %s edits, %d subagents, %d sessions, %d active hours, %d run minutes.\n",
-		r.CostUSD, commas(r.Input+r.Output+r.CacheWrite), commas(r.CacheRead), commas(r.ToolCalls), commas(r.ToolErrors), commas(r.Edits), r.Subagents, r.Sessions, r.ActiveHours, r.RunMinutes)
+	fmt.Fprintf(&b, "$%.2f, %s tokens (%s cache reads), %s tool calls (%s failed), %s, %d subagents, %d sessions, %d active hours, %d run minutes.\n",
+		r.CostUSD, commas(r.Input+r.Output+r.CacheWrite), commas(r.CacheRead), commas(r.ToolCalls), commas(r.ToolErrors), taskEditsText(r), r.Subagents, r.Sessions, r.ActiveHours, r.RunMinutes)
+	if a := r.AfterRun; a != nil && a.CostUSD > 0 {
+		fmt.Fprintf(&b, "After its run ended, same session, no other task claimed: $%.2f in %d session%s.\n", a.CostUSD, a.Sessions, plural(a.Sessions))
+	}
 	if r.PRs > 0 {
 		fmt.Fprintf(&b, "Merged: %d pull requests, %s files, %s lines.\n", r.PRs, commas(r.Files), commas(r.Lines))
 	}
+	taskReviewText(&b, r)
 	for _, run := range r.Runs {
 		fmt.Fprintf(&b, "Run %s %s %s: %s\n", run.Started.UTC().Format("2006-01-02 15:04"), run.Agent, cmpStr(run.Outcome, "open"), sortedPairs(run.Features))
 	}
@@ -236,4 +284,47 @@ func sortedPairs(m map[string]string) string {
 		parts = append(parts, k+"="+m[k])
 	}
 	return strings.Join(parts, " ")
+}
+
+// taskEditsText is editsText for a report; ShellEdits and ShellUncounted are nil
+// when the server sent neither (an older server), which must not print as
+// "shell edits 0".
+func taskEditsText(r *taskUsageReport) string {
+	if r.ShellEdits == nil && r.ShellUncounted == nil {
+		return fmt.Sprintf("edits %s, shell edits unknown (server too old to say)", commas(r.Edits))
+	}
+	var shell, unc int64
+	if r.ShellEdits != nil {
+		shell = *r.ShellEdits
+	}
+	if r.ShellUncounted != nil {
+		unc = *r.ShellUncounted
+	}
+	return editsText(r.Edits, shell, unc, r.ShellCounted) + scriptEditsText(r.ScriptEdits, r.ScriptShellEdits, r.ScriptShellUncounted)
+}
+
+// scriptEditsText says the edits REPL scripts ran, which the figures before
+// it leave out (as wp report behavior facts does); "" without any.
+func scriptEditsText(edits, shell, uncounted int64) string {
+	switch {
+	case edits == 0 && shell == 0 && uncounted == 0:
+		return ""
+	case uncounted > 0:
+		return fmt.Sprintf(" (REPL scripts ran %s more edits and %s+ more shell edits; %s of their Bash calls not counted)", commas(edits), commas(shell), commas(uncounted))
+	}
+	return fmt.Sprintf(" (REPL scripts ran %s more edits and %s more shell edits)", commas(edits), commas(shell))
+}
+
+// editsText says the edits of the editing tools beside the Bash calls that
+// wrote files. An hour whose client did not count Bash writes leaves the
+// second figure a floor, or unknown when no hour was counted. counted is the
+// Bash calls of counted hours: with some, a zero is "0+", not unknown.
+func editsText(edits, shell, uncounted, counted int64) string {
+	switch {
+	case uncounted == 0:
+		return fmt.Sprintf("edits %s, shell edits %s", commas(edits), commas(shell))
+	case shell == 0 && counted == 0:
+		return fmt.Sprintf("edits %s, shell edits unknown (%s Bash calls not counted)", commas(edits), commas(uncounted))
+	}
+	return fmt.Sprintf("edits %s, shell edits %s+ (%s Bash calls not counted)", commas(edits), commas(shell), commas(uncounted))
 }

@@ -6,12 +6,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
-// WP-1808: a review that left part of the diff unreviewed (a file cut to fit,
-// files past the last part) is not carried: the merge-only push after it is
-// reviewed.
-func TestPartialReviewIsNotCarried(t *testing.T) {
+// WP-2088: a review that hit deterministic size caps (a file cut to fit, files
+// past the max chunk count) still carries across a merge-only push, because
+// re-reviewing the exact same oversized diff drops the same files again.
+func TestSizeCappedReviewCarriesOnMergeOnlyPush(t *testing.T) {
 	big := func(name string, n int) string {
 		return "diff --git a/" + name + " b/" + name + "\nnew file mode 100644\n--- /dev/null\n+++ b/" + name +
 			"\n@@ -0,0 +1," + strconv.Itoa(n) + " @@\n" + strings.Repeat("+"+strings.Repeat("x", 99)+"\n", n)
@@ -40,13 +42,159 @@ func TestPartialReviewIsNotCarried(t *testing.T) {
 			calls := len(pe.llm.calls)
 			pr.HeadSHA = "2222222bbbb"
 			pe.pullHook("synchronize", pr)
-			if got := pe.drain(); len(got) != 1 || got[0].Status != "done" || len(pe.llm.calls) == calls {
-				t.Fatalf("a partial review was carried: %+v, %d model calls", got, len(pe.llm.calls)-calls)
+			if got := pe.drain(); len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") || len(pe.llm.calls) != calls {
+				t.Fatalf("size-capped review was not carried: %+v, %d model calls", got, len(pe.llm.calls)-calls)
 			}
-			if sha, _ := carriedAt(t, pe); sha != "" {
-				t.Errorf("carried_sha = %q", sha)
+			if sha, _ := carriedAt(t, pe); sha != "2222222bbbb" {
+				t.Errorf("carried_sha = %q, want 2222222bbbb", sha)
 			}
 		})
+	}
+}
+
+// WP-2088: a Waypoint merge-queue renumber commit (1 parent, recorded in
+// pr_events as kind=renumbered, ext_id=renumber:<sha>) carries earlier
+// reviews, waits, and audit head coverage even though filenames changed; and a
+// subsequent clean base merge on top of the renumbered head also carries.
+func TestRenumberPushCarriesReviewAndAudit(t *testing.T) {
+	pe := newPREnv(t, "github")
+	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+	renumberedDiff := strings.ReplaceAll(sampleDiff, "app/login.go", "app/login_0228.go")
+	pe.diffs = map[string]string{
+		"1111111aaaa": sampleDiff,
+		"2222222bbbb": renumberedDiff,
+		"3333333cccc": renumberedDiff,
+	}
+	pe.fg.parents = map[string][]string{
+		"2222222bbbb": {"1111111aaaa"},
+		"3333333cccc": {"2222222bbbb", "basebase01"},
+	}
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("first review: %+v", got)
+	}
+	calls := len(pe.llm.calls)
+
+	row := func() *PullRequest {
+		p, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	// Record Waypoint's renumber commit for 2222222bbbb, then deliver its push webhook.
+	pe.s.recordRenumber(pe.ctx, row(), "2222222bbbb", "0224.sql to 0228.sql")
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	got := pe.drain()
+	if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") {
+		t.Fatalf("renumber push was not carried: %+v", got)
+	}
+	if len(pe.llm.calls) != calls {
+		t.Errorf("renumber push called a model: %v", pe.llm.calls[calls:])
+	}
+	heads, err := pe.s.sameChangeHeads(pe.ctx, row())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(heads, "1111111aaaa") || !slices.Contains(heads, "2222222bbbb") {
+		t.Errorf("sameChangeHeads after renumber = %v, want both 1111111aaaa and 2222222bbbb", heads)
+	}
+
+	// A clean base merge on top of the renumbered head also carries.
+	pr.HeadSHA = "3333333cccc"
+	pe.pullHook("synchronize", pr)
+	got = pe.drain()
+	if len(got) != 1 || got[0].Status != "skipped" || len(pe.llm.calls) != calls {
+		t.Fatalf("merge after renumber was not carried: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+	}
+}
+
+// WP-2088: even when the forge push webhook arrives before recordRenumber runs,
+// recordRenumber retroactively copies reviewed_heads so queued reviews carry
+// without calling any model.
+func TestRenumberWebhookRaceStillCarriesReview(t *testing.T) {
+	pe := newPREnv(t, "github")
+	pe.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings":[]}`
+	pe.llm.answers["opencode/nemotron-3-ultra-free"] = `{"findings":[]}`
+	renumberedDiff := strings.ReplaceAll(sampleDiff, "app/login.go", "app/0228_login.go")
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": renumberedDiff, "3333333cccc": renumberedDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa"}, "3333333cccc": {"2222222bbbb", "basebase01"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "done" {
+		t.Fatalf("first review: %+v", got)
+	}
+	prevRow, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := len(pe.llm.calls)
+
+	// Webhook arrives BEFORE recordRenumber.
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	pe.s.recordRenumber(pe.ctx, prevRow, "2222222bbbb", "0224.sql to 0228.sql")
+	got := pe.drain()
+	if len(got) != 1 || got[0].Status != "skipped" || !strings.HasPrefix(got[0].Summary, carriedPrefix+"1111111") {
+		t.Fatalf("raced renumber push was not carried: %+v", got)
+	}
+	if len(pe.llm.calls) != calls {
+		t.Errorf("raced renumber push called a model: %v", pe.llm.calls[calls:])
+	}
+	// The carried head has the renumbered diff's hash, however the webhook
+	// and recordRenumber interleaved (c7918), so a clean base merge on top of
+	// it carries too.
+	var hash string
+	if err := pe.s.db.R.QueryRow(`SELECT diff_hash FROM reviewed_heads WHERE head_sha = '2222222bbbb' AND carried = 1 LIMIT 1`).Scan(&hash); err != nil {
+		t.Fatal(err)
+	}
+	if want := udiff.ChangeHash(renumberedDiff); hash != want {
+		t.Errorf("raced renumber carried diff_hash %q, want %q", hash, want)
+	}
+	pr.HeadSHA = "3333333cccc"
+	pe.pullHook("synchronize", pr)
+	if got := pe.drain(); len(got) != 1 || got[0].Status != "skipped" || len(pe.llm.calls) != calls {
+		t.Fatalf("merge after a raced renumber was not carried: %+v, calls=%d", got, len(pe.llm.calls)-calls)
+	}
+}
+
+// WP-2088: a project with no review automation rules still carries audits across
+// clean base-merge pushes once noteAuditHeadDiff records the head's diff hash.
+func TestBaseMergeCarriesAuditWithoutReviewRules(t *testing.T) {
+	pe := newPREnv(t, "github")
+	if _, err := pe.s.db.W.Exec(`DELETE FROM automations`); err != nil {
+		t.Fatal(err)
+	}
+	pe.diffs = map[string]string{"1111111aaaa": sampleDiff, "2222222bbbb": sampleDiff}
+	pe.fg.parents = map[string][]string{"2222222bbbb": {"1111111aaaa", "basebase01"}}
+
+	pr := ForgePR{Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open"}
+	pe.pullHook("opened", pr)
+	row, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pe.s.noteAuditHeadDiff(pe.ctx, row)
+
+	pr.HeadSHA = "2222222bbbb"
+	pe.pullHook("synchronize", pr)
+	after, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if after.carriedSHA != "2222222bbbb" || after.contentHeadSHA() != "1111111aaaa" {
+		t.Fatalf("base merge without review rules did not carry: carried=%q content=%q", after.carriedSHA, after.contentHeadSHA())
+	}
+	heads, err := pe.s.sameChangeHeads(pe.ctx, after)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(heads, "1111111aaaa") || !slices.Contains(heads, "2222222bbbb") {
+		t.Errorf("sameChangeHeads = %v, want both heads", heads)
 	}
 }
 
@@ -102,8 +250,9 @@ func TestReviewedWhole(t *testing.T) {
 	}{
 		"all of it":          {reviewOutcome{}, true},
 		"noise left out":     {reviewOutcome{noise: 2}, true},
-		"a file not read":    {reviewOutcome{dropped: []string{"a.go"}}, false},
-		"a file cut":         {reviewOutcome{cut: true}, false},
+		"size-cap dropped":   {reviewOutcome{dropped: []string{"a.go"}}, true},
+		"size-cap file cut":  {reviewOutcome{cut: true}, true},
+		"chunk model failed": {reviewOutcome{failedChunks: 1, dropped: []string{"a.go"}}, false},
 		"an answer cut off":  {reviewOutcome{salvagedAnswers: 1}, false},
 		"findings not saved": {reviewOutcome{unsaved: true}, false},
 	} {

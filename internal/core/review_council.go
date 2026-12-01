@@ -228,15 +228,17 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 	if !ok {
 		return "", nil, false
 	}
+	// The person's report_openllms=false holds on every round, with a council
+	// or without (Audit #2544.3).
+	noFeedback = !mm.ReportOpenLLMs
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
 		s.log.WarnContext(ctx, "multi-model council: read round risk for primary", "round", review.id, "err", err)
-		return "", nil, false
+		return "", nil, noFeedback
 	}
 	if !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
-		return "", nil, false
+		return "", nil, noFeedback
 	}
-	noFeedback = !mm.ReportOpenLLMs
 	if len(chain) == 0 {
 		return "", nil, noFeedback
 	}
@@ -694,8 +696,14 @@ func (s *Service) promoteFinishedCouncilSibling(ctx context.Context, st *stepRow
 	// audit and clear audit_note so ship/mark/reopen flows track it cleanly.
 	// Any still-running primary audit is picked up by handOverRoundAudits /
 	// cancelOrphanReviewAudits via its review-round:<id> request_key (Audit #2493.2).
-	if _, err := s.writeRows(ctx, `UPDATE work_log SET audit_id = ?, audit_note = '', updated_at = ? WHERE id = ?`, chosen.ID, now, review.id); err != nil {
+	// Only a pending round takes it: wp ship may have ended the round since the
+	// siblings were read (Audit #2558.2).
+	n, err := s.writeRows(ctx, `UPDATE work_log SET audit_id = ?, audit_note = '', updated_at = ? WHERE id = ? AND kind = 'review' AND state = 'pending'`, chosen.ID, now, review.id)
+	if err != nil {
 		return nil, "", err
+	}
+	if n == 0 {
+		return nil, "", fmt.Errorf("round %d ended while a council audit was promoted: %w", review.id, ErrConflict)
 	}
 	waitMsg, err = s.settleCouncilSiblings(ctx, st, review, b, chosen, roundAuditAt, now)
 	if err != nil {
@@ -994,16 +1002,27 @@ func (s *Service) settleCouncilSiblings(ctx context.Context, st *stepRow, review
 		// mark committed between loadFindings and this transaction is seen
 		// atomically for both escalation reopen and sibling propagation
 		// (Audit #2545.8).
+		// A failed read fails the settlement: the pre-transaction states could
+		// reopen a finding the session has marked since (Audit #2558.1).
 		livePrimaryState := make(map[int64]string, len(primaryByID))
-		if pRows, perr := t.QueryContext(ctx, `SELECT id, state FROM code_audit_findings WHERE audit_id = ?`, primary.ID); perr == nil {
-			for pRows.Next() {
-				var fid int64
-				var fstate string
-				if pRows.Scan(&fid, &fstate) == nil {
-					livePrimaryState[fid] = fstate
-				}
+		pRows, perr := t.QueryContext(ctx, `SELECT id, state FROM code_audit_findings WHERE audit_id = ?`, primary.ID)
+		if perr != nil {
+			return perr
+		}
+		defer pRows.Close()
+		for pRows.Next() {
+			var fid int64
+			var fstate string
+			if serr := pRows.Scan(&fid, &fstate); serr != nil {
+				return serr
 			}
-			_ = pRows.Close()
+			livePrimaryState[fid] = fstate
+		}
+		if rerr := pRows.Err(); rerr != nil {
+			return rerr
+		}
+		if cerr := pRows.Close(); cerr != nil {
+			return cerr
 		}
 
 		syncedSibAudits := []int64{primary.ID}

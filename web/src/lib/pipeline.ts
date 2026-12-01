@@ -24,6 +24,7 @@ export interface PipelineDeterministicMeta {
 
 export interface PipelineCheckConfig {
   enabled: boolean
+  runs?: boolean
   model?: string
   judge_model?: string
 }
@@ -153,6 +154,20 @@ export interface PipelineConfigOverride {
   multi_model?: PipelineMultiModelOverride
   pre_task?: Record<string, PipelinePreTaskBlockOverride>
   custom_pre_task?: PipelineCustomPreTaskCommand[]
+}
+
+// checkStateLabel is what a check's Effective badge says, driven by the
+// server-computed `runs` flag (falling back to the same expanded-gate rule when
+// absent): an enabled expanded check held back by expanded_checks=false reads
+// "Off (expanded off)"; a check switched off reads "Off".
+export function checkStateLabel(
+  meta: PipelineCheckMeta,
+  eff: PipelineCheckConfig | undefined,
+  expandedChecks: boolean,
+): string {
+  if (!eff?.enabled) return 'Off'
+  const runs = eff.runs ?? (!meta.expanded || expandedChecks)
+  return runs ? 'On' : 'Off (expanded off)'
 }
 
 export interface UserPipelineDefaults {

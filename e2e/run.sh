@@ -70,11 +70,20 @@ if [ "${1:-}" = --shard ]; then
   ports+="$seed_port "
   E2E_LANE=seed DIR="$DIR/seed" PORT=$seed_port ./run.sh 01-signup-flow.mjs 2>&1 | sed -u "s/^/[seed] /"
 
-  for j in $(seq 1 "$lanes"); do
-    list=$(node shard.mjs "$(((i - 1) * lanes + j))/$((n * lanes))") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
-    mapfile -t picked <<<"$list"
-    [ -n "$list" ] || picked=()
-    [ ${#picked[@]} -gt 0 ] || { echo "[lane $j] no suites"; continue; }
+  # Deal suites across the N shards directly (heaviest-first, balanced between
+  # shards) and let the shard's lanes pull dynamically from a shared work queue
+  # via atomic mkdir claims. This prevents one shard from getting all of the
+  # heaviest suites and eliminates idle straggler lanes at the tail of a shard.
+  list=$(node shard.mjs "$i/$n") || { trap '' TERM INT EXIT; kill 0 2>/dev/null; exit 2; }
+  mapfile -t picked <<<"$list"
+  [ -n "$list" ] || picked=()
+  [ ${#picked[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
+  queue_dir="$DIR/queue"
+  mkdir -p "$queue_dir"
+  export E2E_SEED_DIR="$DIR/seed"
+  active_lanes=$lanes
+  if [ "${#picked[@]}" -lt "$active_lanes" ]; then active_lanes=${#picked[@]}; fi
+  for j in $(seq 1 "$active_lanes"); do
     port=$(free_port)
     while [[ $ports == *" $port "* ]]; do port=$(free_port); done
     ports+="$port "
@@ -83,13 +92,21 @@ if [ "${1:-}" = --shard ]; then
     for ext in -wal -shm; do
       [ -f "$DIR/seed/wp.db$ext" ] && cp "$DIR/seed/wp.db$ext" "$DIR/lane$j/wp.db$ext" || true
     done
-    (E2E_LANE=$j E2E_SEEDED=1 DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
+    (E2E_LANE=$j E2E_SEEDED=1 E2E_QUEUE_DIR="$queue_dir" DIR="$DIR/lane$j" PORT=$port ./run.sh "${picked[@]}" 2>&1 | sed -u "s/^/[lane $j] /") &
     pids+=($!)
   done
-  [ ${#pids[@]} -gt 0 ] || { echo "shard.mjs picked no suites" >&2; exit 2; }
   fail=0
   for pid in "${pids[@]}"; do wait "$pid" || fail=1; done
   cat "$DIR"/seed/timings.txt "$DIR"/lane*/timings.txt >"$DIR/timings.txt" 2>/dev/null || true
+  for item in "${picked[@]}"; do
+    read -r -a group <<<"$item"
+    for f in "${group[@]}"; do
+      if ! grep -qx "[0-9][0-9]* ${f%.mjs}" "$DIR/timings.txt"; then
+        echo "MISSING: $f never ran in shard $i/$n" >&2
+        fail=1
+      fi
+    done
+  done
   [ ! -s "$DIR/timings.txt" ] || echo "total $(awk '{s+=$1} END {print s}' "$DIR/timings.txt")s over $(wc -l <"$DIR/timings.txt") suites in ${#pids[@]} lanes"
   exit $fail
 fi
@@ -99,14 +116,8 @@ trap './server.sh stop' EXIT
 base=http://127.0.0.1:$PORT
 invite=$(grep -o "$base/invite/[A-Za-z0-9_-]*" "$DIR/server.log" | head -1 || true)
 fail=0
-for f in [0-9]*.mjs; do
-  if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
-    continue
-  fi
-  if [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
-    match=0; for p in "$@"; do [[ $f == "$p"* ]] && match=1; done
-    [ $match = 1 ] || continue
-  fi
+run_suite() {
+  local f=$1 args=() start
   echo "== $f"
   case $f in
   01-*) args=("$base" "$invite" "$DIR/${f%.mjs}") ;;
@@ -121,6 +132,49 @@ for f in [0-9]*.mjs; do
   fi
   echo "$((SECONDS - start)) ${f%.mjs}" >>"$DIR/timings.txt"
   echo "-- $f took $((SECONDS - start))s"
-done
+}
+if [ -n "${E2E_QUEUE_DIR:-}" ]; then
+  # Each positional arg is one queue item: a single suite or a space-separated
+  # `together` group that must execute sequentially on one database.
+  used=
+  for item in "$@"; do
+    claim_key=${item// /+}
+    if ! mkdir "$E2E_QUEUE_DIR/$claim_key" 2>/dev/null; then
+      if [ -d "$E2E_QUEUE_DIR/$claim_key" ]; then
+        continue
+      fi
+      echo "FATAL: cannot claim queue item $claim_key in $E2E_QUEUE_DIR" >&2
+      exit 2
+    fi
+    # Which lane takes an item, and after which others, changes from run to run,
+    # so each item starts from the seed's database: a suite that sees what
+    # another left behind fails only in some runs.
+    if [ -n "$used" ]; then
+      ./server.sh stop
+      rm -f "$DIR"/wp.db*
+      cp "${E2E_SEED_DIR:?}"/wp.db* "$DIR/"
+      ./server.sh start
+    fi
+    used=1
+    read -r -a group <<<"$item"
+    for f in "${group[@]}"; do
+      if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
+        continue
+      fi
+      run_suite "$f"
+    done
+  done
+else
+  for f in [0-9]*.mjs; do
+    if [ "${E2E_SEEDED:-}" = 1 ] && [ "$f" = 01-signup-flow.mjs ]; then
+      continue
+    fi
+    if [ $# -gt 0 ] && [ "$f" != 01-signup-flow.mjs ]; then
+      match=0; for p in "$@"; do [[ $f == "$p"* ]] && match=1; done
+      [ $match = 1 ] || continue
+    fi
+    run_suite "$f"
+  done
+fi
 [ ! -f "$DIR/timings.txt" ] || echo "total $(awk '{s+=$1} END {print s}' "$DIR/timings.txt")s over $(wc -l <"$DIR/timings.txt") suites"
 exit $fail

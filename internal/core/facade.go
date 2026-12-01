@@ -104,6 +104,7 @@ const (
 	PermAIUse             = kernel.PermAIUse
 	PermAIManage          = kernel.PermAIManage
 	PermUsageRead         = kernel.PermUsageRead
+	PermTranscriptsRead   = kernel.PermTranscriptsRead
 	PermAuditRead         = kernel.PermAuditRead
 	PermServerRead        = kernel.PermServerRead
 	PermForgesManage      = kernel.PermForgesManage

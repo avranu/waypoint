@@ -158,6 +158,8 @@ var logRules = []logRule{
 	{re: lazyre.New(`🏁\s+Job failed`), closing: true},
 	{re: lazyre.New(`^make(?:\[\d+\])?: \*\*\* `), before: 2},
 	{re: lazyre.New(`^npm ERR! `)},
+	{re: lazyre.New(`^\s*TOO NEW\s+`), before: 1},
+	{re: lazyre.New(`^::error(?: [^:]*)?::`)},
 	{re: lazyre.New(`^\s*(?:Error|ERROR|error)(?:\[[^\]]*\])?: `), before: 1, after: 2},
 	{re: lazyre.New(`##\[error\]`)},
 }

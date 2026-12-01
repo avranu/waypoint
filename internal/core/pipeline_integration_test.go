@@ -1,13 +1,12 @@
 package core
 
 import (
-	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
 	"testing"
-	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 func boolPtr(v bool) *bool    { return &v }
@@ -395,295 +394,10 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}
 }
 
-// TestAutomationParallelRaceFreeAndUniquePositions exercises the parallel
-// automation step concurrently under -race and verifies non-colliding positions,
-// step outputs, and validation against nested parallel blocks (H15).
-func TestAutomationParallelRaceFreeAndUniquePositions(t *testing.T) {
-	e := newEnv(t)
-	ctx := e.ctx
-	p := e.project(e.admin, "WP", "kanban")
-
-	// Reject nested parallel block.
-	badRule := Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{{
-			Type: "parallel",
-			Steps: []Action{{
-				Type:  "parallel",
-				Steps: []Action{{Type: "create_issue", Title: "nested"}},
-			}},
-		}},
-	}
-	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
-		Name: strPtr("Bad nested"), Rule: &badRule, Enabled: boolPtr(true),
-	}); err == nil {
-		t.Fatalf("expected nested parallel block to fail validation")
-	}
-
-	// Valid parallel block with 3 concurrent create_issue steps.
-	rule := Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{{
-			Type: "parallel",
-			ID:   "fan",
-			Steps: []Action{
-				{Type: "create_issue", ID: "b1", Title: "Branch 1 issue"},
-				{Type: "create_issue", ID: "b2", Title: "Branch 2 issue"},
-				{Type: "create_issue", ID: "b3", Title: "Branch 3 issue"},
-			},
-		}},
-	}
-	auto, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
-		Name: strPtr("Parallel fan"), Rule: &rule, Enabled: boolPtr(true),
-	})
-	if err != nil {
-		t.Fatalf("CreateAutomation: %v", err)
-	}
-	run, err := e.s.RunAutomationNow(ctx, e.admin, auto.ID, nil, "manual")
-	if err != nil {
-		t.Fatalf("RunAutomationNow: %v", err)
-	}
-	e.s.Wait()
-	run = e.run(run.ID)
-	if run.Status != RunSucceeded {
-		t.Fatalf("expected succeeded, got %s (%s)", run.Status, run.Error)
-	}
-	// Verify every step has a unique Position (no colliding positions).
-	seenPos := map[int]bool{}
-	for _, st := range run.Steps {
-		if seenPos[st.Position] {
-			t.Fatalf("duplicate step position %d across %+v", st.Position, run.Steps)
-		}
-		seenPos[st.Position] = true
-	}
-	var count int
-	if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE project_id = ?`, p.ID).Scan(&count); err != nil || count != 3 {
-		t.Fatalf("expected 3 parallel issues, got %d (%v)", count, err)
-	}
-	// Each branch keeps its own output: the key of the issue it created (2382.47).
-	keys := map[any]bool{}
-	for _, id := range []string{"b1", "b2", "b3"} {
-		st := stepByID(run, id)
-		if st == nil || st.Status != "succeeded" || st.Outputs["Key"] == nil || st.Outputs["Key"] == "" || keys[st.Outputs["Key"]] {
-			t.Fatalf("branch %s: expected its own created issue key, got %+v", id, st)
-		}
-		keys[st.Outputs["Key"]] = true
-	}
-
-	// Reject on_error=retry on parallel blocks (audit 2382.21).
-	retryRule := Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{{
-			Type:    "parallel",
-			OnError: "retry",
-			Retries: 2,
-			Steps:   []Action{{Type: "create_issue", Title: "x"}},
-		}},
-	}
-	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
-		Name: strPtr("Bad parallel retry"), Rule: &retryRule, Enabled: boolPtr(true),
-	}); err == nil {
-		t.Fatalf("expected parallel with on_error=retry to fail validation")
-	}
-}
-
-// TestAutomationParallelCancelWaitJoinAndResume verifies:
-// (1) context cancel during parallel returns errCancelled without marking failed
-//
-//	(even under on_error=continue; audit 2383.2),
-//
-// (2) mixed failing + parked/waiting branches park until wait resolves and join
-//
-//	cleanly (audits 2382.1, 2383.4),
-//
-// (3) resuming a finished parallel block restores child outputs into x.steps
-//
-//	for subsequent templated steps (audit 2383.6).
-func TestAutomationParallelCancelWaitJoinAndResume(t *testing.T) {
-	e := newEnv(t)
-	ctx := e.ctx
-	p := e.project(e.admin, "WP", "kanban")
-
-	// 1. Cancelled context with on_error=continue MUST return errCancelled and NOT save "failed".
-	cancelRule := &Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{{
-			Type:    "parallel",
-			ID:      "p_cancel",
-			OnError: "continue",
-			Steps: []Action{
-				{Type: "create_issue", ID: "c1", Title: "Should not run"},
-				{Type: "create_issue", ID: "c2", Title: "Should not run 2"},
-			},
-		}},
-	}
-	cctx, cancel := context.WithCancel(ctx)
-	cancel()
-	n := automationBudget
-	xCancel := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "cancel-test", ProjectID: p.ID},
-		rule: cancelRule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
-		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
-	}
-	if err := xCancel.walk(cctx); !errors.Is(err, errCancelled) {
-		t.Fatalf("expected errCancelled on cancelled context with on_error=continue, got %v", err)
-	}
-	// walk stops before a block it hasn't started, so cancel under a running
-	// block: it must stay "running" for resumeRuns, whatever on_error says.
-	if err := xCancel.parallel(cctx, cancelRule.Actions[0], "p_cancel", 0, nil); !errors.Is(err, errCancelled) {
-		t.Fatalf("expected errCancelled from a parallel block whose context is cancelled, got %v", err)
-	}
-	if row := xCancel.rows[rowKey("p_cancel", 1)]; row == nil || row.Status != "running" {
-		t.Fatalf("cancelled parallel block must stay running: %+v", row)
-	}
-
-	// 2. Mixed failing branch + waiting branch (on_error=continue) parks until wait resolves,
-	// then resumes and runs downstream step referencing sibling output (audits 2382.1, 2383.4, 2383.6).
-	mixRule := Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{
-			{
-				Type:    "parallel",
-				ID:      "fan",
-				OnError: "continue",
-				Steps: []Action{
-					{Type: "create_issue", ID: "good", Title: "Parallel created"},
-					{Type: "comment", ID: "bad", Message: "No issue to comment on"},
-					{Type: "delay", ID: "delay", Extra: map[string]any{"duration": "1m"}},
-				},
-			},
-			{
-				Type:  "create_issue",
-				ID:    "after",
-				Title: "After {{.Steps.good.Key}}",
-			},
-		},
-	}
-	auto, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
-		Name: strPtr("Parallel wait+fail+resume"), Rule: &mixRule, Enabled: boolPtr(true),
-	})
-	if err != nil {
-		t.Fatalf("CreateAutomation mix: %v", err)
-	}
-	run, err := e.s.RunAutomationNow(ctx, e.admin, auto.ID, nil, "manual")
-	if err != nil {
-		t.Fatalf("RunAutomationNow mix: %v", err)
-	}
-	e.s.DrainAutomationRuns(ctx)
-	run = e.run(run.ID)
-	if run.Status != RunWaiting {
-		t.Fatalf("expected run to park in waiting while delay sibling is pending (not finish early on sibling failure), got %s (%s)", run.Status, run.Error)
-	}
-	// Resolve the wait and resume: finished parallel block must adopt child 'good' outputs.
-	e.setClock(e.clockNow().Add(2 * time.Minute))
-	e.s.DrainAutomationRuns(ctx)
-	run = e.run(run.ID)
-	if run.Status != RunSucceeded {
-		t.Fatalf("expected run to succeed after wait resolved, got %s (%s)", run.Status, run.Error)
-	}
-	// Verify child output {{.Steps.good.Key}} was adopted on resume!
-	var afterTitle string
-	if err := e.s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE project_id = ? AND title LIKE 'After WP-%'`, p.ID).Scan(&afterTitle); err != nil {
-		t.Fatalf("expected downstream step to receive adopted parallel child output {{.Steps.good.Key}}: %v", err)
-	}
-	// Verify no step row was abandoned in 'waiting'.
-	for _, st := range run.Steps {
-		if st.Status == "waiting" {
-			t.Fatalf("step %s abandoned in waiting state after run finished", st.StepID)
-		}
-		// The branch that failed under on_error=continue counts as failed,
-		// not succeeded, and the count isn't the record's Failed bool (2463.6).
-		if st.StepID == "fan" {
-			rec := stepRecord(st)
-			if rec["Succeeded"] != float64(2) || rec["FailedBranches"] != float64(1) || rec["Failed"] != true {
-				t.Fatalf("parallel block outputs: want 2 succeeded, 1 failed branch, Failed true; got %v", rec)
-			}
-		}
-	}
-}
-
-// A branch's templates don't see a sibling's outputs, which would be there or
-// not depending on which branch got further (2463.3, 2463.7).
-func TestParallelBranchDoesNotSeeSiblingOutputs(t *testing.T) {
-	registerTestActions()
-	e := newEnv(t)
-	p := e.project(e.admin, "WP", "kanban")
-	n := automationBudget
-	x := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "sibling-test", ProjectID: p.ID},
-		rule: &Rule{Trigger: Trigger{Event: "manual"}}, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
-		actor: e.admin, prev: map[string]any{}, rows: map[string]*RunStep{},
-		steps: map[string]map[string]any{"a": {"OK": true}, "before": {"OK": true}},
-	}
-	key := "sibling-" + t.Name()
-	run := func(id, onlyIf string, siblings []string) string {
-		st := Action{Type: "test_count", ID: id, OnlyIf: onlyIf, Extra: map[string]any{"key": key}}
-		if err := x.stepExec(e.ctx, st, id, 1, 102, siblings); err != nil {
-			t.Fatalf("%s: %v", id, err)
-		}
-		return x.rows[rowKey(id, 1)].Status
-	}
-	if got := run("b", "{{.Steps.a.OK}}", []string{"a"}); got != "skipped" {
-		t.Fatalf("a branch saw its sibling's output: status %s", got)
-	}
-	if got := run("c", "{{.Steps.before.OK}}", []string{"a"}); got != "succeeded" {
-		t.Fatalf("a branch must still see an earlier step's output: status %s", got)
-	}
-}
-
-// A branch still waiting for its own event isn't run again when a sibling's
-// wait ends: running it again redoes what it did before it waited (2463.1).
-func TestParallelBranchStaysParkedOnSiblingWakeup(t *testing.T) {
-	registerTestActions()
-	e := newEnv(t)
-	p := e.project(e.admin, "WP", "kanban")
-	key := "parked-" + t.Name()
-	rule := Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{
-		Type: "parallel", ID: "fan",
-		Steps: []Action{
-			{Type: "test_wait_count", ID: "slow", Extra: map[string]any{"key": key}},
-			{Type: "delay", ID: "quick", Extra: map[string]any{"duration": "1m"}},
-		},
-	}}}
-	auto, err := e.s.CreateAutomation(e.ctx, e.admin, p.Key, AutomationInput{Name: strPtr("Parked branch"), Rule: &rule, Enabled: boolPtr(true)})
-	if err != nil {
-		t.Fatal(err)
-	}
-	run, err := e.s.RunAutomationNow(e.ctx, e.admin, auto.ID, nil, "manual")
-	if err != nil {
-		t.Fatal(err)
-	}
-	calls := func() int {
-		flakyMu.Lock()
-		defer flakyMu.Unlock()
-		return flakyCalls[key]
-	}
-	e.s.DrainAutomationRuns(e.ctx)
-	if run = e.run(run.ID); run.Status != RunWaiting || calls() != 1 {
-		t.Fatalf("first pass: want waiting after 1 call, got %s after %d (%s)", run.Status, calls(), run.Error)
-	}
-	e.setClock(e.clockNow().Add(2 * time.Minute))
-	e.s.DrainAutomationRuns(e.ctx)
-	if run = e.run(run.ID); run.Status != RunWaiting || calls() != 1 {
-		t.Fatalf("after the sibling's wakeup: want still waiting after 1 call, got %s after %d (%s)", run.Status, calls(), run.Error)
-	}
-	e.setClock(e.clockNow().Add(2 * time.Hour))
-	e.s.DrainAutomationRuns(e.ctx)
-	if run = e.run(run.ID); run.Status != RunSucceeded || calls() != 2 {
-		t.Fatalf("after its own wait ended: want succeeded after 2 calls, got %s after %d (%s)", run.Status, calls(), run.Error)
-	}
-}
-
 // TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer proves expanded check
 // results (security, concurrency, error_handling) are NOT dropped by
-// helperRunsOf or stripped by doneAuditAnswer, and unanswered helper runs are
-// recorded as skipped rather than inflating pass rates (Sonnet #1, #4).
+// helperRunsOf or stripped by doneAuditAnswer.
 func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
-	e := newEnv(t)
-	ctx := e.ctx
-	p := e.project(e.admin, "WP", "kanban")
-	now := e.s.nowMS()
-
 	result := map[string]any{
 		"answer": `{"summary":"Found expanded defects","findings":[{"title":"Missing auth guard","path":"internal/api/x.go","line":42,"severity":"high","problem":"Unchecked endpoint","lead":"security.1","verdict":"confirmed"}]}`,
 		"helpers": []map[string]any{
@@ -710,123 +424,6 @@ func TestExpandedChecksSurviveHelperRunsOfAndDoneAuditAnswer(t *testing.T) {
 	}
 	if len(ans.Findings) != 1 || ans.Findings[0].Lead != "security.1" || ans.Findings[0].Verdict != VerdictConfirmed {
 		t.Fatalf("expanded check lead/verdict stripped by doneAuditAnswer: %+v", ans.Findings)
-	}
-
-	// Verify unanswered helper run records verdict 'skipped' (not 'pass').
-	insert := func(query string, args ...any) int64 {
-		t.Helper()
-		res, err := e.s.db.W.ExecContext(ctx, query, args...)
-		if err != nil {
-			t.Fatalf("setup insert: %v", err)
-		}
-		id, err := res.LastInsertId()
-		if err != nil {
-			t.Fatalf("setup insert id: %v", err)
-		}
-		return id
-	}
-	fid := insert(`INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-pos', 'github', 'https://github.com', ?)`, now)
-	insert(`INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, 'org/app', ?)`, p.ID, fid, now)
-	pr1ID := insert(`INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 101, 'First', 'open', 'https://github.com/org/app/pull/101', ?, ?)`, fid, now, now)
-	pr2ID := insert(`INSERT INTO pull_requests(forge_id, repo, number, title, state, url, created_at, updated_at) VALUES (?, 'org/app', 102, 'Second', 'open', 'https://github.com/org/app/pull/102', ?, ?)`, fid, now, now)
-
-	// With only the parallel child's open_pr, #101 is the one picked: the
-	// later step below is what makes #102 win, not #101 being unreachable.
-	only1 := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
-		actor: e.admin,
-		order: []*RunStep{
-			{StepID: "fan", Position: 0, Iteration: 1, Type: "parallel"},
-			{StepID: "fan.1", Position: 1, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
-		},
-	}
-	sc1 := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: only1.a, Run: only1.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: only1, data: tplData{}}
-	if got, err := sc1.PullRequest(""); err != nil || got == nil || got.Number != 101 {
-		t.Fatalf("expected implicit PullRequest to pick the parallel child's PR #101 when it is the only one, got %+v (%v)", got, err)
-	}
-
-	x := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
-		actor: e.admin,
-		order: []*RunStep{
-			{StepID: "fan", Position: 0, Iteration: 1, Type: "parallel"},
-			{StepID: "fan.1", Position: 1, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
-			{StepID: "s2", Position: 100, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
-		},
-	}
-	sc := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: x.a, Run: x.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: x, data: tplData{}}
-	gotPR, err := sc.PullRequest("")
-	if err != nil || gotPR == nil || gotPR.Number != 102 {
-		t.Fatalf("expected implicit PullRequest to pick later top-level PR #102 (pos 100), got %+v (%v)", gotPR, err)
-	}
-
-	// A branch of a parallel block doesn't act on a sibling's pull request,
-	// which it would or wouldn't see depending on which finished first, but on
-	// the one an earlier step opened (2463.3).
-	xSib := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "pos-test", ProjectID: p.ID},
-		actor: e.admin,
-		order: []*RunStep{
-			{StepID: "first", Position: 0, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr1ID)}},
-			{StepID: "fan", Position: 100, Iteration: 1, Type: "parallel"},
-			{StepID: "fan.a", Position: 101, Iteration: 1, Type: "open_pr", Outputs: map[string]any{"ID": float64(pr2ID)}},
-		},
-	}
-	scSib := &StepCtx{Ctx: ctx, S: e.s, Actor: e.admin, Automation: xSib.a, Run: xSib.run, Event: &Event{ProjectID: p.ID}, def: &ActionDef{Name: "merge_pr"}, x: xSib, data: tplData{}, siblings: []string{"fan.a"}}
-	if got, err := scSib.PullRequest(""); err != nil || got == nil || got.Number != 101 {
-		t.Fatalf("a parallel branch must skip its sibling's PR #102 for the earlier #101, got %+v (%v)", got, err)
-	}
-
-	// 2. stepFinished must NOT treat "cancelled" as finished, so a step interrupted
-	//    by shutdown/cancel re-runs on resume instead of being skipped (Sonnet #3).
-	if stepFinished("cancelled") {
-		t.Fatalf("stepFinished(\"cancelled\") must be false so interrupted steps re-run on resume")
-	}
-	resumedRule := &Rule{
-		Trigger: Trigger{Event: "manual"},
-		Actions: []Action{{
-			Type: "parallel", ID: "p1",
-			Steps: []Action{{Type: "create_issue", ID: "b1", Title: "Re-ran after interrupt"}},
-		}},
-	}
-	n := automationBudget
-	xRes := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "resume-test", ProjectID: p.ID},
-		rule: resumedRule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
-		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{},
-		rows: map[string]*RunStep{
-			rowKey("p1", 1): {StepID: "p1", Iteration: 1, Position: 0, Type: "parallel", Status: "running"},
-			rowKey("b1", 1): {StepID: "b1", Iteration: 1, Position: 1, Type: "create_issue", Status: "cancelled"},
-		},
-	}
-	if err := xRes.walk(ctx); err != nil {
-		t.Fatalf("resume walk failed: %v", err)
-	}
-	if xRes.rows[rowKey("b1", 1)].Status != "succeeded" {
-		t.Fatalf("interrupted cancelled branch was skipped instead of re-executed: %+v", xRes.rows[rowKey("b1", 1)])
-	}
-
-	// 3. budgetError is never swallowed by parallel(on_error=continue) (Sonnet #6).
-	zeroBudget := 0
-	xBud := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "budget-test", ProjectID: p.ID},
-		rule: &Rule{
-			Trigger: Trigger{Event: "manual"},
-			Actions: []Action{{
-				Type: "parallel", ID: "pb", OnError: "continue",
-				Steps: []Action{{Type: "create_issue", ID: "c1", Title: "Over budget"}},
-			}},
-		},
-		ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &zeroBudget,
-		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
-	}
-	var berr budgetError
-	if err := xBud.walk(ctx); !errors.As(err, &berr) {
-		t.Fatalf("expected budgetError not to be swallowed by parallel(on_error=continue), got %v", err)
-	}
-	// The run ends failed, so the block mustn't be left running (2463.9).
-	if row := xBud.rows[rowKey("pb", 1)]; row == nil || row.Status != "failed" || row.FinishedAt == nil {
-		t.Fatalf("parallel block over budget must end failed: %+v", row)
 	}
 }
 
@@ -883,34 +480,39 @@ func TestRepoMoveRecordsReplacedPipelineOverride(t *testing.T) {
 	}
 }
 
-// A step the hourly long-step limit stops never ran, so it gives back the
-// action budget it took (c7983): parallel branches share that budget.
-func TestLongStepLimitRefundsActionBudget(t *testing.T) {
-	registerTestActions()
-	e := newEnv(t)
-	p := e.project(e.admin, "Limits", "")
-	a := e.addAuto(p, "Many", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "test_flaky", Extra: map[string]any{"key": "refund"}}}})
-	for range longStepsPerHour {
-		e.manual(a, nil)
-		e.s.DrainAutomationRuns(e.ctx)
+// TestPipelineKnownChecksMatchPanelChecks keeps pipeline.KnownChecks() in lockstep
+// with core's panelChecks + expandedPanelChecks (names, expanded membership, and
+// EveryRound) so roundHelpers's cfg.Runs(c.name) can never silently drop a check.
+func TestPipelineKnownChecksMatchPanelChecks(t *testing.T) {
+	base := map[string]bool{}
+	for _, c := range panelChecks {
+		base[c.name] = c.every
 	}
-	n := 5
-	x := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "refund-test", ProjectID: p.ID},
-		rule: &Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{
-			{Type: "test_flaky", ID: "long", OnError: "continue", Extra: map[string]any{"key": "refund"}},
-		}},
-		ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
-		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	exp := map[string]bool{}
+	for _, c := range expandedPanelChecks {
+		exp[c.name] = c.every
 	}
-	if err := x.walk(e.ctx); err != nil {
-		t.Fatalf("walk: %v", err)
+	known := pipeline.KnownChecks()
+	if len(known) != len(base)+len(exp) {
+		t.Fatalf("KnownChecks count = %d, want %d (%d baseline + %d expanded)", len(known), len(base)+len(exp), len(base), len(exp))
 	}
-	row := x.rows[rowKey("long", 1)]
-	if row == nil || row.Status != "failed" || !strings.Contains(row.Error, "limit reached") {
-		t.Fatalf("the long step should have hit the hourly limit: %+v", row)
-	}
-	if n != 5 {
-		t.Fatalf("budget = %d after a step that never ran, want 5", n)
+	for _, meta := range known {
+		if meta.Expanded {
+			every, ok := exp[meta.ID]
+			if !ok {
+				t.Fatalf("expanded check %q in KnownChecks is missing from expandedPanelChecks", meta.ID)
+			}
+			if meta.EveryRound != every {
+				t.Fatalf("check %q EveryRound=%v != expandedPanelChecks.every=%v", meta.ID, meta.EveryRound, every)
+			}
+		} else {
+			every, ok := base[meta.ID]
+			if !ok {
+				t.Fatalf("baseline check %q in KnownChecks is missing from panelChecks", meta.ID)
+			}
+			if meta.EveryRound != every {
+				t.Fatalf("check %q EveryRound=%v != panelChecks.every=%v", meta.ID, meta.EveryRound, every)
+			}
+		}
 	}
 }

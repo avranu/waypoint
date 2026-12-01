@@ -1,11 +1,15 @@
 package main
 
 import (
+	"context"
 	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"testing"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/testnet"
 )
@@ -38,6 +42,66 @@ func TestTranscriptDir(t *testing.T) {
 		t.Setenv("WAYPOINT_TRANSCRIPT_DIR", in)
 		if got := transcriptDir(db); got != want {
 			t.Errorf("%q: %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestRunBackupCLI(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "waypoint.db")
+	backups := filepath.Join(dir, "backups")
+	t.Setenv("WAYPOINT_DB", dbPath)
+	if err := os.MkdirAll(backups, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	base := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	for i, name := range []string{"pre-deploy-v0.1.0.db", "pre-deploy-v0.1.1.db", "pre-deploy-v0.1.2.db", "pre-deploy-v0.1.3.db"} {
+		p := filepath.Join(backups, name)
+		if err := os.WriteFile(p, []byte("old"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		mt := base.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(p, mt, mt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out := filepath.Join(backups, "pre-deploy-v0.1.4.db")
+	if err := runBackup(context.Background(), []string{
+		"--check-space", "--headroom-mb", "1",
+		"--prune-prefix", "pre-deploy-", "--keep", "3", "--unique",
+		out,
+	}); err != nil {
+		t.Fatalf("runBackup: %v", err)
+	}
+	entries, err := os.ReadDir(backups)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var names []string
+	for _, e := range entries {
+		names = append(names, e.Name())
+	}
+	slices.Sort(names)
+	want := []string{"pre-deploy-v0.1.2.db", "pre-deploy-v0.1.3.db", "pre-deploy-v0.1.4.db"}
+	if !slices.Equal(names, want) {
+		t.Errorf("backups = %v, want %v", names, want)
+	}
+	if err := runBackup(context.Background(), []string{"--keep", "3", out}); err == nil {
+		t.Error("expected --keep without --prune-prefix to fail")
+	}
+	// 2^43 MiB would wrap to a negative byte count and read as "automatic".
+	err = runBackup(context.Background(), []string{"--headroom-mb", "8796093022208", filepath.Join(backups, "huge.db")})
+	if err == nil || !strings.Contains(err.Error(), "--headroom-mb") {
+		t.Errorf("huge --headroom-mb: err = %v, want it refused", err)
+	}
+}
+
+func TestPreDeployBackupKeep(t *testing.T) {
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	for value, want := range map[string]int{"": 3, "10": 10, "1": 1, "0": 3, "-2": 3, "ten": 3} {
+		t.Setenv("WAYPOINT_DEPLOY_BACKUP_KEEP", value)
+		if got := preDeployBackupKeep(log); got != want {
+			t.Errorf("preDeployBackupKeep(%q) = %d, want %d", value, got, want)
 		}
 	}
 }
