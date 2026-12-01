@@ -1,11 +1,24 @@
 export type PipelineLayerSource = 'system' | 'user' | 'project' | 'repo'
 
+export type DeterministicGateMode = 'off' | 'warn' | 'block'
+
 export interface PipelineCheckMeta {
   id: string
   label: string
   every_round: boolean
   expanded?: boolean
+  tier: 'mechanical' | 'judgment' | 'two_stage' | 'propose_judge' | string
   default_model: string
+  default_judge_model?: string
+  diff_types?: string[]
+  human_only?: boolean
+  description: string
+}
+
+export interface PipelineDeterministicMeta {
+  id: string
+  label: string
+  default_mode: DeterministicGateMode
   description: string
 }
 
@@ -13,21 +26,63 @@ export interface PipelineCheckConfig {
   enabled: boolean
   runs?: boolean
   model?: string
+  judge_model?: string
 }
 
 export interface PipelineCheckOverride {
   enabled?: boolean
   model?: string
+  judge_model?: string
+}
+
+export interface PipelineDeterministicConfig {
+  mode: DeterministicGateMode
+  ui_globs?: string[]
+}
+
+export interface PipelineDeterministicOverride {
+  mode?: DeterministicGateMode
+  ui_globs?: string[]
+}
+
+export interface PipelineLoopPolicy {
+  max_rounds: number
+  yield_floor: number
+  need_base: number
+  need_growth: number
+  disable_probes: boolean
+}
+
+export interface PipelineLoopPolicyOverride {
+  max_rounds?: number
+  yield_floor?: number
+  need_base?: number
+  need_growth?: number
+  disable_probes?: boolean
+}
+
+export interface PipelineAggregatorConfig {
+  max_findings: number
+}
+
+export interface PipelineAggregatorOverride {
+  max_findings?: number
 }
 
 export interface PipelineConfig {
   expanded_checks: boolean
   checks: Record<string, PipelineCheckConfig>
+  deterministic: Record<string, PipelineDeterministicConfig>
+  loop: PipelineLoopPolicy
+  aggregator: PipelineAggregatorConfig
 }
 
 export interface PipelineConfigOverride {
   expanded_checks?: boolean
   checks?: Record<string, PipelineCheckOverride>
+  deterministic?: Record<string, PipelineDeterministicOverride>
+  loop?: PipelineLoopPolicyOverride
+  aggregator?: PipelineAggregatorOverride
 }
 
 // checkStateLabel is what a check's Effective badge says, driven by the
@@ -66,6 +121,9 @@ export interface SavePipelineOverrideInput {
 export interface PipelineLayerProvenance {
   expanded_checks: PipelineLayerSource
   checks: Record<string, PipelineLayerSource>
+  deterministic: Record<string, PipelineLayerSource>
+  loop: PipelineLayerSource
+  aggregator: PipelineLayerSource
 }
 
 export interface ResolvedPipeline {
@@ -80,6 +138,7 @@ export interface ResolvedPipeline {
   provenance: PipelineLayerProvenance
   repo_overrides: string[]
   catalog: PipelineCheckMeta[]
+  deterministic_catalog: PipelineDeterministicMeta[]
   updated_at?: string
 }
 
@@ -94,6 +153,8 @@ export interface PipelineCheckRunRecord {
   category: string
   check_name: string
   model?: string
+  judge_model?: string
+  diff_type?: string
   verdict: string
   findings_count: number
   confirmed_count: number
@@ -110,6 +171,8 @@ export interface PipelineCheckEfficacyStat {
   phase: string
   category: string
   model: string
+  judge_model?: string
+  diff_type?: string
   runs: number
   passed: number
   warned: number

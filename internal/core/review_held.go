@@ -337,7 +337,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
-		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
+		Issue: r.key, For: r.key, Also: bp.Also, HeadSHA: bp.HeadSHA, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed {
 		in2.Review, in2.Body = ShipAuto, body

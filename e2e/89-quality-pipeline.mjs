@@ -88,12 +88,15 @@ try {
       fullPage: true,
     });
 
-    // 2. Project Settings -> Quality Pipeline inherits User opt-in, then opts out project scope
+    // 2. Project Settings -> Quality Pipeline inherits User opt-in, shows deterministic gates & loop policy, then opts out project scope
     await page.goto(`${base}/p/${key}/settings?tab=pipeline`);
     await page
       .getByRole("heading", { name: "Quality Pipeline", exact: true })
       .waitFor();
     await page.getByText("Effective: On").waitFor();
+    await page.getByRole("heading", { name: "Deterministic pre-ship gates" }).waitFor();
+    await page.getByRole("heading", { name: /Review loop policy/i }).waitFor();
+    ok(true, `deterministic pre-ship gates and review loop policy sections render (${tag})`);
 
     const overflowPipe = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
@@ -104,7 +107,14 @@ try {
       fullPage: true,
     });
 
-    // Override expanded checks to Opt out (Off) and save
+    // Save deterministic gate mode + loop max_rounds + aggregator max_findings alongside opt-out
+    await page.getByLabel("Targeted Test Evidence mode override").click();
+    await page.getByRole("option", { name: "Block", exact: true }).click();
+    // Typed key by key: the separators must survive while the list is parsed.
+    const uiGlobs = page.getByLabel("UI screenshot custom path globs");
+    await uiGlobs.pressSequentially("app/**/*.vue, site/**/*.css");
+    await page.getByLabel("Max review rounds").fill("4");
+    await page.getByLabel("Max panel findings").fill("15");
     await page.getByLabel("Expanded quality checks override").click();
     await page.getByRole("option", { name: "Opt out (Off)" }).click();
     await page.getByRole("button", { name: "Save override" }).click();
@@ -112,13 +122,21 @@ try {
     await page.getByText("Effective: Off").waitFor();
     ok(
       true,
-      `saved sparse opt-out override and verified effective state (${tag})`,
+      `saved sparse opt-out, deterministic block, loop & aggregator overrides (${tag})`,
     );
 
     // Reload and confirm persistence
     await page.reload();
     await page.getByText("Effective: Off").waitFor();
-    ok(true, `persisted sparse opt-out override across reload (${tag})`);
+    ok(
+      (await page.getByLabel("Max review rounds").inputValue()) === "4" &&
+        (await page.getByLabel("Max panel findings").inputValue()) === "15",
+      `persisted loop & aggregator overrides across reload (${tag})`,
+    );
+    ok(
+      (await uiGlobs.inputValue()) === "app/**/*.vue, site/**/*.css",
+      `persisted UI screenshot globs across reload (${tag})`,
+    );
 
     // Form controls and scope switching are disabled while a save is in flight
     // so mid-flight edits cannot be lost or written to the wrong scope.

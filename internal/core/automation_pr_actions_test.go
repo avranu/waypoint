@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -406,5 +407,57 @@ func TestFixCIStep(t *testing.T) {
 	}
 	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
 		t.Fatalf("a job for a cancelled run: %+v", w.Job)
+	}
+}
+
+// The quality steps read the pull request's diff from the forge when given
+// none, and don't pass what they couldn't read; open_pr closes again a pull
+// request whose diff a gate blocks (audit 2467.9).
+func TestQualityStepsScanThePullRequestsDiff(t *testing.T) {
+	ae := newAgentEnv(t)
+	lf := newLandForge(ae.shipEnv)
+	leak := "diff --git a/cfg.go b/cfg.go\n--- a/cfg.go\n+++ b/cfg.go\n@@ -0,0 +1,1 @@\n+const k = \"ghp_" + "1234567890abcdef1234567890abcdef1234\"\n"
+	setDiff := func(sha string) {
+		ae.sg.mu.Lock()
+		defer ae.sg.mu.Unlock()
+		ae.sg.diffs[sha] = leak
+	}
+	pr := ae.openPR5()
+	setDiff(pr.HeadSHA)
+	qc := ae.addAuto(ae.p, "Check", Rule{Trigger: Trigger{Event: "manual"}, Inputs: []RuleInput{{Name: "branch", Type: "text"}}, Actions: []Action{
+		{Type: "quality_check", ID: "qc", Extra: map[string]any{"repo": "me/app", "branch": "{{.Inputs.branch}}", "fail_on_block": false}},
+	}})
+	for branch, want := range map[string]string{pr.HeadRef: "potential secret", "no/pull-request": "not scanned"} {
+		run := ae.manual(qc, map[string]any{"branch": branch})
+		ae.work()
+		out := stepByID(ae.runStatus(run), "qc").Outputs
+		if out["Blocked"] != true || out["Passed"] != false || !strings.Contains(fmt.Sprint(out["Failures"]), want) {
+			t.Errorf("%s: outputs = %+v, want blocked over %q", branch, out, want)
+		}
+	}
+
+	ae.sg.afterCreate = func(p ForgePR) error { setDiff(p.HeadSHA); return nil }
+	open := ae.addAuto(ae.p, "Open", Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{
+		{Type: "open_pr", ID: "pr", Extra: map[string]any{"head": "review/leak", "title": "Leaks"}},
+	}})
+	run := ae.manual(open, nil)
+	ae.work()
+	r := ae.runStatus(run)
+	if _, _, closed := lf.lists(); r.Status != RunFailed || !strings.Contains(r.Error, "potential secret") || !slices.Equal(closed, []int{101}) {
+		t.Fatalf("open_pr: %s %q, closed %v; want it blocked and #101 closed", r.Status, r.Error, closed)
+	}
+}
+
+// A judge step given more candidates than it can read fails, rather than
+// leaving the ones past the cut in none of its outputs (audit 2467.13).
+func TestJudgeStepRefusesCandidatesItCannotReadWhole(t *testing.T) {
+	ae := newAgentEnv(t)
+	a := ae.addAuto(ae.p, "Judge", Rule{Trigger: Trigger{Event: "manual"}, Inputs: []RuleInput{{Name: "candidates", Type: "text"}}, Actions: []Action{
+		{Type: "judge", ID: "j", Models: []ChainModel{{Model: "opencode/muse-spark-1.3-contributor-free"}}, Extra: map[string]any{"input": "{{.Inputs.candidates}} {{.Inputs.candidates}} {{.Inputs.candidates}}"}},
+	}})
+	run := ae.manual(a, map[string]any{"candidates": strings.Repeat("candidate ", 1000)})
+	ae.work()
+	if r := ae.runStatus(run); r.Status != RunFailed || !strings.Contains(r.Error, "judges at most") {
+		t.Fatalf("status = %s (%s)", r.Status, r.Error)
 	}
 }

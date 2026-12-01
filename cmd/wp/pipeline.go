@@ -170,10 +170,30 @@ func cmdPipelineShow(c *cli, args []string) error {
 	}
 	_, _ = fmt.Fprintf(c.out, "Quality Pipeline [%s] scope=%s source=%s v%d\n", proj, cmpStr(res.Repo, "project"), res.Source, res.Version)
 	_, _ = fmt.Fprintf(c.out, "Expanded checks: %v (from %s)\n", res.Effective.ExpandedChecks, res.Provenance.ExpandedChecks)
+	_, _ = fmt.Fprintf(c.out, "Loop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v (from %s)\n",
+		res.Effective.Loop.MaxRounds, res.Effective.Loop.YieldFloor, res.Effective.Loop.NeedBase, res.Effective.Loop.NeedGrowth, res.Effective.Loop.DisableProbes, res.Provenance.Loop)
+	_, _ = fmt.Fprintf(c.out, "Aggregator: max_findings=%d (from %s)\n", res.Effective.Aggregator.MaxFindings, res.Provenance.Aggregator)
 	if len(res.RepoOverrides) > 0 {
 		_, _ = fmt.Fprintf(c.out, "Repo overrides: %s\n", strings.Join(res.RepoOverrides, ", "))
 	}
-	_, _ = fmt.Fprintln(c.out, "\nChecks:")
+	if len(res.Effective.Deterministic) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nDeterministic pre-ship gates:")
+		dnames := make([]string, 0, len(res.Effective.Deterministic))
+		for id := range res.Effective.Deterministic {
+			dnames = append(dnames, id)
+		}
+		slices.Sort(dnames)
+		for _, id := range dnames {
+			d := res.Effective.Deterministic[id]
+			src := res.Provenance.Deterministic[id]
+			extra := ""
+			if len(d.UIGlobs) > 0 {
+				extra = " globs=" + strings.Join(d.UIGlobs, ",")
+			}
+			_, _ = fmt.Fprintf(c.out, "  [%-5s] %-22s%s (from %s)\n", d.Mode, id, extra, src)
+		}
+	}
+	_, _ = fmt.Fprintln(c.out, "\nLLM panel checks:")
 	names := make([]string, 0, len(res.Effective.Checks))
 	for id := range res.Effective.Checks {
 		names = append(names, id)
@@ -182,12 +202,16 @@ func cmdPipelineShow(c *cli, args []string) error {
 	for _, id := range names {
 		chk := res.Effective.Checks[id]
 		src := res.Provenance.Checks[id]
+		judge := ""
+		if chk.JudgeModel != "" {
+			judge = " judge=" + chk.JudgeModel
+		}
 		// An enabled expanded check doesn't run while expanded checks are off.
 		note := ""
 		if res.Effective.GatedOff(id) {
 			note = ", expanded checks off"
 		}
-		_, _ = fmt.Fprintf(c.out, "  [%s] %-14s model=%-16s (from %s%s)\n", onOff(res.Effective.Runs(id)), id, chk.Model, src, note)
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-12s%s (from %s%s)\n", onOff(res.Effective.Runs(id)), id, chk.Model, judge, src, note)
 	}
 	return nil
 }
@@ -385,8 +409,16 @@ func cmdPipelineRuns(c *cli, args []string) error {
 		return nil
 	}
 	for _, r := range runs {
-		_, _ = fmt.Fprintf(c.out, "%-8s %-10s %-16s %-8s model=%-12s findings=%d confirmed=%d fixed=%d rej=%d %dms\n",
-			cmpStr(r.IssueKey, "-"), r.Phase, r.CheckName, r.Verdict, cmpStr(r.Model, "default"),
+		modelDesc := cmpStr(r.Model, "default")
+		if r.JudgeModel != "" {
+			modelDesc += "->" + r.JudgeModel
+		}
+		diffDesc := ""
+		if r.DiffType != "" {
+			diffDesc = " diff=" + r.DiffType
+		}
+		_, _ = fmt.Fprintf(c.out, "%-8s %-10s %-16s %-8s model=%-16s%s findings=%d confirmed=%d fixed=%d rej=%d %dms\n",
+			cmpStr(r.IssueKey, "-"), r.Phase, r.CheckName, r.Verdict, modelDesc, diffDesc,
 			r.FindingsCount, r.ConfirmedCount, r.FixedCount, r.RejectedCount, r.DurationMS)
 	}
 	return nil
@@ -420,8 +452,16 @@ func cmdQualityPipelineReport(c *cli, args []string) error {
 	if len(rep.ByCheck) > 0 {
 		_, _ = fmt.Fprintln(c.out, "\nBy Check & Model:")
 		for _, ch := range rep.ByCheck {
-			_, _ = fmt.Fprintf(c.out, "  %-16s %-12s runs=%-4d conf=%3.0f%% settled=%3.0f%% (fixed=%d rej=%d) prior=%.2f cost=$%.3f\n",
-				ch.CheckName, cmpStr(ch.Model, "default"), ch.Runs, ch.ConfirmationRate*100, ch.SettledPrecision*100,
+			modelDesc := cmpStr(ch.Model, "default")
+			if ch.JudgeModel != "" {
+				modelDesc += "->" + ch.JudgeModel
+			}
+			diffDesc := ""
+			if ch.DiffType != "" {
+				diffDesc = " [" + ch.DiffType + "]"
+			}
+			_, _ = fmt.Fprintf(c.out, "  %-16s %-16s%s runs=%-4d conf=%3.0f%% settled=%3.0f%% (fixed=%d rej=%d) prior=%.2f cost=$%.3f\n",
+				ch.CheckName, modelDesc, diffDesc, ch.Runs, ch.ConfirmationRate*100, ch.SettledPrecision*100,
 				ch.Fixed, ch.Rejected, ch.PriorWeight, ch.TotalCostUSD)
 		}
 	}
