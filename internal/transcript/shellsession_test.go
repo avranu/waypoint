@@ -206,23 +206,26 @@ func TestScriptWritesReadsTheWholeScript(t *testing.T) {
 	}
 	// A read-only named path past >4096 unrelated identifiers is still recognized
 	// as read-only (not falsely flagged as a write when the identifier scan stops).
-	readOnlyAfterPad := strings.Repeat("# pad\n", 5000) + "r = '.claude/settings.json'\nopen(r)\nopen('out.txt','w').write('x')\n"
+	// The unfollowable write makes the reading list the strings the script
+	// spells, which is where a name only read is told apart.
+	readOnlyAfterPad := strings.Repeat("# pad\n", 5000) + "r = '.claude/settings.json'\nopen(r)\nopen(target(),'w').write('x')\n"
 	if got := ScriptWrites(readOnlyAfterPad); slices.Contains(got, ".claude/settings.json") {
 		t.Errorf("read-only named path past 5000 comment tokens flagged as write: %v", got)
 	}
 	// Multi-line assignments (newline before or after '=') are still traced.
 	multiline := "p = 'out.txt'\np =\n  '.claude/settings.json'\nfs.writeFileSync(p,'x')\n"
-	if got := ScriptWrites(multiline); !slices.Contains(got, ".claude/settings.json") || !slices.Contains(got, "out.txt") {
-		t.Errorf("multi-line assignment missed a path: %v", got)
+	// sure: the paths came of following the name, not of listing every string.
+	if got, sure, _ := traceScriptWrites(multiline, true); !sure || !slices.Contains(got, ".claude/settings.json") || !slices.Contains(got, "out.txt") {
+		t.Errorf("multi-line assignment missed a path: %v (sure %v)", got, sure)
 	}
 	constMultiline := "const p\n  =\n  '.claude/settings.json'\nfs.writeFileSync(p,'x')\n"
-	if got := ScriptWrites(constMultiline); !slices.Contains(got, ".claude/settings.json") {
-		t.Errorf("const multi-line assignment missed path: %v", got)
+	if got, sure, _ := traceScriptWrites(constMultiline, true); !sure || !slices.Contains(got, ".claude/settings.json") {
+		t.Errorf("const multi-line assignment missed path: %v (sure %v)", got, sure)
 	}
 	// Many same-line occurrences of the traced identifier stay linear, not quadratic.
 	repeated := strings.Repeat("p;", 32<<10) + "p = '.claude/settings.json'; open(p,'w')\n"
-	if got := ScriptWrites(repeated); !slices.Contains(got, ".claude/settings.json") {
-		t.Errorf("repeated single-line identifier missed path: %v", got)
+	if got, sure, _ := traceScriptWrites(repeated, true); !sure || !slices.Contains(got, ".claude/settings.json") {
+		t.Errorf("repeated single-line identifier missed path: %v (sure %v)", got, sure)
 	}
 }
 
