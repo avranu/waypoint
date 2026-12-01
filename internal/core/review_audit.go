@@ -1224,15 +1224,10 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 	}
 	applyCouncilPrimary := func(repo string) {
 		if key == reviewAuditKey && !isNamed {
-			var overrideModel AgentModel
-			in.targetFamily, overrideModel, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
-			if overrideModel.CLI != "" {
-				in.chain = slices.Clone(in.chain)
-				for i, m := range in.chain {
-					if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
-						in.chain[i] = overrideModel
-					}
-				}
+			var overrideChain []AgentModel
+			in.targetFamily, overrideChain, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
+			if len(overrideChain) > 0 {
+				in.chain = overrideChain
 			}
 		} else if key == reviewAuditKey || key == reviewOtherAuditKey {
 			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)

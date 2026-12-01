@@ -983,8 +983,13 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 				ran = ran || outcome != "unavailable"
 				continue
 			}
-			exclude := slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
+			var exclude []string
 			if a.targetFamily != "" {
+				// Explicit council target family: exclude every family EXCEPT
+				// a.targetFamily. Do NOT add auditFamilyExclude(a.authorModel),
+				// which would block the author's own family when the council
+				// intentionally runs it (e.g. Claude on Claude-authored sessions,
+				// WP-2067).
 				var droppedGlobs int
 				for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
 					if !slices.Contains(exclude, g) {
@@ -999,29 +1004,32 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 					s.log.WarnContext(ctx, "gateway audit: exclude list reached 32-glob cap", "audit", a.ID, "target_family", a.targetFamily, "dropped", droppedGlobs)
 				}
 				in.GatewayTargetFamily = a.targetFamily
-			} else if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
-				// If a primary round audit falls back from Cursor to untargeted
-				// gateway/audit below the trusted bar, exclude families already
-				// launched as council siblings so primary never duplicates a
-				// sibling (Audit #2459.8). At trustedAuditBar, honor
-				// auditFamilyExclude's no-exclusion rule so any trusted model can
-				// answer (Audit #2493.4).
-				var reqKey string
-				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
-					if roundID := roundOfKey(reqKey); roundID > 0 && reqKey == fmt.Sprintf(reviewAuditKey, roundID) {
-						if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
-							var droppedGlobs int
-							for _, g := range gatewayExcludeForFamilies(sibFams) {
-								if !slices.Contains(exclude, g) {
-									if len(exclude) < 32 {
-										exclude = append(exclude, g)
-									} else {
-										droppedGlobs++
+			} else {
+				exclude = slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
+				if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
+					// If a primary round audit falls back from Cursor to untargeted
+					// gateway/audit below the trusted bar, exclude families already
+					// launched as council siblings so primary never duplicates a
+					// sibling (Audit #2459.8). At trustedAuditBar, honor
+					// auditFamilyExclude's no-exclusion rule so any trusted model can
+					// answer (Audit #2493.4).
+					var reqKey string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
+						if roundID := roundOfKey(reqKey); roundID > 0 && reqKey == fmt.Sprintf(reviewAuditKey, roundID) {
+							if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
+								var droppedGlobs int
+								for _, g := range gatewayExcludeForFamilies(sibFams) {
+									if !slices.Contains(exclude, g) {
+										if len(exclude) < 32 {
+											exclude = append(exclude, g)
+										} else {
+											droppedGlobs++
+										}
 									}
 								}
-							}
-							if droppedGlobs > 0 {
-								s.log.WarnContext(ctx, "gateway audit: fallback exclude list reached 32-glob cap", "audit", a.ID, "dropped", droppedGlobs)
+								if droppedGlobs > 0 {
+									s.log.WarnContext(ctx, "gateway audit: fallback exclude list reached 32-glob cap", "audit", a.ID, "dropped", droppedGlobs)
+								}
 							}
 						}
 					}

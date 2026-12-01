@@ -37,8 +37,10 @@ const (
 )
 
 // DefaultCouncilFamilies is the default ordered set of model families for
-// multi-model adversarial reviews (WP-2067).
-var DefaultCouncilFamilies = []string{"grok", "claude", "gemini", "mistral", "deepseek"}
+// multi-model adversarial reviews (WP-2067): grok and gemini first (strongest
+// cross-family reviewers for Claude-authored sessions), then claude, then
+// mistral and deepseek.
+var DefaultCouncilFamilies = []string{"grok", "gemini", "claude", "mistral", "deepseek"}
 
 var knownModelFamilies = map[string]bool{
 	"grok":     true,

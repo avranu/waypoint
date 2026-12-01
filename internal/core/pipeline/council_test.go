@@ -12,7 +12,7 @@ func TestMultiModelConfigDefaultsMergeAndValidation(t *testing.T) {
 	if def.MultiModel.Enabled {
 		t.Fatalf("expected conservative system default MultiModel.Enabled=false")
 	}
-	wantFams := []string{"grok", "claude", "gemini", "mistral", "deepseek"}
+	wantFams := []string{"grok", "gemini", "claude", "mistral", "deepseek"}
 	if !slices.Equal(def.MultiModel.Families, wantFams) {
 		t.Fatalf("default families = %v, want %v", def.MultiModel.Families, wantFams)
 	}

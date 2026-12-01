@@ -34,7 +34,7 @@ func TestMultiModelCouncilFamiliesAndIsolation(t *testing.T) {
 	// mistral takes slot 2, and deepseek is deferred until a slot frees.
 	on := true
 	maxGW := 2
-	fams := []string{"grok", "claude", "gemini", "mistral", "deepseek"}
+	fams := []string{"grok", "gemini", "claude", "mistral", "deepseek"}
 	stakes := []string{"high", "elevated"}
 	if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
 		Overrides: pipeline.ConfigOverride{
@@ -67,15 +67,15 @@ func TestMultiModelCouncilFamiliesAndIsolation(t *testing.T) {
 	a.tick(61 * time.Second)
 	a.s.Wait()
 
-	// Verify primary claimed gemini (never grok on gateway, and never duplicating
-	// a gemini sibling), claude (author's own family) was skipped, mistral
-	// launched as sibling (slot 2), and deepseek was deferred by max_concurrent_gateway=2.
+	// Verify primary claimed grok (first non-author gateway-capable family now
+	// that OPEN-153 shipped), gemini launched as sibling (slot 2), and
+	// claude/mistral/deepseek were deferred by max_concurrent_gateway=2.
 	var primaryTargetFam string
 	if err := a.s.db.R.QueryRow(`SELECT coalesce(target_family, '') FROM code_audits WHERE request_key = ?`, fmt.Sprintf(reviewAuditKey, roundID)).Scan(&primaryTargetFam); err != nil {
 		t.Fatal(err)
 	}
-	if primaryTargetFam != "gemini" {
-		t.Fatalf("expected primary to claim first gateway-capable non-author family gemini (not grok), got %q", primaryTargetFam)
+	if primaryTargetFam != "grok" {
+		t.Fatalf("expected primary to claim first gateway-capable non-author family grok, got %q", primaryTargetFam)
 	}
 	rows, err := a.s.db.R.Query(`SELECT id, request_key, target_family, status FROM code_audits WHERE request_key LIKE ? ORDER BY id`, roundFamilyPrefix(roundID))
 	if err != nil {
@@ -88,19 +88,16 @@ func TestMultiModelCouncilFamiliesAndIsolation(t *testing.T) {
 		if err := rows.Scan(&id, &key, &tf, &status); err != nil {
 			t.Fatal(err)
 		}
-		if tf == "claude" {
-			t.Fatalf("author's own family (claude) must be skipped, got %s", key)
-		}
 		launchedFams = append(launchedFams, tf)
 	}
 	_ = rows.Close()
-	if !slices.Equal(launchedFams, []string{"mistral"}) {
-		t.Fatalf("expected mistral launched first under max_concurrent_gateway=2 (primary holds gemini), got %v", launchedFams)
+	if !slices.Equal(launchedFams, []string{"gemini"}) {
+		t.Fatalf("expected gemini launched first under max_concurrent_gateway=2 (primary holds grok), got %v", launchedFams)
 	}
 
 	// Verify H11: isolated gateway refusal cooldowns.
-	// Poll both queued gateway jobs (primary=gemini + mistral) and refuse mistral with 404.
-	var geminiJob, mistralJob *RunnerClaim
+	// Poll both queued gateway jobs (primary=grok + gemini) and refuse gemini with 404.
+	var grokJob, geminiJob *RunnerClaim
 	for range 4 {
 		w := a.poll(a.admin, box, RunnerPoll{})
 		if w.Job == nil {
@@ -108,54 +105,72 @@ func TestMultiModelCouncilFamiliesAndIsolation(t *testing.T) {
 		}
 		aj := agentJobOf(t, w.Job)
 		switch aj.GatewayTargetFamily {
+		case "grok":
+			grokJob = w.Job
+			if !slices.Contains(aj.GatewayExclude, "*gemini*") || !slices.Contains(aj.GatewayExclude, "*deepseek*") || slices.Contains(aj.GatewayExclude, "*grok*") {
+				t.Fatalf("grok exclude globs should exclude other families only: %v", aj.GatewayExclude)
+			}
 		case "gemini":
 			geminiJob = w.Job
-			if !slices.Contains(aj.GatewayExclude, "*mistral*") || !slices.Contains(aj.GatewayExclude, "*deepseek*") || slices.Contains(aj.GatewayExclude, "*gemini*") {
+			if !slices.Contains(aj.GatewayExclude, "*grok*") || !slices.Contains(aj.GatewayExclude, "*deepseek*") || slices.Contains(aj.GatewayExclude, "*gemini*") {
 				t.Fatalf("gemini exclude globs should exclude other families only: %v", aj.GatewayExclude)
-			}
-		case "mistral":
-			mistralJob = w.Job
-			if !slices.Contains(aj.GatewayExclude, "*gemini*") || !slices.Contains(aj.GatewayExclude, "*deepseek*") || slices.Contains(aj.GatewayExclude, "*mistral*") {
-				t.Fatalf("mistral exclude globs should exclude other families only: %v", aj.GatewayExclude)
 			}
 		}
 	}
-	if geminiJob == nil || mistralJob == nil {
-		t.Fatalf("expected both gemini and mistral gateway jobs to be claimed; got gemini=%v mistral=%v", geminiJob != nil, mistralJob != nil)
+	if grokJob == nil || geminiJob == nil {
+		t.Fatalf("expected both grok and gemini gateway jobs to be claimed; got grok=%v gemini=%v", grokJob != nil, geminiJob != nil)
 	}
 
-	// Refuse mistral with 404 -> must ONLY cool down audit:family:mistral, NOT gemini, deepseek, or plain audit!
-	gw.refuse = []error{&gatewayRefusal{status: http.StatusNotFound, code: "not_found", msg: "mistral unavailable"}}
-	v, err := a.s.StartGatewayTask(a.ctx, a.admin, mistralJob.ID, "audit prompt", strings.NewReader("tar"), 3)
+	// Refuse gemini with 404 -> must ONLY cool down audit:family:gemini, NOT grok, claude, mistral, deepseek, or plain audit!
+	gw.refuse = []error{&gatewayRefusal{status: http.StatusNotFound, code: "not_found", msg: "gemini unavailable"}}
+	v, err := a.s.StartGatewayTask(a.ctx, a.admin, geminiJob.ID, "audit prompt", strings.NewReader("tar"), 3)
 	if err != nil || v.Status != GatewayTaskRefused {
-		t.Fatalf("expected mistral refusal, got v=%+v err=%v", v, err)
+		t.Fatalf("expected gemini refusal, got v=%+v err=%v", v, err)
 	}
-	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "mistral"); why == "" {
-		t.Fatal("expected mistral family to be cooled down after 404 refusal")
+	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "gemini"); why == "" {
+		t.Fatal("expected gemini family to be cooled down after 404 refusal")
 	}
-	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "gemini"); why != "" {
-		t.Fatalf("H11 violated: mistral refusal cooled down gemini: %s", why)
+	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "grok"); why != "" {
+		t.Fatalf("H11 violated: gemini refusal cooled down grok: %s", why)
+	}
+	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "claude"); why != "" {
+		t.Fatalf("H11 violated: gemini refusal cooled down claude: %s", why)
 	}
 	if why := a.s.gatewayAuditWhyFor(a.ctx, "audit", "deepseek"); why != "" {
-		t.Fatalf("H11 violated: mistral refusal cooled down deepseek: %s", why)
+		t.Fatalf("H11 violated: gemini refusal cooled down deepseek: %s", why)
 	}
 	if why := a.s.gatewayAuditWhy(a.ctx, "audit"); why != "" {
-		t.Fatalf("H11 violated: mistral refusal cooled down un-targeted gateway/audit: %s", why)
+		t.Fatalf("H11 violated: gemini refusal cooled down un-targeted gateway/audit: %s", why)
 	}
 
-	// Finish mistral job as failed -> frees 1 gateway slot!
-	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, mistralJob.ID, RunnerFinish{State: "failed", Error: "refused"}); err != nil {
+	// Finish gemini job as failed -> frees 1 gateway slot!
+	if _, err := a.s.FinishRunnerJob(a.ctx, a.admin, geminiJob.ID, RunnerFinish{State: "failed", Error: "refused"}); err != nil {
 		t.Fatal(err)
 	}
 	a.s.Wait()
 
-	// Next tick MUST relaunch deferred deepseek now that a gateway slot is free (H11)!
+	// Next tick MUST relaunch deferred claude FIRST (ahead of mistral/deepseek,
+	// without excluding the author's own family on a Claude-authored session)!
 	a.tick(time.Second)
 	a.s.Wait()
 
-	var dsID int64
-	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(familyAuditKey, roundID, "deepseek")).Scan(&dsID); err != nil || dsID == 0 {
-		t.Fatalf("H11 violated: deferred deepseek sibling was not relaunched after slot freed (err=%v)", err)
+	var claudeID int64
+	if err := a.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(familyAuditKey, roundID, "claude")).Scan(&claudeID); err != nil || claudeID == 0 {
+		t.Fatalf("expected deferred claude sibling to launch ahead of mistral/deepseek after slot freed (err=%v)", err)
+	}
+	w := a.poll(a.admin, box, RunnerPoll{})
+	if w.Job == nil {
+		t.Fatal("expected claude sibling job to be claimed")
+	}
+	caj := agentJobOf(t, w.Job)
+	if caj.GatewayTargetFamily != "claude" {
+		t.Fatalf("expected claude sibling job to target claude, got %q", caj.GatewayTargetFamily)
+	}
+	if slices.Contains(caj.GatewayExclude, "*claude*") {
+		t.Fatalf("same-family council audit must NOT exclude *claude* on a Claude-authored session: %v", caj.GatewayExclude)
+	}
+	if !slices.Contains(caj.GatewayExclude, "*grok*") || !slices.Contains(caj.GatewayExclude, "*gemini*") {
+		t.Fatalf("claude sibling should exclude other families: %v", caj.GatewayExclude)
 	}
 }
 
@@ -848,14 +863,20 @@ func TestMultiModelCouncilExcludesAndRouting(t *testing.T) {
 	if claudeLocalUsesGW || len(claudeLocalChain) == 0 || claudeLocalChain[0] != claudeSonnetAuditModel {
 		t.Fatalf("2459.4: expected claude with report_openllms=false to route claude/sonnet first, got %+v usesGW=%v", claudeLocalChain, claudeLocalUsesGW)
 	}
-	grokChain, grokUsesGW := a.s.councilChainForFamily(a.ctx, "grok", "", true)
-	if grokUsesGW || slices.ContainsFunc(grokChain, func(m AgentModel) bool { return m.CLI == GatewayCLI }) {
-		t.Fatalf("2459.10: grok sibling chain must not include gateway/audit until OPEN-153, got %+v", grokChain)
+	grokGWChain, grokUsesGW := a.s.councilChainForFamily(a.ctx, "grok", "", true)
+	if !grokUsesGW || len(grokGWChain) < 2 || grokGWChain[0].CLI != GatewayCLI || grokGWChain[1].CLI != "cursor" {
+		t.Fatalf("OPEN-153: expected grok with report_openllms=true to route [gateway/audit, cursor/grok-...] (usesGW=true), got %+v usesGW=%v", grokGWChain, grokUsesGW)
+	}
+	grokLocalChain, grokLocalUsesGW := a.s.councilChainForFamily(a.ctx, "grok", "", false)
+	if grokLocalUsesGW || len(grokLocalChain) < 2 || grokLocalChain[0].CLI != "cursor" || grokLocalChain[len(grokLocalChain)-1].CLI != GatewayCLI {
+		t.Fatalf("expected grok with report_openllms=false to route cursor first with gateway fallback, got %+v usesGW=%v", grokLocalChain, grokLocalUsesGW)
 	}
 
-	// Gateway-only primary chain must NOT pin target_family="grok".
+	// Primary prefers a non-author gateway-capable family first (including grok
+	// now that OPEN-153 shipped), and falls back to the author's family only
+	// when no other family is available.
 	on := true
-	fams := []string{"grok", "claude", "gemini"}
+	fams := []string{"grok", "gemini", "claude"}
 	stakes := []string{"high"}
 	if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
 		Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{Enabled: &on, Families: &fams, TriggerStakes: &stakes}},
@@ -869,9 +890,25 @@ func TestMultiModelCouncilExcludesAndRouting(t *testing.T) {
 	_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
 		VALUES (?, ?, ?, 'acme/app', 'sha64', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
 		roundID, iss.ID, a.p.ID)
-	tf, _, _ := a.s.councilPrimarySettings(a.ctx, &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}, &roundRow{id: roundID, issueID: iss.ID}, "acme/app", "gpt-5", []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}})
-	if tf != "claude" {
-		t.Fatalf("2459.10: gateway-only primary chain must skip grok and pin claude (first gateway-capable non-author family), got %q", tf)
+	gwChain := []AgentModel{{CLI: GatewayCLI, Model: gatewayAuditModel}}
+	st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+	rev := &roundRow{id: roundID, issueID: iss.ID}
+	// GPT author -> picks grok first.
+	tf, _, _ := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "gpt-5", gwChain)
+	if tf != "grok" {
+		t.Fatalf("expected primary to pin grok for gpt author, got %q", tf)
+	}
+	// Grok author -> prefers non-author gemini first instead of grok.
+	tfGrokAuthor, _, _ := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "grok-4.7-high", gwChain)
+	if tfGrokAuthor != "gemini" {
+		t.Fatalf("expected primary to prefer non-author gemini for grok author, got %q", tfGrokAuthor)
+	}
+	// Claude author when grok+gemini are cooled down -> falls back to claude (never excludes author family).
+	a.s.gatewayRefused.Store(gatewayRefusalKey(gatewayAuditModel, "grok"), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: "grok down"})
+	a.s.gatewayRefused.Store(gatewayRefusalKey(gatewayAuditModel, "gemini"), gatewayRefusedModel{until: a.clockNow().Add(gatewayRefusedFor), why: "gemini down"})
+	tfAuthorFallback, _, _ := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", gwChain)
+	if tfAuthorFallback != "claude" {
+		t.Fatalf("expected primary to fall back to author's own family claude when no other family is available, got %q", tfAuthorFallback)
 	}
 }
 

@@ -787,10 +787,11 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       <Badge>{sourceLabel(data.provenance.multi_model ?? 'system')}</Badge>
                     </div>
                     <p className="text-xs text-muted">
-                      Runs parallel adversarial reviews across configured model families (skipping
-                      the author&apos;s own family), merges findings onto the round&apos;s canonical
-                      audit, reports verdicts for gateway-routed families to OpenLLMs, and tracks
-                      per-family efficacy locally for all families.
+                      Runs parallel adversarial reviews across configured model families (preferring
+                      a different model family first without excluding the author&apos;s own
+                      family), merges findings onto the round&apos;s canonical audit, reports
+                      verdicts for gateway-routed families to OpenLLMs, and tracks per-family
+                      efficacy locally for all families.
                     </p>
                   </div>
                 </div>
@@ -907,7 +908,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       )}
                     </div>
                     <div className="flex flex-wrap gap-1.5">
-                      {(['grok', 'claude', 'gemini', 'mistral', 'deepseek', 'gpt'] as const).map(
+                      {(['grok', 'gemini', 'claude', 'mistral', 'deepseek', 'gpt'] as const).map(
                         (fam) => {
                           const activeList =
                             draft.overrides.multi_model?.families ??

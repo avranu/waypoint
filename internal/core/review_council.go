@@ -24,14 +24,6 @@ const (
 	familyRoundSQL = `CAST(substr(a.request_key, 14, instr(substr(a.request_key, 14), ':') - 1) AS INTEGER)`
 )
 
-// grokGatewayUnsupported is the single source of truth for the OPEN-153
-// constraint: OpenLLMs serves Grok as text-only until OPEN-153, so neither
-// councilPrimarySettings nor councilChainForFamily routes grok to gateway/audit
-// by default (Audit #2459.10, #2493.38; tracked for removal in WP-2114).
-func grokGatewayUnsupported(fam string) bool {
-	return fam == "grok"
-}
-
 // roundFamilyPrefix returns the SQL LIKE pattern matching every council sibling
 // audit of roundID.
 func roundFamilyPrefix(roundID int64) string {
@@ -219,58 +211,69 @@ func (s *Service) primaryChainLandsOnGateway(ctx context.Context, ownerID int64,
 	return false
 }
 
-// councilPrimarySettings returns the targetFamily (when the primary audit will
-// run on gateway/audit so it claims a deterministic gateway-capable family
-// without duplicating siblings), any explicit gateway/<model> family_targets
-// override for that family (Audit #2545.7), and the noFeedback flag for the
-// primary audit of a council round (WP-2067, Audit #2459.8, #2459.10, #2493.10).
-func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, review *roundRow, repo, authorModel string, chain []AgentModel) (targetFamily string, overrideModel AgentModel, noFeedback bool) {
+// councilPrimarySettings returns the targetFamily, optional replacement chain
+// (when the primary should route through OpenLLMs gateway first for feedback
+// ranking or an explicit gateway/<model> family_targets override), and
+// noFeedback flag for the primary audit of a council round (WP-2067, Audit
+// #2459.8, #2459.10, #2493.10, #2545.7).
+//
+// Prefers a non-author model family first in configured mm.Families order,
+// falling back to the author's own family only if no other gateway-capable
+// family is eligible (never excluding the author's family).
+func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, review *roundRow, repo, authorModel string, chain []AgentModel) (targetFamily string, overrideChain []AgentModel, noFeedback bool) {
 	if st == nil || review == nil {
-		return "", AgentModel{}, false
+		return "", nil, false
 	}
 	mm, _, ok := s.councilConfigFor(ctx, st.userID, st.projectID, repo)
 	if !ok {
-		return "", AgentModel{}, false
+		return "", nil, false
 	}
 	tier, err := s.roundRisk(ctx, review.id)
 	if err != nil {
 		s.log.WarnContext(ctx, "multi-model council: read round risk for primary", "round", review.id, "err", err)
-		return "", AgentModel{}, false
+		return "", nil, false
 	}
 	if !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
-		return "", AgentModel{}, false
+		return "", nil, false
 	}
 	noFeedback = !mm.ReportOpenLLMs
-	if s.primaryChainLandsOnGateway(ctx, st.userID, chain) {
+	if len(chain) == 0 {
+		return "", nil, noFeedback
+	}
+	_, _, gwWhy := s.gatewayTasksLLM(ctx)
+	hasGW := gwWhy == ""
+	// Use a gateway-targeted primary whenever the default chain already lands
+	// on gateway/audit, OR when OpenLLMs gateway is available and feedback
+	// reporting is enabled (so the primary family — including Grok now that
+	// OPEN-153 shipped — reports exact verdicts to OpenLLMs /feedback).
+	if s.primaryChainLandsOnGateway(ctx, st.userID, chain) || (hasGW && mm.ReportOpenLLMs) {
 		authorFam := modelFamilyOf(authorModel)
+		var preferred, authorFallback []string
 		for _, fam := range mm.Families {
 			f := strings.ToLower(strings.TrimSpace(fam))
-			if f == "" || (authorFam != "" && f == authorFam) {
+			if f == "" {
 				continue
 			}
-			// Only assign a family that routes through the gateway.
-			gwModel := gatewayAuditModel
-			var explicit AgentModel
-			if t := strings.TrimSpace(mm.FamilyTargets[f]); t != "" {
-				m, perr := parseAuditModel(t)
-				if perr != nil || m.CLI != GatewayCLI {
-					continue
-				}
-				gwModel = m.Model
-				if m.Model != gatewayAuditModel {
-					explicit = m
-				}
-			} else if grokGatewayUnsupported(f) {
+			if authorFam != "" && f == authorFam {
+				authorFallback = append(authorFallback, f)
+			} else {
+				preferred = append(preferred, f)
+			}
+		}
+		candidates := append(preferred, authorFallback...)
+		for _, f := range candidates {
+			fChain, usesGW := s.councilChainForFamily(ctx, f, mm.FamilyTargets[f], mm.ReportOpenLLMs)
+			if len(fChain) == 0 || !usesGW {
 				continue
 			}
 			// Skip families currently cooled down on the gateway (Audit #2493.10).
-			if s.gatewayAuditWhyFor(ctx, gwModel, f) != "" {
+			if s.gatewayAuditWhyFor(ctx, fChain[0].Model, f) != "" {
 				continue
 			}
-			return f, explicit, noFeedback
+			return f, fChain, noFeedback
 		}
 	}
-	return "", AgentModel{}, noFeedback
+	return "", nil, noFeedback
 }
 
 // ensureCouncilSiblings launches missing multi-model council sibling audits for
@@ -317,7 +320,6 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 
 	var authorModel string
 	_ = s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, st.sessionID).Scan(&authorModel)
-	authorFamily := modelFamilyOf(authorModel)
 
 	var primaryModel, primaryModels, primaryTargetFamily string
 	var primarySlot int
@@ -362,7 +364,10 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	off := false
 	for _, rawFam := range mm.Families {
 		fam := strings.ToLower(strings.TrimSpace(rawFam))
-		if fam == "" || fam == primaryFamily || (authorFamily != "" && fam == authorFamily) {
+		// Never exclude the author's own family: primary prefers a different
+		// family first, and remaining configured families run in mm.Families
+		// order (e.g. grok, gemini, claude, mistral, deepseek — WP-2067).
+		if fam == "" || fam == primaryFamily {
 			continue
 		}
 
@@ -456,11 +461,11 @@ type missingCouncilFamily struct {
 	reason string
 }
 
-// missingCouncilFamilies identifies configured non-author, non-primary families
-// that have no audit row at settlement time and returns an accurate skip reason
-// for each so quality_check_runs records why the family did not run instead of
-// dropping it silently or mislabeling failures as concurrency-cap deferrals
-// (Audit #2459.11, #2493.12, #2493.14, #2493.34).
+// missingCouncilFamilies identifies configured non-primary families that have
+// no audit row at settlement time and returns an accurate skip reason for each
+// so quality_check_runs records why the family did not run instead of dropping
+// it silently or mislabeling failures as concurrency-cap deferrals (Audit
+// #2459.11, #2493.12, #2493.14, #2493.34).
 func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, review *roundRow, b *beforePR, primary *CodeAudit, pastPatience bool) []missingCouncilFamily {
 	if s.pipelines == nil || st == nil || review == nil || primary == nil {
 		return nil
@@ -477,11 +482,6 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	if err != nil || !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
 		return nil
 	}
-	var authorModel string
-	if st.sessionID > 0 {
-		_ = s.db.R.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, st.sessionID).Scan(&authorModel)
-	}
-	authorFamily := modelFamilyOf(authorModel)
 	primaryFamily := cmp(primary.targetFamily, modelFamilyOf(primary.Model))
 
 	maxGW := mm.MaxConcurrentGateway
@@ -496,7 +496,7 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	var out []missingCouncilFamily
 	for _, rawFam := range mm.Families {
 		fam := strings.ToLower(strings.TrimSpace(rawFam))
-		if fam == "" || fam == primaryFamily || (authorFamily != "" && fam == authorFamily) {
+		if fam == "" || fam == primaryFamily {
 			continue
 		}
 		var exID int64
@@ -554,7 +554,10 @@ func (s *Service) buildCouncilInput(st *stepRow, b *beforePR, pr *PullRequest, k
 
 // councilChainForFamily resolves the execution model chain for a council
 // family: explicit FamilyTargets override wins; otherwise:
-//   - grok uses Cursor only (grokGatewayUnsupported until OPEN-153);
+//   - grok routes through gateway/audit first when gateway is configured and
+//     reportOpenLLMs is enabled (OPEN-153 shipped, so OpenLLMs ranks Grok via
+//     /feedback, with Cursor Grok as fallback), or Cursor Grok first with
+//     gateway/audit fallback otherwise (WP-2067);
 //   - claude routes through gateway/audit first when gateway is configured and
 //     reportOpenLLMs is enabled so OpenLLMs ranks Claude via /feedback (with
 //     local claude/sonnet as fallback), or local claude/sonnet first otherwise
@@ -580,10 +583,20 @@ func (s *Service) councilChainForFamily(ctx context.Context, fam, explicitTarget
 	}
 
 	gwAudit := AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}
-	switch {
-	case grokGatewayUnsupported(fam):
-		return slices.Clone(cursorAuditChain), false
-	case fam == "claude":
+	switch fam {
+	case "grok":
+		if hasGW && reportOpenLLMs {
+			out := make([]AgentModel, 0, 1+len(cursorAuditChain))
+			out = append(out, gwAudit)
+			out = append(out, cursorAuditChain...)
+			return out, true
+		}
+		out := slices.Clone(cursorAuditChain)
+		if hasGW {
+			out = append(out, gwAudit)
+		}
+		return out, false
+	case "claude":
 		if hasGW && reportOpenLLMs {
 			return []AgentModel{gwAudit, claudeSonnetAuditModel}, true
 		}

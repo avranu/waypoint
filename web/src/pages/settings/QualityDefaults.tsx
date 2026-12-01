@@ -106,9 +106,10 @@ export function QualityDefaultsTab() {
                   </Badge>
                 </div>
                 <p className="text-xs text-muted">
-                  Runs adversarial reviews from each configured model family (grok, claude, gemini,
-                  mistral, deepseek) on high and elevated first review rounds, reporting verdicts
-                  for gateway-routed families to OpenLLMs and tracking efficacy for all families.
+                  Runs adversarial reviews from each configured model family (grok, gemini, claude,
+                  mistral, deepseek) on high and elevated first review rounds—preferring another
+                  model family first without excluding the author&apos;s family—reporting verdicts
+                  to OpenLLMs and tracking per-family efficacy.
                 </p>
               </div>
               <Switch
