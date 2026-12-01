@@ -662,6 +662,29 @@ for (const [width, scheme] of looks([
     }),
     `${tag} pasted HTML keeps its link when its text looks like markdown: ${await shape(richBox)}`,
   );
+  // A link pasted over a selection keeps where it goes, though its text is
+  // another address (Tiptap's link-on-paste would link to the text's).
+  await field.press("Control+a");
+  await pasteText(richBox, "https://example.com/", {
+    html: '<a href="https://example.org/">https://example.com/</a>',
+  });
+  ok(
+    await comesTo(richBox, ([el]) => {
+      const a = el.querySelectorAll("a");
+      return a.length === 1 && a[0].getAttribute("href") === "https://example.org/";
+    }),
+    `${tag} a link pasted over a selection keeps its own address: ${await shape(richBox)}`,
+  );
+  // Markdown holding a definition the editor can't show goes in as text.
+  await field.press("Control+a");
+  await pasteText(richBox, "# Notes\n\n[ref]: https://example.com/");
+  ok(
+    await comesTo(
+      richBox,
+      ([el]) => !el.querySelector("h1") && el.textContent.includes("[ref]: https://example.com/"),
+    ),
+    `${tag} pasted markdown with a link definition goes in as text: ${await shape(richBox)}`,
+  );
   await settleClose();
 
   if (routedUploads) {

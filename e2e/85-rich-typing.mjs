@@ -541,6 +541,19 @@ async function runLook([width, scheme]) {
     "**b**",
     /<strong>b<\/strong>/,
   );
+  await typed(
+    "toolbar undo bold then redo",
+    async () => {
+      await type("**b**");
+      // The toolbar's buttons run what the keys run.
+      await toolbarOf(richBox).getByRole("button", { name: "Undo" }).click();
+      const t = await shownText(richBox);
+      ok(t.trim() === "**b**", `${tag} toolbar Undo after the closing ** is the literal text (${JSON.stringify(t)})`);
+      await toolbarOf(richBox).getByRole("button", { name: "Redo" }).click();
+    },
+    "**b**",
+    /<strong>b<\/strong>/,
+  );
 
   await typed(
     "undo a bullet",
