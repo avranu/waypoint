@@ -468,6 +468,8 @@ func (s *Service) stakesAuditOf(ctx context.Context, where string, arg any) (*st
 	var a stakesAudit
 	var tokens, attempts string
 	var started, finished sql.NullInt64
+	// Findings copied from a council sibling (origin_audit_id) count for
+	// neither this audit's model nor its verdicts: only what it raised itself.
 	// #nosec G202 -- where is one of this file's constants
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status, a.weakest, a.model, a.tokens, a.attempts, a.created_at, a.started_at, a.finished_at,
 			(SELECT count(*) FROM code_audit_findings f WHERE f.audit_id = a.id AND (f.origin_audit_id IS NULL OR f.origin_audit_id = a.id)),

@@ -120,10 +120,13 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 				Effective: core.PipelineConfig{
 					ExpandedChecks: true,
 					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
+					MultiModel: core.PipelineMultiModelConfig{Enabled: true, Families: []string{"grok", "gemini"}, TriggerStakes: []string{"high"},
+						FirstRoundOnly: true, MaxConcurrentGateway: 3},
 				},
 				Provenance: core.PipelineLayerProvenance{
 					ExpandedChecks: "user",
 					Checks:         map[string]string{"tests": "system"},
+					MultiModel:     "project",
 				},
 			})
 		case r.Method == "PUT" && r.URL.Path == "/api/v1/projects/WP/pipeline":
@@ -199,7 +202,7 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") || !strings.Contains(out.String(), "Multi-model council:") {
+	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") || !strings.Contains(out.String(), "Multi-model council: enabled=true families=[grok,gemini] trigger_stakes=[high] first_round_only=true max_concurrent_gateway=3 report_openllms=false (from project)") {
 		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 

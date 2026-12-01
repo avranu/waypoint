@@ -381,11 +381,22 @@ func isKnownGatewayFamily(fam string) bool {
 func modelFamilyOf(model string) string {
 	low := strings.ToLower(strings.TrimSpace(model))
 	for _, f := range gatewayFamilies {
-		if slices.ContainsFunc(f.words, func(w string) bool { return strings.Contains(low, w) }) {
+		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) {
 			return f.name
 		}
 	}
 	return ""
+}
+
+// familyWordIn says whether a lowercased model name holds a family's word. An
+// o-series word is too short to match anywhere: it must stand alone, between
+// separators or the name's ends (openai/o3-mini, not nemo3).
+func familyWordIn(name, word string) bool {
+	if len(word) != 2 || word[0] != 'o' {
+		return strings.Contains(name, word)
+	}
+	parts := strings.FieldsFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+	return slices.Contains(parts, word)
 }
 
 // gatewayExcludeForFamilies returns deduplicated exclude globs for every named family.
@@ -478,7 +489,7 @@ func gatewayExcludeFor(author string) []string {
 	author = strings.ToLower(author)
 	var out []string
 	for _, f := range gatewayFamilies {
-		if slices.ContainsFunc(f.words, func(w string) bool { return strings.Contains(author, w) }) {
+		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(author, w) }) {
 			out = append(out, f.globs...)
 		}
 	}
@@ -1059,10 +1070,12 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 				break
 			}
 		}
-		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" && v.Model != "" {
+		// An answer that names no model can't be shown to be the family's either
+		// (Audit #2544.1).
+		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" {
 			if gotFam := modelFamilyOf(v.Model); gotFam != j.in.GatewayTargetFamily {
 				v.Status, v.ErrorKind = GatewayTaskFailed, "excluded_model"
-				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", v.Model, cmp(gotFam, "other"), j.in.GatewayTargetFamily)
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayTargetFamily)
 				v.Text, v.JSON = "", nil
 			}
 		}
