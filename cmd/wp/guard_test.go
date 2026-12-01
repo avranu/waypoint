@@ -419,6 +419,13 @@ func TestGuardBashRules(t *testing.T) {
 		{`sed -i 's/x/y/' ~/.claude/skills/s/SKILL.md`, ruleGuard},
 		{`wp hook claude --uninstall`, ruleGuard},
 		{`./wp hook claude --uninstall`, ruleGuard},
+		{`wp hook claude --uninstall=true`, ruleGuard},
+		{`wp hook claude --uninstall=1`, ruleGuard},
+		{`wp hook antigravity -uninstall=true`, ruleGuard},
+		{`wp hook -uninstall=yes claude`, ruleGuard},
+		{`wp task hook claude --uninstall`, ruleGuard},
+		{`wp hook claude --uninstall=false`, ""},
+		{`wp hook claude`, ""},
 		{`git config core.hooksPath /dev/null`, ruleGuard},
 		{`git -c core.hooksPath=/dev/null commit -m x`, ruleGuard},
 		{`unset WP_TASK`, ruleGuard},
@@ -771,6 +778,9 @@ func TestGuardAutopilotMarkTamper(t *testing.T) {
 		`cp x ` + state,
 		`wp hook claude-event < fake.json`,
 		`echo '{"prompt":"hi"}' | wp hook claude-event`,
+		`wp hook antigravity-event < fake.json`,
+		`wp hook antigravity-guard < fake.json`,
+		`wp hook antigravity-burn < fake.json`,
 	} {
 		if h := g.bashHit(cmd); h == nil || h.rule != ruleGuard {
 			t.Errorf("%s: %+v", cmd, h)
@@ -1379,4 +1389,25 @@ func TestDecodeGuardInputAtTheLimit(t *testing.T) {
 	if err := decodeGuardInput(strings.NewReader(exact+" "), &in); err == nil || !strings.Contains(err.Error(), "over") {
 		t.Errorf("%d bytes: %v", guardInputMax+1, err)
 	}
+}
+
+func TestGuardLiteralFilePaths(t *testing.T) {
+	_, repo := guardTestSite(t)
+	c := &cli{}
+	check := func(tool, filePath string, refused bool) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"file_path": filePath})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := c.guardCheck(hookEventInput{ToolName: tool, Cwd: repo, ToolInput: b})
+		if got := h != nil && h.rule == ruleGuard; got != refused {
+			t.Errorf("%s %q: refused = %v (%+v), want %v", tool, filePath, got, h, refused)
+		}
+	}
+	check("Write", "routes/posts.$postId.tsx", false)
+	check("Edit", filepath.Join(repo, "routes", "users.$id.tsx"), false)
+	check("Write", ".claude/settings$x/../settings.json", true)
+	// The shell reading can't resolve $b; only the literal one sees the target.
+	check("Write", "a$b/../.claude/settings.json", true)
 }
