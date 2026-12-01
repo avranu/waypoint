@@ -20,7 +20,7 @@ import {
   Undo2,
 } from 'lucide-react'
 import { getMarkRange, type Editor } from '@tiptap/core'
-import { DOMParser, type Schema } from '@tiptap/pm/model'
+import { DOMParser, type Schema, type Slice } from '@tiptap/pm/model'
 import { Selection, TextSelection } from '@tiptap/pm/state'
 import { EditorContent, useEditor, useEditorState } from '@tiptap/react'
 import { q } from '@/lib/queries'
@@ -41,7 +41,8 @@ import { hasRawHtml, pieceHtml } from '@/lib/markdown'
 import { htmlToMarkdown, SAFE_HREF } from '@/lib/richtext'
 import type { UserRef } from '@/lib/types'
 import { MENTION_RE, MentionList, useMentionMatches } from '../issue/userMention'
-import { editorExtensions } from './schema'
+import { editorExtensions, type TypingStorage } from './schema'
+import { hasDefinitions } from './survives'
 import { DESCRIPTION_BOX } from './styles'
 
 type Props = {
@@ -115,6 +116,20 @@ function asWritten(text: string) {
 
 // Where text starts in the document, though marks split it into several
 // text nodes; -1 if no one textblock holds it.
+const typing = (editor: Editor) =>
+  (editor.storage as unknown as Record<string, TypingStorage>).markdownTyping
+
+/** Whether pasted content holds a link. */
+function hasLink(slice: Slice): boolean {
+  let found = false
+  slice.content.descendants((node) => {
+    if (found) return false
+    if (node.marks.some((m) => m.type.name === 'link')) found = true
+    return !found
+  })
+  return found
+}
+
 function findText(editor: Editor, text: string): number {
   let at = -1
   editor.state.doc.descendants((node, pos) => {
@@ -368,7 +383,7 @@ export function RichTextInput({
         }
         return false
       },
-      handlePaste: (view, event) => {
+      handlePaste: (view, event, slice) => {
         const data = event.clipboardData
         if (!data) return false
         const files = [...data.files]
@@ -382,11 +397,26 @@ export function RichTextInput({
         if (view.state.selection.$from.parent.type.spec.code || pasteLiteral.current) return false
         const html = data.getData('text/html')
         if (html.includes('data-pm-slice')) return false
+        // Pasted links over a selection replace it as they came: Tiptap's
+        // link-on-paste would otherwise link the selection to the address in
+        // the pasted text, not where the link goes.
+        if (!view.state.selection.empty && hasLink(slice)) {
+          event.preventDefault()
+          view.dispatch(
+            view.state.tr
+              .replaceSelection(slice)
+              .scrollIntoView()
+              .setMeta('paste', true)
+              .setMeta('uiEvent', 'paste'),
+          )
+          return true
+        }
         const text = data.getData('text/plain')
         if (text && looksLikeMarkdown(text) && !hasFormatting(html)) {
           event.preventDefault()
-          // Markup in it would not survive the sanitiser: it goes in as the text it is.
-          if (hasRawHtml(text)) {
+          // Markup in it would not survive the sanitiser, nor a link or footnote
+          // definition the formatted text can't show: it goes in as the text it is.
+          if (hasRawHtml(text) || hasDefinitions(text)) {
             pasteLiteral.current = true
             try {
               return view.pasteText(text, event)
@@ -668,8 +698,18 @@ export function RichTextInput({
           state.codeBlock,
         )}
         {sep}
-        {tool('Undo', <Undo2 className="size-3.5" />, () => run().undo().run())}
-        {tool('Redo', <Redo2 className="size-3.5" />, () => run().redo().run())}
+        {/* The keys' own commands: undo right after a typed rule gives back
+            what was typed, as Mod+Z does (schema.ts). */}
+        {tool(
+          'Undo',
+          <Undo2 className="size-3.5" />,
+          () => (editor.commands.focus(), typing(editor).undo()),
+        )}
+        {tool(
+          'Redo',
+          <Redo2 className="size-3.5" />,
+          () => (editor.commands.focus(), typing(editor).redo()),
+        )}
         {onSource && (
           <>
             {sep}

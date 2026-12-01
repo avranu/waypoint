@@ -97,6 +97,8 @@ export function MarkdownEditor({
       void flush()
       return
     }
+    // settle reads it before the next render can.
+    latest.current.draft = v
     setDraftState(v)
     if (draftKey) setKept(writeDraft(draftKey, v !== shown ? v : null))
   }
@@ -327,6 +329,7 @@ export function MarkdownEditor({
             issueKey={issueKey}
             attachTo={attachTo}
             onKeyDown={editorKeyDown}
+            getValue={() => latest.current.draft}
             aria-label={ariaLabel}
             placeholder={`Markdown supported: **bold**, - [ ] tasks, \`code\`, links, WAY-12 references, [[wikilinks]], @mentions${uploads ? '; paste or drop files' : ''}`}
             className="font-[450]"

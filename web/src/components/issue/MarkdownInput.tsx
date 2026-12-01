@@ -27,11 +27,27 @@ type Props = Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | '
    * in as a link to the address this returns (see deferredFiles).
    */
   deferUploads?: (file: File) => string
+  /**
+   * The text as it is now, from whoever holds it: an upload can finish after
+   * this box has gone (switched to the formatted editor), when its own copy
+   * is old.
+   */
+  getValue?: () => string
   autoGrow?: boolean
 }
 
 export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function MarkdownInput(
-  { value, onValueChange, issueKey, attachTo, deferUploads, onKeyDown, className, ...rest },
+  {
+    value,
+    onValueChange,
+    issueKey,
+    attachTo,
+    deferUploads,
+    getValue,
+    onKeyDown,
+    className,
+    ...rest
+  },
   outerRef,
 ) {
   const qc = useQueryClient()
@@ -43,6 +59,15 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
   const setValue = (v: string) => {
     latest.current = v
     onValueChange(v)
+  }
+  const current = useRef(getValue)
+  current.current = getValue
+  // An upload's placeholder swapped for what took its place; one no longer
+  // there (deleted, or the text moved on) leaves the text alone.
+  const fill = (ph: string, by: string) => {
+    const v = current.current?.() ?? latest.current
+    if (!v.includes(ph)) return
+    setValue(by ? v.replace(ph, () => by) : v.replace(ph + '\n', '').replace(ph, ''))
   }
   const users = useQuery(q.users()).data ?? []
   const [mention, setMention] = useState<{ start: number; text: string } | null>(null)
@@ -106,12 +131,12 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     files.forEach((f, i) => {
       uploadAttachment(target, f).then(
         (a) => {
-          setValue(latest.current.replace(placeholders[i], () => a.markdown))
+          fill(placeholders[i], a.markdown)
           held[i].done()
           refreshAttachments(qc, target)
         },
         (err) => {
-          setValue(latest.current.replace(placeholders[i] + '\n', '').replace(placeholders[i], ''))
+          fill(placeholders[i], '')
           held[i].done()
           toastError(err)
         },

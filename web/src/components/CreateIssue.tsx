@@ -192,10 +192,20 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
     try {
       // Edited while the files uploaded: they go after what is there now.
       const now = await api.get<IssueDetail>(url)
+      // The issue's description can hold more than was sent: a title too long
+      // to be one goes in front of it (splitLongTitle). That lead is kept.
+      const sent = stripBlobTokens(text).trim()
+      const base = made.description ?? ''
+      const lead =
+        base === sent ? '' : sent && base.endsWith(sent) ? base.slice(0, -sent.length) : null
+      const appended = (d: string | undefined) =>
+        [d?.trimEnd(), ...filled.added].filter(Boolean).join('\n\n')
       const description =
         !now || now.description === made.description
-          ? filled.text
-          : [now.description?.trimEnd(), ...filled.added].filter(Boolean).join('\n\n')
+          ? lead === null
+            ? appended(base)
+            : lead + (lead ? filled.text.trimStart() : filled.text)
+          : appended(now.description)
       qc.setQueryData(['issue', key], await api.patch<IssueDetail>(url, { description }))
     } catch (err) {
       toastError(err)

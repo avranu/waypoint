@@ -79,8 +79,12 @@ export function MarkdownField({
   // the text is all the caller's): a text the editor can't keep opens as
   // markdown with a note; after that the person's switches rule.
   const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: string | null } | null>(null)
-  const opening =
-    readMode() === 'md'
+  // Judged only until settled: the check renders the text twice, too much
+  // for every keystroke.
+  const settled = useRef<{ mode: 'rich' | 'md'; note: string | null } | null>(null)
+  const opening = settled.current
+    ? null
+    : readMode() === 'md'
       ? { mode: 'md' as const, note: null }
       : mod
         ? holds(mod, value)
@@ -89,7 +93,6 @@ export function MarkdownField({
         : failed
           ? { mode: 'md' as const, note: null }
           : null
-  const settled = useRef(opening)
   if (!settled.current && opening) settled.current = opening
   const shown = picked ?? settled.current
   const latest = useRef(value)
@@ -177,6 +180,7 @@ export function MarkdownField({
         issueKey={issueKey}
         attachTo={attachTo}
         deferUploads={deferUploads}
+        getValue={() => latest.current}
         placeholder={placeholder}
         aria-label={label}
         onKeyDown={onKeyDown}

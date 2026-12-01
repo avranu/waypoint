@@ -4,10 +4,14 @@ import { fromEditorHtml, toEditorHtml } from '@/lib/editor-html'
 import { hasFrontMatter } from '@/lib/richtext'
 import { schemaExtensions } from './schema'
 
-/** A link reference or footnote definition, which renders as nothing and so would be dropped unseen. */
-function hasDefinitions(md: string): boolean {
+/**
+ * A link reference or footnote definition, which renders as nothing and so
+ * would be dropped unseen; in a quote too (its > markers are read past).
+ */
+export function hasDefinitions(md: string): boolean {
   let fence = ''
-  for (const line of md.split(/\r?\n/)) {
+  for (const raw of md.split(/\r?\n/)) {
+    const line = raw.replace(/^(?: {0,3}> ?)+/, '')
     const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
     if (f) {
       if (!fence) {
@@ -26,7 +30,9 @@ function hasDefinitions(md: string): boolean {
   return false
 }
 
-const norm = (html: string) => html.replace(/\s+/g, ' ').trim()
+// Whitespace counts only inside a block of code, where it is the text.
+const norm = (html: string) =>
+  html.replace(/(<pre[\s>][\s\S]*?<\/pre>)|\s+/g, (_m, pre?: string) => pre ?? ' ').trim()
 
 /**
  * Whether markdown can be opened in the formatted editor without losing

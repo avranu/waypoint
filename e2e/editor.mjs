@@ -49,12 +49,11 @@ export async function fillMarkdown(box, md) {
     // Firefox ignores the init dictionary's clipboardData (see pasteFiles).
     if (!ev.clipboardData.types.length) ev.clipboardData.setData("text/plain", text);
     n.dispatchEvent(ev);
+    // The editor hands its text up in the transaction; two frames let React and
+    // the caller's state take it before the next step reads either. Waited for
+    // here: a locator filtered by the old text would no longer find the box.
+    return new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)));
   }, md);
-  // The editor hands its text up in the transaction; two frames let React and
-  // the caller's state take it before the next step reads either.
-  await el.evaluate(
-    () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
-  );
 }
 
 /**

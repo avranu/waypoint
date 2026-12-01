@@ -1,6 +1,6 @@
 import { type Editor, Extension, markInputRule, Node, wrappingInputRule } from '@tiptap/core'
 import { InputRule, PasteRule } from '@tiptap/core'
-import { Fragment, type Node as PMNode } from '@tiptap/pm/model'
+import { Fragment, type Node as PMNode, type ResolvedPos } from '@tiptap/pm/model'
 import { closeHistory } from '@tiptap/pm/history'
 import { Plugin, TextSelection } from '@tiptap/pm/state'
 import type { EditorView } from '@tiptap/pm/view'
@@ -249,11 +249,17 @@ const ADDRESS = String.raw`((?:[^()\s]|\((?:[^()\s]|\([^()\s]*\))*\))+)`
 const LINK = String.raw`\[([^[\]]+)\]\(` + ADDRESS + String.raw`\)`
 
 /** Typing markdown applies it: the rules StarterKit does not have, and the keys. */
-export const Typing = Extension.create<{ openLink: () => void }>({
+/** The undo and redo the keys run, for the toolbar's buttons to run too. */
+export type TypingStorage = { undo: () => boolean; redo: () => boolean }
+
+export const Typing = Extension.create<{ openLink: () => void }, TypingStorage>({
   name: 'markdownTyping',
   priority: 1000,
   addOptions() {
     return { openLink: () => {} }
+  },
+  addStorage() {
+    return { undo: () => false, redo: () => false }
   },
   addInputRules() {
     const { schema } = this.editor
@@ -381,6 +387,8 @@ export const Typing = Extension.create<{ openLink: () => void }>({
       // to Mod-z (ProseMirror's keymap), so an empty redo would undo.
       return true
     }
+    this.storage.undo = undo
+    this.storage.redo = redo
     return {
       'Mod-k': () => {
         this.options.openLink()
@@ -491,12 +499,15 @@ const CELL_RULE = /^(?:--|\*\*|__)$/
  * A table cell holds one line of text in markdown, so the typing that starts a
  * block (a list, a heading, a quote, a fence, a rule) is plain text there.
  */
+function inCell($from: ResolvedPos): boolean {
+  for (let d = $from.depth; d > 0; d--)
+    if (['tableCell', 'tableHeader'].includes($from.node(d).type.name)) return true
+  return false
+}
+
 function inCellBlockRule(view: EditorView, text: string): boolean {
   const { $from } = view.state.selection
-  let cell = false
-  for (let d = $from.depth; d > 0; d--)
-    if (['tableCell', 'tableHeader'].includes($from.node(d).type.name)) cell = true
-  if (!cell) return false
+  if (!inCell($from)) return false
   const before = $from.parent.textBetween(0, $from.parentOffset, '', '\ufffc')
   return (
     (text === ' ' && CELL_BLOCK.test(before)) ||
@@ -562,6 +573,9 @@ function openFence(view: EditorView, space: boolean): boolean {
   const { $from } = selection
   const para = $from.parent
   if (para.type.name !== 'paragraph') return false
+  // A table cell is one line of markdown: a fence there stays text (Enter,
+  // Space and composition alike; see inCellBlockRule).
+  if (inCell($from)) return false
   let lineStart = 0
   para.forEach((child, offset) => {
     if (child.type.name === 'hardBreak' && offset + child.nodeSize <= $from.parentOffset)
@@ -624,7 +638,9 @@ function composedFence(view: EditorView): void {
   const line = para.textBetween(lineStart, $from.parentOffset, '', '\ufffc')
   if (!/^```[\w+#.-]* $/.test(line)) return
   view.dispatch(view.state.tr.delete($from.pos - 1, $from.pos))
-  openFence(view, true)
+  // Where no block of code can go (the first line of a list item, a table
+  // cell) the line keeps its space.
+  if (!openFence(view, true)) view.dispatch(view.state.tr.insertText(' '))
 }
 
 /** Enter on a last line that is exactly ``` takes it out and leaves the block. */

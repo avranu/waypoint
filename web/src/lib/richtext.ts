@@ -523,7 +523,7 @@ export function hasFrontMatter(md: string): boolean {
   let keys = 0
   for (const line of lines.slice(1)) {
     if (/^---[ \t]*$/.test(line)) return keys > 0
-    if (/^[\w.-]+[ \t]*:/.test(line)) keys++
+    if (/^(?:[\w.-]+|"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:/.test(line)) keys++
   }
   return false
 }
