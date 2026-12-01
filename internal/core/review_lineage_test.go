@@ -866,3 +866,31 @@ func failedCheckWithNoNextRound(t *testing.T, open bool) {
 		t.Fatalf("%d pull requests armed or moved to main, %v: want 0", touched, err)
 	}
 }
+
+// WP-2119: a round restarted because its branch moved is asked again at the
+// session's Stop without the head it was scheduled at or anything of its
+// ship: the next review reads what is pushed now. Its words stay.
+func TestReviewLineageRestartedRoundAskedAgainWithoutItsHead(t *testing.T) {
+	a, _, _ := heldEnv(t)
+	r1 := a.heldRound()
+	bp := roundBeforePR(a.ctx, a.s.db.R, r1)
+	if bp == nil {
+		t.Fatal("held round has no before_pr")
+	}
+	old := *bp
+	old.Title, old.HeadSHA, old.HeadTime, old.PrevHeadSHA = "Kept title", lineageSHA2, 20, lineageSHA1
+	old.ShippedHeadSHA, old.ShippedHeadTime, old.ShipTries, old.ShipErr, old.CheckErr = lineageSHA3, 30, 2, "forge down", "check failed"
+	a.exec(`UPDATE work_log SET state = ?, reason = ?, ended_at = ?, before_pr = ? WHERE id = ?`,
+		RoundInterrupted, roundRestarted, a.clockNow().UnixMilli(), mustJSON(old), r1)
+	a.stopWith("Pushed more.")
+	var r2 int64
+	if err := a.s.db.R.QueryRow(`SELECT max(id) FROM work_log WHERE kind = 'review'`).Scan(&r2); err != nil || r2 == r1 {
+		t.Fatalf("no round asked again after round %d: %d, %v", r1, r2, err)
+	}
+	got := roundBeforePR(a.ctx, a.s.db.R, r2)
+	want := *bp
+	want.Title, want.HeadSHA, want.HeadTime, want.PrevHeadSHA = "Kept title", "", 0, ""
+	if got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("round asked again: before_pr = %+v, want %+v", got, want)
+	}
+}
