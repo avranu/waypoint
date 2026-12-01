@@ -32,9 +32,11 @@ type roundIn struct {
 	RunOpen    bool
 	PROpen     bool
 	// Superseded: the round's decision scheduled another review round, which
-	// is what the branch waits on now; the round is not shipped again.
-	// SuccessorLive: a downstream successor round in that chain is still
-	// pending or running (even past heldScreenWait, e.g. a 5h audit).
+	// (or one its own decision scheduled, and so on) is what the branch waits
+	// on now; the round is not shipped again while one is live, and
+	// SinceChange is then the time since the newest of them changed.
+	// SuccessorLive: a round anywhere in that chain is still pending or
+	// running (even past heldScreenWait, e.g. a 5h audit).
 	Superseded    bool
 	SuccessorLive bool
 	// Unshipped: the round is before a pull request, the branch is recorded as

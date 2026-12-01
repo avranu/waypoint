@@ -710,3 +710,101 @@ func TestReviewLineageNewerCommitWithoutSHADropsOldSHA(t *testing.T) {
 		t.Fatalf("round 1 before_pr = %+v, want no shipped SHA at time %d", bp, at+20)
 	}
 }
+
+// WP-2119: reviewedHead takes the mark check's commit only from a check that
+// finished, agreed on every mark, marked none of its own findings fixed, and
+// read the commit the session shipped; else the round's review's commit; and
+// with no review that read anything, the head the round was scheduled at.
+func TestReviewLineageReviewedHeadTrustsOnlyACleanMatchingCheck(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, primaryID, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "low")
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	r := e.round(r1)
+	shipped := beforePR{HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA2}
+	head := func(bp beforePR) string { return e.s.reviewedHead(e.ctx, r, &bp) }
+	if got := head(shipped); got != lineageSHA2 {
+		t.Fatalf("clean check of the shipped commit: reviewed head = %q, want the check's %q", got, lineageSHA2)
+	}
+	if got := head(beforePR{HeadSHA: lineageSHA1}); got != lineageSHA1 {
+		t.Errorf("no shipped SHA (an older wp): reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	if got := head(beforePR{HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA3}); got != lineageSHA1 {
+		t.Errorf("shipped another commit: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state) VALUES (?, 1, 'Mark disputed', 'low', 'Problem', 'open')`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("check with a mark to do: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("check finding marked fixed: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`DELETE FROM code_audit_findings WHERE audit_id = ?`, checkID)
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id = ?`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("failed check: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id IN (?, ?)`, primaryID, sonnetID)
+	if got := head(beforePR{HeadSHA: lineageSHA3, ShippedHeadSHA: lineageSHA2}); got != lineageSHA3 {
+		t.Errorf("no review read anything: reviewed head = %q, want the round's scheduled head %q", got, lineageSHA3)
+	}
+}
+
+// WP-2119: a round waits on every round its decisions chain to, not only the
+// next: a live round two decisions on keeps it superseded and waiting, its
+// newest change counts as the earlier round's, and a decision that names an
+// earlier round doesn't loop.
+func TestReviewLineageSuccessorChainTwoRoundsOn(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.review("Merge loses an update")
+	e.shipAndCheck(r1, []string{"fixed"})
+	_, _, _, _, r2 := e.decision(r1)
+	if r2 == 0 {
+		t.Fatal("round 1's decision scheduled no round")
+	}
+	e.exec(`CREATE TEMP TABLE round3 AS SELECT * FROM work_log WHERE id = ?`, r2)
+	e.exec(`UPDATE round3 SET id = (SELECT max(id) + 1 FROM work_log), state = 'pending', updated_at = ?`, e.clockNow().UnixMilli())
+	e.exec(`INSERT INTO work_log SELECT * FROM round3`)
+	var r3 int64
+	if err := e.s.db.R.QueryRow(`SELECT max(id) FROM work_log`).Scan(&r3); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r2)
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, next_round_id, created_at)
+		SELECT ?, issue_id, 'again', ?, 0 FROM work_log WHERE id = ?`, r2, r3, r2)
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, next_round_id, created_at)
+		SELECT ?, issue_id, 'again', ?, 0 FROM work_log WHERE id = ?`, r3, r1, r3)
+	e.setClock(e.clockNow().Add(3 * time.Hour))
+	e.exec(`UPDATE work_log SET updated_at = ? WHERE id = ?`, e.clockNow().Add(-time.Minute).UnixMilli(), r3)
+	in, err := e.s.roundInOf(e.ctx, r1)
+	if err != nil || !in.Superseded || !in.SuccessorLive {
+		t.Fatalf("round 1 facts = %+v, %v: want superseded with a live successor two rounds on", in, err)
+	}
+	if in.SinceChange > time.Minute {
+		t.Errorf("round 1 SinceChange = %s, want at most the minute since round 3 changed", in.SinceChange)
+	}
+	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r3)
+	if in, err := e.s.roundInOf(e.ctx, r1); err != nil || !in.Superseded || in.SuccessorLive {
+		t.Fatalf("round 1 facts = %+v, %v: want superseded with no live successor", in, err)
+	}
+}
