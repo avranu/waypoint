@@ -20,7 +20,7 @@ var setupCmd = &command{
 	about: `Safe to run again. Steps:
 
   1. sign in, if needed (approve a code in the browser)
-  2. install hooks for installed coding agents: Claude Code, Antigravity (Gemini / T3 Code) (wp hook all)
+  2. install hooks for installed coding agents: Claude Code, Antigravity (Gemini / T3 Code), Gemini CLI (wp hook all)
   3. install the runner, a login service that takes your jobs (wp runner install)
 
 The runner's allowed directories default to the top-level folders where

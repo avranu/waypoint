@@ -14,6 +14,8 @@ func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string
 		return rawTool, rawArgs
 	case "antigravity":
 		return normalizeAntigravityTool(rawTool, rawArgs)
+	case "gemini-cli":
+		return normalizeGeminiTool(rawTool, rawArgs)
 	default:
 		return rawTool, rawArgs
 	}
@@ -242,4 +244,68 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 		return rawArgs
 	}
 	return b
+}
+func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "run_shell_command", "shell", "bash":
+		out := map[string]any{}
+		if cmd := firstString(args, "command", "CommandLine"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "dir_path", "directory", "cwd", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if bg, ok := firstBool(args, "is_background", "run_in_background"); ok && bg {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "read_file", "read":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		if off, ok := firstInt(args, "offset", "start_line"); ok {
+			out["offset"] = off
+			if lim, ok2 := firstInt(args, "limit"); ok2 {
+				out["limit"] = lim
+			} else if end, ok2 := firstInt(args, "end_line"); ok2 && end >= off {
+				out["limit"] = end - off + 1
+			}
+		} else if lim, ok := firstInt(args, "limit", "end_line"); ok {
+			out["limit"] = lim
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "read_many_files":
+		return ToolRead, rawArgs
+	case "grep_search", "search_file_content", "grep":
+		return ToolGrep, rawArgs
+	case "glob", "list_directory", "find_by_name":
+		return ToolGlob, rawArgs
+	case "write_file", "write":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "replace", "edit_file", "edit":
+		out := map[string]any{}
+		if p := firstString(args, "file_path", "path", "absolute_path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "ask_user":
+		return ToolAskUserQuestion, rawArgs
+	case "invoke_agent", "delegate_to_agent":
+		out := map[string]any{}
+		if t := firstString(args, "agent_name", "agent", "type", "subagent_type"); t != "" {
+			out["subagent_type"] = t
+		}
+		if p := firstString(args, "prompt", "query", "task", "message"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
 }

@@ -49,7 +49,7 @@ func agentFileKind(p string) string {
 		return fileInstructions
 	case p == ".mcp.json":
 		return fileMCP
-	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json":
+	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json" || p == ".gemini/settings.json":
 		return fileSettings
 	case (strings.HasPrefix(p, ".claude/agents/") || strings.HasPrefix(p, ".agents/agents/")) && strings.HasSuffix(p, ".md"):
 		return fileAgent
@@ -59,7 +59,7 @@ func agentFileKind(p string) string {
 		return fileSkill
 	case strings.HasPrefix(p, ".agents/rules/") && strings.HasSuffix(p, ".md"):
 		return fileInstructions
-	case strings.HasPrefix(p, ".claude/hooks/") && len(segs) == 3:
+	case (strings.HasPrefix(p, ".claude/hooks/") || strings.HasPrefix(p, ".agents/hooks/") || strings.HasPrefix(p, ".gemini/hooks/")) && len(segs) == 3:
 		return fileHookScript
 	}
 	return ""
@@ -76,6 +76,8 @@ func machineFileKind(p string) string {
 		return fileMCP
 	case p == ".gemini/config/hooks.json":
 		return fileSettings
+	case strings.HasPrefix(p, ".gemini/config/hooks/") && strings.Count(p, "/") == 3:
+		return fileHookScript
 	case strings.HasPrefix(p, ".gemini/config/rules/") && strings.HasSuffix(p, ".md"):
 		return fileInstructions
 	case strings.HasPrefix(p, ".gemini/config/agents/") && strings.HasSuffix(p, ".md"):
@@ -405,6 +407,8 @@ func redactSettings(raw string) (string, bool) { return redact.JSON(raw) }
 // redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
 // keys are named hook groups mapping directly to event names (like SessionStart).
 func redactAntigravityHooks(raw string) (string, bool) { return redact.AntigravityHooks(raw) }
+
+func redactGeminiSettings(raw string) (string, bool) { return redact.JSONWithMCPNamesOnly(raw) }
 
 func redactCommand(s string) string { return redact.Command(s) }
 func redactArgs(args []any) []any   { return redact.Args(args) }

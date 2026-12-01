@@ -332,7 +332,7 @@ func TestIsProtectedConfigPath(t *testing.T) {
 
 // A settings file holding a bare null is rewritten, not a panic on a nil map.
 func TestInstallOverNullFile(t *testing.T) {
-	for _, name := range []string{"antigravity"} {
+	for _, name := range []string{"antigravity", "gemini-cli"} {
 		path := filepath.Join(t.TempDir(), "hooks.json")
 		if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
 			t.Fatal(err)
@@ -439,7 +439,7 @@ func TestClaudePreToolKeepsSystemMessage(t *testing.T) {
 // A hooks file that is a symbolic link (a dotfiles setup) is updated where
 // it points; the link stays a link. A dangling link creates its target.
 func TestInstallThroughSymlink(t *testing.T) {
-	for _, name := range []string{"antigravity"} {
+	for _, name := range []string{"antigravity", "gemini-cli"} {
 		dir := t.TempDir()
 		target := filepath.Join(dir, "dotfiles", "hooks.json")
 		if err := os.MkdirAll(filepath.Dir(target), 0o700); err != nil {
@@ -486,5 +486,123 @@ func TestAntigravitySubagentPrompts(t *testing.T) {
 	}
 	if AntigravitySubagentPrompts(json.RawMessage(`[`)) != nil {
 		t.Error("prompts from unreadable args")
+	}
+}
+
+func TestGeminiCodecAndInstall(t *testing.T) {
+	a := ByName("gemini")
+	if a == nil || a.Name() != "gemini-cli" {
+		t.Fatalf("gemini lookup = %v", a)
+	}
+	ev, err := a.Decode([]byte(`{"session_id":"g1","hook_event_name":"BeforeTool","cwd":"/repo","tool_name":"run_shell_command","tool_input":{"command":"ls"}}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ev.Event != EventPreToolUse || ev.RawEvent != "BeforeTool" || ev.ToolName != ToolBash {
+		t.Fatalf("decoded = %+v", ev)
+	}
+	deny := string(a.Encode(Reply{Event: EventPreToolUse, RawEvent: "BeforeTool", Decision: "deny", Reason: "nope"}))
+	if !strings.Contains(deny, `"decision":"deny"`) || !strings.Contains(deny, `"reason":"nope"`) {
+		t.Fatalf("gemini deny = %s", deny)
+	}
+	ctxOut := string(a.Encode(Reply{Event: EventUserPromptSubmit, Context: "remember"}))
+	if !strings.Contains(ctxOut, `"hookEventName":"BeforeAgent"`) || !strings.Contains(ctxOut, `"additionalContext":"remember"`) {
+		t.Fatalf("gemini context = %s", ctxOut)
+	}
+
+	// Gemini routes multiple events per kind, so FillEventFromKind leaves Event empty.
+	empty := Event{}
+	FillEventFromKind(a, &empty, KindEvent)
+	if empty.Event != "" {
+		t.Fatalf("gemini routes several events per kind; got %q", empty.Event)
+	}
+
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"theme":"dark","hooks":{"BeforeTool":[{"matcher":"*","hooks":[{"type":"command","command":"my-check"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || !res.Changed {
+		t.Fatalf("gemini install = %+v (%v)", res, err)
+	}
+	body := readFile(t, path)
+	for _, want := range []string{`"theme": "dark"`, `"my-check"`, `"BeforeTool"`, `"BeforeAgent"`, `"AfterAgent"`, `"timeout": 10000`} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("missing %q in %s", want, body)
+		}
+	}
+	res2, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true})
+	if err != nil || !res2.Changed {
+		t.Fatalf("gemini uninstall = %+v (%v)", res2, err)
+	}
+	after := readFile(t, path)
+	if strings.Contains(string(after), geminiHookMarker) || !strings.Contains(string(after), `"my-check"`) {
+		t.Fatalf("after gemini uninstall: %s", after)
+	}
+
+	// Upgrading from an older narrow matcher removes the stale matcher key
+	// and fixes a string-typed timeout to a JSON number.
+	legacy := `{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","name":"waypoint-before-tool","command":"/usr/local/bin/wp hook run --harness gemini-cli --kind pre-tool","timeout":"10000"}]}]}}`
+	if err := os.WriteFile(path, []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	resUp, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"})
+	if err != nil || !resUp.Changed {
+		t.Fatalf("gemini upgrade = %+v (%v)", resUp, err)
+	}
+	upBody := string(readFile(t, path))
+	if strings.Contains(upBody, `"matcher"`) || strings.Contains(upBody, `"10000"`) {
+		t.Fatalf("stale matcher or string timeout left after upgrade:\n%s", upBody)
+	}
+	// GEMINI_CLI_HOME is honored for ConfigPath.
+	if got := a.ConfigPath("/home/u", func(k string) string {
+		if k == "GEMINI_CLI_HOME" {
+			return "/custom/gem"
+		}
+		return ""
+	}); got != filepath.Join("/custom/gem", ".gemini", "settings.json") {
+		t.Errorf("GEMINI_CLI_HOME ConfigPath = %q", got)
+	}
+	// read_file start_line/end_line, read_many_files, ask_user, invoke_agent normalize cleanly.
+	if tool, raw := NormalizeTool("gemini-cli", "read_file", json.RawMessage(`{"file_path":"a.go","start_line":10,"end_line":29}`)); tool != ToolRead || !strings.Contains(string(raw), `"offset":10`) || !strings.Contains(string(raw), `"limit":20`) {
+		t.Errorf("gemini read_file start/end = %s %s", tool, raw)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "read_many_files", json.RawMessage(`{}`)); tool != ToolRead {
+		t.Errorf("read_many_files = %q, want Read", tool)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "ask_user", json.RawMessage(`{}`)); tool != ToolAskUserQuestion {
+		t.Errorf("ask_user = %q, want AskUserQuestion", tool)
+	}
+	if tool, _ := NormalizeTool("gemini-cli", "invoke_agent", json.RawMessage(`{"agent_name":"research","prompt":"go"}`)); tool != ToolAgent {
+		t.Errorf("invoke_agent = %q, want Agent", tool)
+	}
+}
+
+// Uninstalling drops the groups that held only Waypoint's hooks; a group the
+// user left empty, on the same event, stays.
+func TestUninstallKeepsUsersEmptyGroup(t *testing.T) {
+	for _, c := range []struct{ name, event, doc string }{
+		{"gemini-cli", "BeforeTool", `{"hooks":{"BeforeTool":[{"matcher":"mine","hooks":[]}]}}`},
+	} {
+		path := filepath.Join(t.TempDir(), "settings.json")
+		if err := os.WriteFile(path, []byte(c.doc), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		a := ByName(c.name)
+		if _, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp"}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := a.Install(path, InstallOpts{Exe: "/usr/local/bin/wp", Uninstall: true}); err != nil || !res.Changed {
+			t.Fatalf("%s uninstall = %+v (%v)", c.name, res, err)
+		}
+		doc, raw := readJSON(t, path)
+		hooks, _ := doc["hooks"].(map[string]any)
+		groups, _ := hooks[c.event].([]any)
+		if len(groups) != 1 || strings.Contains(string(raw), "/usr/local/bin/wp") {
+			t.Fatalf("%s after uninstall: %s", c.name, raw)
+		}
+		if g, _ := groups[0].(map[string]any); g["matcher"] != "mine" {
+			t.Fatalf("%s: the user's group was changed: %s", c.name, raw)
+		}
 	}
 }
