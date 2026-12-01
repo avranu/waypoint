@@ -727,7 +727,7 @@ func TestReviewLineageNewSHAWithoutTimeDropsOldTime(t *testing.T) {
 	}
 }
 
-// WP-2119 (audits 2554.17, 2554.32): every place the next round's head and
+// WP-2119 (audits 2554.17, 2554.32, review c8060): every place the next round's head and
 // its time are taken from different records pairs a time only with the
 // commit it was sent with. Each case below fails if its guard is removed.
 func TestNextRoundBeforePRPairsHeadAndTime(t *testing.T) {
@@ -749,6 +749,11 @@ func TestNextRoundBeforePRPairsHeadAndTime(t *testing.T) {
 		{"check read the shipped commit: its time", beforePR{}, prev, lineageSHA2, lineageSHA2, 20},
 		{"check read another commit: no time", beforePR{}, prev, lineageSHA3, lineageSHA3, 0},
 		{"check read the scheduled commit: its time", beforePR{}, noShipped, lineageSHA1, lineageSHA1, 10},
+		{"older wp, a newer commit's time, check read another: no SHA", beforePR{HeadTime: 30}, prev, lineageSHA3, "", 30},
+		{"older wp, a newer commit's time, check read the shipped one: no SHA", beforePR{HeadTime: 30}, prev, lineageSHA2, "", 30},
+		{"older wp, the shipped commit's time, check read it: that commit", beforePR{HeadTime: 20}, prev, lineageSHA2, lineageSHA2, 20},
+		{"older wp, the shipped commit's time, check read another: the shipped commit", beforePR{HeadTime: 20}, prev, lineageSHA3, lineageSHA2, 20},
+		{"older wp, the scheduled commit's time, check read it: that commit", beforePR{HeadTime: 10}, noShipped, lineageSHA1, lineageSHA1, 10},
 		{"ship names a new commit without time: no time", beforePR{HeadSHA: lineageSHA3}, prev, "", lineageSHA3, 0},
 		{"ship names its commit and time", beforePR{HeadSHA: lineageSHA3, HeadTime: 40}, prev, "", lineageSHA3, 40},
 	} {

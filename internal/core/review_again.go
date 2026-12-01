@@ -2086,7 +2086,8 @@ func againRound(v float64) float64 { return math.Round(v*100) / 100 }
 // prev read before this write (with its title filled from the issue and its
 // body extended), so prev's words and flags are carried. auditHead is
 // the ToSHA of the round's review, checkHead that of its mark check (read
-// only when bp names no head); either may be "".
+// only when bp names no head, and taken only when bp sent no time or the time
+// of that commit); either may be "".
 func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, checkHead string) beforePR {
 	next := bp
 	if prev != nil {
@@ -2127,8 +2128,13 @@ func nextRoundBeforePR(bp beforePR, prev *beforePR, byWaypoint bool, auditHead, 
 		prevHead = prev.HeadSHA
 	}
 	head := bp.HeadSHA
-	if head == "" {
-		head = checkHead
+	if head == "" && checkHead != "" {
+		// An older wp CLI that omitted HeadSHA but sent a time: the check's
+		// commit is that one only when its time is known to be it.
+		if bp.HeadTime == 0 || (prev != nil && (sameSHA(checkHead, prev.ShippedHeadSHA) && bp.HeadTime == prev.ShippedHeadTime ||
+			sameSHA(checkHead, prev.HeadSHA) && bp.HeadTime == prev.HeadTime)) {
+			head = checkHead
+		}
 	}
 	if head == "" && prev != nil {
 		// Don't pair a stale prev SHA with a newer commit timestamp from an
