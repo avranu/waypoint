@@ -71,6 +71,8 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 
 func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	var savedExpanded *bool
+	var savedOv core.PipelineConfigOverride
+	existingMaxRounds := 4
 	puts := 0
 	serverVer := 0 // the stored override's version, checked as the server does
 	var sentVer *int
@@ -79,11 +81,29 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 		switch {
 		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
 			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/me/pipeline-defaults":
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{
+				UserID:         1,
+				ExpandedChecks: true,
+				Overrides:      core.PipelineConfigOverride{Loop: &core.PipelineLoopPolicyOverride{MaxRounds: &existingMaxRounds}},
+				Version:        1,
+			})
 		case r.Method == "PATCH" && r.URL.Path == "/api/v1/me/pipeline-defaults":
 			var in core.SaveUserPipelineDefaultsInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
-			savedExpanded = in.ExpandedChecks
-			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: *in.ExpandedChecks, Version: 1})
+			if in.ExpandedChecks != nil {
+				savedExpanded = in.ExpandedChecks
+			}
+			exp := false
+			if savedExpanded != nil {
+				exp = *savedExpanded
+			}
+			var ov core.PipelineConfigOverride
+			if in.Overrides != nil {
+				ov = *in.Overrides
+				savedOv = ov
+			}
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: exp, Overrides: ov, Version: 2})
 		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
 			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
 				ProjectID: 1,
@@ -93,10 +113,13 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 				Effective: core.PipelineConfig{
 					ExpandedChecks: true,
 					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
+					MultiModel: core.PipelineMultiModelConfig{Enabled: true, Families: []string{"grok", "gemini"}, TriggerStakes: []string{"high"},
+						FirstRoundOnly: true, MaxConcurrentGateway: 3},
 				},
 				Provenance: core.PipelineLayerProvenance{
 					ExpandedChecks: "user",
 					Checks:         map[string]string{"tests": "system"},
+					MultiModel:     "project",
 				},
 			})
 		case r.Method == "PUT" && r.URL.Path == "/api/v1/projects/WP/pipeline":
@@ -146,7 +169,33 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	}
 
 	out.Reset()
-	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") {
+	if code := run([]string{"pipeline", "defaults", "--multi-model=true"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "multi_model=on") {
+		t.Fatalf("pipeline defaults --multi-model=true: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if savedOv.Loop == nil || savedOv.Loop.MaxRounds == nil || *savedOv.Loop.MaxRounds != 4 {
+		t.Fatalf("2493.26: --multi-model=true failed to preserve existing overrides: %+v", savedOv)
+	}
+	if savedOv.MultiModel == nil || savedOv.MultiModel.Enabled == nil || !*savedOv.MultiModel.Enabled {
+		t.Fatalf("2493.26: expected multi_model.enabled=true, got %+v", savedOv.MultiModel)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "defaults", "--multi-model=false"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "multi_model=off") {
+		t.Fatalf("2493.26: pipeline defaults --multi-model=false: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if savedOv.MultiModel == nil || savedOv.MultiModel.Enabled == nil || *savedOv.MultiModel.Enabled {
+		t.Fatalf("2493.26: expected multi_model.enabled=false, got %+v", savedOv.MultiModel)
+	}
+
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "defaults", "--multi-model=maybe"}, &out, &errb); code == 0 {
+		t.Fatalf("2493.26: expected --multi-model=maybe to fail, got code=0 out=%s", out.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") || !strings.Contains(out.String(), "Multi-model council: enabled=true families=[grok,gemini] trigger_stakes=[high] first_round_only=true max_concurrent_gateway=3 report_openllms=false (from project)") {
 		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 

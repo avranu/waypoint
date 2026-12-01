@@ -26,7 +26,89 @@ const (
 
 	// DefaultAggregatorMaxFindings caps panel-added findings before reaching the agent.
 	DefaultAggregatorMaxFindings = 25
+
+	// DefaultMultiModelMaxConcurrentGateway caps concurrent council gateway tasks
+	// by default so single-model rounds keep reserve slots under
+	// MaxMultiModelConcurrentGateway (matching core.GatewayTasksInFlight = 6).
+	DefaultMultiModelMaxConcurrentGateway = 4
+	// MaxMultiModelConcurrentGateway is the maximum configurable concurrent
+	// gateway limit for council rounds (pinned to core.GatewayTasksInFlight in tests).
+	MaxMultiModelConcurrentGateway = 6
 )
+
+// DefaultCouncilFamilies is the default ordered set of model families for
+// multi-model adversarial reviews (WP-2067): grok and gemini first (strongest
+// cross-family reviewers for Claude-authored sessions), then claude, then
+// mistral and deepseek.
+var DefaultCouncilFamilies = []string{"grok", "gemini", "claude", "mistral", "deepseek"}
+
+var knownModelFamilies = map[string]bool{
+	"grok":     true,
+	"claude":   true,
+	"gemini":   true,
+	"mistral":  true,
+	"deepseek": true,
+	"gpt":      true,
+	"muse":     true,
+}
+
+// knownAuditCLIs lists the CLI prefixes accepted by parseAuditModel so
+// family_targets validation rejects unknown CLIs at save time (Audit #2493.22).
+var knownAuditCLIs = map[string]bool{
+	"gateway":     true,
+	"openllms":    true,
+	"claude":      true,
+	"codex":       true,
+	"opencode":    true,
+	"cursor":      true,
+	"antigravity": true,
+}
+
+var knownTriggerStakes = map[string]bool{
+	"high":     true,
+	"elevated": true,
+	"normal":   true,
+	"unknown":  true,
+	"all":      true,
+}
+
+// KnownModelFamilies returns the default council model families.
+func KnownModelFamilies() []string {
+	return slices.Clone(DefaultCouncilFamilies)
+}
+
+// AllKnownModelFamilies returns all recognized model family names (pinned in
+// tests against core.gatewayFamilies to prevent drift, Audit #2493.37).
+func AllKnownModelFamilies() []string {
+	out := make([]string, 0, len(knownModelFamilies))
+	for k := range knownModelFamilies {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}
+
+// ShouldRunMultiModel reports whether a review round at stakesTier and 1-based
+// roundIdx should run the multi-model adversarial council (WP-2067).
+func (m MultiModelConfig) ShouldRunMultiModel(stakesTier string, roundIdx int) bool {
+	if !m.Enabled || len(m.Families) < 2 {
+		return false
+	}
+	if m.FirstRoundOnly && roundIdx > 1 {
+		return false
+	}
+	tier := strings.ToLower(strings.TrimSpace(stakesTier))
+	if tier == "" {
+		tier = "unknown"
+	}
+	for _, s := range m.TriggerStakes {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s == "all" || s == tier {
+			return true
+		}
+	}
+	return false
+}
 
 // modelSlugRE rejects whitespace, shell metacharacters, and leading hyphens
 // so model strings can never be interpreted as CLI flags (audit M3).
@@ -169,6 +251,14 @@ func SystemDefaults() Config {
 		Aggregator: AggregatorConfig{
 			MaxFindings: DefaultAggregatorMaxFindings,
 		},
+		MultiModel: MultiModelConfig{
+			Enabled:              false,
+			Families:             slices.Clone(DefaultCouncilFamilies),
+			TriggerStakes:        []string{"high", "elevated"},
+			FirstRoundOnly:       true,
+			MaxConcurrentGateway: DefaultMultiModelMaxConcurrentGateway,
+			ReportOpenLLMs:       true,
+		},
 	}
 }
 
@@ -253,6 +343,54 @@ func ValidateOverride(ov ConfigOverride) error {
 			return kernel.Invalid("aggregator.max_findings must be between 1 and 100")
 		}
 	}
+	if ov.MultiModel != nil {
+		if ov.MultiModel.Families != nil {
+			if len(*ov.MultiModel.Families) > 10 {
+				return kernel.Invalid("multi_model.families may have at most 10 entries")
+			}
+			for _, raw := range *ov.MultiModel.Families {
+				fam := strings.ToLower(strings.TrimSpace(raw))
+				if !knownModelFamilies[fam] {
+					return kernel.Invalid("unknown model family %q in multi_model.families", raw)
+				}
+			}
+		}
+		if len(ov.MultiModel.FamilyTargets) > 16 {
+			return kernel.Invalid("too many multi_model.family_targets entries (max 16)")
+		}
+		for rawFam, rawTarget := range ov.MultiModel.FamilyTargets {
+			fam := strings.ToLower(strings.TrimSpace(rawFam))
+			if !knownModelFamilies[fam] {
+				return kernel.Invalid("unknown model family %q in multi_model.family_targets", rawFam)
+			}
+			if rawTarget != nil {
+				t := strings.TrimSpace(*rawTarget)
+				if t != "" {
+					cli, mod, ok := strings.Cut(t, "/")
+					if !ok || cli == "" || mod == "" || !modelSlugRE.MatchString(cli) || !modelSlugRE.MatchString(mod) {
+						return kernel.Invalid("invalid target %q for family %q: expected cli/model", t, rawFam)
+					}
+					if !knownAuditCLIs[strings.ToLower(cli)] {
+						return kernel.Invalid("unknown CLI %q in target %q for family %q: must be gateway, openllms, claude, codex, opencode, cursor, or antigravity", cli, t, rawFam)
+					}
+				}
+			}
+		}
+		if ov.MultiModel.TriggerStakes != nil {
+			if len(*ov.MultiModel.TriggerStakes) > 8 {
+				return kernel.Invalid("too many multi_model.trigger_stakes entries (max 8)")
+			}
+			for _, raw := range *ov.MultiModel.TriggerStakes {
+				s := strings.ToLower(strings.TrimSpace(raw))
+				if !knownTriggerStakes[s] {
+					return kernel.Invalid("unknown stakes tier %q in multi_model.trigger_stakes", raw)
+				}
+			}
+		}
+		if ov.MultiModel.MaxConcurrentGateway != nil && (*ov.MultiModel.MaxConcurrentGateway < 1 || *ov.MultiModel.MaxConcurrentGateway > MaxMultiModelConcurrentGateway) {
+			return kernel.Invalid("multi_model.max_concurrent_gateway must be between 1 and %d", MaxMultiModelConcurrentGateway)
+		}
+	}
 	return nil
 }
 
@@ -326,6 +464,64 @@ func CleanOverride(ov ConfigOverride) ConfigOverride {
 		ag := *ov.Aggregator
 		out.Aggregator = &ag
 	}
+	if !ov.MultiModel.IsEmpty() {
+		var mm MultiModelOverride
+		if ov.MultiModel.Enabled != nil {
+			v := *ov.MultiModel.Enabled
+			mm.Enabled = &v
+		}
+		if ov.MultiModel.Families != nil {
+			fams := make([]string, 0, len(*ov.MultiModel.Families))
+			for _, raw := range *ov.MultiModel.Families {
+				f := strings.ToLower(strings.TrimSpace(raw))
+				if f != "" && !slices.Contains(fams, f) {
+					fams = append(fams, f)
+				}
+			}
+			mm.Families = &fams
+		}
+		if len(ov.MultiModel.FamilyTargets) > 0 {
+			targets := make(map[string]*string)
+			for rawFam, rawTarget := range ov.MultiModel.FamilyTargets {
+				if rawTarget == nil {
+					continue
+				}
+				f := strings.ToLower(strings.TrimSpace(rawFam))
+				t := strings.TrimSpace(*rawTarget)
+				if f != "" {
+					targets[f] = &t
+				}
+			}
+			if len(targets) > 0 {
+				mm.FamilyTargets = targets
+			}
+		}
+		if ov.MultiModel.TriggerStakes != nil {
+			stakes := make([]string, 0, len(*ov.MultiModel.TriggerStakes))
+			for _, raw := range *ov.MultiModel.TriggerStakes {
+				s := strings.ToLower(strings.TrimSpace(raw))
+				if s != "" && !slices.Contains(stakes, s) {
+					stakes = append(stakes, s)
+				}
+			}
+			mm.TriggerStakes = &stakes
+		}
+		if ov.MultiModel.FirstRoundOnly != nil {
+			v := *ov.MultiModel.FirstRoundOnly
+			mm.FirstRoundOnly = &v
+		}
+		if ov.MultiModel.MaxConcurrentGateway != nil {
+			v := *ov.MultiModel.MaxConcurrentGateway
+			mm.MaxConcurrentGateway = &v
+		}
+		if ov.MultiModel.ReportOpenLLMs != nil {
+			v := *ov.MultiModel.ReportOpenLLMs
+			mm.ReportOpenLLMs = &v
+		}
+		if !mm.IsEmpty() {
+			out.MultiModel = &mm
+		}
+	}
 	return out
 }
 
@@ -350,6 +546,17 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 	}
 	ov.Deterministic = det
 	ov.Loop = nil
+	// Account defaults may only opt in to multi-model councils (tightening over
+	// SystemDefaults().MultiModel.Enabled == false), never override families,
+	// trigger stakes, targets, or OpenLLMs reporting in another owner's project.
+	if ov.MultiModel != nil {
+		if ov.MultiModel.Enabled != nil && *ov.MultiModel.Enabled {
+			t := true
+			ov.MultiModel = &MultiModelOverride{Enabled: &t}
+		} else {
+			ov.MultiModel = nil
+		}
+	}
 	return ov
 }
 
@@ -358,6 +565,12 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 func validateUserOverride(ov ConfigOverride) error {
 	if !ov.Loop.IsEmpty() {
 		return kernel.Invalid("account defaults can't set the review loop: set it on a project or repository")
+	}
+	if mm := ov.MultiModel; mm != nil {
+		if mm.Families != nil || mm.TriggerStakes != nil || mm.FirstRoundOnly != nil ||
+			mm.MaxConcurrentGateway != nil || mm.ReportOpenLLMs != nil || len(mm.FamilyTargets) > 0 {
+			return kernel.Invalid("account defaults can only toggle multi_model.enabled: configure families, stakes, targets, and reporting on a project or repository")
+		}
 	}
 	base := SystemDefaults()
 	for id, d := range ov.Deterministic {
@@ -387,6 +600,7 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 		Deterministic:  make(map[string]string, len(eff.Deterministic)),
 		Loop:           SourceSystem,
 		Aggregator:     SourceSystem,
+		MultiModel:     SourceSystem,
 	}
 	for id := range eff.Checks {
 		prov.Checks[id] = SourceSystem
@@ -469,6 +683,44 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 			}
 			prov.Aggregator = source
 		}
+		if !ov.MultiModel.IsEmpty() {
+			if ov.MultiModel.Enabled != nil {
+				eff.MultiModel.Enabled = *ov.MultiModel.Enabled
+			}
+			if ov.MultiModel.Families != nil {
+				eff.MultiModel.Families = slices.Clone(*ov.MultiModel.Families)
+			}
+			if len(ov.MultiModel.FamilyTargets) > 0 {
+				for fam, target := range ov.MultiModel.FamilyTargets {
+					if target == nil {
+						continue
+					}
+					f := strings.ToLower(strings.TrimSpace(fam))
+					t := strings.TrimSpace(*target)
+					if t == "" {
+						delete(eff.MultiModel.FamilyTargets, f)
+					} else {
+						if eff.MultiModel.FamilyTargets == nil {
+							eff.MultiModel.FamilyTargets = make(map[string]string)
+						}
+						eff.MultiModel.FamilyTargets[f] = t
+					}
+				}
+			}
+			if ov.MultiModel.TriggerStakes != nil {
+				eff.MultiModel.TriggerStakes = slices.Clone(*ov.MultiModel.TriggerStakes)
+			}
+			if ov.MultiModel.FirstRoundOnly != nil {
+				eff.MultiModel.FirstRoundOnly = *ov.MultiModel.FirstRoundOnly
+			}
+			if ov.MultiModel.MaxConcurrentGateway != nil {
+				eff.MultiModel.MaxConcurrentGateway = *ov.MultiModel.MaxConcurrentGateway
+			}
+			if ov.MultiModel.ReportOpenLLMs != nil {
+				eff.MultiModel.ReportOpenLLMs = *ov.MultiModel.ReportOpenLLMs
+			}
+			prov.MultiModel = source
+		}
 	}
 
 	// User layer: account-level expanded_checks column is the single source of
@@ -527,6 +779,10 @@ func (c Config) FormatSummary() string {
 	if c.ExpandedChecks {
 		exp = "on"
 	}
-	return fmt.Sprintf("expanded=%s checks=%d/%d deterministic=%d/%d max_rounds=%d max_findings=%d",
-		exp, enabled, len(c.Checks), detOn, len(c.Deterministic), c.Loop.MaxRounds, c.Aggregator.MaxFindings)
+	mm := "off"
+	if c.MultiModel.Enabled {
+		mm = fmt.Sprintf("on(%d families)", len(c.MultiModel.Families))
+	}
+	return fmt.Sprintf("expanded=%s multi_model=%s checks=%d/%d deterministic=%d/%d max_rounds=%d max_findings=%d",
+		exp, mm, enabled, len(c.Checks), detOn, len(c.Deterministic), c.Loop.MaxRounds, c.Aggregator.MaxFindings)
 }

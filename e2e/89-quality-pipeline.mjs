@@ -96,7 +96,9 @@ try {
     await page.getByText("Effective: On").waitFor();
     await page.getByRole("heading", { name: "Deterministic pre-ship gates" }).waitFor();
     await page.getByRole("heading", { name: /Review loop policy/i }).waitFor();
-    ok(true, `deterministic pre-ship gates and review loop policy sections render (${tag})`);
+    await page.getByRole("heading", { name: /Multi-model adversarial council/i }).waitFor();
+    await page.getByText("Council: Off").waitFor();
+    ok(true, `deterministic pre-ship gates, review loop policy, and multi-model council sections render (${tag})`);
 
     const overflowPipe = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
@@ -107,7 +109,7 @@ try {
       fullPage: true,
     });
 
-    // Save deterministic gate mode + loop max_rounds + aggregator max_findings alongside opt-out
+    // Save deterministic gate mode + loop max_rounds + aggregator max_findings + multi-model council alongside opt-out
     await page.getByLabel("Targeted Test Evidence mode override").click();
     await page.getByRole("option", { name: "Block", exact: true }).click();
     // Typed key by key: the separators must survive while the list is parsed.
@@ -115,23 +117,27 @@ try {
     await uiGlobs.pressSequentially("app/**/*.vue, site/**/*.css");
     await page.getByLabel("Max review rounds").fill("4");
     await page.getByLabel("Max panel findings").fill("15");
+    await page.getByLabel("Multi-model council override").click();
+    await page.getByRole("option", { name: "Enabled (On)" }).click();
     await page.getByLabel("Expanded quality checks override").click();
     await page.getByRole("option", { name: "Opt out (Off)" }).click();
     await page.getByRole("button", { name: "Save override" }).click();
     await page.getByRole("button", { name: "Saved" }).waitFor();
     await page.getByText("Effective: Off").waitFor();
+    await page.getByText("Council: On").waitFor();
     ok(
       true,
-      `saved sparse opt-out, deterministic block, loop & aggregator overrides (${tag})`,
+      `saved sparse opt-out, deterministic block, loop, aggregator & multi-model council overrides (${tag})`,
     );
 
     // Reload and confirm persistence
     await page.reload();
     await page.getByText("Effective: Off").waitFor();
+    await page.getByText("Council: On").waitFor();
     ok(
       (await page.getByLabel("Max review rounds").inputValue()) === "4" &&
         (await page.getByLabel("Max panel findings").inputValue()) === "15",
-      `persisted loop & aggregator overrides across reload (${tag})`,
+      `persisted loop, aggregator & multi-model overrides across reload (${tag})`,
     );
     ok(
       (await uiGlobs.inputValue()) === "app/**/*.vue, site/**/*.css",

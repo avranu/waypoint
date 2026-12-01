@@ -17,6 +17,7 @@ const (
 
 	CategoryLLMCheck      = "llm_check"
 	CategoryDeterministic = "deterministic"
+	CategoryMultiModel    = "multi_model"
 
 	TierMechanical   = "mechanical"
 	TierJudgment     = "judgment"
@@ -141,6 +142,46 @@ func (o *AggregatorOverride) IsEmpty() bool {
 	return o == nil || o.MaxFindings == nil
 }
 
+// MultiModelConfig controls multi-model adversarial reviews across model
+// families (grok, claude, gemini, mistral, deepseek) and OpenLLMs /feedback
+// reporting (WP-2067, WP-ADR167).
+type MultiModelConfig struct {
+	Enabled              bool              `json:"enabled"`
+	Families             []string          `json:"families"`
+	FamilyTargets        map[string]string `json:"family_targets,omitempty"`
+	TriggerStakes        []string          `json:"trigger_stakes"`
+	FirstRoundOnly       bool              `json:"first_round_only"`
+	MaxConcurrentGateway int               `json:"max_concurrent_gateway"`
+	ReportOpenLLMs       bool              `json:"report_openllms"`
+}
+
+// MultiModelOverride is a sparse override for MultiModelConfig.
+type MultiModelOverride struct {
+	Enabled              *bool              `json:"enabled,omitempty"`
+	Families             *[]string          `json:"families,omitempty"`
+	FamilyTargets        map[string]*string `json:"family_targets,omitempty"`
+	TriggerStakes        *[]string          `json:"trigger_stakes,omitempty"`
+	FirstRoundOnly       *bool              `json:"first_round_only,omitempty"`
+	MaxConcurrentGateway *int               `json:"max_concurrent_gateway,omitempty"`
+	ReportOpenLLMs       *bool              `json:"report_openllms,omitempty"`
+}
+
+// IsEmpty reports whether the multi-model override sets no fields.
+func (o *MultiModelOverride) IsEmpty() bool {
+	if o == nil {
+		return true
+	}
+	if o.Enabled != nil || o.Families != nil || o.TriggerStakes != nil || o.FirstRoundOnly != nil || o.MaxConcurrentGateway != nil || o.ReportOpenLLMs != nil {
+		return false
+	}
+	for _, v := range o.FamilyTargets {
+		if v != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // Config is the fully resolved effective pipeline configuration for a
 // (user, project, repo) tuple.
 type Config struct {
@@ -149,6 +190,7 @@ type Config struct {
 	Deterministic  map[string]DeterministicConfig `json:"deterministic"`
 	Loop           LoopPolicy                     `json:"loop"`
 	Aggregator     AggregatorConfig               `json:"aggregator"`
+	MultiModel     MultiModelConfig               `json:"multi_model"`
 }
 
 // ConfigOverride is a sparse patch stored at the user, project, or repo layer.
@@ -159,6 +201,7 @@ type ConfigOverride struct {
 	Deterministic  map[string]DeterministicOverride `json:"deterministic,omitempty"`
 	Loop           *LoopPolicyOverride              `json:"loop,omitempty"`
 	Aggregator     *AggregatorOverride              `json:"aggregator,omitempty"`
+	MultiModel     *MultiModelOverride              `json:"multi_model,omitempty"`
 }
 
 // IsEmpty reports whether the override contains no explicit fields.
@@ -176,7 +219,7 @@ func (o ConfigOverride) IsEmpty() bool {
 			return false
 		}
 	}
-	if !o.Loop.IsEmpty() || !o.Aggregator.IsEmpty() {
+	if !o.Loop.IsEmpty() || !o.Aggregator.IsEmpty() || !o.MultiModel.IsEmpty() {
 		return false
 	}
 	return true
@@ -212,6 +255,7 @@ type LayerProvenance struct {
 	Deterministic  map[string]string `json:"deterministic"`   // det_id -> system | user | project | repo
 	Loop           string            `json:"loop"`            // system | user | project | repo
 	Aggregator     string            `json:"aggregator"`      // system | user | project | repo
+	MultiModel     string            `json:"multi_model"`     // system | user | project | repo
 }
 
 // ResolvedPipeline is returned by GET/PUT/DELETE /api/v1/projects/{key}/pipeline.

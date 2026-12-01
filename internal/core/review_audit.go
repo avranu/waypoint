@@ -10,6 +10,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 const (
@@ -207,14 +209,15 @@ func (s *Service) noteRoundHead(ctx context.Context, roundID, headTime int64, he
 }
 
 // cancelRoundAudits cancels the queued or running audits asked for a round
-// that was replaced: its audit and its reviewer's (WP-1325). The sweep would
-// cancel them in time (cancelOrphanReviewAudits); this stops them at once.
+// that was replaced: its audit, its reviewer's, and any multi-model council
+// siblings (WP-1325, WP-2067). The sweep would cancel them in time
+// (cancelOrphanReviewAudits); this stops them at once.
 func (s *Service) cancelRoundAudits(ctx context.Context, roundID int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running')
-		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ?
+		AND (a.request_key = ? OR a.request_key = ? OR a.request_key = ? OR a.request_key LIKE ?
 			OR a.id = (SELECT audit_id FROM work_log WHERE id = ?))`,
-		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundID)
+		AuditReview, fmt.Sprintf(reviewAuditKey, roundID), fmt.Sprintf(reviewerAuditKey, roundID), fmt.Sprintf(reviewOtherAuditKey, roundID), roundFamilyPrefix(roundID), roundID)
 	s.cancelAuditRows(ctx, rows, err, "cancel the audit of a replaced round", "round", roundID)
 }
 
@@ -281,7 +284,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		return s.planHandedOver(ctx, review, ra.id, first, now)
 	}
 	if ra.note != "" {
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
 	note := func(why string) error {
 		_, err := s.writeRows(ctx, `UPDATE work_log SET audit_note = ?, updated_at = ? WHERE id = ? AND audit_note = ''`, clipText(why, 300), s.nowMS(), review.id)
@@ -323,7 +326,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if err := note(why); err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	}
 	another := func(why string, cancel, tried bool) (reviewPlan, error) {
 		if ra.alt != "" || tried {
@@ -363,6 +366,10 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			return reviewPlan{}, fmt.Errorf("round %d changed while its audit was asked for: %w", review.id, ErrConflict)
 		}
 		ra.id, ra.at = id, now
+		// Launch multi-model council sibling audits in parallel when configured (WP-2067).
+		if now < councilPatience(review.createdAt, ra.at) {
+			s.ensureCouncilSiblings(ctx, st, review, first, id, now)
+		}
 	}
 	a, err := s.auditRow(ctx, ra.id)
 	if errors.Is(err, ErrNotFound) {
@@ -376,19 +383,28 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
-	tried := a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
+	tried := a.targetFamily == "" && a.Weakest == stakes.barFor(reviewOtherAuditKey) && !slices.ContainsFunc(auditModelNames(s.defaultAuditChain(ctx)), func(m string) bool { return !slices.Contains(a.Models, m) })
 	who := reviewAuditWho(a)
 	switch a.Status {
 	case AuditDone:
 		if err := s.loadFindings(ctx, a); err != nil {
 			return reviewPlan{}, err
 		}
-		if a.readNothing() {
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, a, ra.at, now); cerr != nil {
+			return reviewPlan{}, cerr
+		} else if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if a.readNothing() && len(a.Findings) == 0 {
 			return fallback(fmt.Sprintf("%s audit #%d found nothing to read in the change", upperFirst(who), a.ID), false)
 		}
 		s.dropReviewer(ctx, rv)
 		return s.planFromFindings(ctx, review, a, first, now)
 	case AuditQueued, AuditRunning:
+		// Relaunch any deferred or floor-retryable council siblings while waiting (WP-2067 H11).
+		if now < councilPatience(review.createdAt, ra.at) {
+			s.ensureCouncilSiblings(ctx, st, review, first, a.ID, now)
+		}
 		running := a.Status == AuditRunning && a.JobState == "running"
 		job, err := s.auditJobInfo(ctx, a)
 		if err != nil {
@@ -413,6 +429,13 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 				return reviewPlan{}, err
 			}
 			if refused != "" {
+				if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
+					return reviewPlan{}, perr
+				} else if waitCouncil != "" {
+					return reviewPlan{wait: waitCouncil}, nil
+				} else if promoted != nil {
+					return s.planFromFindings(ctx, review, promoted, first, now)
+				}
 				if err := note(fmt.Sprintf("%s%s audit #%d %s; %s, so the session reviews it, and the audit goes on as the pull request's",
 					roundAuditOutwaited, who, a.ID, odds.late(now, patience), refused)); err != nil {
 					return reviewPlan{}, err
@@ -456,7 +479,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended)); err != nil {
 			return reviewPlan{}, err
 		}
-		return s.planByReviewer(ctx, review, rv, first, own, now)
+		return s.planByReviewer(ctx, st, review, rv, first, own, ra.at, now)
 	default:
 		why := fmt.Sprintf("%s audit #%d ended %s", upperFirst(who), a.ID, a.Status)
 		if a.Status == AuditLimited {
@@ -538,11 +561,25 @@ func (s *Service) roundReviewer(ctx context.Context, roundID int64) (*CodeAudit,
 }
 
 // planByReviewer is the plan of a round whose audit is out of it: its
-// reviewer's findings, a wait for them, or, with no reviewer or one that
-// failed, the session's own review.
-func (s *Service) planByReviewer(ctx context.Context, review *roundRow, rv *CodeAudit, first *beforePR, own reviewPlan, now int64) (reviewPlan, error) {
+// reviewer's findings (with any multi-model council siblings settled onto it),
+// a wait for them, a promoted finished council sibling when no reviewer can
+// answer (Audit #2459.1), or the session's own review.
+func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *roundRow, rv *CodeAudit, first *beforePR, own reviewPlan, roundAuditAt, now int64) (reviewPlan, error) {
+	tryPromote := func(fallbackPlan reviewPlan) (reviewPlan, error) {
+		promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, roundAuditAt, now)
+		if perr != nil {
+			return reviewPlan{}, perr
+		}
+		if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if promoted != nil {
+			return s.planFromFindings(ctx, review, promoted, first, now)
+		}
+		return fallbackPlan, nil
+	}
 	if rv == nil {
-		return own, nil
+		return tryPromote(own)
 	}
 	switch rv.Status {
 	case AuditQueued, AuditRunning:
@@ -559,17 +596,22 @@ func (s *Service) planByReviewer(ctx context.Context, review *roundRow, rv *Code
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
-		return s.ownWithPanel(ctx, review, own), nil
+		return tryPromote(s.ownWithPanel(ctx, review, own))
 	case AuditDone:
 		if err := s.loadFindings(ctx, rv); err != nil {
 			return reviewPlan{}, err
 		}
-		if rv.readNothing() {
-			return own, nil
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, review, first, rv, roundAuditAt, now); cerr != nil {
+			return reviewPlan{}, cerr
+		} else if waitCouncil != "" {
+			return reviewPlan{wait: waitCouncil}, nil
+		}
+		if rv.readNothing() && len(rv.Findings) == 0 {
+			return tryPromote(own)
 		}
 		return s.planFromFindings(ctx, review, rv, first, now)
 	}
-	return s.ownWithPanel(ctx, review, own), nil
+	return tryPromote(s.ownWithPanel(ctx, review, own))
 }
 
 // ownReviewPanel is the reason of an own-review row Waypoint wrote of the
@@ -979,15 +1021,22 @@ func (s *Service) roundEndedAudit(ctx context.Context, roundID int64) (id int64,
 // none of these yet): waiting in a queue for them doesn't use up what the
 // round may wait for a session's screen (WP-820).
 func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
-	var at, rv sql.NullInt64
+	var at, rv, fam sql.NullInt64
 	var note string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at, (SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?)
-		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundID).
-		Scan(&at, &note, &created, &rv); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
+		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
+		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
+		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
 	end := max(at.Int64, rv.Int64)
+	if end > 0 {
+		// Only incorporate a council sibling's finish time once the primary or
+		// reviewer itself has finished (Audit #2493.15).
+		end = max(end, fam.Int64)
+	}
 	if strings.HasPrefix(note, roundAuditOutwaited) && !rv.Valid {
 		end = max(end, created+reviewAuditPatience.Milliseconds())
 	}
@@ -1173,7 +1222,19 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 		in.chain, in.weakest = []AgentModel{named}, ""
 		s.log.Info("review round: the person's named reviewer", "round", review.id, "model", auditModelName(named))
 	}
+	applyCouncilPrimary := func(repo string) {
+		if key == reviewAuditKey && !isNamed {
+			var overrideChain []AgentModel
+			in.targetFamily, overrideChain, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, in.chain)
+			if len(overrideChain) > 0 {
+				in.chain = overrideChain
+			}
+		} else if key == reviewAuditKey || key == reviewOtherAuditKey {
+			_, _, in.noOpenLLMsFeedback = s.councilPrimarySettings(ctx, st, review, repo, model, nil)
+		}
+	}
 	if b != nil {
+		applyCouncilPrimary(b.Repo)
 		in.Project, in.Repo, in.Target, in.Ref, in.Base = b.Project, b.Repo, "branch", b.Branch, b.Base
 		return s.requestRoundAudit(ctx, review, in)
 	}
@@ -1189,6 +1250,7 @@ func (s *Service) auditForRound(ctx context.Context, st *stepRow, review *roundR
 			return id, err
 		}
 	}
+	applyCouncilPrimary(pr.Repo)
 	in.PRID = pr.ID
 	return s.requestRoundAudit(ctx, review, in)
 }
@@ -1225,7 +1287,7 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		held = append(held, elevatedAuditBar, trustedAuditBar)
 		named = 1
 	}
-	q := `SELECT id, ref, status, models, model, author_model, weakest FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
+	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, '') FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
 		AND (? = '' OR weakest IN (` + strings.TrimSuffix(strings.Repeat("?,", len(held)), ",") + `)
 			OR (? = 1 AND weakest = '' AND models != '' AND instr(models, '"cli":"gateway"') = 0))`
 	args := []any{pr.ID, weakest}
@@ -1242,13 +1304,17 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
+	sessionFam := modelFamilyOf(sessionModel)
 	for rows.Next() {
 		var id int64
-		var ref, status, models, model, author, bar string
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar) != nil || !sameSHA(ref, pr.HeadSHA) {
+		var ref, status, models, model, author, bar, targetFam string
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam) != nil || !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
+		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {
+			continue
+		}
 		if status == AuditDone {
 			if model != "" && !gatewayExcludes(own, model) {
 				return id, nil
@@ -1418,6 +1484,12 @@ func findingLines(list []CodeAuditFinding) string {
 	return untrustedBlock(strings.TrimRight(b.String(), "\n"))
 }
 
+// cappedCouncilNoteRE strictly matches ONLY the server-appended aggregator cap
+// suffix at the end of code_audits.summary (digits and #audit.ordinal refs
+// only), preventing untrusted model-written summary text from ever escaping the
+// <untrusted> block into grokReviewPrompt (Audit #2518.1).
+var cappedCouncilNoteRE = lazyre.New(`\((\d+) lower-priority council finding\(s\) capped by aggregator; see sibling findings (#\d+(?:\.\d+)?(?:, #\d+(?:\.\d+)?)*)\)$`)
+
 // grokReviewPrompt is the round's prompt when the audit has findings to
 // check: the round's instructions (WP-689) with every finding in full, since
 // a session told to look the rest up always does, at the price of a turn on
@@ -1435,6 +1507,11 @@ func grokReviewPrompt(a *CodeAudit, todo []CodeAuditFinding) string {
 		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
 	}
 	writeAuditFindings(&b, todo)
+	if m := cappedCouncilNoteRE.FindStringSubmatch(strings.TrimSpace(a.Summary)); len(m) == 3 {
+		// Reconstruct the note strictly from the validated integer count and
+		// #audit.ordinal refs (never emitting raw model-written summary text).
+		fmt.Fprintf(&b, "\n\nNote: %s lower-priority council finding(s) capped by aggregator; see sibling findings %s — inspect with `wp audit show` and mark with `wp audit mark` if relevant.\n", m[1], m[2])
+	}
 	return promptText(b.String())
 }
 
@@ -1514,9 +1591,72 @@ func (s *Service) onReviewAudit(ctx context.Context, e *Event) {
 		return
 	}
 	now := s.nowMS()
+	// If an untargeted round primary audit failed at the floor bar with
+	// no_model_at_bar, cancel queued gateway-only sibling council audits ONLY
+	// when the failed primary did not exclude that sibling's family (Audit
+	// #2459.7, #2479.2, #2493.4). Never cancel Cursor/Claude CLI siblings,
+	// siblings with a non-gateway fallback (e.g. [gateway/audit, claude/sonnet]),
+	// or siblings after a targeted primary failure.
+	var status, reqKey, weakest, errText, targetFamily, primaryJobIn string
+	if s.db.R.QueryRowContext(ctx, `SELECT a.status, coalesce(a.request_key, ''), coalesce(a.weakest, ''), coalesce(a.error, ''), coalesce(a.target_family, ''), coalesce(j.input, '')
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).
+		Scan(&status, &reqKey, &weakest, &errText, &targetFamily, &primaryJobIn) == nil &&
+		status == AuditFailed && targetFamily == "" && (weakest == "" || weakest == reviewFloorBar) &&
+		(strings.Contains(strings.ToLower(errText), "no model at the bar") || strings.Contains(strings.ToLower(errText), gatewayNoModelAtBar)) {
+		if roundID := roundOfKey(reqKey); roundID > 0 && !isFamilyAuditKey(reqKey) {
+			var primaryExclude []string
+			if primaryJobIn != "" {
+				var pj AgentJob
+				if json.Unmarshal([]byte(primaryJobIn), &pj) == nil {
+					primaryExclude = pj.GatewayExclude
+				}
+			}
+			rows, rerr := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(a.models, ''), coalesce(a.request_key, '') FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id
+				WHERE a.request_key LIKE ? AND a.status IN ('queued', 'running') AND (j.id IS NULL OR j.state = 'queued')`, roundFamilyPrefix(roundID))
+			if rerr != nil {
+				s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be listed", "round", roundID, "err", rerr)
+			} else {
+				var gwOnlyIDs []int64
+				for rows.Next() {
+					var aid int64
+					var modelsJSON, sibKey string
+					if rows.Scan(&aid, &modelsJSON, &sibKey) == nil {
+						var chain []AgentModel
+						if json.Unmarshal([]byte(modelsJSON), &chain) != nil || len(chain) == 0 ||
+							slices.ContainsFunc(chain, func(m AgentModel) bool { return m.CLI != GatewayCLI }) {
+							continue
+						}
+						if sibFam := roundFamilyOfKey(sibKey); sibFam != "" && len(primaryExclude) > 0 {
+							excluded := false
+							for _, g := range gatewayExcludeForFamilies([]string{sibFam}) {
+								if slices.Contains(primaryExclude, g) {
+									excluded = true
+									break
+								}
+							}
+							if excluded {
+								continue
+							}
+						}
+						gwOnlyIDs = append(gwOnlyIDs, aid)
+					}
+				}
+				if err := rows.Err(); err != nil {
+					s.log.WarnContext(ctx, "review round: council siblings to cancel couldn't be read", "round", roundID, "err", err)
+				}
+				_ = rows.Close()
+				for _, aid := range gwOnlyIDs {
+					if _, cerr := s.CancelAudit(ctx, SystemActor(), aid); cerr != nil {
+						s.log.Info("review round: cancel council siblings after no_model_at_bar", "audit", aid, "err", cerr)
+					}
+				}
+			}
+		}
+	}
 	if _, err := s.writeRows(ctx, `UPDATE autopilot_steps SET due_at = ?, updated_at = ? WHERE state = ? AND reason = ? AND due_at > ?
 		AND review_id IN (SELECT id FROM work_log WHERE kind = 'review' AND audit_id = ?
-			UNION SELECT `+reviewerRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike); err != nil {
+			UNION SELECT `+reviewerRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?
+			UNION SELECT `+familyRoundSQL+` FROM code_audits a WHERE a.id = ? AND a.request_key LIKE ?)`, now, now, StepWaiting, WaitAudit, now, id, id, reviewerKeyLike, id, familyKeyLike); err != nil {
 		s.log.WarnContext(ctx, "wake the rounds waiting on a settled audit; the sweep does", "audit", id, "err", err)
 	}
 }
@@ -1544,12 +1684,25 @@ func (s *Service) roundHoldsAudit(ctx context.Context, auditID int64) bool {
 // reviewer still going when its round is past pending is never the pull
 // request's: its round used the audit's findings, or ended without either.
 func (s *Service) cancelOrphanReviewAudits(ctx context.Context) {
+	cutoff := s.nowMS() - handOverWithin.Milliseconds()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a JOIN work_log w ON w.audit_id = a.id
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND w.kind = 'review' AND w.state != 'pending'
 		AND NOT (a.created_at > ? AND `+roundAuditOutlives+`)
+		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.kind = 'review'
+			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND w.audit_id IS NOT NULL AND w.audit_id != a.id
+		AND NOT (a.created_at > ? AND coalesce(w.reason, '') NOT LIKE ?
+			AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done')))
 		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+`
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
-		LIMIT 20`, AuditReview, s.nowMS()-handOverWithin.Milliseconds(), roundAuditOutwaited+"%", roundCancelledBy+"%", AuditReview, reviewerKeyLike)
+		UNION SELECT a.id FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+`
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running') AND a.request_key LIKE ? AND w.state != 'pending'
+		AND NOT (a.created_at > ? AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
+			AND coalesce(w.reason, '') NOT LIKE ?
+			AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done')))
+		LIMIT 20`, AuditReview, cutoff, roundAuditOutwaited+"%", roundCancelledBy+"%",
+		AuditReview, cutoff, roundCancelledBy+"%",
+		AuditReview, reviewerKeyLike, AuditReview, familyKeyLike, cutoff, roundCancelledBy+"%")
 	s.cancelAuditRows(ctx, rows, err, "cancel an orphaned audit")
 }
 
@@ -1616,11 +1769,25 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND `+roundAuditOutlives+`
 		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
+		FROM code_audits a JOIN work_log w ON w.kind = 'review'
+			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
+		AND w.audit_id IS NOT NULL AND w.audit_id != a.id AND coalesce(w.reason, '') NOT LIKE ?
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
+		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
 		AND `+reviewerOutlives+`
+		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
+		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
+		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ? AND a.request_key LIKE ?
+		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
+		AND coalesce(w.reason, '') NOT LIKE ?
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
 		ORDER BY 1 LIMIT ?`, AuditReview, since, roundAuditOutwaited+"%", roundCancelledBy+"%",
-		AuditReview, since, reviewerKeyLike, roundCancelledBy+"%", handOverBatch)
+		AuditReview, since, roundCancelledBy+"%",
+		AuditReview, since, reviewerKeyLike, roundCancelledBy+"%",
+		AuditReview, since, familyKeyLike, roundCancelledBy+"%", handOverBatch)
 	if err != nil {
 		s.log.Info("review round: audits to hand over", "err", err)
 		return
@@ -1668,9 +1835,9 @@ func (s *Service) handOverRoundAudit(ctx context.Context, id, prID int64) error 
 func (s *Service) mergedRoundAuditTasks(ctx context.Context, since int64) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a JOIN pull_requests p ON p.id = a.pr_id
 		WHERE a.purpose = '' AND a.status = ? AND a.created_at > ? AND coalesce(a.fix_issue_id, 0) = 0 AND p.state = 'merged'
-		AND (EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id) OR a.request_key LIKE ?)
+		AND (EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id) OR a.request_key LIKE 'review-round:%')
 		AND EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = a.id AND `+findingToDoSQL+` AND f.severity IN ('critical', 'high', 'medium'))
-		ORDER BY a.id LIMIT ?`, AuditDone, since, reviewerKeyLike, handOverBatch)
+		ORDER BY a.id LIMIT ?`, AuditDone, since, handOverBatch)
 	if err != nil {
 		s.log.Info("review round: merged audits' fix tasks", "err", err)
 		return

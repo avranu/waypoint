@@ -770,8 +770,8 @@ func (s *Service) roundHasFinishedAudit(ctx context.Context, roundID int64) bool
 	var exists bool
 	_ = s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits
-		WHERE request_key IN (?, ?, ?) AND status = ?
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", AuditDone).Scan(&exists)
+		WHERE (request_key IN (?, ?, ?) OR request_key LIKE ?) AND status = ?
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(roundID), AuditDone).Scan(&exists)
 	return exists
 }
 
@@ -1077,6 +1077,30 @@ const uncheckedNote = "Rejected by the session, unchecked: "
 // low ones as unchecked, to be listed (WP-1370).
 func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		// Find linked council sibling findings before reopening so sibling
+		// audits (and OpenLLMs /feedback) stay consistent with canonical state.
+		var linkedSibs []struct{ findingID, auditID int64 }
+		srows, serr := t.QueryContext(ctx, `SELECT l.sibling_finding_id, l.sibling_audit_id
+			FROM code_audit_findings cf
+			JOIN code_audit_finding_links l ON l.canonical_finding_id = cf.id
+			WHERE cf.audit_id = ? AND cf.state = 'rejected' AND cf.severity IN ('critical', 'high')`, auditID)
+		if serr != nil {
+			return serr
+		}
+		defer srows.Close()
+		for srows.Next() {
+			var x struct{ findingID, auditID int64 }
+			if serr := srows.Scan(&x.findingID, &x.auditID); serr != nil {
+				return serr
+			}
+			linkedSibs = append(linkedSibs, x)
+		}
+		if serr := srows.Err(); serr != nil {
+			return serr
+		}
+		if serr := srows.Close(); serr != nil {
+			return serr
+		}
 		res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
 			note = trim(? || note), decided_at = NULL,
 			evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
@@ -1085,6 +1109,16 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 			return err
 		}
 		reopened, _ := res.RowsAffected()
+		sibAudits := map[int64]bool{}
+		for _, ls := range linkedSibs {
+			if _, serr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
+				note = trim(? || note), decided_at = NULL,
+				evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
+				WHERE id = ? AND state = 'rejected'`, uncheckedNote, ls.findingID); serr != nil {
+				return serr
+			}
+			sibAudits[ls.auditID] = true
+		}
 		res, err = t.ExecContext(ctx, `UPDATE code_audit_findings SET note = trim(? || note)
 			WHERE audit_id = ? AND state = 'rejected' AND severity IN ('medium', 'low') AND note NOT LIKE ?`, uncheckedNote, auditID, uncheckedNote+"%")
 		if err != nil {
@@ -1097,6 +1131,11 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 		if reopened > 0 && s.pipelines != nil {
 			if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
 				return err
+			}
+			for sibID := range sibAudits {
+				if err := s.syncAuditCheckRunMarks(ctx, t, sibID); err != nil {
+					return err
+				}
 			}
 		}
 		var projectID int64

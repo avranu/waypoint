@@ -86,16 +86,14 @@ var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CL
 // defaultAuditChain is the models of an audit nobody named any for: a pull
 // request's own audit, an automation's, a review round's, wp audit by hand.
 // With an LLM gateway it is Grok 4.7 through Cursor on a runner (high effort,
-// then medium), then the gateway's audit purpose. The gateway serves Grok as
-// text only until OPEN-153, so it cannot give Grok an audit, and the Cursor
-// plan is to be spent on adversarial audits (WP-1725, WP-ADR155). The
-// gateway (WP-871, WP-ADR84) still runs the audit when Cursor can't:
-// advanceAudit passes a Cursor entry over when no runner with Cursor is
-// online, CheckAudits when none took its job in auditRunnerWait, and
-// settleAudit goes on after any failure of one. Nothing here reads what the
-// gateway's audit purpose serves: taking the Cursor entries out again once
-// the gateway gives Grok an audit is an edit of this function (WP-ADR155).
-// A Waypoint with no gateway asks Cursor on the runner alone.
+// then medium), then the gateway's audit purpose: the Cursor plan is spent on
+// single-model adversarial audits (WP-1725, WP-ADR155), while multi-model
+// councils route Grok gateway-first for OpenLLMs /feedback ranking (WP-2067,
+// after OPEN-153). The gateway (WP-871, WP-ADR84) still runs the audit when
+// Cursor can't: advanceAudit passes a Cursor entry over when no runner with
+// Cursor is online, CheckAudits when none took its job in auditRunnerWait, and
+// settleAudit goes on after any failure of one. A Waypoint with no gateway
+// asks Cursor on the runner alone.
 func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
 	return s.resolvedAuditChain(ctx)
 }
@@ -213,6 +211,8 @@ type CodeAudit struct {
 	fixIssueID               int64
 	overRef                  string
 	authorModel              string
+	targetFamily             string
+	noOpenLLMsFeedback       bool
 	reviewText, roundContext string
 	claims                   string
 }
@@ -231,6 +231,7 @@ type AuditCounts struct {
 
 // CodeAuditFinding is one thing an audit reported.
 type CodeAuditFinding struct {
+	rowID    int64
 	ID       string `json:"id"` // "12.3": audit 12, finding 3
 	Ordinal  int    `json:"ordinal"`
 	Title    string `json:"title"`
@@ -339,6 +340,8 @@ type AuditInput struct {
 	over                     string // the earlier audited head a follow-up audit reads the change since (WP-1938)
 	authorModel              string
 	weakest                  string
+	targetFamily             string
+	noOpenLLMsFeedback       bool
 	reviewText, roundContext string
 	claims                   string
 	helpers                  *AuditHelpers
@@ -733,11 +736,11 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	err = s.write(ctx, actor, func(t *tx) error {
 		if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
 			post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
-			since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
 			p.ID, repo.Forge.ID, repo.Repo, a.Target, a.Ref, a.Base, prID, a.PRNumber, a.Title, a.Instructions, a.prompt, string(models),
 			a.PostComment, a.Fix, owner, by, actor.AgentName(), via, auto, session, in.Blocking, key, s.nowMS(),
-			a.Since, sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, excerpt(strings.TrimSpace(in.authorModel), 100), a.Weakest, helpersJSON(a.Helpers), a.overRef).Scan(&id); err != nil {
+			a.Since, sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, excerpt(strings.TrimSpace(in.authorModel), 100), a.Weakest, helpersJSON(a.Helpers), a.overRef, strings.ToLower(strings.TrimSpace(in.targetFamily)), in.noOpenLLMsFeedback).Scan(&id); err != nil {
 			return err
 		}
 		t.emit(&Event{Kind: EvCodeAudit, ProjectID: p.ID, New: AuditQueued, Data: map[string]any{"audit": id, "title": a.Title}})
@@ -978,7 +981,60 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 				ran = ran || outcome != "unavailable"
 				continue
 			}
-			in.GatewayExclude = auditFamilyExclude(a.Weakest, a.authorModel)
+			var exclude []string
+			if a.targetFamily != "" {
+				// Explicit council target family: exclude every family EXCEPT
+				// a.targetFamily. Do NOT add auditFamilyExclude(a.authorModel),
+				// which would block the author's own family when the council
+				// intentionally runs it (e.g. Claude on Claude-authored sessions,
+				// WP-2067).
+				var droppedGlobs int
+				for _, g := range gatewayExcludeExceptFamily(a.targetFamily) {
+					if !slices.Contains(exclude, g) {
+						if len(exclude) < 32 {
+							exclude = append(exclude, g)
+						} else {
+							droppedGlobs++
+						}
+					}
+				}
+				if droppedGlobs > 0 {
+					s.log.WarnContext(ctx, "gateway audit: exclude list reached 32-glob cap", "audit", a.ID, "target_family", a.targetFamily, "dropped", droppedGlobs)
+				}
+				in.GatewayTargetFamily = a.targetFamily
+			} else {
+				exclude = slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
+				if a.Purpose == AuditReview && a.Weakest != trustedAuditBar {
+					// If a primary round audit falls back from Cursor to untargeted
+					// gateway/audit below the trusted bar, exclude families already
+					// launched as council siblings so primary never duplicates a
+					// sibling (Audit #2459.8). At trustedAuditBar, honor
+					// auditFamilyExclude's no-exclusion rule so any trusted model can
+					// answer (Audit #2493.4).
+					var reqKey string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, a.ID).Scan(&reqKey) == nil {
+						if roundID := roundOfKey(reqKey); roundID > 0 && reqKey == fmt.Sprintf(reviewAuditKey, roundID) {
+							if sibFams := s.launchedCouncilFamilies(ctx, roundID); len(sibFams) > 0 {
+								var droppedGlobs int
+								for _, g := range gatewayExcludeForFamilies(sibFams) {
+									if !slices.Contains(exclude, g) {
+										if len(exclude) < 32 {
+											exclude = append(exclude, g)
+										} else {
+											droppedGlobs++
+										}
+									}
+								}
+								if droppedGlobs > 0 {
+									s.log.WarnContext(ctx, "gateway audit: fallback exclude list reached 32-glob cap", "audit", a.ID, "dropped", droppedGlobs)
+								}
+							}
+						}
+					}
+				}
+			}
+			in.GatewayExclude = exclude
+			in.GatewayNoFeedback = a.noOpenLLMsFeedback
 			timeout = gatewayAuditTimeout + a.Helpers.extraTimeout()
 			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
 				in.GatewayWeakest = a.Weakest
@@ -2207,7 +2263,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -2225,7 +2281,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback)
 	if err != nil {
 		return nil, err
 	}
@@ -2291,7 +2347,7 @@ func (s *Service) auditCounts(ctx context.Context, id int64) AuditCounts {
 }
 
 func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.ordinal, f.title, f.path, f.line, f.severity, f.problem, f.confirm, f.state, f.note,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.ordinal, f.title, f.path, f.line, f.severity, f.problem, f.confirm, f.state, f.note,
 		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
 		FROM code_audit_findings f LEFT JOIN issues i ON i.id = f.issue_id LEFT JOIN projects ip ON ip.id = i.project_id
 		LEFT JOIN users u ON u.id = f.decided_by WHERE f.audit_id = ? ORDER BY f.ordinal`, a.ID)
@@ -2303,7 +2359,7 @@ func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	for rows.Next() {
 		var f CodeAuditFinding
 		var at sql.NullInt64
-		if err := rows.Scan(&f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
+		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
 			return err
 		}
 		f.ID = fmt.Sprintf("%d.%d", a.ID, f.Ordinal)
@@ -2610,7 +2666,8 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	}
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
-		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest}
+		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
+		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
 	if s.isDefaultAuditModels(ctx, a.Models) {
 		in.Models = nil
 	}
@@ -2772,14 +2829,67 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		decidedAgent = actor.CreditAgent()
 	}
 	err := s.write(ctx, actor, func(t *tx) error {
-		var records map[ref]rejectionRecord
-		if state == "rejected" && asAgent {
-			var err error
-			if records, err = weighRejections(ctx, t, actor, evidence, refs); err != nil {
+		// Expand linked multi-model council findings bidirectionally BEFORE
+		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
+		// consensus group governs rejection, post-check locks cannot be bypassed
+		// through siblings (M1), and OpenLLMs /feedback receives exact verdicts
+		// for every family the gateway served (a Cursor fallback has no gateway
+		// task to report on) (WP-2067, WP-ADR167).
+		allRefs := slices.Clone(refs)
+		propagated := map[ref]bool{}
+		addLinked := func(q string, fid int64) error {
+			rows, qerr := t.QueryContext(ctx, q, fid)
+			if qerr != nil {
+				return qerr
+			}
+			defer rows.Close()
+			for rows.Next() {
+				var sr ref
+				if err := rows.Scan(&sr.audit, &sr.n); err != nil {
+					return err
+				}
+				if !slices.Contains(allRefs, sr) {
+					allRefs = append(allRefs, sr)
+					propagated[sr] = true
+				}
+			}
+			return rows.Err()
+		}
+		for _, r := range refs {
+			var fid int64
+			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n).Scan(&fid); qerr != nil {
+				if errors.Is(qerr, sql.ErrNoRows) {
+					continue
+				}
+				return qerr
+			}
+			if err := addLinked(`SELECT sf.audit_id, sf.ordinal
+				FROM code_audit_finding_links l
+				JOIN code_audit_findings sf ON sf.id = l.sibling_finding_id
+				WHERE l.canonical_finding_id = ?`, fid); err != nil {
+				return err
+			}
+			if err := addLinked(`SELECT f.audit_id, f.ordinal
+				FROM code_audit_finding_links l0
+				JOIN code_audit_findings f ON f.id = l0.canonical_finding_id
+					OR f.id IN (SELECT l1.sibling_finding_id FROM code_audit_finding_links l1 WHERE l1.canonical_finding_id = l0.canonical_finding_id)
+				WHERE l0.sibling_finding_id = ?`, fid); err != nil {
 				return err
 			}
 		}
-		for _, r := range refs {
+
+		var records map[ref]rejectionRecord
+		if state == "rejected" && asAgent {
+			var err error
+			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				return err
+			}
+		}
+		touchedAudits := make(map[int64]bool, len(audits))
+		for id := range audits {
+			touchedAudits[id] = true
+		}
+		for _, r := range allRefs {
 			if asAgent {
 				if err := s.refuseMarkAfterCheck(ctx, t, r.audit, r.n, state, issueID != nil); err != nil {
 					return err
@@ -2791,20 +2901,30 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			if err != nil {
 				return err
 			}
-			if n, _ := res.RowsAffected(); n == 0 {
+			if n, _ := res.RowsAffected(); n == 0 && !propagated[r] {
 				return notFound(fmt.Sprintf("finding %d.%d", r.audit, r.n))
 			}
-			if err := s.settleLeftoverFindings(ctx, t, actor, r.audit, r.n, state, note); err != nil {
-				return err
+			touchedAudits[r.audit] = true
+			if !propagated[r] {
+				if err := s.settleLeftoverFindings(ctx, t, actor, r.audit, r.n, state, note); err != nil {
+					return err
+				}
 			}
 		}
-		for id, a := range audits {
+		for id := range touchedAudits {
 			if s.pipelines != nil {
 				if err := s.syncAuditCheckRunMarks(ctx, t, id); err != nil {
 					return err
 				}
 			}
-			t.emit(&Event{Kind: EvCodeAudit, ProjectID: a.projectID, Field: "findings", Old: a.Status, New: a.Status, Data: map[string]any{"audit": id}})
+			var projID int64
+			var status string
+			if a, ok := audits[id]; ok {
+				projID, status = a.projectID, a.Status
+			} else {
+				_ = t.QueryRowContext(ctx, `SELECT project_id, status FROM code_audits WHERE id = ?`, id).Scan(&projID, &status)
+			}
+			t.emit(&Event{Kind: EvCodeAudit, ProjectID: projID, Field: "findings", Old: status, New: status, Data: map[string]any{"audit": id}})
 		}
 		return nil
 	})
@@ -2866,7 +2986,22 @@ func (s *Service) syncAuditCheckRunMarks(ctx context.Context, t *tx, auditID int
 		return err
 	}
 	_ = rows.Close()
-	return s.pipelines.SyncAuditMarksTx(ctx, t, auditID, byCheck)
+	if err := s.pipelines.SyncAuditMarksTx(ctx, t, auditID, byCheck); err != nil {
+		return err
+	}
+	// Also sync multi-model council efficacy rows using only this audit's own
+	// findings (origin_audit_id IS NULL OR origin_audit_id = auditID) so every
+	// family—gateway or local CLI—tracks accurate settled precision (WP-2067).
+	// #nosec G202 -- findingFiledSQL is a package constant; only auditID is bound.
+	var mmFixed, mmRejected int
+	if err := t.QueryRowContext(ctx, `SELECT
+		coalesce(sum(CASE WHEN (f.state = 'fixed' OR (f.state = 'confirmed' AND NOT `+findingFiledSQL+`)) THEN 1 ELSE 0 END), 0),
+		coalesce(sum(CASE WHEN f.state = 'rejected' THEN 1 ELSE 0 END), 0)
+		FROM code_audit_findings f
+		WHERE f.audit_id = ? AND (f.origin_audit_id IS NULL OR f.origin_audit_id = ?)`, auditID, auditID).Scan(&mmFixed, &mmRejected); err != nil {
+		return err
+	}
+	return s.pipelines.SyncAuditMultiModelMarksTx(ctx, t, auditID, mmFixed, mmRejected)
 }
 
 // refuseMarkAfterCheck: once the check of a review round's marks has been
@@ -2893,8 +3028,25 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other") || carried {
+	if !ok || err != nil || (kind != "" && kind != "own" && kind != "sonnet" && kind != "other" && !isFamilyAuditKey(key)) || carried {
 		return nil
+	}
+	if isFamilyAuditKey(key) {
+		// Once the round's canonical audit (or any linked canonical audit) has
+		// been carried onto the PR, marks on the carried canonical finding expand
+		// to its linked siblings and must not be blocked by the sibling's review
+		// key (Audit #2493.3).
+		var canonCarried int
+		if cerr := t.QueryRowContext(ctx, `SELECT count(*) FROM code_audits ca
+			WHERE ca.purpose = '' AND ca.pr_id IS NOT NULL
+			AND (ca.id = (SELECT w.audit_id FROM work_log w WHERE w.id = ? AND w.kind = 'review')
+				OR EXISTS (SELECT 1 FROM code_audit_finding_links l WHERE l.sibling_audit_id = ? AND l.canonical_audit_id = ca.id))`,
+			round, audit).Scan(&canonCarried); cerr != nil {
+			return cerr
+		}
+		if canonCarried > 0 {
+			return nil
+		}
 	}
 	if state == was || state == "fixed" || (was == "open" && state == "confirmed") {
 		return nil

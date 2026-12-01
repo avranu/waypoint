@@ -352,15 +352,134 @@ func gatewayModelName(s string) string {
 // globs that leave that model's family out at the gateway (its exclude
 // takes globs whose * also crosses "/").
 var gatewayFamilies = []struct {
+	name  string
 	words []string
 	globs []string
 }{
-	{[]string{"claude", "opus", "sonnet", "haiku", "fable", "mythos"}, []string{"*claude*"}},
-	{[]string{"gpt", "codex"}, []string{"*gpt*", "*codex*"}},
-	{[]string{"gemini"}, []string{"*gemini*"}},
-	{[]string{"grok"}, []string{"*grok*"}},
-	{[]string{"deepseek"}, []string{"*deepseek*"}},
-	{[]string{"muse"}, []string{"*muse*"}},
+	{"claude", []string{"claude", "opus", "sonnet", "haiku", "fable", "mythos"}, []string{"*claude*"}},
+	{"gpt", []string{"gpt", "codex", "o1", "o3", "o4"}, []string{"*gpt*", "*codex*"}},
+	{"gemini", []string{"gemini"}, []string{"*gemini*"}},
+	{"grok", []string{"grok"}, []string{"*grok*"}},
+	{"mistral", []string{"mistral", "codestral", "devstral", "mixtral", "magistral", "ministral", "pixtral"}, []string{"*mistral*", "*codestral*", "*devstral*", "*mixtral*", "*magistral*", "*ministral*", "*pixtral*"}},
+	{"deepseek", []string{"deepseek"}, []string{"*deepseek*"}},
+	{"muse", []string{"muse"}, []string{"*muse*"}},
+}
+
+// isKnownGatewayFamily reports whether fam matches a canonical gatewayFamilies name.
+func isKnownGatewayFamily(fam string) bool {
+	fam = strings.ToLower(strings.TrimSpace(fam))
+	for _, f := range gatewayFamilies {
+		if f.name == fam {
+			return true
+		}
+	}
+	return false
+}
+
+// modelFamilyOf returns the canonical model family name (grok, claude, gemini,
+// mistral, deepseek, gpt, muse) for a model string, or "".
+func modelFamilyOf(model string) string {
+	low := strings.ToLower(strings.TrimSpace(model))
+	for _, f := range gatewayFamilies {
+		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(low, w) }) {
+			return f.name
+		}
+	}
+	return ""
+}
+
+// familyWordIn says whether a lowercased model name holds a family's word. An
+// o-series word is too short to match anywhere: it must stand alone, between
+// separators or the name's ends (openai/o3-mini, not nemo3).
+func familyWordIn(name, word string) bool {
+	if len(word) != 2 || word[0] != 'o' {
+		return strings.Contains(name, word)
+	}
+	parts := strings.FieldsFunc(name, func(r rune) bool { return (r < 'a' || r > 'z') && (r < '0' || r > '9') })
+	return slices.Contains(parts, word)
+}
+
+// gatewayExcludeForFamilies returns deduplicated exclude globs for every named family.
+func gatewayExcludeForFamilies(families []string) []string {
+	var out []string
+	for _, fam := range families {
+		fam = strings.ToLower(strings.TrimSpace(fam))
+		for _, f := range gatewayFamilies {
+			if f.name == fam {
+				for _, g := range f.globs {
+					if !slices.Contains(out, g) {
+						out = append(out, g)
+					}
+				}
+			}
+		}
+	}
+	return out
+}
+
+// gatewayExtraNonCouncilGlobs excludes common non-council model families at
+// OpenLLMs when steering a targeted family audit so tokens aren't spent on an
+// unrequested family that gatewayView would then reject (WP-2067, 2459.3).
+// Combined with up to 13 excluded globs from gatewayFamilies (14 total across
+// all 7 families minus the kept family's globs) plus up to 3 OpenAI o-series
+// globs when keepFamily != "gpt", 13 + 16 + 3 = 32 stays within the gateway's
+// 32-glob limit (Audit #2493.40, #2518.8).
+var gatewayExtraNonCouncilGlobs = []string{
+	"*qwen*", "*kimi*", "*glm*", "*llama*", "*minimax*", "*yi-*",
+	"*cohere*", "*command*", "*nemotron*", "*phi-*", "*gemma*",
+	"*granite*", "*step-*", "*doubao*", "*hunyuan*", "*sealion*",
+}
+
+var gatewayGPTOSeriesGlobs = []string{"*openai/o1*", "*openai/o3*", "*openai/o4*"}
+
+// gatewayExcludeExceptFamily returns exclude globs for every known model family
+// EXCEPT keepFamily plus common non-council families, steering a gateway/audit
+// task to keepFamily (WP-2067, 2459.3, 2518.8).
+func gatewayExcludeExceptFamily(keepFamily string) []string {
+	keep := strings.ToLower(strings.TrimSpace(keepFamily))
+	var others []string
+	for _, f := range gatewayFamilies {
+		if f.name != keep {
+			others = append(others, f.name)
+		}
+	}
+	out := gatewayExcludeForFamilies(others)
+	if keep != "gpt" {
+		for _, g := range gatewayGPTOSeriesGlobs {
+			if !slices.Contains(out, g) && len(out) < 32 {
+				out = append(out, g)
+			}
+		}
+	}
+	for _, g := range gatewayExtraNonCouncilGlobs {
+		if !slices.Contains(out, g) && len(out) < 32 {
+			out = append(out, g)
+		}
+	}
+	return out
+}
+
+// gatewayRefusalKey isolates gateway refusal cooldowns per (model, targetFamily)
+// so a refusal for one council family (e.g. mistral) never cools down other
+// families or un-targeted gateway/audit requests (WP-2067 H11).
+func gatewayRefusalKey(model, targetFamily string) string {
+	fam := strings.ToLower(strings.TrimSpace(targetFamily))
+	if fam == "" {
+		return model
+	}
+	return model + ":family:" + fam
+}
+
+// gatewayInFlightCount counts all globally running gateway audit jobs (which
+// hold GatewayTasksInFlight slots) plus queued gateway audit jobs owned by
+// ownerID so another user's offline-runner queue never starves this user's
+// council while this user's own queued launches stay capped (WP-2067, 2459.11).
+func (s *Service) gatewayInFlightCount(ctx context.Context, ownerID int64) int {
+	var n int
+	_ = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
+		WHERE kind = ? AND cli = ? AND (state = 'running' OR (state = 'queued' AND owner_id = ?))`,
+		JobAudit, GatewayCLI, ownerID).Scan(&n)
+	return n
 }
 
 // gatewayExcludeFor is the globs that keep the gateway from auditing code
@@ -370,7 +489,7 @@ func gatewayExcludeFor(author string) []string {
 	author = strings.ToLower(author)
 	var out []string
 	for _, f := range gatewayFamilies {
-		if slices.ContainsFunc(f.words, func(w string) bool { return strings.Contains(author, w) }) {
+		if slices.ContainsFunc(f.words, func(w string) bool { return familyWordIn(author, w) }) {
 			out = append(out, f.globs...)
 		}
 	}
@@ -635,15 +754,33 @@ func (s *Service) gatewayTasksLLM(ctx context.Context) (gatewayTaskLLM, *AIProvi
 // just now ("" when it can): no gateway, or it refused this key the model
 // within the hour.
 func (s *Service) gatewayAuditWhy(ctx context.Context, model string) string {
+	return s.gatewayAuditWhyFor(ctx, model, "")
+}
+
+// gatewayAuditWhyFor checks refusal cooldowns for model and, when targetFamily
+// is set, for the isolated per-family key (WP-2067 H11).
+func (s *Service) gatewayAuditWhyFor(ctx context.Context, model, targetFamily string) string {
 	if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
 		return why
 	}
-	if v, ok := s.gatewayRefused.Load(model); ok {
-		r := v.(gatewayRefusedModel)
-		if s.now().Before(r.until) {
-			return fmt.Sprintf("The gateway refused %s (%s); it is asked again after %s", model, r.why, r.until.UTC().Format("15:04 UTC"))
+	checkKey := func(key, label string) string {
+		if v, ok := s.gatewayRefused.Load(key); ok {
+			r := v.(gatewayRefusedModel)
+			if s.now().Before(r.until) {
+				return fmt.Sprintf("The gateway refused %s (%s); it is asked again after %s", label, r.why, r.until.UTC().Format("15:04 UTC"))
+			}
+			s.gatewayRefused.Delete(key)
 		}
-		s.gatewayRefused.Delete(model)
+		return ""
+	}
+	if why := checkKey(model, model); why != "" {
+		return why
+	}
+	if targetFamily != "" {
+		k := gatewayRefusalKey(model, targetFamily)
+		if why := checkKey(k, model+" ("+targetFamily+")"); why != "" {
+			return why
+		}
 	}
 	return ""
 }
@@ -654,7 +791,7 @@ func (s *Service) gatewayAuditWhy(ctx context.Context, model string) string {
 // and spent are the gateway's own state (its queue, its allowance), which
 // its next model name would meet again after another clone and upload.
 func (s *Service) gatewaySkip(ctx context.Context, a *CodeAudit, m AgentModel) (outcome, why string) {
-	if why := s.gatewayAuditWhy(ctx, m.Model); why != "" {
+	if why := s.gatewayAuditWhyFor(ctx, m.Model, a.targetFamily); why != "" {
 		return "unavailable", why
 	}
 	for _, x := range a.Attempts {
@@ -783,17 +920,22 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 		v := gatewayRefusedView(err)
 		var r *gatewayRefusal
 		if errors.As(err, &r) && (r.status == http.StatusForbidden || r.status == http.StatusNotFound) {
-			s.gatewayRefused.Store(j.in.Model, gatewayRefusedModel{until: s.now().Add(gatewayRefusedFor), why: excerpt(cmp(r.msg, v.ErrorKind), 120)})
+			refKey := gatewayRefusalKey(j.in.Model, j.in.GatewayTargetFamily)
+			s.gatewayRefused.Store(refKey, gatewayRefusedModel{until: s.now().Add(gatewayRefusedFor), why: excerpt(cmp(r.msg, v.ErrorKind), 120)})
 		}
-		s.log.Info("gateway audit: the task was not taken", "job", jobID, "model", j.in.Model, "kind", v.ErrorKind, "err", err)
+		s.log.Info("gateway audit: the task was not taken", "job", jobID, "model", j.in.Model, "family", j.in.GatewayTargetFamily, "kind", v.ErrorKind, "err", err)
 		return v, nil
 	}
 	if !gatewayTaskIDRE.MatchString(t.ID) {
 		return refused("server", "the gateway answered without a task id")
 	}
+	reportFB := 1
+	if j.in.GatewayNoFeedback {
+		reportFB = 0
+	}
 	err = s.write(ctx, actor, func(tx *tx) error {
-		_, err := tx.ExecContext(ctx, `INSERT INTO gateway_tasks(task_id, audit_id, issue_id, job_id, model, served_by, created_at, bar) VALUES (?,?,?,?,?,?,?,?)`,
-			t.ID, nullID(j.auditID), nullID(j.issueID), jobID, j.in.Model, gatewayModelName(t.ServedBy), s.nowMS(), t.Bar)
+		_, err := tx.ExecContext(ctx, `INSERT INTO gateway_tasks(task_id, audit_id, issue_id, job_id, model, served_by, created_at, bar, report_feedback) VALUES (?,?,?,?,?,?,?,?,?)`,
+			t.ID, nullID(j.auditID), nullID(j.issueID), jobID, j.in.Model, gatewayModelName(t.ServedBy), s.nowMS(), t.Bar, reportFB)
 		return err
 	})
 	if err == nil && t.Bar != "" {
@@ -926,6 +1068,15 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 				v.Error = fmt.Sprintf("The gateway ran the audit on %s, which the job left out (%s): it is the family of the model that wrote the code.", v.Model, g)
 				v.Text, v.JSON = "", nil
 				break
+			}
+		}
+		// An answer that names no model can't be shown to be the family's either
+		// (Audit #2544.1).
+		if v.Status == GatewayTaskSucceeded && j.in.GatewayTargetFamily != "" {
+			if gotFam := modelFamilyOf(v.Model); gotFam != j.in.GatewayTargetFamily {
+				v.Status, v.ErrorKind = GatewayTaskFailed, "excluded_model"
+				v.Error = fmt.Sprintf("The gateway ran the audit on %s (family %q), not the requested council family %q.", cmp(v.Model, "a model it didn't name"), cmp(gotFam, "other"), j.in.GatewayTargetFamily)
+				v.Text, v.JSON = "", nil
 			}
 		}
 	case GatewayTaskFailed, GatewayTaskCancelled:
@@ -1070,7 +1221,8 @@ func (s *Service) reportAuditFeedback(ctx context.Context, fl feedbackLLM, p *AI
 			g.answered = ? AND count(f.id) = 0
 		FROM gateway_tasks g
 		LEFT JOIN code_audit_findings f ON f.audit_id = g.audit_id
-		WHERE g.answered IN (?, ?) AND g.created_at >= ? AND g.next_try_at <= ?
+			AND (f.origin_audit_id IS NULL OR f.origin_audit_id = g.audit_id)
+		WHERE g.answered IN (?, ?) AND g.report_feedback = 1 AND g.created_at >= ? AND g.next_try_at <= ?
 		GROUP BY g.task_id
 		ORDER BY g.created_at`, gatewayAnsweredEmpty, gatewayAnswered, gatewayAnsweredEmpty, now.Add(-feedbackWindow).UnixMilli(), now.UnixMilli())
 	if err != nil {

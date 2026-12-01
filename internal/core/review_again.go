@@ -1523,7 +1523,10 @@ func (s *Service) againTrust(ctx context.Context, audit int64) (bool, error) {
 	now := s.now()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.model, f.state, a.created_at FROM code_audits a JOIN code_audit_findings f ON f.audit_id = a.id
 		WHERE a.created_at >= ? AND a.id != ? AND f.state IN ('fixed', 'confirmed', 'rejected')
-			AND (EXISTS (SELECT 1 FROM work_log w WHERE w.audit_id = a.id AND w.kind = 'review') OR a.request_key LIKE 'review-round:%:sonnet')`, now.Add(-armWindow).UnixMilli(), audit)
+			AND (f.origin_audit_id IS NULL OR f.origin_audit_id = a.id)
+			AND (EXISTS (SELECT 1 FROM work_log w WHERE w.audit_id = a.id AND w.kind = 'review')
+				OR a.request_key LIKE 'review-round:%:sonnet'
+				OR a.request_key LIKE 'review-round:%:family:%')`, now.Add(-armWindow).UnixMilli(), audit)
 	if err != nil {
 		return false, err
 	}

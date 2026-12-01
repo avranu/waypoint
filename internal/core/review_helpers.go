@@ -431,8 +431,9 @@ func (s *Service) onceHelpersRanInRun(ctx context.Context, review *roundRow) (ma
 		}
 	}
 	names, _ := json.Marshal(once)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w JOIN code_audits a ON a.request_key IN (
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT h.check_name FROM work_log w JOIN code_audits a ON (a.request_key IN (
 			printf('review-round:%d', w.id), printf('review-round:%d:sonnet', w.id), printf('review-round:%d:other', w.id))
+			OR a.request_key LIKE printf('review-round:%d:family:%%', w.id))
 		JOIN audit_helper_runs h ON h.audit_id = a.id AND h.state = 'done' AND h.answered
 		WHERE w.kind = 'review' AND w.run_id = ? AND w.id < ? AND h.check_name IN (SELECT value FROM json_each(?))`,
 		review.runID.Int64, review.id, string(names))
@@ -507,9 +508,9 @@ func (s *Service) roundPanelSiblingRunningQ(ctx context.Context, q queryer, audi
 	err := q.QueryRowContext(ctx, `SELECT EXISTS (
 		SELECT 1 FROM code_audits a
 		JOIN runner_jobs j ON j.id = a.job_id
-		WHERE a.request_key IN (?, ?, ?) AND a.id != ? AND j.id != ? AND j.state = 'running'
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND j.id != ? AND j.state = 'running'
 			AND coalesce(json_extract(j.input, '$.helpers.panel'), '') NOT IN ('', '[]')
-	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", auditID, excludeJobID).Scan(&siblingRunning)
+	)`, "review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, excludeJobID).Scan(&siblingRunning)
 	return siblingRunning, err
 }
 
@@ -532,8 +533,8 @@ func (s *Service) settleRoundSiblings(ctx context.Context, auditID int64) {
 	}
 	num := strconv.FormatInt(round, 10)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.job_id FROM code_audits a JOIN runner_jobs j ON j.id = a.job_id
-		WHERE a.request_key IN (?, ?, ?) AND a.id != ? AND a.status = ? AND j.state IN ('done', 'failed', 'cancelled', 'expired') ORDER BY a.id`,
-		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", auditID, AuditRunning)
+		WHERE (a.request_key IN (?, ?, ?) OR a.request_key LIKE ?) AND a.id != ? AND a.status = ? AND j.state IN ('done', 'failed', 'cancelled', 'expired') ORDER BY a.id`,
+		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round), auditID, AuditRunning)
 	if err != nil {
 		return
 	}
@@ -563,8 +564,8 @@ type roundRun struct {
 // (the round's current range; "" when none recorded one).
 func (s *Service) roundRuns(ctx context.Context, round int64) (runs []roundRun, from, to string) {
 	num := strconv.FormatInt(round, 10)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) ORDER BY a.id`,
-		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other")
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a WHERE a.request_key IN (?, ?, ?) OR a.request_key LIKE ? ORDER BY a.id`,
+		"review-round:"+num, "review-round:"+num+":sonnet", "review-round:"+num+":other", roundFamilyPrefix(round))
 	if err != nil {
 		return nil, "", ""
 	}
@@ -955,7 +956,7 @@ func helperRange(from, to string) (string, string) {
 }
 
 // roundOfKey is the round a reviewer audit's request key names
-// (review-round:N, with :sonnet or :other), 0 for any other key.
+// (review-round:N, with :sonnet, :other, or :family:<fam>[:floor]), 0 for any other key.
 func roundOfKey(key string) int64 {
 	rest, ok := strings.CutPrefix(key, "review-round:")
 	if !ok {
@@ -963,10 +964,13 @@ func roundOfKey(key string) int64 {
 	}
 	num, kind, _ := strings.Cut(rest, ":")
 	round, err := strconv.ParseInt(num, 10, 64)
-	if err != nil || round <= 0 || (kind != "" && kind != "sonnet" && kind != "other") {
+	if err != nil || round <= 0 {
 		return 0
 	}
-	return round
+	if kind == "" || kind == "sonnet" || kind == "other" || isFamilyAuditKey(key) {
+		return round
+	}
+	return 0
 }
 
 // roundAuditKeys are the request keys of a round's reviewer audits.
@@ -1019,8 +1023,8 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 				cut = CASE WHEN answered AND NOT ? THEN cut ELSE ? END,
 				dropped = CASE WHEN answered AND NOT ? THEN dropped ELSE ? END,
 				cost_usd = cost_usd + ?, answered = (answered OR ?)
-				WHERE id = ? AND audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?))`,
-				answered, asJSON(r.Leads), answered, asJSON(r.Cut), answered, r.Dropped, max(r.CostUSD, 0), answered, r.Row, k1, k2, k3)
+				WHERE id = ? AND audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+				answered, asJSON(r.Leads), answered, asJSON(r.Cut), answered, r.Dropped, max(r.CostUSD, 0), answered, r.Row, k1, k2, k3, roundFamilyPrefix(round))
 			if err != nil {
 				return err
 			}
