@@ -114,13 +114,14 @@ func (s *Service) shipReviewed(ctx context.Context, roundID int64) error {
 // a review that didn't run: the pull request then opens without it, and
 // the texts say so; "" is a review that ran.
 type shipRoundIn struct {
-	round   int64
-	session int64
-	user    *User
-	userID  int64
-	agent   string
-	why     string
-	ended   bool
+	round    int64
+	session  int64
+	user     *User
+	userID   int64
+	agent    string
+	why      string
+	ended    bool
+	skipGate bool
 }
 
 // shipRun is what one ship of a round has read and decided as it goes, so
@@ -137,6 +138,8 @@ type shipRun struct {
 	res              *OpenPRResult
 	notes            []string
 	armed, babysat   bool
+	disarmErr        error
+	carryErr         error
 	pin              string
 	holdOnly         bool
 	holdHead         string
@@ -246,6 +249,41 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	return sh, nil
 }
 
+// disarmUnreviewedPR disarms any existing auto-merge on prID when an unreviewed
+// or incomplete pre-PR review fails over (fail closed, WP-1908, WP-2021, WP-2094).
+// It tries actor first (when non-nil) and falls back to SystemActor on ErrForbidden.
+func (s *Service) disarmUnreviewedPR(ctx context.Context, actor *Actor, prID int64) (wasArmed bool, err error) {
+	cur, perr := s.prByID(ctx, s.db.R, prID)
+	if perr != nil {
+		return false, perr
+	}
+	if cur.ArmedAt == nil {
+		return false, nil
+	}
+	if actor != nil {
+		err = s.DisarmMerge(ctx, actor, prID)
+		if errors.Is(err, ErrForbidden) {
+			err = s.DisarmMerge(ctx, SystemActor(), prID)
+		}
+	} else {
+		err = s.DisarmMerge(ctx, SystemActor(), prID)
+	}
+	return true, err
+}
+
+// markBeforePRFailoverDisarmed durably records on the round's before_pr that
+// Waypoint disarmed an existing auto-merge, so subsequent release or retry
+// notices report that auto-merge was disarmed rather than "wasn't armed"
+// (WP-2094, Audit 2539.5).
+func (s *Service) markBeforePRFailoverDisarmed(ctx context.Context, roundID int64) {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_disarmed', json('true')) WHERE id = ? AND before_pr != ''`, roundID)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "record failover disarm on round", "round", roundID, "err", err)
+	}
+}
+
 // shipAuthorize finds who the ship acts as and refuses what Waypoint may
 // not ship: the authority gone (the round ends with why), a pull request
 // open from the branch that isn't the task's, a branch that moved after the
@@ -258,6 +296,29 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 		return true, err
 	}
 	if why != "" {
+		if !reviewed {
+			if id := s.openPROfBranch(ctx, bp); id != 0 {
+				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil {
+					if keys, kerr := s.pullTaskKeys(ctx, pr.Repo, pr.Number); kerr == nil && slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+						wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, id)
+						if derr != nil {
+							s.log.WarnContext(ctx, "disarm open PR after stopped unreviewed failover", "round", r.id, "pr", id, "err", derr)
+							return true, fmt.Errorf("disarm open PR %s#%d before stopping review failover: %w", pr.Repo, pr.Number, derr)
+						}
+						disarmText := "It was left unarmed"
+						if wasArmed {
+							disarmText = "Its existing auto-merge was disarmed"
+						}
+						carryText := "any undecided review findings were carried to its review gate"
+						if cerr := s.carryAuditsErr(ctx, r.id, id, pr.Number); cerr != nil {
+							carryText = "Waypoint couldn't carry all review findings to its review gate (" + cerr.Error() + ")"
+						}
+						body := fmt.Sprintf("Waypoint stopped releasing %s's incomplete review onto open pull request %s#%d: %s. %s, and %s.", r.key, pr.Repo, pr.Number, why, disarmText, carryText)
+						return true, s.stopShipWith(ctx, r, in, body, "review failover stopped on open pull request", why)
+					}
+				}
+			}
+		}
 		return true, s.stopShip(ctx, r, in, why)
 	}
 	if id := s.openPROfBranch(ctx, bp); id != 0 {
@@ -385,12 +446,12 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed {
-		in2.Review, in2.Body = ShipAuto, body
+		in2.Review, in2.Body, in2.skipReviewGate = ShipAuto, body, in.skipGate
 		if unchecked != "" {
 			in2.Body = strings.TrimSpace(body + "\n\n" + uncheckedLines(unchecked).Body)
 		}
 	} else {
-		in2.Review, in2.Reason = ShipSkip, in.why
+		in2.Review, in2.Reason, in2.skipReviewGate = ShipSkip, in.why, true
 		lead := "without an adversarial review"
 		if ran {
 			lead = "before its adversarial review was settled"
@@ -408,6 +469,18 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 			return "its authority couldn't be read: " + err.Error()
 		}
 		return why
+	}
+	if !reviewed {
+		// Durably record failover_opened BEFORE opening the PR so if this write
+		// fails no PR is opened, and once opened any retry after carry/disarm
+		// failure cannot see PROpen -> doFinish -> shipReviewed and arm the PR
+		// (WP-2094, Audits 2511.3, 2511.4, 2523.2).
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.failover_opened', json('true')) WHERE id = ? AND before_pr != ''`, r.id)
+			return err
+		}); err != nil {
+			return true, err
+		}
 	}
 	res, err := s.OpenPullRequest(ctx, actor, in2)
 	if err != nil {
@@ -446,26 +519,45 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 	if len(res.OtherTasks) > 0 {
 		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
 	} else {
-		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			if !reviewed {
-				// Fail closed on auto-merge (WP-1908, WP-2021): an unreviewed
-				// or timed-out pre-PR review opens the PR so work isn't lost,
-				// but never arms auto-merge — and disarms any existing arm on
-				// the branch's PR so it cannot auto-merge unreviewed.
-				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur.ArmedAt != nil {
-					err := s.DisarmMerge(ctx, actor, pr.ID)
-					if errors.Is(err, ErrForbidden) {
-						err = s.DisarmMerge(ctx, SystemActor(), pr.ID)
-					}
-					if err != nil {
-						notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+err.Error())
-					} else {
-						notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
-					}
+		armable := !bp.Draft && (pr.State != "draft" || pr.WipAuto)
+		if !reviewed {
+			// Fail closed on auto-merge (WP-1908, WP-2021, WP-2094): an
+			// unreviewed or timed-out pre-PR review always disarms any existing
+			// auto-merge and carries audits even when bp.Draft is set or the PR
+			// is a draft without WipAuto (Audit 2551.1).
+			wasArmed, derr := s.disarmUnreviewedPR(ctx, actor, pr.ID)
+			sh.disarmErr = derr
+			if derr == nil && wasArmed {
+				bp.FailoverDisarmed = true
+				s.markBeforePRFailoverDisarmed(ctx, r.id)
+			}
+			switch {
+			case derr != nil:
+				notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+derr.Error())
+				sh.notes, sh.armed, sh.babysat = notes, armed, babysat
+				return
+			case wasArmed || bp.FailoverDisarmed:
+				notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+			case armable:
+				notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+			}
+			if cerr := s.carryAuditsErr(ctx, r.id, pr.ID, pr.Number); cerr != nil {
+				// Fail closed BEFORE moving the task to In Review (which
+				// ends the run) or ending the round, so retry keeps the
+				// open run and reviewHold active (WP-2094, Audits 2502.1, 2511.3).
+				sh.carryErr = cerr
+				sh.notes, sh.armed, sh.babysat = notes, armed, babysat
+				return
+			}
+			if armable {
+				if _, err := s.StartBabysit(ctx, actor, pr.ID, BabysitInput{Via: "ship"}); err != nil {
+					notes = append(notes, "couldn't babysit it: "+err.Error())
 				} else {
-					notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+					babysat = true
 				}
-			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
+			}
+		} else if armable {
+			if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())
 			} else if mr != nil && mr.ByHand {
 				notes = append(notes, "wasn't armed: "+strings.Join(mr.Reasons, "; "))
@@ -531,6 +623,20 @@ func (s *Service) shipRecord(ctx context.Context, sh *shipRun) error {
 	unchecked := sh.unchecked
 	if reviewed {
 		if err := s.endRoundReviewed(ctx, r, unchecked, res.Existing); err != nil {
+			return err
+		}
+	} else {
+		carryErr := sh.carryErr
+		if carryErr == nil && res.Pull != nil && len(res.OtherTasks) > 0 {
+			carryErr = s.carryAuditsErr(ctx, r.id, res.Pull.ID, res.Pull.Number)
+		}
+		if sh.disarmErr != nil || carryErr != nil {
+			// Fail closed: keep the round active (reviewHold stays in place on
+			// an armed PR) and return the error so advanceRound retries with
+			// backoff instead of lifting the merge hold (WP-2094, Audit 2502.1).
+			return errors.Join(sh.disarmErr, carryErr)
+		}
+		if err := s.endRoundUnreviewed(ctx, actor, r, in.session, in.why); err != nil {
 			return err
 		}
 	}
@@ -599,7 +705,7 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 func (s *Service) shipTell(ctx context.Context, sh *shipRun) {
 	r, in, reviewed, res := sh.r, sh.in, sh.reviewed, sh.res
 	pr := res.Pull
-	if reviewed && sh.unchecked != "" || !reviewed {
+	if reviewed && sh.unchecked != "" {
 		s.carryAudits(ctx, r.id, pr.ID, pr.Number)
 	}
 	if !reviewed {
@@ -641,6 +747,39 @@ func (s *Service) shippedText(key string, pr *PRDetail, armed, babysat, existing
 		b.WriteString("\n\nThe summary you left with your ship:\n" + t)
 	}
 	return b.String()
+}
+
+// endRoundUnreviewed transitions a Pending or Running round to Skipped (and
+// stops its autopilot step and cancels queued review messages) AFTER shipOpen,
+// shipArm (disarm), and carryAudits have completed. Keeping this after PR
+// creation and disarm/carry prevents both transient forge errors from stranding
+// the round Skipped (2491.1) and reviewHold from lifting before disarm/carry
+// (2491.3) (WP-2094).
+func (s *Service) endRoundUnreviewed(ctx context.Context, actor *Actor, r *roundRow, sessionID int64, why string) error {
+	if r.state == RoundPending || r.state == RoundRunning {
+		skipWhy := "Waypoint opened the pull request without it: " + strings.TrimSpace(why)
+		return s.write(ctx, actor, func(t *tx) error {
+			moved, err := s.setRound(ctx, t, r.id, []string{RoundPending, RoundRunning}, RoundSkipped, skipWhy)
+			if err != nil || !moved {
+				return err
+			}
+			if sessionID != 0 {
+				if err := s.stopRoundStep(ctx, t, sessionID, r.id, skipReviewStep); err != nil {
+					return err
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhyAgentSkip, r.id); err != nil {
+				return err
+			}
+			return nil
+		})
+	}
+	if roundDecidable(r.state, r.startedAt.Valid) && r.state != RoundRunning {
+		if g, err := s.gateFor(ctx, actor, r.key, false, false); err == nil && g != nil && g.x != nil {
+			s.noteUnscored(ctx, actor, g, r.id, why, true)
+		}
+	}
+	return nil
 }
 
 // endRoundReviewed ends a round the server shipped for as reviewed: done,
@@ -691,6 +830,7 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 		if n, _ := res.RowsAffected(); n > 0 {
 			s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 		}
+		s.cancelQueuedReviewMessage(ctx, t, r.id)
 		return s.endShippedStep(ctx, t, r.id)
 	})
 }
@@ -1082,38 +1222,54 @@ func (l release) Comment(url string, existing bool) string {
 // request's newest finished audit): the round's own and the check of its
 // marks.
 func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int) {
-	auditFor := func(roundID int64) int64 {
-		aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
-		if err != nil {
-			s.log.WarnContext(ctx, "read a round's effective audit to carry", "round", roundID, "err", err)
-			return 0
-		}
-		return aid
+	if err := s.carryAuditsErr(ctx, round, prID, number); err != nil {
+		s.log.WarnContext(ctx, "carry round audits to pull request", "round", round, "pr", prID, "err", err)
 	}
+}
+
+// carryAuditsErr is carryAudits returning any handover error so callers that
+// report the outcome (such as shipAuthorize on a stopped failover) don't claim
+// findings were carried when an audit handover failed (WP-2094). Uses
+// effectiveRoundAuditID (WP-2119) so primary, :sonnet, and session-report
+// audits are all carried consistently.
+func (s *Service) carryAuditsErr(ctx context.Context, round, prID int64, number int) error {
+	var errs []error
 	if r, _ := roundByID(ctx, s.db.R, round); r != nil {
 		for _, e := range s.loopRounds(ctx, r) {
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}
-			if aid := auditFor(e); aid != 0 {
+			if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, e); err != nil {
+				s.log.WarnContext(ctx, "read an earlier round's effective audit to carry", "round", e, "err", err)
+				errs = append(errs, err)
+			} else if aid != 0 {
 				s.reopenUnverified(ctx, aid)
 				if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
 					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", aid, "err", err)
+					errs = append(errs, err)
 				}
 			}
 		}
 	}
-	if aid := auditFor(round); aid != 0 {
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, round); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit to carry", "round", round, "err", err)
+		errs = append(errs, err)
+	} else if aid != 0 {
 		if s.checkDidntRun(ctx, round) != "" {
 			s.reopenUnverified(ctx, aid)
 		}
 		if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
 			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
+			errs = append(errs, err)
 		}
 	}
 	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&id) != nil {
-		return
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&id); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read a round's check to carry", "round", round, "err", err)
+			errs = append(errs, err)
+		}
+		return errors.Join(errs...)
 	}
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE code_audits SET purpose = '', pr_id = ?, pr_number = ? WHERE id = ? AND purpose = ?`, prID, number, id, AuditCheck)
@@ -1131,9 +1287,11 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "carry a round's check to its pull request", "round", round, "audit", id, "err", err)
-		return
+		errs = append(errs, err)
+		return errors.Join(errs...)
 	}
 	s.log.InfoContext(ctx, "round's check carried to its pull request", "round", round, "audit", id, "pr", prID)
+	return errors.Join(errs...)
 }
 
 // uncheckedNote starts the note of a rejection nobody checked.

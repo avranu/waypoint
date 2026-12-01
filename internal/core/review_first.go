@@ -42,6 +42,11 @@ type beforePR struct {
 	Draft  bool     `json:"draft,omitempty"`
 	Ready  bool     `json:"ready,omitempty"`
 	Urgent bool     `json:"urgent,omitempty"`
+	// Existing is true when this review round was scheduled with --review on a
+	// branch that already had an open pull request (WP-2094): roundInOf must
+	// not treat that pre-existing PR as a newly opened PR that finishes the
+	// round before findings are decided.
+	Existing bool `json:"existing,omitempty"`
 	// Message is the ship's -m, which wp ship posts on the task once the
 	// pull request opens, and Summary its --summary (the reply to the
 	// person, with {task} {pr} {url} still unfilled): the newest ship's
@@ -101,6 +106,15 @@ type beforePR struct {
 	// proof of review without a matching done check audit (WP-2119).
 	ShippedHeadSHA  string `json:"shipped_head_sha,omitempty"`
 	ShippedHeadTime int64  `json:"shipped_head_time,omitempty"`
+	// FailoverOpened is set when Waypoint's unreviewed failover itself opened
+	// the PR, so retries after carry/disarm failure don't take doFinish and a
+	// later plain wp ship holds on undecided carried findings (WP-2094).
+	FailoverOpened bool `json:"failover_opened,omitempty"`
+	// FailoverDisarmed records that Waypoint disarmed an existing auto-merge
+	// before releasing the round (e.g. heldTooLong or an earlier shipArm try
+	// whose audit carryover failed), so the notice tells the person it was
+	// disarmed rather than "wasn't armed" (WP-2094, Audit 2539.5).
+	FailoverDisarmed bool `json:"failover_disarmed,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -528,9 +542,6 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	}
 	switch intent {
 	case ShipAuto, ShipReview:
-		if existing && intent != ShipReview {
-			return true, "", "", nil
-		}
 	case ShipSkip:
 		if strings.TrimSpace(in.Reason) == "" {
 			return false, "", "", invalid("say why the review is skipped")
@@ -538,13 +549,42 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateFor(ctx, actor, cmp(in.For, in.Issue), intent != ShipSkip, intent == ShipReview)
+	take := intent != ShipSkip && (!existing || intent != ShipAuto)
+	g, err := s.gateFor(ctx, actor, cmp(in.For, in.Issue), take, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
 	g.byWaypoint = in.byWaypoint
+	noSchedule := g.no
+	// On an already-open PR, even when default pre-PR reviews are off or no
+	// runner is currently online (g.no != ""), both plain wp ship (ShipAuto)
+	// and wp ship --review (ShipReview) must still go through the active review
+	// gate if a Pending or decidable (Running/Done/started-Failed) round is
+	// already open for this run (WP-2094, Audits 2527.2, 2539.1, 2539.4).
+	if g.no != "" && existing && intent != ShipSkip && g.x != nil && g.issueID != 0 {
+		run := g.run
+		if run == 0 {
+			var rerr error
+			if run, rerr = s.openRunIn(ctx, s.db.R, g.x.ID, g.issueID); rerr != nil {
+				return false, "", "", rerr
+			}
+		}
+		if run != 0 {
+			if _, st, _, stStarted, rerr := s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, run, head); rerr != nil && !errors.Is(rerr, sql.ErrNoRows) {
+				return false, "", "", rerr
+			} else if st == RoundPending || roundDecidable(st, stStarted) {
+				g.run = run
+				g.no = ""
+			}
+		}
+	}
 	if g.no != "" {
 		switch {
+		case existing && intent == ShipAuto:
+			if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+				return false, held, "", nil
+			}
+			return true, "", "", nil
 		case intent == ShipSkip:
 			issueID := g.issueID
 			if issueID == 0 {
@@ -558,6 +598,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			}
 			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, 0, cmp(in.For, in.Issue), in.Reason), nil
 		case intent == ShipReview && existing:
+			if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+				return false, "No adversarial review can be scheduled here (" + g.no + "). " + held, "", nil
+			}
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
 		case intent == ShipReview:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + ", so the pull request opens without it.", nil
@@ -579,14 +622,33 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, "", "", err
 	}
+	// On an already-open PR, plain wp ship (ShipAuto) never starts a new
+	// review round, but if a review round is already Pending or decidable
+	// (Running, Done, or started Failed) for this run it must go through the
+	// active review gate (reviewAgain / checkMarks) instead of bypassing it and
+	// arming auto-merge unchecked (WP-2094, Audits 2491.2, 2539.4). If a prior
+	// unreviewed failover opened the PR unarmed with undecided carried
+	// findings, hold and show them instead of silently arming it (Audit 2511.4).
+	if existing && intent == ShipAuto && state != RoundPending && !roundDecidable(state, started) {
+		if held := s.failoverHoldForExistingPR(ctx, repo, head, cmp(in.For, in.Issue)); held != "" {
+			return false, held, "", nil
+		}
+		return true, "", "", nil
+	}
 	asked, stacked := strings.TrimSpace(in.Base), ""
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
 		stacked = base
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, Existing: existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
+	}
+	if cliPolledSession(g.x) {
+		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do. Run `wp ship` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint opens the pull request unarmed after %d minutes with findings carried to its review gate.", head, g.key, int(CLIReviewUndeliveredWait.Minutes()))
+		if existing {
+			wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends. Run `wp ship --review` (without --no-wait) to receive findings here; if findings go undelivered, Waypoint disarms auto-merge after %d minutes and carries findings to its review gate.", head, g.key, int(CLIReviewUndeliveredWait.Minutes()))
+		}
 	}
 	var assessed *triageRow
 	bp.facts = in.facts
@@ -783,33 +845,141 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		}
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
+		if existing && roundDecidable(state, started) {
+			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+			held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+			if err != nil || held != "" {
+				return false, held, notice, err
+			}
+			return true, "", notice, nil
+		}
 		bp.facts.idleHeld()
 		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.key),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil
 	case state == RoundRunning:
+		if noSchedule != "" {
+			if existing && roundDecidable(state, started) {
+				s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "The review under way is replaced: another starts after this turn."
 		err = schedule(id, "")
 	case state == RoundDone && !in.Force && in.HeadTime > 0 && (in.HeadTime+1)*1000 <= ended:
+		if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+			return false, held, n, err
+		}
 		notice = "A review already finished on this change and nothing was committed since, so the pull request opens now. To review it again anyway: `wp ship --review --force`."
 		if existing {
 			notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
-		} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
-			return false, held, n, err
 		}
 		return true, "", notice, nil
 	case state == RoundDone && in.Force:
+		if noSchedule != "" {
+			if existing {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "A review already finished on this change; another is scheduled, as asked."
 		err = schedule(0, "")
 	case state == RoundDone:
+		if noSchedule != "" {
+			if existing {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		notice = "A review already finished on this change; another is scheduled for what was committed since."
 		err = schedule(0, "")
 	default:
+		if noSchedule != "" {
+			if existing && roundDecidable(state, started) {
+				if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
+					return false, held, n, err
+				}
+			}
+			return true, "", "No adversarial review can be scheduled here: " + noSchedule + "; the pull request stays open.", nil
+		}
 		err = schedule(0, "")
 	}
 	if err != nil {
 		return false, "", "", err
 	}
 	return false, waitHeld(), notice, nil
+}
+
+// failoverHoldForExistingPR checks whether an already-open, currently unarmed
+// PR on (repo, branch) was opened/disarmed by an unreviewed failover whose
+// carried findings are still undecided (or where no review ran at all), so a
+// later plain `wp ship` shows those findings and holds instead of silently
+// arming the PR (WP-2094, Audit 2511.4).
+func (s *Service) failoverHoldForExistingPR(ctx context.Context, repo, branch, taskKey string) string {
+	prID := s.openPROfBranch(ctx, &beforePR{Repo: repo, Branch: branch})
+	if prID == 0 {
+		return ""
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || pr == nil || pr.ArmedAt != nil {
+		return ""
+	}
+	var issueID int64
+	if strings.TrimSpace(taskKey) != "" {
+		var rerr error
+		if issueID, rerr = s.resolveIssueID(ctx, s.db.R, taskKey); readFault(rerr) && !missingOrDenied(rerr) {
+			s.log.WarnContext(ctx, "failover hold: resolve issue", "task", taskKey, "err", rerr)
+		}
+	}
+	if issueID == 0 {
+		if keys, kerr := s.pullTaskKeys(ctx, pr.Repo, pr.Number); kerr == nil && len(keys) > 0 {
+			taskKey = keys[0]
+			var rerr error
+			if issueID, rerr = s.resolveIssueID(ctx, s.db.R, taskKey); readFault(rerr) && !missingOrDenied(rerr) {
+				s.log.WarnContext(ctx, "failover hold: resolve linked issue", "task", taskKey, "err", rerr)
+			}
+		}
+	}
+	if issueID == 0 {
+		return ""
+	}
+	var roundID int64
+	var state string
+	var failoverOpened bool
+	err = s.db.R.QueryRowContext(ctx, `SELECT id, state, coalesce(json_extract(before_pr, '$.failover_opened'), 0)
+		FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != ''
+		AND json_extract(before_pr, '$.branch') = ? ORDER BY id DESC LIMIT 1`, issueID, branch).Scan(&roundID, &state, &failoverOpened)
+	if err != nil || !failoverOpened || state == RoundPending || state == RoundRunning {
+		return ""
+	}
+	if auditID, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID); err == nil && auditID != 0 {
+		if a, aerr := s.auditRow(ctx, auditID); aerr == nil && a.Status == AuditDone {
+			todo, lines, err := s.againTodoLines(ctx, auditID)
+			if err != nil {
+				return ""
+			}
+			if len(todo) > 0 {
+				return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
+					pr.Repo, pr.Number, cmp(taskKey, "this task"), auditID, plural1(len(todo), "finding"), lines, markHint(todo[0], "why"))
+			}
+			var checkID int64
+			if cerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, roundID), AuditDone).Scan(&checkID); cerr == nil && checkID != 0 {
+				if ctodo, clines, terr := s.againTodoLines(ctx, checkID); terr == nil && len(ctodo) > 0 {
+					return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint after %s's adversarial review didn't complete (audit #%d, %s still to decide):\n%s\nMark each (%s), then run `wp ship` (or `wp ship --skip-review WHY` to arm it without deciding them).",
+						pr.Repo, pr.Number, cmp(taskKey, "this task"), checkID, plural1(len(ctodo), "finding"), clines, markHint(ctodo[0], "why"))
+				}
+			}
+			return ""
+		}
+	}
+	return fmt.Sprintf("Pull request %s#%d was already opened unarmed by Waypoint without an adversarial review for %s. Run `wp ship --review` to review it (or `wp ship --skip-review WHY` to arm it without reviewing).",
+		pr.Repo, pr.Number, cmp(taskKey, "this task"))
 }
 
 // shipAudited is a plain wp ship (or --pr, the same) of a task whose round is

@@ -176,11 +176,27 @@ func TestDecideRoundCells(t *testing.T) {
 		{"superseded, successor still live past the wait: waits", roundIn{State: RoundDone, Superseded: true, SuccessorLive: true, RunOpen: true, Unshipped: true, SinceChange: 48 * time.Hour}, doWait},
 		{"superseded and the wait is over with no live successor: released unarmed, never shipped as reviewed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doRelease},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
+		{"CLI-polled review undelivered within grace window: waits", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", AuditID: 42, Undecided: 3, SinceQueued: 5 * time.Minute}, doWait},
+		{"CLI-polled review undelivered past grace window: releases", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", AuditID: 42, Undecided: 3, SinceQueued: CLIReviewUndeliveredWait}, doRelease},
+		{"CLI-polled review undelivered within grace window but past reviewRunMax: releases no report", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: 5 * time.Minute, SinceStart: reviewRunMax + autopilotNothingRetry}, doRelease},
+		{"CLI-polled review delivered past reviewRunMax: releases no report", roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: false, CLI: "antigravity", SinceStart: reviewRunMax + autopilotNothingRetry}, doRelease},
+		{"CLI-polled check disagreed undelivered within grace window: tells", roundIn{State: RoundRunning, Check: checkDisagreed, CheckMarks: 2, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: 5 * time.Minute, SinceChange: 10 * time.Minute}, doTell},
+		{"CLI-polled check disagreed undelivered past grace window: releases", roundIn{State: RoundRunning, Check: checkDisagreed, CheckMarks: 2, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: CLIReviewUndeliveredWait}, doRelease},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {
 			t.Errorf("%s: %+v", c.name, out)
 		}
+	}
+	// Pin exact Until calculation and release reason on CLI-undelivered cells (WP-2094, Audit 2462.12).
+	if out := decideRound(roundIn{State: RoundRunning, Check: checkDisagreed, CheckMarks: 2, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: 5 * time.Minute, SinceChange: heldScreenWait - 3*time.Minute}); out.Do != doTell || out.Until != 3*time.Minute {
+		t.Errorf("check disagreed CLI undelivered min(SinceQueued, SinceChange) = %+v, want doTell with Until=3m", out)
+	}
+	if out := decideRound(roundIn{State: RoundRunning, Check: checkDisagreed, CheckMarks: 2, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: 12 * time.Minute, SinceChange: 10 * time.Minute}); out.Do != doTell || out.Until != 3*time.Minute {
+		t.Errorf("check disagreed CLI undelivered min(grace) = %+v, want doTell with Until=3m", out)
+	}
+	if out := decideRound(roundIn{State: RoundRunning, RunOpen: true, Unshipped: true, Session: true, CLIUndelivered: true, CLI: "antigravity", SinceQueued: 5 * time.Minute, SinceStart: reviewRunMax + autopilotNothingRetry}); out.Do != doRelease || out.Why != "no report came back" {
+		t.Errorf("CLI undelivered past reviewRunMax = %+v, want doRelease 'no report came back'", out)
 	}
 }
 

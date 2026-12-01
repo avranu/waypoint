@@ -204,6 +204,8 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 				NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
 				OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
 					AND c.settled_at IS NOT NULL))))
+			OR (r.ended_at IS NOT NULL AND w.state IN ('pending', 'running')
+				AND (coalesce(json_extract(w.before_pr, '$.existing'), 0) != 0 OR coalesce(json_extract(w.before_pr, '$.failover_opened'), 0) != 0))
 			OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
 				AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
 					OR `+movedOnAt+` > 0)

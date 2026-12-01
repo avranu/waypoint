@@ -320,12 +320,20 @@ func (s *Service) SessionForHeader(ctx context.Context, userID int64, cliID, mac
 	return id
 }
 
+// IsCLIPolledHarness reports whether cli names a non-Claude coding agent
+// harness (Antigravity, Codex, OpenCode, Gemini CLI) that receives review
+// findings via AwaitShipNews instead of a tmux runner typing into Claude Code
+// (WP-2021, WP-2094).
+func IsCLIPolledHarness(cli string) bool {
+	return cli != "" && cli != "claude"
+}
+
 // cliPolledSession reports whether x is a non-Claude coding agent harness
 // (Antigravity, Codex, OpenCode, Gemini CLI) that receives review findings
 // synchronously via wp ship's AwaitShipNews instead of a tmux runner typing
 // prompts into Claude Code (WP-2021).
 func cliPolledSession(x *AgentSession) bool {
-	return x != nil && x.CLI != "" && x.CLI != "claude"
+	return x != nil && IsCLIPolledHarness(x.CLI)
 }
 
 // maxActiveCLISessionsPerUser bounds how many live non-Claude CLI sessions

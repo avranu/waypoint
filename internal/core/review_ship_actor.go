@@ -104,6 +104,7 @@ func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn,
 			body, now, readDone, readByRules, now, now, why, r.id); err != nil {
 			return err
 		}
+		s.cancelQueuedReviewMessage(ctx, t, r.id)
 		s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 		who := in.userID
 		if in.user != nil {

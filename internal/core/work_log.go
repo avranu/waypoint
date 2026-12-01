@@ -62,8 +62,11 @@ const (
 	// reviewHoldPending / reviewHoldRunning: the longest a round holds the
 	// merge of its task's pull requests, from when it was asked for (it may
 	// wait out a grace period, a pause or a busy screen) and from its start.
+	// reviewHoldRunning covers the full reviewRunMax + autopilotNothingRetry
+	// failover window so an armed open PR never loses its hold before failover
+	// disarms it (WP-2094, Audit 2511.2).
 	reviewHoldPending = time.Hour
-	reviewHoldRunning = 2 * time.Hour
+	reviewHoldRunning = reviewRunMax + autopilotNothingRetry + reviewAuditRecheck
 	// reviewHoldAfterAudit: past the longest wait for another model's audit, how
 	// long a pending round still holds the merge (WP-687).
 	reviewHoldAfterAudit = 15 * time.Minute
@@ -290,11 +293,30 @@ func (s *Service) setRound(ctx context.Context, t *tx, id int64, from []string, 
 	if n, _ := res.RowsAffected(); n == 0 {
 		return false, nil
 	}
+	if state != RoundPending && state != RoundRunning {
+		s.cancelQueuedReviewMessage(ctx, t, id)
+	}
 	var issue int64
 	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, id).Scan(&issue); err == nil {
 		s.emitWorkLog(ctx, t, issue, id, state)
 	}
 	return true, nil
+}
+
+// cancelQueuedReviewMessage cancels any queued CLI review:<roundID> message
+// inside the transaction that ends or stops the round (WP-2094).
+func (s *Service) cancelQueuedReviewMessage(ctx context.Context, t *tx, roundID int64) {
+	if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ?`, fmt.Sprintf("review:%d", roundID)); err != nil {
+		s.log.WarnContext(ctx, "cancel queued review message of ended round", "round", roundID, "err", err)
+	}
+}
+
+// cancelQueuedRoundNews drops any queued check:% or review:<roundID> messages
+// left for a released round's session (WP-2094).
+func (s *Service) cancelQueuedRoundNews(ctx context.Context, roundID, sessionID int64) {
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`, fmt.Sprintf("review:%d", roundID), sessionID); err != nil {
+		s.log.WarnContext(ctx, "drop the queued news of a released round", "round", roundID, "session", sessionID, "err", err)
+	}
 }
 
 // setRoundNow is setRound in a write of its own.
@@ -455,6 +477,13 @@ func (s *Service) endStepRound(ctx context.Context, t *tx, roundID int64, why st
 	if roundID == 0 {
 		return nil
 	}
+	if interrupt && s.existingPRReviewNeedsDisarm(ctx, t, roundID) {
+		// Leave an existing-PR Pending/Running round whose task is still
+		// claimed by its own agent active so reviewHold stays in place until
+		// shipSettledRounds disarms the open PR and carries its audit
+		// (WP-2094, Audits 2511.1, 2527.3).
+		return nil
+	}
 	if _, err := s.setRound(ctx, t, roundID, []string{RoundPending}, RoundSkipped, why); err != nil {
 		return err
 	}
@@ -463,6 +492,35 @@ func (s *Service) endStepRound(ctx context.Context, t *tx, roundID int64, why st
 		return err
 	}
 	return nil
+}
+
+// existingPRReviewNeedsDisarm reports whether roundID is a Pending or Running
+// review scheduled on an already-open (or failover-opened) PR whose task is
+// still claimed by that round's own agent, so stopping its step must not end
+// it and drop reviewHold before failover disarms the PR (WP-2094, Audits
+// 2511.1, 2527.3).
+func (s *Service) existingPRReviewNeedsDisarm(ctx context.Context, q queryer, roundID int64) bool {
+	var state, rawBP, agent, sessAgent, claimedBy string
+	var issueID int64
+	if q.QueryRowContext(ctx, `SELECT w.state, w.before_pr, coalesce(w.agent, ''), coalesce(x.agent, ''), w.issue_id, coalesce(i.claimed_by, '')
+		FROM work_log w LEFT JOIN agent_sessions x ON x.id = w.session_id JOIN issues i ON i.id = w.issue_id
+		WHERE w.id = ? AND w.kind = 'review'`, roundID).Scan(&state, &rawBP, &agent, &sessAgent, &issueID, &claimedBy) != nil {
+		return false
+	}
+	if (state != RoundPending && state != RoundRunning) || rawBP == "" || claimedBy == "" {
+		return false
+	}
+	owner := cmp(agent, sessAgent)
+	if owner == "" || claimedBy != owner {
+		return false
+	}
+	var bp beforePR
+	if json.Unmarshal([]byte(rawBP), &bp) != nil || (!bp.Existing && !bp.FailoverOpened) {
+		return false
+	}
+	var hasOpen bool
+	return q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`,
+		bp.Repo, bp.Branch).Scan(&hasOpen) == nil && hasOpen
 }
 
 // reviewInterruptsMax is how many of a task's rounds in one session may be
@@ -542,9 +600,11 @@ func reviewStarted(ctx context.Context, q queryer, sessionID, issueID int64) boo
 // lapses by itself. A failed read is an error, not "no round holds it".
 func (s *Service) reviewHold(ctx context.Context, pr *PullRequest) (reason string, until *time.Time, err error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.state, w.created_at, coalesce(w.started_at, 0), coalesce(w.audit_at, 0), p.key || '-' || i.number,
-			coalesce(a.status = 'queued' OR (a.status = 'running' AND j.state = 'queued'), 0), coalesce(j.started_at, 0), coalesce(a.finished_at, 0) FROM work_log w
+			coalesce(a.status = 'queued' OR (a.status = 'running' AND j.state = 'queued'), 0), coalesce(j.started_at, 0), coalesce(a.finished_at, 0),
+			coalesce(ca.status, ''), coalesce(ca.finished_at, 0) FROM work_log w
 		JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
 		LEFT JOIN code_audits a ON a.id = w.audit_id LEFT JOIN runner_jobs j ON j.id = a.job_id
+		LEFT JOIN code_audits ca ON ca.request_key = 'review-round:' || w.id || ':check'
 		WHERE w.kind = 'review' AND w.state IN ('pending', 'running')
 		AND EXISTS (SELECT 1 FROM external_links el WHERE el.issue_id = w.issue_id AND el.kind = 'pull' AND (el.url = ? OR (el.repo = ? COLLATE NOCASE AND el.number = ?)))`,
 		pr.URL, pr.Repo, pr.Number)
@@ -556,10 +616,10 @@ func (s *Service) reviewHold(ctx context.Context, pr *PullRequest) (reason strin
 	var keys []string
 	var last int64
 	for rows.Next() {
-		var state, key string
-		var created, started, auditAt, auditStarted, auditEnded int64
+		var state, key, checkStatus string
+		var created, started, auditAt, auditStarted, auditEnded, checkEnded int64
 		var auditQueued bool
-		if err := rows.Scan(&state, &created, &started, &auditAt, &key, &auditQueued, &auditStarted, &auditEnded); err != nil {
+		if err := rows.Scan(&state, &created, &started, &auditAt, &key, &auditQueued, &auditStarted, &auditEnded, &checkStatus, &checkEnded); err != nil {
 			return "", nil, err
 		}
 		end := created + reviewHoldPending.Milliseconds()
@@ -578,6 +638,11 @@ func (s *Service) reviewHold(ctx context.Context, pr *PullRequest) (reason strin
 		}
 		if state == RoundRunning && started > 0 {
 			end = started + reviewHoldRunning.Milliseconds()
+			if checkStatus == AuditQueued || checkStatus == AuditRunning {
+				end = max(end, now+checkPatience.Milliseconds()+heldScreenWait.Milliseconds())
+			} else if checkStatus == AuditDone && checkEnded > 0 {
+				end = max(end, checkEnded+heldScreenWait.Milliseconds()+reviewAuditRecheck.Milliseconds())
+			}
 		}
 		if end <= now {
 			continue
