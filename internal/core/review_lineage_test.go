@@ -601,6 +601,9 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	e.s.shipSettledRounds(e.ctx)
 	e.s.Wait()
 
+	if len(e.g.created) != 1 {
+		t.Fatalf("opened %d pull requests once Round 2 was skipped, want Round 1's one, unarmed", len(e.g.created))
+	}
 	var armed int
 	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
 	if armed != 0 {
@@ -806,5 +809,60 @@ func TestReviewLineageSuccessorChainTwoRoundsOn(t *testing.T) {
 	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r3)
 	if in, err := e.s.roundInOf(e.ctx, r1); err != nil || !in.Superseded || in.SuccessorLive {
 		t.Fatalf("round 1 facts = %+v, %v: want superseded with no live successor", in, err)
+	}
+}
+
+// WP-2119: a failed check on the commit the session shipped is routed through
+// the round's decision only to hold it; when the decision needs no further
+// round, nothing is opened at the unchecked commit and the round starts over.
+func TestReviewLineageFailedCheckWithNoNextRoundOpensNothing(t *testing.T) {
+	failedCheckWithNoNextRound(t, false)
+}
+
+// The same with the branch's pull request already open: it is neither moved
+// nor armed at the unchecked commit.
+func TestReviewLineageFailedCheckWithNoNextRoundLeavesOpenPRAlone(t *testing.T) {
+	failedCheckWithNoNextRound(t, true)
+}
+
+func failedCheckWithNoNextRound(t *testing.T, open bool) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	if open {
+		var forge int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forge); err != nil {
+			t.Fatal(err)
+		}
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		now := e.clockNow().UnixMilli()
+		e.exec(`INSERT INTO pull_requests(forge_id, repo, number, url, state, head_ref, base_ref, head_sha, created_at, updated_at) VALUES (?, ?, 77, 'https://forge.test/acme/app/pulls/77', 'open', 'wp-1-first', 'other', ?, ?, ?)`,
+			forge, bp.Repo, lineageSHA2, now, now)
+		if _, err := e.s.AddLink(e.ctx, e.admin, e.task.Key, "https://forge.test/acme/app/pulls/77", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests at the unchecked commit, want 0", len(e.g.created))
+	}
+	if r := e.round(r1); r.state != RoundInterrupted || e.roundReason(r1) != roundRestarted {
+		t.Fatalf("round 1 = %s (%s), want interrupted (%s)", r.state, e.roundReason(r1), roundRestarted)
+	}
+	var touched int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL OR base_ref = 'main'`).Scan(&touched); err != nil || touched != 0 {
+		t.Fatalf("%d pull requests armed or moved to main, %v: want 0", touched, err)
 	}
 }
