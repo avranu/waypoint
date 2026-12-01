@@ -749,6 +749,11 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "stale interrupted review", staleReviewKey, messageFrom{}, false); err != nil {
 		t.Fatal(err)
 	}
+	// AwaitShipNews must also ignore ended-round review: messages (2615.1).
+	if gotWait := a3.await(held3.Key, 50*time.Millisecond); gotWait.Outcome == ShipNewsFindings || strings.Contains(gotWait.Text, "stale interrupted review") {
+		t.Fatalf("ended round review message must not be returned by AwaitShipNews: %+v", gotWait)
+	}
+	a3.setClock(a3.clockNow().Add(shipWaitLinger + time.Second))
 	if resStale := promptHook(a3, "codex", "next prompt"); strings.Contains(resStale.Text, "stale interrupted review") {
 		t.Fatalf("ended round review message must not be delivered: %q", resStale.Text)
 	}

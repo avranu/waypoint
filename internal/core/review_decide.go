@@ -781,6 +781,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 			}
 		}
 		s.setRoundNow(ctx, id, []string{in.State}, out.To, out.Why)
+		if r != nil && r.sessionID.Valid {
+			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ? AND session_id = ?`,
+				fmt.Sprintf("review:%d", id), r.sessionID.Int64); cerr != nil {
+				s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+			}
+		}
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
