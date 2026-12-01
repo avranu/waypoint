@@ -772,6 +772,33 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		t.Errorf("missing round review message state = %s, want cancelled", st)
 	}
 
+	// 4b. When advanceRound ends a round via the shipEnds (ShipSpent) early return,
+	// queued check: news for that round is cancelled so UserPromptSubmit does not
+	// deliver stale check instructions for a stopped round (2621.2).
+	a4, _, round4 := shipNewsEnv(t)
+	if _, err := a4.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a4.session); err != nil {
+		t.Fatal(err)
+	}
+	spentCheckKey := a4.queueNews(t, "check:", round4, "stale check on ship-spent round")
+	shipFirst := a4.clockNow().Add(-shipGiveUp - time.Minute).UnixMilli()
+	if _, err := a4.s.db.W.Exec(`UPDATE work_log SET state = ?, before_pr = json_set(before_pr, '$.ship_first', ?, '$.ship_err', 'forge 500') WHERE id = ?`,
+		RoundDone, shipFirst, round4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ? WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`,
+		a4.clockNow().Add(-time.Minute).UnixMilli(), round4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.advanceRound(a4.ctx, round4); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := a4.messageState(spentCheckKey); st != "cancelled" {
+		t.Fatalf("shipEnds round check message state = %s, want cancelled", st)
+	}
+	if resSpent := promptHook(a4, "antigravity", "after ship give-up"); strings.Contains(resSpent.Text, "stale check on ship-spent round") {
+		t.Fatalf("shipEnds round check message must not be delivered on prompt: %q", resSpent.Text)
+	}
+
 	// 5. Claude Code sessions (explicitly pinned to cli='claude') keep existing
 	// behavior: active review:, check:, and audit: messages wait for start/stop/tmux,
 	// not UserPromptSubmit (2609.8).

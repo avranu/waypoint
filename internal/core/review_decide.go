@@ -769,6 +769,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	case doEnd:
 		if out.Told != "" {
 			err = s.endUnreviewed(ctx, id, r, out)
+			if err == nil {
+				s.cancelEndedRoundNews(ctx, id, r)
+			}
 			return out, err
 		}
 		if bp := roundBeforePR(ctx, s.db.R, id); bp != nil && bp.ShipFirst != 0 && bp.ShipStop == "" {
@@ -777,22 +780,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 				why = "its last try left no error"
 			}
 			if s.shipEnds(ctx, id, errors.New(why), true) {
+				s.cancelEndedRoundNews(ctx, id, r)
 				return out, nil
 			}
 		}
 		s.setRoundNow(ctx, id, []string{in.State}, out.To, out.Why)
-		if r != nil && r.sessionID.Valid {
-			// Cancel this round's review:/check: news only if the round actually
-			// moved out of pending/running (setRoundNow CAS may lose a race to
-			// deliverCLIReview; 2619.2, 2619.5).
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
-				WHERE state = 'queued' AND session_id = ?
-				AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))
-				AND EXISTS (SELECT 1 FROM work_log w WHERE w.id = ? AND w.state NOT IN (?, ?))`,
-				r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id), id, RoundPending, RoundRunning); cerr != nil {
-				s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
-			}
-		}
+		s.cancelEndedRoundNews(ctx, id, r)
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
@@ -822,6 +815,24 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		}
 	}
 	return out, err
+}
+
+// cancelEndedRoundNews cancels queued review:<id> and check:<auditID>:% rows
+// belonging to round id once work_log confirms the round is no longer pending
+// or running (so a lost setRoundNow CAS cannot drop a live round's news, while
+// endUnreviewed, shipEnds, and setRoundNow all clean up stale check/review
+// prompts; 2619.2, 2619.5, 2621.2).
+func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRow) {
+	if r == nil || !r.sessionID.Valid {
+		return
+	}
+	if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+		WHERE state = 'queued' AND session_id = ?
+		AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))
+		AND EXISTS (SELECT 1 FROM work_log w WHERE w.id = ? AND w.state NOT IN (?, ?))`,
+		r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id), id, RoundPending, RoundRunning); cerr != nil {
+		s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+	}
 }
 
 func errOr(err, fallback error) error {
