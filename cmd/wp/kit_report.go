@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	wpredact "git.jmann.me/claude/waypoint/internal/redact"
 )
 
@@ -223,8 +224,11 @@ func (c *cli) machineReport() machineReport {
 		}
 	}
 	r.Checks = append(r.Checks, hooksCheck())
-	if antigravityInstalled() {
-		r.Checks = append(r.Checks, antigravityHooksCheck())
+	for _, a := range harness.NonClaude() {
+		if !harnessInstalledFn(a) {
+			continue
+		}
+		r.Checks = append(r.Checks, harnessHooksCheck(a, home))
 	}
 	if k, ok := c.kitMarketplaceCheck(); ok {
 		r.Checks = append(r.Checks, k)
@@ -232,23 +236,34 @@ func (c *cli) machineReport() machineReport {
 	return r
 }
 
-func antigravityHooksCheck() machineCheck {
-	ch := machineCheck{Key: "antigravity_hooks", Label: "Antigravity wp hooks installed"}
-	path, err := antigravityHooksPath()
-	if err != nil {
-		ch.State, ch.Note = "warn", err.Error()
+func harnessHooksCheck(a harness.Adapter, home string) machineCheck {
+	ch := machineCheck{Key: "hooks_" + a.Name(), Label: "wp " + a.Label() + " hooks installed"}
+	path := a.ConfigPath(home, os.Getenv)
+	if path == "" {
+		ch.State, ch.Note = "warn", "could not find config path"
 		return ch
 	}
-	res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+	res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
 	switch {
 	case err != nil:
 		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
-	case !res.changed:
+	case res.Disabled:
+		ch.State, ch.Note = "warn", "installed but disabled: run wp hook "+a.Name()
+	case !res.Changed:
 		ch.State = "ok"
-	case res.present:
-		ch.State, ch.Note = "warn", "an older set: run wp hook antigravity"
+		if a.Caps().RequiresHookTrust {
+			ch.Note = "confirm hooks are approved in " + a.Label() + " (/hooks)"
+		}
+	case res.Present:
+		ch.State, ch.Note = "warn", "an older set: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
 	default:
-		ch.State, ch.Note = "fail", "not installed: run wp hook antigravity"
+		ch.State, ch.Note = "fail", "not installed: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
 	}
 	return ch
 }

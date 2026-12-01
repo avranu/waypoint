@@ -1,0 +1,245 @@
+package harness
+
+import (
+	"encoding/json"
+	"strings"
+)
+
+// NormalizeTool maps a harness-specific tool name and input object to
+// Waypoint's canonical tool name and canonical tool_input JSON so guard,
+// nudge, gate, screenshot, and refusal rules stay harness-agnostic.
+func NormalizeTool(harnessName, rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	switch harnessName {
+	case "claude", "":
+		return rawTool, rawArgs
+	case "antigravity":
+		return normalizeAntigravityTool(rawTool, rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+func decodeMap(raw json.RawMessage) map[string]any {
+	if len(raw) == 0 {
+		return nil
+	}
+	var m map[string]any
+	if json.Unmarshal(raw, &m) != nil {
+		return nil
+	}
+	return m
+}
+
+func firstString(m map[string]any, keys ...string) string {
+	for _, k := range keys {
+		if s, ok := m[k].(string); ok && s != "" {
+			return s
+		}
+	}
+	return ""
+}
+
+func firstInt(m map[string]any, keys ...string) (int, bool) {
+	for _, k := range keys {
+		if f, ok := m[k].(float64); ok {
+			return int(f), true
+		}
+	}
+	return 0, false
+}
+
+func firstBool(m map[string]any, keys ...string) (bool, bool) {
+	for _, k := range keys {
+		if b, ok := m[k].(bool); ok {
+			return b, true
+		}
+	}
+	return false, false
+}
+
+func marshalCanonical(m map[string]any, fallback json.RawMessage) json.RawMessage {
+	if len(m) == 0 {
+		return json.RawMessage(`{}`)
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return fallback
+	}
+	return b
+}
+
+func normalizeAntigravityTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
+	args := decodeMap(rawArgs)
+	switch strings.ToLower(strings.TrimSpace(rawTool)) {
+	case "run_command", "run_shell_command":
+		out := map[string]any{}
+		if cmd := firstString(args, "CommandLine", "command", "Command"); cmd != "" {
+			out["command"] = cmd
+		}
+		if cwd := firstString(args, "Cwd", "cwd", "WorkingDirectory", "working_directory"); cwd != "" {
+			out["cwd"] = cwd
+		}
+		if daemon, ok := firstBool(args, "IsDaemon"); ok && daemon {
+			out["run_in_background"] = true
+		} else if waitMS, ok := firstInt(args, "WaitMsBeforeAsync"); ok && waitMS > 0 && waitMS <= 500 {
+			out["run_in_background"] = true
+		}
+		return ToolBash, marshalCanonical(out, rawArgs)
+	case "manage_task":
+		action := strings.ToLower(strings.TrimSpace(firstString(args, "Action", "action")))
+		if action == "send_input" {
+			return antigravityInput(args, rawArgs)
+		}
+		return rawTool, rawArgs
+	case "send_command_input":
+		if stop, _ := firstBool(args, "Terminate", "terminate"); stop && firstString(args, "Input", "input") == "" {
+			return rawTool, rawArgs
+		}
+		return antigravityInput(args, rawArgs)
+	case "read_file", "view_file":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "AbsolutePath", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		if start, ok := firstInt(args, "StartLine"); ok && start > 0 {
+			out["offset"] = start
+			if end, ok2 := firstInt(args, "EndLine"); ok2 && end >= start {
+				out["limit"] = end - start + 1
+			}
+		} else if end, ok := firstInt(args, "EndLine"); ok && end > 0 {
+			out["limit"] = end
+		}
+		return ToolRead, marshalCanonical(out, rawArgs)
+	case "grep_search", "grep", "ripgrep":
+		return ToolGrep, rawArgs
+	case "find_by_name", "list_dir", "find_files", "glob":
+		return ToolGlob, rawArgs
+	case "notebook_edit":
+		out := map[string]any{}
+		if p := firstString(args, "NotebookPath", "notebook_path", "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["notebook_path"] = p
+			out["file_path"] = p
+		}
+		return ToolNotebookEdit, marshalCanonical(out, rawArgs)
+	case "edit_file", "replace_file_content", "multi_replace_file_content":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolEdit, marshalCanonical(out, rawArgs)
+	case "write_file", "write_to_file":
+		out := map[string]any{}
+		if p := firstString(args, "Path", "TargetFile", "file_path", "path"); p != "" {
+			out["file_path"] = p
+		}
+		return ToolWrite, marshalCanonical(out, rawArgs)
+	case "invoke_subagent":
+		out := map[string]any{
+			"run_in_background": true,
+		}
+		src := args
+		// Antigravity supports both top-level fields and a Subagents[] array.
+		if firstString(src, "TypeName", "subagent_type", "Prompt", "prompt") == "" {
+			if list, ok := args["Subagents"].([]any); ok && len(list) > 0 {
+				if first, ok := list[0].(map[string]any); ok {
+					src = first
+				}
+			} else if list, ok := args["subagents"].([]any); ok && len(list) > 0 {
+				if first, ok := list[0].(map[string]any); ok {
+					src = first
+				}
+			}
+		}
+		if t := firstString(src, "TypeName", "type_name", "subagent_type", "AgentType"); t != "" {
+			out["subagent_type"] = t
+		}
+		if m := firstString(src, "Model", "model"); m != "" {
+			out["model"] = m
+		}
+		if d := firstString(src, "Role", "role", "description", "Description"); d != "" {
+			out["description"] = d
+		}
+		if p := firstString(src, "Prompt", "prompt"); p != "" {
+			out["prompt"] = p
+		}
+		return ToolAgent, marshalCanonical(out, rawArgs)
+	case "ask_question":
+		return ToolAskUserQuestion, normalizeAntigravityQuestions(rawArgs)
+	default:
+		return rawTool, rawArgs
+	}
+}
+
+// AntigravitySubagentPrompts are the prompts an invoke_subagent call hands its
+// subagents: the call's own, and each of its Subagents[].
+func AntigravitySubagentPrompts(rawArgs json.RawMessage) []string {
+	var args map[string]any
+	if json.Unmarshal(rawArgs, &args) != nil {
+		return nil
+	}
+	var out []string
+	if p := firstString(args, "Prompt", "prompt"); p != "" {
+		out = append(out, p)
+	}
+	for _, key := range []string{"Subagents", "subagents"} {
+		list, _ := args[key].([]any)
+		for _, item := range list {
+			if m, ok := item.(map[string]any); ok {
+				if p := firstString(m, "Prompt", "prompt"); p != "" {
+					out = append(out, p)
+				}
+			}
+		}
+	}
+	return out
+}
+
+// antigravityInput is text typed into a running command, judged as a shell
+// call. With no input under a known key it stays one, with no command, so the
+// guard refuses what it can't read.
+func antigravityInput(args map[string]any, rawArgs json.RawMessage) (string, json.RawMessage) {
+	out := map[string]any{}
+	if input := firstString(args, "Input", "input"); input != "" {
+		out["command"] = input
+	}
+	return ToolBash, marshalCanonical(out, rawArgs)
+}
+
+// normalizeAntigravityQuestions translates Antigravity's ask_question schema
+// (is_multi_select + string[] options) into Waypoint's canonical
+// AskUserQuestion schema (multiSelect + {label}[] options).
+func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
+	var in struct {
+		Questions []struct {
+			Question      string   `json:"question"`
+			IsMultiSelect bool     `json:"is_multi_select"`
+			Options       []string `json:"options"`
+		} `json:"questions"`
+	}
+	if err := json.Unmarshal(rawArgs, &in); err != nil || len(in.Questions) == 0 {
+		return rawArgs
+	}
+	type canonOpt struct {
+		Label string `json:"label"`
+	}
+	type canonQ struct {
+		Question    string     `json:"question"`
+		MultiSelect bool       `json:"multiSelect,omitempty"`
+		Options     []canonOpt `json:"options,omitempty"`
+	}
+	out := struct {
+		Questions []canonQ `json:"questions"`
+	}{Questions: make([]canonQ, 0, len(in.Questions))}
+	for _, q := range in.Questions {
+		cq := canonQ{Question: q.Question, MultiSelect: q.IsMultiSelect}
+		for _, opt := range q.Options {
+			cq.Options = append(cq.Options, canonOpt{Label: opt})
+		}
+		out.Questions = append(out.Questions, cq)
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return rawArgs
+	}
+	return b
+}
