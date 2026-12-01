@@ -67,6 +67,10 @@ func init() {
 			examples: []string{"wp runner uninstall"}, run: cmdRunnerUninstall},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
+		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
+			summary:  "manage local machine trust for custom pre-task commands",
+			examples: []string{"wp runner trust-pretask --list", "wp runner trust-pretask --repo owner/app --digest <sha256>", "wp runner trust-pretask --repo owner/app --all-commands", "wp runner trust-pretask --revoke --repo owner/app"},
+			run:      cmdRunnerTrustPreTask},
 	}
 }
 
@@ -77,8 +81,12 @@ type runnerOpts struct {
 	Allow  []string
 	// Env names variables of the runner's environment its jobs get beyond
 	// the allowlist (WP-418).
-	Env     []string
-	MaxJobs int
+	Env []string
+	// TrustPreTaskRepos are repositories ("owner/name") where this runner
+	// explicitly opts in to running owner-authorized custom pre-task commands
+	// (WP-2075, C2).
+	TrustPreTaskRepos []string
+	MaxJobs           int
 	// MaxAgents is --max-agents; 0 means the default.
 	MaxAgents int
 	Once      bool
@@ -102,11 +110,12 @@ type runnerOpts struct {
 // `wp runner install`, which doesn't run anything itself.
 func runnerFlags(c *cli, o *runnerOpts, install bool) func([]string) ([]string, error) {
 	fs := c.flags()
-	var labels, allow, env listFlag
+	var labels, allow, env, trustPreTask listFlag
 	fs.StringVar(&o.Name, "name", "", "`NAME`: runner name (default: host name)")
 	fs.Var(&labels, "label", "`LABEL`: label jobs can ask for (repeatable)")
 	fs.Var(&allow, "allow", "`DIR`: directory (and below) command/apply jobs may use (repeatable)")
 	fs.Var(&env, "env", "`NAME`: extra environment variable to pass to jobs (repeatable)")
+	fs.Var(&trustPreTask, "trust-pretask-repo", "`OWNER/REPO`: trust owner-authorized custom pre-task commands for this repo on this machine (repeatable)")
 	fs.IntVar(&o.MaxJobs, "max-jobs", 1, "`N`: most jobs at once")
 	fs.IntVar(&o.MaxAgents, "max-agents", 0, fmt.Sprintf("`N`: most agent jobs at once, each counting toward --max-jobs only while it holds a slot, under any name (0, the default, means %d; where memory can't be measured, as on macOS and Windows, --max-jobs if lower)", core.DefaultMaxAgents))
 	fs.BoolVar(&o.NoUsageSync, "no-usage-sync", false, "don't upload Claude Code usage")
@@ -119,7 +128,7 @@ func runnerFlags(c *cli, o *runnerOpts, install bool) func([]string) ([]string, 
 	}
 	return func(args []string) ([]string, error) {
 		pos, err := c.parse(fs, args)
-		o.Labels, o.Allow, o.Env = labels, allow, env
+		o.Labels, o.Allow, o.Env, o.TrustPreTaskRepos = labels, allow, env, trustPreTask
 		o.given = map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { o.given[f.Name] = true })
 		return pos, err
@@ -154,6 +163,9 @@ func (e *restartError) Error() string { return "restart on the updated wp at " +
 
 // runRunner is the runner: register, poll, run jobs, until ctx ends.
 func runRunner(ctx context.Context, c *cli, o runnerOpts) error {
+	if len(o.TrustPreTaskRepos) > 0 && inAgentShell(c) {
+		return errors.New("--trust-pretask-repo can only be set directly by a person on this machine, not from an agent shell")
+	}
 	if c.token() == "" {
 		return errors.New("not logged in: run wp auth login first (as yourself, not as an agent)")
 	}

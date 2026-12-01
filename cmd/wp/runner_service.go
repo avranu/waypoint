@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 const (
@@ -56,6 +58,9 @@ func runnerArgs(o runnerOpts) []string {
 	}
 	for _, e := range o.Env {
 		args = append(args, "--env", e)
+	}
+	for _, r := range o.TrustPreTaskRepos {
+		args = append(args, "--trust-pretask-repo", r)
 	}
 	if o.MaxJobs > 1 {
 		args = append(args, "--max-jobs", fmt.Sprint(o.MaxJobs))
@@ -162,6 +167,19 @@ func cmdRunnerInstall(c *cli, args []string) error {
 	if len(pos) > 0 {
 		return c.usage("unexpected %q", joinArgs(pos))
 	}
+	if o.given["trust-pretask-repo"] && inAgentShell(c) {
+		return errors.New("--trust-pretask-repo can only be changed directly by a person on this machine, not from an agent shell")
+	}
+	if o.given["trust-pretask-repo"] {
+		for _, r := range o.TrustPreTaskRepos {
+			if r = core.PipelineNormalizeRepo(r); r == "" || r == "none" {
+				continue
+			}
+			if err := c.confirmPreTaskGrant(r); err != nil {
+				return err
+			}
+		}
+	}
 	c.agent = "none"
 	keepInstalled(c, &o)
 	exe, err := prepareRunnerInstall(c, &o)
@@ -195,6 +213,7 @@ func keepInstalled(c *cli, o *runnerOpts) {
 		keep("label", len(prev.Labels) > 0)
 		keep("allow", len(prev.Allow) > 0)
 		keep("env", len(prev.Env) > 0)
+		keep("trust-pretask-repo", len(prev.TrustPreTaskRepos) > 0)
 		keep("max-jobs", prev.MaxJobs > 1)
 		keep("max-agents", prev.MaxAgents > 0)
 		if !o.given["name"] {
@@ -208,6 +227,9 @@ func keepInstalled(c *cli, o *runnerOpts) {
 		}
 		if !o.given["env"] {
 			o.Env = prev.Env
+		}
+		if !o.given["trust-pretask-repo"] {
+			o.TrustPreTaskRepos = prev.TrustPreTaskRepos
 		}
 		if !o.given["max-jobs"] && prev.MaxJobs > 0 {
 			o.MaxJobs = prev.MaxJobs
@@ -233,6 +255,9 @@ func keepInstalled(c *cli, o *runnerOpts) {
 	}
 	if len(o.Env) == 1 && strings.EqualFold(o.Env[0], "none") {
 		o.Env = nil
+	}
+	if len(o.TrustPreTaskRepos) == 1 && strings.EqualFold(o.TrustPreTaskRepos[0], "none") {
+		o.TrustPreTaskRepos = nil
 	}
 }
 
@@ -320,6 +345,8 @@ func parseRunnerArgs(words []string) *runnerInstalled {
 			r.Allow = append(r.Allow, next())
 		case "env":
 			r.Env = append(r.Env, next())
+		case "trust-pretask-repo":
+			r.TrustPreTaskRepos = append(r.TrustPreTaskRepos, next())
 		case "max-jobs":
 			if n, err := strconv.Atoi(next()); err == nil {
 				r.MaxJobs = n
@@ -359,15 +386,16 @@ func ensureUserBus() {
 // runnerInstalled is the runner service's settings, in the state file, so
 // wp setup can install it again as it was.
 type runnerInstalled struct {
-	Name         string   `json:"name,omitempty"`
-	Labels       []string `json:"labels,omitempty"`
-	Allow        []string `json:"allow,omitempty"`
-	Env          []string `json:"env,omitempty"`
-	MaxJobs      int      `json:"max_jobs,omitempty"`
-	MaxAgents    int      `json:"max_agents,omitempty"`
-	NoUsageSync  bool     `json:"no_usage_sync,omitempty"`
-	NoPrep       bool     `json:"no_prep,omitempty"`
-	NoAutoUpdate bool     `json:"no_auto_update,omitempty"`
+	Name              string   `json:"name,omitempty"`
+	Labels            []string `json:"labels,omitempty"`
+	Allow             []string `json:"allow,omitempty"`
+	Env               []string `json:"env,omitempty"`
+	TrustPreTaskRepos []string `json:"trust_pretask_repos,omitempty"`
+	MaxJobs           int      `json:"max_jobs,omitempty"`
+	MaxAgents         int      `json:"max_agents,omitempty"`
+	NoUsageSync       bool     `json:"no_usage_sync,omitempty"`
+	NoPrep            bool     `json:"no_prep,omitempty"`
+	NoAutoUpdate      bool     `json:"no_auto_update,omitempty"`
 }
 
 // prepareRunnerInstall checks the settings before anything is installed,
@@ -439,7 +467,7 @@ func installRunner(c *cli, exe string, o runnerOpts) error {
 	}
 	if err == nil {
 		_ = c.updateState(func(s *State) {
-			s.Runner = &runnerInstalled{Name: o.Name, Labels: o.Labels, Allow: o.Allow, Env: o.Env, MaxJobs: o.MaxJobs, MaxAgents: o.MaxAgents, NoUsageSync: o.NoUsageSync, NoPrep: o.NoPrep, NoAutoUpdate: o.NoAutoUpdate}
+			s.Runner = &runnerInstalled{Name: o.Name, Labels: o.Labels, Allow: o.Allow, Env: o.Env, TrustPreTaskRepos: o.TrustPreTaskRepos, MaxJobs: o.MaxJobs, MaxAgents: o.MaxAgents, NoUsageSync: o.NoUsageSync, NoPrep: o.NoPrep, NoAutoUpdate: o.NoAutoUpdate}
 		})
 	}
 	return err

@@ -252,6 +252,33 @@ try {
       `409 conflict immediately offers and applies Reload latest (${tag})`,
     );
 
+    // 2b. Pre-task preparation steps + custom pre-task command (WP-2075)
+    await page.getByRole("heading", { name: "Pre-task preparation steps" }).waitFor();
+    const gitSyncBlocking = page.getByLabel(
+      `Git Fetch & Prune blocking override${vp.width < 640 ? " (mobile)" : ""}`,
+      { exact: true },
+    );
+    await gitSyncBlocking.click();
+    await page.getByRole("option", { name: "Blocking", exact: true }).click();
+    await page.getByRole("button", { name: "Add custom command" }).click();
+    await page.getByLabel("Custom step 1 ID").fill("precheck_deps");
+    await page.getByLabel("Custom step 1 command").fill("echo pretask-ok");
+    await page.getByRole("button", { name: "Save override" }).click();
+    await page.getByRole("button", { name: "Saved" }).waitFor();
+    await page.getByText("Saved digest:").waitFor();
+    await page.getByRole("heading", { name: "Pre-task preparation steps" }).scrollIntoViewIfNeeded();
+    const overflowPreTask = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    ok(!overflowPreTask, `no horizontal overflow with pre-task custom command (${tag})`);
+    await page.screenshot({
+      path: path.join(out, `project-quality-pretask-${tag}.png`),
+      fullPage: true,
+    });
+    await page.reload();
+    await page.getByText("Saved digest:").waitFor();
+    ok(true, `persisted pre-task override and custom command with digest (${tag})`);
+
     // Efficacy & Check Runs tabs
     await page.getByRole("button", { name: "Efficacy" }).click();
     await page.getByText("Check Runs (30d)").waitFor();

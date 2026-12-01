@@ -259,6 +259,7 @@ func SystemDefaults() Config {
 			MaxConcurrentGateway: DefaultMultiModelMaxConcurrentGateway,
 			ReportOpenLLMs:       true,
 		},
+		PreTask: DefaultPreTaskBlocks(),
 	}
 }
 
@@ -272,8 +273,21 @@ func NormalizeRepo(repo string) string {
 	return r
 }
 
-// ValidateOverride validates a sparse override before persisting it.
+// ValidateOverride validates a sparse override before persisting it at project
+// or repository scope.
 func ValidateOverride(ov ConfigOverride) error {
+	return validateOverrideScope(ov, true)
+}
+
+// ValidateUserOverride validates a sparse override persisted at user-default scope.
+func ValidateUserOverride(ov ConfigOverride) error {
+	if err := validateOverrideScope(ov, false); err != nil {
+		return err
+	}
+	return validateUserOverride(ov)
+}
+
+func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 	if len(ov.Checks) > 64 {
 		return kernel.Invalid("too many check overrides (%d; max 64)", len(ov.Checks))
 	}
@@ -391,7 +405,7 @@ func ValidateOverride(ov ConfigOverride) error {
 			return kernel.Invalid("multi_model.max_concurrent_gateway must be between 1 and %d", MaxMultiModelConcurrentGateway)
 		}
 	}
-	return nil
+	return ValidatePreTaskOverrides(ov, allowCustomPreTask)
 }
 
 // CleanOverride trims strings and drops completely empty override entries so
@@ -522,6 +536,7 @@ func CleanOverride(ov ConfigOverride) ConfigOverride {
 			out.MultiModel = &mm
 		}
 	}
+	out.PreTask, out.CustomPreTask = cleanPreTaskOverrides(ov)
 	return out
 }
 
@@ -557,6 +572,41 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 			ov.MultiModel = nil
 		}
 	}
+	// Account defaults may only tighten built-in pre-task steps (enabling an
+	// opt-in step, upgrading advisory -> blocking, or shortening stale_hours),
+	// never disable default-on steps or add custom shell commands in another
+	// owner's project (WP-2075 + audit 2467.5).
+	ov.CustomPreTask = nil
+	if len(ov.PreTask) > 0 {
+		pre := make(map[string]PreTaskBlockOverride, len(ov.PreTask))
+		for id, p := range ov.PreTask {
+			def, ok := knownPreTaskSet[id]
+			if !ok {
+				continue
+			}
+			var entry PreTaskBlockOverride
+			if p.Enabled != nil && *p.Enabled {
+				v := true
+				entry.Enabled = &v
+			}
+			if p.Blocking != nil && *p.Blocking {
+				v := true
+				entry.Blocking = &v
+			}
+			if p.StaleHours != nil && def.DefaultStaleHours > 0 && *p.StaleHours > 0 && *p.StaleHours <= def.DefaultStaleHours {
+				v := *p.StaleHours
+				entry.StaleHours = &v
+			}
+			if entry.Enabled != nil || entry.Blocking != nil || entry.StaleHours != nil {
+				pre[id] = entry
+			}
+		}
+		if len(pre) > 0 {
+			ov.PreTask = pre
+		} else {
+			ov.PreTask = nil
+		}
+	}
 	return ov
 }
 
@@ -582,6 +632,24 @@ func validateUserOverride(ov ConfigOverride) error {
 		}
 		if m := strings.ToLower(strings.TrimSpace(*d.Mode)); m != "" && modeStrength[m] < modeStrength[base.Deterministic[id].Mode] {
 			return kernel.Invalid("account defaults can only make %s stricter than %s: weaken it on a project or repository", id, base.Deterministic[id].Mode)
+		}
+	}
+	for id, p := range ov.PreTask {
+		def, ok := knownPreTaskSet[id]
+		if !ok {
+			continue
+		}
+		if p.Enabled != nil && !*p.Enabled {
+			return kernel.Invalid("account defaults can only enable pre-task steps: disable %s on a project or repository", id)
+		}
+		if p.Blocking != nil && !*p.Blocking {
+			return kernel.Invalid("account defaults can only make pre-task steps blocking: weaken %s on a project or repository", id)
+		}
+		if p.StaleHours != nil && def.DefaultStaleHours > 0 && *p.StaleHours > def.DefaultStaleHours {
+			return kernel.Invalid("account defaults can only make %s stale_hours stricter than %dh: loosen it on a project or repository", id, def.DefaultStaleHours)
+		}
+		if p.TimeoutSec != nil {
+			return kernel.Invalid("account defaults can't set pre-task timeout_sec: set it on a project or repository")
 		}
 	}
 	return nil
@@ -725,6 +793,7 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 
 	// User layer: account-level expanded_checks column is the single source of
 	// truth for user ExpandedChecks; overrides_json carries sparse check tweaks.
+	var userPreOv ConfigOverride
 	if user.UserID > 0 {
 		uOv := user.Overrides
 		uOv.ExpandedChecks = nil
@@ -732,10 +801,14 @@ func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerPr
 			t := true
 			uOv.ExpandedChecks = &t
 		}
-		apply(SourceUser, tightenOnly(uOv, eff))
+		uTight := tightenOnly(uOv, eff)
+		apply(SourceUser, uTight)
+		userPreOv = uTight
 	}
 	apply(SourceProject, projectOv)
 	apply(SourceRepo, repoOv)
+
+	eff.PreTask, prov.PreTask = mergePreTask(userPreOv, projectOv, repoOv)
 
 	for id, chk := range eff.Checks {
 		chk.Runs = eff.Runs(id)

@@ -303,16 +303,29 @@ func (s *Service) prepIsDue(ctx context.Context, i *Issue, now time.Time, front 
 	}
 	age := now.Sub(msTime(updated))
 	switch state {
-	case "pending":
-		return age > prepPendingMax, nil
-	case "failed":
-		return age > prepRetryFailed || (front && priority == prioritySurplus), nil
+	case "pending", "failed":
+		return !prepWaitsOut(state, age) || (state == "failed" && front && priority == prioritySurplus), nil
 	}
 	_, _, _, cur, err := s.prepText(ctx, i.ID)
 	if err != nil {
 		return false, err
 	}
 	return cur != hash, nil
+}
+
+// prepWaitsOut says whether a prep in state, age old, is left as it is
+// rather than redone: a pending one under prepPendingMax is still with the
+// prep model, and a failed one waits prepRetryFailed before it is tried
+// again. The background prep loop and the pre-task plan both go by it, so a
+// task start doesn't redo a prep that is already on its way (audit 2540.52).
+func prepWaitsOut(state string, age time.Duration) bool {
+	switch state {
+	case "pending":
+		return age <= prepPendingMax
+	case "failed":
+		return age <= prepRetryFailed
+	}
+	return false
 }
 
 // UploadPrep stores a runner's bundle for a task (project editors) and has
@@ -786,7 +799,12 @@ func (s *Service) GetPrep(ctx context.Context, a *Actor, key string, shown bool)
 	if err != nil {
 		return nil, err
 	}
-	if shown && a.IsAgent() && p.State == "ready" && p.ShownAt == nil && !a.ReadOnly {
+	if a.IsAgent() {
+		s.prepPolicyApply(ctx, a, i, p, shown && !a.ReadOnly)
+	}
+	// Record shown_at after prepPolicyApply so suppressed unassigned pending
+	// notes never mark shown_at (audit 2541.7).
+	if shown && a.IsAgent() && (p.State == "ready" || p.Notes != nil) && p.ShownAt == nil && !a.ReadOnly {
 		now := s.nowMS()
 		if _, err := s.db.W.ExecContext(ctx, `UPDATE task_preps SET shown_at = ? WHERE issue_id = ? AND shown_at IS NULL`, now, i.ID); err != nil {
 			return nil, err
@@ -796,9 +814,6 @@ func (s *Service) GetPrep(ctx context.Context, a *Actor, key string, shown bool)
 	}
 	if shown && a.IsAgent() && !a.ReadOnly {
 		s.notePrepAheadShown(ctx, i.ID, p.State == "ready" && !p.Stale)
-	}
-	if a.IsAgent() {
-		s.prepPolicyApply(ctx, a, i, p, shown && !a.ReadOnly)
 	}
 	return p, nil
 }

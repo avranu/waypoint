@@ -141,6 +141,12 @@ func claudeTrusts(dir string) bool {
 // holds work that isn't merged, so it is never handed to --worktree. "" when
 // no name is free.
 func worktreeName(ctx context.Context, root, key string) string {
+	return worktreeNameForPID(ctx, root, key, 0)
+}
+
+// worktreeNameForPID is worktreeName allowing reuse of a worktree currently
+// locked by ignorePID (the idle session about to be restarted; audit 2481.4).
+func worktreeNameForPID(ctx context.Context, root, key string, ignorePID int) string {
 	slug := strings.ToLower(key)
 	for i := 1; i <= 50; i++ {
 		name := slug
@@ -148,7 +154,12 @@ func worktreeName(ctx context.Context, root, key string) string {
 			name = fmt.Sprintf("%s-%d", slug, i)
 		}
 		if p := filepath.Join(root, autopilotWorktrees, name); dirExists(p) {
-			if lockedByOther(ctx, root, p) {
+			// Skip stray unregistered folders so we never run git operations
+			// that walk up to the main checkout (audit 2516.2).
+			if !isRegisteredWorktree(ctx, root, p) {
+				continue
+			}
+			if lockedByOtherExcept(ctx, root, p, ignorePID) {
 				continue
 			}
 			return name

@@ -278,6 +278,9 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		RequireOwner: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
 			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleOwner)
 		},
+		RequireEdit: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
+			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleEditor)
+		},
 	})
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)

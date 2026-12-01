@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -19,6 +20,9 @@ type RoleChecker struct {
 	ProjectIDByKey func(ctx context.Context, key string) (int64, error)
 	RequireRead    func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 	RequireOwner   func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	// RequireEdit gates custom pre-task command text; unset, nobody reads it
+	// through GetPipeline.
+	RequireEdit func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 }
 
 // Store provides low-level persistence for quality pipeline configuration and
@@ -84,7 +88,28 @@ func (s *Service) GetPipeline(ctx context.Context, actor *kernel.Actor, projectK
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+	res, err := s.st.Resolve(ctx, actor.ID(), pid, repo)
+	if err != nil {
+		return nil, err
+	}
+	if s.roles.RequireEdit == nil || s.roles.RequireEdit(ctx, actor, pid) != nil {
+		redactCustomCommands(res)
+	}
+	return res, nil
+}
+
+// redactCustomCommands blanks custom pre-task command text, which may hold
+// internal paths or hosts, for a caller who may only read (audit 2557.1). The
+// digests stay.
+func redactCustomCommands(res *ResolvedPipeline) {
+	for i := range res.Effective.PreTask {
+		res.Effective.PreTask[i].Command = ""
+	}
+	for _, cmds := range [][]CustomPreTaskCommand{res.ProjectOverride.CustomPreTask, res.RepoOverride.CustomPreTask} {
+		for i := range cmds {
+			cmds[i].Command = ""
+		}
+	}
 }
 
 // SavePipeline saves a sparse override at project scope (repo == "") or
@@ -207,10 +232,7 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 		if in.Overrides.ExpandedChecks != nil {
 			return nil, kernel.Invalid("set top-level expanded_checks rather than overrides.expanded_checks")
 		}
-		if err := ValidateOverride(*in.Overrides); err != nil {
-			return nil, err
-		}
-		if err := validateUserOverride(*in.Overrides); err != nil {
+		if err := ValidateUserOverride(*in.Overrides); err != nil {
 			return nil, err
 		}
 	}
@@ -351,6 +373,7 @@ func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo stri
 		RepoOverrides:        repoList,
 		Catalog:              KnownChecks(),
 		DeterministicCatalog: KnownDeterministicChecks(),
+		PreTaskCatalog:       KnownPreTaskBlocks(),
 		UpdatedAt:            activeUpd,
 	}, nil
 }
@@ -435,6 +458,42 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
 				normRepo, *in.ExpectedVersion, curVer, kernel.ErrConflict)
 		}
+
+		// Preserve per-command AuthorID for unchanged custom commands so an
+		// unrelated save by another owner cannot silently re-authorize a
+		// command added by a demoted/disabled owner or one lacking AuthorID
+		// (audit 2455.10, 2472.3).
+		if len(cleaned.CustomPreTask) > 0 {
+			existingByID := map[string]CustomPreTaskCommand{}
+			if curRaw != "" && curRaw != "{}" {
+				var curOv ConfigOverride
+				if json.Unmarshal([]byte(curRaw), &curOv) == nil {
+					for _, prev := range curOv.CustomPreTask {
+						existingByID[prev.ID] = prev
+					}
+				}
+			}
+			var actorID int64
+			if actor != nil && actor.User != nil {
+				actorID = actor.ID()
+			}
+			for i := range cleaned.CustomPreTask {
+				c := &cleaned.CustomPreTask[i]
+				if prev, ok := existingByID[c.ID]; ok &&
+					strings.TrimSpace(prev.Command) == c.Command &&
+					effectiveCustomPhase(prev.Phase) == effectiveCustomPhase(c.Phase) &&
+					(!c.Enabled || prev.Enabled) {
+					c.AuthorID = prev.AuthorID
+				} else {
+					c.AuthorID = actorID
+				}
+			}
+			raw, err = json.Marshal(cleaned)
+			if err != nil {
+				return err
+			}
+		}
+
 		nextVer := curVer + 1
 		if !exists {
 			if _, err := t.ExecContext(ctx,
@@ -646,10 +705,10 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 		LEFT JOIN projects p ON p.id = i.project_id
 		WHERE q.project_id = ?
 		  AND (? = 0 OR q.issue_id = ?)
-		  AND (? = '' OR q.phase = ?)
+		  AND (? = '' OR (? = 'checks' AND q.phase != 'pre_task') OR q.phase = ?)
 		  AND (? = '' OR q.check_name = ?)
 		ORDER BY q.created_at DESC, q.id DESC LIMIT ?`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, checkName, checkName, limit)
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, phase, checkName, checkName, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -709,10 +768,10 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		sum(findings_count), sum(confirmed_count), sum(fixed_count), sum(rejected_count),
 		avg(duration_ms), sum(cost_usd)
 		FROM quality_check_runs
-		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
+		WHERE project_id = ? AND created_at >= ? AND phase != ? AND (? = '' OR repo = ?)
 		GROUP BY check_name, phase, category, model, judge_model, diff_type
 		ORDER BY count(*) DESC, check_name ASC, model ASC, judge_model ASC, diff_type ASC`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, PhasePreTask, normRepo, normRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -856,4 +915,11 @@ func nullInt64Ptr(p *int64) any {
 		return nil
 	}
 	return *p
+}
+func effectiveCustomPhase(p string) string {
+	p = strings.TrimSpace(p)
+	if p == PreTaskPhasePreLaunch {
+		return PreTaskPhasePreLaunch
+	}
+	return PreTaskPhasePostWorktree
 }

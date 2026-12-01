@@ -1,16 +1,28 @@
 import { useEffect, useState } from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, AlertTriangle, BarChart3, Layers, RotateCcw, Save } from 'lucide-react'
+import {
+  Activity,
+  AlertTriangle,
+  BarChart3,
+  Layers,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+} from 'lucide-react'
 import { q, useResetPipeline, useSavePipeline } from '@/lib/queries'
 import type {
   DeterministicGateMode,
   PipelineCheckOverride,
   PipelineConfigOverride,
+  PipelineCustomPreTaskCommand,
   PipelineDeterministicOverride,
   PipelineLayerSource,
   PipelineLoopPolicyOverride,
   PipelineMultiModelOverride,
+  PipelinePreTaskBlockOverride,
   ResolvedPipeline,
 } from '@/lib/pipeline'
 import { checkStateLabel } from '@/lib/pipeline'
@@ -88,12 +100,13 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [pendingRepo, setPendingRepo] = useState<string | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
   const [subTab, setSubTab] = useState<SubTab>('config')
+  const [runsPhase, setRunsPhase] = useState<'checks' | 'pre_task'>('checks')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
   const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
-  const runsQ = useQuery(q.pipelineRuns(project.key, { limit: 40 }))
+  const runsQ = useQuery(q.pipelineRuns(project.key, { phase: runsPhase, limit: 40 }))
 
   const save = useSavePipeline()
   const reset = useResetPipeline()
@@ -291,6 +304,85 @@ export function QualityPipelineTab({ project }: { project: Project }) {
         delete ov.multi_model
       } else {
         ov.multi_model = next
+      }
+      return ov
+    })
+  }
+
+  const setPreTaskOverride = (blockId: string, patch: Partial<PipelinePreTaskBlockOverride>) => {
+    updateOverrides((ov) => {
+      const pre = { ...(ov.pre_task ?? {}) }
+      const next: PipelinePreTaskBlockOverride = { ...(pre[blockId] ?? {}), ...patch }
+      if (next.enabled === undefined) delete next.enabled
+      if (next.blocking === undefined) delete next.blocking
+      if (next.stale_hours === undefined || Number.isNaN(next.stale_hours) || next.stale_hours <= 0)
+        delete next.stale_hours
+      if (next.timeout_sec === undefined || Number.isNaN(next.timeout_sec) || next.timeout_sec <= 0)
+        delete next.timeout_sec
+      if (
+        next.enabled === undefined &&
+        next.blocking === undefined &&
+        next.stale_hours === undefined &&
+        next.timeout_sec === undefined
+      ) {
+        delete pre[blockId]
+      } else {
+        pre[blockId] = next
+      }
+      if (Object.keys(pre).length === 0) {
+        delete ov.pre_task
+      } else {
+        ov.pre_task = pre
+      }
+      return ov
+    })
+  }
+
+  const addCustomPreTask = () => {
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const taken = new Set<string>([
+        ...list.map((c) => c.id),
+        ...(data?.project_override?.custom_pre_task ?? []).map((c) => c.id),
+        ...(data?.effective?.pre_task ?? []).map((b) => b.id),
+      ])
+      let n = 1
+      while (taken.has(`custom_step_${n}`)) n++
+      list.push({
+        id: `custom_step_${n}`,
+        label: `Custom step ${n}`,
+        phase: 'post_worktree',
+        command: '',
+        enabled: true,
+        blocking: false,
+        timeout_sec: 120,
+      })
+      ov.custom_pre_task = list
+      return ov
+    })
+  }
+
+  const updateCustomPreTask = (targetId: string, patch: Partial<PipelineCustomPreTaskCommand>) => {
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const index = list.findIndex((c) => c.id === targetId)
+      if (index < 0) return ov
+      list[index] = { ...list[index], ...patch }
+      ov.custom_pre_task = list
+      return ov
+    })
+  }
+
+  const removeCustomPreTask = (targetId: string) => {
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const index = list.findIndex((c) => c.id === targetId)
+      if (index < 0) return ov
+      list.splice(index, 1)
+      if (list.length === 0) {
+        delete ov.custom_pre_task
+      } else {
+        ov.custom_pre_task = list
       }
       return ov
     })
@@ -1103,6 +1195,368 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   </table>
                 </div>
               </section>
+
+              {/* Pre-Task Automated Steps (WP-2075) */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 space-y-1">
+                  <h3 className="text-sm font-semibold text-fg">Pre-task preparation steps</h3>
+                  <p className="text-xs text-muted">
+                    Runs automatically before autopilot launches or restarts a session (git fetch,
+                    open PR stack-base detection, stale prep refresh, and code index update;{' '}
+                    <code className="font-mono">wp next</code> also receives stack base and baseline
+                    notes). Marking a step blocking holds autopilot launch if it fails.
+                  </p>
+                </div>
+
+                {/* Mobile stacked rows */}
+                <div className="divide-y divide-line sm:hidden">
+                  {(data.pre_task_catalog ?? []).map((meta) => {
+                    const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                    const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
+                    const ov = draft.overrides.pre_task?.[meta.id]
+                    return (
+                      <div key={meta.id} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-medium text-xs text-fg">{meta.label}</div>
+                          <div className="flex items-center gap-1.5">
+                            <Badge>
+                              {eff?.enabled ? (eff.blocking ? 'Blocking' : 'On') : 'Off'}
+                            </Badge>
+                            <span className="text-[11px] text-muted">{sourceLabel(prov)}</span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-muted">{meta.description}</p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Select
+                            aria-label={`${meta.label} enabled override (mobile)`}
+                            value={triState(ov?.enabled)}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                enabled:
+                                  e.target.value === '' ? undefined : e.target.value === 'on',
+                              })
+                            }
+                          >
+                            <option value="">Inherit</option>
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                          </Select>
+                          <Select
+                            aria-label={`${meta.label} blocking override (mobile)`}
+                            value={triState(ov?.blocking)}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                blocking:
+                                  e.target.value === '' ? undefined : e.target.value === 'on',
+                              })
+                            }
+                          >
+                            <option value="">Inherit</option>
+                            <option value="off">Advisory</option>
+                            <option value="on">Blocking</option>
+                          </Select>
+                        </div>
+                        {meta.id === 'prep_refresh' && (
+                          <Input
+                            aria-label="Task Prep Refresh stale hours (mobile)"
+                            type="number"
+                            min={1}
+                            max={720}
+                            value={ov?.stale_hours ?? ''}
+                            placeholder={`Stale hours (inherit ${eff?.stale_hours ?? meta.default_stale_hours ?? 24}h)`}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                stale_hours:
+                                  e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Desktop table */}
+                <div className="hidden overflow-x-auto sm:block">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-line text-[11px] text-subtle">
+                      <tr>
+                        <th className="py-2 pr-3">Step</th>
+                        <th className="py-2 pr-3">Effective</th>
+                        <th className="py-2 pr-3">Source</th>
+                        <th className="py-2 pr-3">Enabled</th>
+                        <th className="py-2 pr-3">On failure</th>
+                        <th className="py-2">Stale limit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {(data.pre_task_catalog ?? []).map((meta) => {
+                        const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                        const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
+                        const ov = draft.overrides.pre_task?.[meta.id]
+                        return (
+                          <tr key={meta.id}>
+                            <td className="py-2.5 pr-3">
+                              <div className="font-medium text-fg">{meta.label}</div>
+                              <div className="text-[11px] text-muted">{meta.description}</div>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <Badge>
+                                {eff?.enabled ? (eff.blocking ? 'Blocking' : 'On') : 'Off'}
+                              </Badge>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap text-muted">
+                              {sourceLabel(prov)}
+                            </td>
+                            <td className="w-32 py-2.5 pr-3">
+                              <Select
+                                aria-label={`${meta.label} enabled override`}
+                                value={triState(ov?.enabled)}
+                                onChange={(e) =>
+                                  setPreTaskOverride(meta.id, {
+                                    enabled:
+                                      e.target.value === '' ? undefined : e.target.value === 'on',
+                                  })
+                                }
+                              >
+                                <option value="">Inherit</option>
+                                <option value="on">On</option>
+                                <option value="off">Off</option>
+                              </Select>
+                            </td>
+                            <td className="w-36 py-2.5 pr-3">
+                              <Select
+                                aria-label={`${meta.label} blocking override`}
+                                value={triState(ov?.blocking)}
+                                onChange={(e) =>
+                                  setPreTaskOverride(meta.id, {
+                                    blocking:
+                                      e.target.value === '' ? undefined : e.target.value === 'on',
+                                  })
+                                }
+                              >
+                                <option value="">Inherit</option>
+                                <option value="off">Advisory</option>
+                                <option value="on">Blocking</option>
+                              </Select>
+                            </td>
+                            <td className="w-32 py-2.5">
+                              {meta.id === 'prep_refresh' ? (
+                                <Input
+                                  aria-label="Task Prep Refresh stale hours"
+                                  type="number"
+                                  min={1}
+                                  max={720}
+                                  value={ov?.stale_hours ?? ''}
+                                  placeholder={`${eff?.stale_hours ?? meta.default_stale_hours ?? 24}h`}
+                                  onChange={(e) =>
+                                    setPreTaskOverride(meta.id, {
+                                      stale_hours:
+                                        e.target.value === '' ? undefined : Number(e.target.value),
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <span className="text-muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Custom Pre-Task Commands (C2 trust-gated) */}
+                <div className="mt-4 border-t border-line pt-4">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <h4 className="text-xs font-semibold text-fg">
+                        Custom pre-task commands ({repo ? 'repo scope' : 'project scope'})
+                      </h4>
+                      <p className="text-[11px] text-muted">
+                        Run in a scrubbed environment before Claude Code launches. Each runner must
+                        explicitly trust a command digest or repository locally before execution.
+                      </p>
+                    </div>
+                    {owner && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Plus className="size-3.5" />}
+                        onClick={addCustomPreTask}
+                      >
+                        Add custom command
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="mb-3 flex items-start gap-2 rounded-lg border border-line bg-bg/50 px-3 py-2 text-[11px] text-muted">
+                    <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                    <span>
+                      Trust model: only active project owners can authorize custom commands, secrets
+                      and Waypoint tokens are stripped, and runners skip untrusted commands until
+                      approved locally via{' '}
+                      <code className="font-mono text-fg">
+                        wp runner trust-pretask --repo {repo || 'OWNER/NAME'} --digest
+                        &lt;sha256&gt;
+                      </code>
+                      .
+                    </span>
+                  </div>
+
+                  {(draft.overrides.custom_pre_task ?? []).length === 0 ? (
+                    <div className="text-xs text-muted">
+                      No custom pre-task commands configured for this{' '}
+                      {repo ? 'repository' : 'project'}.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {(draft.overrides.custom_pre_task ?? []).map((cmd, idx) => {
+                        const effBlk = data.effective.pre_task?.find(
+                          (b) => b.kind === 'custom_command' && b.id === cmd.id,
+                        )
+                        const overridesProjectCmd =
+                          Boolean(repo) &&
+                          (data.project_override?.custom_pre_task ?? []).some(
+                            (p) => p.id === cmd.id,
+                          )
+                        return (
+                          <div
+                            key={idx}
+                            className="space-y-2.5 rounded-lg border border-line bg-bg/40 p-3"
+                          >
+                            {overridesProjectCmd && (
+                              <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300">
+                                Overrides project-scope custom command{' '}
+                                <code className="font-mono">{cmd.id}</code> for this repository.
+                              </div>
+                            )}
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Step ID
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} ID`}
+                                  value={cmd.id}
+                                  maxLength={48}
+                                  placeholder="e.g. deps_check"
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, { id: e.target.value })
+                                  }
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">Phase</label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} phase`}
+                                  value={cmd.phase || 'post_worktree'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, {
+                                      phase: e.target.value as 'pre_launch' | 'post_worktree',
+                                    })
+                                  }
+                                >
+                                  <option value="post_worktree">After worktree (default)</option>
+                                  <option value="pre_launch">Before worktree (root)</option>
+                                </Select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="mb-1 block text-[11px] text-subtle">Status</label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} enabled`}
+                                  value={cmd.enabled ? 'on' : 'off'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, {
+                                      enabled: e.target.value === 'on',
+                                    })
+                                  }
+                                >
+                                  <option value="on">Enabled</option>
+                                  <option value="off">Disabled</option>
+                                </Select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  On failure
+                                </label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} blocking`}
+                                  value={cmd.blocking ? 'block' : 'warn'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, {
+                                      blocking: e.target.value === 'block',
+                                    })
+                                  }
+                                >
+                                  <option value="warn">Advisory</option>
+                                  <option value="block">Blocking</option>
+                                </Select>
+                              </div>
+                              <div className="flex items-end justify-end sm:col-span-2">
+                                {owner && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    icon={<Trash2 className="size-3.5" />}
+                                    aria-label={`Remove custom step ${idx + 1}`}
+                                    onClick={() => removeCustomPreTask(cmd.id)}
+                                  >
+                                    Remove
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                              <div className="sm:col-span-9">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Shell command
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} command`}
+                                  value={cmd.command}
+                                  placeholder="e.g. make generate-check"
+                                  className="font-mono text-xs"
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, { command: e.target.value })
+                                  }
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Timeout (sec)
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} timeout`}
+                                  type="number"
+                                  min={5}
+                                  max={600}
+                                  value={cmd.timeout_sec ?? 120}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(cmd.id, {
+                                      timeout_sec: Number(e.target.value) || 120,
+                                    })
+                                  }
+                                />
+                              </div>
+                            </div>
+
+                            {effBlk?.command_sha256 && (
+                              <div className="break-all text-[11px] text-muted">
+                                Saved digest:{' '}
+                                <code className="font-mono text-fg">{effBlk.command_sha256}</code>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
             </fieldset>
           )}
         </>
@@ -1213,11 +1667,44 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
       {subTab === 'runs' && (
         <div className="rounded-xl border border-line bg-panel p-4">
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-lg border border-line bg-bg/50 p-0.5 text-xs">
+              <button
+                type="button"
+                onClick={() => setRunsPhase('checks')}
+                className={`rounded-md px-2.5 py-1 transition-colors ${
+                  runsPhase === 'checks'
+                    ? 'bg-panel font-medium text-fg shadow-xs'
+                    : 'text-muted hover:text-fg'
+                }`}
+              >
+                Quality checks
+              </button>
+              <button
+                type="button"
+                onClick={() => setRunsPhase('pre_task')}
+                className={`rounded-md px-2.5 py-1 transition-colors ${
+                  runsPhase === 'pre_task'
+                    ? 'bg-panel font-medium text-fg shadow-xs'
+                    : 'text-muted hover:text-fg'
+                }`}
+              >
+                Pre-task steps
+              </button>
+            </div>
+          </div>
           {runsQ.isError && <LoadError what="Check Runs" error={runsQ.error} />}
           {runsQ.isPending && <Skeleton className="h-40" />}
           {runsQ.data && runsQ.data.length === 0 && (
-            <Empty icon={<Activity />} title="No quality check runs yet">
-              Runs appear here automatically as pre-ship review checks execute.
+            <Empty
+              icon={<Activity />}
+              title={
+                runsPhase === 'pre_task' ? 'No pre-task runs yet' : 'No quality check runs yet'
+              }
+            >
+              {runsPhase === 'pre_task'
+                ? 'Pre-task preparation runs appear here as autopilot prepares tasks.'
+                : 'Runs appear here automatically as pre-ship review checks execute.'}
             </Empty>
           )}
           {runsQ.data && runsQ.data.length > 0 && (
@@ -1246,7 +1733,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         </div>
                       </td>
                       <td className="py-2 pr-3 text-muted">
-                        {r.model || (r.category === 'deterministic' ? 'zero-token' : 'default')}
+                        {r.model ||
+                          (r.category === 'deterministic'
+                            ? 'zero-token'
+                            : r.phase === 'pre_task'
+                              ? 'runner'
+                              : 'default')}
                         {r.judge_model ? ` → ${r.judge_model}` : ''}
                       </td>
                       <td className="py-2 pr-3">
