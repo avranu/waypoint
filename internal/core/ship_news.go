@@ -333,7 +333,7 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 	defer recheck.Stop()
 	for {
 		if got, err := s.shipNewsNow(ctx, session, task); err != nil || got != nil {
-			if err == nil && (got.Outcome == ShipNewsPull || got.Outcome == ShipNewsEnded) {
+			if ctx.Err() != nil || (err == nil && (got.Outcome == ShipNewsPull || got.Outcome == ShipNewsEnded)) {
 				linger = false
 			}
 			s.logShipNews(ctx, session, task, got)
@@ -380,8 +380,8 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 	var found []*SessionMessage
 	var ids []int64
 	for _, m := range mine {
-		if strings.HasPrefix(m.stepKey, "review:") {
-			ended, err := reviewRoundEnded(ctx, s.db.R, m.stepKey)
+		if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
 			if err != nil {
 				return nil, err
 			}
@@ -543,10 +543,10 @@ func (s *Service) AckShipNews(ctx context.Context, actor *Actor, cliID, machine,
 
 // shipNewsKey: the step key is news a wp ship's wait delivers (acked via
 // AckShipNews, or marked delivered directly by takeMessages once unheld —
-// including on UserPromptSubmit for CLI-polled sessions, WP-2139): an audit's,
-// a CLI-delivered adversarial review round's (WP-2021), the check of a
-// session's marks (the review's wait), or the failed checks of its pull
-// request (the checks' wait).
+// with review: and check: also delivered on UserPromptSubmit for CLI-polled
+// sessions, WP-2139): an audit's, a CLI-delivered adversarial review round's
+// (WP-2021), the check of a session's marks (the review's wait), or the failed
+// checks of its pull request (the checks' wait).
 func shipNewsKey(key string) bool {
 	return strings.HasPrefix(key, "audit:") || strings.HasPrefix(key, "check:") || strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "ci:")
 }

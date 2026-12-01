@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -685,11 +686,11 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 3. Unheld prompt delivers live review/check and round-bound audit findings
-	// with the proper adversarial-review header (2609.7), while leaving standalone
-	// unbound audits (2609.3) and unrelated active work queued.
+	// 3. Unheld prompt delivers live review: and check: findings with the proper
+	// adversarial-review header (2609.7), while leaving active audit: rows
+	// (2609.3, 2624.4) and unrelated active work queued for start/stop.
 	res := promptHook(a, "antigravity", "continue")
-	for _, want := range []string{"Waypoint, findings from your adversarial review:", "review findings for round", "audit findings for round", "mark check disagreed"} {
+	for _, want := range []string{"Waypoint, findings from your adversarial review:", "review findings for round", "mark check disagreed"} {
 		if !strings.Contains(res.Text, want) {
 			t.Fatalf("expected prompt text to include %q, got %q", want, res.Text)
 		}
@@ -697,39 +698,51 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if strings.Contains(res.Text, "your next task, queued for when you finished") {
 		t.Fatalf("review findings should not use queued-next-task header: %q", res.Text)
 	}
-	if strings.Contains(res.Text, "standalone audit findings") {
-		t.Fatalf("unbound standalone audit should stay queued on prompt, got %q", res.Text)
+	for _, forbid := range []string{"audit findings for round", "standalone audit findings", "unrelated active work"} {
+		if strings.Contains(res.Text, forbid) {
+			t.Fatalf("%q should stay queued on prompt, got %q", forbid, res.Text)
+		}
 	}
-	if strings.Contains(res.Text, "unrelated active work") {
-		t.Fatalf("unrelated active work should stay queued on prompt, got %q", res.Text)
-	}
-	for _, k := range []string{reviewKey, auditKey, checkKey} {
+	for _, k := range []string{reviewKey, checkKey} {
 		if st, via := a.messageState(k); st != MessageDelivered || via != "prompt" {
 			t.Errorf("%s: got state=%s via=%q, want delivered via prompt", k, st, via)
 		}
 	}
-	for _, k := range []string{standaloneAuditKey, otherKey} {
+	for _, k := range []string{auditKey, standaloneAuditKey, otherKey} {
 		if st, _ := a.messageState(k); st != MessageQueued {
 			t.Errorf("%s became %s, want queued", k, st)
 		}
 	}
 
-	// 4. Stale review:<roundID> from an ended round is cancelled, never delivered
-	// on prompt (2609.6), and a canceled AwaitShipNews wait (ctx.Done) drops its
-	// hold immediately without a 15s linger delay (2609.5).
+	// 4. Stale review:/check: news from an ended round is cancelled, never delivered
+	// on prompt (2609.6, 2624.1), and a canceled AwaitShipNews wait (ctx.Done)
+	// drops its hold immediately without a 15s linger delay (2609.5, 2624.5).
 	a3, held3, round3 := shipNewsEnv(t)
 	if _, err := a3.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex' WHERE id = ?`, a3.session); err != nil {
 		t.Fatal(err)
 	}
 	waitCtx, cancelWait := context.WithCancel(a3.ctx)
-	waitDone := make(chan struct{})
+	waitErrCh := make(chan error, 1)
 	go func() {
-		defer close(waitDone)
-		_, _ = a3.s.AwaitShipNews(waitCtx, a3.ag, a3.cli, "box", held3.Key, 10*time.Second)
+		_, err := a3.s.AwaitShipNews(waitCtx, a3.ag, a3.cli, "box", held3.Key, 10*time.Second)
+		waitErrCh <- err
 	}()
-	time.Sleep(150 * time.Millisecond)
+	// Synchronize deterministically on shipWaits registration before cancelling (2624.5).
+	regDeadline := time.Now().Add(5 * time.Second)
+	for !a3.s.shipWaits.held(a3.session, held3.ID, a3.s.now()) {
+		if time.Now().After(regDeadline) {
+			cancelWait()
+			t.Fatal("AwaitShipNews never registered its ship wait hold")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	cancelWait()
-	<-waitDone
+	if err := <-waitErrCh; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("AwaitShipNews on ctx.Done returned unexpected error: %v", err)
+	}
+	if a3.s.shipWaits.held(a3.session, held3.ID, a3.s.now()) {
+		t.Fatal("ship wait hold lingered after ctx.Done disconnect")
+	}
 	liveReviewKey := "review:" + itoa64(round3)
 	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "codex findings right after disconnect", liveReviewKey, messageFrom{}, false); err != nil {
 		t.Fatal(err)
@@ -739,7 +752,8 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if !strings.Contains(resAfterCancel.Text, "codex findings right after disconnect") {
 		t.Fatalf("expected immediate delivery after ctx.Done disconnect, got %q", resAfterCancel.Text)
 	}
-	// Now verify an ended round's review:<id> is cancelled rather than delivered (2609.6).
+	// Verify an ended/interrupted round's review: AND check: news are cancelled rather
+	// than delivered on prompt or returned by AwaitShipNews (2609.6, 2615.1, 2624.1).
 	resEnded, err := a3.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, body, created_at, updated_at) VALUES (?, 'review', 'interrupted', '', ?, ?)`, held3.ID, a3.clockNow().UnixMilli(), a3.clockNow().UnixMilli())
 	if err != nil {
 		t.Fatal(err)
@@ -749,16 +763,19 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "stale interrupted review", staleReviewKey, messageFrom{}, false); err != nil {
 		t.Fatal(err)
 	}
-	// AwaitShipNews must also ignore ended-round review: messages (2615.1).
-	if gotWait := a3.await(held3.Key, 50*time.Millisecond); gotWait.Outcome == ShipNewsFindings || strings.Contains(gotWait.Text, "stale interrupted review") {
-		t.Fatalf("ended round review message must not be returned by AwaitShipNews: %+v", gotWait)
+	staleCheckKey := a3.queueNews(t, "check:", endedRound, "stale interrupted check")
+	// AwaitShipNews must also ignore ended-round review:/check: messages (2615.1, 2624.1).
+	if gotWait := a3.await(held3.Key, 50*time.Millisecond); gotWait.Outcome == ShipNewsFindings || strings.Contains(gotWait.Text, "stale interrupted") {
+		t.Fatalf("ended round review/check message must not be returned by AwaitShipNews: %+v", gotWait)
 	}
 	a3.setClock(a3.clockNow().Add(shipWaitLinger + time.Second))
-	if resStale := promptHook(a3, "codex", "next prompt"); strings.Contains(resStale.Text, "stale interrupted review") {
-		t.Fatalf("ended round review message must not be delivered: %q", resStale.Text)
+	if resStale := promptHook(a3, "codex", "next prompt"); strings.Contains(resStale.Text, "stale interrupted") {
+		t.Fatalf("ended round review/check message must not be delivered: %q", resStale.Text)
 	}
-	if st, _ := a3.messageState(staleReviewKey); st != "cancelled" {
-		t.Errorf("ended round review message state = %s, want cancelled", st)
+	for _, k := range []string{staleReviewKey, staleCheckKey} {
+		if st, _ := a3.messageState(k); st != "cancelled" {
+			t.Errorf("ended round message %s state = %s, want cancelled", k, st)
+		}
 	}
 	// Missing work_log round ID must also be treated as ended (cancelled, not fail-open; 2619.4).
 	missingReviewKey := "review:999999"
