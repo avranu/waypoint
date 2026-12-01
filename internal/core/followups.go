@@ -617,22 +617,26 @@ const (
 const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')`
 
 // reviewRoundEnded reports whether a review:<roundID> message refers to a
-// review round that is no longer pending or running (e.g. failed, interrupted,
-// skipped, or done), so stale instructions to fix findings aren't delivered.
-func reviewRoundEnded(ctx context.Context, q queryer, stepKey string) bool {
+// review round that is missing or no longer pending/running (e.g. failed,
+// interrupted, skipped, or done), so stale instructions to fix findings aren't
+// delivered. Read errors are propagated rather than failing open (2619.4).
+func reviewRoundEnded(ctx context.Context, q queryer, stepKey string) (bool, error) {
 	kind, id := stepKeySource(stepKey)
 	if kind != "review" {
-		return false
+		return false, nil
 	}
 	roundID, err := strconv.ParseInt(id, 10, 64)
 	if err != nil {
-		return false
+		return true, nil
 	}
 	var state string
 	if err := q.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
-		return false
+		if errors.Is(err, sql.ErrNoRows) {
+			return true, nil
+		}
+		return false, err
 	}
-	return state != RoundPending && state != RoundRunning
+	return state != RoundPending && state != RoundRunning, nil
 }
 
 // takeMessages delivers a session's queued messages through a hook: they are
@@ -687,11 +691,17 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if !m.passive && strings.HasPrefix(m.stepKey, "review:") && reviewRoundEnded(ctx, t, m.stepKey) {
-				if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+			if !m.passive && strings.HasPrefix(m.stepKey, "review:") {
+				ended, err := reviewRoundEnded(ctx, t, m.stepKey)
+				if err != nil {
 					return nil, err
 				}
-				continue
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
 			}
 			if promptReviewNews && !m.passive && strings.HasPrefix(m.stepKey, "audit:") {
 				if _, bound := messageTask(ctx, t, m.stepKey); !bound {

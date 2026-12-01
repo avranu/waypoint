@@ -380,8 +380,14 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 	var found []*SessionMessage
 	var ids []int64
 	for _, m := range mine {
-		if strings.HasPrefix(m.stepKey, "review:") && reviewRoundEnded(ctx, s.db.R, m.stepKey) {
-			continue
+		if strings.HasPrefix(m.stepKey, "review:") {
+			ended, err := reviewRoundEnded(ctx, s.db.R, m.stepKey)
+			if err != nil {
+				return nil, err
+			}
+			if ended {
+				continue
+			}
 		}
 		if n, bound := messageTask(ctx, s.db.R, m.stepKey); bound && n == task {
 			found = append(found, m)

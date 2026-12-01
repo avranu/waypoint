@@ -760,6 +760,17 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if st, _ := a3.messageState(staleReviewKey); st != "cancelled" {
 		t.Errorf("ended round review message state = %s, want cancelled", st)
 	}
+	// Missing work_log round ID must also be treated as ended (cancelled, not fail-open; 2619.4).
+	missingReviewKey := "review:999999"
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "orphan review with missing round", missingReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if resMissing := promptHook(a3, "codex", "missing round prompt"); strings.Contains(resMissing.Text, "orphan review with missing round") {
+		t.Fatalf("missing round review message must not be delivered: %q", resMissing.Text)
+	}
+	if st, _ := a3.messageState(missingReviewKey); st != "cancelled" {
+		t.Errorf("missing round review message state = %s, want cancelled", st)
+	}
 
 	// 5. Claude Code sessions (explicitly pinned to cli='claude') keep existing
 	// behavior: active review:, check:, and audit: messages wait for start/stop/tmux,

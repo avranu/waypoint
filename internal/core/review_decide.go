@@ -782,9 +782,15 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		}
 		s.setRoundNow(ctx, id, []string{in.State}, out.To, out.Why)
 		if r != nil && r.sessionID.Valid {
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key = ? AND session_id = ?`,
-				fmt.Sprintf("review:%d", id), r.sessionID.Int64); cerr != nil {
-				s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+			// Cancel this round's review:/check: news only if the round actually
+			// moved out of pending/running (setRoundNow CAS may lose a race to
+			// deliverCLIReview; 2619.2, 2619.5).
+			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+				WHERE state = 'queued' AND session_id = ?
+				AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))
+				AND EXISTS (SELECT 1 FROM work_log w WHERE w.id = ? AND w.state NOT IN (?, ?))`,
+				r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id), id, RoundPending, RoundRunning); cerr != nil {
+				s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
 			}
 		}
 		return out, nil
@@ -799,7 +805,8 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		if err == nil && r != nil && r.state == RoundRunning {
 			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key LIKE 'review:%') AND session_id = ?`, r.sessionID.Int64); cerr != nil {
+			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`,
+				fmt.Sprintf("review:%d", id), r.sessionID.Int64); cerr != nil {
 				s.log.WarnContext(ctx, "drop the check and review news of a released round", "round", id, "session", r.sessionID.Int64, "err", cerr)
 			}
 		}
