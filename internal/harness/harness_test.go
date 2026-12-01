@@ -124,10 +124,17 @@ func TestAntigravityCodec(t *testing.T) {
 	if !strings.Contains(out, `"decision":"deny"`) || !strings.Contains(out, `"reason":"blocked by guard"`) {
 		t.Fatalf("deny encode = %s", out)
 	}
-	// PreToolUse pass-through must NOT auto-approve
+	// PreToolUse pass-through must emit required decision:"allow" (delegate to
+	// next hook / default policy) — NOT {} (which Antigravity fails closed as
+	// deny) and NOT auto_approve.
 	pass := strings.TrimSpace(string(a.Encode(Reply{Event: EventPreToolUse})))
-	if pass != "{}" {
-		t.Fatalf("pass-through encode = %q, want {}", pass)
+	if pass != `{"decision":"allow"}` {
+		t.Fatalf("pass-through encode = %q, want {\"decision\":\"allow\"}", pass)
+	}
+	// PreToolUse explicit allow (e.g. WP-1137 picture reads) maps to auto_approve.
+	autoApp := string(a.Encode(Reply{Event: EventPreToolUse, Decision: "allow", Reason: "screenshot"}))
+	if !strings.Contains(autoApp, `"decision":"auto_approve"`) || !strings.Contains(autoApp, `"reason":"screenshot"`) {
+		t.Fatalf("auto_approve encode = %s", autoApp)
 	}
 
 	// SessionStart injectSteps
@@ -147,10 +154,36 @@ func TestAntigravityCodec(t *testing.T) {
 		t.Fatalf("PostToolUse encode = %q, want {}", got)
 	}
 
-	// Stop continue
+	// Stop continue and Stop allow
 	stopOut := string(a.Encode(Reply{Event: EventStop, Decision: "continue", Reason: "fix findings"}))
 	if !strings.Contains(stopOut, `"decision":"continue"`) || !strings.Contains(stopOut, `"reason":"fix findings"`) {
 		t.Fatalf("Stop encode = %s", stopOut)
+	}
+	if stopAllow := strings.TrimSpace(string(a.Encode(Reply{Event: EventStop}))); stopAllow != `{"decision":"allow"}` {
+		t.Fatalf("Stop allow encode = %q, want {\"decision\":\"allow\"}", stopAllow)
+	}
+	// PreToolUse and Stop must NEVER omit the required "decision" field across any Reply shape.
+	for _, tc := range []struct {
+		name string
+		rep  Reply
+		want string
+	}{
+		{"pretool empty", Reply{Event: EventPreToolUse}, "allow"},
+		{"pretool allow", Reply{Event: EventPreToolUse, Decision: "allow"}, "auto_approve"},
+		{"pretool deny", Reply{Event: EventPreToolUse, Decision: "deny", Reason: "no"}, "deny"},
+		{"pretool unknown", Reply{Event: EventPreToolUse, Decision: "other"}, "allow"},
+		{"stop empty", Reply{Event: EventStop}, "allow"},
+		{"stop continue without reason", Reply{Event: EventStop, Decision: "continue"}, "allow"},
+		{"stop continue with reason", Reply{Event: EventStop, Decision: "continue", Reason: "keep going"}, "continue"},
+	} {
+		var m map[string]any
+		rawOut := a.Encode(tc.rep)
+		if err := json.Unmarshal(rawOut, &m); err != nil {
+			t.Fatalf("%s: invalid json %q: %v", tc.name, rawOut, err)
+		}
+		if got, _ := m["decision"].(string); got != tc.want {
+			t.Errorf("%s: decision = %q, want %q (raw=%s)", tc.name, got, tc.want, rawOut)
+		}
 	}
 
 	// Stop with fullyIdle=false signals BackgroundTasks
