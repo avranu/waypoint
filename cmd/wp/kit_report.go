@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/redact"
 )
 
 var kitReportCmd = &command{
@@ -309,177 +308,18 @@ func (c *cli) kitMarketplaceCheck() (machineCheck, bool) {
 }
 
 // The client cleans settings before they leave the machine; the server
-// cleans them again.
-var secretKeyCLI = lazyre.New(`(?i)(token|secret|password|passwd|api[_-]?key|apikey|auth|credential|private|cookie|session)|(^|[^a-z])(key|pat|jwt|bearer)([^a-z]|$)`)
-
-// redactJSON replaces every env value, header and secret-looking value with
-// •••; text that isn't JSON isn't sent.
-func redactJSON(raw string) string { return redactJSONRoot(raw, "") }
-
-// redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
-// keys are named hook groups (e.g. "waypoint") mapping directly to event names
-// (e.g. "SessionStart") without a wrapping "hooks" object.
-func redactAntigravityHooks(raw string) string { return redactJSONRoot(raw, "hooksRoot") }
-
-func redactJSONRoot(raw, startUnder string) string {
-	var v any
-	if json.Unmarshal([]byte(raw), &v) != nil {
-		return ""
-	}
-	var walk func(x any, under string) any
-	walk = func(x any, under string) any {
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				m, isMap := val.(map[string]any)
-				switch {
-				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
-					// A hook group; an env or headers object beside them is masked.
-					t[k] = walk(val, "hooks")
-				case k == "env" || k == "headers" || under == "env":
-					if isMap {
-						for ek := range m {
-							m[ek] = "•••"
-						}
-					} else {
-						t[k] = "•••"
-					}
-				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
-					t[k] = "•••"
-				// command, discoveryCommand, callCommand, serverCommand...
-				case strings.HasSuffix(strings.ToLower(k), "command") && isStr(val):
-					t[k] = redactCommand(val.(string))
-				case isURLKey(k) && isStr(val):
-					t[k] = redactURL(val.(string))
-				case k == "args" && isArr(val):
-					t[k] = redactArgs(val.([]any))
-				// Under hooks, event names ("SessionStart") hold lists of
-				// handlers; anything else with a secret's name is masked.
-				case (under != "hooks" || !isArr(val)) && secretKeyCLI.MatchString(k):
-					if isMap {
-						t[k] = walk(val, "env")
-					} else {
-						t[k] = "•••"
-					}
-				default:
-					t[k] = walk(val, k)
-				}
-			}
-			return t
-		case string:
-			// A URL under any key (otlpEndpoint, an MCP server's tcp) keeps
-			// neither its credentials nor its query.
-			if strings.Contains(t, "://") {
-				return redactURL(t)
-			}
-		case []any:
-			for i := range t {
-				if under == "hooks" {
-					t[i] = walk(t[i], "hook")
-				} else {
-					t[i] = walk(t[i], under)
-				}
-			}
-			return t
-		}
-		return x
-	}
-	b, err := json.MarshalIndent(walk(v, startUnder), "", "  ")
-	if err != nil {
-		return ""
-	}
-	return string(b) + "\n"
+// cleans them again using the same internal/redact rules.
+func redactJSON(raw string) string {
+	out, _ := redact.JSON(raw)
+	return out
 }
 
-// secretAssignRE finds NAME=value (quoted or bare) and --flag value pairs in a
-// command line; only those whose name sounds secret are blanked.
-var secretAssignRE = lazyre.New(`([A-Za-z_][A-Za-z0-9_-]*)=('[^']*'|"(?:\\.|[^"\\])*"|\S*)`)
-var secretFlagRE = lazyre.New(`(--?[A-Za-z][A-Za-z0-9_-]*)(\s+)('[^']*'|"(?:\\.|[^"\\])*"|[^\s-]\S*)`)
-
-// attachedHeaderRE finds a header glued to its flag: -H'Authorization: x'.
-var attachedHeaderRE = lazyre.New(`(^|\s)-H('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
-
-// redactCommand blanks secrets typed inline in a command (API_TOKEN='a b' wp
-// hook, --token abc), keeping the rest.
-func redactCommand(s string) string {
-	s = attachedHeaderRE.ReplaceAllString(s, "${1}-H"+"•••")
-	s = secretAssignRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretAssignRE.FindStringSubmatch(m)
-		if secretKeyCLI.MatchString(sub[1]) || sub[1] == "header" {
-			return sub[1] + "=" + "•••"
-		}
-		return m
-	})
-	return secretFlagRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretFlagRE.FindStringSubmatch(m)
-		if secretKeyCLI.MatchString(sub[1]) || sub[1] == "-H" || sub[1] == "--header" {
-			return sub[1] + sub[2] + "•••"
-		}
-		return m
-	})
+func redactAntigravityHooks(raw string) string {
+	out, _ := redact.AntigravityHooks(raw)
+	return out
 }
 
-// redactArgs blanks the value after a secret-looking flag (--api-key X) and
-// the value of --flag=value ones.
-func redactArgs(args []any) []any {
-	hide := false
-	for i, a := range args {
-		s, ok := a.(string)
-		if !ok {
-			if hide {
-				args[i], hide = "•••", false
-			}
-			continue
-		}
-		switch {
-		case hide:
-			args[i], hide = "•••", false
-		case strings.HasPrefix(s, "-H") && len(s) > 2 && !strings.HasPrefix(s, "--"):
-			args[i] = "-H•••"
-		case strings.HasPrefix(s, "-") && strings.Contains(s, "="):
-			k, v, _ := strings.Cut(s, "=")
-			switch {
-			case secretKeyCLI.MatchString(k) || k == "--header":
-				args[i] = k + "=" + "•••"
-			case strings.Contains(v, "://"):
-				args[i] = k + "=" + redactURL(v)
-			}
-		case strings.HasPrefix(s, "-") && (secretKeyCLI.MatchString(s) || s == "--header" || s == "-H"):
-			hide = true
-		case strings.Contains(s, "://"):
-			args[i] = redactURL(s)
-		case strings.Contains(s, "="):
-			if k, _, _ := strings.Cut(s, "="); secretKeyCLI.MatchString(k) {
-				args[i] = k + "=" + "•••"
-			}
-		}
-	}
-	return args
-}
-
-// redactURL drops a URL's query string, credentials and path (webhook URLs
-// carry secrets there).
-func redactURL(s string) string {
-	u, err := url.Parse(s)
-	if err != nil {
-		return "•••"
-	}
-	if u.RawQuery == "" && u.Fragment == "" && u.RawFragment == "" && u.User == nil && (u.Path == "" || u.Path == "/") {
-		return s
-	}
-	u.RawQuery, u.Fragment, u.RawFragment, u.User, u.Path, u.RawPath = "", "", "", nil, "", ""
-	return u.String()
-}
-
-func isStr(v any) bool { _, ok := v.(string); return ok }
-func isArr(v any) bool { _, ok := v.([]any); return ok }
-func isURLKey(k string) bool {
-	switch strings.ToLower(k) {
-	case "url", "httpurl", "serverurl", "sseurl", "endpoint":
-		return true
-	}
-	return false
-}
+func redactCommand(s string) string { return redact.Command(s) }
 
 // mcpNamesOnly keeps ~/.claude.json's MCP server names: the rest is Claude
 // Code's own state, and servers carry keys.
