@@ -20,6 +20,9 @@ type RoleChecker struct {
 	ProjectIDByKey func(ctx context.Context, key string) (int64, error)
 	RequireRead    func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 	RequireOwner   func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	// RequireEdit gates custom pre-task command text; unset, nobody reads it
+	// through GetPipeline.
+	RequireEdit func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 }
 
 // Store provides low-level persistence for quality pipeline configuration and
@@ -85,7 +88,28 @@ func (s *Service) GetPipeline(ctx context.Context, actor *kernel.Actor, projectK
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+	res, err := s.st.Resolve(ctx, actor.ID(), pid, repo)
+	if err != nil {
+		return nil, err
+	}
+	if s.roles.RequireEdit == nil || s.roles.RequireEdit(ctx, actor, pid) != nil {
+		redactCustomCommands(res)
+	}
+	return res, nil
+}
+
+// redactCustomCommands blanks custom pre-task command text, which may hold
+// internal paths or hosts, for a caller who may only read (audit 2557.1). The
+// digests stay.
+func redactCustomCommands(res *ResolvedPipeline) {
+	for i := range res.Effective.PreTask {
+		res.Effective.PreTask[i].Command = ""
+	}
+	for _, cmds := range [][]CustomPreTaskCommand{res.ProjectOverride.CustomPreTask, res.RepoOverride.CustomPreTask} {
+		for i := range cmds {
+			cmds[i].Command = ""
+		}
+	}
 }
 
 // SavePipeline saves a sparse override at project scope (repo == "") or

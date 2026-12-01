@@ -228,7 +228,7 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 		case blocks[i].AuthorID <= 0:
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor
-			blocks[i].TrustReason = "custom pre-task command has no recorded author and must be re-saved by an active project owner"
+			blocks[i].TrustReason = "custom pre-task command has no recorded author: an active project owner must change it, or save it disabled and then enabled again"
 		case !ownerOK:
 			blocks[i].Authorized = false
 			blocks[i].TrustStatus = pipeline.TrustRevokedAuthor
@@ -240,6 +240,13 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 		default:
 			blocks[i].Authorized = true
 			blocks[i].TrustStatus = pipeline.TrustOwnerAuthorized
+		}
+	}
+
+	// Only a caller who may run a custom command reads its text (audit 2557.1).
+	if !callerCanExec {
+		for i := range blocks {
+			blocks[i].Command = ""
 		}
 	}
 
@@ -391,7 +398,7 @@ func (s *Service) GetPreTaskPlanWithHost(ctx context.Context, actor *Actor, proj
 				} else {
 					qerr = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM fix_trace_files ftf
 						JOIN pull_requests pr ON pr.id = ftf.pr_id
-						WHERE ftf.path = ? AND pr.repo IN (SELECT repo FROM project_repos WHERE project_id = ?) COLLATE NOCASE`, f.Path, p.ID).Scan(&hits)
+						WHERE ftf.path = ? AND pr.repo COLLATE NOCASE IN (SELECT repo FROM project_repos WHERE project_id = ?)`, f.Path, p.ID).Scan(&hits)
 				}
 				if qerr == nil && hits > 0 {
 					hotspots = append(hotspots, fmt.Sprintf("%s (%d past fix%s)", f.Path, hits, pluralES(hits)))

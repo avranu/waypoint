@@ -165,6 +165,26 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	if vcb.Authorized || vcb.TrustStatus != pipeline.TrustViewerNotAllowed {
 		t.Fatalf("expected viewer custom block refused, got %+v", vcb)
 	}
+	// Audit 2557.1: a viewer reads no command text, here or in the settings.
+	for actor, want := range map[*Actor]string{viewerActor: "", editorActor: "echo deps-ok"} {
+		p, err := e.s.GetPreTaskPlan(e.ctx, actor, pA.Key, childIss.Key, "acme/app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.s.GetPipeline(e.ctx, actor, pA.Key, "acme/app")
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := []string{findCustom(p).Command, res.RepoOverride.CustomPreTask[0].Command}
+		for _, b := range res.Effective.PreTask {
+			if b.ID == "deps_check" {
+				got = append(got, b.Command)
+			}
+		}
+		if len(got) != 3 || got[0] != want || got[1] != want || got[2] != want {
+			t.Fatalf("2557.1: %s read commands %q, want %q", actor.User.Username, got, want)
+		}
+	}
 	if err := e.s.RecordPreTaskRun(e.ctx, viewerActor, pA.Key, childIss.Key, RecordPreTaskRunInput{
 		Repo: "acme/app", BlockID: "deps_check", Verdict: pipeline.VerdictPass, DurationMS: 10,
 	}); !errors.Is(err, ErrForbidden) {
@@ -317,6 +337,29 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	}
 	if strings.Contains(strings.Join(hotspotPlan.BaselineNotes, "\n"), "README.md") {
 		t.Fatalf("2455.14 regression: cross-repo fix_trace_files leaked into BaselineNotes: %v", hotspotPlan.BaselineNotes)
+	}
+
+	// Audit 2540.18: the project-wide hotspot query matches attached repos
+	// whatever their case.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`UPDATE pull_requests SET repo = 'Acme/App' WHERE id = 9103`); err != nil {
+		t.Fatal(err)
+	}
+	// Prep's file hints show only once the task has a prep arm.
+	if _, err := e.s.db.W.ExecContext(e.ctx,
+		`INSERT INTO prep_assignments(issue_id, arm, policy, propensity, text_len, assigned_at)
+		 VALUES (?, 'agent', 'test', 0.5, 100, ?)`, childIss.ID, now); err != nil {
+		t.Fatal(err)
+	}
+	casePlan, err := e.s.GetPreTaskPlan(e.ctx, editorActor, pA.Key, childIss.Key, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.Join(casePlan.BaselineNotes, "\n"), "README.md") {
+		t.Fatalf("2540.18: an attached repo in another case lost its hotspot: %v", casePlan.BaselineNotes)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `DELETE FROM prep_assignments WHERE issue_id = ?`, childIss.ID); err != nil {
+		t.Fatal(err)
 	}
 
 	// Audit 2472.3: a legacy custom command row with AuthorID == 0 must NOT

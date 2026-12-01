@@ -711,7 +711,9 @@ func stackNoteForWorktree(pl *core.PipelinePreTaskPlan, stacked bool) string {
 // (never trusting server-supplied digest or repo — audit 2455.1).
 func (p *runnerProc) checkCustomCommandTrust(localRepo string, blk core.PipelinePreTaskBlock) (refusalReason, trustStatus, digest string) {
 	digest = blockCommandDigest(blk)
-	if digest == "" {
+	// A caller who may not run it isn't sent its text (audit 2557.1): say why
+	// it's refused rather than that it's empty.
+	if digest == "" && (blk.Authorized || blk.TrustStatus == "") {
 		return fmt.Sprintf("custom pre-task %q has an empty command", blk.ID), "invalid_command", ""
 	}
 	if blk.CommandSHA256 != "" && !strings.EqualFold(strings.TrimSpace(blk.CommandSHA256), digest) {
