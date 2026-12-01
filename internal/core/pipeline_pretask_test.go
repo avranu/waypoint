@@ -205,7 +205,7 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	runs, err := e.s.ListCheckRuns(e.ctx, editorActor, pA.Key, childIss.ID, pipeline.PhasePreTask, "deps_check", 10)
+	runs, err := e.s.ListCheckRunsFiltered(e.ctx, editorActor, pA.Key, pipeline.ListCheckRunsFilter{IssueID: childIss.ID, Phase: pipeline.PhasePreTask, CheckName: "deps_check", Limit: 10})
 	if err != nil || len(runs) != 1 || runs[0].Category != pipeline.CategoryPreTaskCustom || runs[0].Verdict != pipeline.VerdictPass {
 		t.Fatalf("unexpected recorded check runs: %+v err=%v", runs, err)
 	}
@@ -672,7 +672,7 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 
 	// Audit 2530.3: ListCheckRuns with phase="checks" excludes pre_task rows
 	// while phase="pre_task" returns them.
-	checksOnly, err := e.s.ListCheckRuns(e.ctx, e.admin, pA.Key, 0, "checks", "", 40)
+	checksOnly, err := e.s.ListCheckRunsFiltered(e.ctx, e.admin, pA.Key, pipeline.ListCheckRunsFilter{IssueID: 0, Phase: "checks", CheckName: "", Limit: 40})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -681,7 +681,7 @@ func TestPreTaskPlanTrustModelStackBasePrepAndAudit(t *testing.T) {
 			t.Fatalf("2530.3 regression: phase=checks returned pre_task run: %+v", r)
 		}
 	}
-	preTaskOnly, err := e.s.ListCheckRuns(e.ctx, e.admin, pA.Key, 0, pipeline.PhasePreTask, "", 40)
+	preTaskOnly, err := e.s.ListCheckRunsFiltered(e.ctx, e.admin, pA.Key, pipeline.ListCheckRunsFilter{IssueID: 0, Phase: pipeline.PhasePreTask, CheckName: "", Limit: 40})
 	if err != nil {
 		t.Fatal(err)
 	}

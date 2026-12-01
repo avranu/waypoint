@@ -269,7 +269,9 @@ func parseDiffHunks(diff string) []diffHunk {
 				cur.added = append(cur.added, addedDiffLine{path: curFile, line: lineNo, text: raw[1:]})
 				lineNo++
 				wantAdd--
-			case strings.HasPrefix(raw, " "):
+			case raw == "" || strings.HasPrefix(raw, " "):
+				// "" is a context line whose leading space was stripped
+				// (audit 2603.24).
 				if wantDel > 0 {
 					wantDel--
 				}

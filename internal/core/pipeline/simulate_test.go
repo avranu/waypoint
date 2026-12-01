@@ -2,10 +2,10 @@ package pipeline
 
 import (
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 	"testing"
-	"time"
 )
 
 func TestSimulateConfigBaselineVsExpandedAndGating(t *testing.T) {
@@ -185,32 +185,88 @@ func TestSimulateConfigUnifiedDiffCountsSecretsHygieneAndTestsOnly(t *testing.T)
 	}
 }
 
+// recursiveMatchSegs is the backtracking matcher matchSegs replaced, kept
+// here to show the pathological glob below is one it could not finish: it
+// counts its segment matches and gives up past budget.
+func recursiveMatchSegs(p, t []string, calls *int, budget int) bool {
+	for len(p) > 0 {
+		if *calls > budget {
+			return false
+		}
+		if p[0] == "**" {
+			for len(p) > 1 && p[1] == "**" {
+				p = p[1:]
+			}
+			if len(p) == 1 {
+				return true
+			}
+			for i := 0; i <= len(t); i++ {
+				if recursiveMatchSegs(p[1:], t[i:], calls, budget) {
+					return true
+				}
+			}
+			return false
+		}
+		if len(t) == 0 {
+			return false
+		}
+		*calls++
+		ok, err := path.Match(p[0], t[0])
+		if err != nil || !ok {
+			return false
+		}
+		p, t = p[1:], t[1:]
+	}
+	return len(t) == 0
+}
+
+// The ** matcher's work is counted in segment matches, not wall-clock time,
+// so the bound holds under any CI load and the old recursive matcher is shown
+// to blow through it on the same input (audit 2575.30 / 2603.32).
 func TestClassifyDiffPathologicalDoubleStarGlobLinearTime(t *testing.T) {
-	// Adversarial pattern that previously triggered exponential backtracking in recursive matchSegs.
 	glob := strings.Repeat("**/a/", 20) + "zzz"
 	target := strings.Repeat("a/", 80) + "ccc"
+	pSegs, tSegs := strings.Split(glob, "/"), strings.Split(target, "/")
+	bound := len(pSegs) * len(tSegs)
 
-	start := time.Now()
+	oldCalls := 0
+	recursiveMatchSegs(pSegs, tSegs, &oldCalls, 1000*bound)
+	if oldCalls <= 1000*bound {
+		t.Fatalf("old recursive matcher made %d segment matches; expected it past %d, so this input would not show a regression", oldCalls, 1000*bound)
+	}
+
+	calls := 0
+	orig := segMatch
+	segMatch = func(pattern, name string) (bool, error) {
+		calls++
+		return orig(pattern, name)
+	}
+	defer func() { segMatch = orig }()
 	prof := ClassifyDiff([]string{target}, "", "", []string{glob})
-	elapsed := time.Since(start)
 	if prof.RenderedUI {
 		t.Fatalf("unexpected glob match for non-matching target")
 	}
-	if elapsed > 2*time.Second {
-		t.Fatalf("pathological ** glob took %v (expected < 2s)", elapsed)
+	if calls == 0 || calls > bound {
+		t.Fatalf("matchSegs made %d segment matches, want 1..%d (|pattern|*|target|)", calls, bound)
 	}
-	// Positive match sanity check for DP matcher, including trailing **.
-	if !matchPathGlob("web/**/pages/*.tsx", "web/src/a/b/pages/Login.tsx") {
-		t.Fatalf("expected ** glob to match nested path")
-	}
-	if !matchPathGlob("**/Login.tsx", "Login.tsx") {
-		t.Fatalf("expected leading ** to match zero directories")
-	}
-	if !matchPathGlob("web/src/**", "web/src/pages/Login.tsx") || !matchPathGlob("web/src/**", "web/src") {
-		t.Fatalf("expected trailing ** glob to match nested and root paths")
-	}
-	if matchPathGlob("web/**/*.tsx", "web/src/Login.go") {
-		t.Fatalf("unexpected match for wrong extension")
+
+	for _, c := range []struct {
+		glob, path string
+		want       bool
+	}{
+		{"web/**/pages/*.tsx", "web/src/a/b/pages/Login.tsx", true},
+		{"**/Login.tsx", "Login.tsx", true},
+		{"web/src/**", "web/src/pages/Login.tsx", true},
+		{"web/src/**", "web/src", true},
+		// A mid-pattern ** matches zero directories too (2603.17).
+		{"web/**/*.tsx", "web/Login.tsx", true},
+		{"web/**/pages/**/*.tsx", "web/pages/Login.tsx", true},
+		{"web/**/*.tsx", "web/src/Login.go", false},
+		{"web/**/pages/*.tsx", "web/Login.tsx", false},
+	} {
+		if got := matchPathGlob(c.glob, c.path); got != c.want {
+			t.Errorf("matchPathGlob(%q, %q) = %v, want %v", c.glob, c.path, got, c.want)
+		}
 	}
 }
 
@@ -263,10 +319,10 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resShort.Deterministic {
 		gatesShort[g.ID] = g
 	}
-	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line(s) were skipped") {
+	if !strings.Contains(gatesShort["secrets"].TriggeredHint, "1 added line(s) were outside any parsed hunk") {
 		t.Fatalf("expected short-hunk secrets warning, got %q", gatesShort["secrets"].TriggeredHint)
 	}
-	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line(s) were skipped") {
+	if !strings.Contains(gatesShort["diff_hygiene"].TriggeredHint, "1 added line(s) were outside any parsed hunk") {
 		t.Fatalf("expected short-hunk hygiene warning, got %q", gatesShort["diff_hygiene"].TriggeredHint)
 	}
 
@@ -332,6 +388,191 @@ func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
 	for _, g := range resNew.Deterministic {
 		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "flags 1 new code file") {
 			t.Fatalf("expected new code file coverage hint, got %q", g.TriggeredHint)
+		}
+	}
+}
+
+func simGates(res *SimulateResult) map[string]SimulatedDeterministicGate {
+	out := make(map[string]SimulatedDeterministicGate, len(res.Deterministic))
+	for _, g := range res.Deterministic {
+		out[g.ID] = g
+	}
+	return out
+}
+
+func simChecks(res *SimulateResult) map[string]SimulatedCheck {
+	out := make(map[string]SimulatedCheck, len(res.Checks))
+	for _, c := range res.Checks {
+		out[c.ID] = c
+	}
+	return out
+}
+
+// A file numstat already counted keeps numstat's counts: its hunk lines are
+// not added again (2575.13 / 2603.16).
+func TestParseDiffFilesNumstatNotDoubleCounted(t *testing.T) {
+	diff := "diff --git a/prod.go b/prod.go\n--- a/prod.go\n+++ b/prod.go\n@@ -1,1 +1,2 @@\n-old\n+new1\n+new2\n" +
+		"diff --git a/extra.go b/extra.go\n--- a/extra.go\n+++ b/extra.go\n@@ -1,0 +1,3 @@\n+a\n+b\n+c\n"
+	files := ParseDiffFiles(diff, ParseNumstat("2\t1\tprod.go"))
+	got := map[string]DiffFile{}
+	for _, f := range files {
+		got[f.Path] = f
+	}
+	if f := got["prod.go"]; f.Added != 2 || f.Deleted != 1 {
+		t.Fatalf("prod.go = %+v, want numstat's Added=2 Deleted=1, not doubled", f)
+	}
+	if f := got["extra.go"]; f.Added != 3 {
+		t.Fatalf("extra.go (diff only) = %+v, want Added=3 from its hunk", f)
+	}
+	prof := ClassifyDiff(nil, diff, "2\t1\tprod.go", nil)
+	if prof.AddedCodeLines != 5 {
+		t.Fatalf("AddedCodeLines = %d, want 2 (numstat) + 3 (diff only)", prof.AddedCodeLines)
+	}
+}
+
+// An empty line inside a hunk is a context line with its space stripped; the
+// +/- lines after it still count, in both diff parsers (2603.24).
+func TestDiffParsersKeepHunkOpenAcrossBlankContextLine(t *testing.T) {
+	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,2 +1,4 @@\n ctx\n\n+one\n+two\n"
+	files := ParseDiffFiles(diff, nil)
+	if len(files) != 1 || files[0].Added != 2 {
+		t.Fatalf("ParseDiffFiles = %+v, want Added=2 after a blank context line", files)
+	}
+	hunks := parseDiffHunks(diff)
+	if len(hunks) != 1 || len(hunks[0].added) != 2 {
+		t.Fatalf("parseDiffHunks = %+v, want one hunk with 2 added lines", hunks)
+	}
+}
+
+// Disabled pre-task steps and checks and an off gate are reported skipped
+// with their reasons, and an expanded check runs when expanded checks are on
+// (2603.11).
+func TestSimulateConfigDisabledOffAndExpandedRuns(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+	if len(eff.PreTask) == 0 {
+		t.Fatal("no default pre-task blocks")
+	}
+	eff.PreTask = slices.Clone(eff.PreTask)
+	eff.PreTask[0].Enabled = false
+	goals := eff.Checks["goals"]
+	goals.Enabled = false
+	eff.Checks["goals"] = goals
+	sec := eff.Deterministic["secrets"]
+	sec.Mode = ModeOff
+	eff.Deterministic["secrets"] = sec
+	eff.ExpandedChecks = true
+
+	res := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"internal/app/x.go"}, Round: 1, HumanTask: true})
+	if st := res.PreTask[0]; st.WillRun || st.SkipReason != "disabled" {
+		t.Fatalf("disabled pre-task step = %+v, want skipped as disabled", st)
+	}
+	checks := simChecks(res)
+	if c := checks["goals"]; c.WillRun || c.SkipReason != "disabled" {
+		t.Fatalf("disabled check = %+v, want skipped as disabled", c)
+	}
+	if g := simGates(res)["secrets"]; g.WillRun || g.SkipReason != "mode off" || g.TriggeredHint != "" {
+		t.Fatalf("off gate = %+v, want skipped as mode off with no hint", g)
+	}
+	for _, id := range []string{"security", "improve", "correct_by_construction"} {
+		if c := checks[id]; !c.WillRun || c.SkipReason != "" {
+			t.Fatalf("expanded check %s = %+v, want it to run with expanded checks on", id, c)
+		}
+	}
+}
+
+// A round past the loop's max_rounds runs no check or council: the live loop
+// stops at its cap (2603.8).
+func TestSimulateConfigRoundPastLoopCap(t *testing.T) {
+	tVal := true
+	fams := []string{"claude", "grok"}
+	stakes := []string{"high"}
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{
+		MultiModel: &MultiModelOverride{Enabled: &tVal, Families: &fams, TriggerStakes: &stakes},
+	}, ConfigOverride{})
+	eff.MultiModel.FirstRoundOnly = false
+	maxR := eff.Loop.MaxRounds
+
+	at := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"a.go"}, Stakes: "high", Round: maxR, HumanTask: true})
+	if at.LoopEnded || at.Counts.ChecksActive == 0 || !at.Council.WillRun {
+		t.Fatalf("round %d (= max_rounds) should still run checks and council: %+v", maxR, at.Counts)
+	}
+	if at.Council.FamilyCaveat != CouncilFamilyCaveat {
+		t.Fatalf("running council should carry the runtime family caveat, got %q", at.Council.FamilyCaveat)
+	}
+
+	past := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"a.go"}, Stakes: "high", Round: maxR + 1, HumanTask: true})
+	if !past.LoopEnded || past.Counts.ChecksActive != 0 || past.Council.WillRun {
+		t.Fatalf("round %d (> max_rounds %d) should run nothing: loop_ended=%v counts=%+v council=%+v", maxR+1, maxR, past.LoopEnded, past.Counts, past.Council)
+	}
+	if !strings.Contains(past.Council.SkipReason, "max_rounds") || past.Council.FamilyCaveat != "" {
+		t.Fatalf("council past the cap = %+v", past.Council)
+	}
+	for _, c := range past.Checks {
+		if c.SkipReason != "disabled" && c.SkipReason != "expanded checks off" && !strings.Contains(c.SkipReason, "max_rounds") {
+			t.Fatalf("check %s past the cap: skip reason %q", c.ID, c.SkipReason)
+		}
+	}
+}
+
+// The simulated council's FamilyTargets is a copy, not the caller's map
+// (2603.26).
+func TestSimulateConfigCouncilFamilyTargetsCopied(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+	eff.MultiModel.FamilyTargets = map[string]string{"grok": "gw"}
+	res := SimulateConfig(eff, prov, SimulateOptions{Round: 1, HumanTask: true})
+	res.Council.FamilyTargets["grok"] = "changed"
+	if eff.MultiModel.FamilyTargets["grok"] != "gw" {
+		t.Fatal("mutating the result's FamilyTargets changed the caller's config")
+	}
+}
+
+// Unscanned-line accounting: a "+++ " line inside a hunk is an added line,
+// and a section with no +++ header is named as a possible cause (2603.6 /
+// 2603.7).
+func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+	// The hunk wants 1 added line and takes "+++ x"; "+y" is past it.
+	inHunk := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+++ x\n+y\n"
+	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: inHunk, Round: 1, HumanTask: true}))
+	for _, id := range []string{"secrets", "diff_hygiene"} {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside any parsed hunk") {
+			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
+		}
+	}
+	// Second section has no +++ header, so its hunk is never parsed.
+	noHeader := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+ok\n" +
+		"diff --git a/b.go b/b.go\n@@ -0,0 +1,2 @@\n+p\n+q\n"
+	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: noHeader, Round: 1, HumanTask: true}))
+	if h := g["secrets"].TriggeredHint; !strings.Contains(h, "2 added line(s)") || !strings.Contains(h, "without a +++ header") {
+		t.Fatalf("secrets hint = %q, want 2 unscanned lines naming a missing +++ header as a cause", h)
+	}
+}
+
+// The simulator's secrets and hygiene hints agree with the live evaluator on
+// the same diff: a finding there is a "would flag" here, and a clean diff is
+// clean in both (2603.18).
+func TestSimulateDeterministicHintsMatchEvalDeterministic(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+	diffs := map[string]string{
+		"clean":   "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,2 @@\n+package a\n+func ok() int { return 1 }\n",
+		"secret":  "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+const k = \"ghp_1234567890abcdef1234567890abcdef1234\"\n", // wp:allow-secret
+		"hygiene": "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+func debug() { console.log(\"x\") }\n",
+	}
+	for name, diff := range diffs {
+		live := map[string]DeterministicResult{}
+		for _, r := range EvalDeterministic(eff, DeterministicInput{Diff: diff}).Results {
+			live[r.Check] = r
+		}
+		sim := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: diff, Round: 1, HumanTask: true}))
+		for _, id := range []string{"secrets", "diff_hygiene"} {
+			liveFlags := len(live[id].Findings) > 0
+			simFlags := strings.HasPrefix(sim[id].TriggeredHint, "would flag")
+			if liveFlags != simFlags {
+				t.Errorf("%s diff, %s: live findings=%d, simulator hint %q", name, id, len(live[id].Findings), sim[id].TriggeredHint)
+			}
+			if !liveFlags && !strings.HasPrefix(sim[id].TriggeredHint, "clean on supplied diff") {
+				t.Errorf("%s diff, %s: live clean but simulator hint %q", name, id, sim[id].TriggeredHint)
+			}
 		}
 	}
 }

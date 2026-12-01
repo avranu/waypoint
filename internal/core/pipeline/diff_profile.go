@@ -144,7 +144,11 @@ func ParseNumstat(numstat string) []DiffFile {
 }
 
 // ParseDiffFiles extracts file paths and IsNew/IsDeleted metadata from a
-// unified diff, merging into any files already discovered from numstat.
+// unified diff, merging into any files already discovered from numstat. Each
+// +/- hunk line counts into Added/Deleted for a file numstat did not already
+// count, so a caller with a diff and no numstat (the simulator, or an
+// automation that renders only the diff) sees the same counts numstat would
+// give rather than 0, which let the coverage-delta gate pass on missing data.
 func ParseDiffFiles(diff string, existing []DiffFile) []DiffFile {
 	byPath := make(map[string]int, len(existing))
 	fromNumstat := make(map[string]bool, len(existing))
@@ -172,7 +176,9 @@ func ParseDiffFiles(diff string, existing []DiffFile) []DiffFile {
 		if inHunk && wantDel+wantAdd > 0 {
 			switch {
 			case strings.HasPrefix(line, `\`):
-			case strings.HasPrefix(line, " "):
+			// An empty line is a context line whose leading space an editor
+			// stripped; it must not end the hunk (audit 2603.24).
+			case line == "" || strings.HasPrefix(line, " "):
 				if wantDel > 0 {
 					wantDel--
 				}
@@ -512,6 +518,10 @@ func matchPathGlob(pattern, target string) bool {
 	return matchSegs(pSegs, tSegs)
 }
 
+// segMatch matches one glob segment; a test counts its calls to show
+// matchSegs's work is bounded by |p|*|t| (audit 2603.32).
+var segMatch = path.Match
+
 // matchSegs matches pattern segments p against target segments t in O(|p|*|t|)
 // time using bottom-up dynamic programming so pathological `**` globs never
 // backtrack exponentially.
@@ -533,7 +543,7 @@ func matchSegs(p, t []string) bool {
 			if !dp[j-1] {
 				continue
 			}
-			if ok, err := path.Match(p[i], t[j-1]); err == nil && ok {
+			if ok, err := segMatch(p[i], t[j-1]); err == nil && ok {
 				next[j] = true
 			}
 		}

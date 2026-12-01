@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"slices"
 	"strings"
 	"testing"
 
@@ -213,6 +214,10 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	}, &simProj); code != 200 || simProj.Source != "draft" || !simProj.HumanTask || simProj.Round != 1 || simProj.Stakes != "unknown" {
 		t.Fatalf("project-scope draft simulate: %d %+v", code, simProj)
 	}
+	// The draft went into the project slot: its expanded checks run (2603.13).
+	if i := slices.IndexFunc(simProj.Checks, func(c core.PipelineSimulatedCheck) bool { return c.ID == "security" }); i < 0 || !simProj.Checks[i].WillRun {
+		t.Fatalf("project-scope draft ExpandedChecks=true not applied: %+v", simProj.Checks)
+	}
 	var simSaved core.PipelineSimulateResult
 	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
 		Repo: "org/repo-a",
@@ -272,6 +277,39 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		Diff: strings.Repeat("a", core.PipelineMaxSimulateDiffBytes+1),
 	}); code != 400 {
 		t.Fatalf("expected 400 for diff > 256KiB, got %d", code)
+	}
+	// Each bound's accepted edge, and the inputs clamped rather than refused
+	// (2575.14 / 2603.14).
+	var simEdge core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Round: -3}, &simEdge); code != 200 || simEdge.Round != 1 {
+		t.Fatalf("negative round should clamp to 1: %d round=%d", code, simEdge.Round)
+	}
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Round: core.PipelineMaxSimulateRound}, &simEdge); code != 200 || simEdge.Round != core.PipelineMaxSimulateRound || !simEdge.LoopEnded {
+		t.Fatalf("round %d should be accepted (past the default loop cap): %d round=%d loop_ended=%v", core.PipelineMaxSimulateRound, code, simEdge.Round, simEdge.LoopEnded)
+	}
+	maxPaths := make([]string, 500)
+	for i := range maxPaths {
+		maxPaths[i] = fmt.Sprintf("p%d.go", i)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Paths: maxPaths}); code != 200 {
+		t.Fatalf("expected 500 paths to be accepted, got %d: %s", code, body)
+	}
+	fullBytePaths := make([]string, 128) // 128 * 512 = 64KiB exactly
+	for i := range fullBytePaths {
+		fullBytePaths[i] = fmt.Sprintf("%03d", i) + strings.Repeat("x", 509)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Paths: fullBytePaths}); code != 200 {
+		t.Fatalf("expected 128 paths of 512 bytes (64KiB) to be accepted, got %d: %s", code, body)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: strings.Repeat("a", core.PipelineMaxSimulateDiffBytes),
+	}); code != 200 {
+		t.Fatalf("expected a diff of exactly the byte cap to be accepted, got %d: %s", code, body)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: "+++ b/" + strings.Repeat("d", 513) + "\n@@ -0,0 +1,1 @@\n+x\n",
+	}); code != 400 || !strings.Contains(string(body), "diff file path") {
+		t.Fatalf("expected 400 for a diff file path > 512 bytes, got %d: %s", code, body)
 	}
 	var manyDiff strings.Builder
 	for i := 0; i < 505; i++ {

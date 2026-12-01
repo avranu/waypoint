@@ -159,16 +159,6 @@ func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projec
 	return s.st.Resolve(ctx, actor.ID(), pid, repo)
 }
 
-// ListCheckRuns returns recent server-derived check runs for a project.
-func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projectKey string, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
-	return s.ListCheckRunsFiltered(ctx, actor, projectKey, ListCheckRunsFilter{
-		IssueID:   issueID,
-		Phase:     phase,
-		CheckName: checkName,
-		Limit:     limit,
-	})
-}
-
 // ListCheckRunsFiltered returns server-derived check runs filtered server-side
 // by issue, repo, phase, category, check name, verdict, model slice, time
 // window, and free-text query (WP-2078).
@@ -696,16 +686,6 @@ func (st *Store) SyncAuditMultiModelMarksTx(ctx context.Context, exec interface 
 		`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ? WHERE audit_id = ? AND category = ?`,
 		fixed, rejected, auditID, CategoryMultiModel)
 	return err
-}
-
-// ListCheckRuns queries recent server-derived check runs using static SQL.
-func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
-	return st.ListCheckRunsFiltered(ctx, projectID, ListCheckRunsFilter{
-		IssueID:   issueID,
-		Phase:     phase,
-		CheckName: checkName,
-		Limit:     limit,
-	})
 }
 
 func escapeLike(s string) string {

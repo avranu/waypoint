@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -466,8 +467,10 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 					MaxConcurrentGateway: 4,
 					ReportOpenLLMs:       true,
 					Source:               "draft",
+					FamilyCaveat:         "families may be skipped at run time",
 				},
 				Loop:       core.PipelineLoopPolicy{MaxRounds: 6, YieldFloor: 0.25, NeedBase: 1, NeedGrowth: 2},
+				LoopEnded:  gotSim.Round > 6,
 				Aggregator: core.PipelineAggregatorConfig{MaxFindings: 20},
 				Counts: core.PipelineSimulateCounts{
 					PreTaskActive:      1,
@@ -549,6 +552,7 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 		"[SKIP] improve",
 		"model=haiku->sonnet",
 		"families=[grok,gemini,claude]",
+		"(families may be skipped at run time)",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("simulate output missing %q:\n%s", want, out.String())
@@ -600,6 +604,33 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 	_ = rPipe.Close()
 	if code != 0 || !strings.Contains(gotSim.Diff, "stdin.go") {
 		t.Fatalf("pipeline simulate --diff-file -: code=%d diff=%q err=%s", code, gotSim.Diff, errb.String())
+	}
+
+	// Client-side bounds and path merging (2575.14 / 2603.15): round 0 and an
+	// oversized diff fail before any request; positional paths join --paths;
+	// a round past max_rounds says the loop ends.
+	sentinel := core.PipelineSimulateInput{Repo: "untouched"}
+	gotSim = sentinel
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--round", "0"}, &out, &errb); code == 0 || gotSim.Repo != "untouched" {
+		t.Fatalf("expected --round 0 to fail before a request: code=%d sent=%+v", code, gotSim)
+	}
+	bigDiff := filepath.Join(cfgDir, "big.diff")
+	_ = os.WriteFile(bigDiff, bytes.Repeat([]byte("a"), core.PipelineMaxSimulateDiffBytes+1), 0o600)
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", bigDiff}, &out, &errb); code == 0 || gotSim.Repo != "untouched" || !strings.Contains(errb.String(), "diff exceeds") {
+		t.Fatalf("expected oversized --diff-file to fail before a request: code=%d err=%s", code, errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--paths", "a.go", "--round", "7", "b.go", "c.go"}, &out, &errb); code != 0 ||
+		!slices.Equal(gotSim.Paths, []string{"a.go", "b.go", "c.go"}) || gotSim.Round != 7 {
+		t.Fatalf("positional paths: code=%d paths=%v round=%d err=%s", code, gotSim.Paths, gotSim.Round, errb.String())
+	}
+	if !strings.Contains(out.String(), "Round 7 is past max_rounds=6") {
+		t.Fatalf("round past the loop cap should say so:\n%s", out.String())
 	}
 
 	// 3. wp pipeline export, reset (--version), runs (populated & empty), efficacy with alarms

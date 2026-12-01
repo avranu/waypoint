@@ -867,8 +867,14 @@ func cmdPipelineSimulate(c *cli, args []string) error {
 	if res.Council.WillRun {
 		_, _ = fmt.Fprintf(c.out, "  [RUN ] families=[%s] max_concurrent=%d openllms=%v\n",
 			strings.Join(res.Council.Families, ","), res.Council.MaxConcurrentGateway, res.Council.ReportOpenLLMs)
+		if res.Council.FamilyCaveat != "" {
+			_, _ = fmt.Fprintf(c.out, "         (%s)\n", res.Council.FamilyCaveat)
+		}
 	} else {
 		_, _ = fmt.Fprintf(c.out, "  [SKIP] %s\n", res.Council.SkipReason)
+	}
+	if res.LoopEnded {
+		_, _ = fmt.Fprintf(c.out, "\nRound %d is past max_rounds=%d: the review loop ends before it, so no panel check or council runs.\n", res.Round, res.Loop.MaxRounds)
 	}
 	_, _ = fmt.Fprintf(c.out, "\nLoop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v | Aggregator: max_findings=%d\n",
 		res.Loop.MaxRounds, res.Loop.YieldFloor, res.Loop.NeedBase, res.Loop.NeedGrowth, res.Loop.DisableProbes, res.Aggregator.MaxFindings)

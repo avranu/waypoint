@@ -17,6 +17,8 @@ const (
 
 	// DefaultLoopMaxRounds matches core's reviewRoundsCap.
 	DefaultLoopMaxRounds = 10
+	// MaxLoopRounds is the highest loop.max_rounds an override may set.
+	MaxLoopRounds = 20
 	// DefaultLoopYieldFloor matches core's againYieldFloor.
 	DefaultLoopYieldFloor = 0.25
 	// DefaultLoopNeedBase matches core's againNeedBase.
@@ -335,8 +337,8 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 		}
 	}
 	if ov.Loop != nil {
-		if ov.Loop.MaxRounds != nil && (*ov.Loop.MaxRounds < 1 || *ov.Loop.MaxRounds > 20) {
-			return kernel.Invalid("loop.max_rounds must be between 1 and 20")
+		if ov.Loop.MaxRounds != nil && (*ov.Loop.MaxRounds < 1 || *ov.Loop.MaxRounds > MaxLoopRounds) {
+			return kernel.Invalid("loop.max_rounds must be between 1 and %d", MaxLoopRounds)
 		}
 		if ov.Loop.YieldFloor != nil {
 			yf := *ov.Loop.YieldFloor

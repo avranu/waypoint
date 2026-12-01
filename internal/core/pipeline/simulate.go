@@ -4,21 +4,31 @@ import (
 	"cmp"
 	"context"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
+// The simulator's input caps are request-size guards, not measurements of
+// real changes: each bounds the work one dry-run may ask of the server, which
+// parses the whole diff and glob-matches every path in memory, and all of
+// them together stay under the API's 4 MiB request body cap (audit 2603.29).
+// A change past them is better reviewed in parts than dry-run in one go.
 const (
-	maxSimulatePaths          = 500
-	maxSimulatePathLen        = 512
+	maxSimulatePaths   = 500
+	maxSimulatePathLen = 512
+	// maxSimulateTotalPathBytes bounds the paths list as a whole, so 500
+	// paths of 512 bytes each can't add up to a quarter-megabyte request.
 	maxSimulateTotalPathBytes = 64 * 1024
 	// MaxSimulateDiffBytes is the maximum unified diff size accepted by
 	// SimulatePipeline and read by wp pipeline simulate --diff-file.
 	MaxSimulateDiffBytes = 256 * 1024
-	// MaxSimulateRound is the maximum review round accepted by SimulatePipeline.
-	MaxSimulateRound = 20
+	// MaxSimulateRound is the maximum review round accepted by
+	// SimulatePipeline: the highest loop.max_rounds an override may set, as
+	// no loop gets past it.
+	MaxSimulateRound = MaxLoopRounds
 )
 
 // SimulateInput describes a hypothetical change and review context to dry-run
@@ -92,7 +102,15 @@ type SimulatedCouncil struct {
 	MaxConcurrentGateway int               `json:"max_concurrent_gateway"`
 	ReportOpenLLMs       bool              `json:"report_openllms"`
 	Source               string            `json:"source"`
+	// FamilyCaveat, set when the council runs, says that Families is what
+	// the config asks for: at run time a family is skipped when it has no
+	// runnable target, gateway or runner, or waits past the gateway cap
+	// (audit 2603.9). A dry-run can't see those.
+	FamilyCaveat string `json:"family_caveat,omitempty"`
 }
+
+// CouncilFamilyCaveat is SimulatedCouncil.FamilyCaveat's text.
+const CouncilFamilyCaveat = "configured families; at run time a family with no runnable target, gateway or runner, or over max_concurrent_gateway, is skipped"
 
 // SimulateCounts summarizes active vs skipped blocks across all phases.
 type SimulateCounts struct {
@@ -121,8 +139,12 @@ type SimulateResult struct {
 	Checks        []SimulatedCheck             `json:"checks"`
 	Council       SimulatedCouncil             `json:"council"`
 	Loop          LoopPolicy                   `json:"loop"`
-	Aggregator    AggregatorConfig             `json:"aggregator"`
-	Counts        SimulateCounts               `json:"counts"`
+	// LoopEnded is true when Round is past Loop.MaxRounds: the review loop
+	// stops at its cap, so no panel check or council runs in that round
+	// (audit 2603.8).
+	LoopEnded  bool             `json:"loop_ended,omitempty"`
+	Aggregator AggregatorConfig `json:"aggregator"`
+	Counts     SimulateCounts   `json:"counts"`
 }
 
 // SimulatePipeline evaluates the effective pipeline (optionally with unsaved
@@ -220,6 +242,13 @@ func (s *Service) SimulatePipeline(ctx context.Context, actor *kernel.Actor, pro
 		eff, prov = Merge(res.UserDefaults, projOv, repoOv)
 		source = "draft"
 	}
+	// A dry-run never needs a custom command's text, only its digest; blank
+	// it here as GetPipeline does for readers, so no future field of the
+	// result can carry it (audit 2603.21).
+	eff.PreTask = slices.Clone(eff.PreTask)
+	for i := range eff.PreTask {
+		eff.PreTask[i].Command = ""
+	}
 
 	return SimulateConfig(eff, prov, SimulateOptions{
 		Repo:      normRepo,
@@ -247,8 +276,10 @@ type SimulateOptions struct {
 // LayerProvenance using ClassifyDiff, ScanSecrets, scanDiffHygiene,
 // Runs/GatedOff, AppliesToDiff, HumanOnly, and ShouldRunMultiModel. Because a
 // dry-run has no live run history or stored issue domains, once-per-run checks
-// on round > 1 assume round 1 answered them, and domains are derived solely
-// from the supplied paths/diff.
+// on round > 1 assume round 1 answered them (the live panel, roundHelpers,
+// skips a once-per-run check only when a recorded run of it exists, so a
+// round-1 check that errored or was skipped runs again there), and domains
+// are derived solely from the supplied paths/diff.
 func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *SimulateResult {
 	round := opts.Round
 	if round <= 0 {
@@ -261,6 +292,8 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 
 	uiGlobs := eff.Deterministic["ui_screenshots"].UIGlobs
 	prof := ClassifyDiff(opts.Paths, opts.Diff, "", uiGlobs)
+	loopEnded := eff.Loop.MaxRounds > 0 && round > eff.Loop.MaxRounds
+	loopEndedReason := fmt.Sprintf("review loop ends at max_rounds %d (round %d)", eff.Loop.MaxRounds, round)
 
 	out := &SimulateResult{
 		Repo:          opts.Repo,
@@ -273,6 +306,7 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 		Deterministic: make([]SimulatedDeterministicGate, 0, len(KnownDeterministicChecks())),
 		Checks:        make([]SimulatedCheck, 0, len(KnownChecks())),
 		Loop:          eff.Loop,
+		LoopEnded:     loopEnded,
 		Aggregator:    eff.Aggregator,
 	}
 
@@ -350,6 +384,8 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 			sc.SkipReason = "disabled"
 		case eff.GatedOff(meta.ID):
 			sc.SkipReason = "expanded checks off"
+		case loopEnded:
+			sc.SkipReason = loopEndedReason
 		case round > 1 && !meta.EveryRound:
 			sc.SkipReason = fmt.Sprintf("once per run (assumes answered in round 1; round %d)", round)
 		case !prof.Unknown && !meta.AppliesToDiff(prof.DiffType):
@@ -368,12 +404,12 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 	}
 
 	mm := eff.MultiModel
-	councilRuns := mm.ShouldRunMultiModel(stakes, round)
+	councilRuns := !loopEnded && mm.ShouldRunMultiModel(stakes, round)
 	council := SimulatedCouncil{
 		Enabled:              mm.Enabled,
 		WillRun:              councilRuns,
 		Families:             slices.Clone(mm.Families),
-		FamilyTargets:        mm.FamilyTargets,
+		FamilyTargets:        maps.Clone(mm.FamilyTargets),
 		TriggerStakes:        slices.Clone(mm.TriggerStakes),
 		FirstRoundOnly:       mm.FirstRoundOnly,
 		MaxConcurrentGateway: mm.MaxConcurrentGateway,
@@ -386,6 +422,8 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 			council.SkipReason = "council disabled"
 		case len(mm.Families) < 2:
 			council.SkipReason = "requires at least 2 model families"
+		case loopEnded:
+			council.SkipReason = loopEndedReason
 		case mm.FirstRoundOnly && round > 1:
 			council.SkipReason = fmt.Sprintf("first round only (round %d)", round)
 		default:
@@ -393,6 +431,7 @@ func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *Sim
 		}
 	} else {
 		out.Counts.CouncilFamilies = len(mm.Families)
+		council.FamilyCaveat = CouncilFamilyCaveat
 	}
 	out.Council = council
 	return out
@@ -415,15 +454,21 @@ func preTaskCondition(blk PreTaskBlock) string {
 	}
 }
 
-// unscannedAddedDiffLines returns how many raw '+' added lines in diff (outside
-// "+++ " headers) were not consumed by parseDiffHunks (e.g. when a pasted diff
-// has an @@ header whose +count is shorter than its body; audit 2590.2).
+// unscannedAddedDiffLines returns how many raw '+' added lines in diff were
+// not consumed by parseDiffHunks (e.g. when a pasted diff has an @@ header
+// whose +count is shorter than its body, audit 2590.2, or a file section with
+// no "+++ " header, 2603.7). A "+++ " line is a file header only right after a
+// "--- " line, as git writes them; any other is an added line whose text
+// starts with "++" (2603.6).
 func unscannedAddedDiffLines(diff string, hunks []diffHunk) int {
 	rawAdded := 0
+	prevOld := false
 	for _, line := range strings.Split(diff, "\n") {
-		if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ ") && line != "+++" {
+		isHeader := prevOld && (strings.HasPrefix(line, "+++ ") || line == "+++")
+		if strings.HasPrefix(line, "+") && !isHeader {
 			rawAdded++
 		}
+		prevOld = strings.HasPrefix(line, "--- ")
 	}
 	parsedAdded := 0
 	for _, h := range hunks {
@@ -454,7 +499,7 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 				return fmt.Sprintf("would flag %d potential secret(s): %s", len(findings), findings[0].Rule)
 			}
 			if unscanned > 0 {
-				return fmt.Sprintf("0 secret findings in scanned hunks, but %d added line(s) were skipped because @@ hunk line counts were short or missing", unscanned)
+				return fmt.Sprintf("0 secret findings in scanned hunks, but %d added line(s) were outside any parsed hunk (an @@ line count short or missing, or a file section without a +++ header)", unscanned)
 			}
 			return "clean on supplied diff (0 secret findings)"
 		}
@@ -471,7 +516,7 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 				return fmt.Sprintf("would flag %d hygiene finding(s): %s", len(findings), findings[0].Rule)
 			}
 			if unscanned > 0 {
-				return fmt.Sprintf("0 hygiene findings in scanned hunks, but %d added line(s) were skipped because @@ hunk line counts were short or missing", unscanned)
+				return fmt.Sprintf("0 hygiene findings in scanned hunks, but %d added line(s) were outside any parsed hunk (an @@ line count short or missing, or a file section without a +++ header)", unscanned)
 			}
 			return "clean on supplied diff (0 hygiene findings)"
 		}
