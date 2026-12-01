@@ -104,7 +104,7 @@ export function ProjectSettingsPage() {
           role="tabpanel"
           className="wp-surface wp-pad-lg min-w-0 max-w-3xl flex-1 px-3 py-4 sm:px-5 lg:p-0"
         >
-          <Tab key={current.id} project={project} />
+          <Tab key={`${project.key}:${current.id}`} project={project} />
         </main>
       </div>
     </div>

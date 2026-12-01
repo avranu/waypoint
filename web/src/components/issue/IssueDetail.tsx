@@ -65,6 +65,7 @@ import { MarkdownEditor } from './Description'
 import { IssueActivity } from './Activity'
 import { LinksBlock, RelationsBlock, SharePanel } from './Connections'
 import { DeliveryBanner } from '@/components/delivery'
+import { IssuePipelineStrip } from './IssuePipelineStrip'
 import { IssueRow } from './IssueRow'
 import { SuggestSubtasks } from './AI'
 import { AgentRuns, NewPageFromIssue } from './AgentWork'
@@ -293,6 +294,11 @@ function Loaded({
               />
             )}
             <DeliveryBanner issue={issue} className="mt-3" />
+            <IssuePipelineStrip
+              projectKey={issue.project_key}
+              issueKey={issue.key}
+              className="mt-3"
+            />
           </div>
           <IssueTabs tab={tab} setTab={setTab} />
           <div className="@4xl:hidden">

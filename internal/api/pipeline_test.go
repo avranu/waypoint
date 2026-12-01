@@ -180,4 +180,62 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	}); code != 400 {
 		t.Fatalf("expected 400 for unknown pre-task block, got %d", code)
 	}
+
+	// 11. Pipeline simulate endpoint: dry-runs custom paths/stakes/round and unsaved draft overrides without persisting (WP-2078).
+	var sim core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Repo:   "org/repo-a",
+		Paths:  []string{"internal/api/auth.go", "web/src/pages/Login.tsx"},
+		Stakes: "high",
+		Round:  1,
+		Overrides: &core.PipelineConfigOverride{
+			MultiModel: &core.PipelineMultiModelOverride{Enabled: boolPtr(true)},
+		},
+	}, &sim); code != 200 {
+		t.Fatalf("simulate pipeline: %d", code)
+	}
+	if sim.Source != "draft" || !sim.DiffProfile.RenderedUI || !sim.Council.WillRun || sim.Counts.ChecksActive < 15 {
+		t.Fatalf("unexpected simulate result: source=%q rendered_ui=%v council=%+v counts=%+v", sim.Source, sim.DiffProfile.RenderedUI, sim.Council, sim.Counts)
+	}
+	// Verify draft override was NOT persisted.
+	var afterSim core.ResolvedPipeline
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/repo-a", nil, &afterSim); code != 200 || afterSim.Effective.MultiModel.Enabled {
+		t.Fatalf("simulate must not persist draft overrides: code=%d multi_model=%+v", code, afterSim.Effective.MultiModel)
+	}
+	// Invalid stakes, bounds, oversized diff/paths, and invalid draft overrides rejected with 400.
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Stakes: "all",
+	}); code != 400 {
+		t.Fatalf("expected 400 for invalid simulate stakes, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Round: 21,
+	}); code != 400 {
+		t.Fatalf("expected 400 for round > 20, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: []string{strings.Repeat("a/", 300) + "x.go"},
+	}); code != 400 {
+		t.Fatalf("expected 400 for path > 512 bytes, got %d", code)
+	}
+	var manyDiff strings.Builder
+	for i := 0; i < 505; i++ {
+		manyDiff.WriteString("+++ b/f" + strings.Repeat("0", 1) + string(rune('a'+(i%26))) + "/" + string(rune('a'+((i/26)%26))) + ".go\n")
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: manyDiff.String(),
+	}); code != 400 {
+		t.Fatalf("expected 400 for diff with > 500 files, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Overrides: &core.PipelineConfigOverride{
+			Checks: map[string]core.PipelineCheckOverride{"nonexistent_check": {Enabled: boolPtr(true)}},
+		},
+	}); code != 400 {
+		t.Fatalf("expected 400 for invalid draft override, got %d", code)
+	}
+	// Unknown project returns 404.
+	if code, _ := web.do("POST", "/api/v1/projects/NOPE/pipeline/simulate", core.PipelineSimulateInput{}); code != 404 {
+		t.Fatalf("expected 404 for unknown project simulate, got %d", code)
+	}
 }

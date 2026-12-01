@@ -1,16 +1,17 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import {
   Activity,
-  AlertTriangle,
   BarChart3,
   Layers,
+  Play,
   Plus,
   RotateCcw,
   Save,
   ShieldAlert,
   Trash2,
+  Workflow,
 } from 'lucide-react'
 import { q, useResetPipeline, useSavePipeline } from '@/lib/queries'
 import type {
@@ -19,7 +20,6 @@ import type {
   PipelineConfigOverride,
   PipelineCustomPreTaskCommand,
   PipelineDeterministicOverride,
-  PipelineLayerSource,
   PipelineLoopPolicyOverride,
   PipelineMultiModelOverride,
   PipelinePreTaskBlockOverride,
@@ -29,11 +29,24 @@ import type { Project } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
-import { Badge, Empty, LoadError, Skeleton } from '@/components/ui/misc'
+import { Badge, LoadError, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 import { ReadOnlyNote, TabIntro } from './shared'
+import {
+  activeOverrideForScope,
+  detModeLabel,
+  normalizeRepoSlug,
+  resolveInheritedConfig,
+  sourceLabel,
+  tierLabel,
+  triState,
+} from './pipeline/helpers'
+import { PipelineFlowCanvas } from './pipeline/PipelineFlowCanvas'
+import { PipelineSimulator } from './pipeline/PipelineSimulator'
+import { PipelineEfficacyView } from './pipeline/PipelineEfficacyView'
+import { PipelineRunsTrace } from './pipeline/PipelineRunsTrace'
 
-type SubTab = 'config' | 'efficacy' | 'runs'
+type SubTab = 'flow' | 'config' | 'simulate' | 'efficacy' | 'runs'
 
 type OverrideEdit = (ov: PipelineConfigOverride) => PipelineConfigOverride
 
@@ -45,54 +58,6 @@ interface ScopedDraft {
   dirty: boolean
 }
 
-function sourceLabel(src: PipelineLayerSource): string {
-  switch (src) {
-    case 'repo':
-      return 'Repo override'
-    case 'project':
-      return 'Project override'
-    case 'user':
-      return 'User default'
-    default:
-      return 'System default'
-  }
-}
-
-function tierLabel(tier: string): string {
-  switch (tier) {
-    case 'two_stage':
-      return 'Two-stage'
-    case 'propose_judge':
-      return 'Propose→Judge'
-    case 'judgment':
-      return 'Judgment'
-    default:
-      return ''
-  }
-}
-
-function detModeLabel(mode: DeterministicGateMode | undefined): string {
-  switch (mode) {
-    case 'block':
-      return 'Block'
-    case 'warn':
-      return 'Warn'
-    case 'off':
-      return 'Off'
-    default:
-      return 'Warn'
-  }
-}
-
-function triState(v: boolean | undefined): '' | 'on' | 'off' {
-  return v === undefined ? '' : v ? 'on' : 'off'
-}
-
-function activeOverrideForScope(res: ResolvedPipeline, repo: string): PipelineConfigOverride {
-  const src = repo ? res.repo_override : res.project_override
-  return structuredClone(src ?? {})
-}
-
 export function QualityPipelineTab({ project }: { project: Project }) {
   const admin = !!useQuery(q.me()).data?.is_admin
   const owner = project.role === 'owner' || admin
@@ -100,8 +65,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [repo, setRepo] = useState('')
   const [pendingRepo, setPendingRepo] = useState<string | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
-  const [subTab, setSubTab] = useState<SubTab>('config')
-  const [runsPhase, setRunsPhase] = useState<'checks' | 'pre_task'>('checks')
+  const [subTab, setSubTab] = useState<SubTab>('flow')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
   // Edits made to the scope a save or reset is writing while it is in flight,
   // as field-level operations, so they can be replayed on top of whatever that
@@ -111,18 +75,18 @@ export function QualityPipelineTab({ project }: { project: Project }) {
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
-  const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
-  const runsQ = useQuery(q.pipelineRuns(project.key, { phase: runsPhase, limit: 40 }))
 
   const save = useSavePipeline(project.key, repo)
   const reset = useResetPipeline(project.key, repo)
+
+  const normRepo = normalizeRepoSlug(repo)
 
   // Synchronize draft strictly to the loaded scope so a newly selected repo can
   // NEVER inherit the previous repo's unsaved draft (audit C7), while never
   // silently discarding dirty edits on a background refetch (audit 2383.19).
   useEffect(() => {
     const data = pipeQ.data
-    if (!data || data.repo !== repo.toLowerCase()) return
+    if (!data || data.repo !== normRepo) return
     setDraft((prev) => {
       if (prev && prev.scopeRepo === repo && prev.dirty) {
         return prev
@@ -136,18 +100,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
         dirty: false,
       }
     })
-  }, [pipeQ.data, repo])
+  }, [pipeQ.data, repo, normRepo])
 
   const isDirty = !!draft?.dirty && draft.scopeRepo === repo
   const versionStale =
-    isDirty &&
-    !!pipeQ.data &&
-    pipeQ.data.repo === repo.toLowerCase() &&
-    draft!.version !== pipeQ.data.version
+    isDirty && !!pipeQ.data && pipeQ.data.repo === normRepo && draft!.version !== pipeQ.data.version
 
   const reloadLatest = () => {
     const d = pipeQ.data
-    if (!d || d.repo !== repo.toLowerCase()) return
+    if (!d || d.repo !== normRepo) return
     const loaded = activeOverrideForScope(d, repo)
     setDraft({
       scopeRepo: repo,
@@ -190,11 +151,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const updateOverrides = (mut: OverrideEdit) => {
     if (!draft || draft.scopeRepo !== repo) return
     if (editsInFlight.current?.scope === repo) editsInFlight.current.edits.push(mut)
-    setDraft({
-      ...draft,
-      overrides: mut(structuredClone(draft.overrides)),
-      dirty: true,
-    })
+    setDraft((prev) =>
+      prev && prev.scopeRepo === repo
+        ? {
+            ...prev,
+            overrides: mut(structuredClone(prev.overrides)),
+            dirty: true,
+          }
+        : prev,
+    )
   }
 
   const setExpandedOverride = (val: boolean | undefined) => {
@@ -342,18 +307,20 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     })
   }
 
-  const addCustomPreTask = () => {
+  const addCustomPreTask = (): { id: string; index: number } => {
+    const taken = new Set<string>([
+      ...(draft?.overrides.custom_pre_task ?? []).map((c) => c.id),
+      ...(data?.project_override?.custom_pre_task ?? []).map((c) => c.id),
+      ...(data?.effective?.pre_task ?? []).map((b) => b.id),
+    ])
+    let n = 1
+    while (taken.has(`custom_step_${n}`)) n++
+    const newId = `custom_step_${n}`
+    const newIndex = (draft?.overrides.custom_pre_task ?? []).length
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      const taken = new Set<string>([
-        ...list.map((c) => c.id),
-        ...(data?.project_override?.custom_pre_task ?? []).map((c) => c.id),
-        ...(data?.effective?.pre_task ?? []).map((b) => b.id),
-      ])
-      let n = 1
-      while (taken.has(`custom_step_${n}`)) n++
       list.push({
-        id: `custom_step_${n}`,
+        id: newId,
         label: `Custom step ${n}`,
         phase: 'post_worktree',
         command: '',
@@ -364,24 +331,23 @@ export function QualityPipelineTab({ project }: { project: Project }) {
       ov.custom_pre_task = list
       return ov
     })
+    return { id: newId, index: newIndex }
   }
 
-  const updateCustomPreTask = (targetId: string, patch: Partial<PipelineCustomPreTaskCommand>) => {
+  const updateCustomPreTask = (index: number, patch: Partial<PipelineCustomPreTaskCommand>) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      const index = list.findIndex((c) => c.id === targetId)
-      if (index < 0) return ov
+      if (index < 0 || index >= list.length) return ov
       list[index] = { ...list[index], ...patch }
       ov.custom_pre_task = list
       return ov
     })
   }
 
-  const removeCustomPreTask = (targetId: string) => {
+  const removeCustomPreTask = (index: number) => {
     updateOverrides((ov) => {
       const list = [...(ov.custom_pre_task ?? [])]
-      const index = list.findIndex((c) => c.id === targetId)
-      if (index < 0) return ov
+      if (index < 0 || index >= list.length) return ov
       list.splice(index, 1)
       if (list.length === 0) {
         delete ov.custom_pre_task
@@ -390,6 +356,57 @@ export function QualityPipelineTab({ project }: { project: Project }) {
       }
       return ov
     })
+  }
+
+  const reorderCustomPreTask = (fromIdx: number, toIdx: number) => {
+    if (fromIdx === toIdx) return
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      if (fromIdx < 0 || fromIdx >= list.length || toIdx < 0 || toIdx >= list.length) return ov
+      const [item] = list.splice(fromIdx, 1)
+      list.splice(toIdx, 0, item)
+      ov.custom_pre_task = list
+      return ov
+    })
+  }
+
+  const updateUiGlobsText = (raw: string) => {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const patch: OverrideEdit = (ov) => {
+      const det = { ...(ov.deterministic ?? {}) }
+      const next: PipelineDeterministicOverride = {
+        ...(det.ui_screenshots ?? {}),
+        ui_globs: parts.length > 0 ? parts : undefined,
+      }
+      if (next.ui_globs === undefined) delete next.ui_globs
+      if (next.mode === undefined && next.ui_globs === undefined) {
+        delete det.ui_screenshots
+      } else {
+        det.ui_screenshots = next
+      }
+      if (Object.keys(det).length === 0) {
+        delete ov.deterministic
+      } else {
+        ov.deterministic = det
+      }
+      return ov
+    }
+    if (editsInFlight.current?.scope === repo) {
+      editsInFlight.current.edits.push(patch)
+    }
+    setDraft((prev) =>
+      prev && prev.scopeRepo === repo
+        ? {
+            ...prev,
+            uiGlobsText: raw,
+            overrides: patch(structuredClone(prev.overrides)),
+            dirty: true,
+          }
+        : prev,
+    )
   }
 
   // Save is strictly gated on matching scopeRepo and non-fetching state (C7).
@@ -466,15 +483,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   }
 
   const attachedRepos = reposQ.data ?? []
-  const data = pipeQ.data && pipeQ.data.repo === repo.toLowerCase() ? pipeQ.data : null
+  const data = pipeQ.data && pipeQ.data.repo === normRepo ? pipeQ.data : null
   const scopeHasRow = !!data && data.version > 0
 
-  // Inherited expanded_checks value shown inside the "Inherit (...)" option label.
-  const inheritedExpanded = data
-    ? repo
-      ? (data.project_override.expanded_checks ?? data.user_defaults.expanded_checks)
-      : data.user_defaults.expanded_checks
-    : false
+  // Inherited config from layers above the active scope, used for all "Inherit (...)" labels.
+  const inherited = useMemo(() => (data ? resolveInheritedConfig(data, repo) : null), [data, repo])
+  const inheritedExpanded = inherited?.expanded_checks ?? false
 
   return (
     <div className="space-y-4">
@@ -529,7 +543,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             >
               <option value="">Project scope (all repos)</option>
               {attachedRepos.map((r) => {
-                const norm = r.repo.toLowerCase()
+                const norm = normalizeRepoSlug(r.repo)
                 const customized = data?.repo_overrides?.includes(norm)
                 return (
                   <option key={r.id} value={norm}>
@@ -548,10 +562,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap gap-1">
+        <div
+          role="tablist"
+          aria-label="Quality pipeline sections"
+          className="flex shrink-0 flex-wrap gap-1"
+        >
           {(
             [
+              { id: 'flow', label: 'Flow Builder', icon: Workflow },
               { id: 'config', label: 'Overrides', icon: Layers },
+              { id: 'simulate', label: 'Simulator', icon: Play },
               { id: 'efficacy', label: 'Efficacy', icon: BarChart3 },
               { id: 'runs', label: 'Check Runs', icon: Activity },
             ] as const
@@ -559,6 +579,8 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={subTab === t.id}
               onClick={() => setSubTab(t.id)}
               className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 subTab === t.id
@@ -588,6 +610,53 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             Reload latest
           </Button>
         </div>
+      )}
+
+      {subTab === 'flow' && (
+        <>
+          {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
+            <Skeleton className="h-72" />
+          ) : (
+            <PipelineFlowCanvas
+              key={repo}
+              data={data}
+              repo={repo}
+              owner={owner}
+              overrides={draft.overrides}
+              uiGlobsText={draft.uiGlobsText}
+              isDirty={isDirty}
+              onExpandedChange={setExpandedOverride}
+              onCheckChange={setCheckOverride}
+              onDeterministicChange={setDeterministicOverride}
+              onUiGlobsTextChange={updateUiGlobsText}
+              onLoopChange={setLoopOverride}
+              onMaxFindingsChange={setMaxFindingsOverride}
+              onMultiModelChange={setMultiModelOverride}
+              onPreTaskChange={setPreTaskOverride}
+              onAddCustomPreTask={addCustomPreTask}
+              onUpdateCustomPreTask={updateCustomPreTask}
+              onRemoveCustomPreTask={removeCustomPreTask}
+              onReorderCustomPreTask={reorderCustomPreTask}
+              onOpenSimulator={() => setSubTab('simulate')}
+            />
+          )}
+        </>
+      )}
+
+      {subTab === 'simulate' && (
+        <>
+          {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
+            <Skeleton className="h-64" />
+          ) : (
+            <PipelineSimulator
+              projectKey={project.key}
+              repo={repo}
+              scopeVersion={data.version}
+              overrides={draft.overrides}
+              isDirty={isDirty}
+            />
+          )}
+        </>
       )}
 
       {subTab === 'config' && (
@@ -645,6 +714,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   <div className="divide-y divide-line">
                     {data.deterministic_catalog.map((dm) => {
                       const eff = data.effective.deterministic?.[dm.id]
+                      const inhDet = inherited?.deterministic?.[dm.id]
                       const prov = data.provenance.deterministic?.[dm.id] ?? 'system'
                       const ov = draft.overrides.deterministic?.[dm.id]
                       return (
@@ -668,49 +738,11 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={draft.uiGlobsText}
                                   placeholder={
-                                    eff?.ui_globs && eff.ui_globs.length > 0
-                                      ? `Inherit (${eff.ui_globs.join(', ')})`
+                                    inhDet?.ui_globs && inhDet.ui_globs.length > 0
+                                      ? `Inherit (${inhDet.ui_globs.join(', ')})`
                                       : 'UI globs, e.g. web/src/**/*.tsx'
                                   }
-                                  onChange={(e) => {
-                                    const raw = e.target.value
-                                    const parts = raw
-                                      .split(',')
-                                      .map((s) => s.trim())
-                                      .filter(Boolean)
-                                    const patch: OverrideEdit = (ov) => {
-                                      const det = { ...(ov.deterministic ?? {}) }
-                                      const next: PipelineDeterministicOverride = {
-                                        ...(det[dm.id] ?? {}),
-                                        ui_globs: parts.length > 0 ? parts : undefined,
-                                      }
-                                      if (next.ui_globs === undefined) delete next.ui_globs
-                                      if (next.mode === undefined && next.ui_globs === undefined) {
-                                        delete det[dm.id]
-                                      } else {
-                                        det[dm.id] = next
-                                      }
-                                      if (Object.keys(det).length === 0) {
-                                        delete ov.deterministic
-                                      } else {
-                                        ov.deterministic = det
-                                      }
-                                      return ov
-                                    }
-                                    if (editsInFlight.current?.scope === repo) {
-                                      editsInFlight.current.edits.push(patch)
-                                    }
-                                    setDraft((prev) =>
-                                      prev && prev.scopeRepo === repo
-                                        ? {
-                                            ...prev,
-                                            uiGlobsText: raw,
-                                            overrides: patch(structuredClone(prev.overrides)),
-                                            dirty: true,
-                                          }
-                                        : prev,
-                                    )
-                                  }}
+                                  onChange={(e) => updateUiGlobsText(e.target.value)}
                                 />
                               </div>
                             )}
@@ -729,7 +761,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                 })
                               }
                             >
-                              <option value="">Inherit ({detModeLabel(eff?.mode)})</option>
+                              <option value="">
+                                Inherit ({detModeLabel(inhDet?.mode ?? dm.default_mode)})
+                              </option>
                               <option value="off">Off</option>
                               <option value="warn">Warn</option>
                               <option value="block">Block</option>
@@ -774,7 +808,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Max review rounds"
                       disabled={!owner}
                       value={draft.overrides.loop?.max_rounds ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.max_rounds ?? 10})`}
+                      placeholder={`Inherit (${inherited?.loop.max_rounds ?? 10})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ max_rounds: Number.isFinite(n) ? n : undefined })
@@ -793,7 +827,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Yield stop floor"
                       disabled={!owner}
                       value={draft.overrides.loop?.yield_floor ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.yield_floor ?? 0.25})`}
+                      placeholder={`Inherit (${inherited?.loop.yield_floor ?? 0.25})`}
                       onChange={(e) => {
                         const n = parseFloat(e.target.value)
                         setLoopOverride({ yield_floor: Number.isFinite(n) ? n : undefined })
@@ -811,7 +845,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Max panel findings"
                       disabled={!owner}
                       value={draft.overrides.aggregator?.max_findings ?? ''}
-                      placeholder={`Inherit (${data.effective.aggregator?.max_findings ?? 25})`}
+                      placeholder={`Inherit (${inherited?.aggregator.max_findings ?? 25})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setMaxFindingsOverride(Number.isFinite(n) ? n : undefined)
@@ -829,7 +863,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Medium need base"
                       disabled={!owner}
                       value={draft.overrides.loop?.need_base ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.need_base ?? 1})`}
+                      placeholder={`Inherit (${inherited?.loop.need_base ?? 1})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ need_base: Number.isFinite(n) ? n : undefined })
@@ -847,7 +881,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Medium need growth"
                       disabled={!owner}
                       value={draft.overrides.loop?.need_growth ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.need_growth ?? 2})`}
+                      placeholder={`Inherit (${inherited?.loop.need_growth ?? 2})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ need_growth: Number.isFinite(n) ? n : undefined })
@@ -868,7 +902,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       }
                     >
                       <option value="">
-                        Inherit ({data.effective.loop?.disable_probes ? 'Disabled' : 'Enabled'})
+                        Inherit ({inherited?.loop.disable_probes ? 'Disabled' : 'Enabled'})
                       </option>
                       <option value="off">Enabled</option>
                       <option value="on">Disabled</option>
@@ -911,7 +945,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       }
                     >
                       <option value="">
-                        Inherit ({data.effective.multi_model?.enabled ? 'On' : 'Off'})
+                        Inherit ({inherited?.multi_model.enabled ? 'On' : 'Off'})
                       </option>
                       <option value="on">Enabled (On)</option>
                       <option value="off">Disabled (Off)</option>
@@ -932,7 +966,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     >
                       <option value="">
                         Inherit (
-                        {data.effective.multi_model?.first_round_only
+                        {inherited?.multi_model.first_round_only
                           ? 'First round only'
                           : 'Every round'}
                         )
@@ -952,7 +986,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       aria-label="Multi-model max concurrent gateway"
                       disabled={!owner}
                       value={draft.overrides.multi_model?.max_concurrent_gateway ?? ''}
-                      placeholder={`Inherit (${data.effective.multi_model?.max_concurrent_gateway ?? 4})`}
+                      placeholder={`Inherit (${inherited?.multi_model.max_concurrent_gateway ?? 4})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setMultiModelOverride({
@@ -977,7 +1011,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       }
                     >
                       <option value="">
-                        Inherit ({data.effective.multi_model?.report_openllms ? 'On' : 'Off'})
+                        Inherit ({inherited?.multi_model.report_openllms ? 'On' : 'Off'})
                       </option>
                       <option value="on">Report (On)</option>
                       <option value="off">Suppress (Off)</option>
@@ -1102,6 +1136,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                 <div className="divide-y divide-line sm:hidden">
                   {data.catalog.map((meta) => {
                     const eff = data.effective.checks[meta.id]
+                    const inhChk = inherited?.checks[meta.id]
                     const prov = data.provenance.checks[meta.id] ?? 'system'
                     const ov = draft.overrides.checks?.[meta.id]
                     const gatedOff = !!meta.expanded && !data.effective.expanded_checks
@@ -1133,7 +1168,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                               })
                             }
                           >
-                            <option value="">Inherit</option>
+                            <option value="">
+                              Inherit ({inhChk?.enabled === false ? 'Off' : 'On'})
+                            </option>
                             <option value="on">On</option>
                             <option value="off">Off</option>
                           </Select>
@@ -1141,7 +1178,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                             aria-label={`${meta.label} model override (mobile)`}
                             disabled={!owner}
                             value={ov?.model ?? ''}
-                            placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                            placeholder={`Inherit (${inhChk?.model || meta.default_model})`}
                             maxLength={80}
                             onChange={(e) => setCheckOverride(meta.id, { model: e.target.value })}
                           />
@@ -1151,7 +1188,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                             aria-label={`${meta.label} judge model override (mobile)`}
                             disabled={!owner}
                             value={ov?.judge_model ?? ''}
-                            placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                            placeholder={`Judge (${inhChk?.judge_model || meta.default_judge_model || 'sonnet'})`}
                             maxLength={80}
                             onChange={(e) =>
                               setCheckOverride(meta.id, { judge_model: e.target.value })
@@ -1178,6 +1215,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <tbody className="divide-y divide-line">
                       {data.catalog.map((meta) => {
                         const eff = data.effective.checks[meta.id]
+                        const inhChk = inherited?.checks[meta.id]
                         const prov = data.provenance.checks[meta.id] ?? 'system'
                         const ov = draft.overrides.checks?.[meta.id]
                         const gatedOff = !!meta.expanded && !data.effective.expanded_checks
@@ -1215,7 +1253,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   })
                                 }
                               >
-                                <option value="">Inherit</option>
+                                <option value="">
+                                  Inherit ({inhChk?.enabled === false ? 'Off' : 'On'})
+                                </option>
                                 <option value="on">On</option>
                                 <option value="off">Off</option>
                               </Select>
@@ -1226,7 +1266,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   aria-label={`${meta.label} model override`}
                                   disabled={!owner}
                                   value={ov?.model ?? ''}
-                                  placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                                  placeholder={`Inherit (${inhChk?.model || meta.default_model})`}
                                   maxLength={80}
                                   onChange={(e) =>
                                     setCheckOverride(meta.id, { model: e.target.value })
@@ -1237,7 +1277,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                     aria-label={`${meta.label} judge model override`}
                                     disabled={!owner}
                                     value={ov?.judge_model ?? ''}
-                                    placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                                    placeholder={`Judge (${inhChk?.judge_model || meta.default_judge_model || 'sonnet'})`}
                                     maxLength={80}
                                     onChange={(e) =>
                                       setCheckOverride(meta.id, { judge_model: e.target.value })
@@ -1270,6 +1310,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                 <div className="divide-y divide-line sm:hidden">
                   {(data.pre_task_catalog ?? []).map((meta) => {
                     const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                    const inhBlk = inherited?.pre_task.find((b) => b.id === meta.id)
                     const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
                     const ov = draft.overrides.pre_task?.[meta.id]
                     return (
@@ -1296,7 +1337,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                               })
                             }
                           >
-                            <option value="">Inherit</option>
+                            <option value="">
+                              Inherit ({(inhBlk?.enabled ?? meta.default_enabled) ? 'On' : 'Off'})
+                            </option>
                             <option value="on">On</option>
                             <option value="off">Off</option>
                           </Select>
@@ -1311,7 +1354,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                               })
                             }
                           >
-                            <option value="">Inherit</option>
+                            <option value="">
+                              Inherit ({inhBlk?.blocking ? 'Blocking' : 'Advisory'})
+                            </option>
                             <option value="off">Advisory</option>
                             <option value="on">Blocking</option>
                           </Select>
@@ -1324,7 +1369,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                             max={720}
                             disabled={!owner}
                             value={ov?.stale_hours ?? ''}
-                            placeholder={`Stale hours (inherit ${eff?.stale_hours ?? meta.default_stale_hours ?? 24}h)`}
+                            placeholder={`Stale hours (inherit ${inhBlk?.stale_hours ?? meta.default_stale_hours ?? 24}h)`}
                             onChange={(e) =>
                               setPreTaskOverride(meta.id, {
                                 stale_hours:
@@ -1354,6 +1399,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <tbody className="divide-y divide-line">
                       {(data.pre_task_catalog ?? []).map((meta) => {
                         const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                        const inhBlk = inherited?.pre_task.find((b) => b.id === meta.id)
                         const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
                         const ov = draft.overrides.pre_task?.[meta.id]
                         return (
@@ -1382,7 +1428,10 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   })
                                 }
                               >
-                                <option value="">Inherit</option>
+                                <option value="">
+                                  Inherit (
+                                  {(inhBlk?.enabled ?? meta.default_enabled) ? 'On' : 'Off'})
+                                </option>
                                 <option value="on">On</option>
                                 <option value="off">Off</option>
                               </Select>
@@ -1399,7 +1448,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   })
                                 }
                               >
-                                <option value="">Inherit</option>
+                                <option value="">
+                                  Inherit ({inhBlk?.blocking ? 'Blocking' : 'Advisory'})
+                                </option>
                                 <option value="off">Advisory</option>
                                 <option value="on">Blocking</option>
                               </Select>
@@ -1413,7 +1464,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   max={720}
                                   disabled={!owner}
                                   value={ov?.stale_hours ?? ''}
-                                  placeholder={`${eff?.stale_hours ?? meta.default_stale_hours ?? 24}h`}
+                                  placeholder={`${inhBlk?.stale_hours ?? meta.default_stale_hours ?? 24}h`}
                                   onChange={(e) =>
                                     setPreTaskOverride(meta.id, {
                                       stale_hours:
@@ -1508,9 +1559,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   value={cmd.id}
                                   maxLength={48}
                                   placeholder="e.g. deps_check"
-                                  onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, { id: e.target.value })
-                                  }
+                                  onChange={(e) => updateCustomPreTask(idx, { id: e.target.value })}
                                 />
                               </div>
                               <div className="sm:col-span-3">
@@ -1520,7 +1569,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.phase || 'post_worktree'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, {
+                                    updateCustomPreTask(idx, {
                                       phase: e.target.value as 'pre_launch' | 'post_worktree',
                                     })
                                   }
@@ -1536,7 +1585,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.enabled ? 'on' : 'off'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, {
+                                    updateCustomPreTask(idx, {
                                       enabled: e.target.value === 'on',
                                     })
                                   }
@@ -1554,7 +1603,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   disabled={!owner}
                                   value={cmd.blocking ? 'block' : 'warn'}
                                   onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, {
+                                    updateCustomPreTask(idx, {
                                       blocking: e.target.value === 'block',
                                     })
                                   }
@@ -1570,7 +1619,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                     variant="ghost"
                                     icon={<Trash2 className="size-3.5" />}
                                     aria-label={`Remove custom step ${idx + 1}`}
-                                    onClick={() => removeCustomPreTask(cmd.id)}
+                                    onClick={() => removeCustomPreTask(idx)}
                                   >
                                     Remove
                                   </Button>
@@ -1590,7 +1639,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   placeholder="e.g. make generate-check"
                                   className="font-mono text-xs"
                                   onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, { command: e.target.value })
+                                    updateCustomPreTask(idx, { command: e.target.value })
                                   }
                                 />
                               </div>
@@ -1604,12 +1653,14 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   min={5}
                                   max={600}
                                   disabled={!owner}
-                                  value={cmd.timeout_sec ?? 120}
-                                  onChange={(e) =>
-                                    updateCustomPreTask(cmd.id, {
-                                      timeout_sec: Number(e.target.value) || 120,
+                                  value={cmd.timeout_sec ?? ''}
+                                  placeholder="120"
+                                  onChange={(e) => {
+                                    const n = parseInt(e.target.value, 10)
+                                    updateCustomPreTask(idx, {
+                                      timeout_sec: Number.isFinite(n) ? n : undefined,
                                     })
-                                  }
+                                  }}
                                 />
                               </div>
                             </div>
@@ -1632,203 +1683,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
         </>
       )}
 
-      {subTab === 'efficacy' && (
-        <div className="space-y-4">
-          {effQ.isError && <LoadError what="Pipeline Efficacy" error={effQ.error} />}
-          {effQ.isPending && <Skeleton className="h-48" />}
-          {effQ.data && (
-            <>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Check Runs ({effQ.data.days}d)</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">{effQ.data.total_runs}</div>
-                </div>
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Total Check Cost</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">
-                    ${effQ.data.total_cost_usd.toFixed(3)}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Active Efficacy Alarms</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">
-                    {effQ.data.alarms.length}
-                  </div>
-                </div>
-              </div>
+      {subTab === 'efficacy' && <PipelineEfficacyView projectKey={project.key} repo={repo} />}
 
-              {effQ.data.alarms.length > 0 && (
-                <div className="space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-500">
-                    <AlertTriangle className="size-4" />
-                    Active Efficacy Alarms
-                  </div>
-                  {effQ.data.alarms.map((a, idx) => (
-                    <div key={idx} className="text-xs text-fg">
-                      <span className="font-medium uppercase">[{a.severity}]</span> {a.message}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="rounded-xl border border-line bg-panel p-4">
-                {effQ.data.by_check.length === 0 ? (
-                  <Empty icon={<BarChart3 />} title="No server-derived check runs yet">
-                    Check confirmation rates, author-settled precision, and Bayesian priors appear
-                    here automatically as pre-ship reviews run and findings are marked.
-                  </Empty>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-line text-[11px] text-subtle">
-                        <tr>
-                          <th className="py-2 pr-3">Check</th>
-                          <th className="py-2 pr-3">Model</th>
-                          <th className="py-2 pr-3">Runs</th>
-                          <th className="py-2 pr-3">Verifier Conf.</th>
-                          <th className="py-2 pr-3">Settled Precision</th>
-                          <th className="py-2 pr-3">Fixed / Rej</th>
-                          <th className="py-2 pr-3">Prior</th>
-                          <th className="py-2">Cost</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-line">
-                        {effQ.data.by_check.map((c) => (
-                          <tr
-                            key={`${c.check_name}-${c.phase}-${c.category}-${c.model}-${c.judge_model ?? ''}-${c.diff_type ?? ''}`}
-                          >
-                            <td className="py-2 pr-3 font-medium text-fg">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span>{c.check_name}</span>
-                                {c.category === 'deterministic' && <Badge>Deterministic</Badge>}
-                                {c.diff_type && <Badge>{c.diff_type}</Badge>}
-                              </div>
-                            </td>
-                            <td className="py-2 pr-3 text-muted">
-                              {c.model ||
-                                (c.category === 'deterministic' ? 'zero-token' : 'default')}
-                              {c.judge_model ? ` → ${c.judge_model}` : ''}
-                            </td>
-                            <td className="py-2 pr-3">{c.runs}</td>
-                            <td className="py-2 pr-3">
-                              {c.findings > 0 ? `${Math.round(c.confirmation_rate * 100)}%` : '—'}
-                            </td>
-                            <td className="py-2 pr-3">
-                              {c.fixed + c.rejected > 0
-                                ? `${Math.round(c.settled_precision * 100)}%`
-                                : '—'}
-                            </td>
-                            <td className="py-2 pr-3">
-                              {c.fixed} / {c.rejected}
-                            </td>
-                            <td className="py-2 pr-3">{c.prior_weight.toFixed(2)}</td>
-                            <td className="py-2">${c.total_cost_usd.toFixed(3)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {subTab === 'runs' && (
-        <div className="rounded-xl border border-line bg-panel p-4">
-          <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
-            <div className="inline-flex rounded-lg border border-line bg-bg/50 p-0.5 text-xs">
-              <button
-                type="button"
-                onClick={() => setRunsPhase('checks')}
-                className={`rounded-md px-2.5 py-1 transition-colors ${
-                  runsPhase === 'checks'
-                    ? 'bg-panel font-medium text-fg shadow-xs'
-                    : 'text-muted hover:text-fg'
-                }`}
-              >
-                Quality checks
-              </button>
-              <button
-                type="button"
-                onClick={() => setRunsPhase('pre_task')}
-                className={`rounded-md px-2.5 py-1 transition-colors ${
-                  runsPhase === 'pre_task'
-                    ? 'bg-panel font-medium text-fg shadow-xs'
-                    : 'text-muted hover:text-fg'
-                }`}
-              >
-                Pre-task steps
-              </button>
-            </div>
-          </div>
-          {runsQ.isError && <LoadError what="Check Runs" error={runsQ.error} />}
-          {runsQ.isPending && <Skeleton className="h-40" />}
-          {runsQ.data && runsQ.data.length === 0 && (
-            <Empty
-              icon={<Activity />}
-              title={
-                runsPhase === 'pre_task' ? 'No pre-task runs yet' : 'No quality check runs yet'
-              }
-            >
-              {runsPhase === 'pre_task'
-                ? 'Pre-task preparation runs appear here as autopilot prepares tasks.'
-                : 'Runs appear here automatically as pre-ship review checks execute.'}
-            </Empty>
-          )}
-          {runsQ.data && runsQ.data.length > 0 && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-line text-[11px] text-subtle">
-                  <tr>
-                    <th className="py-2 pr-3">Issue</th>
-                    <th className="py-2 pr-3">Check</th>
-                    <th className="py-2 pr-3">Model</th>
-                    <th className="py-2 pr-3">Verdict</th>
-                    <th className="py-2 pr-3">Conf / Raised</th>
-                    <th className="py-2 pr-3">Fixed / Rej</th>
-                    <th className="py-2">Latency</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {runsQ.data.map((r) => (
-                    <tr key={r.id}>
-                      <td className="py-2 pr-3 font-medium text-fg">{r.issue_key || '—'}</td>
-                      <td className="py-2 pr-3 font-medium text-fg">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{r.check_name}</span>
-                          {r.category === 'deterministic' && <Badge>Deterministic</Badge>}
-                          {r.diff_type && <Badge>{r.diff_type}</Badge>}
-                        </div>
-                      </td>
-                      <td className="py-2 pr-3 text-muted">
-                        {r.model ||
-                          (r.category === 'deterministic'
-                            ? 'zero-token'
-                            : r.phase === 'pre_task'
-                              ? 'runner'
-                              : 'default')}
-                        {r.judge_model ? ` → ${r.judge_model}` : ''}
-                      </td>
-                      <td className="py-2 pr-3">
-                        <Badge>{r.verdict}</Badge>
-                      </td>
-                      <td className="py-2 pr-3">
-                        {r.confirmed_count} / {r.findings_count}
-                      </td>
-                      <td className="py-2 pr-3">
-                        {r.fixed_count} / {r.rejected_count}
-                      </td>
-                      <td className="py-2 text-muted">{r.duration_ms}ms</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
+      {subTab === 'runs' && <PipelineRunsTrace projectKey={project.key} repo={repo} />}
 
       <Confirm
         open={confirmReset}

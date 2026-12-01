@@ -133,6 +133,7 @@ var routePermissions = map[string]core.Permission{
 	"DELETE /api/v1/projects/{key}/pipeline":                          core.PermProjectsManage,
 	"GET /api/v1/projects/{key}/pipeline/runs":                        core.PermIssuesRead,
 	"GET /api/v1/projects/{key}/pipeline/efficacy":                    core.PermIssuesRead,
+	"POST /api/v1/projects/{key}/pipeline/simulate":                   core.PermIssuesRead,
 	"GET /api/v1/projects/{key}/pipeline/pre-task/{issueKey}":         core.PermIssuesRead,
 	"POST /api/v1/projects/{key}/pipeline/pre-task/{issueKey}/record": core.PermIssuesEdit,
 	"GET /api/v1/projects/{key}/reports/velocity":                     core.PermIssuesRead,

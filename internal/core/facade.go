@@ -264,6 +264,13 @@ type (
 	PipelineDeterministicResult   = pipeline.DeterministicResult
 	PipelineDeterministicReport   = pipeline.DeterministicReport
 	PipelineAggregatedFinding     = pipeline.AggregatedFinding
+	PipelineSimulateInput         = pipeline.SimulateInput
+	PipelineSimulateResult        = pipeline.SimulateResult
+	PipelineSimulatedPreTaskStep  = pipeline.SimulatedPreTaskStep
+	PipelineSimulatedGate         = pipeline.SimulatedDeterministicGate
+	PipelineSimulatedCheck        = pipeline.SimulatedCheck
+	PipelineSimulatedCouncil      = pipeline.SimulatedCouncil
+	PipelineSimulateCounts        = pipeline.SimulateCounts
 )
 
 // PipelineScanDiffLeaks scans every added line in a unified diff for leaked

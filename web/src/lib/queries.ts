@@ -85,6 +85,8 @@ import type {
 import type {
   PipelineCheckRunRecord,
   PipelineEfficacyReport,
+  PipelineSimulateInput,
+  PipelineSimulateResult,
   ResolvedPipeline,
   SavePipelineOverrideInput,
   SaveUserPipelineDefaultsInput,
@@ -1299,9 +1301,10 @@ export function useSavePipeline(projectKey: string, repo = '') {
         input,
       ),
     onSuccess: (res) => {
-      // The page compares its draft's version with this scope's data, so put
-      // what the write returned there now rather than after the refetch.
-      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+      // Key by res.repo (the scope that was written), not the hook's latest repo
+      // closure, so switching repos while a save is in flight never poisons the
+      // newly selected repo's cache.
+      qc.setQueryData(q.pipeline(projectKey, res.repo).queryKey, res)
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
   })
@@ -1317,10 +1320,15 @@ export function useResetPipeline(projectKey: string, repo = '') {
         `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined, version })}`,
       ),
     onSuccess: (res) => {
-      // The page compares its draft's version with this scope's data, so put
-      // what the write returned there now rather than after the refetch.
-      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+      qc.setQueryData(q.pipeline(projectKey, res.repo).queryKey, res)
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
+  })
+}
+
+export function useSimulatePipeline(projectKey: string) {
+  return useMutation({
+    mutationFn: (input: PipelineSimulateInput) =>
+      api.post<PipelineSimulateResult>(`/projects/${enc(projectKey)}/pipeline/simulate`, input),
   })
 }

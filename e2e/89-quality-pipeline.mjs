@@ -88,11 +88,59 @@ try {
       fullPage: true,
     });
 
-    // 2. Project Settings -> Quality Pipeline inherits User opt-in, shows deterministic gates & loop policy, then opts out project scope
+    // 2. Project Settings -> Quality Pipeline opens on Flowise-inspired Flow Builder (WP-2078)
     await page.goto(`${base}/p/${key}/settings?tab=pipeline`);
     await page
       .getByRole("heading", { name: "Quality Pipeline", exact: true })
       .waitFor();
+    await page
+      .getByRole("heading", { name: "Interactive Pipeline Flow" })
+      .waitFor();
+    const overflowFlow = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    ok(!overflowFlow, `no horizontal overflow on Visual Flow Builder (${tag})`);
+    await page.screenshot({
+      path: path.join(out, `pipeline-flow-${tag}.png`),
+      fullPage: true,
+    });
+
+    // Open Block Palette, interact with Council stage & family priority reorder, and dry-run in Simulator
+    await page.getByRole("button", { name: "Block Palette" }).click();
+    await page.getByLabel("Filter palette blocks").fill("security");
+    await page.getByRole("switch", { name: "Toggle Security & Boundaries" }).waitFor();
+    await page.getByRole("button", { name: "Close block palette" }).click();
+    await page.getByRole("button", { name: "6. Council" }).first().click();
+    await page.getByRole("button", { name: "Move gemini up" }).click();
+    ok(
+      await page.getByText("Previewing unsaved changes").isVisible(),
+      `Flow Builder edits live draft and updates preview badge (${tag})`,
+    );
+
+    // Jump to Simulator tab with unsaved draft and verify real server simulation
+    await page.getByRole("button", { name: "Simulate", exact: true }).click();
+    await page
+      .getByRole("heading", { name: "Custom-Input Pipeline Simulator" })
+      .waitFor();
+    await page.getByText("Rendered UI", { exact: true }).waitFor();
+    await page.getByText("api_security", { exact: true }).waitFor();
+    await page.getByText("frontend_ui", { exact: true }).waitFor();
+    const overflowSim = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    ok(!overflowSim, `no horizontal overflow on Pipeline Simulator (${tag})`);
+    await page.screenshot({
+      path: path.join(out, `pipeline-simulator-${tag}.png`),
+      fullPage: true,
+    });
+
+    // Switch back to Flow Builder & clear the unsaved reorder via Inherit before Overrides tests
+    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
+    await page.getByLabel("Multi-model council override").waitFor();
+    await page.getByRole("tab", { name: "Flow Builder", exact: true }).click();
+    await page.getByRole("button", { name: "6. Council" }).first().click();
+    await page.getByRole("button", { name: "Inherit" }).first().click();
+    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
     await page.getByText("Effective: On").waitFor();
     await page.getByRole("heading", { name: "Deterministic pre-ship gates" }).waitFor();
     await page.getByRole("heading", { name: /Review loop policy/i }).waitFor();
@@ -103,7 +151,7 @@ try {
     const overflowPipe = await page.evaluate(
       () => document.documentElement.scrollWidth > window.innerWidth + 1,
     );
-    ok(!overflowPipe, `no horizontal overflow on Quality Pipeline (${tag})`);
+    ok(!overflowPipe, `no horizontal overflow on Quality Pipeline Overrides (${tag})`);
     await page.screenshot({
       path: path.join(out, `project-quality-pipeline-${tag}.png`),
       fullPage: true,
@@ -127,8 +175,30 @@ try {
       `saved sparse opt-out, deterministic block, loop, aggregator & multi-model council overrides (${tag})`,
     );
 
-    // Reload and confirm persistence
+    // Reload and confirm persistence (re-enter Overrides tab after reload)
     await page.reload();
+    // Verify H1 fix in real browser: with expanded_checks=Off, toggling a gated-off
+    // expanded check in the Block Palette turns it on cleanly (no stale-closure overwrite).
+    await page.getByRole("button", { name: "Block Palette" }).click();
+    await page.getByLabel("Filter palette blocks").fill("improve");
+    const impSwitch = page.getByRole("switch", { name: /Toggle .*Improve/i }).first();
+    await impSwitch.waitFor();
+    ok(
+      (await impSwitch.getAttribute("aria-checked")) === "false",
+      `expanded check shows gated off in Block Palette when expanded_checks=Off (${tag})`,
+    );
+    await impSwitch.click();
+    ok(
+      (await impSwitch.getAttribute("aria-checked")) === "true",
+      `toggling gated-off expanded check in Block Palette turns it on cleanly (${tag})`,
+    );
+    await page.getByRole("button", { name: "Close block palette" }).click();
+    // Revert the unsaved palette toggle cleanly by reloading (accepting beforeunload if triggered)
+    const acceptUnload = (d) => d.accept();
+    page.on("dialog", acceptUnload);
+    await page.reload();
+    page.off("dialog", acceptUnload);
+    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
     await page.getByText("Effective: Off").waitFor();
     await page.getByText("Council: On").waitFor();
     ok(
@@ -249,6 +319,7 @@ try {
       route.fulfill({ json: [{ id: 990001, repo: scopeRepo }] }),
     );
     await page.reload();
+    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
     await page.getByText("Effective: On").waitFor();
     let releaseScoped;
     const heldScoped = new Promise((r) => (releaseScoped = r));
@@ -325,15 +396,124 @@ try {
       fullPage: true,
     });
     await page.reload();
+    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
     await page.getByText("Saved digest:").waitFor();
     ok(true, `persisted pre-task override and custom command with digest (${tag})`);
 
-    // Efficacy & Check Runs tabs
-    await page.getByRole("button", { name: "Efficacy" }).click();
+    // Record a real pre-task run on a new issue so Efficacy charts, Trace view, and Issue Detail strip render live data (WP-2078)
+    const testIss = await send("POST", "/issues", {
+      project: key,
+      title: "Pipeline strip verification " + vp.width,
+    });
+    await send("POST", `/projects/${key}/pipeline/pre-task/${testIss.key}/record`, {
+      block_id: "git_sync",
+      phase: "pre_launch",
+      verdict: "pass",
+      duration_ms: 42,
+      summary: "Fetched origin/main cleanly",
+    });
+
+    // Efficacy & Check Runs Trace tabs:
+    // First verify real server empty efficacy state, then verify SVG precision/cost charts & drill-down with populated efficacy data.
+    await page.getByRole("tab", { name: "Efficacy" }).click();
     await page.getByText("Check Runs (30d)").waitFor();
-    await page.getByRole("button", { name: "Check Runs" }).click();
-    await page.getByText("No quality check runs yet").waitFor();
-    ok(true, `Efficacy and Check Runs tabs render cleanly (${tag})`);
+    await page.getByText("Avg Settled Precision").waitFor();
+    await page.getByText("No server-derived check runs yet").waitFor();
+
+    const effRoute = (u) => u.pathname.endsWith(`/projects/${key}/pipeline/efficacy`);
+    await page.route(effRoute, (route) =>
+      route.fulfill({
+        json: {
+          days: 30,
+          total_runs: 14,
+          total_cost_usd: 0.084,
+          by_check: [
+            {
+              check_name: "tests",
+              phase: "pre_ship",
+              category: "llm_check",
+              model: "haiku",
+              diff_type: "code",
+              runs: 8,
+              passed: 5,
+              warned: 3,
+              failed: 0,
+              skipped: 0,
+              errors: 0,
+              findings: 6,
+              confirmed: 5,
+              fixed: 4,
+              rejected: 1,
+              confirmation_rate: 0.833,
+              settled_precision: 0.8,
+              prior_weight: 0.714,
+              avg_ms: 920,
+              total_cost_usd: 0.042,
+            },
+            {
+              check_name: "improve",
+              phase: "pre_ship",
+              category: "llm_check",
+              model: "haiku",
+              judge_model: "sonnet",
+              diff_type: "code",
+              runs: 6,
+              passed: 4,
+              warned: 2,
+              failed: 0,
+              skipped: 0,
+              errors: 0,
+              findings: 4,
+              confirmed: 3,
+              fixed: 3,
+              rejected: 0,
+              confirmation_rate: 0.75,
+              settled_precision: 1.0,
+              prior_weight: 0.8,
+              avg_ms: 1450,
+              total_cost_usd: 0.042,
+            },
+          ],
+          alarms: [],
+        },
+      }),
+    );
+    await page.getByLabel("Efficacy time window").click();
+    await page.getByRole("option", { name: "Last 14 days" }).click();
+    await page.getByText("Precision & Verifier Confirmation").waitFor();
+    await page.getByText("Cost & Avg Latency").waitFor();
+    await page.getByRole("button", { name: /tests/i }).first().click();
+    await page.getByLabel("Drill-down runs for tests").waitFor();
+    const overflowEff = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    ok(!overflowEff, `no horizontal overflow on Efficacy charts & drill-down (${tag})`);
+    await page.screenshot({
+      path: path.join(out, `pipeline-efficacy-${tag}.png`),
+      fullPage: true,
+    });
+    await page.unroute(effRoute);
+
+    await page.getByRole("tab", { name: "Check Runs" }).click();
+    await page.getByRole("button", { name: "Pre-task steps" }).click();
+    await page.getByText(testIss.key).first().waitFor();
+    await page.getByText("Fetched origin/main cleanly").first().waitFor();
+    ok(true, `Efficacy charts, drill-down, and Check Runs Trace render cleanly (${tag})`);
+
+    // 2c. Issue Detail Quality Pipeline Strip (WP-2078)
+    await page.goto(`${base}/issue/${testIss.key}`);
+    const strip = page.getByLabel("Issue quality pipeline summary");
+    await strip.waitFor();
+    await strip.getByRole("button", { name: /Quality Pipeline/i }).click();
+    await page.getByText("Fetched origin/main cleanly").waitFor();
+    const overflowIssue = await page.evaluate(
+      () => document.documentElement.scrollWidth > window.innerWidth + 1,
+    );
+    ok(!overflowIssue, `no horizontal overflow on Issue Detail Pipeline Strip (${tag})`);
+    await page.screenshot({
+      path: path.join(out, `pipeline-issue-strip-${tag}.png`),
+      fullPage: true,
+    });
 
     // 3. Automations -> verify parallel block can be created & saved from UI (H15 fix)
     await page.goto(`${base}/p/${key}/settings?tab=automations`);
