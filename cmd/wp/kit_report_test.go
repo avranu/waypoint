@@ -235,3 +235,17 @@ func TestRedactCommandHeadersAndKeyFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestRedactJSONAnyURLAndCommandKey(t *testing.T) {
+	out := redactJSON(`{"telemetry":{"otlpEndpoint":"https://u:pw@collector/v1/traces"},"tools":{"discoveryCommand":"API_TOKEN=abc ./d"},"mcpServers":{"a":{"httpUrl":"https://mcp.example/hook/secret-path?token=tok1","serverUrl":"https://s.example/?apiKey=tok2","tcp":"ws://h/?token=zz"}},"list":["https://h/?sig=q1"]}`)
+	for _, leak := range []string{"pw", "abc", "zz", "q1", "tok1", "tok2", "secret-path"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"collector", "./d", "ws://h", "https://mcp.example"} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
+		}
+	}
+}

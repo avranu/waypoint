@@ -156,3 +156,4 @@ delivery: delivery.go delivery_*.go
 dashboard: dashboard.go dashboard_*.go
 catch: catch.go catch_*.go
 autopush: autopush.go autopush_*.go
+pipeline: pipeline.go pipeline_*.go

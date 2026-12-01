@@ -10,6 +10,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/email"
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 )
@@ -253,3 +254,46 @@ func (s *Service) BootstrapInvite(ctx context.Context) (*UserLink, error) {
 	return s.users.BootstrapInvite(ctx)
 }
 func (s *Service) Permissions() PermissionCatalog { return s.users.Permissions() }
+
+// Quality pipeline types re-exported so internal/api and cmd/wp import only
+// internal/core (WP-ADR151, WP-2077, WP-2069, WP-2068).
+type (
+	PipelineCheckMeta             = pipeline.CheckMeta
+	PipelineDeterministicMeta     = pipeline.DeterministicMeta
+	PipelineCheckConfig           = pipeline.CheckConfig
+	PipelineCheckOverride         = pipeline.CheckOverride
+	PipelineDeterministicConfig   = pipeline.DeterministicConfig
+	PipelineDeterministicOverride = pipeline.DeterministicOverride
+	PipelineLoopPolicy            = pipeline.LoopPolicy
+	PipelineLoopPolicyOverride    = pipeline.LoopPolicyOverride
+	PipelineAggregatorConfig      = pipeline.AggregatorConfig
+	PipelineAggregatorOverride    = pipeline.AggregatorOverride
+	PipelineConfig                = pipeline.Config
+	PipelineConfigOverride        = pipeline.ConfigOverride
+	UserPipelineDefaults          = pipeline.UserDefaults
+	SaveUserPipelineDefaultsInput = pipeline.SaveUserDefaultsInput
+	SavePipelineOverrideInput     = pipeline.SaveOverrideInput
+	PipelineLayerProvenance       = pipeline.LayerProvenance
+	ResolvedPipeline              = pipeline.ResolvedPipeline
+	PipelineCheckRunRecord        = pipeline.CheckRunRecord
+	PipelineCheckEfficacyStat     = pipeline.CheckEfficacyStat
+	PipelineEfficacyAlarm         = pipeline.EfficacyAlarm
+	PipelineEfficacyReport        = pipeline.EfficacyReport
+	PipelineDiffProfile           = pipeline.DiffProfile
+	PipelineDeterministicFinding  = pipeline.DeterministicFinding
+	PipelineDeterministicResult   = pipeline.DeterministicResult
+	PipelineDeterministicReport   = pipeline.DeterministicReport
+	PipelineAggregatedFinding     = pipeline.AggregatedFinding
+)
+
+// PipelineScanDiffLeaks scans every added line in a unified diff for leaked
+// credentials (re-exported for cmd/wp pre-push commit-history checks; WP-2069).
+func PipelineScanDiffLeaks(diff string) []PipelineDeterministicFinding {
+	return pipeline.ScanSecrets(diff)
+}
+
+// PipelineAggregateFindings deduplicates, boosts consensus, ranks, and caps
+// panel findings (re-exported for cmd/wp runner combine).
+func PipelineAggregateFindings(in []PipelineAggregatedFinding, maxFindings int) ([]PipelineAggregatedFinding, []PipelineAggregatedFinding) {
+	return pipeline.AggregateFindings(in, maxFindings)
+}

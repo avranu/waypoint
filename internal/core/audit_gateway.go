@@ -1005,6 +1005,16 @@ func gatewayRefusedView(err error) *GatewayTaskView {
 	return v
 }
 
+// gatewayQueuedTooLong is the gateway_error of a task its runner stopped
+// after it waited GatewayQueueMax in the gateway's queue (WP-2101): the
+// gateway is backed up, which is busy, so a chain with no local fallback
+// left is tried again later rather than failed.
+const gatewayQueuedTooLong = "queued_too_long"
+
+// gatewayQueueMax is the GatewayQueueMax of an audit's gateway job that has
+// a local model to fall back to (localAuditFallback).
+const gatewayQueueMax = 20 * time.Minute
+
 // gatewayOutcome sorts a gateway audit's failure by the kind its runner
 // reported, as auditFailureKind sorts a CLI's by its words: spent (the
 // gateway's allowance), busy (the chain may try it again later), unreadable
@@ -1014,7 +1024,7 @@ func gatewayOutcome(kind string) string {
 	switch kind {
 	case "quota":
 		return "spent"
-	case "rate_limit", "blocked", "unavailable", "queue_full", "unreachable", "interrupted", "intake_timeout":
+	case "rate_limit", "blocked", "unavailable", "queue_full", "unreachable", "interrupted", "intake_timeout", gatewayQueuedTooLong:
 		return "busy"
 	case "invalid_output":
 		return "unreadable"

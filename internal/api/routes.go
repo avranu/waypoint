@@ -387,6 +387,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/views", a(s.createView))
 	mux.HandleFunc("PATCH /api/v1/views/{id}", a(s.updateView))
 	mux.HandleFunc("DELETE /api/v1/views/{id}", a(s.deleteView))
+	s.pipelineRoutes(mux)
 	mux.HandleFunc("GET /api/v1/stream", s.stream)
 
 	mux.HandleFunc("/api/", func(w http.ResponseWriter, r *http.Request) {

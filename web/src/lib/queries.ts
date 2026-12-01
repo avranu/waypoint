@@ -84,6 +84,14 @@ import type {
   ReviewModelOptions,
   TaskSummaryPage,
 } from './autopilot'
+import type {
+  PipelineCheckRunRecord,
+  PipelineEfficacyReport,
+  ResolvedPipeline,
+  SavePipelineOverrideInput,
+  SaveUserPipelineDefaultsInput,
+  UserPipelineDefaults,
+} from './pipeline'
 
 const MIN = 60_000
 
@@ -548,6 +556,46 @@ export const q = {
     queryOptions({
       queryKey: ['invites'],
       queryFn: () => api.get<PendingInvite[]>('/admin/invites'),
+    }),
+  userPipelineDefaults: () =>
+    queryOptions({
+      queryKey: ['userPipelineDefaults'],
+      queryFn: () => api.get<UserPipelineDefaults>('/me/pipeline-defaults'),
+    }),
+  pipeline: (projectKey: string, repo = '') =>
+    queryOptions({
+      queryKey: ['pipeline', projectKey, repo],
+      queryFn: () =>
+        api.get<ResolvedPipeline>(
+          `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+        ),
+    }),
+  pipelineRuns: (
+    projectKey: string,
+    opts?: { issue?: string; phase?: string; check?: string; limit?: number },
+  ) =>
+    queryOptions({
+      queryKey: ['pipelineRuns', projectKey, opts ?? {}],
+      queryFn: () =>
+        api.get<PipelineCheckRunRecord[]>(
+          `/projects/${enc(projectKey)}/pipeline/runs${qs({
+            issue: opts?.issue || undefined,
+            phase: opts?.phase || undefined,
+            check: opts?.check || undefined,
+            limit: opts?.limit,
+          })}`,
+        ),
+    }),
+  pipelineEfficacy: (projectKey: string, repo = '', days = 30) =>
+    queryOptions({
+      queryKey: ['pipelineEfficacy', projectKey, repo, days],
+      queryFn: () =>
+        api.get<PipelineEfficacyReport>(
+          `/projects/${enc(projectKey)}/pipeline/efficacy${qs({
+            repo: repo || undefined,
+            days,
+          })}`,
+        ),
     }),
 }
 
@@ -1256,3 +1304,70 @@ export const structuredOutcomesQuery = (project: string, repo = '', days = 30) =
       ),
     staleTime: 2 * MIN,
   })
+
+export function useSaveUserPipelineDefaults() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: (input: SaveUserPipelineDefaultsInput) =>
+      api.patch<UserPipelineDefaults>('/me/pipeline-defaults', input),
+    onSuccess: () => {
+      qc.invalidateQueries({ queryKey: ['userPipelineDefaults'] })
+      qc.invalidateQueries({ queryKey: ['pipeline'] })
+    },
+  })
+}
+
+export function useSavePipeline() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({
+      projectKey,
+      repo = '',
+      input,
+    }: {
+      projectKey: string
+      repo?: string
+      input: SavePipelineOverrideInput
+    }) =>
+      api.put<ResolvedPipeline>(
+        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
+        input,
+      ),
+    onSuccess: (res, { projectKey, repo = '' }) => {
+      // Cache under the scope that was actually written so a re-render cannot
+      // write one scope's response into another scope's cache entry.
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+    },
+    onSettled: (_res, _err, { projectKey }) => {
+      // Invalidate on both success and error (e.g. 409 conflict) so the UI
+      // refreshes immediately for "Reload latest".
+      qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
+    },
+  })
+}
+
+export function useResetPipeline() {
+  const qc = useQueryClient()
+  return useMutation({
+    // version is the scope's version the page read: the server refuses to
+    // reset an override saved since.
+    mutationFn: ({
+      projectKey,
+      repo = '',
+      version,
+    }: {
+      projectKey: string
+      repo?: string
+      version: number
+    }) =>
+      api.del<ResolvedPipeline>(
+        `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined, version })}`,
+      ),
+    onSuccess: (res, { projectKey, repo = '' }) => {
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+    },
+    onSettled: (_res, _err, { projectKey }) => {
+      qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
+    },
+  })
+}

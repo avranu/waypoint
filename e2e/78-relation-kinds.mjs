@@ -1,9 +1,11 @@
-// Relation kinds (WP-1036): Add relation offers tension and supersedes, and
+// Relation kinds (WP-1036, WP-2124): Add relation offers tension and supersedes, and
 // a follow-up's fix or expansion; the relation lists show the subkind and
-// read tension the same from both ends. Run after 01-signup-flow (user
-// robin, an admin).
+// read tension the same from both ends; rewrite-inferred and unknown `found`
+// badges render cleanly without breaking the issue page. Run after 01-signup-flow
+// (user robin, an admin).
 import { chromium } from "playwright";
 import fs from "node:fs";
+import { DatabaseSync } from "node:sqlite";
 import { looks } from "./looks.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
@@ -116,6 +118,53 @@ async function run(width, scheme) {
   await page.goto(`${base}/issue/${simple.key}`);
   await page.getByText("In tension with", { exact: true }).waitFor();
   ok(await page.getByRole("link", { name: new RegExp(later.key) }).first().isVisible(), `${tag} tension from the other end`);
+
+  // WP-2124: a rewrite-inferred relation (found: "rewrite") and an unknown
+  // future `found` value both open without crashing the issue page.
+  const prior = await api("POST", "/issues", { project: key, title: "Initial CSV parser" });
+  const rewriter = await api("POST", "/issues", { project: key, title: "Stream CSV parser" });
+  const futurePeer = await api("POST", "/issues", { project: key, title: "Future inferred relation peer" });
+  const prNum = width === 1440 ? 401 : 402;
+  const repo = `acme/csv-${key.toLowerCase()}`;
+  await api("POST", `/issues/${prior.key}/links`, { url: `https://github.com/${repo}/pull/${prNum}` });
+  await api("POST", `/issues/${rewriter.key}/rewritten`, {
+    repo,
+    head: "deadbeef",
+    prs: [{ number: prNum, lines: 80, share: 0.75, at: Date.now() }],
+  });
+  const rwRels = (await api("GET", `/issues/${rewriter.key}`)).relations ?? [];
+  ok(
+    rwRels.some((r) => r.issue.key === prior.key && r.found === "rewrite" && /80 lines/.test(r.note ?? "")),
+    `${tag} rewritten endpoint recorded found=rewrite relation with note`,
+  );
+  const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
+  try {
+    db.prepare(
+      `INSERT INTO issue_relations(source_id, target_id, kind, created_at, found, basis)
+       VALUES (?, ?, 'relates', ?, 'future_source', 'inferred')`,
+    ).run(rewriter.id, futurePeer.id, Date.now());
+  } finally {
+    db.close();
+  }
+
+  await page.goto(`${base}/issue/${rewriter.key}`);
+  await page.getByRole("link", { name: new RegExp(prior.key) }).first().waitFor();
+  const rwBadge = page.getByText("rewrote its lines", { exact: true }).first();
+  await rwBadge.waitFor();
+  const rwTitle = await rwBadge.getAttribute("title");
+  ok(
+    /^A change replaces 80 lines from PR \d+, 75% of the lines it replaces$/.test(rwTitle ?? ""),
+    `${tag} rewrite badge shows evidence tooltip (${rwTitle})`,
+  );
+  await page.getByText("future source", { exact: true }).first().waitFor();
+  ok(true, `${tag} unknown found value renders readable fallback badge`);
+  await page.screenshot({ path: `${out}/relations-found-${width}-${scheme}.png`, fullPage: true });
+  ok(!(await page.evaluate(() => document.documentElement.scrollWidth > window.innerWidth)), `${tag} no sideways scroll with found badges`);
+
+  await page.goto(`${base}/issue/${prior.key}`);
+  await page.getByRole("link", { name: new RegExp(rewriter.key) }).first().waitFor();
+  await page.getByText("rewrote its lines", { exact: true }).first().waitFor();
+  ok(true, `${tag} rewrite relation renders from the other task too`);
   await ctx.close();
 }
 

@@ -41,6 +41,7 @@
   "wide | /settings?tab=notifications | main content under 55% of width": "",
   "wide | /settings?tab=password | main content under 55% of width": "",
   "wide | /settings?tab=profile | main content under 55% of width": "",
+  "wide | /settings?tab=quality | main content under 55% of width": "a settings form like the other settings tabs (tab added in WP-2077)",
   "wide | /settings?tab=runners | main content under 55% of width": "",
   "wide | /settings?tab=sessions | main content under 55% of width": "",
   "wide | /settings?tab=tokens | main content under 55% of width": ""
