@@ -447,6 +447,9 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	}()
 	done := context.WithoutCancel(ctx)
 	fail := func(err error) {
+		if s.isShutdownCancel(ctx) {
+			return
+		}
 		s.log.WarnContext(ctx, "automation run can't continue", "run", run.ID, "err", err)
 		s.endDurable(done, nil, run, err)
 	}
@@ -486,12 +489,18 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 		x.order = append(x.order, st)
 	}
 	err = x.walk(ctx)
-	// Graceful server shutdown cancels the signal ctx before svc.Close()
-	// cancels bgCtx; leave the run 'running' so resumeRuns picks it up on restart.
-	if s.bgCtx.Err() != nil || (ctx.Err() != nil && !errors.Is(context.Cause(ctx), errRunCancelledByUser) && !errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+	if s.isShutdownCancel(ctx) {
 		return
 	}
 	s.endDurable(done, x, run, err)
+}
+
+// isShutdownCancel reports whether ctx was cancelled due to server shutdown
+// (rather than user cancellation or run timeout). Graceful shutdown cancels
+// the signal ctx before svc.Close() cancels bgCtx, so the run must stay
+// 'running' for resumeRuns to pick it up on restart.
+func (s *Service) isShutdownCancel(ctx context.Context) bool {
+	return s.bgCtx.Err() != nil || (ctx.Err() != nil && !errors.Is(context.Cause(ctx), errRunCancelledByUser) && !errors.Is(ctx.Err(), context.DeadlineExceeded))
 }
 
 // runBy: who a manual run's templates say started it.

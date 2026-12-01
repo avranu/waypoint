@@ -544,7 +544,29 @@ func TestAutomationParallelShutdownResumeVsUserCancel(t *testing.T) {
 		t.Fatalf("after title = %q, want %q", afterIss.Title, "After 2/2")
 	}
 
-	// Contrast: explicit user cancel (errRunCancelledByUser) marks the step cancelled.
+	// Shutdown before executeRun loads automation/rule also leaves the run 'running'.
+	aPreLoad := e.addAuto(p, "ShutdownBeforeLoad", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{Type: "parallel", ID: "p0", Steps: []Action{{Type: "create_issue", ID: "c0", Title: "PreLoad"}}}},
+	})
+	preRun := e.manual(aPreLoad, nil)
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE automation_runs SET status = 'running' WHERE id = ?`, preRun.ID); err != nil {
+		t.Fatalf("mark running: %v", err)
+	}
+	preLoaded := e.run(preRun.ID)
+	preCtx, preCancel := context.WithCancel(e.ctx)
+	preCancel()
+	e.s.executeRun(preCtx, preLoaded)
+	if got := e.run(preRun.ID); got.Status != RunRunning {
+		t.Fatalf("shutdown before load: run status = %s (%s), want running", got.Status, got.Error)
+	}
+	e.s.resumeRuns(e.ctx)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(preRun.ID); got.Status != RunSucceeded {
+		t.Fatalf("shutdown before load resumed: run status = %s (%s), want succeeded", got.Status, got.Error)
+	}
+
+	// Contrast: explicit CancelAutomationRun through executeRun marks the step and run cancelled.
 	keyUser := t.Name() + "_user"
 	startedUser := make(chan struct{}, 1)
 	flakyMu.Lock()
@@ -556,23 +578,33 @@ func TestAutomationParallelShutdownResumeVsUserCancel(t *testing.T) {
 		delete(ctxBlockStart, keyUser)
 		flakyMu.Unlock()
 	}()
-	userCtx, userCancel := context.WithCancelCause(e.ctx)
-	n := automationBudget
-	xUser := &execution{
-		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: a,
-		rule: &Rule{Trigger: Trigger{Event: "manual"}, Actions: []Action{{Type: "test_ctx_block", ID: "u1", Extra: map[string]any{"key": keyUser}}}},
-		ev:   &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
-		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
-	}
-	uDone := make(chan error, 1)
-	go func() { uDone <- xUser.walk(userCtx) }()
+	aUser := e.addAuto(p, "UserCancelParallel", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type: "parallel", ID: "fan",
+			Steps: []Action{
+				{Type: "test_ctx_block", ID: "u1", Extra: map[string]any{"key": keyUser}},
+				{Type: "delay", ID: "u2", Extra: map[string]any{"duration": "5m"}},
+			},
+		}},
+	})
+	uRun := e.manual(aUser, nil)
+	uDone := make(chan struct{})
+	go func() {
+		e.s.DrainAutomationRuns(e.ctx)
+		close(uDone)
+	}()
 	<-startedUser
-	userCancel(errRunCancelledByUser)
-	if err := <-uDone; !errors.Is(err, errCancelled) {
-		t.Fatalf("user cancel walk err = %v, want errCancelled", err)
+	if _, err := e.s.CancelAutomationRun(e.ctx, e.admin, uRun.ID); err != nil {
+		t.Fatalf("CancelAutomationRun: %v", err)
 	}
-	if row := xUser.rows[rowKey("u1", 1)]; row == nil || row.Status != "cancelled" {
-		t.Fatalf("user-cancelled step = %+v, want status=cancelled", row)
+	<-uDone
+	gotUser := e.run(uRun.ID)
+	if gotUser.Status != RunCancelled {
+		t.Fatalf("user-cancelled run status = %s (%s), want cancelled", gotUser.Status, gotUser.Error)
+	}
+	if row := stepByID(gotUser, "u1"); row == nil || row.Status != "cancelled" {
+		t.Fatalf("user-cancelled step u1 = %+v, want status=cancelled", row)
 	}
 }
 

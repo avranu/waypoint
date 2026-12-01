@@ -645,6 +645,9 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 				}
 			}
 			if err != nil {
+				if ctx.Err() != nil {
+					return x.handleStepCancel(ctx, row)
+				}
 				row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
 				x.mu.Lock()
 				x.rows[rowKey(id, 1)] = row
@@ -687,6 +690,9 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 			met, err = renderOnlyIf(until, data)
 		}
 		if err != nil {
+			if ctx.Err() != nil {
+				return x.handleStepCancel(ctx, row)
+			}
 			row.Status, row.Error = "failed", excerpt(err.Error(), 500)
 			x.save(row)
 			return fmt.Errorf("repeat: %w", err)
@@ -706,7 +712,7 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 	return nil
 }
 
-// parallel runs leaf child steps concurrently up to max_concurrency (1..8) over
+// parallel runs leaf child steps concurrently up to max_concurrency (1..10) over
 // an immutable pre-parallel snapshot, merges finished branch outputs in
 // declaration order on join, and aggregates all parked waits before settling
 // failures so waiting branches are never abandoned.
