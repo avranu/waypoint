@@ -23,6 +23,7 @@ import (
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // hookHTTPTimeout is how long a hook waits for one request. A var so a test
@@ -37,8 +38,12 @@ const (
 	outboxMaxAge   = 24 * time.Hour
 )
 
-// hookEventInput is what Claude Code gives a hook on stdin.
+// hookEventInput is the canonical hook event input used across all Waypoint
+// hook handlers (decoded directly from Claude Code JSON, or translated from
+// another harness's wire format via internal/harness).
 type hookEventInput struct {
+	Harness         string          `json:"-"` // canonical harness name ("" defaults to "claude")
+	RawEvent        string          `json:"-"` // wire event name before canonicalization
 	SessionID       string          `json:"session_id"`
 	TranscriptPath  string          `json:"transcript_path"`
 	Cwd             string          `json:"cwd"`
@@ -77,9 +82,6 @@ type hookEventInput struct {
 	// versions that don't say.
 	BackgroundTasks json.RawMessage `json:"background_tasks"`
 	SessionCrons    json.RawMessage `json:"session_crons"`
-	// Harness names the non-Claude harness when invoked via an adapter
-	// (e.g. "antigravity"); empty defaults to "claude".
-	Harness string `json:"-"`
 }
 
 // effortLevel is the effort level of a payload: its `effort.level`, "" when
@@ -507,16 +509,25 @@ func gitFactsAt(dir string) gitFacts {
 // has something for the agent; never fails.
 func hookClaudeEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) {
 	var in hookEventInput
-	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil || in.SessionID == "" || in.HookEventName == "" {
+	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {
 		return
 	}
-	hookEventRun(c, in, stdout, noPrompts)
+	rep, post := evalHookEvent(c, in, noPrompts)
+	writeClaudeReply(stdout, rep)
+	if post != nil {
+		post()
+	}
 }
 
-func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
+// evalHookEvent processes one canonical hook event for any harness and
+// returns the canonical harness.Reply plus an optional postWrite callback
+// so session-ending side effects run after stdout is written.
+func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, func()) {
 	if in.SessionID == "" || in.HookEventName == "" {
-		return
+		return harness.Reply{}, nil
 	}
+	cliName := cmpStr(in.Harness, "claude")
+	isClaude := cliName == "claude"
 	raw := in.Prompt
 	if in.HookEventName == "UserPromptSubmit" {
 		in.Prompt = core.UnwrapPasted(in.Prompt)
@@ -533,14 +544,16 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 			}
 		}
 		if refusal := c.noteAttendanceKind(in, typedKind, typedAnswered); refusal != "" {
-			_, _ = stdout.Write(promptStop(refusal))
-			return
+			return harness.Reply{Event: in.HookEventName, RawEvent: in.RawEvent, StopTurn: true, StopReason: refusal}, nil
 		}
 		if id := finishedTask(in.Prompt); id != "" {
 			stop, more := c.shipStop(in, id)
 			if stop != nil {
-				_, _ = stdout.Write(stop)
-				return
+				var sr struct {
+					StopReason string `json:"stopReason"`
+				}
+				_ = json.Unmarshal(stop, &sr)
+				return harness.Reply{Event: in.HookEventName, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil
 			}
 			shipText = more
 		}
@@ -555,7 +568,7 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 	if in.HookEventName == "UserPromptSubmit" {
 		if cmd, _, rest, ok := parseWpCommand(in.Prompt); ok {
 			if !wpServerCommand(cmd) {
-				return
+				return harness.Reply{}, nil
 			}
 			slash = cmd
 			if cmd == "review" {
@@ -571,11 +584,16 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 	}
 	if c.server() == "" || c.token() == "" {
 		if slash != "" {
-			_, _ = stdout.Write(promptStop("Waypoint: this machine isn't logged in (`wp login`), so /wp " + slash + " did nothing."))
+			return harness.Reply{
+				Event:      in.HookEventName,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: "Waypoint: this machine isn't logged in (`wp login`), so /wp " + slash + " did nothing.",
+			}, nil
 		}
-		return
+		return harness.Reply{}, nil
 	}
-	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cmpStr(in.Harness, "claude"), Cwd: in.Cwd,
+	ev := sessionEvent{Event: in.HookEventName, At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cliName, Cwd: in.Cwd,
 		Task: taskBinding()}
 	var git gitFacts
 	if filepath.IsAbs(in.Cwd) {
@@ -648,7 +666,7 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 		c.watchSession(in.SessionID)
 	case "PreToolUse":
 		if in.ToolName != "AskUserQuestion" {
-			return
+			return harness.Reply{}, nil
 		}
 		ev.Tool, ev.ToolInput, ev.ToolUseID = in.ToolName, in.ToolInput, in.ToolUseID
 	case "PostToolUse":
@@ -659,11 +677,11 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 			ev.Tool, ev.ToolInput, ev.ToolUseID = in.ToolName, in.ToolInput, in.ToolUseID
 		case in.ToolName == "Read":
 			c.keepScreenshot(in)
-			return
+			return harness.Reply{}, nil
 		case in.ToolName == "Agent" || in.ToolName == "Task":
-			return
+			return harness.Reply{}, nil
 		default:
-			return
+			return harness.Reply{}, nil
 		}
 	case "Stop":
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
@@ -683,7 +701,7 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, _ = sessionTotals(c, in)
 		c.pushOnSessionEnd(in.SessionID, in.Cwd, in.Reason)
 	default:
-		return
+		return harness.Reply{}, nil
 	}
 	c.hookTimeout = hookHTTPTimeout
 	if in.HookEventName == "SessionEnd" {
@@ -702,14 +720,19 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 		}
 	case "Stop":
 		if over, spent := c.fanoutSessionOver(in.SessionID); over {
+			var rep harness.Reply
 			if res != nil {
-				if out := stopOutput("", strings.TrimSpace(res.Note+"\n"+res.Text)); out != nil {
-					_, _ = stdout.Write(out)
+				if note := strings.TrimSpace(res.Note + "\n" + res.Text); note != "" {
+					rep = harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent, SystemMessage: note}
 				}
 			}
-			endBackgroundSession(in.SessionID)
-			fanoutEnded("budget", in.TranscriptPath, spent)
-			return
+			sid, tp := in.SessionID, in.TranscriptPath
+			return rep, func() {
+				if isClaude {
+					endBackgroundSession(sid)
+				}
+				fanoutEnded("budget", tp, spent)
+			}
 		}
 	case "SessionEnd":
 		fanoutEnded("ended", in.TranscriptPath, c.sessionCost(in.SessionID))
@@ -719,23 +742,35 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 		if res != nil {
 			why = "Waypoint's server doesn't know it yet"
 		}
-		_, _ = stdout.Write(promptStop(fmt.Sprintf("Waypoint: /wp %s did nothing (%s); try again in a moment.", slash, why)))
-		return
+		return harness.Reply{
+			Event:      in.HookEventName,
+			RawEvent:   in.RawEvent,
+			StopTurn:   true,
+			StopReason: fmt.Sprintf("Waypoint: /wp %s did nothing (%s); try again in a moment.", slash, why),
+		}, nil
 	}
 	if res == nil {
 		if in.HookEventName == "SessionStart" {
 			if in.Source == "resume" {
 				if text := strings.TrimSpace(c.withTidyHint("", in)); text != "" {
-					_, _ = stdout.Write(hookContext("SessionStart", truncateUTF8(text, maxSessionContext)))
+					return harness.Reply{
+						Event:    harness.EventSessionStart,
+						RawEvent: in.RawEvent,
+						Context:  truncateUTF8(text, maxSessionContext),
+					}, nil
 				}
-			} else {
-				_, _ = stdout.Write(sessionStartOutput(c.withTidyHint("", in), kit))
+				return harness.Reply{}, nil
 			}
+			return harness.Reply{
+				Event:    harness.EventSessionStart,
+				RawEvent: in.RawEvent,
+				Context:  buildSessionStartContext(c.withTidyHint("", in), kit),
+			}, nil
 		}
 		if shipText != "" {
-			_, _ = stdout.Write(hookContext("UserPromptSubmit", shipText))
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: shipText}, nil
 		}
-		return
+		return harness.Reply{}, nil
 	}
 	c.savePause(res.Pause)
 	c.saveGuard(res.Guard)
@@ -749,43 +784,74 @@ func hookEventRun(c *cli, in hookEventInput, stdout io.Writer, noPrompts bool) {
 			// hasn't had yet (deliverInstructions), so they go through; the
 			// kit is already in the restored context.
 			if text = strings.TrimSpace(joinParts(res.Instructions, text)); text != "" {
-				_, _ = stdout.Write(hookContext("SessionStart", truncateUTF8(text, maxSessionContext)))
+				return harness.Reply{
+					Event:    harness.EventSessionStart,
+					RawEvent: in.RawEvent,
+					Context:  truncateUTF8(text, maxSessionContext),
+				}, nil
 			}
-		} else {
-			_, _ = stdout.Write(sessionStartOutput(joinParts(res.Instructions, text), kit))
+			return harness.Reply{}, nil
 		}
+		return harness.Reply{
+			Event:    harness.EventSessionStart,
+			RawEvent: in.RawEvent,
+			Context:  buildSessionStartContext(joinParts(res.Instructions, text), kit),
+		}, nil
 	case "SubagentStart":
 		if res.Instructions != "" {
-			_, _ = stdout.Write(hookContext("SubagentStart", truncateUTF8(res.Instructions, maxSessionContext)))
+			return harness.Reply{Event: harness.EventSubagentStart, RawEvent: in.RawEvent, Context: truncateUTF8(res.Instructions, maxSessionContext)}, nil
 		}
 	case "UserPromptSubmit":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		if res.Block != "" {
-			_, _ = stdout.Write(promptStop(res.Block))
-			return
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: res.Block}, nil
 		}
 		if text := joinParts(shipText, res.Text); text != "" {
-			_, _ = stdout.Write(hookContext("UserPromptSubmit", text))
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: text}, nil
 		}
 	case "Stop":
 		if rule := c.guardStopped(in.SessionID); rule != "" {
-			if out := stopOutput("", strings.TrimSpace("Quota guard: this session stays stopped ("+rule+") until you type in it.\n"+res.Note)); out != nil {
-				_, _ = stdout.Write(out)
+			var post func()
+			if isClaude {
+				sid := in.SessionID
+				post = func() { endBackgroundSession(sid) }
 			}
-			endBackgroundSession(in.SessionID)
-			return
+			note := strings.TrimSpace("Quota guard: this session stays stopped (" + rule + ") until you type in it.\n" + res.Note)
+			return harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent, SystemMessage: note}, post
 		}
 		text := res.Text
 		if text == "" && res.Await > 0 {
 			text = c.awaitMessage(ev, res.Await)
 		}
-		if out := stopOutput(text, res.Note); out != nil {
-			_, _ = stdout.Write(out)
+		var post func()
+		if isClaude && res.End && text == "" {
+			sid := in.SessionID
+			post = func() { endBackgroundSession(sid) }
 		}
-		if res.End && text == "" {
-			endBackgroundSession(in.SessionID)
+		rep := harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent, SystemMessage: res.Note}
+		if text != "" {
+			rep.Decision, rep.Reason = "continue", text
+		}
+		return rep, post
+	}
+	return harness.Reply{}, nil
+}
+
+// buildSessionStartContext builds the combined startup context text for any harness.
+func buildSessionStartContext(text, kit string) string {
+	ctx := sessionHint
+	if text = strings.TrimSpace(text); text != "" {
+		ctx = text + "\n\n" + ctx
+	}
+	if kit = strings.TrimSpace(kit); kit != "" {
+		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
+			kit = truncateUTF8(kit, max(room-1, 0)) + "…"
+		}
+		if strings.TrimSuffix(kit, "…") != "" {
+			ctx += "\n\n" + kit
 		}
 	}
+	return ctx
 }
 
 // askHint is the one line every session starts with (WP-96): questions end
@@ -800,19 +866,7 @@ var sessionHint = askHint + "\n\nwp syntax (wp X -h for the rest):\n- " + string
 // part, as the additionalContext Claude Code adds to the session.
 // Claude Code keeps 10,000 characters of it; the kit's part is cut to fit.
 func sessionStartOutput(text, kit string) []byte {
-	ctx := sessionHint
-	if text = strings.TrimSpace(text); text != "" {
-		ctx = text + "\n\n" + ctx
-	}
-	if kit = strings.TrimSpace(kit); kit != "" {
-		if room := maxSessionContext - len(ctx) - 2; room < len(kit) {
-			kit = truncateUTF8(kit, max(room-1, 0)) + "…"
-		}
-		if strings.TrimSuffix(kit, "…") != "" {
-			ctx += "\n\n" + kit
-		}
-	}
-	return hookContext("SessionStart", ctx)
+	return hookContext("SessionStart", buildSessionStartContext(text, kit))
 }
 
 // maxSessionContext is what Claude Code keeps of a hook's additionalContext.

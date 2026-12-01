@@ -10,15 +10,17 @@ import (
 	"os/exec"
 	"runtime"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 var setupCmd = &command{
 	name: "setup", group: "Setup", args: "[SERVER] [FLAGS]",
-	summary: "sign in, install Claude Code hooks and the runner",
+	summary: "sign in, install coding-agent hooks and the runner",
 	about: `Safe to run again. Steps:
 
   1. sign in, if needed (approve a code in the browser)
-  2. install the Claude Code hooks, if Claude Code is here (wp hook claude)
+  2. install hooks for installed coding agents: Claude Code, Antigravity (Gemini / T3 Code) (wp hook all)
   3. install the runner, a login service that takes your jobs (wp runner install)
 
 The runner's allowed directories default to the top-level folders where
@@ -64,6 +66,15 @@ var openAnswers = func() io.ReadCloser {
 	return nil
 }
 
+// harnessHookPlan is what wp setup will do for one non-Claude harness.
+type harnessHookPlan struct {
+	adapter   harness.Adapter
+	path      string
+	state     string // current, update, install, skip
+	noPrompts bool
+	err       string
+}
+
 // setupPlan is what wp setup will do.
 type setupPlan struct {
 	me string
@@ -73,12 +84,7 @@ type setupPlan struct {
 	hooksState string
 	hooksSkip  string
 	noPrompts  bool
-
-	agyHooks      bool
-	agyHooksPath  string
-	agyHooksState string
-	agyHooksSkip  string
-	agyNoPrompts  bool
+	extraHooks []harnessHookPlan
 
 	runner     bool
 	runnerOpts runnerOpts
@@ -214,29 +220,31 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 		}
 	}
 
-	switch {
-	case f.noHooks:
-		p.agyHooksSkip = "--no-hooks"
-	case !antigravityInstalled():
-	default:
-		path, err := antigravityHooksPath()
-		if err != nil {
-			return nil, err
-		}
-		res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), noPrompts: f.noPrompts, keepNoPrompts: true, dryRun: true})
-		if err != nil {
-			// agy's own file being unreadable skips its step, not the rest.
-			p.agyHooksSkip = err.Error() + "; fix it and run wp setup again"
-			break
-		}
-		p.agyHooks, p.agyHooksPath, p.agyNoPrompts = true, res.path, res.noPrompts
-		switch {
-		case !res.changed:
-			p.agyHooksState = "current"
-		case res.present:
-			p.agyHooksState = "update"
-		default:
-			p.agyHooksState = "install"
+	if !f.noHooks {
+		home, _ := os.UserHomeDir()
+		for _, a := range harness.NonClaude() {
+			if !harnessInstalledFn(a) {
+				continue
+			}
+			path := a.ConfigPath(home, os.Getenv)
+			if path == "" {
+				continue
+			}
+			res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), NoPrompts: f.noPrompts, KeepNoPrompts: true, DryRun: true})
+			if err != nil {
+				p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: path, state: "skip", err: err.Error()})
+				continue
+			}
+			state := "install"
+			switch {
+			case res.Disabled:
+				state = "disabled"
+			case !res.Changed:
+				state = "current"
+			case res.Present:
+				state = "update"
+			}
+			p.extraHooks = append(p.extraHooks, harnessHookPlan{adapter: a, path: res.Path, state: state, noPrompts: res.NoPrompts})
 		}
 	}
 
@@ -312,20 +320,26 @@ func (c *cli) printPlan(p *setupPlan) {
 		}
 		c.println("  Claude Code      " + verb + " the hooks in " + tildePath(p.hooksPath, home) + " (sessions, requests, usage; " + prompts + ")")
 	}
-	if p.agyHooks {
-		switch p.agyHooksState {
+	for _, eh := range p.extraHooks {
+		label := fmt.Sprintf("  %-16s ", eh.adapter.Label())
+		switch eh.state {
+		case "skip":
+			c.println(label + "skipped: " + eh.err)
+		case "disabled":
+			c.println(label + "the hooks in " + tildePath(eh.path, home) + " are installed but disabled (run wp hook " + eh.adapter.Name() + " to re-enable)")
 		case "current":
-			c.println("  Antigravity      the hooks in " + tildePath(p.agyHooksPath, home) + " are up to date")
+			c.println(label + "the hooks in " + tildePath(eh.path, home) + " are up to date")
 		default:
-			verb := map[string]string{"install": "install", "update": "update"}[p.agyHooksState]
 			prompts := "prompts sent"
-			if p.agyNoPrompts {
+			if eh.noPrompts {
 				prompts = "no prompts"
 			}
-			c.println("  Antigravity      " + verb + " the hooks in " + tildePath(p.agyHooksPath, home) + " (sessions, guards, usage; " + prompts + ")")
+			extra := ""
+			if eh.adapter.Caps().RequiresHookTrust {
+				extra = "; approve with /hooks"
+			}
+			c.println(label + eh.state + " the hooks in " + tildePath(eh.path, home) + " (sessions, guards, nudges; " + prompts + extra + ")")
 		}
-	} else if p.agyHooksSkip != "" && p.agyHooksSkip != "--no-hooks" {
-		c.println("  Antigravity      skipped: " + p.agyHooksSkip)
 	}
 	if !p.runner {
 		c.println("  runner           skipped: " + p.runnerSkip)
@@ -391,24 +405,38 @@ func (c *cli) runSetup(p *setupPlan) error {
 		summary = append(summary, "Claude Code hooks: skipped ("+p.hooksSkip+").")
 	}
 
-	if p.agyHooks {
-		path, err := antigravityHooksPath()
-		if err != nil {
-			return err
+	for _, eh := range p.extraHooks {
+		if eh.state == "skip" {
+			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+eh.err+").")
+			continue
+		}
+		if eh.state == "disabled" {
+			summary = append(summary, eh.adapter.Label()+" hooks: installed but disabled in "+tildePath(eh.path, home)+" (run wp hook "+eh.adapter.Name()+" to re-enable).")
+			continue
 		}
 		exe := hookExe()
-		res, err := installAntigravityHooks(path, hookInstallOpts{exe: exe, noPrompts: p.agyNoPrompts, keepNoPrompts: true})
+		res, err := eh.adapter.Install(eh.path, harness.InstallOpts{Exe: exe, NoPrompts: eh.noPrompts, KeepNoPrompts: true})
 		if err != nil {
-			return err
+			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+err.Error()+").")
+			continue
 		}
-		if !res.changed {
-			summary = append(summary, "Antigravity hooks: up to date in "+tildePath(res.path, home)+".")
-		} else {
-			s := "Antigravity hooks: installed in " + tildePath(res.path, home)
-			if res.backup != "" {
-				s += " (the old file is " + tildePath(res.backup, home) + ")"
+		c.recordHarnessHooks(eh.adapter.Name(), eh.path, res, exe, false)
+		if !res.Changed {
+			if eh.adapter.Caps().RequiresHookTrust {
+				summary = append(summary, eh.adapter.Label()+" hooks: up to date in "+tildePath(res.Path, home)+" (approve with /hooks if edited).")
+			} else {
+				summary = append(summary, eh.adapter.Label()+" hooks: up to date in "+tildePath(res.Path, home)+".")
 			}
-			summary = append(summary, s+".")
+		} else {
+			s := eh.adapter.Label() + " hooks: installed in " + tildePath(res.Path, home)
+			if res.Backup != "" {
+				s += " (the old file is " + tildePath(res.Backup, home) + ")"
+			}
+			if eh.adapter.Caps().RequiresHookTrust {
+				summary = append(summary, s+"; run /hooks in "+eh.adapter.Label()+" to approve them.")
+			} else {
+				summary = append(summary, s+"; they update themselves when wp does.")
+			}
 		}
 	}
 

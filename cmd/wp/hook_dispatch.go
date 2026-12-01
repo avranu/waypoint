@@ -1,0 +1,530 @@
+package main
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+)
+
+// harnessInstalledFn reports whether a given non-Claude harness appears
+// installed on this machine (tests swap it so PATH binaries don't leak into
+// setup/doctor assertions).
+var harnessInstalledFn = func(a harness.Adapter) bool {
+	if a.Name() == "claude" {
+		return claudeInstalled()
+	}
+	if a.Name() == "antigravity" {
+		return antigravityInstalled()
+	}
+	home, _ := os.UserHomeDir()
+	return a.Installed(home, os.Getenv, exec.LookPath)
+}
+
+// writeClaudeReply encodes a canonical Reply with Claude Code's adapter and
+// writes it to stdout. Returns true when bytes were written without error.
+func writeClaudeReply(stdout io.Writer, r harness.Reply) bool {
+	out := harness.ByName("claude").Encode(r)
+	if len(out) == 0 {
+		return false
+	}
+	_, err := stdout.Write(out)
+	return err == nil
+}
+
+func hookEventInputFrom(ev harness.Event) hookEventInput {
+	return hookEventInput{
+		Harness:         ev.Harness,
+		RawEvent:        ev.RawEvent,
+		SessionID:       ev.SessionID,
+		TranscriptPath:  ev.TranscriptPath,
+		Cwd:             ev.Cwd,
+		HookEventName:   ev.Event,
+		Source:          ev.Source,
+		Model:           ev.Model,
+		Prompt:          ev.Prompt,
+		SessionTitle:    ev.SessionTitle,
+		NotifType:       ev.NotifType,
+		Message:         ev.Message,
+		StopHookActive:  ev.StopHookActive,
+		LastMessage:     ev.LastMessage,
+		ToolName:        ev.ToolName,
+		ToolInput:       ev.ToolInput,
+		ToolUseID:       ev.ToolUseID,
+		ToolResponse:    ev.ToolResponse,
+		Reason:          ev.Reason,
+		AgentID:         ev.AgentID,
+		AgentType:       ev.AgentType,
+		AgentTranscript: ev.AgentTranscript,
+		PermissionMode:  ev.PermissionMode,
+		EffortRaw:       ev.EffortRaw,
+		Trigger:         ev.Trigger,
+		FilePath:        ev.FilePath,
+		MemoryType:      ev.MemoryType,
+		LoadReason:      ev.LoadReason,
+		FromModel:       ev.FromModel,
+		ToModel:         ev.ToModel,
+		RequestedModel:  ev.RequestedModel,
+		BackgroundTasks: ev.BackgroundTasks,
+		SessionCrons:    ev.SessionCrons,
+	}
+}
+
+func runPostWrite(fns ...func()) {
+	for _, fn := range fns {
+		if fn != nil {
+			fn()
+		}
+	}
+}
+
+func promptDigest(s string) string {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:16])
+}
+
+// hookRunCmd is `wp hook run --harness NAME --kind KIND [--no-prompts]`.
+func hookRunCmd(c *cli, args []string) error {
+	fs := c.flags()
+	hName := fs.String("harness", "", "harness name")
+	kind := fs.String("kind", "", "hook kind")
+	noPrompts := fs.Bool("no-prompts", false, "")
+	if _, err := c.parse(fs, args); err != nil {
+		return nil
+	}
+	adapter := harness.ByName(*hName)
+	if adapter == nil {
+		return nil
+	}
+	hookRun(c, adapter, *kind, os.Stdin, c.out, *noPrompts)
+	return nil
+}
+
+// hookRun decodes one wire hook payload using adapter, executes Waypoint's
+// harness-agnostic policy handlers for kind, routes advisory context according
+// to adapter.Caps(), and encodes the resulting Reply back to stdout.
+func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdout io.Writer, noPrompts bool) {
+	maxBytes := int64(4 << 20)
+	if kind == harness.KindPreTool {
+		maxBytes = guardInputMax
+	}
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxBytes+1))
+	if err != nil || int64(len(raw)) > maxBytes {
+		if kind == harness.KindPreTool {
+			why := err
+			if why == nil {
+				why = fmt.Errorf("it is over %d MB", maxBytes>>20)
+			}
+			if os.Getenv(runnerReadOnlyEnv) != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{
+					Event:    harness.EventPreToolUse,
+					Decision: "deny",
+					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+				})
+				return
+			}
+			rep, post := c.evalGuardUnreadable(why)
+			writeAdapterReply(stdout, adapter, rep)
+			runPostWrite(post)
+			return
+		}
+		writeAdapterReply(stdout, adapter, harness.Reply{})
+		return
+	}
+	ev, err := adapter.Decode(raw)
+	if err != nil {
+		if kind == harness.KindPreTool {
+			why := fmt.Errorf("it isn't JSON: %w", err)
+			if os.Getenv(runnerReadOnlyEnv) != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{
+					Event:    harness.EventPreToolUse,
+					Decision: "deny",
+					Reason:   "This is a read-only job, and this call couldn't be read (" + why.Error() + ").",
+				})
+				return
+			}
+			rep, post := c.evalGuardUnreadable(why)
+			writeAdapterReply(stdout, adapter, rep)
+			runPostWrite(post)
+			return
+		}
+		writeAdapterReply(stdout, adapter, harness.Reply{})
+		return
+	}
+	harness.FillEventFromKind(adapter, &ev, kind)
+	in := hookEventInputFrom(ev)
+	// Keep one canonical transcript file per Antigravity conversation so read
+	// offsets, burn metering, task usage reports, and usage sync never diverge.
+	if adapter.Name() == "antigravity" && in.TranscriptPath != "" {
+		in.TranscriptPath = canonicalAntigravityUsagePath(in.TranscriptPath)
+	}
+	caps := adapter.Caps()
+	if c.agent == "" {
+		if _, set := c.explicitAgent(); !set {
+			c.agent = adapter.AgentIdentity()
+		}
+	}
+
+	switch kind {
+	case harness.KindEvent:
+		var slashRep harness.Reply
+		if in.HookEventName == harness.EventUserPromptSubmit {
+			// Do not mistake a Stop-hook continuation prompt (re-injected by
+			// Gemini CLI or Codex) for a human typing a new prompt.
+			if c.consumeMatchingContinuation(in.SessionID, promptDigest(in.Prompt)) {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent})
+				return
+			}
+			slashRep = evalHookSlash(c, in)
+			if slashRep.StopTurn {
+				writeAdapterReply(stdout, adapter, slashRep)
+				return
+			}
+			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
+		}
+		rep, post := evalHookEvent(c, in, noPrompts)
+		if in.HookEventName == harness.EventUserPromptSubmit && !rep.StopTurn {
+			deferred := c.takeDeferredHookNotes(in.SessionID)
+			combined := joinParts(slashRep.Context, joinParts(rep.Context, deferred))
+			if combined != "" {
+				rep.Event, rep.RawEvent, rep.Context = harness.EventUserPromptSubmit, in.RawEvent, combined
+			}
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		runPostWrite(post)
+
+	case harness.KindPreInvocation:
+		// Antigravity fires PreInvocation before every model call in a turn.
+		// initialNumSteps grows with trajectory steps inside one turn, so key
+		// turn deduplication on sha256(lastUserInput) alone (never storing raw
+		// prompt text) and clear it on Stop; suppress Stop-hook continuations
+		// so they never clear unattended state or rerun /wp commands.
+		var parts []string
+		var postFns []func()
+		pHash := promptDigest(in.Prompt)
+		isContinuation := false
+		if in.SessionID != "" && pHash != "" {
+			prevHash := c.lastHarnessPrompt(in.SessionID)
+			if _, h, ok := strings.Cut(prevHash, "|"); ok {
+				prevHash = h
+			}
+			if c.consumeMatchingContinuation(in.SessionID, pHash) ||
+				((ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && (prevHash == pHash || prevHash == "")) {
+				isContinuation = true
+				c.clearHarnessContinuation(in.SessionID)
+				if prevHash != pHash {
+					c.rememberHarnessPrompt(in.SessionID, pHash)
+				}
+			}
+		}
+		isNewPrompt := !isContinuation && in.SessionID != "" && pHash != "" && c.isNewHarnessPrompt(in.SessionID, pHash)
+		// A pending turn stop (wp ship's, from PostToolUse) ends the turn it
+		// was set in; a person's new prompt starts another, which it doesn't.
+		if stopReason := c.takeDeferredStop(in.SessionID); stopReason != "" && !isNewPrompt {
+			writeAdapterReply(stdout, adapter, harness.Reply{
+				Event:      harness.EventPreInvocation,
+				RawEvent:   in.RawEvent,
+				StopTurn:   true,
+				StopReason: stopReason,
+			})
+			return
+		}
+		// A subagent's first prompt was written by the model that started it:
+		// no /wp command in it runs, and it isn't a person's prompt.
+		if isNewPrompt && c.isSubagentPrompt(pHash) {
+			c.clearHarnessContinuation(in.SessionID)
+			c.rememberHarnessPrompt(in.SessionID, pHash)
+			isNewPrompt = false
+		}
+		if isNewPrompt {
+			c.clearHarnessContinuation(in.SessionID)
+			promptIn := in
+			promptIn.HookEventName = harness.EventUserPromptSubmit
+			slashRep := evalHookSlash(c, promptIn)
+			if slashRep.StopTurn {
+				slashRep.Event = harness.EventPreInvocation
+				writeAdapterReply(stdout, adapter, slashRep)
+				return
+			}
+			c.resumeTaskClock(in.SessionID, in.Cwd, in.Prompt)
+			evRep, evPost := evalHookEvent(c, promptIn, noPrompts)
+			if evPost != nil {
+				postFns = append(postFns, evPost)
+			}
+			if evRep.StopTurn {
+				// Preserve any /wp btw/exe note consumed by evalHookSlash so it
+				// is not lost when evalHookEvent stops the turn.
+				if slashRep.Context != "" {
+					c.addDeferredHookNote(in.SessionID, slashRep.Context)
+				}
+				evRep.Event = harness.EventPreInvocation
+				writeAdapterReply(stdout, adapter, evRep)
+				runPostWrite(postFns...)
+				return
+			}
+			c.rememberHarnessPrompt(in.SessionID, pHash)
+			if slashRep.Context != "" {
+				parts = append(parts, slashRep.Context)
+			}
+			if evRep.Context != "" {
+				parts = append(parts, evRep.Context)
+			}
+		}
+		if deferred := c.takeDeferredHookNotes(in.SessionID); deferred != "" {
+			parts = append(parts, deferred)
+		}
+		if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {
+			parts = append(parts, note)
+		}
+		rep := harness.Reply{
+			Event:    harness.EventPreInvocation,
+			RawEvent: in.RawEvent,
+			Context:  strings.Join(parts, "\n\n"),
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		runPostWrite(postFns...)
+
+	case harness.KindPreTool:
+		rep := harness.Reply{Event: harness.EventPreToolUse, RawEvent: in.RawEvent}
+		if os.Getenv(runnerReadOnlyEnv) != "" {
+			if in.ToolName == "" {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job, and this call names no tool."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+			if !readJobTool(in.ToolName) {
+				rep.Decision = "deny"
+				rep.Reason = "This is a read-only job: only reading and searching files is allowed, not " + cmpStr(ev.RawToolName, in.ToolName) + "."
+				writeAdapterReply(stdout, adapter, rep)
+				return
+			}
+		}
+		// PreToolUse matches "*" on Antigravity so read-only jobs reach every
+		// tool; in normal sessions, unwatched tools fast-path to silence.
+		if in.ToolName == "" || !preToolWatched(in.ToolName) {
+			writeAdapterReply(stdout, adapter, rep)
+			return
+		}
+		var notes []string
+		var postFns []func()
+
+		if adapter.Name() == "antigravity" && ev.RawToolName == "invoke_subagent" {
+			c.noteSubagentPrompts(harness.AntigravitySubagentPrompts(ev.RawToolInput))
+		}
+		guardRep, guardPost := evalHookGuard(c, in)
+		if guardPost != nil {
+			postFns = append(postFns, guardPost)
+		}
+		if guardRep.Decision == "deny" {
+			guardRep.RawEvent = in.RawEvent
+			writeAdapterReply(stdout, adapter, guardRep)
+			runPostWrite(postFns...)
+			return
+		}
+		if guardRep.Context != "" {
+			notes = append(notes, guardRep.Context)
+		}
+
+		if in.ToolName == harness.ToolAgent || in.ToolName == harness.ToolTask {
+			gateRep := evalHookGate(c, in)
+			if gateRep.Decision == "deny" {
+				gateRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, gateRep)
+				runPostWrite(postFns...)
+				return
+			}
+			if gateRep.Context != "" {
+				notes = append(notes, gateRep.Context)
+			}
+		}
+
+		if in.ToolName == harness.ToolBash || in.ToolName == harness.ToolRead || in.ToolName == harness.ToolMonitor {
+			nudgeRep, nudgePost := evalHookNudge(c, in)
+			if nudgePost != nil {
+				postFns = append(postFns, nudgePost)
+			}
+			if nudgeRep.Decision == "allow" {
+				rep.Decision, rep.Reason = nudgeRep.Decision, nudgeRep.Reason
+			}
+			if nudgeRep.Context != "" {
+				notes = append(notes, nudgeRep.Context)
+			}
+		}
+
+		if in.ToolName == harness.ToolAskUserQuestion {
+			_, evPost := evalHookEvent(c, in, noPrompts)
+			if evPost != nil {
+				postFns = append(postFns, evPost)
+			}
+		}
+
+		if len(notes) > 0 {
+			combined := strings.Join(notes, "\n\n")
+			if caps.PreToolContext {
+				rep.Context = combined
+			} else if caps.DeferredContextHook || caps.PostToolContext {
+				c.addDeferredHookNote(in.SessionID, combined)
+			}
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		runPostWrite(postFns...)
+
+	case harness.KindPostTool:
+		var postFns []func()
+		if in.ToolName == harness.ToolRead {
+			c.keepScreenshot(in)
+		}
+		if in.ToolName == harness.ToolAskUserQuestion || (in.ToolName == harness.ToolBash && c.watching(in.SessionID)) {
+			_, evPost := evalHookEvent(c, in, noPrompts)
+			if evPost != nil {
+				postFns = append(postFns, evPost)
+			}
+		}
+
+		var notes []string
+		burnRep, burnPost := evalHookBurn(c, in)
+		if burnPost != nil {
+			postFns = append(postFns, burnPost)
+		}
+		if burnRep.StopTurn {
+			if caps.PostToolContext {
+				burnRep.RawEvent = in.RawEvent
+				writeAdapterReply(stdout, adapter, burnRep)
+				runPostWrite(postFns...)
+				return
+			}
+			if caps.DeferredContextHook && burnRep.StopReason != "" {
+				c.setDeferredStop(in.SessionID, burnRep.StopReason)
+			}
+		}
+		if burnRep.Context != "" {
+			notes = append(notes, burnRep.Context)
+		}
+
+		waitRep, waitAck := evalHookWait(c, in)
+		if waitRep.Context != "" {
+			notes = append(notes, waitRep.Context)
+		}
+
+		if !caps.AsyncHooks {
+			c.detachPausePullIfDue()
+		}
+
+		rep := harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent}
+		// Harnesses whose PreToolUse cannot emit context but PostToolUse can
+		// (Gemini CLI) flush PreToolUse deferred notes here.
+		if caps.PostToolContext {
+			if deferred := c.takeDeferredHookNotes(in.SessionID); deferred != "" {
+				notes = append([]string{deferred}, notes...)
+			}
+		}
+		deferredSaved := false
+		if len(notes) > 0 {
+			combined := strings.Join(notes, "\n\n")
+			if caps.PostToolContext {
+				rep.Context = combined
+			} else if caps.DeferredContextHook {
+				deferredSaved = c.addDeferredHookNote(in.SessionID, combined)
+			}
+		}
+		written := writeAdapterReply(stdout, adapter, rep)
+		if waitAck != nil && ((caps.PostToolContext && written) || deferredSaved) {
+			waitAck()
+		}
+		runPostWrite(postFns...)
+
+	case harness.KindStop:
+		// The event and the reply come first, the usage report after: it
+		// makes requests of its own, and a slow server must not cost the
+		// turn's end or its continuation (Audit 2460.13, 2501.6).
+		rep, post := evalHookEvent(c, in, noPrompts)
+		// The turn is over: a stop wp ship left for it has nothing to end.
+		_ = c.takeDeferredStop(in.SessionID)
+		switch {
+		case rep.Decision == "continue" && rep.Reason != "":
+			c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
+		case ev.FullyIdle != nil && !*ev.FullyIdle:
+			// Background work still runs: Antigravity calls the model again
+			// when it ends, with the same last prompt, which is no new one.
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
+				if _, after, ok := strings.Cut(h, "|"); ok {
+					h = after
+				}
+				c.setHarnessContinuation(in.SessionID, h)
+			}
+		default:
+			c.clearHarnessPrompt(in.SessionID)
+		}
+		if rep.Event == "" {
+			rep.Event = harness.EventStop
+		}
+		if rep.RawEvent == "" {
+			rep.RawEvent = in.RawEvent
+		}
+		writeAdapterReply(stdout, adapter, rep)
+		c.reportTaskUsageAfter(in, caps)
+		if !caps.AsyncHooks {
+			c.detachUsageSync(in.SessionID, in.TranscriptPath)
+		}
+		runPostWrite(post)
+		c.refreshHarnessHooks(adapter)
+
+	case harness.KindSessionEnd:
+		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
+		// report's requests, which run on in a process of their own.
+		rep, post := evalHookEvent(c, in, noPrompts)
+		writeAdapterReply(stdout, adapter, rep)
+		c.reportTaskUsageAfter(in, caps)
+		if !caps.AsyncHooks {
+			c.detachUsageSync(in.SessionID, in.TranscriptPath)
+		}
+		runPostWrite(post)
+	}
+}
+
+func preToolWatched(name string) bool {
+	switch name {
+	case harness.ToolBash, harness.ToolRead, harness.ToolEdit, harness.ToolWrite,
+		harness.ToolMultiEdit, harness.ToolNotebookEdit, harness.ToolAgent,
+		harness.ToolTask, harness.ToolAskUserQuestion, harness.ToolMonitor:
+		return true
+	}
+	return false
+}
+
+// reportTaskUsage reports incremental transcript usage to any task claimed in
+// cwd and pauses its clock (or simply pauses the clock when no transcript path
+// is available).
+func (c *cli) reportTaskUsage(sessionID, transcriptPath, cwd string) {
+	if transcriptPath != "" && sessionID != "" {
+		inBytes, _ := json.Marshal(map[string]string{
+			"session_id":      sessionID,
+			"transcript_path": transcriptPath,
+			"cwd":             cwd,
+		})
+		hookClaudeReport(c, bytes.NewReader(inBytes))
+		return
+	}
+	c.pauseTaskClock(sessionID, cwd)
+}
+
+func writeAdapterReply(stdout io.Writer, adapter harness.Adapter, r harness.Reply) bool {
+	out := adapter.Encode(r)
+	if len(out) == 0 {
+		return false
+	}
+	_, err := stdout.Write(out)
+	return err == nil
+}

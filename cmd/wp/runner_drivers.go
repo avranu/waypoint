@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -786,12 +787,15 @@ var agyReadGuard = func() error {
 	if err != nil {
 		return err
 	}
-	res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+	a := harness.ByName("antigravity")
+	res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
 	switch {
 	case err != nil:
 		return err
-	case res.changed:
+	case res.Changed:
 		return errors.New("wp's Antigravity hooks, which keep it from writing, aren't installed or are out of date: run wp hook antigravity")
+	case !harness.AntigravityHookEnabled(path):
+		return errors.New("wp's Antigravity hooks are disabled in " + path + ": enable them or run wp hook antigravity")
 	}
 	return nil
 }
