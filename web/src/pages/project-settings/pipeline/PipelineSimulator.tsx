@@ -39,7 +39,7 @@ const PRESETS: Preset[] = [
     id: 'concurrency',
     label: 'Concurrency + Worker Fix',
     paths: 'internal/core/worker_pool.go\ninternal/core/worker_pool_test.go',
-    diff: 'diff --git a/internal/core/worker_pool.go b/internal/core/worker_pool.go\n+var mu sync.Mutex\n+go func() { mu.Lock(); defer mu.Unlock() }()\n',
+    diff: 'diff --git a/internal/core/worker_pool.go b/internal/core/worker_pool.go\n--- a/internal/core/worker_pool.go\n+++ b/internal/core/worker_pool.go\n@@ -10,0 +11,2 @@\n+var mu sync.Mutex\n+go func() { mu.Lock(); defer mu.Unlock() }()\n',
     stakes: 'elevated',
     round: 1,
     humanTask: false,
@@ -122,11 +122,13 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
     )
   }
 
+  const overridesKey = isDirty && includeDraft ? JSON.stringify(overrides) : ''
+
   useEffect(() => {
     runSimulation({ clearFirst: true })
-    // Re-run cleanly when project/repo/saved-version or draft-inclusion changes.
+    // Re-run cleanly when project/repo/saved-version or included draft overrides change.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [projectKey, repo, scopeVersion, includeDraft, isDirty])
+  }, [projectKey, repo, scopeVersion, includeDraft, isDirty, overridesKey])
 
   const applyPreset = (p: Preset) => {
     setPathsText(p.paths)
@@ -212,7 +214,7 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
               rows={4}
               value={diffText}
               onChange={(e) => setDiffText(e.target.value)}
-              placeholder="diff --git a/file.go b/file.go&#10;+func handle() {}"
+              placeholder="diff --git a/file.go b/file.go&#10;--- a/file.go&#10;+++ b/file.go&#10;@@ -1,0 +1,1 @@&#10;+func handle() {}"
               className="w-full rounded-lg border border-line bg-bg px-3 py-2 font-mono text-xs text-fg focus:border-accent focus:outline-none"
             />
           </div>
@@ -380,7 +382,13 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
                         <div className="text-[10px] text-subtle">{st.condition}</div>
                       )}
                     </div>
-                    <Badge>{st.will_run ? 'Run' : st.skip_reason || 'Skip'}</Badge>
+                    <Badge>
+                      {!st.will_run
+                        ? st.skip_reason || 'Skip'
+                        : st.condition
+                          ? 'Conditional'
+                          : 'Run'}
+                    </Badge>
                   </div>
                 ))}
               </div>

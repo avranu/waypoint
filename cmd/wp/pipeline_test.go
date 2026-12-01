@@ -555,11 +555,12 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 		}
 	}
 
-	// 2. wp pipeline simulate --json + validation errors
+	// 2. wp pipeline simulate --json (defaults --stakes to "" / server unknown) + validation & file errors
+	gotSim = core.PipelineSimulateInput{}
 	out.Reset()
 	errb.Reset()
-	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--json"}, &out, &errb); code != 0 || !strings.Contains(out.String(), `"diff_profile"`) {
-		t.Fatalf("pipeline simulate --json: code=%d out=%s err=%s", code, out.String(), errb.String())
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--json"}, &out, &errb); code != 0 || !strings.Contains(out.String(), `"diff_profile"`) || gotSim.Stakes != "" {
+		t.Fatalf("pipeline simulate --json: code=%d stakes=%q out=%s err=%s", code, gotSim.Stakes, out.String(), errb.String())
 	}
 	out.Reset()
 	errb.Reset()
@@ -570,6 +571,35 @@ func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
 	errb.Reset()
 	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--human=maybe"}, &out, &errb); code == 0 {
 		t.Fatalf("expected invalid --human to fail")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", filepath.Join(cfgDir, "missing.diff")}, &out, &errb); code == 0 {
+		t.Fatalf("expected missing --diff-file to fail")
+	}
+	badOv := filepath.Join(cfgDir, "bad.json")
+	_ = os.WriteFile(badOv, []byte(`{not-json`), 0o600)
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--override-file", badOv}, &out, &errb); code == 0 {
+		t.Fatalf("expected invalid --override-file JSON to fail")
+	}
+	// Stdin "-" diff-file reads diff text cleanly.
+	oldStdin := os.Stdin
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wPipe.WriteString("diff --git a/stdin.go b/stdin.go\n--- a/stdin.go\n+++ b/stdin.go\n@@ -0,0 +1,1 @@\n+package s\n")
+	_ = wPipe.Close()
+	os.Stdin = rPipe
+	out.Reset()
+	errb.Reset()
+	code = run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", "-"}, &out, &errb)
+	os.Stdin = oldStdin
+	_ = rPipe.Close()
+	if code != 0 || !strings.Contains(gotSim.Diff, "stdin.go") {
+		t.Fatalf("pipeline simulate --diff-file -: code=%d diff=%q err=%s", code, gotSim.Diff, errb.String())
 	}
 
 	// 3. wp pipeline export, reset (--version), runs (populated & empty), efficacy with alarms

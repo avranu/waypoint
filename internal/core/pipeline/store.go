@@ -161,6 +161,18 @@ func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projec
 
 // ListCheckRuns returns recent server-derived check runs for a project.
 func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projectKey string, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
+	return s.ListCheckRunsFiltered(ctx, actor, projectKey, ListCheckRunsFilter{
+		IssueID:   issueID,
+		Phase:     phase,
+		CheckName: checkName,
+		Limit:     limit,
+	})
+}
+
+// ListCheckRunsFiltered returns server-derived check runs filtered server-side
+// by issue, repo, phase, category, check name, verdict, model slice, time
+// window, and free-text query (WP-2078).
+func (s *Service) ListCheckRunsFiltered(ctx context.Context, actor *kernel.Actor, projectKey string, f ListCheckRunsFilter) ([]CheckRunRecord, error) {
 	if actor == nil || actor.User == nil {
 		return nil, kernel.ErrUnauthorized
 	}
@@ -171,7 +183,7 @@ func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projec
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	return s.st.ListCheckRuns(ctx, pid, issueID, phase, checkName, limit)
+	return s.st.ListCheckRunsFiltered(ctx, pid, f)
 }
 
 // PipelineEfficacy returns server-derived check precision, cost, latency,
@@ -688,9 +700,67 @@ func (st *Store) SyncAuditMultiModelMarksTx(ctx context.Context, exec interface 
 
 // ListCheckRuns queries recent server-derived check runs using static SQL.
 func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
-	if limit <= 0 || limit > 200 {
+	return st.ListCheckRunsFiltered(ctx, projectID, ListCheckRunsFilter{
+		IssueID:   issueID,
+		Phase:     phase,
+		CheckName: checkName,
+		Limit:     limit,
+	})
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
+// ListCheckRunsFiltered queries server-derived check runs using static SQL
+// with optional server-side repo, category, verdict, slice, window, and search
+// filters (WP-2078).
+func (st *Store) ListCheckRunsFiltered(ctx context.Context, projectID int64, f ListCheckRunsFilter) ([]CheckRunRecord, error) {
+	maxLimit := 200
+	if f.IssueID > 0 {
+		maxLimit = 500
+	}
+	limit := f.Limit
+	if limit <= 0 || limit > maxLimit {
 		limit = 50
 	}
+	normRepo := NormalizeRepo(f.Repo)
+	phase := strings.TrimSpace(f.Phase)
+	category := strings.TrimSpace(f.Category)
+	checkName := strings.TrimSpace(f.CheckName)
+	verdict := strings.TrimSpace(f.Verdict)
+
+	hasModel, modelVal := 0, ""
+	if f.Model != nil {
+		hasModel = 1
+		modelVal = *f.Model
+	}
+	hasJudge, judgeVal := 0, ""
+	if f.JudgeModel != nil {
+		hasJudge = 1
+		judgeVal = *f.JudgeModel
+	}
+	hasDiffType, diffTypeVal := 0, ""
+	if f.DiffType != nil {
+		hasDiffType = 1
+		diffTypeVal = *f.DiffType
+	}
+	hasSince, sinceMS := 0, int64(0)
+	if f.Days > 0 {
+		days := f.Days
+		if days > 365 {
+			days = 365
+		}
+		hasSince = 1
+		sinceMS = st.k.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+	}
+	qRaw := strings.TrimSpace(f.Query)
+	qLike := ""
+	if qRaw != "" {
+		qLike = "%" + escapeLike(qRaw) + "%"
+	}
+
 	const query = `SELECT q.id, q.project_id, q.repo, q.issue_id,
 		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
 		q.audit_id, q.helper_run_id, q.phase, q.category, q.check_name, q.model,
@@ -702,10 +772,36 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 		LEFT JOIN projects p ON p.id = i.project_id
 		WHERE q.project_id = ?
 		  AND (? = 0 OR q.issue_id = ?)
+		  AND (? = '' OR q.repo = ?)
 		  AND (? = '' OR (? = 'checks' AND q.phase != 'pre_task') OR q.phase = ?)
+		  AND (? = '' OR q.category = ?)
 		  AND (? = '' OR q.check_name = ?)
+		  AND (? = '' OR q.verdict = ?)
+		  AND (? = 0 OR q.model = ?)
+		  AND (? = 0 OR q.judge_model = ?)
+		  AND (? = 0 OR q.diff_type = ?)
+		  AND (? = 0 OR q.created_at >= ?)
+		  AND (? = ''
+		       OR lower(CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END) LIKE ? ESCAPE '\'
+		       OR lower(q.check_name) LIKE ? ESCAPE '\'
+		       OR lower(q.model) LIKE ? ESCAPE '\'
+		       OR lower(q.summary) LIKE ? ESCAPE '\')
 		ORDER BY q.created_at DESC, q.id DESC LIMIT ?`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, phase, checkName, checkName, limit)
+	rows, err := st.k.DB.R.QueryContext(ctx, query,
+		projectID,
+		f.IssueID, f.IssueID,
+		normRepo, normRepo,
+		phase, phase, phase,
+		category, category,
+		checkName, checkName,
+		verdict, verdict,
+		hasModel, modelVal,
+		hasJudge, judgeVal,
+		hasDiffType, diffTypeVal,
+		hasSince, sinceMS,
+		qRaw, qLike, qLike, qLike, qLike,
+		limit,
+	)
 	if err != nil {
 		return nil, err
 	}

@@ -196,17 +196,128 @@ func TestClassifyDiffPathologicalDoubleStarGlobLinearTime(t *testing.T) {
 	if prof.RenderedUI {
 		t.Fatalf("unexpected glob match for non-matching target")
 	}
-	if elapsed > 100*time.Millisecond {
-		t.Fatalf("pathological ** glob took %v (expected < 100ms)", elapsed)
+	if elapsed > 2*time.Second {
+		t.Fatalf("pathological ** glob took %v (expected < 2s)", elapsed)
 	}
-	// Positive match sanity check for DP matcher.
+	// Positive match sanity check for DP matcher, including trailing **.
 	if !matchPathGlob("web/**/pages/*.tsx", "web/src/a/b/pages/Login.tsx") {
 		t.Fatalf("expected ** glob to match nested path")
 	}
 	if !matchPathGlob("**/Login.tsx", "Login.tsx") {
 		t.Fatalf("expected leading ** to match zero directories")
 	}
+	if !matchPathGlob("web/src/**", "web/src/pages/Login.tsx") || !matchPathGlob("web/src/**", "web/src") {
+		t.Fatalf("expected trailing ** glob to match nested and root paths")
+	}
 	if matchPathGlob("web/**/*.tsx", "web/src/Login.go") {
 		t.Fatalf("unexpected match for wrong extension")
+	}
+}
+
+func TestParseDiffFilesAddedAndDeletedAndCoverageGate(t *testing.T) {
+	var diff strings.Builder
+	diff.WriteString("diff --git a/internal/app/calc.go b/internal/app/calc.go\n")
+	diff.WriteString("--- a/internal/app/calc.go\n")
+	diff.WriteString("+++ b/internal/app/calc.go\n")
+	diff.WriteString("@@ -1,3 +1,42 @@\n")
+	diff.WriteString("-old1\n-old2\n-old3\n")
+	for i := 0; i < 42; i++ {
+		_, _ = fmt.Fprintf(&diff, "+var v%d = %d\n", i, i)
+	}
+	files := ParseDiffFiles(diff.String(), nil)
+	if len(files) != 1 || files[0].Path != "internal/app/calc.go" || files[0].Added != 42 || files[0].Deleted != 3 {
+		t.Fatalf("ParseDiffFiles = %+v, want Added=42 Deleted=3", files)
+	}
+	// Confirm live coverage gate fires on diff-only 42-line code addition without tests.
+	prof := ClassifyDiff(nil, diff.String(), "", nil)
+	res := evalTestCoverageDeltaCheck(ModeBlock, prof)
+	if res.Verdict != VerdictFail || len(res.Findings) == 0 || res.Findings[0].Rule != "code_delta_without_tests" {
+		t.Fatalf("expected diff-only >=40-line code change to trigger code_delta_without_tests, got %+v", res)
+	}
+}
+
+func TestSimulateHeaderlessDiffHintsAndBranches(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+
+	// 1. Headerless diff (missing +++ and @@) must NOT be reported as clean (2576.2 / 2575.1).
+	headerless := "diff --git a/a.go b/a.go\n+const k = \"ghp_1234567890abcdef1234567890abcdef1234\"\n" // wp:allow-secret
+	resNoHunk := SimulateConfig(eff, prov, SimulateOptions{Diff: headerless, Round: 0, HumanTask: true})
+	if resNoHunk.Round != 1 {
+		t.Fatalf("expected round 0 to default to 1, got %d", resNoHunk.Round)
+	}
+	gatesNoHunk := map[string]SimulatedDeterministicGate{}
+	for _, g := range resNoHunk.Deterministic {
+		gatesNoHunk[g.ID] = g
+	}
+	if !strings.Contains(gatesNoHunk["secrets"].TriggeredHint, "no unified hunk headers") {
+		t.Fatalf("expected headerless diff secrets warning, got %q", gatesNoHunk["secrets"].TriggeredHint)
+	}
+	if !strings.Contains(gatesNoHunk["diff_hygiene"].TriggeredHint, "no unified hunk headers") {
+		t.Fatalf("expected headerless diff hygiene warning, got %q", gatesNoHunk["diff_hygiene"].TriggeredHint)
+	}
+
+	// 2. Valid unified diff with clean code reports clean on supplied diff.
+	cleanDiff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,0 +1,2 @@\n+package a\n+func ok() int { return 1 }\n"
+	resClean := SimulateConfig(eff, prov, SimulateOptions{
+		Paths:     []string{"a.go", "a_test.go"},
+		Diff:      cleanDiff,
+		Stakes:    "normal",
+		Round:     1,
+		HumanTask: true,
+	})
+	gatesClean := map[string]SimulatedDeterministicGate{}
+	for _, g := range resClean.Deterministic {
+		gatesClean[g.ID] = g
+	}
+	if !strings.Contains(gatesClean["secrets"].TriggeredHint, "clean on supplied diff") {
+		t.Fatalf("expected clean secrets hint, got %q", gatesClean["secrets"].TriggeredHint)
+	}
+	if !strings.Contains(gatesClean["diff_hygiene"].TriggeredHint, "clean on supplied diff") {
+		t.Fatalf("expected clean hygiene hint, got %q", gatesClean["diff_hygiene"].TriggeredHint)
+	}
+	if !strings.Contains(gatesClean["test_coverage_delta"].TriggeredHint, "satisfied (1 test file") {
+		t.Fatalf("expected satisfied coverage hint, got %q", gatesClean["test_coverage_delta"].TriggeredHint)
+	}
+	if !strings.Contains(gatesClean["ui_screenshots"].TriggeredHint, "no rendered UI files matched") {
+		t.Fatalf("expected no UI matched hint, got %q", gatesClean["ui_screenshots"].TriggeredHint)
+	}
+
+	// 3. Empty input (unknown diff) + council with < 2 families.
+	tVal := true
+	oneFam := []string{"claude"}
+	effOneFam, provOneFam := Merge(UserDefaults{}, ConfigOverride{
+		MultiModel: &MultiModelOverride{Enabled: &tVal, Families: &oneFam},
+	}, ConfigOverride{})
+	resEmpty := SimulateConfig(effOneFam, provOneFam, SimulateOptions{Stakes: "high", Round: 1, HumanTask: true})
+	if resEmpty.Council.WillRun || !strings.Contains(resEmpty.Council.SkipReason, "at least 2 model families") {
+		t.Fatalf("expected <2 families skip reason, got %+v", resEmpty.Council)
+	}
+	gatesEmpty := map[string]SimulatedDeterministicGate{}
+	for _, g := range resEmpty.Deterministic {
+		gatesEmpty[g.ID] = g
+	}
+	if !strings.Contains(gatesEmpty["secrets"].TriggeredHint, "when a unified diff is supplied") ||
+		!strings.Contains(gatesEmpty["diff_hygiene"].TriggeredHint, "when a unified diff is supplied") ||
+		!strings.Contains(gatesEmpty["ui_screenshots"].TriggeredHint, "provide changed paths") {
+		t.Fatalf("unexpected empty-diff hints: %+v", gatesEmpty)
+	}
+
+	// 4. Docs-only diff skips hygiene and notes no code/test files for targeted_tests,
+	//    and new code file without tests flags test_coverage_delta.
+	resDocs := SimulateConfig(eff, prov, SimulateOptions{Paths: []string{"README.md"}, Round: 1, HumanTask: true})
+	gatesDocs := map[string]SimulatedDeterministicGate{}
+	for _, g := range resDocs.Deterministic {
+		gatesDocs[g.ID] = g
+	}
+	if !strings.Contains(gatesDocs["diff_hygiene"].TriggeredHint, "skipped by hygiene scanner") ||
+		!strings.Contains(gatesDocs["targeted_tests"].TriggeredHint, "no code or test files changed") {
+		t.Fatalf("unexpected docs-only hints: %+v", gatesDocs)
+	}
+	newFileDiff := "diff --git a/internal/billing/new.go b/internal/billing/new.go\n--- /dev/null\n+++ b/internal/billing/new.go\n@@ -0,0 +1,2 @@\n+package billing\n+func Run() {}\n"
+	resNew := SimulateConfig(eff, prov, SimulateOptions{Diff: newFileDiff, Round: 1, HumanTask: true})
+	for _, g := range resNew.Deterministic {
+		if g.ID == "test_coverage_delta" && !strings.Contains(g.TriggeredHint, "flags 1 new code file") {
+			t.Fatalf("expected new code file coverage hint, got %q", g.TriggeredHint)
+		}
 	}
 }

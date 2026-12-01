@@ -84,7 +84,36 @@ func (s *Server) listPipelineRuns(_ http.ResponseWriter, r *http.Request) (any, 
 		}
 		issueID = iss.ID
 	}
-	return s.svc.ListCheckRuns(r.Context(), actor, projKey, issueID, q.Get("phase"), q.Get("check"), queryIntIn(r, "limit", 50, 1, 200))
+	maxLimit := 200
+	if issueID > 0 {
+		maxLimit = 500
+	}
+	f := core.PipelineListCheckRunsFilter{
+		IssueID:   issueID,
+		Repo:      q.Get("repo"),
+		Phase:     q.Get("phase"),
+		Category:  q.Get("category"),
+		CheckName: q.Get("check"),
+		Verdict:   q.Get("verdict"),
+		Query:     q.Get("q"),
+		Limit:     queryIntIn(r, "limit", 50, 1, maxLimit),
+	}
+	if q.Has("model") {
+		v := q.Get("model")
+		f.Model = &v
+	}
+	if q.Has("judge_model") {
+		v := q.Get("judge_model")
+		f.JudgeModel = &v
+	}
+	if q.Has("diff_type") {
+		v := q.Get("diff_type")
+		f.DiffType = &v
+	}
+	if strings.TrimSpace(q.Get("days")) != "" {
+		f.Days = queryIntIn(r, "days", 0, 1, 365)
+	}
+	return s.svc.ListCheckRunsFiltered(r.Context(), actor, projKey, f)
 }
 
 func (s *Server) pipelineEfficacy(_ http.ResponseWriter, r *http.Request) (any, error) {

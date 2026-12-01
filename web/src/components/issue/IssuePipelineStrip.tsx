@@ -3,8 +3,10 @@ import { Link } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Settings2, Workflow } from 'lucide-react'
 import { q } from '@/lib/queries'
-import { verdictTone } from '@/lib/pipeline'
+import { normalizeRepoSlug, verdictTone } from '@/lib/pipeline'
 import { Badge } from '@/components/ui/misc'
+
+const ISSUE_STRIP_LIMIT = 500
 
 interface Props {
   projectKey: string
@@ -24,8 +26,9 @@ interface PhaseRollup {
 
 export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Props) {
   const [expanded, setExpanded] = useState(false)
-  const runsQ = useQuery(q.pipelineRuns(projectKey, { issue: issueKey, limit: 50 }))
+  const runsQ = useQuery(q.pipelineRuns(projectKey, { issue: issueKey, limit: ISSUE_STRIP_LIMIT }))
   const runs = runsQ.data ?? []
+  const truncated = runs.length >= ISSUE_STRIP_LIMIT
 
   const summary = useMemo(() => {
     const phases: Record<string, PhaseRollup> = {
@@ -88,7 +91,7 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
       const b = phases[bucketKey]
       b.total++
 
-      const latestKey = `${bucketKey}::${r.check_name}`
+      const latestKey = `${bucketKey}::${normalizeRepoSlug(r.repo ?? '')}::${r.check_name}`
       if (!seenLatest.has(latestKey)) {
         seenLatest.add(latestKey)
         if (r.verdict === 'pass') b.latestPassed++
@@ -162,8 +165,9 @@ export function IssuePipelineStrip({ projectKey, issueKey, className = '' }: Pro
           <span className="text-[11px] text-muted">
             {summary.findings > 0
               ? `${summary.confirmed}/${summary.findings} conf · ${summary.fixed} fix / ${summary.rejected} rej`
-              : `${runs.length === 50 ? '50+' : runs.length} run${runs.length === 1 ? '' : 's'}`}
+              : `${truncated ? `${ISSUE_STRIP_LIMIT}+` : runs.length} run${runs.length === 1 ? '' : 's'}`}
             {summary.cost > 0 ? ` · $${summary.cost.toFixed(3)}` : ''}
+            {truncated ? ` (latest ${ISSUE_STRIP_LIMIT})` : ''}
           </span>
         </button>
 

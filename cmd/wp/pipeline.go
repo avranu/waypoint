@@ -710,15 +710,15 @@ func cmdPipelineSimulate(c *cli, args []string) error {
 	pathsRaw := fs.String("paths", "", "comma-separated changed file `PATHS`")
 	diffFile := fs.String("diff-file", "", "unified diff `FILE` (- for stdin)")
 	overrideFile := fs.String("override-file", "", "optional unsaved sparse override JSON `FILE` to preview")
-	stakes := fs.String("stakes", "elevated", "stakes `TIER` (high, elevated, normal, unknown)")
-	round := fs.Int("round", 1, "1-based review `ROUND` (1-20)")
+	stakes := fs.String("stakes", "", "stakes `TIER` (high, elevated, normal, unknown; default unknown)")
+	round := fs.Int("round", 1, fmt.Sprintf("1-based review `ROUND` (1-%d)", core.PipelineMaxSimulateRound))
 	humanRaw := fs.String("human", "true", "whether task is human-filed (`BOOL`: true or false)")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
 	}
-	if *round < 1 || *round > 20 {
-		return c.usage("--round must be between 1 and 20")
+	if *round < 1 || *round > core.PipelineMaxSimulateRound {
+		return c.usage("--round must be between 1 and %d", core.PipelineMaxSimulateRound)
 	}
 	var humanTask bool
 	switch strings.ToLower(strings.TrimSpace(*humanRaw)) {
@@ -748,7 +748,7 @@ func cmdPipelineSimulate(c *cli, args []string) error {
 	}
 	var diffText string
 	if strings.TrimSpace(*diffFile) != "" {
-		const maxDiffBytes = 256 * 1024
+		const maxDiffBytes = core.PipelineMaxSimulateDiffBytes
 		var raw []byte
 		if *diffFile == "-" {
 			raw, err = io.ReadAll(io.LimitReader(os.Stdin, maxDiffBytes+1))
@@ -821,6 +821,8 @@ func cmdPipelineSimulate(c *cli, args []string) error {
 		if !st.WillRun {
 			state = "SKIP"
 			reason = " (" + st.SkipReason + ")"
+		} else if st.Condition != "" {
+			state = "COND"
 		}
 		mode := "advisory"
 		if st.Blocking {

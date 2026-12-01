@@ -923,3 +923,27 @@ func TestHelperCheckVerdictStoppedIsSkipped(t *testing.T) {
 		}
 	}
 }
+
+// KnownChecks() in internal/core/pipeline and panelChecks+expandedPanelChecks
+// must stay 1:1 so SimulateConfig never predicts a check the live panel lacks (2575.27).
+func TestKnownChecksMatchesLivePanelChecks(t *testing.T) {
+	live := map[string]bool{}
+	for _, c := range panelChecks {
+		live[c.name] = false
+	}
+	for _, c := range expandedPanelChecks {
+		live[c.name] = true
+	}
+	catalog := pipeline.KnownChecks()
+	if len(catalog) != len(live) {
+		t.Fatalf("KnownChecks count = %d, live panelChecks+expandedPanelChecks = %d", len(catalog), len(live))
+	}
+	for _, meta := range catalog {
+		exp, ok := live[meta.ID]
+		if !ok {
+			t.Errorf("KnownChecks contains %q missing from live panelChecks/expandedPanelChecks", meta.ID)
+		} else if exp != meta.Expanded {
+			t.Errorf("check %q: KnownChecks.Expanded=%v, live expanded=%v", meta.ID, meta.Expanded, exp)
+		}
+	}
+}

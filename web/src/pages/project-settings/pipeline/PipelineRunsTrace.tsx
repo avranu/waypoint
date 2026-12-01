@@ -32,24 +32,20 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
   const [viewMode, setViewMode] = useState<'trace' | 'table'>('trace')
   const [expandedKeys, setExpandedKeys] = useState<Record<string, boolean>>({})
 
-  const runsQ = useQuery(q.pipelineRuns(projectKey, { phase: runsPhase, limit: 80 }))
-
   const normRepo = normalizeRepoSlug(repo)
+  const trimmedQuery = queryText.trim()
 
-  const filtered = useMemo(() => {
-    const qLower = queryText.trim().toLowerCase()
-    return (runsQ.data ?? []).filter((r) => {
-      if (normRepo && normalizeRepoSlug(r.repo ?? '') !== normRepo) return false
-      if (verdictFilter !== 'all' && r.verdict !== verdictFilter) return false
-      if (!qLower) return true
-      return (
-        (r.issue_key ?? '').toLowerCase().includes(qLower) ||
-        r.check_name.toLowerCase().includes(qLower) ||
-        (r.model ?? '').toLowerCase().includes(qLower) ||
-        (r.summary ?? '').toLowerCase().includes(qLower)
-      )
-    })
-  }, [runsQ.data, normRepo, verdictFilter, queryText])
+  const runsQ = useQuery(
+    q.pipelineRuns(projectKey, {
+      repo: normRepo || undefined,
+      phase: runsPhase,
+      verdict: verdictFilter !== 'all' ? verdictFilter : undefined,
+      q: trimmedQuery || undefined,
+      limit: 100,
+    }),
+  )
+
+  const filtered = runsQ.data ?? []
 
   const traces = useMemo<TraceGroup[]>(() => {
     const byKey = new Map<string, TraceGroup>()
@@ -94,7 +90,7 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
     })
   }, [filtered])
 
-  const hasActiveFilter = Boolean(normRepo || verdictFilter !== 'all' || queryText.trim())
+  const hasActiveFilter = Boolean(normRepo || verdictFilter !== 'all' || trimmedQuery)
 
   const toggleTrace = (k: string) => {
     setExpandedKeys((prev) => ({ ...prev, [k]: prev[k] === undefined ? false : !prev[k] }))
@@ -191,14 +187,14 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
         <Empty
           icon={<Activity />}
           title={
-            hasActiveFilter && runsQ.data.length > 0
+            hasActiveFilter
               ? 'No runs match the current filters'
               : runsPhase === 'pre_task'
                 ? 'No pre-task runs yet'
                 : 'No quality check runs yet'
           }
         >
-          {hasActiveFilter && runsQ.data.length > 0
+          {hasActiveFilter
             ? 'Clear or adjust the repository scope, search query, or verdict filter to see recorded runs.'
             : runsPhase === 'pre_task'
               ? 'Pre-task preparation runs appear here as autopilot prepares tasks.'

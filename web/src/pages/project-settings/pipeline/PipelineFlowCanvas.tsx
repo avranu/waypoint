@@ -372,6 +372,39 @@ export function PipelineFlowCanvas({
             </div>
           </div>
 
+          {(paletteCat === 'all' || paletteCat === 'llm') && (
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line bg-bg/50 px-3 py-2 text-xs">
+              <div className="min-w-0">
+                <div className="font-medium text-fg">Expanded quality checks (11 checks)</div>
+                <div className="text-[11px] text-muted">
+                  {eff.expanded_checks
+                    ? 'Expanded checks are opted in for this scope; toggle individual checks below.'
+                    : 'Expanded checks are currently off for this scope. Opt in here before toggling individual expanded checks.'}
+                </div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={eff.expanded_checks}
+                aria-label="Toggle expanded quality checks in palette"
+                disabled={!owner}
+                onClick={() => {
+                  const next = !eff.expanded_checks
+                  onExpandedChange(next === inherited.expanded_checks ? undefined : next)
+                }}
+                className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
+                  eff.expanded_checks ? 'border-accent bg-accent' : 'border-line bg-panel'
+                }`}
+              >
+                <span
+                  className={`inline-block size-3.5 rounded-full bg-white transition-transform ${
+                    eff.expanded_checks ? 'translate-x-4' : 'translate-x-0.5'
+                  }`}
+                />
+              </button>
+            </div>
+          )}
+
           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2 lg:grid-cols-3">
             {(paletteCat === 'all' || paletteCat === 'pre_task') &&
               (data.pre_task_catalog ?? [])
@@ -495,6 +528,7 @@ export function PipelineFlowCanvas({
                   const { runs, gatedOff } = checkRunsUnder(eff, meta.id, meta.expanded)
                   const enabled = eff.checks[meta.id]?.enabled ?? true
                   const inhEnabled = inherited.checks[meta.id]?.enabled ?? true
+                  const expandedLocked = Boolean(meta.expanded) && !eff.expanded_checks
                   return (
                     <div
                       key={`pal-chk-${meta.id}`}
@@ -509,7 +543,11 @@ export function PipelineFlowCanvas({
                         <div className="text-[10px] text-subtle">
                           {meta.expanded ? 'Expanded' : 'Baseline'}
                           {tierLabel(meta.tier) ? ` · ${tierLabel(meta.tier)}` : ''}
-                          {gatedOff ? ' · gated off' : ''}
+                          {expandedLocked
+                            ? ' · requires expanded opt-in'
+                            : gatedOff
+                              ? ' · gated off'
+                              : ''}
                         </div>
                       </button>
                       <button
@@ -517,19 +555,17 @@ export function PipelineFlowCanvas({
                         role="switch"
                         aria-checked={runs}
                         aria-label={`Toggle ${meta.label}`}
-                        disabled={!owner}
+                        title={
+                          expandedLocked
+                            ? 'Enable Expanded quality checks above before toggling individual expanded checks'
+                            : undefined
+                        }
+                        disabled={!owner || expandedLocked}
                         onClick={() => {
-                          if (gatedOff) {
-                            onExpandedChange(inherited.expanded_checks ? undefined : true)
-                            if (!enabled) {
-                              onCheckChange(meta.id, { enabled: inhEnabled ? undefined : true })
-                            }
-                          } else {
-                            const next = !enabled
-                            onCheckChange(meta.id, {
-                              enabled: next === inhEnabled ? undefined : next,
-                            })
-                          }
+                          const next = !enabled
+                          onCheckChange(meta.id, {
+                            enabled: next === inhEnabled ? undefined : next,
+                          })
                         }}
                         className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                           runs ? 'border-accent bg-accent' : 'border-line bg-panel'
@@ -896,7 +932,10 @@ export function PipelineFlowCanvas({
                       aria-checked={eff.expanded_checks}
                       aria-label="Toggle expanded checks on canvas"
                       disabled={!owner}
-                      onClick={() => onExpandedChange(!eff.expanded_checks)}
+                      onClick={() => {
+                        const next = !eff.expanded_checks
+                        onExpandedChange(next === inherited.expanded_checks ? undefined : next)
+                      }}
                       className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                         eff.expanded_checks ? 'border-accent bg-accent' : 'border-line bg-panel'
                       }`}
@@ -1016,7 +1055,12 @@ export function PipelineFlowCanvas({
                         aria-checked={eff.multi_model.enabled}
                         aria-label="Toggle multi-model council on canvas"
                         disabled={!owner}
-                        onClick={() => onMultiModelChange({ enabled: !eff.multi_model.enabled })}
+                        onClick={() => {
+                          const next = !eff.multi_model.enabled
+                          onMultiModelChange({
+                            enabled: next === inherited.multi_model.enabled ? undefined : next,
+                          })
+                        }}
                         className={`relative inline-flex h-4 w-8 shrink-0 items-center rounded-full border transition-colors focus-visible:ring-2 focus-visible:ring-accent focus-visible:outline-none disabled:opacity-50 ${
                           eff.multi_model.enabled
                             ? 'border-accent bg-accent'

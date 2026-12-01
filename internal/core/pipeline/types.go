@@ -437,6 +437,24 @@ type CheckRunRecord struct {
 	CreatedAt      time.Time `json:"created_at"`
 }
 
+// ListCheckRunsFilter narrows server-side quality_check_runs queries so repo
+// scopes, efficacy drill-down slices, and search filters never truncate behind
+// unrelated rows (WP-2078).
+type ListCheckRunsFilter struct {
+	IssueID    int64
+	Repo       string
+	Phase      string
+	Category   string
+	CheckName  string
+	Verdict    string
+	Model      *string // nil = any; non-nil = exact match (including "")
+	JudgeModel *string // nil = any; non-nil = exact match (including "")
+	DiffType   *string // nil = any; non-nil = exact match (including "")
+	Query      string  // case-insensitive substring on issue_key, check_name, model, summary
+	Days       int     // >0 restricts created_at >= now - days*24h
+	Limit      int     // default 50; max 200 (or 500 when IssueID > 0)
+}
+
 // AuditCheckMarkCounts holds recomputed author-settled counts per check name for an audit.
 type AuditCheckMarkCounts struct {
 	Fixed    int

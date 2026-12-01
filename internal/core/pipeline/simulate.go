@@ -14,7 +14,11 @@ const (
 	maxSimulatePaths          = 500
 	maxSimulatePathLen        = 512
 	maxSimulateTotalPathBytes = 64 * 1024
-	maxSimulateDiff           = 256 * 1024
+	// MaxSimulateDiffBytes is the maximum unified diff size accepted by
+	// SimulatePipeline and read by wp pipeline simulate --diff-file.
+	MaxSimulateDiffBytes = 256 * 1024
+	// MaxSimulateRound is the maximum review round accepted by SimulatePipeline.
+	MaxSimulateRound = 20
 )
 
 // SimulateInput describes a hypothetical change and review context to dry-run
@@ -149,26 +153,35 @@ func (s *Service) SimulatePipeline(ctx context.Context, actor *kernel.Actor, pro
 			return nil, kernel.Invalid("paths payload exceeds max size (%d bytes)", maxSimulateTotalPathBytes)
 		}
 	}
-	if len(in.Diff) > maxSimulateDiff {
-		return nil, kernel.Invalid("diff is too large (%d bytes; max %d)", len(in.Diff), maxSimulateDiff)
+	if len(in.Diff) > MaxSimulateDiffBytes {
+		return nil, kernel.Invalid("diff is too large (%d bytes; max %d)", len(in.Diff), MaxSimulateDiffBytes)
 	}
 	if in.Diff != "" {
 		diffFiles := ParseDiffFiles(in.Diff, nil)
-		if len(diffFiles)+len(in.Paths) > maxSimulatePaths {
-			return nil, kernel.Invalid("too many files in diff + paths (max %d)", maxSimulatePaths)
+		distinct := make(map[string]struct{}, len(diffFiles)+len(in.Paths))
+		for _, p := range in.Paths {
+			if norm := cleanDiffPath(p); norm != "" {
+				distinct[norm] = struct{}{}
+			}
 		}
 		for _, df := range diffFiles {
 			if len(df.Path) > maxSimulatePathLen {
 				return nil, kernel.Invalid("diff file path exceeds max length (%d bytes)", maxSimulatePathLen)
 			}
+			if norm := cleanDiffPath(df.Path); norm != "" {
+				distinct[norm] = struct{}{}
+			}
+		}
+		if len(distinct) > maxSimulatePaths {
+			return nil, kernel.Invalid("too many files in diff + paths (max %d)", maxSimulatePaths)
 		}
 	}
 	round := in.Round
 	if round <= 0 {
 		round = 1
 	}
-	if round > 20 {
-		return nil, kernel.Invalid("round must be between 1 and 20")
+	if round > MaxSimulateRound {
+		return nil, kernel.Invalid("round must be between 1 and %d", MaxSimulateRound)
 	}
 	stakes := strings.ToLower(strings.TrimSpace(in.Stakes))
 	if stakes == "" {
@@ -230,10 +243,12 @@ type SimulateOptions struct {
 	HumanTask bool
 }
 
-// SimulateConfig runs a pure deterministic dry-run against a resolved Config
-// and LayerProvenance using the same ClassifyDiff, ScanSecrets,
-// scanDiffHygiene, Runs/GatedOff, AppliesToDiff, HumanOnly, and
-// ShouldRunMultiModel rules as the live runtime.
+// SimulateConfig runs a pure, stateless dry-run against a resolved Config and
+// LayerProvenance using ClassifyDiff, ScanSecrets, scanDiffHygiene,
+// Runs/GatedOff, AppliesToDiff, HumanOnly, and ShouldRunMultiModel. Because a
+// dry-run has no live run history or stored issue domains, once-per-run checks
+// on round > 1 assume round 1 answered them, and domains are derived solely
+// from the supplied paths/diff.
 func SimulateConfig(eff Config, prov LayerProvenance, opts SimulateOptions) *SimulateResult {
 	round := opts.Round
 	if round <= 0 {
@@ -392,18 +407,23 @@ func preTaskCondition(blk PreTaskBlock) string {
 		if hours <= 0 {
 			hours = defaultPrepStaleHours
 		}
-		return fmt.Sprintf("conditional: runs only when task prep is missing or stale (>%dh)", hours)
+		return fmt.Sprintf("conditional: runs only when auto-prep is enabled and task prep is missing, stale (>%dh), or task text changed", hours)
 	case PreTaskCustomCommand:
-		return "conditional: requires active project-owner author, attached repo, and local runner digest trust"
+		return "conditional: requires active project-owner author, editor+ caller, attached repo, and local runner digest trust"
 	default:
 		return ""
 	}
 }
 
 func deterministicHint(id string, prof DiffProfile, diff string) string {
+	hasDiff := strings.TrimSpace(diff) != ""
+	hasHunks := hasDiff && len(parseDiffHunks(diff)) > 0
 	switch id {
 	case "secrets":
-		if strings.TrimSpace(diff) != "" {
+		if hasDiff {
+			if !hasHunks {
+				return "supplied diff has no unified hunk headers (+++ / @@); paste a full git diff to run secret scan"
+			}
 			if findings := ScanSecrets(diff); len(findings) > 0 {
 				return fmt.Sprintf("would flag %d potential secret(s): %s", len(findings), findings[0].Rule)
 			}
@@ -414,7 +434,10 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 		if !prof.Unknown && (prof.DiffType == DiffDocsOnly || prof.DiffType == DiffConfigOnly) {
 			return fmt.Sprintf("%s diff — skipped by hygiene scanner", prof.DiffType)
 		}
-		if strings.TrimSpace(diff) != "" {
+		if hasDiff {
+			if !hasHunks {
+				return "supplied diff has no unified hunk headers (+++ / @@); paste a full git diff to run hygiene scan"
+			}
 			if findings := scanDiffHygiene(diff); len(findings) > 0 {
 				return fmt.Sprintf("would flag %d hygiene finding(s): %s", len(findings), findings[0].Rule)
 			}
@@ -444,13 +467,13 @@ func deterministicHint(id string, prof DiffProfile, diff string) string {
 		if len(prof.NewCodeFiles) > 0 && len(prof.TestFiles) == 0 {
 			return fmt.Sprintf("flags %d new code file(s) without test changes", len(prof.NewCodeFiles))
 		}
-		if prof.AddedCodeLines >= 40 && len(prof.TestFiles) == 0 {
+		if prof.AddedCodeLines >= coverageDeltaLineThreshold && len(prof.TestFiles) == 0 {
 			return fmt.Sprintf("flags %d added code lines without test changes", prof.AddedCodeLines)
 		}
 		if len(prof.TestFiles) > 0 {
 			return fmt.Sprintf("satisfied (%d test file(s) included)", len(prof.TestFiles))
 		}
-		return "flags new production files or >=40 added code lines without tests"
+		return fmt.Sprintf("flags new production files or >=%d added code lines without tests", coverageDeltaLineThreshold)
 	default:
 		return ""
 	}

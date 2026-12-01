@@ -20,12 +20,19 @@ export function PipelineEfficacyView({ projectKey, repo }: Props) {
     setSelectedSlice(null)
   }, [projectKey, repo])
 
+  const normRepo = normalizeRepoSlug(repo)
   const effQ = useQuery(q.pipelineEfficacy(projectKey, repo, days))
   const drillQ = useQuery({
     ...q.pipelineRuns(projectKey, {
+      repo: normRepo || undefined,
+      phase: selectedSlice?.phase || 'checks',
+      category: selectedSlice?.category,
       check: selectedSlice?.check_name,
-      phase: 'checks',
-      limit: 50,
+      model: selectedSlice ? (selectedSlice.model ?? '') : undefined,
+      judge_model: selectedSlice ? (selectedSlice.judge_model ?? '') : undefined,
+      diff_type: selectedSlice ? (selectedSlice.diff_type ?? '') : undefined,
+      days,
+      limit: 25,
     }),
     enabled: Boolean(selectedSlice),
   })
@@ -37,21 +44,7 @@ export function PipelineEfficacyView({ projectKey, repo }: Props) {
   }, [effQ.data, category])
 
   const selectedKey = selectedSlice ? statKey(selectedSlice) : null
-  const normRepo = normalizeRepoSlug(repo)
-
-  const drillRuns = useMemo(() => {
-    if (!selectedSlice || !drillQ.data) return []
-    return drillQ.data
-      .filter((r) => {
-        if (normRepo && normalizeRepoSlug(r.repo ?? '') !== normRepo) return false
-        if (r.category !== selectedSlice.category) return false
-        if ((r.model ?? '') !== (selectedSlice.model ?? '')) return false
-        if ((r.judge_model ?? '') !== (selectedSlice.judge_model ?? '')) return false
-        if ((r.diff_type ?? '') !== (selectedSlice.diff_type ?? '')) return false
-        return true
-      })
-      .slice(0, 15)
-  }, [selectedSlice, drillQ.data, normRepo])
+  const drillRuns = drillQ.data ?? []
 
   const kpis = useMemo(() => {
     let runs = 0

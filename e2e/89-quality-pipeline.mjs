@@ -112,10 +112,8 @@ try {
     await page.getByRole("button", { name: "Close block palette" }).click();
     await page.getByRole("button", { name: "6. Council" }).first().click();
     await page.getByRole("button", { name: "Move gemini up" }).click();
-    ok(
-      await page.getByText("Previewing unsaved changes").isVisible(),
-      `Flow Builder edits live draft and updates preview badge (${tag})`,
-    );
+    await page.getByText("Previewing unsaved changes").waitFor();
+    ok(true, `Flow Builder edits live draft and updates preview badge (${tag})`);
 
     // Jump to Simulator tab with unsaved draft and verify real server simulation
     await page.getByRole("button", { name: "Simulate", exact: true }).click();
@@ -175,22 +173,26 @@ try {
       `saved sparse opt-out, deterministic block, loop, aggregator & multi-model council overrides (${tag})`,
     );
 
-    // Reload and confirm persistence (re-enter Overrides tab after reload)
+    // Reload, verify Block Palette keeps expanded checks gated until explicitly opted in (2576.1),
+    // then reload cleanly and confirm Overrides tab persisted loop, aggregator & council values.
     await page.reload();
-    // Verify H1 fix in real browser: with expanded_checks=Off, toggling a gated-off
-    // expanded check in the Block Palette turns it on cleanly (no stale-closure overwrite).
     await page.getByRole("button", { name: "Block Palette" }).click();
     await page.getByLabel("Filter palette blocks").fill("improve");
     const impSwitch = page.getByRole("switch", { name: /Toggle .*Improve/i }).first();
     await impSwitch.waitFor();
     ok(
-      (await impSwitch.getAttribute("aria-checked")) === "false",
-      `expanded check shows gated off in Block Palette when expanded_checks=Off (${tag})`,
+      (await impSwitch.getAttribute("aria-checked")) === "false" &&
+        (await impSwitch.isDisabled()),
+      `expanded check switch stays gated and disabled in Block Palette when expanded_checks=Off (${tag})`,
     );
-    await impSwitch.click();
+    const palExpSwitch = page.getByRole("switch", {
+      name: "Toggle expanded quality checks in palette",
+    });
+    await palExpSwitch.click();
     ok(
-      (await impSwitch.getAttribute("aria-checked")) === "true",
-      `toggling gated-off expanded check in Block Palette turns it on cleanly (${tag})`,
+      (await impSwitch.getAttribute("aria-checked")) === "true" &&
+        !(await impSwitch.isDisabled()),
+      `explicit Block Palette expanded-checks switch unlocks individual expanded checks (${tag})`,
     );
     await page.getByRole("button", { name: "Close block palette" }).click();
     // Revert the unsaved palette toggle cleanly by reloading (accepting beforeunload if triggered)
@@ -495,6 +497,7 @@ try {
     await page.unroute(effRoute);
 
     await page.getByRole("tab", { name: "Check Runs" }).click();
+    await page.getByText("No quality check runs yet").waitFor();
     await page.getByRole("button", { name: "Pre-task steps" }).click();
     await page.getByText(testIss.key).first().waitFor();
     await page.getByText("Fetched origin/main cleanly").first().waitFor();
