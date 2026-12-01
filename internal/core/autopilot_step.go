@@ -1519,7 +1519,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
 					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
 				}
-				return nil
+				return s.stepUpdate(ctx, st.id, StepStopped, "reviewed", "the adversarial review finished", 0)
 			}
 		}
 	}
@@ -2901,10 +2901,12 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	if st.reason == WaitScreen && st.detail != "" {
 		reason = fmt.Sprintf("the session stayed busy for %d hours, so it couldn't be started: %s", int(heldScreenWait.Hours()), st.detail)
 	}
-	if ra, err := s.roundAuditOf(ctx, review.id); err == nil && ra.id != 0 {
-		todo, err := s.findingsToDo(ctx, ra.id, false)
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit on deadline", "round", review.id, "err", err)
+	} else if aid != 0 {
+		todo, err := s.findingsToDo(ctx, aid, false)
 		if err != nil {
-			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", ra.id, "err", err)
+			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", aid, "err", err)
 		}
 		if len(todo) > 0 {
 			n := len(todo)

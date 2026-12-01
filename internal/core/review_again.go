@@ -596,26 +596,28 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if nextBP.Title == "" {
 			nextBP.Title = prevBP.Title
 		}
-		if nextBP.Body == "" {
+		if g.byWaypoint || nextBP.Body == "" {
 			nextBP.Body = prevBP.Body
 			nextBP.BodyInputs = prevBP.BodyInputs
 		}
 		if len(nextBP.Also) == 0 {
 			nextBP.Also = prevBP.Also
 		}
-		if nextBP.Message == "" {
-			nextBP.Message = prevBP.Message
-		}
-		if nextBP.Summary == "" {
-			nextBP.Summary = prevBP.Summary
-		}
+		// refreshBeforePR already applied any explicit Message/Summary update
+		// (including explicit "" clear) to prevBP on CLI ships, and byWaypoint
+		// carries prevBP's authoritative words.
+		nextBP.Message = prevBP.Message
+		nextBP.Summary = prevBP.Summary
 		if nextBP.TokenID == 0 {
 			nextBP.TokenID = prevBP.TokenID
 		}
+		nextBP.Draft = nextBP.Draft || prevBP.Draft
+		nextBP.Ready = nextBP.Ready || prevBP.Ready
+		nextBP.Urgent = nextBP.Urgent || prevBP.Urgent
 		if nextBP.Asked == "" {
 			nextBP.Asked = prevBP.Asked
 		}
-		if nextBP.Stacked == "" {
+		if nextBP.Stacked == "" && nextBP.Asked == "" && (nextBP.Base == "" || nextBP.Base == prevBP.Base) {
 			nextBP.Stacked = prevBP.Stacked
 		}
 	}
@@ -632,13 +634,20 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		}
 	}
 	if nextHead == "" && prevBP != nil {
-		nextHead = cmp(prevBP.ShippedHeadSHA, prevBP.HeadSHA)
+		// Don't pair a stale prevBP SHA with a newer commit timestamp from an
+		// older wp CLI that omitted HeadSHA.
+		if bp.HeadTime == 0 || bp.HeadTime == prevBP.ShippedHeadTime {
+			nextHead = prevBP.ShippedHeadSHA
+		}
+		if nextHead == "" && (bp.HeadTime == 0 || bp.HeadTime == prevBP.HeadTime) {
+			nextHead = prevBP.HeadSHA
+		}
 	}
 	nextHeadTime := bp.HeadTime
 	if nextHeadTime == 0 && prevBP != nil {
 		if prevBP.ShippedHeadTime > 0 && (nextHead == "" || sameSHA(nextHead, prevBP.ShippedHeadSHA)) {
 			nextHeadTime = prevBP.ShippedHeadTime
-		} else {
+		} else if nextHead == "" || sameSHA(nextHead, prevBP.HeadSHA) {
 			nextHeadTime = prevBP.HeadTime
 		}
 	}
@@ -708,13 +717,31 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return err
 		}
 		if g.x != nil {
-			if err := s.stopRoundStep(ctx, t, g.x.ID, round, "the next adversarial review round starts"); err != nil {
-				return err
+			var curRun sql.NullInt64
+			var curState string
+			var curStopAt int64
+			curErr := t.QueryRowContext(ctx, `SELECT run_id, state, stop_at FROM autopilot_steps WHERE session_id = ?`, g.x.ID).Scan(&curRun, &curState, &curStopAt)
+			foreignLive := curErr == nil && (curState == StepDue || curState == StepWaiting || curState == StepStarting) && curRun.Valid && curRun.Int64 != 0 && curRun.Int64 != g.run
+			if foreignLive {
+				s.log.InfoContext(ctx, "review step deferred; session step belongs to another run", "round", next, "prev", round, "run", g.run, "step_run", curRun.Int64, "session", g.x.ID)
+			} else {
+				if err := s.stopRoundStep(ctx, t, g.x.ID, round, "the next adversarial review round starts"); err != nil {
+					return err
+				}
+				stepStopAt := at
+				if g.byWaypoint && curErr == nil && curStopAt > 0 && curStopAt < at {
+					stepStopAt = curStopAt
+				}
+				if err := s.putStep(ctx, t, g.x, g.pid, g.run, stepStopAt, StepDue, "", "", at, next); err != nil {
+					return err
+				}
+				var placed sql.NullInt64
+				if err := t.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE session_id = ?`, g.x.ID).Scan(&placed); err == nil && placed.Valid && placed.Int64 == next {
+					s.log.InfoContext(ctx, "review step made for next round", "round", next, "prev", round, "run", g.run, "session", g.x.ID, "due", at)
+				} else {
+					s.log.InfoContext(ctx, "review step deferred; session step is starting", "round", next, "prev", round, "run", g.run, "session", g.x.ID)
+				}
 			}
-			if err := s.putStep(ctx, t, g.x, g.pid, g.run, at, StepDue, "", "", at, next); err != nil {
-				return err
-			}
-			s.log.InfoContext(ctx, "review step made for next round", "round", next, "prev", round, "run", g.run, "session", g.x.ID, "due", at)
 		}
 		d.next = next
 		return d.insertOnce(ctx, t, at)

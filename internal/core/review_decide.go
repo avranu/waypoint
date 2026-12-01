@@ -33,7 +33,10 @@ type roundIn struct {
 	PROpen     bool
 	// Superseded: the round's decision scheduled another review round, which
 	// is what the branch waits on now; the round is not shipped again.
-	Superseded bool
+	// SuccessorLive: a downstream successor round in that chain is still
+	// pending or running (even past heldScreenWait, e.g. a 5h audit).
+	Superseded    bool
+	SuccessorLive bool
 	// Unshipped: the round is before a pull request, the branch is recorded as
 	// pushed and no pull request is open for it.
 	Unshipped bool
@@ -295,8 +298,11 @@ func decideRound(in roundIn) roundOut {
 	}
 	left := func(limit time.Duration, since time.Duration) time.Duration { return max(limit-since, 0) }
 	if in.Superseded {
+		if in.SuccessorLive {
+			return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: heldScreenWait}
+		}
 		if in.SinceChange >= heldScreenWait {
-			return roundOut{Do: doShipCarried, Why: "the review round its decision scheduled never settled"}
+			return roundOut{Do: doRelease, Why: "the review round its decision scheduled never settled"}
 		}
 		return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: left(heldScreenWait, in.SinceChange)}
 	}
@@ -418,7 +424,15 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if in.RunOpen, err = roundRunOpen(ctx, s.db.R, id); err != nil {
 		return in, err
 	}
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0)`, id).Scan(&in.Superseded); err != nil {
+	var successorUpdated int64
+	if err := s.db.R.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (
+			SELECT next_round_id FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0
+			UNION ALL
+			SELECT d.next_round_id FROM review_again_decisions d JOIN chain c ON d.round_id = c.id WHERE coalesce(d.next_round_id, 0) != 0
+		)
+		SELECT EXISTS (SELECT 1 FROM chain),
+			EXISTS (SELECT 1 FROM chain c JOIN work_log w ON w.id = c.id WHERE w.state IN ('pending', 'running')),
+			coalesce((SELECT max(w.updated_at) FROM chain c JOIN work_log w ON w.id = c.id), 0)`, id).Scan(&in.Superseded, &in.SuccessorLive, &successorUpdated); err != nil {
 		return in, err
 	}
 	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
@@ -485,13 +499,10 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	case !errors.Is(err, sql.ErrNoRows):
 		return in, err
 	}
-	if in.Superseded && r.runID.Valid && r.runID.Int64 != 0 {
-		var latest int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(updated_at), 0) FROM work_log WHERE kind = 'review' AND run_id = ? AND id > ?`, r.runID.Int64, id).Scan(&latest); err == nil && latest > 0 {
-			since := time.Duration(max(now-latest, 0)) * time.Millisecond
-			if since < in.SinceChange {
-				in.SinceChange = since
-			}
+	if in.Superseded && successorUpdated > 0 {
+		since := time.Duration(max(now-successorUpdated, 0)) * time.Millisecond
+		if since < in.SinceChange {
+			in.SinceChange = since
 		}
 	}
 	if cid != 0 && checkSession == 0 {

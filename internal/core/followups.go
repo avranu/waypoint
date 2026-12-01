@@ -1027,7 +1027,7 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 				return 0, false
 			}
 			_ = q.QueryRowContext(ctx, `SELECT coalesce(
-				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other', 'review-round:' || w.id || ':check') WHERE c.id = ? LIMIT 1),
+				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON (c.request_key = 'review-round:' || w.id OR c.request_key LIKE 'review-round:' || w.id || ':%') WHERE c.id = ? LIMIT 1),
 				(SELECT el.issue_id FROM code_audits c JOIN pull_requests p ON p.id = c.pr_id
 					JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE c.id = ? LIMIT 1), 0)`, n, n).Scan(&task)
 		}

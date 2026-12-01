@@ -137,46 +137,49 @@ func (f *shipFacts) noticeAsksAgent(notice string) bool {
 // scheduled with them. Best effort: a failure leaves the older words, which
 // still open a pull request.
 func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, fresh beforePR, message, summary *string) {
-	old := roundBeforePR(ctx, s.db.R, id)
-	if old == nil || old.Branch != fresh.Branch {
-		return
-	}
-	next := *old
-	if strings.TrimSpace(fresh.Title) != "" {
-		next.Title = fresh.Title
-	}
-	if strings.TrimSpace(fresh.Body) != "" {
-		next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
-	}
-	if fresh.TokenID != 0 {
-		next.TokenID = fresh.TokenID
-	}
-	if len(fresh.Also) > 0 {
-		next.Also = fresh.Also
-	}
-	if message != nil {
-		next.Message = *message
-	}
-	if summary != nil {
-		next.Summary = *summary
-	}
-	if fresh.HeadSHA != "" {
-		next.ShippedHeadSHA = fresh.HeadSHA
-		if fresh.HeadTime > 0 {
+	err := s.write(ctx, actor, func(t *tx) error {
+		old := roundBeforePR(ctx, t, id)
+		if old == nil || old.Branch != fresh.Branch {
+			return nil
+		}
+		next := *old
+		if strings.TrimSpace(fresh.Title) != "" {
+			next.Title = fresh.Title
+		}
+		if strings.TrimSpace(fresh.Body) != "" {
+			next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
+		}
+		if fresh.TokenID != 0 {
+			next.TokenID = fresh.TokenID
+		}
+		if len(fresh.Also) > 0 {
+			next.Also = fresh.Also
+		}
+		if message != nil {
+			next.Message = *message
+		}
+		if summary != nil {
+			next.Summary = *summary
+		}
+		if fresh.HeadSHA != "" {
+			if !sameSHA(fresh.HeadSHA, old.ShippedHeadSHA) && fresh.HeadTime == 0 {
+				next.ShippedHeadTime = 0
+			}
+			next.ShippedHeadSHA = fresh.HeadSHA
+			if fresh.HeadTime > 0 {
+				next.ShippedHeadTime = fresh.HeadTime
+			}
+		} else if fresh.HeadTime > 0 && fresh.HeadTime > next.ShippedHeadTime {
 			next.ShippedHeadTime = fresh.HeadTime
 		}
-	} else if fresh.HeadTime > 0 && fresh.HeadTime > next.ShippedHeadTime {
-		next.ShippedHeadTime = fresh.HeadTime
-	}
-	if reflect.DeepEqual(next, *old) {
-		return
-	}
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return
-	}
-	err = s.write(ctx, actor, func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
+		if reflect.DeepEqual(next, *old) {
+			return nil
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return nil
+		}
+		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
 		return err
 	})
 	if err != nil {
@@ -1072,8 +1075,10 @@ func (s *Service) roundAuditReady(ctx context.Context, round int64) (bool, error
 		return false, nil
 	}
 	var ready bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = `+againReviewerSQL+` JOIN code_audit_findings f ON f.audit_id = a.id
-		WHERE w.id = ? AND w.state = 'pending' AND a.status = ?)`, round, AuditDone).Scan(&ready)
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = `+againReviewerSQL+` OR (a.request_key = 'review-round:' || w.id || ':sonnet' AND a.status = ?))
+		JOIN code_audit_findings f ON f.audit_id = a.id
+		WHERE w.id = ? AND w.state = 'pending' AND a.status = ?)`, AuditDone, round, AuditDone).Scan(&ready)
 	return ready, err
 }
 
@@ -1214,7 +1219,8 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 // (handOverRoundAudits, WP-1059).
 func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 	var ok bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = w.audit_id OR a.request_key IN ('review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other'))
 		WHERE w.id = ? AND a.purpose = ? AND a.status IN ('queued', 'running', 'done'))`, roundID, AuditReview).Scan(&ok)
 	if err != nil {
 		if readFault(err) {
@@ -1261,17 +1267,17 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 		s.log.InfoContext(ctx, "review round interrupted for the last time: step made to release it", "round", id, "session", x.ID, "interrupts", reviewInterruptsMax)
 		return s.putStep(ctx, t, x, pid, run, at, StepDue, "", "", at, id)
 	}
-	if reason == roundRestarted {
-		var parsed beforePR
-		if json.Unmarshal([]byte(bp), &parsed) == nil {
-			parsed.HeadSHA, parsed.HeadTime = "", 0
-			parsed.ShippedHeadSHA, parsed.ShippedHeadTime = "", 0
-			parsed.ShipTries, parsed.ShipFirst, parsed.ShipNext, parsed.ShipTold = 0, 0, 0, false
-			parsed.ShipErr, parsed.ShipDone, parsed.ShipRefused, parsed.ShipStop = "", false, false, ""
-			parsed.TakenBy, parsed.TakenAt, parsed.CheckErr = 0, 0, ""
-			if raw, err := json.Marshal(parsed); err == nil {
-				bp = string(raw)
-			}
+	var parsed beforePR
+	if json.Unmarshal([]byte(bp), &parsed) == nil {
+		parsed.ShippedHeadSHA, parsed.ShippedHeadTime = "", 0
+		parsed.ShipTries, parsed.ShipFirst, parsed.ShipNext, parsed.ShipTold = 0, 0, 0, false
+		parsed.ShipErr, parsed.ShipDone, parsed.ShipRefused, parsed.ShipStop = "", false, false, ""
+		parsed.TakenBy, parsed.TakenAt, parsed.CheckErr = 0, 0, ""
+		if reason == roundRestarted {
+			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
+		}
+		if raw, err := json.Marshal(parsed); err == nil {
+			bp = string(raw)
 		}
 	}
 	next, err := s.newReviewRound(ctx, t, x, run, issueID, prompt, at)

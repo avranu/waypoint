@@ -44,6 +44,7 @@ type OpenPRInput struct {
 	noSweep    bool
 	facts      *shipFacts
 	byWaypoint bool
+	holdOnly   bool
 	stillMay   func(context.Context) string
 	Force      bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
@@ -191,6 +192,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, invalid("the pull request needs a title")
 	}
 	if existing != 0 {
+		if in.holdOnly {
+			return &OpenPRResult{Existing: true}, nil
+		}
 		res.Existing = true
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
@@ -256,6 +260,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
 			}
 			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}, nil
+		}
+		if in.holdOnly {
+			return &OpenPRResult{}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {
@@ -504,11 +511,6 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 		if err != nil {
 			s.log.WarnContext(ctx, "read a round's effective audit", "round", id, "err", err)
 			continue
-		}
-		if aid == 0 {
-			if ra, err := s.roundAuditOf(ctx, id); err == nil {
-				aid = ra.id
-			}
 		}
 		if aid == 0 {
 			continue

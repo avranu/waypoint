@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -40,6 +41,10 @@ func (a *apEnv) finishAuditAtSHA(j *RunnerClaim, sha, severity string, titles ..
 // past patience and the parallel :sonnet reviewer finishes first at sha1 with
 // the given findings, then delivers them to the session.
 func (e *loopEnv) sonnetWinsRound(sha1, severity string, titles ...string) (roundID, primaryID, sonnetID int64) {
+	return e.sonnetWinsRoundWith(sha1, severity, nil, titles...)
+}
+
+func (e *loopEnv) sonnetWinsRoundWith(sha1, severity string, opt func(*OpenPRInput), titles ...string) (roundID, primaryID, sonnetID int64) {
 	e.t.Helper()
 	e.g.tips = map[string]string{"wp-1-first": sha1}
 	e.g.heads = map[string]string{"wp-1-first": sha1}
@@ -49,6 +54,9 @@ func (e *loopEnv) sonnetWinsRound(sha1, severity string, titles ...string) (roun
 		in.HeadTime = headTime
 		in.Message = ptrOf("Initial fix commit")
 		in.Summary = ptrOf("Shipped {task} in PR #{pr}.")
+		if opt != nil {
+			opt(in)
+		}
 	}); err != nil || res.Held == "" {
 		e.t.Fatalf("ship = %+v, %v", res, err)
 	}
@@ -117,6 +125,7 @@ func TestReviewLineageFixCommitCheckedOpensPinnedPR(t *testing.T) {
 		t.Fatalf("ship for check = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
 
 	// Haiku check reads C2 and agrees (0 findings).
 	checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
@@ -141,10 +150,13 @@ func TestReviewLineageFixCommitCheckedOpensPinnedPR(t *testing.T) {
 	if arm, idx, _, _, next := e.decision(r1); arm != AgainEnough || idx != 1 || next != 0 {
 		t.Errorf("decision = arm=%s idx=%d next=%d; want enough, 1, 0", arm, idx, next)
 	}
-	var armed int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
-	if armed != 1 {
-		t.Errorf("armed pull requests = %d, want 1 (pinned to verified C2)", armed)
+	var headSHA string
+	var armedAt *int64
+	if err := e.s.db.R.QueryRow(`SELECT head_sha, armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&headSHA, &armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt == nil || headSHA != lineageSHA2 {
+		t.Errorf("PR head_sha=%q armed_at=%v; want armed and pinned to %q", headSHA, armedAt, lineageSHA2)
 	}
 }
 
@@ -182,6 +194,7 @@ func TestReviewLineageHighFindingAdvancesToRound2WithLineageAndStep(t *testing.T
 		t.Fatalf("ship for check = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
 
 	checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
 	if checkClaim.Job == nil || checkClaim.Job.Kind != JobAudit {
@@ -276,6 +289,7 @@ func TestReviewLineageExternalPushAfterCheckFailsClosed(t *testing.T) {
 		t.Fatalf("ship = %+v, %v", res, err)
 	}
 	e.stopWith("Waiting for check.")
+	e.s.Wait()
 
 	// External unreviewed commit C3 lands before check completes and ship runs.
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
@@ -344,6 +358,10 @@ func TestReviewLineageSonnetCarryAuditsAndMessageTask(t *testing.T) {
 	if len(e.g.created) != 1 {
 		t.Fatalf("opened %d PRs, want 1", len(e.g.created))
 	}
+	// Verify uncheckedLines banner was NOT duplicated when shipOpen -> reviewAgain created Round 2.
+	if n := strings.Count(e.g.created[0].Body, "The marks it didn't check go to the pull request's review gate."); n != 1 {
+		t.Errorf("unchecked banner appeared %d times in PR body, want 1:\n%s", n, e.g.created[0].Body)
+	}
 	var prID int64
 	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
 		t.Fatal(err)
@@ -364,8 +382,184 @@ func TestReviewLineageSonnetCarryAuditsAndMessageTask(t *testing.T) {
 	}
 }
 
-// WP-2119: A superseded round whose successor round is actively progressing
-// past heldScreenWait (2h) must stay doWait instead of firing doShipCarried.
+// WP-2119 (Sonnet A): If an external unreviewed commit C3 lands BEFORE the
+// mark-check runner starts (so the runner checks out branch tip C3 and agrees),
+// reviewedHead must reject check.ToSHA != bp.ShippedHeadSHA (C3 != C2) and fail
+// closed: 0 PRs opened, nothing armed.
+func TestReviewLineageUnshippedPushBeforeCheckRunsFailsClosed(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed in " + lineageSHA2[:7],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix() + 10
+	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+
+	// Unreviewed commit C3 is pushed BEFORE the runner starts the mark check,
+	// so the runner reads C3 and reports ToSHA = C3 with 0 findings.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkClaim.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(checkClaim.Job, lineageSHA3, "low")
+
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests for unshipped push C3 checked before ship, want 0", len(e.g.created))
+	}
+	if r := e.round(r1); r.state != RoundInterrupted || e.roundReason(r1) != roundRestarted {
+		t.Fatalf("round 1 = %s (%s), want interrupted (%s)", r.state, e.roundReason(r1), roundRestarted)
+	}
+}
+
+// WP-2119 (Sonnet D): When a mark check FAILS on a fix commit C2 after a high
+// finding in Round 1, Waypoint must NOT open a PR on unchecked C2, and instead
+// advance cleanly to Round 2 at HeadSHA=C2, PrevHeadSHA=C1 with <earlier> intact.
+func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRoundWith(lineageSHA1, "high", func(in *OpenPRInput) {
+		in.Draft = true
+	}, "Race on concurrent write")
+
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Serialized in " + lineageSHA2[:7],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	// Follow-up ship omits --draft; Round 2 must still inherit Draft=true from Round 1.
+	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix() + 15
+	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests on failed check for fix commit C2, want 0", len(e.g.created))
+	}
+	if r := e.round(r1); r.state != RoundDone {
+		t.Fatalf("round 1 state = %s (%s), want done", r.state, e.roundReason(r1))
+	}
+	arm, idx, _, _, r2 := e.decision(r1)
+	if arm != AgainReview || idx != 1 || r2 == 0 {
+		t.Fatalf("decision = arm=%s idx=%d next=%d; want again, 1, non-zero", arm, idx, r2)
+	}
+	bp2 := roundBeforePR(e.ctx, e.s.db.R, r2)
+	if bp2 == nil || bp2.HeadSHA != lineageSHA2 || bp2.PrevHeadSHA != lineageSHA1 {
+		t.Fatalf("round 2 before_pr lineage = %+v, want HeadSHA=%q PrevHeadSHA=%q", bp2, lineageSHA2, lineageSHA1)
+	}
+	// Verify --draft from Round 1's ship wasn't dropped on Round 2 (Gemini #3).
+	if !bp2.Draft {
+		t.Errorf("round 2 Draft = false, want true (preserved from Round 1)")
+	}
+}
+
+// WP-2119 (Sonnet E + Gemini #1): If a clean Round 2 finishes while the session
+// is SessionWorking and the forge returns a transient error on CreatePR, the
+// step stops cleanly so shipSettledRounds retries after backoff without stranding
+// or busy-spinning.
+func TestReviewLineageTransientForgeErrorWhileWorkingRetriesViaSweep(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Missing lock on state map")
+
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Added mutex in " + lineageSHA2[:7],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix() + 15
+	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkClaim.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	if r2 == 0 {
+		t.Fatal("expected round 2")
+	}
+
+	// Session stays working; Round 2 audit finishes clean, but forge returns 502.
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.tick(time.Second)
+	r2Claim := e.poll(e.admin, e.box, RunnerPoll{})
+	if r2Claim.Job == nil {
+		t.Fatal("expected round 2 audit job")
+	}
+	e.g.createErr = errors.New("forge 502 temporary outage")
+	e.finishAuditAtSHA(r2Claim.Job, lineageSHA2, "low")
+	e.tick(time.Second)
+	e.s.Wait()
+
+	if len(e.g.created) != 0 {
+		t.Fatalf("created %d PRs during forge outage, want 0", len(e.g.created))
+	}
+	if st := e.step(); st != nil && st.state != StepStopped {
+		t.Fatalf("step after clean round + transient forge err = %s (%s), want stopped so sweep retries", st.state, st.reason)
+	}
+
+	// Forge recovers; after retry backoff, shipSettledRounds opens and arms the PR
+	// even while the session is still SessionWorking.
+	e.g.createErr = nil
+	e.setClock(e.clockNow().Add(5 * time.Minute))
+	e.s.shipSettledRounds(e.ctx)
+	e.s.Wait()
+
+	if len(e.g.created) != 1 {
+		t.Fatalf("opened %d PRs after forge recovered while SessionWorking, want 1", len(e.g.created))
+	}
+	var headSHA string
+	var armedAt *int64
+	if err := e.s.db.R.QueryRow(`SELECT head_sha, armed_at FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&headSHA, &armedAt); err != nil {
+		t.Fatal(err)
+	}
+	if armedAt == nil || headSHA != lineageSHA2 {
+		t.Errorf("PR head_sha=%q armed_at=%v, want armed at %q", headSHA, armedAt, lineageSHA2)
+	}
+}
+
+// WP-2119 (Sonnet B & C + Gemini #4): A superseded Round 1 whose Round 2 is
+// still pending/running past 2h (without touching updated_at, e.g. a 3h audit)
+// must stay doWait with 0 PRs opened and 0 ship_tries; and if Round 2 is
+// skipped, Round 1 must NEVER ship armed as reviewed (only unarmed release).
 func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
@@ -382,18 +576,30 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 		t.Fatal("expected round 2")
 	}
 
-	// Advance clock 3 hours (past heldScreenWait = 2h), while Round 2 was
-	// updated 5 minutes ago (actively running/working).
+	// Advance clock 3 hours (past heldScreenWait = 2h) WITHOUT touching
+	// work_log.updated_at — simulating a 3h Round 2 audit.
 	e.setClock(e.clockNow().Add(3 * time.Hour))
-	recent := e.clockNow().Add(-5 * time.Minute).UnixMilli()
-	e.exec(`UPDATE work_log SET updated_at = ? WHERE id = ?`, recent, r2)
+	e.s.shipSettledRounds(e.ctx)
+	e.s.Wait()
 
-	in, err := e.s.roundInOf(e.ctx, r1)
-	if err != nil {
-		t.Fatal(err)
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d PRs while Round 2 is still pending past 2h, want 0", len(e.g.created))
 	}
-	out := decideRound(in)
-	if out.Do != doWait {
-		t.Fatalf("superseded round 1 with active round 2 returned do=%d (why=%q), want doWait", out.Do, out.Why)
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 != nil && bp1.ShipTries != 0 {
+		t.Fatalf("round 1 ShipTries = %d while Round 2 is live, want 0", bp1.ShipTries)
+	}
+
+	// Now skip Round 2 and stop its step: even 3h later, Round 1 must NEVER
+	// ship armed/reviewed (any fallback release opens unarmed).
+	e.exec(`UPDATE work_log SET state = ?, reason = 'skipped by test' WHERE id = ?`, RoundSkipped, r2)
+	e.exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, r2)
+	e.setClock(e.clockNow().Add(3 * time.Hour))
+	e.s.shipSettledRounds(e.ctx)
+	e.s.Wait()
+
+	var armed int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
+	if armed != 0 {
+		t.Fatalf("armed %d pull requests when Round 2 was skipped, want 0 (never arm when successor didn't finish)", armed)
 	}
 }
