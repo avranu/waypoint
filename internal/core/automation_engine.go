@@ -170,6 +170,30 @@ func (x *execution) adopt(id string, row *RunStep) {
 	}
 }
 
+// adoptRepeatChildren restores finished child step outputs of a completed
+// repeat block in iteration order so steps running after a subsequent wait/resume
+// still see .Steps.<child> from the final iteration.
+func (x *execution) adoptRepeatChildren(st Action, id string, row *RunStep) {
+	params := paramMap(&st, nil)
+	limit := 3
+	if f, ok := anyFloat(params["max"]); ok && f >= 1 {
+		limit = min(int(f), maxRepeat)
+	}
+	if row != nil {
+		if iters, ok := anyFloat(row.Outputs["Iterations"]); ok && int(iters) > limit {
+			limit = min(int(iters), maxRepeat)
+		}
+	}
+	for iter := 1; iter <= limit; iter++ {
+		for ci, child := range st.Steps {
+			cid := stepID(child, ci, id)
+			if crow := x.rows[rowKey(cid, iter)]; crow != nil && stepFinished(crow.Status) {
+				x.steps[cid] = stepRecord(crow)
+			}
+		}
+	}
+}
+
 func (x *execution) save(row *RunStep) {
 	if !x.durable || x.dry {
 		return
@@ -210,6 +234,9 @@ func (x *execution) step(ctx context.Context, st Action, id string, iter, pos in
 	key := rowKey(id, iter)
 	row := x.rows[key]
 	if row != nil && stepFinished(row.Status) {
+		if st.Type == "repeat" {
+			x.adoptRepeatChildren(st, id, row)
+		}
 		x.adopt(id, row)
 		if row.Status == "failed" && st.OnError != "continue" {
 			return fmt.Errorf("%s: %s", st.Type, row.Error)

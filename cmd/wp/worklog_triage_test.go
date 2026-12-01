@@ -55,6 +55,21 @@ func TestChangeFacts(t *testing.T) {
 		t.Fatalf("numstat %q, diff %q", numstat, diff)
 	}
 
+	// A binary file's bytes stay out of the diff, however big (audit 2467.8);
+	// a text file .gitattributes calls binary stays in it.
+	write("big.png", "\x89PNG\r\n\x1a\n"+strings.Repeat("\x00\xff\n+not code\n", maxChangeDiff/8))
+	write("small.bin", "\xff\xfe\n+not code either\n")
+	write(".gitattributes", "*.bin binary\n*.env binary\n")
+	write("x.env", "NAME=value\n")
+	triageGit(t, "add", ".")
+	triageGit(t, "commit", "-q", "-m", "binaries")
+	got = changeFacts("main")
+	diff, _ = got["diff"].(string)
+	if got["clipped"] != nil || strings.Contains(diff, "not code") || strings.Count(diff, "Binary files differ") != 2 ||
+		!strings.Contains(diff, "+NAME=value") || !strings.Contains(diff, "-// old") {
+		t.Fatalf("binary files: clipped %v, diff %d bytes: %.600q", got["clipped"], len(diff), diff)
+	}
+
 	write("a.go", "package a\n\n// "+strings.Repeat("x", maxChangeDiff)+"\n")
 	triageGit(t, "add", ".")
 	triageGit(t, "commit", "-q", "-m", "third")

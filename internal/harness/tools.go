@@ -249,7 +249,6 @@ func normalizeAntigravityQuestions(rawArgs json.RawMessage) json.RawMessage {
 	}
 	return b
 }
-
 func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
 	args := decodeMap(rawArgs)
 	switch strings.ToLower(strings.TrimSpace(rawTool)) {

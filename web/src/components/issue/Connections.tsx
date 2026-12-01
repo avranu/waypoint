@@ -63,14 +63,27 @@ function madeBy(r: Relation): string {
   return ''
 }
 
-/** How Waypoint knew a follow-up it recorded itself (WP-255). */
-const foundNote: Record<NonNullable<Relation['found']>, [string, string]> = {
+/** How Waypoint knew a relation it recorded itself (WP-255, WP-1003, WP-1370). */
+const foundNote: Record<string, [string, string]> = {
   session: ['filed during it', 'An agent filed this while working on the other task'],
   files: ['same files', "Its pull request changed mostly the same files as the other's"],
   after: [
     'after it was done',
     'Related to the other task, which was done before this one was filed',
   ],
+  rewrite: [
+    'rewrote its lines',
+    "A change replaced recent lines from the other task's pull request",
+  ],
+}
+
+function foundBadge(r: Relation): { label: string; title?: string } | null {
+  if (!r.found) return null
+  const known = Object.hasOwn(foundNote, r.found) ? foundNote[r.found] : undefined
+  return {
+    label: known?.[0] ?? r.found.replace(/_/g, ' '),
+    title: r.note ? `A change ${r.note}` : known?.[1],
+  }
 }
 
 function useRefresh(issue: IssueDetail) {
@@ -139,50 +152,53 @@ export function RelationsBlock({
             <div className="mb-1 text-xs font-medium text-subtle">
               {relLabel[kind as RelationKind] ?? kind.replace(/_/g, ' ')}
             </div>
-            {rels.map((r) => (
-              <div
-                key={r.id}
-                title={madeBy(r) || undefined}
-                className="group flex h-8 items-center gap-2 rounded-md px-1.5 text-[13px] hover:bg-hover"
-              >
-                <StatusIcon category={r.state} />
-                <TypeIcon type={r.issue.type} />
-                <Link to="/issue/$key" params={{ key: r.issue.key }} className="min-w-0 truncate">
-                  <span className="text-subtle">{r.issue.key}</span>{' '}
-                  <span
-                    className={clsx(
-                      (r.state === 'done' || r.state === 'canceled') && 'line-through text-muted',
-                    )}
-                  >
-                    {r.issue.title}
-                  </span>
-                </Link>
-                {r.subkind && (
-                  <Badge
-                    title={subkindNote[r.subkind]}
-                    color={r.subkind === 'fix' ? 'var(--wp-warn)' : 'var(--wp-info)'}
-                    className="shrink-0"
-                  >
-                    {r.subkind}
-                  </Badge>
-                )}
-                {r.found && (
-                  <Badge title={foundNote[r.found][1]} className="shrink-0">
-                    {foundNote[r.found][0]}
-                  </Badge>
-                )}
-                <span className="flex-1" />
-                {editable && (
-                  <IconButton
-                    label="Remove relation"
-                    size="xs"
-                    className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
-                    onClick={() => remove(r.id)}
-                    icon={<X className="size-3.5" />}
-                  />
-                )}
-              </div>
-            ))}
+            {rels.map((r) => {
+              const found = foundBadge(r)
+              return (
+                <div
+                  key={r.id}
+                  title={madeBy(r) || undefined}
+                  className="group flex h-8 items-center gap-2 rounded-md px-1.5 text-[13px] hover:bg-hover"
+                >
+                  <StatusIcon category={r.state} />
+                  <TypeIcon type={r.issue.type} />
+                  <Link to="/issue/$key" params={{ key: r.issue.key }} className="min-w-0 truncate">
+                    <span className="text-subtle">{r.issue.key}</span>{' '}
+                    <span
+                      className={clsx(
+                        (r.state === 'done' || r.state === 'canceled') && 'line-through text-muted',
+                      )}
+                    >
+                      {r.issue.title}
+                    </span>
+                  </Link>
+                  {r.subkind && (
+                    <Badge
+                      title={subkindNote[r.subkind]}
+                      color={r.subkind === 'fix' ? 'var(--wp-warn)' : 'var(--wp-info)'}
+                      className="shrink-0"
+                    >
+                      {r.subkind}
+                    </Badge>
+                  )}
+                  {found && (
+                    <Badge title={found.title} className="shrink-0">
+                      {found.label}
+                    </Badge>
+                  )}
+                  <span className="flex-1" />
+                  {editable && (
+                    <IconButton
+                      label="Remove relation"
+                      size="xs"
+                      className="opacity-0 group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+                      onClick={() => remove(r.id)}
+                      icon={<X className="size-3.5" />}
+                    />
+                  )}
+                </div>
+              )
+            })}
           </div>
         ))}
         {adding && <AddRelation issue={issue} onAdded={refresh} onClose={() => setAdding(false)} />}

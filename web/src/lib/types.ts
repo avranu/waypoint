@@ -281,8 +281,10 @@ export interface Relation {
   state: Category
   /** narrows the kind: a follow-up that fixes the earlier work, or expands it */
   subkind?: 'fix' | 'expansion'
-  /** How Waypoint knew a follow-up (WP-255); absent when someone chose it. */
-  found?: 'session' | 'files' | 'after'
+  /** How Waypoint knew a relation (WP-255, WP-1003, WP-1370); absent when someone chose it. */
+  found?: 'session' | 'files' | 'after' | 'rewrite' | (string & {})
+  /** What Waypoint saw when it made the relation itself (found "rewrite", WP-1370). */
+  note?: string
   /** who stands behind it; absent when it was made before Waypoint recorded that */
   basis?: 'person' | 'agent' | 'automation' | 'inferred'
   created_by?: UserRef
