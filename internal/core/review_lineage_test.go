@@ -1,9 +1,11 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -434,7 +436,7 @@ func TestReviewLineageUnshippedPushBeforeCheckRunsFailsClosed(t *testing.T) {
 func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1, _, sonnetID := e.sonnetWinsRoundWith(lineageSHA1, "high", func(in *OpenPRInput) {
-		in.Draft = true
+		in.Draft, in.Ready = true, false
 	}, "Race on concurrent write")
 
 	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
@@ -448,8 +450,10 @@ func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
 	}
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
 	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
-	// Follow-up ship omits --draft; Round 2 must still inherit Draft=true from Round 1.
+	// Follow-up ship gives neither --draft nor --ready; Round 2 must still
+	// inherit Draft=true from Round 1.
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Ready = false
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 15
 	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
@@ -585,8 +589,8 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	if len(e.g.created) != 0 {
 		t.Fatalf("opened %d PRs while Round 2 is still pending past 2h, want 0", len(e.g.created))
 	}
-	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 != nil && bp1.ShipTries != 0 {
-		t.Fatalf("round 1 ShipTries = %d while Round 2 is live, want 0", bp1.ShipTries)
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 == nil || bp1.ShipTries != 0 {
+		t.Fatalf("round 1 before_pr = %+v while Round 2 is live, want ShipTries 0", bp1)
 	}
 
 	// Now skip Round 2 and stop its step: even 3h later, Round 1 must NEVER
@@ -597,9 +601,296 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	e.s.shipSettledRounds(e.ctx)
 	e.s.Wait()
 
+	if len(e.g.created) != 1 {
+		t.Fatalf("opened %d pull requests once Round 2 was skipped, want Round 1's one, unarmed", len(e.g.created))
+	}
 	var armed int
 	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
 	if armed != 0 {
 		t.Fatalf("armed %d pull requests when Round 2 was skipped, want 0 (never arm when successor didn't finish)", armed)
+	}
+}
+
+// highFindingFixed starts a loop whose round 1 found a high issue on C1 that
+// the session marked fixed, with C2 pushed.
+func highFindingFixed(t *testing.T, opt func(*OpenPRInput)) (e *loopEnv, r1 int64) {
+	t.Helper()
+	e = newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRoundWith(lineageSHA1, "high", opt, "Merge loses concurrent update")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Guarded in " + lineageSHA2[:7],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	return e, r1
+}
+
+func (e *loopEnv) shipHeld(opt func(*OpenPRInput)) {
+	e.t.Helper()
+	if res, err := e.ship(e.task.Key, ShipAuto, opt); err != nil || res.Pull != nil || res.Held == "" {
+		e.t.Fatalf("ship = %+v, %v", res, err)
+	}
+}
+
+// WP-2119: a wp ship that records newer words while Waypoint schedules the
+// next round isn't overwritten by what Waypoint read before its write.
+func TestReviewLineageWordsShippedDuringHandoffReachNextRound(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	e.s.beforeRoundWrite = func(ctx context.Context) {
+		e.s.refreshBeforePR(ctx, e.ag, r1, beforePR{Branch: "wp-1-first", Title: "Newer title", Body: "Newer body", Also: []string{"WP-9"}},
+			ptrOf("Newer message"), ptrOf("Newer summary"))
+	}
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r2)
+	if bp == nil || bp.Message != "Newer message" || bp.Summary != "Newer summary" ||
+		bp.Title != "Newer title" || bp.Body != "Newer body" || len(bp.Also) != 1 || bp.Also[0] != "WP-9" {
+		t.Fatalf("round 2 before_pr = %+v, want the newer title, body, --also, message and summary", bp)
+	}
+}
+
+// WP-2119: a session's ship carries what it gave itself into the next round
+// and the rest from the round's record as it stands in the write.
+func TestNextRoundBeforePRSessionShipKeepsItsOwnWords(t *testing.T) {
+	prev := &beforePR{Title: "Old title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Old message",
+		Summary: "Old summary", Draft: true, HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20, ShipTries: 3, CheckErr: "x"}
+	got := nextRoundBeforePR(beforePR{Title: "Own title", Message: "Own message", Ready: true}, prev, false, lineageSHA1, "")
+	want := beforePR{Title: "Own title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Own message",
+		Summary: "Old summary", Ready: true, HeadSHA: lineageSHA2, HeadTime: 20, PrevHeadSHA: lineageSHA1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("next round = %+v, want %+v", got, want)
+	}
+	got = nextRoundBeforePR(beforePR{Title: "Issue title", Body: "Old body plus lines", HeadSHA: lineageSHA3}, prev, true, "", "")
+	want = beforePR{Title: "Old title", Body: "Old body", Also: []string{"WP-1"}, TokenID: 7, Message: "Old message",
+		Summary: "Old summary", Draft: true, HeadSHA: lineageSHA3, PrevHeadSHA: lineageSHA1}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("next round of Waypoint's ship = %+v, want %+v", got, want)
+	}
+}
+
+// WP-2119: a later wp ship's --ready replaces an earlier --draft, on the round
+// it ships and on the one that follows.
+func TestReviewLineageLaterReadyReplacesDraft(t *testing.T) {
+	e, r1 := highFindingFixed(t, func(in *OpenPRInput) { in.Draft = true })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Ready = lineageSHA2, true })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	for _, round := range []int64{r1, r2} {
+		if bp := roundBeforePR(e.ctx, e.s.db.R, round); bp == nil || bp.Draft || !bp.Ready {
+			t.Errorf("round %d before_pr = %+v, want ready and not draft", round, bp)
+		}
+	}
+}
+
+// WP-2119: a ship from an older wp, which sends a newer commit's time and no
+// SHA, doesn't pair that time with the SHA an earlier ship recorded.
+func TestReviewLineageNewerCommitWithoutSHADropsOldSHA(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	at := e.clockNow().Unix()
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA2, at+10 })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = "", at+20 })
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.ShippedHeadSHA != "" || bp.ShippedHeadTime != at+20 {
+		t.Fatalf("round 1 before_pr = %+v, want no shipped SHA at time %d", bp, at+20)
+	}
+}
+
+// WP-2119: reviewedHead takes the mark check's commit only from a check that
+// finished, agreed on every mark, marked none of its own findings fixed, and
+// read the commit the session shipped; else the round's review's commit; and
+// with no review that read anything, the head the round was scheduled at.
+func TestReviewLineageReviewedHeadTrustsOnlyACleanMatchingCheck(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, primaryID, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "low")
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	r := e.round(r1)
+	shipped := beforePR{HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA2}
+	head := func(bp beforePR) string { return e.s.reviewedHead(e.ctx, r, &bp) }
+	if got := head(shipped); got != lineageSHA2 {
+		t.Fatalf("clean check of the shipped commit: reviewed head = %q, want the check's %q", got, lineageSHA2)
+	}
+	if got := head(beforePR{HeadSHA: lineageSHA1}); got != lineageSHA1 {
+		t.Errorf("no shipped SHA (an older wp): reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	if got := head(beforePR{HeadSHA: lineageSHA1, ShippedHeadSHA: lineageSHA3}); got != lineageSHA1 {
+		t.Errorf("shipped another commit: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, title, severity, problem, state) VALUES (?, 1, 'Mark disputed', 'low', 'Problem', 'open')`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("check with a mark to do: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`UPDATE code_audit_findings SET state = 'fixed' WHERE audit_id = ?`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("check finding marked fixed: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`DELETE FROM code_audit_findings WHERE audit_id = ?`, checkID)
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id = ?`, checkID)
+	if got := head(shipped); got != lineageSHA1 {
+		t.Errorf("failed check: reviewed head = %q, want the review's %q", got, lineageSHA1)
+	}
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id IN (?, ?)`, primaryID, sonnetID)
+	if got := head(beforePR{HeadSHA: lineageSHA3, ShippedHeadSHA: lineageSHA2}); got != lineageSHA3 {
+		t.Errorf("no review read anything: reviewed head = %q, want the round's scheduled head %q", got, lineageSHA3)
+	}
+}
+
+// WP-2119: a round waits on every round its decisions chain to, not only the
+// next: a live round two decisions on keeps it superseded and waiting, its
+// newest change counts as the earlier round's, and a decision that names an
+// earlier round doesn't loop.
+func TestReviewLineageSuccessorChainTwoRoundsOn(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1 := e.review("Merge loses an update")
+	e.shipAndCheck(r1, []string{"fixed"})
+	_, _, _, _, r2 := e.decision(r1)
+	if r2 == 0 {
+		t.Fatal("round 1's decision scheduled no round")
+	}
+	e.exec(`CREATE TEMP TABLE round3 AS SELECT * FROM work_log WHERE id = ?`, r2)
+	e.exec(`UPDATE round3 SET id = (SELECT max(id) + 1 FROM work_log), state = 'pending', updated_at = ?`, e.clockNow().UnixMilli())
+	e.exec(`INSERT INTO work_log SELECT * FROM round3`)
+	var r3 int64
+	if err := e.s.db.R.QueryRow(`SELECT max(id) FROM work_log`).Scan(&r3); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r2)
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, next_round_id, created_at)
+		SELECT ?, issue_id, 'again', ?, 0 FROM work_log WHERE id = ?`, r2, r3, r2)
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, next_round_id, created_at)
+		SELECT ?, issue_id, 'again', ?, 0 FROM work_log WHERE id = ?`, r3, r1, r3)
+	e.setClock(e.clockNow().Add(3 * time.Hour))
+	e.exec(`UPDATE work_log SET updated_at = ? WHERE id = ?`, e.clockNow().Add(-time.Minute).UnixMilli(), r3)
+	in, err := e.s.roundInOf(e.ctx, r1)
+	if err != nil || !in.Superseded || !in.SuccessorLive {
+		t.Fatalf("round 1 facts = %+v, %v: want superseded with a live successor two rounds on", in, err)
+	}
+	if in.SinceChange > time.Minute {
+		t.Errorf("round 1 SinceChange = %s, want at most the minute since round 3 changed", in.SinceChange)
+	}
+	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r3)
+	if in, err := e.s.roundInOf(e.ctx, r1); err != nil || !in.Superseded || in.SuccessorLive {
+		t.Fatalf("round 1 facts = %+v, %v: want superseded with no live successor", in, err)
+	}
+}
+
+// WP-2119: a failed check on the commit the session shipped is routed through
+// the round's decision only to hold it; when the decision needs no further
+// round, nothing is opened at the unchecked commit and the round starts over.
+func TestReviewLineageFailedCheckWithNoNextRoundOpensNothing(t *testing.T) {
+	failedCheckWithNoNextRound(t, false)
+}
+
+// The same with the branch's pull request already open: it is neither moved
+// nor armed at the unchecked commit.
+func TestReviewLineageFailedCheckWithNoNextRoundLeavesOpenPRAlone(t *testing.T) {
+	failedCheckWithNoNextRound(t, true)
+}
+
+func failedCheckWithNoNextRound(t *testing.T, open bool) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	if open {
+		var forge int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM forges LIMIT 1`).Scan(&forge); err != nil {
+			t.Fatal(err)
+		}
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		now := e.clockNow().UnixMilli()
+		e.exec(`INSERT INTO pull_requests(forge_id, repo, number, url, state, head_ref, base_ref, head_sha, created_at, updated_at) VALUES (?, ?, 77, 'https://forge.test/acme/app/pulls/77', 'open', 'wp-1-first', 'other', ?, ?, ?)`,
+			forge, bp.Repo, lineageSHA2, now, now)
+		if _, err := e.s.AddLink(e.ctx, e.admin, e.task.Key, "https://forge.test/acme/app/pulls/77", ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	if len(e.g.created) != 0 {
+		t.Fatalf("opened %d pull requests at the unchecked commit, want 0", len(e.g.created))
+	}
+	if r := e.round(r1); r.state != RoundInterrupted || e.roundReason(r1) != roundRestarted {
+		t.Fatalf("round 1 = %s (%s), want interrupted (%s)", r.state, e.roundReason(r1), roundRestarted)
+	}
+	var touched int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL OR base_ref = 'main'`).Scan(&touched); err != nil || touched != 0 {
+		t.Fatalf("%d pull requests armed or moved to main, %v: want 0", touched, err)
+	}
+}
+
+// WP-2119: a round restarted because its branch moved is asked again at the
+// session's Stop without the head it was scheduled at or anything of its
+// ship: the next review reads what is pushed now. Its words stay.
+func TestReviewLineageRestartedRoundAskedAgainWithoutItsHead(t *testing.T) {
+	a, _, _ := heldEnv(t)
+	r1 := a.heldRound()
+	bp := roundBeforePR(a.ctx, a.s.db.R, r1)
+	if bp == nil {
+		t.Fatal("held round has no before_pr")
+	}
+	old := *bp
+	old.Title, old.HeadSHA, old.HeadTime, old.PrevHeadSHA = "Kept title", lineageSHA2, 20, lineageSHA1
+	old.ShippedHeadSHA, old.ShippedHeadTime, old.ShipTries, old.ShipErr, old.CheckErr = lineageSHA3, 30, 2, "forge down", "check failed"
+	a.exec(`UPDATE work_log SET state = ?, reason = ?, ended_at = ?, before_pr = ? WHERE id = ?`,
+		RoundInterrupted, roundRestarted, a.clockNow().UnixMilli(), mustJSON(old), r1)
+	a.stopWith("Pushed more.")
+	var r2 int64
+	if err := a.s.db.R.QueryRow(`SELECT max(id) FROM work_log WHERE kind = 'review'`).Scan(&r2); err != nil || r2 == r1 {
+		t.Fatalf("no round asked again after round %d: %d, %v", r1, r2, err)
+	}
+	got := roundBeforePR(a.ctx, a.s.db.R, r2)
+	want := *bp
+	want.Title, want.HeadSHA, want.HeadTime, want.PrevHeadSHA = "Kept title", "", 0, ""
+	if got == nil || !reflect.DeepEqual(*got, want) {
+		t.Fatalf("round asked again: before_pr = %+v, want %+v", got, want)
 	}
 }

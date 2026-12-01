@@ -872,3 +872,68 @@ func TestLeftOutHeader(t *testing.T) {
 		t.Errorf("tight header:\n%s", tight)
 	}
 }
+
+// WP-2101: a gateway audit wedged in queued is cancelled once it waited the
+// job's GatewayQueueMax, so Waypoint can go on to a local model, an "unknown"
+// answer in between not starting the wait again. A job without that bound
+// (no model to go on to, or a prep trial) waits as long as it has; a running
+// task is left to the gateway, which counts no tokens until an attempt ends.
+func TestGatewayAuditStallCancelsPromptly(t *testing.T) {
+	quickGatewayPolls(t)
+	runCase := func(t *testing.T, relay *fakeRelay, queueMax int64) (outcome, map[string]any, int) {
+		t.Helper()
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		run := newRun(10 * time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		p := newTestProc(t)
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		in := agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it.", GatewayQueueMax: queueMax}
+		o := p.execGatewayAudit(ctx, run, in, work, nil, map[string]any{"cli": gatewayCLI})
+		res, _ := o.Result.(map[string]any)
+		_, _, cancels := relay.counts()
+		return o, res, cancels
+	}
+	// times answers view n times, then the task succeeded.
+	times := func(n int, views ...gatewayTaskView) []any {
+		var out []any
+		for i := range n {
+			out = append(out, views[i%len(views)])
+		}
+		return append(out, gatewayTaskView{ID: views[0].ID, Status: "succeeded"})
+	}
+	queued := gatewayTaskView{ID: "task_q", Status: "queued"}
+
+	for name, polls := range map[string][]any{
+		"stuck queued":                {queued},
+		"queued with unknown between": times(2000, queued, gatewayTaskView{ID: "task_q", Status: "unknown"}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			o, res, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: polls}, 1)
+			if o.State != "failed" || res["gateway_error"] != "queued_too_long" || !strings.Contains(o.Error, "stayed queued") || cancels != 1 {
+				t.Fatalf("outcome=%+v res=%v cancels=%d", o, res, cancels)
+			}
+		})
+	}
+
+	t.Run("no bound waits in the queue", func(t *testing.T) {
+		o, _, cancels := runCase(t, &fakeRelay{starts: []any{queued}, polls: times(300, queued)}, 0)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+
+	t.Run("running past the bound with no tokens counted yet", func(t *testing.T) {
+		running := gatewayTaskView{ID: "task_r", Status: "running"}
+		o, _, cancels := runCase(t, &fakeRelay{starts: []any{running}, polls: times(300, running)}, 1)
+		if o.State != "done" || cancels != 0 {
+			t.Fatalf("outcome=%+v cancels=%d", o, cancels)
+		}
+	})
+}

@@ -32,9 +32,11 @@ type roundIn struct {
 	RunOpen    bool
 	PROpen     bool
 	// Superseded: the round's decision scheduled another review round, which
-	// is what the branch waits on now; the round is not shipped again.
-	// SuccessorLive: a downstream successor round in that chain is still
-	// pending or running (even past heldScreenWait, e.g. a 5h audit).
+	// (or one its own decision scheduled, and so on) is what the branch waits
+	// on now; the round is not shipped again while one is live, and
+	// SinceChange is then the time since the newest of them changed.
+	// SuccessorLive: a round anywhere in that chain is still pending or
+	// running (even past heldScreenWait, e.g. a 5h audit).
 	Superseded    bool
 	SuccessorLive bool
 	// Unshipped: the round is before a pull request, the branch is recorded as
@@ -479,9 +481,10 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		return in, err
 	}
 	var successorUpdated int64
+	// UNION, not UNION ALL: it ends on a record that names an earlier round.
 	if err := s.db.R.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (
 			SELECT next_round_id FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0
-			UNION ALL
+			UNION
 			SELECT d.next_round_id FROM review_again_decisions d JOIN chain c ON d.round_id = c.id WHERE coalesce(d.next_round_id, 0) != 0
 		)
 		SELECT EXISTS (SELECT 1 FROM chain),

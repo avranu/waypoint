@@ -685,6 +685,7 @@ type runnerInfo struct {
 		Agents        int    `json:"agents"`
 		AgentSlots    int    `json:"agent_slots"`
 		AgentsStopped string `json:"agents_stopped"`
+		DrainingFor   string `json:"draining_for"`
 	} `json:"capacity"`
 }
 
@@ -780,16 +781,21 @@ func cmdRunnerStatus(c *cli, args []string) error {
 			if r.Running > 0 {
 				fmt.Fprintf(&b, "  running: %d job%s\n", r.Running, pluralS(r.Running))
 			}
-			if cp := r.Capacity; cp != nil && cp.Level != "" {
-				fmt.Fprintf(&b, "  jobs:    %s\n", capacityLine(cp.Level, cp.Reason, cp.Limit, cp.Max, cp.MaxLight > 0))
-				if cp.MaxLight > 0 {
-					fmt.Fprintf(&b, "  light:   %s\n", lightLine(cp.Light, cp.MaxLight, cp.LightStopped))
+			if cp := r.Capacity; cp != nil {
+				if cp.DrainingFor != "" {
+					fmt.Fprintf(&b, "  draining: waiting to restart on wp %s (taking no new jobs)\n", cp.DrainingFor)
 				}
-				if cp.MaxAgents > 0 {
-					fmt.Fprintf(&b, "  agents:  %s\n", agentsLine(cp.Agents, cp.MaxAgents, cp.AgentSlots, cp.AgentsStopped))
-				}
-				if len(cp.BusyAt) > 0 {
-					fmt.Fprintf(&b, "  usually busy: %s\n", hourRanges(cp.BusyAt, time.Local))
+				if cp.Level != "" {
+					fmt.Fprintf(&b, "  jobs:    %s\n", capacityLine(cp.Level, cp.Reason, cp.Limit, cp.Max, cp.MaxLight > 0))
+					if cp.MaxLight > 0 {
+						fmt.Fprintf(&b, "  light:   %s\n", lightLine(cp.Light, cp.MaxLight, cp.LightStopped))
+					}
+					if cp.MaxAgents > 0 {
+						fmt.Fprintf(&b, "  agents:  %s\n", agentsLine(cp.Agents, cp.MaxAgents, cp.AgentSlots, cp.AgentsStopped))
+					}
+					if len(cp.BusyAt) > 0 {
+						fmt.Fprintf(&b, "  usually busy: %s\n", hourRanges(cp.BusyAt, time.Local))
+					}
 				}
 			}
 		}

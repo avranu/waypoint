@@ -169,6 +169,9 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		if len(fresh.Also) > 0 {
 			next.Also = fresh.Also
 		}
+		if fresh.Draft || fresh.Ready {
+			next.Draft, next.Ready = fresh.Draft, fresh.Ready
+		}
 		if message != nil {
 			next.Message = *message
 		}
@@ -183,8 +186,10 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 			if fresh.HeadTime > 0 {
 				next.ShippedHeadTime = fresh.HeadTime
 			}
-		} else if fresh.HeadTime > 0 && fresh.HeadTime > next.ShippedHeadTime {
-			next.ShippedHeadTime = fresh.HeadTime
+		} else if fresh.HeadTime > next.ShippedHeadTime {
+			// A newer commit an older wp didn't name: the SHA recorded
+			// before isn't it.
+			next.ShippedHeadSHA, next.ShippedHeadTime = "", fresh.HeadTime
 		}
 		if reflect.DeepEqual(next, *old) {
 			return nil
@@ -1445,10 +1450,7 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 	}
 	var parsed beforePR
 	if json.Unmarshal([]byte(bp), &parsed) == nil {
-		parsed.ShippedHeadSHA, parsed.ShippedHeadTime = "", 0
-		parsed.ShipTries, parsed.ShipFirst, parsed.ShipNext, parsed.ShipTold = 0, 0, 0, false
-		parsed.ShipErr, parsed.ShipDone, parsed.ShipRefused, parsed.ShipStop = "", false, false, ""
-		parsed.TakenBy, parsed.TakenAt, parsed.CheckErr = 0, 0, ""
+		parsed.clearShip()
 		if reason == roundRestarted {
 			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
 		}

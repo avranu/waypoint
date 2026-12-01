@@ -615,6 +615,8 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	}
 	if in.Capacity != nil {
 		s.noteCapacity(r.ID, in.Capacity)
+	} else {
+		s.clearCapacity(r.ID)
 	}
 	wait := runnerMaxWait
 	if in.Wait != nil {

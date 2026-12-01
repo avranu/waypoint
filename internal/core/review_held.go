@@ -409,9 +409,12 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 
 // reviewedHead is the commit a round's review read: its latest mark check's
 // ToSHA only when that check finished cleanly, read something, agreed on all
-// marks (with no check finding marked fixed without a newer push), and matches
+// marks (with none of its own findings marked fixed), and matches
 // bp.ShippedHeadSHA; else its winning audit's ToSHA (when done and read
-// something); else bp.HeadSHA ("" when none).
+// something); else bp.HeadSHA, the head of the ship that scheduled the round
+// (not ShippedHeadSHA, which no review is known to have read), "" when none.
+// A session's older wp sends no SHA, so its checked commit isn't trusted and
+// the review's is used: a branch that moved since then starts over.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
 	var cid int64
 	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`,
