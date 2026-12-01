@@ -30,14 +30,21 @@ var (
 // JSON replaces env values, headers, secret-named keys, inline command secrets,
 // and URL credentials/queries/paths in a JSON settings document. Returns ("", false)
 // when raw is not valid JSON.
-func JSON(raw string) (string, bool) { return JSONRoot(raw, "") }
+func JSON(raw string) (string, bool) { return jsonRoot(raw, "", false) }
+
+// JSONWithMCPNamesOnly redacts a JSON settings document like JSON and also
+// strips every mcpServers entry down to its server name so positional secrets
+// in MCP server args cannot leak.
+func JSONWithMCPNamesOnly(raw string) (string, bool) { return jsonRoot(raw, "", true) }
 
 // AntigravityHooks redacts an Antigravity hooks.json file whose top-level keys
 // are named hook groups mapping directly to event names (like SessionStart).
-func AntigravityHooks(raw string) (string, bool) { return JSONRoot(raw, "hooksRoot") }
+func AntigravityHooks(raw string) (string, bool) { return jsonRoot(raw, "hooksRoot", false) }
 
 // JSONRoot redacts a JSON settings document starting under startUnder.
-func JSONRoot(raw, startUnder string) (string, bool) {
+func JSONRoot(raw, startUnder string) (string, bool) { return jsonRoot(raw, startUnder, false) }
+
+func jsonRoot(raw, startUnder string, mcpNamesOnly bool) (string, bool) {
 	var v any
 	if json.Unmarshal([]byte(raw), &v) != nil {
 		return "", false
@@ -52,6 +59,12 @@ func JSONRoot(raw, startUnder string) (string, bool) {
 				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
 					// A hook group; an env or headers object beside them is masked.
 					t[k] = walk(val, "hooks")
+				case mcpNamesOnly && k == "mcpServers" && isMap:
+					names := make(map[string]any, len(m))
+					for name := range m {
+						names[name] = map[string]any{}
+					}
+					t[k] = names
 				case k == "env" || k == "headers" || under == "env":
 					if isMap {
 						for ek := range m {

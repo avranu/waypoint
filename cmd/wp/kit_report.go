@@ -147,6 +147,8 @@ func (c *cli) machineReport() machineReport {
 		switch {
 		case rel == ".claude.json" || rel == ".gemini/config/mcp_config.json":
 			body = mcpNamesOnly(body)
+		case rel == ".gemini/settings.json":
+			body, _ = wpredact.JSONWithMCPNamesOnly(body)
 		case rel == ".gemini/config/hooks.json" || rel == ".agents/hooks.json" || rel == ".agent/hooks.json":
 			body = redactAntigravityHooks(body)
 		case strings.HasSuffix(rel, ".json"):

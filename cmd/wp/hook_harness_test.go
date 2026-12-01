@@ -575,7 +575,7 @@ func TestGeminiCLIHooks(t *testing.T) {
 		"hook_event_name": "BeforeAgent",
 		"prompt":          "/wp btw check edge cases",
 	}, false)
-	if !strings.Contains(gBtw, `"continue":false`) {
+	if !strings.Contains(gBtw, `"decision":"deny"`) {
 		t.Fatalf("gemini /wp btw = %s", gBtw)
 	}
 	gPrompt := runHarnessHook(t, newC(), "gemini-cli", harness.KindEvent, map[string]any{
