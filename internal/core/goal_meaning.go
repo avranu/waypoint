@@ -586,13 +586,14 @@ func meaningBackoff(tries int) time.Duration {
 
 // meaningPass is one refresh's working state.
 type meaningPass struct {
-	st       *meaningStore
-	ch       *meaningChain
-	budget   int
-	progress bool
-	more     bool
-	waiting  bool
-	retryAt  int64
+	st          *meaningStore
+	ch          *meaningChain
+	budget      int
+	progress    bool
+	more        bool
+	waiting     bool
+	meaningDown bool
+	retryAt     int64
 }
 
 func (ps *meaningPass) retry(at int64) {
@@ -706,8 +707,15 @@ func (s *Service) refreshMeaning(ctx context.Context) bool {
 		ps.more, ps.progress = true, true
 	}
 	s.queueMeaningFeedback(ctx)
-	if h, ok := meaning.HealthOf(s.Meaning); ok && h.RetryAt != nil {
-		ps.retry(h.RetryAt.UnixMilli())
+	if h, ok := meaning.HealthOf(s.Meaning); ok {
+		if h.RetryAt != nil {
+			ps.retry(h.RetryAt.UnixMilli())
+		} else if h.Failures > 0 {
+			// The service missed a call without yet tripping the breaker
+			// (e.g. busy across a restart); retry soon instead of leaving
+			// models unknown until the next goal edit.
+			ps.retry(s.now().Add(time.Minute).UnixMilli())
+		}
 	}
 	s.meaningRetryLater(ps.retryAt)
 	return ps.more && ps.progress && ctx.Err() == nil
@@ -764,15 +772,19 @@ func (s *Service) meaningModels(ctx context.Context) (embed, nli string) {
 	if s.Meaning == nil {
 		return "", ""
 	}
+	embedDown := false
 	if m, _, err := s.Meaning.Embed(ctx, []string{"goal"}); err == nil {
 		embed = m
 	} else {
+		embedDown = errors.Is(err, meaning.ErrDown)
 		s.log.Info("goal meaning: the embedding model is not answering", "err", err)
 	}
-	if m, _, err := s.Meaning.Entail(ctx, []meaning.NLIPair{{Premise: "goal", Hypothesis: "goal"}}); err == nil {
-		nli = m
-	} else {
-		s.log.Info("goal meaning: the NLI model is not answering", "err", err)
+	if !embedDown {
+		if m, _, err := s.Meaning.Entail(ctx, []meaning.NLIPair{{Premise: "goal", Hypothesis: "goal"}}); err == nil {
+			nli = m
+		} else {
+			s.log.Info("goal meaning: the NLI model is not answering", "err", err)
+		}
 	}
 	s.goals.mu.Lock()
 	s.goals.meaningEmbed, s.goals.meaningNLI = embed, nli
@@ -852,6 +864,9 @@ func (s *Service) meaningEmbed(ctx context.Context, ps *meaningPass, texts map[s
 		model, vecs, err := s.Meaning.Embed(ctx, in)
 		if err != nil || model != ps.st.embedModel {
 			if err != nil {
+				if errors.Is(err, meaning.ErrDown) {
+					ps.meaningDown = true
+				}
 				s.meaningCallFailed(ctx, "goal meaning: embed", err)
 			}
 			return
@@ -877,7 +892,7 @@ func (s *Service) meaningEmbed(ctx context.Context, ps *meaningPass, texts map[s
 
 // meaningNLI scores both directions of each pair that has no NLI score.
 func (s *Service) meaningNLI(ctx context.Context, ps *meaningPass, pairs []*meaningPair) {
-	if s.Meaning == nil || ps.st.nliModel == "" {
+	if s.Meaning == nil || ps.st.nliModel == "" || ps.meaningDown {
 		return
 	}
 	seen := map[[2]string]bool{}
@@ -894,8 +909,8 @@ func (s *Service) meaningNLI(ctx context.Context, ps *meaningPass, pairs []*mean
 	if len(todo) > meaningNLIPerPass {
 		todo, ps.more = todo[:meaningNLIPerPass], true
 	}
-	for start := 0; start < len(todo) && ctx.Err() == nil; start += meaning.Batch {
-		part := todo[start:min(start+meaning.Batch, len(todo))]
+	for start := 0; start < len(todo) && ctx.Err() == nil; start += meaning.NLIBatch {
+		part := todo[start:min(start+meaning.NLIBatch, len(todo))]
 		in := make([]meaning.NLIPair, len(part))
 		for i, d := range part {
 			in[i] = meaning.NLIPair{Premise: ps.st.texts[d[0]], Hypothesis: ps.st.texts[d[1]]}
@@ -903,6 +918,9 @@ func (s *Service) meaningNLI(ctx context.Context, ps *meaningPass, pairs []*mean
 		model, scores, err := s.Meaning.Entail(ctx, in)
 		if err != nil || model != ps.st.nliModel {
 			if err != nil {
+				if errors.Is(err, meaning.ErrDown) {
+					ps.meaningDown = true
+				}
 				s.meaningCallFailed(ctx, "goal meaning: NLI", err)
 			}
 			return

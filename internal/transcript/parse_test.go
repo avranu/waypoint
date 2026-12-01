@@ -433,3 +433,121 @@ func TestWriteWithNonStringContent(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedMemoryAndReplMode(t *testing.T) {
+	r := parse(t, "main",
+		assistant("m1", 1, m{"output_tokens": 1}),
+		j(m{"type": "repl-mode", "replMode": true}),
+		j(m{"type": "repl-mode", "replMode": true}),
+		j(m{"type": "repl-mode", "replMode": false}),
+		j(m{"type": "repl-mode"}),
+		j(m{"type": "attachment", "uuid": "nm1", "timestamp": ts(2), "attachment": m{
+			"type": "nested_memory", "path": "/r/sub/CLAUDE.md", "displayPath": "CLAUDE.md",
+			"content": m{"path": "/r/sub/CLAUDE.md", "type": "Project", "content": "hello world", "contentDiffersFromDisk": false},
+		}}),
+		j(m{"type": "attachment", "uuid": "nm2", "timestamp": ts(3), "attachment": m{
+			"type": "nested_memory", "displayPath": "AGENTS.md",
+			"content": m{"type": "Project"},
+		}}),
+		j(m{"type": "attachment", "uuid": "nm3", "timestamp": ts(4), "attachment": m{
+			"type": "nested_memory", "path": "/r/bad/CLAUDE.md", "content": 7,
+		}}),
+	)
+	if r.UnknownTotal() != 0 {
+		t.Fatalf("unexpected unknown records: %v", r.Unknown)
+	}
+	var repl []Setting
+	for _, s := range r.Settings {
+		if s.Name == "repl_mode" {
+			repl = append(repl, s)
+		}
+	}
+	if len(repl) != 2 || repl[0].Value != "true" || repl[0].Prev != nil || repl[0].NearAt == nil || *repl[0].NearAt != *parseTS(ts(1)) ||
+		repl[1].Value != "false" || repl[1].Prev == nil || *repl[1].Prev != "true" {
+		t.Fatalf("repl_mode settings = %+v", repl)
+	}
+	if r.Ignored["repl-mode"] != 1 {
+		t.Errorf("repl-mode without value ignored = %d, want 1", r.Ignored["repl-mode"])
+	}
+	if len(r.Injected) != 3 {
+		t.Fatalf("injected = %d, want 3", len(r.Injected))
+	}
+	nm1 := r.Injected[0]
+	if nm1.Kind != "nested_memory" || nm1.FileType == nil || *nm1.FileType != "Project" ||
+		nm1.Name == nil || *nm1.Name != "/r/sub/CLAUDE.md" || nm1.Bytes == nil || *nm1.Bytes != 11 {
+		t.Errorf("nm1 = %+v", nm1)
+	}
+	nm2 := r.Injected[1]
+	if nm2.Kind != "nested_memory" || nm2.Name == nil || *nm2.Name != "AGENTS.md" || nm2.Bytes != nil {
+		t.Errorf("nm2 = %+v", nm2)
+	}
+	if r.Ignored["undecoded/nested_memory"] != 1 {
+		t.Errorf("undecoded/nested_memory = %d, want 1 (ignored %v)", r.Ignored["undecoded/nested_memory"], r.Ignored)
+	}
+}
+
+func TestNewClaudeCodeRecordTypesAreIgnoredNotUnknown(t *testing.T) {
+	lines := []string{
+		j(m{"type": "data-flow-records", "v": 1, "records": []any{}, "snapshot": true}),
+		j(m{"type": "derived-from", "v": 1, "sessions": []m{{"type": "claude_code_session", "id": "s1", "via": "compact"}}}),
+		j(m{"type": "system", "subtype": "model_refusal_no_fallback", "timestamp": ts(1)}),
+		j(m{"type": "system", "subtype": "api_error", "timestamp": ts(2)}),
+	}
+	attTypes := []string{
+		"structured_output", "poll_events", "silent_turn_reminder", "read_truncation_notice",
+		"task_reminder", "async_hook_response", "repl_mcp_needs_auth", "repl_mcp_servers",
+		"critical_system_reminder", "auto_mode_exit", "session_cron_carry", "hook_non_blocking_error",
+		"skill_mention", "ultra_effort_enter", "ultra_effort_exit", "plan_mode_exit",
+	}
+	for i, at := range attTypes {
+		lines = append(lines, j(m{"type": "attachment", "uuid": fmt.Sprintf("a%d", i), "timestamp": ts(3 + i), "attachment": m{"type": at}}))
+	}
+	r := parse(t, "main", lines...)
+	if r.UnknownTotal() != 0 {
+		t.Fatalf("unknown = %v, want empty", r.Unknown)
+	}
+	for _, k := range []string{"data-flow-records", "derived-from", "system/model_refusal_no_fallback", "system/api_error"} {
+		if r.Ignored[k] != 1 {
+			t.Errorf("Ignored[%q] = %d, want 1", k, r.Ignored[k])
+		}
+	}
+	for _, at := range attTypes {
+		if r.Ignored["attachment/"+at] != 1 {
+			t.Errorf("Ignored[%q] = %d, want 1", "attachment/"+at, r.Ignored["attachment/"+at])
+		}
+	}
+}
+
+func TestPerToolInputDecodingAndCoercedTypes(t *testing.T) {
+	r := parse(t, "main",
+		assistant("m1", 1, m{"output_tokens": 1},
+			// Tools that do not read offset/limit/model/path/todos must not fail on colliding field types.
+			toolUse("so1", "StructuredOutput", m{"offset": "762", "limit": "32", "model": m{"id": "x"}, "todos": m{"a": 1}}),
+			toolUse("mcp1", "mcp__t3__configure", m{"path": []string{"a"}, "query": m{"q": 1}, "limit": "10"}),
+			// Stringified bool/int accepted by Claude Code on Agent and Read.
+			toolUse("ag1", "Agent", m{"subagent_type": "probe", "description": "scan", "run_in_background": "true"}),
+			toolUse("rd1", "Read", m{"file_path": "/r/a.go", "offset": "10", "limit": "50"}),
+			// Truly invalid input for a field Read actually uses still counts as undecoded/tool_input.
+			toolUse("rd2", "Read", m{"file_path": "/r/b.go", "offset": []int{1, 140}}),
+		),
+	)
+	if r.Ignored["undecoded/tool_input"] != 1 {
+		t.Fatalf("undecoded/tool_input = %d, want 1 (only rd2; ignored %v)", r.Ignored["undecoded/tool_input"], r.Ignored)
+	}
+	by := map[string]ToolCall{}
+	for _, tc := range r.ToolCalls {
+		by[tc.ToolUseID] = tc
+	}
+	if b := by["ag1"].Background; b == nil || !*b {
+		t.Errorf("Agent string run_in_background: tool Background = %v, want true", b)
+	}
+	if len(r.Spawns) != 1 || r.Spawns[0].Background == nil || !*r.Spawns[0].Background {
+		t.Errorf("Agent spawn Background = %+v, want true", r.Spawns)
+	}
+	if rd := by["rd1"]; rd.ReadOffset == nil || *rd.ReadOffset != 10 || rd.ReadLimit == nil || *rd.ReadLimit != 50 {
+		t.Errorf("Read string offset/limit: %+v", rd)
+	}
+	if rd := by["rd2"]; rd.ReadOffset != nil {
+		t.Errorf("Read list offset must stay nil, got %v", *rd.ReadOffset)
+	}
+}

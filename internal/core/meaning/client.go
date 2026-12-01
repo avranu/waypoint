@@ -34,8 +34,15 @@ type NLIPair struct {
 	Hypothesis string `json:"hypothesis"`
 }
 
-// Batch: texts or pairs in one request (the service takes 256).
-const Batch = 128
+// Batch: texts in one embedding request (the service takes 256, and runs one
+// forward pass of 32 at a time). Keeping each request to one forward pass
+// avoids hitting Timeout under host CPU load and persists progress sooner.
+const Batch = 32
+
+// NLIBatch: pairs in one entailment request. Cross-encoding with DeBERTa on
+// CPU is several times heavier per item than embeddings, so a smaller batch
+// keeps each HTTP call well inside Timeout under load.
+const NLIBatch = 16
 
 var _ Models = (*Client)(nil)
 
@@ -93,8 +100,8 @@ func (m *Client) Embed(ctx context.Context, texts []string) (string, [][]float32
 func (m *Client) Entail(ctx context.Context, pairs []NLIPair) (string, []float64, error) {
 	var model string
 	out := make([]float64, 0, len(pairs))
-	for start := 0; start < len(pairs); start += Batch {
-		part := pairs[start:min(start+Batch, len(pairs))]
+	for start := 0; start < len(pairs); start += NLIBatch {
+		part := pairs[start:min(start+NLIBatch, len(pairs))]
 		var res struct {
 			Model  string `json:"model"`
 			Scores []struct {
