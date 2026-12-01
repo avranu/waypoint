@@ -174,6 +174,18 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 		fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
 
 		said, misses := view.Status, 0
+		// When the task was first seen queued, zero once it runs; an
+		// "unknown" answer in between doesn't start the wait again. Only a
+		// job whose audit has a model to go on to bounds the wait
+		// (GatewayQueueMax, WP-2101). A running task has no such bound here:
+		// the gateway counts its tokens only as an attempt ends, so they
+		// don't show progress, and it ends a stalled agent itself (OpenLLMs
+		// ADR 0079).
+		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
+		var queuedSince time.Time
+		if view.Status == "queued" {
+			queuedSince = time.Now()
+		}
 		for view.Status == "queued" || view.Status == "running" || view.Status == "unknown" {
 			select {
 			case <-ctx.Done():
@@ -204,6 +216,18 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
+			}
+			switch view.Status {
+			case "running":
+				queuedSince = time.Time{}
+			case "queued":
+				if queuedSince.IsZero() {
+					queuedSince = time.Now()
+				}
+				if waited := time.Since(queuedSince); queueMax > 0 && waited >= queueMax {
+					p.gatewayCancel(run)
+					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
+				}
 			}
 		}
 		switch {

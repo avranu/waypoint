@@ -1,0 +1,298 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
+	f := false
+	sonnet := "sonnet"
+	v3 := 3
+
+	// 1. Direct sparse override
+	rawSparse, _ := json.Marshal(core.PipelineConfigOverride{
+		ExpandedChecks: &f,
+		Checks:         map[string]core.PipelineCheckOverride{"tests": {Model: &sonnet}},
+	})
+	ov, ver, err := decodePipelineOverride(rawSparse)
+	if err != nil || ver != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
+		t.Fatalf("direct sparse decode failed: ov=%+v ver=%v err=%v", ov, ver, err)
+	}
+
+	// 2. Versioned wrapper emitted by `wp pipeline export`
+	rawExport, _ := json.Marshal(core.SavePipelineOverrideInput{
+		ExpectedVersion: &v3,
+		Overrides: core.PipelineConfigOverride{
+			ExpandedChecks: &f,
+			Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &sonnet}},
+		},
+	})
+	ov2, ver2, err := decodePipelineOverride(rawExport)
+	if err != nil || ver2 == nil || *ver2 != 3 || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
+		t.Fatalf("export wrapper decode failed: ov=%+v ver=%v err=%v", ov2, ver2, err)
+	}
+
+	// 3. Reject `wp pipeline show --json` explicitly with pointer to `wp pipeline export`.
+	rawResolved, _ := json.Marshal(core.ResolvedPipeline{
+		ProjectID: 1,
+		Repo:      "org/app",
+		Effective: core.PipelineConfig{ExpandedChecks: false},
+	})
+	if _, _, err := decodePipelineOverride(rawResolved); err == nil || !strings.Contains(err.Error(), "wp pipeline export") {
+		t.Fatalf("expected show --json to be rejected with export hint, got %v", err)
+	}
+
+	// 4. Reject unknown keys, null payloads, and typos so imports never silently wipe overrides.
+	for _, bad := range []string{
+		`null`,
+		`{"overrides":null}`,
+		`{"check":{"tests":{"enabled":false}}}`,
+		`{"expandedChecks":false}`,
+		`{"overrides":{"check":{}}}`,
+	} {
+		if _, _, err := decodePipelineOverride([]byte(bad)); err == nil {
+			t.Fatalf("expected decodePipelineOverride to reject %s", bad)
+		}
+	}
+}
+
+func TestPipelineCLICommandsEndToEnd(t *testing.T) {
+	var savedExpanded *bool
+	puts := 0
+	serverVer := 0 // the stored override's version, checked as the server does
+	var sentVer *int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "PATCH" && r.URL.Path == "/api/v1/me/pipeline-defaults":
+			var in core.SaveUserPipelineDefaultsInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			savedExpanded = in.ExpandedChecks
+			_ = json.NewEncoder(w).Encode(core.UserPipelineDefaults{UserID: 1, ExpandedChecks: *in.ExpandedChecks, Version: 1})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
+				ProjectID: 1,
+				Repo:      r.URL.Query().Get("repo"),
+				Source:    "user",
+				Version:   serverVer,
+				Effective: core.PipelineConfig{
+					ExpandedChecks: true,
+					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
+				},
+				Provenance: core.PipelineLayerProvenance{
+					ExpandedChecks: "user",
+					Checks:         map[string]string{"tests": "system"},
+				},
+			})
+		case r.Method == "PUT" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			puts++
+			var in core.SavePipelineOverrideInput
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			sentVer = in.ExpectedVersion
+			if in.ExpectedVersion != nil && *in.ExpectedVersion != serverVer {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"pipeline override changed concurrently","code":"conflict"}`))
+				return
+			}
+			serverVer++
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
+				ProjectID: 1,
+				Repo:      r.URL.Query().Get("repo"),
+				Source:    "repo",
+				Version:   serverVer,
+				Effective: core.PipelineConfig{ExpandedChecks: false, Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "sonnet"}}},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/efficacy":
+			_ = json.NewEncoder(w).Encode(core.PipelineEfficacyReport{
+				Days:         30,
+				TotalRuns:    4,
+				TotalCostUSD: 0.025,
+				ByCheck: []core.PipelineCheckEfficacyStat{{
+					CheckName: "tests", Model: "haiku", Runs: 4, ConfirmationRate: 0.75, SettledPrecision: 0.8, Fixed: 4, Rejected: 1, PriorWeight: 0.71, TotalCostUSD: 0.025,
+				}},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+
+	var out, errb bytes.Buffer
+	if code := run([]string{"pipeline", "defaults", "--expanded=true"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline defaults: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if savedExpanded == nil || !*savedExpanded {
+		t.Fatalf("expected expanded=true sent to server")
+	}
+
+	out.Reset()
+	if code := run([]string{"pipeline", "show", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Expanded checks: true (from user)") {
+		t.Fatalf("pipeline show: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	off := false
+	// Export -> import round-trips with automatic CAS version protection;
+	// stale exports conflict unless --version overrides it, and show --json is
+	// rejected with a pointer to export.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "export", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline export: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	exportFile := filepath.Join(cfgDir, "export.json")
+	_ = os.WriteFile(exportFile, out.Bytes(), 0o600)
+	puts = 0
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", exportFile}, &out, &errb); code != 0 || puts != 1 || sentVer == nil || *sentVer != 0 {
+		t.Fatalf("import exported file: code=%d puts=%d sentVer=%v out=%s err=%s", code, puts, sentVer, out.String(), errb.String())
+	}
+	// Re-importing the now-stale export file must conflict (serverVer is now 1).
+	before := serverVer
+	errb.Reset()
+	code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", exportFile}, &out, &errb)
+	if code == 0 || serverVer != before || sentVer == nil || *sentVer != 0 || !strings.Contains(errb.String(), "re-export") {
+		t.Fatalf("stale export import must be refused: code=%d ver=%d sent=%v err=%s", code, serverVer, sentVer, errb.String())
+	}
+	// Passing --version overrides the exported version.
+	errb.Reset()
+	code = run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "--version", fmt.Sprint(before), "-f", exportFile}, &out, &errb)
+	if code != 0 || serverVer != before+1 {
+		t.Fatalf("--version must override exported version: code=%d ver=%d err=%s", code, serverVer, errb.String())
+	}
+	// Importing `wp pipeline show --json` is refused cleanly with no PUT.
+	showFile := filepath.Join(cfgDir, "show.json")
+	rawShow, _ := json.Marshal(core.ResolvedPipeline{
+		ProjectID:    1,
+		Repo:         "org/app",
+		Effective:    core.PipelineConfig{ExpandedChecks: true},
+		RepoOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}},
+	})
+	_ = os.WriteFile(showFile, rawShow, 0o600)
+	puts = 0
+	errb.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", showFile}, &out, &errb); code == 0 || puts != 0 || !strings.Contains(errb.String(), "wp pipeline export") {
+		t.Fatalf("import show --json must be refused without PUT: code=%d puts=%d err=%s", code, puts, errb.String())
+	}
+
+	ovFile := filepath.Join(cfgDir, "ov.json")
+	_ = os.WriteFile(ovFile, []byte(`{"expanded_checks":false,"checks":{"tests":{"model":"sonnet"}}}`), 0o600)
+	out.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", ovFile}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Saved quality pipeline override") {
+		t.Fatalf("pipeline import: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	out.Reset()
+	if code := run([]string{"report", "quality", "pipeline", "-p", "WP"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "settled= 80%") {
+		t.Fatalf("report quality pipeline: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+}
+
+func TestHelperPanelHonorsModelOverrideAndRejectsFlagInjection(t *testing.T) {
+	checks := []panelCheck{
+		{Name: "design", Ask: "check design", Model: "sonnet"},
+		{Name: "tests", Ask: "check tests", Model: "--bad-flag"},
+	}
+	var mu sync.Mutex
+	var seenModels []string
+	env := &helperEnv{
+		h: &auditHelpers{Model: "haiku", Panel: checks},
+		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			mu.Lock()
+			seenModels = append(seenModels, "default:haiku")
+			mu.Unlock()
+			return json.RawMessage(`{"leads":[]}`), 0.001, nil
+		},
+		execModel: func(_ context.Context, model, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			mu.Lock()
+			seenModels = append(seenModels, "override:"+model)
+			mu.Unlock()
+			return json.RawMessage(`{"leads":[]}`), 0.005, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if len(pj.runs) != 2 {
+		t.Fatalf("expected 2 runs, got %d", len(pj.runs))
+	}
+	if pj.runs[0].Model != "sonnet" {
+		t.Fatalf("expected design run to use overridden model sonnet, got %q", pj.runs[0].Model)
+	}
+	if pj.runs[1].Model != "haiku" {
+		t.Fatalf("expected flag-like model override to fall back to default haiku, got %q", pj.runs[1].Model)
+	}
+	joined := strings.Join(seenModels, ",")
+	if !strings.Contains(joined, "override:sonnet") || !strings.Contains(joined, "default:haiku") {
+		t.Fatalf("unexpected model execution routing: %v", seenModels)
+	}
+}
+
+// Without execModel only the default model can run, so a check that names
+// another model runs the default and its run record says so (2382.38).
+func TestHelperPanelRecordsTheModelThatRan(t *testing.T) {
+	checks := []panelCheck{{Name: "design", Ask: "check design", Model: "sonnet"}}
+	env := &helperEnv{
+		h: &auditHelpers{Model: "haiku", Panel: checks},
+		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"leads":[]}`), 0.001, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if len(pj.runs) != 1 || pj.runs[0].Model != "haiku" {
+		t.Fatalf("expected the default model haiku recorded, got %+v", pj.runs)
+	}
+}
+
+// wp pipeline show doesn't call an expanded check on while expanded checks are
+// off: it wouldn't run (2463.2).
+func TestPipelineShowMarksGatedExpandedChecksOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{ProjectID: 1, Source: "system", Effective: core.PipelineConfig{
+				Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}, "security": {Enabled: true, Model: "haiku"}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	var out, errb bytes.Buffer
+	if code := run([]string{"pipeline", "show", "-p", "WP"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline show: code=%d err=%s", code, errb.String())
+	}
+	for _, want := range []string{"[OFF] security", "expanded checks off)", "[ON ] tests"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pipeline show output lacks %q:\n%s", want, out.String())
+		}
+	}
+}
