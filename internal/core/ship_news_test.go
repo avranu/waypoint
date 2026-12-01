@@ -854,6 +854,14 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		t.Fatal("stale end(false) clobbered overlapping waiter's 15s linger")
 	}
 	a5.setClock(a5.clockNow().Add(shipWaitLinger + time.Second))
+	// Fresh checks waiter clearing old checks linger must also clear e.until on disconnect.
+	endChk1 := a5.s.openWait(a5.session, held5.ID, 42)
+	endChk1(true)
+	endChk2 := a5.s.openWait(a5.session, held5.ID, 42)
+	endChk2(false)
+	if a5.s.shipWaits.held(a5.session, held5.ID, a5.s.now()) {
+		t.Fatal("fresh checks waiter disconnect left stale checks linger in e.until")
+	}
 	// RoundDone + undecided check: stays live under cancelEndedRoundNews,
 	// whereas RoundDone + review_again_decisions row is treated as ended.
 	// Place it behind hookTakeMax passive rows so Stop reaches firstWake.

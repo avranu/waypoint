@@ -64,8 +64,9 @@ type shipWaits struct {
 }
 
 type shipWaitEntry struct {
-	open  int
-	until time.Time
+	open        int
+	until       time.Time
+	reviewUntil time.Time
 	// checks: a wait for the checks of the pull request pr is open or was
 	// (AwaitShipChecks), and its news goes to the wait; only such a wait lets
 	// the babysit hand a failed check to the session instead of a round.
@@ -80,6 +81,13 @@ type shipWaitEntry struct {
 	// whose checks Waypoint can't read counts from.
 	since time.Time
 	head  string // the head the wait asked about last
+}
+
+func (e *shipWaitEntry) syncUntil() {
+	e.until = e.reviewUntil
+	if e.checksUntil.After(e.until) {
+		e.until = e.checksUntil
+	}
 }
 
 // holder says, for one session's messages, whether a wp ship waits for each
@@ -198,12 +206,13 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 		if e.checksOpen == 1 {
 			e.checksUntil = time.Time{}
 		}
-	} else if e.open == 1 {
+	} else if e.open-e.checksOpen == 1 {
 		// Clear any previous review-wait linger when a fresh review waiter takes
 		// ownership so an immediate disconnect (linger=false) releases the hold,
 		// while preserving any active checks linger.
-		e.until = e.checksUntil
+		e.reviewUntil = time.Time{}
 	}
+	e.syncUntil()
 	w.mu.Unlock()
 	var once sync.Once
 	return func(linger bool) {
@@ -217,11 +226,6 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 			}
 			w.mu.Lock()
 			e.open--
-			if hold > 0 {
-				if until := s.now().Add(hold); until.After(e.until) {
-					e.until = until
-				}
-			}
 			if pr != 0 {
 				e.checksOpen--
 				if hold > 0 {
@@ -229,9 +233,12 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 						e.checksUntil = until
 					}
 				}
-			} else if e.checksUntil.After(e.until) {
-				e.until = e.checksUntil
+			} else if hold > 0 {
+				if until := s.now().Add(hold); until.After(e.reviewUntil) {
+					e.reviewUntil = until
+				}
 			}
+			e.syncUntil()
 			w.mu.Unlock()
 			time.AfterFunc(hold+time.Second, func() {
 				s.goBG(func() { s.shipWaitLapsed(context.Background(), session) })
