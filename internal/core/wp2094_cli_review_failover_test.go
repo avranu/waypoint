@@ -2,6 +2,7 @@ package core
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -3357,5 +3358,47 @@ func TestCLIReviewPendingBehindWithNoRunnerDoesNotScheduleReplacement(t *testing
 	}
 	if roundsAfter != roundsBefore {
 		t.Fatalf("behind Pending round with no runner scheduled replacement (%d -> %d rounds)", roundsBefore, roundsAfter)
+	}
+}
+
+// WP-2094 (Audit 2568.1): releasing a round drops only its own queued news;
+// another live round's check message in the same session stays queued.
+func TestCancelQueuedRoundNewsKeepsOtherRoundsNews(t *testing.T) {
+	a, _, ag, _, roundID, auditID := cliReviewEnv(t, "ag-cancel-scope-1")
+	otherRound := roundID + 1000
+	check := func(round int64) string {
+		t.Helper()
+		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, status, request_key, created_at)
+			SELECT project_id, forge_id, repo, target, owner_id, 'done', ?, created_at FROM code_audits WHERE id = ?`,
+			fmt.Sprintf(checkAuditKey, round), auditID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, err := res.LastInsertId()
+		if err != nil {
+			t.Fatal(err)
+		}
+		key := fmt.Sprintf("check:%d:done", id)
+		if _, err := a.s.queueMessage(a.ctx, ag.Session, "check disagreed", key, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+		return key
+	}
+	own, other := check(roundID), check(otherRound)
+
+	a.s.cancelQueuedRoundNews(a.ctx, roundID)
+
+	for key, want := range map[string]string{
+		fmt.Sprintf("review:%d", roundID): "cancelled",
+		own:                               "cancelled",
+		other:                             "queued",
+	} {
+		var state string
+		if err := a.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE session_id = ? AND step_key = ?`, ag.Session, key).Scan(&state); err != nil {
+			t.Fatalf("message %s: %v", key, err)
+		}
+		if state != want {
+			t.Errorf("message %s state = %q, want %q", key, state, want)
+		}
 	}
 }

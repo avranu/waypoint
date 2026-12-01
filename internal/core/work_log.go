@@ -311,11 +311,14 @@ func (s *Service) cancelQueuedReviewMessage(ctx context.Context, t *tx, roundID 
 	}
 }
 
-// cancelQueuedRoundNews drops any queued check:% or review:<roundID> messages
-// left for a released round's session (WP-2094).
-func (s *Service) cancelQueuedRoundNews(ctx context.Context, roundID, sessionID int64) {
-	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key LIKE 'check:%' OR step_key = ?) AND session_id = ?`, fmt.Sprintf("review:%d", roundID), sessionID); err != nil {
-		s.log.WarnContext(ctx, "drop the queued news of a released round", "round", roundID, "session", sessionID, "err", err)
+// cancelQueuedRoundNews drops a released round's own queued review:<round>
+// and check:<audit> messages from the sessions they wait on. The same session
+// may hold another live round, whose news stays queued (WP-2094).
+func (s *Service) cancelQueuedRoundNews(ctx context.Context, roundID int64) {
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND (step_key = ?
+		OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+		fmt.Sprintf("review:%d", roundID), fmt.Sprintf(checkAuditKey, roundID)); err != nil {
+		s.log.WarnContext(ctx, "drop the queued news of a released round", "round", roundID, "err", err)
 	}
 }
 

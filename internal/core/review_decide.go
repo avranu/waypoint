@@ -935,7 +935,7 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		if err == nil && r != nil && r.state == RoundRunning {
 			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			s.cancelQueuedRoundNews(ctx, id, r.sessionID.Int64)
+			s.cancelQueuedRoundNews(ctx, id)
 		}
 	}
 	if out.Do == doShip || out.Do == doShipCarried || out.Do == doRelease || out.Do == doFinish || out.Do == doReleaseAfterRunEnded {
