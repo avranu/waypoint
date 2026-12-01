@@ -518,12 +518,17 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name st
 			if !stacked && codeindex.CheckRef(stackBase) == nil &&
 				gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultBase) {
 				if opts.BlockingStack && clean && !gitWorktreeBranchPushed(ctx, target) && !gitWorktreeHasMergesSince(ctx, target, stackBase) {
-					rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
+					// A rebase writes commits, so it needs a committer: a runner
+					// machine with no git identity gets the runner's own, as its
+					// commits and pushes do.
+					rbArgs := append(append([]string{"-C", target, "-c", "core.hooksPath=/dev/null"}, p.gitIdentity(ctx, target)...), "rebase", stackBase)
+					rb := exec.CommandContext(ctx, "git", rbArgs...) // #nosec G204 -- validated git ref
 					rb.Env = runnerScrubbedGitEnv()
-					if err := rb.Run(); err == nil {
+					if out, err := rb.CombinedOutput(); err == nil {
 						stacked = gitRefIsAncestor(ctx, target, stackBase)
 						say("rebased unpushed stacked worktree %s onto updated %s", target, stackBase)
 					} else {
+						say("git rebase in %s: %s", target, firstLine(strings.TrimSpace(string(out))+" "+err.Error()))
 						abort := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", "--abort") // #nosec G204 -- fixed git subcommand
 						abort.Env = runnerScrubbedGitEnv()
 						_ = abort.Run()
