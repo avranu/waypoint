@@ -300,6 +300,14 @@ func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string,
 			} else {
 				out.GitSynced = true
 				summary = "fetched latest origin refs"
+				// A fetch leaves origin/HEAD naming the old default branch
+				// after a rename (audit 2540.25); best effort.
+				head := exec.CommandContext(bctx, "git", "-C", dir, "remote", "set-head", "origin", "--auto") // #nosec G204 -- fixed git subcommand
+				head.Env = append(runnerGitEnv(os.Environ()), "GIT_TERMINAL_PROMPT=0")
+				head.WaitDelay = 2 * time.Second
+				if err := head.Run(); err != nil {
+					say("pre-task %s: couldn't update origin/HEAD: %v", blk.ID, err)
+				}
 				say("pre-task %s: %s", blk.ID, summary)
 			}
 

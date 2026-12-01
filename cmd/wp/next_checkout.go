@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net/url"
 	"os"
@@ -112,7 +113,7 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	if err != nil {
 		return
 	}
-	plan := c.bestEffortPreTaskPlan(dir, key)
+	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
 	stackBase := verifiedStackBase(dir, plan)
 	blockingStackMissing := plan != nil && plan.RecommendedBase != "" && stackBase == "" && hasBlockingStackBase(plan)
 	// Always isolate the agent in the task's own worktree (or reuse an existing
@@ -123,6 +124,9 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	if text := checkoutReport(at, key, fetchErr); text != "" {
 		c.println()
 		c.print(text)
+	}
+	if planErr != nil {
+		c.println(fmt.Sprintf("Pre-task notes:\n  - Warning: the pre-task plan couldn't be fetched (%v): the stack base and any blocking steps are unchecked.", planErr))
 	}
 	// Autopilot runners append their own verified Pre-task preparation block
 	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so baseline
@@ -150,6 +154,11 @@ func (c *cli) printCheckout(key string, wait func() error) {
 				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
 			}
 		}
+		if !handled {
+			if ids := blockingStepsLeftToRunner(plan); len(ids) > 0 {
+				notes = append(notes, fmt.Sprintf("Warning: only a Waypoint runner runs pre-task steps, so these blocking steps have not run here: %s (see `wp pipeline pre-task %s`).", strings.Join(ids, ", "), key))
+			}
+		}
 		if len(notes) > 0 {
 			c.println("Pre-task notes:")
 			for _, n := range notes {
@@ -161,16 +170,28 @@ func (c *cli) printCheckout(key string, wait func() error) {
 	}
 }
 
+// blockingStepsLeftToRunner are plan's enabled blocking steps that wp next
+// doesn't act on itself (stack_base_detect it does).
+func blockingStepsLeftToRunner(plan *core.PipelinePreTaskPlan) []string {
+	var ids []string
+	for _, b := range plan.Blocks {
+		if b.Enabled && b.Blocking && b.ID != "stack_base_detect" {
+			ids = append(ids, b.ID)
+		}
+	}
+	return ids
+}
+
 // bestEffortPreTaskPlan fetches the issue's pre-task plan for wp next so
 // interactive/direct sessions also receive stack-base detection and baseline
-// notes (WP-2075). Fail-open on older servers or offline checkouts.
-func (c *cli) bestEffortPreTaskPlan(dir, key string) *core.PipelinePreTaskPlan {
+// notes (WP-2075). It never fails wp next.
+func (c *cli) bestEffortPreTaskPlan(dir, key string) (*core.PipelinePreTaskPlan, error) {
 	if c == nil || c.server() == "" || c.asJSON || key == "" {
-		return nil
+		return nil, nil
 	}
 	proj, _, ok := strings.Cut(key, "-")
 	if !ok || proj == "" {
-		return nil
+		return nil, nil
 	}
 	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
 	q := url.Values{}
@@ -185,12 +206,18 @@ func (c *cli) bestEffortPreTaskPlan(dir, key string) *core.PipelinePreTaskPlan {
 	}
 	var pl core.PipelinePreTaskPlan
 	if err := c.do("GET", path, nil, &pl); err != nil {
-		return nil
+		// An older server has no plan to give (404); anything else is worth
+		// saying (audit 2540.6).
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == 404 {
+			return nil, nil
+		}
+		return nil, err
 	}
 	if pl.IssueKey == "" {
-		return nil
+		return nil, nil
 	}
-	return &pl
+	return &pl, nil
 }
 
 // verifiedStackBase returns "origin/<RecommendedBase>" when stack_base_detect

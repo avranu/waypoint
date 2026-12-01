@@ -1272,3 +1272,31 @@ func TestPreTaskReusedBehindWorktreeWarns(t *testing.T) {
 		t.Fatalf("behind worktree: warn = %q", warn)
 	}
 }
+
+// 2540.5, .6: wp next says when it couldn't get the pre-task plan, and which
+// blocking steps it left unrun.
+func TestPreTaskNextSaysWhatWasNotChecked(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("WP_PRETASK_HANDLED", "")
+	for status, want := range map[int]string{500: "couldn't be fetched", 404: "", 200: "blocking steps have not run here: gate"} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if status != 200 {
+				w.WriteHeader(status)
+				_, _ = w.Write([]byte(`{"error":{"message":"nope"}}`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode(core.PipelinePreTaskPlan{IssueKey: "APP-9", Blocks: []core.PipelinePreTaskBlock{
+				{ID: "gate", Kind: "custom_command", Enabled: true, Blocking: true},
+			}})
+		}))
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "wpt_test")
+		var out bytes.Buffer
+		c := &cli{dir: t.TempDir(), out: &out, err: &out}
+		c.printCheckout("APP-9", func() error { return nil })
+		srv.Close()
+		if got := out.String(); want != "" && !strings.Contains(got, want) || want == "" && strings.Contains(got, "Warning: ") {
+			t.Errorf("status %d: output = %s", status, got)
+		}
+	}
+}
