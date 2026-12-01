@@ -104,6 +104,9 @@ export function MarkdownField({
   const own = useRef<string | null>(null)
   const change = (v: string) => {
     own.current = v
+    // getValue reads it before the next render can: two uploads finishing
+    // together each fill their place in the text the other left.
+    latest.current = v
     onValueChange(v)
   }
   const [judged, setJudged] = useState(value)

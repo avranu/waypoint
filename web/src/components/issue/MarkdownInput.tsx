@@ -90,8 +90,8 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     if (!el || !mention) return
     const end = el.selectionStart
     const insert = '@' + u.username + ' '
-    const next = value.slice(0, mention.start) + insert + value.slice(end)
-    onValueChange(next)
+    const v = latest.current
+    setValue(v.slice(0, mention.start) + insert + v.slice(end))
     setMention(null)
     const caret = mention.start + insert.length
     requestAnimationFrame(() => {
