@@ -243,7 +243,8 @@ func BuildStagePrompt(stage StageRun, issueKey string, totalStages int) string {
 				continue
 			}
 			header := fmt.Sprintf("Round %d", entry.Round)
-			if entry.Model != "" {
+			// A blind stage's author isn't told who reviewed.
+			if entry.Model != "" && !stage.Blind {
 				header += " (" + entry.Model + ")"
 			}
 			fmt.Fprintf(&b, "\n%s:\n", header)

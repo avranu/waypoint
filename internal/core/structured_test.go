@@ -1849,3 +1849,122 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 		t.Fatalf("ordinary Start-in-session retry must NOT stop as stage handoff (state=%q detail=%q jobsAdded=%d)", ordState, ordDetail, len(a.jobs)-jobsBeforeOrd)
 	}
 }
+
+type stageHeadForge struct {
+	stageCommitterForge
+	head string
+}
+
+func (f stageHeadForge) BranchHead(context.Context, *Forge, string, string) (string, error) {
+	return f.head, nil
+}
+
+// Audit #2546: the blind author sees nothing of its review, can't clear the
+// gate by rejecting findings, and a person's settle stops the running review.
+func TestStructuredAudit2546ReviewGate(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "jess/app")
+	cfg := stages.DefaultConfig()
+	cfg.Stages = []StructuredStageSpec{
+		{ID: "implement", Name: "Implement", Enabled: true, Blind: true, ReviewEnabled: true, MaxReviewRounds: 3},
+		{ID: "ship", Name: "Ship", Enabled: true, Blind: true},
+	}
+	if _, err := e.s.SaveStructuredConfig(e.ctx, e.admin, a.p.Key, "", SaveStructuredConfigIn{Config: cfg}); err != nil {
+		t.Fatalf("save config: %v", err)
+	}
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Review gate", Agent: "claude"})
+	agent := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: a.session}
+	e.s.Forges = stageHeadForge{stageCommitterForge: stageCommitterForge{ForgeClient: e.s.Forges}, head: "1111111111111111111111111111111111111111"}
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, agent, a.p.Key, iss.Key, "jess/app", "feat/gate", ""); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+
+	// A review of a branch that isn't at the submitted commit is refused.
+	for _, in := range []StageFinishInput{
+		{RequireHead: true},
+		{HeadSHA: "2222222222222222222222222222222222222222"},
+	} {
+		if _, err := e.s.FinishStructuredStage(e.ctx, agent, a.p.Key, iss.Key, in); err == nil || !strings.Contains(err.Error(), "push") {
+			t.Fatalf("expected a push refusal for %+v, got %v", in, err)
+		}
+	}
+	finish := StageFinishInput{HeadSHA: "1111111111111111111111111111111111111111", RequireHead: true}
+	if _, err := e.s.FinishStructuredStage(e.ctx, agent, a.p.Key, iss.Key, finish); err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	gate := e.s.checkStructuredShipGate(e.ctx, iss.ID, iss.Key)
+	if gate == "" || strings.Contains(gate, "review") || strings.Contains(gate, "round") {
+		t.Fatalf("blind ship gate while reviewing = %q", gate)
+	}
+	first := activeStageAuditID(t, e, iss.ID)
+	e.s.Wait()
+	aud, err := e.s.auditRow(e.ctx, first)
+	if err != nil {
+		t.Fatalf("audit: %v", err)
+	}
+	// The author's rejection lands before the stage settles.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE code_audits SET status = ? WHERE id = ?`, AuditDone, aud.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, confirm, state, decided_agent, decided_at)
+		VALUES (?, 1, 'Unchecked write', 'a.go', 1, 'high', 'p', '', 'rejected', ?, ?)`, aud.ID, agent.Agent, e.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	e.s.reconcileReviewingStages(e.ctx)
+	e.s.Wait()
+	runs, err := e.s.GetIssueStageRuns(e.ctx, agent, a.p.Key, iss.Key)
+	if err != nil || len(runs) != 1 || runs[0].State != StructuredStageRevising {
+		t.Fatalf("an agent's rejection must not pass the gate: %+v err=%v", runs, err)
+	}
+	if runs[0].ReviewRound != 0 || len(runs[0].Reflexion) != 0 {
+		t.Fatalf("blind agent view leaks the review: %+v", runs[0])
+	}
+
+	// A person's settle stops the review still queued or running.
+	if _, err := e.s.FinishStructuredStage(e.ctx, agent, a.p.Key, iss.Key, finish); err != nil {
+		t.Fatalf("finish again: %v", err)
+	}
+	second := activeStageAuditID(t, e, iss.ID)
+	if _, err := e.s.SettleStructuredStage(e.ctx, e.admin, a.p.Key, iss.Key, nil); err != nil {
+		t.Fatalf("settle: %v", err)
+	}
+	e.s.Wait()
+	if got, err := e.s.auditRow(e.ctx, second); err != nil || got.Status != AuditCancelled {
+		t.Fatalf("settled stage's review = %+v err=%v", got, err)
+	}
+}
+
+// Audit #2546: Grok doesn't review Grok's own first round, and an agent's
+// workflow list hides blind review settings.
+func TestStructuredAudit2546ReviewerAndWorkflowList(t *testing.T) {
+	a := newAPEnv(t)
+	e := a.env
+	for _, spec := range []string{"", stages.DefaultFirstReviewModel} {
+		chain, _, label := e.s.stageReviewChain(e.ctx, &StructuredStageRun{FirstReviewModel: spec}, 1, "grok-4.7-high")
+		if len(chain) == 0 || strings.Contains(label, "grok") || strings.Contains(chain[0].Model, "grok") {
+			t.Fatalf("spec %q: Grok author reviewed by %+v (%s)", spec, chain, label)
+		}
+	}
+	name := "Blind"
+	w, err := e.s.CreateWorkflow(e.ctx, e.admin, a.p.Key, WorkflowInput{Name: &name, Steps: &[]WorkflowStep{
+		{Name: "Build", Blind: true, ReviewEnabled: true, FirstReviewModel: "claude/sonnet", MaxReviewRounds: 2},
+	}})
+	if err != nil {
+		t.Fatalf("create workflow: %v", err)
+	}
+	agent := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5"}
+	list, err := e.s.ListWorkflows(e.ctx, agent, a.p.Key)
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	for _, got := range list {
+		if got.ID == w.ID && (got.Steps[0].ReviewEnabled || got.Steps[0].FirstReviewModel != "" || got.Steps[0].MaxReviewRounds != 0) {
+			t.Fatalf("agent sees blind review settings: %+v", got.Steps[0])
+		}
+	}
+	if _, err := e.s.UpdateWorkflow(e.ctx, agent, w.ID, WorkflowInput{Steps: &[]WorkflowStep{{Name: "Build"}}}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("agent edit of a blind workflow = %v", err)
+	}
+}

@@ -149,6 +149,9 @@ func TestBuildStagePromptBlindAndReflexion(t *testing.T) {
 	if strings.Contains(prompt, "1/5") || strings.Contains(strings.ToLower(prompt), "next stage") || strings.Contains(strings.ToLower(prompt), "adversarial review") {
 		t.Fatalf("blind prompt leaked workflow/review structure:\n%s", prompt)
 	}
+	if strings.Contains(prompt, "grok") {
+		t.Fatalf("blind prompt named the reviewer:\n%s", prompt)
+	}
 	if !strings.Contains(prompt, "missing project scope check") {
 		t.Fatalf("expected Reflexion finding in revision prompt:\n%s", prompt)
 	}

@@ -310,6 +310,11 @@ func (s *Service) ListWorkflows(ctx context.Context, actor *Actor, projectRef st
 		if err != nil {
 			return nil, err
 		}
+		if actor.IsAgent() {
+			for i := range w.Steps {
+				w.Steps[i] = SanitizeBlindStep(w.Steps[i])
+			}
+		}
 		out = append(out, w)
 	}
 	return out, rows.Err()
@@ -468,6 +473,13 @@ func (s *Service) UpdateWorkflow(ctx context.Context, actor *Actor, id int64, in
 	}
 	if err := s.requireWorkflowEdit(ctx, actor, w.ProjectID); err != nil {
 		return nil, err
+	}
+	// An agent isn't shown a blind step's review settings, so its edit would
+	// drop them.
+	if actor.IsAgent() && slices.ContainsFunc(w.Steps, func(st WorkflowStep) bool { return st.Blind }) {
+		if err := actor.RequirePersonDirect("changing a workflow with blind steps"); err != nil {
+			return nil, err
+		}
 	}
 	if err := in.apply(w); err != nil {
 		return nil, err

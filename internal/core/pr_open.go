@@ -165,7 +165,13 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	gateKeys = append(gateKeys, in.Also...)
 	for _, taskKey := range gateKeys {
-		if iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false); ierr == nil {
+		iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
+		// A failed read must not skip the gate; a missing or hidden task is
+		// the later checks' to refuse.
+		if readFault(ierr) && !missingOrDenied(ierr) {
+			return nil, ierr
+		}
+		if ierr == nil {
 			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
 			}

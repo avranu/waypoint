@@ -274,6 +274,7 @@ var mcpTools = []mcpTool{
 		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key, e.g. WP-123"), "summary": str("Brief summary of what this stage completed"),
 			"plan_text": str("Plan markdown body for non-diff plan stages"), "artifact_ref": str("Plan page code (e.g. PL12) or artifact reference"),
 			"repo": str("Repository slug (OWNER/REPO)"), "branch": str("Git feature branch carrying this stage's commits"),
+			"head_sha": str("Full commit id of the branch head you pushed; required when the stage's code diff is reviewed (push first: this tool does not push)"),
 			"worktree": str("Git worktree directory"), "red_tests_ok": map[string]any{"type": "boolean", "description": "Confirm TDD tests were run and failed red before implementation"},
 			"no_code_change": map[string]any{"type": "boolean", "description": "Explicitly submit a stage with no repository diff (requires rationale in summary)"}})},
 	{Name: "release_task", Title: "Give a task back",
@@ -732,8 +733,6 @@ func (s *Server) mcpCall(ctx context.Context, actor *core.Actor, name string, ra
 		if !ok || proj == "" {
 			return "", &core.InvalidError{Msg: "key must be an issue key like WP-123"}
 		}
-		redOK, _ := args["red_tests_ok"].(bool)
-		noCodeChange, _ := args["no_code_change"].(bool)
 		res, err := svc.FinishStructuredStage(ctx, actor, proj, key, core.StageFinishInput{
 			Repo:         args.str("repo"),
 			Branch:       args.str("branch"),
@@ -741,8 +740,10 @@ func (s *Server) mcpCall(ctx context.Context, actor *core.Actor, name string, ra
 			ArtifactRef:  args.str("artifact_ref"),
 			PlanText:     args.str("plan_text"),
 			Summary:      args.str("summary"),
-			RedTestsOK:   redOK,
-			NoCodeChange: noCodeChange,
+			RedTestsOK:   args.flag("red_tests_ok"),
+			NoCodeChange: args.flag("no_code_change"),
+			HeadSHA:      args.str("head_sha"),
+			RequireHead:  true,
 		})
 		if err != nil {
 			return "", err

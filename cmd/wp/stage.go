@@ -158,6 +158,19 @@ func stageWorktreeRoot(dir string) string {
 	return dir
 }
 
+// stageBranchHead is the commit dir's local branch points at, "" when there is
+// no such branch to compare the forge's with.
+func stageBranchHead(dir, branch string) string {
+	if dir == "" {
+		return ""
+	}
+	out, err := exec.Command("git", "-C", dir, "rev-parse", "--verify", "--quiet", "refs/heads/"+branch).Output() // #nosec G204 -- fixed git subcommand
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
 // stageGitPush pushes a non-default feature branch to origin before diff-based
 // stage review so the independent branch audit sees the latest commits (2465.5).
 // Replaced in unit tests.
@@ -174,7 +187,11 @@ func defaultStageGitPush(dir, branch string) error {
 		return nil
 	}
 	def, ok := originDefaultBranch(dir)
-	if !ok || strings.EqualFold(def, strings.TrimSpace(branch)) {
+	if !ok {
+		fmt.Fprintf(os.Stderr, "wp: not pushing %s: origin's default branch couldn't be read; push it yourself if the submission is refused\n", branch)
+		return nil
+	}
+	if strings.EqualFold(def, strings.TrimSpace(branch)) {
 		return nil
 	}
 	needPush := false
@@ -288,6 +305,10 @@ func cmdStageStart(c *cli, args []string) error {
 			return fmt.Sprintf("No structured stages were created for %s.", key)
 		}
 		first := resp.Stages[0]
+		// A blind workflow shows an agent one stage, not how many there are.
+		if len(resp.Stages) == 1 && first.Blind {
+			return fmt.Sprintf("Started structured workflow on %s; active stage: %s [%s].", key, first.StageName, first.State)
+		}
 		return fmt.Sprintf("Started structured workflow on %s (%d stages); active stage: %s [%s].", key, len(resp.Stages), first.StageName, first.State)
 	})
 }
@@ -342,10 +363,19 @@ func cmdStageDone(c *cli, args []string) error {
 	}
 	// Automatically push local feature-branch commits before launching diff-based
 	// review so the independent branch audit sees the current HEAD (2465.5, 2525.3, 2525.11).
-	if !*noPush && !*noCodeChange && planText == "" && br != "" && !isDefaultStageBranch(wt, br) && (localBranch == "" || br == localBranch) {
-		if err := stageGitPush(wt, br); err != nil {
-			return err
+	headSHA := ""
+	if !*noCodeChange && planText == "" && br != "" && !isDefaultStageBranch(wt, br) {
+		if !*noPush {
+			if localBranch == "" || br == localBranch {
+				if err := stageGitPush(wt, br); err != nil {
+					return err
+				}
+			} else {
+				fmt.Fprintf(os.Stderr, "wp: not pushing %s: it isn't the branch checked out here (%s)\n", br, localBranch)
+			}
 		}
+		// The server refuses the review unless origin's branch is here.
+		headSHA = stageBranchHead(wt, br)
 	}
 	in := core.StageFinishInput{
 		Repo:         r,
@@ -356,6 +386,7 @@ func cmdStageDone(c *cli, args []string) error {
 		Summary:      *msg,
 		RedTestsOK:   *redTests,
 		NoCodeChange: *noCodeChange,
+		HeadSHA:      headSHA,
 	}
 	raw, err := c.call("POST", fmt.Sprintf("/api/v1/projects/%s/issues/%s/stages/finish", esc(proj), esc(key)), in)
 	if err != nil {
@@ -500,7 +531,7 @@ func cmdStageConfigSet(c *cli, args []string) error {
 	fs := c.flags()
 	repo := fs.String("repo", "", "repository slug (OWNER/REPO)")
 	mode := fs.String("mode", "", "strategy mode: adaptive, oneshot, or structured")
-	threshold := fs.Float64("threshold", -1, "risk score threshold for adaptive escalation (0.5..20)")
+	threshold := fs.Float64("threshold", -1, "risk score threshold for adaptive escalation (up to 50; 0 means the default 4.0)")
 	matchQuery := fs.String("match-query", "", "optional WQL rule to escalate matching issues")
 	setMatchQuery := fs.Bool("clear-match-query", false, "clear the WQL match_query rule")
 	pos, err := c.parse(fs, args)
@@ -644,7 +675,7 @@ func (c *cli) tidyActiveStage() func(path, branch string) string {
 		Worktrees []core.ActiveStageWorktree `json:"worktrees"`
 	}
 	if err := c.do("GET", "/api/v1/stages/active", nil, &resp); err != nil {
-		if c.server() != "" && c.token() != "" {
+		if c.server() != "" {
 			return func(_, _ string) string {
 				return "cannot verify active structured stages (Waypoint API unreachable); keeping worktree"
 			}
