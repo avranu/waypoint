@@ -246,8 +246,11 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     ["comment", "hello\n\n<!-- keep me -->"],
     ["style", "hello\n\n<style>p { color: red }</style>"],
     ["inline", "a <span>b</span> c"],
-    // A definition renders as nothing, in whatever block holds it.
-    ["definition in a list item", "- item\n\n  [ref]: https://example.com/"],
+    // A definition renders as nothing, in whatever block holds it: one that
+    // starts a list item, one in a nested list, one in a list in a quote.
+    ["definition in a list item", "- [ref]: https://example.com/"],
+    ["definition in a nested list", "- a\n  - b\n\n    [ref]: https://example.com/"],
+    ["definition in a quoted list", "> - [ref]: https://example.com/"],
     ["definition in a quote", "> Quote\n>\n> [ref]: https://example.com/"],
     ["footnote", "text[^1]\n\n[^1]: note"],
   ]) {
