@@ -261,3 +261,154 @@ func TestStructuredStageRoutesAndPermissions(t *testing.T) {
 		t.Fatalf("2507.9: expected finish_stage tool in MCP tools/list")
 	}
 }
+
+// stageHeadStub answers a stage's default-branch and branch-head lookups.
+type stageHeadStub struct{ core.ForgeClient }
+
+func (stageHeadStub) DefaultBranch(context.Context, *core.Forge, string) (string, error) {
+	return "main", nil
+}
+func (stageHeadStub) FileBlobSHA(context.Context, *core.Forge, string, string, string) (string, error) {
+	return "", nil
+}
+func (stageHeadStub) CommitFiles(context.Context, *core.Forge, string, core.CommitInput) (*core.ForgeCommit, error) {
+	return nil, nil
+}
+func (stageHeadStub) CreatePR(context.Context, *core.Forge, string, core.NewPR) (*core.ForgePR, error) {
+	return nil, nil
+}
+func (stageHeadStub) BranchHead(context.Context, *core.Forge, string, string) (string, error) {
+	return "1111111111111111111111111111111111111111", nil
+}
+
+// MCP finish_stage refuses a bad key and passes each argument to the stage it
+// submits (2546.30). The final stage's task text keeps the closing paragraph
+// (2546.34), and an agent can't reset the config (2546.35).
+func TestStructuredFinishStageMCPAndFinalStage(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	link, err := svc.BootstrapInvite(ctx)
+	if err != nil || link == nil {
+		t.Fatalf("bootstrap invite: %v", err)
+	}
+	jar, _ := cookiejar.New(nil)
+	web := &client{t: t, base: ts.URL, http: &http.Client{Jar: jar}, web: true}
+	if code := web.json("POST", "/api/v1/auth/invite/"+link.URL[strings.LastIndex(link.URL, "/")+1:], map[string]any{
+		"username": "robin", "email": "robin@example.com", "password": "correct horse battery",
+	}, nil); code != 200 {
+		t.Fatalf("accept invite: %d", code)
+	}
+	if code := web.json("POST", "/api/v1/projects", map[string]any{"name": "Structured", "key": "STR"}, nil); code != 200 {
+		t.Fatalf("create project: %d", code)
+	}
+	var me core.User
+	if code := web.json("GET", "/api/v1/me", nil, &me); code != 200 {
+		t.Fatalf("get me: %d", code)
+	}
+	robin := &core.Actor{User: &me}
+	fKind, fURL, fName := "forgejo", "https://git.example.test", "Forgejo"
+	f, err := svc.CreateForge(ctx, robin, core.ForgeInput{Kind: &fKind, BaseURL: &fURL, Name: &fName})
+	if err != nil {
+		t.Fatalf("create forge: %v", err)
+	}
+	if _, err := svc.AddProjectRepo(ctx, robin, "STR", f.ID, "robin/str-app", false); err != nil {
+		t.Fatalf("add project repo: %v", err)
+	}
+	if _, err := svc.RegisterRunner(ctx, robin, core.RunnerRegistration{
+		Name: "str-box", Hostname: "str-box", OS: "linux", Arch: "amd64", Version: "test",
+		Features: []string{core.FeatureAutopilot, "audit", "audit-scope"},
+		CLIs:     []core.RunnerCLI{{Name: "cursor"}, {Name: "claude"}},
+	}); err != nil {
+		t.Fatalf("register audit runner: %v", err)
+	}
+	svc.Wait()
+	svc.Forges = stageHeadStub{svc.Forges}
+
+	var cfg core.ResolvedStructuredConfig
+	if code := web.json("GET", "/api/v1/projects/STR/structured/config", nil, &cfg); code != 200 {
+		t.Fatalf("get config: %d", code)
+	}
+	cfg.Config.Stages = []core.StructuredStageSpec{
+		{ID: "tests", Name: "Tests", Enabled: true, AllowRedTests: true},
+		{ID: "docs", Name: "Docs", Enabled: true},
+		{ID: "build", Name: "Build", Enabled: true, ReviewEnabled: true, MaxReviewRounds: 2},
+		{ID: "ship", Name: "Ship", Enabled: true},
+	}
+	if code, b := web.do("PUT", "/api/v1/projects/STR/structured/config", core.SaveStructuredConfigIn{Config: cfg.Config}); code != 200 {
+		t.Fatalf("save config: %d %s", code, b)
+	}
+	var agentTok struct {
+		Token string `json:"token"`
+	}
+	if code := web.json("POST", "/api/v1/me/tokens", map[string]any{"name": "agent", "agent": "anthropic/claude-sonnet-5-5"}, &agentTok); code != 200 {
+		t.Fatalf("create agent token: %d", code)
+	}
+	agent := &client{t: t, base: ts.URL, http: http.DefaultClient, token: agentTok.Token}
+	if code, _ := agent.do("DELETE", "/api/v1/projects/STR/structured/config", nil); code != 403 {
+		t.Fatalf("agent reset of the config = %d, want 403", code)
+	}
+
+	var iss struct {
+		Key string `json:"key"`
+	}
+	if code := web.json("POST", "/api/v1/issues", map[string]any{"project": "STR", "title": "Finish over MCP", "agent": "any"}, &iss); code != 200 {
+		t.Fatalf("create issue: %d", code)
+	}
+	if code, b := web.do("POST", "/api/v1/projects/STR/issues/"+iss.Key+"/stages/start", map[string]any{"repo": "robin/str-app"}); code != 200 {
+		t.Fatalf("start: %d %s", code, b)
+	}
+	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || strings.Contains(string(b), "Assess and complete the task") {
+		t.Fatalf("take of a first stage: %d %s", code, b)
+	}
+
+	// finish calls the tool and checks that it failed with want in its
+	// answer, or succeeded when want is "".
+	finish := func(args map[string]any, want string) {
+		t.Helper()
+		var res struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if code := agent.json("POST", "/mcp", map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "finish_stage", "arguments": args}}, &res); code != 200 || len(res.Result.Content) == 0 {
+			t.Fatalf("finish_stage %v: %d %+v", args, code, res)
+		}
+		text := res.Result.Content[0].Text
+		if res.Result.IsError != (want != "") || !strings.Contains(text, want) {
+			t.Fatalf("finish_stage %v: error=%v %q, want %q", args, res.Result.IsError, text, want)
+		}
+	}
+	finish(map[string]any{"key": "STR1"}, "key must be an issue key")
+	finish(map[string]any{"key": iss.Key}, "failing TDD tests")
+	finish(map[string]any{"key": iss.Key, "repo": "robin/other", "red_tests_ok": true}, "repository is locked")
+	finish(map[string]any{"key": strings.ToLower(iss.Key), "red_tests_ok": "true", "summary": "red tests written",
+		"artifact_ref": "abc123", "branch": "feat/mcp", "worktree": "/tmp/.claude/worktrees/mcp-1"}, "")
+	var got struct {
+		Stages []core.StructuredStageRun `json:"stages"`
+	}
+	if code := web.json("GET", "/api/v1/projects/STR/issues/"+iss.Key+"/stages", nil, &got); code != 200 || len(got.Stages) != 4 {
+		t.Fatalf("stages: %d %+v", code, got)
+	}
+	if st := got.Stages[0]; st.LastSummary != "red tests written" || st.ArtifactRef != "abc123" || st.Branch != "feat/mcp" || st.Worktree != "/tmp/.claude/worktrees/mcp-1" {
+		t.Fatalf("finished stage lost an argument: %+v", st)
+	}
+
+	finish(map[string]any{"key": iss.Key, "no_code_change": "true"}, "requires a rationale")
+	finish(map[string]any{"key": iss.Key, "no_code_change": "true", "summary": "nothing to document"}, "")
+	finish(map[string]any{"key": iss.Key, "branch": "feat/mcp"}, "needs head_sha")
+	finish(map[string]any{"key": iss.Key, "branch": "feat/mcp", "head_sha": "2222222222222222222222222222222222222222"}, "not the submitted 222222")
+
+	// A person's settle passes the review; the final stage's text closes the task.
+	finish(map[string]any{"key": iss.Key, "branch": "feat/mcp", "head_sha": "1111111111111111111111111111111111111111"}, "")
+	if code, b := web.do("POST", "/api/v1/projects/STR/issues/"+iss.Key+"/stages/settle", map[string]any{}); code != 200 {
+		t.Fatalf("settle: %d %s", code, b)
+	}
+	svc.Wait()
+	if code, b := agent.do("POST", "/api/v1/agent/take/"+iss.Key, map[string]any{}); code != 200 || !strings.Contains(string(b), "Assess and complete the task") {
+		t.Fatalf("take of the final stage: %d %s", code, b)
+	}
+}

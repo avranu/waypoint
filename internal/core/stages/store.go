@@ -813,6 +813,32 @@ func (s *Store) UpdateStage(ctx context.Context, actor *kernel.Actor, st StageRu
 	return updated, err
 }
 
+// BindSession records sessionID as the session working a stage, if the stage
+// is still in state. It writes no other column, so a caller's stale copy of
+// the stage can't undo another writer's change.
+func (s *Store) BindSession(ctx context.Context, actor *kernel.Actor, st StageRun, sessionID int64, state string) error {
+	now := s.k.NowMS()
+	return s.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE structured_stage_runs SET session_id = ?, updated_at = ?
+			WHERE id = ? AND state = ?`, sessionID, now, st.ID, state)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		t.Emit(&kernel.Event{
+			Kind:      EvStageUpdated,
+			ProjectID: st.ProjectID,
+			IssueID:   st.IssueID,
+			Field:     "bind_session",
+			New:       state,
+			Data:      map[string]any{"stage_id": st.StageID, "stage_run_id": st.ID, "review_round": st.ReviewRound},
+		})
+		return nil
+	})
+}
+
 // AbortStages transitions every active, pending, failed, or skipped stage of
 // the issue's latest workflow batch to aborted and records OutcomeAborted
 // (2465.4). Returns any active audit IDs that should be cancelled by the caller.

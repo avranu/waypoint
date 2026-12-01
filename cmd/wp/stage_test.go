@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -258,7 +259,7 @@ func TestTidyActiveStageFailClosed(t *testing.T) {
 	}
 }
 
-// TestStageCLISubcommands exercises done (--plan, --red-tests, push seam), abort,
+// TestStageCLISubcommands exercises done (--plan, --red-tests), abort,
 // settle, eval, config (show/set/reset), stats, and invalid key rejection (2465.5, 2465.6, 2465.8, 2465.57).
 func TestStageCLISubcommands(t *testing.T) {
 	var seen []string
@@ -300,14 +301,6 @@ func TestStageCLISubcommands(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	origPush := stageGitPush
-	pushed := ""
-	stageGitPush = func(dir, branch string) error {
-		pushed = branch
-		return nil
-	}
-	t.Cleanup(func() { stageGitPush = origPush })
-
 	var out, errb bytes.Buffer
 	c := &cli{out: &out, err: &errb, cfg: Config{Server: srv.URL, Token: "tok"}}
 
@@ -328,14 +321,13 @@ func TestStageCLISubcommands(t *testing.T) {
 		t.Fatalf("expected plan_text sent from --plan file, got %+v", lastBody)
 	}
 
-	// `wp stage done` on non-default branch with --red-tests invokes auto-push seam (2465.5).
+	// `wp stage done --red-tests` says the tests were seen red.
 	if err := cmdStageDone(c, []string{"WP-1", "-m", "TDD", "--red-tests", "--worktree", t.TempDir()}); err != nil {
 		t.Fatalf("cmdStageDone --red-tests: %v", err)
 	}
 	if ok, _ := lastBody["red_tests_ok"].(bool); !ok {
 		t.Fatalf("expected red_tests_ok=true, got %+v", lastBody)
 	}
-	_ = pushed
 
 	if err := cmdStageAbort(c, []string{"WP-1", "-m", "stop"}); err != nil {
 		t.Fatalf("cmdStageAbort: %v", err)
@@ -365,18 +357,13 @@ func TestStageCLISubcommands(t *testing.T) {
 		}
 	}
 
-	// 2525.3: --no-code-change sends no_code_change=true and skips git push.
-	pushed = ""
+	// 2525.3: --no-code-change sends no_code_change=true.
 	if err := cmdStageDone(c, []string{"WP-1", "-m", "Already covered", "--no-code-change", "--branch", "feat/x", "--worktree", t.TempDir()}); err != nil {
 		t.Fatalf("cmdStageDone --no-code-change: %v", err)
 	}
 	if ok, _ := lastBody["no_code_change"].(bool); !ok {
 		t.Fatalf("2525.3: expected no_code_change=true, got %+v", lastBody)
 	}
-	if pushed != "" {
-		t.Fatalf("2525.3: expected --no-code-change to skip git push, pushed %q", pushed)
-	}
-
 	// 2525.6: oversized --plan file (>64KB) is refused instead of silently truncated.
 	bigPlan := filepath.Join(t.TempDir(), "big-plan.md")
 	if err := os.WriteFile(bigPlan, bytes.Repeat([]byte("x"), 64*1024+5), 0o644); err != nil {
@@ -480,5 +467,160 @@ func TestStageWorktreeToplevelAndOriginDefaultBranch(t *testing.T) {
 	}
 	if out, err := tidyGit(ctx, emptyBare, "branch", "--list"); err != nil || strings.TrimSpace(out) != "" {
 		t.Fatalf("2542.2: defaultStageGitPush must fail closed when origin HEAD cannot be determined, branches=%q err=%v", out, err)
+	}
+}
+
+// `wp stage done` pushes the checked-out feature branch and names its head,
+// and pushes nothing for --no-push, a stage with no diff, another branch or
+// the default branch (2546.28, 2546.37).
+func TestStageDonePush(t *testing.T) {
+	var body map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body = nil
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		_, _ = w.Write([]byte(`{"message":"Stage finished"}`))
+	}))
+	defer srv.Close()
+	repo := newTidyFixture(t).repo
+	tgit(t, repo, "checkout", "-q", "-b", "feat/other")
+	other := tcommit(t, repo, "other.txt")
+	tgit(t, repo, "checkout", "-q", "-b", "feat/x", "main")
+	head := tcommit(t, repo, "x.txt")
+	t.Chdir(repo)
+	plan := filepath.Join(t.TempDir(), "plan.md")
+	if err := os.WriteFile(plan, []byte("plan"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var pushed []string
+	origPush := stageGitPush
+	stageGitPush = func(_, branch string) error {
+		pushed = append(pushed, branch)
+		return nil
+	}
+	t.Cleanup(func() { stageGitPush = origPush })
+
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb, cfg: Config{Server: srv.URL, Token: "tok"}}
+	for _, tc := range []struct {
+		name, push, head string
+		args             []string
+	}{
+		{"checked-out branch", "feat/x", head, []string{"--artifact", "PL3"}},
+		{"--no-push", "", head, []string{"--no-push"}},
+		{"--no-code-change", "", "", []string{"--no-code-change"}},
+		{"--plan", "", "", []string{"--plan", plan}},
+		{"another branch", "", other, []string{"--branch", "feat/other"}},
+		{"default branch", "", "", []string{"--branch", "main"}},
+	} {
+		pushed = nil
+		if err := cmdStageDone(c, append([]string{"WP-1", "-m", "done"}, tc.args...)); err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if got := strings.Join(pushed, " "); got != tc.push {
+			t.Errorf("%s: pushed %q, want %q", tc.name, got, tc.push)
+		}
+		if got, _ := body["head_sha"].(string); got != tc.head {
+			t.Errorf("%s: head_sha %q, want %q", tc.name, got, tc.head)
+		}
+		if tc.name == "checked-out branch" && body["artifact_ref"] != "PL3" {
+			t.Errorf("--artifact wasn't sent: %+v", body)
+		}
+	}
+
+	// A push that fails stops the submission.
+	body = nil
+	stageGitPush = func(string, string) error { return errors.New("push refused") }
+	if err := cmdStageDone(c, []string{"WP-1"}); err == nil || body != nil {
+		t.Errorf("failed push: err=%v body=%+v", err, body)
+	}
+}
+
+// `wp stage config set` sends expected_version only for a record at the scope
+// it writes, and --clear-match-query clears the rule; --repo scopes both the
+// show and the write (2546.37).
+func TestStageConfigScopeAndMatchQuery(t *testing.T) {
+	source := "project"
+	var queries []string
+	var put struct {
+		ExpectedVersion *int `json:"expected_version"`
+		Config          struct {
+			MatchQuery string `json:"match_query"`
+		} `json:"config"`
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.Method+" "+r.URL.Query().Get("repo"))
+		if r.Method == http.MethodPut {
+			put.ExpectedVersion, put.Config.MatchQuery = nil, ""
+			_ = json.NewDecoder(r.Body).Decode(&put)
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"source": source, "version": 2,
+			"config": map[string]any{"mode": "adaptive", "match_query": "label:risky"}})
+	}))
+	defer srv.Close()
+	var out, errb bytes.Buffer
+	c := &cli{out: &out, err: &errb, cfg: Config{Server: srv.URL, Token: "tok"}}
+	for _, tc := range []struct {
+		source  string
+		args    []string
+		version bool
+		match   string
+	}{
+		{"project", []string{"WP"}, true, "label:risky"},
+		{"project", []string{"WP", "--clear-match-query"}, true, ""},
+		{"project", []string{"WP", "--match-query", "label:new"}, true, "label:new"},
+		{"project", []string{"WP", "--repo", "robin/app"}, false, "label:risky"},
+		{"repo", []string{"WP", "--repo", "robin/app"}, true, "label:risky"},
+		{"system", []string{"WP"}, false, "label:risky"},
+	} {
+		source = tc.source
+		if err := cmdStageConfig(c, append([]string{"set"}, tc.args...)); err != nil {
+			t.Fatalf("%s %v: %v", tc.source, tc.args, err)
+		}
+		if got := put.ExpectedVersion != nil && *put.ExpectedVersion == 2; got != tc.version || (!tc.version && put.ExpectedVersion != nil) {
+			t.Errorf("%s %v: expected_version %v", tc.source, tc.args, put.ExpectedVersion)
+		}
+		if put.Config.MatchQuery != tc.match {
+			t.Errorf("%s %v: match_query %q, want %q", tc.source, tc.args, put.Config.MatchQuery, tc.match)
+		}
+	}
+	queries = nil
+	if err := cmdStageConfig(c, []string{"WP", "--repo", "robin/app"}); err != nil {
+		t.Fatalf("show --repo: %v", err)
+	}
+	if err := cmdStageConfig(c, []string{"set", "WP", "--repo", "robin/app"}); err != nil {
+		t.Fatalf("set --repo: %v", err)
+	}
+	if got := strings.Join(queries, ", "); got != "GET robin/app, GET robin/app, PUT robin/app" {
+		t.Errorf("--repo requests: %s", got)
+	}
+}
+
+// `wp tidy` keeps an active stage's worktree by its path or its branch
+// (2546.36).
+func TestTidyActiveStageMatches(t *testing.T) {
+	wt := t.TempDir()
+	rows := []map[string]any{{"issue_key": "WP-1", "stage_id": "plan", "state": "working", "worktree": wt, "branch": "feat/x"}}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"worktrees": rows})
+	}))
+	defer srv.Close()
+	c := &cli{cfg: Config{Server: srv.URL, Token: "tok"}}
+	match := c.tidyActiveStage()
+	if match == nil {
+		t.Fatal("expected a matcher")
+	}
+	const want = "active structured stage plan (working) for WP-1"
+	if got := match(wt, ""); got != want {
+		t.Errorf("by path: %q", got)
+	}
+	if got := match("", "feat/x"); got != want {
+		t.Errorf("by branch: %q", got)
+	}
+	if got := match(t.TempDir(), "feat/y"); got != "" {
+		t.Errorf("another worktree: %q", got)
+	}
+	rows = nil
+	if c.tidyActiveStage() != nil {
+		t.Error("expected no matcher with no active stage")
 	}
 }

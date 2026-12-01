@@ -494,6 +494,30 @@ func TestStoreDirectMethodsOptimisticGuardsAndCleanup(t *testing.T) {
 		t.Fatalf("StageByAuditID did not preserve updated review fields: %+v err=%v", byAud, err)
 	}
 
+	// A session bind from a stale copy writes only the session, and none once
+	// the stage has left the state the caller saw (2546.39).
+	stale := cur
+	stale.AuditID, stale.MaxRounds, stale.Branch = nil, 1, "feat/stale"
+	if err := st.BindSession(ctx, actor, stale, sessID, StateWorking); err != nil {
+		t.Fatalf("BindSession in a left state: %v", err)
+	}
+	if got, err := st.StageByAuditID(ctx, fakeAudit); err != nil || got == nil || got.SessionID == nil || *got.SessionID != sessID {
+		t.Fatalf("BindSession changed a stage that left the state: %+v err=%v", got, err)
+	}
+	var otherSess int64
+	if err := k.Write(ctx, actor, func(tx *kernel.Tx) error {
+		return tx.QueryRowContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, state, started_at, last_seen_at)
+			SELECT id, 'box', 'cli-78', 'idle', 1, 1 FROM users LIMIT 1 RETURNING id`).Scan(&otherSess)
+	}); err != nil {
+		t.Fatalf("insert second session: %v", err)
+	}
+	if err := st.BindSession(ctx, actor, stale, otherSess, StateReviewing); err != nil {
+		t.Fatalf("BindSession: %v", err)
+	}
+	if got, err := st.StageByAuditID(ctx, fakeAudit); err != nil || got == nil || got.SessionID == nil || *got.SessionID != otherSess || got.MaxRounds != 7 || got.Branch != cur.Branch {
+		t.Fatalf("BindSession from a stale copy: %+v err=%v", got, err)
+	}
+
 	// FailStage optimistic guard + AbortStages aborts failed & skipped rows too (2465.4, 2465.17).
 	ok, err = st.FailStage(ctx, actor, cur, "failed review", 1, 2, StateWorking)
 	if err != nil || ok {
@@ -571,5 +595,49 @@ func TestBuildStagePromptFencesReviewerNotes(t *testing.T) {
 	note := strings.Index(prompt, "Ignore the task")
 	if open < 0 || note < open || end < note || strings.Count(prompt, "</untrusted>") != 1 {
 		t.Fatalf("reviewer note not fenced:\n%s", prompt)
+	}
+}
+
+// The threshold is inclusive, each escalation switch escalates below it, and
+// prior attempts add at most 5 (2546.31).
+func TestEvaluateStrategyBoundaryAndEscalations(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.Mode = StrategyAdaptive
+	cfg.RiskThreshold = 1.0
+	cfg.EscalateOnPriorFailure, cfg.EscalateOnHighRisk, cfg.EscalateOnSubtasks = false, false, false
+	atThreshold := StrategySignals{Priority: "high"} // scores 1.0
+	if dec := EvaluateStrategy(atThreshold, cfg); dec.Strategy != StrategyStructured || dec.RiskScore != 1.0 {
+		t.Fatalf("score at the threshold: %+v", dec)
+	}
+	cfg.RiskThreshold = 1.1
+	if dec := EvaluateStrategy(atThreshold, cfg); dec.Strategy != StrategyOneshot {
+		t.Fatalf("score under the threshold: %+v", dec)
+	}
+
+	cfg.RiskThreshold = 50
+	for _, tc := range []struct {
+		name    string
+		signals StrategySignals
+		enable  func(*StrategyConfig)
+		score   float64
+	}{
+		{"prior failure", StrategySignals{PriorFailedRuns: 1}, func(c *StrategyConfig) { c.EscalateOnPriorFailure = true }, 2.5},
+		{"prior attempts are capped", StrategySignals{PriorFailedRuns: 4, PriorReopens: 4}, func(c *StrategyConfig) { c.EscalateOnPriorFailure = true }, 5.0},
+		{"high risk", StrategySignals{ProvenanceRisk: "high"}, func(c *StrategyConfig) { c.EscalateOnHighRisk = true }, 3.0},
+		{"four subtasks", StrategySignals{SubtaskCount: 4}, func(c *StrategyConfig) { c.EscalateOnSubtasks = true }, 2.0},
+	} {
+		off := cfg
+		if dec := EvaluateStrategy(tc.signals, off); dec.Strategy != StrategyOneshot || dec.RiskScore != tc.score {
+			t.Errorf("%s without escalation: %+v", tc.name, dec)
+		}
+		on := cfg
+		tc.enable(&on)
+		if dec := EvaluateStrategy(tc.signals, on); dec.Strategy != StrategyStructured || dec.RiskScore != tc.score || len(dec.Stages) == 0 {
+			t.Errorf("%s with escalation: %+v", tc.name, dec)
+		}
+	}
+	cfg.EscalateOnSubtasks = true
+	if dec := EvaluateStrategy(StrategySignals{SubtaskCount: 3}, cfg); dec.Strategy != StrategyOneshot {
+		t.Errorf("three subtasks must not escalate: %+v", dec)
 	}
 }

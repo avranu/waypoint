@@ -2059,3 +2059,59 @@ func TestStructuredAudit2562(t *testing.T) {
 		t.Errorf("an unknown author changes nothing: %+v", got)
 	}
 }
+
+// A blind stage and step lose their place in the workflow and their review
+// settings; ones that aren't blind keep them (2546.29).
+func TestSanitizeBlindStageAndStep(t *testing.T) {
+	audit := int64(7)
+	run := StructuredStageRun{
+		StageName: "Build", Blind: true, State: stages.StateFailed, StageIndex: 2,
+		ReviewEnabled: true, FirstReviewModel: "claude/sonnet", FollowupReviewModel: "claude/haiku",
+		MaxRounds: 3, ReviewRound: 2, AuditID: &audit, LastSummary: "failed review",
+		Reflexion: []stages.ReflexionEntry{{Round: 1, Model: "claude/sonnet"}},
+	}
+	got := SanitizeBlindStage(run)
+	if got.StageIndex != 0 || got.ReviewEnabled || got.FirstReviewModel != "" || got.FollowupReviewModel != "" ||
+		got.MaxRounds != 0 || got.ReviewRound != 0 || got.AuditID != nil || got.Reflexion != nil || got.LastSummary != "" || got.StageName != "Build" {
+		t.Errorf("blind stage: %+v", got)
+	}
+	run.State = stages.StateWorking
+	if got := SanitizeBlindStage(run); got.LastSummary != "failed review" {
+		t.Errorf("a working stage keeps its summary: %+v", got)
+	}
+	run.Blind = false
+	if got := SanitizeBlindStage(run); got.StageIndex != 2 || got.FollowupReviewModel != "claude/haiku" || got.AuditID == nil {
+		t.Errorf("a stage that isn't blind was changed: %+v", got)
+	}
+
+	step := WorkflowStep{Name: "Build", Blind: true, ReviewEnabled: true, FirstReviewModel: "claude/sonnet", FollowupReviewModel: "claude/haiku", MaxReviewRounds: 3}
+	if got := SanitizeBlindStep(step); got.ReviewEnabled || got.FirstReviewModel != "" || got.FollowupReviewModel != "" || got.MaxReviewRounds != 0 || got.Name != "Build" {
+		t.Errorf("blind step: %+v", got)
+	}
+	step.Blind = false
+	if got := SanitizeBlindStep(step); !got.ReviewEnabled || got.FollowupReviewModel != "claude/haiku" {
+		t.Errorf("a step that isn't blind was changed: %+v", got)
+	}
+}
+
+// Active stage worktrees across projects are only those of projects the
+// caller can see (2546.33).
+func TestActiveStageWorktreesHidesOtherProjects(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Held worktree", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, e.admin, a.p.Key, iss.Key, "robin/app", "feat/held", "/tmp/wt-held"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	mine, err := e.s.ActiveStageWorktrees(e.ctx, e.admin, "")
+	if err != nil || len(mine) != 1 {
+		t.Fatalf("owner's worktrees = %+v err=%v", mine, err)
+	}
+	outsider := e.user("outsider", false)
+	theirs, err := e.s.ActiveStageWorktrees(e.ctx, outsider, "")
+	if err != nil || len(theirs) != 0 {
+		t.Fatalf("an outsider sees %+v err=%v", theirs, err)
+	}
+}

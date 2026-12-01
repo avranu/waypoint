@@ -999,7 +999,7 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 			if actor != nil && actor.Session > 0 && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
 				sid := actor.Session
 				activeStage.SessionID = &sid
-				if _, uerr := s.stages.UpdateStage(ctx, SystemActor(), *activeStage, "bind_session", activeStage.State); uerr != nil {
+				if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, sid, activeStage.State); uerr != nil {
 					s.log.WarnContext(ctx, "structured stage: bind claiming session", "issue_id", issueID, "session", sid, "err", uerr)
 				}
 			}
@@ -1012,7 +1012,7 @@ func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64
 			if via != "" && actor != nil && actor.Session > 0 && !actor.ReadOnly && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
 				sid := actor.Session
 				activeStage.SessionID = &sid
-				if _, uerr := s.stages.UpdateStage(ctx, SystemActor(), *activeStage, "bind_session", activeStage.State); uerr != nil {
+				if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, sid, activeStage.State); uerr != nil {
 					s.log.WarnContext(ctx, "structured stage: bind resuming session", "issue_id", issueID, "session", sid, "err", uerr)
 				}
 			}
