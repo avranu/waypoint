@@ -110,6 +110,9 @@ try {
     // Save deterministic gate mode + loop max_rounds + aggregator max_findings alongside opt-out
     await page.getByLabel("Targeted Test Evidence mode override").click();
     await page.getByRole("option", { name: "Block", exact: true }).click();
+    // Typed key by key: the separators must survive while the list is parsed.
+    const uiGlobs = page.getByLabel("UI screenshot custom path globs");
+    await uiGlobs.pressSequentially("app/**/*.vue, site/**/*.css");
     await page.getByLabel("Max review rounds").fill("4");
     await page.getByLabel("Max panel findings").fill("15");
     await page.getByLabel("Expanded quality checks override").click();
@@ -129,6 +132,10 @@ try {
       (await page.getByLabel("Max review rounds").inputValue()) === "4" &&
         (await page.getByLabel("Max panel findings").inputValue()) === "15",
       `persisted loop & aggregator overrides across reload (${tag})`,
+    );
+    ok(
+      (await uiGlobs.inputValue()) === "app/**/*.vue, site/**/*.css",
+      `persisted UI screenshot globs across reload (${tag})`,
     );
 
     // Form controls and scope switching are disabled while a save is in flight
