@@ -20,6 +20,10 @@ const (
 	maxCustomCommandLen      = 2000
 )
 
+// DefaultPrepStaleHours is how old a task prep may grow before prep_refresh
+// redoes it, when the step doesn't say.
+const DefaultPrepStaleHours = defaultPrepStaleHours
+
 var customBlockIDRE = lazyre.New(`^[a-z0-9][a-z0-9_-]{0,47}$`)
 
 // KnownPreTaskBlocks returns the catalog of built-in pre-task steps executed

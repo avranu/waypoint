@@ -335,6 +335,9 @@ func cmdPipelinePreTask(c *cli, args []string) error {
 		_, _ = fmt.Fprintf(c.out, "Task prep: missing (%s)\n", pl.PrepReason)
 	case pl.PrepStale:
 		_, _ = fmt.Fprintf(c.out, "Task prep: stale (%s)\n", pl.PrepReason)
+	case pl.PrepReason != "":
+		// Pending or lately failed: not redone yet (audit 2540.52).
+		_, _ = fmt.Fprintf(c.out, "Task prep: not refreshed (%s)\n", pl.PrepReason)
 	default:
 		_, _ = fmt.Fprintln(c.out, "Task prep: fresh")
 	}

@@ -345,7 +345,9 @@ func (p *runnerProc) runPreTaskPhase(ctx context.Context, dir, localRepo string,
 				summary = "skipped: runner started with --no-prep"
 			case !pl.PrepMissing && !pl.PrepStale:
 				verdict = "skipped"
-				summary = "task prep is fresh"
+				// A prep already pending, or lately failed, isn't redone: the
+				// plan says which (audit 2540.52).
+				summary = cmpStr(pl.PrepReason, "task prep is fresh")
 			default:
 				if _, err := p.c.prepTask(bctx, dir, issueKey); err != nil {
 					verdict = blockFailVerdict(blk.Blocking)
