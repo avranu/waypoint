@@ -331,7 +331,8 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 // something); else bp.HeadSHA, the head of the ship that scheduled the round
 // (not ShippedHeadSHA, which no review is known to have read), "" when none.
 // A session's older wp sends no SHA, so its checked commit isn't trusted and
-// the review's is used: a branch that moved since then starts over.
+// the review's is used: a branch that moved since then starts over. Which of
+// the three it took is logged at debug level, so a wrong pin can be traced.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
 	var cid int64
 	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`,
@@ -341,6 +342,7 @@ func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) s
 			if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
 				var fixedOnCheck bool
 				if s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audit_findings WHERE audit_id = ? AND state = 'fixed')`, cid).Scan(&fixedOnCheck) == nil && !fixedOnCheck {
+					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
 					return ca.ToSHA
 				}
 			}
@@ -348,9 +350,11 @@ func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) s
 	}
 	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err == nil && aid != 0 {
 		if a, err := s.auditRow(ctx, aid); err == nil && a != nil && a.Status == AuditDone && !a.readNothing() && a.ToSHA != "" {
+			s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", a.ToSHA, "from", "round audit", "audit", aid)
 			return a.ToSHA
 		}
 	}
+	s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", bp.HeadSHA, "from", "scheduled head")
 	return bp.HeadSHA
 }
 
