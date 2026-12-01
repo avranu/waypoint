@@ -1,6 +1,7 @@
 package pipeline
 
 import (
+	"cmp"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -110,8 +111,10 @@ func (s *Service) SavePipeline(ctx context.Context, actor *kernel.Actor, project
 
 // ResetPipeline removes the sparse override for the specified scope only
 // (repo != "" deletes only that repo's override; repo == "" deletes only the
-// project override, leaving individual repo overrides intact).
-func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string) (*ResolvedPipeline, error) {
+// project override, leaving individual repo overrides intact). With
+// expectedVersion it is compare-and-swap like a save: an override saved since
+// the caller read it is a conflict, not silently erased.
+func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projectKey, repo string, expectedVersion *int) (*ResolvedPipeline, error) {
 	if actor == nil || actor.User == nil {
 		return nil, kernel.ErrUnauthorized
 	}
@@ -125,7 +128,7 @@ func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projec
 	if err := s.roles.RequireOwner(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	if err := s.st.ResetOverride(ctx, actor, pid, repo); err != nil {
+	if err := s.st.ResetOverride(ctx, actor, pid, repo, expectedVersion); err != nil {
 		return nil, err
 	}
 	return s.st.Resolve(ctx, actor.ID(), pid, repo)
@@ -204,6 +207,9 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 		if err := ValidateOverride(*in.Overrides); err != nil {
 			return nil, err
 		}
+		if err := validateUserOverride(*in.Overrides); err != nil {
+			return nil, err
+		}
 	}
 	now := st.k.NowMS()
 	userID := actor.ID()
@@ -270,6 +276,9 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 			New:    fmt.Sprintf("%v", nextExpanded),
 			Data:   map[string]any{"user_id": userID, "version": nextVer},
 		})
+		t.Audit(kernel.AuditEntry{Action: "pipeline.defaults", Category: kernel.AuditSettings, TargetType: "user", TargetID: userID,
+			Detail: fmt.Sprintf("quality pipeline defaults, which were expanded=%v %s, set to expanded=%v %s",
+				curExpanded != 0, cmp.Or(curRaw, "{}"), nextExpanded, ovBytes)})
 		return nil
 	})
 	if err != nil {
@@ -408,9 +417,10 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
 		var curVer int
+		var curRaw string
 		err := t.QueryRowContext(ctx,
-			`SELECT version FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
-			projectID, normRepo).Scan(&curVer)
+			`SELECT version, overrides_json FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw)
 		exists := true
 		if errors.Is(err, sql.ErrNoRows) {
 			exists = false
@@ -443,13 +453,28 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 			New:       normRepo,
 			Data:      map[string]any{"repo": normRepo, "version": nextVer},
 		})
+		auditOverride(t, projectID, normRepo, "pipeline.save", "set to "+string(raw), curRaw)
 		return nil
 	})
 }
 
+// auditOverride records a change to a scope's override in the audit log with
+// what it held before, which nothing else keeps (2463.4). The old value comes
+// first: the entry's detail is cut short, and the new one is in the table.
+func auditOverride(t *kernel.Tx, projectID int64, normRepo, action, what, was string) {
+	scope := "the project"
+	if normRepo != "" {
+		scope = normRepo
+	}
+	t.Audit(kernel.AuditEntry{Action: action, Category: kernel.AuditSettings, ProjectID: projectID, TargetType: "quality_pipeline",
+		Target: cmp.Or(normRepo, "project"), Detail: "quality pipeline override for " + scope + ", which was " + cmp.Or(was, "{}") + ", " + what})
+}
+
 // ResetOverride clears the overrides for (projectID, normRepo) while
 // monotonically incrementing version so stale clients cannot bypass CAS.
-func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string) error {
+// expectedVersion, when given, must be the scope's current version, as for
+// SaveOverride.
+func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, projectID int64, repo string, expectedVersion *int) error {
 	normRepo := NormalizeRepo(repo)
 	now := st.k.NowMS()
 	var updatedBy any
@@ -457,10 +482,28 @@ func (st *Store) ResetOverride(ctx context.Context, actor *kernel.Actor, project
 		updatedBy = actor.ID()
 	}
 	return st.k.Write(ctx, actor, func(t *kernel.Tx) error {
+		var curVer int
+		var curRaw string
+		err := t.QueryRowContext(ctx,
+			`SELECT version, overrides_json FROM quality_pipelines WHERE project_id = ? AND repo = ?`,
+			projectID, normRepo).Scan(&curVer, &curRaw)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		if expectedVersion != nil && *expectedVersion != curVer {
+			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
+				normRepo, *expectedVersion, curVer, kernel.ErrConflict)
+		}
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
 		if _, err := t.ExecContext(ctx,
 			`UPDATE quality_pipelines SET overrides_json = '{}', version = version + 1, updated_by = ?, updated_at = ? WHERE project_id = ? AND repo = ?`,
 			updatedBy, now, projectID, normRepo); err != nil {
 			return err
+		}
+		if curRaw != "" && curRaw != "{}" {
+			auditOverride(t, projectID, normRepo, "pipeline.reset", "reset", curRaw)
 		}
 		t.Emit(&kernel.Event{
 			Kind:      "pipeline.reset",
@@ -653,7 +696,7 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		Alarms:  []EfficacyAlarm{},
 	}
 
-	const query = `SELECT check_name, phase, category, model,
+	const query = `SELECT check_name, phase, category, model, judge_model, diff_type,
 		count(*),
 		sum(CASE WHEN verdict = 'pass' THEN 1 ELSE 0 END),
 		sum(CASE WHEN verdict = 'warn' THEN 1 ELSE 0 END),
@@ -664,8 +707,8 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		avg(duration_ms), sum(cost_usd)
 		FROM quality_check_runs
 		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
-		GROUP BY check_name, phase, category, model
-		ORDER BY count(*) DESC, check_name ASC`
+		GROUP BY check_name, phase, category, model, judge_model, diff_type
+		ORDER BY count(*) DESC, check_name ASC, model ASC, judge_model ASC, diff_type ASC`
 	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
 	if err != nil {
 		return nil, err
@@ -674,7 +717,7 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 
 	for rows.Next() {
 		var c CheckEfficacyStat
-		if err := rows.Scan(&c.CheckName, &c.Phase, &c.Category, &c.Model,
+		if err := rows.Scan(&c.CheckName, &c.Phase, &c.Category, &c.Model, &c.JudgeModel, &c.DiffType,
 			&c.Runs, &c.Passed, &c.Warned, &c.Failed, &c.Skipped, &c.Errors,
 			&c.Findings, &c.Confirmed, &c.Fixed, &c.Rejected, &c.AvgMS, &c.TotalCostUSD); err != nil {
 			return nil, err
@@ -695,26 +738,107 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		rep.TotalRuns += c.Runs
 		rep.TotalCostUSD += c.TotalCostUSD
 		rep.ByCheck = append(rep.ByCheck, c)
-
-		if c.Runs >= 10 && c.Errors*2 > c.Runs {
-			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
-				Severity: "high",
-				Kind:     "check_errors",
-				Target:   c.CheckName,
-				Message:  fmt.Sprintf("Check %q errored in %d/%d runs (%.0f%%)", c.CheckName, c.Errors, c.Runs, float64(c.Errors)*100/float64(c.Runs)),
-			})
-		}
-		if settled >= 10 && c.SettledPrecision < 0.30 {
-			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
-				Severity: "medium",
-				Kind:     "low_precision",
-				Target:   c.CheckName,
-				Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, cmpStr(c.Model, "default"), c.SettledPrecision*100, c.Fixed, settled),
-			})
-		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+
+	// Evaluate alarms on rollups over the pre-split (check_name, phase, category,
+	// model) grouping so splitting runs across judge_model/diff_type never silences
+	// check_errors or low_precision alarms, plus slice-specific alarms for any
+	// finer slice that crosses the bar when its parent rollup did not.
+	type rollupKey struct {
+		checkName, phase, category, model string
+	}
+	type rollupAgg struct {
+		key      rollupKey
+		runs     int
+		errors   int
+		fixed    int
+		rejected int
+		slices   []CheckEfficacyStat
+	}
+	var rollupOrder []rollupKey
+	rollups := make(map[rollupKey]*rollupAgg)
+	for _, c := range rep.ByCheck {
+		k := rollupKey{c.CheckName, c.Phase, c.Category, c.Model}
+		agg, ok := rollups[k]
+		if !ok {
+			agg = &rollupAgg{key: k}
+			rollups[k] = agg
+			rollupOrder = append(rollupOrder, k)
+		}
+		agg.runs += c.Runs
+		agg.errors += c.Errors
+		agg.fixed += c.Fixed
+		agg.rejected += c.Rejected
+		agg.slices = append(agg.slices, c)
+	}
+	sliceDesc := func(model, judgeModel, diffType string) string {
+		d := cmp.Or(model, "default")
+		if judgeModel != "" {
+			d += " -> " + judgeModel
+		}
+		if diffType != "" {
+			d += ", " + diffType
+		}
+		return d
+	}
+	for _, k := range rollupOrder {
+		agg := rollups[k]
+		rollupErrFired := false
+		if agg.runs >= 10 && agg.errors*2 > agg.runs {
+			rollupErrFired = true
+			desc := cmp.Or(k.model, "default")
+			if len(agg.slices) == 1 {
+				desc = sliceDesc(agg.slices[0].Model, agg.slices[0].JudgeModel, agg.slices[0].DiffType)
+			}
+			rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+				Severity: "high",
+				Kind:     "check_errors",
+				Target:   k.checkName,
+				Message:  fmt.Sprintf("Check %q (%s) errored in %d/%d runs (%.0f%%)", k.checkName, desc, agg.errors, agg.runs, float64(agg.errors)*100/float64(agg.runs)),
+			})
+		}
+		rollupPrecFired := false
+		if aggSettled := agg.fixed + agg.rejected; aggSettled >= 10 {
+			prec := round3(float64(agg.fixed) / float64(aggSettled))
+			if prec < 0.30 {
+				rollupPrecFired = true
+				desc := cmp.Or(k.model, "default")
+				if len(agg.slices) == 1 {
+					desc = sliceDesc(agg.slices[0].Model, agg.slices[0].JudgeModel, agg.slices[0].DiffType)
+				}
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "medium",
+					Kind:     "low_precision",
+					Target:   k.checkName,
+					Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", k.checkName, desc, prec*100, agg.fixed, aggSettled),
+				})
+			}
+		}
+		if len(agg.slices) <= 1 {
+			continue
+		}
+		for _, c := range agg.slices {
+			desc := sliceDesc(c.Model, c.JudgeModel, c.DiffType)
+			if !rollupErrFired && c.Runs >= 10 && c.Errors*2 > c.Runs {
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "high",
+					Kind:     "check_errors",
+					Target:   c.CheckName,
+					Message:  fmt.Sprintf("Check %q (%s) errored in %d/%d runs (%.0f%%)", c.CheckName, desc, c.Errors, c.Runs, float64(c.Errors)*100/float64(c.Runs)),
+				})
+			}
+			if settled := c.Fixed + c.Rejected; !rollupPrecFired && settled >= 10 && c.SettledPrecision < 0.30 {
+				rep.Alarms = append(rep.Alarms, EfficacyAlarm{
+					Severity: "medium",
+					Kind:     "low_precision",
+					Target:   c.CheckName,
+					Message:  fmt.Sprintf("Check %q (%s) has low settled precision %.0f%% (%d fixed / %d settled)", c.CheckName, desc, c.SettledPrecision*100, c.Fixed, settled),
+				})
+			}
+		}
 	}
 	rep.TotalCostUSD = math.Round(rep.TotalCostUSD*10000) / 10000
 	return rep, nil
@@ -729,11 +853,4 @@ func nullInt64Ptr(p *int64) any {
 		return nil
 	}
 	return *p
-}
-
-func cmpStr(a, b string) string {
-	if a != "" {
-		return a
-	}
-	return b
 }

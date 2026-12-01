@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -179,8 +180,208 @@ func TestPreflightBeforePushScansCommitHistoryAndIgnoresColorUI(t *testing.T) {
 	if err != nil {
 		t.Fatalf("newCLI: %v", err)
 	}
-	err = c.preflightBeforePush("WP", "owner/app", "feat/history-secret", "main", "main", nil, "WP-1", "", "", nil)
+	err = c.preflightBeforePush("WP", "owner/app", "feat/history-secret", "main", "main", "WP-1", "", "", nil)
 	if err == nil || !strings.Contains(err.Error(), "pre-ship quality gate blocked before push") {
 		t.Fatalf("expected commit-history secret scan to block commit-then-delete secret, got: %v", err)
+	}
+}
+
+// A judge that leaves a candidate undecided must not send the ones it kept to
+// the session unread: they still get their second read (audit 2467.1).
+func TestPanelReadsKeptLeadsWhenTheJudgeOmitsACandidate(t *testing.T) {
+	checks := []panelCheck{{Name: "improve", Ask: "propose", JudgePrompt: "merge bar", JudgeModel: "sonnet"}}
+	var reads atomic.Int32
+	env := &helperEnv{
+		h:    &auditHelpers{Model: "haiku", Panel: checks},
+		work: t.TempDir(),
+		exec: func(_ context.Context, _, schema string, _ time.Duration) (json.RawMessage, float64, error) {
+			if schema == panelLeadSchema {
+				return json.RawMessage(`{"leads":[{"title":"Kept","path":"","line":0,"severity":"high","problem":"p1"},{"title":"Skipped","path":"","line":0,"severity":"high","problem":"p2"}]}`), 0.001, nil
+			}
+			reads.Add(1)
+			return json.RawMessage(`{"verdict":"refuted","evidence":"the code says otherwise","severity":"high","title":"","path":"","line":0,"problem":""}`), 0.001, nil
+		},
+		execModel: func(context.Context, string, string, string, time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"decisions":[{"id":"c1","keep":true,"severity":"high","reason":"r","followup":false}]}`), 0.001, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if n := reads.Load(); n != 1 {
+		t.Fatalf("second reads = %d, want 1 (the kept candidate)", n)
+	}
+	if len(pj.leads) != 0 {
+		t.Fatalf("a lead the second read refuted must not reach the session, got %+v", pj.leads)
+	}
+	if r := pj.runs[0]; r.State != "partial" || len(r.Cut) != 2 {
+		t.Fatalf("run = %+v, want partial with both candidates cut", r)
+	}
+}
+
+// The pre-push scan reads exactly the commits the push uploads: a local
+// parent's unpushed ones too (audit 2467.3), none origin has already, and a
+// later commit's allow marker clears an unpushed one (audit 2467.10). An old
+// git without remerge diffs still scans (audit 2467.11).
+func TestPreflightBeforePushScansWhatThePushUploads(t *testing.T) {
+	origin := t.TempDir()
+	gitOut(t, origin, "init", "-q", "--bare", "-b", "main")
+	dir := t.TempDir()
+	git := func(args ...string) {
+		t.Helper()
+		gitOut(t, dir, append([]string{"-c", "user.name=t", "-c", "user.email=t@t"}, args...)...)
+	}
+	commit := func(name, content string) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		git("add", name)
+		git("commit", "-qm", "write "+name)
+	}
+	git("init", "-q", "-b", "main")
+	git("remote", "add", "origin", origin)
+	commit("base.txt", "hello\n")
+	git("push", "-q", "origin", "main")
+
+	t.Chdir(dir)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	c, err := newCLI(&strings.Builder{}, &strings.Builder{})
+	if err != nil {
+		t.Fatalf("newCLI: %v", err)
+	}
+	scan := func(branch string) error {
+		return c.preflightBeforePush("WP", "owner/app", branch, "main", "origin/main", "WP-1", "", "", nil)
+	}
+	blocked := func(err error) bool {
+		return err != nil && strings.Contains(err.Error(), "potential credential leak")
+	}
+	const token = "ghp_" + "1234567890abcdef1234567890abcdef1234"
+
+	// The parent is pushed, then gets a local commit with a token the child
+	// removes again.
+	git("checkout", "-qb", "parent")
+	commit("parent.go", "package p\n")
+	git("push", "-q", "origin", "parent")
+	commit("cfg.go", "const tok = \""+token+"\"\n")
+	git("checkout", "-qb", "child")
+	commit("cfg.go", "const tok = \"\"\n")
+	if err := scan("child"); !blocked(err) {
+		t.Fatalf("a local parent's unpushed secret goes up with the child's push, got: %v", err)
+	}
+
+	// Once origin has the commit, it no longer blocks a later ship.
+	git("push", "-q", "origin", "child")
+	commit("more.go", "package p\n")
+	if err := scan("child"); err != nil {
+		t.Fatalf("a commit origin already has must not block: %v", err)
+	}
+
+	// A later commit's marker on the same value clears the unpushed commit.
+	git("checkout", "-qb", "fixture", "main")
+	commit("fix_test.go", "const tok = \""+token+"\"\n")
+	if err := scan("fixture"); !blocked(err) {
+		t.Fatalf("unmarked token: got %v", err)
+	}
+	commit("fix_test.go", "const tok = \""+token+"\" // wp:allow-secret\n")
+	if err := scan("fixture"); err != nil {
+		t.Fatalf("the marker added later must clear it: %v", err)
+	}
+
+	// A git older than 2.36 refuses --diff-merges=remerge.
+	real, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := t.TempDir()
+	script := "#!/bin/sh\ncase \"$*\" in *--diff-merges=remerge*) echo \"fatal: unknown value for --diff-merges: remerge\" >&2; exit 128 ;; esac\nexec '" + real + "' \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(old, "git"), []byte(script), 0o700); err != nil { // #nosec G306 -- a test's fake git
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", old+string(os.PathListSeparator)+os.Getenv("PATH"))
+	git("checkout", "-qb", "oldgit", "main")
+	commit("clean.go", "package p\n")
+	if err := scan("oldgit"); err != nil {
+		t.Fatalf("an older git must still ship a clean branch: %v", err)
+	}
+	commit("leak.go", "const tok = \""+token+"\"\n")
+	if err := scan("oldgit"); !blocked(err) {
+		t.Fatalf("an older git must still find a secret: %v", err)
+	}
+}
+
+// The panel's cap leaves out low findings only: a confirmed medium or worse
+// one past it would reach nobody (audit 2467.7).
+func TestAggregateCombinedNeverCapsMediumOrWorse(t *testing.T) {
+	in := []combined{
+		{title: "L", path: "a.go", line: 1, severity: "low", problem: "a nit in the alpha loader", from: []string{"a.1"}},
+		{title: "M1", path: "b.go", line: 1, severity: "medium", problem: "writes are dropped on retry", from: []string{"b.1"}},
+		{title: "M2", path: "c.go", line: 1, severity: "medium", problem: "timezone offset ignored", from: []string{"c.1"}},
+		{title: "H", path: "d.go", line: 1, severity: "high", problem: "token printed to logs", from: []string{"d.1"}},
+	}
+	for _, dedupe := range []bool{false, true} {
+		out, capped := aggregateCombined(in, 2, dedupe)
+		if len(out) != 3 || out[0].title != "H" || len(capped) != 1 || capped["a.1"] == "" {
+			t.Errorf("dedupe=%v: kept %+v, capped %v; want the three medium or worse kept and the low one capped", dedupe, out, capped)
+		}
+	}
+}
+
+func TestPanelStageBudgetAndConcurrencyScaleForExpandedChecks(t *testing.T) {
+	base := make([]panelCheck, 9)
+	if got := panelStageBudget(base); got != helperPanelBudget {
+		t.Fatalf("baseline budget = %v, want %v", got, helperPanelBudget)
+	}
+	if got := panelConcurrency(base); got != helperParallel {
+		t.Fatalf("baseline concurrency = %d, want %d", got, helperParallel)
+	}
+	expanded := make([]panelCheck, 20)
+	expanded[19].JudgePrompt = "Apply merge bar"
+	if got := panelStageBudget(expanded); got <= helperPanelBudget || got > helperPanelBudgetMax {
+		t.Fatalf("expanded budget = %v, want (%v, %v]", got, helperPanelBudget, helperPanelBudgetMax)
+	}
+	if got := panelConcurrency(expanded); got != helperParallelExpanded {
+		t.Fatalf("expanded concurrency = %d, want %d", got, helperParallelExpanded)
+	}
+}
+
+func TestSecondReadsVerifiesKeptLeadsOfPartialJudgeRun(t *testing.T) {
+	var calls atomic.Int32
+	env := &helperEnv{
+		h: &auditHelpers{},
+		exec: func(_ context.Context, prompt string, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			calls.Add(1)
+			if strings.Contains(prompt, "Keep me") {
+				return json.RawMessage(`{"verdict":"confirmed","evidence":"verified at a.go:10","severity":"high","title":"Keep me","path":"a.go","line":10,"problem":"real issue"}`), 0.01, nil
+			}
+			return json.RawMessage(`{"verdict":"refuted","evidence":"false positive in b.go","severity":"low","title":"Refute me","path":"b.go","line":20,"problem":"not real"}`), 0.01, nil
+		},
+	}
+	runs := []helperRun{
+		{
+			Check: "improve",
+			State: "partial",
+			Error: "judge omitted 1 of 3 candidate(s)",
+			Leads: []panelLead{
+				{ID: "improve.1", Severity: "high", Title: "Keep me", Path: "a.go", Line: 10, Problem: "real issue"},
+				{ID: "improve.2", Severity: "medium", Title: "Refute me", Path: "b.go", Line: 20, Problem: "not real"},
+			},
+		},
+	}
+	env.secondReads(context.Background(), runs)
+	if calls.Load() != 2 {
+		t.Fatalf("expected secondReads to verify both leads of partial run, got %d call(s)", calls.Load())
+	}
+	if len(runs[0].Leads) != 1 || !runs[0].Leads[0].Confirmed || runs[0].Leads[0].Title != "Keep me" {
+		t.Fatalf("expected only confirmed lead kept after secondReads, got %+v", runs[0].Leads)
+	}
+	if len(runs[0].Cut) != 1 || !strings.HasPrefix(runs[0].Cut[0].Why, cutRefuted) {
+		t.Fatalf("expected refuted lead moved to Cut, got %+v", runs[0].Cut)
 	}
 }

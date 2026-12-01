@@ -306,12 +306,15 @@ type AuditCheckMarkCounts struct {
 	Rejected int
 }
 
-// CheckEfficacyStat summarizes server-derived performance for one (check_name, model) slice.
+// CheckEfficacyStat summarizes server-derived performance for one
+// (check_name, phase, category, model, judge_model, diff_type) slice.
 type CheckEfficacyStat struct {
 	CheckName        string  `json:"check_name"`
 	Phase            string  `json:"phase"`
 	Category         string  `json:"category"`
 	Model            string  `json:"model"`
+	JudgeModel       string  `json:"judge_model,omitempty"`
+	DiffType         string  `json:"diff_type,omitempty"`
 	Runs             int     `json:"runs"`
 	Passed           int     `json:"passed"`
 	Warned           int     `json:"warned"`

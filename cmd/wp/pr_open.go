@@ -775,7 +775,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if b, err := json.Marshal(req); err == nil && len(b) > maxOpenRequest {
 		return nil, nil, c.usage("the pull request is too large to send (%d bytes with its description; the server takes at most %d): shorten the description or leave -f/--body out and let Waypoint write it", len(b), maxOpenRequest)
 	}
-	if err := c.preflightBeforePush(project, repo, branch, *f.base, base, parents, key, f.finishing, headSHA, ch); err != nil {
+	if err := c.preflightBeforePush(project, repo, branch, *f.base, base, key, f.finishing, headSHA, ch); err != nil {
 		return nil, nil, err
 	}
 	if !*f.noPush {
@@ -799,10 +799,10 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 }
 
 // preflightBeforePush runs deterministic pre-ship gates on the server AND a
-// full per-commit local secret scan across baseRef..HEAD BEFORE git push so
+// full per-commit local secret scan of the commits the push uploads BEFORE git push so
 // blocked changes — including secrets committed and later deleted in branch
 // history or in >256KiB diffs — never reach the remote forge (WP-2069).
-func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase string, parents []string, issue, finishing, headSHA string, ch map[string]any) error {
+func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase string, issue, finishing, headSHA string, ch map[string]any) error {
 	preReq := map[string]any{
 		"repo":     repo,
 		"head":     branch,
@@ -855,17 +855,15 @@ func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase stri
 	}
 	// Scan every commit being pushed (not just the net diff) so a secret added in
 	// commit 1 and removed in commit 2 is still caught before reaching the remote.
-	args := []string{
-		"-c", "core.quotepath=off",
-		"log", "-p", "--diff-merges=remerge",
-		"--no-color", "--no-ext-diff", "--no-textconv", "--text",
-		"--no-renames", "--unified=0",
-		ref + "..HEAD",
+	// Those are the commits no branch of origin has: a local parent or base
+	// branch ahead of origin goes up with the push (audit 2467.3), and what is
+	// on origin already is published, so it can't block every later ship
+	// (audit 2467.10). With nothing of origin's here, everything past the base.
+	revs := []string{ref + "..HEAD"}
+	if out, err := localGit("for-each-ref", "--count=1", "--format=%(refname)", "refs/remotes/origin"); err == nil && out != "" {
+		revs = []string{"HEAD", "--not", "--remotes=origin"}
 	}
-	if len(parents) > 0 {
-		args = append(append(args, "--not"), parents...)
-	}
-	historyDiff, derr := localGit(args...)
+	historyDiff, derr := pushedHistoryDiff(revs)
 	if derr != nil {
 		if secretsMode == "block" {
 			return fmt.Errorf("pre-ship quality gate blocked before push: [secrets] local git history scan failed: %w", derr)
@@ -875,8 +873,8 @@ func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase stri
 		}
 		return nil
 	}
-	if findings := core.PipelineScanSecrets(historyDiff); len(findings) > 0 {
-		msg := fmt.Sprintf("found %d potential secret(s) in commits %s..HEAD: %s", len(findings), ref, findings[0].Message)
+	if findings := core.PipelineScanDiffLeaks(historyDiff); len(findings) > 0 {
+		msg := fmt.Sprintf("found %d potential credential leak(s) in the commits to push: %s", len(findings), findings[0].Message)
 		if len(findings) > 1 {
 			msg += fmt.Sprintf(" (+%d more)", len(findings)-1)
 		}
@@ -889,6 +887,27 @@ func (c *cli) preflightBeforePush(project, repo, branch, base, resolvedBase stri
 		}
 	}
 	return nil
+}
+
+// pushedHistoryDiff is the patch of every commit revs names, merges as what
+// they changed over an automatic merge. A git without remerge diffs (before
+// 2.36) shows a merge against its first parent instead, which holds that and
+// more (audit 2467.11).
+func pushedHistoryDiff(revs []string) (string, error) {
+	diff := func(merges string) (string, error) {
+		args := []string{
+			"-c", "core.quotepath=off",
+			"log", "-p", "--diff-merges=" + merges,
+			"--no-color", "--no-ext-diff", "--no-textconv", "--text",
+			"--no-renames", "--unified=0",
+		}
+		return localGit(append(args, revs...)...)
+	}
+	out, err := diff("remerge")
+	if err != nil && strings.Contains(err.Error(), "remerge") {
+		return diff("first-parent")
+	}
+	return out, err
 }
 
 // maxShipWordLen mirrors the server's bound on -m and --summary

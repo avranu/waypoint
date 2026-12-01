@@ -275,6 +275,8 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 
 	prof := DiffProfile{Files: files}
 	domains := make(map[string]bool)
+	nDeletedCode := 0
+	nDeletedTest := 0
 
 	for _, f := range files {
 		cls := classifyProfileFile(f.Path)
@@ -282,7 +284,9 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 		case "doc":
 			prof.DocFiles = append(prof.DocFiles, f.Path)
 		case "test":
-			if !f.IsDeleted {
+			if f.IsDeleted {
+				nDeletedTest++
+			} else {
 				prof.TestFiles = append(prof.TestFiles, f.Path)
 			}
 		case "config":
@@ -290,7 +294,9 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 		case "other":
 			prof.OtherFiles = append(prof.OtherFiles, f.Path)
 		default:
-			if !f.IsDeleted {
+			if f.IsDeleted {
+				nDeletedCode++
+			} else {
 				prof.CodeFiles = append(prof.CodeFiles, f.Path)
 				prof.AddedCodeLines += f.Added
 				if f.IsNew {
@@ -376,8 +382,8 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 	// .lua, AGENTS.md, prompts, extensionless scripts) prevents classifying a
 	// change as docs_only, config_only, or tests_only so code checks are never
 	// wrongly gated off (M2).
-	nCode := len(prof.CodeFiles)
-	nTest := len(prof.TestFiles)
+	nCode := len(prof.CodeFiles) + nDeletedCode
+	nTest := len(prof.TestFiles) + nDeletedTest
 	nDoc := len(prof.DocFiles)
 	nCfg := len(prof.ConfigFiles)
 	nOther := len(prof.OtherFiles)

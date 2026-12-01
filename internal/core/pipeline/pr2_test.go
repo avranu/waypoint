@@ -1,10 +1,14 @@
 package pipeline
 
 import (
+	"context"
 	"fmt"
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/kernel/kerneltest"
 )
 
 func TestScanSecretsUnboundedAndCoversTestsAndDocs(t *testing.T) {
@@ -369,6 +373,33 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 		if pCD := ClassifyDiff([]string{"Makefile", "docs/README.md"}, "", "", nil); pCD.DiffType != DiffMixed {
 			t.Fatalf("config + docs diff type = %q, want %q", pCD.DiffType, DiffMixed)
 		}
+		// Deleting production code + editing tests must NOT be classified as tests_only (c8011).
+		delCodeDiff := strings.Join([]string{
+			"diff --git a/internal/core/old.go b/internal/core/old.go",
+			"deleted file mode 100644",
+			"--- a/internal/core/old.go",
+			"+++ /dev/null",
+			"@@ -1,2 +0,0 @@",
+			"-package core",
+			"-func Old() {}",
+			"diff --git a/internal/core/new_test.go b/internal/core/new_test.go",
+			"--- a/internal/core/new_test.go",
+			"+++ b/internal/core/new_test.go",
+			"@@ -1,0 +1,2 @@",
+			"+package core",
+			"+func TestNew(t *testing.T) {}",
+		}, "\n") + "\n"
+		if pDelCode := ClassifyDiff(nil, delCodeDiff, "0\t2\tinternal/core/old.go\n2\t0\tinternal/core/new_test.go\n", nil); pDelCode.DiffType == DiffTestsOnly {
+			t.Fatalf("deleting production code + editing tests must not classify as tests_only, got %q", pDelCode.DiffType)
+		}
+		// EvalDeterministic preserves precomputed Domains when Diff is omitted (c8012).
+		repDom := EvalDeterministic(SystemDefaults(), DeterministicInput{
+			Paths:   []string{"internal/core/util.go"},
+			Domains: []string{DomainConcurrency, DomainDataPersistence},
+		})
+		if !repDom.Profile.HasDomain(DomainConcurrency) || !repDom.Profile.HasDomain(DomainDataPersistence) {
+			t.Fatalf("expected EvalDeterministic to preserve stored Domains, got %v", repDom.Profile.Domains)
+		}
 		if uncovered := uncoveredChangedDirs([]string{"git.jmann.me/claude/waypoint/internal/api"}, []string{"main.go"}); len(uncovered) != 1 {
 			t.Fatalf("subpackage test must NOT cover root-level main.go, got uncovered=%v", uncovered)
 		}
@@ -493,4 +524,185 @@ func TestPR2AdversarialReviewRegressions(t *testing.T) {
 			t.Fatalf("pre-work agent-uploaded bug image must NOT satisfy ui_screenshots; results=%+v", rep.Results)
 		}
 	})
+
+	t.Run("M6: deleting a test file and editing config is DiffMixed, not DiffConfigOnly", func(t *testing.T) {
+		delTestDiff := strings.Join([]string{
+			"diff --git a/internal/core/x_test.go b/internal/core/x_test.go",
+			"deleted file mode 100644",
+			"--- a/internal/core/x_test.go",
+			"+++ /dev/null",
+			"@@ -1,2 +0,0 @@",
+			"-package core",
+			"-func TestX(t *testing.T) {}",
+			"diff --git a/Makefile b/Makefile",
+			"--- a/Makefile",
+			"+++ b/Makefile",
+			"@@ -1,1 +1,2 @@",
+			" all:",
+			"+	@echo ok",
+		}, "\n") + "\n"
+		prof := ClassifyDiff(nil, delTestDiff, "0\t2\tinternal/core/x_test.go\n1\t0\tMakefile\n", nil)
+		if prof.DiffType != DiffMixed {
+			t.Fatalf("deleted test + config edit classified as %q, want %q", prof.DiffType, DiffMixed)
+		}
+	})
+}
+
+// A credential assigned with Go's := or a typed declaration is found as one
+// assigned with = (audit 2467.4).
+func TestScanSecretsFindsShortAndTypedAssignments(t *testing.T) {
+	const v = "Zk3qP9vLm2Xt8RbN4cJw7YsD1fGh6AeU" // wp:allow-secret
+	for _, line := range []string{
+		`clientSecret := "` + v + `"`,
+		`apiKey := ` + "`" + v + "`",
+		`var clientSecret string = "` + v + `"`,
+		`const apiKey: string = "` + v + `"`,
+		`let api_key: &str = "` + v + `";`,
+		`  "client_secret": "` + v + `",`,
+	} {
+		diff := "diff --git a/x.go b/x.go\n--- a/x.go\n+++ b/x.go\n@@ -0,0 +1,1 @@\n+" + line + "\n"
+		if f := ScanSecrets(diff); len(f) != 1 || f[0].Rule != "generic_secret_literal" {
+			t.Errorf("%s: findings = %+v, want one generic_secret_literal", line, f)
+		}
+	}
+}
+
+// A shipper's account defaults can make a gate stricter but never weaker, nor
+// change the review loop: they apply in projects other people own (audit
+// 2467.5).
+func TestUserDefaultsOnlyTightenGatesAndLeaveTheLoop(t *testing.T) {
+	off, block, one := ModeOff, ModeBlock, 1
+	globs := []string{"nowhere/**"}
+	user := UserDefaults{UserID: 7, Overrides: ConfigOverride{
+		Deterministic: map[string]DeterministicOverride{
+			"secrets":        {Mode: &off},
+			"targeted_tests": {Mode: &block},
+			"ui_screenshots": {UIGlobs: &globs},
+		},
+		Loop: &LoopPolicyOverride{MaxRounds: &one},
+	}}
+	eff, prov := Merge(user, ConfigOverride{}, ConfigOverride{})
+	def := SystemDefaults()
+	if eff.Deterministic["secrets"].Mode != ModeBlock || prov.Deterministic["secrets"] != SourceSystem {
+		t.Errorf("secrets = %+v (%s), want the system's block", eff.Deterministic["secrets"], prov.Deterministic["secrets"])
+	}
+	if eff.Deterministic["targeted_tests"].Mode != ModeBlock || prov.Deterministic["targeted_tests"] != SourceUser {
+		t.Errorf("targeted_tests = %+v, want the user's stricter block", eff.Deterministic["targeted_tests"])
+	}
+	if eff.Loop != def.Loop || len(eff.Deterministic["ui_screenshots"].UIGlobs) != len(def.Deterministic["ui_screenshots"].UIGlobs) {
+		t.Errorf("loop %+v, ui globs %v: want the system's", eff.Loop, eff.Deterministic["ui_screenshots"].UIGlobs)
+	}
+	// The project may still weaken it, for everyone who ships there.
+	eff, _ = Merge(user, ConfigOverride{Deterministic: map[string]DeterministicOverride{"secrets": {Mode: &off}}}, ConfigOverride{})
+	if eff.Deterministic["secrets"].Mode != ModeOff {
+		t.Errorf("project override = %+v, want off", eff.Deterministic["secrets"])
+	}
+	for _, bad := range []ConfigOverride{{Loop: user.Overrides.Loop}, {Deterministic: map[string]DeterministicOverride{"secrets": {Mode: &off}}}, {Deterministic: map[string]DeterministicOverride{"ui_screenshots": {UIGlobs: &globs}}}} {
+		if err := validateUserOverride(bad); err == nil {
+			t.Errorf("saving %+v as account defaults must be refused", bad)
+		}
+	}
+}
+
+func TestEfficacyAlarmsSurviveDiffTypeSplittingAndNameSlices(t *testing.T) {
+	ctx := context.Background()
+	env := kerneltest.New(t)
+	now := env.K.Now()
+	nowMS := env.K.NowMS()
+	res, err := env.K.DB.W.ExecContext(ctx,
+		`INSERT INTO projects(key, name, created_at, updated_at) VALUES ('WP', 'Waypoint', ?, ?)`, nowMS, nowMS)
+	if err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	pid, _ := res.LastInsertId()
+	st, _ := New(env.K, RoleChecker{})
+
+	var recs []CheckRunRecord
+	// M5: 24 errored runs split 8/8/8 across three diff types -> rollup alarm must still fire.
+	for _, dt := range []string{DiffCode, DiffMixed, DiffConfigOnly} {
+		for range 8 {
+			recs = append(recs, CheckRunRecord{
+				ProjectID: pid,
+				Repo:      "org/repo",
+				Phase:     PhasePreShip,
+				Category:  CategoryLLMCheck,
+				CheckName: "security",
+				Model:     "haiku",
+				DiffType:  dt,
+				Verdict:   VerdictError,
+				CreatedAt: now,
+			})
+		}
+	}
+	// M5: 12 low-precision settled findings split 4/4/4 across three diff types -> rollup low_precision must fire.
+	for _, dt := range []string{DiffCode, DiffMixed, DiffTestsOnly} {
+		for range 4 {
+			recs = append(recs, CheckRunRecord{
+				ProjectID:     pid,
+				Repo:          "org/repo",
+				Phase:         PhasePreShip,
+				Category:      CategoryLLMCheck,
+				CheckName:     "improve",
+				Model:         "haiku",
+				JudgeModel:    "sonnet",
+				DiffType:      dt,
+				Verdict:       VerdictFail,
+				FindingsCount: 1,
+				RejectedCount: 1,
+				CreatedAt:     now,
+			})
+		}
+	}
+	// LOW #1: healthy rollup overall, but one specific slice (haiku -> opus, docs_only) fails 10/10 times.
+	for range 20 {
+		recs = append(recs, CheckRunRecord{
+			ProjectID:  pid,
+			Repo:       "org/repo",
+			Phase:      PhasePreShip,
+			Category:   CategoryLLMCheck,
+			CheckName:  "design",
+			Model:      "haiku",
+			JudgeModel: "sonnet",
+			DiffType:   DiffCode,
+			Verdict:    VerdictPass,
+			CreatedAt:  now,
+		})
+	}
+	for range 10 {
+		recs = append(recs, CheckRunRecord{
+			ProjectID:  pid,
+			Repo:       "org/repo",
+			Phase:      PhasePreShip,
+			Category:   CategoryLLMCheck,
+			CheckName:  "design",
+			Model:      "haiku",
+			JudgeModel: "opus",
+			DiffType:   DiffDocsOnly,
+			Verdict:    VerdictError,
+			CreatedAt:  now,
+		})
+	}
+	if err := st.RecordCheckRuns(ctx, kernel.SystemActor(), recs); err != nil {
+		t.Fatalf("RecordCheckRuns: %v", err)
+	}
+
+	rep, err := st.Efficacy(ctx, pid, "org/repo", 30)
+	if err != nil {
+		t.Fatalf("Efficacy: %v", err)
+	}
+	var gotSecErr, gotImprovePrec, gotDesignSlice bool
+	for _, al := range rep.Alarms {
+		switch {
+		case al.Kind == "check_errors" && al.Target == "security" && strings.Contains(al.Message, "24/24"):
+			gotSecErr = true
+		case al.Kind == "low_precision" && al.Target == "improve" && strings.Contains(al.Message, "0 fixed / 12 settled"):
+			gotImprovePrec = true
+		case al.Kind == "check_errors" && al.Target == "design" && strings.Contains(al.Message, "haiku -> opus, docs_only"):
+			gotDesignSlice = true
+		}
+	}
+	if !gotSecErr || !gotImprovePrec || !gotDesignSlice {
+		t.Fatalf("missing expected alarms (secErr=%v improvePrec=%v designSlice=%v); alarms=%+v",
+			gotSecErr, gotImprovePrec, gotDesignSlice, rep.Alarms)
+	}
 }

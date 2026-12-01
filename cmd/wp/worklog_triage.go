@@ -5,6 +5,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // maxChangeDiff is the most numstat and diff wp ship sends for review triage
@@ -34,12 +35,43 @@ func changeFacts(base string) map[string]any {
 		}
 	}
 	diff, err := localGit("-c", "core.quotepath=off", "diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text", "--no-renames", "--unified=0", ref+"...HEAD")
+	if err == nil {
+		diff = dropBinaryContent(diff, numstat)
+	}
 	if err != nil || len(numstat)+len(diff) > maxChangeDiff {
 		out["clipped"] = true
 		return out
 	}
 	out["diff"] = diff
 	return out
+}
+
+// dropBinaryContent puts "Binary files differ" in place of a binary file's
+// bytes in a diff taken with --text, which is there so a text file that
+// .gitattributes calls binary is still scanned. Left in, one image would clip
+// the diff or count as lines of code (audit 2467.8). Binary is a file whose
+// patch holds a NUL, or that numstat counts as binary and isn't UTF-8.
+func dropBinaryContent(diff, numstat string) string {
+	marked := map[string]bool{}
+	for _, l := range strings.Split(numstat, "\n") {
+		if path, ok := strings.CutPrefix(l, "-\t-\t"); ok {
+			marked["diff --git a/"+path+" b/"+path] = true
+		}
+	}
+	const head = "diff --git "
+	files := strings.Split(diff, "\n"+head)
+	for i, f := range files {
+		if i > 0 {
+			f = head + f
+		}
+		first, _, _ := strings.Cut(f, "\n")
+		if strings.ContainsRune(f, 0) || marked[first] && !utf8.ValidString(f) {
+			header, _, _ := strings.Cut(f, "\n@@ ")
+			f = header + "\nBinary files differ"
+		}
+		files[i] = f
+	}
+	return strings.Join(files, "\n")
 }
 
 type triageTotals struct {

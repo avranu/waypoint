@@ -3,6 +3,7 @@ package pipeline
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 	"unicode/utf8"
@@ -174,7 +175,7 @@ func TestStoreCRUDCASAuthAndServerDerivedEfficacy(t *testing.T) {
 	}
 
 	// Resetting project scope MUST NOT delete repo-b override.
-	if _, err := svc.ResetPipeline(ctx, admin, "WP", ""); err != nil {
+	if _, err := svc.ResetPipeline(ctx, admin, "WP", "", nil); err != nil {
 		t.Fatalf("ResetPipeline project: %v", err)
 	}
 	resBAfter, err := svc.GetPipeline(ctx, admin, "WP", "org/repo-b")
@@ -256,7 +257,7 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("save v1: %v", err)
 	}
-	resAfterReset, err := svc.ResetPipeline(ctx, admin, "WP", "org/a")
+	resAfterReset, err := svc.ResetPipeline(ctx, admin, "WP", "org/a", nil)
 	if err != nil {
 		t.Fatalf("reset: %v", err)
 	}
@@ -268,6 +269,58 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 		Overrides:       ConfigOverride{ExpandedChecks: ptrBool(false)},
 	}); !errors.Is(err, kernel.ErrConflict) {
 		t.Fatalf("expected ErrConflict for stale pre-reset v1, got %v", err)
+	}
+
+	// A reset is compare-and-swap too: one by a client that read v2 doesn't
+	// erase the override saved since as v3 (2463.5).
+	if _, err := svc.SavePipeline(ctx, admin, "WP", "org/a", SaveOverrideInput{
+		ExpectedVersion: ptrInt(2),
+		Overrides:       ConfigOverride{Checks: map[string]CheckOverride{"claims": {Enabled: ptrBool(false)}}},
+	}); err != nil {
+		t.Fatalf("save v3: %v", err)
+	}
+	if _, err := svc.ResetPipeline(ctx, admin, "WP", "org/a", ptrInt(2)); !errors.Is(err, kernel.ErrConflict) {
+		t.Fatalf("expected ErrConflict for a reset over v2 when v3 is stored, got %v", err)
+	}
+	if kept, err := svc.GetPipeline(ctx, admin, "WP", "org/a"); err != nil || kept.Version != 3 || kept.Effective.Checks["claims"].Enabled {
+		t.Fatalf("a stale reset erased the override saved since: %+v %v", kept, err)
+	}
+	if res, err := svc.ResetPipeline(ctx, admin, "WP", "org/a", ptrInt(3)); err != nil || res.Version != 4 {
+		t.Fatalf("reset at the current version: %+v %v", res, err)
+	}
+
+	// Each change is in the audit log with who made it and what it replaced (2463.4).
+	if _, err := svc.SaveUserPipelineDefaults(ctx, admin, SaveUserDefaultsInput{ExpandedChecks: ptrBool(true)}); err != nil {
+		t.Fatalf("save defaults: %v", err)
+	}
+	rows, err := env.K.DB.R.QueryContext(ctx, `SELECT action, user_id, detail FROM audit_log WHERE action LIKE 'pipeline.%' ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	for rows.Next() {
+		var action, detail string
+		var uid int64
+		if err := rows.Scan(&action, &uid, &detail); err != nil {
+			t.Fatal(err)
+		}
+		if uid != admin.ID() {
+			t.Fatalf("%s recorded for user %d, want %d", action, uid, admin.ID())
+		}
+		got = append(got, action+": "+detail)
+	}
+	if err := rows.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		`pipeline.save: quality pipeline override for org/a, which was {}, set to {"expanded_checks":true}`,
+		`pipeline.reset: quality pipeline override for org/a, which was {"expanded_checks":true}, reset`,
+		`pipeline.save: quality pipeline override for org/a, which was {}, set to {"checks":{"claims":{"enabled":false}}}`,
+		`pipeline.reset: quality pipeline override for org/a, which was {"checks":{"claims":{"enabled":false}}}, reset`,
+		`pipeline.defaults: quality pipeline defaults, which were expanded=false {}, set to expanded=true {}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("audit log:\n%s\nwant:\n%s", strings.Join(got, "\n"), strings.Join(want, "\n"))
 	}
 
 	// 2. UTF-8 multi-byte summary truncation stays valid UTF-8 (audit 2382.15).
@@ -335,5 +388,28 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 	repB, err := svc.PipelineEfficacy(ctx, admin, "WP", "org/b", 30)
 	if err != nil || repB.TotalRuns != 1 || len(repB.Alarms) != 0 {
 		t.Fatalf("expected isolated org/b report with 1 run and 0 alarms, got %+v %v", repB, err)
+	}
+}
+
+// An enabled expanded check doesn't run while expanded checks are off, and the
+// summary counts what runs (2463.2).
+func TestConfigRunsGatesExpandedChecks(t *testing.T) {
+	cfg := SystemDefaults()
+	if cfg.Runs("security") || !cfg.GatedOff("security") || !cfg.Runs("tests") || cfg.GatedOff("tests") {
+		t.Fatalf("expanded off: security must be gated off and tests run")
+	}
+	if got := cfg.FormatSummary(); got != "expanded=off multi_model=off checks=9/20 deterministic=5/5 max_rounds=10 max_findings=25" {
+		t.Fatalf("summary with expanded off: %q", got)
+	}
+	cfg.ExpandedChecks = true
+	if !cfg.Runs("security") || cfg.GatedOff("security") {
+		t.Fatalf("expanded on: security must run")
+	}
+	if got := cfg.FormatSummary(); got != "expanded=on multi_model=off checks=20/20 deterministic=5/5 max_rounds=10 max_findings=25" {
+		t.Fatalf("summary with expanded on: %q", got)
+	}
+	cfg.Checks["security"] = CheckConfig{Enabled: false}
+	if cfg.Runs("security") || cfg.GatedOff("security") {
+		t.Fatalf("a disabled check neither runs nor is gated off")
 	}
 }

@@ -1746,6 +1746,7 @@ func (s *Service) auditEnded(ctx context.Context, id int64) {
 		if err := s.loadFindings(ctx, a); err != nil {
 			return
 		}
+		s.fileImproveFollowupTickets(ctx, a)
 		if a.PostComment && a.PRNumber > 0 && a.CommentURL == "" && !a.readNothing() && !a.quietWhenClean() {
 			s.postAuditComment(ctx, a)
 		}
@@ -2017,6 +2018,9 @@ Record each verdict on the audit as you go: wp audit mark %d.1 fixed -m "what yo
 		}
 	}
 	shown := todo[:min(len(todo), AuditShown(a))]
+	if slices.ContainsFunc(shown, isImproveOnlyFinding) {
+		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
+	}
 	writeAuditFindings(&b, shown)
 	if more := len(todo) - len(shown); more > 0 {
 		fmt.Fprintf(&b, "\n%d more finding%s: `wp audit show %d --all` lists them; mark them too.\n", more, plural(more), a.ID)
@@ -2036,9 +2040,18 @@ func writeAuditFindings(b *strings.Builder, findings []CodeAuditFinding) {
 
 // writeAuditFinding writes one finding (within an untrusted block).
 func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
-	fmt.Fprintf(b, "### %s [%s] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	proto := isImproveOnlyFinding(f)
+	if proto {
+		fmt.Fprintf(b, "### %s [%s] [Improvement prototype] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	} else {
+		fmt.Fprintf(b, "### %s [%s] %s\n", f.ID, f.Severity, untrusted(f.Title))
+	}
 	if f.State == "confirmed" {
-		fmt.Fprintf(b, "- Confirmed by %s: it's real, fix it%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		if proto {
+			fmt.Fprintf(b, "- Endorsed by %s: worth addressing (adopt or design a cleaner alternative)%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		} else {
+			fmt.Fprintf(b, "- Confirmed by %s: it's real, fix it%s\n", untrusted(cmp(f.By, "a person")), noteSuffix(f.Note))
+		}
 		if f.filingVoid() {
 			fmt.Fprintf(b, "- It was filed as %s, which was closed unfixed, so it's to do here: fix it, or reject it with why.\n", f.Issue)
 		}
@@ -2046,7 +2059,12 @@ func writeAuditFinding(b *strings.Builder, f CodeAuditFinding) {
 	if f.Path != "" {
 		fmt.Fprintf(b, "- Where: %s%s\n", untrusted(f.Path), lineSuffix(f.Line))
 	}
-	fmt.Fprintf(b, "- What goes wrong: %s\n", untrusted(f.Problem))
+	if proto {
+		fmt.Fprintf(b, "- Prototype proposal (cleared judge merge bar): %s\n", untrusted(f.Problem))
+		b.WriteString("- How to treat this: consider this prototype improvement as an idea — adopt it, design a cleaner alternative that solves the underlying concern, or mark it rejected with your reasoning.\n")
+	} else {
+		fmt.Fprintf(b, "- What goes wrong: %s\n", untrusted(f.Problem))
+	}
 	if f.Confirm != "" {
 		fmt.Fprintf(b, "- How to confirm: %s\n", untrusted(f.Confirm))
 	}

@@ -62,6 +62,23 @@ const useSteps = () => useContext(Ctx)!
 
 const flat = (steps: DStep[]): DStep[] => steps.flatMap((s) => [s, ...flat(s.kids)])
 
+/** The steps that have finished by the time this one runs: those before it,
+ * less the other branches of its parallel block, which run beside it. */
+function earlierSteps(steps: DStep[], step: DStep): DStep[] {
+  const order = flat(steps)
+  const before = order.slice(
+    0,
+    Math.max(
+      0,
+      order.findIndex((s) => s.uid === step.uid),
+    ),
+  )
+  const block = order.find((s) => s.a.type === 'parallel' && s.kids.some((k) => k.uid === step.uid))
+  if (!block) return before
+  const beside = new Set(flat(block.kids).map((s) => s.uid))
+  return before.filter((s) => !beside.has(s.uid))
+}
+
 export function StepsSection() {
   const api = useSteps()
   const sensors = useSensors(
@@ -129,15 +146,7 @@ function varsFor(api: StepsApi, step: DStep): VarGroup[] {
   if (t?.name === 'webhook')
     data.push({ label: 'The request’s body', value: '{{json .Trigger.Data}}' })
   if (data.length) groups.push({ title: 'From the trigger', items: data })
-  const order = flat(api.steps)
-  const earlier = order.slice(
-    0,
-    Math.max(
-      0,
-      order.findIndex((s) => s.uid === step.uid),
-    ),
-  )
-  const outs = earlier.flatMap((s) => {
+  const outs = earlierSteps(api.steps, step).flatMap((s) => {
     const id = api.ids.get(s.uid) ?? ''
     const def = api.cat.actions.find((d) => d.name === s.a.type)
     if (!nameableID(id) || !def?.outputs?.length) return []
@@ -433,15 +442,7 @@ function OnlyIfEditor({ step, onChange }: { step: DStep; onChange: (v: string) =
   const api = useSteps()
   const pop = usePopover()
   const [pending, setPending] = useState<Preset | null>(null)
-  const order = flat(api.steps)
-  const earlier = order
-    .slice(
-      0,
-      Math.max(
-        0,
-        order.findIndex((s) => s.uid === step.uid),
-      ),
-    )
+  const earlier = earlierSteps(api.steps, step)
     .map((s) => api.ids.get(s.uid) ?? '')
     .filter(nameableID)
   const pick = (t: string) => {

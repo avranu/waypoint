@@ -37,6 +37,7 @@ type DeterministicInput struct {
 	Diff           string
 	Numstat        string
 	Paths          []string
+	Domains        []string // Optional precomputed diff-content domains (when Diff is omitted on held replay)
 	Clipped        bool
 	HasLinkedIssue bool
 	IssueKey       string
@@ -78,14 +79,20 @@ type DeterministicReport struct {
 // --- Secret Scanner (unbounded, zero test/doc exemptions, redacted output) ---
 
 type secretPattern struct {
-	name string
-	re   *lazyre.Regexp
+	name        string
+	mustContain string
+	re          *lazyre.Regexp
 }
+
+// secretAssign is what stands between a credential's name and its quoted
+// value: =, : or Go's :=, or a string type before the = (Go, TypeScript,
+// Rust), then the opening quote (audit 2467.4).
+const secretAssign = `(?:(?:\s*:\s*|\s+)(?:string|String|&(?:'static\s+)?str|str)\s*=|\s*(?::=|[:=]))\s*["'` + "`]"
 
 var secretPatterns = []secretPattern{
 	{name: "private_key", re: lazyre.New(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`)},
 	{name: "aws_access_key", re: lazyre.New(`\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b`)},
-	{name: "aws_secret_key", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_]*aws_secret_access_key["']?)\s*[:=]\s*["']([A-Za-z0-9/+=]{40})["']`)},
+	{name: "aws_secret_key", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_]*aws_secret_access_key["']?)` + secretAssign + `([A-Za-z0-9/+=]{40})["'` + "`]")},
 	{name: "aws_secret_key_unquoted", re: lazyre.New(`(?i)(?:[A-Za-z0-9_]*aws_secret_access_key)\s*[:=]\s*([A-Za-z0-9/+=]{40})(?:[\s#;]|$)`)},
 	{name: "github_pat", re: lazyre.New(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b`)},
 	{name: "github_fine_pat", re: lazyre.New(`\bgithub_pat_[A-Za-z0-9_]{30,}\b`)},
@@ -94,7 +101,7 @@ var secretPatterns = []secretPattern{
 	{name: "openai_key", re: lazyre.New(`\bsk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{48,}\b`)},
 	{name: "google_api_key", re: lazyre.New(`\bAIza[0-9A-Za-z_-]{35}\b`)},
 	{name: "slack_token", re: lazyre.New(`\bxox[baprs]-[0-9A-Za-z-]{16,}\b`)},
-	{name: "slack_webhook", re: lazyre.New(`https://hooks\.slack\.com/services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`)},
+	{name: "slack_webhook", mustContain: "https://hooks.slack.com/services/", re: lazyre.New(`services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`)},
 	{name: "stripe_live_key", re: lazyre.New(`\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b`)},
 	{name: "sendgrid_key", re: lazyre.New(`\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)},
 	{name: "twilio_key", re: lazyre.New(`\bSK[0-9a-f]{32}\b`)},
@@ -102,7 +109,7 @@ var secretPatterns = []secretPattern{
 	{name: "pypi_token", re: lazyre.New(`\bpypi-[A-Za-z0-9_-]{30,}\b`)},
 	{name: "huggingface_token", re: lazyre.New(`\bhf_[A-Za-z0-9]{30,}\b`)},
 	{name: "db_url_credentials", re: lazyre.New(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@"'` + "`" + `]+:([^/\s@"'` + "`" + `]{6,})@([^\s"'` + "`" + `/:]+)`)},
-	{name: "generic_secret_literal", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret)["']?)\s*[:=]\s*["']([A-Za-z0-9+/=_-]{24,})["']`)},
+	{name: "generic_secret_literal", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret)["']?)` + secretAssign + `([A-Za-z0-9+/=_-]{24,})["'` + "`]")},
 	{name: "generic_secret_unquoted", re: lazyre.New(`(?i)(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret))\s*[:=]\s*([A-Za-z0-9+/=_-]{24,})(?:[\s#;]|$)`)},
 }
 
@@ -217,14 +224,6 @@ func looksLikePlaceholder(s string) bool {
 	return false
 }
 
-func redactMatch(s string) string {
-	s = strings.TrimSpace(s)
-	if len(s) <= 8 {
-		return "[REDACTED]"
-	}
-	return s[:4] + "…" + s[len(s)-2:]
-}
-
 // addedDiffLine is one added line in a unified diff with its file path and new-file line number.
 type addedDiffLine struct {
 	path string
@@ -326,72 +325,109 @@ func parseDiffHunks(diff string) []diffHunk {
 	return hunks
 }
 
-// ScanSecrets scans EVERY added line in a unified diff across ALL files
-// (including tests and docs, with no early truncation cap) for leaked secrets.
-// Matched secrets are always redacted in the returned finding messages.
-// An explicit inline "wp:allow-secret" marker on a line opts out intentional
-// synthetic fixtures (auditable in code review).
+// allowSecretMarker on an added line says its value is synthetic or meant to
+// be there.
+const allowSecretMarker = "wp:allow-secret"
+
+// ScanSecrets reports the potential secrets on a diff's added lines, one per
+// line, with the matched values redacted. A value is allowed in a file once
+// any added line of that file holding it carries wp:allow-secret, so in a
+// commit-by-commit diff a later commit's marker clears the earlier commits
+// that added the value unmarked (audit 2467.10). A private key's header says
+// nothing of which key it opens, so it is allowed on its own line only.
 func ScanSecrets(diff string) []DeterministicFinding {
 	hunks := parseDiffHunks(diff)
-	var findings []DeterministicFinding
+	type value struct{ path, secret string }
+	allowed := map[value]bool{}
 	for _, h := range hunks {
-		isCfg := isConfigOrEnvPath(h.path)
 		for _, al := range h.added {
-			if strings.Contains(strings.ToLower(al.text), "wp:allow-secret") {
+			if !strings.Contains(strings.ToLower(al.text), allowSecretMarker) {
 				continue
 			}
-			for _, sp := range secretPatterns {
-				if (sp.name == "aws_secret_key_unquoted" || sp.name == "generic_secret_unquoted") && !isCfg {
+			for _, m := range matchSecrets(al.path, al.text) {
+				if m.rule != "private_key" {
+					allowed[value{al.path, m.secret}] = true
+				}
+			}
+		}
+	}
+	var findings []DeterministicFinding
+	for _, h := range hunks {
+		for _, al := range h.added {
+			if strings.Contains(strings.ToLower(al.text), allowSecretMarker) {
+				continue
+			}
+			for _, m := range matchSecrets(al.path, al.text) {
+				if allowed[value{al.path, m.secret}] {
 					continue
-				}
-				m := sp.re.FindStringSubmatch(al.text)
-				if m == nil {
-					continue
-				}
-				ruleName := sp.name
-				switch ruleName {
-				case "aws_secret_key_unquoted":
-					ruleName = "aws_secret_key"
-				case "generic_secret_unquoted":
-					ruleName = "generic_secret_literal"
-				}
-				candidate := m[0]
-				if len(m) > 1 && m[1] != "" {
-					candidate = m[1]
-				}
-				if ruleName == "db_url_credentials" {
-					pass := m[1]
-					host := ""
-					if len(m) > 2 {
-						host = m[2]
-					}
-					if isTemplateInterpolation(pass) || looksLikePlaceholder(pass) {
-						continue
-					}
-					if isLocalDevHost(host) && isLocalDevPassword(pass) {
-						continue
-					}
-				} else if ruleName == "generic_secret_literal" {
-					if isTemplateInterpolation(candidate) || isNonSecretIdentifier(candidate) || looksLikePlaceholder(candidate) {
-						continue
-					}
-				} else if ruleName != "private_key" {
-					if isTemplateInterpolation(candidate) || looksLikePlaceholder(candidate) {
-						continue
-					}
 				}
 				findings = append(findings, DeterministicFinding{
 					Check:   "secrets",
 					Path:    al.path,
 					Line:    al.line,
-					Rule:    ruleName,
-					Message: fmt.Sprintf("Potential %s detected at %s:%d (%s)", ruleName, al.path, al.line, redactMatch(candidate)),
+					Rule:    m.rule,
+					Message: fmt.Sprintf("Potential %s detected at %s:%d ([REDACTED])", m.rule, al.path, al.line),
 				})
 				break // one finding per added line is enough
 			}
 		}
 	}
 	return findings
+}
+
+type secretMatch struct{ rule, secret string }
+
+// matchSecrets is every pattern's match on one line of the file at path,
+// less placeholders, in the patterns' order.
+func matchSecrets(path, line string) []secretMatch {
+	isCfg := isConfigOrEnvPath(path)
+	var out []secretMatch
+	for _, sp := range secretPatterns {
+		if sp.mustContain != "" && !strings.Contains(line, sp.mustContain) {
+			continue
+		}
+		if (sp.name == "aws_secret_key_unquoted" || sp.name == "generic_secret_unquoted") && !isCfg {
+			continue
+		}
+		m := sp.re.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ruleName := sp.name
+		switch ruleName {
+		case "aws_secret_key_unquoted":
+			ruleName = "aws_secret_key"
+		case "generic_secret_unquoted":
+			ruleName = "generic_secret_literal"
+		}
+		candidate := m[0]
+		if len(m) > 1 && m[1] != "" {
+			candidate = m[1]
+		}
+		if ruleName == "db_url_credentials" {
+			pass := m[1]
+			host := ""
+			if len(m) > 2 {
+				host = m[2]
+			}
+			if isTemplateInterpolation(pass) || looksLikePlaceholder(pass) {
+				continue
+			}
+			if isLocalDevHost(host) && isLocalDevPassword(pass) {
+				continue
+			}
+		} else if ruleName == "generic_secret_literal" {
+			if isTemplateInterpolation(candidate) || isNonSecretIdentifier(candidate) || looksLikePlaceholder(candidate) {
+				continue
+			}
+		} else if ruleName != "private_key" {
+			if isTemplateInterpolation(candidate) || looksLikePlaceholder(candidate) {
+				continue
+			}
+		}
+		out = append(out, secretMatch{rule: ruleName, secret: candidate})
+	}
+	return out
 }
 
 // --- Diff Hygiene Scanner (separate cap from secrets) ---
@@ -546,6 +582,22 @@ func EvalDeterministic(cfg Config, in DeterministicInput) DeterministicReport {
 		uiGlobs = dc.UIGlobs
 	}
 	prof := ClassifyDiff(in.Paths, in.Diff, in.Numstat, uiGlobs)
+	if len(in.Domains) > 0 {
+		seen := make(map[string]bool, len(prof.Domains)+len(in.Domains))
+		for _, d := range prof.Domains {
+			seen[d] = true
+		}
+		for _, d := range in.Domains {
+			seen[d] = true
+		}
+		ordered := make([]string, 0, len(seen))
+		for _, d := range AllDomains {
+			if seen[d] {
+				ordered = append(ordered, d)
+			}
+		}
+		prof.Domains = ordered
+	}
 	rep := DeterministicReport{Profile: prof}
 
 	modeOf := func(id, def string) string {

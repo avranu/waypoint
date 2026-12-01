@@ -3,11 +3,14 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"net/url"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -53,10 +56,10 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 			examples: []string{"wp pipeline import -f override.json --repo owner/app"},
 		},
 		{
-			name: "reset", args: "[--repo OWNER/NAME]",
+			name: "reset", args: "[--repo OWNER/NAME] [--version N]",
 			summary:  "remove the override for this project or repository scope",
 			run:      cmdPipelineReset,
-			examples: []string{"wp pipeline reset --repo owner/app"},
+			examples: []string{"wp pipeline reset --repo owner/app", "wp pipeline reset --repo owner/app --version 3"},
 		},
 		{
 			name: "runs", args: "[--issue KEY] [--check NAME] [--limit N]",
@@ -92,6 +95,16 @@ func (c *cli) emitIndentedJSON(v any) error {
 	enc := json.NewEncoder(c.out)
 	enc.SetIndent("", "  ")
 	return enc.Encode(v)
+}
+
+// pipelinePath is the API path of a project's pipeline, at repository
+// scope when repo is set.
+func pipelinePath(proj, repo string) string {
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
+	if repo != "" {
+		path += "?repo=" + url.QueryEscape(repo)
+	}
+	return path
 }
 
 func cmdPipelineDefaults(c *cli, args []string) error {
@@ -182,10 +195,7 @@ func cmdPipelineShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -234,7 +244,12 @@ func cmdPipelineShow(c *cli, args []string) error {
 		if chk.JudgeModel != "" {
 			judge = " judge=" + chk.JudgeModel
 		}
-		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-12s%s (from %s)\n", onOff(chk.Enabled), id, chk.Model, judge, src)
+		// An enabled expanded check doesn't run while expanded checks are off.
+		note := ""
+		if res.Effective.GatedOff(id) {
+			note = ", expanded checks off"
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-12s%s (from %s%s)\n", onOff(res.Effective.Runs(id)), id, chk.Model, judge, src, note)
 	}
 	return nil
 }
@@ -250,10 +265,7 @@ func cmdPipelineExport(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	var res core.ResolvedPipeline
 	if err := c.do("GET", path, nil, &res); err != nil {
 		return err
@@ -277,7 +289,10 @@ type pipelineScope struct {
 // Unknown JSON keys are rejected so typos never silently wipe an existing override.
 // For show output it also returns the scope the file names, which the caller
 // must match against the import target (checkImportScope); the other two
-// shapes name no scope and return nil.
+// shapes name no scope and return nil. Show output also records the version
+// of the override it read, which is returned as the expected version so the
+// import fails instead of overwriting an override saved since (c7982), as
+// the wrapper's expected_version does; a bare sparse override names neither.
 func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOverride, *int, *pipelineScope, error) {
 	strictUnmarshal := func(b []byte, dst any) error {
 		dec := json.NewDecoder(bytes.NewReader(b))
@@ -319,12 +334,12 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 			if from.Repo == "" {
 				return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import project-scope `wp pipeline show` output into a repository override; export the repository scope or pass a sparse override file")
 			}
-			return res.RepoOverride, nil, from, nil
+			return res.RepoOverride, &res.Version, from, nil
 		}
 		if from.Repo != "" {
 			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import repository-scope `wp pipeline show --repo %s` output into project scope; pass --repo or export project scope", res.Repo)
 		}
-		return res.ProjectOverride, nil, from, nil
+		return res.ProjectOverride, &res.Version, from, nil
 	}
 	// Case 3: direct sparse PipelineConfigOverride
 	var ov core.PipelineConfigOverride
@@ -385,10 +400,7 @@ func cmdPipelineImport(c *cli, args []string) error {
 		v := *version
 		in.ExpectedVersion = &v
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
-	}
+	path := pipelinePath(proj, *repo)
 	if from != nil {
 		var target core.ResolvedPipeline
 		if err := c.do("GET", path, nil, &target); err != nil {
@@ -400,6 +412,10 @@ func cmdPipelineImport(c *cli, args []string) error {
 	}
 	var res core.ResolvedPipeline
 	if err := c.do("PUT", path, in, &res); err != nil {
+		var ae *apiError
+		if from != nil && *version < 0 && errors.As(err, &ae) && ae.status == http.StatusConflict {
+			return fmt.Errorf("%w: the override changed after this `wp pipeline show --json` output was taken: show it again, or pass --version N to overwrite version N", err)
+		}
 		return err
 	}
 	if c.asJSON {
@@ -414,6 +430,7 @@ func cmdPipelineReset(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
 	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -421,9 +438,13 @@ func cmdPipelineReset(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	path := fmt.Sprintf("/api/v1/projects/%s/pipeline", url.PathEscape(proj))
-	if *repo != "" {
-		path += "?repo=" + url.QueryEscape(*repo)
+	path := pipelinePath(proj, *repo)
+	if *version >= 0 {
+		sep := "?"
+		if strings.Contains(path, "?") {
+			sep = "&"
+		}
+		path += sep + "version=" + strconv.Itoa(*version)
 	}
 	var res core.ResolvedPipeline
 	if err := c.do("DELETE", path, nil, &res); err != nil {
@@ -474,8 +495,16 @@ func cmdPipelineRuns(c *cli, args []string) error {
 		return nil
 	}
 	for _, r := range runs {
-		_, _ = fmt.Fprintf(c.out, "%-8s %-10s %-16s %-8s model=%-12s findings=%d confirmed=%d fixed=%d rej=%d %dms\n",
-			cmpStr(r.IssueKey, "-"), r.Phase, r.CheckName, r.Verdict, cmpStr(r.Model, "default"),
+		modelDesc := cmpStr(r.Model, "default")
+		if r.JudgeModel != "" {
+			modelDesc += "->" + r.JudgeModel
+		}
+		diffDesc := ""
+		if r.DiffType != "" {
+			diffDesc = " diff=" + r.DiffType
+		}
+		_, _ = fmt.Fprintf(c.out, "%-8s %-10s %-16s %-8s model=%-16s%s findings=%d confirmed=%d fixed=%d rej=%d %dms\n",
+			cmpStr(r.IssueKey, "-"), r.Phase, r.CheckName, r.Verdict, modelDesc, diffDesc,
 			r.FindingsCount, r.ConfirmedCount, r.FixedCount, r.RejectedCount, r.DurationMS)
 	}
 	return nil
@@ -509,8 +538,16 @@ func cmdQualityPipelineReport(c *cli, args []string) error {
 	if len(rep.ByCheck) > 0 {
 		_, _ = fmt.Fprintln(c.out, "\nBy Check & Model:")
 		for _, ch := range rep.ByCheck {
-			_, _ = fmt.Fprintf(c.out, "  %-16s %-12s runs=%-4d conf=%3.0f%% settled=%3.0f%% (fixed=%d rej=%d) prior=%.2f cost=$%.3f\n",
-				ch.CheckName, cmpStr(ch.Model, "default"), ch.Runs, ch.ConfirmationRate*100, ch.SettledPrecision*100,
+			modelDesc := cmpStr(ch.Model, "default")
+			if ch.JudgeModel != "" {
+				modelDesc += "->" + ch.JudgeModel
+			}
+			diffDesc := ""
+			if ch.DiffType != "" {
+				diffDesc = " [" + ch.DiffType + "]"
+			}
+			_, _ = fmt.Fprintf(c.out, "  %-16s %-16s%s runs=%-4d conf=%3.0f%% settled=%3.0f%% (fixed=%d rej=%d) prior=%.2f cost=$%.3f\n",
+				ch.CheckName, modelDesc, diffDesc, ch.Runs, ch.ConfirmationRate*100, ch.SettledPrecision*100,
 				ch.Fixed, ch.Rejected, ch.PriorWeight, ch.TotalCostUSD)
 		}
 	}

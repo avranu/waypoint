@@ -193,14 +193,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, err
 	}
 	if detRep != nil && detRep.Blocked {
+		note := ""
 		if existing != 0 {
-			if derr := s.DisarmMerge(ctx, actor, existing); derr != nil {
-				if serr := s.DisarmMerge(ctx, SystemActor(), existing); serr != nil {
-					s.log.WarnContext(ctx, "disarm merge after pre-ship quality gate block", "pr", existing, "err", serr)
-				}
-			}
+			note = s.disarmBlocked(ctx, actor, existing, task)
 		}
-		return nil, invalid("pre-ship quality gate blocked: %s", strings.Join(detRep.Failures, "; "))
+		return nil, invalid("pre-ship quality gate blocked: %s%s", strings.Join(detRep.Failures, "; "), note)
 	}
 	res := &OpenPRResult{}
 	if detRep != nil {
@@ -406,6 +403,40 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
 	return res, nil
+}
+
+// disarmBlocked takes merge when ready off the open pull request of a branch
+// whose ship a pre-ship gate blocked, so the blocked commits don't merge by
+// themselves, and says what it did, for the refusal. Another task's pull
+// request is disarmed too when armed, its head being those commits, but the
+// refusal names whose it was (audit 2467.12); unarmed, it is left alone.
+func (s *Service) disarmBlocked(ctx context.Context, actor *Actor, prID int64, task string) string {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read the pull request of a blocked ship", "pr", prID, "err", err)
+		return ""
+	}
+	others := s.otherTasks(ctx, actor, prID, task)
+	armed := pr.ArmedAt != nil
+	if others != nil && !armed {
+		return ""
+	}
+	err = s.DisarmMerge(ctx, actor, prID)
+	if err != nil {
+		err = s.DisarmMerge(ctx, SystemActor(), prID)
+	}
+	whose := fmt.Sprintf("#%d", pr.Number)
+	if others != nil {
+		whose += ", " + strings.Join(others, ", ") + "'s pull request"
+	}
+	switch {
+	case err != nil:
+		s.log.WarnContext(ctx, "disarm merge after pre-ship quality gate block", "pr", prID, "err", err)
+		return fmt.Sprintf(" (couldn't take merge when ready off %s: %v)", whose, err)
+	case armed:
+		return fmt.Sprintf(" (took merge when ready off %s)", whose)
+	}
+	return ""
 }
 
 // openPRBudget bounds the forge calls of opening a pull request, so the

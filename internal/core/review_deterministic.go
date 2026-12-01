@@ -100,8 +100,9 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 	// back to the branch's latest stored review_triage paths (never crossing
 	// branches) so UI/coverage/test checks still evaluate accurately.
 	if change == nil && issueID > 0 && strings.TrimSpace(branch) != "" {
-		if paths, _ := s.latestBranchDiffMetadata(ctx, issueID, repo, branch); len(paths) > 0 {
+		if paths, domains := s.latestBranchDiffMetadata(ctx, issueID, repo, branch); len(paths) > 0 || len(domains) > 0 {
 			detIn.Paths = paths
+			detIn.Domains = domains
 		}
 	}
 
@@ -114,7 +115,13 @@ func (s *Service) evalShipDeterministic(ctx context.Context, actor *Actor, proje
 		detIn.Screenshots = shots
 	}
 
-	ev, err := s.shipTestEvidenceSnapshot(ctx, projectID, repo, headSHA, issueID)
+	// An automation names the commit it checks: without one, another commit's
+	// evidence mustn't stand in for it (audit 2467.9).
+	evidenceIssue := issueID
+	if actor.Automation != nil {
+		evidenceIssue = 0
+	}
+	ev, err := s.shipTestEvidenceSnapshot(ctx, projectID, repo, headSHA, evidenceIssue)
 	if err != nil {
 		return nil, fmt.Errorf("read test evidence for pre-ship gate: %w", err)
 	}

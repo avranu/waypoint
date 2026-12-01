@@ -253,9 +253,9 @@ type (
 	PipelineAggregatedFinding     = pipeline.AggregatedFinding
 )
 
-// PipelineScanSecrets scans every added line in a unified diff for leaked
-// secrets (re-exported for cmd/wp pre-push checks on unclipped diffs).
-func PipelineScanSecrets(diff string) []PipelineDeterministicFinding {
+// PipelineScanDiffLeaks scans every added line in a unified diff for leaked
+// credentials (re-exported for cmd/wp pre-push commit-history checks; WP-2069).
+func PipelineScanDiffLeaks(diff string) []PipelineDeterministicFinding {
 	return pipeline.ScanSecrets(diff)
 }
 

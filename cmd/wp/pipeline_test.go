@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -42,8 +43,8 @@ func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 			Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &sonnet}},
 		},
 	})
-	ov2, _, from2, err := decodePipelineOverride(rawResolved, true)
-	if err != nil || from2 == nil || *from2 != (pipelineScope{ProjectID: 1, Repo: "org/app"}) || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
+	ov2, ver2, from2, err := decodePipelineOverride(rawResolved, true)
+	if err != nil || ver2 == nil || *ver2 != 0 || from2 == nil || *from2 != (pipelineScope{ProjectID: 1, Repo: "org/app"}) || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
 		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
 	}
 
@@ -80,6 +81,8 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	var savedOv core.PipelineConfigOverride
 	existingMaxRounds := 4
 	puts := 0
+	serverVer := 0 // the stored override's version, checked as the server does
+	var sentVer *int
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -113,7 +116,7 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 				ProjectID: 1,
 				Repo:      r.URL.Query().Get("repo"),
 				Source:    "user",
-				Version:   0,
+				Version:   serverVer,
 				Effective: core.PipelineConfig{
 					ExpandedChecks: true,
 					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
@@ -127,11 +130,18 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 			puts++
 			var in core.SavePipelineOverrideInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
+			sentVer = in.ExpectedVersion
+			if in.ExpectedVersion != nil && *in.ExpectedVersion != serverVer {
+				w.WriteHeader(http.StatusConflict)
+				_, _ = w.Write([]byte(`{"error":"pipeline override changed concurrently","code":"conflict"}`))
+				return
+			}
+			serverVer++
 			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
 				ProjectID: 1,
 				Repo:      r.URL.Query().Get("repo"),
 				Source:    "repo",
-				Version:   1,
+				Version:   serverVer,
 				Effective: core.PipelineConfig{ExpandedChecks: false, Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "sonnet"}}},
 			})
 		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/efficacy":
@@ -222,6 +232,41 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 		}
 	}
 
+	// show --json output records the version it read, and import saves only
+	// over that version (c7982): an override saved since is not overwritten,
+	// unless --version names the version to overwrite.
+	stale := core.ResolvedPipeline{ProjectID: 1, Repo: "org/app", Version: serverVer - 1,
+		RepoOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}}}
+	staleFile := filepath.Join(cfgDir, "stale.json")
+	raw, _ := json.Marshal(stale)
+	_ = os.WriteFile(staleFile, raw, 0o600)
+	before := serverVer
+	errb.Reset()
+	code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", staleFile}, &out, &errb)
+	if code == 0 || serverVer != before || sentVer == nil || *sentVer != stale.Version || !strings.Contains(errb.String(), "show it again") {
+		t.Fatalf("stale show --json import must be refused: code=%d ver=%d sent=%v err=%s", code, serverVer, sentVer, errb.String())
+	}
+	errb.Reset()
+	code = run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "--version", fmt.Sprint(before), "-f", staleFile}, &out, &errb)
+	if code != 0 || serverVer != before+1 {
+		t.Fatalf("--version must override the version show recorded: code=%d ver=%d err=%s", code, serverVer, errb.String())
+	}
+	for _, scope := range []string{"org/app", ""} {
+		cur := core.ResolvedPipeline{ProjectID: 1, Repo: scope, Version: serverVer,
+			RepoOverride:    core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}},
+			ProjectOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Enabled: &off}}}}
+		raw, _ := json.Marshal(cur)
+		_ = os.WriteFile(staleFile, raw, 0o600)
+		args := []string{"pipeline", "import", "-p", "WP", "-f", staleFile}
+		if scope != "" {
+			args = append(args, "--repo", scope)
+		}
+		errb.Reset()
+		if code := run(args, &out, &errb); code != 0 || sentVer == nil || *sentVer != cur.Version {
+			t.Fatalf("current show --json import into %q must send its version: code=%d sent=%v err=%s", scope, code, sentVer, errb.String())
+		}
+	}
+
 	ovFile := filepath.Join(cfgDir, "ov.json")
 	_ = os.WriteFile(ovFile, []byte(`{"expanded_checks":false,"checks":{"tests":{"model":"sonnet"}}}`), 0o600)
 	out.Reset()
@@ -272,5 +317,54 @@ func TestHelperPanelHonorsModelOverrideAndRejectsFlagInjection(t *testing.T) {
 	joined := strings.Join(seenModels, ",")
 	if !strings.Contains(joined, "override:sonnet") || !strings.Contains(joined, "default:haiku") {
 		t.Fatalf("unexpected model execution routing: %v", seenModels)
+	}
+}
+
+// Without execModel only the default model can run, so a check that names
+// another model runs the default and its run record says so (2382.38).
+func TestHelperPanelRecordsTheModelThatRan(t *testing.T) {
+	checks := []panelCheck{{Name: "design", Ask: "check design", Model: "sonnet"}}
+	env := &helperEnv{
+		h: &auditHelpers{Model: "haiku", Panel: checks},
+		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			return json.RawMessage(`{"leads":[]}`), 0.001, nil
+		},
+		run: &jobRun{out: newLogSink()},
+	}
+	pj := &panelJob{}
+	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
+	if len(pj.runs) != 1 || pj.runs[0].Model != "haiku" {
+		t.Fatalf("expected the default model haiku recorded, got %+v", pj.runs)
+	}
+}
+
+// wp pipeline show doesn't call an expanded check on while expanded checks are
+// off: it wouldn't run (2463.2).
+func TestPipelineShowMarksGatedExpandedChecksOff(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{ProjectID: 1, Source: "system", Effective: core.PipelineConfig{
+				Checks: map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}, "security": {Enabled: true, Model: "haiku"}},
+			}})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	var out, errb bytes.Buffer
+	if code := run([]string{"pipeline", "show", "-p", "WP"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline show: code=%d err=%s", code, errb.String())
+	}
+	for _, want := range []string{"[OFF] security", "expanded checks off)", "[ON ] tests"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("pipeline show output lacks %q:\n%s", want, out.String())
+		}
 	}
 }
