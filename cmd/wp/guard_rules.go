@@ -5,6 +5,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -595,19 +596,46 @@ func (g *guard) chdir(args []string) {
 const stateWhy = "changing Waypoint's local state, which marks a session autopilot drives as unattended and holds the quota guard's counts and stops"
 
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
-// run the session hook by hand, which could clear autopilot's mark.
+// run any hidden hook handler by hand (which could clear autopilot's mark,
+// reset burn/quota state, or execute /wp exe commands).
 func wpHit(args []string) *guardHit {
-	if len(args) > 0 && args[0] == "hook" {
-		for _, a := range args[1:] {
-			if a == "--uninstall" || a == "-uninstall" {
-				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
+	if len(args) == 0 {
+		return nil
+	}
+	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
+	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
+		if len(words) > 1 {
+			if s := hookCmd.sub(words[1]); s != nil && s.hidden {
+				return hit(ruleGuard, stateWhy, "wp hook", words[1])
 			}
-			if a == strings.TrimPrefix(hookEvent, "hook ") {
-				return hit(ruleGuard, stateWhy, "wp hook", a)
+		}
+		for _, a := range words[1:] {
+			if setsBoolFlag(a, "uninstall") {
+				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
 		}
 	}
 	return nil
+}
+
+// setsBoolFlag: a is Go's boolean flag name, set (-name, --name) or given a
+// value other than false (-name=true, --name=1).
+func setsBoolFlag(a, name string) bool {
+	f, ok := strings.CutPrefix(a, "--")
+	if !ok {
+		if f, ok = strings.CutPrefix(a, "-"); !ok {
+			return false
+		}
+	}
+	k, v, hasValue := strings.Cut(f, "=")
+	if k != name {
+		return false
+	}
+	if !hasValue {
+		return true
+	}
+	b, err := strconv.ParseBool(v)
+	return err != nil || b
 }
 
 // wpWriteTargets are the files a wp command writes where it's told to:

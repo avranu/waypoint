@@ -21,6 +21,7 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/{number}/timeline", a(s.pullTimeline))
 	mux.HandleFunc("GET /api/v1/projects/{key}/pulls/flow", a(s.pullFlow))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls", a(s.openPull))
+	mux.HandleFunc("POST /api/v1/projects/{key}/pulls/preflight", a(s.preflightShip))
 	mux.HandleFunc("POST /api/v1/projects/{key}/pulls/tasks", a(s.checkShipTasks))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/check", a(s.checkPull))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/rerun", a(s.rerunPull))
@@ -122,6 +123,18 @@ func (s *Server) openPull(w http.ResponseWriter, r *http.Request) (any, error) {
 		res.PutOff = s.putOffAfterOpen(r.Context(), actorFrom(r), in.Issue, res.Reviewed)
 	}
 	return res, nil
+}
+
+// preflightShip runs deterministic pre-ship gates before wp ship pushes the
+// branch so blocked changes (leaked secrets, missing tests/screenshots when
+// set to block) fail before reaching the remote forge (WP-2069).
+func (s *Server) preflightShip(_ http.ResponseWriter, r *http.Request) (any, error) {
+	var in core.PreflightShipInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	in.Project = r.PathValue("key")
+	return s.svc.PreflightShip(r.Context(), actorFrom(r), in)
 }
 
 // checkShipTasks refuses, as the open would, tasks that can't share one pull

@@ -306,6 +306,11 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 				return err
 			}
 		}
+		if res.Replaced && s.pipelines != nil {
+			if err := s.syncAuditCheckRunMarks(ctx, t, id); err != nil {
+				return err
+			}
+		}
 		t.emit(&Event{Kind: EvCodeAudit, ProjectID: p.ID, New: AuditDone, Data: map[string]any{"audit": id, "title": title}})
 		return nil
 	})
