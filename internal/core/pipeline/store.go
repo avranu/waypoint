@@ -208,9 +208,6 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 		if err := ValidateUserOverride(*in.Overrides); err != nil {
 			return nil, err
 		}
-		if err := validateUserOverride(*in.Overrides); err != nil {
-			return nil, err
-		}
 	}
 	now := st.k.NowMS()
 	userID := actor.ID()

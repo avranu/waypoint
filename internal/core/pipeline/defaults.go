@@ -280,7 +280,10 @@ func ValidateOverride(ov ConfigOverride) error {
 
 // ValidateUserOverride validates a sparse override persisted at user-default scope.
 func ValidateUserOverride(ov ConfigOverride) error {
-	return validateOverrideScope(ov, false)
+	if err := validateOverrideScope(ov, false); err != nil {
+		return err
+	}
+	return validateUserOverride(ov)
 }
 
 func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {

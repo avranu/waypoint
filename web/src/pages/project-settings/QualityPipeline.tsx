@@ -1796,7 +1796,12 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                         </div>
                       </td>
                       <td className="py-2 pr-3 text-muted">
-                        {r.model || (r.category === 'deterministic' ? 'zero-token' : 'default')}
+                        {r.model ||
+                          (r.category === 'deterministic'
+                            ? 'zero-token'
+                            : r.phase === 'pre_task'
+                              ? 'runner'
+                              : 'default')}
                         {r.judge_model ? ` → ${r.judge_model}` : ''}
                       </td>
                       <td className="py-2 pr-3">

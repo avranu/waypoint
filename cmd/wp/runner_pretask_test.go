@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -891,7 +892,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := newTestProc(t, repo)
-	if _, _, _, _, err := p.prepareAutopilotWorktree(context.Background(), repo, "app-1", "", false, false, func(string, ...any) {}); err == nil {
+	if _, _, _, _, err := p.prepareAutopilotWorktree(context.Background(), repo, "app-1", worktreePrepOpts{}, func(string, ...any) {}); err == nil {
 		t.Fatal("2516.2 regression: prepareAutopilotWorktree accepted unregistered folder as worktree")
 	}
 	if headAfter := runGitOrFail(t, repo, "rev-parse", "HEAD"); headAfter != headBefore {
@@ -918,7 +919,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, repoHook, "add", ".hooks/post-checkout")
 	runGitOrFail(t, repoHook, "commit", "-m", "Add post-checkout hook")
 	runGitOrFail(t, repoHook, "push", "origin", "main")
-	if _, _, _, _, err := pHook.prepareAutopilotWorktree(context.Background(), repoHook, "app-hook", "", false, false, func(string, ...any) {}); err != nil {
+	if _, _, _, _, err := pHook.prepareAutopilotWorktree(context.Background(), repoHook, "app-hook", worktreePrepOpts{}, func(string, ...any) {}); err != nil {
 		t.Fatalf("prepareAutopilotWorktree failed: %v", err)
 	}
 	if _, err := os.Stat(hookMarker); err == nil {
@@ -950,7 +951,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	bindFakeOriginSlug(t, x6.repo, "acme/app")
 
 	// Create stacked worktree from origin/feat/parent-adv and add an unpushed child commit.
-	wt, created, stacked, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
+	wt, created, stacked, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", worktreePrepOpts{StackBase: "origin/feat/parent-adv", BlockingStack: true}, func(string, ...any) {})
 	if err != nil || !created || !stacked {
 		t.Fatalf("initial stacked worktree failed: wt=%s created=%v stacked=%v err=%v", wt, created, stacked, err)
 	}
@@ -973,7 +974,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, x6.repo, "fetch", "origin")
 
 	// Reusing the unpushed stacked worktree with blockingStack=true cleanly rebases.
-	_, created2, stacked2, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
+	_, created2, stacked2, _, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", worktreePrepOpts{StackBase: "origin/feat/parent-adv", BlockingStack: true}, func(string, ...any) {})
 	if err != nil || created2 || !stacked2 {
 		t.Fatalf("2516.6 regression: unpushed stacked worktree did not rebase onto advanced parent: created=%v stacked=%v err=%v", created2, stacked2, err)
 	}
@@ -998,7 +999,7 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 	runGitOrFail(t, x6.repo, "checkout", "main")
 	runGitOrFail(t, x6.repo, "branch", "-D", "feat/parent-adv")
 	runGitOrFail(t, x6.repo, "fetch", "origin")
-	_, _, stackedPushed, warnPushed, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", "origin/feat/parent-adv", true, false, func(string, ...any) {})
+	_, _, stackedPushed, warnPushed, err := x6.p.prepareAutopilotWorktree(context.Background(), x6.repo, "app-2", worktreePrepOpts{StackBase: "origin/feat/parent-adv", BlockingStack: true}, func(string, ...any) {})
 	if err != nil || !stackedPushed || warnPushed == "" {
 		t.Fatalf("2541.4: expected pushed stacked worktree preserved with warning, got stacked=%v warn=%q err=%v", stackedPushed, warnPushed, err)
 	}
@@ -1016,5 +1017,123 @@ func TestPreTaskAudit2516LeftoverFolderHookScrubAndStackedRebase(t *testing.T) {
 		if got := parseRepoHost(remote); got != want {
 			t.Fatalf("parseRepoHost(%q) = %q, want %q", remote, got, want)
 		}
+	}
+}
+
+// TestPreTaskPinnedStageWorktreeSafety proves WP-2075 + WP-2076 compatibility:
+// when restartSession reuses a pinned existing stage worktree, pre-task
+// preparation never fast-forwards or rebases unpushed stage commits, accepts
+// the restarting session's own lock (allowPID), and rejects unregistered or
+// escaping paths.
+func TestPreTaskPinnedStageWorktreeSafety(t *testing.T) {
+	ctx := context.Background()
+	x := newStartFixture(t, true)
+	runGitOrFail(t, x.repo, "checkout", "-b", "feat/stage-parent")
+	if err := os.WriteFile(filepath.Join(x.repo, "sp1.txt"), []byte("sp1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x.repo, "add", "sp1.txt")
+	runGitOrFail(t, x.repo, "commit", "-m", "Stage parent 1")
+	runGitOrFail(t, x.repo, "push", "origin", "feat/stage-parent")
+	runGitOrFail(t, x.repo, "checkout", "main")
+	bindFakeOriginSlug(t, x.repo, "acme/app")
+
+	// 1. Create a stage worktree from origin/feat/stage-parent and add an unpushed stage commit.
+	wt, created, stacked, _, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-wt", worktreePrepOpts{
+		StackBase:     "origin/feat/stage-parent",
+		BlockingStack: true,
+	}, func(string, ...any) {})
+	if err != nil || !created || !stacked {
+		t.Fatalf("create stage worktree: wt=%s created=%v stacked=%v err=%v", wt, created, stacked, err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "stage2.txt"), []byte("unpushed stage work\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, wt, "add", "stage2.txt")
+	runGitOrFail(t, wt, "commit", "-m", "Stage 2 unpushed commit")
+	stageSHA := runGitOrFail(t, wt, "rev-parse", "HEAD")
+
+	// When the pinned worktree already sits on stackBase, Pinned reports stacked=true and no warning.
+	wtSame, createdSame, stackedSame, warnSame, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-wt", worktreePrepOpts{
+		StackBase:     "origin/feat/stage-parent",
+		BlockingStack: true,
+		Pinned:        true,
+	}, func(string, ...any) {})
+	if err != nil || createdSame || !stackedSame || warnSame != "" || tidyReal(wtSame) != tidyReal(wt) {
+		t.Fatalf("pinned up-to-date worktree: wt=%s created=%v stacked=%v warn=%q err=%v", wtSame, createdSame, stackedSame, warnSame, err)
+	}
+
+	// 2. Advance origin/feat/stage-parent AND origin/main, then prepare with Pinned:true + BlockingStack:true.
+	// Unpushed stage commit SHA MUST NOT be rebased or clobbered.
+	runGitOrFail(t, x.repo, "checkout", "feat/stage-parent")
+	if err := os.WriteFile(filepath.Join(x.repo, "sp2.txt"), []byte("sp2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x.repo, "add", "sp2.txt")
+	runGitOrFail(t, x.repo, "commit", "-m", "Stage parent 2")
+	runGitOrFail(t, x.repo, "push", "origin", "feat/stage-parent")
+	runGitOrFail(t, x.repo, "checkout", "main")
+	runGitOrFail(t, x.repo, "branch", "-D", "feat/stage-parent")
+	runGitOrFail(t, x.repo, "fetch", "origin")
+
+	_, createdPin, stackedPin, warnPin, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-wt", worktreePrepOpts{
+		StackBase:     "origin/feat/stage-parent",
+		BlockingStack: true,
+		Pinned:        true,
+	}, func(string, ...any) {})
+	if err != nil || createdPin || stackedPin || !strings.Contains(warnPin, "left untouched") {
+		t.Fatalf("pinned advanced-parent worktree: created=%v stacked=%v warn=%q err=%v", createdPin, stackedPin, warnPin, err)
+	}
+	if afterSHA := runGitOrFail(t, wt, "rev-parse", "HEAD"); afterSHA != stageSHA {
+		t.Fatalf("WP-2076 regression: pinned stage worktree commit rewritten from %s to %s", stageSHA, afterSHA)
+	}
+
+	// 3. Also prove a clean behind pinned worktree is NOT fast-forwarded.
+	wtBehind, _, _, _, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-behind", worktreePrepOpts{}, func(string, ...any) {})
+	if err != nil {
+		t.Fatalf("create stage-behind: %v", err)
+	}
+	behindSHA := runGitOrFail(t, wtBehind, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(x.repo, "main-ahead.txt"), []byte("ahead\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runGitOrFail(t, x.repo, "add", "main-ahead.txt")
+	runGitOrFail(t, x.repo, "commit", "-m", "Main ahead")
+	runGitOrFail(t, x.repo, "push", "origin", "main")
+	runGitOrFail(t, x.repo, "fetch", "origin")
+	if _, _, _, _, err := x.p.prepareAutopilotWorktree(ctx, x.repo, "stage-behind", worktreePrepOpts{Pinned: true}, func(string, ...any) {}); err != nil {
+		t.Fatalf("pinned behind worktree failed: %v", err)
+	}
+	if afterBehind := runGitOrFail(t, wtBehind, "rev-parse", "HEAD"); afterBehind != behindSHA {
+		t.Fatalf("WP-2076 regression: pinned clean worktree fast-forwarded from %s to %s", behindSHA, afterBehind)
+	}
+
+	// 4. resolvePinnedWorktreeName: accepts own-PID lock, rejects other live PID,
+	// rejects unregistered folder, and rejects symlink escaping .claude/worktrees.
+	selfPID := os.Getpid()
+	runGitOrFail(t, x.repo, "worktree", "lock", "--reason", fmt.Sprintf("claude session test (pid %d)", selfPID), wt)
+	if got := resolvePinnedWorktreeName(ctx, x.repo, wt, selfPID, nil); got != "stage-wt" {
+		t.Fatalf("resolvePinnedWorktreeName rejected self-locked worktree: got %q, want stage-wt", got)
+	}
+	if got := resolvePinnedWorktreeName(ctx, x.repo, wt, selfPID+1, nil); got != "" {
+		t.Fatalf("resolvePinnedWorktreeName accepted worktree locked by another PID: got %q", got)
+	}
+	runGitOrFail(t, x.repo, "worktree", "unlock", wt)
+
+	stray := filepath.Join(x.repo, autopilotWorktrees, "stray-dir")
+	if err := os.MkdirAll(stray, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolvePinnedWorktreeName(ctx, x.repo, stray, selfPID, nil); got != "" {
+		t.Fatalf("resolvePinnedWorktreeName accepted unregistered directory: got %q", got)
+	}
+
+	outside := t.TempDir()
+	escapeLink := filepath.Join(x.repo, autopilotWorktrees, "escape-link")
+	if err := os.Symlink(outside, escapeLink); err != nil {
+		t.Fatal(err)
+	}
+	if got := resolvePinnedWorktreeName(ctx, x.repo, escapeLink, selfPID, nil); got != "" {
+		t.Fatalf("resolvePinnedWorktreeName accepted escaping symlink: got %q", got)
 	}
 }

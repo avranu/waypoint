@@ -227,17 +227,35 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 		return held("pre_task_blocked", "blocking stack_base_detect requires a worktree to stack onto %s", preLaunch.StackBase)
 	}
 	if rl.worktree {
-		// Allow reusing the idle session's own locked worktree before /exit (audit 2481.4).
-		worktreeNamePicked = worktreeNameForPID(ctx, rl.root, in.Key, s.PID)
+		// Reuse a pinned structured stage worktree when it already exists under
+		// .claude/worktrees/ so clean-session transitions stay on the same branch
+		// without clobbering unpushed stage commits (WP-2076 + WP-2075).
+		pinnedWorktree := false
+		if in.Worktree != "" {
+			if picked := resolvePinnedWorktreeName(ctx, rl.root, in.Worktree, s.PID, say); picked != "" {
+				worktreeNamePicked = picked
+				pinnedWorktree = true
+			}
+		}
+		if worktreeNamePicked == "" {
+			// Allow reusing the idle session's own locked worktree before /exit (audit 2481.4).
+			worktreeNamePicked = worktreeNameForPID(ctx, rl.root, in.Key, s.PID)
+		}
 		if worktreeNamePicked == "" {
 			return held("no_worktree", "no worktree for this session: every name for %s is taken", in.Key)
 		}
 		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
-		if rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended) {
+		if !pinnedWorktree && (rl.ended == "" || tidyReal(worktree) != tidyReal(rl.ended)) {
 			freeStaleLocks(ctx, rl.root, in.Key, say)
 		}
-		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, preLaunch.StackBase, hasBlockingStackBase(preLaunch.Plan), !preLaunch.GitSynced, say); prepErr != nil {
-			if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
+		prepOpts := worktreePrepOpts{
+			StackBase:     preLaunch.StackBase,
+			BlockingStack: hasBlockingStackBase(preLaunch.Plan),
+			FetchIfNew:    !preLaunch.GitSynced,
+			Pinned:        pinnedWorktree,
+		}
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, prepOpts, say); prepErr != nil {
+			if hasBlockingPostWorktree(preLaunch.Plan) || (!pinnedWorktree && preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
 				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
 			}
 			say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
@@ -246,7 +264,7 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 			if prepWarn != "" {
 				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
 			}
-			if preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
+			if !pinnedWorktree && preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
 				return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
 			}
 			effectiveStackBase := ""
@@ -457,4 +475,42 @@ func waitUntil(ctx context.Context, limit time.Duration, ok func() bool) bool {
 			return false
 		}
 	}
+}
+
+// resolvePinnedWorktreeName validates a pinned structured stage worktree path
+// against <root>/.claude/worktrees/<single-child> and returns its name if it
+// is a registered git worktree unlocked by other processes (ignoring allowPID,
+// the restarting session itself), logging why it falls back otherwise
+// (WP-2076, WP-2075).
+func resolvePinnedWorktreeName(ctx context.Context, root, pinned string, allowPID int, say func(string, ...any)) string {
+	if pinned == "" {
+		return ""
+	}
+	if !dirExists(pinned) {
+		if say != nil {
+			say("pinned worktree %s does not exist; creating a fresh worktree", pinned)
+		}
+		return ""
+	}
+	wtBase := filepath.Join(root, autopilotWorktrees)
+	rel, err := filepath.Rel(tidyReal(wtBase), tidyReal(pinned))
+	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		if say != nil {
+			say("pinned worktree %s is outside %s; creating a fresh worktree", pinned, wtBase)
+		}
+		return ""
+	}
+	if !isRegisteredWorktree(ctx, root, pinned) {
+		if say != nil {
+			say("pinned worktree %s is not a registered git worktree; creating a fresh worktree", pinned)
+		}
+		return ""
+	}
+	if lockedByOtherExcept(ctx, root, pinned, allowPID) {
+		if say != nil {
+			say("pinned worktree %s is locked by another process; creating a fresh worktree", pinned)
+		}
+		return ""
+	}
+	return rel
 }

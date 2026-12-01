@@ -375,21 +375,46 @@ func (p *runnerProc) waitPrepReady(ctx context.Context, issueKey string) string 
 	}
 }
 
+// worktreePrepOpts configures prepareAutopilotWorktree.
+type worktreePrepOpts struct {
+	StackBase     string
+	BlockingStack bool
+	FetchIfNew    bool
+	// Pinned is true when reusing an explicitly pinned structured stage worktree
+	// across a clean-session transition (WP-2076): never fast-forward or rebase
+	// its branch so unpushed stage commits and recorded SHAs stay untouched.
+	Pinned bool
+}
+
 // prepareAutopilotWorktree creates (or reuses) <root>/.claude/worktrees/<name>
-// BEFORE Claude Code is launched, starting from stackBase when provided (or the
-// default branch otherwise) and copying .worktreeinclude files (WP-2075, H10).
-// stacked is true ONLY when the worktree's HEAD actually sits on stackBase (or
-// is a previously pushed stacked branch descending from stackBase; audit 2455.7,
-// 2541.4). When fetchIfNew is true and a brand-new worktree is created, origin
-// is fetched first so restarts without git_sync never branch from stale refs
-// (audit 2541.9).
-func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, stackBase string, blockingStack, fetchIfNew bool, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
+// BEFORE Claude Code is launched, starting from opts.StackBase when provided
+// (or the default branch otherwise) and copying .worktreeinclude files
+// (WP-2075, H10). stacked is true ONLY when the worktree's HEAD actually sits
+// on opts.StackBase (or, for non-pinned worktrees, is a previously pushed
+// stacked branch descending from opts.StackBase; audit 2455.7, 2541.4). When
+// opts.FetchIfNew is true and a brand-new worktree is created, origin is
+// fetched first so restarts without git_sync never branch from stale refs
+// (audit 2541.9). When opts.Pinned is true and the worktree already exists,
+// git history is never mutated (no ff-only merge, no rebase) so WP-2076 stage
+// transitions never clobber unpushed stage commits.
+func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name string, opts worktreePrepOpts, say func(string, ...any)) (path string, created, stacked bool, warn string, err error) {
+	stackBase := opts.StackBase
 	target := filepath.Join(root, autopilotWorktrees, name)
 	if dirExists(target) {
 		// Never treat a stray non-worktree directory as a git worktree: running
 		// git -C target would walk up to the main checkout (audit 2516.2).
 		if !isRegisteredWorktree(ctx, root, target) {
 			return "", false, false, "", fmt.Errorf("path %s exists but is not a registered git worktree", target)
+		}
+		if opts.Pinned {
+			if stackBase != "" {
+				stacked = gitRefIsAncestor(ctx, target, stackBase)
+				if !stacked {
+					warn = fmt.Sprintf("pinned stage worktree %s left untouched (not rebased onto %s)", target, stackBase)
+					say("%s", warn)
+				}
+			}
+			return target, false, stacked, warn, nil
 		}
 		// If a previous held attempt left behind an untouched clean worktree
 		// whose HEAD is strictly behind the freshly fetched target base
@@ -413,14 +438,14 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, s
 			stacked = gitRefIsAncestor(ctx, target, stackBase)
 			// If a clean worktree was already stacked on stackBase (shares
 			// commits from stackBase beyond defaultBase) and stackBase advanced:
-			// - When blockingStack is true AND the branch has no pushed commits
+			// - When BlockingStack is true AND the branch has no pushed commits
 			//   or merge commits, cleanly rebase onto updated stackBase (2516.6).
 			// - Never rewrite pushed commits, merge commits, or advisory stacks
 			//   (audit 2541.4); if already stacked & pushed, preserve history
 			//   and let the agent handle rebasing with a clear warning.
 			if !stacked && codeindex.CheckRef(stackBase) == nil &&
 				gitWorktreeDescendsFromStack(ctx, target, stackBase, defaultBase) {
-				if blockingStack && clean && !gitWorktreeBranchPushed(ctx, target) && !gitWorktreeHasMergesSince(ctx, target, stackBase) {
+				if opts.BlockingStack && clean && !gitWorktreeBranchPushed(ctx, target) && !gitWorktreeHasMergesSince(ctx, target, stackBase) {
 					rb := exec.CommandContext(ctx, "git", "-C", target, "-c", "core.hooksPath=/dev/null", "rebase", stackBase) // #nosec G204 -- validated git ref
 					rb.Env = runnerScrubbedGitEnv()
 					if err := rb.Run(); err == nil {
@@ -448,7 +473,7 @@ func (p *runnerProc) prepareAutopilotWorktree(ctx context.Context, root, name, s
 	if err != nil {
 		return "", false, false, "", err
 	}
-	made, err := makeWorktreeScrubbed(ctx, repo, name, "", stackBase, fetchIfNew, say)
+	made, err := makeWorktreeScrubbed(ctx, repo, name, "", stackBase, opts.FetchIfNew, say)
 	if err != nil {
 		return "", false, false, "", err
 	}

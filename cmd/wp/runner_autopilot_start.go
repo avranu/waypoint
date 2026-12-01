@@ -185,7 +185,11 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
 	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
 	setupRan := false
-	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, preLaunch.StackBase, hasBlockingStackBase(preLaunch.Plan), false, say); prepErr != nil {
+	prepOpts := worktreePrepOpts{
+		StackBase:     preLaunch.StackBase,
+		BlockingStack: hasBlockingStackBase(preLaunch.Plan),
+	}
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, prepOpts, say); prepErr != nil {
 		// Fail closed if any blocking post_worktree or blocking stack_base step
 		// depends on the prepared worktree (audit 2455.5).
 		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
