@@ -1968,3 +1968,94 @@ func TestStructuredAudit2546ReviewerAndWorkflowList(t *testing.T) {
 		t.Fatalf("agent edit of a blind workflow = %v", err)
 	}
 }
+
+// Audit #2562: a session-less or unnamed agent can't submit a stage that
+// isn't its own, an orphaned stage review is cancelled, a worktree must be
+// an absolute path, and no reviewer chain puts the author's family first.
+func TestStructuredAudit2562(t *testing.T) {
+	a := newAPEnv(t)
+	registerAuditRunner(a)
+	e := a.env
+	attachTestRepo(t, e, a.p, "robin/app")
+	owner := &Actor{User: e.admin.User, Agent: "anthropic/claude-opus-5-5", Session: a.session}
+	iss := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Stage ownership", Agent: "any"})
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, owner, a.p.Key, iss.Key, "robin/app", "", "relative/wt"); !IsInvalid(err) {
+		t.Fatalf("relative worktree = %v", err)
+	}
+	if _, err := e.s.StartStructuredWorkflow(e.ctx, owner, a.p.Key, iss.Key, "robin/app", "", "/tmp/wt-own"); err != nil {
+		t.Fatalf("start: %v", err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, owner, a.p.Key, iss.Key, StageFinishInput{PlanText: "x", Worktree: "/tmp/../etc"}); !IsInvalid(err) {
+		t.Fatalf("worktree with .. = %v", err)
+	}
+	// Unclaimed and bound to owner's session: a token with no session or
+	// name, an MCP client, and a named agent without a session are refused.
+	for name, intruder := range map[string]*Actor{
+		"token": {User: e.admin.User, Permissions: PermissionSet{PermIssuesEdit: true}},
+		"mcp":   {User: e.admin.User, MCP: true},
+		"named": {User: e.admin.User, Agent: "openai/gpt-5"},
+	} {
+		if _, err := e.s.FinishStructuredStage(e.ctx, intruder, a.p.Key, iss.Key, StageFinishInput{PlanText: "hijack"}); !errors.Is(err, ErrForbidden) {
+			t.Fatalf("%s finish of another session's stage = %v", name, err)
+		}
+	}
+	// Claimed by owner: an unnamed token still can't pass the claim check.
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE issues SET claimed_by = ? WHERE id = ?`, owner.Agent, iss.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, &Actor{User: e.admin.User, Permissions: PermissionSet{PermIssuesEdit: true}}, a.p.Key, iss.Key, StageFinishInput{PlanText: "hijack"}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("unnamed token on a claimed stage = %v", err)
+	}
+	if _, err := e.s.FinishStructuredStage(e.ctx, owner, a.p.Key, iss.Key, StageFinishInput{PlanText: "## Plan\nDo it.", Summary: "plan"}); err != nil {
+		t.Fatalf("owner finish: %v", err)
+	}
+	// A review no stage records (the stage's write failed after the launch)
+	// is cancelled once it is old enough.
+	aid := activeStageAuditID(t, e, iss.ID)
+	e.s.Wait()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE structured_stage_runs SET audit_id = NULL WHERE audit_id = ?`, aid); err != nil {
+		t.Fatal(err)
+	}
+	e.s.reconcileReviewingStages(e.ctx)
+	if got, _ := e.s.auditRow(e.ctx, aid); got.Status == AuditCancelled {
+		t.Fatalf("a just-queued review was cancelled before its stage could record it")
+	}
+	if _, err := e.s.db.W.ExecContext(e.ctx, `UPDATE code_audits SET created_at = ? WHERE id = ?`, e.s.nowMS()-orphanStageAuditAge.Milliseconds()-1, aid); err != nil {
+		t.Fatal(err)
+	}
+	e.s.reconcileReviewingStages(e.ctx)
+	e.s.Wait()
+	if got, _ := e.s.auditRow(e.ctx, aid); got.Status != AuditCancelled {
+		t.Fatalf("orphaned stage review = %s, want cancelled", got.Status)
+	}
+
+	// The author's family never reviews first, in any round.
+	for _, c := range []struct {
+		author string
+		run    StructuredStageRun
+		round  int
+	}{
+		{"anthropic/claude-opus-5-5", StructuredStageRun{}, 1},
+		{"anthropic/claude-opus-5-5", StructuredStageRun{FirstReviewModel: "claude/opus"}, 1},
+		{"grok-4.7-high", StructuredStageRun{}, 1},
+		{"anthropic/claude-sonnet-5-5", StructuredStageRun{FollowupReviewModel: "claude/sonnet"}, 2},
+		{"cursor/grok-4.7-high", StructuredStageRun{FollowupReviewModel: "cursor/grok-4.7-high"}, 2},
+	} {
+		chain, _, label := e.s.stageReviewChain(e.ctx, &c.run, c.round, c.author)
+		if len(chain) == 0 || sameModelFamily(chain[0], c.author) {
+			t.Errorf("author %s, round %d, %+v: chain %+v (label %s) starts with the author's family", c.author, c.round, c.run, chain, label)
+		}
+	}
+	if got := authorFamilyLast([]AgentModel{{CLI: "claude", Model: "sonnet"}, {CLI: "cursor", Model: "grok-4.7-high"}}, "claude-opus"); got[0].CLI != "cursor" || len(got) != 2 {
+		t.Errorf("without a gateway the author's family is the last resort: %+v", got)
+	}
+	if got := authorFamilyLast([]AgentModel{{CLI: "claude", Model: "sonnet"}, {CLI: GatewayCLI, Model: gatewayAuditModel}}, "claude-opus"); len(got) != 1 || got[0].CLI != GatewayCLI {
+		t.Errorf("with the gateway the author's family is dropped: %+v", got)
+	}
+	if got := authorFamilyLast([]AgentModel{{CLI: "claude", Model: "sonnet"}}, "claude-opus"); len(got) != 2 || got[0].CLI != "cursor" || got[1].CLI != "claude" {
+		t.Errorf("a chain of the author's family alone gets another family's reviewer first: %+v", got)
+	}
+	if got := authorFamilyLast([]AgentModel{{CLI: "claude", Model: "sonnet"}}, ""); len(got) != 1 {
+		t.Errorf("an unknown author changes nothing: %+v", got)
+	}
+}

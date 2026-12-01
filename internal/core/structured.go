@@ -8,11 +8,17 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
+	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/wql"
 )
+
+// Stage prompts fence reviewer notes with core's untrustedBlock, which
+// strips look-alike tags too.
+func init() { stages.UntrustedBlock = untrustedBlock }
 
 // maxStageReviewFailures is how many reviews of one round may fail outright
 // before a failure uses the round up.
@@ -413,6 +419,9 @@ func (s *Service) StartStructuredWorkflow(ctx context.Context, actor *Actor, pro
 	if err != nil {
 		return nil, err
 	}
+	if worktree, err = stageWorktree(worktree); err != nil {
+		return nil, err
+	}
 	if active, err := s.stages.ActiveStage(ctx, iss.ID); err != nil {
 		return nil, err
 	} else if active != nil {
@@ -532,12 +541,24 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 
 	// Only the bound session / claiming agent (or a direct human) may submit an
 	// active stage so another agent cannot consume rounds or hijack session_id (2547.10).
+	// An agent with no session (a token or MCP call) or no name proves
+	// nothing by its absence: it must be the bound session or hold the claim
+	// (2562.1).
 	if actor.IsAgent() {
-		if cur.SessionID != nil && *cur.SessionID > 0 && actor.Session > 0 && *cur.SessionID != actor.Session {
-			return nil, kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
-		}
-		if iss.ClaimedBy != "" && actor.AgentName() != "" && !AgentMatches(iss.ClaimedBy, actor.AgentName()) {
-			return nil, kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, actor.AgentName())
+		bound := cur.SessionID != nil && *cur.SessionID > 0
+		holdsClaim := iss.ClaimedBy != "" && actor.AgentName() != "" && AgentMatches(iss.ClaimedBy, actor.AgentName())
+		switch {
+		case bound && actor.Session > 0:
+			if *cur.SessionID != actor.Session {
+				return nil, kernel.Forbidden("stage %q on %s is bound to another session", cur.StageName, iss.Key)
+			}
+		case iss.ClaimedBy == "" && !bound && actor.Session > 0:
+			// An unbound stage of an unclaimed task binds to the first
+			// session that submits it (a person's restart leaves it so).
+		case iss.ClaimedBy == "":
+			return nil, kernel.Forbidden("stage %q on %s isn't this session's: take the task first (wp take %s)", cur.StageName, iss.Key, iss.Key)
+		case !holdsClaim:
+			return nil, kernel.Forbidden("issue %s is claimed by %s; cannot submit stage as %s", iss.Key, iss.ClaimedBy, kernel.FirstNonEmpty(actor.AgentName(), "an unnamed agent"))
 		}
 	}
 
@@ -578,8 +599,10 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 			cur.Branch = br
 		}
 	}
-	if strings.TrimSpace(in.Worktree) != "" {
-		cur.Worktree = strings.TrimSpace(in.Worktree)
+	if wt, err := stageWorktree(in.Worktree); err != nil {
+		return nil, err
+	} else if wt != "" {
+		cur.Worktree = wt
 	}
 	if strings.TrimSpace(in.ArtifactRef) != "" {
 		cur.ArtifactRef = strings.TrimSpace(in.ArtifactRef)
@@ -730,7 +753,7 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 			return nil, err
 		}
 		if !ok {
-			s.cancelUnownedStageAudit(ctx, audit.ID)
+			s.cancelUnownedStageAudit(context.WithoutCancel(ctx), audit.ID)
 			return nil, kernel.Invalid("stage %q changed state concurrently; retry after checking `wp stage status %s`", cur.StageName, iss.Key)
 		}
 		msg := fmt.Sprintf("Stage %q submitted for independent adversarial review (round %d/%d, audit #%d, reviewer %s). End your turn while the review runs.",
@@ -766,15 +789,31 @@ func (s *Service) FinishStructuredStage(ctx context.Context, actor *Actor, proje
 	return res, nil
 }
 
+// stageWorktree is a stage's worktree directory as given, cleaned: an
+// absolute path without "..", control characters or more than 512 bytes,
+// since every viewer of the project reads it (2562.3). "" stays "".
+func stageWorktree(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", nil
+	}
+	dir, ok := cleanDir(raw)
+	if !ok || strings.ContainsFunc(dir, unicode.IsControl) {
+		return "", kernel.Invalid("worktree must be an absolute directory path without .. (got %q)", ClipText(raw, 100, "…"))
+	}
+	return dir, nil
+}
+
 // cancelUnownedStageAudit cancels a just-queued stage review that no stage row
 // recorded, never one a concurrent winner owns (2525.12).
 func (s *Service) cancelUnownedStageAudit(ctx context.Context, auditID int64) {
 	ownerStage, err := s.stages.StageByAuditID(ctx, auditID)
+	// A failed read (the write that just failed may be why) still cancels:
+	// a review nobody owns runs on and its result is dropped, while one a
+	// winner owned and lost is retried without using up a round.
 	if err != nil {
 		s.log.WarnContext(ctx, "structured stage: verify audit owner before cancel", "audit", auditID, "err", err)
-		return
-	}
-	if ownerStage != nil {
+	} else if ownerStage != nil {
 		return
 	}
 	if _, err := s.CancelAudit(ctx, SystemActor(), auditID); err != nil {
@@ -921,6 +960,7 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 	if s.stages == nil {
 		return
 	}
+	s.cancelOrphanStageAudits(ctx)
 	list, err := s.stages.ReconcilableReviewingStages(ctx)
 	if err != nil {
 		s.log.WarnContext(ctx, "structured stage: reconcile sweep", "err", err)
@@ -932,6 +972,22 @@ func (s *Service) reconcileReviewingStages(ctx context.Context) {
 			s.settleStageFromAudit(ctx, &st, *st.AuditID)
 		}
 	}
+}
+
+// orphanStageAuditAge is how long a queued stage review may go without a
+// stage row recording it before it counts as orphaned: longer than the gap
+// between queuing it and the row's update.
+const orphanStageAuditAge = 10 * time.Minute
+
+// cancelOrphanStageAudits cancels open stage reviews that no stage records,
+// whatever left them so (a failed or interrupted write after the launch),
+// since their results would be dropped (2546.16, 2562.4).
+func (s *Service) cancelOrphanStageAudits(ctx context.Context) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id FROM code_audits a
+		WHERE a.purpose = ? AND a.status IN (?, ?) AND a.created_at < ?
+		AND NOT EXISTS (SELECT 1 FROM structured_stage_runs r WHERE r.audit_id = a.id)`,
+		AuditStageReview, AuditQueued, AuditRunning, s.nowMS()-orphanStageAuditAge.Milliseconds())
+	s.cancelAuditRows(ctx, rows, err, "cancel an orphaned stage review")
 }
 
 func (s *Service) settleStageFromAudit(ctx context.Context, cur *StructuredStageRun, auditID int64) {
@@ -1456,7 +1512,6 @@ func (s *Service) loadLinkedIssuePlan(ctx context.Context, actor *Actor, issueID
 }
 
 func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun, round int, authorModel string) (chain []AgentModel, weakest, label string) {
-	authorIsClaude := isClaudeModel(authorModel)
 	hasGateway := false
 	if _, _, why := s.gatewayTasksLLM(ctx); why == "" {
 		hasGateway = true
@@ -1466,11 +1521,10 @@ func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun,
 		if spec := strings.TrimSpace(cur.FirstReviewModel); spec != "" {
 			if m, err := parseStageModel(spec); err == nil {
 				chain = append(chain, m)
-				// Add competent fallbacks if the preferred Round 1 CLI isn't on a runner.
-				// Skip same-family claude/sonnet when authoring model is Claude AND a
-				// gateway is configured; when no gateway exists, keep claude/sonnet as
-				// fallback so Claude-only runners are never trapped (2465.34, 2507.3).
-				if m.CLI != "claude" && (!authorIsClaude || !hasGateway) {
+				// Competent fallbacks if the preferred Round 1 CLI isn't on a
+				// runner; authorFamilyLast keeps the author's family off it
+				// (2465.34, 2507.3, 2546.19, 2546.40).
+				if m.CLI != "claude" {
 					chain = append(chain, AgentModel{CLI: "claude", Model: "sonnet"})
 				}
 				if m.CLI == GatewayCLI {
@@ -1479,29 +1533,28 @@ func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun,
 					chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
 					weakest = trustedAuditBar
 				}
-				chain = withoutAuthorGrok(chain, authorModel)
+				chain = authorFamilyLast(chain, authorModel)
 				return chain, weakest, auditModelName(chain[0])
 			}
 		}
-		// Competent first-round default: Grok 4.7 high, gateway at trustedAuditBar,
-		// and Claude Sonnet when author is not Claude (or when no gateway is configured).
+		// Competent first-round default: Grok 4.7 high, gateway at
+		// trustedAuditBar, then Claude Sonnet.
 		chain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}}
 		if hasGateway {
 			chain = append(chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel})
 			weakest = trustedAuditBar
 		}
-		if !authorIsClaude || !hasGateway {
-			chain = append(chain, AgentModel{CLI: "claude", Model: "sonnet"})
-		}
-		chain = withoutAuthorGrok(chain, authorModel)
+		chain = append(chain, AgentModel{CLI: "claude", Model: "sonnet"})
+		chain = authorFamilyLast(chain, authorModel)
 		return chain, weakest, auditModelName(chain[0])
 	}
 	if spec := strings.TrimSpace(cur.FollowupReviewModel); spec != "" {
 		if m, err := parseStageModel(spec); err == nil {
-			return []AgentModel{m}, "", auditModelName(m)
+			chain = authorFamilyLast([]AgentModel{m}, authorModel)
+			return chain, "", auditModelName(chain[0])
 		}
 	}
-	chain = s.defaultAuditChain(ctx)
+	chain = authorFamilyLast(s.defaultAuditChain(ctx), authorModel)
 	if len(chain) > 0 {
 		label = auditModelName(chain[0])
 	} else {
@@ -1510,23 +1563,52 @@ func (s *Service) stageReviewChain(ctx context.Context, cur *StructuredStageRun,
 	return chain, "", label
 }
 
-// withoutAuthorGrok drops Grok reviewers from a first-round chain when Grok
-// wrote the work, unless nothing else is left to review it.
-func withoutAuthorGrok(chain []AgentModel, authorModel string) []AgentModel {
-	isGrok := func(model string) bool { return strings.Contains(strings.ToLower(model), "grok") }
-	if !isGrok(authorModel) {
-		return chain
-	}
-	others := slices.DeleteFunc(slices.Clone(chain), func(m AgentModel) bool { return isGrok(m.Model) })
+// authorFamilyLast keeps reviewers of the author's own model family from
+// reviewing its work: they are dropped when the chain has the gateway (which
+// always answers), else moved behind every other reviewer, so one reviews
+// only when no runner can take another family's (2507.3). A chain of the
+// author's family alone gets the first-round defaults of another family
+// ahead of it.
+func authorFamilyLast(chain []AgentModel, authorModel string) []AgentModel {
+	same := func(m AgentModel) bool { return sameModelFamily(m, authorModel) }
+	others := slices.DeleteFunc(slices.Clone(chain), same)
 	if len(others) == 0 {
+		// Nothing of another family to put first: add the competent
+		// first-round reviewers that are.
+		for _, m := range []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "claude", Model: "sonnet"}} {
+			if !same(m) {
+				others = append(others, m)
+			}
+		}
+		if len(others) == 0 {
+			return chain
+		}
+	} else if len(others) == len(chain) {
 		return chain
 	}
-	return others
+	if slices.ContainsFunc(others, func(m AgentModel) bool { return m.CLI == GatewayCLI }) {
+		return others
+	}
+	return append(others, slices.DeleteFunc(slices.Clone(chain), func(m AgentModel) bool { return !same(m) })...)
 }
 
-func isClaudeModel(model string) bool {
-	low := strings.ToLower(strings.TrimSpace(model))
-	return strings.Contains(low, "claude") || strings.Contains(low, "sonnet") || strings.Contains(low, "opus") || strings.Contains(low, "haiku")
+// sameModelFamily: reviewer m is of the family (gatewayFamilies) of the
+// model that wrote the work; false when the author's model isn't known.
+func sameModelFamily(m AgentModel, authorModel string) bool {
+	author := strings.ToLower(strings.TrimSpace(authorModel))
+	if author == "" {
+		return false
+	}
+	name := strings.ToLower(m.CLI + "/" + m.Model)
+	has := func(text string) func(string) bool {
+		return func(w string) bool { return strings.Contains(text, w) }
+	}
+	for _, f := range gatewayFamilies {
+		if slices.ContainsFunc(f.words, has(author)) && slices.ContainsFunc(f.words, has(name)) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseStageModel(spec string) (AgentModel, error) {
