@@ -322,7 +322,9 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 		return nil, err
 	}
 	wait = min(max(wait, 0), shipNewsMax)
-	defer s.openShipWait(session, task)()
+	end := s.openWait(session, task, 0)
+	linger := true
+	defer func() { end(linger) }()
 	ch := s.stopWaits.addShip(session)
 	defer s.stopWaits.removeShip(session, ch)
 	deadline := time.NewTimer(wait)
@@ -331,6 +333,9 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 	defer recheck.Stop()
 	for {
 		if got, err := s.shipNewsNow(ctx, session, task); err != nil || got != nil {
+			if err == nil && (got.Outcome == ShipNewsPull || got.Outcome == ShipNewsEnded) {
+				linger = false
+			}
 			s.logShipNews(ctx, session, task, got)
 			return got, err
 		}
@@ -341,6 +346,9 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		case <-ctx.Done():
+			// Caller disconnected or cancelled: release the hold immediately so
+			// a prompt or stop hook can deliver findings without a 15s delay (WP-2139).
+			linger = false
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		}
@@ -352,7 +360,7 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 // round's state says.
 func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNews, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%') ORDER BY m.id`, session)
+		WHERE m.session_id = ? AND m.state = 'queued' AND `+shipReviewNewsSQL+` ORDER BY m.id`, session)
 	if err != nil {
 		return nil, err
 	}
@@ -524,7 +532,9 @@ func (s *Service) AckShipNews(ctx context.Context, actor *Actor, cliID, machine,
 	return nil
 }
 
-// shipNewsKey: the step key is news a wp ship's wait delivers: an audit's,
+// shipNewsKey: the step key is news a wp ship's wait delivers (acked via
+// AckShipNews, or marked delivered directly by takeMessages once unheld —
+// including on UserPromptSubmit for CLI-polled sessions, WP-2139): an audit's,
 // a CLI-delivered adversarial review round's (WP-2021), the check of a
 // session's marks (the review's wait), or the failed checks of its pull
 // request (the checks' wait).

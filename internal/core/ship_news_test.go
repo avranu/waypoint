@@ -289,7 +289,7 @@ func TestShipNewsHeldWhileAWaiterIsOpen(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop")
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
 		return err
 	})
 	if err != nil {
@@ -407,7 +407,7 @@ func (a *apEnv) takeStop(t *testing.T) []*SessionMessage {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop")
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
 		return err
 	})
 	if err != nil {
@@ -574,15 +574,22 @@ func TestHookTakesMessagesAcrossReadsOfTheQueue(t *testing.T) {
 	}
 }
 
-// Non-Claude CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI)
-// don't receive tmux prompt-typing, so if wp ship's AwaitShipNews wait drops
-// (e.g. --no-wait or a server restart), queued review/audit/check findings
-// must be delivered when the user resumes the thread via UserPromptSubmit —
-// without stealing from an active AwaitShipNews wait, delivering unrelated
-// active work messages, or changing Claude Code's prompt behavior (WP-2139).
+// Non-Claude CLI-polled harnesses that send UserPromptSubmit (Antigravity today;
+// Codex, OpenCode, Gemini CLI as their prompt hooks land) don't receive tmux
+// prompt-typing, so if wp ship's AwaitShipNews wait drops (e.g. --no-wait or a
+// server restart), unheld review/check and round-bound audit findings are
+// delivered when the user resumes the thread via UserPromptSubmit — while
+// respecting active/lingering AwaitShipNews holds, /wp stop, agent pauses,
+// unbound standalone audits, ended rounds, unrelated active work, and Claude
+// Code's existing behavior (WP-2139).
 func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	a, held, round := shipNewsEnv(t)
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	// deliverCLIReview transitions the review round to RoundRunning in the same
+	// transaction it queues review:<roundID> (autopilot_step.go:1883-1897).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
 		t.Fatal(err)
 	}
 	reviewKey := "review:" + itoa64(round)
@@ -591,20 +598,31 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	}
 	auditKey := a.queueNews(t, "audit:", round, "audit findings for round")
 	checkKey := a.queueNews(t, "check:", round, "mark check disagreed")
+	// Standalone audit not bound to any review round or PR must wait for start/stop (2609.3).
+	resAud, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key)
+		VALUES (?, (SELECT id FROM forges LIMIT 1), 'acme/app', 'branch', ?, ?, '')`, a.p.ID, a.admin.ID(), a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneAuditID, _ := resAud.LastInsertId()
+	standaloneAuditKey := "audit:" + itoa64(standaloneAuditID) + ":done"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "standalone audit findings", standaloneAuditKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
 	otherKey := "work:next-task"
 	if _, err := a.s.storeMessage(a.ctx, a.session, "unrelated active work", otherKey, messageFrom{}, false); err != nil {
 		t.Fatal(err)
 	}
 
-	promptHook := func(cliID, cliName, prompt string) *HookResult {
+	promptHook := func(e *apEnv, cliName, prompt string) *HookResult {
 		t.Helper()
-		res, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		res, err := e.s.SessionHook(e.ctx, e.ag, []HookEvent{{
 			Event:     "UserPromptSubmit",
-			SessionID: cliID,
+			SessionID: e.cli,
 			Machine:   "box",
 			CLI:       cliName,
 			Prompt:    prompt,
-			At:        a.clockNow().UnixMilli(),
+			At:        e.clockNow().UnixMilli(),
 		}})
 		if err != nil {
 			t.Fatal(err)
@@ -612,11 +630,11 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		return res
 	}
 
-	// 1. While an AwaitShipNews wait holds this task's round news, UserPromptSubmit
-	// must NOT steal it.
+	// 1. While an AwaitShipNews wait holds this task's round news (and inside its
+	// 15s reconnect linger after normal return), UserPromptSubmit must NOT steal it.
 	endWait := a.s.openShipWait(a.session, held.ID)
-	resHeld := promptHook(a.cli, "antigravity", "status?")
-	for _, k := range []string{reviewKey, auditKey, checkKey, otherKey} {
+	resHeld := promptHook(a, "antigravity", "status?")
+	for _, k := range []string{reviewKey, auditKey, checkKey, standaloneAuditKey, otherKey} {
 		if st, _ := a.messageState(k); st != MessageQueued {
 			t.Fatalf("while ship wait is open, %s became %s (text=%q)", k, st, resHeld.Text)
 		}
@@ -624,17 +642,63 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if resHeld.Text != "" {
 		t.Fatalf("expected empty prompt text while ship wait is open, got %q", resHeld.Text)
 	}
-
-	// 2. Once the wait ends and its linger elapses (as after --no-wait or a server
-	// restart), UserPromptSubmit delivers review/audit/check findings for the
-	// CLI-polled session while leaving unrelated active work queued.
 	endWait()
+	a.setClock(a.clockNow().Add(shipWaitLinger / 2))
+	if resLinger := promptHook(a, "antigravity", "still inside linger"); resLinger.Text != "" {
+		t.Fatalf("expected empty prompt text inside shipWaitLinger, got %q", resLinger.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("inside shipWaitLinger, %s became %s", k, st)
+		}
+	}
+
+	// 2. Once linger elapses, /wp stop and agent pause must still suppress prompt
+	// delivery of active review/check/audit findings (2609.1).
 	a.setClock(a.clockNow().Add(shipWaitLinger + time.Second))
-	res := promptHook(a.cli, "antigravity", "continue")
-	for _, want := range []string{"review findings for round", "audit findings for round", "mark check disagreed"} {
+	if resStop := promptHook(a, "antigravity", "/wp stop"); resStop.Block != SessionStoppedLine {
+		t.Fatalf("/wp stop = %+v", resStop)
+	}
+	if resLeft := promptHook(a, "antigravity", "hello while stopped"); resLeft.Text != "" {
+		t.Fatalf("expected empty prompt text after /wp stop, got %q", resLeft.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("after /wp stop, %s became %s", k, st)
+		}
+	}
+	if resCont := promptHook(a, "antigravity", "/wp continue"); !strings.HasPrefix(resCont.Block, SessionContinuedLine) {
+		t.Fatalf("/wp continue = %+v", resCont)
+	}
+	if _, err := a.s.PauseAgents(a.ctx, a.admin, "any", "quota pause", true); err != nil {
+		t.Fatal(err)
+	}
+	if resPaused := promptHook(a, "antigravity", "hello while paused"); resPaused.Text != "" {
+		t.Fatalf("expected empty prompt text while paused, got %q", resPaused.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("while paused, %s became %s", k, st)
+		}
+	}
+	if _, err := a.s.ResumeAgents(a.ctx, a.admin, "any"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Unheld prompt delivers live review/check and round-bound audit findings
+	// with the proper adversarial-review header (2609.7), while leaving standalone
+	// unbound audits (2609.3) and unrelated active work queued.
+	res := promptHook(a, "antigravity", "continue")
+	for _, want := range []string{"Waypoint, findings from your adversarial review:", "review findings for round", "audit findings for round", "mark check disagreed"} {
 		if !strings.Contains(res.Text, want) {
 			t.Fatalf("expected prompt text to include %q, got %q", want, res.Text)
 		}
+	}
+	if strings.Contains(res.Text, "your next task, queued for when you finished") {
+		t.Fatalf("review findings should not use queued-next-task header: %q", res.Text)
+	}
+	if strings.Contains(res.Text, "standalone audit findings") {
+		t.Fatalf("unbound standalone audit should stay queued on prompt, got %q", res.Text)
 	}
 	if strings.Contains(res.Text, "unrelated active work") {
 		t.Fatalf("unrelated active work should stay queued on prompt, got %q", res.Text)
@@ -644,29 +708,76 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 			t.Errorf("%s: got state=%s via=%q, want delivered via prompt", k, st, via)
 		}
 	}
-	if st, _ := a.messageState(otherKey); st != MessageQueued {
-		t.Errorf("unrelated active work %s became %s, want queued", otherKey, st)
+	for _, k := range []string{standaloneAuditKey, otherKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Errorf("%s became %s, want queued", k, st)
+		}
 	}
 
-	// 3. Claude Code sessions keep existing behavior: active review/audit messages
-	// wait for start/stop/tmux, not UserPromptSubmit.
-	a2, _, round2 := shipNewsEnv(t)
-	claudeAudit := a2.queueNews(t, "audit:", round2, "claude audit findings")
-	resClaude, err := a2.s.SessionHook(a2.ctx, a2.ag, []HookEvent{{
-		Event:     "UserPromptSubmit",
-		SessionID: a2.cli,
-		Machine:   "box",
-		CLI:       "claude",
-		Prompt:    "continue",
-		At:        a2.clockNow().UnixMilli(),
-	}})
+	// 4. Stale review:<roundID> from an ended round is cancelled, never delivered
+	// on prompt (2609.6), and a canceled AwaitShipNews wait (ctx.Done) drops its
+	// hold immediately without a 15s linger delay (2609.5).
+	a3, held3, round3 := shipNewsEnv(t)
+	if _, err := a3.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex' WHERE id = ?`, a3.session); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancelWait := context.WithCancel(a3.ctx)
+	waitDone := make(chan struct{})
+	go func() {
+		defer close(waitDone)
+		_, _ = a3.s.AwaitShipNews(waitCtx, a3.ag, a3.cli, "box", held3.Key, 10*time.Second)
+	}()
+	time.Sleep(150 * time.Millisecond)
+	cancelWait()
+	<-waitDone
+	liveReviewKey := "review:" + itoa64(round3)
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "codex findings right after disconnect", liveReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	// No clock advance: disconnected wait must not linger 15s (2609.5).
+	resAfterCancel := promptHook(a3, "codex", "resume after disconnect")
+	if !strings.Contains(resAfterCancel.Text, "codex findings right after disconnect") {
+		t.Fatalf("expected immediate delivery after ctx.Done disconnect, got %q", resAfterCancel.Text)
+	}
+	// Now verify an ended round's review:<id> is cancelled rather than delivered (2609.6).
+	resEnded, err := a3.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, body, created_at, updated_at) VALUES (?, 'review', 'interrupted', '', ?, ?)`, held3.ID, a3.clockNow().UnixMilli(), a3.clockNow().UnixMilli())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if strings.Contains(resClaude.Text, "claude audit findings") {
-		t.Fatalf("claude session should not take active audit news on prompt, got %q", resClaude.Text)
+	endedRound, _ := resEnded.LastInsertId()
+	staleReviewKey := "review:" + itoa64(endedRound)
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "stale interrupted review", staleReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
 	}
-	if st, _ := a2.messageState(claudeAudit); st != MessageQueued {
-		t.Errorf("claude audit news became %s, want queued", st)
+	if resStale := promptHook(a3, "codex", "next prompt"); strings.Contains(resStale.Text, "stale interrupted review") {
+		t.Fatalf("ended round review message must not be delivered: %q", resStale.Text)
+	}
+	if st, _ := a3.messageState(staleReviewKey); st != "cancelled" {
+		t.Errorf("ended round review message state = %s, want cancelled", st)
+	}
+
+	// 5. Claude Code sessions (explicitly pinned to cli='claude') keep existing
+	// behavior: active review:, check:, and audit: messages wait for start/stop/tmux,
+	// not UserPromptSubmit (2609.8).
+	a2, _, round2 := shipNewsEnv(t)
+	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'claude' WHERE id = ?`, a2.session); err != nil {
+		t.Fatal(err)
+	}
+	claudeReview := "review:" + itoa64(round2)
+	if _, err := a2.s.storeMessage(a2.ctx, a2.session, "claude review findings", claudeReview, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	claudeAudit := a2.queueNews(t, "audit:", round2, "claude audit findings")
+	claudeCheck := a2.queueNews(t, "check:", round2, "claude check findings")
+	resClaude := promptHook(a2, "claude", "continue")
+	for _, forbid := range []string{"claude review findings", "claude audit findings", "claude check findings"} {
+		if strings.Contains(resClaude.Text, forbid) {
+			t.Fatalf("claude session should not take active news %q on prompt, got %q", forbid, resClaude.Text)
+		}
+	}
+	for _, k := range []string{claudeReview, claudeAudit, claudeCheck} {
+		if st, _ := a2.messageState(k); st != MessageQueued {
+			t.Errorf("claude %s became %s, want queued", k, st)
+		}
 	}
 }

@@ -610,25 +610,51 @@ const (
 	hookTakePage = 200
 )
 
+// shipReviewNewsSQL matches active (passive = 0) pre-PR review/audit/check
+// news rows shared by takeMessages (prompt path) and shipNewsNow. Failed-check
+// ci: news (the fourth prefix in shipNewsKey) is queued with passive = 1, so
+// prompt delivery already takes unheld ci: rows via the passive branch.
+const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')`
+
+// reviewRoundEnded reports whether a review:<roundID> message refers to a
+// review round that is no longer pending or running (e.g. failed, interrupted,
+// skipped, or done), so stale instructions to fix findings aren't delivered.
+func reviewRoundEnded(ctx context.Context, q queryer, stepKey string) bool {
+	kind, id := stepKeySource(stepKey)
+	if kind != "review" {
+		return false
+	}
+	roundID, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return false
+	}
+	var state string
+	if err := q.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+		return false
+	}
+	return state != RoundPending && state != RoundRunning
+}
+
 // takeMessages delivers a session's queued messages through a hook: they are
-// marked delivered by being returned, and the agent counts as working.
-// Passive ones (news) are taken when the agent starts a turn (via start or
-// prompt), never to continue a stop by themselves, but along with what does
-// continue it (WP-209): that turn is paid for anyway. Work for the agent
-// ("tell it what's next") waits for its start or its stop, not a prompt it
-// is already answering — except unheld review/audit/check findings for
-// CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI), which have
-// no tmux prompt-typing and otherwise stay stranded if wp ship's wait drops
-// (WP-2139). Batched news goes with any of them, but news held because the
-// agent needn't see it quickly doesn't continue a stop alone.
-func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string) ([]*SessionMessage, error) {
+// marked delivered by being returned (without waiting for AckShipNews), and
+// the agent counts as working. Passive ones (news) are taken when the agent
+// starts a turn (via start or prompt), never to continue a stop by themselves,
+// but along with what does continue it (WP-209): that turn is paid for anyway.
+// Work for the agent ("tell it what's next") waits for its start or its stop,
+// not a prompt it is already answering — except unheld review:, check:, and
+// round/PR-bound audit: findings for non-Claude CLI-polled harnesses whose
+// hooks send UserPromptSubmit (Antigravity today; others as their prompt hooks
+// land), unless the session is paused or left alone via /wp stop (WP-2139).
+// Batched news goes with any of them, but news held because the agent needn't
+// see it quickly doesn't continue a stop alone.
+func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused bool) ([]*SessionMessage, error) {
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
 		}
 	}
 	passiveOK, activeOK := true, via != "prompt"
-	cliPromptReview := via == "prompt" && cliPolledSession(x)
+	promptReviewNews := via == "prompt" && cliPolledSession(x) && !paused && !sessionLeftAlone(ctx, t, x.ID)
 	// The round's news a wp ship waits for is that wait's (WP-1669), and is
 	// left out before the count, so what a wait holds doesn't keep the
 	// messages behind it back: the queue is read on until hookTakeMax others
@@ -638,8 +664,8 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	for after, more := int64(0), true; more && len(out) < hookTakeMax; {
 		rows, err := t.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 			WHERE m.session_id = ? AND m.state = 'queued'
-			AND ((m.passive = 0 AND (? OR (? AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')))) OR (m.passive = 1 AND ?))
-			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, cliPromptReview, passiveOK, after, hookTakePage)
+			AND ((m.passive = 0 AND (? OR (? AND `+shipReviewNewsSQL+`))) OR (m.passive = 1 AND ?))
+			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, promptReviewNews, passiveOK, after, hookTakePage)
 		if err != nil {
 			return nil, err
 		}
@@ -657,9 +683,22 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			return nil, err
 		}
 		for _, m := range page {
-			if after = m.ID; len(out) < hookTakeMax && !held(m) {
-				out = append(out, m)
+			after = m.ID
+			if len(out) >= hookTakeMax || held(m) {
+				continue
 			}
+			if !m.passive && strings.HasPrefix(m.stepKey, "review:") && reviewRoundEnded(ctx, t, m.stepKey) {
+				if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+					return nil, err
+				}
+				continue
+			}
+			if promptReviewNews && !m.passive && strings.HasPrefix(m.stepKey, "audit:") {
+				if _, bound := messageTask(ctx, t, m.stepKey); !bound {
+					continue
+				}
+			}
+			out = append(out, m)
 		}
 		more = len(page) == hookTakePage
 	}
@@ -685,7 +724,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			return nil, err
 		}
 		m.State, m.Via = MessageDelivered, via
-		s.log.InfoContext(ctx, "session message delivered by the hook", "message", m.ID, "session", x.ID, "via", via, "step_key", m.stepKey)
+		s.log.InfoContext(ctx, "session message delivered by the hook", "message", m.ID, "session", x.ID, "cli", x.CLI, "via", via, "step_key", m.stepKey)
 		m.deliveredAt = sql.NullInt64{Int64: now, Valid: true}
 		t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.ID, "via": via}))
 	}
@@ -762,6 +801,10 @@ func MessagesText(list []*SessionMessage) string {
 		}
 		if strings.HasPrefix(m.stepKey, "check:") {
 			parts = append(parts, "Waypoint, the check of your marks on the adversarial review's findings:\n\n"+m.Body)
+			continue
+		}
+		if strings.HasPrefix(m.stepKey, "review:") {
+			parts = append(parts, "Waypoint, findings from your adversarial review:\n\n"+m.Body)
 			continue
 		}
 		if strings.HasPrefix(m.stepKey, "ci:") {
@@ -902,7 +945,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 			if err != nil {
 				return err
 			}
-			res.Messages, err = s.takeMessages(ctx, t, x, "stop")
+			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false)
 			return err
 		})
 		if err != nil {
@@ -1057,7 +1100,7 @@ func prTaskID(ctx context.Context, q queryer, pr int64) (task int64) {
 func (s *Service) expireOrphanNews(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued' AND x.ended_at IS NOT NULL AND x.ended_at < ?
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)
 		return
