@@ -597,6 +597,16 @@ const stateWhy = "changing Waypoint's local state, which marks a session autopil
 // wpHit: the things wp's arguments can do to the guard: remove its hooks, or
 // run the session hook by hand, which could clear autopilot's mark.
 func wpHit(args []string) *guardHit {
+	// Local consent to run server-defined commands is a person's to give
+	// (audit 2540.1).
+	runner := false
+	for _, a := range args {
+		runner = runner || a == "runner"
+		flag, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if runner && (a == "trust-pretask" || strings.HasPrefix(a, "-") && flag == "trust-pretask-repo") {
+			return hit(ruleGuard, "changing which custom pre-task commands this machine trusts", "wp runner", a)
+		}
+	}
 	if len(args) > 0 && args[0] == "hook" {
 		for _, a := range args[1:] {
 			if a == "--uninstall" || a == "-uninstall" {

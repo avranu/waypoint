@@ -307,7 +307,15 @@ func cmdPipelinePreTask(c *cli, args []string) error {
 	}
 	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
 	if r != "" {
-		path += "?repo=" + url.QueryEscape(r)
+		q := url.Values{"repo": {r}}
+		// As the runner does, the checkout's origin host goes with its slug, so
+		// the same slug on another forge isn't shown this repo's plan (audit
+		// 2540.13).
+		dir := cmpStr(c.dir, ".")
+		if host := repoHostFor(dir); host != "" && strings.EqualFold(core.PipelineNormalizeRepo(repoSlugFor(dir)), core.PipelineNormalizeRepo(r)) {
+			q.Set("host", host)
+		}
+		path += "?" + q.Encode()
 	}
 	var pl core.PipelinePreTaskPlan
 	if err := c.do("GET", path, nil, &pl); err != nil {
@@ -346,21 +354,32 @@ func cmdPipelinePreTask(c *cli, args []string) error {
 		_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s (from %s)\n",
 			onOff(blk.Enabled), blk.ID, blk.EffectivePhase(), mode, cmpStr(blk.Source, "system"))
 		if blk.Kind == "custom_command" {
-			localTrusted := false
-			if tr := st.PreTaskTrust[core.PipelineNormalizeRepo(pl.Repo)]; tr != nil {
-				if tr.AllCommands {
-					localTrusted = true
-				} else if tr.Digests != nil {
-					_, localTrusted = tr.Digests[strings.ToLower(blk.CommandSHA256)]
-				}
+			// What the runner would judge: the digest of the command text, not
+			// the one the server states (audit 2540.12). Without the text the
+			// server's digest is all there is.
+			digest := blk.CommandSHA256
+			if strings.TrimSpace(blk.Command) != "" {
+				digest = blockCommandDigest(blk)
 			}
-			_, _ = fmt.Fprintf(c.out, "        cmd: %s\n", blk.Command)
+			var runnerRepos []string
+			if st.Runner != nil {
+				runnerRepos = st.Runner.TrustPreTaskRepos
+			}
+			localTrusted, via := preTaskLocalTrust(runnerRepos, st.PreTaskTrust, pl.Repo, digest)
+			local := "untrusted"
+			if localTrusted {
+				local = "trusted (" + via + ")"
+			}
+			_, _ = fmt.Fprintf(c.out, "        cmd: %s\n", cmpStr(blk.Command, "(hidden: shown to project editors)"))
 			_, _ = fmt.Fprintf(c.out, "        sha256: %s · server=%s · local=%s\n",
-				blk.CommandSHA256, cmpStr(blk.TrustStatus, "unknown"), map[bool]string{true: "trusted", false: "untrusted"}[localTrusted])
+				digest, cmpStr(blk.TrustStatus, "unknown"), local)
+			if blk.CommandSHA256 != "" && !strings.EqualFold(blk.CommandSHA256, digest) {
+				_, _ = fmt.Fprintf(c.out, "        warning: the server states digest %s, which doesn't match the command; the runner refuses it\n", blk.CommandSHA256)
+			}
 			if !blk.Authorized && blk.TrustReason != "" {
 				_, _ = fmt.Fprintf(c.out, "        refused: %s\n", blk.TrustReason)
 			} else if blk.Authorized && !localTrusted && pl.Repo != "" {
-				_, _ = fmt.Fprintf(c.out, "        trust locally: wp runner trust-pretask --repo %s --digest %s\n", pl.Repo, blk.CommandSHA256)
+				_, _ = fmt.Fprintf(c.out, "        trust locally: wp runner trust-pretask --repo %s --digest %s\n", pl.Repo, digest)
 			}
 		}
 	}

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
@@ -69,6 +70,60 @@ func inAgentShell(c *cli) bool {
 		return true
 	}
 	return c != nil && c.agentHeader() != ""
+}
+
+// readPersonLine reads what is typed at the terminal (tests replace it).
+var readPersonLine = func() (string, error) { return bufio.NewReader(os.Stdin).ReadString('\n') }
+
+// confirmPreTaskGrant lets only a person widen this machine's trust in repo:
+// the variables inAgentShell reads can be unset by the agent they mark, so it
+// also takes an interactive terminal and the repository name typed back
+// (audit 2540.1). It raises the bar rather than walls it off: a process with
+// this user's rights can fake a terminal, or write the state file itself.
+func (c *cli) confirmPreTaskGrant(repo string) error {
+	refused := errors.New("custom pre-task trust can only be granted by a person at an interactive terminal on this machine")
+	if inAgentShell(c) || !stdinIsTerminal() {
+		return refused
+	}
+	if c.err != nil {
+		_, _ = fmt.Fprintf(c.err, "This lets custom pre-task commands saved on the Waypoint server run on this machine for %s.\nType %s to confirm: ", repo, repo)
+	}
+	line, err := readPersonLine()
+	if err != nil && strings.TrimSpace(line) == "" {
+		return refused
+	}
+	if core.PipelineNormalizeRepo(strings.TrimSpace(line)) != repo {
+		return errors.New("not confirmed: nothing was trusted")
+	}
+	return nil
+}
+
+// preTaskLocalTrust says whether this machine lets digest run in repo, and by
+// what: the runner's --trust-pretask-repo, or a `wp runner trust-pretask`
+// grant. The runner and `wp pipeline pre-task` share it (audit 2540.2).
+func preTaskLocalTrust(runnerRepos []string, grants map[string]*preTaskRepoTrust, repo, digest string) (bool, string) {
+	repo = core.PipelineNormalizeRepo(repo)
+	if repo == "" {
+		return false, ""
+	}
+	for _, r := range runnerRepos {
+		if core.PipelineNormalizeRepo(r) == repo {
+			return true, "runner --trust-pretask-repo"
+		}
+	}
+	tr := grants[repo]
+	if tr == nil {
+		return false, ""
+	}
+	if tr.AllCommands {
+		return true, "all commands"
+	}
+	if digest != "" {
+		if _, ok := tr.Digests[strings.ToLower(strings.TrimSpace(digest))]; ok {
+			return true, "digest"
+		}
+	}
+	return false, ""
 }
 
 // preTaskOutcome captures the results of running pre-task blocks in one phase.
@@ -715,32 +770,12 @@ func (p *runnerProc) runPreTaskCustomCommand(ctx context.Context, dir, localRepo
 // custom pre-task command digest for localRepo (via --trust-pretask-repo or
 // local state set by `wp runner trust-pretask`). Default-deny (WP-2075, C2).
 func (p *runnerProc) isPreTaskCommandTrusted(localRepo, digest string) bool {
-	normRepo := core.PipelineNormalizeRepo(localRepo)
-	if normRepo == "" {
-		return false
+	var grants map[string]*preTaskRepoTrust
+	if p.c != nil {
+		grants = p.c.loadState().PreTaskTrust
 	}
-	for _, r := range p.opts.TrustPreTaskRepos {
-		if core.PipelineNormalizeRepo(r) == normRepo {
-			return true
-		}
-	}
-	if p.c == nil {
-		return false
-	}
-	st := p.c.loadState()
-	tr := st.PreTaskTrust[normRepo]
-	if tr == nil {
-		return false
-	}
-	if tr.AllCommands {
-		return true
-	}
-	if digest != "" && tr.Digests != nil {
-		if _, ok := tr.Digests[strings.ToLower(strings.TrimSpace(digest))]; ok {
-			return true
-		}
-	}
-	return false
+	trusted, _ := preTaskLocalTrust(p.opts.TrustPreTaskRepos, grants, localRepo, digest)
+	return trusted
 }
 
 func (p *runnerProc) recordPreTaskRun(projectKey, repo, issueKey, blockID, phase, verdict, summary, cmdDigest, trustStatus string, ms int64, say func(string, ...any)) {
@@ -893,7 +928,14 @@ func cmdRunnerTrustPreTask(c *cli, args []string) error {
 		if c.asJSON {
 			return c.emitIndentedJSON(st.PreTaskTrust)
 		}
-		if len(st.PreTaskTrust) == 0 {
+		var runnerRepos []string
+		if st.Runner != nil {
+			runnerRepos = st.Runner.TrustPreTaskRepos
+		}
+		for _, r := range runnerRepos {
+			c.println(fmt.Sprintf("%s: all owner-authorized custom pre-task commands (the installed runner's --trust-pretask-repo)", core.PipelineNormalizeRepo(r)))
+		}
+		if len(st.PreTaskTrust) == 0 && len(runnerRepos) == 0 {
 			c.println("No custom pre-task commands are trusted on this machine.")
 			c.println("Trust one command: wp runner trust-pretask --repo OWNER/NAME --digest SHA256")
 			return nil
@@ -983,6 +1025,9 @@ func cmdRunnerTrustPreTask(c *cli, args []string) error {
 
 	if !*allCmds && normDigest == "" {
 		return c.usage("specify --digest SHA256 or --all-commands (or --revoke)")
+	}
+	if err := c.confirmPreTaskGrant(normRepo); err != nil {
+		return err
 	}
 	if err := c.updateState(func(s *State) {
 		if s.PreTaskTrust == nil {

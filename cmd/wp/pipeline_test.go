@@ -306,6 +306,7 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 
 	// Trust digest locally via CLI, then re-run pre-task and confirm local=trusted; then revoke.
 	digest := core.PipelineCommandDigest("echo ok")
+	asPerson(t, "org/app")
 	out.Reset()
 	errb.Reset()
 	if code := run([]string{"runner", "trust-pretask", "--repo", "org/app", "--digest", digest}, &out, &errb); code != 0 {
@@ -320,6 +321,16 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	errb.Reset()
 	if code := run([]string{"runner", "trust-pretask", "--revoke", "--repo", "org/app", "--digest", digest}, &out, &errb); code != 0 {
 		t.Fatalf("runner trust-pretask revoke: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+
+	// 2540.2: the installed runner's --trust-pretask-repo counts too.
+	if err := (&cli{dir: cfgDir}).updateState(func(s *State) { s.Runner = &runnerInstalled{TrustPreTaskRepos: []string{"org/app"}} }); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "pre-task", "WP-42", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "local=trusted (runner --trust-pretask-repo)") {
+		t.Fatalf("pipeline pre-task with runner flag: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 }
 

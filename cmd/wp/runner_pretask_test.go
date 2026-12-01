@@ -118,6 +118,7 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	// Trust the exact command digest locally via CLI (direct human).
 	x.p.c.dir = t.TempDir()
 	x.p.c.agent = "none"
+	asPerson(t, repoSlug)
 	if err := cmdRunnerTrustPreTask(x.p.c, []string{"--repo", repoSlug, "--digest", digest}); err != nil {
 		t.Fatalf("trust-pretask failed: %v", err)
 	}
@@ -201,6 +202,7 @@ func TestPreTaskAudit2455DigestSpoofAndRepoSpoofRefused(t *testing.T) {
 	x.p.c.dir = t.TempDir()
 	x.p.c.agent = "none"
 	pinnedDigest := core.PipelineCommandDigest("true")
+	asPerson(t, "acme/app")
 	if err := cmdRunnerTrustPreTask(x.p.c, []string{"--repo", "acme/app", "--digest", pinnedDigest}); err != nil {
 		t.Fatal(err)
 	}
@@ -272,6 +274,7 @@ func TestPreTaskBlockingHoldsAndUntrustedCustomCommandRefused(t *testing.T) {
 	x.p.c.dir = t.TempDir()
 	oldDigest := core.PipelineCommandDigest("echo old")
 	x.p.c.agent = "none"
+	asPerson(t, repoSlug)
 	if err := cmdRunnerTrustPreTask(x.p.c, []string{"--repo", repoSlug, "--digest", oldDigest}); err != nil {
 		t.Fatal(err)
 	}
@@ -468,6 +471,7 @@ func TestPreTaskAudit2455NoPrepTimeoutAndRevokeWarning(t *testing.T) {
 	var out bytes.Buffer
 	c := &cli{dir: t.TempDir(), agent: "none", out: &out, err: &out}
 	d := core.PipelineCommandDigest("echo hi")
+	asPerson(t, "acme/app")
 	if err := cmdRunnerTrustPreTask(c, []string{"--repo", "acme/app", "--all-commands"}); err != nil {
 		t.Fatal(err)
 	}
@@ -590,6 +594,7 @@ func TestPreTaskAudit2472OwnWorktreeBlockingAndNoRootFailClosed(t *testing.T) {
 	digest := core.PipelineCommandDigest(failCmd)
 	p1.c.dir = t.TempDir()
 	p1.c.agent = "none"
+	asPerson(t, "acme/app")
 	if err := cmdRunnerTrustPreTask(p1.c, []string{"--repo", "acme/app", "--digest", digest}); err != nil {
 		t.Fatalf("trust-pretask failed: %v", err)
 	}
@@ -731,6 +736,7 @@ func TestPreTaskAudit2481BudgetOwnLockFastForwardBlockingStackAndNoDupNotes(t *t
 	checkDigest := core.PipelineCommandDigest(checkCmd)
 	x5.p.c.dir = t.TempDir()
 	x5.p.c.agent = "none"
+	asPerson(t, "acme/app")
 	if err := cmdRunnerTrustPreTask(x5.p.c, []string{"--repo", "acme/app", "--digest", checkDigest}); err != nil {
 		t.Fatal(err)
 	}
@@ -1159,5 +1165,61 @@ func TestPreTaskPinnedStageWorktreeSafety(t *testing.T) {
 	}
 	if got, why := resolvePinnedWorktreeNameForPID(ctx, x.repo, escapeLink, selfPID, nil); got != "" || !strings.Contains(why, "outside") {
 		t.Fatalf("resolvePinnedWorktreeNameForPID accepted escaping symlink: got=%q why=%q", got, why)
+	}
+}
+
+// asPerson answers the trust confirmation as a person at a terminal would.
+func asPerson(t *testing.T, answer string) {
+	t.Helper()
+	terminal, read := stdinIsTerminal, readPersonLine
+	stdinIsTerminal = func() bool { return true }
+	readPersonLine = func() (string, error) { return answer + "\n", nil }
+	t.Cleanup(func() { stdinIsTerminal, readPersonLine = terminal, read })
+}
+
+// 2540.1: unsetting the agent's variables isn't enough to grant trust: it
+// takes a terminal and the repository typed back, and the guard refuses the
+// command in an unattended session.
+func TestPreTaskTrustNeedsAPersonAtATerminal(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	for _, k := range []string{"CLAUDECODE", "ANTIGRAVITY_AGENT", "ANTIGRAVITY_CONVERSATION_ID", "WAYPOINT_UNATTENDED", "WAYPOINT_SESSION"} {
+		t.Setenv(k, "")
+	}
+	c := &cli{dir: t.TempDir(), agent: "none", out: &bytes.Buffer{}, err: &bytes.Buffer{}}
+	grant := []string{"--repo", "acme/app", "--all-commands"}
+
+	asPerson(t, "acme/app")
+	stdinIsTerminal = func() bool { return false }
+	if err := cmdRunnerTrustPreTask(c, grant); err == nil {
+		t.Fatal("trust granted without a terminal")
+	}
+	if err := cmdRunnerInstall(c, []string{"--trust-pretask-repo", "acme/app"}); err == nil {
+		t.Fatal("runner install granted trust without a terminal")
+	}
+	asPerson(t, "y")
+	if err := cmdRunnerTrustPreTask(c, grant); err == nil {
+		t.Fatal("trust granted without the repository typed back")
+	}
+	if got := c.loadState().PreTaskTrust; len(got) != 0 {
+		t.Fatalf("refused grants wrote trust: %+v", got)
+	}
+	asPerson(t, "acme/app")
+	if err := cmdRunnerTrustPreTask(c, grant); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, args := range [][]string{
+		{"runner", "trust-pretask", "--repo", "acme/app", "--all-commands"},
+		{"--agent", "none", "runner", "trust-pretask", "--repo", "acme/app"},
+		{"runner", "install", "--trust-pretask-repo", "acme/app"},
+		{"runner", "--trust-pretask-repo=acme/app"},
+	} {
+		if wpHit(args) == nil {
+			t.Errorf("guard allows wp %s", strings.Join(args, " "))
+		}
+	}
+	if h := wpHit([]string{"runner", "status"}); h != nil {
+		t.Errorf("guard refuses wp runner status: %+v", h)
 	}
 }

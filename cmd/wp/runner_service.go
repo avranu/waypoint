@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 const (
@@ -167,6 +169,16 @@ func cmdRunnerInstall(c *cli, args []string) error {
 	}
 	if o.given["trust-pretask-repo"] && inAgentShell(c) {
 		return errors.New("--trust-pretask-repo can only be changed directly by a person on this machine, not from an agent shell")
+	}
+	if o.given["trust-pretask-repo"] {
+		for _, r := range o.TrustPreTaskRepos {
+			if r = core.PipelineNormalizeRepo(r); r == "" || r == "none" {
+				continue
+			}
+			if err := c.confirmPreTaskGrant(r); err != nil {
+				return err
+			}
+		}
 	}
 	c.agent = "none"
 	keepInstalled(c, &o)
