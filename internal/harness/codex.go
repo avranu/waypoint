@@ -6,10 +6,10 @@ import (
 )
 
 const (
-	codexHookSchema      = 2
+	codexHookSchema      = 3
 	codexHookMarker      = "hook run --harness codex"
-	codexToolMatcher     = "Bash|shell|shell_command|exec_command|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent"
-	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
+	codexToolMatcher     = "Bash|shell|shell_command|exec_command|local_shell|write_stdin|Read|read_file|Write|write_file|Edit|edit_file|apply_patch|Agent|spawn_agent|collaborationspawn_agent"
+	codexPostToolMatcher = "Bash|shell|shell_command|exec_command|local_shell|Read|read_file|Write|write_file|Edit|edit_file|apply_patch"
 )
 
 type codexAdapter struct{}
@@ -27,6 +27,7 @@ func (codexAdapter) Caps() Capabilities {
 		PreToolContext:    true,
 		PostToolContext:   true,
 		RequiresHookTrust: true, // Codex requires user approval via /hooks after edits
+		SubagentHooks:     true, // Codex installs SubagentStart/SubagentStop
 	}
 }
 

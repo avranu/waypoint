@@ -404,6 +404,11 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 			return raw, cliName
 		}
 	}
+	if cliName == "codex" {
+		if raw := sanitizeSessionToken(getenv("CODEX_THREAD_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
 	for _, k := range []string{"T3CODE_THREAD_ID", "OPENCODE_SESSION_ID", "CODEX_THREAD_ID", "GEMINI_SESSION_ID"} {
 		if s := sanitizeSessionToken(getenv(k)); s != "" {
 			out := cliName + "-" + s

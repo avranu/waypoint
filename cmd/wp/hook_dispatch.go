@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -179,7 +180,21 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	switch kind {
 	case harness.KindEvent:
 		var slashRep harness.Reply
+		if in.HookEventName == harness.EventSessionStart && filepath.IsAbs(in.Cwd) {
+			c.rememberSessionRoot(in.SessionID, in.Cwd)
+		}
 		if in.HookEventName == harness.EventUserPromptSubmit {
+			// Codex fires UserPromptSubmit for spawned subagents with agent_id
+			// set and the parent's session_id; never treat a model-written
+			// subagent prompt as typed by a person (would clear unattended mode
+			// or execute /wp commands).
+			if in.AgentID != "" {
+				writeAdapterReply(stdout, adapter, harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent})
+				return
+			}
+			if filepath.IsAbs(in.Cwd) {
+				c.rememberSessionRoot(in.SessionID, in.Cwd)
+			}
 			// Do not mistake a Stop-hook continuation prompt (re-injected by
 			// Gemini CLI or Codex) for a human typing a new prompt.
 			if c.consumeMatchingContinuation(in.SessionID, promptDigest(in.Prompt)) {

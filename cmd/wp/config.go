@@ -71,7 +71,11 @@ type State struct {
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.
 	SubagentPrompts map[string]time.Time `json:"subagent_prompts,omitempty"`
-	Runner          *runnerInstalled     `json:"runner,omitempty"`
+	// SessionRoots records the initial session working directory per session ID
+	// so harnesses that put per-call workdir in PreToolUse cwd (Codex) cannot
+	// move the guard's repository boundary.
+	SessionRoots map[string]string `json:"session_roots,omitempty"`
+	Runner       *runnerInstalled  `json:"runner,omitempty"`
 	Update          *updateCheck         `json:"update,omitempty"`
 	// How many times each nudge was shown (WP-47), and the SessionStart
 	// tidy hint's daily count by repo (WP-136).

@@ -507,24 +507,33 @@ func TestWriteJSONFileRefusesConcurrentChange(t *testing.T) {
 }
 
 func TestExtractPatchPathsUnifiedHeaders(t *testing.T) {
-	patch := strings.Join([]string{
+	// Inside *** Begin Patch, context lines with leading space and ---/+++
+	// diff hunks are NOT treated as file headers.
+	codexPatch := strings.Join([]string{
 		"*** Begin Patch",
 		"*** Update File: db/schema.sql",
 		"@@",
+		" *** Add File: /etc/hosts",
 		"--- old comment",
-		"-- kept",
 		"+++ new heading",
 		"*** End Patch",
+	}, "\n")
+	if got := ExtractPatchPaths(codexPatch); strings.Join(got, "|") != "db/schema.sql" {
+		t.Fatalf("codex patch paths = %q, want db/schema.sql", got)
+	}
+
+	// Standalone unified diff (without *** Begin Patch) parses paired ---/+++ headers.
+	unified := strings.Join([]string{
 		"--- \"a/reports/q 1.txt\"",
 		"+++ \"b/reports/q 1.txt\"",
 		"@@ -1 +1 @@",
 		"--- /dev/null\t2026-01-01",
 		"+++ b/new.go\t2026-01-01",
 	}, "\n")
-	got := ExtractPatchPaths(patch)
-	want := []string{"db/schema.sql", "reports/q 1.txt", "new.go"}
+	got := ExtractPatchPaths(unified)
+	want := []string{"reports/q 1.txt", "new.go"}
 	if strings.Join(got, "|") != strings.Join(want, "|") {
-		t.Fatalf("paths = %q, want %q", got, want)
+		t.Fatalf("unified paths = %q, want %q", got, want)
 	}
 }
 
@@ -642,9 +651,9 @@ func TestCodexArgvForms(t *testing.T) {
 		{"shell", `{"command":["apply_patch",` + mustJSON(t, patch) + `],"workdir":"/w"}`, ToolEdit, "", []string{"/w/.claude/settings.json"}},
 		{"shell", `{"command":"apply_patch < p.diff"}`, ToolBash, "apply_patch < p.diff", nil},
 		{"shell", `{"command":"grep -r apply_patch ."}`, ToolBash, "grep -r apply_patch .", nil},
-		// Not read: the arguments go on as sent, which the guard can't
-		// decode, so it refuses the call (TestCodexShellArgvAndPatchGuarded).
-		{"shell", `{"command":["echo",1]}`, ToolBash, passThrough, nil},
+		// Not read: canonical input is {} (empty command), which the guard
+		// refuses for foreign harnesses (TestCodexApplyPatchAndArgvGuarded).
+		{"shell", `{"command":["echo",1]}`, ToolBash, "", nil},
 		{"apply_patch", `{"command":["apply_patch",` + mustJSON(t, patch) + `]}`, ToolEdit, "", []string{".claude/settings.json"}},
 		{"apply_patch", `{"input":` + mustJSON(t, patch) + `}`, ToolEdit, "", []string{".claude/settings.json"}},
 	} {
@@ -664,7 +673,11 @@ func TestCodexArgvForms(t *testing.T) {
 			t.Errorf("%s %s = %s %s, want %s %q %v", c.tool, c.args, tool, raw, c.wantTool, c.wantCmd, c.wantPaths)
 		}
 	}
+}
 
+func TestGeminiUpgradeAndTools(t *testing.T) {
+	a := ByName("gemini")
+	path := filepath.Join(t.TempDir(), "settings.json")
 	// Upgrading from an older narrow matcher removes the stale matcher key
 	// and fixes a string-typed timeout to a JSON number.
 	legacy := `{"hooks":{"BeforeTool":[{"matcher":"run_shell_command","hooks":[{"type":"command","name":"waypoint-before-tool","command":"/usr/local/bin/wp hook run --harness gemini-cli --kind pre-tool","timeout":"10000"}]}]}}`
@@ -747,8 +760,11 @@ func TestCodexWriteStdinIsAShellCall(t *testing.T) {
 	for _, c := range []struct{ args, want, cmd string }{
 		{`{"session_id":1,"chars":"sudo rm -rf /\n"}`, ToolBash, "sudo rm -rf /\n"},
 		{`{"session_id":1,"chars":""}`, "write_stdin", ""},
+		{`{"session_id":1,"chars":null}`, "write_stdin", ""},
 		{`{"session_id":1}`, "write_stdin", ""},
 		{`{"session_id":1,"chars":["x"]}`, ToolBash, ""},
+		{`{"session_id":1,"input":["x"],"command":"ls"}`, ToolBash, ""},
+		{`[1,2]`, ToolBash, ""},
 	} {
 		got, in := NormalizeTool("codex", "write_stdin", json.RawMessage(c.args))
 		var v struct{ Command string }
@@ -757,7 +773,13 @@ func TestCodexWriteStdinIsAShellCall(t *testing.T) {
 			t.Errorf("%s = %s %s", c.args, got, in)
 		}
 	}
-	if !strings.Contains(codexToolMatcher, "write_stdin") {
-		t.Error("the Codex PreToolUse matcher misses write_stdin")
+	if tool, _ := NormalizeTool("codex", "local_shell", json.RawMessage(`{"command":"ls"}`)); tool != ToolBash {
+		t.Errorf("local_shell = %q, want Bash", tool)
+	}
+	if tool, _ := NormalizeTool("codex", "collaborationspawn_agent", json.RawMessage(`{"prompt":"go"}`)); tool != ToolAgent {
+		t.Errorf("collaborationspawn_agent = %q, want Agent", tool)
+	}
+	if !strings.Contains(codexToolMatcher, "write_stdin") || !strings.Contains(codexToolMatcher, "local_shell") || !strings.Contains(codexToolMatcher, "collaborationspawn_agent") {
+		t.Errorf("codexToolMatcher missing expected tools: %s", codexToolMatcher)
 	}
 }

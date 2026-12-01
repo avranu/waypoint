@@ -198,7 +198,11 @@ func (c *cli) machineReport() machineReport {
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
-		add(".codex/hooks.json", filepath.Join(home, ".codex", "hooks.json"))
+		if cx := harness.ByName("codex"); cx != nil {
+			if p := cx.ConfigPath(home, os.Getenv); p != "" {
+				add(".codex/hooks.json", p)
+			}
+		}
 		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
 		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))

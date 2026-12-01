@@ -160,11 +160,20 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 	if cwd == "" {
 		cwd, _ = os.Getwd()
 	}
-	origin := sync.OnceValue(func() string { return originURLOf(cwd) })
-	g := &guard{site: newGuardSite(cwd), origin: func() string { return remoteHost(origin()) },
+	siteCwd := cwd
+	// Codex puts per-call workdir into PreToolUse cwd; pin guardSite to the
+	// session's initial directory when recorded so a tool call cannot move
+	// its own repository boundary.
+	if in.Harness == "codex" && in.SessionID != "" {
+		if root := c.sessionRoot(in.SessionID); root != "" {
+			siteCwd = root
+		}
+	}
+	origin := sync.OnceValue(func() string { return originURLOf(siteCwd) })
+	g := &guard{site: newGuardSite(siteCwd), origin: func() string { return remoteHost(origin()) },
 		envHosts:  func() []string { return c.state.envHostsFor(origin()) },
 		contained: c.contained()}
-	g.dir = g.site.cwd
+	g.dir = realPath(cwd)
 	if u, err := url.Parse(c.server()); err == nil {
 		g.server = strings.ToLower(u.Hostname())
 	}
@@ -222,13 +231,23 @@ func (c *cli) guardCheck(in hookEventInput) *guardHit {
 	return nil
 }
 
-// pathHit checks a file the Write, Edit or NotebookEdit tool is asked to write.
+// pathHit checks a file the Write, Edit or NotebookEdit tool is asked to
+// write. No shell expands its path, so a $ in it is part of the name; it is
+// judged literally from g.dir, and also with a leading ~/ or $HOME/ expanded.
 func (g *guard) pathHit(raw string) *guardHit {
-	p := g.site.resolve(g.site.cwd, raw)
-	if p == "" {
-		return nil
+	if p := g.site.resolveLiteral(g.dir, raw); p != "" {
+		if h := g.keep(g.fileHit(p)); h != nil {
+			return h
+		}
 	}
-	return g.keep(g.fileHit(p))
+	if exp, ok := g.site.expandHomePrefix(raw); ok {
+		if p := g.site.resolveLiteral(g.dir, exp); p != "" {
+			if h := g.keep(g.fileHit(p)); h != nil {
+				return h
+			}
+		}
+	}
+	return nil
 }
 
 // fileHit judges a path the file tools write.

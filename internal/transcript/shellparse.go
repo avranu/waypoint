@@ -276,9 +276,12 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 		amp = true
 	case c == '<' && p.peek(0) == '<':
 		p.i++
+		isStdin := fd == "" || fd == "0"
 		if p.peek(0) == '<' {
 			p.i++
-			cur.RedirIn = true
+			if isStdin {
+				cur.RedirIn = true
+			}
 			p.skipSpaces()
 			p.word(cur)
 			return
@@ -289,19 +292,28 @@ func (p *shellParser) redirect(cur *ShellCmd) {
 		}
 		p.skipSpaces()
 		d, quoted := p.word(cur)
-		cur.HeredocExpands = cur.HeredocExpands || !quoted
-		p.pending = append(p.pending, shellHeredoc{cmd: cur, delim: d, strip: strip})
+		target := cur
+		if isStdin {
+			cur.HeredocExpands = cur.HeredocExpands || !quoted
+		} else {
+			// Consume non-stdin heredoc bodies from the stream without treating
+			// them as stdin (prevents decoy 3<<'EOF' + pipe bypasses).
+			target = nil
+		}
+		p.pending = append(p.pending, shellHeredoc{cmd: target, delim: d, strip: strip})
 		return
 	case c == '<' && p.peek(0) == '&':
 		p.i++
-		cur.RedirIn = true
+		if fd == "" || fd == "0" {
+			cur.RedirIn = true
+		}
 		p.skipSpaces()
 		p.word(cur)
 		return
 	}
 	p.skipSpaces()
 	w, _ := p.word(cur)
-	if c == '<' {
+	if c == '<' && (fd == "" || fd == "0") {
 		cur.RedirIn = true
 	}
 	if c == '<' && w != "" {
@@ -355,7 +367,9 @@ func (p *shellParser) readHeredocs() {
 			b.WriteString(line)
 			b.WriteByte('\n')
 		}
-		h.cmd.Heredoc += b.String()
+		if h.cmd != nil {
+			h.cmd.Heredoc += b.String()
+		}
 	}
 	p.pending = nil
 }

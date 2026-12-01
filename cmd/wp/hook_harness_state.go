@@ -210,6 +210,42 @@ func (c *cli) lastHarnessPrompt(sessionID string) string {
 	return c.loadState().HarnessPrompts[sessionID]
 }
 
+// rememberSessionRoot pins the initial repository/working directory of a
+// session so per-call cwd overrides (e.g. Codex exec_command workdir) cannot
+// shift the guard's session boundary.
+func (c *cli) rememberSessionRoot(sessionID, cwd string) {
+	if sessionID == "" || !filepath.IsAbs(cwd) || c.dir == "" {
+		return
+	}
+	if c.loadState().SessionRoots[sessionID] != "" {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.SessionRoots == nil {
+			s.SessionRoots = map[string]string{}
+		}
+		if s.SessionRoots[sessionID] != "" {
+			return
+		}
+		s.SessionRoots[sessionID] = cwd
+		for k := range s.SessionRoots {
+			if len(s.SessionRoots) <= 50 {
+				break
+			}
+			if k != sessionID {
+				delete(s.SessionRoots, k)
+			}
+		}
+	})
+}
+
+func (c *cli) sessionRoot(sessionID string) string {
+	if sessionID == "" {
+		return ""
+	}
+	return c.loadState().SessionRoots[sessionID]
+}
+
 func (c *cli) isNewHarnessPrompt(sessionID, promptKey string) bool {
 	if sessionID == "" || promptKey == "" {
 		return false

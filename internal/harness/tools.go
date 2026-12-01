@@ -318,7 +318,7 @@ func normalizeGeminiTool(rawTool string, rawArgs json.RawMessage) (string, json.
 func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.RawMessage) {
 	args := decodeMap(rawArgs)
 	switch strings.ToLower(strings.TrimSpace(rawTool)) {
-	case "bash", "shell", "shell_command", "exec_command":
+	case "bash", "shell", "shell_command", "exec_command", "local_shell":
 		out := map[string]any{}
 		cmd, argv := codexShellCommand(args)
 		cwd := firstString(args, "workdir", "cwd", "working_directory")
@@ -338,17 +338,25 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 		}
 		return ToolBash, marshalCanonical(out, rawArgs)
 	case "write_stdin":
-		// Text typed into a running exec_command session is judged as a
-		// shell call; an empty write only polls its output.
-		// Text the guard can't read stays a shell call with no command, which
-		// it refuses.
+		// Note: current Codex versions do not emit PreToolUse for write_stdin;
+		// normalize defensively for versions/wrappers that do. An omitted,
+		// empty, or null input only polls output; non-string or unreadable
+		// args fail closed as ToolBash with no command.
+		if args == nil {
+			return ToolBash, json.RawMessage(`{}`)
+		}
 		chars := firstString(args, "chars", "input", "text")
 		if chars == "" {
-			v, typed := args["chars"]
-			if s, isText := v.(string); !typed || isText && s == "" {
-				return rawTool, rawArgs
+			for _, k := range []string{"chars", "input", "text"} {
+				v, present := args[k]
+				if !present || v == nil {
+					continue
+				}
+				if s, ok := v.(string); !ok || s != "" {
+					return ToolBash, json.RawMessage(`{}`)
+				}
 			}
-			return ToolBash, marshalCanonical(map[string]any{}, rawArgs)
+			return rawTool, rawArgs
 		}
 		return ToolBash, marshalCanonical(map[string]any{"command": chars}, rawArgs)
 	case "read", "read_file":
@@ -385,7 +393,7 @@ func normalizeCodexTool(rawTool string, rawArgs json.RawMessage) (string, json.R
 		}
 		cwd := firstString(args, "workdir", "cwd", "working_directory")
 		return codexPatchEdit(strings.Join(patch, "\n"), paths, cwd, rawArgs)
-	case "agent", "spawn_agent":
+	case "agent", "spawn_agent", "collaborationspawn_agent":
 		out := map[string]any{}
 		if t := firstString(args, "subagent_type", "agent_type", "type"); t != "" {
 			out["subagent_type"] = t
@@ -505,20 +513,30 @@ func ExtractPatchPaths(patch string) []string {
 		"*** Move to:",
 	}
 	lines := strings.Split(patch, "\n")
+	hasCodexEnvelope := false
+	for _, line := range lines {
+		if strings.TrimRight(line, " \t\r") == "*** Begin Patch" {
+			hasCodexEnvelope = true
+			break
+		}
+	}
 	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
+		// Do not strip leading spaces: a context line inside an update hunk
+		// starts with " " (e.g. " *** Add File: /etc/hosts") and is content,
+		// not a file header.
+		clean := strings.TrimRight(line, " \t\r")
 		matched := false
 		for _, pref := range prefixes {
-			if rest, ok := strings.CutPrefix(trimmed, pref); ok {
+			if rest, ok := strings.CutPrefix(clean, pref); ok {
 				add(rest)
 				matched = true
 				break
 			}
 		}
-		if matched {
+		if matched || hasCodexEnvelope {
 			continue
 		}
-		// Fallback for unified diffs inside apply_patch or patch payloads: a
+		// Fallback for standalone unified diffs (outside *** Begin Patch): a
 		// header is a "--- " line directly followed by a "+++ " line, so a hunk
 		// line that merely starts with "-- " or "++ " is not read as a path.
 		if i+1 >= len(lines) {
