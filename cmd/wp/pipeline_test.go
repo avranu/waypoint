@@ -20,59 +20,52 @@ import (
 func TestDecodePipelineOverrideLosslessRoundTrip(t *testing.T) {
 	f := false
 	sonnet := "sonnet"
+	v3 := 3
 
 	// 1. Direct sparse override
 	rawSparse, _ := json.Marshal(core.PipelineConfigOverride{
 		ExpandedChecks: &f,
 		Checks:         map[string]core.PipelineCheckOverride{"tests": {Model: &sonnet}},
 	})
-	ov, ver, from, err := decodePipelineOverride(rawSparse, true)
-	if err != nil || ver != nil || from != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
+	ov, ver, err := decodePipelineOverride(rawSparse)
+	if err != nil || ver != nil || ov.ExpandedChecks == nil || *ov.ExpandedChecks != false || *ov.Checks["tests"].Model != "sonnet" {
 		t.Fatalf("direct sparse decode failed: ov=%+v ver=%v err=%v", ov, ver, err)
 	}
 
-	// 2. Output of `wp pipeline show --json` piped into `wp pipeline import`
-	rawResolved, _ := json.Marshal(core.ResolvedPipeline{
-		ProjectID: 1,
-		Repo:      "org/app",
-		Effective: core.PipelineConfig{
-			ExpandedChecks: false,
-		},
-		RepoOverride: core.PipelineConfigOverride{
+	// 2. Versioned wrapper emitted by `wp pipeline export`
+	rawExport, _ := json.Marshal(core.SavePipelineOverrideInput{
+		ExpectedVersion: &v3,
+		Overrides: core.PipelineConfigOverride{
 			ExpandedChecks: &f,
 			Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &sonnet}},
 		},
 	})
-	ov2, ver2, from2, err := decodePipelineOverride(rawResolved, true)
-	if err != nil || ver2 == nil || *ver2 != 0 || from2 == nil || *from2 != (pipelineScope{ProjectID: 1, Repo: "org/app"}) || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
-		t.Fatalf("resolved show --json decode failed: ov=%+v err=%v", ov2, err)
+	ov2, ver2, err := decodePipelineOverride(rawExport)
+	if err != nil || ver2 == nil || *ver2 != 3 || ov2.ExpandedChecks == nil || *ov2.ExpandedChecks != false || *ov2.Checks["design"].Model != "sonnet" {
+		t.Fatalf("export wrapper decode failed: ov=%+v ver=%v err=%v", ov2, ver2, err)
 	}
 
-	// 3. Reject unknown keys, null payloads, and typos in show JSON so imports never silently wipe overrides (audit 2383.12, Sonnet #5).
+	// 3. Reject `wp pipeline show --json` explicitly with pointer to `wp pipeline export`.
+	rawResolved, _ := json.Marshal(core.ResolvedPipeline{
+		ProjectID: 1,
+		Repo:      "org/app",
+		Effective: core.PipelineConfig{ExpandedChecks: false},
+	})
+	if _, _, err := decodePipelineOverride(rawResolved); err == nil || !strings.Contains(err.Error(), "wp pipeline export") {
+		t.Fatalf("expected show --json to be rejected with export hint, got %v", err)
+	}
+
+	// 4. Reject unknown keys, null payloads, and typos so imports never silently wipe overrides.
 	for _, bad := range []string{
 		`null`,
 		`{"overrides":null}`,
 		`{"check":{"tests":{"enabled":false}}}`,
 		`{"expandedChecks":false}`,
 		`{"overrides":{"check":{}}}`,
-		`{"effective":{},"project_overrid":{"expanded_checks":false}}`,
 	} {
-		if _, _, _, err := decodePipelineOverride([]byte(bad), false); err == nil {
+		if _, _, err := decodePipelineOverride([]byte(bad)); err == nil {
 			t.Fatalf("expected decodePipelineOverride to reject %s", bad)
 		}
-	}
-
-	// 4. Reject scope mismatch when importing `wp pipeline show --json` (audit 2382.18).
-	projResolved, _ := json.Marshal(core.ResolvedPipeline{
-		Repo:            "",
-		Effective:       core.PipelineConfig{ExpandedChecks: true},
-		ProjectOverride: core.PipelineConfigOverride{ExpandedChecks: &f},
-	})
-	if _, _, _, err := decodePipelineOverride(projResolved, true); err == nil {
-		t.Fatalf("expected error importing project-scope show JSON into repo scope")
-	}
-	if _, _, _, err := decodePipelineOverride(rawResolved, false); err == nil {
-		t.Fatalf("expected error importing repo-scope show JSON into project scope")
 	}
 }
 
@@ -158,67 +151,48 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	}
 
 	off := false
-	// show --json output only imports into the scope it was taken from
-	// (c7913): another repository's or another project's is refused before
-	// anything is written; the same repository, however it is spelled, is not.
-	for _, tc := range []struct {
-		name   string
-		from   core.ResolvedPipeline
-		wantOK bool
-	}{
-		{"another repository", core.ResolvedPipeline{ProjectID: 1, Repo: "org/other"}, false},
-		{"another project", core.ResolvedPipeline{ProjectID: 2, Repo: "org/app"}, false},
-		{"the same repository", core.ResolvedPipeline{ProjectID: 1, Repo: "Org/App"}, true},
-	} {
-		tc.from.RepoOverride = core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}}
-		showFile := filepath.Join(cfgDir, "show.json")
-		raw, _ := json.Marshal(tc.from)
-		_ = os.WriteFile(showFile, raw, 0o600)
-		puts = 0
-		out.Reset()
-		errb.Reset()
-		code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", showFile}, &out, &errb)
-		if (code == 0) != tc.wantOK || (puts == 1) != tc.wantOK {
-			t.Fatalf("import show --json from %s into org/app: code=%d puts=%d out=%s err=%s", tc.name, code, puts, out.String(), errb.String())
-		}
-		if !tc.wantOK && !strings.Contains(errb.String(), "wp pipeline export") {
-			t.Fatalf("refusal for %s should point at wp pipeline export: %s", tc.name, errb.String())
-		}
+	// Export -> import round-trips with automatic CAS version protection;
+	// stale exports conflict unless --version overrides it, and show --json is
+	// rejected with a pointer to export.
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "export", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 {
+		t.Fatalf("pipeline export: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
-
-	// show --json output records the version it read, and import saves only
-	// over that version (c7982): an override saved since is not overwritten,
-	// unless --version names the version to overwrite.
-	stale := core.ResolvedPipeline{ProjectID: 1, Repo: "org/app", Version: serverVer - 1,
-		RepoOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}}}
-	staleFile := filepath.Join(cfgDir, "stale.json")
-	raw, _ := json.Marshal(stale)
-	_ = os.WriteFile(staleFile, raw, 0o600)
+	exportFile := filepath.Join(cfgDir, "export.json")
+	_ = os.WriteFile(exportFile, out.Bytes(), 0o600)
+	puts = 0
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", exportFile}, &out, &errb); code != 0 || puts != 1 || sentVer == nil || *sentVer != 0 {
+		t.Fatalf("import exported file: code=%d puts=%d sentVer=%v out=%s err=%s", code, puts, sentVer, out.String(), errb.String())
+	}
+	// Re-importing the now-stale export file must conflict (serverVer is now 1).
 	before := serverVer
 	errb.Reset()
-	code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", staleFile}, &out, &errb)
-	if code == 0 || serverVer != before || sentVer == nil || *sentVer != stale.Version || !strings.Contains(errb.String(), "show it again") {
-		t.Fatalf("stale show --json import must be refused: code=%d ver=%d sent=%v err=%s", code, serverVer, sentVer, errb.String())
+	code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", exportFile}, &out, &errb)
+	if code == 0 || serverVer != before || sentVer == nil || *sentVer != 0 || !strings.Contains(errb.String(), "re-export") {
+		t.Fatalf("stale export import must be refused: code=%d ver=%d sent=%v err=%s", code, serverVer, sentVer, errb.String())
 	}
+	// Passing --version overrides the exported version.
 	errb.Reset()
-	code = run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "--version", fmt.Sprint(before), "-f", staleFile}, &out, &errb)
+	code = run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "--version", fmt.Sprint(before), "-f", exportFile}, &out, &errb)
 	if code != 0 || serverVer != before+1 {
-		t.Fatalf("--version must override the version show recorded: code=%d ver=%d err=%s", code, serverVer, errb.String())
+		t.Fatalf("--version must override exported version: code=%d ver=%d err=%s", code, serverVer, errb.String())
 	}
-	for _, scope := range []string{"org/app", ""} {
-		cur := core.ResolvedPipeline{ProjectID: 1, Repo: scope, Version: serverVer,
-			RepoOverride:    core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}},
-			ProjectOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Enabled: &off}}}}
-		raw, _ := json.Marshal(cur)
-		_ = os.WriteFile(staleFile, raw, 0o600)
-		args := []string{"pipeline", "import", "-p", "WP", "-f", staleFile}
-		if scope != "" {
-			args = append(args, "--repo", scope)
-		}
-		errb.Reset()
-		if code := run(args, &out, &errb); code != 0 || sentVer == nil || *sentVer != cur.Version {
-			t.Fatalf("current show --json import into %q must send its version: code=%d sent=%v err=%s", scope, code, sentVer, errb.String())
-		}
+	// Importing `wp pipeline show --json` is refused cleanly with no PUT.
+	showFile := filepath.Join(cfgDir, "show.json")
+	rawShow, _ := json.Marshal(core.ResolvedPipeline{
+		ProjectID:    1,
+		Repo:         "org/app",
+		Effective:    core.PipelineConfig{ExpandedChecks: true},
+		RepoOverride: core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"design": {Enabled: &off}}},
+	})
+	_ = os.WriteFile(showFile, rawShow, 0o600)
+	puts = 0
+	errb.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", showFile}, &out, &errb); code == 0 || puts != 0 || !strings.Contains(errb.String(), "wp pipeline export") {
+		t.Fatalf("import show --json must be refused without PUT: code=%d puts=%d err=%s", code, puts, errb.String())
 	}
 
 	ovFile := filepath.Join(cfgDir, "ov.json")

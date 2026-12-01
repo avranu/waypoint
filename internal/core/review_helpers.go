@@ -243,10 +243,6 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 	}
 	profile := s.roundDiffProfile(ctx, review, bp, uiGlobs)
 
-	candidates := slices.Clone(panelChecks)
-	if cfg.ExpandedChecks {
-		candidates = append(candidates, expandedPanelChecks...)
-	}
 	h := &AuditHelpers{
 		Verify:      true,
 		CLI:         helperCLI,
@@ -254,8 +250,11 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		MaxFindings: cfg.Aggregator.MaxFindings,
 		DiffType:    profile.DiffType,
 	}
-	for _, c := range candidates {
+	for _, c := range allPanelChecks() {
 		if !c.every && ranOnce[c.name] {
+			continue
+		}
+		if !cfg.Runs(c.name) {
 			continue
 		}
 		meta, hasMeta := pipeline.CheckMetaByID(c.name)
@@ -269,20 +268,10 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		}
 		var modelOverride, judgeModelOverride string
 		if cc, ok := cfg.Checks[c.name]; ok {
-			if !cc.Enabled {
-				continue
-			}
 			if cc.Model != "" && cc.Model != helperModel {
 				modelOverride = cc.Model
 			}
-			if cc.JudgeModel != "" {
-				judgeModelOverride = cc.JudgeModel
-			}
-		} else if hasMeta {
-			if meta.DefaultModel != "" && meta.DefaultModel != helperModel {
-				modelOverride = meta.DefaultModel
-			}
-			judgeModelOverride = meta.DefaultJudgeModel
+			judgeModelOverride = cc.JudgeModel
 		}
 		ask := c.ask
 		if c.name == "tests" {

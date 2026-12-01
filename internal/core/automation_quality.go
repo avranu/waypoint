@@ -74,7 +74,7 @@ func registerQualityActions() {
 		Label:  "Aggregate & rank findings",
 		Group:  "Quality",
 		Phrase: "aggregate findings (max {max_findings})",
-		Doc:    "Deterministically deduplicate overlapping findings across checks, preserve maximum severity, boost multi-check consensus in ranking, and cap at `max_findings`. Accepts a JSON array (or multiple JSON arrays from parallel steps).",
+		Doc:    "Deterministically deduplicate overlapping findings across checks, preserve maximum severity, boost multi-check consensus in ranking, and cap at `max_findings`. Accepts a JSON array (or multiple JSON arrays from several steps).",
 		Params: []ParamDef{
 			{Name: "inputs", Label: "Findings JSON", Type: PTemplate, Required: true, Placeholder: "{{.Previous.Text}}", Help: "JSON array of findings (or newline-separated JSON arrays)."},
 			{Name: "max_findings", Label: "Max findings", Type: PNumber, Default: 25, Min: f64(1), Max: f64(100)},

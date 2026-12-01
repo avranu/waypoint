@@ -45,13 +45,13 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 		},
 		{
 			name: "export", args: "[--repo OWNER/NAME]",
-			summary:  "print the sparse JSON override for lossless import",
+			summary:  "print the sparse JSON override and version for CAS-safe import",
 			run:      cmdPipelineExport,
 			examples: []string{"wp pipeline export --repo owner/app > override.json"},
 		},
 		{
 			name: "import", args: "-f FILE [--repo OWNER/NAME] [--version N]",
-			summary:  "save a sparse JSON override (accepts export or show --json)",
+			summary:  "save a sparse JSON override (from export or a bare override file)",
 			run:      cmdPipelineImport,
 			examples: []string{"wp pipeline import -f override.json --repo owner/app"},
 		},
@@ -236,26 +236,19 @@ func cmdPipelineExport(c *cli, args []string) error {
 	if res.Repo != "" {
 		ov = res.RepoOverride
 	}
-	return c.emitIndentedJSON(ov)
+	v := res.Version
+	return c.emitIndentedJSON(core.SavePipelineOverrideInput{
+		ExpectedVersion: &v,
+		Overrides:       ov,
+	})
 }
 
-// pipelineScope is the scope a `wp pipeline show --json` file was taken from.
-type pipelineScope struct {
-	ProjectID int64
-	Repo      string
-}
-
-// decodePipelineOverride accepts either a sparse PipelineConfigOverride JSON,
-// a SavePipelineOverrideInput wrapper, or the output of `wp pipeline show --json`
-// so piping show/export into import is always lossless (audit H16, 2383.12, 2382.18).
-// Unknown JSON keys are rejected so typos never silently wipe an existing override.
-// For show output it also returns the scope the file names, which the caller
-// must match against the import target (checkImportScope); the other two
-// shapes name no scope and return nil. Show output also records the version
-// of the override it read, which is returned as the expected version so the
-// import fails instead of overwriting an override saved since (c7982), as
-// the wrapper's expected_version does; a bare sparse override names neither.
-func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOverride, *int, *pipelineScope, error) {
+// decodePipelineOverride accepts either the versioned wrapper emitted by
+// `wp pipeline export` ({"expected_version": N, "overrides": {...}}) or a bare
+// sparse PipelineConfigOverride JSON object. Unknown JSON keys are rejected so
+// typos never silently wipe an existing override. `wp pipeline show --json`
+// output is rejected explicitly with a pointer to `wp pipeline export`.
+func decodePipelineOverride(raw []byte) (core.PipelineConfigOverride, *int, error) {
 	strictUnmarshal := func(b []byte, dst any) error {
 		dec := json.NewDecoder(bytes.NewReader(b))
 		dec.DisallowUnknownFields()
@@ -269,63 +262,31 @@ func decodePipelineOverride(raw []byte, isRepoScope bool) (core.PipelineConfigOv
 	}
 	var probe map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &probe); err != nil {
-		return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid pipeline JSON: %w", err)
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: %w", err)
 	}
 	if probe == nil {
-		return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid pipeline JSON: expected JSON object, got null")
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid pipeline JSON: expected JSON object, got null")
+	}
+	if _, hasEff := probe["effective"]; hasEff {
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("this looks like `wp pipeline show --json` output; run `wp pipeline export` to produce an importable override file")
 	}
 	// Case 1: SavePipelineOverrideInput {"overrides": {...}, "expected_version": N}
 	if rawOv, hasOv := probe["overrides"]; hasOv {
 		if bytes.Equal(bytes.TrimSpace(rawOv), []byte("null")) {
-			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid override wrapper JSON: overrides cannot be null")
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: overrides cannot be null")
 		}
 		var in core.SavePipelineOverrideInput
 		if err := strictUnmarshal(raw, &in); err != nil {
-			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid override wrapper JSON: %w", err)
+			return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid override wrapper JSON: %w", err)
 		}
-		return in.Overrides, in.ExpectedVersion, nil, nil
+		return in.Overrides, in.ExpectedVersion, nil
 	}
-	// Case 2: ResolvedPipeline from `wp pipeline show --json`
-	if _, hasEff := probe["effective"]; hasEff {
-		var res core.ResolvedPipeline
-		if err := strictUnmarshal(raw, &res); err != nil {
-			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid resolved pipeline JSON: %w", err)
-		}
-		from := &pipelineScope{ProjectID: res.ProjectID, Repo: strings.TrimSpace(res.Repo)}
-		if isRepoScope {
-			if from.Repo == "" {
-				return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import project-scope `wp pipeline show` output into a repository override; export the repository scope or pass a sparse override file")
-			}
-			return res.RepoOverride, &res.Version, from, nil
-		}
-		if from.Repo != "" {
-			return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("cannot import repository-scope `wp pipeline show --repo %s` output into project scope; pass --repo or export project scope", res.Repo)
-		}
-		return res.ProjectOverride, &res.Version, from, nil
-	}
-	// Case 3: direct sparse PipelineConfigOverride
+	// Case 2: direct sparse PipelineConfigOverride
 	var ov core.PipelineConfigOverride
 	if err := strictUnmarshal(raw, &ov); err != nil {
-		return core.PipelineConfigOverride{}, nil, nil, fmt.Errorf("invalid sparse override JSON: %w", err)
+		return core.PipelineConfigOverride{}, nil, fmt.Errorf("invalid sparse override JSON: %w", err)
 	}
-	return ov, nil, nil, nil
-}
-
-// checkImportScope refuses a `wp pipeline show --json` file taken from a
-// different project or repository than the one being imported into: show
-// output names its scope, so importing it elsewhere is a mistake, not a copy.
-// target is the server's view of the import target, so repository names are
-// compared as the server spells them. Copying an override on purpose goes
-// through `wp pipeline export`, whose output names no scope.
-func checkImportScope(from pipelineScope, target core.ResolvedPipeline) error {
-	copyHint := "to copy an override between scopes, import the output of `wp pipeline export` instead"
-	if from.ProjectID != target.ProjectID {
-		return fmt.Errorf("this `wp pipeline show --json` output is from another project (id %d, importing into id %d); %s", from.ProjectID, target.ProjectID, copyHint)
-	}
-	if !strings.EqualFold(from.Repo, target.Repo) {
-		return fmt.Errorf("this `wp pipeline show --json` output is for %s, not %s; %s", cmpStr(from.Repo, "project scope"), cmpStr(target.Repo, "project scope"), copyHint)
-	}
-	return nil
+	return ov, nil, nil
 }
 
 func cmdPipelineImport(c *cli, args []string) error {
@@ -353,7 +314,7 @@ func cmdPipelineImport(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	ov, embeddedVer, from, err := decodePipelineOverride(raw, strings.TrimSpace(*repo) != "")
+	ov, embeddedVer, err := decodePipelineOverride(raw)
 	if err != nil {
 		return err
 	}
@@ -363,20 +324,11 @@ func cmdPipelineImport(c *cli, args []string) error {
 		in.ExpectedVersion = &v
 	}
 	path := pipelinePath(proj, *repo)
-	if from != nil {
-		var target core.ResolvedPipeline
-		if err := c.do("GET", path, nil, &target); err != nil {
-			return err
-		}
-		if err := checkImportScope(*from, target); err != nil {
-			return err
-		}
-	}
 	var res core.ResolvedPipeline
 	if err := c.do("PUT", path, in, &res); err != nil {
 		var ae *apiError
-		if from != nil && *version < 0 && errors.As(err, &ae) && ae.status == http.StatusConflict {
-			return fmt.Errorf("%w: the override changed after this `wp pipeline show --json` output was taken: show it again, or pass --version N to overwrite version N", err)
+		if embeddedVer != nil && *version < 0 && errors.As(err, &ae) && ae.status == http.StatusConflict {
+			return fmt.Errorf("%w: the override changed after this export was taken: re-export, or pass --version N to overwrite version N", err)
 		}
 		return err
 	}

@@ -204,6 +204,9 @@ func (st *Store) GetUserDefaults(ctx context.Context, userID int64) (*UserDefaul
 // SaveUserDefaults writes a user's account-wide defaults with optional CAS.
 func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in SaveUserDefaultsInput) (*UserDefaults, error) {
 	if in.Overrides != nil {
+		if in.Overrides.ExpandedChecks != nil {
+			return nil, kernel.Invalid("set top-level expanded_checks rather than overrides.expanded_checks")
+		}
 		if err := ValidateOverride(*in.Overrides); err != nil {
 			return nil, err
 		}

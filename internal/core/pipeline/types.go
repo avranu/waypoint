@@ -73,6 +73,7 @@ type DeterministicMeta struct {
 // CheckConfig is the resolved effective setting for one LLM check.
 type CheckConfig struct {
 	Enabled    bool   `json:"enabled"`
+	Runs       bool   `json:"runs"`
 	Model      string `json:"model,omitempty"`
 	JudgeModel string `json:"judge_model,omitempty"`
 }
