@@ -228,17 +228,18 @@ type stepRow struct {
 	nextIssue, jobID                 sql.NullInt64
 	attempts                         int
 	reviewID                         sql.NullInt64
+	stageRunID                       sql.NullInt64
 	spend                            bool
 	byHand                           bool
 	asked                            bool
 }
 
-const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, updated_at, spend, asked`
+const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked`
 
 func scanStep(sc interface{ Scan(...any) error }) (*stepRow, error) {
 	var r stepRow
 	err := sc.Scan(&r.id, &r.userID, &r.projectID, &r.sessionID, &r.runID, &r.stopAt, &r.state, &r.reason, &r.detail, &r.dueAt, &r.nextIssue, &r.jobID,
-		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.updatedAt, &r.spend, &r.asked)
+		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked)
 	return &r, err
 }
 
@@ -920,7 +921,7 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 			detail = excluded.detail, due_at = excluded.due_at, updated_at = excluded.updated_at, review_id = excluded.review_id,
 			attempts = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.review_id IS excluded.review_id THEN autopilot_steps.attempts ELSE 0 END,
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
-			next_issue = NULL, job_id = NULL,
+			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
 			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
 		WHERE autopilot_steps.state != 'starting'`,
 		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review)
@@ -1815,18 +1816,20 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	var waitDetail string
 	var pinnedWorktree string
 	var freshStage *StructuredStageRun
-	// Only honor a fresh-session stage handoff when this autopilot step was
-	// explicitly scheduled for a stage handoff (never hijack normal release/stop
-	// steps — 2525.1). Identifying by (run_id IS NULL && review_id IS NULL && next_issue > 0)
-	// in addition to WaitStageHandoff ensures retries (WaitRunner, WaitRate, WaitAtOnce,
-	// WaitJob, usage pause, held screen) never lose stage affinity and never restart the
-	// session on an unrelated task (2547.2). Also honor agent pauses, project pauses,
-	// issue holds, blockers, and safety waits before restarting (2547.9).
-	isStageHandoff := st.reason == WaitStageHandoff || (st.nextIssue.Valid && st.nextIssue.Int64 > 0 && !st.runID.Valid && !st.reviewID.Valid)
+	// Only honor a fresh-session stage handoff when this autopilot step carries
+	// an explicit stage_run_id set by scheduleFreshStageStep (never hijack normal
+	// release/stop/Start-in-session retries — 2525.1, 2547.2). Because stage_run_id
+	// is preserved across stepUpdate/pauseStep retries, WaitRunner/WaitRate/held
+	// retries keep stage affinity. Also honor agent pauses, project pauses, issue
+	// holds, blockers, and safety waits before restarting (2547.9).
+	isStageHandoff := st.stageRunID.Valid && st.stageRunID.Int64 > 0
 	if s.stages != nil && isStageHandoff {
-		if fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID); ferr != nil {
+		fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID)
+		if ferr != nil {
 			s.log.WarnContext(ctx, "structured stage: check pending fresh stage", "session", x.ID, "err", ferr)
-		} else if fs != nil && (!st.nextIssue.Valid || st.nextIssue.Int64 == fs.IssueID) {
+			return ferr
+		}
+		if fs != nil && fs.ID == st.stageRunID.Int64 {
 			if p, perr := s.pauseFor(ctx, actor, actor.Agent); perr != nil {
 				return perr
 			} else if p != nil {

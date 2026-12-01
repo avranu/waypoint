@@ -1518,10 +1518,11 @@ func (s *Service) scheduleFreshStageStep(ctx context.Context, x *AgentSession, p
 		if err := t.QueryRowContext(ctx, `SELECT id FROM autopilot_steps WHERE session_id = ? AND state = ? ORDER BY id DESC LIMIT 1`, x.ID, StepDue).Scan(&stepID); err != nil {
 			return err
 		}
-		// Persist next_issue on the step so retry paths that overwrite reason
-		// (WaitRunner, WaitRate, WaitAtOnce, WaitJob, usage pause, held screen)
-		// still recognize this step as a fresh-stage handoff for stage.IssueID (2547.2).
-		_, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET next_issue = ? WHERE id = ?`, stage.IssueID, stepID)
+		// Persist explicit stage_run_id (and next_issue) on the step so retry paths
+		// that overwrite reason (WaitRunner, WaitRate, WaitAtOnce, WaitJob, usage
+		// pause, held screen) still recognize this step as a fresh-stage handoff
+		// without colliding with ordinary Start-in-session / /wp next steps (2547.2).
+		_, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET stage_run_id = ?, next_issue = ? WHERE id = ?`, stage.ID, stage.IssueID, stepID)
 		return err
 	}); err != nil {
 		return err

@@ -236,22 +236,19 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	}
 	worktree := ""
 	if rl.worktree {
-		name := ""
-		// Reuse a pinned structured stage worktree when it already exists under
-		// .claude/worktrees/ so clean-session transitions stay on the same branch (WP-2076).
-		if in.Worktree != "" {
-			name = resolvePinnedWorktreeName(ctx, rl.root, in.Worktree, say)
-		}
-		if name == "" {
-			name = worktreeName(ctx, rl.root, in.Key)
-		}
+		// Distinguish reusing a pinned structured stage worktree (reusedPinned=true:
+		// carries the previous stage's branch and commits and must not be recreated
+		// or re-stacked by pre-task worktree prep) from picking a fresh worktree
+		// (WP-2076, composable with WP-2075). Always call freeStaleLocks so a
+		// dead-owner lock left by a crashed earlier stage is still lifted.
+		name, reusedPinned := pickRestartWorktree(ctx, rl.root, in.Key, in.Worktree, say)
+		_ = reusedPinned
 		if name == "" {
 			return ended("no worktree for this session: every name for %s is taken", in.Key)
-		} else {
-			worktree = filepath.Join(rl.root, autopilotWorktrees, name)
-			freeStaleLocks(ctx, rl.root, in.Key, say)
-			rl.args = append([]string{"--worktree", name}, rl.args...)
 		}
+		worktree = filepath.Join(rl.root, autopilotWorktrees, name)
+		freeStaleLocks(ctx, rl.root, in.Key, say)
+		rl.args = append([]string{"--worktree", name}, rl.args...)
 	}
 	if rl.root != "" {
 		spare := worktree
@@ -346,10 +343,48 @@ func waitUntil(ctx context.Context, limit time.Duration, ok func() bool) bool {
 	}
 }
 
+// pickRestartWorktree chooses the worktree name for an autopilot restart and
+// reports whether it is reusing an existing pinned structured-stage worktree
+// (reusedPinned=true) vs. picking/creating a fresh worktree (reusedPinned=false).
+// Callers (including pre-task worktree preparation) must preserve the existing
+// checkout and commits without recreating or re-stacking when reusedPinned is true.
+func pickRestartWorktree(ctx context.Context, root, key, pinned string, say func(string, ...any)) (name string, reusedPinned bool) {
+	return pickRestartWorktreeWith(ctx, root, key, pinned, lockedByOther, worktreeName, say)
+}
+
+// pickRestartWorktreeWith is pickRestartWorktree with injectable lock and
+// fresh-worktree pickers so callers picking a worktree before /exit (e.g.
+// pre-task worktree prep) can ignore the idle session's own PID.
+func pickRestartWorktreeWith(
+	ctx context.Context,
+	root, key, pinned string,
+	isLocked func(context.Context, string, string) bool,
+	freshPick func(context.Context, string, string) string,
+	say func(string, ...any),
+) (name string, reusedPinned bool) {
+	if pinned != "" {
+		if name = resolvePinnedWorktreeNameWith(ctx, root, pinned, isLocked, say); name != "" {
+			return name, true
+		}
+	}
+	if freshPick == nil {
+		freshPick = worktreeName
+	}
+	return freshPick(ctx, root, key), false
+}
+
 // resolvePinnedWorktreeName validates a pinned structured stage worktree path
 // against <root>/.claude/worktrees/<single-child> and returns its name if it
-// exists and is unlocked, logging why it falls back otherwise (2465.26, 2465.27).
+// exists, is a registered non-main git worktree (when root is a git repo), and
+// is unlocked, logging why it falls back otherwise (2465.26, 2465.27).
 func resolvePinnedWorktreeName(ctx context.Context, root, pinned string, say func(string, ...any)) string {
+	return resolvePinnedWorktreeNameWith(ctx, root, pinned, lockedByOther, say)
+}
+
+// resolvePinnedWorktreeNameWith is resolvePinnedWorktreeName with an injectable
+// lock predicate (e.g. ignoring the idle session's own PID when picking a
+// worktree before /exit).
+func resolvePinnedWorktreeNameWith(ctx context.Context, root, pinned string, isLocked func(context.Context, string, string) bool, say func(string, ...any)) string {
 	if pinned == "" {
 		return ""
 	}
@@ -359,15 +394,27 @@ func resolvePinnedWorktreeName(ctx context.Context, root, pinned string, say fun
 		}
 		return ""
 	}
-	wtBase := filepath.Join(root, autopilotWorktrees)
-	rel, err := filepath.Rel(wtBase, pinned)
+	wtBase := tidyReal(filepath.Join(root, autopilotWorktrees))
+	realPinned := tidyReal(pinned)
+	rel, err := filepath.Rel(wtBase, realPinned)
 	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
 		if say != nil {
 			say("pinned worktree %s is outside %s; creating a fresh worktree", pinned, wtBase)
 		}
 		return ""
 	}
-	if lockedByOther(ctx, root, pinned) {
+	// When root is a git repository, require pinned to be a registered non-main
+	// git worktree so git commands cannot silently walk up to the main checkout.
+	if repo, rerr := worktreeRepoAt(ctx, root); rerr == nil {
+		w := repo.find(realPinned)
+		if w == nil || w.main {
+			if say != nil {
+				say("pinned worktree %s is not a registered git worktree; creating a fresh worktree", pinned)
+			}
+			return ""
+		}
+	}
+	if isLocked != nil && isLocked(ctx, root, realPinned) {
 		if say != nil {
 			say("pinned worktree %s is locked by another process; creating a fresh worktree", pinned)
 		}

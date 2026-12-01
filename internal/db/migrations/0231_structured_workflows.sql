@@ -78,3 +78,7 @@ CREATE INDEX idx_ssr_issue_idx ON structured_stage_runs(issue_id, stage_index);
 CREATE INDEX idx_ssr_audit ON structured_stage_runs(audit_id) WHERE audit_id IS NOT NULL;
 CREATE INDEX idx_ssr_active_state ON structured_stage_runs(state)
 	WHERE state IN ('working', 'reviewing', 'revising');
+
+-- Explicit stage handoff marker on autopilot_steps so fresh-session stage
+-- retries never collide with ordinary Start-in-session / /wp next retries (WP-2076).
+ALTER TABLE autopilot_steps ADD COLUMN stage_run_id INTEGER REFERENCES structured_stage_runs(id) ON DELETE SET NULL;

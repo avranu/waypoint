@@ -1821,4 +1821,31 @@ func TestStructuredAudit2547Fixes(t *testing.T) {
 	if strings.Contains(stopNote, "holding session for stage progression") {
 		t.Fatalf("2547.13: autopilotAtStop must NOT hold old session when next stage names another agent (openai/codex), got %q", stopNote)
 	}
+
+	// Ordinary Start-in-session / /wp next retry (run_id IS NULL, review_id IS NULL, stage_run_id IS NULL,
+	// next_issue > 0 from a previous held job) MUST NOT be mistaken for a stage handoff and stopped!
+	issOrdinary := e.issue(e.admin, IssueInput{Project: a.p.Key, Title: "Ordinary retry task", Priority: "urgent", Agent: "any"})
+	var ordStepID int64
+	if err := e.s.db.W.QueryRowContext(e.ctx, `INSERT INTO autopilot_steps(user_id, project_id, session_id, run_id, stop_at, state, reason, detail, due_at, next_issue, created_at, updated_at)
+		VALUES (?, ?, ?, NULL, ?, ?, ?, 'retry after held', ?, ?, ?, ?) RETURNING id`,
+		e.admin.ID(), a.p.ID, a.session, e.s.nowMS(), StepDue, WaitJob, e.s.nowMS()-1000, issOrdinary.ID, e.s.nowMS(), e.s.nowMS()).Scan(&ordStepID); err != nil {
+		// Unique constraint on session_id: update the existing session row cleanly.
+		if _, uerr := e.s.db.W.ExecContext(e.ctx, `UPDATE autopilot_steps SET run_id = NULL, review_id = NULL, stage_run_id = NULL, state = ?, reason = ?, detail = 'retry after held', due_at = ?, next_issue = ?, job_id = NULL WHERE session_id = ?`,
+			StepDue, WaitJob, e.s.nowMS()-1000, issOrdinary.ID, a.session); uerr != nil {
+			t.Fatalf("arm ordinary retry step: %v (orig: %v)", uerr, err)
+		}
+		if err := e.s.db.R.QueryRowContext(e.ctx, `SELECT id FROM autopilot_steps WHERE session_id = ?`, a.session).Scan(&ordStepID); err != nil {
+			t.Fatalf("load ordinary retry step: %v", err)
+		}
+	}
+	ordSt, _ := scanStep(e.s.db.R.QueryRowContext(e.ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE id = ?`, ordStepID))
+	jobsBeforeOrd := len(a.jobs)
+	if err := e.s.advanceStep(e.ctx, ordSt); err != nil {
+		t.Fatalf("advanceStep ordinary retry: %v", err)
+	}
+	var ordState, ordDetail string
+	_ = e.s.db.R.QueryRowContext(e.ctx, `SELECT state, detail FROM autopilot_steps WHERE id = ?`, ordStepID).Scan(&ordState, &ordDetail)
+	if ordState == StepStopped || len(a.jobs) == jobsBeforeOrd {
+		t.Fatalf("ordinary Start-in-session retry must NOT stop as stage handoff (state=%q detail=%q jobsAdded=%d)", ordState, ordDetail, len(a.jobs)-jobsBeforeOrd)
+	}
 }

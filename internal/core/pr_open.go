@@ -165,7 +165,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	gateKeys = append(gateKeys, in.Also...)
 	for _, taskKey := range gateKeys {
-		if iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false); ierr == nil && iss.ProjectID == p.ID {
+		if iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false); ierr == nil {
 			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
 				return nil, invalid("%s", msg)
 			}

@@ -156,6 +156,82 @@ func TestResolvePinnedWorktreeName(t *testing.T) {
 			t.Fatalf("%s: expected fallback reason logged via say (2465.26)", tc.name)
 		}
 	}
+
+	// Symlink inside .claude/worktrees/ escaping to outside directory must be rejected.
+	symEscape := filepath.Join(wtBase, "sym-escape")
+	if err := os.Symlink(escapeWT, symEscape); err != nil {
+		t.Fatalf("symlink escape: %v", err)
+	}
+	logs = nil
+	if got := resolvePinnedWorktreeName(ctx, root, symEscape, say); got != "" {
+		t.Fatalf("symlink escaping wtBase must be rejected, got %q", got)
+	}
+	if len(logs) == 0 {
+		t.Fatalf("expected fallback reason logged for escaping symlink")
+	}
+
+	// pickRestartWorktree clearly distinguishes reusing a pinned stage worktree
+	// (reusedPinned=true) from picking/creating a fresh worktree (reusedPinned=false).
+	if name, reused := pickRestartWorktree(ctx, root, "WP-2076", validWT, say); name != "wp-2076" || !reused {
+		t.Fatalf("expected pickRestartWorktree on valid pinned worktree -> (wp-2076, true), got (%q, %v)", name, reused)
+	}
+	if got := resolvePinnedWorktreeNameWith(ctx, root, validWT, func(context.Context, string, string) bool { return true }, say); got != "" {
+		t.Fatalf("expected locked pinned worktree to be rejected by lock predicate, got %q", got)
+	}
+	// Fresh fallback on a real git repo returns reusedPinned=false.
+	repo := t.TempDir()
+	for _, args := range [][]string{
+		{"init", "-b", "main"},
+		{"config", "user.name", "Test"},
+		{"config", "user.email", "test@example.com"},
+	} {
+		if _, err := tidyGit(ctx, repo, args...); err != nil {
+			t.Fatalf("git %v: %v", args, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repo, "README.md"), []byte("hi\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tidyGit(ctx, repo, "add", "."); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tidyGit(ctx, repo, "commit", "-m", "init"); err != nil {
+		t.Fatal(err)
+	}
+	if name, reused := pickRestartWorktree(ctx, repo, "WP-2076", "", say); name != "wp-2076" || reused {
+		t.Fatalf("expected pickRestartWorktree without pinned worktree -> (wp-2076, false), got (%q, %v)", name, reused)
+	}
+	if name, reused := pickRestartWorktree(ctx, repo, "WP-2076", filepath.Join(repo, autopilotWorktrees, "missing"), say); name != "wp-2076" || reused {
+		t.Fatalf("expected pickRestartWorktree fallback on missing pinned -> (wp-2076, false), got (%q, %v)", name, reused)
+	}
+	// Stray unregistered directory inside .claude/worktrees/ of a real git repo must be rejected (Finding D).
+	strayDir := filepath.Join(repo, autopilotWorktrees, "stray-dir")
+	if err := os.MkdirAll(strayDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if name, reused := pickRestartWorktree(ctx, repo, "WP-2076", strayDir, say); reused || name != "wp-2076" {
+		t.Fatalf("stray unregistered dir under .claude/worktrees/ must be rejected and fall back to fresh worktree, got (%q, %v)", name, reused)
+	}
+	// Registered git worktree inside .claude/worktrees/ is accepted (reusedPinned=true),
+	// even with a dead-owner lock that freeStaleLocks lifts cleanly (Findings A, B, D).
+	regWT := filepath.Join(repo, autopilotWorktrees, "wp-2076")
+	if _, err := tidyGit(ctx, repo, "worktree", "add", "-b", "worktree-wp-2076", regWT, "main"); err != nil {
+		t.Fatalf("git worktree add: %v", err)
+	}
+	if _, err := tidyGit(ctx, repo, "worktree", "lock", "--reason", "claude session s1 (pid 999999999 host "+lockHost()+")", regWT); err != nil {
+		t.Fatalf("git worktree lock dead pid: %v", err)
+	}
+	if name, reused := pickRestartWorktreeWith(ctx, repo, "WP-2076", regWT, lockedByOther, worktreeName, say); name != "wp-2076" || !reused {
+		t.Fatalf("registered pinned worktree with dead-owner lock must be accepted as reusedPinned=true, got (%q, %v)", name, reused)
+	}
+	freeStaleLocks(ctx, repo, "WP-2076", say)
+	wr, err := worktreeRepoAt(ctx, repo)
+	if err != nil {
+		t.Fatalf("worktreeRepoAt: %v", err)
+	}
+	if w := wr.find(regWT); w == nil || w.locked {
+		t.Fatalf("Finding A: freeStaleLocks must lift dead-owner lock on reused pinned worktree, got %+v", w)
+	}
 }
 
 // TestTidyActiveStageFailClosed proves 2465.29: when Waypoint is configured and
