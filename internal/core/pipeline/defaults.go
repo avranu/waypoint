@@ -545,6 +545,17 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 	}
 	ov.Deterministic = det
 	ov.Loop = nil
+	// Account defaults may only opt in to multi-model councils (tightening over
+	// SystemDefaults().MultiModel.Enabled == false), never override families,
+	// trigger stakes, targets, or OpenLLMs reporting in another owner's project.
+	if ov.MultiModel != nil {
+		if ov.MultiModel.Enabled != nil && *ov.MultiModel.Enabled {
+			t := true
+			ov.MultiModel = &MultiModelOverride{Enabled: &t}
+		} else {
+			ov.MultiModel = nil
+		}
+	}
 	return ov
 }
 
@@ -553,6 +564,12 @@ func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
 func validateUserOverride(ov ConfigOverride) error {
 	if !ov.Loop.IsEmpty() {
 		return kernel.Invalid("account defaults can't set the review loop: set it on a project or repository")
+	}
+	if mm := ov.MultiModel; mm != nil {
+		if mm.Families != nil || mm.TriggerStakes != nil || mm.FirstRoundOnly != nil ||
+			mm.MaxConcurrentGateway != nil || mm.ReportOpenLLMs != nil || len(mm.FamilyTargets) > 0 {
+			return kernel.Invalid("account defaults can only toggle multi_model.enabled: configure families, stakes, targets, and reporting on a project or repository")
+		}
 	}
 	base := SystemDefaults()
 	for id, d := range ov.Deterministic {

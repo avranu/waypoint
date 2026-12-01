@@ -1287,7 +1287,7 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		held = append(held, elevatedAuditBar, trustedAuditBar)
 		named = 1
 	}
-	q := `SELECT id, ref, status, models, model, author_model, weakest FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
+	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, '') FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
 		AND (? = '' OR weakest IN (` + strings.TrimSuffix(strings.Repeat("?,", len(held)), ",") + `)
 			OR (? = 1 AND weakest = '' AND models != '' AND instr(models, '"cli":"gateway"') = 0))`
 	args := []any{pr.ID, weakest}
@@ -1304,13 +1304,17 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		return 0, err
 	}
 	defer func() { _ = rows.Close() }()
+	sessionFam := modelFamilyOf(sessionModel)
 	for rows.Next() {
 		var id int64
-		var ref, status, models, model, author, bar string
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar) != nil || !sameSHA(ref, pr.HeadSHA) {
+		var ref, status, models, model, author, bar, targetFam string
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam) != nil || !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
+		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {
+			continue
+		}
 		if status == AuditDone {
 			if model != "" && !gatewayExcludes(own, model) {
 				return id, nil

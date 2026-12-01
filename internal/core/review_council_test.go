@@ -2302,3 +2302,101 @@ func TestMultiModelCouncilAudit2545Regressions(t *testing.T) {
 		}
 	})
 }
+
+func TestMultiModelCouncilSonnetReviewFixes(t *testing.T) {
+	t.Run("custom_admin_chain_not_overridden_by_council_primary", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		on := true
+		fams := []string{"grok", "gemini", "claude"}
+		stakes := []string{"high"}
+		if _, err := a.s.SavePipeline(a.ctx, a.admin, a.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{MultiModel: &pipeline.MultiModelOverride{Enabled: &on, Families: &fams, TriggerStakes: &stakes}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Custom chain respected", Agent: "claude"})
+		rRes, _ := a.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, created_at, updated_at) VALUES (?, 'review', 'pending', ?, ?)`, iss.ID, now, now)
+		roundID, _ := rRes.LastInsertId()
+		_, _ = a.s.db.W.Exec(`INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, rule, action, features, created_at)
+			VALUES (?, ?, ?, 'acme/app', 'sha91', 'floor:sensitive_path', 'review', '{"files":2,"added":25,"sensitive":["internal/auth/login.go"]}', 0)`,
+			roundID, iss.ID, a.p.ID)
+		st := &stepRow{userID: a.admin.User.ID, projectID: a.p.ID}
+		rev := &roundRow{id: roundID, issueID: iss.ID}
+
+		// Custom admin chain without gateway/audit (e.g. codex/gpt-5) must NOT be replaced.
+		customChain := []AgentModel{{CLI: "codex", Model: "gpt-5"}}
+		tf, ovChain, _ := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", customChain)
+		if tf != "" || len(ovChain) != 0 {
+			t.Fatalf("custom admin chain must not be overridden, got tf=%q ovChain=%+v", tf, ovChain)
+		}
+		// Built-in default chain WITH gateway + ReportOpenLLMs=true SHOULD route grok gateway-first.
+		builtIn := a.s.builtInAuditChain(a.ctx)
+		tf2, ovChain2, _ := a.s.councilPrimarySettings(a.ctx, st, rev, "acme/app", "claude-opus-5-5", builtIn)
+		if tf2 != "grok" || len(ovChain2) == 0 || ovChain2[0].CLI != GatewayCLI {
+			t.Fatalf("built-in chain should route grok gateway-first, got tf=%q ovChain=%+v", tf2, ovChain2)
+		}
+	})
+
+	t.Run("prAuditAtHead_rejects_targeted_same_family_audit", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Same-family PR audit", Agent: "gemini"})
+		a.grokPR(iss.ID, 92, "sha92")
+		var prID, forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT id, forge_id FROM pull_requests WHERE number = 92`).Scan(&prID, &forgeID)
+		// Handed-over running gateway-only audit explicitly targeting gemini (same family as sessionModel).
+		_, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, status, models, author_model, weakest, target_family, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'pr', 'sha92', ?, 'running', '[{"cli":"gateway","model":"audit"}]', 'gemini-4-neon', ?, 'gemini', '', ?, ?)`,
+			a.p.ID, forgeID, prID, elevatedAuditBar, a.admin.User.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pr := &PullRequest{ID: prID, Repo: "acme/app", HeadSHA: "sha92"}
+		got, err := a.s.prAuditAtHead(a.ctx, pr, "gemini-4-neon", elevatedAuditBar, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != 0 {
+			t.Fatalf("prAuditAtHead reused a running audit targeted at the author's own family gemini (id=%d)", got)
+		}
+	})
+
+	t.Run("rerun_audit_preserves_target_family_and_no_feedback", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		gw := &taskLLM{LLM: a.s.LLM, tasks: map[string]*gatewayTask{}}
+		a.s.LLM = gw
+		if err := a.s.EnsureLLMGateway(a.ctx, GatewaySetup{BaseURL: "https://openllms.test", APIKey: "k", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		now := a.clockNow().UnixMilli()
+		iss := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Rerun council audit", Agent: "claude"})
+		a.grokPR(iss.ID, 93, "sha93")
+		var prID, forgeID int64
+		_ = a.s.db.R.QueryRow(`SELECT id, forge_id FROM pull_requests WHERE number = 93`).Scan(&prID, &forgeID)
+		res, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, status, models, model, target_family, no_openllms_feedback, purpose, owner_id, created_at)
+			VALUES (?, ?, 'acme/app', 'branch', 'feat', 'main', ?, 'done', '[{"cli":"gateway","model":"audit"}]', 'gateway/google/gemini-3-pro', 'gemini', 1, 'review', ?, ?)`,
+			a.p.ID, forgeID, prID, a.admin.User.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		origID, _ := res.LastInsertId()
+		rerun, err := a.s.RerunAudit(a.ctx, a.admin, origID, "cli")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var gotTF string
+		var gotNoFB int
+		if err := a.s.db.R.QueryRow(`SELECT coalesce(target_family, ''), no_openllms_feedback FROM code_audits WHERE id = ?`, rerun.ID).Scan(&gotTF, &gotNoFB); err != nil {
+			t.Fatal(err)
+		}
+		if gotTF != "gemini" || gotNoFB != 1 {
+			t.Fatalf("RerunAudit lost council metadata: target_family=%q no_openllms_feedback=%d", gotTF, gotNoFB)
+		}
+	})
+}

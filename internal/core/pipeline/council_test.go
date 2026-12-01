@@ -397,3 +397,62 @@ func TestMultiModelValidationBoundariesCleanAndTrigger(t *testing.T) {
 		t.Fatalf("2493.29: unexpected cleaned family_targets = %+v", cleaned.MultiModel.FamilyTargets)
 	}
 }
+
+func TestUserDefaultsCannotWeakenProjectCouncil(t *testing.T) {
+	on, off := true, false
+	emptyStakes := []string{}
+	singleFam := []string{"gemini"}
+	weakTarget := "gateway/google/gemini-2.0-flash"
+
+	// validateUserOverride must accept multi_model.enabled (both true and false)
+	// and reject any other multi_model field on account defaults.
+	if err := validateUserOverride(ConfigOverride{MultiModel: &MultiModelOverride{Enabled: &on}}); err != nil {
+		t.Fatalf("expected multi_model.enabled=true allowed on account defaults: %v", err)
+	}
+	if err := validateUserOverride(ConfigOverride{MultiModel: &MultiModelOverride{Enabled: &off}}); err != nil {
+		t.Fatalf("expected multi_model.enabled=false allowed on account defaults: %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		mm   *MultiModelOverride
+	}{
+		{"families", &MultiModelOverride{Families: &singleFam}},
+		{"trigger_stakes", &MultiModelOverride{TriggerStakes: &emptyStakes}},
+		{"report_openllms", &MultiModelOverride{ReportOpenLLMs: &off}},
+		{"first_round_only", &MultiModelOverride{FirstRoundOnly: &on}},
+		{"family_targets", &MultiModelOverride{FamilyTargets: map[string]*string{"gemini": &weakTarget}}},
+	} {
+		if err := validateUserOverride(ConfigOverride{MultiModel: tc.mm}); err == nil {
+			t.Fatalf("expected validateUserOverride to reject account-default multi_model.%s", tc.name)
+		}
+	}
+
+	// Merge (tightenOnly) must strip weakening user-layer fields even if already
+	// stored, so a project setting only multi_model.enabled=true keeps system
+	// families, trigger_stakes, and report_openllms=true.
+	eff, _ := Merge(
+		UserDefaults{
+			UserID: 7,
+			Overrides: ConfigOverride{
+				MultiModel: &MultiModelOverride{
+					Enabled:        &off,
+					Families:       &singleFam,
+					TriggerStakes:  &emptyStakes,
+					ReportOpenLLMs: &off,
+					FamilyTargets:  map[string]*string{"gemini": &weakTarget},
+				},
+			},
+		},
+		ConfigOverride{MultiModel: &MultiModelOverride{Enabled: &on}},
+		ConfigOverride{},
+	)
+	if !eff.MultiModel.Enabled {
+		t.Fatal("project multi_model.enabled=true must win")
+	}
+	if !eff.MultiModel.ShouldRunMultiModel("high", 1) {
+		t.Fatalf("shipper account defaults weakened project council: %+v", eff.MultiModel)
+	}
+	if !eff.MultiModel.ReportOpenLLMs || len(eff.MultiModel.FamilyTargets) != 0 || !slices.Equal(eff.MultiModel.Families, DefaultCouncilFamilies) {
+		t.Fatalf("shipper account defaults leaked into project council: %+v", eff.MultiModel)
+	}
+}

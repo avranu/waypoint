@@ -86,16 +86,14 @@ var cursorAuditChain = []AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CL
 // defaultAuditChain is the models of an audit nobody named any for: a pull
 // request's own audit, an automation's, a review round's, wp audit by hand.
 // With an LLM gateway it is Grok 4.7 through Cursor on a runner (high effort,
-// then medium), then the gateway's audit purpose. The gateway serves Grok as
-// text only until OPEN-153, so it cannot give Grok an audit, and the Cursor
-// plan is to be spent on adversarial audits (WP-1725, WP-ADR155). The
-// gateway (WP-871, WP-ADR84) still runs the audit when Cursor can't:
-// advanceAudit passes a Cursor entry over when no runner with Cursor is
-// online, CheckAudits when none took its job in auditRunnerWait, and
-// settleAudit goes on after any failure of one. Nothing here reads what the
-// gateway's audit purpose serves: taking the Cursor entries out again once
-// the gateway gives Grok an audit is an edit of this function (WP-ADR155).
-// A Waypoint with no gateway asks Cursor on the runner alone.
+// then medium), then the gateway's audit purpose: the Cursor plan is spent on
+// single-model adversarial audits (WP-1725, WP-ADR155), while multi-model
+// councils route Grok gateway-first for OpenLLMs /feedback ranking (WP-2067,
+// after OPEN-153). The gateway (WP-871, WP-ADR84) still runs the audit when
+// Cursor can't: advanceAudit passes a Cursor entry over when no runner with
+// Cursor is online, CheckAudits when none took its job in auditRunnerWait, and
+// settleAudit goes on after any failure of one. A Waypoint with no gateway
+// asks Cursor on the runner alone.
 func (s *Service) defaultAuditChain(ctx context.Context) []AgentModel {
 	return s.resolvedAuditChain(ctx)
 }
@@ -2668,7 +2666,8 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	}
 	comment := a.PostComment
 	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
-		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest}
+		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
+		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
 	if s.isDefaultAuditModels(ctx, a.Models) {
 		in.Models = nil
 	}

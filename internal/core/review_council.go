@@ -242,11 +242,12 @@ func (s *Service) councilPrimarySettings(ctx context.Context, st *stepRow, revie
 	}
 	_, _, gwWhy := s.gatewayTasksLLM(ctx)
 	hasGW := gwWhy == ""
-	// Use a gateway-targeted primary whenever the default chain already lands
-	// on gateway/audit, OR when OpenLLMs gateway is available and feedback
-	// reporting is enabled (so the primary family — including Grok now that
-	// OPEN-153 shipped — reports exact verdicts to OpenLLMs /feedback).
-	if s.primaryChainLandsOnGateway(ctx, st.userID, chain) || (hasGW && mm.ReportOpenLLMs) {
+	// Use a gateway-targeted primary whenever the chain already lands on
+	// gateway/audit, OR when the built-in default chain is in use with OpenLLMs
+	// feedback enabled (so Grok routes gateway-first after OPEN-153 without
+	// overriding custom admin audit chains or ClaudeSonnetFirst settings).
+	isBuiltIn := slices.Equal(chain, s.builtInAuditChain(ctx))
+	if s.primaryChainLandsOnGateway(ctx, st.userID, chain) || (hasGW && mm.ReportOpenLLMs && isBuiltIn) {
 		authorFam := modelFamilyOf(authorModel)
 		var preferred, authorFallback []string
 		for _, fam := range mm.Families {
