@@ -433,6 +433,15 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 			if refused {
 				a.Outcome = "refused"
 			}
+			var waitErr *aiWaitError
+			if !refused && p.ID == gwID {
+				waitErr = s.noteWait(ctx, p.ID, names, err)
+				if a.Outcome == "quota" && (waitErr == nil || waitErr.why != "quota") {
+					// Key still has daily room, so this 429 came from an upstream
+					// provider rather than exhausting our key's daily limit (WP-2137).
+					a.Outcome = "rate_limit"
+				}
+			}
 			call.outcome, call.priority = a.Outcome, routing.priorityOrNone()
 			s.recordAICall(ctx, call)
 			attempts = append(attempts, a)
@@ -442,10 +451,8 @@ func (s *Service) runChainAt(ctx context.Context, chain []ChainModel, system, pr
 				s.log.Info("the gateway refused surplus work", "task", aiTaskOf(ctx), "status", call.status, "until", w.until.UTC().Format(time.RFC3339))
 				return none, len(chain), attempts, w
 			}
-			if p.ID == gwID {
-				if w := s.noteWait(ctx, p.ID, names, err); w != nil {
-					last, spent = w, w
-				}
+			if waitErr != nil {
+				last, spent = waitErr, waitErr
 			}
 			s.log.WarnContext(ctx, "model failed; trying the next", "model", model, "outcome", a.Outcome, "err", err)
 			var be *badOutputError

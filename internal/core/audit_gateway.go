@@ -283,7 +283,11 @@ func (c *httpLLM) taskCall(ctx context.Context, p *AIProvider, method, path, con
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		var env gatewayErrorEnvelope
 		_ = json.Unmarshal(eb, &env)
-		r := &gatewayRefusal{status: resp.StatusCode, code: gatewayWord(env.Error.Code), msg: excerpt(env.Error.Message, 300)}
+		r := &gatewayRefusal{status: resp.StatusCode}
+		if env.Error != nil {
+			r.code = gatewayWord(rawJSONString(env.Error.Code))
+			r.msg = excerpt(rawJSONString(env.Error.Message), 300)
+		}
 		if r.code == "" && r.msg == "" {
 			r.msg = excerpt(string(eb), 300)
 		}
@@ -300,20 +304,34 @@ func (c *httpLLM) taskCall(ctx context.Context, p *AIProvider, method, path, con
 	return &t, nil
 }
 
-// gatewayErrorEnvelope is the gateway's error body.
+// gatewayErrorEnvelope is the gateway's error body. Fields decode via
+// json.RawMessage so unusual proxies (e.g. a numeric "code": 429) still
+// parse as a structured envelope rather than falling back to substring checks.
 type gatewayErrorEnvelope struct {
-	Error struct {
-		Message string `json:"message"`
-		Code    string `json:"code"`
+	Error *struct {
+		Message json.RawMessage `json:"message"`
+		Type    json.RawMessage `json:"type"`
+		Code    json.RawMessage `json:"code"`
 	} `json:"error"`
 }
 
-// gatewayErrorCode is the code in a gateway error body, "" when it has none:
-// the one reading of it, for tasks and chat requests alike.
-func gatewayErrorCode(body string) string {
+func rawJSONString(raw json.RawMessage) string {
+	var s string
+	if err := json.Unmarshal(raw, &s); err != nil {
+		return ""
+	}
+	return s
+}
+
+// gatewayErrorFields reads the structured error type and code from a gateway
+// JSON error envelope. ok is true only when body decoded as an envelope with
+// an "error" object.
+func gatewayErrorFields(body string) (errType, errCode string, ok bool) {
 	var env gatewayErrorEnvelope
-	_ = json.Unmarshal([]byte(body), &env)
-	return gatewayWord(env.Error.Code)
+	if err := json.Unmarshal([]byte(body), &env); err != nil || env.Error == nil {
+		return "", "", false
+	}
+	return gatewayWord(rawJSONString(env.Error.Type)), gatewayWord(rawJSONString(env.Error.Code)), true
 }
 
 // gatewayWord keeps a code or kind of the gateway's to a short word, as it

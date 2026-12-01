@@ -96,19 +96,20 @@ func (s *Service) computeGate(ctx context.Context, pr *PullRequest, sev string) 
 		}
 	}
 	open = len(blocking)
-	var running, queued, down int
+	var running, queued, waiting int
 	if err = s.db.R.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
 		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' AND instr(error, ?) = 1 THEN 1 ELSE 0 END), 0)
-		FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND head_sha = ? AND status IN ('queued','running')`, providersDownText, pr.ID, pr.HeadSHA).Scan(&running, &queued, &down); err != nil {
+		COALESCE(SUM(CASE WHEN status = 'queued' AND error != '' AND instr(error, ?) = 0 THEN 1 ELSE 0 END), 0)
+		FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND head_sha = ? AND status IN ('queued','running')`, dailyLimitWaitText, pr.ID, pr.HeadSHA).Scan(&running, &queued, &waiting); err != nil {
 		return
 	}
-	// The review wait lets go of a review nobody has started, not of one
-	// that ran, found every model unavailable and waits to run again: the
-	// gate must not pass a head whose review just failed (WP-1916).
+	// The review wait lets go of a review nobody has started (or one parked
+	// until the daily quota reset), not of one that ran, found models down or
+	// cooling down, and waits to run again: the gate must not pass a head whose
+	// review hasn't completed (WP-1916, WP-2137).
 	if queued > 0 && s.reviewWaitOver(ctx, pr) {
-		queued = down
+		queued = waiting
 	}
 	running += queued
 	// Look at the latest finished review run for this head so an expired or

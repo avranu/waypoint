@@ -416,11 +416,12 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if on && (pr.GateState == "" || pr.GateState == GatePending || pr.gateSHA != pr.HeadSHA) {
 		return true, "the review gate hasn't been evaluated for this head", nil
 	}
-	var running, queued int
+	var running, queued, waiting int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT
 		COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.ID).Scan(&running, &queued); err != nil {
+		COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0),
+		COALESCE(SUM(CASE WHEN status = 'queued' AND kind = 'review' AND head_sha = ? AND error != '' AND instr(error, ?) = 0 THEN 1 ELSE 0 END), 0)
+		FROM bot_runs WHERE pr_id = ? AND status IN ('queued','running')`, pr.HeadSHA, dailyLimitWaitText, pr.ID).Scan(&running, &queued, &waiting); err != nil {
 		return false, "", err
 	}
 	if running > 0 {
@@ -439,7 +440,7 @@ func (s *Service) reviewGoingBy(ctx context.Context, pr *PullRequest, notFootpri
 	if queued == 0 {
 		return false, "", nil
 	}
-	if s.reviewWaitOver(ctx, pr) {
+	if s.reviewWaitOver(ctx, pr) && waiting == 0 {
 		return false, "", nil
 	}
 	return true, "a review is queued", nil

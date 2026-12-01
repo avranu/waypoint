@@ -34,13 +34,17 @@ var runnerPollEvery = 2 * time.Second
 // runnerScope says where a bot run's runner entries run: whose runners
 // (the automation's owner, 0: nobody's), and what they check out.
 type runnerScope struct {
-	owner   int64
-	repo    string
-	base    string
-	runID   int64
-	attempt int
-	denied  string
-	seq     atomic.Int64
+	owner      int64
+	projectID  int64
+	author     string
+	repo       string
+	base       string
+	runID      int64
+	attempt    int
+	denied     string
+	systemRule bool
+	fallback   bool
+	seq        atomic.Int64
 }
 
 type runnerScopeKey struct{}
@@ -52,6 +56,124 @@ func withRunnerScope(ctx context.Context, sc *runnerScope) context.Context {
 func runnerScopeOf(ctx context.Context) *runnerScope {
 	sc, _ := ctx.Value(runnerScopeKey{}).(*runnerScope)
 	return sc
+}
+
+// withRunnerFallback clones ctx's runnerScope for automatic failover to owner's
+// confined runner, using a distinct stepKey namespace so fallback jobs never
+// collide with explicit runner entries in the same run (WP-2137).
+func withRunnerFallback(ctx context.Context, owner int64) context.Context {
+	sc := runnerScopeOf(ctx)
+	if sc == nil {
+		return ctx
+	}
+	cp := &runnerScope{
+		owner:      owner,
+		projectID:  sc.projectID,
+		author:     sc.author,
+		repo:       sc.repo,
+		base:       sc.base,
+		runID:      sc.runID,
+		attempt:    sc.attempt,
+		denied:     sc.denied,
+		systemRule: sc.systemRule,
+		fallback:   true,
+	}
+	return withRunnerScope(ctx, cp)
+}
+
+// localReviewFallbackCLIs lists the confined coding-agent CLIs tried in order
+// when a review or reply chain has no explicit CLI entry and every configured
+// provider model failed (WP-2137).
+var localReviewFallbackCLIs = []ChainModel{
+	{CLI: "claude", Model: "sonnet"},
+	{CLI: "opencode"},
+}
+
+// fallbackRunnerOwner chooses whose confined runner a system-seeded review or
+// reply rule may fail over to (0: nobody). It checks only project_members of
+// projectID (active owner/editor): the user who armed pr if any, else the
+// forge-reported author (never pr.Author, which can come from a PR body; D14).
+func (s *Service) fallbackRunnerOwner(ctx context.Context, projectID int64, pr *PullRequest, forgeAuthor string) int64 {
+	if projectID == 0 {
+		return 0
+	}
+	if pr != nil && pr.armedBy != nil {
+		var id int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT u.id FROM project_members m JOIN users u ON u.id = m.user_id
+			WHERE m.project_id = ? AND m.role IN ('owner','editor') AND u.disabled = 0 AND u.id = ?`, projectID, *pr.armedBy).Scan(&id)
+		if err == nil {
+			return id
+		}
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read fallback runner owner (armed_by)", "project", projectID, "err", err)
+		}
+	}
+	if forgeAuthor == "" {
+		return 0
+	}
+	var id int64
+	err := s.db.R.QueryRowContext(ctx, `SELECT u.id FROM project_members m JOIN users u ON u.id = m.user_id
+		WHERE m.project_id = ? AND m.role IN ('owner','editor') AND u.disabled = 0 AND u.username = ? COLLATE NOCASE`, projectID, forgeAuthor).Scan(&id)
+	if err == nil {
+		return id
+	}
+	if readFault(err) {
+		s.log.WarnContext(ctx, "read fallback runner owner (author)", "project", projectID, "err", err)
+	}
+	return 0
+}
+
+// localReviewFallback picks all online confined runner CLIs (in priority order)
+// to save a review or reply whose provider chain failed. It preserves every
+// runner security gate (D14 / WP-6): fork and non-member pull requests
+// (sc.denied != "") and untrusted thread commenters never fail over; explicit
+// CLI chains are left alone; a rule saved by a person (sc.owner != 0) uses only
+// that person's runners; and agent-authored rules or unreadable rules
+// (!sc.systemRule) never fall back to someone else's runner.
+func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chains [][]ChainModel) ([]ChainModel, int64, bool) {
+	if ctx.Err() != nil {
+		return nil, 0, false
+	}
+	for _, ch := range chains {
+		for _, cm := range ch {
+			if cm.CLI != "" {
+				return nil, 0, false
+			}
+		}
+	}
+	sc := runnerScopeOf(ctx)
+	if sc == nil || sc.denied != "" {
+		return nil, 0, false
+	}
+	owner := sc.owner
+	if owner == 0 {
+		if !sc.systemRule {
+			return nil, 0, false
+		}
+		owner = s.fallbackRunnerOwner(ctx, sc.projectID, pr, sc.author)
+	}
+	if owner == 0 {
+		return nil, 0, false
+	}
+	runners, err := s.ownerRunners(ctx, owner)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list runners for review fallback", "owner", owner, "err", err)
+		}
+		return nil, 0, false
+	}
+	var candidates []ChainModel
+	for _, candidate := range localReviewFallbackCLIs {
+		if slices.ContainsFunc(runners, func(r *Runner) bool {
+			return r.Online && runnerCanTake(r, jobNeeds{kind: JobReview, cli: candidate.CLI})
+		}) {
+			candidates = append(candidates, candidate)
+		}
+	}
+	if len(candidates) == 0 {
+		return nil, 0, false
+	}
+	return candidates, owner, true
 }
 
 // runnerEntryName is how an attempt names a runner entry: "claude sonnet
@@ -78,11 +200,12 @@ func prRunnerBase(f *Forge, repo string, number int, fp *ForgePR) string {
 // botRunnerScope gives ctx the runner scope of a bot run, and stops jobs an
 // earlier attempt of the run left behind.
 func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *ForgePR) context.Context {
-	sc := &runnerScope{runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
+	sc := &runnerScope{projectID: r.ProjectID, author: fp.Author, runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
 		base: prRunnerBase(f, r.PR.Repo, r.PR.Number, fp)}
 	if r.AutomationID != nil {
 		if a, err := s.automationByID(ctx, *r.AutomationID); err == nil {
 			sc.owner = automationRunnerOwner(a)
+			sc.systemRule = a.createdBy == 0 && a.savedBy == 0 && a.RuleAgent == ""
 		}
 	}
 	sc.denied = s.runnerGate(ctx, r.ProjectID, r.PR.Repo, fp)
@@ -192,6 +315,9 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	}
 	raw, _ := json.Marshal(in)
 	key := fmt.Sprintf("botrun#%d#%d#%d", sc.runID, sc.attempt, sc.seq.Add(1))
+	if sc.fallback {
+		key = fmt.Sprintf("botrun#%d#%d#fb#%d", sc.runID, sc.attempt, sc.seq.Add(1))
+	}
 	queued, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: sc.owner, Input: raw,
 		Source: "bot_run", SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
 	switch {
