@@ -974,3 +974,63 @@ func TestReviewLineageRestartedRoundAskedAgainWithoutItsHead(t *testing.T) {
 		t.Fatalf("round asked again: before_pr = %+v, want %+v", got, want)
 	}
 }
+
+// WP-2119 (audit 2554.26): Waypoint's own ship carries a copy of the round's
+// words, so it never writes them back over what a session's ship recorded; a
+// session's ship does.
+func TestReviewLineageOnlySessionShipRefreshesWords(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	_, _ = e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.byWaypoint, in.HeadSHA = true, lineageSHA2
+		in.Message, in.Summary = ptrOf("Waypoint's copy"), ptrOf("Waypoint's summary")
+	})
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.Message != "Initial fix commit" || bp.ShippedHeadSHA != "" {
+		t.Fatalf("round 1 before_pr after Waypoint's ship = %+v, want the session's words and no shipped head", bp)
+	}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Message = lineageSHA2, ptrOf("Session's words") })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.Message != "Session's words" || !sameSHA(bp.ShippedHeadSHA, lineageSHA2) {
+		t.Fatalf("round 1 before_pr after the session's ship = %+v, want its words and head", bp)
+	}
+}
+
+// WP-2119 (audit 2554.31): a round's audit under any of its keys (:sonnet,
+// :other) is bound to the round's task and keeps the round's audit alive; a
+// key of another round that starts with the same digits is neither.
+func TestReviewLineageRoundKeysBindOnlyTheirRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, primaryID, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Merge loses concurrent update")
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id = ?`, primaryID)
+	for _, c := range []struct {
+		key  string
+		task int64
+		live bool
+	}{
+		{fmt.Sprintf(reviewerAuditKey, r1), e.task.ID, true},
+		{fmt.Sprintf(reviewOtherAuditKey, r1), e.task.ID, true},
+		{fmt.Sprintf("review-round:%d9:other", r1), 0, false},
+		{fmt.Sprintf("review-round:%d9", r1), 0, false},
+	} {
+		e.exec(`UPDATE code_audits SET request_key = ? WHERE id = ?`, c.key, sonnetID)
+		if task, bound := messageTask(e.ctx, e.s.db.R, fmt.Sprintf("audit:%d:done", sonnetID)); task != c.task || !bound {
+			t.Errorf("%s: messageTask = (%d, %v), want (%d, true)", c.key, task, bound, c.task)
+		}
+		if live := e.s.roundAuditLives(e.ctx, r1); live != c.live {
+			t.Errorf("%s: roundAuditLives = %v, want %v", c.key, live, c.live)
+		}
+	}
+}
+
+// WP-2119 (audit 2554.33): effectiveRoundAuditID is the winning reviewer's
+// audit of a round whose primary gave way, and 0 with no error for no round
+// or a missing one.
+func TestEffectiveRoundAuditID(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Merge loses concurrent update")
+	for _, c := range []struct {
+		round, want int64
+	}{{r1, sonnetID}, {0, 0}, {r1 + 1000, 0}} {
+		if got, err := e.s.effectiveRoundAuditID(e.ctx, e.s.db.R, c.round); err != nil || got != c.want {
+			t.Errorf("effectiveRoundAuditID(%d) = %d, %v, want %d", c.round, got, err, c.want)
+		}
+	}
+}
