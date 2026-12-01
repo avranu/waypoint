@@ -20,7 +20,7 @@ var setupCmd = &command{
 	about: `Safe to run again. Steps:
 
   1. sign in, if needed (approve a code in the browser)
-  2. install hooks for installed coding agents: Claude Code, Antigravity (Gemini / T3 Code), Gemini CLI, Codex (wp hook all)
+  2. install hooks for installed coding agents: Claude Code, Antigravity (Gemini / T3 Code) (wp hook all)
   3. install the runner, a login service that takes your jobs (wp runner install)
 
 The runner's allowed directories default to the top-level folders where
@@ -237,6 +237,8 @@ func (c *cli) planSetup(f setupFlags) (*setupPlan, error) {
 			}
 			state := "install"
 			switch {
+			case res.Disabled:
+				state = "disabled"
 			case !res.Changed:
 				state = "current"
 			case res.Present:
@@ -323,6 +325,8 @@ func (c *cli) printPlan(p *setupPlan) {
 		switch eh.state {
 		case "skip":
 			c.println(label + "skipped: " + eh.err)
+		case "disabled":
+			c.println(label + "the hooks in " + tildePath(eh.path, home) + " are installed but disabled (run wp hook " + eh.adapter.Name() + " to re-enable)")
 		case "current":
 			c.println(label + "the hooks in " + tildePath(eh.path, home) + " are up to date")
 		default:
@@ -404,6 +408,10 @@ func (c *cli) runSetup(p *setupPlan) error {
 	for _, eh := range p.extraHooks {
 		if eh.state == "skip" {
 			summary = append(summary, eh.adapter.Label()+" hooks: skipped ("+eh.err+").")
+			continue
+		}
+		if eh.state == "disabled" {
+			summary = append(summary, eh.adapter.Label()+" hooks: installed but disabled in "+tildePath(eh.path, home)+" (run wp hook "+eh.adapter.Name()+" to re-enable).")
 			continue
 		}
 		exe := hookExe()

@@ -128,7 +128,37 @@ func claudeHome() string {
 // settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
 	home, _ := os.UserHomeDir()
-	return harness.IsProtectedConfigPath(p, home, os.Getenv)
+	if harness.IsProtectedConfigPath(p, home, os.Getenv) {
+		return true
+	}
+	// Resolve symlinks on $HOME and path env overrides so realPath(target)
+	// matches on hosts with symlinked /home or macOS /var -> /private/var,
+	// and check dotfiles-symlinked user hook/settings configs.
+	resolvedHome := ""
+	if home != "" {
+		resolvedHome = realPath(home)
+	}
+	resolvedEnv := func(k string) string {
+		v := os.Getenv(k)
+		if v == "" {
+			return ""
+		}
+		switch k {
+		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+			return realPath(v)
+		}
+		return v
+	}
+	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedEnv) {
+		return true
+	}
+	for _, a := range harness.All() {
+		if cfg := a.ConfigPath(home, os.Getenv); cfg != "" && p == realPath(cfg) {
+			return true
+		}
+	}
+	return false
 }
 
 // isWaypointState: the CLI's state files: state.json holds the mark autopilot
@@ -288,6 +318,22 @@ func (s guardSite) confined(p string) bool {
 			if len(parts) >= 3 && parts[1] == "memory" {
 				return true
 			}
+		}
+	}
+	// Antigravity agents write conversation plans/tasks under brain/ artifacts.
+	agyRoots := []string{
+		os.Getenv("ANTIGRAVITY_APP_DATA_DIR"),
+		os.Getenv("ANTIGRAVITY_APPDATA_DIR"),
+	}
+	if s.home != "" {
+		agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", "antigravity"))
+	}
+	for _, root := range agyRoots {
+		if root == "" {
+			continue
+		}
+		if within(realPath(filepath.Join(root, "brain")), p) {
+			return true
 		}
 	}
 	return false

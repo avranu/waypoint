@@ -374,6 +374,7 @@ func (antigravityAdapter) Install(path string, opts InstallOpts) (InstallResult,
 			if em, ok := existing.(map[string]any); ok {
 				if en, ok := em["enabled"].(bool); ok && !en {
 					want["enabled"] = false
+					res.Disabled = true
 				}
 			}
 		}

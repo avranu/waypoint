@@ -23,6 +23,7 @@ func (claudeAdapter) Caps() Capabilities {
 		PostToolContext:   true,
 		StatusLine:        true,
 		SlashCommandFiles: true,
+		SubagentHooks:     true,
 	}
 }
 
