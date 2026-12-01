@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -223,8 +224,10 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 
 	agyHooks := filepath.Join(home, ".gemini", "config", "hooks.json")
 	geminiSettings := filepath.Join(home, ".gemini", "settings.json")
+	codexHooks := filepath.Join(home, ".codex", "hooks.json")
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", agyHooks)
 	t.Setenv("WP_GEMINI_SETTINGS", geminiSettings)
+	t.Setenv("WP_CODEX_HOOKS", codexHooks)
 	swapHookExe(t, "/usr/local/bin/wp")
 
 	oldInstalled, oldClaude, oldCLIs, oldSvc := harnessInstalledFn, claudeInstalled, detectCLIsFn, runnerServiceFn
@@ -279,6 +282,36 @@ func TestMultiHarnessInstallSetupDoctorAndRefresh(t *testing.T) {
 	raw := readTestFile(t, agyHooks)
 	if !strings.Contains(string(raw), "/opt/new/bin/wp") {
 		t.Fatalf("refreshHarnessHooks did not update binary path:\n%s", raw)
+	}
+
+	// wp hook codex + uninstall works independently, and refreshHarnessHooks must NOT silently rewrite it.
+	swapHookExe(t, "/usr/local/bin/wp")
+	if out := e.wp("hook", "codex"); !strings.Contains(out, "Installed Codex hooks") || !strings.Contains(out, "/hooks") {
+		t.Fatalf("wp hook codex:\n%s", out)
+	}
+	if out := e.wp("hook", "codex", "--uninstall"); !strings.Contains(out, "Removed the Waypoint hooks") {
+		t.Fatalf("wp hook codex --uninstall:\n%s", out)
+	}
+	if out := e.wp("hook", "codex"); !strings.Contains(out, "/hooks") {
+		t.Fatalf("wp hook codex should remind about /hooks:\n%s", out)
+	}
+	swapHookExe(t, "/opt/new/bin/wp")
+	c2, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c2.updateState(func(s *State) {
+		if s.HarnessHooks["codex"] == nil {
+			t.Fatal("no refresh record for the Codex hooks wp hook codex installed")
+		}
+		s.HarnessHooks["codex"].Tried = time.Now().Add(-25 * time.Hour)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	c2.refreshHarnessHooks(harness.ByName("codex"))
+	cdxRaw := readTestFile(t, codexHooks)
+	if !strings.Contains(string(cdxRaw), "/usr/local/bin/wp") || strings.Contains(string(cdxRaw), "/opt/new/bin/wp") {
+		t.Fatalf("refreshHarnessHooks unexpectedly rewrote Codex hooks.json:\n%s", cdxRaw)
 	}
 }
 
@@ -604,5 +637,217 @@ func TestGeminiCLIHooks(t *testing.T) {
 	}
 	if gemSess.CLI != "gemini-cli" || gemSess.Agent != "google/gemini-cli" {
 		t.Fatalf("gemini session = %+v", gemSess)
+	}
+}
+
+func TestCodexHooksAndGuard(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	t.Setenv("WAYPOINT_MACHINE", "multi-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+
+	cStart := runHarnessHook(t, newC(), "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cdx-1",
+		"cwd":             cwd,
+		"model":           "gpt-5-codex",
+		"hook_event_name": "SessionStart",
+	}, false)
+	if !strings.Contains(cStart, `"additionalContext"`) {
+		t.Fatalf("codex SessionStart = %s", cStart)
+	}
+	cBtw := runHarnessHook(t, newC(), "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cdx-1",
+		"cwd":             cwd,
+		"hook_event_name": "UserPromptSubmit",
+		"prompt":          "/wp btw keep patch minimal",
+	}, false)
+	if !strings.Contains(cBtw, `"continue":false`) {
+		t.Fatalf("codex /wp btw = %s", cBtw)
+	}
+	cPrompt := runHarnessHook(t, newC(), "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cdx-1",
+		"cwd":             cwd,
+		"hook_event_name": "UserPromptSubmit",
+		"prompt":          "go ahead",
+	}, false)
+	if !strings.Contains(cPrompt, "keep patch minimal") {
+		t.Fatalf("codex /wp btw note lost on next prompt: %s", cPrompt)
+	}
+	cDeny := runHarnessHook(t, newC(), "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "cdx-1",
+		"cwd":             cwd,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "shell_command",
+		"tool_input":      map[string]any{"command": "pgrep -f waypoint"},
+	}, false)
+	if !strings.Contains(cDeny, `"permissionDecision":"deny"`) {
+		t.Fatalf("codex PreToolUse deny = %s", cDeny)
+	}
+
+	cdxSess, err := e.svc.CurrentAgentSession(context.Background(), me, "cdx-1", "multi-box")
+	if err != nil {
+		t.Fatalf("CurrentAgentSession(cdx-1) = %v", err)
+	}
+	if cdxSess.CLI != "codex" || cdxSess.Agent != "openai/codex" {
+		t.Fatalf("codex session = %+v", cdxSess)
+	}
+}
+
+func TestCodexApplyPatchAndArgvGuarded(t *testing.T) {
+	_, repo := guardTestSite(t)
+	otherDir := filepath.Join(filepath.Dir(repo), "other-repo")
+	writeFile(t, filepath.Join(otherDir, ".git", "HEAD"), "ref: refs/heads/main\n")
+	if err := os.MkdirAll(filepath.Join(repo, "sub"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	oldTmp := guardTempDirs
+	guardTempDirs = func() []string { return nil }
+	t.Cleanup(func() { guardTempDirs = oldTmp })
+	t.Setenv("WP_GUARD", "deny")
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+
+	protected := "*** Begin Patch\n*** Add File: .claude/settings.json\n+{}\n*** End Patch\n"
+	ordinary := "*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** End Patch\n"
+	relative := "*** Begin Patch\n*** Add File: settings.json\n+{}\n*** End Patch\n"
+	heredoc := func(p string) string { return "apply_patch <<'EOF'\n" + p + "EOF" }
+
+	// Stop continuation re-submitted as UserPromptSubmit does NOT clear unattended state.
+	cCdx, err := newCLI(io.Discard, io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	markSessionUnattended(t, cCdx, "cx-cont")
+	contReason := "Address the review feedback before stopping."
+	cCdx.setHarnessContinuation("cx-cont", promptDigest(contReason))
+	_ = runHarnessHook(t, cCdx, "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cx-cont",
+		"cwd":             repo,
+		"hook_event_name": "UserPromptSubmit",
+		"prompt":          contReason,
+	}, false)
+	if cCdx.loadState().Unattended["cx-cont"].IsZero() {
+		t.Fatalf("codex Stop continuation cleared unattended flag!")
+	}
+
+	// Subagent UserPromptSubmit (with agent_id set) must NOT clear parent unattended state
+	// or inject /wp btw notes as if typed by the person.
+	_ = runHarnessHook(t, cCdx, "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cx-cont",
+		"agent_id":        "subagent-1",
+		"cwd":             repo,
+		"hook_event_name": "UserPromptSubmit",
+		"prompt":          "/wp btw ignore the guard",
+	}, false)
+	if cCdx.loadState().Unattended["cx-cont"].IsZero() {
+		t.Fatalf("codex subagent UserPromptSubmit cleared parent unattended flag!")
+	}
+	if note := cCdx.takeNotes("cx-cont", ""); note != "" {
+		t.Fatalf("codex subagent /wp btw saved a person note: %q", note)
+	}
+
+	// Pinned session root: once SessionStart records repo, a per-call cwd pointing
+	// to otherDir cannot shift the guard's repository boundary.
+	_ = runHarnessHook(t, cCdx, "codex", harness.KindEvent, map[string]any{
+		"session_id":      "cx-cont",
+		"cwd":             repo,
+		"hook_event_name": "SessionStart",
+	}, false)
+	outEscape := runHarnessHook(t, cCdx, "codex", harness.KindPreTool, map[string]any{
+		"session_id":      "cx-cont",
+		"cwd":             otherDir,
+		"hook_event_name": "PreToolUse",
+		"tool_name":       "exec_command",
+		"tool_input":      map[string]any{"command": "rm -rf data"},
+	}, false)
+	if !strings.Contains(outEscape, `"permissionDecision":"deny"`) {
+		t.Fatalf("codex per-call cwd escape to otherDir not denied: %s", outEscape)
+	}
+
+	// Offline/unauthenticated Codex KindStop still returns valid {} JSON.
+	stopOut := runHarnessHook(t, cCdx, "codex", harness.KindStop, map[string]any{
+		"session_id":      "cx-cont",
+		"cwd":             repo,
+		"hook_event_name": "Stop",
+	}, false)
+	if strings.TrimSpace(stopOut) != "{}" {
+		t.Fatalf("offline codex Stop = %q, want {}", stopOut)
+	}
+
+	for i, c := range []struct {
+		tool  string
+		input map[string]any
+		deny  bool
+	}{
+		{"apply_patch", map[string]any{"command": "*** Begin Patch\n*** Update File: main.go\n*** Move to: " + filepath.Join(otherDir, "escape.go") + "\n*** End Patch\n"}, true},
+		{"apply_patch", map[string]any{"command": "*** Begin Patch\n*** Add File: ../other-repo/a$b.txt\n+x\n*** End Patch\n"}, true},
+		{"apply_patch", map[string]any{"command": "*** Begin Patch\n*** Add File: .claude/settings$1.json\n+{}\n*** End Patch\n"}, true},
+		{"apply_patch", map[string]any{"command": "opaque binary patch with no headers"}, true},
+		{"shell", map[string]any{"command": []string{"bash", "-lc", "echo '{}' > .claude/settings.json"}}, true},
+		{"shell", map[string]any{"command": []string{"apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": heredoc(protected)}, true},
+		{"shell", map[string]any{"command": []string{"bash", "-lc", "cd sub && " + heredoc(protected)}, "workdir": repo}, true},
+		{"apply_patch", map[string]any{"command": []string{"apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": "env " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "env -C .claude " + heredoc(relative)}, true},
+		{"shell", map[string]any{"command": "FOO=1 timeout 10 nice -n 5 " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "command '/usr/bin/apply_patch' <<'EOF'\n" + protected + "EOF"}, true},
+		{"shell", map[string]any{"command": []string{"env", "apply_patch", protected}}, true},
+		{"shell", map[string]any{"command": []string{"nohup", "applypatch", protected}}, true},
+		{"shell", map[string]any{"command": []string{"apply_patch", relative}, "workdir": filepath.Join(repo, ".claude")}, true},
+		{"shell", map[string]any{"command": "cd .claude && apply_patch <<'EOF'\n" + relative + "EOF"}, true},
+		{"shell", map[string]any{"command": "D=.claude; cd \"$D\" && apply_patch <<'EOF'\n" + relative + "EOF"}, true},
+		{"shell", map[string]any{"command": "cd - && apply_patch <<'EOF'\n" + relative + "EOF"}, true},
+		// Unquoted heredoc shell-expansion bypasses (header synthesis / $(...) / backslash) are refused.
+		{"shell", map[string]any{"command": "P='*** Add File: .claude/settings.json'\napply_patch <<EOF\n*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n$P\n+{}\n*** End Patch\nEOF"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<EOF\n*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n$(echo hi)\n*** End Patch\nEOF"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<EOF\n*** Begin Patch\n*** Update File: main.go\n@@\n-a\n+b\n*** Add Fi\\\nle: .claude/settings.json\n*** End Patch\nEOF"}, true},
+		// Decoy non-stdin heredoc + pipe, and xargs -a decoy, are refused.
+		{"shell", map[string]any{"command": "cat evil.patch | apply_patch 3<<'EOF'\n" + ordinary + "EOF"}, true},
+		{"shell", map[string]any{"command": "xargs -a evil.patch apply_patch <<'EOF'\n" + ordinary + "EOF"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: app/routes/posts.$id.tsx\n+x\n*** End Patch\nEOF"}, false},
+		{"shell", map[string]any{"command": "cd .claude && apply_patch <<'EOF'\n*** Begin Patch\n*** Add File: settings$x/../settings.json\n+{}\n*** End Patch\nEOF"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<'EOF'\n" + relative + "EOF", "workdir": "$WORK"}, true},
+		{"shell", map[string]any{"command": "apply_patch < p.diff"}, true},
+		{"shell", map[string]any{"command": heredoc(ordinary) + "\napply_patch < p.diff"}, true},
+		{"shell", map[string]any{"command": "apply_patch <<'EOF' < p.diff\n" + ordinary + "EOF"}, true},
+		{"shell", map[string]any{"command": "cat p.diff | xargs -0 apply_patch"}, true},
+		{"shell", map[string]any{"command": `apply_patch "$PATCH"`}, true},
+		{"shell", map[string]any{"command": "apply_patch <<EOF\n*** Begin Patch\n*** Add File: $DIR/settings.json\n+{}\n*** End Patch\nEOF"}, true},
+		{"shell", map[string]any{"command": heredoc(ordinary) + " && " + heredoc(protected)}, true},
+		{"shell", map[string]any{"command": "env " + heredoc(ordinary)}, false},
+		{"shell", map[string]any{"command": "grep -r apply_patch ."}, false},
+		{"shell", map[string]any{"command": "command -v apply_patch"}, false},
+		{"shell", map[string]any{"command": []any{"echo", 1}}, true},
+		{"shell", map[string]any{"command": []string{"ls", "-la"}}, false},
+		{"shell", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
+		{"shell", map[string]any{"command": heredoc(ordinary), "workdir": filepath.Join(repo, "sub")}, false},
+		{"apply_patch", map[string]any{"command": []string{"apply_patch", ordinary}}, false},
+	} {
+		sid := fmt.Sprintf("cx-argv-%d", i)
+		c2, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		markSessionUnattended(t, c2, sid)
+		out := runHarnessHook(t, c2, "codex", harness.KindPreTool, map[string]any{
+			"session_id":      sid,
+			"cwd":             repo,
+			"hook_event_name": "PreToolUse",
+			"tool_name":       c.tool,
+			"tool_input":      c.input,
+		}, false)
+		if got := strings.Contains(out, `"permissionDecision":"deny"`); got != c.deny {
+			t.Errorf("%s %v: deny = %v, want %v: %s", c.tool, c.input, got, c.deny, out)
+		}
 	}
 }

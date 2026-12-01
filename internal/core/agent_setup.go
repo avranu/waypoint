@@ -49,7 +49,7 @@ func agentFileKind(p string) string {
 		return fileInstructions
 	case p == ".mcp.json":
 		return fileMCP
-	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json" || p == ".gemini/settings.json":
+	case p == ".claude/settings.json" || p == ".agents/hooks.json" || p == ".agent/hooks.json" || p == ".gemini/settings.json" || p == ".codex/hooks.json":
 		return fileSettings
 	case (strings.HasPrefix(p, ".claude/agents/") || strings.HasPrefix(p, ".agents/agents/")) && strings.HasSuffix(p, ".md"):
 		return fileAgent

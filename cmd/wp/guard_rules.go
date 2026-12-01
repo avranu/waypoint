@@ -8,6 +8,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -419,7 +420,15 @@ func (g *guard) unwrapEnv(args []string) ([]string, *guardHit) {
 				return nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env", w)
 			}
 			i++
-		case w == "-C" || w == "--chdir" || w == "-S" || w == "--split-string":
+		case w == "-C" || w == "--chdir":
+			// env -C moves the command's directory; mark lost so relative
+			// apply_patch paths fail closed instead of resolving under the old dir.
+			g.lost = true
+			i += 2
+		case strings.HasPrefix(w, "--chdir=") || (strings.HasPrefix(w, "-C") && len(w) > 2):
+			g.lost = true
+			i++
+		case w == "-S" || w == "--split-string":
 			i += 2
 		case strings.HasPrefix(w, "-"):
 			i++
@@ -503,6 +512,11 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 	}
 	if name == "" {
 		return nil
+	}
+	if harness.IsApplyPatch(name) {
+		if h := g.patchHit(c, name, args); h != nil {
+			return h
+		}
 	}
 	if shellNames[name] && c.Heredoc != "" {
 		if h := g.child(parseShell(c.Heredoc), depth+1); h != nil {
@@ -1567,6 +1581,54 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 			continue
 		}
 		if h := g.keep(g.writeHit(p)); h != nil {
+			return h
+		}
+	}
+	return nil
+}
+
+// patchHit checks the files a patch fed to apply_patch (Codex's patch
+// command) names: the patch is its argument, or else a stdin heredoc. One the
+// guard can't read (a file, a pipe, xargs-supplied args, shell expansions in
+// an unquoted heredoc/argument) is refused, and so is a relative path after a
+// cd or env -C the guard lost track of.
+func (g *guard) patchHit(c *guardCmd, name string, args []string) *guardHit {
+	unread := hit(ruleGuard, "a patch the guard can't read", name)
+	// xargs supplies arguments from stdin or -a that patchHit cannot see.
+	for _, w := range c.Words {
+		if path.Base(w) == "xargs" {
+			return unread
+		}
+		if path.Base(w) == name {
+			break
+		}
+	}
+	patch := ""
+	literal := false // the shell expands nothing in the patch's text
+	switch {
+	case len(args) > 0:
+		patch = args[0]
+	case !c.RedirIn && !c.PipeIn:
+		patch, literal = c.Heredoc, !c.HeredocExpands
+	}
+	// An unquoted heredoc or shell-expanded argument can synthesize new
+	// *** Add File headers or execute $(...) via $, backticks, or backslashes.
+	if !literal && strings.ContainsAny(patch, "$`\\") {
+		return unread
+	}
+	paths := harness.ExtractPatchPaths(patch)
+	if len(paths) == 0 {
+		return unread
+	}
+	for _, raw := range paths {
+		if !path.IsAbs(raw) && g.lost {
+			return unread
+		}
+		p := g.site.resolveLiteral(g.dir, raw)
+		if p == "" {
+			return unread
+		}
+		if h := g.keep(g.fileHit(p)); h != nil {
 			return h
 		}
 	}

@@ -261,6 +261,7 @@ var (
 		claudeAdapter{},
 		antigravityAdapter{},
 		geminiAdapter{},
+		codexAdapter{},
 	}
 
 	envSpecs = []EnvSpec{
@@ -400,6 +401,11 @@ func DetectEnvSessionID(getenv func(string) string) (id, cliName string) {
 	}
 	if cliName == "gemini-cli" {
 		if raw := sanitizeSessionToken(getenv("GEMINI_SESSION_ID")); raw != "" {
+			return raw, cliName
+		}
+	}
+	if cliName == "codex" {
+		if raw := sanitizeSessionToken(getenv("CODEX_THREAD_ID")); raw != "" {
 			return raw, cliName
 		}
 	}

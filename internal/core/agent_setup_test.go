@@ -50,6 +50,7 @@ func TestAgentFileKinds(t *testing.T) {
 		".agents/skills/deploy/SKILL.md":    fileSkill,
 		".agents/rules/style.md":            fileInstructions,
 		".gemini/settings.json":             fileSettings,
+		".codex/hooks.json":                 fileSettings,
 	} {
 		if got := agentFileKind(p); got != want {
 			t.Errorf("agentFileKind(%q) = %q, want %q", p, got, want)
@@ -58,6 +59,7 @@ func TestAgentFileKinds(t *testing.T) {
 	for p, want := range map[string]string{
 		".claude/CLAUDE.md":                 fileInstructions,
 		".codex/AGENTS.md":                  fileInstructions,
+		".codex/hooks.json":                 fileSettings,
 		".gemini/GEMINI.md":                 fileInstructions,
 		".gemini/config/hooks.json":         fileSettings,
 		".gemini/config/hooks/pre_guard.py": fileHookScript,
