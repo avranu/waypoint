@@ -62,6 +62,23 @@ const useSteps = () => useContext(Ctx)!
 
 const flat = (steps: DStep[]): DStep[] => steps.flatMap((s) => [s, ...flat(s.kids)])
 
+/** The steps that have finished by the time this one runs: those before it,
+ * less the other branches of its parallel block, which run beside it. */
+function earlierSteps(steps: DStep[], step: DStep): DStep[] {
+  const order = flat(steps)
+  const before = order.slice(
+    0,
+    Math.max(
+      0,
+      order.findIndex((s) => s.uid === step.uid),
+    ),
+  )
+  const block = order.find((s) => s.a.type === 'parallel' && s.kids.some((k) => k.uid === step.uid))
+  if (!block) return before
+  const beside = new Set(flat(block.kids).map((s) => s.uid))
+  return before.filter((s) => !beside.has(s.uid))
+}
+
 export function StepsSection() {
   const api = useSteps()
   const sensors = useSensors(
@@ -129,15 +146,7 @@ function varsFor(api: StepsApi, step: DStep): VarGroup[] {
   if (t?.name === 'webhook')
     data.push({ label: 'The request’s body', value: '{{json .Trigger.Data}}' })
   if (data.length) groups.push({ title: 'From the trigger', items: data })
-  const order = flat(api.steps)
-  const earlier = order.slice(
-    0,
-    Math.max(
-      0,
-      order.findIndex((s) => s.uid === step.uid),
-    ),
-  )
-  const outs = earlier.flatMap((s) => {
+  const outs = earlierSteps(api.steps, step).flatMap((s) => {
     const id = api.ids.get(s.uid) ?? ''
     const def = api.cat.actions.find((d) => d.name === s.a.type)
     if (!nameableID(id) || !def?.outputs?.length) return []
@@ -183,7 +192,7 @@ function StepRow({
       const na = defaultAction(nd)
       for (const k of ['id', 'only_if', 'on_error', 'retries', 'retry_delay'] as const)
         if (s.a[k] !== undefined) na[k] = s.a[k] as never
-      return { ...s, a: na, kids: type === 'repeat' ? s.kids : [] }
+      return { ...s, a: na, kids: type === 'repeat' || type === 'parallel' ? s.kids : [] }
     })
   }
   return (
@@ -258,8 +267,17 @@ function StepRow({
         </p>
       )}
       <StepOptions step={step} />
-      {a.type === 'repeat' && (
-        <div className="mt-2 space-y-2 border-l-2 border-line pl-2 sm:ml-16 sm:pl-3">
+      {(a.type === 'repeat' || a.type === 'parallel') && (
+        <div
+          className={`mt-2 space-y-2 border-l-2 pl-2 sm:ml-16 sm:pl-3 ${
+            a.type === 'parallel' ? 'border-accent/50' : 'border-line'
+          }`}
+        >
+          {a.type === 'parallel' && (
+            <div className="text-[11px] font-medium text-accent">
+              Parallel branches (run concurrently and join before the next step)
+            </div>
+          )}
           {step.kids.length > 0 && <StepList list={step.kids} parent={step} />}
           <AddStep
             first={step.kids.length === 0}
@@ -287,7 +305,9 @@ function actionOptions(
   nested: boolean,
 ) {
   const ok = (d: ActionDef) =>
-    d.name === current || ((d.needs !== 'pr' || !!trigger?.pr) && !(nested && d.name === 'repeat'))
+    d.name === current ||
+    ((d.needs !== 'pr' || !!trigger?.pr) &&
+      !(nested && (d.name === 'repeat' || d.name === 'parallel')))
   return (
     <>
       {cat.action_groups.map((g) => {
@@ -422,15 +442,7 @@ function OnlyIfEditor({ step, onChange }: { step: DStep; onChange: (v: string) =
   const api = useSteps()
   const pop = usePopover()
   const [pending, setPending] = useState<Preset | null>(null)
-  const order = flat(api.steps)
-  const earlier = order
-    .slice(
-      0,
-      Math.max(
-        0,
-        order.findIndex((s) => s.uid === step.uid),
-      ),
-    )
+  const earlier = earlierSteps(api.steps, step)
     .map((s) => api.ids.get(s.uid) ?? '')
     .filter(nameableID)
   const pick = (t: string) => {
@@ -525,7 +537,7 @@ export function AddStep({
   const items = cat.actions.filter(
     (d) =>
       (d.needs !== 'pr' || pr) &&
-      !(nested && d.name === 'repeat') &&
+      !(nested && (d.name === 'repeat' || d.name === 'parallel')) &&
       (!filter ||
         (d.label + ' ' + d.name + ' ' + (d.doc ?? ''))
           .toLowerCase()

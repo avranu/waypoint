@@ -157,13 +157,13 @@ function KV({ title, data }: { title: string; data?: Record<string, unknown> }) 
   )
 }
 
-/** The steps inside repeats, by name, so their rounds can be told apart. */
-function nestedIDs(rule?: Rule): Set<string> {
-  const out = new Set<string>()
+/** The steps inside repeats and parallel blocks, by name, so they indent cleanly. */
+function nestedIDs(rule?: Rule): Map<string, 'repeat' | 'parallel'> {
+  const out = new Map<string, 'repeat' | 'parallel'>()
   rule?.actions.forEach((a, i) => {
-    if (a.type !== 'repeat') return
+    if (a.type !== 'repeat' && a.type !== 'parallel') return
     const pid = a.id || `s${i + 1}`
-    a.steps?.forEach((k, j) => out.add(k.id || `${pid}.${j + 1}`))
+    a.steps?.forEach((k, j) => out.set(k.id || `${pid}.${j + 1}`, a.type as 'repeat' | 'parallel'))
   })
   return out
 }
@@ -178,13 +178,22 @@ export function StepsView({
   test?: boolean
 }) {
   const nested = useMemo(() => nestedIDs(rule), [rule])
+  // Rows come in the order they started, which for parallel branches is
+  // whichever goroutine got there first. Positions follow the rule (a branch
+  // sits at its block's position plus its index; a repeat's steps share the
+  // repeat's), so a stable sort by position, then round, shows the rule's order.
+  const ordered = useMemo(
+    () => [...steps].sort((a, b) => a.position - b.position || a.iteration - b.iteration),
+    [steps],
+  )
   let round = -1
   return (
     <ol className="space-y-2">
-      {steps.map((s) => {
-        const inner = nested.has(s.step_id)
-        const heading = inner && s.iteration !== round
-        round = inner ? s.iteration : -1
+      {ordered.map((s) => {
+        const kind = nested.get(s.step_id)
+        const inner = !!kind
+        const heading = kind === 'repeat' && s.iteration !== round
+        round = kind === 'repeat' ? s.iteration : -1
         return (
           <li key={`${s.step_id}-${s.iteration}`} className={clsx(inner && 'ml-3 sm:ml-5')}>
             {heading && (

@@ -514,10 +514,13 @@ func (s *Service) endDurable(ctx context.Context, x *execution, run *AutomationR
 			s.log.ErrorContext(ctx, "park automation run", "run", run.ID, "err", uerr)
 			return
 		}
-		var resolved sql.NullInt64
-		if s.db.R.QueryRowContext(ctx, `SELECT resolved_at FROM automation_waits WHERE id = ?`, p.waitID).Scan(&resolved) == nil && resolved.Valid {
-			_, _ = s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID)
-			s.kickRuns()
+		for _, wid := range p.allWaitIDs() {
+			var resolved sql.NullInt64
+			if s.db.R.QueryRowContext(ctx, `SELECT resolved_at FROM automation_waits WHERE id = ?`, wid).Scan(&resolved) == nil && resolved.Valid {
+				_, _ = s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID)
+				s.kickRuns()
+				break
+			}
 		}
 		s.Hub.Publish(s.runLiveScope(ctx, run.AutomationID, &Event{Kind: EvAutomationRunFinished, ProjectID: run.ProjectID, AdminOnly: run.ProjectID == 0, New: RunWaiting, Data: map[string]any{"automation": run.AutomationID, "run": run.ID, "status": RunWaiting}}))
 		return

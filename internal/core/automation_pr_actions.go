@@ -13,7 +13,7 @@ import (
 
 // prRepoParam and prParam are shared by the steps that act on a pull request.
 var prParam = ParamDef{Name: "pr", Label: "Pull request", Type: PTemplate, Advanced: true, Placeholder: "{{.Steps.pr.Number}}",
-	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made."}
+	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made (not one running beside it in parallel)."}
 
 var prNumRE = lazyre.New(`^(?:([\w.-]+/[\w./-]+))?#?(\d+)$`)
 
@@ -37,15 +37,19 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	case c.data.PR != nil:
 		pr, err = c.S.prByID(c.Ctx, c.S.db.R, c.data.PR.ID)
 	default:
-		for i := len(c.x.order) - 1; i >= 0; i-- {
-			row := c.x.order[i]
-			if row.Type != "open_pr" || row.Outputs == nil {
-				continue
-			}
-			if id, ok := anyFloat(row.Outputs["ID"]); ok && id > 0 {
-				pr, err = c.S.prByID(c.Ctx, c.S.db.R, int64(id))
-				break
-			}
+		// Inside a parallel block, use the immutable pre-parallel open_pr
+		// snapshot so a branch never races on a sibling's open_pr. Outside a
+		// parallel block, pick the last open_pr by (Position, Iteration).
+		var bestID int64
+		if c.inParallel {
+			bestID = c.snapOpenPR
+		} else {
+			c.x.mu.Lock()
+			bestID = c.x.lastOpenPRIDLocked(-1)
+			c.x.mu.Unlock()
+		}
+		if bestID > 0 {
+			pr, err = c.S.prByID(c.Ctx, c.S.db.R, bestID)
 		}
 		if pr == nil && err == nil {
 			err = invalid("%s needs a pull request: name one, or open one in an earlier step", c.def.Name)

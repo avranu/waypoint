@@ -45,6 +45,18 @@ func registerTestActions() {
 				c.Set("N", n)
 				return nil
 			}})
+		// test_wait_count counts its calls, then waits an hour for an event
+		// that never comes.
+		registerAction(ActionDef{Name: "test_wait_count", Label: "Count and wait", Group: "Flow", Phrase: "count and wait",
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				flakyMu.Lock()
+				flakyCalls[c.Str("key")]++
+				flakyMu.Unlock()
+				_, timedOut, err := c.Wait("test.never", "", "", time.Hour)
+				c.Set("TimedOut", timedOut)
+				return err
+			}})
 	})
 }
 

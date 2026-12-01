@@ -148,6 +148,9 @@ export function defaultAction(def: ActionDef): Action {
     case 'repeat':
       a.max = 3
       break
+    case 'parallel':
+      a.max_concurrency = 4
+      break
   }
   for (const p of def.params ?? [])
     if (a[p.name] === undefined && p.default !== undefined && !p.advanced && !p.when)
@@ -233,7 +236,7 @@ export function cleanStep(s: DStep, cat: Catalog): Action {
   } else {
     Object.assign(out, cleanParams(def.params ?? [], a))
   }
-  if (a.type === 'repeat') out.steps = s.kids.map((k) => cleanStep(k, cat))
+  if (a.type === 'repeat' || a.type === 'parallel') out.steps = s.kids.map((k) => cleanStep(k, cat))
   return out
 }
 
@@ -356,8 +359,12 @@ export function stepProblem(s: DStep, cat: Catalog, nested = false): string | nu
       if (!c.title && !c.template) return 'Give a title or pick a template'
       break
     case 'repeat':
-      if (nested) return 'A repeat can’t hold another repeat'
+      if (nested) return 'A repeat can’t be nested inside another repeat or parallel block'
       if (s.kids.length === 0) return 'Add the steps to repeat'
+      break
+    case 'parallel':
+      if (nested) return 'A parallel block can’t be nested inside another repeat or parallel block'
+      if (s.kids.length === 0) return 'Add the steps to run in parallel'
       break
   }
   if (a.id?.trim() && !ID_RE.test(a.id.trim()))
