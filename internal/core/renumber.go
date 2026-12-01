@@ -470,6 +470,8 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 		return fail(what, err)
 	}
 	msg, lines := renumberMessage(pr, moves)
+	s.renumberBegin(pr.ID)
+	defer s.renumberEnd(pr.ID)
 	sha, err := rt.cl.CommitToBranch(ctx, rt.f, pr.Repo, pr.HeadRef, msg, files)
 	if err != nil {
 		return fail("commit", err)
@@ -477,6 +479,36 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 	s.log.InfoContext(ctx, "renumbered a pull request's files", "repo", pr.Repo, "number", pr.Number, "files", len(moves), "commit", short(sha))
 	s.recordRenumber(ctx, pr, sha, strings.Join(lines, "\n"))
 	return true, false
+}
+
+// renumberBegin, renumberEnd and renumbering track pull requests with an
+// in-flight Waypoint renumber commit (from CommitToBranch through
+// recordRenumber) so a push webhook beating recordRenumber does not cancel
+// audits that the renumber carries (WP-2153).
+func (s *Service) renumberBegin(prID int64) {
+	s.renumberMu.Lock()
+	if s.renumberingPR == nil {
+		s.renumberingPR = map[int64]int{}
+	}
+	s.renumberingPR[prID]++
+	s.renumberMu.Unlock()
+}
+
+func (s *Service) renumberEnd(prID int64) {
+	s.renumberMu.Lock()
+	if n := s.renumberingPR[prID] - 1; n <= 0 {
+		delete(s.renumberingPR, prID)
+	} else {
+		s.renumberingPR[prID] = n
+	}
+	s.renumberMu.Unlock()
+}
+
+func (s *Service) renumbering(prID int64) bool {
+	s.renumberMu.Lock()
+	n := s.renumberingPR[prID]
+	s.renumberMu.Unlock()
+	return n > 0
 }
 
 // renumberEdits are the file changes of the commit: each move, its content

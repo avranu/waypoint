@@ -1,0 +1,473 @@
+package core
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// dagContains returns a Contains predicate for a commit graph specified as
+// child -> parents.
+func dagContains(parents map[string][]string) func(sha, headSHA string) (bool, error) {
+	return func(sha, headSHA string) (bool, error) {
+		if sameSHA(sha, headSHA) {
+			return true, nil
+		}
+		seen := map[string]bool{}
+		queue := []string{headSHA}
+		for len(queue) > 0 {
+			cur := queue[0]
+			queue = queue[1:]
+			if seen[cur] {
+				continue
+			}
+			seen[cur] = true
+			for _, p := range parents[cur] {
+				if sameSHA(p, sha) {
+					return true, nil
+				}
+				queue = append(queue, p)
+			}
+		}
+		return false, nil
+	}
+}
+
+func (be *bsEnv) jobState(id int64) string {
+	be.t.Helper()
+	var st string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, id).Scan(&st); err != nil {
+		be.t.Fatalf("read runner job %d: %v", id, err)
+	}
+	return st
+}
+
+// A fast-forward push that changes the diff cancels both a running PR audit
+// (and its runner job) and a queued PR audit targeting the superseded commit.
+func TestSupersededPRAuditCancelledOnFastForwardPush(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.containsFn = dagContains(map[string][]string{
+		shaB: {shaA},
+	})
+	pr := be.openMine()
+	id := be.auditID()
+	job := be.takeAudit(box)
+
+	be.pushMine(shaB)
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled {
+		t.Fatalf("running audit after fast-forward push = %s (error %q), want cancelled", got.Status, got.Error)
+	}
+	if !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
+		t.Errorf("cancel error = %q, want mention of push to %s", got.Error, short(shaB))
+	}
+	if st := be.jobState(job.ID); st != "cancelled" {
+		t.Errorf("runner job %d state = %q, want cancelled", job.ID, st)
+	}
+	if !be.owes(be.pr(pr.Number)) {
+		t.Error("new head should still owe its own audit after the superseded audit was cancelled")
+	}
+
+	// Now verify a queued audit (no runner took it yet) is also cancelled on the next push.
+	const shaC = "9999999cccc"
+	be.sg.containsFn = dagContains(map[string][]string{
+		shaB: {shaA},
+		shaC: {shaB},
+	})
+	be.ready(be.pr(pr.Number))
+	idB := be.auditID()
+	if idB == id {
+		t.Fatalf("no audit created for %s", shaB)
+	}
+	aB, err := be.s.auditRow(be.ctx, idB)
+	if err != nil || aB.JobID == nil {
+		t.Fatalf("audit for %s = %+v %v", shaB, aB, err)
+	}
+	// Make it queued with no job (as during retry wait) to exercise the pure AuditQueued path.
+	be.exec("UPDATE code_audits SET status = 'queued', job_id = NULL WHERE id = " + itoa64(idB))
+
+	be.pushMine(shaC)
+
+	gotB, err := be.s.GetAudit(be.ctx, be.admin, idB)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gotB.Status != AuditCancelled || !strings.Contains(gotB.Error, short(shaC)) {
+		t.Fatalf("queued audit after push = %s %q, want cancelled for %s", gotB.Status, gotB.Error, short(shaC))
+	}
+}
+
+// Multi-commit ancestry (A -> B -> C) cancels A's audit when C is pushed.
+func TestSupersededPRAuditMultiHopPushCancelsEarlierHeads(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+		shaC = "9999999cccc"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.containsFn = dagContains(map[string][]string{
+		shaB: {shaA},
+		shaC: {shaB},
+	})
+	be.openMine()
+	id := be.auditID()
+	be.takeAudit(box)
+
+	be.pushMine(shaC)
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled {
+		t.Fatalf("multi-hop push left audit %s, want cancelled", got.Status)
+	}
+}
+
+// A clean base merge carrying the same diff (sameChangeHeads) must NOT cancel
+// the earlier head's audit, even though the earlier head is a strict ancestor;
+// a base merge whose diff changed (e.g. conflict resolution) is not carried
+// and DOES cancel the superseded audit.
+func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
+	const (
+		shaA     = "7777777aaaa"
+		shaMain  = "1111111main"
+		shaMerge = "8888888bbbb"
+	)
+	for _, tc := range []struct {
+		name       string
+		mergeDiff  string
+		wantStatus string
+	}{
+		{"clean base merge carries and keeps audit", sampleDiff, AuditRunning},
+		{"conflict-resolving base merge changes diff and cancels audit", diffPlus("conflict.txt"), AuditCancelled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			box := be.auditBox()
+			be.auditOn()
+			be.sg.parents = map[string][]string{
+				shaMerge: {shaA, shaMain},
+			}
+			be.sg.containsFn = dagContains(be.sg.parents)
+			be.diffs = map[string]string{
+				shaA:     sampleDiff,
+				shaMerge: tc.mergeDiff,
+			}
+
+			pr := be.openMine()
+			id := be.auditID()
+			be.takeAudit(box)
+
+			be.pushMine(shaMerge)
+
+			after := be.pr(pr.Number)
+			if tc.wantStatus == AuditRunning && (!sameSHA(after.carriedSHA, shaMerge) || !sameSHA(after.carriedFromSHA, shaA)) {
+				t.Fatalf("clean base merge did not carry: carried=%q from=%q", after.carriedSHA, after.carriedFromSHA)
+			}
+			got, err := be.s.GetAudit(be.ctx, be.admin, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != tc.wantStatus {
+				t.Fatalf("%s: audit status = %s (%q), want %s", tc.name, got.Status, got.Error, tc.wantStatus)
+			}
+		})
+	}
+}
+
+// A Waypoint merge-queue renumber commit carries the change (both when recorded
+// before the webhook and when the webhook races while renumbering is in flight)
+// and must NOT cancel the earlier head's audit.
+func TestRenumberCarryAndInFlightRenumberDoNotCancelPRAudit(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaR = "8888888bbbb"
+	)
+	for _, inFlight := range []bool{false, true} {
+		name := "recorded before webhook"
+		if inFlight {
+			name = "webhook races in-flight renumber"
+		}
+		t.Run(name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			box := be.auditBox()
+			be.auditOn()
+			be.sg.parents = map[string][]string{
+				shaR: {shaA},
+			}
+			be.sg.containsFn = dagContains(be.sg.parents)
+
+			pr := be.openMine()
+			id := be.auditID()
+			be.takeAudit(box)
+
+			if inFlight {
+				be.s.renumberBegin(pr.ID)
+				defer be.s.renumberEnd(pr.ID)
+			} else {
+				be.s.recordRenumber(be.ctx, pr, shaR, "0224.sql to 0228.sql")
+			}
+
+			be.pushMine(shaR)
+
+			got, err := be.s.GetAudit(be.ctx, be.admin, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != AuditRunning {
+				t.Fatalf("audit after renumber (%s) = %s (%q), want running", name, got.Status, got.Error)
+			}
+		})
+	}
+}
+
+// When ancestry or live forge state cannot be reliably confirmed, leave the
+// audit alone (fail safe).
+func TestSupersededPRAuditFailsSafeWhenStalenessUnreliable(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	cases := []struct {
+		name  string
+		setup func(be *bsEnv)
+		push  func(be *bsEnv)
+	}{
+		{
+			name: "contains returns error",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+					return false, errors.New("forge 502")
+				}
+			},
+		},
+		{
+			name: "diverged force-push",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = dagContains(map[string][]string{}) // neither is ancestor of the other
+			},
+		},
+		{
+			name: "reverse ancestry (stale older head)",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = dagContains(map[string][]string{
+					shaA: {shaB}, // A is actually newer than B
+				})
+			},
+		},
+		{
+			name: "ambiguous contains true in both directions",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = func(sha, headSHA string) (bool, error) { return true, nil }
+			},
+		},
+		{
+			name: "forge GetPR still shows old head",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+			},
+			push: func(be *bsEnv) {
+				// Record shaB in DB via recordPR while leaving the forge's live GetPR at shaA.
+				p := bsPR
+				p.Author = be.admin.User.Username
+				p.HeadSHA = shaB
+				if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &p, true); err != nil {
+					be.t.Fatal(err)
+				}
+				be.s.Wait()
+			},
+		},
+		{
+			name: "forge GetPR returns error",
+			setup: func(be *bsEnv) {
+				be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+			},
+			push: func(be *bsEnv) {
+				be.sg.mu.Lock()
+				delete(be.sg.prs, mk(be.f, "me/app", 7))
+				be.sg.mu.Unlock()
+				p := bsPR
+				p.Author = be.admin.User.Username
+				p.HeadSHA = shaB
+				if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &p, true); err != nil {
+					be.t.Fatal(err)
+				}
+				be.s.Wait()
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			box := be.auditBox()
+			be.auditOn()
+			be.openMine()
+			id := be.auditID()
+			job := be.takeAudit(box)
+			tc.setup(be)
+			if tc.push != nil {
+				tc.push(be)
+			} else {
+				be.pushMine(shaB)
+			}
+			got, err := be.s.GetAudit(be.ctx, be.admin, id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.Status != AuditRunning {
+				t.Fatalf("%s: audit status = %s (%q), want running (fail safe)", tc.name, got.Status, got.Error)
+			}
+			if st := be.jobState(job.ID); st != "running" {
+				t.Errorf("%s: runner job state = %q, want running", tc.name, st)
+			}
+		})
+	}
+}
+
+// Only PR-owned audits (pr-audit:*) are auto-cancelled on push; manual PR
+// audits and carried review-round mark checks are left alone.
+func TestPushDoesNotCancelManualOrReviewRoundAudits(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+	pr := be.openMine()
+	ownID := be.auditID()
+	be.takeAudit(box)
+
+	// Request a manual PR audit (no pr-audit:* request_key).
+	manual, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, Target: "pr", PR: pr.Number, Instructions: "Check auth."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Insert a carried review-round check audit on the PR.
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, purpose, request_key, created_at)
+		VALUES (?, ?, ?, 'pr', ?, ?, ?, 'running', ?, '', 'review-round:42:check', ?)`,
+		be.p.ID, be.f.ID, pr.Repo, shaA, pr.ID, pr.Number, be.admin.User.ID, be.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	checkID, _ := res.LastInsertId()
+
+	be.pushMine(shaB)
+
+	own, err := be.s.GetAudit(be.ctx, be.admin, ownID)
+	if err != nil || own.Status != AuditCancelled {
+		t.Fatalf("PR's own audit = %+v %v, want cancelled", own, err)
+	}
+	gotManual, err := be.s.GetAudit(be.ctx, be.admin, manual.ID)
+	if err != nil || gotManual.Status == AuditCancelled {
+		t.Fatalf("manual PR audit should not be auto-cancelled: %+v %v", gotManual, err)
+	}
+	var checkStatus string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT status FROM code_audits WHERE id = ?`, checkID).Scan(&checkStatus); err != nil || checkStatus != AuditRunning {
+		t.Fatalf("review-round check audit status = %q (%v), want running", checkStatus, err)
+	}
+}
+
+// If the push-time cancel failed safe on a transient forge error, advancing
+// the queued retry later after the forge recovers cancels the superseded audit
+// instead of enqueuing another runner job.
+func TestAdvanceAuditSafetyNetCancelsSupersededQueuedAudit(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be, box, _ := retryEnv(t)
+	id := be.auditID()
+	if got := be.failChain(box, passingFault); got.Status != AuditQueued {
+		t.Fatalf("no rerun queued: %s %q", got.Status, got.Error)
+	}
+
+	// Push shaB while forge ancestry fails transiently: audit stays queued.
+	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+		return false, errors.New("temporary forge 502")
+	}
+	be.pushMine(shaB)
+	if got := be.ownAudit(); got.Status != AuditQueued {
+		t.Fatalf("during transient forge error audit = %s, want queued", got.Status)
+	}
+
+	// Forge recovers; when the retry becomes due, advanceAudit cancels it cleanly.
+	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+	be.rerunDue()
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled || !strings.Contains(got.Error, short(shaB)) {
+		t.Fatalf("after recovery and rerunDue: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
+	}
+	if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("superseded audit enqueued a runner job: %+v", w.Job)
+	}
+}
+
+// Cancelling an older superseded audit after a newer audit already finished
+// done with findings must not let the older cancelled audit shadow the newer
+// audit's findings in newestAudit / auditHolds.
+func TestCancelledOlderAuditDoesNotShadowNewerDoneAudit(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	// Fail safe during the push so audit #1 stays running while audit #2 runs and finishes.
+	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+		return false, errors.New("forge 502")
+	}
+	pr := be.openMine()
+	oldID := be.auditID()
+	be.takeAudit(box)
+
+	be.pushMine(shaB)
+	be.ready(be.pr(pr.Number))
+	newID := be.auditID()
+	if newID == oldID {
+		t.Fatal("no audit for newer head")
+	}
+	be.endAudit(box, "done", [2]string{"high", "Auth bypass"})
+
+	// Later, cancel the older audit (giving it a later finished_at than newID).
+	be.setClock(be.clockNow().Add(time.Minute))
+	if _, err := be.s.CancelAudit(be.ctx, SystemActor(), oldID); err != nil {
+		t.Fatal(err)
+	}
+
+	id, status, err := be.s.newestAudit(be.ctx, pr.ID)
+	if err != nil || id != newID || status != AuditDone {
+		t.Fatalf("newestAudit = (%d, %q, %v), want (%d, done, nil)", id, status, err, newID)
+	}
+	if r := be.reasons(pr.Number); !strings.Contains(r, "audit #"+itoa64(newID)) {
+		t.Errorf("reasons = %q, want merge held by audit #%d", r, newID)
+	}
+}

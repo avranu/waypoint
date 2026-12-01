@@ -140,6 +140,8 @@ type Service struct {
 	rerunRefusedAt sync.Map
 	stackOpt       sync.Map
 	stackCommits   sync.Map
+	renumberMu     sync.Mutex
+	renumberingPR  map[int64]int
 	poolSat        sync.Map
 	poolSatReading atomic.Bool
 	workLogReading atomic.Bool

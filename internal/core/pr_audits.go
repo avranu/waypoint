@@ -40,7 +40,8 @@ func auditStartsRound(severity string) bool {
 func auditHoldsMerge(severity string) bool { return severity == "critical" || severity == "high" }
 
 // onPRAudit is dispatch's part: a pull request opened or marked ready gets
-// its audit, and news of an audit moves its pull request on.
+// its audit, a push cancels superseded PR audits when staleness is reliably
+// detectable (WP-2153), and news of an audit moves its pull request on.
 func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 	switch {
 	case e.Kind == EvPRUpdated && e.New == "opened", e.Kind == EvPRActivity && e.New == "ready":
@@ -52,6 +53,10 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 			return
 		}
 		s.requestPRAudit(context.WithoutCancel(ctx), prID)
+	case e.Kind == EvPRActivity && e.New == "pushed":
+		if prID := eventPRID(e); prID != 0 {
+			s.goBG(func() { s.cancelSupersededPRAudits(withoutLineLocks(context.WithoutCancel(ctx)), prID) })
+		}
 	case e.Kind == EvCodeAudit:
 		ended := e.Field == "" && e.Old != e.New && slices.Contains([]string{AuditDone, AuditFailed, AuditLimited, AuditCancelled}, e.New)
 		if e.Field != "findings" && !ended {
@@ -320,6 +325,165 @@ func (s *Service) sameChangeHeads(ctx context.Context, pr *PullRequest) ([]strin
 	return heads, rows.Err()
 }
 
+// cancelSupersededPRAudits stops queued or running PR-owned audits targeting
+// older commits when Waypoint can reliably verify via the forge that the pull
+// request's live head strictly supersedes the audit's target SHA and does not
+// carry the same diff (WP-2153). Any ambiguity or forge error fails safe and
+// leaves the audit alone.
+func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
+		return
+	}
+	if s.renumbering(pr.ID) {
+		return
+	}
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil {
+		return
+	}
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, ref FROM code_audits
+		WHERE pr_id = ? AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?)
+		ORDER BY id`, pr.ID, AuditQueued, AuditRunning)
+	if err != nil {
+		return
+	}
+	type candidate struct {
+		id  int64
+		ref string
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		if rows.Scan(&c.id, &c.ref) != nil {
+			continue
+		}
+		if !shaRE.MatchString(c.ref) || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(c.ref, h) }) {
+			continue
+		}
+		cands = append(cands, c)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		_ = rows.Close()
+		return
+	}
+	_ = rows.Close()
+	if len(cands) == 0 {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	f, ucl, ok := s.verifyPRHeadForSupersession(rctx, pr)
+	if !ok {
+		return
+	}
+	for _, c := range cands {
+		if !strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) {
+			continue
+		}
+		s.cancelVerifiedSupersededPRAudit(ctx, pr, c.id, c.ref)
+	}
+}
+
+// cancelIfSupersededPRAudit is the safety net before advanceAudit queues a new
+// runner job for a queued PR-owned audit: if the push-time cancel missed it
+// (e.g. a transient forge error or an in-flight renumber), cancel it now rather
+// than burning another runner slot. Fast no-op with zero forge calls whenever
+// the audit is not a stale pr-audit.
+func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, auditID int64) bool {
+	var prID int64
+	var ref string
+	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0), ref FROM code_audits
+		WHERE id = ? AND pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status = ? AND job_id IS NULL`,
+		auditID, AuditQueued).Scan(&prID, &ref)
+	if err != nil || prID == 0 || !shaRE.MatchString(ref) {
+		return false
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
+		return false
+	}
+	if s.renumbering(pr.ID) {
+		return false
+	}
+	heads, err := s.sameChangeHeads(ctx, pr)
+	if err != nil || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	f, ucl, ok := s.verifyPRHeadForSupersession(rctx, pr)
+	if !ok || !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) {
+		return false
+	}
+	return s.cancelVerifiedSupersededPRAudit(ctx, pr, auditID, ref)
+}
+
+// verifyPRHeadForSupersession checks that the forge's live PR head matches
+// pr.HeadSHA before any audit is cancelled. Any error or mismatch fails safe.
+func (s *Service) verifyPRHeadForSupersession(ctx context.Context, pr *PullRequest) (*Forge, ForgeUpToDate, bool) {
+	prc, ok1 := s.Forges.(ForgePRs)
+	ucl, ok2 := s.Forges.(ForgeUpToDate)
+	if !ok1 || !ok2 {
+		return nil, nil, false
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return nil, nil, false
+	}
+	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	if err != nil || fp == nil || fp.HeadSHA == "" {
+		return nil, nil, false
+	}
+	if (fp.State != "open" && fp.State != "draft") || !sameSHA(fp.HeadSHA, pr.HeadSHA) {
+		return nil, nil, false
+	}
+	return f, ucl, true
+}
+
+// strictAncestor reports whether oldSHA is strictly an ancestor of newSHA on
+// the forge (newSHA contains oldSHA and oldSHA does not contain newSHA). Any
+// forge error, diverged history, reverse ancestry, or ambiguous response
+// returns false so callers fail safe.
+func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldSHA, newSHA string) bool {
+	if oldSHA == "" || newSHA == "" || sameSHA(oldSHA, newSHA) {
+		return false
+	}
+	hasOld, err := ucl.Contains(ctx, f, repo, oldSHA, newSHA)
+	if err != nil || !hasOld {
+		return false
+	}
+	hasNew, err := ucl.Contains(ctx, f, repo, newSHA, oldSHA)
+	if err != nil || hasNew {
+		return false
+	}
+	return true
+}
+
+// cancelVerifiedSupersededPRAudit re-checks the PR row and sameChangeHeads
+// right before cancelling to avoid racing a concurrent head move or
+// retroactive renumber carry.
+func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
+	cur, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil || (cur.State != "open" && cur.State != "draft") || !sameSHA(cur.HeadSHA, pr.HeadSHA) || s.renumbering(pr.ID) {
+		return false
+	}
+	curHeads, err := s.sameChangeHeads(ctx, cur)
+	if err != nil || slices.ContainsFunc(curHeads, func(h string) bool { return sameSHA(ref, h) }) {
+		return false
+	}
+	why := fmt.Sprintf("Superseded by push to %s.", short(pr.HeadSHA))
+	jobWhy := fmt.Sprintf("The audit was superseded by push to %s.", short(pr.HeadSHA))
+	if _, err := s.cancelAudit(ctx, SystemActor(), auditID, why, jobWhy); err != nil {
+		if !IsInvalid(err) && !errors.Is(err, ErrNotFound) {
+			s.log.WarnContext(ctx, "cancel superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "err", err)
+		}
+		return false
+	}
+	s.log.InfoContext(ctx, "cancelled superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "old_head", short(ref), "new_head", short(pr.HeadSHA))
+	return true
+}
+
 // auditHoldingSQL is true of a queued or running audit a (its job j) that
 // holds its pull request: bound, in order, to the earliest start of a running
 // job, the earliest creation of an audit no runner has taken, and the earliest
@@ -463,7 +627,7 @@ func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int
 	var id int64
 	var status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ? AND a.status IN ('done','failed','limited','cancelled')
-		AND NOT (EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun'))
+		AND NOT ((a.status = 'cancelled' OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')))
 			AND EXISTS (SELECT 1 FROM code_audits n WHERE n.pr_id = a.pr_id AND n.purpose = a.purpose AND n.id > a.id AND n.status = 'done'))
 		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose).Scan(&id, &status)
 	if errors.Is(err, sql.ErrNoRows) {

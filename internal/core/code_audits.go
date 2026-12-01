@@ -954,6 +954,9 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 
 // advanceAudit queues the next model's job for a queued audit.
 func (s *Service) advanceAudit(ctx context.Context, id int64) {
+	if s.cancelIfSupersededPRAudit(ctx, id) {
+		return
+	}
 	unlock := s.auditLocks.lock(id)
 	defer unlock()
 	a, err := s.auditRow(ctx, id)
@@ -2675,6 +2678,16 @@ func (s *Service) roundOnAudit(ctx context.Context, job, id int64) bool {
 
 // CancelAudit stops an audit that hasn't ended.
 func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*CodeAudit, error) {
+	who := cmp(actor.AgentName(), "")
+	if who == "" && actor.User != nil {
+		who = actor.User.DisplayName
+	}
+	return s.cancelAudit(ctx, actor, id, "Cancelled by "+cmp(who, "someone")+".", "The audit was cancelled.")
+}
+
+// cancelAudit stops an audit that hasn't ended with an explicit reason and
+// runner-job cancellation message.
+func (s *Service) cancelAudit(ctx context.Context, actor *Actor, id int64, reason, jobReason string) (*CodeAudit, error) {
 	if seen, err := s.auditToChange(ctx, actor, id); err != nil {
 		return nil, err
 	} else if seen.Purpose == AuditObjective && actor.ID() != 0 && !objectivePerson(actor) {
@@ -2694,13 +2707,9 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		unlock()
 		return nil, invalid("audit #%d is Waypoint's check of a review round's marks: it ends by itself, and only a person can cancel it", id)
 	}
-	who := cmp(actor.AgentName(), "")
-	if who == "" && actor.User != nil {
-		who = actor.User.DisplayName
-	}
 	err = s.write(ctx, actor, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status IN (?, ?)`,
-			AuditCancelled, "Cancelled by "+cmp(who, "someone")+".", s.nowMS(), id, AuditQueued, AuditRunning)
+			AuditCancelled, reason, s.nowMS(), id, AuditQueued, AuditRunning)
 		if err != nil {
 			return err
 		}
@@ -2715,7 +2724,7 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		return nil, err
 	}
 	if a.JobID != nil {
-		s.cancelStepJob(ctx, *a.JobID, "The audit was cancelled.")
+		s.cancelStepJob(ctx, *a.JobID, jobReason)
 	}
 	return s.GetAudit(ctx, actor, id)
 }
