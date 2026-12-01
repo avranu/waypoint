@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 func hasText(s, format string, args ...any) bool {
@@ -311,6 +313,7 @@ func TestHelpersJSONAndExtraTimeout(t *testing.T) {
 	}
 
 	panel := []PanelCheck{{Name: "goals"}}
+	expandedPanel := make([]PanelCheck, len(panelChecks)+len(expandedPanelChecks))
 	for _, tc := range []struct {
 		name string
 		h    *AuditHelpers
@@ -321,13 +324,14 @@ func TestHelpersJSONAndExtraTimeout(t *testing.T) {
 		{"context only", &AuditHelpers{Context: "x"}, 0},
 		{"verify", &AuditHelpers{Verify: true}, 570},
 		{"panel", &AuditHelpers{Panel: panel}, 930},
-		{"panel and verify", &AuditHelpers{Panel: panel, Verify: true}, helpersMaxExtra},
+		{"panel and verify", &AuditHelpers{Panel: panel, Verify: true}, 1500},
+		{"expanded panel and verify", &AuditHelpers{Panel: expandedPanel, Verify: true}, helpersMaxExtra},
 	} {
 		if got := tc.h.extraTimeout(); got != tc.want {
 			t.Errorf("%s: extraTimeout = %d, want %d", tc.name, got, tc.want)
 		}
 	}
-	if helpersMaxExtra != 1500 {
+	if helpersMaxExtra != 2100 {
 		t.Errorf("helpersMaxExtra = %d", helpersMaxExtra)
 	}
 }
@@ -907,5 +911,15 @@ func TestPanelFindingLeadsThroughSettle(t *testing.T) {
 	}
 	if added["goals"] != 1 || added["tests"] != 1 {
 		t.Errorf("added = %v", added)
+	}
+}
+
+// A cancelled helper run isn't a check error: it would feed the check_errors
+// alarm (2463.10).
+func TestHelperCheckVerdictStoppedIsSkipped(t *testing.T) {
+	for state, want := range map[string]string{"failed": pipeline.VerdictError, "stopped": pipeline.VerdictSkipped, "skipped": pipeline.VerdictSkipped} {
+		if got := helperCheckVerdict(state, true, 1, 0); got != want {
+			t.Errorf("state %s: verdict %s, want %s", state, got, want)
+		}
 	}
 }

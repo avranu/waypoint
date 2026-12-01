@@ -1,0 +1,532 @@
+package pipeline
+
+import (
+	"fmt"
+	"math"
+	"slices"
+	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
+)
+
+// Default helper models for mechanical vs judgment tiers.
+const (
+	defaultHelperModel   = "haiku"
+	defaultJudgmentModel = "sonnet"
+
+	// DefaultLoopMaxRounds matches core's reviewRoundsCap.
+	DefaultLoopMaxRounds = 10
+	// DefaultLoopYieldFloor matches core's againYieldFloor.
+	DefaultLoopYieldFloor = 0.25
+	// DefaultLoopNeedBase matches core's againNeedBase.
+	DefaultLoopNeedBase = 1
+	// DefaultLoopNeedGrowth matches core's againNeedGrowth.
+	DefaultLoopNeedGrowth = 2
+
+	// DefaultAggregatorMaxFindings caps panel-added findings before reaching the agent.
+	DefaultAggregatorMaxFindings = 25
+)
+
+// modelSlugRE rejects whitespace, shell metacharacters, and leading hyphens
+// so model strings can never be interpreted as CLI flags (audit M3).
+var modelSlugRE = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
+
+var (
+	codeAndTestsDiffs = []string{DiffCode, DiffTestsOnly, DiffMixed}
+	codeOnlyDiffs     = []string{DiffCode, DiffMixed}
+	nonDocsDiffs      = []string{DiffCode, DiffConfigOnly, DiffTestsOnly, DiffMixed}
+)
+
+// KnownChecks returns the catalog of live LLM quality checks enforced by the
+// runtime. Every check listed here corresponds to a live check prompt and
+// runtime handler in internal/core/review_helpers.go (WP-2068, WP-2077).
+func KnownChecks() []CheckMeta {
+	return []CheckMeta{
+		// Baseline 9 checks (always active unless disabled; expanded_checks=false keeps baseline cost)
+		{ID: "goals", Label: "Goals & Intent", EveryRound: false, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Checks the change against all active project goals to catch goal conflicts or departures."},
+		{ID: "assumptions", Label: "Untested Assumptions", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Finds untested assumptions about callers, callees, schemas, timing, thresholds, or external APIs."},
+		{ID: "claims", Label: "Author Claims", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Verifies claims in commit messages, ship summaries, PR descriptions, and comments against actual code."},
+		{ID: "regressions", Label: "Regressions & Rewrites", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: nonDocsDiffs, Description: "Checks whether the change breaks callers, existing features, stored data, or rewrites prior fixes."},
+		{ID: "complete", Label: "Completeness", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Checks every requirement in the task text and prompts for dropped, half-done, or unfiled work."},
+		{ID: "tests", Label: "Test Coverage (WP-2064)", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeAndTestsDiffs, Description: "Checks test levels, case coverage, stronger techniques, and 8 domain-specific test checklists."},
+		{ID: "efficacy", Label: "Observability & Efficacy", EveryRound: false, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeOnlyDiffs, Description: "Checks whether behavioral changes record lightweight metrics, automatic measurement, and alarms."},
+		{ID: "design", Label: "Design & Architecture", EveryRound: false, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeOnlyDiffs, Description: "Evaluates agent-made design decisions for maintainability, extensibility, ADRs, and domain boundaries."},
+		{ID: "quality", Label: "Code Quality & Bugs", EveryRound: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: nonDocsDiffs, Description: "Checks for logic errors, off-by-ones, nil/empty cases, dropped errors, resource leaks, and repo rules."},
+
+		// Expanded 11 opt-in checks (active when expanded_checks=true via User Settings opt-in or project/repo override)
+		{ID: "security", Label: "Security & Boundaries", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: nonDocsDiffs, Description: "Expanded: auth, authorization, injection, secret handling, and trust-boundary checks across callers."},
+		{ID: "concurrency", Label: "Concurrency & Lifecycle", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeOnlyDiffs, Description: "Expanded: races, lock ordering, shared mutable state, cancellation, retries, and resource cleanup."},
+		{ID: "error_handling", Label: "Failure Modes & Recovery", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeOnlyDiffs, Description: "Expanded: bad input, timeouts, empty states, partial writes, transaction boundaries, and swallowed errors."},
+		{ID: "unstated_expectations", Label: "Unstated Human Expectations", EveryRound: false, Expanded: true, Tier: TierJudgment, DefaultModel: defaultJudgmentModel,
+			HumanOnly: true, Description: "Expanded (human tasks): what the human author would expect or complain about on seeing the result."},
+		{ID: "correct_by_construction", Label: "Correct by Construction", EveryRound: false, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+			DiffTypes: codeOnlyDiffs, Description: "Expanded (two-stage): spots APIs/invariants that rely on caller discipline instead of being safe by construction."},
+		{ID: "shortcuts", Label: "Shortcuts & Test Tampering", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeAndTestsDiffs, Description: "Expanded: stubs, TODOs, hardcoded values, skipped/weakened tests, deleted assertions, or vacuous mocks."},
+		{ID: "scope_creep", Label: "Scope Creep", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Expanded: drive-by refactors, unrequested config changes, or unrelated dependency bumps outside the task."},
+		{ID: "duplication", Label: "Duplication & Convention Drift", EveryRound: false, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			DiffTypes: codeOnlyDiffs, Description: "Expanded: reinvented helpers when one already exists, or drift from established repo conventions/AGENTS.md."},
+		{ID: "blast_radius", Label: "Blast Radius & Reversibility", EveryRound: true, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+			DiffTypes: nonDocsDiffs, Description: "Expanded (two-stage): checks all callers of changed signatures, schemas, migrations, and rollback safety."},
+		{ID: "leftovers", Label: "Leftovers & Stale Docs", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
+			Description: "Expanded: debug logging, dead code, commented-out blocks, and docs/comments that no longer match code."},
+		{ID: "improve", Label: "Propose & Judge Improvements", EveryRound: false, Expanded: true, Tier: TierProposeJudge, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+			DiffTypes: codeOnlyDiffs, Description: "Expanded (propose→judge): proposes design/code improvements and filters them with a senior-reviewer merge bar."},
+	}
+}
+
+// KnownDeterministicChecks returns the catalog of zero-token deterministic
+// pre-ship gates enforced on every ship path (WP-2069).
+func KnownDeterministicChecks() []DeterministicMeta {
+	return []DeterministicMeta{
+		{ID: "secrets", Label: "Secret Scanner", DefaultMode: ModeBlock,
+			Description: "Scans all added diff lines (including tests & docs) for leaked API keys, tokens, private keys, and DB credentials."},
+		{ID: "diff_hygiene", Label: "Diff Hygiene", DefaultMode: ModeWarn,
+			Description: "Flags unjustified linter suppressions, skipped/disabled tests, deleted assertions, debug logs, and unlinked TODO stubs."},
+		{ID: "ui_screenshots", Label: "UI Screenshots", DefaultMode: ModeWarn,
+			Description: "Verifies that changes touching rendered UI files have a review/verification screenshot attached to the task."},
+		{ID: "targeted_tests", Label: "Targeted Test Evidence", DefaultMode: ModeWarn,
+			Description: "Verifies that passing tests (not empty or failed) were recorded on the shipped commit covering changed code packages."},
+		{ID: "test_coverage_delta", Label: "Test Coverage Delta", DefaultMode: ModeWarn,
+			Description: "Flags new production files or substantial code additions shipped without accompanying test file changes."},
+	}
+}
+
+var knownCheckSet = func() map[string]CheckMeta {
+	m := make(map[string]CheckMeta)
+	for _, c := range KnownChecks() {
+		m[c.ID] = c
+	}
+	return m
+}()
+
+var knownDeterministicSet = func() map[string]DeterministicMeta {
+	m := make(map[string]DeterministicMeta)
+	for _, d := range KnownDeterministicChecks() {
+		m[d.ID] = d
+	}
+	return m
+}()
+
+// CheckMetaByID returns the catalog metadata for check ID, if known.
+func CheckMetaByID(id string) (CheckMeta, bool) {
+	m, ok := knownCheckSet[id]
+	return m, ok
+}
+
+// AppliesToDiff reports whether a check applies to the given DiffType.
+// Unknown/empty diff types always return true (safe fallback).
+func (m CheckMeta) AppliesToDiff(diffType string) bool {
+	if len(m.DiffTypes) == 0 || diffType == "" {
+		return true
+	}
+	return slices.Contains(m.DiffTypes, diffType)
+}
+
+// SystemDefaults returns Waypoint's baseline quality pipeline configuration when
+// neither the user nor the project/repo has customized anything.
+func SystemDefaults() Config {
+	checks := make(map[string]CheckConfig, len(knownCheckSet))
+	for _, c := range KnownChecks() {
+		checks[c.ID] = CheckConfig{
+			Enabled:    true,
+			Runs:       !c.Expanded,
+			Model:      c.DefaultModel,
+			JudgeModel: c.DefaultJudgeModel,
+		}
+	}
+	det := make(map[string]DeterministicConfig, len(knownDeterministicSet))
+	for _, d := range KnownDeterministicChecks() {
+		det[d.ID] = DeterministicConfig{
+			Mode: d.DefaultMode,
+		}
+	}
+	return Config{
+		ExpandedChecks: false,
+		Checks:         checks,
+		Deterministic:  det,
+		Loop: LoopPolicy{
+			MaxRounds:     DefaultLoopMaxRounds,
+			YieldFloor:    DefaultLoopYieldFloor,
+			NeedBase:      DefaultLoopNeedBase,
+			NeedGrowth:    DefaultLoopNeedGrowth,
+			DisableProbes: false,
+		},
+		Aggregator: AggregatorConfig{
+			MaxFindings: DefaultAggregatorMaxFindings,
+		},
+	}
+}
+
+// NormalizeRepo canonicalizes a repository slug ("Owner/Repo.git" -> "owner/repo")
+// so case or suffix variations never create duplicate pipeline rows (audit H16).
+func NormalizeRepo(repo string) string {
+	r := strings.TrimSpace(repo)
+	r = strings.Trim(r, "/")
+	r = strings.TrimSuffix(r, ".git")
+	r = strings.ToLower(r)
+	return r
+}
+
+// ValidateOverride validates a sparse override before persisting it.
+func ValidateOverride(ov ConfigOverride) error {
+	if len(ov.Checks) > 64 {
+		return kernel.Invalid("too many check overrides (%d; max 64)", len(ov.Checks))
+	}
+	for id, c := range ov.Checks {
+		if _, ok := knownCheckSet[id]; !ok {
+			return kernel.Invalid("unknown check %q", id)
+		}
+		if c.Model != nil {
+			m := strings.TrimSpace(*c.Model)
+			if m != "" && !modelSlugRE.MatchString(m) {
+				return kernel.Invalid("invalid model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
+			}
+		}
+		if c.JudgeModel != nil {
+			m := strings.TrimSpace(*c.JudgeModel)
+			if m != "" && !modelSlugRE.MatchString(m) {
+				return kernel.Invalid("invalid judge_model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
+			}
+		}
+	}
+	if len(ov.Deterministic) > 32 {
+		return kernel.Invalid("too many deterministic overrides (%d; max 32)", len(ov.Deterministic))
+	}
+	for id, d := range ov.Deterministic {
+		if _, ok := knownDeterministicSet[id]; !ok {
+			return kernel.Invalid("unknown deterministic check %q", id)
+		}
+		if d.Mode != nil {
+			mode := strings.ToLower(strings.TrimSpace(*d.Mode))
+			if mode != "" && mode != ModeOff && mode != ModeWarn && mode != ModeBlock {
+				return kernel.Invalid("invalid mode %q for deterministic check %q: must be off, warn, or block", *d.Mode, id)
+			}
+		}
+		if d.UIGlobs != nil {
+			if id != "ui_screenshots" {
+				return kernel.Invalid("ui_globs is only supported on ui_screenshots, not %q", id)
+			}
+			if len(*d.UIGlobs) > 32 {
+				return kernel.Invalid("ui_globs may have at most 32 patterns")
+			}
+			for _, g := range *d.UIGlobs {
+				if len(strings.TrimSpace(g)) > 200 {
+					return kernel.Invalid("ui_globs pattern is too long (max 200 chars)")
+				}
+			}
+		}
+	}
+	if ov.Loop != nil {
+		if ov.Loop.MaxRounds != nil && (*ov.Loop.MaxRounds < 1 || *ov.Loop.MaxRounds > 20) {
+			return kernel.Invalid("loop.max_rounds must be between 1 and 20")
+		}
+		if ov.Loop.YieldFloor != nil {
+			yf := *ov.Loop.YieldFloor
+			if math.IsNaN(yf) || math.IsInf(yf, 0) || yf < 0 || yf > 1 {
+				return kernel.Invalid("loop.yield_floor must be between 0 and 1")
+			}
+		}
+		if ov.Loop.NeedBase != nil && (*ov.Loop.NeedBase < 1 || *ov.Loop.NeedBase > 10) {
+			return kernel.Invalid("loop.need_base must be between 1 and 10")
+		}
+		if ov.Loop.NeedGrowth != nil && (*ov.Loop.NeedGrowth < 1 || *ov.Loop.NeedGrowth > 5) {
+			return kernel.Invalid("loop.need_growth must be between 1 and 5")
+		}
+	}
+	if ov.Aggregator != nil {
+		if ov.Aggregator.MaxFindings != nil && (*ov.Aggregator.MaxFindings < 1 || *ov.Aggregator.MaxFindings > 100) {
+			return kernel.Invalid("aggregator.max_findings must be between 1 and 100")
+		}
+	}
+	return nil
+}
+
+// CleanOverride trims strings and drops completely empty override entries so
+// stored JSON stays minimal and clean.
+func CleanOverride(ov ConfigOverride) ConfigOverride {
+	out := ConfigOverride{
+		ExpandedChecks: ov.ExpandedChecks,
+	}
+	if len(ov.Checks) > 0 {
+		cleaned := make(map[string]CheckOverride)
+		for id, c := range ov.Checks {
+			var entry CheckOverride
+			if c.Enabled != nil {
+				v := *c.Enabled
+				entry.Enabled = &v
+			}
+			if c.Model != nil {
+				m := strings.TrimSpace(*c.Model)
+				if m != "" {
+					entry.Model = &m
+				}
+			}
+			if c.JudgeModel != nil {
+				m := strings.TrimSpace(*c.JudgeModel)
+				if m != "" {
+					entry.JudgeModel = &m
+				}
+			}
+			if entry.Enabled != nil || entry.Model != nil || entry.JudgeModel != nil {
+				cleaned[id] = entry
+			}
+		}
+		if len(cleaned) > 0 {
+			out.Checks = cleaned
+		}
+	}
+	if len(ov.Deterministic) > 0 {
+		cleaned := make(map[string]DeterministicOverride)
+		for id, d := range ov.Deterministic {
+			var entry DeterministicOverride
+			if d.Mode != nil {
+				m := strings.ToLower(strings.TrimSpace(*d.Mode))
+				if m != "" {
+					entry.Mode = &m
+				}
+			}
+			if d.UIGlobs != nil {
+				globs := make([]string, 0, len(*d.UIGlobs))
+				for _, g := range *d.UIGlobs {
+					g = strings.TrimSpace(g)
+					if g != "" && !slices.Contains(globs, g) {
+						globs = append(globs, g)
+					}
+				}
+				entry.UIGlobs = &globs
+			}
+			if entry.Mode != nil || entry.UIGlobs != nil {
+				cleaned[id] = entry
+			}
+		}
+		if len(cleaned) > 0 {
+			out.Deterministic = cleaned
+		}
+	}
+	if !ov.Loop.IsEmpty() {
+		lp := *ov.Loop
+		out.Loop = &lp
+	}
+	if !ov.Aggregator.IsEmpty() {
+		ag := *ov.Aggregator
+		out.Aggregator = &ag
+	}
+	return out
+}
+
+// modeStrength orders the gate modes from the weakest.
+var modeStrength = map[string]int{ModeOff: 0, ModeWarn: 1, ModeBlock: 2}
+
+// tightenOnly is what of a user's account defaults applies over base: a
+// shipper's own settings apply in projects other people own, so they may make
+// a deterministic gate stricter but never weaker, set no UI globs (which
+// replace the built-in ones) and not touch the review loop. Those are the
+// project's and repository's to set (audit 2467.5).
+func tightenOnly(ov ConfigOverride, base Config) ConfigOverride {
+	det := make(map[string]DeterministicOverride, len(ov.Deterministic))
+	for id, d := range ov.Deterministic {
+		if d.Mode == nil {
+			continue
+		}
+		m := strings.ToLower(strings.TrimSpace(*d.Mode))
+		if n, ok := modeStrength[m]; ok && n >= modeStrength[base.Deterministic[id].Mode] {
+			det[id] = DeterministicOverride{Mode: &m}
+		}
+	}
+	ov.Deterministic = det
+	ov.Loop = nil
+	return ov
+}
+
+// validateUserOverride refuses account defaults Merge would not apply, so
+// none is saved to no effect.
+func validateUserOverride(ov ConfigOverride) error {
+	if !ov.Loop.IsEmpty() {
+		return kernel.Invalid("account defaults can't set the review loop: set it on a project or repository")
+	}
+	base := SystemDefaults()
+	for id, d := range ov.Deterministic {
+		if d.UIGlobs != nil {
+			return kernel.Invalid("account defaults can't set ui_globs: set them on a project or repository")
+		}
+		if d.Mode == nil {
+			continue
+		}
+		if m := strings.ToLower(strings.TrimSpace(*d.Mode)); m != "" && modeStrength[m] < modeStrength[base.Deterministic[id].Mode] {
+			return kernel.Invalid("account defaults can only make %s stricter than %s: weaken it on a project or repository", id, base.Deterministic[id].Mode)
+		}
+	}
+	return nil
+}
+
+// Merge computes the effective Config and its LayerProvenance from
+// SystemDefaults -> UserDefaults -> ProjectOverride -> RepoOverride.
+//
+// Because every override field is a pointer, nil inherits cleanly while an
+// explicit false (e.g. opting a single repo out of expanded checks) wins.
+func Merge(user UserDefaults, projectOv, repoOv ConfigOverride) (Config, LayerProvenance) {
+	eff := SystemDefaults()
+	prov := LayerProvenance{
+		ExpandedChecks: SourceSystem,
+		Checks:         make(map[string]string, len(eff.Checks)),
+		Deterministic:  make(map[string]string, len(eff.Deterministic)),
+		Loop:           SourceSystem,
+		Aggregator:     SourceSystem,
+	}
+	for id := range eff.Checks {
+		prov.Checks[id] = SourceSystem
+	}
+	for id := range eff.Deterministic {
+		prov.Deterministic[id] = SourceSystem
+	}
+
+	apply := func(source string, ov ConfigOverride) {
+		if ov.ExpandedChecks != nil {
+			eff.ExpandedChecks = *ov.ExpandedChecks
+			prov.ExpandedChecks = source
+		}
+		for id, c := range ov.Checks {
+			cur, ok := eff.Checks[id]
+			if !ok {
+				continue
+			}
+			changed := false
+			if c.Enabled != nil {
+				cur.Enabled = *c.Enabled
+				changed = true
+			}
+			if c.Model != nil && strings.TrimSpace(*c.Model) != "" {
+				cur.Model = strings.TrimSpace(*c.Model)
+				changed = true
+			}
+			if c.JudgeModel != nil && strings.TrimSpace(*c.JudgeModel) != "" {
+				cur.JudgeModel = strings.TrimSpace(*c.JudgeModel)
+				changed = true
+			}
+			if changed {
+				eff.Checks[id] = cur
+				prov.Checks[id] = source
+			}
+		}
+		for id, d := range ov.Deterministic {
+			cur, ok := eff.Deterministic[id]
+			if !ok {
+				continue
+			}
+			changed := false
+			if d.Mode != nil {
+				m := strings.ToLower(strings.TrimSpace(*d.Mode))
+				if m == ModeOff || m == ModeWarn || m == ModeBlock {
+					cur.Mode = m
+					changed = true
+				}
+			}
+			if d.UIGlobs != nil {
+				cur.UIGlobs = slices.Clone(*d.UIGlobs)
+				changed = true
+			}
+			if changed {
+				eff.Deterministic[id] = cur
+				prov.Deterministic[id] = source
+			}
+		}
+		if !ov.Loop.IsEmpty() {
+			if ov.Loop.MaxRounds != nil {
+				eff.Loop.MaxRounds = *ov.Loop.MaxRounds
+			}
+			if ov.Loop.YieldFloor != nil {
+				eff.Loop.YieldFloor = *ov.Loop.YieldFloor
+			}
+			if ov.Loop.NeedBase != nil {
+				eff.Loop.NeedBase = *ov.Loop.NeedBase
+			}
+			if ov.Loop.NeedGrowth != nil {
+				eff.Loop.NeedGrowth = *ov.Loop.NeedGrowth
+			}
+			if ov.Loop.DisableProbes != nil {
+				eff.Loop.DisableProbes = *ov.Loop.DisableProbes
+			}
+			prov.Loop = source
+		}
+		if !ov.Aggregator.IsEmpty() {
+			if ov.Aggregator.MaxFindings != nil {
+				eff.Aggregator.MaxFindings = *ov.Aggregator.MaxFindings
+			}
+			prov.Aggregator = source
+		}
+	}
+
+	// User layer: account-level expanded_checks column is the single source of
+	// truth for user ExpandedChecks; overrides_json carries sparse check tweaks.
+	if user.UserID > 0 {
+		uOv := user.Overrides
+		uOv.ExpandedChecks = nil
+		if user.ExpandedChecks {
+			t := true
+			uOv.ExpandedChecks = &t
+		}
+		apply(SourceUser, tightenOnly(uOv, eff))
+	}
+	apply(SourceProject, projectOv)
+	apply(SourceRepo, repoOv)
+
+	for id, chk := range eff.Checks {
+		chk.Runs = eff.Runs(id)
+		eff.Checks[id] = chk
+	}
+
+	return eff, prov
+}
+
+// Runs reports whether check id runs under c: it is enabled and, if it is an
+// expanded check, expanded checks are on. An enabled expanded check doesn't
+// run while they are off (core's roundHelpers), so a listing of what runs
+// must not call it on (2463.2).
+func (c Config) Runs(id string) bool {
+	chk, ok := c.Checks[id]
+	return ok && chk.Enabled && (c.ExpandedChecks || !knownCheckSet[id].Expanded)
+}
+
+// GatedOff reports whether check id is enabled but doesn't run because it is
+// an expanded check and expanded checks are off.
+func (c Config) GatedOff(id string) bool {
+	return c.Checks[id].Enabled && !c.Runs(id)
+}
+
+// FormatSummary returns a compact human-readable summary of a resolved config:
+// checks counts the ones that run.
+func (c Config) FormatSummary() string {
+	enabled := 0
+	for id := range c.Checks {
+		if c.Runs(id) {
+			enabled++
+		}
+	}
+	detOn := 0
+	for _, d := range c.Deterministic {
+		if d.Mode != ModeOff {
+			detOn++
+		}
+	}
+	exp := "off"
+	if c.ExpandedChecks {
+		exp = "on"
+	}
+	return fmt.Sprintf("expanded=%s checks=%d/%d deterministic=%d/%d max_rounds=%d max_findings=%d",
+		exp, enabled, len(c.Checks), detOn, len(c.Deterministic), c.Loop.MaxRounds, c.Aggregator.MaxFindings)
+}

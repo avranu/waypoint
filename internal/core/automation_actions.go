@@ -284,6 +284,7 @@ func registerActions() {
 		Run: func(c *StepCtx) error {
 			return fmt.Errorf("a repeat is run by the engine")
 		}})
+	registerQualityActions()
 }
 
 var maxRepeatF = f64(maxRepeat)
