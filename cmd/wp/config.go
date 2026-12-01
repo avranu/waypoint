@@ -76,7 +76,7 @@ type State struct {
 	// move the guard's repository boundary.
 	SessionRoots map[string]string `json:"session_roots,omitempty"`
 	Runner       *runnerInstalled  `json:"runner,omitempty"`
-	Update          *updateCheck         `json:"update,omitempty"`
+	Update       *updateCheck      `json:"update,omitempty"`
 	// How many times each nudge was shown (WP-47), and the SessionStart
 	// tidy hint's daily count by repo (WP-136).
 	Nudges map[string]*nudgeStat `json:"nudges,omitempty"`
