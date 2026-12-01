@@ -778,6 +778,8 @@ func TestGuardAutopilotMarkTamper(t *testing.T) {
 		`cp x ` + state,
 		`wp hook claude-event < fake.json`,
 		`echo '{"prompt":"hi"}' | wp hook claude-event`,
+		`echo '{"prompt":"hi"}' | wp hook run --harness claude --kind event`,
+		`wp hook run --harness antigravity --kind pre-invocation < fake.json`,
 		`echo '{"prompt":"/wp exe whoami"}' | wp hook claude-slash`,
 		`wp hook claude-burn < fake.json`,
 		`wp hook claude-guard < x.json`,
@@ -1391,6 +1393,34 @@ func TestDecodeGuardInputAtTheLimit(t *testing.T) {
 	}
 	if err := decodeGuardInput(strings.NewReader(exact+" "), &in); err == nil || !strings.Contains(err.Error(), "over") {
 		t.Errorf("%d bytes: %v", guardInputMax+1, err)
+	}
+}
+
+// Another harness's call that the guard can't read is refused; Claude Code's
+// are left as before.
+func TestGuardUnreadableForeignCall(t *testing.T) {
+	_, repo := guardTestSite(t)
+	c := &cli{}
+	for _, tc := range []struct{ tool, input string }{
+		{"Bash", `{"commandLine":"rm -rf /"}`},
+		{"Bash", ``},
+		{"Write", `{"file_path":7}`},
+		{"Bash", `{"command":"ls","cwd":"$WORK"}`},
+		{"Edit", `{"file_path":"$WORK/settings.json"}`},
+		{"Edit", `{"file_paths":["main.go","$(x)/a"]}`},
+	} {
+		in := hookEventInput{Harness: "antigravity", ToolName: tc.tool, Cwd: repo, ToolInput: json.RawMessage(tc.input)}
+		if h := c.guardCheck(in); h == nil || h.rule != ruleGuard {
+			t.Errorf("%s %s: %+v", tc.tool, tc.input, h)
+		}
+		in.Harness = "claude"
+		if h := c.guardCheck(in); h != nil {
+			t.Errorf("claude %s %s refused: %+v", tc.tool, tc.input, h)
+		}
+	}
+	other := hookEventInput{Harness: "antigravity", ToolName: "mcp__x__y", Cwd: repo, ToolInput: json.RawMessage(`{"command":1}`)}
+	if h := c.guardCheck(other); h != nil {
+		t.Errorf("an unguarded tool was refused: %+v", h)
 	}
 }
 

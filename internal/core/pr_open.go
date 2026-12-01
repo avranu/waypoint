@@ -115,6 +115,10 @@ type OpenPRResult struct {
 	UrgentPR int `json:"urgent_pr,omitempty"`
 	// ClaimWarning: another session holds this pull request (WP-117).
 	ClaimWarning string `json:"claim_warning,omitempty"`
+	// QualityWarnings and QualityChecks report zero-token deterministic pre-ship
+	// gate findings and verdicts so warnings are never silently discarded (WP-2069).
+	QualityWarnings []string                      `json:"quality_warnings,omitempty"`
+	QualityChecks   []PipelineDeterministicResult `json:"quality_checks,omitempty"`
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
@@ -157,6 +161,30 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if err := s.refuseDiagnoseShip(ctx, actor, append([]string{in.Issue, in.For}, in.Also...)); err != nil {
 		return nil, err
 	}
+	var shipIssueIDs []int64
+	seenShipIssue := map[int64]bool{}
+	var gateKeys []string
+	if taskKey := cmp(in.For, in.Issue); taskKey != "" {
+		gateKeys = append(gateKeys, taskKey)
+	}
+	gateKeys = append(gateKeys, in.Also...)
+	for _, taskKey := range gateKeys {
+		iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
+		// A failed read must not skip the gate; a missing or hidden task is
+		// the later checks' to refuse.
+		if readFault(ierr) && !missingOrDenied(ierr) {
+			return nil, ierr
+		}
+		if ierr == nil {
+			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
+				return nil, invalid("%s", msg)
+			}
+			if !seenShipIssue[iss.ID] {
+				seenShipIssue[iss.ID] = true
+				shipIssueIDs = append(shipIssueIDs, iss.ID)
+			}
+		}
+	}
 	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
 	if err != nil {
 		return nil, err
@@ -184,7 +212,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	existing := s.openFrom(ctx, fctx, pick, in.Head)
 	alreadyOpen := existing != 0
 	task := cmp(in.For, in.Issue)
+	detRep, err := s.evalShipDeterministic(ctx, actor, p.ID, pick.Repo, task, in.Head, in.HeadSHA, in.Change, true)
+	if err != nil {
+		return nil, err
+	}
+	if detRep != nil && detRep.Blocked {
+		note := ""
+		if existing != 0 {
+			note = s.disarmBlocked(ctx, actor, existing, task)
+		}
+		return nil, invalid("pre-ship quality gate blocked: %s%s", strings.Join(detRep.Failures, "; "), note)
+	}
 	res := &OpenPRResult{}
+	if detRep != nil {
+		res.QualityWarnings = detRep.Warnings
+		res.QualityChecks = detRep.Results
+	}
 	tagged := ""
 	linked := false
 	if existing == 0 && in.Title == "" {
@@ -205,7 +248,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, err
 			}
 			if !open {
-				hr := &OpenPRResult{Existing: true, Held: held, Notice: joinNotes(res.Notice, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}
+				hr := &OpenPRResult{Existing: true, Held: held, Notice: joinNotes(res.Notice, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}
 				if in.Urgent {
 					if _, err := s.SetPRUrgent(ctx, actor, existing, true); err != nil {
 						hr.Warning = "couldn't put it on the urgent CI lane: " + err.Error()
@@ -255,7 +298,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if in.Review == "" {
 				return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
 			}
-			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice)}, nil
+			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {
@@ -383,7 +426,44 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
+	for _, id := range shipIssueIDs {
+		s.recordShippedOutcome(ctx, id)
+	}
 	return res, nil
+}
+
+// disarmBlocked takes merge when ready off the open pull request of a branch
+// whose ship a pre-ship gate blocked, so the blocked commits don't merge by
+// themselves, and says what it did, for the refusal. Another task's pull
+// request is disarmed too when armed, its head being those commits, but the
+// refusal names whose it was (audit 2467.12); unarmed, it is left alone.
+func (s *Service) disarmBlocked(ctx context.Context, actor *Actor, prID int64, task string) string {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		s.log.WarnContext(ctx, "read the pull request of a blocked ship", "pr", prID, "err", err)
+		return ""
+	}
+	others := s.otherTasks(ctx, actor, prID, task)
+	armed := pr.ArmedAt != nil
+	if others != nil && !armed {
+		return ""
+	}
+	err = s.DisarmMerge(ctx, actor, prID)
+	if err != nil {
+		err = s.DisarmMerge(ctx, SystemActor(), prID)
+	}
+	whose := fmt.Sprintf("#%d", pr.Number)
+	if others != nil {
+		whose += ", " + strings.Join(others, ", ") + "'s pull request"
+	}
+	switch {
+	case err != nil:
+		s.log.WarnContext(ctx, "disarm merge after pre-ship quality gate block", "pr", prID, "err", err)
+		return fmt.Sprintf(" (couldn't take merge when ready off %s: %v)", whose, err)
+	case armed:
+		return fmt.Sprintf(" (took merge when ready off %s)", whose)
+	}
+	return ""
 }
 
 // openPRBudget bounds the forge calls of opening a pull request, so the

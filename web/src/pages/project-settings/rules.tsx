@@ -517,6 +517,13 @@ export function describeAction(a: Action, statuses: Status[], cat?: Catalog): Re
   }
   const def = cat?.actions.find((d) => d.name === a.type)
   if (def) {
+    if (a.type === 'parallel')
+      return (
+        <>
+          run {plural(a.steps?.length ?? 0, 'step')} in parallel
+          {a.max_concurrency ? <> (max {String(a.max_concurrency)} concurrent)</> : null}
+        </>
+      )
     if (a.type === 'repeat')
       return (
         <>

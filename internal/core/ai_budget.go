@@ -48,6 +48,10 @@ type aiWaitError struct {
 	why   string
 }
 
+// dailyLimitWaitText starts the error of a wait parked on the key's daily
+// quota reset.
+const dailyLimitWaitText = "the AI key's daily request limit is used up"
+
 func (e *aiWaitError) Error() string {
 	at := e.until.UTC().Format("15:04 UTC")
 	switch e.why {
@@ -56,7 +60,7 @@ func (e *aiWaitError) Error() string {
 	case "surplus":
 		return "the AI gateway has no spare capacity for optional work; it is asked again at " + at
 	}
-	return "the AI key's daily request limit is used up; it resets at " + at
+	return dailyLimitWaitText + "; it resets at " + at
 }
 
 // Unwrap makes it a validation error to the API: the person is told why.
@@ -101,9 +105,18 @@ func nextUTCMidnight(t time.Time) time.Time {
 const stockQuotaWait = 15 * time.Minute
 
 // dailyQuota: the gateway says the key's daily limit is spent, which a
-// retry can't help before the reset (an rpm 429 is "rate_limit").
+// retry can't help before the reset (an rpm 429 is "rate_limit"). When the
+// response is a structured JSON error envelope, only its top-level type/code
+// counts so an upstream provider's "insufficient_quota" text wrapped inside
+// error.message never falsely matches (WP-2137).
 func (e *llmError) dailyQuota() bool {
-	return e.status == 429 && (strings.Contains(e.body, "insufficient_quota") || strings.Contains(e.body, `"code":"quota"`))
+	if e.status != 429 {
+		return false
+	}
+	if typ, code, ok := e.envelope(); ok {
+		return typ == "insufficient_quota" || code == "quota" || code == "insufficient_quota"
+	}
+	return strings.Contains(e.body, "insufficient_quota") || strings.Contains(e.body, `"code":"quota"`)
 }
 
 type aiTaskKey struct{}
@@ -163,15 +176,28 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 		wait = 0
 	}
 	if le.dailyQuota() {
-		until := nextUTCMidnight(now)
-		if s.gatewayWith(ctx, GatewayKey) != pid {
-			until = now.Add(stockQuotaWait)
+		if s.gatewayWith(ctx, GatewayKey) == pid && s.keyHasDailyRequestRoom(ctx, pid) {
+			// The gateway's own key still has daily requests left, so this 429
+			// came from an upstream provider rather than key exhaustion; never
+			// park the whole gateway key until midnight UTC, and cap any
+			// upstream Retry-After so a long upstream reset doesn't stall asks
+			// for hours (WP-2137).
+			s.log.WarnContext(ctx, "AI gateway returned a quota 429 while the key still has daily room; not parking the gateway key",
+				"models", names, "task", aiTaskOf(ctx))
+			if wait > stockQuotaWait {
+				wait = stockQuotaWait
+			}
+		} else {
+			until := nextUTCMidnight(now)
+			if s.gatewayWith(ctx, GatewayKey) != pid {
+				until = now.Add(stockQuotaWait)
+			}
+			if wait > 0 {
+				until = now.Add(wait)
+			}
+			s.parkAI(pid, until)
+			return &aiWaitError{until: until, why: "quota"}
 		}
-		if wait > 0 {
-			until = now.Add(wait)
-		}
-		s.parkAI(pid, until)
-		return &aiWaitError{until: until, why: "quota"}
 	}
 	if wait <= 0 || (le.status != 429 && le.status < 500) {
 		return nil
@@ -270,25 +296,42 @@ func (s *Service) aiWait(ctx context.Context, pid int64, names string) *aiWaitEr
 	return s.askParked(pid, names, priorityOf(ctx))
 }
 
-// keyHasRoom reads the key's limit and today's usage from the gateway, and
-// says whether it may be asked again: no limit, or some left of it.
-func (s *Service) keyHasRoom(ctx context.Context, pid int64) bool {
-	kl, ok := s.LLM.(keyUsageLLM)
-	if !ok || pid == 0 || s.gatewayWith(ctx, GatewayKey) != pid {
-		return false
+// keyUsage reads the key's daily request limit and today's usage from the
+// gateway. ok is false when the gateway has no key extension or the read fails.
+func (s *Service) keyUsage(ctx context.Context, pid int64) (limit, used int, ok bool) {
+	kl, has := s.LLM.(keyUsageLLM)
+	if !has || pid == 0 || s.gatewayWith(ctx, GatewayKey) != pid {
+		return 0, 0, false
 	}
 	p, err := s.aiProvider(ctx, pid)
 	if err != nil {
-		return false
+		return 0, 0, false
 	}
 	cctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	limit, used, err := kl.KeyUsage(cctx, p)
+	limit, used, err = kl.KeyUsage(cctx, p)
 	if err != nil {
 		s.log.Debug("read the AI key's usage", "err", err)
-		return false
+		return 0, 0, false
 	}
-	return limit == 0 || used < limit
+	return limit, used, true
+}
+
+// keyHasRoom reads the key's limit and today's usage from the gateway, and
+// says whether a previously parked key may be asked again: no limit, or some
+// left of it.
+func (s *Service) keyHasRoom(ctx context.Context, pid int64) bool {
+	limit, used, ok := s.keyUsage(ctx, pid)
+	return ok && (limit == 0 || used < limit)
+}
+
+// keyHasDailyRequestRoom reports whether the key has a positive daily request
+// limit with unused requests remaining. Keys with limit == 0 may still hit a
+// non-request (token/spend) daily limit, so only a positive limit with room
+// contradicts a daily-quota 429 (WP-2137).
+func (s *Service) keyHasDailyRequestRoom(ctx context.Context, pid int64) bool {
+	limit, used, ok := s.keyUsage(ctx, pid)
+	return ok && limit > 0 && used < limit
 }
 
 // screenAIWait is the wait the safety screen is under now, by what is

@@ -145,7 +145,12 @@ const FeatureTaskKickoff = "task_kickoff"
 // as before WP-1618.
 const FeatureWorkClock = "work_clock"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane}
+// FeatureTieredHelpers: the runner's wp supports tiered panel checks (per-check
+// model overrides, two-stage extract->judge, propose->judge, and aggregator cap;
+// WP-2068).
+const FeatureTieredHelpers = "tiered_helpers"
+
+var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
@@ -996,6 +1001,9 @@ func (s *Service) claimRunnerJob(ctx context.Context, actor *Actor, r *Runner, l
 						return err
 					}
 				}
+				if !slices.Contains(r.Features, FeatureTieredHelpers) {
+					updated = stripTieredJudgeChecks(updated)
+				}
 				c.Input = updated
 			}
 			if !slices.Contains(r.Features, FeatureWorkClock) {
@@ -1120,6 +1128,52 @@ func (s *Service) applyPriorPanelQ(ctx context.Context, q queryer, jobID int64, 
 		return input, false
 	}
 	return out, strippedPanel
+}
+
+// stripTieredJudgeChecks removes two_stage/propose_judge panel checks from the
+// claimed audit job input when the claiming runner does not advertise
+// FeatureTieredHelpers, preventing an older runner from emitting unjudged
+// proposer candidates as confirmed findings (WP-2068).
+func stripTieredJudgeChecks(input json.RawMessage) json.RawMessage {
+	var in map[string]json.RawMessage
+	if json.Unmarshal(input, &in) != nil {
+		return input
+	}
+	var h map[string]json.RawMessage
+	if json.Unmarshal(in["helpers"], &h) != nil || h == nil {
+		return input
+	}
+	var panel []PanelCheck
+	if json.Unmarshal(h["panel"], &panel) != nil || len(panel) == 0 {
+		return input
+	}
+	kept := make([]PanelCheck, 0, len(panel))
+	dropped := false
+	for _, pc := range panel {
+		if strings.TrimSpace(pc.JudgePrompt) != "" {
+			dropped = true
+			continue
+		}
+		kept = append(kept, pc)
+	}
+	if !dropped {
+		return input
+	}
+	pb, err := json.Marshal(kept)
+	if err != nil {
+		return input
+	}
+	h["panel"] = pb
+	hb, err := json.Marshal(h)
+	if err != nil {
+		return input
+	}
+	in["helpers"] = hb
+	out, err := json.Marshal(in)
+	if err != nil {
+		return input
+	}
+	return out
 }
 
 func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event {

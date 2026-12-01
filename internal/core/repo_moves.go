@@ -9,6 +9,8 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 )
 
 // ForgeRepoFinder is the optional part of a ForgeClient that looks a repo
@@ -361,6 +363,46 @@ func (s *Service) moveRepo(ctx context.Context, actor *Actor, f *Forge, old, rep
 			// #nosec G202 -- fixed table names
 			if _, err := t.ExecContext(ctx, `DELETE FROM `+table+` WHERE forge_id = ? AND lower(repo) = lower(?)`, f.ID, old); err != nil {
 				return err
+			}
+		}
+		oldNorm, newNorm := pipeline.NormalizeRepo(old), pipeline.NormalizeRepo(repo)
+		if oldNorm != "" && newNorm != "" && oldNorm != newNorm {
+			seenProj := map[int64]bool{}
+			for _, a := range from {
+				if seenProj[a.project] {
+					continue
+				}
+				seenProj[a.project] = true
+				var hasOld int
+				if err := t.QueryRowContext(ctx, `SELECT count(*) FROM quality_pipelines WHERE project_id = ? AND repo = ?`, a.project, oldNorm).Scan(&hasOld); err != nil {
+					return err
+				}
+				if hasOld > 0 {
+					// The moved repo's override follows it. One already stored
+					// under the new name is replaced: the audit log keeps what
+					// it said, and the version goes above both so a client that
+					// read either can't save over the result.
+					var replaced string
+					var replacedVer int
+					if err := t.QueryRowContext(ctx, `SELECT overrides_json, version FROM quality_pipelines WHERE project_id = ? AND repo = ?`, a.project, newNorm).
+						Scan(&replaced, &replacedVer); err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
+					if _, err := t.ExecContext(ctx, `DELETE FROM quality_pipelines WHERE project_id = ? AND repo = ?`, a.project, newNorm); err != nil {
+						return err
+					}
+					if _, err := t.ExecContext(ctx, `UPDATE quality_pipelines SET repo = ?, version = CASE WHEN ? > 0 THEN max(version, ?) + 1 ELSE version END
+						WHERE project_id = ? AND repo = ?`, newNorm, replacedVer, replacedVer, a.project, oldNorm); err != nil {
+						return err
+					}
+					if replaced != "" && replaced != "{}" {
+						t.audit(AuditEntry{Action: "pipeline.replaced", Category: AuditSettings, ProjectID: a.project, TargetType: "repo", TargetID: a.id,
+							Target: repo, Actor: forgeActor, Detail: "quality pipeline override replaced by that of " + old + ", which moved there; it was " + replaced})
+					}
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE quality_check_runs SET repo = ? WHERE project_id = ? AND repo = ?`, newNorm, a.project, oldNorm); err != nil {
+					return err
+				}
 			}
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE OR IGNORE branch_heads SET repo = ? WHERE repo = ?`, repo, old); err != nil {

@@ -12,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 func TestAntigravityConversationOnlyShell(t *testing.T) {
@@ -25,11 +27,15 @@ func TestAntigravityConversationOnlyShell(t *testing.T) {
 }
 
 func TestAntigravityStopKeepsPromptMarkerWhenContinuing(t *testing.T) {
-	if !agyReplyContinues(translateClaudeToAgyReply("Stop", stopOutput("queued message", ""))) {
-		t.Error("a blocking Stop continues the turn")
+	a := harness.ByName("antigravity")
+	cont := a.Encode(harness.Reply{Event: harness.EventStop, Decision: "continue", Reason: "queued message"})
+	var r struct{ Decision, Reason string }
+	if err := json.Unmarshal(cont, &r); err != nil || r.Decision != "continue" || r.Reason != "queued message" {
+		t.Errorf("continuing Stop reply = %s (%v)", cont, err)
 	}
-	if agyReplyContinues(translateClaudeToAgyReply("Stop", nil)) {
-		t.Error("an empty Stop reply ends the turn")
+	done := a.Encode(harness.Reply{Event: harness.EventStop})
+	if strings.TrimSpace(string(done)) != "{}" {
+		t.Errorf("empty Stop reply = %s, want {}", done)
 	}
 }
 
@@ -39,12 +45,19 @@ func TestAntigravityWorkspaceURIAndCanonicalTranscript(t *testing.T) {
 	if err := os.WriteFile(compact, []byte("{}\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	in := antigravityHookInput{
-		ConversationID: "c", WorkspacePaths: []string{"file:///work/my%20repo"},
-		TranscriptPath: filepath.Join(dir, "transcript_full.jsonl"),
-	}.toHookEventInput()
-	if in.Cwd != "/work/my repo" || in.TranscriptPath != compact {
-		t.Errorf("cwd %q, transcript %q", in.Cwd, in.TranscriptPath)
+	raw, _ := json.Marshal(map[string]any{
+		"conversationId": "c",
+		"workspacePaths": []string{"file:///work/my%20repo"},
+		"transcriptPath": filepath.Join(dir, "transcript_full.jsonl"),
+		"hookEventName":  "SessionStart",
+	})
+	ev, err := harness.ByName("antigravity").Decode(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tp := canonicalAntigravityUsagePath(ev.TranscriptPath)
+	if ev.Cwd != "/work/my repo" || tp != compact {
+		t.Errorf("cwd %q, transcript %q", ev.Cwd, tp)
 	}
 }
 
@@ -215,24 +228,27 @@ func TestAntigravityHooksJSONNull(t *testing.T) {
 	if err := os.WriteFile(path, []byte("null\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	res, err := installAntigravityHooks(path, hookInstallOpts{exe: "/opt/bin/wp"})
-	if err != nil || !res.changed {
+	res, err := harness.ByName("antigravity").Install(path, harness.InstallOpts{Exe: "/opt/bin/wp"})
+	if err != nil || !res.Changed {
 		t.Fatalf("install over null: %+v, %v", res, err)
 	}
 	b, _ := os.ReadFile(path)
-	if !strings.Contains(string(b), agyHookEvent) {
+	if !strings.Contains(string(b), "hook run --harness antigravity") {
 		t.Errorf("hooks.json = %s", b)
 	}
 }
 
 func TestAntigravitySessionIDMatchesUsage(t *testing.T) {
+	a := harness.ByName("antigravity")
 	for _, raw := range []string{"conv.7", "conv 7/ü", "!!!", strings.Repeat("a", 110), strings.Repeat("b", 140), "c1d2e3f4-0000-4000-8000-123456789abc"} {
 		getenv := func(k string) string { return map[string]string{"ANTIGRAVITY_CONVERSATION_ID": raw}[k] }
 		if id, _ := harnessSessionID(getenv, "/w"); id != sanitizeTranscriptSession(raw) {
 			t.Errorf("%q: hook-side %q, usage-side %q", raw, id, sanitizeTranscriptSession(raw))
 		}
-		if ev := (antigravityHookInput{ConversationID: raw, HookEventName: "Stop"}).toHookEventInput(); ev.SessionID != sanitizeTranscriptSession(raw) {
-			t.Errorf("%q: hook event %q, usage-side %q", raw, ev.SessionID, sanitizeTranscriptSession(raw))
+		payload, _ := json.Marshal(map[string]any{"conversationId": raw, "hookEventName": "Stop"})
+		ev, err := a.Decode(payload)
+		if err != nil || ev.SessionID != sanitizeTranscriptSession(raw) {
+			t.Errorf("%q: hook event %q (%v), usage-side %q", raw, ev.SessionID, err, sanitizeTranscriptSession(raw))
 		}
 	}
 }
@@ -456,20 +472,39 @@ func TestAntigravityReadJobGuard(t *testing.T) {
 			t.Errorf("read job: %s %q, want deny", tool, got)
 		}
 	}
-	if got := decide("view_file", map[string]any{"AbsolutePath": filepath.Join(cwd, "a.go")}); got == "deny" {
-		t.Errorf("read job: reading denied")
+	// Read/search tools are allowed; unknown/missing/malformed calls are denied.
+	for tool, args := range map[string]map[string]any{
+		"view_file":    {"AbsolutePath": filepath.Join(cwd, "a.go")},
+		"grep_search":  {"Query": "foo"},
+		"find_by_name": {"SearchDirectory": cwd},
+	} {
+		if got := decide(tool, args); got == "deny" {
+			t.Errorf("read job: %s denied", tool)
+		}
 	}
 	var out bytes.Buffer
 	hookAntigravityGuard(c, strings.NewReader(`{"conversationId":"conv-read-1","hookEventName":"PreToolUse"}`), &out)
 	if !strings.Contains(out.String(), `"deny"`) {
 		t.Errorf("read job: a call with no tool not denied: %s", out.String())
 	}
-	// The denials only count if the hook is called for every tool.
-	for _, g := range antigravityHookSpec("wp", false)["PreToolUse"].([]any) {
-		gm := g.(map[string]any)
-		if strings.Contains(fmt.Sprint(gm["hooks"]), agyHookGuard) && gm["matcher"] != "*" {
-			t.Errorf("the guard hook's matcher is %v, want every tool", gm["matcher"])
-		}
+	out.Reset()
+	hookAntigravityGuard(c, strings.NewReader("{bad json"), &out)
+	if !strings.Contains(out.String(), `"deny"`) {
+		t.Errorf("read job: invalid JSON not denied: %s", out.String())
+	}
+	// The denials only count if the installed PreToolUse hook matches every tool.
+	hooksPath := filepath.Join(t.TempDir(), "hooks.json")
+	if _, err := harness.ByName("antigravity").Install(hooksPath, harness.InstallOpts{Exe: "wp"}); err != nil {
+		t.Fatal(err)
+	}
+	rawHooks, _ := os.ReadFile(hooksPath)
+	var doc map[string]map[string]any
+	if err := json.Unmarshal(rawHooks, &doc); err != nil {
+		t.Fatal(err)
+	}
+	pre := doc["waypoint"]["PreToolUse"].([]any)
+	if len(pre) == 0 || pre[0].(map[string]any)["matcher"] != "*" {
+		t.Errorf("the installed PreToolUse matcher is %v, want *", pre)
 	}
 }
 
@@ -495,20 +530,30 @@ func TestAntigravityReadJobNeedsTheGuard(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	hooks := filepath.Join(home, ".gemini", "config", "hooks.json")
+	a := harness.ByName("antigravity")
 	// A file agy never reads can't stand in for the one it does.
 	other := filepath.Join(t.TempDir(), "hooks.json")
 	t.Setenv("WP_ANTIGRAVITY_HOOKS", other)
-	if _, err := installAntigravityHooks(other, hookInstallOpts{exe: hookExe()}); err != nil {
+	if _, err := a.Install(other, harness.InstallOpts{Exe: hookExe()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := old(); err == nil {
 		t.Error("the guard check passed with no hooks installed")
 	}
-	if _, err := installAntigravityHooks(hooks, hookInstallOpts{exe: hookExe()}); err != nil {
+	if _, err := a.Install(hooks, harness.InstallOpts{Exe: hookExe()}); err != nil {
 		t.Fatal(err)
 	}
 	if err := old(); err != nil {
 		t.Errorf("installed hooks: %v", err)
+	}
+	// Disabling the hook group ("enabled": false) must fail the read-job guard check.
+	raw, _ := os.ReadFile(hooks)
+	disabled := strings.Replace(string(raw), `"enabled": true`, `"enabled": false`, 1)
+	if err := os.WriteFile(hooks, []byte(disabled), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := old(); err == nil {
+		t.Error("the guard check passed when waypoint hooks were disabled")
 	}
 }
 

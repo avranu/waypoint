@@ -253,7 +253,7 @@ type Catalog struct {
 
 var (
 	triggerGroupOrder = []string{"Issues", "Counts", "Pull requests", "Code", "Deployments", "Agents", "Sprints", "Knowledge", "Projects", "Timers", "Automations", "Time", "Manual and incoming", "System"}
-	actionGroupOrder  = []string{"Issue", "People", "Notify", "Integrations", "Pull request", "Agents", "Time", "AI", "Flow"}
+	actionGroupOrder  = []string{"Issue", "People", "Notify", "Integrations", "Pull request", "Agents", "Time", "AI", "Quality", "Flow"}
 )
 
 // BuildCatalog lists the definitions, in the order they were registered
