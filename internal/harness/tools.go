@@ -59,7 +59,7 @@ func firstBool(m map[string]any, keys ...string) (bool, bool) {
 
 func marshalCanonical(m map[string]any, fallback json.RawMessage) json.RawMessage {
 	if len(m) == 0 {
-		return fallback
+		return json.RawMessage(`{}`)
 	}
 	b, err := json.Marshal(m)
 	if err != nil {

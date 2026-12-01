@@ -247,6 +247,8 @@ func harnessHooksCheck(a harness.Adapter, home string) machineCheck {
 	switch {
 	case err != nil:
 		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
+	case res.Disabled:
+		ch.State, ch.Note = "warn", "installed but disabled: run wp hook "+a.Name()
 	case !res.Changed:
 		ch.State = "ok"
 		if a.Caps().RequiresHookTrust {

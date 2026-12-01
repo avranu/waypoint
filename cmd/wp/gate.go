@@ -249,27 +249,38 @@ func evalHookGate(c *cli, in hookEventInput) harness.Reply {
 			parent = m
 		}
 	}
-	// The model rules are Claude Code's: its agent definitions and settings
-	// pick the model, and its Agent call can pass one. Another harness's
-	// subagent call may have no way to choose, so it is only queued.
+	// The model and fork rules are Claude Code's: its agent definitions and
+	// settings pick the model, and its Agent call can pass one.
+	isClaude := in.Harness == "" || in.Harness == "claude"
 	eff := ti.Model
-	if in.Harness == "" || in.Harness == "claude" {
+	if isClaude {
 		eff = resolveModel(ti.Model, ti.Type, parent, agentDirs(in.Cwd))
 		f.haiku = isModel(eff, "haiku")
 		f.premium = premiumFamily(eff)
 	}
-	problems := gateProblems(f)
-	if fork {
-		if mode == "off" {
-			problems = problems[:1]
+	var problems []string
+	if isClaude {
+		problems = gateProblems(f)
+		if fork {
+			if mode == "off" {
+				problems = problems[:1]
+			}
+			mode = "deny"
 		}
-		mode = "deny"
 	}
 	if mode == "deny" && len(problems) > 0 {
 		return harness.Reply{Event: harness.EventPreToolUse, Decision: "deny", Reason: strings.Join(problems, " ")}
 	}
 	notes := problems
-	if limit := subagentLimit(); in.SessionID != "" {
+	// Only queue subagent reservations for harnesses that fire SubagentStart /
+	// SubagentStop hooks; otherwise reservations leak until reserveTTL expires.
+	subagentHooks := isClaude
+	if !isClaude {
+		if a := harness.ByName(in.Harness); a != nil {
+			subagentHooks = a.Caps().SubagentHooks
+		}
+	}
+	if limit := subagentLimit(); subagentHooks && in.SessionID != "" {
 		r := c.waitForSlot(in.SessionID, reservation{ID: in.ToolUseID, Mode: startMode(ti.Bg), Parent: in.AgentID, Type: ti.Type, Model: eff}, limit)
 		switch {
 		case r.abandoned:

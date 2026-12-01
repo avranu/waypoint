@@ -110,6 +110,9 @@ func (c *cli) takeDeferredHookNotes(sessionID string) string {
 	if sessionID == "" || c.dir == "" {
 		return ""
 	}
+	if len(c.loadState().DeferredNotes[sessionID]) == 0 {
+		return ""
+	}
 	var taken []string
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		if len(s.DeferredNotes[sessionID]) == 0 {
@@ -144,6 +147,9 @@ func (c *cli) setDeferredStop(sessionID, reason string) {
 
 func (c *cli) takeDeferredStop(sessionID string) string {
 	if sessionID == "" || c.dir == "" {
+		return ""
+	}
+	if c.loadState().DeferredStops[sessionID] == "" {
 		return ""
 	}
 	var reason string
@@ -310,11 +316,11 @@ func (c *cli) detachPausePullIfDue() {
 	if time.Since(cur.Tried) < pausePullEvery {
 		return
 	}
-	exe, err := selfExe()
-	if err != nil || throwawayBuild(exe) {
-		return
+	var env []string
+	if c.agent != "" {
+		env = append(env, "WAYPOINT_AGENT="+c.agent)
 	}
-	backgroundStart(exe, "hook", "claude-pause")
+	detachWP(nil, env, "hook", "claude-pause")
 }
 
 // detachUsageSync spawns a detached `wp usage sync --hook` for synchronous-only

@@ -719,25 +719,23 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 			c.maybeReportMachine()
 		}
 	case "Stop":
-		if isClaude {
-			if over, spent := c.fanoutSessionOver(in.SessionID); over {
-				var rep harness.Reply
-				if res != nil {
-					if note := strings.TrimSpace(res.Note + "\n" + res.Text); note != "" {
-						rep = harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent, SystemMessage: note}
-					}
+		if over, spent := c.fanoutSessionOver(in.SessionID); over {
+			var rep harness.Reply
+			if res != nil {
+				if note := strings.TrimSpace(res.Note + "\n" + res.Text); note != "" {
+					rep = harness.Reply{Event: harness.EventStop, RawEvent: in.RawEvent, SystemMessage: note}
 				}
-				sid, tp := in.SessionID, in.TranscriptPath
-				return rep, func() {
+			}
+			sid, tp := in.SessionID, in.TranscriptPath
+			return rep, func() {
+				if isClaude {
 					endBackgroundSession(sid)
-					fanoutEnded("budget", tp, spent)
 				}
+				fanoutEnded("budget", tp, spent)
 			}
 		}
 	case "SessionEnd":
-		if isClaude {
-			fanoutEnded("ended", in.TranscriptPath, c.sessionCost(in.SessionID))
-		}
+		fanoutEnded("ended", in.TranscriptPath, c.sessionCost(in.SessionID))
 	}
 	if slash != "" && (res == nil || res.Block == "") {
 		why := "Waypoint didn't answer"

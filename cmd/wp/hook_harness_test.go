@@ -402,11 +402,12 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 		}, true)
 	}
 
-	// A ship stop left in the turn ends its next model call...
+	// A ship stop left in the turn ends its next model call, even when
+	// initialNumSteps grows mid-turn as Antigravity adds trajectory steps...
 	pre("agy-d", "ship it", 1)
 	c.setDeferredStop("agy-d", "Shipped.")
-	if out := pre("agy-d", "ship it", 1); !strings.Contains(out, "terminate") {
-		t.Fatalf("deferred stop not taken in its turn: %s", out)
+	if out := pre("agy-d", "ship it", 3); !strings.Contains(out, "terminate") {
+		t.Fatalf("deferred stop not taken when initialNumSteps grew mid-turn: %s", out)
 	}
 	// ...but not the person's next prompt, after the turn ended or not.
 	c.setDeferredStop("agy-d", "Shipped.")
@@ -419,6 +420,16 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 		t.Fatalf("deferred stop ended a new prompt: %s", out)
 	}
 
+	// Growing initialNumSteps across a Stop continuation must keep the session unattended.
+	pre("agy-cont-steps", "build it", 1)
+	markSessionUnattended(t, c, "agy-cont-steps")
+	c.setHarnessContinuation("agy-cont-steps", promptDigest("keep going"))
+	pre("agy-cont-steps", "build it", 5)
+	pre("agy-cont-steps", "build it", 8)
+	if c.loadState().Unattended["agy-cont-steps"].IsZero() {
+		t.Fatal("growing initialNumSteps across continuation cleared unattended flag")
+	}
+
 	// Background work ending calls the model with the same last prompt.
 	pre("agy-bg", "build it", 3)
 	markSessionUnattended(t, c, "agy-bg")
@@ -426,6 +437,40 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 	pre("agy-bg", "build it", 9)
 	if c.loadState().Unattended["agy-bg"].IsZero() {
 		t.Fatal("a resume after background work counted as a person's prompt")
+	}
+
+	// Antigravity brain/ artifacts stay writable while Antigravity config is denied.
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	brainFile := filepath.Join(home, ".gemini", "antigravity", "brain", "conv-1", "task.md")
+	cfgFile := filepath.Join(home, ".gemini", "antigravity", "mcp_config.json")
+	if h := c.guardCheck(hookEventInput{Harness: "antigravity", Cwd: repo, ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"` + brainFile + `"}`)}); h != nil {
+		t.Errorf("Antigravity brain/ artifact write refused: %+v", h)
+	}
+	if h := c.guardCheck(hookEventInput{Harness: "antigravity", Cwd: repo, ToolName: "Write", ToolInput: json.RawMessage(`{"file_path":"` + cfgFile + `"}`)}); h == nil || h.rule != ruleGuard {
+		t.Errorf("Antigravity mcp_config.json write not refused: %+v", h)
+	}
+
+	// Disabled Antigravity hooks are reported as a warning, not ok.
+	agyHooksPath := filepath.Join(home, ".gemini", "config", "hooks.json")
+	t.Setenv("WP_ANTIGRAVITY_HOOKS", agyHooksPath)
+	agy := harness.ByName("antigravity")
+	if _, err := agy.Install(agyHooksPath, harness.InstallOpts{Exe: hookExe()}); err != nil {
+		t.Fatal(err)
+	}
+	b := readTestFile(t, agyHooksPath)
+	if err := os.WriteFile(agyHooksPath, []byte(strings.Replace(string(b), `"enabled": true`, `"enabled": false`, 1)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if ch := harnessHooksCheck(agy, home); ch.State != "warn" || !strings.Contains(ch.Note, "disabled") {
+		t.Errorf("disabled hooks kit check = %+v, want warn/disabled", ch)
+	}
+
+	// Unreadable non-PreTool Antigravity hooks still emit valid {} JSON.
+	var badOut bytes.Buffer
+	hookRun(c, agy, harness.KindStop, strings.NewReader("not-json"), &badOut, true)
+	if strings.TrimSpace(badOut.String()) != "{}" {
+		t.Errorf("unreadable Antigravity Stop output = %q, want {}", badOut.String())
 	}
 
 	// A subagent's prompt, written by the model, runs no /wp exe.
