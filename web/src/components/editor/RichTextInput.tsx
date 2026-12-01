@@ -37,12 +37,11 @@ import {
 } from '@/lib/attachments'
 import { toEditorHtml, fromEditorHtml } from '@/lib/editor-html'
 import { looksLikeMarkdown } from '@/lib/looksLikeMarkdown'
-import { hasRawHtml, pieceHtml } from '@/lib/markdown'
+import { hasDefinitions, hasRawHtml, pieceHtml } from '@/lib/markdown'
 import { htmlToMarkdown, SAFE_HREF } from '@/lib/richtext'
 import type { UserRef } from '@/lib/types'
 import { MENTION_RE, MentionList, useMentionMatches } from '../issue/userMention'
 import { editorExtensions, type TypingStorage } from './schema'
-import { hasDefinitions } from './survives'
 import { DESCRIPTION_BOX } from './styles'
 
 type Props = {

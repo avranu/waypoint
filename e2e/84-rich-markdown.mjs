@@ -246,6 +246,10 @@ for (const [width, scheme] of looks([[1280, "light"]])) {
     ["comment", "hello\n\n<!-- keep me -->"],
     ["style", "hello\n\n<style>p { color: red }</style>"],
     ["inline", "a <span>b</span> c"],
+    // A definition renders as nothing, in whatever block holds it.
+    ["definition in a list item", "- item\n\n  [ref]: https://example.com/"],
+    ["definition in a quote", "> Quote\n>\n> [ref]: https://example.com/"],
+    ["footnote", "text[^1]\n\n[^1]: note"],
   ]) {
     const i = await open(`Html ${name}`, text);
     await mdBox.waitFor();

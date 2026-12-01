@@ -298,6 +298,15 @@ export function hasRawHtml(src: string): boolean {
 }
 
 /**
+ * Whether the markdown holds a link reference or footnote definition, which
+ * renders as nothing and so would be dropped unseen. The parser's own list of
+ * them: one inside a quote or a list item counts, one inside code doesn't.
+ */
+export function hasDefinitions(src: string): boolean {
+  return Object.keys(marked.lexer(src).links).length > 0
+}
+
+/**
  * Markdown as sanitised HTML; `project` scopes [[wikilinks]]. `untrusted`
  * is for text an outside agent wrote: no remote images, no wikilinks.
  * `refs` is what the server resolved the text's codes to (refsQuery); once

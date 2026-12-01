@@ -1,34 +1,8 @@
 import { generateHTML, generateJSON } from '@tiptap/core'
-import { hasRawHtml, renderMarkdownForEdit } from '@/lib/markdown'
+import { hasDefinitions, hasRawHtml, renderMarkdownForEdit } from '@/lib/markdown'
 import { fromEditorHtml, toEditorHtml } from '@/lib/editor-html'
 import { hasFrontMatter } from '@/lib/richtext'
 import { schemaExtensions } from './schema'
-
-/**
- * A link reference or footnote definition, which renders as nothing and so
- * would be dropped unseen; in a quote too (its > markers are read past).
- */
-export function hasDefinitions(md: string): boolean {
-  let fence = ''
-  for (const raw of md.split(/\r?\n/)) {
-    const line = raw.replace(/^(?: {0,3}> ?)+/, '')
-    const f = /^ {0,3}(`{3,}|~{3,})(.*)$/.exec(line)
-    if (f) {
-      if (!fence) {
-        if (f[1][0] === '`' && f[2].includes('`')) {
-          if (/^ {0,3}\[[^\]]+\]:/.test(line)) return true
-          continue
-        }
-        fence = f[1]
-      } else if (f[1][0] === fence[0] && f[1].length >= fence.length && /^[ \t]*$/.test(f[2])) {
-        fence = ''
-      }
-      continue
-    }
-    if (!fence && /^ {0,3}\[[^\]]+\]:/.test(line)) return true
-  }
-  return false
-}
 
 // Whitespace counts only inside a block of code, where it is the text.
 const norm = (html: string) =>
