@@ -326,7 +326,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 
 // reviewedHead is the commit a round's review read: its latest mark check's
 // ToSHA only when that check finished cleanly, read something, agreed on all
-// marks (with no check finding marked fixed without a newer push), and matches
+// marks (with none of its own findings marked fixed), and matches
 // bp.ShippedHeadSHA; else its winning audit's ToSHA (when done and read
 // something); else bp.HeadSHA ("" when none).
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {

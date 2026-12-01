@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -434,7 +435,7 @@ func TestReviewLineageUnshippedPushBeforeCheckRunsFailsClosed(t *testing.T) {
 func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1, _, sonnetID := e.sonnetWinsRoundWith(lineageSHA1, "high", func(in *OpenPRInput) {
-		in.Draft = true
+		in.Draft, in.Ready = true, false
 	}, "Race on concurrent write")
 
 	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
@@ -448,8 +449,10 @@ func TestReviewLineageFailedCheckOnFixCommitAdvancesToRound2(t *testing.T) {
 	}
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
 	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
-	// Follow-up ship omits --draft; Round 2 must still inherit Draft=true from Round 1.
+	// Follow-up ship gives neither --draft nor --ready; Round 2 must still
+	// inherit Draft=true from Round 1.
 	if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.Ready = false
 		in.HeadSHA = lineageSHA2
 		in.HeadTime = e.clockNow().Unix() + 15
 	}); err != nil || !strings.Contains(res.Held, "checking your marks") {
@@ -585,8 +588,8 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	if len(e.g.created) != 0 {
 		t.Fatalf("opened %d PRs while Round 2 is still pending past 2h, want 0", len(e.g.created))
 	}
-	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 != nil && bp1.ShipTries != 0 {
-		t.Fatalf("round 1 ShipTries = %d while Round 2 is live, want 0", bp1.ShipTries)
+	if bp1 := roundBeforePR(e.ctx, e.s.db.R, r1); bp1 == nil || bp1.ShipTries != 0 {
+		t.Fatalf("round 1 before_pr = %+v while Round 2 is live, want ShipTries 0", bp1)
 	}
 
 	// Now skip Round 2 and stop its step: even 3h later, Round 1 must NEVER
@@ -601,5 +604,87 @@ func TestReviewLineageSupersededRoundWaitsWhileSuccessorActive(t *testing.T) {
 	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed)
 	if armed != 0 {
 		t.Fatalf("armed %d pull requests when Round 2 was skipped, want 0 (never arm when successor didn't finish)", armed)
+	}
+}
+
+// highFindingFixed starts a loop whose round 1 found a high issue on C1 that
+// the session marked fixed, with C2 pushed.
+func highFindingFixed(t *testing.T, opt func(*OpenPRInput)) (e *loopEnv, r1 int64) {
+	t.Helper()
+	e = newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRoundWith(lineageSHA1, "high", opt, "Merge loses concurrent update")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Guarded in " + lineageSHA2[:7],
+	}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	return e, r1
+}
+
+func (e *loopEnv) shipHeld(opt func(*OpenPRInput)) {
+	e.t.Helper()
+	if res, err := e.ship(e.task.Key, ShipAuto, opt); err != nil || res.Pull != nil || res.Held == "" {
+		e.t.Fatalf("ship = %+v, %v", res, err)
+	}
+}
+
+// WP-2119: a wp ship that records newer words while Waypoint schedules the
+// next round isn't overwritten by what Waypoint read before its write.
+func TestReviewLineageWordsShippedDuringHandoffReachNextRound(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	e.s.beforeRoundWrite = func(ctx context.Context) {
+		e.s.refreshBeforePR(ctx, e.ag, r1, beforePR{Branch: "wp-1-first"}, ptrOf("Newer message"), ptrOf("Newer summary"))
+	}
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r2)
+	if bp == nil || bp.Message != "Newer message" || bp.Summary != "Newer summary" {
+		t.Fatalf("round 2 before_pr = %+v, want the newer message and summary", bp)
+	}
+}
+
+// WP-2119: a later wp ship's --ready replaces an earlier --draft, on the round
+// it ships and on the one that follows.
+func TestReviewLineageLaterReadyReplacesDraft(t *testing.T) {
+	e, r1 := highFindingFixed(t, func(in *OpenPRInput) { in.Draft = true })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Ready = lineageSHA2, true })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	for _, round := range []int64{r1, r2} {
+		if bp := roundBeforePR(e.ctx, e.s.db.R, round); bp == nil || bp.Draft || !bp.Ready {
+			t.Errorf("round %d before_pr = %+v, want ready and not draft", round, bp)
+		}
+	}
+}
+
+// WP-2119: a ship from an older wp, which sends a newer commit's time and no
+// SHA, doesn't pair that time with the SHA an earlier ship recorded.
+func TestReviewLineageNewerCommitWithoutSHADropsOldSHA(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	at := e.clockNow().Unix()
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA2, at+10 })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = "", at+20 })
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || bp.ShippedHeadSHA != "" || bp.ShippedHeadTime != at+20 {
+		t.Fatalf("round 1 before_pr = %+v, want no shipped SHA at time %d", bp, at+20)
 	}
 }

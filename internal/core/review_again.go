@@ -603,16 +603,9 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		if len(nextBP.Also) == 0 {
 			nextBP.Also = prevBP.Also
 		}
-		// refreshBeforePR already applied any explicit Message/Summary update
-		// (including explicit "" clear) to prevBP on CLI ships, and byWaypoint
-		// carries prevBP's authoritative words.
-		nextBP.Message = prevBP.Message
-		nextBP.Summary = prevBP.Summary
 		if nextBP.TokenID == 0 {
 			nextBP.TokenID = prevBP.TokenID
 		}
-		nextBP.Draft = nextBP.Draft || prevBP.Draft
-		nextBP.Ready = nextBP.Ready || prevBP.Ready
 		nextBP.Urgent = nextBP.Urgent || prevBP.Urgent
 		if nextBP.Asked == "" {
 			nextBP.Asked = prevBP.Asked
@@ -668,7 +661,6 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	nextBP.TakenAt = 0
 	nextBP.CheckErr = ""
 	nextBP.facts = nil
-	raw2, _ := json.Marshal(nextBP)
 	at := s.nowMS()
 	body := fmt.Sprintf("The session marked the audit's %s (%d fixed, %d rejected, %d filed, %d open) and ran wp ship. %s, so adversarial review round %d comes before the pull request (WP-1320).",
 		plural1(total, "finding"), fixed, rejected, filed, open-filed, upperFirst(why), index+1)
@@ -710,6 +702,26 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.key, ErrConflict)
 		}
 		next, err := s.newReviewRound(ctx, t, g.x, g.run, g.issueID, g.lim.reviewPrompt(), at)
+		if err != nil {
+			return err
+		}
+		// Read under the write: a concurrent wp ship records its words and
+		// flags on this round (refreshBeforePR) until the next one exists.
+		// What this ship of the session's gave itself wins; with --draft or
+		// --ready, that one replaces both.
+		nextRound := nextBP
+		if cur := roundBeforePR(ctx, t, round); cur != nil {
+			if g.byWaypoint || nextRound.Message == "" {
+				nextRound.Message = cur.Message
+			}
+			if g.byWaypoint || nextRound.Summary == "" {
+				nextRound.Summary = cur.Summary
+			}
+			if g.byWaypoint || (!nextRound.Draft && !nextRound.Ready) {
+				nextRound.Draft, nextRound.Ready = cur.Draft, cur.Ready
+			}
+		}
+		raw2, err := json.Marshal(nextRound)
 		if err != nil {
 			return err
 		}
