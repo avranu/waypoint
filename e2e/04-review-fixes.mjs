@@ -130,7 +130,9 @@ await page
   .locator("[role=dialog] .prose-wp")
   .first()
   .click({ position: { x: 5, y: 5 } });
-const ta = page.locator("[role=dialog] .rich-editor").filter({ hasText: "Intro" });
+// The description holds raw HTML, which the formatted editor can't keep: it
+// opens as markdown.
+const ta = page.locator("[role=dialog] textarea").filter({ hasText: "Intro" });
 await fillMarkdown(ta, "typed then escaped");
 await page.keyboard.press("Escape");
 await page.waitForTimeout(500);
@@ -187,7 +189,7 @@ await fillMarkdown(
 await page.keyboard.press("Control+Enter");
 await page.waitForTimeout(700);
 const comments = await apiGet(`/issues/${created.key}/comments`);
-ok(comments[0]?.body === "edited comment", "comment edit saved");
+ok(comments[0]?.body === "edited comment", `comment edit saved: ${JSON.stringify(comments.map((c) => c.body))}`);
 await page.getByRole("button", { name: "Comment actions" }).first().click();
 await page.getByRole("menuitem", { name: "Delete" }).click();
 ok(

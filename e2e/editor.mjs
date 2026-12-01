@@ -37,12 +37,10 @@ export async function fillMarkdown(box, md) {
     return;
   }
   await el.focus();
+  // The editor's own select-all: a DOM selection set in the same task as the
+  // paste is read too late, and the paste would go in at the old caret.
+  await el.press("ControlOrMeta+a");
   await el.evaluate((n, text) => {
-    const sel = getSelection();
-    const r = document.createRange();
-    r.selectNodeContents(n);
-    sel.removeAllRanges();
-    sel.addRange(r);
     const dt = new DataTransfer();
     dt.setData("text/plain", text);
     const ev = new ClipboardEvent("paste", { clipboardData: dt, bubbles: true, cancelable: true });
