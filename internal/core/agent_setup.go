@@ -433,9 +433,10 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 					t[k] = redacted
 				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
 					t[k] = redacted
-				case k == "command" && isStr(val):
+				// command, discoveryCommand, callCommand, serverCommand...
+				case strings.HasSuffix(strings.ToLower(k), "command") && isStr(val):
 					t[k] = redactCommand(val.(string))
-				case k == "url" && isStr(val):
+				case isSetupURLKey(k) && isStr(val):
 					t[k] = redactSetupURL(val.(string))
 				case k == "args" && isArr(val):
 					t[k] = redactArgs(val.([]any))
@@ -452,6 +453,12 @@ func redactSettingsRoot(raw, startUnder string) (string, bool) {
 				}
 			}
 			return t
+		case string:
+			// A URL under any key (otlpEndpoint, an MCP server's tcp) keeps
+			// neither its credentials nor its query.
+			if strings.Contains(t, "://") {
+				return redactSetupURL(t)
+			}
 		case []any:
 			for i := range t {
 				if under == "hooks" {
@@ -554,6 +561,13 @@ func redactSetupURL(s string) string {
 
 func isStr(v any) bool { _, ok := v.(string); return ok }
 func isArr(v any) bool { _, ok := v.([]any); return ok }
+func isSetupURLKey(k string) bool {
+	switch strings.ToLower(k) {
+	case "url", "httpurl", "serverurl", "sseurl", "endpoint":
+		return true
+	}
+	return false
+}
 
 // mcpOnly keeps the MCP servers of a ~/.claude.json, by name only: the
 // rest of it is Claude Code's own state, and servers carry keys.
