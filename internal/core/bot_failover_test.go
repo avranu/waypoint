@@ -963,6 +963,32 @@ func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
 	if !strings.HasPrefix(quotaDone[0].Error, dailyLimitWaitText) {
 		t.Fatalf("old run quota error = %q, want daily-quota wait preserved (%q)", quotaDone[0].Error, dailyLimitWaitText)
 	}
+
+	// A young run keeps its quota wait too: the draining deferral is for busy
+	// waits only, so the cause stays visible and the run sleeps to the reset.
+	pe.pullHook("opened", ForgePR{
+		Number:   84,
+		Title:    "Young run quota wait with draining runner",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "young-quota",
+		HeadRepo: "me/app",
+		HeadSHA:  "ddddddd4444",
+		State:    "open",
+	})
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner:   box1.ID,
+		Free:     ptr(0),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm", DrainingFor: "v0.166.3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pe.s.parkAI(pe.s.gatewayID(pe.ctx), nextUTCMidnight(pe.clockNow()))
+	youngDone := pe.drain()
+	if len(youngDone) == 0 || youngDone[len(youngDone)-1].Status != "queued" ||
+		!strings.HasPrefix(youngDone[len(youngDone)-1].Error, dailyLimitWaitText) {
+		t.Fatalf("young run quota wait with draining runner = %+v, want daily-quota wait preserved", youngDone)
+	}
 }
 
 // TestReplyFallbackSkipsDrainingRunners proves WP-2159 (Audit #2655.6):

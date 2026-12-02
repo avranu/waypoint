@@ -1647,7 +1647,7 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				} else if draining {
 					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
 						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
-					if w := quotaWait(answers); w != nil && w.until.After(s.now().Add(botRetryAfter)) && (w.why == "busy" || s.now().Sub(r.CreatedAt) < botBusyWaitMax) {
+					if w := quotaWait(answers); w != nil && w.until.After(s.now().Add(botRetryAfter)) && w.why == "busy" {
 						return res, &aiWaitError{until: s.now().Add(botRetryAfter), why: "draining"}
 					}
 				}

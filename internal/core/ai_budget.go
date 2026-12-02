@@ -36,7 +36,8 @@ const (
 	// 429, 4xx) parks asks before Waypoint probes the gateway again. Multi-hour
 	// breaker/upstream rests can end early on a gateway deploy, breaker reset,
 	// new free model, or pacing upgrade, and an hourly probe is negligible
-	// against the gateway's daily limit (WP-2159).
+	// against the gateway's daily limit (WP-2159). Not botBusyWaitMax, which
+	// bounds how long a bot run is requeued for such waits.
 	maxBusyWait = time.Hour
 )
 
@@ -48,7 +49,9 @@ type keyUsageLLM interface {
 }
 
 // aiWaitError: the gateway can't be asked until `until`: the key's daily
-// limit is spent ("quota"), or the gateway asked this task to wait ("busy").
+// limit is spent ("quota"), the gateway asked this task to wait ("busy"), no
+// spare capacity is left for optional work ("surplus"), or a local runner is
+// draining ("draining"). Any other kind reads as a quota wait.
 // Nothing was sent, so callers don't count it as a failed try.
 type aiWaitError struct {
 	until time.Time

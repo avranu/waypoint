@@ -137,7 +137,7 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 			s.log.InfoContext(ctx, "reply provider chain failed; local confined runner is draining, deferring",
 				"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
 			var w *aiWaitError
-			if errors.As(err, &w) && w.until.After(s.now().Add(botRetryAfter)) && (w.why == "busy" || s.now().Sub(r.CreatedAt) < botBusyWaitMax) {
+			if errors.As(err, &w) && w.until.After(s.now().Add(botRetryAfter)) && w.why == "busy" {
 				err = &aiWaitError{until: s.now().Add(botRetryAfter), why: "draining"}
 			}
 		}
