@@ -29,8 +29,9 @@ func runnerCLIReady(r *Runner, cli string) bool {
 
 // claudeRunnerUnavailableWhy explains why none of owner's runners can take a
 // Claude Code babysit round, distinguishing 0 registered runners, all runners
-// offline, online runners without Claude Code signed in, and online runners
-// without Claude Code installed (WP-2152).
+// offline, Claude-equipped runner(s) offline while another runner lacks Claude,
+// online runners without Claude Code signed in, and online runners without
+// Claude Code installed (WP-2152).
 func claudeRunnerUnavailableWhy(owner string, runners []*Runner) string {
 	if len(runners) == 0 {
 		return "no runner of " + owner + " is registered"
@@ -55,6 +56,8 @@ func claudeRunnerUnavailableWhy(owner string, runners []*Runner) string {
 		return "no runner of " + owner + " is online"
 	case onlineHasClaude:
 		return "no runner of " + owner + " has Claude Code signed in"
+	case anyHasClaude:
+		return "no runner of " + owner + " with Claude Code is online"
 	default:
 		return "no online runner of " + owner + " has Claude Code installed"
 	}
@@ -83,10 +86,10 @@ func claudeRunnerWaitText(owner string, runners []*Runner) string {
 }
 
 // projectFallbackRunnerOwner selects an active owner of projectID who has a
-// registered runner, preferring an owner with an online runner ready for cli,
-// then one with any runner that has cli installed, then one with any
-// registered runner (tie-broken by user id). Returns 0 when no project owner
-// has a registered runner (WP-2152).
+// registered runner capable of running cli (or any registered runner when cli
+// is ""), preferring an owner with an online runner ready for cli, then one
+// with a runner that has cli installed (tie-broken by user id). Returns 0 when
+// no project owner has an eligible runner (WP-2152).
 func (s *Service) projectFallbackRunnerOwner(ctx context.Context, projectID int64, cli string) (int64, error) {
 	if projectID == 0 {
 		return 0, nil
@@ -99,9 +102,11 @@ func (s *Service) projectFallbackRunnerOwner(ctx context.Context, projectID int6
 	var owners []int64
 	for rows.Next() {
 		var id int64
-		if err := rows.Scan(&id); err == nil {
-			owners = append(owners, id)
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return 0, err
 		}
+		owners = append(owners, id)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -119,9 +124,12 @@ func (s *Service) projectFallbackRunnerOwner(ctx context.Context, projectID int6
 		if len(runners) == 0 {
 			continue
 		}
-		rank := 1
+		rank := 0
 		for _, r := range runners {
 			if cli == "" {
+				if rank < 1 {
+					rank = 1
+				}
 				if r.Online && rank < 3 {
 					rank = 3
 				}
@@ -147,8 +155,8 @@ func (s *Service) projectFallbackRunnerOwner(ctx context.Context, projectID int6
 
 // resolveBabysitRunnerOwner keeps owner when they have at least one registered
 // runner; when owner has 0 registered runners (such as a bot/service user), it
-// falls back to an active owner of projectID who has a registered runner. If
-// no project owner has a runner either, it returns owner unchanged so status
+// falls back to an active owner of projectID who has a Claude-capable runner.
+// If no project owner has one either, it returns owner unchanged so status
 // messages report clearly whose runner is missing (WP-2152).
 func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owner int64) (int64, error) {
 	if owner == 0 || projectID == 0 {
@@ -172,10 +180,11 @@ func (s *Service) resolveBabysitRunnerOwner(ctx context.Context, projectID, owne
 }
 
 // maybeRecoverBabysitOwner reassigns an active babysit whose current owner has
-// 0 registered runners onto an eligible project owner who has a registered
+// 0 registered runners onto an eligible project owner who has a Claude-capable
 // runner. User-defined automations (Via == "automation" with StartedBy != "")
-// stay pinned to the person who saved them (D17). Returns true when b.ownerID
-// changed (WP-2152).
+// stay pinned to the person who saved them (D17). Uses compare-and-set inside
+// Service.write with an audit entry and EvBabysit event. Returns true when
+// b.ownerID changed (WP-2152).
 func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *PullRequest) bool {
 	if b == nil || b.JobID != 0 || pr == nil || pr.Outside {
 		return false
@@ -183,30 +192,75 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 	if b.Via == "automation" && b.StartedBy != "" {
 		return false
 	}
-	if b.ownerID != 0 {
-		runners, err := s.ownerRunners(ctx, b.ownerID)
-		if err != nil || len(runners) > 0 {
+	oldOwner := b.ownerID
+	if oldOwner != 0 {
+		runners, err := s.ownerRunners(ctx, oldOwner)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read runners to check babysit owner recovery", "babysit", b.ID, "owner", oldOwner, "err", err)
+			}
+			return false
+		}
+		if len(runners) > 0 {
 			return false
 		}
 	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read project for babysit owner recovery", "repo", pr.Repo, "number", pr.Number, "err", err)
+		}
 		return false
 	}
 	fb, err := s.projectFallbackRunnerOwner(ctx, projectID, "claude")
-	if err != nil || fb == 0 || fb == b.ownerID {
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read project fallback runner owner", "project", projectID, "babysit", b.ID, "err", err)
+		}
 		return false
 	}
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL`, fb, s.nowMS(), b.ID); err != nil {
-		s.log.WarnContext(ctx, "recover babysit runner owner", "babysit", b.ID, "from", b.ownerID, "to", fb, "err", err)
+	if fb == 0 || fb == oldOwner {
 		return false
 	}
-	oldOwner := b.ownerID
+	var updated bool
+	var newRef UserRef
+	err = s.write(ctx, SystemActor(), func(t *tx) error {
+		u, err := s.userByID(ctx, t, fb)
+		if err != nil {
+			return err
+		}
+		res, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL AND owner_id = ?`,
+			fb, s.nowMS(), b.ID, oldOwner)
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return nil
+		}
+		updated = true
+		newRef = u.Ref()
+		t.audit(AuditEntry{
+			Action:    "pr.babysit",
+			ProjectID: projectID,
+			Target:    fmt.Sprintf("%s#%d", pr.Repo, pr.Number),
+			Detail:    fmt.Sprintf("recovered runner owner from %s to %s (0 runners registered)", cmp(b.Owner.Username, fmt.Sprintf("#%d", oldOwner)), u.Username),
+		})
+		t.emit(&Event{Kind: EvBabysit, ProjectID: projectID, Old: b.State, New: b.State, Data: prEventData(pr, map[string]any{"babysit": b.ID, "owner_id": fb})})
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "recover babysit runner owner", "babysit", b.ID, "from", oldOwner, "to", fb, "err", err)
+		return false
+	}
+	if !updated {
+		return false
+	}
 	b.ownerID = fb
-	b.Owner.ID = fb
-	if u, err := s.userByID(ctx, s.db.R, fb); err == nil {
-		b.Owner = u.Ref()
-	}
+	b.Owner = newRef
 	s.log.InfoContext(ctx, "babysit recovered onto project runner owner", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "from", oldOwner, "to", fb)
 	return true
 }
@@ -223,17 +277,28 @@ func (s *Service) isProjectEditor(ctx context.Context, projectID, userID int64) 
 	return n > 0, err
 }
 
+// optInAuthorAllowed enforces D14 guards before honoring any editor opt-in:
+// the forge author must be non-empty, must not be the forge's mirror account,
+// and must match pr.Author when pr.Author is set (rejecting mirror copies and
+// spoofed PR-body authors).
+func optInAuthorAllowed(f *Forge, pr *PullRequest, fp *ForgePR) bool {
+	if f == nil || fp == nil || pr == nil || pr.Outside || strings.TrimSpace(fp.Author) == "" {
+		return false
+	}
+	if f.MirrorAccount != "" && strings.EqualFold(fp.Author, f.MirrorAccount) {
+		return false
+	}
+	if pr.Author != "" && !strings.EqualFold(pr.Author, fp.Author) {
+		return false
+	}
+	return true
+}
+
 // isForgeAgentAccount reports whether fp.Author is an admin-configured agent or
 // service login on f (forge_people with user_id IS NULL), excluding the forge's
 // mirror account and mirror copies whose PR author differs from the forge login.
 func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullRequest, fp *ForgePR) (bool, error) {
-	if f == nil || fp == nil || pr == nil || pr.Outside || strings.TrimSpace(fp.Author) == "" {
-		return false, nil
-	}
-	if f.MirrorAccount != "" && strings.EqualFold(fp.Author, f.MirrorAccount) {
-		return false, nil
-	}
-	if pr.Author != "" && !strings.EqualFold(pr.Author, fp.Author) {
+	if !optInAuthorAllowed(f, pr, fp) {
 		return false, nil
 	}
 	var n int
@@ -241,10 +306,23 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 	return n > 0, err
 }
 
-// babysitGateFor is babysitGateRead with awareness of the babysit's explicit
-// editor opt-in and admin-configured forge agent accounts (WP-2152). Forks and
-// outside PRs are always refused.
+// babysitGateFor is the dispatch-time runner gate with awareness of explicit
+// editor opt-in and admin-configured forge agent accounts (WP-2152). Forks,
+// unknown HeadRepo, outside PRs, and mirror accounts are always refused (D14).
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
+	return s.babysitGateCheck(ctx, b, pr, false)
+}
+
+// babysitStartGate is the up-front gate run by StartBabysit: refuses explicit
+// forks, outside PRs, mirror copies, and unauthorized authors immediately,
+// while allowing PRs whose forge GetPR omits HeadRepo to start watching CI and
+// review comments (dispatch-time babysitGateFor still refuses empty HeadRepo
+// before any runner job is queued).
+func (s *Service) babysitStartGate(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
+	return s.babysitGateCheck(ctx, b, pr, true)
+}
+
+func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequest, allowUnknownHeadRepo bool) (why string, transient bool) {
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	cl, ok := s.Forges.(ForgePRs)
 	if err != nil || !ok {
@@ -254,7 +332,9 @@ func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullReques
 	if err != nil {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it", true
 	}
-	if fp.HeadRepo == "" || !strings.EqualFold(fp.HeadRepo, pr.Repo) {
+	isFork := fp.HeadRepo != "" && !strings.EqualFold(fp.HeadRepo, pr.Repo)
+	unknownHead := fp.HeadRepo == "" && !allowUnknownHeadRepo
+	if isFork || unknownHead {
 		if pr.Agent != "" {
 			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
 		}
@@ -266,9 +346,6 @@ func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullReques
 	if pr.Agent != "" {
 		return "", false
 	}
-	if s.openedByWaypoint(ctx, pr) {
-		return "", false
-	}
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 	if err != nil {
 		if readFault(err) {
@@ -276,11 +353,20 @@ func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullReques
 		}
 		return "Waypoint couldn't read which project the pull request belongs to, to check its runner", true
 	}
-	gateWhy := s.runnerGate(ctx, projectID, pr.Repo, fp)
+	// When allowUnknownHeadRepo is true and fp.HeadRepo is empty, pass pr.Repo
+	// to runnerGate only for the author-membership check; dispatch still runs
+	// with the real fp.HeadRepo.
+	checkFP := fp
+	if allowUnknownHeadRepo && fp.HeadRepo == "" {
+		cp := *fp
+		cp.HeadRepo = pr.Repo
+		checkFP = &cp
+	}
+	gateWhy := s.runnerGate(ctx, projectID, pr.Repo, checkFP)
 	if gateWhy == "" {
 		return "", false
 	}
-	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 {
+	if b != nil && b.Via != "automation" && b.StartedBy != "" && b.ownerID != 0 && optInAuthorAllowed(f, pr, fp) {
 		editor, err := s.isProjectEditor(ctx, projectID, b.ownerID)
 		if err != nil {
 			if readFault(err) {
@@ -290,12 +376,12 @@ func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullReques
 		}
 		if editor {
 			// A person directly opting in via wp pr babysit or web Start approves
-			// running this in-repo, non-outside PR on their own runner (D17).
+			// running this in-repo, non-outside, non-mirror PR on their own runner (D17).
 			if b.Agent == "" {
 				return "", false
 			}
-			// An agent opting in on behalf of an editor is allowed when the forge
-			// author is an admin-configured agent/service account (not a mirror).
+			// An agent opting in on behalf of an editor is allowed only when the
+			// forge author is an admin-configured non-mirror agent/service account.
 			agentAcct, err := s.isForgeAgentAccount(ctx, f, pr, fp)
 			if err != nil {
 				if readFault(err) {
@@ -311,15 +397,21 @@ func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullReques
 	return gateWhy, false
 }
 
-// isRecoverableHandoverWhy reports whether a session-handed-over round failed
-// due to runner unavailability or a gate/forge read reason that may have since
-// cleared.
+// isRecoverableHandoverWhy is a legacy fallback for session-handed-over rounds
+// recorded before BabysitRound.Recoverable existed.
 func isRecoverableHandoverWhy(why string) bool {
 	return strings.Contains(why, "no runner of") ||
 		strings.Contains(why, "no online runner of") ||
 		strings.Contains(why, "isn't a member") ||
 		strings.Contains(why, "couldn't read") ||
 		strings.Contains(why, "can't read")
+}
+
+// isRecoverableSessionRound reports whether a session-handed-over round failed
+// for a runner- or gate-unavailability reason that can recover automatically
+// once a runner becomes available.
+func isRecoverableSessionRound(r BabysitRound) bool {
+	return r.Recoverable || isRecoverableHandoverWhy(r.Why)
 }
 
 // canRecoverSessionRound reports whether a babysit whose last round fell back
@@ -330,7 +422,7 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 		return false, nil
 	}
 	recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
-	if !recoveredOwner && !isRecoverableHandoverWhy(last.Why) {
+	if !recoveredOwner && !isRecoverableSessionRound(last) {
 		return false, nil
 	}
 	runners, err := s.ownerRunners(ctx, b.ownerID)
@@ -345,7 +437,12 @@ func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *Pu
 func (s *Service) strandedSessionWait(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound) string {
 	reason, _ := s.babysitGateFor(ctx, b, pr)
 	if reason == "" {
-		if runners, err := s.ownerRunners(ctx, b.ownerID); err == nil && !slices.ContainsFunc(runners, claudeReady) {
+		runners, err := s.ownerRunners(ctx, b.ownerID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read runners for stranded babysit wait", "babysit", b.ID, "owner", b.ownerID, "err", err)
+			}
+		} else if !slices.ContainsFunc(runners, claudeReady) {
 			reason = claudeRunnerUnavailableWhy(cmp(b.Owner.DisplayName, "its owner"), runners)
 		}
 	}
@@ -368,4 +465,33 @@ func (s *Service) memberByForgeAuthor(ctx context.Context, projectID int64, logi
 		return 0, nil
 	}
 	return id, err
+}
+
+// babysitStartedAgent returns the value stored in babysits.started_agent:
+// empty ONLY for a direct person action (actor.ActsAsPerson()) or system/
+// automation actor; non-empty for any agent, MCP, AgentEnv, Session, or
+// scoped-token actor so empty started_agent cannot be spoofed to bypass
+// person-direct opt-in (WP-2152).
+func babysitStartedAgent(actor *Actor) string {
+	if actor == nil || actor.Automation != nil || actor.User == nil || actor.User.ID == 0 {
+		return ""
+	}
+	if actor.ActsAsPerson() {
+		return ""
+	}
+	return cmp(actor.Agent, cmp(actor.AgentName(), "agent"))
+}
+
+// cancelHandoverMessage withdraws any queued session_messages handover notice
+// for round n when a runner round supersedes a stale/dead session (WP-2152).
+func (s *Service) cancelHandoverMessage(ctx context.Context, babysitID, sessionID int64, roundN int) {
+	if sessionID == 0 || roundN <= 0 {
+		return
+	}
+	key := fmt.Sprintf("babysit:%d:handed@%d", babysitID, roundN)
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE session_id = ? AND state = 'queued' AND step_key = ?`, sessionID, key); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "cancel superseded handover message", "babysit", babysitID, "session", sessionID, "key", key, "err", err)
+		}
+	}
 }

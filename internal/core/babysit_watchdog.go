@@ -204,7 +204,7 @@ func (s *Service) reviveRound(ctx context.Context, prID int64) (readChecks bool)
 		}
 		return false
 	}
-	if r := lastRound(b); r != nil && r.To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA) {
+	if r := lastRound(b); r != nil && r.To == "session" && sameSHA(b.RoundSHA, pr.HeadSHA) && isRecoverableSessionRound(*r) {
 		// Don't loop appending dead "session" rounds every 6h when no runner
 		// can take it; CheckBabysits recovers automatically once a runner is ready.
 		return false

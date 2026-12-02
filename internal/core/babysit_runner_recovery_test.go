@@ -177,6 +177,17 @@ func TestBabysitRunnerUnavailableDiagnostics(t *testing.T) {
 			t.Fatalf("want distinct CLI-not-installed message, got %q", b.Rounds[0].Why)
 		}
 	})
+
+	t.Run("mixed runners: online without claude and offline with claude", func(t *testing.T) {
+		yes := true
+		got := claudeRunnerUnavailableWhy("Robin", []*Runner{
+			{Name: "online-plain", Online: true, CLIs: []RunnerCLI{}},
+			{Name: "offline-claude", Online: false, CLIs: []RunnerCLI{{Name: "claude", SignedIn: &yes}}},
+		})
+		if !strings.Contains(got, "with Claude Code is online") {
+			t.Fatalf("want offline-claude message, got %q", got)
+		}
+	})
 }
 
 // WP-2152: StartBabysit honors explicit person editor opt-in for an in-repo,
@@ -202,11 +213,24 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 		t.Fatalf("expected empty pr.Agent, got %q", pr9.Agent)
 	}
 
-	// 1. An agent trying to start babysit when `claude` is not a member and not
-	// a forge agent account fails loudly up front (instead of returning OK and
-	// failing on round 1).
-	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr9.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) || !strings.Contains(err.Error(), "isn't a member") {
-		t.Fatalf("expected up-front gate refusal for agent start, got %v", err)
+	// 1. Agents — including MCP, AgentEnv (WAYPOINT_AGENT=none), and Session
+	// callers with empty Agent — must NOT bypass person-direct opt-in on a
+	// non-member PR; all fail loudly up front.
+	mcpActor := *be.admin
+	mcpActor.MCP = true
+	envActor := *be.admin
+	envActor.AgentEnv = "claude-code"
+	sessActor := *be.admin
+	sessActor.Session = be.agent.Session
+	for name, a := range map[string]*Actor{
+		"named agent": be.agent,
+		"mcp":         &mcpActor,
+		"agent_env":   &envActor,
+		"session":     &sessActor,
+	} {
+		if _, err := be.s.StartBabysit(be.ctx, a, pr9.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) || !strings.Contains(err.Error(), "isn't a member") {
+			t.Fatalf("%s: expected up-front gate refusal for non-member PR, got %v", name, err)
+		}
 	}
 
 	// 2. A human project editor (`admin`) explicitly running `wp pr babysit 9`
@@ -256,8 +280,8 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 		t.Fatalf("expected round 1 on configured forge agent account PR, got %+v (%v)", b10, err)
 	}
 
-	// 4. Mirror account PRs (even in forge_people with user_id NULL) are NOT
-	// treated as agent accounts for agent opt-in.
+	// 4. Mirror account PRs (even in forge_people with user_id NULL) are refused
+	// up front for BOTH agents AND person-direct editor opt-in (D14).
 	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT OR IGNORE INTO forge_people(forge_id, login, user_id, person_only) VALUES (?, 'mirror', NULL, 0)`, be.f.ID); err != nil {
 		t.Fatal(err)
 	}
@@ -271,6 +295,9 @@ func TestBabysitEditorOptInAndUpFrontGate(t *testing.T) {
 	pr11 := be.pr(11)
 	if _, err := be.s.StartBabysit(be.ctx, be.agent, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
 		t.Fatalf("expected mirror PR agent start to fail up front, got %v", err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr11.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) {
+		t.Fatalf("expected mirror PR person-direct opt-in to fail up front (D14), got %v", err)
 	}
 
 	// 5. Fork PRs ALWAYS fail loudly up front, even for a human editor.
@@ -368,7 +395,7 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		}
 	})
 
-	t.Run("idle settled session recovers onto newly online runner", func(t *testing.T) {
+	t.Run("stale session recovers onto newly online runner without racing live session", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		pr := be.open()
 		be.start(pr) // has live session
@@ -377,13 +404,26 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		if b.State != BabysitNeedsPerson || len(b.Rounds) != 1 || b.Rounds[0].To != "session" {
 			t.Fatalf("expected initial handover to session, got %+v", b)
 		}
-		// Session goes idle (past sessionIdleAfter) without pushing, and runner comes online.
-		be.setClock(be.clockNow().Add(sessionIdleAfter + 5*time.Minute))
+		// At 35 minutes of silence (e.g. long test run), session is still within
+		// babysitSessionStaleAfter: neither step() nor repeat StartBabysit races it.
+		be.setClock(be.clockNow().Add(35 * time.Minute))
+		be.runnerOnline()
+		be.step()
+		if b = be.babysit(); len(b.Rounds) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("must not race live session at 35m silence: jobs=%d rounds=%+v", len(be.jobs()), b.Rounds)
+		}
+		// Once silent past babysitSessionStaleAfter (2h), step() recovers onto
+		// the online runner and cancels the superseded queued handover message.
+		be.setClock(be.clockNow().Add(babysitSessionStaleAfter))
 		be.runnerOnline()
 		be.step()
 		b = be.babysit()
 		if b.State != BabysitWorking || len(b.Rounds) != 2 || b.Rounds[1].To != "runner" || len(be.jobs()) != 1 {
-			t.Fatalf("expected idle session handover to recover onto online runner, got state=%q wait=%q rounds=%+v", b.State, b.Wait, b.Rounds)
+			t.Fatalf("expected stale session handover to recover onto online runner, got state=%q wait=%q rounds=%+v", b.State, b.Wait, b.Rounds)
+		}
+		var queuedHandover int
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND state = 'queued' AND step_key LIKE 'babysit:%:handed@1'`, be.agent.Session).Scan(&queuedHandover); err != nil || queuedHandover != 0 {
+			t.Fatalf("expected superseded handover message cancelled, got %d (%v)", queuedHandover, err)
 		}
 	})
 
@@ -449,6 +489,15 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		b = be.babysit()
 		if b.ownerID != bob.User.ID || len(be.jobs()) != 0 {
 			t.Fatalf("user-defined automation must not steal admin's runner: owner=%d jobs=%d", b.ownerID, len(be.jobs()))
+		}
+		// Even if admin calls StartBabysit while bob's automation babysit is in
+		// needs_person, the D17 automation pin is preserved.
+		if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "cli"}); err != nil {
+			t.Fatalf("StartBabysit on existing automation babysit: %v", err)
+		}
+		be.s.Wait()
+		if b = be.babysit(); b.ownerID != bob.User.ID {
+			t.Fatalf("StartBabysit must not re-home a user-defined automation babysit: owner=%d, want bob %d", b.ownerID, bob.User.ID)
 		}
 	})
 }
