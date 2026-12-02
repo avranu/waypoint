@@ -63,7 +63,9 @@ func TestReviewAgainBeforePR(t *testing.T) {
 		{name: "model waiting, no signal", issues: "critical", fixes: "risky", model: trusted, wait: true, belowFloor: true},
 		{name: "round after a pull request", issues: "critical", fixes: "risky", model: trusted, afterPR: true},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			a, box, g := firstEnv(t)
 			j := &jevScript{choice: map[string]string{"": tc.issues, "fixes": tc.fixes}}
 			if tc.wait {

@@ -4,16 +4,19 @@ import clsx from 'clsx'
 import { Check, Eye, Pencil } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
-import { Textarea } from '@/components/ui/input'
 import { SegmentedControl } from '@/components/ui/segmented'
-import { Markdown } from '@/components/Markdown'
+import { MarkdownField } from '@/components/editor/MarkdownField'
 
-export type EditorMode = 'write' | 'preview'
+// Hermes splits a memory file at a line holding only §; the editor would fold
+// that line into the item or quote above it.
+const keepsEntries = (md: string) => !/^§\r?$/m.test(md)
 
 /**
- * Markdown source with a Write/Preview switch. `preview` renders the text
- * another way than plain Markdown (memory entries, a skill's frontmatter).
- * Ctrl/Cmd+S saves.
+ * Formatted text (or its markdown source) for a memory file, persona or
+ * skill. Ctrl/Cmd+S saves. Text with front matter opens as markdown.
+ * `preview` adds a Write/Preview switch, for text that reads another way than
+ * the editor shows it (a memory file's entries, a skill's front matter); such
+ * text is mostly what opens as markdown, so the preview is its only reading.
  */
 export function MarkdownEditor({
   value,
@@ -23,7 +26,7 @@ export function MarkdownEditor({
   preview,
   hint,
   placeholder,
-  minHeight = 'min-h-[16rem]',
+  rows = 10,
   autoFocus,
 }: {
   value: string
@@ -33,59 +36,58 @@ export function MarkdownEditor({
   preview?: (text: string) => ReactNode
   hint?: ReactNode
   placeholder?: string
-  minHeight?: string
+  /** The box's least height, in lines of text. */
+  rows?: number
   autoFocus?: boolean
 }) {
-  const [mode, setMode] = useState<EditorMode>('write')
+  const [mode, setMode] = useState<'write' | 'preview'>('write')
+  const showing = preview ? mode : 'write'
   return (
     <div className="space-y-2">
-      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-        <SegmentedControl
-          label={`${label}: write or preview`}
-          value={mode}
-          onChange={setMode}
-          textFrom="always"
-          options={[
-            { value: 'write', label: 'Write', icon: <Pencil className="size-3" /> },
-            { value: 'preview', label: 'Preview', icon: <Eye className="size-3" /> },
-          ]}
-        />
-        {hint && <span className="text-xs text-subtle">{hint}</span>}
-      </div>
-      {mode === 'write' ? (
-        <Textarea
-          aria-label={label}
+      {(preview || hint) && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+          {preview && (
+            <SegmentedControl
+              label={`${label}: write or preview`}
+              value={mode}
+              onChange={setMode}
+              textFrom="always"
+              options={[
+                { value: 'write', label: 'Write', icon: <Pencil className="size-3" /> },
+                { value: 'preview', label: 'Preview', icon: <Eye className="size-3" /> },
+              ]}
+            />
+          )}
+          {hint && <span className="text-xs text-subtle">{hint}</span>}
+        </div>
+      )}
+      {showing === 'preview' && preview ? (
+        <div
+          className="overflow-x-auto rounded-lg border border-line bg-panel px-3 py-2"
+          style={{ minHeight: `calc(${rows} * 1.625 * 0.875rem + 1rem + 2px)` }}
+        >
+          {value.trim() ? (
+            preview(value)
+          ) : (
+            <p className="text-[13px] text-subtle">Nothing to preview.</p>
+          )}
+        </div>
+      ) : (
+        <MarkdownField
+          ariaLabel={label}
           value={value}
-          autoGrow
+          onValueChange={onChange}
           autoFocus={autoFocus}
-          spellCheck
           placeholder={placeholder}
-          onChange={(e) => onChange(e.target.value)}
+          rows={rows}
+          keeps={keepsEntries}
           onKeyDown={(e) => {
             if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 's') {
               e.preventDefault()
               onSave?.()
             }
           }}
-          className={clsx('resize-y font-mono !text-[13px]', minHeight)}
         />
-      ) : (
-        <div
-          className={clsx(
-            'overflow-x-auto rounded-lg border border-line bg-panel px-3 py-2',
-            minHeight,
-          )}
-        >
-          {value.trim() ? (
-            preview ? (
-              preview(value)
-            ) : (
-              <Markdown text={value} />
-            )
-          ) : (
-            <p className="text-[13px] text-subtle">Nothing to preview.</p>
-          )}
-        </div>
       )}
     </div>
   )

@@ -1,13 +1,14 @@
 import { marked } from 'marked'
 import DOMPurify from 'dompurify'
 import { copyText } from './clipboard'
+import { isDeferredVideo } from './deferredFiles'
 import type { TextRef } from './types'
 
 marked.setOptions({ gfm: true, breaks: true })
 
 // Our own uploaded video, written as an image in the source, plays in place
 // (WP-D16). Anything else stays an image, so markdown can't embed other media.
-const ATTACHED_VIDEO = /^\/api\/v1\/attachments\/\d+\/[^?#]+\.(?:mp4|webm)$/i
+export const ATTACHED_VIDEO = /^\/api\/v1\/attachments\/\d+\/[^?#]+\.(?:mp4|webm)$/i
 const attr = (s: string) =>
   s.replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 
@@ -265,14 +266,20 @@ function untrustedImages(root: DocumentFragment) {
   }
 }
 
+// DOMPurify's own list of addresses, and blob: (a file added to a form that
+// has nowhere to attach it yet: lib/deferredFiles.ts).
+const WITH_BLOB =
+  /^(?:(?:(?:f|ht)tps?|mailto|tel|callto|sms|cid|xmpp|matrix|blob):|[^a-z]|[a-z+.\-]+(?:[^a-z+.\-:]|$))/i
+
 // The parse, template and sanitise steps both renderers share, so a SANITIZE
 // change applies to both.
-function sanitized(src: string, addAttr: string[] = []) {
+function sanitized(src: string, addAttr: string[] = [], blob = false) {
   const html = marked.parse(src, { async: false }) as string
   const tpl = document.createElement('template')
   tpl.innerHTML = DOMPurify.sanitize(html, {
     ...SANITIZE,
     ADD_ATTR: [...SANITIZE.ADD_ATTR, ...addAttr],
+    ...(blob ? { ALLOWED_URI_REGEXP: WITH_BLOB } : {}),
   })
   return tpl
 }
@@ -289,6 +296,15 @@ export function hasRawHtml(src: string): boolean {
     return o.type === 'html' || walk(o.tokens) || walk(o.items) || walk(o.header) || walk(o.rows)
   }
   return walk(marked.lexer(src))
+}
+
+/**
+ * Whether the markdown holds a link reference or footnote definition, which
+ * renders as nothing and so would be dropped unseen. The parser's own list of
+ * them: one inside a quote or a list item counts, one inside code doesn't.
+ */
+export function hasDefinitions(src: string): boolean {
+  return Object.keys(marked.lexer(src).links).length > 0
 }
 
 /**
@@ -385,8 +401,24 @@ export const isPieceSrc = (src: string) => PIECE_SRC_OK.test(src)
  * keep their markdown, so the text round-trips back to the same markdown.
  * Task checkboxes are the only form controls kept.
  */
-export function renderMarkdownForEdit(src: string): string {
-  const tpl = sanitized(src, ['contenteditable'])
+export function renderMarkdownForEdit(src: string, opts: { blob?: boolean } = {}): string {
+  const tpl = sanitized(src, ['contenteditable'], opts.blob)
+  if (opts.blob) {
+    // Deferred videos are written as image markdown pointing at a blob: URL
+    // (which has no file extension); restore them as <video> when reopening
+    // in the formatted editor.
+    for (const img of Array.from(tpl.content.querySelectorAll('img[src^="blob:"]'))) {
+      const href = img.getAttribute('src') ?? ''
+      if (!isDeferredVideo(href)) continue
+      const v = document.createElement('video')
+      v.setAttribute('src', href)
+      v.setAttribute('controls', '')
+      v.setAttribute('preload', 'metadata')
+      v.setAttribute('playsinline', '')
+      v.setAttribute('aria-label', img.getAttribute('alt') ?? '')
+      img.replaceWith(v)
+    }
+  }
   for (const input of Array.from(tpl.content.querySelectorAll('input'))) {
     if (input.getAttribute('type') === 'checkbox' && input.classList.contains('task')) {
       input.setAttribute('contenteditable', 'false')

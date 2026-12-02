@@ -19,6 +19,9 @@ const H = { "X-Waypoint-Client": "web" };
 const browser = await chromium.launch();
 async function session(viewport, scheme) {
   const ctx = await browser.newContext({ viewport, colorScheme: scheme });
+  // The mention and upload checks are written against the markdown box (the
+  // formatted editor's own are in 83 and 86), so this suite opens it as markdown.
+  await ctx.addInitScript(() => localStorage.setItem("wp.editor.mode", "md"));
   const page = await ctx.newPage();
   page.on("pageerror", (e) =>
     fail(`pageerror (${viewport.width} ${scheme}): ` + e.message),
@@ -321,12 +324,11 @@ await page.unroute("**/api/v1/issues?*");
 
 // 6. Shortcut sheet.
 await page.goto(base + "/");
-await page.waitForTimeout(300);
+await page.getByRole("navigation").first().waitFor();
 await page.keyboard.press("Shift+Slash");
-ok(
-  await page.getByRole("dialog", { name: "Keyboard shortcuts" }).isVisible(),
-  "? opens the shortcut sheet",
-);
+const shortcutsDialog = page.getByRole("dialog", { name: "Keyboard shortcuts" });
+await shortcutsDialog.waitFor();
+ok(await shortcutsDialog.isVisible(), "? opens the shortcut sheet");
 await page.keyboard.press("Escape");
 
 // 7. Sweep the touched pages in every theme and size.

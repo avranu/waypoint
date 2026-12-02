@@ -6,6 +6,7 @@
 import { chromium } from "playwright";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
+import { fillMarkdown, markdownOf, mdBox } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -59,6 +60,15 @@ for (const [width, scheme] of looks([
     })
   ).json();
   const desc = () => api(`/issues/${issue.key}`).then((i) => i.description);
+  const waitFor = async (fn, pred, timeout = 8000) => {
+    const deadline = Date.now() + timeout;
+    let last = await fn();
+    while (!pred(last) && Date.now() < deadline) {
+      await page.waitForTimeout(150);
+      last = await fn();
+    }
+    return last;
+  };
   const field = page.getByRole("textbox", { name: "Description" });
   const save = page.getByRole("button", { name: "Save", exact: true });
 
@@ -66,8 +76,10 @@ for (const [width, scheme] of looks([
   await page.getByRole("button", { name: "Add a description…" }).click();
   await field.pressSequentially("First thoughts", { delay: 20 });
   ok((await save.count()) === 0, `${tag} the editor has no Save button`);
-  await page.waitForTimeout(2800);
-  ok((await desc()) === "First thoughts", `${tag} a pause in typing saves`);
+  ok(
+    (await waitFor(desc, (d) => d === "First thoughts")) === "First thoughts",
+    `${tag} a pause in typing saves`,
+  );
   await page.screenshot({ path: `${out}/saved-${tag}.png` });
 
   await field.pressSequentially(" and more", { delay: 20 });
@@ -77,16 +89,18 @@ for (const [width, scheme] of looks([
     (await field.evaluate((el) => (el.textContent ?? "").trim())) === "First thoughts and more",
     `${tag} a refresh mid-typing brings the text back`,
   );
-  await page.waitForTimeout(2800);
   ok(
-    (await desc()) === "First thoughts and more",
+    (await waitFor(desc, (d) => d === "First thoughts and more")) === "First thoughts and more",
     `${tag} the restored text autosaves`,
   );
 
   await field.press("Control+End");
+  let expected = "First thoughts and more";
   for (const t of [" one", " two", " three"]) {
+    expected += t;
     await field.pressSequentially(t, { delay: 10 });
-    await page.waitForTimeout(2800);
+    const saved = await waitFor(desc, (d) => d === expected);
+    ok(saved === expected, `${tag} autosaved ${JSON.stringify(t.trim())}`);
   }
   const hist = await api(`/issues/${issue.key}/history`);
   const edits = (hist.events ?? hist).filter(
@@ -105,10 +119,22 @@ for (const [width, scheme] of looks([
     `${tag} a failed save keeps the text: ${JSON.stringify(await field.evaluate((el) => el.textContent ?? ""))}`,
   );
   await page.screenshot({ path: `${out}/failed-${tag}.png` });
+  const patchOk = page.waitForResponse(
+    (r) => r.request().method() === "PATCH" && r.url().includes("/api/v1/issues/") && r.ok(),
+    { timeout: 8000 },
+  );
   await page.unroute("**/api/v1/issues/*");
-  await retry.click();
-  await page.waitForTimeout(2800);
-  ok((await desc()).endsWith(" offline"), `${tag} retry saves it`);
+  // Click Retry while it is shown; autosave's 1.8s retry timer may already have cleared it.
+  if (await retry.isVisible()) {
+    await retry.click({ timeout: 1500 }).catch(async (err) => {
+      if (await retry.isVisible()) throw err;
+    });
+  }
+  await patchOk;
+  ok(
+    (await waitFor(desc, (d) => d.endsWith(" offline"))).endsWith(" offline"),
+    `${tag} failed save recovers on retry`,
+  );
 
   await field.pressSequentially("!");
   await field.press("Control+Enter");
@@ -117,21 +143,36 @@ for (const [width, scheme] of looks([
   );
   ok((await desc()).endsWith("offline!"), `${tag} Ctrl+Enter saves now and closes`);
 
-  const box = page.getByLabel("Comment", { exact: true });
-  await box.fill(`Half a thought ${tag}`);
+  const box = mdBox(page, { label: "Comment", exact: true });
+  await fillMarkdown(box, `Half a thought ${tag}`);
   await page.reload();
   await box.waitFor();
   ok(
-    (await box.inputValue()) === `Half a thought ${tag}`,
+    (await markdownOf(box)) === `Half a thought ${tag}`,
     `${tag} a comment draft survives a refresh`,
   );
+  // The comment is posted, then the box it was typed in is emptied. Its text is
+  // read as text (a textarea's value, the editor's textContent): the editor's
+  // prompt is a ::before, which neither holds.
+  const posted = page.waitForResponse(
+    (r) =>
+      r.request().method() === "POST" &&
+      new URL(r.url()).pathname.endsWith("/comments") &&
+      r.ok(),
+  );
   await page.getByRole("button", { name: "Comment", exact: true }).click();
-  await page.waitForFunction(() => document.querySelector("textarea[aria-label=Comment]")?.value === "");
+  await posted;
+  await page.waitForFunction(() => {
+    const boxes = [
+      ...document.querySelectorAll('textarea[aria-label=Comment], [contenteditable=true][aria-label=Comment]'),
+    ].filter((n) => n.getClientRects().length > 0);
+    return boxes.length === 1 && (boxes[0].tagName === "TEXTAREA" ? boxes[0].value : boxes[0].textContent) === "";
+  });
   await page.reload();
   await box.waitFor();
-  ok((await box.inputValue()) === "", `${tag} a posted comment leaves no draft: ${JSON.stringify(await box.inputValue())}`);
+  ok((await markdownOf(box)).trim() === "", `${tag} a posted comment leaves no draft: ${JSON.stringify(await markdownOf(box))}`);
 
-  const body = page.getByPlaceholder(/Markdown supported/);
+  const body = page.locator(".rich-editor[contenteditable=true]");
   const pg = await (
     await page.request.post(base + "/api/v1/pages", {
       headers: H,
@@ -142,8 +183,10 @@ for (const [width, scheme] of looks([
   await page.locator(".prose-wp").first().click({ position: { x: 5, y: 5 } });
   await body.press("Control+End");
   await body.pressSequentially(" More.", { delay: 10 });
-  await page.waitForTimeout(2800);
-  const got = await api(`/pages/${pg.id}`);
+  const got = await waitFor(
+    () => api(`/pages/${pg.id}`),
+    (p) => p.body === "Start. More.",
+  );
   ok(got.body === "Start. More.", `${tag} a page body autosaves: ${JSON.stringify(got.body)}`);
 
   const overflow = await page.evaluate(
