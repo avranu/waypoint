@@ -22,6 +22,12 @@ func (g *shipForge) BehindBase(ctx context.Context, f *Forge, repo, baseRef, hea
 	return cmp(g.baseTip, "tip-1"), g.behind[headSHA], nil
 }
 
+func (g *shipForge) setContainsFn(fn func(sha, headSHA string) (bool, error)) {
+	g.sm.Lock()
+	g.containsFn = fn
+	g.sm.Unlock()
+}
+
 // Contains on the fake: every commit is in the base's tip except those listed
 // in hidden (a read of the base that doesn't show a merge yet). When
 // containsFn is set, it decides ancestry directly.

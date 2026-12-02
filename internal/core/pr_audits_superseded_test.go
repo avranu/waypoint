@@ -1,7 +1,12 @@
 package core
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -54,9 +59,9 @@ func TestSupersededPRAuditCancelledOnFastForwardPush(t *testing.T) {
 	be.runnerOnline()
 	box := be.auditBox()
 	be.auditOn()
-	be.sg.containsFn = dagContains(map[string][]string{
+	be.sg.setContainsFn(dagContains(map[string][]string{
 		shaB: {shaA},
-	})
+	}))
 	pr := be.openMine()
 	id := be.auditID()
 	job := be.takeAudit(box)
@@ -82,10 +87,10 @@ func TestSupersededPRAuditCancelledOnFastForwardPush(t *testing.T) {
 
 	// Now verify a queued audit (no runner took it yet) is also cancelled on the next push.
 	const shaC = "9999999cccc"
-	be.sg.containsFn = dagContains(map[string][]string{
+	be.sg.setContainsFn(dagContains(map[string][]string{
 		shaB: {shaA},
 		shaC: {shaB},
-	})
+	}))
 	be.ready(be.pr(pr.Number))
 	idB := be.auditID()
 	if idB == id {
@@ -120,10 +125,10 @@ func TestSupersededPRAuditMultiHopPushCancelsEarlierHeads(t *testing.T) {
 	be.runnerOnline()
 	box := be.auditBox()
 	be.auditOn()
-	be.sg.containsFn = dagContains(map[string][]string{
+	be.sg.setContainsFn(dagContains(map[string][]string{
 		shaB: {shaA},
 		shaC: {shaB},
-	})
+	}))
 	be.openMine()
 	id := be.auditID()
 	be.takeAudit(box)
@@ -165,7 +170,7 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 			be.sg.parents = map[string][]string{
 				shaMerge: {shaA, shaMain},
 			}
-			be.sg.containsFn = dagContains(be.sg.parents)
+			be.sg.setContainsFn(dagContains(be.sg.parents))
 			be.diffs = map[string]string{
 				shaA:     sampleDiff,
 				shaMerge: tc.mergeDiff,
@@ -192,19 +197,22 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 	}
 }
 
-// A Waypoint merge-queue renumber commit carries the change (both when recorded
-// before the webhook and when the webhook races while renumbering is in flight)
-// and must NOT cancel the earlier head's audit.
+// A Waypoint merge-queue renumber commit carries the change—whether recorded
+// before the webhook, when the webhook beats recordRenumber during an in-flight
+// renumber, or when recordRenumber runs between carryDecision and recordPR's
+// write tx—and must NOT cancel the earlier head's audit even after renumberEnd
+// and a CheckAudits sweep.
 func TestRenumberCarryAndInFlightRenumberDoNotCancelPRAudit(t *testing.T) {
 	const (
 		shaA = "7777777aaaa"
 		shaR = "8888888bbbb"
 	)
-	for _, inFlight := range []bool{false, true} {
-		name := "recorded before webhook"
-		if inFlight {
-			name = "webhook races in-flight renumber"
-		}
+	cases := []string{
+		"recorded before webhook",
+		"webhook beats recordRenumber while in flight",
+		"recordRenumber races between carryDecision and recordPR write",
+	}
+	for _, name := range cases {
 		t.Run(name, func(t *testing.T) {
 			be := newBabysitEnv(t)
 			be.runnerOnline()
@@ -213,27 +221,48 @@ func TestRenumberCarryAndInFlightRenumberDoNotCancelPRAudit(t *testing.T) {
 			be.sg.parents = map[string][]string{
 				shaR: {shaA},
 			}
-			be.sg.containsFn = dagContains(be.sg.parents)
+			be.sg.setContainsFn(dagContains(be.sg.parents))
 
 			pr := be.openMine()
 			id := be.auditID()
 			be.takeAudit(box)
 
-			if inFlight {
-				be.s.renumberBegin(pr.ID)
-				defer be.s.renumberEnd(pr.ID)
-			} else {
+			switch name {
+			case "recorded before webhook":
 				be.s.recordRenumber(be.ctx, pr, shaR, "0224.sql to 0228.sql")
+				be.pushMine(shaR)
+			case "webhook beats recordRenumber while in flight":
+				be.s.renumberBegin(pr.ID)
+				be.pushMine(shaR)
+				be.s.recordRenumber(be.ctx, pr, shaR, "0224.sql to 0228.sql")
+				be.s.renumberEnd(pr.ID)
+			case "recordRenumber races between carryDecision and recordPR write":
+				// Simulate carryDecision missing isRenumberCommit (e.g. CommitParents
+				// absent or not yet recorded), then recordRenumber inserting pr_events
+				// before recordPR writes shaR, and renumberEnd clearing the guard.
+				be.sg.parents = nil // forces carryDecision to return nil before s.write
+				be.s.recordRenumber(be.ctx, pr, shaR, "0224.sql to 0228.sql")
+				be.pushMine(shaR)
 			}
 
-			be.pushMine(shaR)
+			// Subsequent CheckAudits sweep must also leave the carried audit running.
+			be.s.CheckAudits(be.ctx)
+			be.s.Wait()
 
+			after := be.pr(pr.Number)
+			if !sameSHA(after.carriedSHA, shaR) || !sameSHA(after.carriedFromSHA, shaA) {
+				t.Fatalf("%s: renumber did not carry: carried=%q from=%q", name, after.carriedSHA, after.carriedFromSHA)
+			}
+			heads, err := be.s.sameChangeHeads(be.ctx, after)
+			if err != nil || !slices.ContainsFunc(heads, func(h string) bool { return sameSHA(h, shaA) }) {
+				t.Fatalf("%s: sameChangeHeads = %v (%v), want %s included", name, heads, err, shaA)
+			}
 			got, err := be.s.GetAudit(be.ctx, be.admin, id)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if got.Status != AuditRunning {
-				t.Fatalf("audit after renumber (%s) = %s (%q), want running", name, got.Status, got.Error)
+				t.Fatalf("%s: audit status = %s (%q), want running", name, got.Status, got.Error)
 			}
 		})
 	}
@@ -254,35 +283,35 @@ func TestSupersededPRAuditFailsSafeWhenStalenessUnreliable(t *testing.T) {
 		{
 			name: "contains returns error",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+				be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
 					return false, errors.New("forge 502")
-				}
+				})
 			},
 		},
 		{
 			name: "diverged force-push",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = dagContains(map[string][]string{}) // neither is ancestor of the other
+				be.sg.setContainsFn(dagContains(map[string][]string{})) // neither is ancestor of the other
 			},
 		},
 		{
 			name: "reverse ancestry (stale older head)",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = dagContains(map[string][]string{
+				be.sg.setContainsFn(dagContains(map[string][]string{
 					shaA: {shaB}, // A is actually newer than B
-				})
+				}))
 			},
 		},
 		{
 			name: "ambiguous contains true in both directions",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = func(sha, headSHA string) (bool, error) { return true, nil }
+				be.sg.setContainsFn(func(sha, headSHA string) (bool, error) { return true, nil })
 			},
 		},
 		{
 			name: "forge GetPR still shows old head",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+				be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
 			},
 			push: func(be *bsEnv) {
 				// Record shaB in DB via recordPR while leaving the forge's live GetPR at shaA.
@@ -298,7 +327,7 @@ func TestSupersededPRAuditFailsSafeWhenStalenessUnreliable(t *testing.T) {
 		{
 			name: "forge GetPR returns error",
 			setup: func(be *bsEnv) {
-				be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+				be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
 			},
 			push: func(be *bsEnv) {
 				be.sg.mu.Lock()
@@ -355,7 +384,7 @@ func TestPushDoesNotCancelManualOrReviewRoundAudits(t *testing.T) {
 	be.runnerOnline()
 	box := be.auditBox()
 	be.auditOn()
-	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
 	pr := be.openMine()
 	ownID := be.auditID()
 	be.takeAudit(box)
@@ -391,8 +420,8 @@ func TestPushDoesNotCancelManualOrReviewRoundAudits(t *testing.T) {
 }
 
 // If the push-time cancel failed safe on a transient forge error, advancing
-// the queued retry later after the forge recovers cancels the superseded audit
-// instead of enqueuing another runner job.
+// the queued retry directly via advanceAudit after the forge recovers cancels
+// the superseded audit instead of enqueuing another runner job.
 func TestAdvanceAuditSafetyNetCancelsSupersededQueuedAudit(t *testing.T) {
 	const (
 		shaA = "7777777aaaa"
@@ -405,24 +434,27 @@ func TestAdvanceAuditSafetyNetCancelsSupersededQueuedAudit(t *testing.T) {
 	}
 
 	// Push shaB while forge ancestry fails transiently: audit stays queued.
-	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
 		return false, errors.New("temporary forge 502")
-	}
+	})
 	be.pushMine(shaB)
 	if got := be.ownAudit(); got.Status != AuditQueued {
 		t.Fatalf("during transient forge error audit = %s, want queued", got.Status)
 	}
 
-	// Forge recovers; when the retry becomes due, advanceAudit cancels it cleanly.
-	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
-	be.rerunDue()
+	// Forge recovers; advanceAudit itself cancels the queued audit cleanly.
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+	be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+	be.runnerOnline()
+	be.s.advanceAudit(be.ctx, id)
+	be.s.Wait()
 
 	got, err := be.s.GetAudit(be.ctx, be.admin, id)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got.Status != AuditCancelled || !strings.Contains(got.Error, short(shaB)) {
-		t.Fatalf("after recovery and rerunDue: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
+		t.Fatalf("after recovery and advanceAudit: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
 	}
 	if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
 		t.Fatalf("superseded audit enqueued a runner job: %+v", w.Job)
@@ -442,9 +474,9 @@ func TestCancelledOlderAuditDoesNotShadowNewerDoneAudit(t *testing.T) {
 	box := be.auditBox()
 	be.auditOn()
 	// Fail safe during the push so audit #1 stays running while audit #2 runs and finishes.
-	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
 		return false, errors.New("forge 502")
-	}
+	})
 	pr := be.openMine()
 	oldID := be.auditID()
 	be.takeAudit(box)
@@ -489,9 +521,9 @@ func TestCheckAuditsSweepCancelsRunningSupersededAuditAfterTransientError(t *tes
 	job := be.takeAudit(box)
 
 	// Push shaB while forge Contains transiently fails: audit stays running.
-	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
 		return false, errors.New("temporary forge 502")
-	}
+	})
 	be.pushMine(shaB)
 	got, err := be.s.GetAudit(be.ctx, be.admin, id)
 	if err != nil || got.Status != AuditRunning {
@@ -502,7 +534,7 @@ func TestCheckAuditsSweepCancelsRunningSupersededAuditAfterTransientError(t *tes
 	}
 
 	// Forge recovers; CheckAudits sweep cancels the stale running audit and job.
-	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
 	be.s.CheckAudits(be.ctx)
 	be.s.Wait()
 
@@ -532,10 +564,10 @@ func TestSupersededCancelledAuditDoesNotHideEarlierDoneFindings(t *testing.T) {
 	be.runnerOnline()
 	box := be.auditBox()
 	be.auditOn()
-	be.sg.containsFn = dagContains(map[string][]string{
+	be.sg.setContainsFn(dagContains(map[string][]string{
 		shaB: {shaA},
 		shaC: {shaB},
-	})
+	}))
 	pr := be.openMine()
 	firstID := be.auditID()
 	be.endAudit(box, "done", [2]string{"high", "SQL injection"})
@@ -586,5 +618,220 @@ func TestSupersededCancelledAuditDoesNotHideEarlierDoneFindings(t *testing.T) {
 	id, status, err = be.s.newestAudit(be.ctx, pr.ID)
 	if err != nil || id != thirdID || status != AuditCancelled {
 		t.Fatalf("after manual cancel newestAudit = (%d, %q, %v), want (%d, cancelled, nil)", id, status, err, thirdID)
+	}
+}
+
+// If a PR audit for shaA is auto-cancelled because shaB superseded it, and the
+// branch is later reset back to shaA, headAudited and request_key must not
+// block scheduling a fresh audit for shaA (WP-2153).
+func TestSupersededResetBackToOldHeadReAudits(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+
+	pr := be.openMine()
+	firstID := be.auditID()
+	be.takeAudit(box)
+
+	// Push shaB -> auto-cancels firstID and releases its request_key.
+	be.pushMine(shaB)
+	got1, err := be.s.GetAudit(be.ctx, be.admin, firstID)
+	if err != nil || got1.Status != AuditCancelled {
+		t.Fatalf("first audit after push B = %+v %v, want cancelled", got1, err)
+	}
+
+	// Reset branch back to shaA.
+	be.pushMine(shaA)
+	cur := be.pr(pr.Number)
+	if !be.owes(cur) {
+		t.Fatal("reset back to shaA should owe a fresh audit, not treat superseded cancel as audited")
+	}
+	be.ready(cur)
+	secondID := be.auditID()
+	if secondID == firstID {
+		t.Fatalf("ready after reset back to shaA reused cancelled audit #%d instead of creating a new one", firstID)
+	}
+	got2, err := be.s.GetAudit(be.ctx, be.admin, secondID)
+	if err != nil || got2.Status == AuditCancelled || !sameSHA(got2.Ref, shaA) {
+		t.Fatalf("fresh audit for shaA = %+v %v", got2, err)
+	}
+}
+
+// CheckAudits runs local settlement/advancement synchronously without blocking
+// on forge latency in sweepSupersededPRAudits, and a diverged force-push skips
+// GetPR because strictAncestor runs first.
+func TestCheckAuditsDoesNotBlockLocalSettlementOnSlowForge(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.openMine()
+	prAuditID := be.auditID()
+	be.takeAudit(box)
+
+	// Create a second standalone audit whose job is already done in runner_jobs
+	// (simulating a restart where CheckAudits must settle it).
+	other, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{Project: be.p.Key, Target: "repo", Ref: "main", Instructions: "Check."})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherJob := be.takeAudit(box)
+	if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+		return t.finishRunnerJob(be.ctx, otherJob.ID, "done", nil, []byte(mustJSON(auditResult("Clean."))), "")
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Push shaB with a slow blocking Contains hook.
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return false, nil
+	})
+	// Record shaB directly so pushMine doesn't wait on the blocked goroutine.
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.HeadSHA = shaB
+	be.sg.setPR(be.f, "me/app", p, diffPlus("b.txt"))
+	if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &p, false); err != nil {
+		t.Fatal(err)
+	}
+	<-entered
+
+	// CheckAudits must return promptly and settle the standalone audit even while
+	// the forge call is blocked.
+	done := make(chan struct{})
+	go func() {
+		be.s.CheckAudits(be.ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("CheckAudits blocked behind slow forge sweep")
+	}
+	gotOther, err := be.s.GetAudit(be.ctx, be.admin, other.ID)
+	if err != nil || gotOther.Status != AuditDone {
+		close(release)
+		t.Fatalf("standalone audit after CheckAudits = %+v %v, want done", gotOther, err)
+	}
+	close(release)
+	be.s.Wait()
+
+	// Diverged force-push left prAuditID running.
+	gotPR, err := be.s.GetAudit(be.ctx, be.admin, prAuditID)
+	if err != nil || gotPR.Status != AuditRunning {
+		t.Fatalf("diverged PR audit = %+v %v, want running", gotPR, err)
+	}
+}
+
+// CancelAudit with a nil actor must return ErrUnauthorized, not panic.
+func TestCancelAuditNilActorReturnsUnauthorized(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.auditBox()
+	be.auditOn()
+	be.openMine()
+	id := be.auditID()
+	if _, err := be.s.CancelAudit(be.ctx, nil, id); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("CancelAudit(nil) = %v, want ErrUnauthorized", err)
+	}
+}
+
+// Verify strictAncestor against real httpForgeClient.Contains responses for
+// Forgejo (total_commits), GitHub (ahead_by), and GitLab (commits).
+func TestStrictAncestorHTTPForges(t *testing.T) {
+	const (
+		shaOld = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		shaNew = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	)
+	for _, kind := range []string{"forgejo", "github", "gitlab"} {
+		t.Run(kind, func(t *testing.T) {
+			mode := "ff"
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if mode == "404" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				var base, head string
+				if kind == "gitlab" {
+					base, head = r.URL.Query().Get("from"), r.URL.Query().Get("to")
+				} else {
+					idx := strings.Index(r.URL.Path, "/compare/")
+					if idx < 0 {
+						w.WriteHeader(http.StatusNotFound)
+						return
+					}
+					parts := strings.SplitN(r.URL.Path[idx+len("/compare/"):], "...", 2)
+					if len(parts) != 2 {
+						w.WriteHeader(http.StatusBadRequest)
+						return
+					}
+					base, head = parts[0], parts[1]
+				}
+				ahead := 0
+				switch mode {
+				case "ff":
+					// shaOld is strict ancestor of shaNew:
+					// new..old = 0 commits, old..new = 2 commits.
+					if base == shaOld && head == shaNew {
+						ahead = 2
+					}
+				case "reverse":
+					// shaNew is strict ancestor of shaOld.
+					if base == shaNew && head == shaOld {
+						ahead = 2
+					}
+				case "diverged":
+					ahead = 1
+				}
+				w.Header().Set("Content-Type", "application/json")
+				switch kind {
+				case "forgejo":
+					_ = json.NewEncoder(w).Encode(map[string]any{"total_commits": ahead})
+				case "github":
+					_ = json.NewEncoder(w).Encode(map[string]any{"ahead_by": ahead})
+				case "gitlab":
+					commits := make([]map[string]string, ahead)
+					for i := range commits {
+						commits[i] = map[string]string{"id": "c"}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"commits": commits})
+				}
+			}))
+			defer srv.Close()
+
+			f := &Forge{ID: 1, Kind: kind, BaseURL: srv.URL}
+			for _, tc := range []struct {
+				mode string
+				want bool
+			}{
+				{"ff", true},
+				{"reverse", false},
+				{"diverged", false},
+				{"404", false},
+			} {
+				mode = tc.mode
+				cl := &httpForgeClient{http: srv.Client()}
+				if got := strictAncestor(context.Background(), cl, f, "me/app", shaOld, shaNew); got != tc.want {
+					t.Errorf("%s/%s: strictAncestor = %v, want %v", kind, tc.mode, got, tc.want)
+				}
+			}
+		})
 	}
 }

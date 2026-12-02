@@ -274,17 +274,20 @@ func (s *Service) prAuthorModel(ctx context.Context, pr *PullRequest) string {
 // headAudited: some audit of the pull request, in any state, read this
 // head's change (a footprint check isn't one). A review round's audit handed
 // to the pull request that ended without an answer doesn't count: it was the
-// change's review, and nothing else would replace it (WP-1250). The pull
-// request's own audit still counts in any state, even when a round reused
-// it: asking again by its key would only find it.
+// change's review, and nothing else would replace it (WP-1250). An audit
+// Waypoint auto-cancelled as superseded by a push also doesn't count, so a
+// branch reset back to that commit still owes its audit (WP-2153). A pull
+// request's own audit otherwise still counts in any state, even when a round
+// reused it: asking again by its key would only find it.
 func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error) {
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
 		return false, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+		AND NOT (a.status = ? AND a.error LIKE ?)
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
-			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditFailed, AuditLimited)
+			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditCancelled, supersededAuditPrefix+"%", AuditFailed, AuditLimited)
 	if err != nil {
 		return false, err
 	}
@@ -339,7 +342,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
 		return
 	}
-	if s.renumbering(pr.ID) {
+	if s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
 		return
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
@@ -375,16 +378,33 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	if len(cands) == 0 {
 		return
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
-	defer cancel()
-	f, ucl, ok := s.verifyPRHeadForSupersession(rctx, pr)
-	if !ok {
+	prc, ok1 := s.Forges.(ForgePRs)
+	ucl, ok2 := s.Forges.(ForgeUpToDate)
+	if !ok1 || !ok2 {
 		return
 	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	// Check commit ancestry before GetPR: immutable SHA comparisons are cached
+	// in aheadCache, so diverged force-pushed PRs incur zero GetPR HTTP calls
+	// on subsequent periodic sweeps (WP-2153).
+	var superseded []candidate
 	for _, c := range cands {
-		if !strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) {
-			continue
+		if strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) {
+			superseded = append(superseded, c)
 		}
+	}
+	if len(superseded) == 0 {
+		return
+	}
+	if !verifyPRHeadForSupersession(rctx, prc, f, pr) {
+		return
+	}
+	for _, c := range superseded {
 		s.cancelVerifiedSupersededPRAudit(ctx, pr, c.id, c.ref)
 	}
 }
@@ -429,17 +449,28 @@ func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, auditID int64) 
 	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
 		return false
 	}
-	if s.renumbering(pr.ID) {
+	if s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
 		return false
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
 		return false
 	}
-	rctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	prc, ok1 := s.Forges.(ForgePRs)
+	ucl, ok2 := s.Forges.(ForgeUpToDate)
+	if !ok1 || !ok2 {
+		return false
+	}
+	f, err := s.forgeByID(ctx, pr.ForgeID)
+	if err != nil {
+		return false
+	}
+	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	f, ucl, ok := s.verifyPRHeadForSupersession(rctx, pr)
-	if !ok || !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) {
+	if !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) {
+		return false
+	}
+	if !verifyPRHeadForSupersession(rctx, prc, f, pr) {
 		return false
 	}
 	return s.cancelVerifiedSupersededPRAudit(ctx, pr, auditID, ref)
@@ -447,24 +478,12 @@ func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, auditID int64) 
 
 // verifyPRHeadForSupersession checks that the forge's live PR head matches
 // pr.HeadSHA before any audit is cancelled. Any error or mismatch fails safe.
-func (s *Service) verifyPRHeadForSupersession(ctx context.Context, pr *PullRequest) (*Forge, ForgeUpToDate, bool) {
-	prc, ok1 := s.Forges.(ForgePRs)
-	ucl, ok2 := s.Forges.(ForgeUpToDate)
-	if !ok1 || !ok2 {
-		return nil, nil, false
-	}
-	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err != nil {
-		return nil, nil, false
-	}
+func verifyPRHeadForSupersession(ctx context.Context, prc ForgePRs, f *Forge, pr *PullRequest) bool {
 	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
 	if err != nil || fp == nil || fp.HeadSHA == "" {
-		return nil, nil, false
+		return false
 	}
-	if (fp.State != "open" && fp.State != "draft") || !sameSHA(fp.HeadSHA, pr.HeadSHA) {
-		return nil, nil, false
-	}
-	return f, ucl, true
+	return (fp.State == "open" || fp.State == "draft") && sameSHA(fp.HeadSHA, pr.HeadSHA)
 }
 
 // strictAncestor reports whether oldSHA is strictly an ancestor of newSHA on
@@ -491,7 +510,8 @@ func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldS
 // retroactive renumber carry.
 func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
 	cur, err := s.prByID(ctx, s.db.R, pr.ID)
-	if err != nil || (cur.State != "open" && cur.State != "draft") || !sameSHA(cur.HeadSHA, pr.HeadSHA) || s.renumbering(pr.ID) {
+	if err != nil || (cur.State != "open" && cur.State != "draft") || !sameSHA(cur.HeadSHA, pr.HeadSHA) ||
+		s.renumbering(pr.ID) || (cur.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
 		return false
 	}
 	curHeads, err := s.sameChangeHeads(ctx, cur)
@@ -500,7 +520,7 @@ func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullR
 	}
 	why := fmt.Sprintf("%s%s.", supersededAuditPrefix, short(pr.HeadSHA))
 	jobWhy := fmt.Sprintf("The audit was superseded by push to %s.", short(pr.HeadSHA))
-	if _, err := s.cancelAudit(ctx, SystemActor(), auditID, why, jobWhy); err != nil {
+	if _, err := s.cancelAudit(ctx, SystemActor(), auditID, why, jobWhy, true); err != nil {
 		if !IsInvalid(err) && !errors.Is(err, ErrNotFound) {
 			s.log.WarnContext(ctx, "cancel superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "err", err)
 		}
@@ -646,8 +666,9 @@ func (s *Service) newestAudit(ctx context.Context, prID int64) (int64, string, e
 
 // newestOf is newestAudit for audits of a purpose ("" or AuditFootprint):
 // a footprint check finishing doesn't make an audit's findings go away.
-// A rerun (endAuditFailed) read the head it was first asked for, so one
-// that ends after a later-asked audit is done doesn't take its place.
+// A superseded auto-cancelled audit never becomes newest (WP-2153), and a
+// rerun (endAuditFailed) or older cancelled audit that ends after a
+// later-asked audit is done doesn't take its place.
 // No finished audit is the answer (0, ""); a failed read is an error.
 func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int64, string, error) {
 	var id int64
