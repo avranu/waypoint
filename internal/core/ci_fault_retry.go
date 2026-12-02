@@ -251,9 +251,12 @@ func (s *Service) runnersBroadlyDegraded(ctx context.Context, forgeID int64, rep
 	} else if kernel.ReadFault(err) {
 		s.log.WarnContext(ctx, "read CI hosts to check runner degradation", "forge", forgeID, "err", err)
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT h.repo, c.log FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
+	// Only a log's tail is read: the time-limit line ends the job's log, and
+	// whole CI logs can be megabytes. The row count is bounded too.
+	rows, err := s.db.R.QueryContext(ctx, `SELECT h.repo, substr(c.log, -16384) FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE h.forge_id = ? AND h.repo != ? COLLATE NOCASE AND c.state = 'failed'
-		  AND c.updated_at >= ? AND c.log LIKE '%unable to copy%'`,
+		  AND c.updated_at >= ? AND substr(c.log, -16384) LIKE '%unable to copy%'
+		ORDER BY c.updated_at DESC LIMIT 200`,
 		forgeID, repo, now.Add(-runnerDegradedWindow).UnixMilli())
 	if err != nil {
 		if kernel.ReadFault(err) {

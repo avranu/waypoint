@@ -1392,7 +1392,21 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 				}
 				return
 			}
-			timeLimitEscalated = timeLimitOnly(faults)
+			if reruns, _ := s.timeLimitExhaustedReruns(ctx, b, pr, faults); reruns > 0 {
+				timeLimitEscalated = true
+			}
+			// waitForRunner may have re-read the head: name the checks failing now.
+			if fresh, err := s.prChecks(ctx, pr); err == nil {
+				var now []string
+				for _, c := range fresh {
+					if c.State == CheckFailed && !cancelledCheck(c.Description) {
+						now = append(now, c.Name)
+					}
+				}
+				if len(now) > 0 {
+					failed = now
+				}
+			}
 		}
 		if s.waitOnSharedTimeout(ctx, b, pr) {
 			return
@@ -1979,6 +1993,11 @@ func (s *Service) faultSpellOver(ctx context.Context, b *Babysit, pr *PullReques
 	st := parseFaultRerun(b.faultReruns)
 	if st.sha != pr.HeadSHA || (st.first == 0 && st.streak == 0 && st.kinds == "") {
 		return
+	}
+	if st.kinds == faultTimeLimit {
+		// Passing re-runs of a job's time limit must not count toward the
+		// refused-call cap of a later, separate time-limit failure.
+		st.n = 0
 	}
 	st.first, st.streak, st.kinds = 0, 0, ""
 	if err := s.setBabysit(ctx, b, map[string]any{"fault_reruns": st.String()}); err != nil {
