@@ -415,8 +415,8 @@ const skipReviewStep = "the agent skipped the review with wp ship --skip-review"
 // The notice says when a skipped round's audit goes on (key names the task).
 // A failed write is logged, not returned: the pull request the agent asked
 // for opens either way.
-func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID, projectID, except int64, key, branch, reason string) string {
-	if (issueID == 0 && branch == "") || actor.ID() == 0 {
+func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID, projectID, except int64, key, repo, branch, reason string) string {
+	if (issueID == 0 && (projectID == 0 || repo == "" || branch == "")) || actor.ID() == 0 {
 		return ""
 	}
 	label := cmp(key, branch)
@@ -432,8 +432,10 @@ func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID
 				issueID, RoundPending, except, actor.ID())
 		} else {
 			rows, err = t.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.project_id, 0) FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
-				WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ? AND w.state = ? AND w.id != ? AND x.user_id = ? ORDER BY w.id`,
-				branch, RoundPending, except, actor.ID())
+				WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.project_id = ? AND w.before_pr != ''
+					AND json_valid(w.before_pr) AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE AND json_extract(w.before_pr, '$.branch') = ?
+					AND w.state = ? AND w.id != ? AND x.user_id = ? ORDER BY w.id`,
+				projectID, repo, branch, RoundPending, except, actor.ID())
 		}
 		if err != nil {
 			return err
@@ -606,7 +608,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			if in.noSweep {
 				return true, "", "", nil
 			}
-			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, cmp(in.For, in.Issue), head, in.Reason), nil
+			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, cmp(in.For, in.Issue), repo, head, in.Reason), nil
 		case intent == ShipReview && existing:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
 		case intent == ShipReview:
@@ -715,7 +717,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			s.noteUnscored(ctx, actor, g, id, in.Reason, in.byWaypoint)
 		}
 		if err == nil && !in.noSweep {
-			notice = strings.TrimSpace(notice + " " + s.skipRoundsElsewhere(ctx, actor, g.issueID, g.taskPID, id, g.key, head, in.Reason))
+			notice = strings.TrimSpace(notice + " " + s.skipRoundsElsewhere(ctx, actor, g.issueID, g.taskPID, id, g.key, repo, head, in.Reason))
 		}
 		return err == nil, "", notice, err
 	case ShipAuto:

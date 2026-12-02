@@ -556,3 +556,112 @@ func TestTasklessReviewStatsAndMergeHold(t *testing.T) {
 		t.Fatalf("GetRoundStats err = %v", err)
 	}
 }
+
+// Taskless --skip-review only sweeps pending taskless rounds matching the same
+// project and repo (as well as branch), so shipping a common branch name like
+// fix-typo in one project/repo never silently skips another session's pending
+// review round in a different project or repo (audit 2658.1).
+func TestTasklessSkipReviewDoesNotSweepOtherRepoOrProject(t *testing.T) {
+	a, _, g := firstEnv(t)
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, a.p.Key, AutopilotSettingInput{Merge: true,
+		Limits: AutopilotLimits{Review: ptrOf(true)}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second project + repo owned by the same user, plus a second repo in the first project.
+	p2 := a.project(a.admin, "OPS", "kanban")
+	if _, err := a.s.SetAutopilot(a.ctx, a.admin, p2.Key, AutopilotSettingInput{Merge: true,
+		Limits: AutopilotLimits{Review: ptrOf(true)}}); err != nil {
+		t.Fatal(err)
+	}
+	var forgeID int64
+	if err := a.s.db.R.QueryRow(`SELECT forge_id FROM project_repos WHERE project_id = ? LIMIT 1`, a.p.ID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.AddProjectRepo(a.ctx, a.admin, p2.Key, forgeID, "acme/ops", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.AddProjectRepo(a.ctx, a.admin, a.p.Key, forgeID, "acme/docs", false); err != nil {
+		t.Fatal(err)
+	}
+
+	startSess := func(cli, cwd, repo string) *Actor {
+		ag := &Actor{User: a.admin.User, Agent: "claude"}
+		res, err := a.s.SessionHook(a.ctx, ag, []HookEvent{{
+			Event: "SessionStart", SessionID: cli, Machine: "box", Cwd: cwd, Repo: repo,
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ag.Session = res.Session
+		return ag
+	}
+
+	sessOtherProj := startSess("cli-ops", "/work/ops", "acme/ops")
+	sessOtherRepo := startSess("cli-docs", "/work/docs", "acme/docs")
+	sessSameRepo := startSess("cli-app-2", "/work/app2", "acme/app")
+
+	a.setClock(a.clockNow().Add(time.Minute))
+	g.sm.Lock()
+	g.heads["fix-typo"] = "5h1pped"
+	g.sm.Unlock()
+
+	shipTaskless := func(actor *Actor, proj, repo, review, reason string) *OpenPRResult {
+		t.Helper()
+		res, err := a.s.OpenPullRequest(a.ctx, actor, OpenPRInput{
+			Project:  proj,
+			Repo:     repo,
+			Head:     "fix-typo",
+			Title:    "Fix typo",
+			Review:   review,
+			Reason:   reason,
+			HeadSHA:  "5h1pped",
+			HeadTime: shippedHeadTime,
+		})
+		if err != nil {
+			t.Fatalf("OpenPullRequest(%s, %s, %s): %v", proj, repo, review, err)
+		}
+		return res
+	}
+
+	// Schedule pending taskless rounds for branch "fix-typo" in:
+	// 1. project a.p / acme/app (session a.ag)
+	// 2. project p2  / acme/ops (session sessOtherProj)
+	// 3. project a.p / acme/docs (session sessOtherRepo)
+	if res := shipTaskless(a.ag, a.p.Key, "acme/app", ShipAuto, ""); res.Held == "" {
+		t.Fatalf("app ship not held: %+v", res)
+	}
+	roundApp := a.newestRoundID()
+	if res := shipTaskless(sessOtherProj, p2.Key, "acme/ops", ShipAuto, ""); res.Held == "" {
+		t.Fatalf("ops ship not held: %+v", res)
+	}
+	roundOps := a.newestRoundID()
+	if res := shipTaskless(sessOtherRepo, a.p.Key, "acme/docs", ShipAuto, ""); res.Held == "" {
+		t.Fatalf("docs ship not held: %+v", res)
+	}
+	roundDocs := a.newestRoundID()
+
+	// Skip review for acme/app fix-typo from another session in the same project & repo.
+	// This MUST sweep roundApp, and MUST NOT touch roundOps or roundDocs.
+	res := shipTaskless(sessSameRepo, a.p.Key, "acme/app", ShipSkip, "trivial typo")
+	if res.Pull == nil {
+		t.Fatalf("skip ship did not open PR: %+v", res)
+	}
+
+	if got := a.round(roundApp).state; got != RoundSkipped {
+		t.Errorf("same-repo round %d state = %q, want %q", roundApp, got, RoundSkipped)
+	}
+	if got := a.round(roundOps).state; got != RoundPending {
+		t.Errorf("other-project round %d state = %q, want %q (must not be swept)", roundOps, got, RoundPending)
+	}
+	if got := a.round(roundDocs).state; got != RoundPending {
+		t.Errorf("other-repo round %d state = %q, want %q (must not be swept)", roundDocs, got, RoundPending)
+	}
+	var opsStep, docsStep string
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sessOtherProj.Session).Scan(&opsStep); err != nil || opsStep != StepDue {
+		t.Errorf("other-project step = %q, %v (want %q)", opsStep, err, StepDue)
+	}
+	if err := a.s.db.R.QueryRow(`SELECT state FROM autopilot_steps WHERE session_id = ?`, sessOtherRepo.Session).Scan(&docsStep); err != nil || docsStep != StepDue {
+		t.Errorf("other-repo step = %q, %v (want %q)", docsStep, err, StepDue)
+	}
+}
