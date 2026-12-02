@@ -350,7 +350,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 		return
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, ref FROM code_audits
-		WHERE pr_id = ? AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?)
+		WHERE pr_id = ? AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?) AND `+notRoundAudit+`
 		ORDER BY id`, pr.ID, AuditQueued, AuditRunning)
 	if err != nil {
 		return
@@ -414,7 +414,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 // renumber, or server restart) is retried on the periodic audit sweep (WP-2153).
 func (s *Service) sweepSupersededPRAudits(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr_id FROM code_audits
-		WHERE pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?)
+		WHERE pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?) AND `+notRoundAudit+`
 		ORDER BY pr_id`, AuditQueued, AuditRunning)
 	if err != nil {
 		return
@@ -431,31 +431,45 @@ func (s *Service) sweepSupersededPRAudits(ctx context.Context) {
 	}
 }
 
-// cancelIfSupersededPRAudit is the safety net before advanceAudit queues a new
-// runner job for a queued PR-owned audit: if the push-time cancel missed it
-// (e.g. a transient forge error or an in-flight renumber), cancel it now rather
-// than burning another runner slot. Fast no-op with zero forge calls whenever
-// the audit is not a stale pr-audit.
-func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, auditID int64) bool {
+// notRoundAudit is true of a code_audits row no review round has taken as
+// its audit (auditForRound can reuse the pull request's own one): the round
+// owns it then, and a superseded-push cancel would end it under the round.
+const notRoundAudit = `NOT EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id)`
+
+// supersessionCandidate is the safety net's check before advanceAudit queues
+// a new runner job for a queued PR-owned audit, from the database alone: the
+// audit's pull request and ref when the audit is a pr-audit no round took,
+// with no job, whose ref is no longer one of the head's same-change heads, so
+// the push-time cancel may have missed it (e.g. a transient forge error or an
+// in-flight renumber). ok false (the common case) needs no forge call.
+func (s *Service) supersessionCandidate(ctx context.Context, auditID int64) (pr *PullRequest, ref string, ok bool) {
 	var prID int64
-	var ref string
 	err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0), ref FROM code_audits
-		WHERE id = ? AND pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status = ? AND job_id IS NULL`,
+		WHERE id = ? AND pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status = ? AND job_id IS NULL AND `+notRoundAudit,
 		auditID, AuditQueued).Scan(&prID, &ref)
 	if err != nil || prID == 0 || !shaRE.MatchString(ref) {
-		return false
+		return nil, "", false
 	}
-	pr, err := s.prByID(ctx, s.db.R, prID)
+	pr, err = s.prByID(ctx, s.db.R, prID)
 	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
-		return false
+		return nil, "", false
 	}
 	if s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
-		return false
+		return nil, "", false
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
-		return false
+		return nil, "", false
 	}
+	return pr, ref, true
+}
+
+// cancelIfSupersededPRAudit is the safety net's forge half for a
+// supersessionCandidate: it cancels the audit when the forge shows the pull
+// request's live head strictly supersedes ref with a different change, rather
+// than burning another runner slot. Up to a few forge calls; any doubt leaves
+// the audit alone.
+func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
 	prc, ok1 := s.Forges.(ForgePRs)
 	ucl, ok2 := s.Forges.(ForgeUpToDate)
 	if !ok1 || !ok2 {
@@ -531,9 +545,9 @@ func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldS
 	return true
 }
 
-// cancelVerifiedSupersededPRAudit re-checks the PR row and sameChangeHeads
-// right before cancelling to avoid racing a concurrent head move or
-// retroactive renumber carry.
+// cancelVerifiedSupersededPRAudit re-checks the PR row, sameChangeHeads and
+// that no review round took the audit right before cancelling, to avoid
+// racing a concurrent head move, retroactive renumber carry or round.
 func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
 	cur, err := s.prByID(ctx, s.db.R, pr.ID)
 	if err != nil || (cur.State != "open" && cur.State != "draft") || !sameSHA(cur.HeadSHA, pr.HeadSHA) ||
@@ -542,6 +556,10 @@ func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullR
 	}
 	curHeads, err := s.sameChangeHeads(ctx, cur)
 	if err != nil || slices.ContainsFunc(curHeads, func(h string) bool { return sameSHA(ref, h) }) {
+		return false
+	}
+	var free bool
+	if s.db.R.QueryRowContext(ctx, `SELECT `+notRoundAudit+` FROM code_audits WHERE id = ?`, auditID).Scan(&free) != nil || !free {
 		return false
 	}
 	why := fmt.Sprintf("%s%s.", supersededAuditPrefix, short(pr.HeadSHA))

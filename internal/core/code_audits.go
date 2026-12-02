@@ -952,11 +952,30 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	return b.String()
 }
 
-// advanceAudit queues the next model's job for a queued audit.
+// advanceAudit queues the next model's job for a queued audit. A PR-owned
+// audit that may be superseded (supersessionCandidate) is checked against the
+// forge, and then cancelled or advanced, in the background, so a slow forge
+// holds neither CheckAudits' loop nor a review round (WP-2153).
 func (s *Service) advanceAudit(ctx context.Context, id int64) {
-	if s.cancelIfSupersededPRAudit(ctx, id) {
+	pr, ref, stale := s.supersessionCandidate(ctx, id)
+	if !stale {
+		s.advanceAuditNow(ctx, id)
 		return
 	}
+	if _, busy := s.supersessionChecking.LoadOrStore(id, struct{}{}); busy {
+		return
+	}
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() {
+		defer s.supersessionChecking.Delete(id)
+		if !s.cancelIfSupersededPRAudit(bg, pr, id, ref) {
+			s.advanceAuditNow(bg, id)
+		}
+	})
+}
+
+// advanceAuditNow is advanceAudit past the superseded-audit safety net.
+func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	unlock := s.auditLocks.lock(id)
 	defer unlock()
 	a, err := s.auditRow(ctx, id)

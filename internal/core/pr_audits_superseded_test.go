@@ -842,3 +842,112 @@ func TestStrictAncestorHTTPForges(t *testing.T) {
 		})
 	}
 }
+
+// A pull request's own audit that a review round took as its audit
+// (auditForRound reusing it) belongs to the round: no push-time cancel,
+// periodic sweep or advanceAudit safety net ends it as superseded (WP-2153).
+func TestSupersededPushLeavesRoundReusedPRAudit(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+	issue, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Main task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.openMine()
+	id := be.auditID()
+	job := be.takeAudit(box)
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO work_log(issue_id, kind, state, created_at, updated_at, audit_id) VALUES (?, 'review', 'pending', ?, ?, ?)`,
+		issue.ID, now, now, id); err != nil {
+		t.Fatal(err)
+	}
+
+	be.pushMine(shaB)
+	be.s.CheckAudits(be.ctx)
+	be.s.Wait()
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditRunning {
+		t.Fatalf("round's reused audit after push = %s (%q), want running", got.Status, got.Error)
+	}
+	if st := be.jobState(job.ID); st != "running" {
+		t.Errorf("round's reused audit job = %q, want running", st)
+	}
+	if _, _, stale := be.s.supersessionCandidate(be.ctx, id); stale {
+		t.Error("safety net takes a round's audit as a superseded candidate")
+	}
+}
+
+// The advanceAudit safety net reads the forge in the background: a hanging
+// forge holds neither its caller nor CheckAudits, and the audit is cancelled
+// once the forge answers (WP-2153).
+func TestAdvanceAuditSafetyNetDoesNotBlockOnSlowForge(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be, box, _ := retryEnv(t)
+	id := be.auditID()
+	if got := be.failChain(box, passingFault); got.Status != AuditQueued {
+		t.Fatalf("no rerun queued: %s %q", got.Status, got.Error)
+	}
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		return false, errors.New("temporary forge 502")
+	})
+	be.pushMine(shaB)
+	be.s.Wait()
+	if got := be.ownAudit(); got.Status != AuditQueued {
+		t.Fatalf("during transient forge error audit = %s, want queued", got.Status)
+	}
+
+	release := make(chan struct{})
+	entered := make(chan struct{}, 1)
+	dag := dagContains(map[string][]string{shaB: {shaA}})
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		select {
+		case entered <- struct{}{}:
+		default:
+		}
+		<-release
+		return dag(sha, headSHA)
+	})
+	be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+	be.runnerOnline()
+
+	done := make(chan struct{})
+	go func() {
+		be.s.advanceAudit(be.ctx, id)
+		be.s.advanceAudit(be.ctx, id) // a second advance while the first checks: no second check
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("advanceAudit blocked behind the slow forge")
+	}
+	<-entered
+	close(release)
+	be.s.Wait()
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled || !strings.Contains(got.Error, short(shaB)) {
+		t.Fatalf("after the forge answered: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
+	}
+	if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("superseded audit enqueued a runner job: %+v", w.Job)
+	}
+}
