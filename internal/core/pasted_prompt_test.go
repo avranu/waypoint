@@ -296,16 +296,13 @@ func TestPasteTextKeepsTypedAfterPaste(t *testing.T) {
 	}
 }
 
-// realLookupRunnerJob is the lookup the server runs, before an apEnv stubs it.
-var realLookupRunnerJob = lookupRunnerJob
-
 // typedReview reads the job's input as the server stores it, through the
 // real lookup and not the apEnv stub that hands it a.jobs' input: a review
 // job that names its round, or (queued before inputs did) only its task,
 // counts for it (audit 1287.1, c6035).
 func TestTypedReviewReadsStoredInput(t *testing.T) {
 	a, key, id := clearedReview(t)
-	lookupRunnerJob = realLookupRunnerJob
+	a.s.lookupJobFn = nil
 	r, err := roundByID(a.ctx, a.s.db.R, id)
 	if err != nil || r == nil {
 		t.Fatal(r, err)

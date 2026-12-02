@@ -18,7 +18,7 @@ import { catchUpQuery, useNotFinished, useReportProblem, useReviewCloses } from 
 import type { CatchUpItem } from '@/lib/catch-up'
 import { STAGES } from '@/lib/delivery'
 import { agentLabel } from '@/lib/agents'
-import { issueTarget, uploadAttachment } from '@/lib/attachments'
+import { hasPendingUploads, issueTarget, uploadAttachment, waitForUploads } from '@/lib/attachments'
 import { renderMarkdown } from '@/lib/markdown'
 import { plural, relativeTime, safeUrl } from '@/lib/format'
 import { useHotkey } from '@/lib/hooks'
@@ -27,6 +27,7 @@ import { Lightbox } from '@/components/attachments/Lightbox'
 import { Button } from '@/components/ui/button'
 import { Dialog } from '@/components/ui/dialog'
 import { Textarea } from '@/components/ui/input'
+import { MarkdownField } from '@/components/editor/MarkdownField'
 import { Badge, Empty, Kbd, PageHeader, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 
@@ -319,19 +320,41 @@ function NotFinishedDialog({
   onClose: () => void
 }) {
   const [note, setNote] = useState('')
+  const noteRef = useRef(note)
+  noteRef.current = note
+  const onNoteChange = (v: string) => {
+    noteRef.current = v
+    setNote(v)
+  }
+  const openRef = useRef(open)
+  openRef.current = open
+  const [waiting, setWaiting] = useState(false)
+  const waitingRef = useRef(false)
   const send = useNotFinished()
-  const submit = () =>
+  const submit = async () => {
+    if (waitingRef.current || send.isPending) return
+    const target = issueTarget(it.issue.key)
+    if (hasPendingUploads(target)) {
+      waitingRef.current = true
+      setWaiting(true)
+      await waitForUploads(target)
+      waitingRef.current = false
+      setWaiting(false)
+      if (!openRef.current) return
+    }
     send.mutate(
-      { key: it.issue.key, note: note.trim(), projectKey: it.project },
+      { key: it.issue.key, note: noteRef.current.trim(), projectKey: it.project },
       {
         onSuccess: () => {
           toast(`${it.issue.key} reopened`, { kind: 'success' })
+          noteRef.current = ''
           setNote('')
           onClose()
         },
         onError: toastError,
       },
     )
+  }
   return (
     <Dialog
       open={open}
@@ -342,7 +365,11 @@ function NotFinishedDialog({
           <Button variant="ghost" onClick={onClose}>
             Cancel
           </Button>
-          <Button variant="primary" loading={send.isPending} onClick={submit}>
+          <Button
+            variant="primary"
+            loading={waiting || send.isPending}
+            onClick={() => void submit()}
+          >
             Reopen it
           </Button>
         </>
@@ -352,15 +379,16 @@ function NotFinishedDialog({
         <p className="mb-2 text-[13px] text-muted">
           It goes back to To do with your note as a comment, for whoever picks it up next.
         </p>
-        <Textarea
+        <MarkdownField
           autoFocus
           rows={4}
           value={note}
-          onChange={(e) => setNote(e.target.value)}
+          onValueChange={onNoteChange}
+          issueKey={it.issue.key}
           placeholder="What’s missing (optional)"
-          aria-label="What’s missing"
+          ariaLabel="What’s missing"
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !send.isPending) submit()
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !send.isPending) void submit()
           }}
         />
       </div>

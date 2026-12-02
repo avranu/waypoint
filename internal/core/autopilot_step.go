@@ -920,9 +920,9 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 		ON CONFLICT(session_id) DO UPDATE SET run_id = excluded.run_id, stop_at = excluded.stop_at, state = excluded.state, reason = excluded.reason,
 			detail = excluded.detail, due_at = excluded.due_at, updated_at = excluded.updated_at, review_id = excluded.review_id,
 			attempts = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.review_id IS excluded.review_id THEN autopilot_steps.attempts ELSE 0 END,
-			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
+			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
 			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
-			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
+			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND (excluded.run_id IS NOT NULL OR autopilot_steps.review_id IS excluded.review_id) AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
 		WHERE autopilot_steps.state != 'starting'`,
 		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review)
 	return err
@@ -1105,7 +1105,7 @@ func (s *Service) reviewWaitsForPerson(ctx context.Context, t *tx, sessionID int
 		return true, s.stopReviewCompact(ctx, t, sessionID, review.Int64)
 	}
 	if _, err := t.ExecContext(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = ?, job_id = NULL, next_issue = NULL, updated_at = ? WHERE id = ?`,
-		StepWaiting, WaitPrompted, reviewWaitsForYou(r.key), now+reviewStartDelay, now, id); err != nil {
+		StepWaiting, WaitPrompted, reviewWaitsForYou(r.label()), now+reviewStartDelay, now, id); err != nil {
 		return false, err
 	}
 	return true, s.stopReviewCompact(ctx, t, sessionID, review.Int64)
@@ -1359,13 +1359,51 @@ func (s *Service) cutStuckJob(ctx context.Context, step, userID, queuedAt int64,
 // again. A step that ended (stopped, started, failed) stays ended: a tick
 // working from an older reading never revives it.
 func (s *Service) stepUpdate(ctx context.Context, id int64, state, reason, detail string, due int64) error {
+	return s.stepUpdateOf(ctx, id, 0, state, reason, detail, due)
+}
+
+// stepEndRound stops a step only while it still names the round that
+// finished: a decision that scheduled the next round put that one on the
+// same step, and it is not this stop's to end (WP-2119).
+func (s *Service) stepEndRound(ctx context.Context, id, round int64, reason, detail string) error {
+	return s.stepUpdateOf(ctx, id, round, StepStopped, reason, detail, 0)
+}
+
+// stepMovedOn: the step names another round than st read, as when the
+// round's decision scheduled the next one on the same step (reviewAgain's
+// putStep); what st decided of its round isn't that one's (WP-2119).
+func (s *Service) stepMovedOn(ctx context.Context, st *stepRow) bool {
+	if !st.reviewID.Valid || st.reviewID.Int64 == 0 {
+		return false
+	}
+	var round sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, st.id).Scan(&round); err != nil {
+		return false
+	}
+	if round.Int64 == st.reviewID.Int64 {
+		return false
+	}
+	s.log.InfoContext(ctx, "autopilot step left to the next round", "step", st.id, "round", st.reviewID.Int64, "step_round", round.Int64)
+	return true
+}
+
+// stepUpdateOf is stepUpdate, changing nothing when onlyRound is nonzero and
+// the step names another round.
+func (s *Service) stepUpdateOf(ctx context.Context, id, onlyRound int64, state, reason, detail string, due int64) error {
 	var was, wasWhy string
 	var round sql.NullInt64
-	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) {
+	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) &&
+		(onlyRound == 0 || round.Int64 == onlyRound) {
 		s.log.InfoContext(ctx, "autopilot step changed", "step", id, "round", round.Int64, "from", was, "from_why", wasWhy, "to", state, "why", reason, "due", due)
 	}
-	_, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
-		WHERE id = ? AND state IN (?, ?, ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting)
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
+		WHERE id = ? AND state IN (?, ?, ?) AND (? = 0 OR review_id = ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting, onlyRound, onlyRound)
+	if onlyRound != 0 && n == 0 {
+		if err == nil {
+			s.log.InfoContext(ctx, "autopilot step left to the next round", "step", id, "round", onlyRound, "step_round", round.Int64)
+		}
+		return err
+	}
 	if err == nil && (state == StepStopped || state == StepFailed) {
 		var review sql.NullInt64
 		if s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&review) == nil && review.Valid {
@@ -1528,7 +1566,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
 					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
 				}
-				return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "prompted", "you prompted the session")
+			}
+			if x.State == SessionWorking && !s.freshSession(ctx, x.ID) && !cliPolledSession(x) {
+				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
+				}
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "reviewed", "the adversarial review finished")
 			}
 		}
 	}
@@ -1541,12 +1585,12 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		}
 	}
 	if pending != nil && prompted == 0 && now-st.stopAt <= autopilotNewsWait.Milliseconds() && s.blockingNews(ctx, s.db.R, x.ID) {
-		return s.stepUpdate(ctx, st.id, StepWaiting, WaitNews, "news it is blocked on is about to wake it; "+pending.key+"'s adversarial review is typed in after it", now+autopilotRetry.Milliseconds())
+		return s.stepUpdate(ctx, st.id, StepWaiting, WaitNews, "news it is blocked on is about to wake it; "+pending.label()+"'s adversarial review is typed in after it", now+autopilotRetry.Milliseconds())
 	}
 	if prompted != 0 {
 		if x.State == SessionWorking || now-prompted < autopilotIdleHold.Milliseconds() {
 			due := max(now+autopilotRetry.Milliseconds(), prompted+autopilotIdleHold.Milliseconds())
-			return s.stepUpdate(ctx, st.id, StepWaiting, WaitPrompted, reviewWaitsForYou(pending.key), due)
+			return s.stepUpdate(ctx, st.id, StepWaiting, WaitPrompted, reviewWaitsForYou(pending.label()), due)
 		}
 	}
 	if x.State == SessionWorking && !overdue && !s.freshSession(ctx, x.ID) && (!cliPolledSession(x) || !st.reviewID.Valid) {
@@ -1645,7 +1689,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		heldTooLong := !reviewRunnerOK && !cliFinished && review.state == RoundPending && now-noRunnerAt > heldNoRunnerWait.Milliseconds()
 		if !reviewRunnerOK && !cliFinished && !heldTooLong && review.state != RoundRunning {
 			if cliPolled {
-				return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "no audit runner is online to review "+review.key, now+autopilotNothingRetry.Milliseconds())
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "no audit runner is online to review "+review.label(), now+autopilotNothingRetry.Milliseconds())
 			}
 			return noRunner()
 		}
@@ -1670,7 +1714,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				}
 				out := decideRound(in)
 				if out.Do != doEnd {
-					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.key+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.label()+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
 				}
 				s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 				break
@@ -1680,7 +1724,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				return err
 			}
 			if out.Do != doEnd {
-				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting on Waypoint: "+review.key+"'s check of its marks, then its pull request", now+autopilotRetry.Milliseconds())
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting on Waypoint: "+review.label()+"'s check of its marks, then its pull request", now+autopilotRetry.Milliseconds())
 			}
 			s.setRoundNow(ctx, review.id, []string{RoundRunning}, out.To, out.Why)
 		case review.state == RoundPending && !cliPolled && !slices.Contains(r.Features, FeatureAutopilotReview):
@@ -1718,8 +1762,11 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if _, shipErr = s.shipOwed(ctx, st.reviewID.Int64); shipErr != nil {
 		s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", shipErr)
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && now-r.updatedAt < heldShipRetry.Milliseconds() {
-			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.key+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
+			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.label()+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
 		}
+	}
+	if s.stepMovedOn(ctx, st) {
+		return nil
 	}
 	why, err = s.heldUnshipped(ctx, st)
 	if err != nil {
@@ -1943,7 +1990,8 @@ const autopilotReviewSource = "autopilot_review"
 // prints it to the agent, and transitions the round to RoundRunning so the
 // agent can fix/mark findings and re-run wp ship.
 func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSession, review *roundRow, prompt string, now int64) error {
-	text := reviewPromptText(review.key, prompt)
+	label := review.label()
+	text := reviewPromptText(label, prompt)
 	stepKey := fmt.Sprintf("review:%d", review.id)
 	started := false
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -1973,13 +2021,14 @@ func (s *Service) deliverCLIReview(ctx context.Context, st *stepRow, x *AgentSes
 		s.stopWaits.wakeShip(x.ID)
 		s.stopWaits.wake(x.ID)
 	}
-	return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+review.key+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
+	return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "waiting for "+x.CLI+" session to address "+label+"'s adversarial review findings", now+reviewAuditRecheck.Milliseconds())
 }
 
 func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSession, user *User, agent string, review *roundRow, prompt string, now int64) error {
+	label := review.label()
 	if job, res := s.typedRound(ctx, st.id, review); job != nil {
 		s.log.WarnContext(ctx, "autopilot: a review was typed and its round never started; starting it instead of typing it again",
-			"task", review.key, "round", review.id, "step", st.id, "job", job.ID)
+			"task", label, "round", review.id, "step", st.id, "job", job.ID)
 		s.reviewJobFinished(ctx, st, job, res, now)
 		return nil
 	}
@@ -1987,7 +2036,7 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitScreen, "the session is still compacting for the adversarial review", now+time.Minute.Milliseconds())
 	}
 	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, detail = ?, updated_at = ? WHERE id = ? AND state IN (?, ?)`,
-		StepStarting, "starting the adversarial review of "+review.key, now, st.id, StepDue, StepWaiting)
+		StepStarting, "starting the adversarial review of "+label, now, st.id, StepDue, StepWaiting)
 	if err != nil {
 		return err
 	}
@@ -2003,8 +2052,8 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 	}
 	s.dropReviewCompact(ctx, user, review.id)
 	compacted := s.compactedForReview(ctx, x.ID, review.id)
-	text := reviewPromptText(review.key, prompt)
-	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Done: review.key, Agent: agent, Step: st.id, ReviewOf: review.key,
+	text := reviewPromptText(label, prompt)
+	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Done: review.key, Agent: agent, Step: st.id, ReviewOf: label,
 		Review: text, Round: review.id, Compacted: compacted})
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilot, OwnerID: st.userID, Label: x.Machine, Input: raw,
 		Source: autopilotReviewSource, SourceID: st.id, ProjectID: st.projectID, Timeout: reviewJobTimeout})
@@ -2013,9 +2062,9 @@ func (s *Service) startReviewJob(ctx context.Context, st *stepRow, x *AgentSessi
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "couldn't queue the runner job: "+err.Error(), now+autopilotNothingRetry.Milliseconds())
 	}
 	s.log.InfoContext(ctx, "review job queued", "step", st.id, "round", review.id, "job", job.ID, "session", x.ID)
-	detail := "compacting the session for the adversarial review of " + review.key
+	detail := "compacting the session for the adversarial review of " + label
 	if compacted {
-		detail = "starting the adversarial review of " + review.key
+		detail = "starting the adversarial review of " + label
 	}
 	n, err = s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = NULL, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
 		StepStarting, detail, job.ID, now, st.id, StepStarting)
@@ -2078,7 +2127,7 @@ func (s *Service) typedReview(ctx context.Context, jobID int64, round *roundRow)
 		return nil, res, false
 	}
 	var in AutopilotJob
-	if json.Unmarshal(job.Input, &in) != nil || (in.Round != round.id && (in.Round != 0 || in.ReviewOf != round.key)) {
+	if json.Unmarshal(job.Input, &in) != nil || (in.Round != round.id && (in.Round != 0 || in.ReviewOf != round.label())) {
 		return nil, res, false
 	}
 	return job, res, true
@@ -2131,14 +2180,14 @@ func (s *Service) reviewJobFinished(ctx context.Context, st *stepRow, job *Runne
 			if review.startedAt.Valid {
 				started = review.startedAt.Int64
 			}
-			detail := "running the adversarial review of " + review.key
+			detail := "running the adversarial review of " + review.label()
 			if res.Outcome == "reviewing" {
 				if res.Detail != "" {
 					detail += " (" + res.Detail + ")"
 				}
 				if res.Warning != "" {
 					detail += "; " + res.Warning
-					s.log.WarnContext(ctx, "autopilot: the session didn't take the review typed into it", "task", review.key, "step", st.id, "warning", res.Warning)
+					s.log.WarnContext(ctx, "autopilot: the session didn't take the review typed into it", "task", review.label(), "step", st.id, "warning", res.Warning)
 				}
 			}
 			if err := s.stepUpdate(ctx, st.id, StepWaiting, WaitReviewing, detail, started+reviewRunMax.Milliseconds()); err != nil {
@@ -2167,7 +2216,7 @@ func (s *Service) reviewJobFinished(ctx context.Context, st *stepRow, job *Runne
 	case job.State == "done" && res.Outcome == "unwanted":
 		s.unwarmReview(ctx, st.sessionID)
 		if res.Warning != "" {
-			s.log.WarnContext(ctx, "autopilot: the review job found the step unwanted", "task", review.key, "step", st.id, "warning", res.Warning)
+			s.log.WarnContext(ctx, "autopilot: the review job found the step unwanted", "task", review.label(), "step", st.id, "warning", res.Warning)
 		}
 	case job.State == "done" && res.Outcome == "held":
 		s.unwarmReview(ctx, st.sessionID)
@@ -2987,10 +3036,12 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	if st.reason == WaitScreen && st.detail != "" {
 		reason = fmt.Sprintf("the session stayed busy for %d hours, so it couldn't be started: %s", int(heldScreenWait.Hours()), st.detail)
 	}
-	if ra, err := s.roundAuditOf(ctx, review.id); err == nil && ra.id != 0 {
-		todo, err := s.findingsToDo(ctx, ra.id, false)
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit on deadline", "round", review.id, "err", err)
+	} else if aid != 0 {
+		todo, err := s.findingsToDo(ctx, aid, false)
 		if err != nil {
-			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", ra.id, "err", err)
+			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", aid, "err", err)
 		}
 		if len(todo) > 0 {
 			n := len(todo)

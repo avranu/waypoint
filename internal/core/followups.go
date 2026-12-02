@@ -980,9 +980,17 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 		return err
 	}
 	for _, c := range list {
-		if task, bound := messageTask(ctx, t, c.key); bound && (!mine.Valid || task != mine.Int64) {
-			s.log.InfoContext(ctx, "session message stays with its task", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_task", task, "session_task", mine.Int64)
-			continue
+		if task, bound := messageTask(ctx, t, c.key); bound {
+			if task != 0 && (!mine.Valid || task != mine.Int64) {
+				s.log.InfoContext(ctx, "session message stays with its task", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_task", task, "session_task", mine.Int64)
+				continue
+			}
+			if task == 0 {
+				if br, ok := messageBranch(ctx, t, c.key); !ok || br == "" || x.Branch != br {
+					s.log.InfoContext(ctx, "session message stays with its branch", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_branch", br, "session_branch", x.Branch)
+					continue
+				}
+			}
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ? WHERE id = ? AND state = 'queued'`, x.ID, c.id); err != nil {
 			return err
@@ -1017,7 +1025,7 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	case "shipped", "review":
 		bound = true
 		if err == nil {
-			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, n).Scan(&task)
+			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, n).Scan(&task)
 		}
 	case "ci":
 		bound = true
@@ -1032,12 +1040,42 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 				return 0, false
 			}
 			_ = q.QueryRowContext(ctx, `SELECT coalesce(
-				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check') WHERE c.id = ? LIMIT 1),
+				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON (c.request_key = 'review-round:' || w.id OR c.request_key LIKE 'review-round:' || w.id || ':%') WHERE c.id = ? LIMIT 1),
 				(SELECT el.issue_id FROM code_audits c JOIN pull_requests p ON p.id = c.pr_id
 					JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE c.id = ? LIMIT 1), 0)`, n, n).Scan(&task)
 		}
 	}
 	return task, bound
+}
+
+// messageBranch is the branch of a taskless review round a message belongs
+// to (WP-2158): bound is true only for review-round messages whose work_log
+// row has no issue_id.
+func messageBranch(ctx context.Context, q queryer, stepKey string) (branch string, bound bool) {
+	kind, id := stepKeySource(stepKey)
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return "", false
+	}
+	var roundID int64
+	switch kind {
+	case "shipped", "review":
+		if q.QueryRowContext(ctx, `SELECT id FROM work_log WHERE id = ? AND issue_id IS NULL`, n).Scan(&roundID) != nil {
+			return "", false
+		}
+	case "audit", "check":
+		if q.QueryRowContext(ctx, `SELECT w.id FROM code_audits c JOIN work_log w
+			ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check')
+			WHERE c.id = ? AND w.issue_id IS NULL LIMIT 1`, n).Scan(&roundID) != nil {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	if bp := roundBeforePR(ctx, q, roundID); bp != nil && bp.Branch != "" {
+		return bp.Branch, true
+	}
+	return "", true
 }
 
 // prTaskID is the task a pull request is linked to (0: none).

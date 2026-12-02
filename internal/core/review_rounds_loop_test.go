@@ -649,7 +649,9 @@ func TestReviewRoundsCheckMarks(t *testing.T) {
 		{"out of form, then a wrong rejection", []string{"rejected"}, "unreadable once", []string{"[x.1] Merge loses an update"}, "fixed", AgainReview, [3]int{2, 1, 1}},
 		{"out of form twice", []string{"rejected"}, "unreadable", nil, "", AgainReview, [3]int{1, 0, 1}},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 			titles := []string{"Merge loses an update", "The comment is out of date"}[:len(tc.marks)]
 			r1 := e.review(titles...)
@@ -838,7 +840,9 @@ func TestReviewRoundsUnscoredLater(t *testing.T) {
 		{"a rejection unchecked, the model failing", errors.New("gateway: 500"), "rejected", "failed", AgainReview, 0, 1},
 		{"a rejection checked, the model waiting", &aiWaitError{}, "rejected", "done", AgainRejected, 0, 0},
 	} {
+		tc := tc
 		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
 			e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 			r1 := e.review("Merge loses an update")
 			e.mark(r1, "fixed")

@@ -642,3 +642,32 @@ func TestHeldShipEndedKeepsTheTurnUnlessTheTreeIsClean(t *testing.T) {
 		})
 	}
 }
+
+// A taskless held ship sends its branch on ship-news wait and ack requests so
+// the server can match its taskless review round (WP-2158).
+func TestHeldShipTasklessSendsBranch(t *testing.T) {
+	c, out, _, reqs := waitEnvReqs(t, say(map[string]any{
+		"outcome": "findings",
+		"text":    "1 finding on fix-typo",
+		"ids":     []int64{7},
+	}))
+	wait := time.Hour
+	no := false
+	so := shipOpts{noWait: &no, waitTimeout: &wait}
+	o := &openedPR{Held: "Pushed.", HeldNeedsAgent: new(bool), branch: "fix-typo"}
+	if _, _, done, err := c.waitHeldShip(heldFlags(), so, o, []byte(`{}`), "", ""); err != nil || !done {
+		t.Fatalf("done %v err %v", done, err)
+	}
+	if !strings.Contains(out.String(), "1 finding on fix-typo") {
+		t.Fatalf("out = %q", out.String())
+	}
+	seen := reqs.all()
+	if len(seen) != 2 {
+		t.Fatalf("requests = %d, want 2 (wait + ack): %+v", len(seen), seen)
+	}
+	for i, req := range seen {
+		if req["branch"] != "fix-typo" || req["task"] != "" {
+			t.Errorf("req[%d] = %+v, want branch=fix-typo task=''", i, req)
+		}
+	}
+}

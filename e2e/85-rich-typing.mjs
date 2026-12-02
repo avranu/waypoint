@@ -4,16 +4,11 @@
 // and opening the editor with a click moves nothing on the page.
 // Run after 01-signup-flow (user robin). RICH_TYPING_BROWSER=firefox|webkit
 // runs it under that engine (engine.mjs; `make e2e-webkit` runs WebKit in
-// Docker). Measured with E2E_LOOKS=one, 315 checks: Chromium and Firefox pass
-// all of them, and richdom.ts turns the rules on in both. With the rules
-// forced on, Playwright's WebKit fails 54 real checks (27 cases at two widths;
-// the click-to-edit checks pass there since WP-1758), plus page errors from
-// fetches a navigation cancels. So the rules stay off there (richdom.ts SUPPORTED, WP-1758)
-// and under WebKit the conversion cases FAIL by design: that mode measures
-// them, it does not pass.
+// Docker).
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
+import { formattedSwitch, toolbarOf, shape, navigationAbort, shownText } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -92,7 +87,7 @@ async function runLook([width, scheme]) {
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
   try {
   const page = await login(ctx);
-  page.on("pageerror", (e) => fail(`${tag} pageerror: ${e.message}`));
+  page.on("pageerror", (e) => navigationAbort(e.message) || fail(`${tag} pageerror: ${e.message}`));
   const make = async (title, description) =>
     (
       await page.request.post(base + "/api/v1/issues", {
@@ -126,7 +121,7 @@ async function runLook([width, scheme]) {
     await page.getByRole("button", { name: "Add a description…" }).click();
     await richBox.waitFor();
     await steps();
-    const html = await richBox.evaluate((el) => el.innerHTML);
+    const html = await shape(richBox);
     if (dom) {
       const good = typeof dom === "function" ? dom(html) : dom.test(html);
       ok(good, `${tag} ${name}: editor DOM (${html.replace(/​/g, "·").slice(0, 160)})`);
@@ -199,8 +194,9 @@ async function runLook([width, scheme]) {
       await press("Enter");
       await type("+ b");
     },
-    "- a\n\n- b",
-    /^<ul><li>a<\/li><\/ul><ul><li>b<\/li><\/ul>$/,
+    // A list typed right after another joins it (it is one list in markdown).
+    "- a\n- b",
+    /^<ul><li>a<\/li><li>b<\/li><\/ul>$/,
   );
 
   // 3. Tasks.
@@ -265,7 +261,7 @@ async function runLook([width, scheme]) {
       await type("after");
     },
     "```js\nconst a_b = 1 * 2\nx()\n```\n\nafter",
-    /<pre><code class="language-js">const a_b = 1 \* 2<br>x\(\)(<br>)?<\/code><\/pre><p>after<\/p>/,
+    /<pre><code class="language-js">const a_b = 1 \* 2(<br>|\n)x\(\)(<br>|\n)?<\/code><\/pre><p>after<\/p>/,
   );
   await typed(
     "bare fence on space",
@@ -280,6 +276,43 @@ async function runLook([width, scheme]) {
     "```\n# not a heading `x` **y**\n```\n\nafter",
     /<pre><code>[^<]*(<br>)?<\/code><\/pre><p>after<\/p>/,
   );
+  // A fence typed on a line after Shift+Enter, in a paragraph (WP-1855).
+  await typed(
+    "fence after a line break",
+    async () => {
+      await type("text");
+      await press("Shift+Enter");
+      await type("```");
+      await press("Enter");
+      await type("code");
+    },
+    "text\n\n```\ncode\n```",
+    /^<p>text<\/p><pre><code>code<\/code><\/pre>$/,
+  );
+  await typed(
+    "fence with language after a line break",
+    async () => {
+      await type("text");
+      await press("Shift+Enter");
+      await type("```js");
+      await press("Enter");
+      await type("code");
+    },
+    "text\n\n```js\ncode\n```",
+    /<p>text<\/p><pre><code class="language-js">code<\/code><\/pre>/,
+  );
+  await typed(
+    "bare fence on space after a line break",
+    async () => {
+      await type("text");
+      await press("Shift+Enter");
+      await type("``` ");
+      await type("code");
+    },
+    "text\n\n```\ncode\n```",
+    /<p>text<\/p><pre><code>code<\/code><\/pre>/,
+  );
+
   await typed(
     "code block Tab and ArrowDown",
     async () => {
@@ -303,7 +336,8 @@ async function runLook([width, scheme]) {
       await type("below");
     },
     "---\n\nbelow",
-    /<hr><p>below<\/p>/,
+    // The rule is made by the third dash; Enter then leaves an empty paragraph, which is not saved.
+    /<hr>(<p><\/p>)?<p>below<\/p>/,
   );
 
   for (const r of ["***", "___"])
@@ -431,12 +465,20 @@ async function runLook([width, scheme]) {
     async () => {
       await type("a ![p](/favicon.svg)");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/\ufeff/g, ""));
-      ok(t.trim() === "a ![p](/favicon.svg)", `${tag} undo after an image is the literal text (${JSON.stringify(t)})`);
+      const literal = /^<p>a !\[p\]\(\/favicon\.svg\)<\/p>$/;
+      let h = await shape(richBox);
+      ok(literal.test(h), `${tag} undo after an image is the literal text (${h})`);
+      // Redo puts the image back, and undo takes it back again: neither
+      // undoes more of what was typed.
       await press("Control+Shift+z");
+      h = await shape(richBox);
+      ok(/^<p>a <img src="\/favicon\.svg" alt="p"><\/p>$/.test(h), `${tag} redo after undoing an image is the image (${h})`);
+      await press("Control+z");
+      h = await shape(richBox);
+      ok(literal.test(h), `${tag} undo after that redo is the literal text again (${h})`);
     },
-    "a ![p](/favicon.svg)",
-    /<img src="\/favicon\.svg" alt="p">/,
+    "a ![p\\](/favicon.svg)",
+    (h) => !/<img/.test(h),
   );
 
   for (const src of [
@@ -463,7 +505,7 @@ async function runLook([width, scheme]) {
     async () => {
       await type("# ");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerHTML);
+      const t = await shape(richBox);
       ok(/^<p>#(&nbsp;| )<\/p>$/.test(t), `${tag} undo after "# " is the literal text (${t})`);
       // The restored text is selected, so typing would replace it.
       await press("End");
@@ -477,7 +519,7 @@ async function runLook([width, scheme]) {
     async () => {
       await type("a `code`");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/​/g, ""));
+      const t = await shownText(richBox);
       ok(t.trim() === "a `code`", `${tag} undo after the closing backtick is the literal text (${JSON.stringify(t)})`);
       await press("End");
       await type("!");
@@ -490,9 +532,24 @@ async function runLook([width, scheme]) {
     async () => {
       await type("**b**");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerText.replace(/\ufeff/g, ""));
+      const t = await shownText(richBox);
       ok(t.trim() === "**b**", `${tag} undo after the closing ** is the literal text (${JSON.stringify(t)})`);
       await press("Control+Shift+z");
+      // The other redo key does the same: nothing more to redo, nothing undone.
+      await press("Control+y");
+    },
+    "**b**",
+    /<strong>b<\/strong>/,
+  );
+  await typed(
+    "toolbar undo bold then redo",
+    async () => {
+      await type("**b**");
+      // The toolbar's buttons run what the keys run.
+      await toolbarOf(richBox).getByRole("button", { name: "Undo" }).click();
+      const t = await shownText(richBox);
+      ok(t.trim() === "**b**", `${tag} toolbar Undo after the closing ** is the literal text (${JSON.stringify(t)})`);
+      await toolbarOf(richBox).getByRole("button", { name: "Redo" }).click();
     },
     "**b**",
     /<strong>b<\/strong>/,
@@ -503,7 +560,7 @@ async function runLook([width, scheme]) {
     async () => {
       await type("- ");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerHTML);
+      const t = await shape(richBox);
       ok(/^<p>-(&nbsp;| )<\/p>$/.test(t), `${tag} undo after "- " is the literal text (${t})`);
       await press("End");
       await type("x");
@@ -517,7 +574,7 @@ async function runLook([width, scheme]) {
       await type("```");
       await press("Enter");
       await press("Control+z");
-      const t = await richBox.evaluate((el) => el.innerHTML);
+      const t = await shape(richBox);
       ok(/^<p>```<\/p>$/.test(t), `${tag} undo after Enter on a fence is the literal text (${t})`);
       await press("End");
       await type("x");
@@ -560,7 +617,8 @@ async function runLook([width, scheme]) {
         );
       });
     },
-    "x a\u2060b",
+    // A dropped U+FEFF is kept as it came (no parking characters exist any more).
+    "x a\ufeffb",
     null,
   );
 
@@ -586,36 +644,27 @@ async function runLook([width, scheme]) {
     "q",
     (h) => !/blockquote/.test(h),
   );
+  // Backspace right after "[ ] " takes the typed text back (the rule is undone); the next one deletes a character.
   await typed(
-    "backspace in an empty task leaves an empty bullet item",
+    "backspace right after the box gives back the typed [ ]",
     async () => {
       await type("[ ] ");
       await press("Backspace");
       await type("x");
     },
-    "- x",
-    /^<ul><li>\ufeff?x<\/li><\/ul>$/,
+    "[ ] x",
+    (h) => !/<ul/.test(h),
   );
   await typed(
-    "undo after backspace in an empty task gives the box back, with nothing typed in",
-    async () => {
-      await type("[ ] ");
-      await press("Backspace");
-      await press("Control+z");
-    },
-    null,
-    (h) => /<li>\ufeff?<input[^>]*class="task"/.test(h) && !/>[^<]*\.[^<]*</.test(h),
-  );
-  await typed(
-    "a second backspace in an emptied task leaves the empty bullet item",
+    "a second backspace after the box deletes one character",
     async () => {
       await type("[ ] ");
       await press("Backspace");
       await press("Backspace");
       await type("y");
     },
-    "- y",
-    /^<ul><li>\ufeff?y<\/li><\/ul>$/,
+    "[ ]y",
+    (h) => !/<ul/.test(h),
   );
   // Enter inside a heading splits it in two, a new line of the same level in
   // the markdown, not a space within one line.
@@ -634,12 +683,11 @@ async function runLook([width, scheme]) {
     async () => {
       await type("[ ] t");
       await press("Home");
-      await press("ArrowRight");
-      await press("ArrowRight");
       await press("Backspace");
     },
-    "- t",
-    (h) => !/<input/.test(h),
+    // Backspace at the start of a task takes it out of the list (it no longer turns into a bullet).
+    "t",
+    (h) => !/<input|<ul/.test(h),
   );
   await typed(
     "backspace deletes one visible character after inline code",
@@ -652,7 +700,7 @@ async function runLook([width, scheme]) {
       await type("X");
     },
     "`aX`",
-    (h) => /<code>aX<\/code>/.test(h) || /<code>a<\/code>[^<]*X/.test(h),
+    (h) => /<code>aX<\/code>/.test(h),
   );
   await typed(
     "arrows over the caret parking space move one character",
@@ -697,8 +745,9 @@ async function runLook([width, scheme]) {
       await press("Home");
       await type("``` ");
     },
-    "\\`\\`\\` foo",
-    (h) => /foo/.test(h) && !/<pre/.test(h),
+    // The text after the caret goes into the block (WP-1791).
+    "```\nfoo\n```",
+    /<pre><code>foo<\/code><\/pre>/,
   );
   await typed(
     "Enter in the middle of a task keeps the text",
@@ -715,8 +764,6 @@ async function runLook([width, scheme]) {
     async () => {
       await type("[ ] milk");
       await press("Home");
-      await press("ArrowRight");
-      await press("ArrowRight");
       await press("Enter");
     },
     "- [ ]\n- [ ] milk",
@@ -730,8 +777,10 @@ async function runLook([width, scheme]) {
     await press("Enter");
     await type("[ ] ");
     await type("t");
-    const h = await richBox.evaluate((el) => el.innerHTML);
-    ok(/<li>first<\/li><li><input[^>]*class="task"[^>]*>[^<]*t<\/li>/.test(h), `${tag} "[ ] " typed at the start of a bullet makes it a task (${h.slice(0, 160)})`);
+    const h = await shape(richBox);
+    ok(/<li>first<\/li><\/ul><ul><li><input[^>]*class="task"[^>]*>[^<]*t<\/li>/.test(h), `${tag} "[ ] " typed at the start of a bullet makes it a task (${h.slice(0, 160)})`);
+    // The editor's list is all bullets or all tasks, so the task item starts
+    // its own; saved, the two are the one list again.
     await closeAndCheck(i, "task in a bullet", "- first\n- [ ] t");
   }
 
@@ -747,13 +796,32 @@ async function runLook([width, scheme]) {
     await type("``` ");
     await press("End");
     await type(" `x` y");
-    const h = await richBox.evaluate((el) => el.innerHTML);
+    const h = await shape(richBox);
     ok(/<table/.test(h) && !/<(ul|h1|pre)\b/.test(h), `${tag} block rules typed in a table cell leave the table alone (${h.slice(0, 200)})`);
     ok(/<th>[^<]*<code>x<\/code>/.test(h) && !/<code>x<\/code>[^<]*y<\/code>/.test(h), `${tag} inline code typed in a cell converts, inside that cell (${h.slice(0, 200)})`);
     await done.click();
     await richBox.waitFor({ state: "detached" });
     const got = await desc(i.key);
     ok(/^\| .*\|\n\| --- \| --- \|\n\| 1 \| 2 \|$/.test(got) && got.includes("`x`") && got.includes("- # \\`\\`\\` "), `${tag} the table is still a table in the saved markdown (${JSON.stringify(got)})`);
+  }
+  // Enter after a fence in a cell opens no block of code either: the backticks
+  // stay the cell's text (Space, Enter and composition share the one rule).
+  {
+    const i = await openDesc("Table fence Enter", "| a |\n| --- |\n| 1 |");
+    await page.locator(".prose-wp td").first().click();
+    await richBox.waitFor();
+    await press("End");
+    await press("Backspace");
+    await type("```js");
+    await press("Enter");
+    const h = await shape(richBox);
+    ok(/<table/.test(h) && !/<pre\b/.test(h) && /<td>[\s\S]*```js/.test(h), `${tag} Enter after a fence in a table cell leaves it text (${h.slice(0, 200)})`);
+    // Backspace joins the line Enter split off back onto it.
+    await press("Backspace");
+    await done.click();
+    await richBox.waitFor({ state: "detached" });
+    const got = await desc(i.key);
+    ok(got === "| a |\n| --- |\n| \\`\\`\\`js |", `${tag} ...and is saved as the cell's text (${JSON.stringify(got)})`);
   }
 
   // Opening by keyboard puts the caret after a trailing link or code.
@@ -827,16 +895,19 @@ async function runLook([width, scheme]) {
     null,
   );
 
-  // Backspace over the parking space takes one visible character, an emoji too.
+  // Backspace takes one visible character, an emoji too, inside code.
   await typed(
-    "backspace over the parking space after an emoji",
+    "backspace over an emoji inside code",
     async () => {
       await type("`a\u{1F600}`");
+      await press("Home");
+      await press("ArrowRight");
+      await press("ArrowRight");
       await press("Backspace");
       await type("X");
     },
     "`aX`",
-    (h) => /<code>aX<\/code>/.test(h) || /<code>a<\/code>[^<]*X/.test(h),
+    (h) => /<code>aX<\/code>/.test(h),
   );
 
   // A rule that throws must not lose the typed text.
@@ -886,7 +957,7 @@ async function runLook([width, scheme]) {
     await dialog.waitFor();
     await dialog.locator('.prose-wp[title="Click or press Enter to edit"]').first().click();
     await richBox.waitFor();
-    const tb = page.getByRole("toolbar", { name: "Formatting" });
+    const tb = toolbarOf(richBox);
     const box = await tb.boundingBox();
     ok(box && box.y >= 0 && box.y + box.height <= height && box.x >= 0 && box.x + box.width <= width + 0.5, `${tag} the toolbar is on screen in the sheet (${JSON.stringify(box)})`);
     const hit = await tb.evaluate((el) => {
@@ -909,7 +980,7 @@ async function runLook([width, scheme]) {
     const i = await openDesc("Toolbar cue", "Words.");
     await viewBox.click();
     await richBox.waitFor();
-    const tb = page.getByRole("toolbar", { name: "Formatting" });
+    const tb = toolbarOf(richBox);
     const state = () =>
       tb.evaluate((el) => ({
         fade: el.getAttribute("data-fade"),
@@ -926,10 +997,20 @@ async function runLook([width, scheme]) {
     const b = await state();
     ok(b.fade === "left" && b.mask && b.mask !== "none", `${tag} at the end the fade is on the left only (${JSON.stringify(b)})`);
     await page.screenshot({ path: `${out}/rich-toolbar-cue-end-${tag}.png` });
-    await page.getByRole("button", { name: "Edit as markdown" }).click();
+    const asMd = toolbarOf(richBox).getByRole("button", { name: "Edit as markdown" });
+    // The first box around the button that clips it must scroll, or a
+    // person could not reach what it hides.
+    const clip = await asMd.evaluate((b) => {
+      for (let n = b.parentElement; n; n = n.parentElement) {
+        const o = getComputedStyle(n).overflowX;
+        if (o !== "visible") return o;
+      }
+      return "visible";
+    });
+    ok(clip === "auto" || clip === "scroll", `${tag} "Edit as markdown" is reachable by scrolling the toolbar (overflow-x: ${clip})`);
+    await asMd.click();
     await page.locator('textarea[aria-label="Description"]').waitFor();
-    ok(true, `${tag} "Edit as markdown" is reachable by scrolling the toolbar`);
-    await page.getByRole("button", { name: "Edit formatted" }).click();
+    await formattedSwitch(page.locator('textarea[aria-label="Description"]')).click();
     await richBox.waitFor();
     await press("Escape");
     await page.setViewportSize({ width, height });
@@ -1023,7 +1104,11 @@ async function runLook([width, scheme]) {
         };
         const sel = "p,h1,h2,h3,li,ul,ol,pre,blockquote,table,hr";
         // The code blocks' copy button is not part of the text.
-        const blocks = Array.from(el.querySelectorAll(sel)).filter((e) => !e.closest(".code-copy"));
+        // The editor wraps a list item's and a cell's text in a paragraph of its own;
+        // the box that holds it is the one compared.
+        const blocks = Array.from(el.querySelectorAll(sel)).filter(
+          (e) => !e.closest(".code-copy") && !e.matches("li > p, li > div > p, td > p, th > p"),
+        );
         return {
           scrollY: window.scrollY,
           scrollers,
@@ -1083,7 +1168,7 @@ async function runLook([width, scheme]) {
       caret.collapsed && w0 >= 0 && caret.offset >= w0 && caret.offset <= w0 + "plainwordnumber3x".length,
       `${tag} the caret is inside the clicked word (offset ${caret.offset}, word at ${w0})`,
     );
-    const tb = page.getByRole("toolbar", { name: "Formatting" });
+    const tb = toolbarOf(richBox);
     const tbBox = await tb.boundingBox();
     ok(tbBox && tbBox.y >= 0 && tbBox.y + tbBox.height <= height && tbBox.x >= 0 && tbBox.x + tbBox.width <= width + 0.5, `${tag} the toolbar is on screen (${JSON.stringify(tbBox)})`);
     const hit = await tb.evaluate((el) => {

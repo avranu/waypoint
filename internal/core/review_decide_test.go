@@ -173,7 +173,8 @@ func TestDecideRoundCells(t *testing.T) {
 		{"a held ship's round pending when its run ended: skipped", roundIn{State: RoundPending, Unshipped: true, Carried: true}, doEnd},
 		{"a held ship's round running when its run ended: interrupted", roundIn{State: RoundRunning, Unshipped: true, Session: true}, doEnd},
 		{"superseded, still within the wait: waits", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: time.Minute}, doWait},
-		{"superseded and the wait is over: shipped, not a wait with no time left", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doShipCarried},
+		{"superseded, successor still live past the wait: waits", roundIn{State: RoundDone, Superseded: true, SuccessorLive: true, RunOpen: true, Unshipped: true, SinceChange: 48 * time.Hour}, doWait},
+		{"superseded and the wait is over with no live successor: released unarmed, never shipped as reviewed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doRelease},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
 	}
 	for _, c := range cases {
@@ -232,58 +233,88 @@ func TestDecideRoundReleaseOrHold(t *testing.T) {
 // Nothing waits or tells without a named thing and a time left (WP-1370,
 // WP-1325).
 func TestDecideEndedRoundNeverStrands(t *testing.T) {
-	bools := []bool{false, true}
+	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
+	reads := []string{"", "rules", readPending, readDone, readFailed}
+	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
+	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
 	n := 0
-	for _, state := range []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed} {
-		for _, read := range []string{"", readPending, readDone, readFailed, "rules"} {
-			for _, audit := range []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed} {
-				for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
-					for _, since := range []time.Duration{0, 48 * time.Hour} {
-						for _, sinceEnd := range []time.Duration{0, strandedShipWindow + time.Hour} {
-							for mask := 0; mask < 1<<11; mask++ {
-								flag := func(i int) bool { return mask&(1<<i) != 0 }
-								in := roundIn{State: state, Read: read, Audit: audit, Check: check, CheckMarks: 1, SinceStart: since, SinceChange: since, SinceEnd: sinceEnd,
-									Undecided: 1, RunOpen: false,
-									Session: flag(0), Superseded: flag(1), Carried: flag(2), PROpen: flag(3), PRGone: flag(4), Resolved: flag(5), Linked: flag(6),
-									Newer: flag(7), Taken: flag(8), Unshipped: flag(9), SessionEnded: flag(10)}
-								if state == RoundSkipped || state == RoundFailed || state == RoundInterrupted {
-									in.Release = "the review " + state
-									if flag(0) && flag(1) {
-										in.Release = ""
-									}
-								}
-								out := decideRound(in)
-								n++
-								name := func() string { return fmt.Sprintf("%+v -> %+v", in, out) }
-								switch out.Do {
-								case doNothing:
-									if out.Settled == "" {
-										t.Fatalf("left alone with no reason: %s", name())
-									}
-								case doWait, doTell:
-									if out.For == "" || out.Until <= 0 {
-										t.Fatalf("waits on nothing or with no time left: %s", name())
-									}
-								case doEnd:
-									if out.To == "" || out.Why == "" {
-										t.Fatalf("an end that says nothing: %s", name())
-									}
-								case doReleaseAfterRunEnded:
-									if !in.Unshipped || in.PROpen || in.PRGone || in.Linked || in.Resolved || in.Superseded || in.Newer || in.Taken || in.SinceEnd > strandedShipWindow || out.Why == "" {
-										t.Fatalf("released a round that is left alone: %s", name())
-									}
-								}
-								free := in.Unshipped && !in.PROpen && !in.PRGone && !in.Linked && !in.Resolved && !in.Superseded && !in.Newer && !in.Taken && in.SinceEnd <= strandedShipWindow
-								over := state == RoundSkipped || state == RoundFailed || state == RoundInterrupted
-								unreviewed := state == RoundDone && !in.reviewed()
-								if free && out.Do != doEnd && (!unreviewed || (out.Do != doTell && out.Do != doWait)) && (state == RoundDone || (over && in.Release != "")) && out.Do != doReleaseAfterRunEnded {
-									t.Fatalf("an unshipped round of an ended run isn't released: %s", name())
-								}
-								if free && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
-									t.Fatalf("an unshipped round of an ended run keeps going: %s", name())
-								}
-								_ = bools
+	// With RunOpen=false, decideRound delegates to endOf and decideEnded, which
+	// do not inspect Read or Check. Sweep the full 11-bit flag space once and
+	// explicitly verify invariance across Read x Check below.
+	for _, state := range states {
+		for _, audit := range audits {
+			for _, since := range []time.Duration{0, 48 * time.Hour} {
+				for _, sinceEnd := range []time.Duration{0, strandedShipWindow + time.Hour} {
+					for mask := 0; mask < 1<<11; mask++ {
+						flag := func(i int) bool { return mask&(1<<i) != 0 }
+						in := roundIn{State: state, Read: readDone, Audit: audit, Check: checkAbsent, CheckMarks: 1, SinceStart: since, SinceChange: since, SinceEnd: sinceEnd,
+							Undecided: 1, RunOpen: false,
+							Session: flag(0), Superseded: flag(1), Carried: flag(2), PROpen: flag(3), PRGone: flag(4), Resolved: flag(5), Linked: flag(6),
+							Newer: flag(7), Taken: flag(8), Unshipped: flag(9), SessionEnded: flag(10)}
+						if state == RoundSkipped || state == RoundFailed || state == RoundInterrupted {
+							in.Release = "the review " + state
+							if flag(0) && flag(1) {
+								in.Release = ""
 							}
+						}
+						out := decideRound(in)
+						n++
+						name := func() string { return fmt.Sprintf("%+v -> %+v", in, out) }
+						switch out.Do {
+						case doNothing:
+							if out.Settled == "" {
+								t.Fatalf("left alone with no reason: %s", name())
+							}
+						case doWait, doTell:
+							if out.For == "" || out.Until <= 0 {
+								t.Fatalf("waits on nothing or with no time left: %s", name())
+							}
+						case doEnd:
+							if out.To == "" || out.Why == "" {
+								t.Fatalf("an end that says nothing: %s", name())
+							}
+						case doReleaseAfterRunEnded:
+							if !in.Unshipped || in.PROpen || in.PRGone || in.Linked || in.Resolved || in.Superseded || in.Newer || in.Taken || in.SinceEnd > strandedShipWindow || out.Why == "" {
+								t.Fatalf("released a round that is left alone: %s", name())
+							}
+						}
+						free := in.Unshipped && !in.PROpen && !in.PRGone && !in.Linked && !in.Resolved && !in.Superseded && !in.Newer && !in.Taken && in.SinceEnd <= strandedShipWindow
+						over := state == RoundSkipped || state == RoundFailed || state == RoundInterrupted
+						unreviewed := state == RoundDone && !in.reviewed()
+						if free && out.Do != doEnd && (!unreviewed || (out.Do != doTell && out.Do != doWait)) && (state == RoundDone || (over && in.Release != "")) && out.Do != doReleaseAfterRunEnded {
+							t.Fatalf("an unshipped round of an ended run isn't released: %s", name())
+						}
+						if free && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
+							t.Fatalf("an unshipped round of an ended run keeps going: %s", name())
+						}
+					}
+				}
+			}
+		}
+	}
+	// Verify ended rounds remain invariant to Read and Check across every state,
+	// audit value, and representative flag masks across the 11-bit space.
+	sampleMasks := []int{0, 1 << 0, 1 << 9, (1 << 0) | (1 << 9), (1 << 2) | (1 << 3), (1 << 4) | (1 << 9), (1 << 5) | (1 << 6), (1 << 7) | (1 << 8) | (1 << 9), (1 << 10) | (1 << 9), (1 << 11) - 1}
+	for _, state := range states {
+		for _, audit := range audits {
+			for _, mask := range sampleMasks {
+				flag := func(i int) bool { return mask&(1<<i) != 0 }
+				base := roundIn{
+					State: state, Read: readDone, Audit: audit, Check: checkAbsent, CheckMarks: 1, Undecided: 1,
+					Session: flag(0), Superseded: flag(1), Carried: flag(2), PROpen: flag(3), PRGone: flag(4),
+					Resolved: flag(5), Linked: flag(6), Newer: flag(7), Taken: flag(8), Unshipped: flag(9), SessionEnded: flag(10),
+				}
+				if state == RoundSkipped || state == RoundFailed || state == RoundInterrupted {
+					base.Release = "the review " + state
+				}
+				want := decideRound(base)
+				for _, read := range reads {
+					for _, check := range checks {
+						alt := base
+						alt.Read, alt.Check = read, check
+						n++
+						if got := decideRound(alt); got != want {
+							t.Fatalf("ended round varied with read=%q check=%q: %+v -> %+v, want %+v", read, check, alt, got, want)
 						}
 					}
 				}

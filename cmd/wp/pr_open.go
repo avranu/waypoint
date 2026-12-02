@@ -112,6 +112,7 @@ type openedPR struct {
 	QualityWarnings []string                           `json:"quality_warnings"`
 	QualityChecks   []core.PipelineDeterministicResult `json:"quality_checks"`
 	key             string
+	branch          string
 	why             string
 	tested          *shipEvidence
 }
@@ -319,7 +320,8 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if err != nil {
 		return false, err
 	}
-	summary, kept := c.shipSummary(cmpStr(key, o.key), *so.summary, so.summaryGiven)
+	summaryKey := cmpStr(cmpStr(key, o.key), branchSummaryKey(o.branch))
+	summary, kept := c.shipSummary(summaryKey, *so.summary, so.summaryGiven)
 	if kept && !c.asJSON {
 		c.println("Using the --summary you gave this task's last wp ship (--summary \"\" drops it).")
 	}
@@ -333,7 +335,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if o.Held != "" {
 		keptWhy, putOff := "", ""
 		if summary != "" {
-			c.keepSummaries(keys, cmpStr(key, o.key), summary)
+			c.keepSummaries(keys, summaryKey, summary)
 			t := readShipTurn(o)
 			putOff = t.putOff
 			keptWhy = shipNeedsAgent(o, so.before, nil, t)
@@ -459,16 +461,16 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	if armed || babysat {
 		turn = readShipTurn(o)
 	}
-	if task := cmpStr(key, o.key); task != "" && babysat {
+	if task, branch := cmpStr(key, o.key), o.branch; (task != "" || branch != "") && babysat {
 		why := shipNeedsAgent(o, so.before, wrong, turn)
 		if c.canWaitChecks(so, o, babysat, why) {
 			if summary != "" {
 				// The wait may end on failed checks: the next wp ship is the
 				// one that ends the turn with this summary.
-				c.keepSummaries(keys, cmpStr(key, o.key), summary)
+				c.keepSummaries(keys, summaryKey, summary)
 			}
 			head, _ := localGit("rev-parse", "HEAD")
-			if done, err := c.waitShipChecks(task, d.ID, d.Number, strings.TrimSpace(head), so.waitLeft()); err != nil || done {
+			if done, err := c.waitShipChecks(task, branch, d.ID, d.Number, strings.TrimSpace(head), so.waitLeft()); err != nil || done {
 				return false, err
 			}
 		}
@@ -478,7 +480,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 			c.println(turn.putOff)
 		}
 		if summary != "" {
-			c.keepSummaries(keys, cmpStr(key, o.key), summary)
+			c.keepSummaries(keys, summaryKey, summary)
 			why := shipNeedsAgent(o, so.before, wrong, turn)
 			if why == "" && c.endTurnAfterShip(cmpStr(key, o.key), fillSummary(summary, o.key, d)) {
 				c.println(shipEndsLine)
@@ -487,7 +489,7 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 		}
 		c.println(shipReply(o.ShipReply, o.key, d, turn.dirty))
 	} else if summary != "" {
-		c.keepSummaries(keys, cmpStr(key, o.key), summary)
+		c.keepSummaries(keys, summaryKey, summary)
 	}
 	return false, nil
 }
@@ -794,7 +796,7 @@ func (c *cli) openPR(f prOpenFlags) (*openedPR, []byte, error) {
 	if o.Pull == nil && o.Held == "" {
 		return nil, nil, errors.New("the server opened the pull request but didn't describe it")
 	}
-	o.key, o.why, o.tested = key, why, tested
+	o.key, o.branch, o.why, o.tested = key, branch, why, tested
 	return &o, raw, nil
 }
 

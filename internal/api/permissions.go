@@ -486,6 +486,7 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/audits/{id}":                                     core.PermPullsRead,
 	"POST /api/v1/audits":                                         core.PermAuditsRun,
 	"POST /api/v1/audits/findings":                                permAlways,
+	"POST /api/v1/audits/report":                                  core.PermIssuesComment,
 	"POST /api/v1/audits/{id}/rerun":                              core.PermAuditsRun,
 	"POST /api/v1/audits/{id}/cancel":                             core.PermAuditsRun,
 	"POST /api/v1/audits/{id}/fix":                                core.PermAuditsRun,

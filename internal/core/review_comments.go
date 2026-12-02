@@ -13,6 +13,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -1491,9 +1492,11 @@ type PRTodo struct {
 	Refused *BabysitRound `json:"refused,omitempty"`
 	// Intent is what the pull request is for, which every verdict is
 	// weighed against (WP-440).
-	Intent       *PRIntent `json:"intent,omitempty"`
-	Text         string    `json:"text"` // all of it, as `wp pr todo` prints it
-	intent, work string
+	Intent               *PRIntent `json:"intent,omitempty"`
+	Text                 string    `json:"text"` // all of it, as `wp pr todo` prints it
+	intent, work         string
+	timeLimitReruns      int
+	timeLimitConsecutive bool
 }
 
 // TodoComment is a review comment left to deal with, with the code it is on.
@@ -1612,6 +1615,9 @@ func (s *Service) packetOf(ctx context.Context, actor *Actor, pr *PullRequest, a
 	t.Intent = s.prIntent(ctx, actor, pr)
 	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err == nil && b != nil {
 		t.Babysit = b
+		if failedCI && slices.ContainsFunc(t.Checks, func(c CheckLog) bool { return c.Fault != nil && c.Fault.Kind == faultTimeLimit }) {
+			t.timeLimitReruns, t.timeLimitConsecutive = s.timeLimitExhaustedReruns(ctx, b, pr, s.headRunnerFaults(ctx, pr))
+		}
 		if all {
 			t.Refused = refusedRound(b, pr.HeadSHA)
 		}
@@ -1701,7 +1707,17 @@ func (t *PRTodo) render() string {
 				fmt.Fprintf(&b, "%s\n", c.URL)
 			}
 			if c.Fault != nil {
-				fmt.Fprintf(&b, "Failed on its runner: %s. This is %s\n", c.Fault.Words(), c.Fault.Advice())
+				if c.Fault.Kind == faultTimeLimit && t.timeLimitReruns > 0 {
+					if t.timeLimitConsecutive {
+						fmt.Fprintf(&b, "Failed on its runner: %s. Waypoint already re-ran it %d time%s on %s and it hit timeout-minutes %d consecutive times (not a one-off runner issue): find what made the job slow and speed it up, or raise the workflow's timeout-minutes.\n",
+							c.Fault.Words(), t.timeLimitReruns, kernel.PluralS(t.timeLimitReruns), kernel.ShortSHA(t.HeadSHA), t.timeLimitReruns+1)
+					} else {
+						fmt.Fprintf(&b, "Failed on its runner: %s. Waypoint already re-ran it %d time%s on %s and automatic re-runs are exhausted: find what made the job slow and speed it up, or raise the workflow's timeout-minutes.\n",
+							c.Fault.Words(), t.timeLimitReruns, kernel.PluralS(t.timeLimitReruns), kernel.ShortSHA(t.HeadSHA))
+					}
+				} else {
+					fmt.Fprintf(&b, "Failed on its runner: %s. This is %s\n", c.Fault.Words(), c.Fault.Advice())
+				}
 			}
 			switch {
 			case c.Text != "":
