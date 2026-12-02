@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -397,5 +398,242 @@ func TestPipelineShowMarksGatedExpandedChecksOff(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("pipeline show output lacks %q:\n%s", want, out.String())
 		}
+	}
+}
+
+func TestPipelineSimulateRunsResetExportAndAlarmsCLI(t *testing.T) {
+	var gotSim core.PipelineSimulateInput
+	var gotResetVer string
+	var gotRunsQuery string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch {
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects":
+			_, _ = w.Write([]byte(`[{"id":1,"key":"WP","name":"Waypoint","matched_by":"key"}]`))
+		case r.Method == "POST" && r.URL.Path == "/api/v1/projects/WP/pipeline/simulate":
+			if err := json.NewDecoder(r.Body).Decode(&gotSim); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			_ = json.NewEncoder(w).Encode(core.PipelineSimulateResult{
+				Repo:      gotSim.Repo,
+				Source:    "draft",
+				Stakes:    gotSim.Stakes,
+				Round:     gotSim.Round,
+				HumanTask: gotSim.HumanTask != nil && *gotSim.HumanTask,
+				DiffProfile: core.PipelineDiffProfile{
+					DiffType:   "code",
+					RenderedUI: true,
+					Domains:    []string{"api_security", "frontend_ui"},
+				},
+				PreTask: []core.PipelineSimulatedPreTaskStep{
+					{ID: "git_sync", Label: "Git Fetch", Kind: "git_sync", Phase: "pre_launch", Enabled: true, WillRun: true, Source: "system"},
+				},
+				Deterministic: []core.PipelineSimulatedGate{
+					{ID: "secrets", Label: "Secret Scanner", Mode: "block", WillRun: true, TriggeredHint: "scans all added diff lines", Source: "system"},
+					{ID: "ui_screenshots", Label: "UI Screenshots", Mode: "warn", WillRun: true, TriggeredHint: "triggered by 1 rendered UI file(s)", Source: "system"},
+				},
+				Checks: []core.PipelineSimulatedCheck{
+					{ID: "tests", Label: "Test Coverage", Tier: "mechanical", EveryRound: true, Model: "haiku", WillRun: true, Source: "system"},
+					{ID: "improve", Label: "Propose & Judge", Tier: "propose_judge", Expanded: true, Model: "haiku", JudgeModel: "sonnet", WillRun: false, SkipReason: "expanded checks off", Source: "system"},
+				},
+				Council: core.PipelineSimulatedCouncil{
+					Enabled:              true,
+					WillRun:              true,
+					Families:             []string{"grok", "gemini", "claude"},
+					MaxConcurrentGateway: 4,
+					ReportOpenLLMs:       true,
+					Source:               "draft",
+					FamilyCaveat:         "families may be skipped at run time",
+				},
+				Loop:       core.PipelineLoopPolicy{MaxRounds: 6, YieldFloor: 0.25, NeedBase: 1, NeedGrowth: 2},
+				LoopEnded:  gotSim.Round > 6,
+				Aggregator: core.PipelineAggregatorConfig{MaxFindings: 20},
+				Counts: core.PipelineSimulateCounts{
+					PreTaskActive:      1,
+					PreTaskTotal:       1,
+					DeterministicBlock: 1,
+					DeterministicWarn:  1,
+					ChecksActive:       1,
+					ChecksSkipped:      1,
+					CouncilFamilies:    3,
+				},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			exp := false
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{
+				ProjectID:    1,
+				Repo:         r.URL.Query().Get("repo"),
+				Source:       "repo",
+				Version:      3,
+				RepoOverride: core.PipelineConfigOverride{ExpandedChecks: &exp},
+			})
+		case r.Method == "DELETE" && r.URL.Path == "/api/v1/projects/WP/pipeline":
+			gotResetVer = r.URL.Query().Get("version")
+			_ = json.NewEncoder(w).Encode(core.ResolvedPipeline{ProjectID: 1, Repo: r.URL.Query().Get("repo"), Source: "user", Version: 4})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/runs":
+			gotRunsQuery = r.URL.RawQuery
+			if r.URL.Query().Get("check") == "empty" {
+				_, _ = w.Write([]byte(`[]`))
+				return
+			}
+			_ = json.NewEncoder(w).Encode([]core.PipelineCheckRunRecord{
+				{IssueKey: "WP-42", Phase: "pre_ship", CheckName: "improve", Model: "haiku", JudgeModel: "sonnet", DiffType: "code", Verdict: "warn", FindingsCount: 3, ConfirmedCount: 2, FixedCount: 2, RejectedCount: 0, DurationMS: 420},
+			})
+		case r.Method == "GET" && r.URL.Path == "/api/v1/projects/WP/pipeline/efficacy":
+			_ = json.NewEncoder(w).Encode(core.PipelineEfficacyReport{
+				Days: 14, TotalRuns: 12, TotalCostUSD: 0.145,
+				ByCheck: []core.PipelineCheckEfficacyStat{
+					{CheckName: "improve", Model: "haiku", JudgeModel: "sonnet", DiffType: "code", Runs: 12, ConfirmationRate: 0.5, SettledPrecision: 0.2, Fixed: 2, Rejected: 8, PriorWeight: 0.25, TotalCostUSD: 0.145},
+				},
+				Alarms: []core.PipelineEfficacyAlarm{
+					{Severity: "medium", Kind: "low_precision", Target: "improve", Message: `Check "improve" has low settled precision 20%`},
+				},
+			})
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+
+	diffFile := filepath.Join(cfgDir, "change.diff")
+	_ = os.WriteFile(diffFile, []byte("diff --git a/a.go b/a.go\n+func f() {}\n"), 0o600)
+	ovFile := filepath.Join(cfgDir, "draft.json")
+	_ = os.WriteFile(ovFile, []byte(`{"multi_model":{"enabled":true}}`), 0o600)
+
+	// 1. wp pipeline simulate (text)
+	var out, errb bytes.Buffer
+	code := run([]string{
+		"pipeline", "simulate", "-p", "WP", "--repo", "org/app",
+		"--paths", "internal/api/auth.go,web/src/Login.tsx",
+		"--diff-file", diffFile, "--override-file", ovFile,
+		"--stakes", "high", "--round", "1", "--human=false",
+	}, &out, &errb)
+	if code != 0 {
+		t.Fatalf("pipeline simulate failed: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if gotSim.Repo != "org/app" || len(gotSim.Paths) != 2 || gotSim.Stakes != "high" || gotSim.HumanTask == nil || *gotSim.HumanTask || gotSim.Overrides == nil || gotSim.Overrides.MultiModel == nil || !*gotSim.Overrides.MultiModel.Enabled {
+		t.Fatalf("unexpected simulate request payload: %+v", gotSim)
+	}
+	for _, want := range []string{
+		"Pipeline Simulation [WP] scope=org/app source=draft stakes=high round=1 author=agent",
+		"domains=[api_security, frontend_ui]",
+		"[RUN ] git_sync",
+		"[block] secrets",
+		"[RUN ] tests",
+		"[SKIP] improve",
+		"model=haiku->sonnet",
+		"families=[grok,gemini,claude]",
+		"(families may be skipped at run time)",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("simulate output missing %q:\n%s", want, out.String())
+		}
+	}
+
+	// 2. wp pipeline simulate --json (defaults --stakes to "" / server unknown) + validation & file errors
+	gotSim = core.PipelineSimulateInput{}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--json"}, &out, &errb); code != 0 || !strings.Contains(out.String(), `"diff_profile"`) || gotSim.Stakes != "" {
+		t.Fatalf("pipeline simulate --json: code=%d stakes=%q out=%s err=%s", code, gotSim.Stakes, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--round", "99"}, &out, &errb); code == 0 {
+		t.Fatalf("expected invalid --round to fail")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--human=maybe"}, &out, &errb); code == 0 {
+		t.Fatalf("expected invalid --human to fail")
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", filepath.Join(cfgDir, "missing.diff")}, &out, &errb); code == 0 {
+		t.Fatalf("expected missing --diff-file to fail")
+	}
+	badOv := filepath.Join(cfgDir, "bad.json")
+	_ = os.WriteFile(badOv, []byte(`{not-json`), 0o600)
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--override-file", badOv}, &out, &errb); code == 0 {
+		t.Fatalf("expected invalid --override-file JSON to fail")
+	}
+	// Stdin "-" diff-file reads diff text cleanly.
+	oldStdin := os.Stdin
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = wPipe.WriteString("diff --git a/stdin.go b/stdin.go\n--- a/stdin.go\n+++ b/stdin.go\n@@ -0,0 +1,1 @@\n+package s\n")
+	_ = wPipe.Close()
+	os.Stdin = rPipe
+	out.Reset()
+	errb.Reset()
+	code = run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", "-"}, &out, &errb)
+	os.Stdin = oldStdin
+	_ = rPipe.Close()
+	if code != 0 || !strings.Contains(gotSim.Diff, "stdin.go") {
+		t.Fatalf("pipeline simulate --diff-file -: code=%d diff=%q err=%s", code, gotSim.Diff, errb.String())
+	}
+
+	// Client-side bounds and path merging (2575.14 / 2603.15): round 0 and an
+	// oversized diff fail before any request; positional paths join --paths;
+	// a round past max_rounds says the loop ends.
+	sentinel := core.PipelineSimulateInput{Repo: "untouched"}
+	gotSim = sentinel
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--round", "0"}, &out, &errb); code == 0 || gotSim.Repo != "untouched" {
+		t.Fatalf("expected --round 0 to fail before a request: code=%d sent=%+v", code, gotSim)
+	}
+	bigDiff := filepath.Join(cfgDir, "big.diff")
+	_ = os.WriteFile(bigDiff, bytes.Repeat([]byte("a"), core.PipelineMaxSimulateDiffBytes+1), 0o600)
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--diff-file", bigDiff}, &out, &errb); code == 0 || gotSim.Repo != "untouched" || !strings.Contains(errb.String(), "diff exceeds") {
+		t.Fatalf("expected oversized --diff-file to fail before a request: code=%d err=%s", code, errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "simulate", "-p", "WP", "--paths", "a.go", "--round", "7", "b.go", "c.go"}, &out, &errb); code != 0 ||
+		!slices.Equal(gotSim.Paths, []string{"a.go", "b.go", "c.go"}) || gotSim.Round != 7 {
+		t.Fatalf("positional paths: code=%d paths=%v round=%d err=%s", code, gotSim.Paths, gotSim.Round, errb.String())
+	}
+	if !strings.Contains(out.String(), "Round 7 is past max_rounds=6") {
+		t.Fatalf("round past the loop cap should say so:\n%s", out.String())
+	}
+
+	// 3. wp pipeline export, reset (--version), runs (populated & empty), efficacy with alarms
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "export", "-p", "WP", "--repo", "org/app"}, &out, &errb); code != 0 || !strings.Contains(out.String(), `"expanded_checks": false`) {
+		t.Fatalf("pipeline export: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "reset", "-p", "WP", "--repo", "org/app", "--version", "3"}, &out, &errb); code != 0 || gotResetVer != "3" || !strings.Contains(out.String(), "inheriting from user") {
+		t.Fatalf("pipeline reset: code=%d ver=%q out=%s err=%s", code, gotResetVer, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "runs", "-p", "WP", "--issue", "WP-42", "--phase", "pre_ship", "--check", "improve", "--limit", "10"}, &out, &errb); code != 0 || !strings.Contains(gotRunsQuery, "issue=WP-42") || !strings.Contains(out.String(), "haiku->sonnet") {
+		t.Fatalf("pipeline runs: code=%d query=%q out=%s err=%s", code, gotRunsQuery, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "runs", "-p", "WP", "--check", "empty"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "No quality check runs recorded.") {
+		t.Fatalf("pipeline runs empty: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	out.Reset()
+	errb.Reset()
+	if code := run([]string{"pipeline", "efficacy", "-p", "WP", "--days", "14"}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Active Efficacy Alarms:") || !strings.Contains(out.String(), "haiku->sonnet") {
+		t.Fatalf("pipeline efficacy alarms: code=%d out=%s err=%s", code, out.String(), errb.String())
 	}
 }

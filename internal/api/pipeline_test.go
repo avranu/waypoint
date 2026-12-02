@@ -2,8 +2,10 @@ package api
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/cookiejar"
+	"slices"
 	"strings"
 	"testing"
 
@@ -196,5 +198,199 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 		BlockID: "not_a_block", Verdict: "pass", DurationMS: 5,
 	}); code != 400 {
 		t.Fatalf("expected 400 for unknown pre-task block, got %d", code)
+	}
+
+	// 11. Pipeline simulate endpoint: dry-runs custom paths/stakes/round and unsaved draft overrides without persisting (WP-2078).
+	var sim core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Repo:   "org/repo-a",
+		Paths:  []string{"internal/api/auth.go", "web/src/pages/Login.tsx"},
+		Stakes: "high",
+		Round:  1,
+		Overrides: &core.PipelineConfigOverride{
+			MultiModel: &core.PipelineMultiModelOverride{Enabled: boolPtr(true)},
+		},
+	}, &sim); code != 200 {
+		t.Fatalf("simulate pipeline: %d", code)
+	}
+	if sim.Source != "draft" || !sim.DiffProfile.RenderedUI || !sim.Council.WillRun || sim.Counts.ChecksActive < 15 {
+		t.Fatalf("unexpected simulate result: source=%q rendered_ui=%v council=%+v counts=%+v", sim.Source, sim.DiffProfile.RenderedUI, sim.Council, sim.Counts)
+	}
+	// Verify draft override was NOT persisted.
+	var afterSim core.ResolvedPipeline
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/repo-a", nil, &afterSim); code != 200 || afterSim.Effective.MultiModel.Enabled {
+		t.Fatalf("simulate must not persist draft overrides: code=%d multi_model=%+v", code, afterSim.Effective.MultiModel)
+	}
+	// Project-scope draft & non-draft source + default human_task=true.
+	var simProj core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: []string{"internal/api/auth.go"},
+		Overrides: &core.PipelineConfigOverride{
+			ExpandedChecks: boolPtr(true),
+		},
+	}, &simProj); code != 200 || simProj.Source != "draft" || !simProj.HumanTask || simProj.Round != 1 || simProj.Stakes != "unknown" {
+		t.Fatalf("project-scope draft simulate: %d %+v", code, simProj)
+	}
+	// The draft went into the project slot: its expanded checks run (2603.13).
+	if i := slices.IndexFunc(simProj.Checks, func(c core.PipelineSimulatedCheck) bool { return c.ID == "security" }); i < 0 || !simProj.Checks[i].WillRun {
+		t.Fatalf("project-scope draft ExpandedChecks=true not applied: %+v", simProj.Checks)
+	}
+	var simSaved core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Repo: "org/repo-a",
+	}, &simSaved); code != 200 || simSaved.Source == "draft" {
+		t.Fatalf("non-draft simulate should report resolved source: %d %+v", code, simSaved)
+	}
+	// Overlapping paths in diff + explicit paths are deduplicated (300 overlap <= 500 succeeds; 2575.9).
+	overlapPaths := make([]string, 300)
+	var overlapDiff strings.Builder
+	for i := 0; i < 300; i++ {
+		p := fmt.Sprintf("pkg/f%03d.go", i)
+		overlapPaths[i] = p
+		overlapDiff.WriteString("+++ b/" + p + "\n@@ -0,0 +1,1 @@\n+package pkg\n")
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: overlapPaths,
+		Diff:  overlapDiff.String(),
+	}); code != 200 {
+		t.Fatalf("expected 300 overlapping diff+paths to pass union cap, got %d: %s", code, body)
+	}
+
+	// Invalid stakes, bounds, oversized diff/paths, combined distinct >500, and invalid draft overrides rejected with 400.
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Stakes: "all",
+	}); code != 400 {
+		t.Fatalf("expected 400 for invalid simulate stakes, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Round: 21,
+	}); code != 400 {
+		t.Fatalf("expected 400 for round > 20, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: []string{strings.Repeat("a/", 300) + "x.go"},
+	}); code != 400 {
+		t.Fatalf("expected 400 for path > 512 bytes, got %d", code)
+	}
+	tooManyPaths := make([]string, 501)
+	for i := range tooManyPaths {
+		tooManyPaths[i] = fmt.Sprintf("p%d.go", i)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: tooManyPaths,
+	}); code != 400 {
+		t.Fatalf("expected 400 for >500 paths, got %d", code)
+	}
+	hugePaths := make([]string, 200)
+	for i := range hugePaths {
+		hugePaths[i] = strings.Repeat("x", 400) + fmt.Sprintf("%03d.go", i)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: hugePaths,
+	}); code != 400 {
+		t.Fatalf("expected 400 for total path bytes > 64KiB, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: strings.Repeat("a", core.PipelineMaxSimulateDiffBytes+1),
+	}); code != 400 {
+		t.Fatalf("expected 400 for diff > 256KiB, got %d", code)
+	}
+	// Each bound's accepted edge, and the inputs clamped rather than refused
+	// (2575.14 / 2603.14).
+	var simEdge core.PipelineSimulateResult
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Round: -3}, &simEdge); code != 200 || simEdge.Round != 1 {
+		t.Fatalf("negative round should clamp to 1: %d round=%d", code, simEdge.Round)
+	}
+	if code := web.json("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Round: core.PipelineMaxSimulateRound}, &simEdge); code != 200 || simEdge.Round != core.PipelineMaxSimulateRound || !simEdge.LoopEnded {
+		t.Fatalf("round %d should be accepted (past the default loop cap): %d round=%d loop_ended=%v", core.PipelineMaxSimulateRound, code, simEdge.Round, simEdge.LoopEnded)
+	}
+	maxPaths := make([]string, 500)
+	for i := range maxPaths {
+		maxPaths[i] = fmt.Sprintf("p%d.go", i)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Paths: maxPaths}); code != 200 {
+		t.Fatalf("expected 500 paths to be accepted, got %d: %s", code, body)
+	}
+	fullBytePaths := make([]string, 128) // 128 * 512 = 64KiB exactly
+	for i := range fullBytePaths {
+		fullBytePaths[i] = fmt.Sprintf("%03d", i) + strings.Repeat("x", 509)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{Paths: fullBytePaths}); code != 200 {
+		t.Fatalf("expected 128 paths of 512 bytes (64KiB) to be accepted, got %d: %s", code, body)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: strings.Repeat("a", core.PipelineMaxSimulateDiffBytes),
+	}); code != 200 {
+		t.Fatalf("expected a diff of exactly the byte cap to be accepted, got %d: %s", code, body)
+	}
+	if code, body := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: "+++ b/" + strings.Repeat("d", 513) + "\n@@ -0,0 +1,1 @@\n+x\n",
+	}); code != 400 || !strings.Contains(string(body), "diff file path") {
+		t.Fatalf("expected 400 for a diff file path > 512 bytes, got %d: %s", code, body)
+	}
+	var manyDiff strings.Builder
+	for i := 0; i < 505; i++ {
+		_, _ = fmt.Fprintf(&manyDiff, "+++ b/f%03d.go\n", i)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Diff: manyDiff.String(),
+	}); code != 400 {
+		t.Fatalf("expected 400 for diff with > 500 files, got %d", code)
+	}
+	// Combined distinct diff (300) + distinct paths (250) = 550 > 500 rejected.
+	extraPaths := make([]string, 250)
+	for i := range extraPaths {
+		extraPaths[i] = fmt.Sprintf("other/g%03d.go", i)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Paths: extraPaths,
+		Diff:  overlapDiff.String(),
+	}); code != 400 {
+		t.Fatalf("expected 400 for combined distinct diff+paths > 500, got %d", code)
+	}
+	if code, _ := web.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{
+		Overrides: &core.PipelineConfigOverride{
+			Checks: map[string]core.PipelineCheckOverride{"nonexistent_check": {Enabled: boolPtr(true)}},
+		},
+	}); code != 400 {
+		t.Fatalf("expected 400 for invalid draft override, got %d", code)
+	}
+	// Unknown project returns 404.
+	if code, _ := web.do("POST", "/api/v1/projects/NOPE/pipeline/simulate", core.PipelineSimulateInput{}); code != 404 {
+		t.Fatalf("expected 404 for unknown project simulate, got %d", code)
+	}
+	// Unauthenticated caller gets 401; authenticated non-member without project read gets 403/404 (2575.15).
+	anonJar, _ := cookiejar.New(nil)
+	anon := &client{t: t, base: ts.URL, http: &http.Client{Jar: anonJar}, web: true}
+	if code, _ := anon.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 401 {
+		t.Fatalf("expected 401 for unauthenticated simulate, got %d", code)
+	}
+	// Create an outsider user who is not a member of project WPA.
+	var inv map[string]any
+	if code := web.json("POST", "/api/v1/admin/invites", map[string]any{"email": "outsider_sim@example.com"}, &inv); code != 200 {
+		t.Fatalf("create outsider invite: %d %v", code, inv)
+	}
+	invURL, _ := inv["url"].(string)
+	invTok := invURL[strings.LastIndex(invURL, "/")+1:]
+	outJar, _ := cookiejar.New(nil)
+	outsider := &client{t: t, base: ts.URL, http: &http.Client{Jar: outJar}, web: true}
+	if sc, body := outsider.do("POST", "/api/v1/auth/invite/"+invTok, map[string]any{
+		"username": "outsider_sim", "email": "outsider_sim@example.com", "password": "correct horse battery",
+	}); sc != 200 {
+		t.Fatalf("accept outsider invite: %d %s", sc, body)
+	}
+	if code, _ := outsider.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 403 && code != 404 {
+		t.Fatalf("expected 403/404 for outsider simulate on WPA, got %d", code)
+	}
+
+	// 12. Server-side filtered GET /pipeline/runs (repo, verdict, query, phase, days) never starves behind newer runs (2576.5 / 2576.6).
+	if code, b := web.do("POST", "/api/v1/projects/WPA/pipeline/pre-task/"+issKeyA+"/record", core.RecordPreTaskRunInput{
+		Repo: "org/repo-b", BlockID: "prep_refresh", Phase: "pre_launch", Verdict: "warn", DurationMS: 33, Summary: "unique_needle_repo_b",
+	}); code != 200 {
+		t.Fatalf("record repo-b pre-task run: %d %s", code, b)
+	}
+	var repoBRuns []core.PipelineCheckRunRecord
+	if code := web.json("GET", "/api/v1/projects/WPA/pipeline/runs?repo=org/repo-b&verdict=warn&q=unique_needle&days=7", nil, &repoBRuns); code != 200 || len(repoBRuns) != 1 || repoBRuns[0].Repo != "org/repo-b" {
+		t.Fatalf("expected 1 filtered repo-b run, got %d %+v", code, repoBRuns)
 	}
 }

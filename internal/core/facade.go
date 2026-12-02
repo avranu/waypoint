@@ -264,6 +264,7 @@ type (
 	PipelineLayerProvenance       = pipeline.LayerProvenance
 	ResolvedPipeline              = pipeline.ResolvedPipeline
 	PipelineCheckRunRecord        = pipeline.CheckRunRecord
+	PipelineListCheckRunsFilter   = pipeline.ListCheckRunsFilter
 	PipelineCheckEfficacyStat     = pipeline.CheckEfficacyStat
 	PipelineEfficacyAlarm         = pipeline.EfficacyAlarm
 	PipelineEfficacyReport        = pipeline.EfficacyReport
@@ -272,6 +273,13 @@ type (
 	PipelineDeterministicResult   = pipeline.DeterministicResult
 	PipelineDeterministicReport   = pipeline.DeterministicReport
 	PipelineAggregatedFinding     = pipeline.AggregatedFinding
+	PipelineSimulateInput         = pipeline.SimulateInput
+	PipelineSimulateResult        = pipeline.SimulateResult
+	PipelineSimulatedPreTaskStep  = pipeline.SimulatedPreTaskStep
+	PipelineSimulatedGate         = pipeline.SimulatedDeterministicGate
+	PipelineSimulatedCheck        = pipeline.SimulatedCheck
+	PipelineSimulatedCouncil      = pipeline.SimulatedCouncil
+	PipelineSimulateCounts        = pipeline.SimulateCounts
 )
 
 // PipelineScanDiffLeaks scans every added line in a unified diff for leaked
@@ -288,6 +296,13 @@ func PipelineAggregateFindings(in []PipelineAggregatedFinding, maxFindings int) 
 
 // PipelineNormalizeRepo normalizes a repository slug ("Owner/Repo.git" -> "owner/repo").
 func PipelineNormalizeRepo(repo string) string { return pipeline.NormalizeRepo(repo) }
+
+// PipelineSimulate limits re-exported so cmd/wp and internal/api stay in sync
+// with internal/core/pipeline (WP-2078).
+const (
+	PipelineMaxSimulateDiffBytes = pipeline.MaxSimulateDiffBytes
+	PipelineMaxSimulateRound     = pipeline.MaxSimulateRound
+)
 
 // PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom
 // pre-task command (WP-2075, C2).

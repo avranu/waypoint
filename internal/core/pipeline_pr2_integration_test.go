@@ -218,9 +218,9 @@ func TestPR2DeterministicGatesBlockAcrossAllShipPathsAndSurfaceWarnings(t *testi
 	if len(res.QualityWarnings) == 0 {
 		t.Fatalf("expected deterministic warnings (e.g. targeted_tests) to be surfaced, got empty")
 	}
-	runs, err := e.s.ListCheckRuns(ctx, e.admin, p.Key, iss.ID, pipeline.PhasePreShip, "", 20)
+	runs, err := e.s.ListCheckRunsFiltered(ctx, e.admin, p.Key, pipeline.ListCheckRunsFilter{IssueID: iss.ID, Phase: pipeline.PhasePreShip, CheckName: "", Limit: 20})
 	if err != nil {
-		t.Fatalf("ListCheckRuns: %v", err)
+		t.Fatalf("ListCheckRunsFiltered: %v", err)
 	}
 	detCount := 0
 	for _, r := range runs {

@@ -1,8 +1,10 @@
 package pipeline
 
 import (
+	"cmp"
 	"context"
 	"errors"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -334,7 +336,7 @@ func TestEfficacyAlarmsFiltersResetCASAndUTF8(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("RecordCheckRunTx UTF-8: %v", err)
 	}
-	runs, err := st.ListCheckRuns(ctx, pid, 0, "", "quality", 5)
+	runs, err := st.ListCheckRunsFiltered(ctx, pid, ListCheckRunsFilter{CheckName: "quality", Limit: 5})
 	if err != nil || len(runs) != 1 {
 		t.Fatalf("ListPipelineRuns: %v %+v", err, runs)
 	}
@@ -421,5 +423,80 @@ func TestConfigRunsGatesExpandedChecks(t *testing.T) {
 	cfg.Checks["security"] = CheckConfig{Enabled: false}
 	if cfg.Runs("security") || cfg.GatedOff("security") {
 		t.Fatalf("a disabled check neither runs nor is gated off")
+	}
+}
+
+// Each server-side runs filter narrows to its rows, the days window drops old
+// rows, the limit clamps above 200, and q's % and _ match only themselves
+// (2603.12).
+func TestListCheckRunsFilteredFieldsWindowLimitAndLikeEscape(t *testing.T) {
+	ctx := context.Background()
+	env := kerneltest.New(t)
+	nowMS := env.K.NowMS()
+	res, err := env.K.DB.W.ExecContext(ctx,
+		`INSERT INTO projects(key, name, created_at, updated_at) VALUES ('WP', 'Waypoint', ?, ?)`, nowMS, nowMS)
+	if err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	pid, _ := res.LastInsertId()
+	st, _ := New(env.K, RoleChecker{})
+	rec := func(r CheckRunRecord) {
+		t.Helper()
+		r.ProjectID = pid
+		r.Phase = cmp.Or(r.Phase, PhasePreShip)
+		r.Verdict = cmp.Or(r.Verdict, VerdictPass)
+		if err := st.RecordCheckRunTx(ctx, env.K.DB.W, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rec(CheckRunRecord{Category: CategoryLLMCheck, CheckName: "quality", Model: "haiku", JudgeModel: "sonnet", DiffType: DiffCode, Summary: "50% done"})
+	rec(CheckRunRecord{Category: CategoryDeterministic, CheckName: "secrets", Model: "", DiffType: DiffDocsOnly, Summary: "500 done a_b"})
+	rec(CheckRunRecord{Category: CategoryLLMCheck, CheckName: "design", Model: "opus", Summary: "axb", CreatedAt: env.K.Now().Add(-10 * 24 * time.Hour)})
+
+	names := func(f ListCheckRunsFilter) []string {
+		t.Helper()
+		runs, err := st.ListCheckRunsFiltered(ctx, pid, f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var out []string
+		for _, r := range runs {
+			out = append(out, r.CheckName)
+		}
+		slices.Sort(out)
+		return out
+	}
+	s := func(v string) *string { return &v }
+	for _, c := range []struct {
+		name string
+		f    ListCheckRunsFilter
+		want []string
+	}{
+		{"category", ListCheckRunsFilter{Category: CategoryDeterministic}, []string{"secrets"}},
+		{"model", ListCheckRunsFilter{Model: s("opus")}, []string{"design"}},
+		{"empty model", ListCheckRunsFilter{Model: s("")}, []string{"secrets"}},
+		{"judge model", ListCheckRunsFilter{JudgeModel: s("sonnet")}, []string{"quality"}},
+		{"diff type", ListCheckRunsFilter{DiffType: s(DiffDocsOnly)}, []string{"secrets"}},
+		{"days window", ListCheckRunsFilter{Days: 7}, []string{"quality", "secrets"}},
+		{"wider window", ListCheckRunsFilter{Days: 30}, []string{"design", "quality", "secrets"}},
+		{"literal percent", ListCheckRunsFilter{Query: "50%"}, []string{"quality"}},
+		{"literal underscore", ListCheckRunsFilter{Query: "a_b"}, []string{"secrets"}},
+	} {
+		if got := names(c.f); !slices.Equal(got, c.want) {
+			t.Errorf("%s: got %v, want %v", c.name, got, c.want)
+		}
+	}
+	if got := escapeLike(` A_%\b `); got != `a\_\%\\b` {
+		t.Errorf("escapeLike = %q", got)
+	}
+
+	for i := 0; i < 205; i++ {
+		rec(CheckRunRecord{Category: CategoryLLMCheck, CheckName: "filler", Model: "haiku"})
+	}
+	for _, c := range []struct{ limit, want int }{{200, 200}, {201, 50}, {0, 50}} {
+		runs, err := st.ListCheckRunsFiltered(ctx, pid, ListCheckRunsFilter{CheckName: "filler", Limit: c.limit})
+		if err != nil || len(runs) != c.want {
+			t.Errorf("limit %d: %d rows (err %v), want %d", c.limit, len(runs), err, c.want)
+		}
 	}
 }

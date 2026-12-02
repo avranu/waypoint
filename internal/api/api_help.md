@@ -1469,8 +1469,9 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
     GET /tags                       tag names used across your projects, most used first
     POST /projects/{key}/ai/estimate  estimate open unestimated issues in the background
     GET|PUT|DELETE /projects/{key}/pipeline[?repo=]   3-tier sparse quality pipeline config
-    GET /projects/{key}/pipeline/runs[?issue=&phase=&check=&limit=]  server-derived check runs
+    GET /projects/{key}/pipeline/runs[?issue=&repo=&phase=&category=&check=&verdict=&model=&judge_model=&diff_type=&days=&q=&limit=]  server-derived check runs
     GET /projects/{key}/pipeline/efficacy[?repo=&days=]  per-check precision, priors, alarms
+    POST /projects/{key}/pipeline/simulate               dry-run pipeline against custom paths/diff, stakes, round, and optional unsaved draft overrides
     GET /projects/{key}/pipeline/pre-task/{issueKey}[?repo=]  resolved pre-task plan, stack base, prep staleness, baseline notes, custom-command trust
     POST /projects/{key}/pipeline/pre-task/{issueKey}/record  record & audit one pre-task step run (editor+)
     GET /help                       this page
