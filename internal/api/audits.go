@@ -92,6 +92,16 @@ func (s *Server) cancelAudit(w http.ResponseWriter, r *http.Request) (any, error
 	if err != nil {
 		return nil, err
 	}
+	var in struct {
+		Requeue bool   `json:"requeue"`
+		Via     string `json:"via"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	if in.Requeue {
+		return s.svc.CancelAndRequeueAudit(r.Context(), actorFrom(r), id, cmpVia(in.Via))
+	}
 	return s.svc.CancelAudit(r.Context(), actorFrom(r), id)
 }
 

@@ -78,7 +78,7 @@ replaces the report until that check starts.`,
 			examples: []string{"wp audit report -f review.json", "wp audit report WP-12 -f -", `wp audit report --none -m "adversarial-review agent read the whole diff against main; nothing stood"`}, run: auditReport},
 		{name: "fix", args: "ID...", summary: "make a task for Claude to check and fix the findings still to do (open or confirmed)", examples: []string{"wp audit fix 12"}, run: auditAct("fix")},
 		{name: "rerun", args: "ID...", summary: "run the same audit again (a PR's at its head now)", examples: []string{"wp audit rerun 12"}, run: auditAct("rerun")},
-		{name: "cancel", args: "ID...", summary: "stop an audit that hasn't ended", examples: []string{"wp audit cancel 12"}, run: auditAct("cancel")},
+		{name: "cancel", args: "[--requeue] ID...", summary: "stop an audit that hasn't ended (--requeue atomically replaces a wedged audit)", examples: []string{"wp audit cancel 12", "wp audit cancel --requeue 12"}, run: auditCancel},
 		{name: "models", args: "[--claude-sonnet fallback|first|off | --model M ... | --reset]", summary: "show or change the default model chain for adversarial audits (admins; changing it, people only)",
 			about: `Shows or updates the server-wide fallback order for adversarial audits
 (PR audits, footprint checks, auto-mode review rounds, and wp audit without --model).
@@ -101,6 +101,7 @@ type auditView struct {
 	Target       string   `json:"target"`
 	Ref          string   `json:"ref"`
 	Base         string   `json:"base"`
+	PRID         *int64   `json:"pr_id"`
 	PRNumber     int      `json:"pr_number"`
 	Title        string   `json:"title"`
 	Instructions string   `json:"instructions"`
@@ -139,6 +140,7 @@ type auditView struct {
 	Model      string     `json:"model"`
 	Summary    string     `json:"summary"`
 	Error      string     `json:"error"`
+	RequeuedAs *int64     `json:"requeued_as,omitempty"`
 	CommentURL string     `json:"comment_url"`
 	FixIssue   string     `json:"fix_issue"`
 	CreatedAt  time.Time  `json:"created_at"`
@@ -242,6 +244,10 @@ func (a *auditView) state() string {
 		return "done by " + a.Model + ": " + a.counts()
 	case "limited":
 		return "limited: every model was out of quota"
+	case "cancelled":
+		if a.RequeuedAs != nil {
+			return fmt.Sprintf("cancelled (requeued as #%d)", *a.RequeuedAs)
+		}
 	}
 	return a.Status
 }
@@ -950,6 +956,46 @@ func auditReport(c *cli, args []string) error {
 	})
 }
 
+func auditCancel(c *cli, args []string) error {
+	fs := c.flags()
+	requeue := fs.Bool("requeue", false, "cancel and atomically queue a fresh replacement audit (keeps PR head audit coverage)")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	ids := listArgs(pos)
+	if len(ids) == 0 {
+		return c.usage("name the audit: wp audit cancel [--requeue] 12")
+	}
+	return c.each(ids, *requeue, func(v string) error {
+		id, err := auditID(c, v)
+		if err != nil {
+			return err
+		}
+		var body any
+		if *requeue {
+			body = map[string]any{"requeue": true, "via": "cli"}
+		}
+		raw, err := c.call("POST", fmt.Sprintf("/api/v1/audits/%d/cancel", id), body)
+		if err != nil {
+			return err
+		}
+		var a auditView
+		if err := jsonInto(raw, &a); err != nil {
+			return err
+		}
+		return c.emit(raw, func() string {
+			if *requeue {
+				return fmt.Sprintf("Cancelled audit #%d and queued replacement:\n%s", id, a.asked(false))
+			}
+			if a.PRID != nil && *a.PRID != 0 && a.Purpose == "" {
+				return fmt.Sprintf("Cancelled audit #%d (PR audit cancelled; use --requeue to replace a wedged audit without waiving head coverage, or wp audit rerun %d to run a new one).", a.ID, a.ID)
+			}
+			return fmt.Sprintf("Cancelled audit #%d.", a.ID)
+		})
+	})
+}
+
 func auditAct(what string) func(c *cli, args []string) error {
 	return func(c *cli, args []string) error {
 		fs := c.flags()
@@ -979,8 +1025,7 @@ func auditAct(what string) func(c *cli, args []string) error {
 				return err
 			}
 			return c.emit(raw, func() string {
-				switch what {
-				case "fix":
+				if what == "fix" {
 					switch {
 					case a.FixIssue != "":
 					case a.Status == "queued" || a.Status == "running":
@@ -991,10 +1036,8 @@ func auditAct(what string) func(c *cli, args []string) error {
 						return fmt.Sprintf("Audit #%d ended %s, without findings to fix: there is no task for Claude.", a.ID, a.Status)
 					}
 					return fmt.Sprintf("Audit #%d: Claude's task to check and fix its %d finding%s still to do is %s.", a.ID, a.Counts.Open, plural(a.Counts.Open), a.FixIssue)
-				case "rerun":
-					return a.asked(false)
 				}
-				return fmt.Sprintf("Cancelled audit #%d.", a.ID)
+				return a.asked(false)
 			})
 		})
 	}
