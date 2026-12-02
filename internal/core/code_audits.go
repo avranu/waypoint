@@ -1710,6 +1710,7 @@ func cleanAuditPath(p string, line int) (string, int) {
 // CheckAudits moves audits along: a queued one whose wait is over, and a
 // running one whose job ended while nothing was listening (a restart).
 func (s *Service) CheckAudits(ctx context.Context) {
+	s.sweepSupersededPRAudits(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, a.status, coalesce(a.job_id, 0), coalesce(a.retry_at, 0), coalesce(j.state, ''), coalesce(j.created_at, 0)
 		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.status IN ('queued','running')`)
 	if err != nil {

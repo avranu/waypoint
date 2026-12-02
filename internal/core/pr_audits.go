@@ -20,6 +20,10 @@ const (
 	auditQueueWait = 15 * time.Minute
 	// prAuditKey makes the request once for a pull request's head.
 	prAuditKey = "pr-audit:%d:%s"
+	// supersededAuditPrefix begins the cancellation error on PR audits
+	// auto-cancelled by a push so newestOf skips them instead of letting them
+	// hide an earlier done audit's findings (WP-2153).
+	supersededAuditPrefix = "Superseded by push to "
 	// AuditFootprint is the purpose of the drift guard's check (WP-440):
 	// not the pull request's audit, so it neither stands in for one at a
 	// head nor hides one's findings.
@@ -385,6 +389,28 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	}
 }
 
+// sweepSupersededPRAudits re-checks pull requests with active PR-owned audits
+// so a missed push-time cancel (e.g. a transient forge error, in-flight
+// renumber, or server restart) is retried on the periodic audit sweep (WP-2153).
+func (s *Service) sweepSupersededPRAudits(ctx context.Context) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT pr_id FROM code_audits
+		WHERE pr_id IS NOT NULL AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?)
+		ORDER BY pr_id`, AuditQueued, AuditRunning)
+	if err != nil {
+		return
+	}
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return
+	}
+	for _, prID := range ids {
+		if ctx.Err() != nil {
+			return
+		}
+		s.cancelSupersededPRAudits(ctx, prID)
+	}
+}
+
 // cancelIfSupersededPRAudit is the safety net before advanceAudit queues a new
 // runner job for a queued PR-owned audit: if the push-time cancel missed it
 // (e.g. a transient forge error or an in-flight renumber), cancel it now rather
@@ -472,7 +498,7 @@ func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullR
 	if err != nil || slices.ContainsFunc(curHeads, func(h string) bool { return sameSHA(ref, h) }) {
 		return false
 	}
-	why := fmt.Sprintf("Superseded by push to %s.", short(pr.HeadSHA))
+	why := fmt.Sprintf("%s%s.", supersededAuditPrefix, short(pr.HeadSHA))
 	jobWhy := fmt.Sprintf("The audit was superseded by push to %s.", short(pr.HeadSHA))
 	if _, err := s.cancelAudit(ctx, SystemActor(), auditID, why, jobWhy); err != nil {
 		if !IsInvalid(err) && !errors.Is(err, ErrNotFound) {
@@ -627,9 +653,10 @@ func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int
 	var id int64
 	var status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ? AND a.status IN ('done','failed','limited','cancelled')
+		AND NOT (a.status = 'cancelled' AND a.error LIKE ?)
 		AND NOT ((a.status = 'cancelled' OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')))
 			AND EXISTS (SELECT 1 FROM code_audits n WHERE n.pr_id = a.pr_id AND n.purpose = a.purpose AND n.id > a.id AND n.status = 'done'))
-		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose).Scan(&id, &status)
+		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose, supersededAuditPrefix+"%").Scan(&id, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, "", nil
 	}

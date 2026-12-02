@@ -471,3 +471,120 @@ func TestCancelledOlderAuditDoesNotShadowNewerDoneAudit(t *testing.T) {
 		t.Errorf("reasons = %q, want merge held by audit #%d", r, newID)
 	}
 }
+
+// If a push-time cancel missed a running audit (e.g. a transient forge error
+// during the push), the periodic CheckAudits sweep retries and cancels both
+// the running audit and its runner job once the forge recovers (2648.1).
+func TestCheckAuditsSweepCancelsRunningSupersededAuditAfterTransientError(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.openMine()
+	id := be.auditID()
+	job := be.takeAudit(box)
+
+	// Push shaB while forge Contains transiently fails: audit stays running.
+	be.sg.containsFn = func(sha, headSHA string) (bool, error) {
+		return false, errors.New("temporary forge 502")
+	}
+	be.pushMine(shaB)
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil || got.Status != AuditRunning {
+		t.Fatalf("during transient forge error: audit = %+v %v, want running", got, err)
+	}
+	if st := be.jobState(job.ID); st != "running" {
+		t.Fatalf("during transient forge error: job state = %q, want running", st)
+	}
+
+	// Forge recovers; CheckAudits sweep cancels the stale running audit and job.
+	be.sg.containsFn = dagContains(map[string][]string{shaB: {shaA}})
+	be.s.CheckAudits(be.ctx)
+	be.s.Wait()
+
+	got, err = be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled || !strings.Contains(got.Error, "Superseded by push to "+short(shaB)) {
+		t.Fatalf("after CheckAudits recovery: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
+	}
+	if st := be.jobState(job.ID); st != "cancelled" {
+		t.Errorf("after CheckAudits recovery: runner job %d state = %q, want cancelled", job.ID, st)
+	}
+}
+
+// A PR audit auto-cancelled as superseded by a push must not become newestAudit
+// and hide an earlier done audit's findings while the newer head's audit has
+// not finished yet (2648.2). A manual user cancellation of the latest audit
+// keeps its existing behavior.
+func TestSupersededCancelledAuditDoesNotHideEarlierDoneFindings(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+		shaC = "9999999cccc"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.containsFn = dagContains(map[string][]string{
+		shaB: {shaA},
+		shaC: {shaB},
+	})
+	pr := be.openMine()
+	firstID := be.auditID()
+	be.endAudit(box, "done", [2]string{"high", "SQL injection"})
+
+	// Push B and start audit #2.
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine(shaB)
+	be.ready(be.pr(pr.Number))
+	secondID := be.auditID()
+	if secondID == firstID {
+		t.Fatal("no audit created for head B")
+	}
+	be.takeAudit(box)
+
+	// Push C auto-cancels audit #2 before it finishes; no audit #3 exists yet.
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine(shaC)
+
+	got2, err := be.s.GetAudit(be.ctx, be.admin, secondID)
+	if err != nil || got2.Status != AuditCancelled {
+		t.Fatalf("second audit = %+v %v, want cancelled", got2, err)
+	}
+
+	// newestAudit, auditTodo, and merge holds must still surface audit #1's high finding.
+	id, status, err := be.s.newestAudit(be.ctx, pr.ID)
+	if err != nil || id != firstID || status != AuditDone {
+		t.Fatalf("newestAudit = (%d, %q, %v), want (%d, done, nil)", id, status, err, firstID)
+	}
+	todo := be.s.auditTodo(be.ctx, pr.ID)
+	if len(todo) != 1 || todo[0].Audit != firstID || todo[0].Title != "SQL injection" {
+		t.Fatalf("auditTodo = %+v, want audit #%d's finding", todo, firstID)
+	}
+	if r := be.reasons(pr.Number); !strings.Contains(r, "audit #"+itoa64(firstID)) {
+		t.Errorf("reasons = %q, want merge still held by audit #%d", r, firstID)
+	}
+
+	// Contrast: a person manually cancelling the newest audit (not superseded)
+	// still makes that cancelled audit the newest finished audit.
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.ready(be.pr(pr.Number))
+	thirdID := be.auditID()
+	if thirdID == secondID {
+		t.Fatal("no audit created for head C")
+	}
+	if _, err := be.s.CancelAudit(be.ctx, be.admin, thirdID); err != nil {
+		t.Fatal(err)
+	}
+	id, status, err = be.s.newestAudit(be.ctx, pr.ID)
+	if err != nil || id != thirdID || status != AuditCancelled {
+		t.Fatalf("after manual cancel newestAudit = (%d, %q, %v), want (%d, cancelled, nil)", id, status, err, thirdID)
+	}
+}
