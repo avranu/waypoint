@@ -625,6 +625,52 @@ func (e *helperEnv) finish() {
 	e.takePanel()
 }
 
+// panelDone reports whether the panel has no work still running locally.
+func (e *helperEnv) panelDone() bool {
+	if e == nil || e.pj == nil {
+		return true
+	}
+	select {
+	case <-e.pj.done:
+		return true
+	default:
+		return false
+	}
+}
+
+// panelDoneChan returns a channel that closes when the local panel finishes,
+// or nil when no panel is running.
+func (e *helperEnv) panelDoneChan() <-chan struct{} {
+	if e == nil || e.pj == nil {
+		return nil
+	}
+	return e.pj.done
+}
+
+// snapshotPanel collects completed panel runs and leads for a restart
+// checkpoint. Must only be called when panelDone() is true.
+func (e *helperEnv) snapshotPanel() ([]helperRun, []panelLead) {
+	if e == nil {
+		return nil, nil
+	}
+	leads := e.takePanel()
+	return slices.Clone(e.runs), slices.Clone(leads)
+}
+
+// restorePanel repopulates completed panel runs and leads after a restart
+// handoff so join and attach behave identically to an uninterrupted job.
+func (e *helperEnv) restorePanel(runs []helperRun, leads []panelLead) {
+	if e == nil {
+		return
+	}
+	e.runs = slices.Clone(runs)
+	if len(leads) > 0 {
+		closed := make(chan struct{})
+		close(closed)
+		e.pj = &panelJob{cancel: func() {}, done: closed, leads: slices.Clone(leads), taken: true}
+	}
+}
+
 // takePanel waits for the panel and takes its runs and log lines into the
 // job's, for the join.
 func (e *helperEnv) takePanel() []panelLead {

@@ -54,6 +54,35 @@ const (
 // gatewayPollEvery is how often a job asks Waypoint how its task goes.
 var gatewayPollEvery = 10 * time.Second
 
+// gatewayPollMaxMisses, gatewayPollMinMisses and gatewayPollFailAfter bound
+// consecutive poll failures (HTTP 5xx such as 502, transport errors, or
+// status "unknown" with error_kind "unreachable") before a gateway/audit job
+// fails fast as unreachable instead of looping until its 4h+ timeout (WP-2154).
+// The 10-minute window matches gatewayAdmitWait so normal Waypoint or gateway
+// deploys still recover cleanly.
+var (
+	gatewayPollMaxMisses = 60
+	gatewayPollMinMisses = 3
+	gatewayPollFailAfter = 10 * time.Minute
+)
+
+// gatewayPollState carries the execution context shared between a fresh
+// gateway audit and one resumed from a restart checkpoint (WP-2154).
+type gatewayPollState struct {
+	hx          *helperEnv
+	bare        string
+	baseSHA     string
+	diffFrom    string
+	work        string
+	changed     []string
+	prompt      string
+	result      map[string]any
+	view        *gatewayTaskView // non-nil when resuming directly into the poll loop
+	sent        int
+	queuedSince time.Time
+	startedAt   time.Time
+}
+
 // gatewayTaskView is Waypoint's answer about the job's task.
 type gatewayTaskView struct {
 	ID           string          `json:"id"`
@@ -74,6 +103,21 @@ type gatewayTaskView struct {
 // audit of a whole repository); result holds what the job reports of the
 // checkout already.
 func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agentJob, work string, changed []string, result map[string]any) outcome {
+	return p.runGatewayPoll(ctx, run, in, &gatewayPollState{
+		work:      work,
+		changed:   changed,
+		prompt:    in.Prompt,
+		result:    result,
+		startedAt: time.Now(),
+	})
+}
+
+func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJob, st *gatewayPollState) outcome {
+	result := st.result
+	if result == nil {
+		result = map[string]any{}
+		st.result = result
+	}
 	ended := func(view *gatewayTaskView) (outcome, bool) {
 		switch {
 		case errors.Is(ctx.Err(), context.DeadlineExceeded):
@@ -97,83 +141,164 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 		}
 		return outcome{State: "failed", Error: fmt.Sprintf(format, a...), Result: result}
 	}
-
-	archive, err := os.CreateTemp(p.cacheDir(), fmt.Sprintf("job%d-*.tar.gz", run.id))
-	if err != nil {
-		return failed("%v", err)
-	}
-	defer func() {
-		_ = archive.Close()
-		_ = os.Remove(archive.Name())
-	}()
-	limit, fileMax := in.GatewayArchiveMax, in.GatewayFileMax
-	if limit <= 0 {
-		limit = gatewayArchiveFallback
-	}
-	if fileMax <= 0 {
-		fileMax = gatewayFileFallback
-	}
-	res, tier, err := p.packForGateway(ctx, run, in, work, changed, archive, limit, fileMax)
-	tooLarge := errors.Is(err, errArchiveTooLarge)
-	if left := res.leftOutText(); left != "" && (err == nil || tooLarge) {
-		result["left_out"] = left
-	}
-	if tooLarge {
-		what := "files over " + fmtMiB(gatewayTiers[len(gatewayTiers)-1].over)
-		if res.Scoped {
-			what += " and files outside the audit's paths"
+	saveCheckpoint := func(view *gatewayTaskView, sent int, queuedSince time.Time) outcome {
+		var runs []helperRun
+		var leads []panelLead
+		if st.hx != nil {
+			runs, leads = st.hx.snapshotPanel()
 		}
-		return gave(nil, "body_too_large", "The checkout packs to more than %s, the most the gateway takes for an audit, even with %s left out.", fmtMiB(limit), what)
+		snap := gatewayTaskView{}
+		if view != nil {
+			snap = *view
+		}
+		if snap.Status != "queued" && snap.Status != "running" && snap.Status != "unknown" {
+			// If a terminal status arrived at the exact moment restart claimed
+			// this job, resume into one fresh GET /gateway poll on the new wp.
+			snap.Status = "running"
+			snap.Text, snap.JSON, snap.ErrorKind, snap.Error = "", nil, "", ""
+		}
+		if run.job != nil && run.claimed != nil {
+			cpRes := make(map[string]any, len(result))
+			for k, v := range result {
+				cpRes[k] = v
+			}
+			// Strip secrets and sandbox specs that resumed gateway audits do
+			// not use so they are never persisted unnecessarily on disk.
+			cpJob := *run.claimed
+			cpJob.Token, cpJob.Sandbox, cpJob.Sessions = "", nil, nil
+			run.job.checkpoint = &gatewayCheckpoint{
+				Job:         cpJob,
+				Lane:        run.job.lane,
+				BareDir:     st.bare,
+				BaseSHA:     st.baseSHA,
+				DiffFrom:    st.diffFrom,
+				WorkDir:     st.work,
+				Changed:     slices.Clone(st.changed),
+				Prompt:      st.prompt,
+				Result:      cpRes,
+				View:        snap,
+				Sent:        sent,
+				QueuedSince: queuedSince,
+				StartedAt:   st.startedAt,
+				HelperRuns:  runs,
+				PanelLeads:  leads,
+				SavedAt:     p.clock(),
+			}
+		}
+		return outcome{handoff: true}
 	}
-	if err != nil {
-		return p.agentError(ctx, run, "can't pack the checkout: %v", err)
+
+	var archive *os.File
+	var size int64
+	defer func() {
+		if archive != nil {
+			_ = archive.Close()
+			_ = os.Remove(archive.Name())
+		}
+	}()
+	packNow := func(appendLeftOut bool) (outcome, bool) {
+		f, err := os.CreateTemp(p.cacheDir(), fmt.Sprintf("job%d-*.tar.gz", run.id))
+		if err != nil {
+			return failed("%v", err), false
+		}
+		archive = f
+		limit, fileMax := in.GatewayArchiveMax, in.GatewayFileMax
+		if limit <= 0 {
+			limit = gatewayArchiveFallback
+		}
+		if fileMax <= 0 {
+			fileMax = gatewayFileFallback
+		}
+		res, tier, err := p.packForGateway(ctx, run, in, st.work, st.changed, archive, limit, fileMax)
+		tooLarge := errors.Is(err, errArchiveTooLarge)
+		if appendLeftOut {
+			if left := res.leftOutText(); left != "" && (err == nil || tooLarge) {
+				result["left_out"] = left
+			}
+		}
+		if tooLarge {
+			what := "files over " + fmtMiB(gatewayTiers[len(gatewayTiers)-1].over)
+			if res.Scoped {
+				what += " and files outside the audit's paths"
+			}
+			return gave(nil, "body_too_large", "The checkout packs to more than %s, the most the gateway takes for an audit, even with %s left out.", fmtMiB(limit), what), false
+		}
+		if err != nil {
+			return p.agentError(ctx, run, "can't pack the checkout: %v", err), false
+		}
+		sz, err := archive.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return failed("%v", err), false
+		}
+		size = sz
+		fmt.Fprintf(run.out, "Packed the checkout for the gateway: %d file%s, %.1f MiB\n", res.Files, pluralS(res.Files), float64(size)/(1<<20))
+		if appendLeftOut && len(res.Left) > 0 {
+			fmt.Fprintf(run.out, "Left out %d file%s (%s)%s: %s\n", len(res.Left), pluralS(len(res.Left)), fmtMiB(res.leftBytes()), tier, excerpt(res.leftOutText()+"; e.g. "+res.sample(4), 400))
+			st.prompt += fmt.Sprintf("\n\nLeft out of this checkout, though they are in the repository (listed in %s/%s; their absence is not a finding): %s.", auditChangeDir, leftOutName, res.leftOutText())
+		}
+		return outcome{}, true
 	}
-	size, err := archive.Seek(0, io.SeekCurrent)
-	if err != nil {
-		return failed("%v", err)
-	}
-	fmt.Fprintf(run.out, "Packed the checkout for the gateway: %d file%s, %.1f MiB\n", res.Files, pluralS(res.Files), float64(size)/(1<<20))
-	prompt := in.Prompt
-	if len(res.Left) > 0 {
-		fmt.Fprintf(run.out, "Left out %d file%s (%s)%s: %s\n", len(res.Left), pluralS(len(res.Left)), fmtMiB(res.leftBytes()), tier, excerpt(res.leftOutText()+"; e.g. "+res.sample(4), 400))
-		prompt += fmt.Sprintf("\n\nLeft out of this checkout, though they are in the repository (listed in %s/%s; their absence is not a finding): %s.", auditChangeDir, leftOutName, res.leftOutText())
+
+	resuming := st.view != nil
+	if !resuming {
+		if out, ok := packNow(true); !ok {
+			return out
+		}
 	}
 
 	path := fmt.Sprintf("/api/v1/runner/jobs/%d/gateway", run.id)
-	for sent := 0; ; sent++ {
+	for sent := st.sent; ; sent++ {
 		var view *gatewayTaskView
-		for began := time.Now(); ; {
-			view, err = p.gatewayUpload(ctx, path, prompt, archive, size)
-			if out, ok := ended(view); ok {
-				return out
-			}
-			if err != nil {
-				kind := "unreachable"
-				var ae *apiError
-				if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
-					kind = "refused"
+		var queuedSince time.Time
+		if resuming {
+			view = st.view
+			queuedSince = st.queuedSince
+			resuming = false
+		} else {
+			if archive == nil {
+				if out, ok := packNow(false); !ok {
+					return out
 				}
-				return gave(nil, kind, "Waypoint didn't take the audit for the gateway: %v", err)
 			}
-			if view.Status != "refused" {
-				break
+			var err error
+			for began := time.Now(); ; {
+				view, err = p.gatewayUpload(ctx, path, st.prompt, archive, size)
+				if out, ok := ended(view); ok {
+					return out
+				}
+				if err != nil {
+					kind := "unreachable"
+					var ae *apiError
+					if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
+						kind = "refused"
+					}
+					return gave(nil, kind, "Waypoint didn't take the audit for the gateway: %v", err)
+				}
+				if view.Status != "refused" {
+					break
+				}
+				wait := time.Duration(view.RetryAfter) * time.Second
+				if wait <= 0 || time.Since(began)+wait > gatewayAdmitWait {
+					return gave(nil, orStr(view.ErrorKind, "server"), "The gateway didn't take the audit (%s): %s", orStr(view.ErrorKind, "no reason given"), view.Error)
+				}
+				fmt.Fprintf(run.out, "The gateway is busy (%s); offering the audit again in %s\n", orStr(view.ErrorKind, "no reason given"), wait)
+				select {
+				case <-ctx.Done():
+				case <-time.After(wait):
+				}
+				if out, ok := ended(nil); ok {
+					return out
+				}
 			}
-			wait := time.Duration(view.RetryAfter) * time.Second
-			if wait <= 0 || time.Since(began)+wait > gatewayAdmitWait {
-				return gave(nil, orStr(view.ErrorKind, "server"), "The gateway didn't take the audit (%s): %s", orStr(view.ErrorKind, "no reason given"), view.Error)
-			}
-			fmt.Fprintf(run.out, "The gateway is busy (%s); offering the audit again in %s\n", orStr(view.ErrorKind, "no reason given"), wait)
-			select {
-			case <-ctx.Done():
-			case <-time.After(wait):
-			}
-			if out, ok := ended(nil); ok {
-				return out
+			fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
+			if view.Status == "queued" {
+				queuedSince = time.Now()
 			}
 		}
-		fmt.Fprintf(run.out, "The gateway took the audit as task %s (%s)\n", view.ID, view.Status)
 
 		said, misses := view.Status, 0
+		var missSince time.Time
+		var lastMissErr string
 		// When the task was first seen queued, zero once it runs; an
 		// "unknown" answer in between doesn't start the wait again. Only a
 		// job whose audit has a model to go on to bounds the wait
@@ -182,37 +307,104 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 		// don't show progress, and it ends a stalled agent itself (OpenLLMs
 		// ADR 0079).
 		queueMax := time.Duration(in.GatewayQueueMax) * time.Second
-		var queuedSince time.Time
-		if view.Status == "queued" {
-			queuedSince = time.Now()
+
+		markedReady := false
+		if run.claimed != nil && (st.hx == nil || st.hx.panelDone()) {
+			p.markHandoffReady(run.job)
+			markedReady = true
 		}
+
+		pollTooLong := func() bool {
+			return misses >= gatewayPollMaxMisses || (misses >= gatewayPollMinMisses && !missSince.IsZero() && p.clock().Sub(missSince) >= gatewayPollFailAfter)
+		}
+
 		for view.Status == "queued" || view.Status == "running" || view.Status == "unknown" {
-			select {
-			case <-ctx.Done():
-			case <-time.After(gatewayPollEvery):
+			timer := time.NewTimer(gatewayPollEvery)
+			for {
+				var panelCh <-chan struct{}
+				if run.claimed != nil && !markedReady && st.hx != nil {
+					panelCh = st.hx.panelDoneChan()
+				}
+				select {
+				case <-ctx.Done():
+					timer.Stop()
+					goto pollStep
+				case <-panelCh:
+					p.markHandoffReady(run.job)
+					markedReady = true
+				case <-timer.C:
+					goto pollStep
+				}
 			}
-			if out, ok := ended(view); ok {
-				return out
-			}
-			var next gatewayTaskView
-			if err := p.c.callInto(ctx, "GET", path, nil, &next); err != nil {
+		pollStep:
+			if ctx.Err() != nil {
+				if !p.leaveHandoffReady(run.job) {
+					return saveCheckpoint(view, sent, queuedSince)
+				}
 				if out, ok := ended(view); ok {
 					return out
 				}
+			}
+			var next gatewayTaskView
+			if err := p.c.callInto(ctx, "GET", path, nil, &next); err != nil {
+				if ctx.Err() != nil {
+					if !p.leaveHandoffReady(run.job) {
+						return saveCheckpoint(view, sent, queuedSince)
+					}
+					if out, ok := ended(view); ok {
+						return out
+					}
+				}
 				var ae *apiError
 				if errors.As(err, &ae) && ae.status >= 400 && ae.status < 500 {
+					if !p.leaveHandoffReady(run.job) {
+						return saveCheckpoint(view, sent, queuedSince)
+					}
 					return failed("Waypoint no longer knows the audit's task: %v", err)
 				}
 				if misses++; misses == 1 {
+					missSince = p.clock()
 					fmt.Fprintf(run.out, "Can't ask Waypoint about the task (%v); asking again\n", err)
+				}
+				lastMissErr = err.Error()
+				if pollTooLong() {
+					if !p.leaveHandoffReady(run.job) {
+						return saveCheckpoint(view, sent, queuedSince)
+					}
+					waited := p.clock().Sub(missSince).Round(time.Second)
+					p.gatewayCancel(run)
+					return gave(view, "unreachable", "Couldn't ask Waypoint about gateway task %s (%d consecutive errors over %s; last: %s).", view.ID, misses, waited, lastMissErr)
 				}
 				continue
 			}
-			misses = 0
 			if next.ID == "" {
 				next.ID = view.ID
 			}
 			view = &next
+			if view.Status == "unknown" {
+				// Only count "unknown" answers caused by gateway unreachability
+				// toward the fail-fast budget; an unrecognised non-terminal
+				// status from a newer gateway keeps polling (WP-2154).
+				if view.ErrorKind == "unreachable" {
+					if misses++; misses == 1 {
+						missSince = p.clock()
+						fmt.Fprintf(run.out, "Waypoint can't reach the gateway about task %s (%s); asking again\n", view.ID, orStr(view.Error, view.ErrorKind))
+					}
+					lastMissErr = orStr(view.Error, view.ErrorKind)
+					if pollTooLong() {
+						if !p.leaveHandoffReady(run.job) {
+							return saveCheckpoint(view, sent, queuedSince)
+						}
+						waited := p.clock().Sub(missSince).Round(time.Second)
+						p.gatewayCancel(run)
+						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%d consecutive unknown answers over %s; last: %s).", view.ID, misses, waited, lastMissErr)
+					}
+				}
+				continue
+			}
+			misses = 0
+			missSince = time.Time{}
+			lastMissErr = ""
 			if view.Status != said && (view.Status == "queued" || view.Status == "running") {
 				fmt.Fprintf(run.out, "Task %s is %s\n", view.ID, view.Status)
 				said = view.Status
@@ -225,10 +417,16 @@ func (p *runnerProc) execGatewayAudit(ctx context.Context, run *jobRun, in agent
 					queuedSince = time.Now()
 				}
 				if waited := time.Since(queuedSince); queueMax > 0 && waited >= queueMax {
+					if !p.leaveHandoffReady(run.job) {
+						return saveCheckpoint(view, sent, queuedSince)
+					}
 					p.gatewayCancel(run)
 					return gave(view, "queued_too_long", "The audit stayed queued at the gateway for %s without starting and was stopped, so Waypoint can go on to another model.", waited.Round(time.Second))
 				}
 			}
+		}
+		if !p.leaveHandoffReady(run.job) {
+			return saveCheckpoint(view, sent, queuedSince)
 		}
 		switch {
 		case view.Status == "succeeded" && len(view.JSON) > gatewayJSONMax:

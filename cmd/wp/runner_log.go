@@ -31,6 +31,22 @@ const (
 
 func newLogSink() *logSink { return &logSink{wake: make(chan struct{}, 1)} }
 
+// newLogSinkAt starts a log sink continuing from an already-uploaded server
+// byte offset (used when resuming a checkpointed gateway job after restart).
+func newLogSinkAt(sent int64) *logSink {
+	if sent < 0 {
+		sent = 0
+	}
+	return &logSink{sent: sent, total: sent, wake: make(chan struct{}, 1)}
+}
+
+// sentOffset is the byte offset acknowledged by the server so far.
+func (l *logSink) sentOffset() int64 {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sent
+}
+
 // Write never fails: losing the log must not stop the job.
 func (l *logSink) Write(b []byte) (int, error) {
 	l.mu.Lock()
