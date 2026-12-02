@@ -169,10 +169,28 @@ func (p *runnerProc) finishRestart(reportStop context.CancelFunc, claimed []*act
 	p.wg.Wait()
 
 	var cps []gatewayCheckpoint
+	var missing []int64
 	for _, aj := range claimed {
 		if aj.checkpoint != nil {
 			cps = append(cps, *aj.checkpoint)
+			continue
 		}
+		p.mu.Lock()
+		_, still := p.jobs[aj.id]
+		p.mu.Unlock()
+		if still {
+			missing = append(missing, aj.id)
+		}
+	}
+	// A claimed job that is still registered but produced no checkpoint (slow
+	// log flush past the wait) would otherwise stay "running" server-side with
+	// its remote task alive; stop it so Waypoint retries it.
+	for _, id := range missing {
+		p.logf("Job %d: no gateway checkpoint before restart; stopping it so Waypoint retries it.", id)
+		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		p.gatewayCancel(&jobRun{id: id, out: newLogSink()})
+		p.finishCtx(rctx, id, outcome{State: "cancelled", Error: "The runner was stopped."})
+		cancel()
 	}
 	if len(cps) == 0 {
 		return
@@ -387,7 +405,7 @@ func (p *runnerProc) execResumedGatewayAudit(ctx context.Context, run *jobRun, c
 	if startedAt.IsZero() {
 		startedAt = p.clock()
 	}
-	remaining := time.Until(startedAt.Add(run.timeout))
+	remaining := startedAt.Add(run.timeout).Sub(p.clock())
 	if remaining <= 0 {
 		p.gatewayCancel(run)
 		res := maps.Clone(cp.Result)
