@@ -345,8 +345,9 @@ type AuditInput struct {
 	owner                    int64
 	forceOwner               bool   // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
 	sessionID                int64  // internal: carry the waiting session across CancelAndRequeueAudit (WP-2155)
-	requestedBy              int64  // internal: preserve the asking user for session-linked requeues (WP-2155)
-	requestedAgent           string // internal: preserve the asking agent for session-linked requeues (WP-2155)
+	preserveRequester        bool   // internal: keep the original audit's requested_by/requested_agent (including NULL for system PR audits) (WP-2155)
+	requestedBy              int64  // internal: original requested_by when preserveRequester is true
+	requestedAgent           string // internal: original requested_agent when preserveRequester is true
 	purpose                  string
 	prContext                string
 	ledger                   string
@@ -625,7 +626,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if why := s.runnerGate(ctx, p.ID, repo.Repo, fp); why != "" {
 			return nil, nil, invalid("%s", why)
 		}
-		if in.replaceAuditID != 0 && strings.HasPrefix(in.requestKey, "pr-audit:") && (fp.State == "merged" || fp.State == "closed") {
+		if in.replaceAuditID != 0 && (fp.State == "merged" || fp.State == "closed") {
 			return nil, nil, invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", repo.Repo, fp.Number, fp.State, in.replaceAuditID)
 		}
 		switch {
@@ -777,15 +778,14 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		via = "api"
 	}
 	var by, session, auto any
-	if actor.User != nil && actor.User.ID != 0 {
-		by = actor.User.ID
-	}
-	if in.requestedBy != 0 {
-		by = in.requestedBy
-	}
 	agent := actor.AgentName()
-	if in.requestedAgent != "" {
+	if in.preserveRequester {
+		if in.requestedBy != 0 {
+			by = in.requestedBy
+		}
 		agent = in.requestedAgent
+	} else if actor.User != nil && actor.User.ID != 0 {
+		by = actor.User.ID
 	}
 	if actor.Session != 0 {
 		session = actor.Session
@@ -2854,7 +2854,7 @@ func (s *Service) CancelAndRequeueAudit(ctx context.Context, actor *Actor, id in
 	who := cancelActorName(actor)
 	var newID int64
 	err = s.write(ctx, actor, func(t *tx) error {
-		if strings.HasPrefix(prep.requestKey, "pr-audit:") && prep.pr != nil {
+		if prep.pr != nil {
 			var prState, prHead string
 			if qerr := t.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, prep.pr.ID).Scan(&prState, &prHead); qerr != nil {
 				if errors.Is(qerr, sql.ErrNoRows) {
@@ -2865,7 +2865,7 @@ func (s *Service) CancelAndRequeueAudit(ctx context.Context, actor *Actor, id in
 			if prState != "open" && prState != "draft" {
 				return invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", prep.pr.Repo, prep.pr.Number, prState, id)
 			}
-			if !sameSHA(prHead, prep.audit.Ref) {
+			if strings.HasPrefix(prep.requestKey, "pr-audit:") && !sameSHA(prHead, prep.audit.Ref) {
 				return invalid("pull request %s#%d moved to %s while requeuing audit #%d: try again", prep.pr.Repo, prep.pr.Number, short(prHead), id)
 			}
 		}
@@ -2964,31 +2964,30 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 			return AuditInput{}, err
 		}
 		comment := true
-		in := AuditInput{
-			PRID:           pr.ID,
-			Via:            via,
-			Fix:            a.Fix,
-			Blocking:       a.blocking,
-			owner:          owner,
-			forceOwner:     owner != 0,
-			sessionID:      a.sessionID,
-			head:           pr.HeadSHA,
-			ledger:         ledger,
-			over:           over,
-			requestKey:     fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
-			replaceAuditID: a.ID,
-			Comment:        &comment,
-		}
-		if a.sessionID != 0 {
-			in.requestedBy = a.requestedBy
-			in.requestedAgent = a.Agent
-		}
-		return in, nil
+		return AuditInput{
+			PRID:              pr.ID,
+			Via:               via,
+			Fix:               a.Fix,
+			Blocking:          a.blocking,
+			owner:             owner,
+			forceOwner:        owner != 0,
+			sessionID:         a.sessionID,
+			preserveRequester: true,
+			requestedBy:       a.requestedBy,
+			requestedAgent:    a.Agent,
+			head:              pr.HeadSHA,
+			ledger:            ledger,
+			over:              over,
+			requestKey:        fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+			replaceAuditID:    a.ID,
+			Comment:           &comment,
+		}, nil
 	}
 	in := s.rerunAuditInput(ctx, a, via)
 	in.Blocking = a.blocking
 	in.sessionID = a.sessionID
 	if a.sessionID != 0 {
+		in.preserveRequester = true
 		in.requestedBy = a.requestedBy
 		in.requestedAgent = a.Agent
 	}
@@ -3054,7 +3053,10 @@ func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string)
 }
 
 // RerunAudit asks for the same audit again, as a new one (a pull request's
-// at its head now), on the actor's runner.
+// at its head now), on the actor's runner. When rerunning a plain-cancelled
+// canonical PR audit (pr-audit:*) on an open/draft PR whose current head has
+// no other canonical audit, it releases the cancelled row's key, records
+// requeued_as, and creates a canonical pr-audit replacement (WP-2155).
 func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via string) (*CodeAudit, error) {
 	a, err := s.auditToChange(ctx, actor, id)
 	if err != nil {
@@ -3063,7 +3065,99 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	if ownReport(a) {
 		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, a.Ref)
 	}
+	if a.Status == AuditCancelled && a.RequeuedAs == nil && a.Purpose == "" && a.PRID != nil && *a.PRID != 0 && strings.HasPrefix(a.requestKey, "pr-audit:") {
+		if repl, handled, rerr := s.rerunCancelledPRAudit(ctx, actor, a, via); handled {
+			return repl, rerr
+		}
+	}
 	return s.RequestAudit(ctx, actor, s.rerunAuditInput(ctx, a, via))
+}
+
+// rerunCancelledPRAudit repairs an already-cancelled canonical PR audit
+// (e.g. a wedged audit plain-cancelled before --requeue was used) by releasing
+// its pr-audit:* key, linking requeued_as, and queueing a canonical replacement
+// for the open PR's current head. Returns handled=false when the PR is closed/
+// merged or another audit already covers the current head so RerunAudit falls
+// back to a standard manual rerun (WP-2155).
+func (s *Service) rerunCancelledPRAudit(ctx context.Context, actor *Actor, a *CodeAudit, via string) (*CodeAudit, bool, error) {
+	pr, err := s.prByID(ctx, s.db.R, *a.PRID)
+	if err != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return nil, false, nil
+	}
+	newKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	var otherID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND id != ?`, newKey, a.ID).Scan(&otherID); err == nil {
+		return nil, false, nil
+	}
+	in, err := s.requeueAuditInput(ctx, actor, a, via)
+	if err != nil {
+		return nil, true, err
+	}
+	prep, _, err := s.prepareAudit(ctx, actor, in)
+	if err != nil {
+		return nil, true, err
+	}
+	unlock := s.auditLocks.lock(a.ID)
+	cur, err := s.auditRow(ctx, a.ID)
+	if err != nil {
+		unlock()
+		return nil, true, err
+	}
+	if cur.Status != AuditCancelled || cur.RequeuedAs != nil || !strings.HasPrefix(cur.requestKey, "pr-audit:") {
+		unlock()
+		return nil, false, nil
+	}
+	var newID int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var prState, prHead string
+		if qerr := t.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&prState, &prHead); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return notFound("pull request")
+			}
+			return qerr
+		}
+		if prState != "open" && prState != "draft" {
+			return invalid("pull request %s#%d is %s", pr.Repo, pr.Number, prState)
+		}
+		if !sameSHA(prHead, prep.audit.Ref) {
+			return invalid("pull request %s#%d moved to %s while rerunning audit #%d: try again", pr.Repo, pr.Number, short(prHead), a.ID)
+		}
+		var clashID int64
+		var clashStatus string
+		if qerr := t.QueryRowContext(ctx, `SELECT id, status FROM code_audits WHERE request_key = ? AND id != ?`, prep.requestKey, a.ID).Scan(&clashID, &clashStatus); qerr == nil {
+			return invalid("audit #%d (%s) already covers this head", clashID, clashStatus)
+		} else if !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
+		res, err := t.ExecContext(ctx, `UPDATE code_audits
+			SET request_key = request_key || ':requeued:' || id
+			WHERE id = ? AND status = ? AND requeued_as IS NULL AND request_key LIKE 'pr-audit:%'`,
+			a.ID, AuditCancelled)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return invalid("audit #%d was already replaced", a.ID)
+		}
+		newID, err = s.insertAuditTx(ctx, t, prep)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE code_audits SET requeued_as = ? WHERE id = ?`, newID, a.ID); err != nil {
+			return err
+		}
+		return nil
+	})
+	unlock()
+	if err != nil {
+		return nil, true, err
+	}
+	bg := context.WithoutCancel(ctx)
+	s.clearPRAuditDeferred(bg, pr.ID)
+	prCopy := *pr
+	s.goBG(func() { s.noteAuditHeadDiff(withoutLineLocks(bg), &prCopy) })
+	out, err := s.auditFor(ctx, actor, newID, true)
+	return out, true, err
 }
 
 // FixAudit asks for the task for Claude to check and fix an audit's open

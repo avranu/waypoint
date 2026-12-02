@@ -580,8 +580,8 @@ func TestCancelAndRequeuePermissionsAndOwnerResolution(t *testing.T) {
 	if repl.ownerID != be.admin.User.ID {
 		t.Fatalf("replacement ownerID = %d, want babysit owner %d", repl.ownerID, be.admin.User.ID)
 	}
-	if repl.RequestedBy == nil || repl.RequestedBy.ID != editorU.ID {
-		t.Fatalf("replacement requested_by = %+v, want editor %d", repl.RequestedBy, editorU.ID)
+	if repl.RequestedBy != nil {
+		t.Fatalf("replacement requested_by = %+v, want nil for session-less system PR audit (audit 2706.2)", repl.RequestedBy)
 	}
 
 	// If babysit owner has no runner and prevOwner is not an active project
@@ -724,5 +724,116 @@ func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
 	}
 	if doneMsgs != 1 {
 		t.Fatalf("replacement done messages to waiting session = %d, want 1", doneMsgs)
+	}
+}
+
+// Rerunning an already plain-cancelled canonical PR audit (e.g. a wedged audit
+// cancelled without --requeue) repairs coverage by releasing its pr-audit key,
+// linking requeued_as, and creating a canonical pr-audit replacement without
+// attributing the requester to the operator (WP-2155, audits 2706.1 & 2706.2).
+func TestRerunCancelledPRAuditRestoresCanonicalCoverage(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+	be.auditOn()
+	pr := be.openMine()
+	firstID := be.auditID()
+
+	// Plain-cancel the wedged PR audit first.
+	if _, err := be.s.CancelAudit(be.ctx, be.admin, firstID); err != nil {
+		t.Fatalf("plain CancelAudit: %v", err)
+	}
+	be.s.Wait()
+
+	// Another editor without their own runner repairs it via RerunAudit.
+	opsU, err := be.s.CreateUser(be.ctx, SystemActor(), CreateUserInput{Username: "ops2", Email: "ops2@example.com", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, opsU.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	opsActor := &Actor{User: opsU}
+
+	repl, err := be.s.RerunAudit(be.ctx, opsActor, firstID, "cli")
+	if err != nil {
+		t.Fatalf("RerunAudit on cancelled PR audit: %v", err)
+	}
+	be.s.Wait()
+
+	wantKey := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA)
+	if repl.ID == firstID || repl.requestKey != wantKey {
+		t.Fatalf("replacement = id:%d key:%q, want new id with key %q", repl.ID, repl.requestKey, wantKey)
+	}
+	if repl.RequestedBy != nil {
+		t.Fatalf("repaired system PR audit should keep requested_by=nil, got %+v", repl.RequestedBy)
+	}
+	old, err := be.s.GetAudit(be.ctx, be.admin, firstID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if old.RequeuedAs == nil || *old.RequeuedAs != repl.ID {
+		t.Fatalf("old cancelled audit requeued_as = %v, want %d", old.RequeuedAs, repl.ID)
+	}
+
+	// Finishing the replacement audit must not send an unsolicited notification
+	// to the operator who ran rerun.
+	be.endAudit(box, "done")
+	var notices int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM notifications WHERE user_id = ? AND kind = ?`, opsU.ID, NotifyAudit).Scan(&notices); err != nil {
+		t.Fatal(err)
+	}
+	if notices != 0 {
+		t.Fatalf("operator received %d unsolicited audit notifications, want 0", notices)
+	}
+}
+
+// Manual PR audits (no pr-audit:* key) also enforce the merged/closed PR guard
+// on CancelAndRequeueAudit (WP-2155, audit 2706.3).
+func TestCancelAndRequeueManualPRAuditRefusesMergedOrClosedPR(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.auditBox()
+	pr := be.openMine()
+
+	manual, err := be.s.RequestAudit(be.ctx, be.admin, AuditInput{
+		Project: be.p.Key,
+		Repo:    pr.Repo,
+		Target:  "pr",
+		PR:      pr.Number,
+		Via:     "cli",
+	})
+	if err != nil {
+		t.Fatalf("RequestAudit manual PR: %v", err)
+	}
+	be.s.Wait()
+
+	// 1. Forge reports closed while DB still says open -> refused, manual intact.
+	origForge := be.s.Forges
+	origPRs := origForge.(ForgePRs)
+	be.s.Forges = hookGetPRForge{
+		ForgeClient: origForge,
+		ForgePRs:    origPRs,
+		onGetPR: func(ctx context.Context, fg *Forge, repo string, number int) (*ForgePR, error) {
+			fp, err := origPRs.GetPR(ctx, fg, repo, number)
+			if err != nil {
+				return nil, err
+			}
+			cp := *fp
+			cp.State = "closed"
+			return &cp, nil
+		},
+	}
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is closed") {
+		t.Fatalf("manual PR requeue on forge-closed PR err = %v, want invalid is closed", err)
+	}
+	be.s.Forges = origForge
+
+	// 2. DB says merged -> refused inside tx, manual intact.
+	be.exec(`UPDATE pull_requests SET state = 'merged' WHERE id = ` + itoa64(pr.ID))
+	if _, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, manual.ID, "cli"); !IsInvalid(err) || !strings.Contains(err.Error(), "is merged") {
+		t.Fatalf("manual PR requeue on DB-merged PR err = %v, want invalid is merged", err)
+	}
+	got, err := be.s.GetAudit(be.ctx, be.admin, manual.ID)
+	if err != nil || got.Status == AuditCancelled {
+		t.Fatalf("manual PR audit cancelled despite closed/merged refusal: %+v %v", got, err)
 	}
 }
