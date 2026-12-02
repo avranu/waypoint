@@ -103,11 +103,25 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 			forbid:    []string{"SCAN r", "SCAN ci_test_runs"},
 		},
 		{
+			name:      "ciTestsOfFlaky",
+			query:     ciTestsFlakySQL,
+			args:      append([]any{now - 86400000, forgeID, "a/b", now - 86400000}, pkgArgs("")...),
+			wantIndex: []string{"ci_test_runs_fail_at", "ci_test_runs_test_at"},
+			forbid:    []string{"SCAN r", "SCAN ci_test_runs"},
+		},
+		{
 			name:      "pollCILiveHead",
 			query:     pollCISQL,
 			args:      []any{now - 1000, now - 500, now - 2000, now - 1000, now - 1500},
 			wantIndex: []string{"ci_heads_pending", "pull_requests_open_head"},
 			forbid:    []string{"SCAN p", "SCAN pull_requests"},
+		},
+		{
+			name:      "promotedHead",
+			query:     promotedHeadSQL,
+			args:      []any{forgeID, "a/b", "abc", "abc"},
+			wantIndex: []string{"pull_requests_open_head"},
+			forbid:    []string{"SCAN pull_requests"},
 		},
 		{
 			name:      "closeStaleRequests",

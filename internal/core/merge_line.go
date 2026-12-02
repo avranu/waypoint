@@ -1506,6 +1506,74 @@ func (s *Service) sweepLines(ctx context.Context) {
 	}
 }
 
+// lineBaseConflicted reports whether pr is to stay out of the line because its
+// current head conflicts with the base itself on the base's current tip: as an
+// update of the branch found (in memory), or an ended candidate did (kept
+// across restarts). A head with a conflict on record whose records or base
+// can't be read stays out too, as unknown isn't "no conflict", and is looked at
+// again after driftRetry.
+func (s *Service) lineBaseConflicted(ctx context.Context, pr *PullRequest) bool {
+	if pr.HeadSHA == "" {
+		return false
+	}
+	unknown := func() bool {
+		at := s.now().Add(driftRetry)
+		s.setMergeWake(ctx, pr.ID, &at)
+		return true
+	}
+	bases, err := s.candConflictBases(ctx, pr)
+	if err != nil {
+		s.log.WarnContext(ctx, "read the candidates a pull request conflicted in", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		return unknown()
+	}
+	if len(bases) == 0 && !s.updateConflicted(pr) {
+		return false
+	}
+	tip, _, stale := s.behindBase(ctx, pr)
+	if stale {
+		return unknown()
+	}
+	if tip == "" {
+		return false
+	}
+	if slices.ContainsFunc(bases, func(b string) bool { return sameSHA(b, tip) }) {
+		return true
+	}
+	v, ok := s.baseUpdated.Load(fmt.Sprintf("%d@%s", pr.ID, tip))
+	if !ok {
+		return false
+	}
+	was, ok := v.(baseUpdate)
+	return ok && was.outcome == upConflict && sameSHA(was.from, pr.HeadSHA)
+}
+
+// candConflictBases are the base tips that ended candidates found pr's current
+// head to conflict with on its own. Every such candidate is read: the head may
+// have been pushed back after others conflicted.
+func (s *Service) candConflictBases(ctx context.Context, pr *PullRequest) ([]string, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT base_sha, heads FROM queue_stacks
+		WHERE conflict_pr = ? AND conflict_ahead = 0 AND state = ?`, pr.ID, stackConflict)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var bases []string
+	for rows.Next() {
+		var baseSHA, raw string
+		if err := rows.Scan(&baseSHA, &raw); err != nil {
+			return nil, err
+		}
+		var heads []stackHead
+		if baseSHA == "" || json.Unmarshal([]byte(raw), &heads) != nil {
+			continue
+		}
+		if slices.ContainsFunc(heads, func(h stackHead) bool { return h.PRID == pr.ID && sameSHA(h.SHA, pr.HeadSHA) }) {
+			bases = append(bases, baseSHA)
+		}
+	}
+	return bases, rows.Err()
+}
+
 // joinUnbabysat puts a settled armed pull request that no babysit watches (a
 // fork's, one a person stopped or that gave up, one the babysit gate refuses)
 // in the line, where it is updated or tested on a candidate and merged as
@@ -1517,6 +1585,9 @@ func (s *Service) joinUnbabysat(ctx context.Context, pr *PullRequest) bool {
 		return false
 	}
 	if b, err := s.activeBabysit(ctx, s.db.R, pr.ID); err != nil || b != nil {
+		return false
+	}
+	if s.lineBaseConflicted(ctx, pr) {
 		return false
 	}
 	if s.lineLeft(ctx, pr) != "" {

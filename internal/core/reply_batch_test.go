@@ -132,6 +132,7 @@ func TestCloseFindingThreadsSkipsDuplicateAndMarksReplied(t *testing.T) {
 		ForgeClient: re.s.Forges,
 		threads:     []ReviewThread{{ID: "t1", Path: "app/login.go", Line: 5, Comments: []ThreadComment{{ID: "c1", Author: "waypoint", Body: "Nil check inverted.", SHA: "1111111aaaa"}}}},
 	}
+	re.s.Wait()
 	re.s.Forges = mf
 
 	// First closeFindingThreads posts via ReplyToThreads and marks linked review_comments.reply_id.
@@ -212,6 +213,7 @@ func TestAnswerVerifiedBatchSkipsExistingAndBatchesNew(t *testing.T) {
 			{ID: "t3", Path: "app/login.go", Line: 12, Comments: []ThreadComment{{ID: "ct3", Author: "waypoint", Body: "claim", SHA: "1111111aaaa"}}},
 		},
 	}
+	re.s.Wait()
 	re.s.Forges = mf
 
 	re.s.answerVerifiedBatch(re.ctx, pr, list)
@@ -257,6 +259,7 @@ func TestCloseFindingThreadsUnreadThreadUsesRecordedReplies(t *testing.T) {
 		t.Fatal(err)
 	}
 	mf := &batchMockForge{ForgeClient: re.s.Forges, threadsErr: errors.New("forge down")}
+	re.s.Wait()
 	re.s.Forges = mf
 
 	close := func(msg string) {
@@ -408,6 +411,7 @@ func TestCloseFindingThreadsRecordsTheRepliedThreadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	re.s.Wait()
 	re.s.Forges = &batchMockForge{ForgeClient: re.s.Forges, threadsErr: errors.New("forge down")}
 	re.s.closeFindingThreads(re.ctx, pr, []findingThreadClose{{finding: fnd, msg: "Fixed in `2222222`."}})
 	for ext, want := range map[string]bool{"c1": true, "c9": false} {
