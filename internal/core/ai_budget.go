@@ -32,10 +32,11 @@ const (
 	// within a day, so a longer one is a fault and counts as no wait.
 	maxGatewayWait = 24 * time.Hour
 	// maxBusyWait caps how long a non-quota Retry-After ("busy": 503 cooling
-	// down, no_model_at_bar, rate limits) parks asks before Waypoint probes
-	// the gateway again. Multi-hour breaker/upstream rests can end early on a
-	// gateway deploy, breaker reset, new free model, or pacing upgrade, and an
-	// hourly probe is negligible against the gateway's daily limit (WP-2159).
+	// down, no_model_at_bar, rate limits) or surplus refusal (503 no_surplus,
+	// 429, 4xx) parks asks before Waypoint probes the gateway again. Multi-hour
+	// breaker/upstream rests can end early on a gateway deploy, breaker reset,
+	// new free model, or pacing upgrade, and an hourly probe is negligible
+	// against the gateway's daily limit (WP-2159).
 	maxBusyWait = time.Hour
 )
 
@@ -63,6 +64,8 @@ func (e *aiWaitError) Error() string {
 	switch e.why {
 	case "busy":
 		return "the AI gateway asked to wait; it is asked again at " + at
+	case "draining":
+		return "local confined runners are draining; retrying at " + at
 	case "surplus":
 		return "the AI gateway has no spare capacity for optional work; it is asked again at " + at
 	}
@@ -209,6 +212,7 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 		return nil
 	}
 	if wait > maxBusyWait {
+		s.log.InfoContext(ctx, "capped long gateway Retry-After", "task", aiTaskOf(ctx), "models", names, "requested", wait, "capped", maxBusyWait)
 		wait = maxBusyWait
 	}
 	until := now.Add(wait)

@@ -167,12 +167,13 @@ func TestUpstreamQuota429DoesNotParkGatewayKeyWhenKeyHasRoom(t *testing.T) {
 	})
 }
 
-// TestReviewRunBusyWaitDoesNotBurnAttempts proves WP-2137:
+// TestReviewRunBusyWaitDoesNotBurnAttempts proves WP-2137 and WP-2159:
 // (1) a gateway Retry-After > botRetryAfter requeues the bot run without
 // consuming attempts and holds the review gate and reviewGoing past
 // ReviewWaitMinutes, (2) short Retry-After values floor not_before at
-// now + botRetryAfter so runs never hot-loop, and (3) long Retry-After values
-// clamp at CreatedAt + botBusyWaitMax so persistently busy runs still fail.
+// now + botRetryAfter so runs never hot-loop, and (3) once elapsed time nears
+// botBusyWaitMax (6h), a 1h busy wait is clamped at CreatedAt + botBusyWaitMax
+// and persistently busy runs fail cleanly once botBusyWaitMax has elapsed.
 func TestReviewRunBusyWaitDoesNotBurnAttempts(t *testing.T) {
 	clearModelLists(t)
 	pe := newShipEnv(t, "forgejo")
@@ -273,18 +274,20 @@ func TestReviewRunBusyWaitDoesNotBurnAttempts(t *testing.T) {
 		t.Fatalf("short Retry-After not_before = %v, want floored at >= %v", gotAt, shortStart.Add(botRetryAfter))
 	}
 
-	// Long Retry-After clamps not_before at CreatedAt + botBusyWaitMax and then
-	// fails cleanly once botBusyWaitMax has elapsed.
+	// Near CreatedAt + botBusyWaitMax (5h30m elapsed), a 1h Retry-After would
+	// push not_before to 6h30m, so carryOut clamps it at CreatedAt + botBusyWaitMax
+	// (6h) and then fails cleanly once botBusyWaitMax has elapsed.
 	mu.Lock()
-	retryHeader = "43200" // 12h > botBusyWaitMax (6h)
+	retryHeader = "3600" // 1h; at +5h30m elapsed, now+1h = 6h30m > botBusyWaitMax (6h)
 	mu.Unlock()
-	pe.setClock(shortStart.Add(botRetryAfter + time.Second))
+	pe.setClock(shortStart.Add(botBusyWaitMax - 30*time.Minute))
 	clampedDone := pe.drain()
 	if len(clampedDone) != 1 || clampedDone[0].Status != "queued" {
 		t.Fatalf("clamped defer: %+v", clampedDone)
 	}
-	if gotAt := time.UnixMilli(clampedDone[0].notBefore); gotAt.After(shortStart.Add(botBusyWaitMax).Add(time.Second)) {
-		t.Fatalf("long Retry-After not_before = %v, want clamped to <= %v", gotAt, shortStart.Add(botBusyWaitMax))
+	wantClamp := shortStart.Add(botBusyWaitMax)
+	if gotAt := time.UnixMilli(clampedDone[0].notBefore); !gotAt.Equal(wantClamp) {
+		t.Fatalf("near-limit Retry-After not_before = %v, want clamped exactly to %v", gotAt, wantClamp)
 	}
 	pe.setClock(shortStart.Add(botBusyWaitMax + time.Second))
 	var finalRun *BotRun
@@ -296,6 +299,9 @@ func TestReviewRunBusyWaitDoesNotBurnAttempts(t *testing.T) {
 	}
 	if finalRun == nil || finalRun.Status != "failed" {
 		t.Fatalf("after botBusyWaitMax a permanently busy run should fail, got %+v", finalRun)
+	}
+	if !strings.HasPrefix(finalRun.Error, providersDownText) {
+		t.Fatalf("permanently busy run error = %q, want prefix %q so reviews-down streak counts it", finalRun.Error, providersDownText)
 	}
 }
 
@@ -652,12 +658,30 @@ func TestLongGatewayBusyWaitIsCappedAtMaxBusyWait(t *testing.T) {
 	if got := wait.until.Sub(pe.clockNow()); got > time.Hour {
 		t.Fatalf("surplus refusal wait = %v, want <= 1h", got)
 	}
+
+	// Non-quota 429 at exact maxGatewayWait (24h) is capped at 1h; 24h+1s is
+	// treated as a fault (parks nothing).
+	pid := pe.s.gatewayID(pe.ctx)
+	if w := pe.s.noteWait(pe.ctx, pid, "rate-429-exact", &llmError{
+		status:     http.StatusTooManyRequests,
+		body:       `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit"}}`,
+		retryAfter: maxGatewayWait,
+	}); w == nil || w.why != "busy" || w.until.Sub(pe.clockNow()) != maxBusyWait {
+		t.Fatalf("non-quota 429 at 24h boundary = %+v, want 1h busy wait", w)
+	}
+	if w := pe.s.noteWait(pe.ctx, pid, "rate-429-over", &llmError{
+		status:     http.StatusTooManyRequests,
+		body:       `{"error":{"message":"slow down","type":"rate_limit_error","code":"rate_limit"}}`,
+		retryAfter: maxGatewayWait + time.Second,
+	}); w != nil {
+		t.Fatalf("non-quota 429 at 24h+1s = %+v, want nil (fault)", w)
+	}
 }
 
 // TestDecisionModelBusyWaitDoesNotBlockSurplusChatWork proves WP-2159:
 // when jev-latest (/v1/systemone) returns a long Retry-After (e.g. 15.5h),
 // its wait is capped at 1h and never blocks surplus chat work (surplusAllowed)
-// while chat models are healthy.
+// while chat models are healthy; a normal chat busy wait still holds surplus.
 func TestDecisionModelBusyWaitDoesNotBlockSurplusChatWork(t *testing.T) {
 	clearModelLists(t)
 	e, g := newBudgetEnv(t)
@@ -677,6 +701,14 @@ func TestDecisionModelBusyWaitDoesNotBlockSurplusChatWork(t *testing.T) {
 	}
 	if !e.s.surplusAllowed(e.ctx) {
 		t.Fatal("surplusAllowed = false when only decision model (jev-latest) is waiting; chat capacity is healthy")
+	}
+	// Once a normal chat ask hits a busy 503, surplusAllowed must turn false.
+	out := estimateAnswer()
+	if _, err := e.s.runAI(e.ctx, "estimate", estimateSystem, "x", estimateSchema, &out); !errors.As(err, &wait) {
+		t.Fatalf("chat ask with 503 = %v, want busy wait", err)
+	}
+	if e.s.surplusAllowed(e.ctx) {
+		t.Fatal("surplusAllowed = true while a normal chat ask is waiting; want false")
 	}
 }
 
@@ -763,6 +795,9 @@ func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
 	}
 	if gotAt := time.UnixMilli(done[0].notBefore); gotAt.After(start.Add(botRetryAfter + 10*time.Minute)) {
 		t.Fatalf("draining runner deferral not_before = %v (+%v), want ~botRetryAfter (10m + jitter)", gotAt, gotAt.Sub(start))
+	}
+	if !strings.Contains(done[0].Error, "draining") {
+		t.Fatalf("draining deferral error = %q, want draining reason (not generic gateway cool-down)", done[0].Error)
 	}
 	mu.Lock()
 	reqsBeforeWake := gwReqs
@@ -888,5 +923,141 @@ func TestReviewFallbackSkipsDrainingRunnersAndRecoversAfterDrain(t *testing.T) {
 	claims2 := <-claims2Ch
 	if len(done2) != 1 || done2[0].Status != "done" || len(claims2) != 1 {
 		t.Fatalf("partial drain failover: done=%+v claims=%d, want done with 1 claim on ready-box", done2, len(claims2))
+	}
+
+	// Negative branch: on a run older than botBusyWaitMax (6h) with a daily-quota
+	// wait and a draining runner, the quota wait is preserved unchanged (parks to
+	// reset, never rewritten to draining/busy).
+	if err := pe.s.DeleteRunner(pe.ctx, pe.admin, box2.ID); err != nil {
+		t.Fatal(err)
+	}
+	pe.pullHook("opened", ForgePR{
+		Number:   83,
+		Title:    "Old run quota wait with draining runner",
+		Author:   pe.admin.User.Username,
+		HeadRef:  "old-quota",
+		HeadRepo: "me/app",
+		HeadSHA:  "ccccccc3333",
+		State:    "open",
+	})
+	pe.setClock(pe.clockNow().Add(botBusyWaitMax + time.Minute))
+	if _, err := pe.s.RunnerPoll(pe.ctx, pe.admin, RunnerPoll{
+		Runner:   box1.ID,
+		Free:     ptr(0),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm", DrainingFor: "v0.166.3"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pe.s.parkAI(pe.s.gatewayID(pe.ctx), nextUTCMidnight(pe.clockNow()))
+	quotaDone := pe.drain()
+	if len(quotaDone) != 1 || quotaDone[0].Status != "queued" {
+		t.Fatalf("old run quota wait with draining runner = %+v, want queued", quotaDone)
+	}
+	if !strings.HasPrefix(quotaDone[0].Error, dailyLimitWaitText) {
+		t.Fatalf("old run quota error = %q, want daily-quota wait preserved (%q)", quotaDone[0].Error, dailyLimitWaitText)
+	}
+}
+
+// TestReplyFallbackSkipsDrainingRunners proves WP-2159 (Audit #2655.6):
+// when all eligible local confined runners are draining, replyRun defers with
+// why="draining" without enqueueing a doomed runner job.
+func TestReplyFallbackSkipsDrainingRunners(t *testing.T) {
+	clearModelLists(t)
+	se := newShipEnv(t, "github")
+	se.gate("P2")
+	pr5 := ForgePR{
+		Number:   5,
+		Title:    "Reply drain",
+		Author:   se.admin.User.Username,
+		HeadRef:  "reply-drain",
+		HeadRepo: "me/app",
+		HeadSHA:  "aaaaaaa1111",
+		State:    "open",
+	}
+	se.pullHook("opened", pr5)
+	se.drain()
+	fs := se.findings(5)
+	if len(fs) == 0 {
+		t.Fatal("expected initial review finding to reply to")
+	}
+	se.sg.reply(0, se.admin.User.Username, "Is this nil check still needed?")
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/models":
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": []map[string]any{{"id": "review", "free": true}, {"id": "free", "free": true}}})
+		case "/v1/key":
+			_ = json.NewEncoder(w).Encode(map[string]any{"id": "k", "policy": map[string]any{"limits": map[string]any{"rpd": 20000}}, "usage": map[string]any{"day_requests": 100}})
+		default:
+			w.Header().Set("Retry-After", "19015")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"error":{"message":"nothing at the quality bar","type":"api_error","code":"no_model_at_bar"}}`))
+		}
+	}))
+	t.Cleanup(srv.Close)
+
+	se.s.LLM = gatewayClient()
+	if err := se.s.EnsureLLMGateway(se.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+		t.Fatal(err)
+	}
+	pid := se.s.gatewayID(se.ctx)
+	chain := []ChainModel{{ProviderID: pid, Model: "review"}, {ProviderID: pid, Model: "free"}}
+
+	box, err := se.s.RegisterRunner(se.ctx, se.admin, RunnerRegistration{
+		Name:     "draining-reply-box",
+		CLIs:     []RunnerCLI{{Name: "claude"}, {Name: "opencode"}},
+		Features: []string{FeatureConfine},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.RunnerPoll(se.ctx, se.admin, RunnerPoll{
+		Runner:   box.ID,
+		Free:     ptr(0),
+		Wait:     ptr(0.0),
+		Capacity: &RunnerCapacity{Level: "calm", DrainingFor: "v0.166.2"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Ensure automation exists and is system-seeded so localReviewFallback picks admin's runner.
+	autos, err := se.s.ListAutomations(se.ctx, se.admin, se.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var autoID *int64
+	for _, a := range autos {
+		if a.Name == "Review pull requests" {
+			id := a.ID
+			autoID = &id
+			break
+		}
+	}
+	opts, _ := json.Marshal(reviewOptions{FindingID: fs[0].ID, Models: chain})
+	rrun := &BotRun{
+		ID:           9001,
+		ProjectID:    se.p.ID,
+		AutomationID: autoID,
+		PR:           se.pr(5),
+		Kind:         "reply",
+		HeadSHA:      pr5.HeadSHA,
+		CreatedAt:    se.clockNow(),
+		options:      string(opts),
+	}
+	_, rerr := se.s.replyRun(se.ctx, rrun)
+	var rwait *aiWaitError
+	if !errors.As(rerr, &rwait) || rwait.why != "draining" {
+		t.Fatalf("replyRun with draining runner = %v, want draining aiWaitError", rerr)
+	}
+	if got := rwait.until.Sub(se.clockNow()); got != botRetryAfter {
+		t.Fatalf("replyRun draining wait = %v, want %v", got, botRetryAfter)
+	}
+	var replyJobs int
+	if err := se.s.db.R.QueryRow(`SELECT count(*) FROM runner_jobs WHERE source = 'bot_run' AND source_id = ?`, rrun.ID).Scan(&replyJobs); err != nil {
+		t.Fatal(err)
+	}
+	if replyJobs != 0 {
+		t.Fatalf("replyRun enqueued %d runner_jobs on a draining runner, want 0", replyJobs)
 	}
 }
