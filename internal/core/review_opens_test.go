@@ -530,10 +530,12 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 		}
 		return "other: " + clipText(res.Held, 80)
 	}
-	var table []string
-	for _, c := range cells {
-		c := c
+	table := make([]string, len(cells))
+	t.Cleanup(func() { t.Log("\n" + strings.Join(table, "\n")) })
+	for i, c := range cells {
+		i, c := i, c
 		t.Run(fmt.Sprintf("audit=%s own=%s handed=%v live=%v decided=%v", c.audit, c.own, c.handed, c.live, c.decided), func(t *testing.T) {
+			t.Parallel()
 			want := expect(c, false)
 			got := byServer(t, c)
 			if got != want {
@@ -547,10 +549,9 @@ func TestSessionAndServerShipsReachTheSameOutcome(t *testing.T) {
 				}
 				line += " session=" + gs
 			}
-			table = append(table, line)
+			table[i] = line
 		})
 	}
-	t.Log("\n" + strings.Join(table, "\n"))
 }
 
 // R5, the first case: a reviewed ship that is held because another review

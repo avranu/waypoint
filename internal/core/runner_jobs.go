@@ -371,8 +371,8 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		}
 		review := in.ReviewOf != ""
 		switch {
-		case review && (in.Key != "" || !taskKeyRE.MatchString(in.ReviewOf)):
-			return n, "", nil, invalid("an autopilot review job needs the finished task's key, and no task to start")
+		case review && (in.Key != "" || strings.TrimSpace(in.ReviewOf) == "" || len(in.ReviewOf) > 200 || strings.ContainsFunc(in.ReviewOf, unicode.IsControl)):
+			return n, "", nil, invalid("an autopilot review job needs what to review, and no task to start")
 		case review && (strings.TrimSpace(in.Review) == "" || utf8.RuneCountInString(in.Review) > maxReviewJobPrompt ||
 			strings.ContainsFunc(in.Review, func(r rune) bool { return r != '\n' && unicode.IsControl(r) })):
 			return n, "", nil, invalid("an autopilot review job needs its prompt (up to %d characters)", maxReviewJobPrompt)

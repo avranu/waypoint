@@ -729,7 +729,7 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	}()
 	// Synchronize deterministically on shipWaits registration before cancelling (2624.5).
 	regDeadline := time.Now().Add(5 * time.Second)
-	for !a3.s.shipWaits.held(a3.session, held3.ID, a3.s.now()) {
+	for !a3.s.shipWaits.held(a3.session, shipWaitKey{task: held3.ID}, a3.s.now()) {
 		if time.Now().After(regDeadline) {
 			cancelWait()
 			t.Fatal("AwaitShipNews never registered its ship wait hold")
@@ -740,7 +740,7 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	if err := <-waitErrCh; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("AwaitShipNews on ctx.Done returned unexpected error: %v", err)
 	}
-	if a3.s.shipWaits.held(a3.session, held3.ID, a3.s.now()) {
+	if a3.s.shipWaits.held(a3.session, shipWaitKey{task: held3.ID}, a3.s.now()) {
 		t.Fatal("ship wait hold lingered after ctx.Done disconnect")
 	}
 	liveReviewKey := "review:" + itoa64(round3)
@@ -850,7 +850,7 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	end2 := a5.s.openWait(a5.session, held5.ID, 0)
 	end2(true)  // waiter 2 returned findings and set 15s ack linger
 	end1(false) // stale waiter 1 disconnected after waiter 2 returned
-	if !a5.s.shipWaits.held(a5.session, held5.ID, a5.s.now()) {
+	if !a5.s.shipWaits.held(a5.session, shipWaitKey{task: held5.ID}, a5.s.now()) {
 		t.Fatal("stale end(false) clobbered overlapping waiter's 15s linger")
 	}
 	a5.setClock(a5.clockNow().Add(shipWaitLinger + time.Second))
@@ -859,7 +859,7 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 	endChk1(true)
 	endChk2 := a5.s.openWait(a5.session, held5.ID, 42)
 	endChk2(false)
-	if a5.s.shipWaits.held(a5.session, held5.ID, a5.s.now()) {
+	if a5.s.shipWaits.held(a5.session, shipWaitKey{task: held5.ID}, a5.s.now()) {
 		t.Fatal("fresh checks waiter disconnect left stale checks linger in e.until")
 	}
 	// RoundDone + undecided check: stays live under cancelEndedRoundNews,

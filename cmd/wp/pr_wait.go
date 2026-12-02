@@ -135,7 +135,7 @@ func (l *prLogs) text(full bool) string {
 				on = " (" + f.Runner + ")"
 			}
 			if f.Kind == "time_limit" {
-				fmt.Fprintf(&b, "(%s%s. Waypoint re-runs it a few times; if it keeps happening, raise the workflow's timeout-minutes or make the job faster.)\n", f.What, on)
+				fmt.Fprintf(&b, "(%s%s. Waypoint re-runs it automatically before escalating; if it keeps happening, raise the workflow's timeout-minutes or make the job faster.)\n", f.What, on)
 			} else {
 				fmt.Fprintf(&b, "(failed on its runner: %s%s. A CI runner problem, not the code; Waypoint re-runs the job itself, don't push to re-run it.)\n", f.What, on)
 			}

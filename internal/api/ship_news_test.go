@@ -41,4 +41,13 @@ func TestShipNewsRoute(t *testing.T) {
 	if code := c.json("POST", "/api/v1/sessions/hook/ship-news", body, &got); code != 200 || got.Outcome != "acked" {
 		t.Fatalf("ack: %d %+v", code, got)
 	}
+	// Taskless branch-only ship-news wait and ack (WP-2158).
+	branchBody := map[string]any{"session_id": "sess1", "machine": "box", "branch": "fix-typo", "wait": 0}
+	if code := c.json("POST", "/api/v1/sessions/hook/ship-news", branchBody, &got); code != 200 || got.Outcome != "none" {
+		t.Fatalf("branch wait: %d %+v", code, got)
+	}
+	branchBody["ack"] = []int64{1}
+	if code := c.json("POST", "/api/v1/sessions/hook/ship-news", branchBody, &got); code != 200 || got.Outcome != "acked" {
+		t.Fatalf("branch ack: %d %+v", code, got)
+	}
 }

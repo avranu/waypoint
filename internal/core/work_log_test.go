@@ -456,13 +456,16 @@ func TestWorkLogReviewJobInput(t *testing.T) {
 		mod  func(*AutopilotJob)
 		good bool
 	}{
-		"review":       {func(*AutopilotJob) {}, true},
-		"and a task":   {func(j *AutopilotJob) { j.Key = "WP-2" }, false},
-		"no prompt":    {func(j *AutopilotJob) { j.Review = "" }, false},
-		"bad key":      {func(j *AutopilotJob) { j.ReviewOf = "nope" }, false},
-		"control char": {func(j *AutopilotJob) { j.Review = "go\x1b[2J" }, false},
-		"newline":      {func(j *AutopilotJob) { j.Review = "go\nnow" }, true},
-		"task prompt":  {func(j *AutopilotJob) { j.ReviewOf = ""; j.Key = "WP-2"; j.Review = "x" }, false},
+		"review":            {func(*AutopilotJob) {}, true},
+		"branch review":     {func(j *AutopilotJob) { j.Done = ""; j.ReviewOf = "feat/fix-login" }, true},
+		"and a task":        {func(j *AutopilotJob) { j.Key = "WP-2" }, false},
+		"no prompt":         {func(j *AutopilotJob) { j.Review = "" }, false},
+		"blank subject":     {func(j *AutopilotJob) { j.ReviewOf = "   " }, false},
+		"subject ctrl char": {func(j *AutopilotJob) { j.ReviewOf = "feat\x1b" }, false},
+		"subject too long":  {func(j *AutopilotJob) { j.ReviewOf = strings.Repeat("a", 201) }, false},
+		"control char":      {func(j *AutopilotJob) { j.Review = "go\x1b[2J" }, false},
+		"newline":           {func(j *AutopilotJob) { j.Review = "go\nnow" }, true},
+		"task prompt":       {func(j *AutopilotJob) { j.ReviewOf = ""; j.Key = "WP-2"; j.Review = "x" }, false},
 	} {
 		j := ok
 		c.mod(&j)

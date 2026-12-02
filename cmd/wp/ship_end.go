@@ -115,6 +115,16 @@ func (c *cli) keepSummary(key, text string) {
 	c.keepSummaryFor(key, text, c.thisSession())
 }
 
+// branchSummaryKey keys a kept --summary when wp ship ran without a task
+// key (WP-2158), without colliding with issue keys.
+func branchSummaryKey(branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return ""
+	}
+	return "BRANCH:" + branch
+}
+
 // keepSummaries keeps text under every task a ship names (WP-1426), else
 // under fallback: whichever of them the next wp ship is run for finds it.
 func (c *cli) keepSummaries(keys []string, fallback, text string) {
