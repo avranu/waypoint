@@ -78,8 +78,9 @@ type shipWaits struct {
 }
 
 type shipWaitEntry struct {
-	open  int
-	until time.Time
+	open        int
+	until       time.Time
+	reviewUntil time.Time
 	// checks: a wait for the checks of the pull request pr is open or was
 	// (AwaitShipChecks), and its news goes to the wait; only such a wait lets
 	// the babysit hand a failed check to the session instead of a round.
@@ -94,6 +95,13 @@ type shipWaitEntry struct {
 	// whose checks Waypoint can't read counts from.
 	since time.Time
 	head  string // the head the wait asked about last
+}
+
+func (e *shipWaitEntry) syncUntil() {
+	e.until = e.reviewUntil
+	if e.checksUntil.After(e.until) {
+		e.until = e.checksUntil
+	}
 }
 
 // holder says, for one session's messages, whether a wp ship waits for each
@@ -219,7 +227,16 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 		}
 		e.checks, e.pr = true, pr
 		e.checksOpen++
+		if e.checksOpen == 1 {
+			e.checksUntil = time.Time{}
+		}
+	} else if e.open-e.checksOpen == 1 {
+		// Clear any previous review-wait linger when a fresh review waiter takes
+		// ownership so an immediate disconnect (linger=false) releases the hold,
+		// while preserving any active checks linger.
+		e.reviewUntil = time.Time{}
 	}
+	e.syncUntil()
 	w.mu.Unlock()
 	var once sync.Once
 	return func(linger bool) {
@@ -233,13 +250,19 @@ func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(lin
 			}
 			w.mu.Lock()
 			e.open--
-			e.until = s.now().Add(hold)
 			if pr != 0 {
 				e.checksOpen--
-				e.checksUntil = e.until
-			} else if e.checksUntil.After(e.until) {
-				e.until = e.checksUntil
+				if hold > 0 {
+					if until := s.now().Add(hold); until.After(e.checksUntil) {
+						e.checksUntil = until
+					}
+				}
+			} else if hold > 0 {
+				if until := s.now().Add(hold); until.After(e.reviewUntil) {
+					e.reviewUntil = until
+				}
 			}
+			e.syncUntil()
 			w.mu.Unlock()
 			time.AfterFunc(hold+time.Second, func() {
 				s.goBG(func() { s.shipWaitLapsed(context.Background(), session) })
@@ -359,7 +382,9 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 		return nil, err
 	}
 	wait = min(max(wait, 0), shipNewsMax)
-	defer s.openShipWaitKey(session, waitKey(task, br))()
+	end := s.openWaitKey(session, waitKey(task, br), 0)
+	linger := true
+	defer func() { end(linger) }()
 	ch := s.stopWaits.addShip(session)
 	defer s.stopWaits.removeShip(session, ch)
 	deadline := time.NewTimer(wait)
@@ -368,6 +393,9 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 	defer recheck.Stop()
 	for {
 		if got, err := s.shipNewsNowFor(ctx, session, task, br); err != nil || got != nil {
+			if ctx.Err() != nil || (err == nil && (got.Outcome == ShipNewsPull || got.Outcome == ShipNewsEnded)) {
+				linger = false
+			}
 			s.logShipNews(ctx, session, task, got)
 			return got, err
 		}
@@ -378,6 +406,9 @@ func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, mac
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		case <-ctx.Done():
+			// Caller disconnected or cancelled: release the hold immediately so
+			// a prompt or stop hook can deliver findings without a 15s delay (WP-2139).
+			linger = false
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		}
@@ -393,7 +424,7 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 
 func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branch string) (*ShipNews, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'stage:%') ORDER BY m.id`, session)
+		WHERE m.session_id = ? AND m.state = 'queued' AND `+shipReviewNewsSQL+` ORDER BY m.id`, session)
 	if err != nil {
 		return nil, err
 	}
@@ -413,6 +444,15 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 	var found []*SessionMessage
 	var ids []int64
 	for _, m := range mine {
+		if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
+			if err != nil {
+				return nil, err
+			}
+			if ended {
+				continue
+			}
+		}
 		if task != 0 {
 			if n, bound := messageTask(ctx, s.db.R, m.stepKey); bound && n == task {
 				found = append(found, m)
@@ -591,10 +631,12 @@ func (s *Service) AckShipNewsFor(ctx context.Context, actor *Actor, cliID, machi
 	return nil
 }
 
-// shipNewsKey: the step key is news a wp ship's wait delivers: an audit's,
-// a CLI-delivered adversarial review round's (WP-2021), the check of a
-// session's marks (the review's wait), or the failed checks of its pull
-// request (the checks' wait).
+// shipNewsKey: the step key is news a wp ship's wait delivers (acked via
+// AckShipNews, or marked delivered directly by takeMessages once unheld —
+// with review: and check: also delivered on UserPromptSubmit for CLI-polled
+// sessions, WP-2139): an audit's, a CLI-delivered adversarial review round's
+// (WP-2021), the check of a session's marks (the review's wait), or the failed
+// checks of its pull request (the checks' wait).
 func shipNewsKey(key string) bool {
 	return strings.HasPrefix(key, "audit:") || strings.HasPrefix(key, "check:") || strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "ci:")
 }

@@ -322,10 +322,11 @@ func (s *Service) SessionForHeader(ctx context.Context, userID int64, cliID, mac
 	return id
 }
 
-// cliPolledSession reports whether x is a non-Claude coding agent harness
-// (Antigravity, Codex, OpenCode, Gemini CLI) that receives review findings
-// synchronously via wp ship's AwaitShipNews instead of a tmux runner typing
-// prompts into Claude Code (WP-2021).
+// cliPolledSession reports whether x is any non-Claude coding agent harness
+// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use
+// Waypoint's tmux prompt-typing runner and instead receives review findings
+// via wp ship's AwaitShipNews or, when unheld, via UserPromptSubmit
+// (marked delivered directly by the hook without AckShipNews; WP-2021, WP-2139).
 func cliPolledSession(x *AgentSession) bool {
 	return x != nil && x.CLI != "" && x.CLI != "claude"
 }
@@ -1026,7 +1027,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				case "UserPromptSubmit":
 					via = "prompt"
 				}
-				if res.Messages, err = s.takeMessages(ctx, t, x, via); err != nil {
+				if res.Messages, err = s.takeMessages(ctx, t, x, via, res.Pause != nil); err != nil {
 					return err
 				}
 			}

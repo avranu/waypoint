@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -289,7 +290,7 @@ func TestShipNewsHeldWhileAWaiterIsOpen(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop")
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
 		return err
 	})
 	if err != nil {
@@ -407,7 +408,7 @@ func (a *apEnv) takeStop(t *testing.T) []*SessionMessage {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop")
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
 		return err
 	})
 	if err != nil {
@@ -571,5 +572,325 @@ func TestHookTakesMessagesAcrossReadsOfTheQueue(t *testing.T) {
 	}
 	if rest := a.takeStop(t); len(rest) != 0 {
 		t.Errorf("took %d more", len(rest))
+	}
+}
+
+// Non-Claude CLI-polled harnesses that send UserPromptSubmit (Antigravity today;
+// Codex, OpenCode, Gemini CLI as their prompt hooks land) don't receive tmux
+// prompt-typing, so if wp ship's AwaitShipNews wait drops (e.g. --no-wait or a
+// server restart), unheld review/check and round-bound audit findings are
+// delivered when the user resumes the thread via UserPromptSubmit — while
+// respecting active/lingering AwaitShipNews holds, /wp stop, agent pauses,
+// unbound standalone audits, ended rounds, unrelated active work, and Claude
+// Code's existing behavior (WP-2139).
+func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
+	a, held, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	// deliverCLIReview transitions the review round to RoundRunning in the same
+	// transaction it queues review:<roundID> (autopilot_step.go:1883-1897).
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "review findings for round", reviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	auditKey := a.queueNews(t, "audit:", round, "audit findings for round")
+	checkKey := a.queueNews(t, "check:", round, "mark check disagreed")
+	// Standalone audit not bound to any review round or PR must wait for start/stop (2609.3).
+	resAud, err := a.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key)
+		VALUES (?, (SELECT id FROM forges LIMIT 1), 'acme/app', 'branch', ?, ?, '')`, a.p.ID, a.admin.ID(), a.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	standaloneAuditID, _ := resAud.LastInsertId()
+	standaloneAuditKey := "audit:" + itoa64(standaloneAuditID) + ":done"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "standalone audit findings", standaloneAuditKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := "work:next-task"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "unrelated active work", otherKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	promptHook := func(e *apEnv, cliName, prompt string) *HookResult {
+		t.Helper()
+		res, err := e.s.SessionHook(e.ctx, e.ag, []HookEvent{{
+			Event:     "UserPromptSubmit",
+			SessionID: e.cli,
+			Machine:   "box",
+			CLI:       cliName,
+			Prompt:    prompt,
+			At:        e.clockNow().UnixMilli(),
+		}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// 1. While an AwaitShipNews wait holds this task's round news (and inside its
+	// 15s reconnect linger after normal return), UserPromptSubmit must NOT steal it.
+	endWait := a.s.openShipWait(a.session, held.ID)
+	resHeld := promptHook(a, "antigravity", "status?")
+	for _, k := range []string{reviewKey, auditKey, checkKey, standaloneAuditKey, otherKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("while ship wait is open, %s became %s (text=%q)", k, st, resHeld.Text)
+		}
+	}
+	if resHeld.Text != "" {
+		t.Fatalf("expected empty prompt text while ship wait is open, got %q", resHeld.Text)
+	}
+	endWait()
+	a.setClock(a.clockNow().Add(shipWaitLinger / 2))
+	if resLinger := promptHook(a, "antigravity", "still inside linger"); resLinger.Text != "" {
+		t.Fatalf("expected empty prompt text inside shipWaitLinger, got %q", resLinger.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("inside shipWaitLinger, %s became %s", k, st)
+		}
+	}
+
+	// 2. Once linger elapses, /wp stop and agent pause must still suppress prompt
+	// delivery of active review/check/audit findings (2609.1).
+	a.setClock(a.clockNow().Add(shipWaitLinger + time.Second))
+	if resStop := promptHook(a, "antigravity", "/wp stop"); resStop.Block != SessionStoppedLine {
+		t.Fatalf("/wp stop = %+v", resStop)
+	}
+	if resLeft := promptHook(a, "antigravity", "hello while stopped"); resLeft.Text != "" {
+		t.Fatalf("expected empty prompt text after /wp stop, got %q", resLeft.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("after /wp stop, %s became %s", k, st)
+		}
+	}
+	if resCont := promptHook(a, "antigravity", "/wp continue"); !strings.HasPrefix(resCont.Block, SessionContinuedLine) {
+		t.Fatalf("/wp continue = %+v", resCont)
+	}
+	if _, err := a.s.PauseAgents(a.ctx, a.admin, "any", "quota pause", true); err != nil {
+		t.Fatal(err)
+	}
+	if resPaused := promptHook(a, "antigravity", "hello while paused"); resPaused.Text != "" {
+		t.Fatalf("expected empty prompt text while paused, got %q", resPaused.Text)
+	}
+	for _, k := range []string{reviewKey, auditKey, checkKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Fatalf("while paused, %s became %s", k, st)
+		}
+	}
+	if _, err := a.s.ResumeAgents(a.ctx, a.admin, "any"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Unheld prompt delivers live review: and check: findings with the proper
+	// adversarial-review header (2609.7), while leaving active audit: rows
+	// (2609.3, 2624.4) and unrelated active work queued for start/stop.
+	res := promptHook(a, "antigravity", "continue")
+	for _, want := range []string{"Waypoint, findings from your adversarial review:", "review findings for round", "mark check disagreed"} {
+		if !strings.Contains(res.Text, want) {
+			t.Fatalf("expected prompt text to include %q, got %q", want, res.Text)
+		}
+	}
+	if strings.Contains(res.Text, "your next task, queued for when you finished") {
+		t.Fatalf("review findings should not use queued-next-task header: %q", res.Text)
+	}
+	for _, forbid := range []string{"audit findings for round", "standalone audit findings", "unrelated active work"} {
+		if strings.Contains(res.Text, forbid) {
+			t.Fatalf("%q should stay queued on prompt, got %q", forbid, res.Text)
+		}
+	}
+	for _, k := range []string{reviewKey, checkKey} {
+		if st, via := a.messageState(k); st != MessageDelivered || via != "prompt" {
+			t.Errorf("%s: got state=%s via=%q, want delivered via prompt", k, st, via)
+		}
+	}
+	for _, k := range []string{auditKey, standaloneAuditKey, otherKey} {
+		if st, _ := a.messageState(k); st != MessageQueued {
+			t.Errorf("%s became %s, want queued", k, st)
+		}
+	}
+
+	// 4. Stale review:/check: news from an ended round is cancelled, never delivered
+	// on prompt (2609.6, 2624.1), and a canceled AwaitShipNews wait (ctx.Done)
+	// drops its hold immediately without a 15s linger delay (2609.5, 2624.5).
+	a3, held3, round3 := shipNewsEnv(t)
+	if _, err := a3.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'codex' WHERE id = ?`, a3.session); err != nil {
+		t.Fatal(err)
+	}
+	waitCtx, cancelWait := context.WithCancel(a3.ctx)
+	waitErrCh := make(chan error, 1)
+	go func() {
+		_, err := a3.s.AwaitShipNews(waitCtx, a3.ag, a3.cli, "box", held3.Key, 10*time.Second)
+		waitErrCh <- err
+	}()
+	// Synchronize deterministically on shipWaits registration before cancelling (2624.5).
+	regDeadline := time.Now().Add(5 * time.Second)
+	for !a3.s.shipWaits.held(a3.session, shipWaitKey{task: held3.ID}, a3.s.now()) {
+		if time.Now().After(regDeadline) {
+			cancelWait()
+			t.Fatal("AwaitShipNews never registered its ship wait hold")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancelWait()
+	if err := <-waitErrCh; err != nil && !errors.Is(err, context.Canceled) {
+		t.Fatalf("AwaitShipNews on ctx.Done returned unexpected error: %v", err)
+	}
+	if a3.s.shipWaits.held(a3.session, shipWaitKey{task: held3.ID}, a3.s.now()) {
+		t.Fatal("ship wait hold lingered after ctx.Done disconnect")
+	}
+	liveReviewKey := "review:" + itoa64(round3)
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "codex findings right after disconnect", liveReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	// No clock advance: disconnected wait must not linger 15s (2609.5).
+	resAfterCancel := promptHook(a3, "codex", "resume after disconnect")
+	if !strings.Contains(resAfterCancel.Text, "codex findings right after disconnect") {
+		t.Fatalf("expected immediate delivery after ctx.Done disconnect, got %q", resAfterCancel.Text)
+	}
+	// Verify an ended/interrupted round's review: AND check: news are cancelled rather
+	// than delivered on prompt or returned by AwaitShipNews (2609.6, 2615.1, 2624.1).
+	resEnded, err := a3.s.db.W.Exec(`INSERT INTO work_log(issue_id, kind, state, body, created_at, updated_at) VALUES (?, 'review', 'interrupted', '', ?, ?)`, held3.ID, a3.clockNow().UnixMilli(), a3.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	endedRound, _ := resEnded.LastInsertId()
+	staleReviewKey := "review:" + itoa64(endedRound)
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "stale interrupted review", staleReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	staleCheckKey := a3.queueNews(t, "check:", endedRound, "stale interrupted check")
+	// AwaitShipNews must also ignore ended-round review:/check: messages (2615.1, 2624.1).
+	if gotWait := a3.await(held3.Key, 50*time.Millisecond); gotWait.Outcome == ShipNewsFindings || strings.Contains(gotWait.Text, "stale interrupted") {
+		t.Fatalf("ended round review/check message must not be returned by AwaitShipNews: %+v", gotWait)
+	}
+	a3.setClock(a3.clockNow().Add(shipWaitLinger + time.Second))
+	if resStale := promptHook(a3, "codex", "next prompt"); strings.Contains(resStale.Text, "stale interrupted") {
+		t.Fatalf("ended round review/check message must not be delivered: %q", resStale.Text)
+	}
+	for _, k := range []string{staleReviewKey, staleCheckKey} {
+		if st, _ := a3.messageState(k); st != "cancelled" {
+			t.Errorf("ended round message %s state = %s, want cancelled", k, st)
+		}
+	}
+	// Missing work_log round ID must also be treated as ended (cancelled, not fail-open; 2619.4).
+	missingReviewKey := "review:999999"
+	if _, err := a3.s.storeMessage(a3.ctx, a3.session, "orphan review with missing round", missingReviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if resMissing := promptHook(a3, "codex", "missing round prompt"); strings.Contains(resMissing.Text, "orphan review with missing round") {
+		t.Fatalf("missing round review message must not be delivered: %q", resMissing.Text)
+	}
+	if st, _ := a3.messageState(missingReviewKey); st != "cancelled" {
+		t.Errorf("missing round review message state = %s, want cancelled", st)
+	}
+
+	// 4b. When advanceRound ends a round via the shipEnds (ShipSpent) early return,
+	// queued check: news for that round is cancelled so UserPromptSubmit does not
+	// deliver stale check instructions for a stopped round (2621.2).
+	a4, _, round4 := shipNewsEnv(t)
+	if _, err := a4.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a4.session); err != nil {
+		t.Fatal(err)
+	}
+	spentCheckKey := a4.queueNews(t, "check:", round4, "stale check on ship-spent round")
+	shipFirst := a4.clockNow().Add(-shipGiveUp - time.Minute).UnixMilli()
+	if _, err := a4.s.db.W.Exec(`UPDATE work_log SET state = ?, before_pr = json_set(before_pr, '$.ship_first', ?, '$.ship_err', 'forge 500') WHERE id = ?`,
+		RoundDone, shipFirst, round4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.db.W.Exec(`UPDATE agent_runs SET ended_at = ? WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`,
+		a4.clockNow().Add(-time.Minute).UnixMilli(), round4); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a4.s.advanceRound(a4.ctx, round4); err != nil {
+		t.Fatal(err)
+	}
+	if st, _ := a4.messageState(spentCheckKey); st != "cancelled" {
+		t.Fatalf("shipEnds round check message state = %s, want cancelled", st)
+	}
+	if resSpent := promptHook(a4, "antigravity", "after ship give-up"); strings.Contains(resSpent.Text, "stale check on ship-spent round") {
+		t.Fatalf("shipEnds round check message must not be delivered on prompt: %q", resSpent.Text)
+	}
+
+	// 5. Claude Code sessions (explicitly pinned to cli='claude') keep existing
+	// behavior: active review:, check:, and audit: messages wait for start/stop/tmux,
+	// not UserPromptSubmit (2609.8).
+	a2, _, round2 := shipNewsEnv(t)
+	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'claude' WHERE id = ?`, a2.session); err != nil {
+		t.Fatal(err)
+	}
+	claudeReview := "review:" + itoa64(round2)
+	if _, err := a2.s.storeMessage(a2.ctx, a2.session, "claude review findings", claudeReview, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	claudeAudit := a2.queueNews(t, "audit:", round2, "claude audit findings")
+	claudeCheck := a2.queueNews(t, "check:", round2, "claude check findings")
+	resClaude := promptHook(a2, "claude", "continue")
+	for _, forbid := range []string{"claude review findings", "claude audit findings", "claude check findings"} {
+		if strings.Contains(resClaude.Text, forbid) {
+			t.Fatalf("claude session should not take active news %q on prompt, got %q", forbid, resClaude.Text)
+		}
+	}
+	for _, k := range []string{claudeReview, claudeAudit, claudeCheck} {
+		if st, _ := a2.messageState(k); st != MessageQueued {
+			t.Errorf("claude %s became %s, want queued", k, st)
+		}
+	}
+
+	// 6. Overlapping openWait: stale waiter ending with linger=false must NOT
+	// clobber a newer waiter's active 15s linger, and firstWake on Stop behind
+	// hookTakeMax passive rows must cancel ended-round review:/check: rows rather
+	// than waking on them.
+	a5, held5, round5 := shipNewsEnv(t)
+	end1 := a5.s.openWait(a5.session, held5.ID, 0)
+	end2 := a5.s.openWait(a5.session, held5.ID, 0)
+	end2(true)  // waiter 2 returned findings and set 15s ack linger
+	end1(false) // stale waiter 1 disconnected after waiter 2 returned
+	if !a5.s.shipWaits.held(a5.session, shipWaitKey{task: held5.ID}, a5.s.now()) {
+		t.Fatal("stale end(false) clobbered overlapping waiter's 15s linger")
+	}
+	a5.setClock(a5.clockNow().Add(shipWaitLinger + time.Second))
+	// Fresh checks waiter clearing old checks linger must also clear e.until on disconnect.
+	endChk1 := a5.s.openWait(a5.session, held5.ID, 42)
+	endChk1(true)
+	endChk2 := a5.s.openWait(a5.session, held5.ID, 42)
+	endChk2(false)
+	if a5.s.shipWaits.held(a5.session, shipWaitKey{task: held5.ID}, a5.s.now()) {
+		t.Fatal("fresh checks waiter disconnect left stale checks linger in e.until")
+	}
+	// RoundDone + undecided check: stays live under cancelEndedRoundNews,
+	// whereas RoundDone + review_again_decisions row is treated as ended.
+	// Place it behind hookTakeMax passive rows so Stop reaches firstWake.
+	for n := range hookTakeMax {
+		if _, err := a5.s.storeMessage(a5.ctx, a5.session, "passive "+itoa64(int64(n)), "passive:"+itoa64(int64(n)), messageFrom{}, true); err != nil {
+			t.Fatal(err)
+		}
+	}
+	liveDoneCheck := a5.queueNews(t, "check:", round5, "live done check before decision")
+	if _, err := a5.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round5); err != nil {
+		t.Fatal(err)
+	}
+	r5, err := roundByID(a5.ctx, a5.s.db.R, round5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a5.s.cancelEndedRoundNews(a5.ctx, round5, r5)
+	if st, _ := a5.messageState(liveDoneCheck); st != MessageQueued {
+		t.Fatalf("undecided RoundDone check became %s under cancelEndedRoundNews, want queued", st)
+	}
+	if _, err := a5.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, created_at) VALUES (?, ?, ?, ?)`, round5, held5.ID, AgainEnough, a5.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	// Stop fills hookTakeMax passive rows and reaches firstWake: it must cancel
+	// the decided RoundDone check and NOT wake the stop.
+	if taken := a5.takeStop(t); len(taken) != 0 {
+		t.Fatalf("firstWake woke stop on stale decided check: %+v", taken)
+	}
+	if st, _ := a5.messageState(liveDoneCheck); st != "cancelled" {
+		t.Errorf("stale decided check %s state = %s, want cancelled", liveDoneCheck, st)
 	}
 }

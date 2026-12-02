@@ -115,9 +115,20 @@ func SessionReviewKey(rest string) string {
 // sessionLeftAlone: the person typed /wp stop in the session, and not /wp
 // continue since.
 func sessionLeftAlone(ctx context.Context, q queryer, sessionID int64) bool {
+	left, _ := sessionLeftAloneErr(ctx, q, sessionID)
+	return left
+}
+
+// sessionLeftAloneErr is sessionLeftAlone with the read's error, for a
+// caller that must fail closed when it can't tell (a missing session is not
+// left alone).
+func sessionLeftAloneErr(ctx context.Context, q queryer, sessionID int64) (bool, error) {
 	var left sql.NullInt64
-	_ = q.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&left)
-	return left.Valid
+	err := q.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&left)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return left.Valid, err
 }
 
 // sessionNext moves the session on to its next task now: a step that waits
