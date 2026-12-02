@@ -336,7 +336,11 @@ func (s *Service) prWaitState(ctx context.Context, prID int64, head string) (*PR
 		}
 		_, why := ciSummary(CIFailed, w.Checks)
 		if faults := s.headRunnerFaults(ctx, pr); faults != nil {
-			why += " (" + faultSummary(faults) + "); " + faultRetryWords(faults)
+			if note := s.timeLimitExhaustedNote(ctx, pr, faults); note != "" {
+				why += " (" + faultSummary(faults) + "); " + note
+			} else {
+				why += " (" + faultSummary(faults) + "); " + faultRetryWords(faults)
+			}
 		}
 		if w.CI == CIPending {
 			n := 0

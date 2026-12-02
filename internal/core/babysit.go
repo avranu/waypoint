@@ -12,6 +12,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Babysit states. The first six are active; the rest have ended.
@@ -1378,14 +1380,32 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	if len(failed) > 0 && s.authorHolds(ctx, b, pr) {
 		return
 	}
+	timeLimitEscalated := false
 	if len(failed) > 0 && !conflict && ownWork == 0 {
 		faults := s.headRunnerFaults(ctx, pr)
 		if faults != nil {
-			if waiting, stale := s.waitForRunner(ctx, b, pr, faults); waiting {
+			var waiting, stale bool
+			waiting, stale, faults = s.waitForRunner(ctx, b, pr, faults)
+			if waiting {
 				if !stale {
 					s.yieldToRunnerFault(ctx, b, pr)
 				}
 				return
+			}
+			if reruns, _ := s.timeLimitExhaustedReruns(ctx, b, pr, faults); reruns > 0 {
+				timeLimitEscalated = true
+			}
+			// waitForRunner may have re-read the head: name the checks failing now.
+			if fresh, err := s.prChecks(ctx, pr); err == nil {
+				var now []string
+				for _, c := range fresh {
+					if c.State == CheckFailed && !cancelledCheck(c.Description) {
+						now = append(now, c.Name)
+					}
+				}
+				if len(now) > 0 {
+					failed = now
+				}
 			}
 		}
 		if s.waitOnSharedTimeout(ctx, b, pr) {
@@ -1402,7 +1422,11 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 			return
 		}
 	}
-	if len(failed) > 0 && !conflict && ownWork == 0 && len(findings) == 0 && s.handToAuthor(ctx, b, pr, failed) {
+	timeLimitNote := ""
+	if timeLimitEscalated {
+		timeLimitNote = timeLimitEscalationNote(b, pr.HeadSHA)
+	}
+	if len(failed) > 0 && !conflict && ownWork == 0 && len(findings) == 0 && s.handToAuthor(ctx, b, pr, failed, timeLimitNote) {
 		return
 	}
 	if len(failed) > 0 || conflict || len(work) > 0 || len(findings) > 0 {
@@ -1823,9 +1847,15 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d handed over: %s", round.N, why))
-	s.babysitTell(ctx, b, pr, fmt.Sprintf("handed@%d", round.N), fmt.Sprintf(
+	msg := fmt.Sprintf(
 		"%s#%d needs work (round %d: %s), and Waypoint can't hand it to an agent on a runner: %s. `wp pr todo %d` has the work packet; Waypoint carries on from the next push.",
-		pr.Repo, pr.Number, round.N, what, why, pr.Number))
+		pr.Repo, pr.Number, round.N, what, why, pr.Number)
+	if b.early == nil && pr.CIState == CIFailed && len(failed) > 0 {
+		if note := s.timeLimitExhaustedNoteFor(ctx, b, pr, s.headRunnerFaults(ctx, pr)); note != "" {
+			msg += " " + note
+		}
+	}
+	s.babysitTell(ctx, b, pr, fmt.Sprintf("handed@%d", round.N), msg)
 }
 
 // lastRoundPushed: the babysit's last round pushed commits, so the head (or
@@ -1890,17 +1920,23 @@ func newWorkSince(b *Babysit, sha string, failed []string, conflict bool, commen
 // False means the head isn't waiting on a runner: a job's own time limit
 // that re-runs didn't beat is the job's to fix, so a round takes it.
 // stale: pr was read before new results, so it gives up nothing this pass.
-func (s *Service) waitForRunner(ctx context.Context, b *Babysit, pr *PullRequest, faults map[string]*RunnerFault) (waiting, stale bool) {
-	if s.rereadFailedHead(ctx, pr) {
-		return true, true
+func (s *Service) waitForRunner(ctx context.Context, b *Babysit, pr *PullRequest, faults map[string]*RunnerFault) (waiting, stale bool, current map[string]*RunnerFault) {
+	if fresh := s.rereadHead(ctx, pr, faultRerunSettle); fresh != nil {
+		if fresh.CIState != CIFailed || !kernel.SameSHA(fresh.HeadSHA, pr.HeadSHA) {
+			return true, true, faults
+		}
+		faults = s.headRunnerFaults(ctx, fresh)
+		if faults == nil {
+			return false, false, nil
+		}
 	}
 	why, waiting := s.rerunRunnerFaults(ctx, b, pr, faults)
 	if !waiting {
-		return false, false
+		return false, false, faults
 	}
 	key := "runner@" + pr.HeadSHA
 	if why == "" || timeLimitOnly(faults) || b.told == key {
-		return true, false
+		return true, false, faults
 	}
 	task, asked := s.reportRunnerFault(ctx, b.ownerID, prFaultSubject(pr), faults, why)
 	if task != "" || asked {
@@ -1925,22 +1961,13 @@ func (s *Service) waitForRunner(ctx context.Context, b *Babysit, pr *PullRequest
 			s.log.WarnContext(ctx, "tell a session about its babysit", "babysit", b.ID, "err", err)
 		}
 	}
-	return true, false
-}
-
-// rereadFailedHead reads a failed head's checks again when they were last
-// read faultRerunSettle ago or more; true when they no longer fail. PollCI
-// follows only pending heads, and the forge's webhooks for a re-run can be
-// missed: one repo's re-run passed at 15:44 and the front still waited
-// for a person to fix the runner at 19:51, 34 pull requests behind it.
-func (s *Service) rereadFailedHead(ctx context.Context, pr *PullRequest) bool {
-	fresh := s.rereadHead(ctx, pr, faultRerunSettle)
-	return fresh != nil && (fresh.CIState != CIFailed || !sameSHA(fresh.HeadSHA, pr.HeadSHA))
+	return true, false, faults
 }
 
 // rereadHead reads the head's checks from the forge again when they were
 // last read every ago or more: the pull request after that, or nil when it
-// wasn't read.
+// wasn't read. PollCI follows only pending heads and re-run webhooks can be
+// missed, so waitForRunner uses it before acting on a failed head.
 func (s *Service) rereadHead(ctx context.Context, pr *PullRequest, every time.Duration) *PullRequest {
 	var checked int64
 	err := s.db.R.QueryRowContext(ctx, `SELECT checked_at FROM ci_heads WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ?`,
@@ -1966,6 +1993,11 @@ func (s *Service) faultSpellOver(ctx context.Context, b *Babysit, pr *PullReques
 	st := parseFaultRerun(b.faultReruns)
 	if st.sha != pr.HeadSHA || (st.first == 0 && st.streak == 0 && st.kinds == "") {
 		return
+	}
+	if st.kinds == faultTimeLimit {
+		// Passing re-runs of a job's time limit must not count toward the
+		// refused-call cap of a later, separate time-limit failure.
+		st.n = 0
 	}
 	st.first, st.streak, st.kinds = 0, 0, ""
 	if err := s.setBabysit(ctx, b, map[string]any{"fault_reruns": st.String()}); err != nil {

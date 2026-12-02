@@ -129,7 +129,7 @@ func (f *RunnerFault) Words() string {
 const runnerFaultAdvice = "a CI runner problem, not the code: pushing again or re-running it now only loads the runner. Waypoint re-runs the failed jobs itself, on a schedule that backs off, once the runner is fit."
 
 // timeLimitAdvice is the same for a job that ran out of its own time.
-const timeLimitAdvice = "the job's own time limit, usually a slower runner than normal or a suite that outgrew it. Waypoint re-runs it a few times; if it keeps happening, raise the workflow's timeout-minutes or make the job faster."
+const timeLimitAdvice = "the job's own time limit, usually a slower runner than normal or a suite that outgrew it. Waypoint re-runs it automatically before escalating; if it keeps happening, raise the workflow's timeout-minutes or make the job faster."
 
 // Advice is what anyone reading this fault should know.
 func (f *RunnerFault) Advice() string {
