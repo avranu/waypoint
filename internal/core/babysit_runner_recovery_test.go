@@ -538,3 +538,68 @@ func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
 		t.Fatalf("after grace: runner wait = %q, want a handover", w)
 	}
 }
+
+// A person's opt-in is stamped on an existing babysit only when its runner is
+// the one their request resolves to: a refused takeover must not leave the
+// stamp, or the gate would hand a non-member's pull request to the current
+// owner's runner on someone else's say-so (audit 2720.2).
+func TestBabysitOptInNotStampedOnOthersRunner(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline() // admin owns a Claude runner
+
+	eve := be.user("eve", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, eve.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	be.runner(eve, "eve-laptop", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+
+	// In-repo PR by `claude`, who isn't a project member, with no agent trailer.
+	p := ForgePR{
+		Number: 20, Title: "Non-member PR", Author: "claude", Body: "A change.",
+		HeadRef: "nm-branch", HeadRepo: "me/app", HeadSHA: "2020202aaaa", State: "open",
+	}
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+	pr := be.pr(20)
+	if pr.Agent != "" || pr.Outside {
+		t.Fatalf("expected an in-repo, non-agent, inside PR, got agent=%q outside=%v", pr.Agent, pr.Outside)
+	}
+	// admin's babysit, started without a person's opt-in (an agent's start).
+	now := be.s.nowMS()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO babysits(pr_id, state, max_rounds, max_repeats, model, owner_id, started_by, started_agent, started_via, session_id,
+		head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking) VALUES (?,?,?,?,'',?,NULL,'agent','cli',NULL,?,'watching',?,?,?,0,0)`,
+		pr.ID, BabysitWatching, babysitMaxRounds, babysitMaxRepeats, be.admin.User.ID, pr.HeadSHA, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+
+	// eve opts in; the takeover is refused (admin has runners, the babysit is
+	// working normally), so her opt-in can't cover admin's runner.
+	if _, err := be.s.StartBabysit(be.ctx, eve, pr.ID, BabysitInput{Via: "cli"}); !IsInvalid(err) || !strings.Contains(err.Error(), "isn't a member") {
+		t.Fatalf("expected the gate to refuse eve's opt-in on admin's runner, got %v", err)
+	}
+	b, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ownerID != be.admin.User.ID || b.StartedBy != "" || b.Agent == "" {
+		t.Fatalf("expected admin's babysit untouched, got owner=%d started_by=%q agent=%q", b.ownerID, b.StartedBy, b.Agent)
+	}
+
+	// Straight to startBabysitOpts (past StartBabysit's gate): still no stamp.
+	if _, err := be.s.startBabysitOpts(be.ctx, eve, pr, eve.User.ID, "", "cli", false, false, true); err != nil {
+		t.Fatal(err)
+	}
+	if b, err = be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if b.ownerID != be.admin.User.ID || b.StartedBy != "" {
+		t.Fatalf("expected no opt-in stamp on admin's babysit, got owner=%d started_by=%q", b.ownerID, b.StartedBy)
+	}
+	if why, _ := be.s.babysitGateFor(be.ctx, b, pr); why == "" {
+		t.Fatal("expected the gate to keep refusing a non-member's PR on admin's runner")
+	}
+}

@@ -351,9 +351,6 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if existing != nil {
 		cp := *existing
 		automationPinned := cp.Via == "automation" && cp.StartedBy != ""
-		if personDirect && !automationPinned && (cp.StartedBy == "" || cp.Agent != "") {
-			cp.StartedBy, cp.Agent, cp.Via = actor.User.Username, "", via
-		}
 		if !automationPinned && cp.JobID == 0 && owner != 0 && owner != cp.ownerID {
 			if oldRunners, err := s.ownerRunners(ctx, cp.ownerID); err == nil && len(oldRunners) == 0 {
 				cp.ownerID = owner
@@ -364,6 +361,11 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 					cp.ownerID = owner
 				}
 			}
+		}
+		// As startBabysitOpts: the opt-in stamp only when the babysit's runner
+		// is the one this request resolves to, never someone else's.
+		if personDirect && !automationPinned && cp.ownerID == owner && (cp.StartedBy == "" || cp.Agent != "") {
+			cp.StartedBy, cp.Agent, cp.Via = actor.User.Username, "", via
 		}
 		gateTarget = &cp
 	} else {
@@ -448,8 +450,12 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 				}
 			}
 			// Record explicit person-direct opt-in on an existing non-automation
-			// babysit so the runner gate honors it (WP-2152).
-			if personDirect && !automationPinned && (b.StartedBy == "" || b.Agent != "") {
+			// babysit so the runner gate honors it (WP-2152), but only when its
+			// owner is the runner owner this request resolved to (the person, or
+			// the project fallback they would get on a new babysit): a refused
+			// takeover leaves another person's runner, and their consent isn't
+			// this person's to give.
+			if personDirect && !automationPinned && b.ownerID == owner && (b.StartedBy == "" || b.Agent != "") {
 				if _, err := t.ExecContext(ctx, `UPDATE babysits SET started_by = ?, started_agent = '', started_via = ?, updated_at = ? WHERE id = ?`, actor.User.ID, via, now, b.ID); err != nil {
 					return err
 				}
@@ -1853,7 +1859,8 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			last := b.Rounds[n-1]
 			if !s.babysitSessionActive(ctx, b.sessionID) {
-				ok, err := s.recoverSessionRound(ctx, b, pr, last)
+				recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
+				ok, err := s.canRecoverSessionRound(ctx, b, pr, last, recoveredOwner)
 				if err != nil {
 					if readFault(err) {
 						s.log.WarnContext(ctx, "read runners to recover session round", "pr", pr.ID, "owner", b.ownerID, "err", err)
@@ -1933,6 +1940,9 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		round.Early, round.Running = true, b.early.running
 	}
 	keepFront := queueHolder(pr) && pr.ArmedAt != nil && pr.QueuedAt != nil && (len(failed) == 0 || !lastRoundPushed(b))
+	// Move a 0-runner owner onto the project fallback owner before the
+	// wait and the dispatch gate read b.ownerID (WP-2152).
+	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	wait := s.roundRunnerWait(ctx, b, pr)
 	var jobID int64
 	var why string
@@ -2334,7 +2344,6 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" && !transient {
 		return ""
 	}
-	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	hasClaude := func(r *Runner) bool {
 		return runnerHasCLI(r, "claude")
@@ -2385,10 +2394,11 @@ type dispatched struct {
 // task, on the plan's rung, which the round's ledger may raise.
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan) dispatched {
 	n := round.N
+	// The caller has already recovered the owner (babysitRoundBy); the gate
+	// reads the owner the job goes to.
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
 		return dispatched{why: why, transient: transient, recoverable: transient}
 	}
-	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
 	if err != nil {
 		return dispatched{why: err.Error()}

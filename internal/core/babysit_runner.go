@@ -315,7 +315,11 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 
 // babysitGateFor is the dispatch-time runner gate with awareness of explicit
 // editor opt-in and admin-configured forge agent accounts (WP-2152). Forks,
-// unknown HeadRepo, outside PRs, and mirror accounts are always refused (D14).
+// unknown HeadRepo and outside PRs are always refused (D14). An agent's pull
+// request (pr.Agent) needs only its branch in the repository, as before
+// WP-2152: whoever pushed that branch can push to the repository. Editor
+// opt-in is never honored for the forge's mirror account or a mirror copy
+// (optInAuthorAllowed).
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
 	return s.babysitGateCheck(ctx, b, pr, false)
 }
@@ -421,14 +425,13 @@ func isRecoverableSessionRound(r BabysitRound) bool {
 	return r.Recoverable || isRecoverableHandoverWhy(r.Why)
 }
 
-// recoverSessionRound reports whether a babysit whose last round fell back
+// canRecoverSessionRound reports whether a babysit whose last round fell back
 // to "session" (and whose session is no longer active) can now recover onto an
-// eligible runner — including via project fallback ownership (WP-2152).
-// It is not a pure query: when the owner has 0 runners it first moves the
-// babysit onto the project fallback owner (see maybeRecoverBabysitOwner), and
-// the gate and runner checks then run against that new owner.
-func (s *Service) recoverSessionRound(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound) (bool, error) {
-	recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
+// eligible runner (WP-2152). It only reads: the caller moves a 0-runner owner
+// onto the project fallback owner first (maybeRecoverBabysitOwner) and passes
+// whether it did, so the gate and runner checks here see the owner whose
+// runner the round would go to.
+func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound, recoveredOwner bool) (bool, error) {
 	if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
 		return false, nil
 	}
@@ -478,10 +481,12 @@ func (s *Service) memberByForgeAuthor(ctx context.Context, projectID int64, logi
 }
 
 // babysitStartedAgent returns the value stored in babysits.started_agent:
-// empty ONLY for a direct person action (actor.ActsAsPerson()) or system/
-// automation actor; non-empty for any agent, MCP, AgentEnv, Session, or
-// scoped-token actor so empty started_agent cannot be spoofed to bypass
-// person-direct opt-in (WP-2152).
+// empty for a direct person action (actor.ActsAsPerson()), a system or
+// automation actor, or an actor with no user; non-empty for any agent, MCP,
+// AgentEnv, Session, or scoped-token actor of a user, so empty started_agent
+// cannot be spoofed to bypass person-direct opt-in (WP-2152). An actor with
+// no user also leaves started_by empty, and the gate honors opt-in only on a
+// non-empty started_by, so its empty started_agent opts nothing in.
 func babysitStartedAgent(actor *Actor) string {
 	if actor == nil || actor.Automation != nil || actor.User == nil || actor.User.ID == 0 {
 		return ""
