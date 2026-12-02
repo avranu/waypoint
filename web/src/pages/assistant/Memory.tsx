@@ -352,7 +352,7 @@ function MemoryFile({
                       onChange={setDraft}
                       onSave={save}
                       autoFocus
-                      minHeight="min-h-[6rem]"
+                      rows={3}
                     />
                     <EditorActions
                       onCancel={() => setEdit(null)}
@@ -396,7 +396,7 @@ function MemoryFile({
                 onChange={setDraft}
                 onSave={save}
                 autoFocus
-                minHeight="min-h-[6rem]"
+                rows={3}
                 placeholder={
                   target === 'user' ? 'Something about you to remember…' : 'Something to remember…'
                 }
