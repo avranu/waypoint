@@ -242,13 +242,30 @@ type diffHunk struct {
 var diffHunkHeaderRE = lazyre.New(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
 
 func parseDiffHunks(diff string) []diffHunk {
+	hunks, _ := splitDiffHunks(diff)
+	return hunks
+}
+
+// splitDiffHunks parses diff into hunks and also returns the text of each
+// added ('+') line it did not take into a hunk: a line past an @@ header's
+// +count (audit 2590.2) or in a section with no +++ header (2603.7). A "+++ "
+// line is a file header only outside a hunk and right after a "--- " header
+// line, as git writes them; a "--- " line inside a hunk is a removed line, so
+// a "+++ " after it is an added line too (2603.6, 2649.2). Callers that need
+// "which added lines were not scanned" or "every added line" ask this one
+// parser, whose hunk state decides what a line is, rather than guessing from
+// the line alone.
+func splitDiffHunks(diff string) (hunks []diffHunk, stray []string) {
 	if diff == "" {
-		return nil
+		return nil, nil
 	}
-	var hunks []diffHunk
 	var oldFile, curFile string
 	var cur *diffHunk
 	var wantDel, wantAdd, lineNo int
+	// afterOldHeader: the previous line was a "--- " file header.
+	// afterLoneNewHeader: the previous line was a "+++ " line with no "--- "
+	// before it, held as stray until an @@ after it shows it was a header.
+	afterOldHeader, afterLoneNewHeader := false, false
 
 	flush := func() {
 		if cur != nil && cur.path != "" && (len(cur.added) > 0 || len(cur.removed) > 0) {
@@ -259,6 +276,7 @@ func parseDiffHunks(diff string) []diffHunk {
 
 	for _, raw := range strings.Split(diff, "\n") {
 		if cur != nil && wantDel+wantAdd > 0 {
+			afterOldHeader, afterLoneNewHeader = false, false
 			switch {
 			case strings.HasPrefix(raw, `\`):
 				continue
@@ -291,11 +309,13 @@ func parseDiffHunks(diff string) []diffHunk {
 			continue
 		}
 	header:
+		isOldHeader, isLoneNewHeader := false, false
 		switch {
 		case strings.HasPrefix(raw, "diff --git "):
 			flush()
 			oldFile, curFile = "", ""
 		case strings.HasPrefix(raw, "--- "):
+			isOldHeader = true
 			name := strings.TrimSpace(raw[4:])
 			if name == "/dev/null" {
 				oldFile = ""
@@ -303,6 +323,14 @@ func parseDiffHunks(diff string) []diffHunk {
 				oldFile = cleanDiffPath(strings.TrimPrefix(cleanDiffPath(name), "a/"))
 			}
 		case strings.HasPrefix(raw, "+++ "):
+			if !afterOldHeader {
+				// Not a header as git writes one: an added line no hunk
+				// took, unless an @@ follows it. It still names the file, as
+				// before, so a paste with no "--- " lines keeps its hunks
+				// scanned.
+				stray = append(stray, raw[1:])
+				isLoneNewHeader = true
+			}
 			name := strings.TrimSpace(raw[4:])
 			if name == "/dev/null" {
 				// Preserve oldFile so removed lines from deleted files (e.g. deleted test files)
@@ -313,6 +341,9 @@ func parseDiffHunks(diff string) []diffHunk {
 			}
 		case strings.HasPrefix(raw, "@@ "):
 			flush()
+			if afterLoneNewHeader {
+				stray = stray[:len(stray)-1]
+			}
 			if m := diffHunkHeaderRE.FindStringSubmatch(raw); m != nil && curFile != "" {
 				wantDel = parseHunkLen(m[1])
 				lineNo = parseHunkLen(m[2])
@@ -321,10 +352,13 @@ func parseDiffHunks(diff string) []diffHunk {
 					cur = &diffHunk{path: curFile, newLine: lineNo}
 				}
 			}
+		case strings.HasPrefix(raw, "+"):
+			stray = append(stray, raw[1:])
 		}
+		afterOldHeader, afterLoneNewHeader = isOldHeader, isLoneNewHeader
 	}
 	flush()
-	return hunks
+	return hunks, stray
 }
 
 // allowSecretMarker on an added line says its value is synthetic or meant to

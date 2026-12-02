@@ -356,12 +356,19 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 
 	// Domain detection from added diff lines (only when non-doc files exist).
 	if diff != "" && len(prof.DocFiles) < len(files) {
+		// Every added line, in a hunk or not, but no file header: the hunk
+		// parser tells an added "++ x" line from a "+++ " header (2649.2).
 		var addedBuf strings.Builder
-		for _, line := range strings.Split(diff, "\n") {
-			if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ ") {
-				addedBuf.WriteString(line[1:])
+		hunks, stray := splitDiffHunks(diff)
+		for _, h := range hunks {
+			for _, al := range h.added {
+				addedBuf.WriteString(al.text)
 				addedBuf.WriteByte('\n')
 			}
+		}
+		for _, text := range stray {
+			addedBuf.WriteString(text)
+			addedBuf.WriteByte('\n')
 		}
 		added := addedBuf.String()
 		if dataDiffRE.MatchString(added) {

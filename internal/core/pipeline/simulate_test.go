@@ -548,6 +548,46 @@ func TestUnscannedAddedLinesHeaderAware(t *testing.T) {
 	}
 }
 
+// 2649.2: a "--- " line inside a hunk is a removed line, not a file header,
+// so a "+++ " line after it, past the hunk's count, is an added line no hunk
+// scanned. A "+++ " header pasted without its "--- " line but followed by an
+// @@ is still a header, and its hunk is scanned.
+func TestUnscannedAddedLinesFollowHunkState(t *testing.T) {
+	eff, prov := Merge(UserDefaults{}, ConfigOverride{}, ConfigOverride{})
+	afterRemoved := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -1,1 +1,0 @@\n--- x\n+++ y\n"
+	if hunks, stray := splitDiffHunks(afterRemoved); len(hunks) != 1 || len(hunks[0].removed) != 1 || !slices.Equal(stray, []string{"++ y"}) {
+		t.Fatalf("splitDiffHunks = %+v, stray %q; want the removed line in a hunk and \"++ y\" stray", hunks, stray)
+	}
+	g := simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: afterRemoved, Round: 1, HumanTask: true}))
+	for _, id := range []string{"secrets", "diff_hygiene"} {
+		if !strings.Contains(g[id].TriggeredHint, "1 added line(s) were outside any parsed hunk") {
+			t.Fatalf("%s hint = %q, want 1 unscanned line", id, g[id].TriggeredHint)
+		}
+	}
+	lone := "+++ b/a.go\n@@ -0,0 +1,1 @@\n+const k = \"ghp_1234567890abcdef1234567890abcdef1234\"\n" // wp:allow-secret
+	if hunks, stray := splitDiffHunks(lone); len(hunks) != 1 || len(stray) != 0 {
+		t.Fatalf("lone +++ header: hunks %+v, stray %q; want one hunk, nothing stray", hunks, stray)
+	}
+	g = simGates(SimulateConfig(eff, prov, SimulateOptions{Diff: lone, Round: 1, HumanTask: true}))
+	if h := g["secrets"].TriggeredHint; !strings.HasPrefix(h, "would flag 1") {
+		t.Fatalf("lone +++ header: secrets hint = %q, want the hunk scanned", h)
+	}
+}
+
+// 2649.2: the domain scan reads every added line the hunk parser sees, so an
+// added line whose text starts "++ " counts and a "+++ " file header does not.
+func TestClassifyDiffDomainsReadAddedPlusPlusLines(t *testing.T) {
+	diff := "diff --git a/a.go b/a.go\n--- a/a.go\n+++ b/a.go\n@@ -0,0 +1,1 @@\n+++ var mu sync.Mutex\n"
+	prof := ClassifyDiff([]string{"a.go"}, diff, "", nil)
+	if !slices.Contains(prof.Domains, DomainConcurrency) {
+		t.Fatalf("domains = %v, want %s from the added \"++ var mu sync.Mutex\" line", prof.Domains, DomainConcurrency)
+	}
+	header := "diff --git a/sync.Mutex b/sync.Mutex\n--- a/sync.Mutex\n+++ b/sync.Mutex\n@@ -0,0 +1,1 @@\n+x\n"
+	if prof := ClassifyDiff([]string{"sync.Mutex"}, header, "", nil); slices.Contains(prof.Domains, DomainConcurrency) {
+		t.Fatalf("domains = %v: a +++ file header was read as an added line", prof.Domains)
+	}
+}
+
 // The simulator's secrets and hygiene hints agree with the live evaluator on
 // the same diff: a finding there is a "would flag" here, and a clean diff is
 // clean in both (2603.18).

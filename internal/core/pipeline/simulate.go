@@ -454,39 +454,17 @@ func preTaskCondition(blk PreTaskBlock) string {
 	}
 }
 
-// unscannedAddedDiffLines returns how many raw '+' added lines in diff were
-// not consumed by parseDiffHunks (e.g. when a pasted diff has an @@ header
-// whose +count is shorter than its body, audit 2590.2, or a file section with
-// no "+++ " header, 2603.7). A "+++ " line is a file header only right after a
-// "--- " line, as git writes them; any other is an added line whose text
-// starts with "++" (2603.6).
-func unscannedAddedDiffLines(diff string, hunks []diffHunk) int {
-	rawAdded := 0
-	prevOld := false
-	for _, line := range strings.Split(diff, "\n") {
-		isHeader := prevOld && (strings.HasPrefix(line, "+++ ") || line == "+++")
-		if strings.HasPrefix(line, "+") && !isHeader {
-			rawAdded++
-		}
-		prevOld = strings.HasPrefix(line, "--- ")
-	}
-	parsedAdded := 0
-	for _, h := range hunks {
-		parsedAdded += len(h.added)
-	}
-	if rawAdded > parsedAdded {
-		return rawAdded - parsedAdded
-	}
-	return 0
-}
-
 func deterministicHint(id string, prof DiffProfile, diff string) string {
 	hasDiff := strings.TrimSpace(diff) != ""
 	var hunks []diffHunk
 	unscanned := 0
 	if hasDiff {
-		hunks = parseDiffHunks(diff)
-		unscanned = unscannedAddedDiffLines(diff, hunks)
+		// The parser that scans the hunks says which added lines it left
+		// out, so the count can't disagree with what was scanned (2603.6,
+		// 2649.2).
+		var stray []string
+		hunks, stray = splitDiffHunks(diff)
+		unscanned = len(stray)
 	}
 	hasHunks := len(hunks) > 0
 	switch id {
