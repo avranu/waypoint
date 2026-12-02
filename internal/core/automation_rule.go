@@ -337,24 +337,21 @@ func (r *Rule) validateSteps(steps []Action, parent string, ids map[string]bool,
 		default:
 			return invalid("on_error must be stop, continue or retry")
 		}
-		if a.Type == "repeat" || a.Type == "parallel" {
-			if a.Type == "parallel" && a.OnError == "retry" {
-				return invalid("parallel blocks do not support on_error=retry; set retry on individual branch steps instead")
-			}
+		if a.Type == "repeat" {
 			if parent != "" {
-				return invalid("a %s block can't be nested inside a repeat or parallel block", a.Type)
+				return invalid("a repeat can't hold another repeat")
 			}
 			if len(a.Steps) == 0 {
-				return invalid("a %s block needs child steps", a.Type)
+				return invalid("a repeat needs steps to repeat")
 			}
 			if len(a.Steps) > maxSteps {
-				return invalid("a %s block can hold at most %d steps", a.Type, maxSteps)
+				return invalid("a repeat can hold at most %d steps", maxSteps)
 			}
 			if err := r.validateSteps(a.Steps, id, ids, total); err != nil {
 				return err
 			}
 		} else if len(a.Steps) > 0 {
-			return invalid("only a repeat or parallel block holds steps")
+			return invalid("only a repeat holds steps")
 		}
 	}
 	return nil

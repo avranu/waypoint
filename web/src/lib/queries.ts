@@ -1315,35 +1315,56 @@ export function useSaveUserPipelineDefaults() {
   })
 }
 
-export function useSavePipeline(projectKey: string, repo = '') {
+export function useSavePipeline() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: (input: SavePipelineOverrideInput) =>
+    mutationFn: ({
+      projectKey,
+      repo = '',
+      input,
+    }: {
+      projectKey: string
+      repo?: string
+      input: SavePipelineOverrideInput
+    }) =>
       api.put<ResolvedPipeline>(
         `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined })}`,
         input,
       ),
-    onSuccess: (res) => {
-      // Key by res.repo (the scope that was written), not the hook's latest repo
-      // closure, so switching repos while a save is in flight never poisons the
-      // newly selected repo's cache.
-      qc.setQueryData(q.pipeline(projectKey, res.repo).queryKey, res)
+    onSuccess: (res, { projectKey, repo = '' }) => {
+      // Cache under the scope that was actually written so a re-render cannot
+      // write one scope's response into another scope's cache entry.
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+    },
+    onSettled: (_res, _err, { projectKey }) => {
+      // Invalidate on both success and error (e.g. 409 conflict) so the UI
+      // refreshes immediately for "Reload latest".
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
   })
 }
 
-export function useResetPipeline(projectKey: string, repo = '') {
+export function useResetPipeline() {
   const qc = useQueryClient()
   return useMutation({
     // version is the scope's version the page read: the server refuses to
     // reset an override saved since.
-    mutationFn: (version: number) =>
+    mutationFn: ({
+      projectKey,
+      repo = '',
+      version,
+    }: {
+      projectKey: string
+      repo?: string
+      version: number
+    }) =>
       api.del<ResolvedPipeline>(
         `/projects/${enc(projectKey)}/pipeline${qs({ repo: repo || undefined, version })}`,
       ),
-    onSuccess: (res) => {
-      qc.setQueryData(q.pipeline(projectKey, res.repo).queryKey, res)
+    onSuccess: (res, { projectKey, repo = '' }) => {
+      qc.setQueryData(q.pipeline(projectKey, repo).queryKey, res)
+    },
+    onSettled: (_res, _err, { projectKey }) => {
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
   })

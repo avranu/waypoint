@@ -173,12 +173,14 @@ func (s *Service) CITests(ctx context.Context, actor *Actor, in CITestsInput) (*
 // or pkg and those under it.
 func pkgArgs(pkg string) []any { return []any{pkg, pkg, len(pkg) + 1, pkg + "/"} }
 
+const ciTestsSummarySQL = `SELECT min(r.at), count(DISTINCT r.task_id), count(DISTINCT r.test_id), count(*)
+		FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`
+
 func (s *Service) ciTestsOf(ctx context.Context, r ciRepoRef, since int64, pkg, view string, out *CITests) error {
 	base := append([]any{r.forge.ID, r.repo, since}, pkgArgs(pkg)...)
 	var first sql.NullInt64
 	var jobs, tests, runs int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT min(r.at), count(DISTINCT r.task_id), count(DISTINCT r.test_id), count(*)
-		FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`, base...).Scan(&first, &jobs, &tests, &runs); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, ciTestsSummarySQL, base...).Scan(&first, &jobs, &tests, &runs); err != nil {
 		return err
 	}
 	if first.Valid && (out.Since == nil || msTime(first.Int64).Before(*out.Since)) {

@@ -246,6 +246,8 @@ type CouncilMember struct {
 	Family    string
 	Model     string
 	Severity  string
+	Verdict   string
+	Evidence  string
 	IsPrimary bool
 }
 
@@ -302,6 +304,8 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 			Family:    fam,
 			Model:     raw.Model,
 			Severity:  sev,
+			Verdict:   raw.Verdict,
+			Evidence:  strings.TrimSpace(raw.Evidence),
 			IsPrimary: raw.IsPrimary,
 		}
 
@@ -412,6 +416,10 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		}
 	}
 
+	for i := range clusters {
+		unconfirmRefutedSeverity(&clusters[i])
+	}
+
 	slices.SortStableFunc(clusters, func(a, b CouncilCluster) int {
 		if c := aggSeverityRank(a.Severity) - aggSeverityRank(b.Severity); c != 0 {
 			return c
@@ -454,6 +462,38 @@ func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropp
 		return a.origOrder - b.origOrder
 	})
 	return kept, dropped
+}
+
+// unconfirmRefutedSeverity keeps a cluster from reading "confirmed" at a
+// severity the verifier refuted: when every report at the cluster's severity
+// was refuted and only a lower one confirmed, the severity stands for the
+// session to decide, marked unsupported with both notes (Audit #2544.6).
+func unconfirmRefutedSeverity(c *CouncilCluster) {
+	if councilVerdictRank(c.Verdict) != councilVerdictRank("confirmed") {
+		return
+	}
+	var refuted []string
+	for _, m := range c.Members {
+		if m.Severity != c.Severity {
+			continue
+		}
+		if councilVerdictRank(m.Verdict) != councilVerdictRank("refuted") {
+			return
+		}
+		note := "refuted the " + m.Severity + " report from " + m.Family
+		if m.Evidence != "" {
+			note += ": " + m.Evidence
+		}
+		refuted = append(refuted, note)
+	}
+	if len(refuted) == 0 {
+		return
+	}
+	note := "The verifier confirmed only a lower-severity report; it " + strings.Join(refuted, "; it ")
+	if c.Evidence != "" {
+		note += "\nOn the lower-severity report: " + c.Evidence
+	}
+	c.Verdict, c.Evidence = "unsupported", note
 }
 
 func councilVerdictRank(verdict string) int {

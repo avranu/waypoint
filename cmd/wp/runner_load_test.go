@@ -2,6 +2,9 @@ package main
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -468,5 +471,94 @@ func TestOverloadLineSaysWhenMemoryStopsAudits(t *testing.T) {
 	mem.MemFree = 0.05
 	if line := newGovernor(3, nil).observe(mem, time.Now(), 1); !strings.Contains(line, "no more audits or reviews while memory is short") || strings.Contains(line, "audits, reviews and") {
 		t.Errorf("overloaded on memory: %q", line)
+	}
+}
+
+func TestDrainingRunnerReportsDrainingForInPoll(t *testing.T) {
+	var gotBody map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runner/poll" {
+			_ = json.NewDecoder(r.Body).Decode(&gotBody)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"server_version":"v0.99.0"}`))
+			return
+		}
+		http.NotFound(w, r)
+	}))
+	defer srv.Close()
+	c := &cli{out: &strings.Builder{}, err: &strings.Builder{}, cfg: Config{Server: srv.URL, Token: "tok"}}
+	p := &runnerProc{
+		c:             c,
+		id:            1,
+		opts:          runnerOpts{Name: "runner1", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{},
+		freed:         make(chan struct{}, 1),
+		draining:      true,
+		updatedTo:     "v0.99.0",
+		serverVersion: "v0.99.0",
+	}
+	if _, err := p.poll(t.Context(), 0, []string{}); err != nil {
+		t.Fatalf("poll: %v", err)
+	}
+	cp, _ := gotBody["capacity"].(map[string]any)
+	if cp == nil || cp["draining_for"] != "v0.99.0" {
+		t.Fatalf("expected capacity.draining_for=v0.99.0 in poll body, got %+v", gotBody["capacity"])
+	}
+}
+
+func TestDrainingRunnerFallsBackWhenServerRejectsDrainingFor(t *testing.T) {
+	// Simulate an older/rolled-back server that decodes RunnerPoll with
+	// DisallowUnknownFields() and does not yet know capacity.draining_for.
+	type legacyCapacity struct {
+		Heavy int `json:"heavy"`
+	}
+	type legacyPoll struct {
+		Runner   int64           `json:"runner"`
+		Running  []int64         `json:"running"`
+		Free     int             `json:"free"`
+		Lanes    []string        `json:"lanes"`
+		Wait     float64         `json:"wait"`
+		Capacity *legacyCapacity `json:"capacity"`
+	}
+	var calls int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runner/poll" {
+			http.NotFound(w, r)
+			return
+		}
+		calls++
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		var req legacyPoll
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server_version":"v0.98.0"}`))
+	}))
+	defer srv.Close()
+	c := &cli{out: &strings.Builder{}, err: &strings.Builder{}, cfg: Config{Server: srv.URL, Token: "tok"}}
+	p := &runnerProc{
+		c:             c,
+		id:            1,
+		opts:          runnerOpts{Name: "runner1", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{},
+		freed:         make(chan struct{}, 1),
+		draining:      true,
+		updatedTo:     "v0.99.0",
+		serverVersion: "v0.98.0",
+	}
+	if _, err := p.poll(t.Context(), 0, []string{}); err != nil {
+		t.Fatalf("first poll against legacy server must fall back without error, got: %v", err)
+	}
+	if calls != 2 {
+		t.Fatalf("expected initial poll + fallback retry (2 calls), got %d", calls)
+	}
+	if _, err := p.poll(t.Context(), 0, []string{}); err != nil {
+		t.Fatalf("second poll against same legacy server: %v", err)
+	}
+	if calls != 3 {
+		t.Fatalf("second poll should remember server lacks draining_for (3 total calls), got %d", calls)
 	}
 }

@@ -2833,7 +2833,8 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		// weighRejections and refuseMarkAfterCheck so the strongest finder in a
 		// consensus group governs rejection, post-check locks cannot be bypassed
 		// through siblings (M1), and OpenLLMs /feedback receives exact verdicts
-		// for every family (WP-2067, WP-ADR167).
+		// for every family the gateway served (a Cursor fallback has no gateway
+		// task to report on) (WP-2067, WP-ADR167).
 		allRefs := slices.Clone(refs)
 		propagated := map[ref]bool{}
 		addLinked := func(q string, fid int64) error {

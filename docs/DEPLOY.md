@@ -12,6 +12,7 @@ All configuration is environment variables.
 | `WAYPOINT_TRUST_PROXY` | off | which reverse proxies to believe: `1` trusts loopback and private addresses (10/8, 172.16/12, 192.168/16, fc00::/7), or give a comma list of addresses and CIDRs (`10.0.0.1, 2001:db8::/64`). Only a request arriving *from* a trusted proxy has its `X-Forwarded-For` read, from the right, skipping trusted hops (anything further left is client-supplied), and its `X-Forwarded-Proto: https` marks cookies Secure. Anyone else's headers are ignored, so the port being reachable directly from the internet can't be used to forge an address and dodge the login rate limit. A host *inside* a trusted range is believed like a proxy: with `1`, any machine on the private network that can reach the port directly can name any address and get a fresh sign-in count for each. Where other hosts share that network, give the proxy's own address instead of `1`, or bind the port where only the proxy reaches it |
 | `WAYPOINT_BACKUP_DIR` | `backups/` next to the database (Docker image: `/data/backups`) | a consistent copy of the DB is written there daily (mode 0600); `off` disables backups |
 | `WAYPOINT_BACKUP_KEEP` | `14` | how many daily backups to keep |
+| `WAYPOINT_DEPLOY_BACKUP_KEEP` | `3` | how many `pre-deploy-*.db` copies to keep, for `remote-deploy.sh` and the server's hourly backup job alike; set it in `deploy/.env` |
 | `WAYPOINT_MAX_ATTACHMENT_MB` | `25` | the size limit of one attached file (issues, pages, design notes, comments, requests, sessions); 1 to 1024. A reverse proxy needs a body limit at least this large (nginx: `client_max_body_size`) |
 | `WAYPOINT_METRICS_TOKEN` | none | if set, `/metrics` requires `Authorization: Bearer <token>`. Without it, `/metrics` only answers direct (not proxied) requests from loopback or private addresses |
 | `WAYPOINT_EGRESS_BLOCK_PRIVATE` | off | webhooks, Gotify and automation calls never reach loopback or link-local (cloud metadata) addresses and never follow redirects; `1` also blocks private networks (LAN, Tailscale). Off by default because self-hosted Gotify and Kestra usually live on the LAN |
@@ -51,7 +52,7 @@ create the admin account. Lost it? Run `waypoint invite --admin` (in Docker:
 waypoint                          # serve
 waypoint invite [--admin] [email] # print a signup link (7 days); flags before the email
 waypoint reset-password <user>    # print a password reset link (48h)
-waypoint backup <file>            # consistent copy of the database (VACUUM INTO)
+waypoint backup [flags] <file>    # consistent copy of the database (VACUUM INTO; --check-space, --prune-prefix, --keep, --unique)
 waypoint healthcheck              # exit 0 if the local server answers /healthz
 waypoint version
 ```
@@ -194,9 +195,11 @@ deploy key in a CI job is readable by whatever runs beside it.
    are dealt out by the seconds in `e2e/weights.txt`; a suite missing from it
    counts as the median one, so refresh the file from a run's
    `e2e/out/timings.txt` now and then. Each e2e shard starts one shared Chromium
-   server, runs `01-signup-flow.mjs` once to seed its database, and copies that
-   database to three parallel lanes (`E2E_LANES`, default 3, each with its own
-   server and database). `SHARDS` in each shard job and its
+   server, runs `01-signup-flow.mjs` once to seed a database, and starts three
+   parallel lanes (`E2E_LANES`, default 3, each with its own server) that take
+   suites from a shared queue. Each suite (or `together` group) starts from a
+   fresh copy of that database, so none sees what another left, whichever lane
+   runs it. `SHARDS` in each shard job and its
    `matrix.shard` list must agree; `internal/cilint/repo_test.go` checks.
    A pull request or main run does each browser suite at one viewport and
    theme (`E2E_LOOKS=one`); a weekly schedule (Sundays 03:17 UTC, or "Run
@@ -300,8 +303,17 @@ status: 0 done; 1 refused or failed before changing anything; 2 the new
 version never became healthy and the previous one is running again (the bad
 tree stays in `~/waypoint.failed`); 3 failed and the previous one could not
 be restored: Waypoint may be down, look at `docker compose -p waypoint logs`.
-Waypoint doesn't prune the `pre-deploy-*.db` copies; delete old ones from the
-volume now and then.
+Before copying, `remote-deploy.sh` checks free space in `/data/backups` against
+the database size plus headroom. When space is short it deletes the oldest
+`pre-deploy-*.db` copies, only as many as it takes, and none if even that
+wouldn't make room. The newest copy is never deleted to make room, so a copy that
+then fails still leaves it. It writes the copy via a temporary file
+(removing partial files on failure) and keeps the newest
+`WAYPOINT_DEPLOY_BACKUP_KEEP` (default `3`; the server's hourly backup job
+prunes to the same number). If the backup fails, free space is short, or Docker
+can't say whether Waypoint is running, the deploy stops with exit 1 before changing
+anything instead of deploying migrations without a backup. A Waypoint that isn't
+running is not copied.
 
 **Pausing**: `ssh $DEPLOY_HOST bin/waypoint-deployer pause WHY` stops deploys
 (an incident, a by-hand deploy you want to keep); `… resume` starts them
@@ -536,9 +548,15 @@ image to a registry the cluster can pull from, then
 ## Backups and restore
 
 Daily backups land in `WAYPOINT_BACKUP_DIR` as `waypoint-YYYY-MM-DD.db`
-(the first one is written at startup). They contain password hashes and
-integration tokens, so keep the directory private and copy it off the machine
-(restic, rclone, …).
+(the first one is written at startup; `WAYPOINT_BACKUP_KEEP` keeps the newest
+14). Pre-deploy copies land in the same directory as `pre-deploy-VERSION.db`
+and are pruned to the newest `WAYPOINT_DEPLOY_BACKUP_KEEP` (3). All copies are
+written via a temporary file and moved into place with mode `0600` (failed
+copies are removed, and a killed backup's temporary file is removed once it has
+gone 6 hours unwritten: by the hourly job in this directory, and by the next
+`waypoint backup` in its own). They contain
+password hashes and integration tokens, so keep the directory private and copy
+it off the machine (restic, rclone, …).
 
 The transcript archive (`WAYPOINT_TRANSCRIPT_DIR`) is not in these backups: the
 database holds only an index of it. Copy that directory off the machine too,
@@ -654,7 +672,8 @@ autopilot), so the `wp` they run stays as it is too.
   separate warm-up phase beyond migrations, which finish before the listener
   starts). The JSON includes the build `version`, which CD polls to see a deploy land.
 - `GET /metrics` — Prometheus: request counts/latency by route, live clients,
-  automation runs, webhook deliveries, Go runtime. Scrape with
+  automation runs, webhook deliveries, backup directory bytes and file counts
+  (`waypoint_backup_bytes`, `waypoint_backup_files` by `kind`), Go runtime. Scrape with
   `authorization: { credentials: <WAYPOINT_METRICS_TOKEN> }`.
 - Logs are JSON on stderr: one line per failed request, automation failures,
   webhook failures, sync problems. Docker keeps them with its default log

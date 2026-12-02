@@ -617,11 +617,13 @@ func (s *Service) footprintNow(ctx context.Context, b *Babysit, pr *PullRequest)
 	return fp, "its fix-up rounds " + strings.Join(why, " and "), true, nil
 }
 
+const followUpGoingSQL = `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`
+
 // followUpGoing: the pull request's audit of its head is a follow-up audit
 // that is queued, running, or done and read the range it was asked for.
 func (s *Service) followUpGoing(ctx context.Context, pr *PullRequest) (bool, error) {
 	var status, over, followed string
-	err := s.db.R.QueryRowContext(ctx, `SELECT status, over_ref, followed_up FROM code_audits WHERE request_key = ?`,
+	err := s.db.R.QueryRowContext(ctx, followUpGoingSQL,
 		fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))).Scan(&status, &over, &followed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil

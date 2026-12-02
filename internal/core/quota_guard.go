@@ -59,6 +59,11 @@ type QuotaGuardCheck struct {
 	ResetsAt    *time.Time `json:"resets_at,omitempty"`
 	WeekPercent *float64   `json:"week_percent,omitempty"`
 	WeekEven    *float64   `json:"week_even,omitempty"`
+	// Resets are the allowance resets inside the window (WP-1881). A check
+	// stored without them has none (null); they are read for it, and ResetNote
+	// says its figures are kept as stored when the window held one.
+	Resets    []QuotaGuardReset `json:"resets"`
+	ResetNote string            `json:"reset_note,omitempty"`
 	// Points: how far the week's readings rose in the window. Unexplained:
 	// the part that fell where no usage was reported, so nobody's.
 	Points      float64 `json:"points"`
@@ -73,8 +78,13 @@ type QuotaGuardCheck struct {
 	EarlySpend    []QuotaGuardStart  `json:"early_spend"`
 	Sources       []QuotaGuardSource `json:"sources"`
 	Hours         []QuotaGuardHour   `json:"hours"`
-	Breach        bool               `json:"breach"`
-	Reasons       []string           `json:"reasons"`
+	// Path says which computation made the figures above: "stored" (the
+	// daily check, kept when it ran) or "now" (computed for this request).
+	Path string `json:"path,omitempty"`
+	// Split is cost_usd by source, recomputed when read (QuotaGuardSplit).
+	Split   *QuotaGuardSplit `json:"split,omitempty"`
+	Breach  bool             `json:"breach"`
+	Reasons []string         `json:"reasons"`
 }
 
 // QuotaGuardLimits is what the check held automation to: the loosest of
@@ -99,6 +109,8 @@ type QuotaGuardHour struct {
 	Automation    float64   `json:"automation"`
 	CostUSD       float64   `json:"cost_usd"`
 	AutomationUSD float64   `json:"automation_usd"`
+	// Split is CostUSD by source, recomputed when read.
+	Split []QuotaGuardPart `json:"split,omitempty"`
 }
 
 // QuotaGuardSource is a session or runner job automation spent through.
@@ -160,6 +172,7 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 			continue
 		}
 		c.ID = id
+		c.Path = GuardPathStored
 		rep.Checks = append(rep.Checks, c)
 	}
 	if err := rows.Err(); err != nil {
@@ -168,6 +181,20 @@ func (s *Service) QuotaGuard(ctx context.Context, actor *Actor, q UsageQuery, fr
 	if fresh {
 		to := s.now().UTC().Truncate(time.Hour).Add(-quotaGuardLag)
 		if rep.Now, err = s.quotaGuardCheck(ctx, uid, to.Add(-quotaGuardEvery), to); err != nil {
+			return nil, err
+		}
+		rep.Now.Path = GuardPathNow
+	}
+	for _, c := range append(append([]*QuotaGuardCheck{}, rep.Checks...), rep.Now) {
+		if c == nil {
+			continue
+		}
+		if c.Resets == nil {
+			if err := s.guardResetsOnRead(ctx, uid, c); err != nil {
+				return nil, err
+			}
+		}
+		if err := s.guardSplitInto(ctx, uid, c); err != nil {
 			return nil, err
 		}
 	}
@@ -264,6 +291,13 @@ type guardHour struct {
 	cost, auto float64
 	sources    map[string]float64
 	models     map[string]float64
+	// machines is the cost of CLI sessions by the machine that reported
+	// them ("" is a row that names none); jobs is the runner jobs' cost.
+	machines map[string]float64
+	jobs     float64
+	// jobSessions are the sources (job:N) of runner jobs whose cost came from
+	// their session's usage hours, so a baseline counts each as a session.
+	jobSessions map[string]bool
 }
 
 // quotaGuardCheck judges [from, to): whole hours.
@@ -393,6 +427,7 @@ func (s *Service) quotaGuardCheck(ctx context.Context, uid int64, from, to time.
 			c.WeekEven = ptrOf(round1(w.Even(w.FromAt(toMS), toMS)))
 		}
 	}
+	c.Resets = quotaResetsIn(weeks, from, to)
 	if err := s.guardEarlySpend(ctx, uid, c, weeks, spendEnd); err != nil {
 		return nil, err
 	}
@@ -541,10 +576,75 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 	get := func(h int64) *guardHour {
 		g := out[h]
 		if g == nil {
-			g = &guardHour{sources: map[string]float64{}, models: map[string]float64{}}
+			g = &guardHour{sources: map[string]float64{}, models: map[string]float64{}, machines: map[string]float64{}}
 			out[h] = g
 		}
 		return g
+	}
+	jobs, err := s.guardJobs(ctx, uid, first, before)
+	if err != nil {
+		return nil, err
+	}
+	// CLI session id -> the runner jobs that ran it, oldest first: a resumed
+	// session is run by more than one job.
+	bySess := map[string][]guardJob{}
+	for _, j := range jobs {
+		if j.session != "" {
+			bySess[j.session] = append(bySess[j.session], j)
+		}
+	}
+	for _, list := range bySess {
+		sort.SliceStable(list, func(a, b int) bool { return list[a].start < list[b].start })
+	}
+	// A session's jobs count as the larger of their cost_usd and the
+	// session's priced hours: the hours carry what they can, and what they do
+	// not cover (a model with no price, hours not uploaded yet) is added from
+	// cost_usd below. sessCost is the part of each job's cost_usd the hours
+	// cover, the oldest job's first, so jobs sharing a session do not each
+	// subtract (or fail to subtract) the same hours. They are the session's
+	// hours anywhere, not the range this call reads, so the check and the
+	// split decide it alike.
+	sessCost := map[int64]float64{}
+	for sess, list := range bySess {
+		mrows, err := s.db.R.QueryContext(ctx, `SELECT model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
+			FROM usage_hours WHERE user_id = ? AND session = ? GROUP BY model`, uid, sess)
+		if err != nil {
+			return nil, err
+		}
+		hours := 0.0
+		for mrows.Next() {
+			var model string
+			var in, outT, cw5, cw1, cr int64
+			if err := mrows.Scan(&model, &in, &outT, &cw5, &cw1, &cr); err != nil {
+				_ = mrows.Close()
+				return nil, err
+			}
+			if p, ok := book.find(model); ok {
+				hours += p.Cost(in, outT, cw5, cw1, cr)
+			}
+		}
+		if err := mrows.Close(); err != nil {
+			return nil, err
+		}
+		if err := mrows.Err(); err != nil {
+			return nil, err
+		}
+		for _, j := range list {
+			covered := min(max(j.cost, 0), hours)
+			sessCost[j.id] = covered
+			hours -= covered
+		}
+	}
+	// jobOf is the job a session's hour is counted under: the last of its
+	// jobs started by the end of that hour, else its first.
+	jobOf := func(list []guardJob, hour int64) int64 {
+		id := list[0].id
+		for _, j := range list {
+			if j.start < hour+time.Hour.Milliseconds() {
+				id = j.id
+			}
+		}
+		return id
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT hour, machine, session, model, sum(input), sum(output), sum(cache_write_5m), sum(cache_write_1h), sum(cache_read)
 		FROM usage_hours WHERE user_id = ? AND hour >= ? AND hour < ? GROUP BY hour, machine, session, model`, uid, first, before)
@@ -574,6 +674,30 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			continue
 		}
 		get(hour).cost += cost
+		if list, ok := bySess[session]; ok {
+			id := jobOf(list, hour)
+			// A runner job's session reports its hours like any other, and
+			// the job's own cost_usd is the same dollars: count them once,
+			// here, as the job's, and leave the session out of the CLI part
+			// and out of autoShare (the job is already automation's).
+			g := get(hour)
+			g.auto += cost
+			g.jobs += cost
+			key := fmt.Sprintf("job:%d", id)
+			g.sources[key] += cost
+			if hour >= from && hour < to {
+				// Inside the window it is also a session and a model of
+				// automation's, as the CLI sessions below are (guardBaseline
+				// reads both).
+				g.models[model] += cost
+				if g.jobSessions == nil {
+					g.jobSessions = map[string]bool{}
+				}
+				g.jobSessions[key] = true
+			}
+			continue
+		}
+		get(hour).machines[machine] += cost
 		if hour < from || hour >= to {
 			continue
 		}
@@ -604,25 +728,14 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g.models[sh.model] += sh.cost * share
 		}
 	}
-	jrows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0) FROM runner_jobs
-		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
-		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
-		uid, JobAgent, JobReview, JobAudit, before, first)
-	if err != nil {
-		return nil, err
-	}
-	defer jrows.Close()
-	for jrows.Next() {
-		var id, start, end int64
-		var cost float64
-		if err := jrows.Scan(&id, &start, &end, &cost); err != nil {
-			return nil, err
-		}
+	for _, j := range jobs {
+		start, end := j.start, j.end
+		cost := j.cost - sessCost[j.id]
 		if cost <= 0 {
 			continue
 		}
 		end = max(end, start+1)
-		key := fmt.Sprintf("job:%d", id)
+		key := fmt.Sprintf("job:%d", j.id)
 		for h := start - start%hourMS; h < end; h += hourMS {
 			if h < first || h >= before {
 				continue
@@ -631,10 +744,39 @@ func (s *Service) guardSpending(ctx context.Context, uid, first, before, from, t
 			g := get(h)
 			g.cost += part
 			g.auto += part
+			g.jobs += part
 			g.sources[key] += part
 		}
 	}
-	return out, jrows.Err()
+	return out, nil
+}
+
+// guardJob is a runner job that ran Claude for automation.
+type guardJob struct {
+	id, start, end int64
+	cost           float64
+	session        string // the CLI session id the runner recorded in the result; "" on older jobs
+}
+
+// guardJobs is the automation's claude runner jobs that overlap [first, before).
+func (s *Service) guardJobs(ctx context.Context, uid, first, before int64) ([]guardJob, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, started_at, finished_at, coalesce(json_extract(result, '$.tokens.cost_usd'), 0), coalesce(json_extract(result, '$.session_id'), '') FROM runner_jobs
+		WHERE owner_id = ? AND cli = 'claude' AND kind IN (?,?,?) AND source != 'manual'
+		AND started_at IS NOT NULL AND finished_at IS NOT NULL AND started_at < ? AND finished_at >= ?`,
+		uid, JobAgent, JobReview, JobAudit, before, first)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []guardJob
+	for rows.Next() {
+		var j guardJob
+		if err := rows.Scan(&j.id, &j.start, &j.end, &j.cost, &j.session); err != nil {
+			return nil, err
+		}
+		out = append(out, j)
+	}
+	return out, rows.Err()
 }
 
 // sessionOwner is who a session worked for from at on.

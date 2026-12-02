@@ -12,7 +12,44 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"git.jmann.me/claude/waypoint/internal/db"
 )
+
+var (
+	backupBytes = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "waypoint_backup_bytes",
+		Help: "Total bytes stored in the backup directory, by backup kind (daily, pre_deploy, other).",
+	}, []string{"kind"})
+	backupFiles = promauto.NewGaugeVec(prometheus.GaugeOpts{
+		Name: "waypoint_backup_files",
+		Help: "Number of files in the backup directory, by backup kind (daily, pre_deploy, other).",
+	}, []string{"kind"})
+)
+
+func diskSpace(dir string) (free, total int64, err error) {
+	return db.DiskSpace(dir)
+}
+
+func (s *Service) recordBackupMetrics() {
+	if s.cfg.BackupDir == "" {
+		return
+	}
+	stats, err := db.BackupDirStats(s.cfg.BackupDir)
+	if err != nil {
+		s.log.Warn("backup directory stats", "dir", s.cfg.BackupDir, "err", err)
+		return
+	}
+	backupBytes.WithLabelValues("daily").Set(float64(stats.Daily.Bytes))
+	backupBytes.WithLabelValues("pre_deploy").Set(float64(stats.PreDeploy.Bytes))
+	backupBytes.WithLabelValues("other").Set(float64(stats.Other.Bytes))
+	backupFiles.WithLabelValues("daily").Set(float64(stats.Daily.Files))
+	backupFiles.WithLabelValues("pre_deploy").Set(float64(stats.PreDeploy.Files))
+	backupFiles.WithLabelValues("other").Set(float64(stats.Other.Files))
+}
 
 // ResourceLimits are the thresholds; zero turns a check off.
 type ResourceLimits struct {
@@ -156,6 +193,7 @@ func memoryAvailable() (free, total int64, ok bool) {
 // SampleResources looks at the resources once and fires the admin
 // automations for any that just ran low.
 func (s *Service) SampleResources(ctx context.Context) {
+	s.recordBackupMetrics()
 	for _, r := range s.readResources(ctx) {
 		s.noteResource(ctx, r)
 	}

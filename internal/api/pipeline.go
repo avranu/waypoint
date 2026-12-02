@@ -48,9 +48,19 @@ func (s *Server) getPipeline(_ http.ResponseWriter, r *http.Request) (any, error
 }
 
 func (s *Server) savePipeline(_ http.ResponseWriter, r *http.Request) (any, error) {
-	var in core.SavePipelineOverrideInput
-	if err := decode(r, &in); err != nil {
+	var wire struct {
+		ExpectedVersion *int                         `json:"expected_version,omitempty"`
+		Overrides       *core.PipelineConfigOverride `json:"overrides"`
+	}
+	if err := decode(r, &wire); err != nil {
 		return nil, err
+	}
+	if wire.Overrides == nil {
+		return nil, fmt.Errorf("%w: overrides object is required", errBadRequest)
+	}
+	in := core.SavePipelineOverrideInput{
+		ExpectedVersion: wire.ExpectedVersion,
+		Overrides:       *wire.Overrides,
 	}
 	return s.svc.SavePipeline(r.Context(), actorFrom(r), r.PathValue("key"), r.URL.Query().Get("repo"), in)
 }

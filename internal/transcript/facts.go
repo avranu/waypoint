@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 2
+const ParserVersion = 6 // 6: shell_files is stored as JSON
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -125,6 +125,18 @@ type ToolCall struct {
 	MsgID     *string
 	PromptID  *string
 	Tool      string
+	// ByScript: a REPL script ran it (the record's model is <synthetic>), not
+	// the model; MsgID is nil then.
+	ByScript bool
+	// ShellWrite (Bash only): the command wrote a file of the work, by the
+	// recogniser in ShellSession.Edit; false too for a call that was refused
+	// (it never ran, so even a command that could not be read wrote nothing);
+	// nil for other tools and for any other command that was not read (too
+	// long, or not decodable).
+	ShellWrite *bool
+	// ShellFiles (Bash only): the files of the work the command wrote, as
+	// ShellSession.EditFiles lists them; "dir/*" for a write naming none.
+	ShellFiles []string
 	// Target is a file path, URL, command head (first words, clipped), a search
 	// pattern or query (clipped), a skill name or the recipient of a message.
 	// TargetKind says which; nil when the call has none.

@@ -152,7 +152,7 @@ func runWriteClosure(pass *analysis.Pass) (any, error) {
 		return nil, nil
 	}
 	r := newReporter(pass)
-	decls := funcDecls(pass)
+	decls := nonTestFuncDecls(pass)
 
 	type reach struct {
 		what string

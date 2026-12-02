@@ -25,12 +25,16 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core"
 )
 
+// hookHTTPTimeout is how long a hook waits for one request. A var so a test
+// that needs its send to arrive can give it longer: a loaded CI runner under
+// -race can take more than this for one write.
+var hookHTTPTimeout = 3 * time.Second
+
 const (
-	hookHTTPTimeout = 3 * time.Second
-	endHTTPTimeout  = 1200 * time.Millisecond
-	maxStopAwait    = 8
-	outboxMax       = 200
-	outboxMaxAge    = 24 * time.Hour
+	endHTTPTimeout = 1200 * time.Millisecond
+	maxStopAwait   = 8
+	outboxMax      = 200
+	outboxMaxAge   = 24 * time.Hour
 )
 
 // hookEventInput is what Claude Code gives a hook on stdin.

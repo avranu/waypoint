@@ -1,6 +1,6 @@
 // Checks: WP-2077 3-tier sparse quality pipeline defaults (User Settings opt-in,
-// Project Settings per-repo opt-out & check overrides, C7 unsaved-switch guard,
-// Efficacy & Check Runs tabs, and Automations parallel block creation & save).
+// Project Settings per-repo opt-out & check overrides, disabled controls during
+// writes, 409 conflict reload, and Efficacy & Check Runs tabs).
 // Needs user robin (run 01-signup-flow first).
 import { chromium } from "playwright";
 import fs from "node:fs";
@@ -26,13 +26,13 @@ try {
     const tag = `${vp.width}px`;
     const ctx = await browser.newContext({ viewport: vp });
     const page = await ctx.newPage();
+    let expect409 = false;
     page.on("pageerror", (e) => fail(`pageerror (${tag}): ` + e.message));
-    page.on(
-      "console",
-      (m) =>
-        m.type() === "error" &&
-        fail(`console (${tag}): ` + m.text().slice(0, 300)),
-    );
+    page.on("console", (m) => {
+      if (m.type() !== "error") return;
+      if (expect409 && m.text().includes("409 (Conflict)")) return;
+      fail(`console (${tag}): ` + m.text().slice(0, 300));
+    });
 
     await page.goto(base + "/login");
     await page.getByLabel("Username or email").fill("robin");
@@ -158,6 +158,9 @@ try {
     // Save deterministic gate mode + loop max_rounds + aggregator max_findings + multi-model council alongside opt-out
     await page.getByLabel("Targeted Test Evidence mode override").click();
     await page.getByRole("option", { name: "Block", exact: true }).click();
+    // Typed key by key: the separators must survive while the list is parsed.
+    const uiGlobs = page.getByLabel("UI screenshot custom path globs");
+    await uiGlobs.pressSequentially("app/**/*.vue, site/**/*.css");
     await page.getByLabel("Max review rounds").fill("4");
     await page.getByLabel("Max panel findings").fill("15");
     await page.getByLabel("Multi-model council override").click();
@@ -208,8 +211,13 @@ try {
         (await page.getByLabel("Max panel findings").inputValue()) === "15",
       `persisted loop, aggregator & multi-model overrides across reload (${tag})`,
     );
+    ok(
+      (await uiGlobs.inputValue()) === "app/**/*.vue, site/**/*.css",
+      `persisted UI screenshot globs across reload (${tag})`,
+    );
 
-    // An edit made while a save is in flight stays in the form, unsaved.
+    // Form controls and scope switching are disabled while a save is in flight
+    // so mid-flight edits cannot be lost or written to the wrong scope.
     let release;
     const held = new Promise((r) => (release = r));
     const pipelinePut = (u) => u.pathname.endsWith(`/projects/${key}/pipeline`);
@@ -218,6 +226,7 @@ try {
       await route.continue();
     });
     const expanded = page.getByLabel("Expanded quality checks override");
+    const scopeSelect = page.getByLabel("Pipeline repository scope");
     await expanded.click();
     await page.getByRole("option", { name: "Opt in (On)" }).click();
     const sent = page.waitForRequest(
@@ -225,24 +234,21 @@ try {
     );
     await page.getByRole("button", { name: "Save override" }).click();
     await sent;
-    await expanded.click();
-    await page.getByRole("option", { name: /^Inherit/ }).click();
+    ok(
+      (await expanded.isDisabled()) && (await scopeSelect.isDisabled()),
+      `form controls and scope selector are disabled while saving (${tag})`,
+    );
     release();
+    await page.getByRole("button", { name: "Saved" }).waitFor();
     await page.getByText("Effective: On").waitFor();
     ok(
-      (await expanded.innerText()).includes("Inherit") &&
-        (await page.getByRole("button", { name: "Save override" }).isEnabled()),
-      `kept an edit made while saving, still unsaved (${tag})`,
+      (await expanded.isEnabled()) && (await scopeSelect.isEnabled()),
+      `form controls re-enable cleanly after save (${tag})`,
     );
     await page.unroute(pipelinePut);
-    await expanded.click();
-    await page.getByRole("option", { name: "Opt out (Off)" }).click();
-    await page.getByRole("button", { name: "Save override" }).click();
-    await page.getByRole("button", { name: "Saved" }).waitFor();
-    await page.getByText("Effective: Off").waitFor();
 
-    // Likewise for an edit made while a reset is in flight: the edit stays,
-    // and nothing else the reset cleared comes back with it.
+    // Likewise while a reset is in flight: controls, Save, and scope switch are
+    // disabled, and cleared fields revert to Inherit with no stale-version banner.
     const quality = page.getByLabel(
       `Code Quality & Bugs enabled override${vp.width < 640 ? " (mobile)" : ""}`,
       { exact: true },
@@ -251,8 +257,6 @@ try {
     await page.getByRole("option", { name: "Off", exact: true }).click();
     await page.getByRole("button", { name: "Save override" }).click();
     await page.getByRole("button", { name: "Saved" }).waitFor();
-    // The DELETE is held so an edit lands while it is in flight, then the
-    // refetch that follows it is held so the page has only the DELETE's reply.
     let releaseReset, releaseRefetch;
     const heldReset = new Promise((r) => (releaseReset = r));
     const heldRefetch = new Promise((r) => (releaseRefetch = r));
@@ -273,105 +277,51 @@ try {
     );
     await page.getByRole("button", { name: "Reset override" }).click();
     await deleted;
-    await expanded.click();
-    await page.getByRole("option", { name: "Opt in (On)" }).click();
     ok(
-      !(await page.getByRole("button", { name: "Save override" }).isEnabled()),
-      `save is blocked while a reset is in flight (${tag})`,
+      (await expanded.isDisabled()) &&
+        (await quality.isDisabled()) &&
+        (await scopeSelect.isDisabled()),
+      `form controls and scope selector are disabled while resetting (${tag})`,
     );
     releaseReset();
     await page.getByText("Cleared project override").waitFor();
     await page.getByText("Effective: On").waitFor();
     ok(
-      (await expanded.innerText()).includes("Opt in"),
-      `kept an edit made while resetting (${tag})`,
-    );
-    ok(
-      (await quality.innerText()).includes("Inherit"),
-      `a field the reset cleared stays cleared beside the kept edit (${tag})`,
+      (await expanded.innerText()).includes("Inherit") &&
+        (await quality.innerText()).includes("Inherit"),
+      `reset clears all override fields cleanly (${tag})`,
     );
     ok(
       !(await page.getByText("This scope was updated elsewhere").isVisible()),
-      `no stale-version warning after the reset (${tag})`,
+      `no stale-version warning after reset (${tag})`,
+    );
+    const refetchDone = page.waitForResponse(
+      (r) =>
+        r.request().method() === "GET" &&
+        r.url().endsWith(`/projects/${key}/pipeline`),
     );
     releaseRefetch();
-    // Save waits for the refetch, so once it is enabled no request is held.
-    const saveEnabled = page.getByRole("button", {
-      name: "Save override",
-      disabled: false,
-    });
-    await saveEnabled.waitFor();
+    await refetchDone;
     await page.unroute(pipelinePut);
-    await saveEnabled.click();
-    await page.getByRole("button", { name: "Saved" }).waitFor();
-    const stored = (await send("GET", `/projects/${key}/pipeline`))
-      .project_override;
-    ok(
-      JSON.stringify(stored) === JSON.stringify({ expanded_checks: true }),
-      `saving after the reset stores only the kept edit: ${JSON.stringify(stored)} (${tag})`,
-    );
 
-    // An edit made in another scope while a save is in flight is not replayed
-    // onto the saved scope (2435.1), nor is one made in the saved scope and
-    // then discarded by switching away. The repo list is stubbed: the
-    // pipeline routes take any repository name.
-    const scopeRepo = "e2e/one";
-    const reposRoute = (u) => u.pathname.endsWith(`/projects/${key}/repos`);
-    await page.route(reposRoute, (route) =>
-      route.fulfill({ json: [{ id: 990001, repo: scopeRepo }] }),
-    );
-    await page.reload();
-    await page.getByRole("tab", { name: "Overrides", exact: true }).click();
-    await page.getByText("Effective: On").waitFor();
-    let releaseScoped;
-    const heldScoped = new Promise((r) => (releaseScoped = r));
-    await page.route(pipelinePut, async (route) => {
-      if (route.request().method() === "PUT") await heldScoped;
-      await route.continue();
-    });
-    const scopeSelect = page.getByLabel("Pipeline repository scope");
-    const switchScope = async (name) => {
-      await scopeSelect.click();
-      await page.getByRole("option", { name }).click();
-      await page.getByRole("button", { name: "Discard and switch" }).click();
-    };
+    // On a 409 version conflict, onSettled refetches immediately so the stale
+    // banner appears and "Reload latest" recovers cleanly.
     await expanded.click();
     await page.getByRole("option", { name: "Opt out (Off)" }).click();
-    const sentScoped = page.waitForRequest(
-      (r) => r.method() === "PUT" && r.url().includes("/pipeline"),
-    );
+    const cur = await send("GET", `/projects/${key}/pipeline`);
+    await send("PUT", `/projects/${key}/pipeline`, {
+      expected_version: cur.version,
+      overrides: { checks: { design: { enabled: false } } },
+    });
+    expect409 = true;
     await page.getByRole("button", { name: "Save override" }).click();
-    await sentScoped;
-    await expanded.click();
-    await page.getByRole("option", { name: /^Inherit/ }).click();
-    await switchScope(scopeRepo);
-    await page
-      .getByText("Active source: Project override", { exact: true })
-      .waitFor();
-    await expanded.click();
-    await page.getByRole("option", { name: "Opt in (On)" }).click();
-    await switchScope(/^Project scope/);
-    releaseScoped();
-    await page
-      .getByText("Saved quality pipeline override (project scope)")
-      .waitFor();
-    await page.getByText("Effective: Off").waitFor();
+    await page.getByText("This scope was updated elsewhere").waitFor();
+    expect409 = false;
+    await page.getByRole("button", { name: "Reload latest" }).click();
     ok(
-      (await expanded.innerText()).includes("Opt out") &&
-        (await page.getByRole("button", { name: "Saved" }).isVisible()),
-      `no other scope's edit, and no discarded one, came back after the save (${tag})`,
-    );
-    await page.unroute(pipelinePut);
-    await page.unroute(reposRoute);
-    const afterSwitch = await send(
-      "GET",
-      `/projects/${key}/pipeline?repo=${scopeRepo}`,
-    );
-    ok(
-      JSON.stringify(afterSwitch.project_override) ===
-        JSON.stringify({ expanded_checks: false }) &&
-        afterSwitch.repo_override?.expanded_checks === undefined,
-      `the save stored only its own scope's override: ${JSON.stringify(afterSwitch.project_override)} / ${JSON.stringify(afterSwitch.repo_override)} (${tag})`,
+      !(await page.getByText("This scope was updated elsewhere").isVisible()) &&
+        (await expanded.innerText()).includes("Inherit"),
+      `409 conflict immediately offers and applies Reload latest (${tag})`,
     );
 
     // 2b. Pre-task preparation steps + custom pre-task command (WP-2075)
@@ -518,37 +468,6 @@ try {
       path: path.join(out, `pipeline-issue-strip-${tag}.png`),
       fullPage: true,
     });
-
-    // 3. Automations -> verify parallel block can be created & saved from UI (H15 fix)
-    await page.goto(`${base}/p/${key}/settings?tab=automations`);
-    await page
-      .getByRole("button", { name: /New automation/i })
-      .first()
-      .click();
-    await page.getByLabel("Name").fill("Parallel test " + vp.width);
-    await page
-      .getByRole("button", { name: /choose an action/i })
-      .first()
-      .click();
-    await page.getByRole("button", { name: /Run in parallel/i }).click();
-    await page.getByText(/Parallel branches/i).waitFor();
-    // Add two child steps inside the parallel block
-    await page
-      .getByRole("button", { name: /choose an action/i })
-      .first()
-      .click();
-    await page.getByRole("button", { name: /Add a comment/i }).click();
-    await page.locator("textarea").first().fill("Branch A");
-    await page
-      .getByRole("button", { name: /and then/i })
-      .first()
-      .click();
-    await page.getByRole("button", { name: /Add a comment/i }).click();
-    await page.locator("textarea").nth(1).fill("Branch B");
-    await page.getByRole("button", { name: /^Create$/i }).click();
-    await page.getByText("Parallel test " + vp.width).waitFor();
-    await page.getByText(/run 2 steps in parallel/i).waitFor();
-    ok(true, `created and saved parallel automation from UI (${tag})`);
 
     await ctx.close();
   }
