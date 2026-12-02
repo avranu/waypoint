@@ -894,23 +894,3 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		t.Errorf("stale decided check %s state = %s, want cancelled", liveDoneCheck, st)
 	}
 }
-
-// A review: row of a round that ended without a cancelling path is cancelled
-// by the post to an idle session, not posted to the agent (2639.1).
-func TestPostToSessionCancelsEndedRoundReviewNews(t *testing.T) {
-	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = 'interrupted' WHERE id = ?`, round); err != nil {
-		t.Fatal(err)
-	}
-	key := "review:" + itoa64(round)
-	if _, err := a.s.storeMessage(a.ctx, a.session, "review it", key, messageFrom{}, false); err != nil {
-		t.Fatal(err)
-	}
-	a.s.postToSession(a.ctx, a.session, false)
-	if st, _ := a.messageState(key); st != "cancelled" {
-		t.Fatalf("ended-round review news is %s, want cancelled", st)
-	}
-}

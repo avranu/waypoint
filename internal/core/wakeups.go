@@ -295,20 +295,6 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	rows.Close()
 	msgs = slices.DeleteFunc(msgs, s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID))
-	// Review/check findings of a round that has ended are stale: cancel them
-	// rather than posting them to the agent's inbox (WP-2139, 2639.1).
-	msgs = slices.DeleteFunc(msgs, func(m *SessionMessage) bool {
-		if m.passive || (!strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:")) {
-			return false
-		}
-		if ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey); err != nil || ended {
-			if err == nil {
-				_, _ = s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID)
-			}
-			return true
-		}
-		return false
-	})
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
 		return
