@@ -1921,15 +1921,10 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 			s.parkBabysit(ctx, b, pr, d.park, "", failed, conflict, comments, findings)
 			return
 		case d.transient:
-			if d.why != "" {
-				wait = d.why
-			} else {
-				runners, err := s.ownerRunners(ctx, b.ownerID)
-				if err != nil && readFault(err) {
-					s.log.WarnContext(ctx, "read runners for transient wait", "pr", pr.ID, "owner", b.ownerID, "err", err)
-				}
-				wait = s.runnerWaitFor(b, runners)
-			}
+			// The gate couldn't be read: say why while it is retried, and
+			// after babysitRunnerGrace hand the round over (recoverable) as
+			// a runner wait does, rather than watch forever.
+			wait = s.gateRetryWait(b, d.why)
 		}
 	}
 	if wait != "" && b.early != nil {
@@ -2321,11 +2316,25 @@ func (s *Service) roundRunnerWait(ctx context.Context, b *Babysit, pr *PullReque
 // runnerWaitFor is the wait message for a round that can't go to a runner
 // yet, or "" once it has waited babysitRunnerGrace.
 func (s *Service) runnerWaitFor(b *Babysit, runners []*Runner) string {
-	wait := claudeRunnerWaitText(cmp(b.Owner.DisplayName, "its owner"), runners)
-	if b.State == BabysitWatching && isRunnerWait(b.Wait) && s.now().Sub(b.WaitSince) >= babysitRunnerGrace {
+	if s.runnerGraceSpent(b) {
 		return ""
 	}
-	return wait
+	return claudeRunnerWaitText(cmp(b.Owner.DisplayName, "its owner"), runners)
+}
+
+// gateRetryWait is the wait message for a round whose runner gate couldn't
+// be read, or "" once the round has waited babysitRunnerGrace.
+func (s *Service) gateRetryWait(b *Babysit, why string) string {
+	if s.runnerGraceSpent(b) {
+		return ""
+	}
+	return gateRetryPrefix + why
+}
+
+// runnerGraceSpent: the babysit has waited babysitRunnerGrace for a runner
+// to take its round.
+func (s *Service) runnerGraceSpent(b *Babysit) bool {
+	return b.State == BabysitWatching && isRunnerWait(b.Wait) && s.now().Sub(b.WaitSince) >= babysitRunnerGrace
 }
 
 // dispatched is what came of a round's dispatch: its job, or why there is

@@ -13,8 +13,15 @@ import (
 // eligible runner to come online or sign in (WP-501, WP-2152).
 const runnerWaitPrefix = "waiting for a runner of "
 
+// gateRetryPrefix starts the wait message while a round's runner gate can't
+// be read (the forge or the database didn't answer) and is retried.
+const gateRetryPrefix = "waiting to retry the runner check: "
+
+// isRunnerWait says whether wait is a round waiting for a runner to take it:
+// for one to come online or sign in, or for a gate read to succeed. Both
+// hand over once they've waited babysitRunnerGrace in all.
 func isRunnerWait(wait string) bool {
-	return strings.HasPrefix(wait, runnerWaitPrefix)
+	return strings.HasPrefix(wait, runnerWaitPrefix) || strings.HasPrefix(wait, gateRetryPrefix)
 }
 
 func runnerHasCLI(r *Runner, cli string) bool {

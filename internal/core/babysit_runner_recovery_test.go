@@ -501,3 +501,40 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		}
 	})
 }
+
+// A round whose runner gate can't be read (the forge didn't answer) says why
+// while it retries, shares one grace with a runner wait, and hands over once
+// babysitRunnerGrace has passed instead of watching forever.
+func TestBabysitGateRetryWaitHandsOverAfterGrace(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	be.start(pr)
+	b := be.babysit()
+	why := "Waypoint couldn't read the pull request from its forge to check who wrote it"
+
+	wait := be.s.gateRetryWait(b, why)
+	if !isRunnerWait(wait) || !strings.Contains(wait, why) {
+		t.Fatalf("gate retry wait = %q, want a runner wait naming %q", wait, why)
+	}
+	be.s.setState(be.ctx, b, pr, BabysitWatching, wait)
+	since := b.WaitSince
+
+	be.setClock(be.clockNow().Add(babysitRunnerGrace / 2))
+	if w := be.s.gateRetryWait(b, why); w != wait {
+		t.Fatalf("within grace: wait = %q, want %q", w, wait)
+	}
+	// Switching to waiting on a runner keeps the clock: the grace is shared.
+	be.s.setState(be.ctx, b, pr, BabysitWatching, be.s.runnerWaitFor(b, nil))
+	if !b.WaitSince.Equal(since) {
+		t.Fatalf("wait since moved from %v to %v between runner waits", since, b.WaitSince)
+	}
+	be.s.setState(be.ctx, b, pr, BabysitWatching, wait)
+
+	be.setClock(be.clockNow().Add(babysitRunnerGrace/2 + time.Minute))
+	if w := be.s.gateRetryWait(b, why); w != "" {
+		t.Fatalf("after grace: wait = %q, want a handover", w)
+	}
+	if w := be.s.runnerWaitFor(b, nil); w != "" {
+		t.Fatalf("after grace: runner wait = %q, want a handover", w)
+	}
+}
