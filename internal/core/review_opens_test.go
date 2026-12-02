@@ -647,23 +647,37 @@ func TestEveryHoldThatPromisesActionIsADeadline(t *testing.T) {
 	}
 }
 
-// The not-verified item: a round whose decision scheduled another is shipped
-// at its limit with what it found carried, and only once; it was reviewed,
-// so that is not a pull request opened with no review.
-func TestSupersededRoundShipsCarriedOnce(t *testing.T) {
+// The not-verified item: a round whose decision scheduled another waits for
+// that one as long as it is under way. Once it ends without opening anything,
+// the earlier round is released at its limit, unarmed, and only once; it was
+// reviewed, so that is not a pull request opened with no review (WP-2119).
+func TestSupersededRoundReleasedUnarmedOnce(t *testing.T) {
 	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
 	r1 := e.review("Merge loses an update")
 	e.shipAndCheck(r1, []string{"fixed"})
-	for _, h := range []time.Duration{time.Hour, 25 * time.Hour, 6 * time.Hour} {
-		e.setClock(e.clockNow().Add(h))
-		_, _ = e.s.advanceRound(e.ctx, r1)
-		e.tickAll(time.Minute)
-		e.s.Wait()
+	advance := func() {
+		for _, h := range []time.Duration{time.Hour, 25 * time.Hour, 6 * time.Hour} {
+			e.setClock(e.clockNow().Add(h))
+			_, _ = e.s.advanceRound(e.ctx, r1)
+			e.tickAll(time.Minute)
+			e.s.Wait()
+		}
 	}
+	advance()
+	if n := len(e.g.created); n != 0 {
+		t.Fatalf("opened %d pull requests while the next round is under way, want 0", n)
+	}
+	_, _, _, _, r2 := e.decision(r1)
+	e.exec(`UPDATE work_log SET state = ?, reason = 'skipped by test' WHERE id = ?`, RoundSkipped, r2)
+	e.exec(`UPDATE autopilot_steps SET state = ? WHERE review_id = ?`, StepStopped, r2)
+	advance()
 	if n := len(e.g.created); n != 1 {
 		t.Fatalf("opened %d pull requests, want the superseded round's one", n)
 	}
-	t.Logf("round %s, round 2 %s", e.round(r1).state, e.round(r1+1).state)
+	var armed int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM pull_requests WHERE armed_at IS NOT NULL`).Scan(&armed); err != nil || armed != 0 {
+		t.Fatalf("armed %d pull requests, %v: want 0", armed, err)
+	}
 	in, err := e.s.roundInOf(e.ctx, r1)
 	if err != nil || in.Decisions == 0 {
 		t.Fatalf("facts = %+v, %v: the round had no decision", in, err)

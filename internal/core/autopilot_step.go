@@ -1359,13 +1359,51 @@ func (s *Service) cutStuckJob(ctx context.Context, step, userID, queuedAt int64,
 // again. A step that ended (stopped, started, failed) stays ended: a tick
 // working from an older reading never revives it.
 func (s *Service) stepUpdate(ctx context.Context, id int64, state, reason, detail string, due int64) error {
+	return s.stepUpdateOf(ctx, id, 0, state, reason, detail, due)
+}
+
+// stepEndRound stops a step only while it still names the round that
+// finished: a decision that scheduled the next round put that one on the
+// same step, and it is not this stop's to end (WP-2119).
+func (s *Service) stepEndRound(ctx context.Context, id, round int64, reason, detail string) error {
+	return s.stepUpdateOf(ctx, id, round, StepStopped, reason, detail, 0)
+}
+
+// stepMovedOn: the step names another round than st read, as when the
+// round's decision scheduled the next one on the same step (reviewAgain's
+// putStep); what st decided of its round isn't that one's (WP-2119).
+func (s *Service) stepMovedOn(ctx context.Context, st *stepRow) bool {
+	if !st.reviewID.Valid || st.reviewID.Int64 == 0 {
+		return false
+	}
+	var round sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, st.id).Scan(&round); err != nil {
+		return false
+	}
+	if round.Int64 == st.reviewID.Int64 {
+		return false
+	}
+	s.log.InfoContext(ctx, "autopilot step left to the next round", "step", st.id, "round", st.reviewID.Int64, "step_round", round.Int64)
+	return true
+}
+
+// stepUpdateOf is stepUpdate, changing nothing when onlyRound is nonzero and
+// the step names another round.
+func (s *Service) stepUpdateOf(ctx context.Context, id, onlyRound int64, state, reason, detail string, due int64) error {
 	var was, wasWhy string
 	var round sql.NullInt64
-	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) {
+	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) &&
+		(onlyRound == 0 || round.Int64 == onlyRound) {
 		s.log.InfoContext(ctx, "autopilot step changed", "step", id, "round", round.Int64, "from", was, "from_why", wasWhy, "to", state, "why", reason, "due", due)
 	}
-	_, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
-		WHERE id = ? AND state IN (?, ?, ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting)
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
+		WHERE id = ? AND state IN (?, ?, ?) AND (? = 0 OR review_id = ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting, onlyRound, onlyRound)
+	if onlyRound != 0 && n == 0 {
+		if err == nil {
+			s.log.InfoContext(ctx, "autopilot step left to the next round", "step", id, "round", onlyRound, "step_round", round.Int64)
+		}
+		return err
+	}
 	if err == nil && (state == StepStopped || state == StepFailed) {
 		var review sql.NullInt64
 		if s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&review) == nil && review.Valid {
@@ -1528,7 +1566,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
 					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
 				}
-				return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "prompted", "you prompted the session")
+			}
+			if x.State == SessionWorking && !s.freshSession(ctx, x.ID) && !cliPolledSession(x) {
+				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
+				}
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "reviewed", "the adversarial review finished")
 			}
 		}
 	}
@@ -1720,6 +1764,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		if r, _ := roundByID(ctx, s.db.R, st.reviewID.Int64); r != nil && now-r.updatedAt < heldShipRetry.Milliseconds() {
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.key+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
 		}
+	}
+	if s.stepMovedOn(ctx, st) {
+		return nil
 	}
 	why, err = s.heldUnshipped(ctx, st)
 	if err != nil {
@@ -2987,10 +3034,12 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	if st.reason == WaitScreen && st.detail != "" {
 		reason = fmt.Sprintf("the session stayed busy for %d hours, so it couldn't be started: %s", int(heldScreenWait.Hours()), st.detail)
 	}
-	if ra, err := s.roundAuditOf(ctx, review.id); err == nil && ra.id != 0 {
-		todo, err := s.findingsToDo(ctx, ra.id, false)
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit on deadline", "round", review.id, "err", err)
+	} else if aid != 0 {
+		todo, err := s.findingsToDo(ctx, aid, false)
 		if err != nil {
-			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", ra.id, "err", err)
+			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", aid, "err", err)
 		}
 		if len(todo) > 0 {
 			n := len(todo)
