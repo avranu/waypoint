@@ -464,3 +464,32 @@ func TestRenumberReasons(t *testing.T) {
 		t.Errorf("message = %q", msg)
 	}
 }
+
+// renumberCarry marks the pull request in flight while its commit is pushed
+// (from CommitToBranch until recordRenumber has run), so a push webhook in
+// that window cancels no audit the renumber carries (WP-2153, 2662.21).
+func TestRenumberCommitIsInFlightWhilePushed(t *testing.T) {
+	se := renumberEnv(t, "me/app")
+	prID := se.pr(testPR.Number).ID
+	var during, recorded bool
+	se.sg.union.onCommit = func() {
+		during = se.s.renumbering(prID)
+		recorded = se.s.isRenumberCommit(se.ctx, prID, "c0ffee")
+	}
+	se.renumber()
+	if len(se.sg.union.log) != 1 {
+		t.Fatalf("calls = %q", se.sg.union.log)
+	}
+	if !during {
+		t.Error("the pull request was not in flight while its renumber commit was pushed")
+	}
+	if recorded {
+		t.Error("the renumber was recorded before its commit: the window is not the one the guard covers")
+	}
+	if se.s.renumbering(prID) {
+		t.Error("still in flight after the renumber was recorded")
+	}
+	if !se.s.isRenumberCommit(se.ctx, prID, "c0ffee") {
+		t.Error("renumber commit not recorded")
+	}
+}

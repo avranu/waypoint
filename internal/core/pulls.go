@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -385,7 +386,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				return err
 			}
 			pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = pr.HeadSHA, carry.contentSHA, ptrTime(sql.NullInt64{Int64: carry.contentAt, Valid: true})
-		} else if carry == nil && old != nil && old.HeadSHA != "" && pr.HeadSHA == fp.HeadSHA && !sameSHA(old.HeadSHA, pr.HeadSHA) && pr.carriedSHA == "" && isRenumberCommitTx(ctx, t, pr.ID, pr.HeadSHA) {
+		} else if carry == nil && old != nil && old.HeadSHA != "" && pr.HeadSHA == fp.HeadSHA && !kernel.SameSHA(old.HeadSHA, pr.HeadSHA) && pr.carriedSHA == "" && isRenumberCommitTx(ctx, t, pr.ID, pr.HeadSHA) {
 			// recordRenumber wrote the renumber event between carryDecision and
 			// this transaction: apply the carry atomically here so the push
 			// never drops the renumber carry (WP-2153).

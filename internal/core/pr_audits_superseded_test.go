@@ -4,10 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -159,10 +162,13 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 		mergeDiff  string
 		wantStatus string
 		dropDiffs  bool
+		carryFails bool // carryDecision can't read the merge's parents: no carry is recorded
 	}{
-		{"clean base merge carries and keeps audit", sampleDiff, AuditRunning, false},
-		{"conflict-resolving base merge changes diff and cancels audit", diffPlus("conflict.txt"), AuditCancelled, false},
-		{"merge over a head with no recorded diff is ambiguous and keeps audit", sampleDiff, AuditRunning, true},
+		{"clean base merge carries and keeps audit", sampleDiff, AuditRunning, false, false},
+		{"conflict-resolving base merge changes diff and cancels audit", diffPlus("conflict.txt"), AuditCancelled, false, false},
+		{"merge over a head with no recorded diff is ambiguous and keeps audit", sampleDiff, AuditRunning, true, false},
+		{"clean base merge whose carry failed keeps audit (2662.2)", sampleDiff, AuditRunning, false, true},
+		{"conflict-resolving base merge whose carry failed cancels audit", diffPlus("conflict.txt"), AuditCancelled, false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be := newBabysitEnv(t)
@@ -187,10 +193,18 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 				}
 			}
 
+			if tc.carryFails {
+				be.sg.sm.Lock()
+				be.sg.parents = nil
+				be.sg.sm.Unlock()
+			}
+
 			be.pushMine(shaMerge)
+			be.s.CheckAudits(be.ctx) // the periodic sweep decides as the push did
+			be.s.Wait()
 
 			after := be.pr(pr.Number)
-			if tc.wantStatus == AuditRunning && !tc.dropDiffs && (!sameSHA(after.carriedSHA, shaMerge) || !sameSHA(after.carriedFromSHA, shaA)) {
+			if tc.wantStatus == AuditRunning && !tc.dropDiffs && !tc.carryFails && (!sameSHA(after.carriedSHA, shaMerge) || !sameSHA(after.carriedFromSHA, shaA)) {
 				t.Fatalf("clean base merge did not carry: carried=%q from=%q", after.carriedSHA, after.carriedFromSHA)
 			}
 			got, err := be.s.GetAudit(be.ctx, be.admin, id)
@@ -302,7 +316,10 @@ func TestSupersededPRAuditFailsSafeWhenStalenessUnreliable(t *testing.T) {
 			},
 		},
 		{
-			name: "reverse ancestry (stale older head)",
+			// The old head is not in the new one (hasOld): a consistent DAG
+			// can't reach the reverse check, which "ambiguous contains true in
+			// both directions" covers.
+			name: "reverse ancestry: the audited head is the newer one",
 			setup: func(be *bsEnv) {
 				be.sg.setContainsFn(dagContains(map[string][]string{
 					shaA: {shaB}, // A is actually newer than B
@@ -671,8 +688,8 @@ func TestSupersededResetBackToOldHeadReAudits(t *testing.T) {
 }
 
 // CheckAudits runs local settlement/advancement synchronously without blocking
-// on forge latency in sweepSupersededPRAudits, and a diverged force-push skips
-// GetPR because strictAncestor runs first.
+// on forge latency in sweepSupersededPRAudits, and a diverged force-push
+// leaves the audit running.
 func TestCheckAuditsDoesNotBlockLocalSettlementOnSlowForge(t *testing.T) {
 	const (
 		shaA = "7777777aaaa"
@@ -835,7 +852,7 @@ func TestStrictAncestorHTTPForges(t *testing.T) {
 			} {
 				mode = tc.mode
 				cl := &httpForgeClient{http: srv.Client()}
-				if got := strictAncestor(context.Background(), cl, f, "me/app", shaOld, shaNew); got != tc.want {
+				if got, _ := strictAncestor(context.Background(), cl, f, "me/app", shaOld, shaNew); got != tc.want {
 					t.Errorf("%s/%s: strictAncestor = %v, want %v", kind, tc.mode, got, tc.want)
 				}
 			}
@@ -949,5 +966,255 @@ func TestAdvanceAuditSafetyNetDoesNotBlockOnSlowForge(t *testing.T) {
 	}
 	if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
 		t.Fatalf("superseded audit enqueued a runner job: %+v", w.Job)
+	}
+}
+
+// CheckAudits advances a due queued audit through the safety net without
+// waiting on the forge (2662.1): both the safety net's check and the periodic
+// sweep run in the background, a second CheckAudits while they hang starts
+// neither again, and the audit is cancelled once the forge answers (WP-2153).
+func TestCheckAuditsSafetyNetDoesNotBlockOnSlowForge(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be, box, _ := retryEnv(t)
+	id := be.auditID()
+	if got := be.failChain(box, passingFault); got.Status != AuditQueued {
+		t.Fatalf("no rerun queued: %s %q", got.Status, got.Error)
+	}
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		return false, errors.New("temporary forge 502")
+	})
+	be.pushMine(shaB)
+	if got := be.ownAudit(); got.Status != AuditQueued {
+		t.Fatalf("during transient forge error audit = %s, want queued", got.Status)
+	}
+
+	release := make(chan struct{})
+	var blocked atomic.Int32
+	dag := dagContains(map[string][]string{shaB: {shaA}})
+	be.sg.setContainsFn(func(sha, headSHA string) (bool, error) {
+		blocked.Add(1)
+		<-release
+		return dag(sha, headSHA)
+	})
+	be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+	be.runnerOnline()
+
+	done := make(chan struct{})
+	go func() {
+		be.s.CheckAudits(be.ctx)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		close(release)
+		t.Fatal("CheckAudits blocked behind the safety net's forge read")
+	}
+	// The safety net's check and the sweep each wait in Contains.
+	for deadline := time.Now().Add(3 * time.Second); blocked.Load() < 2; {
+		if time.Now().After(deadline) {
+			close(release)
+			t.Fatalf("forge reads under way = %d, want 2", blocked.Load())
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	be.s.CheckAudits(be.ctx) // both checks are still under way: neither starts again
+	time.Sleep(100 * time.Millisecond)
+	if n := blocked.Load(); n != 2 {
+		close(release)
+		t.Fatalf("forge reads under way after a second CheckAudits = %d, want 2", n)
+	}
+	close(release)
+	be.s.Wait()
+
+	got, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Status != AuditCancelled || !strings.Contains(got.Error, short(shaB)) {
+		t.Fatalf("after the forge answered: status = %s (%q), want cancelled for %s", got.Status, got.Error, short(shaB))
+	}
+	if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("superseded audit enqueued a runner job: %+v", w.Job)
+	}
+}
+
+// One push decides each live audit of the pull request on its own (2662.9):
+// the audit of a head the new one strictly contains is cancelled, while one
+// of a diverged head is left alone.
+func TestSupersededPushDecidesEachAuditOnItsOwn(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+		shaX = "5555555xxxx" // diverged: not in shaB's history
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+	pr := be.openMine()
+	id := be.auditID()
+	be.takeAudit(box)
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, purpose, request_key, created_at)
+		VALUES (?, ?, ?, 'pr', ?, ?, ?, 'queued', ?, '', ?, ?)`,
+		be.p.ID, be.f.ID, pr.Repo, shaX, pr.ID, pr.Number, be.admin.User.ID, fmt.Sprintf(prAuditKey, pr.ID, shaX), be.clockNow().UnixMilli())
+	if err != nil {
+		t.Fatal(err)
+	}
+	xID, _ := res.LastInsertId()
+
+	be.pushMine(shaB)
+
+	if got, err := be.s.GetAudit(be.ctx, be.admin, id); err != nil || got.Status != AuditCancelled {
+		t.Fatalf("audit of the contained head = %+v %v, want cancelled", got, err)
+	}
+	if got, err := be.s.GetAudit(be.ctx, be.admin, xID); err != nil || got.Status != AuditQueued {
+		t.Fatalf("audit of the diverged head = %+v %v, want queued", got, err)
+	}
+}
+
+// A push to one pull request leaves another's audit of the same commit
+// alone, and the same push again changes nothing more (2662.11).
+func TestSupersededPushIsPerPullRequestAndIdempotent(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+	be.openMine()
+	id := be.auditID()
+	be.takeAudit(box)
+	other := bsPR
+	other.Author = be.admin.User.Username
+	other.Number, other.HeadRef = 8, "other-branch"
+	be.pullHook("opened", other)
+	be.s.Wait()
+	// Opening it asked for its own audit of the same commit.
+	var otherID int64
+	var otherStatus string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id, status FROM code_audits WHERE pr_id = ? AND ref = ? AND request_key LIKE 'pr-audit:%'`,
+		be.pr(8).ID, shaA).Scan(&otherID, &otherStatus); err != nil {
+		t.Fatal(err)
+	}
+	if otherStatus != AuditQueued && otherStatus != AuditRunning {
+		t.Fatalf("other pull request's audit = %s, want live", otherStatus)
+	}
+
+	be.pushMine(shaB)
+	first, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil || first.Status != AuditCancelled {
+		t.Fatalf("pushed pull request's audit = %+v %v, want cancelled", first, err)
+	}
+	if got, err := be.s.GetAudit(be.ctx, be.admin, otherID); err != nil || got.Status != otherStatus {
+		t.Fatalf("other pull request's audit of the same commit = %+v %v, want %s", got, err, otherStatus)
+	}
+
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine(shaB)
+	be.s.CheckAudits(be.ctx)
+	be.s.Wait()
+	again, err := be.s.GetAudit(be.ctx, be.admin, id)
+	if err != nil || again.Status != AuditCancelled || again.Error != first.Error || !reflect.DeepEqual(again.FinishedAt, first.FinishedAt) {
+		t.Fatalf("after the same push again: %+v %v, want unchanged %+v", again, err, first)
+	}
+}
+
+// A pull request no longer open in Waypoint, or not one of ours, or one the
+// forge shows closed at the new head, has no audit cancelled as superseded
+// (2662.4, 2662.5): the push-time cancel, the sweep and the safety net all
+// leave it to the pull request's own end.
+func TestSupersededCancelNeedsAnOpenPullRequest(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	for _, tc := range []struct {
+		name string
+		set  string // applied to the pull request's row after the push failed safe
+	}{
+		{"closed in Waypoint", "state = 'closed'"},
+		{"merged in Waypoint", "state = 'merged'"},
+		{"outside", "outside = 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			be.runnerOnline()
+			box := be.auditBox()
+			be.auditOn()
+			pr := be.openMine()
+			id := be.auditID()
+			job := be.takeAudit(box)
+			be.sg.setContainsFn(func(sha, headSHA string) (bool, error) { return false, errors.New("forge 502") })
+			be.pushMine(shaB)
+			be.exec("UPDATE pull_requests SET " + tc.set + " WHERE id = " + itoa64(pr.ID))
+			be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+
+			be.s.cancelSupersededPRAudits(be.ctx, pr.ID)
+			be.s.CheckAudits(be.ctx)
+			be.s.Wait()
+
+			if got, err := be.s.GetAudit(be.ctx, be.admin, id); err != nil || got.Status != AuditRunning {
+				t.Fatalf("audit = %+v %v, want running", got, err)
+			}
+			if st := be.jobState(job.ID); st != "running" {
+				t.Errorf("runner job = %q, want running", st)
+			}
+			if _, _, stale := be.s.supersessionCandidate(be.ctx, id); stale {
+				t.Error("safety net takes the audit as a superseded candidate")
+			}
+		})
+	}
+
+	t.Run("forge shows it closed at the new head", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		box := be.auditBox()
+		be.auditOn()
+		be.sg.setContainsFn(dagContains(map[string][]string{shaB: {shaA}}))
+		be.openMine()
+		id := be.auditID()
+		be.takeAudit(box)
+		p := bsPR
+		p.Author = be.admin.User.Username
+		p.HeadSHA = shaB
+		closed := p
+		closed.State = "closed"
+		be.sg.setPR(be.f, "me/app", closed, diffPlus("b.txt"))
+		if _, err := be.s.recordPR(be.ctx, be.f, "me/app", &p, true); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.CheckAudits(be.ctx)
+		be.s.Wait()
+		if got, err := be.s.GetAudit(be.ctx, be.admin, id); err != nil || got.Status != AuditRunning {
+			t.Fatalf("audit = %+v %v, want running", got, err)
+		}
+	})
+}
+
+// renumberBegin nests: a pull request stays in flight until its last
+// renumberEnd (2662.8).
+func TestRenumberInFlightNests(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.s.renumberBegin(7)
+	be.s.renumberBegin(7)
+	be.s.renumberEnd(7)
+	if !be.s.renumbering(7) {
+		t.Fatal("one of two renumbers ended: no longer in flight")
+	}
+	if be.s.renumbering(8) {
+		t.Fatal("another pull request is in flight")
+	}
+	be.s.renumberEnd(7)
+	if be.s.renumbering(7) {
+		t.Fatal("both renumbers ended: still in flight")
 	}
 }

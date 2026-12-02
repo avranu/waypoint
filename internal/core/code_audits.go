@@ -1765,7 +1765,7 @@ func (s *Service) CheckAudits(ctx context.Context) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() {
 			defer s.supersededSweeping.Store(false)
-			sctx, cancel := context.WithTimeout(bg, 15*time.Second)
+			sctx, cancel := context.WithTimeout(bg, supersessionTimeout)
 			defer cancel()
 			s.sweepSupersededPRAudits(sctx)
 		})

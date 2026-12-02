@@ -9,6 +9,9 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
 const (
@@ -342,7 +345,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
 		return
 	}
-	if s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
+	if s.renumberUncarried(ctx, pr) {
 		return
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
@@ -365,7 +368,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 		if rows.Scan(&c.id, &c.ref) != nil {
 			continue
 		}
-		if !shaRE.MatchString(c.ref) || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(c.ref, h) }) {
+		if !shaRE.MatchString(c.ref) || slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(c.ref, h) }) {
 			continue
 		}
 		cands = append(cands, c)
@@ -378,34 +381,15 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	if len(cands) == 0 {
 		return
 	}
-	prc, ok1 := s.Forges.(ForgePRs)
-	ucl, ok2 := s.Forges.(ForgeUpToDate)
-	if !ok1 || !ok2 {
-		return
+	refs := make([]string, len(cands))
+	for i, c := range cands {
+		refs[i] = c.ref
 	}
-	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err != nil {
-		return
-	}
-	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	// Check commit ancestry before GetPR: immutable SHA comparisons are cached
-	// in aheadCache, so diverged force-pushed PRs incur zero GetPR HTTP calls
-	// on subsequent periodic sweeps (WP-2153).
-	var superseded []candidate
-	for _, c := range cands {
-		if strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) && s.carryKnown(rctx, f, pr, c.ref) == nil {
-			superseded = append(superseded, c)
+	gone := s.supersededRefs(ctx, pr, refs)
+	for i, c := range cands {
+		if gone[i] {
+			s.cancelVerifiedSupersededPRAudit(ctx, pr, c.id, c.ref)
 		}
-	}
-	if len(superseded) == 0 {
-		return
-	}
-	if !verifyPRHeadForSupersession(rctx, prc, f, pr) {
-		return
-	}
-	for _, c := range superseded {
-		s.cancelVerifiedSupersededPRAudit(ctx, pr, c.id, c.ref)
 	}
 }
 
@@ -431,10 +415,21 @@ func (s *Service) sweepSupersededPRAudits(ctx context.Context) {
 	}
 }
 
+// renumberUncarried: pr's head is a Waypoint renumber commit whose carry of
+// the earlier head's reviews and audits isn't recorded yet (in flight, or
+// recorded without the carry), so its audits are left alone (WP-2153).
+func (s *Service) renumberUncarried(ctx context.Context, pr *PullRequest) bool {
+	return s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA))
+}
+
 // notRoundAudit is true of a code_audits row no review round has taken as
 // its audit (auditForRound can reuse the pull request's own one): the round
 // owns it then, and a superseded-push cancel would end it under the round.
 const notRoundAudit = `NOT EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id)`
+
+// supersessionTimeout bounds the forge reads of one supersession check: the
+// push-time cancel, a periodic sweep, or the advanceAudit safety net (WP-2153).
+const supersessionTimeout = 15 * time.Second
 
 // supersessionCandidate is the safety net's check before advanceAudit queues
 // a new runner job for a queued PR-owned audit, from the database alone: the
@@ -454,95 +449,236 @@ func (s *Service) supersessionCandidate(ctx context.Context, auditID int64) (pr 
 	if err != nil || pr.Outside || (pr.State != "open" && pr.State != "draft") || !shaRE.MatchString(pr.HeadSHA) {
 		return nil, "", false
 	}
-	if s.renumbering(pr.ID) || (pr.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
+	if s.renumberUncarried(ctx, pr) {
 		return nil, "", false
 	}
 	heads, err := s.sameChangeHeads(ctx, pr)
-	if err != nil || slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
+	if err != nil || slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 		return nil, "", false
 	}
 	return pr, ref, true
 }
 
 // cancelIfSupersededPRAudit is the safety net's forge half for a
-// supersessionCandidate: it cancels the audit when the forge shows the pull
-// request's live head strictly supersedes ref with a different change, rather
-// than burning another runner slot. Up to a few forge calls; any doubt leaves
-// the audit alone.
+// supersessionCandidate: it cancels the audit when supersededRefs finds ref
+// superseded, rather than burning another runner slot.
 func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
-	prc, ok1 := s.Forges.(ForgePRs)
-	ucl, ok2 := s.Forges.(ForgeUpToDate)
-	if !ok1 || !ok2 {
-		return false
-	}
-	f, err := s.forgeByID(ctx, pr.ForgeID)
-	if err != nil {
-		return false
-	}
-	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
-	defer cancel()
-	if !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) || s.carryKnown(rctx, f, pr, ref) != nil {
-		return false
-	}
-	if !verifyPRHeadForSupersession(rctx, prc, f, pr) {
+	if !s.supersededRefs(ctx, pr, []string{ref})[0] {
 		return false
 	}
 	return s.cancelVerifiedSupersededPRAudit(ctx, pr, auditID, ref)
 }
 
-// carryKnown: nil when the audited head's diff was recorded, or the head over
-// it is a single-parent commit, so the change is told apart from a clean base
-// merge carrying the same diff. Otherwise (no recorded diff under a merge head,
-// or an unreadable parent list) an error, and callers leave the audit alone.
-func (s *Service) carryKnown(ctx context.Context, f *Forge, pr *PullRequest, ref string) error {
-	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`, pr.ID, ref).Scan(&n); err != nil {
-		return err
+// supersededRefs is the forge half shared by the push-time cancel, the
+// periodic sweep and the advanceAudit safety net: for each audited ref of
+// pr, whether the forge shows pr's live head strictly supersedes it
+// (strictAncestor) with a different change (headChange.doubt), and the
+// forge's pull request is open at pr.HeadSHA. Any forge error or doubt
+// leaves a ref false (WP-2153). Ancestry is checked first: immutable SHA
+// comparisons are cached in aheadCache, so diverged force-pushed pull
+// requests cost no GetPR or diff read on later sweeps.
+func (s *Service) supersededRefs(ctx context.Context, pr *PullRequest, refs []string) []bool {
+	out := make([]bool, len(refs))
+	prc, ok1 := s.Forges.(ForgePRs)
+	ucl, ok2 := s.Forges.(ForgeUpToDate)
+	if !ok1 || !ok2 {
+		return out
 	}
-	if n > 0 {
-		return nil
-	}
-	sc, ok := s.Forges.(commitParenter)
-	if !ok {
-		return errors.New("forge cannot list commit parents")
-	}
-	ps, err := sc.CommitParents(ctx, f, pr.Repo, pr.HeadSHA)
+	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
-		return err
+		return out
 	}
-	if len(ps) != 1 {
-		return errors.New("head over an audited head with no recorded diff is a merge")
+	rctx, cancel := context.WithTimeout(ctx, supersessionTimeout)
+	defer cancel()
+	var older []int
+	for i, ref := range refs {
+		ok, err := strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA)
+		if err != nil {
+			s.noteSupersessionDoubt(ctx, pr, ref, "ancestry couldn't be read: "+err.Error())
+		}
+		if ok {
+			older = append(older, i)
+		}
 	}
-	return nil
+	if len(older) == 0 {
+		return out
+	}
+	doubtAll := func(why string) {
+		for _, i := range older {
+			s.noteSupersessionDoubt(ctx, pr, refs[i], why)
+		}
+	}
+	// The live head is read before its diff and again after (below): the
+	// diff is read by pull request, not by commit.
+	fp, why := livePRAtHead(rctx, prc, f, pr)
+	if why != "" {
+		doubtAll(why)
+		return out
+	}
+	hc := &headChange{s: s, prc: prc, f: f, pr: pr, fp: fp}
+	found := false
+	for _, i := range older {
+		if why := hc.doubt(rctx, refs[i]); why != "" {
+			s.noteSupersessionDoubt(ctx, pr, refs[i], why)
+			continue
+		}
+		out[i], found = true, true
+	}
+	if !found {
+		return out
+	}
+	if _, why := livePRAtHead(rctx, prc, f, pr); why != "" {
+		doubtAll(why)
+		return make([]bool, len(refs))
+	}
+	return out
 }
 
-// verifyPRHeadForSupersession checks that the forge's live PR head matches
-// pr.HeadSHA before any audit is cancelled. Any error or mismatch fails safe.
-func verifyPRHeadForSupersession(ctx context.Context, prc ForgePRs, f *Forge, pr *PullRequest) bool {
-	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
-	if err != nil || fp == nil || fp.HeadSHA == "" {
-		return false
+// noteSupersessionDoubt logs, once per pull request head, audited ref and
+// reason, an audit left live because its head couldn't be shown superseded
+// by a different change: the fail-safe outcome of WP-2153, which periodic
+// sweeps would otherwise repeat in silence. A head plainly not older (a
+// diverged force-push) is no doubt and isn't logged.
+func (s *Service) noteSupersessionDoubt(ctx context.Context, pr *PullRequest, ref, why string) {
+	key := fmt.Sprintf("%d:%s:%s:%s", pr.ID, pr.HeadSHA, ref, why)
+	if _, seen := s.supersessionDoubt.LoadOrStore(key, struct{}{}); seen {
+		return
 	}
-	return (fp.State == "open" || fp.State == "draft") && sameSHA(fp.HeadSHA, pr.HeadSHA)
+	s.log.InfoContext(ctx, "left a pull request audit live: not shown superseded", "repo", pr.Repo, "number", pr.Number,
+		"old_head", kernel.ShortSHA(ref), "new_head", kernel.ShortSHA(pr.HeadSHA), "why", why)
+}
+
+// headChange is what the forge says of a pull request's live head, read at
+// most once for all of the head's older audited refs: its diff's hash, and
+// its parents (WP-2153).
+type headChange struct {
+	s   *Service
+	prc ForgePRs
+	f   *Forge
+	pr  *PullRequest
+	fp  *ForgePR
+
+	hashRead bool
+	hash     string
+	hashErr  error
+
+	parentsRead bool
+	parents     []string
+	parentsErr  error
+}
+
+// doubt is "" when the head's change is reliably not ref's, so ref's audit
+// no longer covers it; otherwise why that can't be told. With ref's diff
+// hash recorded (reviewed_heads), the head's diff is read and compared: a
+// clean base merge whose carry wasn't recorded (a transient forge error in
+// carryDecision) hashes the same and is left alone. With none recorded, only
+// a single-parent head is told apart, since a merge may be a clean base merge
+// carrying ref's diff.
+func (h *headChange) doubt(ctx context.Context, ref string) string {
+	hashes, err := h.s.recordedDiffHashes(ctx, h.pr.ID, ref)
+	switch {
+	case err != nil:
+		return "the audited head's recorded diff couldn't be read: " + err.Error()
+	case len(hashes) > 1:
+		return "the audited head has more than one recorded diff"
+	case len(hashes) == 1:
+		got, err := h.diffHash(ctx)
+		if err != nil {
+			return "the head's diff couldn't be read: " + err.Error()
+		}
+		if got == hashes[0] {
+			return "the head's diff is the audited head's"
+		}
+		return ""
+	}
+	ps, err := h.headParents(ctx)
+	if err != nil {
+		return "the head's parents couldn't be read: " + err.Error()
+	}
+	if len(ps) != 1 {
+		return "the head is a merge over an audited head with no recorded diff"
+	}
+	return ""
+}
+
+func (h *headChange) diffHash(ctx context.Context) (string, error) {
+	if !h.hashRead {
+		h.hashRead = true
+		var diff string
+		diff, h.hashErr = h.prc.PRDiff(ctx, h.f, h.pr.Repo, h.fp)
+		if h.hashErr == nil {
+			h.hash = udiff.ChangeHash(diff)
+		}
+	}
+	return h.hash, h.hashErr
+}
+
+func (h *headChange) headParents(ctx context.Context) ([]string, error) {
+	if !h.parentsRead {
+		h.parentsRead = true
+		sc, ok := h.s.Forges.(commitParenter)
+		if !ok {
+			h.parentsErr = errors.New("forge cannot list commit parents")
+		} else {
+			h.parents, h.parentsErr = sc.CommitParents(ctx, h.f, h.pr.Repo, h.pr.HeadSHA)
+		}
+	}
+	return h.parents, h.parentsErr
+}
+
+// recordedDiffHashes are the distinct diff hashes recorded for a pull
+// request's head (reviewed_heads); a renumber carry's not yet hashed is none.
+func (s *Service) recordedDiffHashes(ctx context.Context, prID int64, head string) ([]string, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT diff_hash FROM reviewed_heads WHERE pr_id = ? AND head_sha = ? AND diff_hash != ''`, prID, head)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+// livePRAtHead is the forge's pull request when it is open (or draft) at
+// pr.HeadSHA; otherwise why not, and callers fail safe.
+func livePRAtHead(ctx context.Context, prc ForgePRs, f *Forge, pr *PullRequest) (*ForgePR, string) {
+	fp, err := prc.GetPR(ctx, f, pr.Repo, pr.Number)
+	switch {
+	case err != nil:
+		return nil, "the forge's pull request couldn't be read: " + err.Error()
+	case fp == nil || fp.HeadSHA == "":
+		return nil, "the forge gave no pull request head"
+	case fp.State != "open" && fp.State != "draft":
+		return nil, "the forge shows the pull request " + fp.State
+	case !kernel.SameSHA(fp.HeadSHA, pr.HeadSHA):
+		return nil, "the forge's pull request is at " + kernel.ShortSHA(fp.HeadSHA)
+	}
+	return fp, ""
 }
 
 // strictAncestor reports whether oldSHA is strictly an ancestor of newSHA on
 // the forge (newSHA contains oldSHA and oldSHA does not contain newSHA). Any
-// forge error, diverged history, reverse ancestry, or ambiguous response
-// returns false so callers fail safe.
-func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldSHA, newSHA string) bool {
-	if oldSHA == "" || newSHA == "" || sameSHA(oldSHA, newSHA) {
-		return false
+// forge error (also returned), diverged history, reverse ancestry, or
+// ambiguous response returns false so callers fail safe.
+func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldSHA, newSHA string) (bool, error) {
+	if oldSHA == "" || newSHA == "" || kernel.SameSHA(oldSHA, newSHA) {
+		return false, nil
 	}
 	hasOld, err := ucl.Contains(ctx, f, repo, oldSHA, newSHA)
 	if err != nil || !hasOld {
-		return false
+		return false, err
 	}
 	hasNew, err := ucl.Contains(ctx, f, repo, newSHA, oldSHA)
 	if err != nil || hasNew {
-		return false
+		return false, err
 	}
-	return true
+	return true, nil
 }
 
 // cancelVerifiedSupersededPRAudit re-checks the PR row, sameChangeHeads and
@@ -550,27 +686,27 @@ func strictAncestor(ctx context.Context, ucl ForgeUpToDate, f *Forge, repo, oldS
 // racing a concurrent head move, retroactive renumber carry or round.
 func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullRequest, auditID int64, ref string) bool {
 	cur, err := s.prByID(ctx, s.db.R, pr.ID)
-	if err != nil || (cur.State != "open" && cur.State != "draft") || !sameSHA(cur.HeadSHA, pr.HeadSHA) ||
-		s.renumbering(pr.ID) || (cur.carriedSHA == "" && s.isRenumberCommit(ctx, pr.ID, pr.HeadSHA)) {
+	if err != nil || (cur.State != "open" && cur.State != "draft") || !kernel.SameSHA(cur.HeadSHA, pr.HeadSHA) ||
+		s.renumberUncarried(ctx, cur) {
 		return false
 	}
 	curHeads, err := s.sameChangeHeads(ctx, cur)
-	if err != nil || slices.ContainsFunc(curHeads, func(h string) bool { return sameSHA(ref, h) }) {
+	if err != nil || slices.ContainsFunc(curHeads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 		return false
 	}
 	var free bool
 	if s.db.R.QueryRowContext(ctx, `SELECT `+notRoundAudit+` FROM code_audits WHERE id = ?`, auditID).Scan(&free) != nil || !free {
 		return false
 	}
-	why := fmt.Sprintf("%s%s.", supersededAuditPrefix, short(pr.HeadSHA))
-	jobWhy := fmt.Sprintf("The audit was superseded by push to %s.", short(pr.HeadSHA))
+	why := fmt.Sprintf("%s%s.", supersededAuditPrefix, kernel.ShortSHA(pr.HeadSHA))
+	jobWhy := fmt.Sprintf("The audit was superseded by push to %s.", kernel.ShortSHA(pr.HeadSHA))
 	if _, err := s.cancelAudit(ctx, SystemActor(), auditID, why, jobWhy, true); err != nil {
 		if !IsInvalid(err) && !errors.Is(err, ErrNotFound) {
 			s.log.WarnContext(ctx, "cancel superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "err", err)
 		}
 		return false
 	}
-	s.log.InfoContext(ctx, "cancelled superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "old_head", short(ref), "new_head", short(pr.HeadSHA))
+	s.log.InfoContext(ctx, "cancelled superseded pull request audit", "repo", pr.Repo, "number", pr.Number, "audit", auditID, "old_head", kernel.ShortSHA(ref), "new_head", kernel.ShortSHA(pr.HeadSHA))
 	return true
 }
 
