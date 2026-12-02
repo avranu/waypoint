@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 const (
@@ -128,12 +130,12 @@ func parseReviewReport(text string) (summary string, findings []reportedFinding,
 		if !slices.Contains(auditSeverities, sev) {
 			return "", nil, 0, invalid("%s: its severity is %q, which isn't one of %s", name, f.Severity, strings.Join(auditSeverities, ", "))
 		}
-		outcome := strings.ToLower(strings.TrimSpace(cmp(f.Outcome, f.State)))
+		outcome := strings.ToLower(strings.TrimSpace(kernel.FirstNonEmpty(f.Outcome, f.State)))
 		if outcome == "" {
 			outcome = "open"
 		}
 		if !slices.Contains(auditFindingStates, outcome) {
-			return "", nil, 0, invalid("%s: its outcome is %q, which isn't one of %s", name, cmp(f.Outcome, f.State), strings.Join(auditFindingStates, ", "))
+			return "", nil, 0, invalid("%s: its outcome is %q, which isn't one of %s", name, kernel.FirstNonEmpty(f.Outcome, f.State), strings.Join(auditFindingStates, ", "))
 		}
 		note := strings.TrimSpace(f.Note)
 		if outcome == "rejected" && note == "" {
@@ -142,7 +144,7 @@ func parseReviewReport(text string) (summary string, findings []reportedFinding,
 		if utf8.RuneCountInString(note) > 2000 {
 			return "", nil, 0, invalid("%s: its note is over 2000 characters", name)
 		}
-		p, line := cleanAuditPath(cmp(f.Path, f.File), int(f.Line))
+		p, line := cleanAuditPath(kernel.FirstNonEmpty(f.Path, f.File), int(f.Line))
 		findings = append(findings, reportedFinding{CodeAuditFinding: CodeAuditFinding{Title: excerpt(title, 200), Path: p, Line: line, Severity: sev,
 			Problem: excerpt(problem, 4000), Confirm: excerpt(strings.TrimSpace(f.Confirm), 2000)}, outcome: outcome, note: note})
 	}
@@ -184,54 +186,89 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 	if err != nil {
 		return nil, err
 	}
+	return s.reportReviewFor(ctx, actor, i.ID, i.Key, "", in)
+}
+
+// ReportReviewBranch records a session's own review report for a taskless
+// branch-only pre-PR review round (WP-2158).
+func (s *Service) ReportReviewBranch(ctx context.Context, actor *Actor, branch string, in ReviewReportInput) (*ReviewReportResult, error) {
+	if actor == nil || actor.Session == 0 {
+		return nil, invalid("wp audit report records the review an agent session ran for its own change: run it in that session")
+	}
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return nil, invalid("say which branch to report the review for")
+	}
+	return s.reportReviewFor(ctx, actor, 0, "", branch, in)
+}
+
+func (s *Service) reportReviewFor(ctx context.Context, actor *Actor, issueID int64, key, branch string, in ReviewReportInput) (*ReviewReportResult, error) {
+	label := kernel.FirstNonEmpty(key, branch)
 	var summary string
 	var findings []reportedFinding
 	var dropped int
+	var err error
 	switch {
 	case in.None && strings.TrimSpace(in.Report) != "":
 		return nil, invalid("give the findings or say --none, not both")
 	case in.None:
 		if summary = strings.TrimSpace(in.Summary); summary == "" {
-			return nil, invalid(`say what the review covered: wp audit report %s --none -m "who reviewed what, and how"`, i.Key)
+			cmd := "wp audit report"
+			if key != "" {
+				cmd += " " + key
+			}
+			return nil, invalid(`say what the review covered: %s --none -m "who reviewed what, and how"`, cmd)
 		}
 	default:
 		if summary, findings, dropped, err = parseReviewReport(in.Report); err != nil {
 			return nil, err
 		}
-		summary = cmp(summary, strings.TrimSpace(in.Summary))
+		summary = kernel.FirstNonEmpty(summary, strings.TrimSpace(in.Summary))
 	}
 	summary = excerpt(summary, 2000)
 	if summary == "" {
 		summary = fmt.Sprintf("%d finding%s.", len(findings), plural(len(findings)))
 	}
-	r, err := s.reportRoundOf(ctx, s.db.R, actor.Session, i.ID)
+	r, err := s.reportRoundFor(ctx, s.db.R, actor.Session, issueID, branch)
 	if err != nil {
 		return nil, err
 	}
-	if err := r.takes(i.Key); err != nil {
+	if err := r.takes(label); err != nil {
 		return nil, err
 	}
 	if len(findings) == 0 {
-		reviews, raised, err := s.ownReviewRaised(ctx, actor.Session, i.ID, r.id)
+		reviews, raised, err := s.ownReviewRaised(ctx, actor.Session, issueID, r.id)
 		if err != nil {
 			return nil, err
 		}
 		if reviews == 0 {
-			return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), or attach the report of a review that wasn't kept: `wp worklog %s --review -f FILE`. Then report again.",
-				i.Key, i.Key)
+			if key != "" {
+				return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), or attach the report of a review that wasn't kept: `wp worklog %s --review -f FILE`. Then report again.",
+					label, key)
+			}
+			return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), then report again.", label)
 		}
 		if raised > 0 {
-			return nil, invalid("the work log has %s's own review as raising %s (`wp worklog %s`), so --none doesn't describe it. Report each one, with outcome \"rejected\" and why for any that was no defect: `wp audit report %s -f FILE`, FILE being JSON as %s",
-				i.Key, plural1(raised, "issue"), i.Key, i.Key, reviewReportForm)
+			cmd := "wp audit report"
+			if key != "" {
+				cmd += " " + key
+			}
+			return nil, invalid("the work log has %s's own review as raising %s, so --none doesn't describe it. Report each one, with outcome \"rejected\" and why for any that was no defect: `%s -f FILE`, FILE being JSON as %s",
+				label, plural1(raised, "issue"), cmd, reviewReportForm)
 		}
 	}
 	var bp beforePR
 	if err := json.Unmarshal([]byte(r.beforePR), &bp); err != nil || bp.Branch == "" {
-		return nil, invalid("%s's adversarial review round has no branch recorded: run wp ship again", i.Key)
+		return nil, invalid("%s's adversarial review round has no branch recorded: run wp ship again", label)
 	}
 	p, err := s.projectByRef(ctx, s.db.R, bp.Project)
 	if err != nil {
 		return nil, err
+	}
+	if issueID == 0 {
+		if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
+			return nil, err
+		}
 	}
 	repo, err := s.auditRepo(ctx, p, AuditInput{Repo: bp.Repo}, "branch", nil)
 	if err != nil {
@@ -248,19 +285,19 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 	if actor.User != nil && actor.User.ID != 0 && !actor.IsAgent() {
 		by = actor.User.ID
 	}
-	title := fmt.Sprintf("%s: the session's own review of %s", i.Key, bp.Branch)
-	key := fmt.Sprintf(ownReportKey, r.id)
+	title := fmt.Sprintf("%s: the session's own review of %s", label, bp.Branch)
+	reqKey := fmt.Sprintf(ownReportKey, r.id)
 	res := &ReviewReportResult{Round: r.id, Dropped: dropped}
 	var id int64
 	err = s.write(ctx, actor, func(t *tx) error {
-		now, err := s.reportRoundOf(ctx, t, actor.Session, i.ID)
+		now, err := s.reportRoundFor(ctx, t, actor.Session, issueID, branch)
 		if err != nil {
 			return err
 		}
 		if now.id != r.id {
-			return fmt.Errorf("%s's adversarial review changed just now; run wp audit report again: %w", i.Key, ErrConflict)
+			return fmt.Errorf("%s's adversarial review changed just now; run wp audit report again: %w", label, ErrConflict)
 		}
-		if err := now.takes(i.Key); err != nil {
+		if err := now.takes(label); err != nil {
 			return err
 		}
 		at := s.nowMS()
@@ -280,8 +317,8 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 			if _, err := t.ExecContext(ctx, `DELETE FROM code_audit_findings WHERE audit_id = ?`, id); err != nil {
 				return err
 			}
-			t.audit(AuditEntry{Action: "audit.report.replace", Category: AuditControl, ProjectID: p.ID, TargetType: "code_audit", TargetID: id, Target: i.Key,
-				About: actor.AgentName(), Detail: fmt.Sprintf("a new report of %s's review replaced %s of audit #%d", i.Key, plural1(replaced, "finding"), id)})
+			t.audit(AuditEntry{Action: "audit.report.replace", Category: AuditControl, ProjectID: p.ID, TargetType: "code_audit", TargetID: id, Target: label,
+				About: actor.AgentName(), Detail: fmt.Sprintf("a new report of %s's review replaced %s of audit #%d", label, plural1(replaced, "finding"), id)})
 			if _, err := t.ExecContext(ctx, `UPDATE code_audits SET summary = ?, answer = ?, requested_agent = ?, finished_at = ?, settled_at = NULL WHERE id = ?`,
 				summary, clipText(in.Report, ownReportKept), actor.AgentName(), at, id); err != nil {
 				return err
@@ -290,7 +327,7 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 				post_comment, fix, status, model, summary, answer, owner_id, requested_agent, requested_via, request_key, created_at, started_at, finished_at, purpose)
 			VALUES (?,?,?,'branch',?,?,?,?,'[{"cli":"session"}]',0,0,?,?,?,?,?,?,'cli',?,?,?,?,?) RETURNING id`,
 			p.ID, repo.Forge.ID, repo.Repo, bp.Branch, bp.Base, title, "The session's report of the adversarial review it ran itself (wp audit report).",
-			AuditDone, ownReportModel, summary, clipText(in.Report, ownReportKept), owner, actor.AgentName(), key, at, at, at, AuditReview).Scan(&id); err != nil {
+			AuditDone, ownReportModel, summary, clipText(in.Report, ownReportKept), owner, actor.AgentName(), reqKey, at, at, at, AuditReview).Scan(&id); err != nil {
 			return err
 		}
 		for n, f := range findings {
@@ -348,12 +385,16 @@ func (s *Service) ReportReview(ctx context.Context, actor *Actor, ref string, in
 // report of nothing is read against, and with none it has no review on
 // record (ReportReview refuses it).
 func (s *Service) ownReviewRaised(ctx context.Context, session, issueID, round int64) (reviews, raised int, err error) {
-	const own = `SELECT count(*), coalesce(sum(o.found), 0) FROM work_log o WHERE o.kind = ? AND o.issue_id = ? AND o.session_id = ?`
-	if err := s.db.R.QueryRowContext(ctx, own+` AND o.id > ?`, WorkOwnReview, issueID, session, round).Scan(&reviews, &raised); err != nil || reviews > 0 {
+	var issueArg any
+	if issueID != 0 {
+		issueArg = issueID
+	}
+	const own = `SELECT count(*), coalesce(sum(o.found), 0) FROM work_log o WHERE o.kind = ? AND o.issue_id IS ? AND o.session_id = ?`
+	if err := s.db.R.QueryRowContext(ctx, own+` AND o.id > ?`, WorkOwnReview, issueArg, session, round).Scan(&reviews, &raised); err != nil || reviews > 0 {
 		return reviews, raised, err
 	}
 	err = s.db.R.QueryRowContext(ctx, own+` AND o.id < ? AND o.id > (SELECT coalesce(max(w.id), 0) FROM work_log w
-		WHERE w.kind = 'review' AND w.issue_id = o.issue_id AND w.session_id = o.session_id AND w.id < ?)`, WorkOwnReview, issueID, session, round, round).Scan(&reviews, &raised)
+		WHERE w.kind = 'review' AND w.issue_id IS o.issue_id AND w.session_id = o.session_id AND w.id < ?)`, WorkOwnReview, issueArg, session, round, round).Scan(&reviews, &raised)
 	return reviews, raised, err
 }
 
@@ -374,11 +415,15 @@ func (s *Service) ownReviewRaised(ctx context.Context, session, issueID, round i
 // not that: it is the work log disagreeing with a report of nothing, which
 // is what the check is for.
 func (s *Service) ownReviewSaid(ctx context.Context, session, issueID, round int64) (said string, counted bool, err error) {
+	var issueArg any
+	if issueID != 0 {
+		issueArg = issueID
+	}
 	read := func(where string, args ...any) ([]string, error) {
 		counted = true
 		// #nosec G202 -- where is one of two fixed conditions below; values are bound
-		rows, err := s.db.R.QueryContext(ctx, `SELECT o.body, coalesce(o.read_state = ? AND o.found = 0, 0) FROM work_log o WHERE o.kind = ? AND o.issue_id = ? AND o.session_id = ?`+where+` ORDER BY o.reason = ?, o.id DESC`,
-			append(append([]any{readDone, WorkOwnReview, issueID, session}, args...), ownReviewAttached)...)
+		rows, err := s.db.R.QueryContext(ctx, `SELECT o.body, coalesce(o.read_state = ? AND o.found = 0, 0) FROM work_log o WHERE o.kind = ? AND o.issue_id IS ? AND o.session_id = ?`+where+` ORDER BY o.reason = ?, o.id DESC`,
+			append(append([]any{readDone, WorkOwnReview, issueArg, session}, args...), ownReviewAttached)...)
 		if err != nil {
 			return nil, err
 		}
@@ -400,7 +445,7 @@ func (s *Service) ownReviewSaid(ctx context.Context, session, issueID, round int
 	bodies, err := read(` AND o.id > ?`, round)
 	if err == nil && len(bodies) == 0 {
 		bodies, err = read(` AND o.id < ? AND o.id > (SELECT coalesce(max(w.id), 0) FROM work_log w
-			WHERE w.kind = 'review' AND w.issue_id = o.issue_id AND w.session_id = o.session_id AND w.id < ?)`, round, round)
+			WHERE w.kind = 'review' AND w.issue_id IS o.issue_id AND w.session_id = o.session_id AND w.id < ?)`, round, round)
 	}
 	if err != nil || len(bodies) == 0 {
 		return "", false, err
@@ -440,7 +485,7 @@ func (s *Service) countOwnRound(ctx context.Context, t *tx, issueID, round int64
 	if err != nil {
 		return err
 	}
-	if n, _ := res.RowsAffected(); n > 0 {
+	if n, _ := res.RowsAffected(); n > 0 && issueID != 0 {
 		t.emit(&Event{Kind: EvIssueWorkLog, IssueID: issueID, New: "counted", Data: map[string]any{"entry": round, "state": "counted", "found": total, "fixed": fixed}})
 		s.fillWorkLogEvent(ctx, t)
 	}
@@ -466,14 +511,22 @@ func (s *Service) ownReportCounts(ctx context.Context, q queryer, round int64) (
 // session's run of the task decides (roundOfShip), so a report can't land on
 // a round of another branch or another session that the ship won't decide.
 func (s *Service) reportRoundOf(ctx context.Context, q queryer, session, issueID int64) (*reportRound, error) {
-	run, err := s.openRunIn(ctx, q, session, issueID)
-	if err != nil {
-		return nil, err
+	return s.reportRoundFor(ctx, q, session, issueID, "")
+}
+
+func (s *Service) reportRoundFor(ctx context.Context, q queryer, session, issueID int64, branch string) (*reportRound, error) {
+	var run int64
+	if issueID != 0 {
+		var err error
+		run, err = s.openRunIn(ctx, q, session, issueID)
+		if err != nil {
+			return nil, err
+		}
+		if run == 0 {
+			return &reportRound{}, nil
+		}
 	}
-	if run == 0 {
-		return &reportRound{}, nil
-	}
-	id, _, _, _, err := s.roundOfShip(ctx, q, session, issueID, run, "")
+	id, _, _, _, err := s.roundOfShip(ctx, q, session, issueID, run, branch)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && id == 0) {
 		return &reportRound{}, nil
 	}

@@ -56,6 +56,24 @@ func (s *Service) shipAuthority(ctx context.Context, r *roundRow, bp *beforePR, 
 	if err := actor.Need(PermPullsWrite); err != nil {
 		return nil, "the token the ship came with can't open pull requests (it lacks pulls.write)", nil
 	}
+	if r.issueID == 0 {
+		p, err := s.projectByRef(ctx, s.db.R, bp.Project)
+		if err != nil {
+			if errors.Is(err, ErrNotFound) {
+				return nil, "project " + bp.Project + " is gone", nil
+			}
+			return nil, "", err
+		}
+		if p.Archived {
+			return nil, p.Key + " is archived", nil
+		}
+		if role, err := s.projectRole(ctx, s.db.R, actor, p.ID); err != nil {
+			return nil, "", err
+		} else if role < RoleEditor {
+			return nil, "they can't write to " + p.Key + " any more", nil
+		}
+		return actor, "", nil
+	}
 	i, err := s.issueByID(ctx, s.db.R, r.issueID, false)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
@@ -111,33 +129,37 @@ func (s *Service) stopShipWith(ctx context.Context, r *roundRow, in shipRoundIn,
 		}
 		if u, err := s.userByID(ctx, t, who); err != nil || u.Disabled {
 			who = 0
-			if err := t.QueryRowContext(ctx, `SELECT coalesce(reporter_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&who); err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
+			if r.issueID != 0 {
+				if err := t.QueryRowContext(ctx, `SELECT coalesce(reporter_id, 0) FROM issues WHERE id = ?`, r.issueID).Scan(&who); err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
 			}
 		}
 		if who == 0 {
 			return nil
 		}
-		_, err := t.storeNotice(ctx, who, NotifyAutopilot, fmt.Sprintf("%s: %s", r.key, title), body, "/agents?tab=autopilot")
+		_, err := t.storeNotice(ctx, who, NotifyAutopilot, fmt.Sprintf("%s: %s", r.label(), title), body, "/agents?tab=autopilot")
 		return err
 	})
 	if err != nil {
 		return err
 	}
-	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		var open int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, r.issueID, in.agent).Scan(&open); err != nil {
-			return err
-		}
-		if open > 0 {
-			if err := s.endRun(ctx, t, r.issueID, in.agent, "released", nil); err != nil {
+	if r.issueID != 0 {
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			var open int
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, r.issueID, in.agent).Scan(&open); err != nil {
 				return err
 			}
+			if open > 0 {
+				if err := s.endRun(ctx, t, r.issueID, in.agent, "released", nil); err != nil {
+					return err
+				}
+			}
+			_, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, r.issueID, in.agent)
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "release the run of a stopped ship", "round", r.id, "err", err)
 		}
-		_, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, r.issueID, in.agent)
-		return err
-	}); err != nil {
-		s.log.WarnContext(ctx, "release the run of a stopped ship", "round", r.id, "err", err)
 	}
 	s.log.Info("review: the server ship stopped", "round", r.id, "why", why)
 	return nil

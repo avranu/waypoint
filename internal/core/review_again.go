@@ -367,22 +367,38 @@ func roundBranchSQL(alias string) string {
 // decided too, roundDecidable, and the cap and the repeat guard must see it). A round that isn't one before a pull request has none (nil).
 func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop, error) {
 	var before bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT before_pr != '' FROM work_log WHERE id = ? AND kind = 'review'`, round).Scan(&before); err != nil || !before {
+	var curIssue sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT before_pr != '', issue_id FROM work_log WHERE id = ? AND kind = 'review'`, round).Scan(&before, &curIssue); err != nil || !before {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
 		return nil, err
 	}
-	// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
-		WHERE w.kind = 'review' AND w.issue_id = cur.issue_id AND w.id < cur.id AND w.before_pr != '' AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
-			AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
-			AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = w.issue_id AND r.id >= w.run_id AND r.id < ?
-				AND (r.ended_at IS NULL OR r.outcome NOT IN ('paused', 'expired', 'timeout')))
-			AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
-				WHERE dw.issue_id = cur.issue_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
-					AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
-		ORDER BY w.id`, round, run, AgainReview, AgainProbe, int64(math.MinInt64))
+	var rows *sql.Rows
+	var err error
+	if curIssue.Valid {
+		// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
+			WHERE w.kind = 'review' AND w.issue_id = cur.issue_id AND w.id < cur.id AND w.before_pr != '' AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
+				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
+				AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = w.issue_id AND r.id >= w.run_id AND r.id < ?
+					AND (r.ended_at IS NULL OR r.outcome NOT IN ('paused', 'expired', 'timeout')))
+				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
+					WHERE dw.issue_id = cur.issue_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
+			ORDER BY w.id`, round, run, AgainReview, AgainProbe, int64(math.MinInt64))
+	} else {
+		// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
+			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS cur.session_id AND w.id < cur.id AND w.before_pr != ''
+				AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
+				AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
+				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
+				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
+					WHERE dw.issue_id IS NULL AND dw.session_id IS cur.session_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
+			ORDER BY w.id`, round, AgainReview, AgainProbe, int64(math.MinInt64))
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -437,20 +453,20 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	switch out := decideRound(in); out.Do {
 	case doWait:
 		bp.facts.idleHeld()
-		return fmt.Sprintf("audit #%d, %s's adversarial review round, is still going: end your turn, and Waypoint carries the round on when it ends: it opens the pull request itself, or gives you what it found. Nothing more to run.", audit, g.key), "", nil
+		return fmt.Sprintf("audit #%d, %s's adversarial review round, is still going: end your turn, and Waypoint carries the round on when it ends: it opens the pull request itself, or gives you what it found. Nothing more to run.", audit, g.label()), "", nil
 	case doTell:
 		if out.Need == needMarks {
 			todo, lines, err := s.againTodoLines(ctx, audit)
 			if err != nil || len(todo) == 0 {
 				return "", "", err
 			}
-			s.recordShipHold(ctx, actor, g.issueID, audit, round, holdRound, len(todo))
+			s.recordShipHold(ctx, actor, g.issueID, g.taskPID, audit, round, holdRound, len(todo))
 			return fmt.Sprintf("%s's adversarial review round is audit #%d, with %s still to decide:\n%s\nMark each (%s), then run `wp ship`.",
-				g.key, audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
+				g.label(), audit, plural1(len(todo), "finding"), lines, markHint(todo[0], "why")), "", nil
 		}
-		return reportHold(g.key, index, bp.Base), "", nil
+		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doEnd:
-		return reportHold(g.key, index, bp.Base), "", nil
+		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doRelease:
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
 		if bp.facts != nil {
@@ -493,7 +509,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", err
 	}
 	open := total - fixed - rejected
-	d := againDecision{round: round, issue: g.issueID, audit: audit, findings: total, fixed: fixed, rejected: rejected, open: open, filed: filed, index: index, yieldP: -1, checked: checkNotAsked}
+	d := againDecision{round: round, issue: g.issueID, project: g.taskPID, audit: audit, findings: total, fixed: fixed, rejected: rejected, open: open, filed: filed, index: index, yieldP: -1, checked: checkNotAsked}
 	switch {
 	case check != 0:
 		d.checked = checkScored
@@ -521,7 +537,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return err
 		}
 		if next != 0 {
-			return fmt.Errorf("another wp ship decided %s's adversarial review round just now; run wp ship again to see where it stands: %w", g.key, ErrConflict)
+			return fmt.Errorf("another wp ship decided %s's adversarial review round just now; run wp ship again to see where it stands: %w", g.label(), ErrConflict)
 		}
 		return nil
 	}
@@ -581,7 +597,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	d.model = model
 	probe, err := p.settle(&d, findings, earlier, ans, err == nil && len(findings) > 0, noModel, facts)
 	if err != nil {
-		return "", "", againReadError(g.key, g.byWaypoint, err)
+		return "", "", againReadError(g.label(), g.byWaypoint, err)
 	}
 	if d.arm != "" {
 		return "", "", record()
@@ -613,12 +629,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	s.raced(ctx)
 	err = s.write(ctx, actor, func(t *tx) error {
-		var latest int64
-		if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND run_id = ?`, g.run).Scan(&latest); err != nil {
+		latest, err := s.latestRoundID(ctx, t, g)
+		if err != nil {
 			return err
 		}
 		if latest != seen {
-			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.key, ErrConflict)
+			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.label(), ErrConflict)
 		}
 		var state string
 		if err := t.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, round).Scan(&state); err != nil {
@@ -633,7 +649,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				return err
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
-				return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.key, ErrConflict)
+				return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.label(), ErrConflict)
 			}
 			s.emitWorkLog(ctx, t, g.issueID, round, RoundDone)
 		case RoundDone:
@@ -643,9 +659,9 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				}
 			}
 		default:
-			return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.key, ErrConflict)
+			return fmt.Errorf("%s's adversarial review changed at the same moment as this ship; end your turn, Waypoint carries it on: %w", g.label(), ErrConflict)
 		}
-		next, err := s.newReviewRound(ctx, t, g.x, g.run, g.issueID, g.lim.reviewPrompt(), at)
+		next, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)
 		if err != nil {
 			return err
 		}
@@ -690,16 +706,16 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return d.insertOnce(ctx, t, at)
 	})
 	if errors.Is(err, ErrConflict) || errors.Is(err, errRoundDecided) {
-		s.log.InfoContext(ctx, "ship raced a server-side change of its round", "round", round, "task", g.key, "err", err)
+		s.log.InfoContext(ctx, "ship raced a server-side change of its round", "round", round, "task", g.label(), "err", err)
 		bp.facts.idleHeld()
-		return fmt.Sprintf("Pushed %s. Waypoint moved %s's adversarial review on while this ship ran, and carries it from where it stands: it opens the pull request itself, or tells this session what is left. Nothing more to run: end your turn.", head, g.key), "", nil
+		return fmt.Sprintf("Pushed %s. Waypoint moved %s's adversarial review on while this ship ran, and carries it from where it stands: it opens the pull request itself, or tells this session what is left. Nothing more to run: end your turn.", head, g.label()), "", nil
 	}
 	if err != nil {
 		return "", "", err
 	}
 	bp.facts.idleHeld()
 	held = fmt.Sprintf("Pushed %s. %s, so review round %d of %s runs before the pull request. Waypoint opens the pull request itself if it finds nothing; its findings come to this session. Nothing more to run: end your turn.",
-		head, upperFirst(why), index+1, g.key)
+		head, upperFirst(why), index+1, g.label())
 	return held, "", nil
 }
 
@@ -728,17 +744,21 @@ func roundDecidable(state string, started bool) bool {
 
 // reportHold is what a ship is told when its round was the session's own
 // review and no report of it is recorded.
-func reportHold(key string, index int, base string) string {
+func reportHold(key, label string, index int, base string) string {
 	against := "its base"
 	if base != "" {
 		against = base
 	}
+	cmd := "wp audit report"
+	if key != "" {
+		cmd = "wp audit report " + key
+	}
 	return fmt.Sprintf("No pull request yet: adversarial review round %d of %s was yours to run, and what it found isn't recorded, so nothing can be checked or scored. "+
-		"Record every issue the review raised, the ones you rejected too, with what you did about each: `wp audit report %s -f FILE` (- for stdin), FILE being JSON as %s. "+
-		"If it raised nothing: `wp audit report %s --none -m \"who reviewed what, and how\"`. Then run `wp ship`. "+
+		"Record every issue the review raised, the ones you rejected too, with what you did about each: `%s -f FILE` (- for stdin), FILE being JSON as %s. "+
+		"If it raised nothing: `%s --none -m \"who reviewed what, and how\"`. Then run `wp ship`. "+
 		"If no review ran, run one first: an adversarial-review subagent on the branch's whole change against %s, by the brief the round gave you. "+
 		"(A wp that doesn't know `wp audit report` is older than this server: `wp update` first.)",
-		index, key, key, reviewReportForm, key, against)
+		index, label, cmd, reviewReportForm, cmd, against)
 }
 
 // againPolicy is the rule's numbers for this server.
@@ -1441,7 +1461,7 @@ func (s *Service) againReport(ctx context.Context, ivis string, iargs []any, sin
 			sum(d.samples > 0), sum(d.samples), sum(d.spread != '{}'), sum(json_extract(d.spread, '$.`+spreadUnsettled+`') IS NOT NULL),
 			sum(d.samples > 0 OR d.labels = 1), sum(d.labels = 1), sum(d.findings - d.rejected), sum(d.filed),
 			sum(CASE WHEN w.state = 'done' AND `+againAuditSQL+` IS NOT NULL AND `+againJudgedSQL+` AND `+againAllFiledSQL+` THEN 1 ELSE 0 END)
-		FROM review_again_decisions d JOIN issues i ON i.id = d.issue_id LEFT JOIN work_log w ON w.id = d.next_round_id
+		FROM review_again_decisions d JOIN (SELECT id AS project_id FROM projects) i ON i.project_id = coalesce(d.project_id, (SELECT ii.project_id FROM issues ii WHERE ii.id = d.issue_id)) LEFT JOIN work_log w ON w.id = d.next_round_id
 		WHERE `+ivis+` AND d.created_at >= ? GROUP BY 1, 2 ORDER BY 1`, append(slices.Clone(iargs), since)...)
 	if err != nil {
 		return nil, nil, err
@@ -1486,7 +1506,7 @@ func (s *Service) againReport(ctx context.Context, ivis string, iargs []any, sin
 	}
 	// #nosec G202 -- fixed conditions; values are bound
 	frows, err := s.db.R.QueryContext(ctx, `SELECT fs.label, fs.model_score FROM review_finding_scores fs
-		JOIN review_again_decisions d ON d.round_id = fs.round_id JOIN issues i ON i.id = d.issue_id
+		JOIN review_again_decisions d ON d.round_id = fs.round_id JOIN (SELECT id AS project_id FROM projects) i ON i.project_id = coalesce(d.project_id, (SELECT ii.project_id FROM issues ii WHERE ii.id = d.issue_id))
 		WHERE `+ivis+` AND d.created_at >= ? AND fs.model_score > 0`, append(slices.Clone(iargs), since)...)
 	if err != nil {
 		return nil, nil, err
@@ -1753,7 +1773,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			return 0, "", true, due, nil
 		}
 		bp.facts.idleHeld()
-		return 0, checkingText(bp.Branch, g.key, what, a.ID), false, false, nil
+		return 0, checkingText(bp.Branch, g.label(), what, a.ID), false, false, nil
 	}
 	if err != nil {
 		return 0, "", false, false, err
@@ -1765,13 +1785,13 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			return 0, "", false, false, err
 		}
 		if len(todo) > 0 {
-			s.recordShipHold(ctx, actor, g.issueID, check, round, holdMarks, len(todo))
+			s.recordShipHold(ctx, actor, g.issueID, g.taskPID, check, round, holdMarks, len(todo))
 			kinds := "rejections it thinks were wrong, fixes it thinks don't fix the problem, or filings of problems it thinks the change causes"
 			if own {
 				kinds += ", or what your review raised that your report of it left out or made milder"
 			}
 			return 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.",
-				g.key, check, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
+				g.label(), check, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
 		}
 		return check, "", false, false, nil
 	case AuditQueued, AuditRunning:
@@ -1782,7 +1802,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			}
 			bp.facts.idleHeld()
 			what := "your marks on " + plural1(n, "finding")
-			return 0, checkingText(bp.Branch, g.key, what, check), false, false, nil
+			return 0, checkingText(bp.Branch, g.label(), what, check), false, false, nil
 		}
 		s.log.WarnContext(ctx, "a round's check of its marks is past its patience; they stand unchecked", "round", round, "audit", check)
 		if _, err := s.CancelAudit(ctx, SystemActor(), check); err != nil {
@@ -2005,25 +2025,25 @@ func againQuoted(text string, n int) string {
 }
 
 type againDecision struct {
-	round, issue, audit, next       int64
-	findings, fixed, rejected, open int
-	filed                           int
-	issues, fixes                   int
-	probs, model, arm               string
-	index, novel, repeats           int
-	reworked                        int
-	tier                            string
-	signals, signalRepeats          int
-	serious, weight, need           int
-	unchecked, checked              int
-	unread                          bool
-	labels                          int
-	samples                         int
-	spread                          string
-	floor                           float64
-	worst, worstAll, fixesMean      float64
-	yieldP                          float64
-	scored                          []againFinding
+	round, issue, project, audit, next int64
+	findings, fixed, rejected, open    int
+	filed                              int
+	issues, fixes                      int
+	probs, model, arm                  string
+	index, novel, repeats              int
+	reworked                           int
+	tier                               string
+	signals, signalRepeats             int
+	serious, weight, need              int
+	unchecked, checked                 int
+	unread                             bool
+	labels                             int
+	samples                            int
+	spread                             string
+	floor                              float64
+	worst, worstAll, fixesMean         float64
+	yieldP                             float64
+	scored                             []againFinding
 }
 
 // errRoundDecided: another ship recorded this round's decision first.
@@ -2042,11 +2062,27 @@ func (d *againDecision) insertOnce(ctx context.Context, t *tx, at int64) error {
 // insert records the decision; inserted is false when the round had one
 // already, which stands (WP-1320).
 func (d *againDecision) insert(ctx context.Context, t *tx, at int64) (inserted bool, err error) {
+	project := d.project
+	if project == 0 && d.issue != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, d.issue).Scan(&project); err != nil {
+			return false, err
+		}
+	}
+	if project == 0 {
+		_ = t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM work_log WHERE id = ?`, d.round).Scan(&project)
+	}
+	var issueArg, projArg any
+	if d.issue != 0 {
+		issueArg = d.issue
+	}
+	if project != 0 {
+		projArg = project
+	}
 	next := sql.NullInt64{Int64: d.next, Valid: d.next != 0}
-	res, err := t.ExecContext(ctx, `INSERT INTO review_again_decisions(round_id, issue_id, audit_id, findings, fixed, rejected, left_open, issues_score, fixes_score, probs, model, arm, next_round_id, created_at,
+	res, err := t.ExecContext(ctx, `INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, findings, fixed, rejected, left_open, issues_score, fixes_score, probs, model, arm, next_round_id, created_at,
 			round_index, tier, worst, worst_all, fixes_mean, novel, repeats, yield_p, signals, checked, unchecked, labels, samples, spread, need, weight, serious, filed)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(round_id) DO NOTHING`,
-		d.round, d.issue, d.audit, d.findings, d.fixed, d.rejected, d.open, d.issues, d.fixes, cmp(d.probs, "{}"), d.model, d.arm, next, at,
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) ON CONFLICT(round_id) DO NOTHING`,
+		d.round, issueArg, projArg, d.audit, d.findings, d.fixed, d.rejected, d.open, d.issues, d.fixes, cmp(d.probs, "{}"), d.model, d.arm, next, at,
 		d.index, d.tier, againRound(d.worst), againRound(d.worstAll), againRound(d.fixesMean), d.novel, d.repeats, againRound(d.yieldP), d.signals, d.checked, d.unchecked, d.labels,
 		d.samples, cmp(d.spread, "{}"), d.need, d.weight, d.serious, d.filed)
 	if err != nil {
@@ -2055,11 +2091,9 @@ func (d *againDecision) insert(ctx context.Context, t *tx, at int64) (inserted b
 	if n, _ := res.RowsAffected(); n == 0 {
 		return false, nil
 	}
-	var project int64
-	if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, d.issue).Scan(&project); err != nil {
-		return false, err
+	if project != 0 {
+		t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: project})
 	}
-	t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: project})
 	for _, f := range d.scored {
 		probs := []byte("{}")
 		if f.probs != nil {

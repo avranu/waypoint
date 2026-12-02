@@ -18,6 +18,7 @@ func (s *Server) codeAuditRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("PUT /api/v1/admin/audit-models", a(s.setAuditModels))
 	mux.HandleFunc("GET /api/v1/audits/nitpicks", a(s.openNitpicks))
 	mux.HandleFunc("POST /api/v1/audits/findings", a(s.markAuditFindings))
+	mux.HandleFunc("POST /api/v1/audits/report", a(s.reportReviewBranch))
 	mux.HandleFunc("GET /api/v1/audits/{id}", a(s.getAudit))
 	mux.HandleFunc("POST /api/v1/audits/{id}/rerun", a(s.rerunAudit))
 	mux.HandleFunc("POST /api/v1/audits/{id}/cancel", a(s.cancelAudit))
@@ -119,6 +120,19 @@ func (s *Server) reportReview(w http.ResponseWriter, r *http.Request) (any, erro
 		return nil, err
 	}
 	return s.svc.ReportReview(r.Context(), actorFrom(r), r.PathValue("key"), in)
+}
+
+// reportReviewBranch is wp audit report for a taskless branch review round
+// (WP-2158).
+func (s *Server) reportReviewBranch(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		Branch string `json:"branch"`
+		core.ReviewReportInput
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.ReportReviewBranch(r.Context(), actorFrom(r), in.Branch, in.ReviewReportInput)
 }
 
 func cmpVia(v string) string {
