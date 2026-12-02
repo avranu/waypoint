@@ -995,10 +995,14 @@ func TestGatewayAuditFailsFastOnRepeatedPoll502AndUnknown(t *testing.T) {
 		}
 	})
 
-	t.Run("unknown without unreachable error_kind keeps polling", func(t *testing.T) {
+	t.Run("unknown without unreachable error_kind resets prior 502 streak and keeps polling", func(t *testing.T) {
 		var polls []any
-		for range gatewayPollMaxMisses + 5 {
-			polls = append(polls, gatewayTaskView{ID: "task_502", Status: "unknown"})
+		for range gatewayPollMaxMisses - 1 {
+			polls = append(polls, http.StatusBadGateway)
+		}
+		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "unknown"})
+		for range gatewayPollMaxMisses - 1 {
+			polls = append(polls, http.StatusBadGateway)
 		}
 		polls = append(polls, gatewayTaskView{ID: "task_502", Status: "succeeded", Model: "m/x", Text: "Clean."})
 		o, _, _, cancels := runCase(t, &fakeRelay{starts: []any{taken}, polls: polls}, nil)

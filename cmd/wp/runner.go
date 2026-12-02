@@ -476,14 +476,20 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
 	if err != nil && sentWantDrain && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with
-		// DisallowUnknownFields() and reject want_drain with 400. Fall back to
-		// standalone draining so upgrades keep working across version skew.
-		p.noWantDrain = true
-		p.noWantDrainVer = p.serverVersion
-		p.drainGranted = true
+		// DisallowUnknownFields() and reject want_drain with 400. Retry
+		// without want_drain and latch legacy fallback only when removing
+		// want_drain actually resolves the 400 (so an unrelated 400 never
+		// disables staggered draining).
 		delete(body, "want_drain")
 		sentWantDrain = false
-		err = p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
+			p.noWantDrain = true
+			p.noWantDrainVer = p.serverVersion
+			p.drainGranted = true
+			err = nil
+		} else {
+			err = retryErr
+		}
 	}
 	if err != nil && sentDraining && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with

@@ -124,7 +124,7 @@ func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
 
 	// Register runner so EnqueueRunnerJob accepts a gateway audit.
 	regRunner, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{
-		Name:     "chiron",
+		Name:     "runner1",
 		Features: []string{core.FeatureAudit, core.FeatureGatewayAudit, core.FeatureGatewayLane},
 	})
 	if err != nil {
@@ -161,7 +161,7 @@ func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
 	done1 := make(chan error, 1)
 	go func() {
 		done1 <- runRunner(ctx1, c1, runnerOpts{
-			Name:            "chiron",
+			Name:            "runner1",
 			MaxJobs:         2,
 			PollWait:        0.2,
 			NoUsageSync:     true,
@@ -194,7 +194,7 @@ func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
 	// Job must still be running on the server (not finished or failed).
 	mid, err := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
 	if err != nil || mid.State != "running" {
-		t.Fatalf("job state after handoff = %q (%v), want running", mid.State, err)
+		t.Fatalf("job state after handoff = %v (%v), want running", mid, err)
 	}
 	matches, err := filepath.Glob(filepath.Join(cacheDir, "gateway-handoff-*-"+strconv.FormatInt(regRunner.ID, 10)+".json"))
 	if err != nil || len(matches) != 1 {
@@ -222,7 +222,7 @@ func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
 	done2 := make(chan error, 1)
 	go func() {
 		done2 <- runRunner(ctx2, c2, runnerOpts{
-			Name:            "chiron",
+			Name:            "runner1",
 			MaxJobs:         2,
 			PollWait:        0.2,
 			NoUsageSync:     true,

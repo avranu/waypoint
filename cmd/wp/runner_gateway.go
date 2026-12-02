@@ -384,7 +384,8 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 			if view.Status == "unknown" {
 				// Only count "unknown" answers caused by gateway unreachability
 				// toward the fail-fast budget; an unrecognised non-terminal
-				// status from a newer gateway keeps polling (WP-2154).
+				// status from a newer gateway is a non-failure response that
+				// resets any prior error streak and keeps polling (WP-2154).
 				if view.ErrorKind == "unreachable" {
 					if misses++; misses == 1 {
 						missSince = p.clock()
@@ -399,6 +400,10 @@ func (p *runnerProc) runGatewayPoll(ctx context.Context, run *jobRun, in agentJo
 						p.gatewayCancel(run)
 						return gave(view, "unreachable", "The gateway stayed unreachable for task %s (%d consecutive unknown answers over %s; last: %s).", view.ID, misses, waited, lastMissErr)
 					}
+				} else {
+					misses = 0
+					missSince = time.Time{}
+					lastMissErr = ""
 				}
 				continue
 			}

@@ -764,23 +764,23 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	}
 
 	// Single online runner: allowed to drain immediately without taking a queued job.
-	chiron := stagger(e.admin, "chiron")
+	runner1 := stagger(e.admin, "runner1")
 	j1 := e.enqueue(e.admin, RunnerJobInput{Kind: JobCommand, Input: cmdInput("echo one", "/work")})
-	w := e.poll(e.admin, chiron, RunnerPoll{WantDrain: true})
+	w := e.poll(e.admin, runner1, RunnerPoll{WantDrain: true})
 	if w.HoldDrain || w.Job != nil {
 		t.Fatalf("single online runner should get drain grant without claiming job: %+v", w)
 	}
-	// Clear chiron's drain lease by registering it again on the new version.
-	chiron = stagger(e.admin, "chiron")
+	// Clear runner1's drain lease by registering it again on the new version.
+	runner1 = stagger(e.admin, "runner1")
 
-	// Two online runners for the same owner: chiron gets the drain lease;
-	// legba gets HoldDrain=true and claims the queued job instead of freezing.
-	legba := stagger(e.admin, "legba")
-	w1 := e.poll(e.admin, chiron, RunnerPoll{WantDrain: true})
+	// Two online runners for the same owner: runner1 gets the drain lease;
+	// runner2 gets HoldDrain=true and claims the queued job instead of freezing.
+	runner2 := stagger(e.admin, "runner2")
+	w1 := e.poll(e.admin, runner1, RunnerPoll{WantDrain: true})
 	if w1.HoldDrain || w1.Job != nil {
 		t.Fatalf("first runner should be granted drain: %+v", w1)
 	}
-	w2 := e.poll(e.admin, legba, RunnerPoll{WantDrain: true})
+	w2 := e.poll(e.admin, runner2, RunnerPoll{WantDrain: true})
 	if !w2.HoldDrain {
 		t.Fatalf("second runner must be held while first holds drain lease: %+v", w2)
 	}
@@ -794,37 +794,37 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 		t.Fatalf("another owner's drain must not be blocked: %+v", wb)
 	}
 
-	// While chiron reports DrainingFor, legba stays held.
+	// While runner1 reports DrainingFor, runner2 stays held.
 	zero := 0
-	if w := e.poll(e.admin, chiron, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); w.HoldDrain {
+	if w := e.poll(e.admin, runner1, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); w.HoldDrain {
 		t.Fatalf("draining lease holder should stay draining: %+v", w)
 	}
-	if w := e.poll(e.admin, legba, RunnerPoll{WantDrain: true}); !w.HoldDrain {
+	if w := e.poll(e.admin, runner2, RunnerPoll{WantDrain: true}); !w.HoldDrain {
 		t.Fatalf("second runner must stay held while first reports DrainingFor: %+v", w)
 	}
 
-	// Once chiron restarts and re-registers, its capacity and drain lease clear,
-	// so legba gets its turn immediately.
-	stagger(e.admin, "chiron")
-	if w := e.poll(e.admin, legba, RunnerPoll{WantDrain: true}); w.HoldDrain {
+	// Once runner1 restarts and re-registers, its capacity and drain lease clear,
+	// so runner2 gets its turn immediately.
+	stagger(e.admin, "runner1")
+	if w := e.poll(e.admin, runner2, RunnerPoll{WantDrain: true}); w.HoldDrain {
 		t.Fatalf("second runner should get drain grant after first re-registered: %+v", w)
 	}
-	// Legba enters draining and reports DrainingFor.
-	if w := e.poll(e.admin, legba, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); w.HoldDrain {
-		t.Fatalf("draining legba should stay draining: %+v", w)
+	// Runner2 enters draining and reports DrainingFor.
+	if w := e.poll(e.admin, runner2, RunnerPoll{Free: &zero, Lanes: []string{}, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); w.HoldDrain {
+		t.Fatalf("draining runner2 should stay draining: %+v", w)
 	}
 
-	// Mixed-version safety (reverse poll order): chiron is downgraded to an
-	// older binary without FeatureStaggerDrain and starts draining while legba
+	// Mixed-version safety (reverse poll order): runner1 is downgraded to an
+	// older binary without FeatureStaggerDrain and starts draining while runner2
 	// is already reporting DrainingFor.
-	// 1. Legacy chiron must be held for its poll wait (no 0ms tight loop!) and
+	// 1. Legacy runner1 must be held for its poll wait (no 0ms tight loop!) and
 	//    keep its DrainingFor intact.
-	// 2. New legba must receive HoldDrain=true immediately so it resumes taking
+	// 2. New runner2 must receive HoldDrain=true immediately so it resumes taking
 	//    work instead of leaving both runners draining.
-	chiron = e.runner(e.admin, "chiron", nil) // no FeatureStaggerDrain
+	runner1 = e.runner(e.admin, "runner1", nil) // no FeatureStaggerDrain
 	wait := 0.15
 	start := time.Now()
-	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: chiron.ID, Free: &zero, Lanes: []string{}, Wait: &wait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner1.ID, Free: &zero, Lanes: []string{}, Wait: &wait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
 		t.Fatalf("legacy poll: %v", err)
 	} else if w.HoldDrain {
 		t.Fatalf("legacy runner without FeatureStaggerDrain should not receive HoldDrain: %+v", w)
@@ -832,12 +832,12 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
 		t.Fatalf("legacy draining runner returned in %s, want held poll (no spin loop)", elapsed)
 	}
-	if cap := e.s.capacityOf(chiron.ID); cap == nil || cap.DrainingFor != "v1.2.0" {
+	if cap := e.s.capacityOf(runner1.ID); cap == nil || cap.DrainingFor != "v1.2.0" {
 		t.Fatalf("legacy runner's DrainingFor must not be erased: %+v", cap)
 	}
 	longWait := 5.0
 	start = time.Now()
-	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: legba.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
+	if w, err := e.s.RunnerPoll(e.ctx, e.admin, RunnerPoll{Runner: runner2.ID, Free: &zero, Lanes: []string{}, Wait: &longWait, Capacity: &RunnerCapacity{DrainingFor: "v1.2.0"}}); err != nil {
 		t.Fatalf("new runner yield poll: %v", err)
 	} else if !w.HoldDrain {
 		t.Fatalf("draining new runner must yield when a legacy peer reports DrainingFor: %+v", w)
@@ -850,7 +850,7 @@ func TestRunnerPollStaggersUpgradeDrains(t *testing.T) {
 	// CheckRunners drops its capacity and lease so the surviving runner can drain.
 	e.setClock(e.clockNow().Add(runnerOnlineFor + time.Second))
 	e.s.CheckRunners(e.ctx)
-	if w := e.poll(e.admin, legba, RunnerPoll{WantDrain: true}); w.HoldDrain {
+	if w := e.poll(e.admin, runner2, RunnerPoll{WantDrain: true}); w.HoldDrain {
 		t.Fatalf("surviving runner should drain once draining peer went offline: %+v", w)
 	}
 }

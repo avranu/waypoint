@@ -790,7 +790,7 @@ func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alr
 			return yield()
 		}
 	}
-	if lease, ok := s.runners.drainLeases[r.Owner.ID]; ok && lease.runnerID != r.ID && now.Sub(lease.at) < runnerOnlineFor && slices.Contains(others, lease.runnerID) {
+	if lease, ok := s.runners.drainLeases[r.Owner.ID]; ok && lease.runnerID != r.ID && now.Sub(lease.at) < runnerOnlineFor {
 		return yield()
 	}
 	s.runners.drainLeases[r.Owner.ID] = drainLease{runnerID: r.ID, at: now}

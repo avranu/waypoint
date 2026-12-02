@@ -258,10 +258,10 @@ func (p *runnerProc) resumeGatewayHandoffs(ctx context.Context) {
 		}
 		return
 	}
-	_ = os.Remove(path)
 	var cps []gatewayCheckpoint
 	if err := json.Unmarshal(raw, &cps); err != nil {
 		p.logf("Ignoring unreadable gateway handoff file %s: %v", path, err)
+		_ = os.Remove(path)
 		return
 	}
 	now := p.clock()
@@ -278,6 +278,7 @@ func (p *runnerProc) resumeGatewayHandoffs(ctx context.Context) {
 		}
 		p.startResumedGatewayJob(ctx, cp)
 	}
+	_ = os.Remove(path)
 }
 
 func (p *runnerProc) startResumedGatewayJob(ctx context.Context, cp gatewayCheckpoint) {

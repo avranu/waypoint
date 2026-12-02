@@ -590,7 +590,7 @@ func TestRunnerStaggersDrainWhenServerHoldsDrain(t *testing.T) {
 	p := &runnerProc{
 		c:             c,
 		id:            2,
-		opts:          runnerOpts{Name: "legba", MaxJobs: 3, PollWait: 0},
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
 		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
 		freed:         make(chan struct{}, 1),
 		updatedTo:     "v1.2.0",
@@ -665,7 +665,7 @@ func TestRunnerWantDrainFallsBackOnLegacyServer(t *testing.T) {
 	p := &runnerProc{
 		c:             c,
 		id:            2,
-		opts:          runnerOpts{Name: "legba", MaxJobs: 3, PollWait: 0},
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
 		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
 		freed:         make(chan struct{}, 1),
 		updatedTo:     "v1.2.0",
@@ -678,5 +678,29 @@ func TestRunnerWantDrainFallsBackOnLegacyServer(t *testing.T) {
 	}
 	if calls != 2 || !p.noWantDrain || !p.drainDue() {
 		t.Fatalf("calls=%d noWantDrain=%v drainDue=%v", calls, p.noWantDrain, p.drainDue())
+	}
+
+	// Unrelated 400 (still fails after stripping want_drain) must NOT disable
+	// want_drain or grant drain permission.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"invalid clis"}`, http.StatusBadRequest)
+	}))
+	defer badSrv.Close()
+	p2 := &runnerProc{
+		c:             &cli{out: &strings.Builder{}, err: &strings.Builder{}, cfg: Config{Server: badSrv.URL, Token: "tok"}},
+		id:            2,
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
+		freed:         make(chan struct{}, 1),
+		updatedTo:     "v1.2.0",
+		updatedAt:     now.Add(-runnerDrainAfter - time.Minute),
+		serverVersion: "v1.2.0",
+		now:           func() time.Time { return now },
+	}
+	if _, err := p2.poll(t.Context(), 2, []string{laneHeavy}); err == nil {
+		t.Fatal("unrelated 400 must still return error")
+	}
+	if p2.noWantDrain || p2.drainGranted || p2.drainDue() {
+		t.Fatalf("unrelated 400 must not disable drain coordination: noWantDrain=%v drainGranted=%v", p2.noWantDrain, p2.drainGranted)
 	}
 }
