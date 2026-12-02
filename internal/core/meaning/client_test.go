@@ -60,12 +60,12 @@ func (f *fakeService) record(n int) {
 	f.mu.Unlock()
 }
 
-func (f *fakeService) check(t *testing.T, path string) {
+func (f *fakeService) check(t *testing.T, path string, batch int) {
 	t.Helper()
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if len(f.sizes) != 2 || f.sizes[0] != Batch || f.sizes[1] != 3 {
-		t.Fatalf("request sizes %v, want [%d 3]", f.sizes, Batch)
+	if len(f.sizes) != 2 || f.sizes[0] != batch || f.sizes[1] != 3 {
+		t.Fatalf("request sizes %v, want [%d 3]", f.sizes, batch)
 	}
 	for _, p := range f.paths {
 		if p != path || strings.Contains(p, "//") {
@@ -95,7 +95,7 @@ func TestEmbedBatchesAndKeepsOrder(t *testing.T) {
 			t.Fatalf("vector %d is %v", i, v)
 		}
 	}
-	f.check(t, "/v1/embeddings")
+	f.check(t, "/v1/embeddings", Batch)
 }
 
 func TestEntailBatchesAndKeepsOrder(t *testing.T) {
@@ -103,7 +103,7 @@ func TestEntailBatchesAndKeepsOrder(t *testing.T) {
 	srv := httptest.NewServer(f.handler(t))
 	defer srv.Close()
 	m := NewHTTP(srv.URL+"/", "", srv.Client(), nil, nil)
-	pairs := make([]NLIPair, Batch+3)
+	pairs := make([]NLIPair, NLIBatch+3)
 	for i := range pairs {
 		pairs[i] = NLIPair{Premise: strconv.Itoa(i), Hypothesis: "h"}
 	}
@@ -119,7 +119,7 @@ func TestEntailBatchesAndKeepsOrder(t *testing.T) {
 			t.Fatalf("score %d is %v", i, s)
 		}
 	}
-	f.check(t, "/v1/nli")
+	f.check(t, "/v1/nli", NLIBatch)
 }
 
 type bareModels struct{ Models }
@@ -219,7 +219,7 @@ func TestEntailRefusesMalformedAnswers(t *testing.T) {
 		"too few scores":  {2, []string{okNLI("nli@1", 1)}},
 		"too many scores": {1, []string{okNLI("nli@1", 2)}},
 		"no model":        {1, []string{`{"scores":[{"entailment":0.5}]}`}},
-		"model changes":   {Batch + 1, []string{okNLI("nli@1", Batch), okNLI("nli@2", 1)}},
+		"model changes":   {NLIBatch + 1, []string{okNLI("nli@1", NLIBatch), okNLI("nli@2", 1)}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			m, _ := answering(t, tc.bodies...)
