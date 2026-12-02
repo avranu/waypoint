@@ -394,7 +394,7 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	// on subsequent periodic sweeps (WP-2153).
 	var superseded []candidate
 	for _, c := range cands {
-		if strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) {
+		if strictAncestor(rctx, ucl, f, pr.Repo, c.ref, pr.HeadSHA) && !s.carryUnknown(rctx, f, pr, c.ref) {
 			superseded = append(superseded, c)
 		}
 	}
@@ -467,13 +467,33 @@ func (s *Service) cancelIfSupersededPRAudit(ctx context.Context, auditID int64) 
 	}
 	rctx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
-	if !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) {
+	if !strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA) || s.carryUnknown(rctx, f, pr, ref) {
 		return false
 	}
 	if !verifyPRHeadForSupersession(rctx, prc, f, pr) {
 		return false
 	}
 	return s.cancelVerifiedSupersededPRAudit(ctx, pr, auditID, ref)
+}
+
+// carryUnknown: whether the audited head's diff was never recorded, so a merge
+// head over it can't be told apart from a clean base merge carrying the same
+// change. A head with no recorded diff and a head that isn't a single-parent
+// commit (or whose parents can't be read) fails safe: leave the audit alone.
+func (s *Service) carryUnknown(ctx context.Context, f *Forge, pr *PullRequest, ref string) bool {
+	var n int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`, pr.ID, ref).Scan(&n); err != nil {
+		return true
+	}
+	if n > 0 {
+		return false
+	}
+	sc, ok := s.Forges.(commitParenter)
+	if !ok {
+		return true
+	}
+	ps, err := sc.CommitParents(ctx, f, pr.Repo, pr.HeadSHA)
+	return err != nil || len(ps) != 1
 }
 
 // verifyPRHeadForSupersession checks that the forge's live PR head matches

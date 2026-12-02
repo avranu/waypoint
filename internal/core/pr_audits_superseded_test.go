@@ -158,9 +158,11 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 		name       string
 		mergeDiff  string
 		wantStatus string
+		dropDiffs  bool
 	}{
-		{"clean base merge carries and keeps audit", sampleDiff, AuditRunning},
-		{"conflict-resolving base merge changes diff and cancels audit", diffPlus("conflict.txt"), AuditCancelled},
+		{"clean base merge carries and keeps audit", sampleDiff, AuditRunning, false},
+		{"conflict-resolving base merge changes diff and cancels audit", diffPlus("conflict.txt"), AuditCancelled, false},
+		{"merge over a head with no recorded diff is ambiguous and keeps audit", sampleDiff, AuditRunning, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			be := newBabysitEnv(t)
@@ -179,11 +181,16 @@ func TestBaseMergeCarryDoesNotCancelPRAudit(t *testing.T) {
 			pr := be.openMine()
 			id := be.auditID()
 			be.takeAudit(box)
+			if tc.dropDiffs {
+				if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM reviewed_heads WHERE pr_id = ?`, pr.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
 
 			be.pushMine(shaMerge)
 
 			after := be.pr(pr.Number)
-			if tc.wantStatus == AuditRunning && (!sameSHA(after.carriedSHA, shaMerge) || !sameSHA(after.carriedFromSHA, shaA)) {
+			if tc.wantStatus == AuditRunning && !tc.dropDiffs && (!sameSHA(after.carriedSHA, shaMerge) || !sameSHA(after.carriedFromSHA, shaA)) {
 				t.Fatalf("clean base merge did not carry: carried=%q from=%q", after.carriedSHA, after.carriedFromSHA)
 			}
 			got, err := be.s.GetAudit(be.ctx, be.admin, id)
