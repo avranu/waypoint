@@ -343,7 +343,8 @@ type AuditInput struct {
 	head                     string // the commit a pull request's audit is asked for; empty: the forge's head
 	chain                    []AgentModel
 	owner                    int64
-	forceOwner               bool // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
+	forceOwner               bool  // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
+	sessionID                int64 // internal: carry the waiting session across CancelAndRequeueAudit (WP-2155)
 	purpose                  string
 	prContext                string
 	ledger                   string
@@ -779,6 +780,9 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	}
 	if actor.Session != 0 {
 		session = actor.Session
+	}
+	if in.sessionID != 0 {
+		session = in.sessionID
 	}
 	if id := actor.ViaAutomation(); id != nil {
 		auto = id
@@ -2211,6 +2215,11 @@ func (s *Service) tellAudit(ctx context.Context, a *CodeAudit) {
 		s.tellCheck(ctx, a)
 		return
 	}
+	// A cancelled audit that was atomically replaced via requeue hands delivery
+	// to its replacement so a waiting session is not prematurely woken (WP-2155).
+	if a.Status == AuditCancelled && a.RequeuedAs != nil {
+		return
+	}
 	text := auditNews(a, s.BaseURL())
 	if a.sessionID != 0 {
 		quiet := a.Status == AuditDone && a.Counts.Total == 0 && a.Via == "system"
@@ -2950,8 +2959,10 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 			PRID:           pr.ID,
 			Via:            via,
 			Fix:            a.Fix,
+			Blocking:       a.blocking,
 			owner:          owner,
 			forceOwner:     owner != 0,
+			sessionID:      a.sessionID,
 			head:           pr.HeadSHA,
 			ledger:         ledger,
 			over:           over,
@@ -2962,6 +2973,7 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 	}
 	in := s.rerunAuditInput(ctx, a, via)
 	in.Blocking = a.blocking
+	in.sessionID = a.sessionID
 	in.replaceAuditID = a.ID
 	return in, nil
 }

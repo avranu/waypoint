@@ -636,3 +636,61 @@ func TestCancelAndRequeueConcurrentRace(t *testing.T) {
 		t.Fatalf("audits after concurrent requeue = %v, want exactly 2", got)
 	}
 }
+
+// Requeueing a session-linked blocking audit as a person (no session) carries
+// session_id and blocking onto the replacement, suppresses premature
+// cancellation wakeups for the replaced row, and delivers the replacement's
+// findings to the original waiting session (WP-2155, audit 2701.1).
+func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+
+	// Ask for a blocking repo audit from the agent's session.
+	orig, err := be.s.RequestAudit(be.ctx, be.agent, AuditInput{
+		Project:  be.p.Key,
+		Repo:     "me/app",
+		Target:   "repo",
+		Ref:      "main",
+		Blocking: true,
+		Via:      "cli",
+	})
+	if err != nil {
+		t.Fatalf("RequestAudit: %v", err)
+	}
+	be.s.Wait()
+	if orig.sessionID != be.agent.Session || !orig.blocking {
+		t.Fatalf("original audit = session:%d blocking:%v, want session:%d blocking:true", orig.sessionID, orig.blocking, be.agent.Session)
+	}
+
+	// A person with no session requeues the wedged audit.
+	repl, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, orig.ID, "cli")
+	if err != nil {
+		t.Fatalf("CancelAndRequeueAudit: %v", err)
+	}
+	be.s.Wait()
+
+	if repl.sessionID != be.agent.Session || !repl.blocking {
+		t.Fatalf("replacement audit = session:%d blocking:%v, want session:%d blocking:true", repl.sessionID, repl.blocking, be.agent.Session)
+	}
+
+	// The replaced cancellation must not prematurely wake the waiting session.
+	var cancelMsgs int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		be.agent.Session, auditNewsKey(orig.ID, AuditCancelled)).Scan(&cancelMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if cancelMsgs != 0 {
+		t.Fatalf("requeued cancellation sent %d premature message(s) to waiting session", cancelMsgs)
+	}
+
+	// Finish the replacement audit: the waiting session receives its news.
+	be.endAudit(box, "done", [2]string{"medium", "Missing guard"})
+	var doneMsgs int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ?`,
+		be.agent.Session, auditNewsKey(repl.ID, AuditDone)).Scan(&doneMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if doneMsgs != 1 {
+		t.Fatalf("replacement done messages to waiting session = %d, want 1", doneMsgs)
+	}
+}
