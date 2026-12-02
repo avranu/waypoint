@@ -703,7 +703,13 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 		}
 	}
 	passiveOK, activeOK := true, via != "prompt"
-	promptReviewNews := via == "prompt" && cliPolledSession(x) && !paused && !sessionLeftAlone(ctx, t, x.ID)
+	promptReviewNews := via == "prompt" && cliPolledSession(x) && !paused
+	if promptReviewNews {
+		// /wp stop holds this news: a read that fails can't tell, so it holds
+		// it too (2680.2).
+		left, err := sessionLeftAloneErr(ctx, t, x.ID)
+		promptReviewNews = err == nil && !left
+	}
 	// The round's news a wp ship waits for is that wait's (WP-1669), and is
 	// left out before the count, so what a wait holds doesn't keep the
 	// messages behind it back: the queue is read on until hookTakeMax others
