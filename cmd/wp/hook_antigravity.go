@@ -40,7 +40,7 @@ func readJobTool(name string) bool {
 func hookAntigravityEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
 	if err != nil {
-		_, _ = stdout.Write([]byte("{}\n"))
+		_, _ = stdout.Write([]byte("{\"decision\":\"allow\"}\n")) // valid for PreToolUse and Stop; never a bare {}
 		return
 	}
 	var head struct {
