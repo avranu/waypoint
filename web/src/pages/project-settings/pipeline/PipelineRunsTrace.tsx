@@ -49,12 +49,14 @@ export function PipelineRunsTrace({ projectKey, repo }: Props) {
       phase: runsPhase,
       verdict: verdictFilter !== 'all' ? verdictFilter : undefined,
       q: trimmedQuery || undefined,
-      limit: RUNS_TRACE_LIMIT,
+      // One past the window: a run beyond it is what says the window cut
+      // something off; exactly RUNS_TRACE_LIMIT runs is the whole list.
+      limit: RUNS_TRACE_LIMIT + 1,
     }),
   )
 
-  const filtered = runsQ.data ?? []
-  const truncated = filtered.length >= RUNS_TRACE_LIMIT
+  const truncated = (runsQ.data?.length ?? 0) > RUNS_TRACE_LIMIT
+  const filtered = useMemo(() => (runsQ.data ?? []).slice(0, RUNS_TRACE_LIMIT), [runsQ.data])
 
   const traces = useMemo<TraceGroup[]>(() => {
     const byKey = new Map<string, TraceGroup>()

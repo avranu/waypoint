@@ -365,6 +365,8 @@ export interface PipelineSimulatedCouncil {
   first_round_only: boolean
   max_concurrent_gateway: number
   report_openllms: boolean
+  /** Set when the council runs: families may still be skipped at run time. */
+  family_caveat?: string
   source: PipelineLayerSource
 }
 
@@ -390,6 +392,8 @@ export interface PipelineSimulateResult {
   deterministic: PipelineSimulatedGate[]
   checks: PipelineSimulatedCheck[]
   council: PipelineSimulatedCouncil
+  /** True when round is past loop.max_rounds: the review loop ends before it. */
+  loop_ended?: boolean
   loop: PipelineLoopPolicy
   aggregator: PipelineAggregatorConfig
   counts: PipelineSimulateCounts

@@ -288,6 +288,15 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
 
       {result && (
         <div className="space-y-4">
+          {result.loop_ended && (
+            <div
+              role="status"
+              className="rounded-xl border border-amber-500/40 bg-amber-500/10 px-3 py-2 text-xs text-amber-500"
+            >
+              Round {result.round} is past max_rounds={result.loop.max_rounds}: the review loop ends
+              before it, so no panel check or council runs.
+            </div>
+          )}
           {/* Diff Profile & Summary Strip */}
           <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
             <div className="rounded-xl border border-line bg-panel p-3">
@@ -500,6 +509,9 @@ export function PipelineSimulator({ projectKey, repo, scopeVersion, overrides, i
                       ? `Ordered families: ${result.council.families.join(' → ')} (max ${result.council.max_concurrent_gateway} concurrent gateway, OpenLLMs feedback ${result.council.report_openllms ? 'on' : 'off'})`
                       : result.council.skip_reason}
                   </div>
+                  {result.council.will_run && result.council.family_caveat && (
+                    <div className="text-subtle">({result.council.family_caveat})</div>
+                  )}
                 </div>
               </div>
               <div className="text-xs text-muted">
