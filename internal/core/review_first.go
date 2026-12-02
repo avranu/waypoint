@@ -1345,8 +1345,8 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, 0), w.created_at, w.state, w.prompt, w.before_pr, coalesce(`+roundBranchSQL("w")+`, '')
 		FROM work_log w LEFT JOIN agent_runs r ON r.id = w.run_id
 		WHERE w.kind = 'review' AND w.session_id = ?
-			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND r.session_id = w.session_id) OR (w.run_id IS NULL AND w.issue_id IS NULL))
-		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &projID, &createdAt, &state, &prompt, &bp, &branch)
+			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND r.session_id = w.session_id) OR (w.run_id IS NULL AND w.issue_id IS NULL AND w.state = ?))
+		ORDER BY w.id DESC LIMIT 1`, x.ID, RoundInterrupted).Scan(&id, &run, &issueID, &projID, &createdAt, &state, &prompt, &bp, &branch)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != RoundInterrupted || bp == "")) {
 		return nil
 	}
@@ -1369,7 +1369,10 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 		return err
 	} else if !again {
 		pid := x.projectID.Int64
-		if !x.projectID.Valid {
+		switch {
+		case issueID == 0 && projID != 0:
+			pid = projID // a taskless round is the ship's project's, whatever the session's is
+		case !x.projectID.Valid:
 			if projID != 0 {
 				pid = projID
 			} else if issueID != 0 {

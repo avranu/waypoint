@@ -311,8 +311,13 @@ func triageSampled(e *TriageExport) bool {
 // branch assessed and the escapes traced back to them. The task's other
 // branches are other changes.
 func (s *Service) triageEvidence(ctx context.Context, issueID int64, repo, head string) (useful, escapes int, err error) {
-	const prs = `SELECT p.id FROM pull_requests p JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE el.issue_id = ? AND p.repo = ? COLLATE NOCASE AND p.head_ref = ?`
+	prs := `SELECT p.id FROM pull_requests p JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE el.issue_id = ? AND p.repo = ? COLLATE NOCASE AND p.head_ref = ?`
 	branch := []any{issueID, repo, head}
+	if issueID == 0 {
+		// a branch-only round: its pull request is the repo's of that head
+		prs = `SELECT p.id FROM pull_requests p WHERE p.repo = ? COLLATE NOCASE AND p.head_ref = ?`
+		branch = []any{repo, head}
+	}
 	args := append(append([]any{}, branch...), findingUsefulArgs()...)
 	if err = s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_findings f WHERE f.pr_id IN (`+prs+`) AND `+findingUseful, args...).Scan(&useful); err != nil {
 		return 0, 0, err

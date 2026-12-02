@@ -894,7 +894,7 @@ func auditReport(c *cli, args []string) error {
 	key, rest, err := c.currentKey(pos)
 	branch := ""
 	if err != nil {
-		if len(pos) == 0 {
+		if len(pos) == 0 && len(c.heldKeys()) == 0 {
 			if br, berr := localGit("rev-parse", "--abbrev-ref", "HEAD"); berr == nil && br != "" && br != "HEAD" {
 				branch, err = br, nil
 			}

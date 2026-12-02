@@ -391,7 +391,7 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 		// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
 		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS cur.session_id AND w.id < cur.id AND w.before_pr != ''
-				AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+				AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
 				AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
 				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
 				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
