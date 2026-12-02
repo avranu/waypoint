@@ -1155,7 +1155,7 @@ func runErrorText(err error, log []ModelAttempt) string {
 			cause = "local confined runners were draining"
 		}
 		if sum != "" {
-			return providersDownText + "was unavailable (" + cause + "): " + sum + downGaveUp
+			return providersDownText + "was unavailable (" + cause + "): " + sum
 		}
 		return providersDownText + "was unavailable: " + cause
 	case sum != "" && (errors.Is(err, errAllModelsFailed) || strings.HasPrefix(err.Error(), "every model failed")):

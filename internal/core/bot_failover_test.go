@@ -294,6 +294,9 @@ func TestReviewRunBusyWaitDoesNotBurnAttempts(t *testing.T) {
 	for range botMaxAttempts {
 		if d := pe.drain(); len(d) == 1 {
 			finalRun = d[0]
+			if finalRun.Status == "queued" && strings.Contains(finalRun.Error, "not retrying") {
+				t.Fatalf("queued retry error = %q, must not say 'not retrying' while requeued", finalRun.Error)
+			}
 		}
 		pe.setClock(pe.clockNow().Add(botRetryAfter + time.Second))
 	}
