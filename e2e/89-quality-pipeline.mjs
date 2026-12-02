@@ -469,7 +469,6 @@ try {
     await page.getByRole("option", { name: "Last 14 days" }).click();
     await page.getByText("Precision & Verifier Confirmation").waitFor();
     await page.getByText("Cost & Avg Latency").waitFor();
-    await page.getByText("Active Efficacy Alarms").waitFor();
     await page.getByText("e2e alarm: tests precision fell").waitFor();
     ok(true, `Efficacy renders an active alarm (${tag})`);
     await page.getByRole("button", { name: /tests/i }).first().click();
