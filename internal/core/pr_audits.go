@@ -417,10 +417,18 @@ func (s *Service) sweepSupersededPRAudits(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	// Resume after the last pull request visited, so a slow forge that ends
+	// one sweep early doesn't starve the later pull requests on every cycle.
+	cur := s.supersededCursor.Load()
+	start := slices.IndexFunc(ids, func(id int64) bool { return id > cur })
+	if start > 0 {
+		ids = append(ids[start:], ids[:start]...)
+	}
 	for _, prID := range ids {
 		if ctx.Err() != nil {
 			return
 		}
+		s.supersededCursor.Store(prID)
 		s.cancelSupersededPRAudits(ctx, prID)
 	}
 }
