@@ -13,7 +13,7 @@ import (
 
 // prRepoParam and prParam are shared by the steps that act on a pull request.
 var prParam = ParamDef{Name: "pr", Label: "Pull request", Type: PTemplate, Advanced: true, Placeholder: "{{.Steps.pr.Number}}",
-	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made."}
+	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made (not one running beside it in parallel)."}
 
 var prNumRE = lazyre.New(`^(?:([\w.-]+/[\w./-]+))?#?(\d+)$`)
 
@@ -37,15 +37,19 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	case c.data.PR != nil:
 		pr, err = c.S.prByID(c.Ctx, c.S.db.R, c.data.PR.ID)
 	default:
-		for i := len(c.x.order) - 1; i >= 0; i-- {
-			row := c.x.order[i]
-			if row.Type != "open_pr" || row.Outputs == nil {
-				continue
-			}
-			if id, ok := anyFloat(row.Outputs["ID"]); ok && id > 0 {
-				pr, err = c.S.prByID(c.Ctx, c.S.db.R, int64(id))
-				break
-			}
+		// Inside a parallel block, use the immutable pre-parallel open_pr
+		// snapshot so a branch never races on a sibling's open_pr. Outside a
+		// parallel block, pick the last open_pr by (Position, Iteration).
+		var bestID int64
+		if c.inParallel {
+			bestID = c.snapOpenPR
+		} else {
+			c.x.mu.Lock()
+			bestID = c.x.lastOpenPRIDLocked(-1)
+			c.x.mu.Unlock()
+		}
+		if bestID > 0 {
+			pr, err = c.S.prByID(c.Ctx, c.S.db.R, bestID)
 		}
 		if pr == nil && err == nil {
 			err = invalid("%s needs a pull request: name one, or open one in an earlier step", c.def.Name)
@@ -262,6 +266,32 @@ func openPR(c *StepCtx) error {
 	}
 	fp, err := cl.CreatePR(c.Ctx, repo.Forge, repo.Repo, NewPR{Title: strings.TrimSpace(title), Body: body + footer, Head: head, Base: base, Draft: c.Bool("draft")})
 	if err != nil {
+		// Another branch (e.g. parallel open_pr) or an out-of-band open may have
+		// created the PR between our initial lookup and CreatePR; adopt it.
+		var again int64
+		_ = c.S.db.R.QueryRowContext(c.Ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft') AND outside = 0 ORDER BY id DESC LIMIT 1`,
+			repo.Forge.ID, repo.Repo, head).Scan(&again)
+		if again != 0 {
+			pr, perr := c.S.prByID(c.Ctx, c.S.db.R, again)
+			if perr != nil {
+				return perr
+			}
+			c.Logf("%s is already open from %s", pr.URL, head)
+			c.setPROutputs(pr)
+			c.Set("Existing", true)
+			return nil
+		}
+		if open := c.S.openOnForge(c.Ctx, repo.Forge, repo.Repo, head, base); open != nil {
+			pr, rerr := c.S.recordPR(c.Ctx, repo.Forge, repo.Repo, open, true)
+			if rerr != nil {
+				return rerr
+			}
+			c.S.afterPRRecorded(c.Ctx, repo.Forge, pr)
+			c.Logf("%s is already open from %s", pr.URL, head)
+			c.setPROutputs(pr)
+			c.Set("Existing", true)
+			return nil
+		}
 		return fmt.Errorf("open the pull request: %w", err)
 	}
 	if err := c.gateOpenedPR(repo.Forge, repo.Repo, issueKey, head, headSHA, fp); err != nil {
