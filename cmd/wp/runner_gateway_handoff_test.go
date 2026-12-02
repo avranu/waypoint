@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -465,6 +466,82 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 		p.resumeGatewayHandoffs(context.Background())
 		if cancelled.Load() != 1 || finished.Load() != 1 {
 			t.Fatalf("expired checkpoint should cancel & finish job: cancelled=%d finished=%d", cancelled.Load(), finished.Load())
+		}
+	})
+
+	t.Run("claimed job still running past the wait without a checkpoint is stopped", func(t *testing.T) {
+		old := restartJobWait
+		restartJobWait = 50 * time.Millisecond
+		t.Cleanup(func() { restartJobWait = old })
+		var mu sync.Mutex
+		calls := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls[r.URL.Path]++
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/gateway/cancel") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "wp_test")
+		p := newTestProc(t)
+		p.id = 9
+		reportCtx, reportStop := context.WithCancel(context.Background())
+		p.reportCtx = reportCtx
+
+		// Each goroutine unregisters itself before wg.Done, as start() does.
+		launch := func(aj *activeJob, body func()) {
+			p.mu.Lock()
+			p.jobs[aj.id] = aj
+			p.mu.Unlock()
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				defer func() {
+					p.mu.Lock()
+					delete(p.jobs, aj.id)
+					p.mu.Unlock()
+				}()
+				body()
+			}()
+		}
+		slow := &activeJob{id: 7, lane: laneGateway, handoff: handoffClaimed}
+		saved := &activeJob{id: 8, lane: laneGateway, handoff: handoffClaimed}
+		ended := &activeJob{id: 6, lane: laneGateway, handoff: handoffClaimed}
+		// slow: stuck flushing its log until the reports are cut off, then
+		// gives up with no checkpoint and no report that can get through.
+		launch(slow, func() { <-reportCtx.Done() })
+		// saved: checkpoints in time.
+		launch(saved, func() {
+			saved.checkpoint = &gatewayCheckpoint{Job: claimedJob{ID: 8, Kind: "audit"}, View: gatewayTaskView{ID: "task_8"}}
+		})
+		// ended: finished and reported on its own before the wait ran out.
+		launch(ended, func() {})
+
+		p.finishRestart(reportStop, []*activeJob{slow, saved, ended})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if calls["/api/v1/runner/jobs/7/gateway/cancel"] != 1 || calls["/api/v1/runner/jobs/7/finish"] != 1 {
+			t.Fatalf("job still running past the wait must be stopped and reported: %v", calls)
+		}
+		for _, id := range []int{6, 8} {
+			if calls[fmt.Sprintf("/api/v1/runner/jobs/%d/gateway/cancel", id)] != 0 || calls[fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id)] != 0 {
+				t.Fatalf("job %d settled before the wait ran out and must not be stopped: %v", id, calls)
+			}
+		}
+		raw, err := os.ReadFile(p.handoffPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cps []gatewayCheckpoint
+		if err := json.Unmarshal(raw, &cps); err != nil || len(cps) != 1 || cps[0].Job.ID != 8 {
+			t.Fatalf("checkpoint file = %s (%v)", raw, err)
 		}
 	})
 }

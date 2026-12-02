@@ -30,6 +30,10 @@ const (
 // startup discards it instead of resuming stale state.
 const gatewayHandoffMaxAge = 6 * time.Hour
 
+// restartJobWait bounds how long finishRestart waits for claimed jobs to
+// checkpoint before it stops the ones that haven't (a var for tests).
+var restartJobWait = 20 * time.Second
+
 // gatewayCheckpoint is the persisted state of one gateway/audit job suspended
 // across an in-place runner upgrade restart.
 // Unexported helperRun fields (dropWhy, rereadLeads) are only used for logs
@@ -164,7 +168,19 @@ func (p *runnerProc) finishRestart(reportStop context.CancelFunc, claimed []*act
 		p.stopAll(reportStop)
 		return
 	}
-	p.waitJobs(20 * time.Second)
+	p.waitJobs(restartJobWait)
+	// A claimed job still running at this point has neither checkpointed nor
+	// reported its end, and reportStop cuts off any report it sends from now
+	// on. Note which ones these are now: each job goroutine removes itself
+	// from p.jobs before wg.Done, so after wg.Wait none would be found.
+	p.mu.Lock()
+	unsettled := make(map[*activeJob]bool, len(claimed))
+	for _, aj := range claimed {
+		if p.jobs[aj.id] == aj {
+			unsettled[aj] = true
+		}
+	}
+	p.mu.Unlock()
 	reportStop()
 	p.wg.Wait()
 
@@ -175,16 +191,13 @@ func (p *runnerProc) finishRestart(reportStop context.CancelFunc, claimed []*act
 			cps = append(cps, *aj.checkpoint)
 			continue
 		}
-		p.mu.Lock()
-		_, still := p.jobs[aj.id]
-		p.mu.Unlock()
-		if still {
+		if unsettled[aj] {
 			missing = append(missing, aj.id)
 		}
 	}
-	// A claimed job that is still registered but produced no checkpoint (slow
-	// log flush past the wait) would otherwise stay "running" server-side with
-	// its remote task alive; stop it so Waypoint retries it.
+	// A claimed job that outlived the wait without a checkpoint would
+	// otherwise stay "running" server-side with its remote task alive; stop it
+	// so Waypoint retries it.
 	for _, id := range missing {
 		p.logf("Job %d: no gateway checkpoint before restart; stopping it so Waypoint retries it.", id)
 		rctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
