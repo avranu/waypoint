@@ -239,9 +239,12 @@ func (s *Service) reportReviewFor(ctx context.Context, actor *Actor, issueID int
 		if err != nil {
 			return nil, err
 		}
-		if issueID != 0 && reviews == 0 {
-			return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), or attach the report of a review that wasn't kept: `wp worklog %s --review -f FILE`. Then report again.",
-				label, key)
+		if reviews == 0 {
+			if key != "" {
+				return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), or attach the report of a review that wasn't kept: `wp worklog %s --review -f FILE`. Then report again.",
+					label, key)
+			}
+			return nil, invalid("Waypoint kept no report of a reviewer for %s's round, so there is nothing to read \"nothing\" against. Run the review as the adversarial-review agent (its report is kept when it ends), then report again.", label)
 		}
 		if raised > 0 {
 			cmd := "wp audit report"

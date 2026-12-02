@@ -441,6 +441,37 @@ func TestTasklessReportReviewBranch(t *testing.T) {
 	}
 	a.jobDone(len(a.jobs), AutopilotJobResult{Outcome: "reviewing"})
 
+	// A --none report with no reviewer report on record must be refused (audit 2671.1 / 2673.1).
+	if _, err := a.s.ReportReviewBranch(a.ctx, a.ag, "own-review-branch", ReviewReportInput{
+		None:    true,
+		Summary: "Checked auth path",
+	}); err == nil || !strings.Contains(err.Error(), "Waypoint kept no report of a reviewer") {
+		t.Fatalf("--none without reviewer report: err = %v, want refusal", err)
+	}
+
+	// Recording a taskless SubagentStop adversarial review stores a WorkOwnReview
+	// row and allows --none reporting.
+	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event:       "SubagentStop",
+		SessionID:   a.cli,
+		Machine:     "box",
+		AgentType:   "adversarial-review",
+		AgentReport: "Reviewed own-review-branch thoroughly; no issues found.",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	var ownCount int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE kind = ? AND issue_id IS NULL AND project_id = ? AND session_id = ?`,
+		WorkOwnReview, a.p.ID, a.ag.Session).Scan(&ownCount); err != nil || ownCount != 1 {
+		t.Fatalf("taskless own_review rows = %d, %v (want 1)", ownCount, err)
+	}
+	if _, err := a.s.ReportReviewBranch(a.ctx, a.ag, "own-review-branch", ReviewReportInput{
+		None:    true,
+		Summary: "Adversarial subagent reviewed own-review-branch and found no issues.",
+	}); err != nil {
+		t.Fatalf("--none after SubagentStop own review: %v", err)
+	}
+
 	rep, err := a.s.ReportReviewBranch(a.ctx, a.ag, "own-review-branch", ReviewReportInput{
 		Summary: "Checked auth path",
 		Report:  `{"summary":"Found 1 bug","findings":[{"title":"Nil deref","path":"a.go","line":10,"severity":"high","problem":"p is nil","outcome":"fixed","note":"guarded"}]}`,

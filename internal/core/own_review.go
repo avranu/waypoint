@@ -30,18 +30,36 @@ func (s *Service) recordOwnReview(ctx context.Context, t *tx, actor *Actor, x *A
 	if report == "" {
 		return nil
 	}
-	c, err := s.ownReviewTask(ctx, t, x.ID, at, ev.AgentDescription+"\n"+ev.AgentPrompt+"\n"+report)
+	text := ev.AgentDescription + "\n" + ev.AgentPrompt + "\n" + report
+	c, err := s.ownReviewTask(ctx, t, x.ID, at, text)
 	if err != nil {
 		s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "err", err)
 		return nil
 	}
 	if c == nil {
-		return nil
+		c, err = s.ownReviewTaskless(ctx, t, x, at, text)
+		if err != nil {
+			s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "err", err)
+			return nil
+		}
+		if c == nil {
+			return nil
+		}
 	}
 	run, issueID, pid, key := c.run, c.issueID, c.pid, c.key
+	var issueArg, runArg, projArg any
+	if issueID != 0 {
+		issueArg = issueID
+	}
+	if run != 0 {
+		runArg = run
+	}
+	if pid != 0 {
+		projArg = pid
+	}
 	var seen int
-	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = ? AND session_id = ? AND issue_id = ? AND created_at = ? AND body = ?`,
-		WorkOwnReview, x.ID, issueID, at, clipText(report, reviewReportMax)).Scan(&seen); err != nil {
+	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = ? AND session_id = ? AND issue_id IS ? AND created_at = ? AND body = ?`,
+		WorkOwnReview, x.ID, issueArg, at, clipText(report, reviewReportMax)).Scan(&seen); err != nil {
 		s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "task", key, "err", err)
 		return nil
 	} else if seen > 0 {
@@ -51,17 +69,51 @@ func (s *Service) recordOwnReview(ctx context.Context, t *tx, actor *Actor, x *A
 	if x.userID != 0 {
 		uid = x.userID
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, kind, state, session_id, run_id, user_id, agent, prompt, body, reason, read_state, read_at, ended_at, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		issueID, WorkOwnReview, RoundDone, x.ID, run, uid, actor.AgentName(), clipText(strings.TrimSpace(ev.AgentPrompt), ownReviewPromptMax),
+	res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, user_id, agent, prompt, body, reason, read_state, read_at, ended_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		issueArg, projArg, WorkOwnReview, RoundDone, x.ID, runArg, uid, actor.AgentName(), clipText(strings.TrimSpace(ev.AgentPrompt), ownReviewPromptMax),
 		clipText(report, reviewReportMax), ownReviewBy(ev), readPending, at, at, at, at)
 	if err != nil {
 		s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "task", key, "err", err)
 		return nil
 	}
 	id, _ := res.LastInsertId()
-	t.emit(&Event{Kind: EvIssueWorkLog, ProjectID: pid, IssueID: issueID, IssueKey: key, New: WorkOwnReview, Data: map[string]any{"entry": id, "state": WorkOwnReview}})
+	if issueID != 0 {
+		t.emit(&Event{Kind: EvIssueWorkLog, ProjectID: pid, IssueID: issueID, IssueKey: key, New: WorkOwnReview, Data: map[string]any{"entry": id, "state": WorkOwnReview}})
+	}
 	return nil
+}
+
+// ownReviewTaskless finds the active (or recently ended) taskless pre-PR
+// review round in session x when no task run owns the review and the review
+// text does not name a task key (WP-2158).
+func (s *Service) ownReviewTaskless(ctx context.Context, t *tx, x *AgentSession, at int64, text string) (*ownReviewRun, error) {
+	var openRuns int
+	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE session_id = ? AND ended_at IS NULL`, x.ID).Scan(&openRuns); err != nil || openRuns > 0 {
+		return nil, err
+	}
+	if named, err := s.namesATask(ctx, t, text); err != nil || named {
+		return nil, err
+	}
+	var pid int64
+	var branch string
+	err := t.QueryRowContext(ctx, `SELECT coalesce(w.project_id, 0), coalesce(json_extract(w.before_pr, '$.branch'), '')
+		FROM work_log w
+		WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != ''
+			AND json_valid(w.before_pr)
+			AND (w.state IN ('pending', 'running') OR coalesce(w.ended_at, w.updated_at) >= ?)
+		ORDER BY (w.state IN ('pending', 'running')) DESC, w.id DESC LIMIT 1`,
+		x.ID, at-ownReviewAfterRun.Milliseconds()).Scan(&pid, &branch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if pid == 0 && x.projectID.Valid {
+		pid = x.projectID.Int64
+	}
+	return &ownReviewRun{pid: pid, key: branch}, nil
 }
 
 // ownReviewAttached: an own review's reviewer when an agent attached its
