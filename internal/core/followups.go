@@ -1009,6 +1009,11 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	kind, id := stepKeySource(stepKey)
 	n, err := strconv.ParseInt(id, 10, 64)
 	switch kind {
+	case "stage":
+		bound = true
+		if err == nil {
+			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
+		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {

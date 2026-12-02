@@ -1,0 +1,949 @@
+package pipeline
+
+import (
+	"fmt"
+	"path"
+	"strings"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
+)
+
+// ScreenshotInfo describes one image attachment on the shipped issue (or its comments).
+type ScreenshotInfo struct {
+	ID          int64
+	Name        string
+	ContentType string
+	Review      bool   // wp shot review screenshot (attachments.review = 1)
+	Agent       string // non-empty when uploaded by an agent
+	CreatedAt   time.Time
+}
+
+// TestEvidenceSnapshot is the server's recorded test_evidence for the shipped commit/tree.
+type TestEvidenceSnapshot struct {
+	Outcome     string // pass | fail | empty | none
+	Line        string
+	Passed      int
+	Failed      int
+	Skipped     int
+	Units       int
+	Packages    []string
+	Commands    []string
+	HasRunOnSHA bool
+}
+
+// DeterministicInput is everything the zero-token pre-ship gates evaluate.
+type DeterministicInput struct {
+	Diff           string
+	Numstat        string
+	Paths          []string
+	Domains        []string // Optional precomputed diff-content domains (when Diff is omitted on held replay)
+	Clipped        bool
+	HasLinkedIssue bool
+	IssueKey       string
+	Screenshots    []ScreenshotInfo
+	TestEvidence   *TestEvidenceSnapshot
+	WorkStartedAt  time.Time
+	IssueCreatedAt time.Time
+}
+
+// DeterministicFinding is one concrete issue raised by a deterministic check.
+type DeterministicFinding struct {
+	Check   string `json:"check"`
+	Path    string `json:"path,omitempty"`
+	Line    int    `json:"line,omitempty"`
+	Rule    string `json:"rule"`
+	Message string `json:"message"`
+}
+
+// DeterministicResult is the outcome of one deterministic pre-ship check.
+type DeterministicResult struct {
+	Check      string                 `json:"check"`
+	Mode       string                 `json:"mode"`    // off | warn | block
+	Verdict    string                 `json:"verdict"` // pass | warn | fail | skipped
+	Blocked    bool                   `json:"blocked,omitempty"`
+	Summary    string                 `json:"summary"`
+	Findings   []DeterministicFinding `json:"findings,omitempty"`
+	DurationMS int64                  `json:"duration_ms"`
+}
+
+// DeterministicReport aggregates all deterministic pre-ship check results.
+type DeterministicReport struct {
+	Profile  DiffProfile           `json:"profile"`
+	Blocked  bool                  `json:"blocked"`
+	Results  []DeterministicResult `json:"results"`
+	Warnings []string              `json:"warnings,omitempty"`
+	Failures []string              `json:"failures,omitempty"`
+}
+
+// --- Secret Scanner (unbounded, zero test/doc exemptions, redacted output) ---
+
+type secretPattern struct {
+	name        string
+	mustContain string
+	re          *lazyre.Regexp
+}
+
+// secretAssign is what stands between a credential's name and its quoted
+// value: =, : or Go's :=, or a string type before the = (Go, TypeScript,
+// Rust), then the opening quote (audit 2467.4).
+const secretAssign = `(?:(?:\s*:\s*|\s+)(?:string|String|&(?:'static\s+)?str|str)\s*=|\s*(?::=|[:=]))\s*["'` + "`]"
+
+var secretPatterns = []secretPattern{
+	{name: "private_key", re: lazyre.New(`-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP |ENCRYPTED )?PRIVATE KEY(?: BLOCK)?-----`)},
+	{name: "aws_access_key", re: lazyre.New(`\b(?:AKIA|ASIA|AIDA|AROA)[0-9A-Z]{16}\b`)},
+	{name: "aws_secret_key", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_]*aws_secret_access_key["']?)` + secretAssign + `([A-Za-z0-9/+=]{40})["'` + "`]")},
+	{name: "aws_secret_key_unquoted", re: lazyre.New(`(?i)(?:[A-Za-z0-9_]*aws_secret_access_key)\s*[:=]\s*([A-Za-z0-9/+=]{40})(?:[\s#;]|$)`)},
+	{name: "github_pat", re: lazyre.New(`\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{30,}\b`)},
+	{name: "github_fine_pat", re: lazyre.New(`\bgithub_pat_[A-Za-z0-9_]{30,}\b`)},
+	{name: "gitlab_pat", re: lazyre.New(`\bglpat-[A-Za-z0-9_-]{20,}\b`)},
+	{name: "anthropic_key", re: lazyre.New(`\bsk-ant-[A-Za-z0-9_-]{20,}\b`)},
+	{name: "openai_key", re: lazyre.New(`\bsk-(?:proj|svcacct)-[A-Za-z0-9_-]{20,}\b|\bsk-[A-Za-z0-9]{48,}\b`)},
+	{name: "google_api_key", re: lazyre.New(`\bAIza[0-9A-Za-z_-]{35}\b`)},
+	{name: "slack_token", re: lazyre.New(`\bxox[baprs]-[0-9A-Za-z-]{16,}\b`)},
+	{name: "slack_webhook", mustContain: "https://hooks.slack.com/services/", re: lazyre.New(`services/T[A-Z0-9]{8,}/B[A-Z0-9]{8,}/[A-Za-z0-9]{20,}`)},
+	{name: "stripe_live_key", re: lazyre.New(`\b(?:sk|rk)_live_[0-9A-Za-z]{20,}\b`)},
+	{name: "sendgrid_key", re: lazyre.New(`\bSG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\b`)},
+	{name: "twilio_key", re: lazyre.New(`\bSK[0-9a-f]{32}\b`)},
+	{name: "npm_token", re: lazyre.New(`\bnpm_[A-Za-z0-9]{30,}\b`)},
+	{name: "pypi_token", re: lazyre.New(`\bpypi-[A-Za-z0-9_-]{30,}\b`)},
+	{name: "huggingface_token", re: lazyre.New(`\bhf_[A-Za-z0-9]{30,}\b`)},
+	{name: "db_url_credentials", re: lazyre.New(`(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|amqp)://[^/\s:@"'` + "`" + `]+:([^/\s@"'` + "`" + `]{6,})@([^\s"'` + "`" + `/:]+)`)},
+	{name: "generic_secret_literal", re: lazyre.New(`(?i)(?:["']?[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret)["']?)` + secretAssign + `([A-Za-z0-9+/=_-]{24,})["'` + "`]")},
+	{name: "generic_secret_unquoted", re: lazyre.New(`(?i)(?:[A-Za-z0-9_-]*(?:api[_-]?key|secret[_-]?key|private[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|signing[_-]?secret|webhook[_-]?secret))\s*[:=]\s*([A-Za-z0-9+/=_-]{24,})(?:[\s#;]|$)`)},
+}
+
+var placeholderWords = []string{
+	"example", "dummy", "placeholder", "replace_me", "replaceme", "changeme",
+	"your_api_key", "your-api-key", "your_token", "your-token", "redacted",
+	"fake_key", "fake-key", "not_a_real", "not-a-real", "test_only_placeholder",
+}
+
+func isConfigOrEnvPath(p string) bool {
+	base := strings.ToLower(path.Base(p))
+	ext := strings.ToLower(path.Ext(p))
+	if base == ".env" || strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || base == "dockerfile" || strings.HasPrefix(base, "dockerfile.") {
+		return true
+	}
+	switch ext {
+	case ".env", ".yml", ".yaml", ".toml", ".ini", ".conf", ".cfg", ".properties", ".sh":
+		return true
+	}
+	return false
+}
+
+func isTemplateInterpolation(s string) bool {
+	t := strings.TrimSpace(s)
+	if t == "" {
+		return false
+	}
+	if strings.Contains(t, "${") || strings.Contains(t, "{{") || strings.HasPrefix(t, "$") {
+		return true
+	}
+	if (strings.HasPrefix(t, "{") && strings.HasSuffix(t, "}")) ||
+		(strings.HasPrefix(t, "<") && strings.HasSuffix(t, ">")) {
+		return true
+	}
+	return false
+}
+
+// isNonSecretIdentifier rejects obvious non-secret string constants such as
+// ALL_CAPS_ENV_VAR_NAMES (e.g. WAYPOINT_FORGE_API_KEY_FILE) and lowercase
+// hyphenated/snake_case header or error slugs (e.g. x-forwarded-access-token).
+func isNonSecretIdentifier(s string) bool {
+	if s == "" {
+		return false
+	}
+	allUpperUnderscore := strings.Contains(s, "_")
+	allLowerDelim := strings.Contains(s, "-") || strings.Contains(s, "_")
+	hasDigit := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+		isUpperNum := (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+		if !isUpperNum {
+			allUpperUnderscore = false
+		}
+		isLowerDelim := (c >= 'a' && c <= 'z') || c == '-' || c == '_'
+		if !isLowerDelim {
+			allLowerDelim = false
+		}
+	}
+	if allUpperUnderscore {
+		return true
+	}
+	if allLowerDelim && !hasDigit {
+		return true
+	}
+	return false
+}
+
+func isLocalDevHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	switch h {
+	case "localhost", "127.0.0.1", "::1", "[::1]", "host.docker.internal":
+		return true
+	}
+	return false
+}
+
+func isLocalDevPassword(pass string) bool {
+	switch strings.ToLower(strings.TrimSpace(pass)) {
+	case "postgres", "password", "passwd", "secret", "admin", "root", "test", "testing", "dev", "development", "local", "changeme", "default", "waypoint", "123456", "12345678":
+		return true
+	}
+	return false
+}
+
+func looksLikePlaceholder(s string) bool {
+	low := strings.ToLower(s)
+	for _, w := range placeholderWords {
+		if strings.Contains(low, w) {
+			return true
+		}
+	}
+	// Strip known prefixes before checking for low-diversity repeated characters (e.g. "ghp_xxxxxxxxxxxx...").
+	val := s
+	for _, pfx := range []string{"ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "glpat-", "sk-ant-", "sk-proj-", "sk-svcacct-", "sk-", "sk_live_", "rk_live_", "xoxb-", "xoxp-", "xoxa-", "npm_", "pypi-", "hf_", "AIza"} {
+		if strings.HasPrefix(val, pfx) {
+			val = strings.TrimPrefix(val, pfx)
+			break
+		}
+	}
+	if len(val) >= 12 {
+		uniq := make(map[byte]bool, 16)
+		for i := 0; i < len(val); i++ {
+			uniq[val[i]] = true
+		}
+		if len(uniq) <= 3 {
+			return true
+		}
+	}
+	return false
+}
+
+// addedDiffLine is one added line in a unified diff with its file path and new-file line number.
+type addedDiffLine struct {
+	path string
+	line int
+	text string
+}
+
+// diffHunk holds removed and added lines of one unified diff hunk for hygiene checks.
+type diffHunk struct {
+	path    string
+	newLine int
+	removed []string
+	added   []addedDiffLine
+}
+
+var diffHunkHeaderRE = lazyre.New(`^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@`)
+
+func parseDiffHunks(diff string) []diffHunk {
+	if diff == "" {
+		return nil
+	}
+	var hunks []diffHunk
+	var oldFile, curFile string
+	var cur *diffHunk
+	var wantDel, wantAdd, lineNo int
+
+	flush := func() {
+		if cur != nil && cur.path != "" && (len(cur.added) > 0 || len(cur.removed) > 0) {
+			hunks = append(hunks, *cur)
+		}
+		cur = nil
+	}
+
+	for _, raw := range strings.Split(diff, "\n") {
+		if cur != nil && wantDel+wantAdd > 0 {
+			switch {
+			case strings.HasPrefix(raw, `\`):
+				continue
+			case strings.HasPrefix(raw, "-") && wantDel > 0:
+				cur.removed = append(cur.removed, raw[1:])
+				wantDel--
+			case strings.HasPrefix(raw, "+") && wantAdd > 0:
+				cur.added = append(cur.added, addedDiffLine{path: curFile, line: lineNo, text: raw[1:]})
+				lineNo++
+				wantAdd--
+			case strings.HasPrefix(raw, " "):
+				if wantDel > 0 {
+					wantDel--
+				}
+				if wantAdd > 0 {
+					wantAdd--
+				}
+				lineNo++
+			default:
+				wantDel, wantAdd = 0, 0
+				flush()
+				// Fall through to check header on this line.
+				goto header
+			}
+			if wantDel+wantAdd == 0 {
+				flush()
+			}
+			continue
+		}
+	header:
+		switch {
+		case strings.HasPrefix(raw, "diff --git "):
+			flush()
+			oldFile, curFile = "", ""
+		case strings.HasPrefix(raw, "--- "):
+			name := strings.TrimSpace(raw[4:])
+			if name == "/dev/null" {
+				oldFile = ""
+			} else {
+				oldFile = cleanDiffPath(strings.TrimPrefix(cleanDiffPath(name), "a/"))
+			}
+		case strings.HasPrefix(raw, "+++ "):
+			name := strings.TrimSpace(raw[4:])
+			if name == "/dev/null" {
+				// Preserve oldFile so removed lines from deleted files (e.g. deleted test files)
+				// are still visible to hygiene checks; deleted files have no added lines.
+				curFile = oldFile
+			} else {
+				curFile = cleanDiffPath(strings.TrimPrefix(cleanDiffPath(name), "b/"))
+			}
+		case strings.HasPrefix(raw, "@@ "):
+			flush()
+			if m := diffHunkHeaderRE.FindStringSubmatch(raw); m != nil && curFile != "" {
+				wantDel = parseHunkLen(m[1])
+				lineNo = parseHunkLen(m[2])
+				wantAdd = parseHunkLen(m[3])
+				if wantDel+wantAdd > 0 {
+					cur = &diffHunk{path: curFile, newLine: lineNo}
+				}
+			}
+		}
+	}
+	flush()
+	return hunks
+}
+
+// allowSecretMarker on an added line says its value is synthetic or meant to
+// be there.
+const allowSecretMarker = "wp:allow-secret"
+
+// ScanSecrets reports the potential secrets on a diff's added lines, one per
+// line, with the matched values redacted. A value is allowed in a file once
+// any added line of that file holding it carries wp:allow-secret, so in a
+// commit-by-commit diff a later commit's marker clears the earlier commits
+// that added the value unmarked (audit 2467.10). A private key's header says
+// nothing of which key it opens, so it is allowed on its own line only.
+func ScanSecrets(diff string) []DeterministicFinding {
+	hunks := parseDiffHunks(diff)
+	type value struct{ path, secret string }
+	allowed := map[value]bool{}
+	for _, h := range hunks {
+		for _, al := range h.added {
+			if !strings.Contains(strings.ToLower(al.text), allowSecretMarker) {
+				continue
+			}
+			for _, m := range matchSecrets(al.path, al.text) {
+				if m.rule != "private_key" {
+					allowed[value{al.path, m.secret}] = true
+				}
+			}
+		}
+	}
+	var findings []DeterministicFinding
+	for _, h := range hunks {
+		for _, al := range h.added {
+			if strings.Contains(strings.ToLower(al.text), allowSecretMarker) {
+				continue
+			}
+			for _, m := range matchSecrets(al.path, al.text) {
+				if allowed[value{al.path, m.secret}] {
+					continue
+				}
+				findings = append(findings, DeterministicFinding{
+					Check:   "secrets",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    m.rule,
+					Message: fmt.Sprintf("Potential %s detected at %s:%d ([REDACTED])", m.rule, al.path, al.line),
+				})
+				break // one finding per added line is enough
+			}
+		}
+	}
+	return findings
+}
+
+type secretMatch struct{ rule, secret string }
+
+// matchSecrets is every pattern's match on one line of the file at path,
+// less placeholders, in the patterns' order.
+func matchSecrets(path, line string) []secretMatch {
+	isCfg := isConfigOrEnvPath(path)
+	var out []secretMatch
+	for _, sp := range secretPatterns {
+		if sp.mustContain != "" && !strings.Contains(line, sp.mustContain) {
+			continue
+		}
+		if (sp.name == "aws_secret_key_unquoted" || sp.name == "generic_secret_unquoted") && !isCfg {
+			continue
+		}
+		m := sp.re.FindStringSubmatch(line)
+		if m == nil {
+			continue
+		}
+		ruleName := sp.name
+		switch ruleName {
+		case "aws_secret_key_unquoted":
+			ruleName = "aws_secret_key"
+		case "generic_secret_unquoted":
+			ruleName = "generic_secret_literal"
+		}
+		candidate := m[0]
+		if len(m) > 1 && m[1] != "" {
+			candidate = m[1]
+		}
+		if ruleName == "db_url_credentials" {
+			pass := m[1]
+			host := ""
+			if len(m) > 2 {
+				host = m[2]
+			}
+			if isTemplateInterpolation(pass) || looksLikePlaceholder(pass) {
+				continue
+			}
+			if isLocalDevHost(host) && isLocalDevPassword(pass) {
+				continue
+			}
+		} else if ruleName == "generic_secret_literal" {
+			if isTemplateInterpolation(candidate) || isNonSecretIdentifier(candidate) || looksLikePlaceholder(candidate) {
+				continue
+			}
+		} else if ruleName != "private_key" {
+			if isTemplateInterpolation(candidate) || looksLikePlaceholder(candidate) {
+				continue
+			}
+		}
+		out = append(out, secretMatch{rule: ruleName, secret: candidate})
+	}
+	return out
+}
+
+// --- Diff Hygiene Scanner (separate cap from secrets) ---
+
+const maxHygieneFindings = 50
+
+var (
+	bareNoLintRE     = lazyre.New(`//\s*nolint(?::[a-zA-Z0-9_,-]+)?\s*$`)
+	bareTSIgnoreRE   = lazyre.New(`//\s*@ts-(?:ignore|expect-error)\s*$`)
+	bareESLintDisRE  = lazyre.New(`(?://|/\*)\s*eslint-disable(?:-next-line|-line)?\s*(?:\*/)?\s*$`)
+	barePyNoqaRE     = lazyre.New(`#\s*(?:noqa|type:\s*ignore)\s*$`)
+	skippedTestRE    = lazyre.New(`(?:\b(?:t\.Skip(?:f|Now)?\s*\(|(?:it|test|describe)\.skip\s*\(|(?:xit|xdescribe)\s*\()|@pytest\.mark\.skip\b|#\[ignore\])`)
+	debugPrintRE     = lazyre.New(`\b(?:console\.log\s*\(|debugger\s*;|breakpoint\s*\(\)|pdb\.set_trace\s*\(\))`)
+	unlinkedTodoRE   = lazyre.New(`(?i)(?://|#|/\*)\s*(?:TODO|FIXME|HACK)\b(.*)$`)
+	issueKeyRE       = lazyre.New(`\b[A-Z][A-Z0-9]{1,9}-[0-9]+\b`)
+	notImplementedRE = lazyre.New(`panic\(\s*"(?:not implemented|todo|unimplemented)"\s*\)|throw new Error\(\s*['"](?:not implemented|todo)['"]\s*\)`)
+	testAssertionRE  = lazyre.New(`\b(?:t\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)\s*\(|assert\.|require\.|expect\s*\(|assertEqual|assertRaises)`)
+)
+
+func scanDiffHygiene(diff string) []DeterministicFinding {
+	hunks := parseDiffHunks(diff)
+	var findings []DeterministicFinding
+	add := func(f DeterministicFinding) bool {
+		if len(findings) >= maxHygieneFindings {
+			return false
+		}
+		findings = append(findings, f)
+		return true
+	}
+
+	type fileAssertDelta struct {
+		removed   int
+		added     int
+		firstLine int
+	}
+	assertDeltas := make(map[string]*fileAssertDelta)
+	var assertOrder []string
+
+	for _, h := range hunks {
+		cls := classifyProfileFile(h.path)
+		if cls == "doc" || cls == "config" {
+			continue
+		}
+		isTest := cls == "test"
+
+		for _, al := range h.added {
+			line := al.text
+			switch {
+			case bareNoLintRE.MatchString(line) || bareTSIgnoreRE.MatchString(line) || bareESLintDisRE.MatchString(line) || barePyNoqaRE.MatchString(line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "unjustified_suppression",
+					Message: fmt.Sprintf("Unjustified linter/type suppression at %s:%d (explain why)", al.path, al.line),
+				}) {
+					return findings
+				}
+			case isTest && skippedTestRE.MatchString(line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "skipped_test",
+					Message: fmt.Sprintf("Skipped/disabled test added at %s:%d", al.path, al.line),
+				}) {
+					return findings
+				}
+			case !isTest && debugPrintRE.MatchString(line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "debug_log",
+					Message: fmt.Sprintf("Leftover debug statement at %s:%d", al.path, al.line),
+				}) {
+					return findings
+				}
+			case notImplementedRE.MatchString(line):
+				if !add(DeterministicFinding{
+					Check:   "diff_hygiene",
+					Path:    al.path,
+					Line:    al.line,
+					Rule:    "stub",
+					Message: fmt.Sprintf("Unimplemented stub/panic added at %s:%d", al.path, al.line),
+				}) {
+					return findings
+				}
+			default:
+				if m := unlinkedTodoRE.FindStringSubmatch(line); m != nil && !issueKeyRE.MatchString(m[1]) {
+					if !add(DeterministicFinding{
+						Check:   "diff_hygiene",
+						Path:    al.path,
+						Line:    al.line,
+						Rule:    "unlinked_todo",
+						Message: fmt.Sprintf("TODO/FIXME/HACK without a linked task key at %s:%d", al.path, al.line),
+					}) {
+						return findings
+					}
+				}
+			}
+		}
+
+		// Accumulate removed vs added test assertions per file across hunks so
+		// moving/refactoring assertions within a test file does not false-positive,
+		// while deleting assertions (or deleting an entire test file) is caught.
+		if isTest {
+			d, ok := assertDeltas[h.path]
+			if !ok {
+				d = &fileAssertDelta{firstLine: h.newLine}
+				assertDeltas[h.path] = d
+				assertOrder = append(assertOrder, h.path)
+			}
+			for _, r := range h.removed {
+				if testAssertionRE.MatchString(r) {
+					d.removed++
+				}
+			}
+			for _, a := range h.added {
+				if testAssertionRE.MatchString(a.text) {
+					d.added++
+				}
+			}
+		}
+	}
+
+	for _, p := range assertOrder {
+		d := assertDeltas[p]
+		if d.removed > 0 && d.added == 0 {
+			if !add(DeterministicFinding{
+				Check:   "diff_hygiene",
+				Path:    p,
+				Line:    d.firstLine,
+				Rule:    "deleted_assertion",
+				Message: fmt.Sprintf("%d test assertion(s) removed without replacement in %s", d.removed, p),
+			}) {
+				return findings
+			}
+		}
+	}
+	return findings
+}
+
+// --- Deterministic Gate Evaluation ---
+
+// EvalDeterministic runs all configured zero-token pre-ship deterministic checks
+// against in and returns a complete report with per-check verdicts, warnings,
+// and blocking failures.
+func EvalDeterministic(cfg Config, in DeterministicInput) DeterministicReport {
+	var uiGlobs []string
+	if dc, ok := cfg.Deterministic["ui_screenshots"]; ok {
+		uiGlobs = dc.UIGlobs
+	}
+	prof := ClassifyDiff(in.Paths, in.Diff, in.Numstat, uiGlobs)
+	if len(in.Domains) > 0 {
+		seen := make(map[string]bool, len(prof.Domains)+len(in.Domains))
+		for _, d := range prof.Domains {
+			seen[d] = true
+		}
+		for _, d := range in.Domains {
+			seen[d] = true
+		}
+		ordered := make([]string, 0, len(seen))
+		for _, d := range AllDomains {
+			if seen[d] {
+				ordered = append(ordered, d)
+			}
+		}
+		prof.Domains = ordered
+	}
+	rep := DeterministicReport{Profile: prof}
+
+	modeOf := func(id, def string) string {
+		if dc, ok := cfg.Deterministic[id]; ok && dc.Mode != "" {
+			return dc.Mode
+		}
+		return def
+	}
+
+	record := func(res DeterministicResult) {
+		rep.Results = append(rep.Results, res)
+		switch res.Verdict {
+		case VerdictWarn:
+			if res.Summary != "" {
+				rep.Warnings = append(rep.Warnings, fmt.Sprintf("[%s] %s", res.Check, res.Summary))
+			}
+		case VerdictFail:
+			rep.Blocked = true
+			if res.Summary != "" {
+				rep.Failures = append(rep.Failures, fmt.Sprintf("[%s] %s", res.Check, res.Summary))
+			}
+		}
+	}
+
+	// 1. Secrets scanner (default: block)
+	record(evalSecretsCheck(modeOf("secrets", ModeBlock), in))
+
+	// 2. Diff hygiene scanner (default: warn)
+	record(evalDiffHygieneCheck(modeOf("diff_hygiene", ModeWarn), in))
+
+	// 3. UI screenshots check (default: warn)
+	record(evalUIScreenshotsCheck(modeOf("ui_screenshots", ModeWarn), prof, in))
+
+	// 4. Targeted tests check (default: warn)
+	record(evalTargetedTestsCheck(modeOf("targeted_tests", ModeWarn), prof, in))
+
+	// 5. Test coverage delta check (default: warn)
+	record(evalTestCoverageDeltaCheck(modeOf("test_coverage_delta", ModeWarn), prof))
+
+	return rep
+}
+
+func applyGateMode(check, mode string, findings []DeterministicFinding, summary string, dur time.Duration) DeterministicResult {
+	res := DeterministicResult{
+		Check:      check,
+		Mode:       mode,
+		Findings:   findings,
+		DurationMS: dur.Milliseconds(),
+	}
+	if len(findings) == 0 {
+		res.Verdict = VerdictPass
+		res.Summary = summary
+		if res.Summary == "" {
+			res.Summary = "clean"
+		}
+		return res
+	}
+	res.Summary = summary
+	if mode == ModeBlock {
+		res.Verdict = VerdictFail
+		res.Blocked = true
+	} else {
+		res.Verdict = VerdictWarn
+	}
+	return res
+}
+
+func evalSecretsCheck(mode string, in DeterministicInput) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "secrets", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	if strings.TrimSpace(in.Diff) == "" {
+		summary := "no diff payload to scan"
+		if in.Clipped {
+			summary = "diff exceeded 256KiB server payload cap; covered by local pre-push secret scan"
+		}
+		return DeterministicResult{Check: "secrets", Mode: mode, Verdict: VerdictSkipped, Summary: summary}
+	}
+	start := time.Now()
+	findings := ScanSecrets(in.Diff)
+	var summary string
+	if len(findings) > 0 {
+		summary = fmt.Sprintf("found %d potential secret(s): %s", len(findings), findings[0].Message)
+		if len(findings) > 1 {
+			summary += fmt.Sprintf(" (+%d more)", len(findings)-1)
+		}
+	} else {
+		summary = "no secrets found"
+	}
+	return applyGateMode("secrets", mode, findings, summary, time.Since(start))
+}
+
+func evalDiffHygieneCheck(mode string, in DeterministicInput) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "diff_hygiene", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	if strings.TrimSpace(in.Diff) == "" {
+		summary := "no diff payload to scan"
+		if in.Clipped {
+			summary = "diff exceeded 256KiB server payload cap; hygiene scan skipped"
+		}
+		return DeterministicResult{Check: "diff_hygiene", Mode: mode, Verdict: VerdictSkipped, Summary: summary}
+	}
+	start := time.Now()
+	findings := scanDiffHygiene(in.Diff)
+	var summary string
+	if len(findings) > 0 {
+		summary = fmt.Sprintf("found %d diff hygiene issue(s): %s", len(findings), findings[0].Message)
+		if len(findings) > 1 {
+			summary += fmt.Sprintf(" (+%d more)", len(findings)-1)
+		}
+	} else {
+		summary = "no diff hygiene issues found"
+	}
+	return applyGateMode("diff_hygiene", mode, findings, summary, time.Since(start))
+}
+
+func evalUIScreenshotsCheck(mode string, prof DiffProfile, in DeterministicInput) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "ui_screenshots", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	start := time.Now()
+	if !prof.RenderedUI {
+		return DeterministicResult{Check: "ui_screenshots", Mode: mode, Verdict: VerdictPass, Summary: "no rendered UI files changed", DurationMS: time.Since(start).Milliseconds()}
+	}
+	if !in.HasLinkedIssue {
+		f := []DeterministicFinding{{
+			Check:   "ui_screenshots",
+			Rule:    "missing_issue_for_ui",
+			Message: fmt.Sprintf("Rendered UI files changed (%s) with no linked issue to verify screenshots on", strings.Join(prof.UIFiles[:min(3, len(prof.UIFiles))], ", ")),
+		}}
+		return applyGateMode("ui_screenshots", mode, f, f[0].Message, time.Since(start))
+	}
+	verified := 0
+	for _, s := range in.Screenshots {
+		if !strings.HasPrefix(strings.ToLower(s.ContentType), "image/") {
+			continue
+		}
+		// Only count genuine verification screenshots:
+		// 1. Explicit review screenshots (`wp shot`, attachments.review = 1).
+		// 2. Images uploaded after work started on the issue (never pre-work bug reports,
+		//    even if an agent filed the issue with an image).
+		// 3. When no work-start timestamp is recorded, images uploaded clearly after
+		//    the issue was created (> 1m after IssueCreatedAt).
+		switch {
+		case s.Review:
+			verified++
+		case !in.WorkStartedAt.IsZero():
+			if !s.CreatedAt.Before(in.WorkStartedAt) {
+				verified++
+			}
+		case !in.IssueCreatedAt.IsZero():
+			if s.CreatedAt.After(in.IssueCreatedAt.Add(time.Minute)) {
+				verified++
+			}
+		case s.Agent != "":
+			verified++
+		}
+	}
+	if verified > 0 {
+		return DeterministicResult{
+			Check:      "ui_screenshots",
+			Mode:       mode,
+			Verdict:    VerdictPass,
+			Summary:    fmt.Sprintf("%d verification screenshot(s) attached to %s", verified, in.IssueKey),
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	msg := fmt.Sprintf("Rendered UI files changed (%s) but no verification screenshot is attached to %s (attach screenshots with `wp shot` or `wp attach`)",
+		strings.Join(prof.UIFiles[:min(3, len(prof.UIFiles))], ", "), in.IssueKey)
+	f := []DeterministicFinding{{Check: "ui_screenshots", Path: prof.UIFiles[0], Rule: "missing_ui_screenshot", Message: msg}}
+	return applyGateMode("ui_screenshots", mode, f, msg, time.Since(start))
+}
+
+func evalTargetedTestsCheck(mode string, prof DiffProfile, in DeterministicInput) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "targeted_tests", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	start := time.Now()
+	if in.TestEvidence == nil && prof.Unknown && !in.HasLinkedIssue {
+		return DeterministicResult{Check: "targeted_tests", Mode: mode, Verdict: VerdictSkipped, Summary: "no diff or commit metadata to verify test targeting", DurationMS: time.Since(start).Milliseconds()}
+	}
+	if !prof.Unknown && len(prof.CodeFiles) == 0 && len(prof.TestFiles) == 0 {
+		return DeterministicResult{Check: "targeted_tests", Mode: mode, Verdict: VerdictPass, Summary: "no code or test files changed", DurationMS: time.Since(start).Milliseconds()}
+	}
+	ev := in.TestEvidence
+	if ev == nil || !ev.HasRunOnSHA || ev.Outcome == "" || ev.Outcome == "none" {
+		msg := "No test run recorded on the shipped commit (run targeted tests via `wp testsum` or `make check` before shipping)"
+		if ev != nil && ev.Line != "" {
+			msg = ev.Line
+		}
+		f := []DeterministicFinding{{Check: "targeted_tests", Rule: "no_test_run", Message: msg}}
+		return applyGateMode("targeted_tests", mode, f, msg, time.Since(start))
+	}
+	if ev.Outcome == "fail" || ev.Failed > 0 {
+		msg := "Recorded tests on the shipped commit failed"
+		if ev.Line != "" {
+			msg = ev.Line
+		}
+		f := []DeterministicFinding{{Check: "targeted_tests", Rule: "tests_failed", Message: msg}}
+		return applyGateMode("targeted_tests", mode, f, msg, time.Since(start))
+	}
+	if ev.Outcome == "empty" || (ev.Passed == 0 && ev.Units == 0) {
+		msg := "Recorded test command on the shipped commit matched 0 tests"
+		if ev.Line != "" {
+			msg = ev.Line
+		}
+		f := []DeterministicFinding{{Check: "targeted_tests", Rule: "tests_empty", Message: msg}}
+		return applyGateMode("targeted_tests", mode, f, msg, time.Since(start))
+	}
+
+	// Verify package/directory targeting when changed Go/JS code dirs and recorded packages are both known.
+	if len(prof.CodeFiles) > 0 && len(ev.Packages) > 0 {
+		if uncovered := uncoveredChangedDirs(ev.Packages, prof.CodeFiles); len(uncovered) > 0 {
+			shown := uncovered
+			if len(shown) > 3 {
+				shown = shown[:3]
+			}
+			msg := fmt.Sprintf("Tests passed (%s) but changed code directories were not covered by recorded test packages (%s)",
+				ev.Line, strings.Join(shown, ", "))
+			f := []DeterministicFinding{{Check: "targeted_tests", Path: prof.CodeFiles[0], Rule: "untargeted_tests", Message: msg}}
+			return applyGateMode("targeted_tests", mode, f, msg, time.Since(start))
+		}
+	}
+
+	summary := ev.Line
+	if summary == "" {
+		summary = fmt.Sprintf("targeted tests passed (%d passed)", ev.Passed)
+	}
+	return DeterministicResult{Check: "targeted_tests", Mode: mode, Verdict: VerdictPass, Summary: summary, DurationMS: time.Since(start).Milliseconds()}
+}
+
+func changedDirs(files []string, limit int) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, f := range files {
+		d := path.Dir(f)
+		if d == "." {
+			d = ""
+		}
+		if !seen[d] {
+			seen[d] = true
+			if d == "" {
+				out = append(out, ".")
+			} else {
+				out = append(out, d)
+			}
+			if limit > 0 && len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func uncoveredChangedDirs(packages, codeFiles []string) []string {
+	var normPkgs []string
+	for _, rawPkg := range packages {
+		if pkg := strings.ToLower(strings.TrimSpace(rawPkg)); pkg != "" {
+			normPkgs = append(normPkgs, pkg)
+		}
+	}
+	if len(normPkgs) == 0 {
+		return nil
+	}
+	var goFiles []string
+	for _, f := range codeFiles {
+		if strings.EqualFold(path.Ext(f), ".go") {
+			goFiles = append(goFiles, f)
+		}
+	}
+	if len(goFiles) > 0 {
+		// For Go code changes, require EVERY changed Go package directory to be covered
+		// by an exact/suffix package match (subpackage pipeline does not cover parent core).
+		var uncovered []string
+		for _, d := range changedDirs(goFiles, 0) {
+			ld := strings.ToLower(d)
+			covered := false
+			for _, pkg := range normPkgs {
+				if ld == "." {
+					if pkg == "." || (strings.Count(pkg, "/") <= 2 && !strings.HasPrefix(pkg, "internal/") && !strings.HasPrefix(pkg, "cmd/") && !strings.HasPrefix(pkg, "pkg/")) {
+						covered = true
+						break
+					}
+					continue
+				}
+				if pkg == ld || strings.HasSuffix(pkg, "/"+ld) {
+					covered = true
+					break
+				}
+			}
+			if !covered {
+				uncovered = append(uncovered, d)
+			}
+		}
+		return uncovered
+	}
+	// Non-Go code: require at least one changed directory to match a recorded package/suite.
+	dirs := changedDirs(codeFiles, 0)
+	for _, pkg := range normPkgs {
+		for _, d := range dirs {
+			ld := strings.ToLower(d)
+			if ld == "." || pkg == ld || strings.HasSuffix(pkg, "/"+ld) || strings.HasPrefix(ld, pkg+"/") {
+				return nil
+			}
+		}
+	}
+	return dirs
+}
+
+const coverageDeltaLineThreshold = 40
+
+func evalTestCoverageDeltaCheck(mode string, prof DiffProfile) DeterministicResult {
+	if mode == ModeOff {
+		return DeterministicResult{Check: "test_coverage_delta", Mode: mode, Verdict: VerdictSkipped, Summary: "disabled by pipeline config"}
+	}
+	start := time.Now()
+	if prof.Unknown || len(prof.CodeFiles) == 0 {
+		return DeterministicResult{Check: "test_coverage_delta", Mode: mode, Verdict: VerdictPass, Summary: "no production code files changed", DurationMS: time.Since(start).Milliseconds()}
+	}
+	if len(prof.TestFiles) > 0 {
+		return DeterministicResult{
+			Check:      "test_coverage_delta",
+			Mode:       mode,
+			Verdict:    VerdictPass,
+			Summary:    fmt.Sprintf("%d test file(s) changed alongside %d code file(s)", len(prof.TestFiles), len(prof.CodeFiles)),
+			DurationMS: time.Since(start).Milliseconds(),
+		}
+	}
+	if len(prof.NewCodeFiles) > 0 {
+		msg := fmt.Sprintf("Added %d new production code file(s) (%s) without any test file changes",
+			len(prof.NewCodeFiles), strings.Join(prof.NewCodeFiles[:min(3, len(prof.NewCodeFiles))], ", "))
+		f := []DeterministicFinding{{Check: "test_coverage_delta", Path: prof.NewCodeFiles[0], Rule: "new_code_without_tests", Message: msg}}
+		return applyGateMode("test_coverage_delta", mode, f, msg, time.Since(start))
+	}
+	if prof.AddedCodeLines >= coverageDeltaLineThreshold {
+		msg := fmt.Sprintf("Added %d production code lines across %d file(s) without any test file changes",
+			prof.AddedCodeLines, len(prof.CodeFiles))
+		f := []DeterministicFinding{{Check: "test_coverage_delta", Path: prof.CodeFiles[0], Rule: "code_delta_without_tests", Message: msg}}
+		return applyGateMode("test_coverage_delta", mode, f, msg, time.Since(start))
+	}
+	return DeterministicResult{
+		Check:      "test_coverage_delta",
+		Mode:       mode,
+		Verdict:    VerdictPass,
+		Summary:    fmt.Sprintf("small code change (%d added lines)", prof.AddedCodeLines),
+		DurationMS: time.Since(start).Milliseconds(),
+	}
+}

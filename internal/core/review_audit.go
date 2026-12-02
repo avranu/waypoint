@@ -1448,6 +1448,9 @@ func grokReviewPrompt(a *CodeAudit, todo []CodeAuditFinding) string {
 		"If there are any findings, comments, data, or unrelated issues you don't fix here, file them in waypoint so they aren't lost when the session is over (`wp new task \"description\"`, `wp comment \"message\"`, etc). "+
 		"Record each verdict: %s. "+
 		"When you're done, run `wp ship --summary \"what you fixed, filed and rejected, and why\"`: the summary is your reply to the user.\n\n", markHint(id, "why"))
+	if slices.ContainsFunc(todo, isImproveOnlyFinding) {
+		b.WriteString("Items tagged [Improvement prototype] are design/code improvement ideas that cleared the judge merge bar: treat each as a prototype to adopt, beat with a better design, or reject with your reasoning.\n\n")
+	}
 	writeAuditFindings(&b, todo)
 	return promptText(b.String())
 }

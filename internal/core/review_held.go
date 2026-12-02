@@ -414,7 +414,8 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 // something); else bp.HeadSHA, the head of the ship that scheduled the round
 // (not ShippedHeadSHA, which no review is known to have read), "" when none.
 // A session's older wp sends no SHA, so its checked commit isn't trusted and
-// the review's is used: a branch that moved since then starts over.
+// the review's is used: a branch that moved since then starts over. Which of
+// the three it took is logged at debug level, so a wrong pin can be traced.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
 	var cid int64
 	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`,
@@ -424,6 +425,7 @@ func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) s
 			if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
 				var fixedOnCheck bool
 				if s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audit_findings WHERE audit_id = ? AND state = 'fixed')`, cid).Scan(&fixedOnCheck) == nil && !fixedOnCheck {
+					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
 					return ca.ToSHA
 				}
 			}
@@ -431,10 +433,22 @@ func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) s
 	}
 	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err == nil && aid != 0 {
 		if a, err := s.auditRow(ctx, aid); err == nil && a != nil && a.Status == AuditDone && !a.readNothing() && a.ToSHA != "" {
+			s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", a.ToSHA, "from", "round audit", "audit", aid)
 			return a.ToSHA
 		}
 	}
+	s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", bp.HeadSHA, "from", "scheduled head")
 	return bp.HeadSHA
+}
+
+// openHeadTime is the commit time shipOpen sends with headSHA: the time a
+// later wp ship recorded when headSHA is that ship's commit, else the time of
+// the ship that scheduled the round (WP-2119).
+func openHeadTime(bp *beforePR, headSHA string) int64 {
+	if bp.ShippedHeadTime > 0 && headSHA != "" && sameSHA(headSHA, bp.ShippedHeadSHA) {
+		return bp.ShippedHeadTime
+	}
+	return bp.HeadTime
 }
 
 // shipOpen opens the pull request as the ship's actor, or records that it
@@ -451,10 +465,7 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if sh.holdOnly && sh.holdHead != "" {
 		headSHA = sh.holdHead
 	}
-	headTime := bp.HeadTime
-	if bp.ShippedHeadTime > 0 && headSHA != "" && sameSHA(headSHA, bp.ShippedHeadSHA) {
-		headTime = bp.ShippedHeadTime
-	}
+	headTime := openHeadTime(bp, headSHA)
 	var msgPtr, sumPtr *string
 	if bp.Message != "" {
 		msg := bp.Message
@@ -1352,6 +1363,11 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 		marked, _ := res.RowsAffected()
 		if reopened+marked == 0 {
 			return nil
+		}
+		if reopened > 0 && s.pipelines != nil {
+			if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
+				return err
+			}
 		}
 		var projectID int64
 		if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, auditID).Scan(&projectID); err != nil {

@@ -13,7 +13,7 @@ package transcript
 // ParserVersion is stored on every row the parser produced; a bump re-derives
 // every archived file. Change it whenever the parser would produce different
 // rows from the same bytes.
-const ParserVersion = 6 // 6: shell_files is stored as JSON
+const ParserVersion = 7 // 7: nested_memory, repl-mode, new Claude Code record types, per-tool input decoding
 
 // Thread names who wrote a record: the main thread, or the sub-agent's id.
 const MainThread = "main"
@@ -199,8 +199,8 @@ type Compaction struct {
 // not type: an instruction or memory file, a file read for it, the skill list.
 type InjectedFile struct {
 	Row
-	// Kind is the attachment: instructions, file, skill_listing, skill,
-	// compact_file_reference, edited_file.
+	// Kind is the attachment: instructions, nested_memory, file, skill_listing,
+	// skill, compact_file_reference, edited_file.
 	Kind string
 	// FileType is an instruction file's class (Project, AutoMem, User, ...).
 	FileType *string
@@ -233,8 +233,8 @@ type Spawn struct {
 // moment is the latest row at or before it.
 type Setting struct {
 	Row
-	// Name: model, effort, per_turn_effort, permission_mode, git_branch,
-	// harness_version.
+	// Name: model, effort, per_turn_effort, permission_mode, repl_mode,
+	// git_branch, harness_version.
 	Name  string
 	Value string
 	Prev  *string // the value before; nil for the first seen

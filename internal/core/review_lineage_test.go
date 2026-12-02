@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -714,6 +715,91 @@ func TestReviewLineageNewerCommitWithoutSHADropsOldSHA(t *testing.T) {
 	}
 }
 
+// WP-2119: a ship that names a new commit without its time doesn't keep the
+// time an earlier ship recorded for another commit.
+func TestReviewLineageNewSHAWithoutTimeDropsOldTime(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	at := e.clockNow().Unix()
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA2, at+10 })
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.HeadTime = lineageSHA3, 0 })
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !sameSHA(bp.ShippedHeadSHA, lineageSHA3) || bp.ShippedHeadTime != 0 {
+		t.Fatalf("round 1 before_pr = %+v, want shipped %s with no time", bp, lineageSHA3)
+	}
+}
+
+// WP-2119 (audits 2554.17, 2554.32, review c8060): every place the next round's head and
+// its time are taken from different records pairs a time only with the
+// commit it was sent with. Each case below fails if its guard is removed.
+func TestNextRoundBeforePRPairsHeadAndTime(t *testing.T) {
+	prev := beforePR{HeadSHA: lineageSHA1, HeadTime: 10, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20}
+	noShipped := beforePR{HeadSHA: lineageSHA1, HeadTime: 10}
+	for _, c := range []struct {
+		name      string
+		bp, prev  beforePR
+		checkHead string
+		head      string
+		time      int64
+	}{
+		{"older wp, no time: the shipped commit and its time", beforePR{}, prev, "", lineageSHA2, 20},
+		{"older wp, the shipped commit's time", beforePR{HeadTime: 20}, prev, "", lineageSHA2, 20},
+		{"older wp, a newer commit's time: no SHA", beforePR{HeadTime: 30}, prev, "", "", 30},
+		{"older wp, the scheduled commit's time: that commit", beforePR{HeadTime: 10}, prev, "", lineageSHA1, 10},
+		{"older wp, nothing shipped, a newer time: no SHA", beforePR{HeadTime: 30}, noShipped, "", "", 30},
+		{"older wp, nothing shipped, no time: the scheduled commit", beforePR{}, noShipped, "", lineageSHA1, 10},
+		{"check read the shipped commit: its time", beforePR{}, prev, lineageSHA2, lineageSHA2, 20},
+		{"check read another commit: no time", beforePR{}, prev, lineageSHA3, lineageSHA3, 0},
+		{"check read the scheduled commit: its time", beforePR{}, noShipped, lineageSHA1, lineageSHA1, 10},
+		{"older wp, a newer commit's time, check read another: no SHA", beforePR{HeadTime: 30}, prev, lineageSHA3, "", 30},
+		{"older wp, a newer commit's time, check read the shipped one: no SHA", beforePR{HeadTime: 30}, prev, lineageSHA2, "", 30},
+		{"older wp, the shipped commit's time, check read it: that commit", beforePR{HeadTime: 20}, prev, lineageSHA2, lineageSHA2, 20},
+		{"older wp, the shipped commit's time, check read another: the shipped commit", beforePR{HeadTime: 20}, prev, lineageSHA3, lineageSHA2, 20},
+		{"older wp, the scheduled commit's time, check read it: that commit", beforePR{HeadTime: 10}, noShipped, lineageSHA1, lineageSHA1, 10},
+		{"ship names a new commit without time: no time", beforePR{HeadSHA: lineageSHA3}, prev, "", lineageSHA3, 0},
+		{"ship names its commit and time", beforePR{HeadSHA: lineageSHA3, HeadTime: 40}, prev, "", lineageSHA3, 40},
+	} {
+		p := c.prev
+		got := nextRoundBeforePR(c.bp, &p, false, "", c.checkHead)
+		if got.HeadSHA != c.head || got.HeadTime != c.time {
+			t.Errorf("%s: head %q at %d, want %q at %d", c.name, got.HeadSHA, got.HeadTime, c.head, c.time)
+		}
+	}
+}
+
+// WP-2119 with WP-2064: the next round keeps the diff's paths and domains a
+// ship without its diff (Waypoint's own) didn't send, and takes a session
+// ship's newer ones.
+func TestNextRoundBeforePRCarriesPaths(t *testing.T) {
+	prev := &beforePR{Paths: []string{"a.go"}, Domains: []string{"backend"}}
+	if got := nextRoundBeforePR(beforePR{}, prev, false, "", ""); !reflect.DeepEqual(got.Paths, prev.Paths) || !reflect.DeepEqual(got.Domains, prev.Domains) {
+		t.Errorf("session ship with no diff: paths %v domains %v, want the round's", got.Paths, got.Domains)
+	}
+	own := beforePR{Paths: []string{"b.ts"}, Domains: []string{"frontend"}}
+	if got := nextRoundBeforePR(own, prev, false, "", ""); !reflect.DeepEqual(got.Paths, own.Paths) || !reflect.DeepEqual(got.Domains, own.Domains) {
+		t.Errorf("session ship with its diff: paths %v domains %v, want its own", got.Paths, got.Domains)
+	}
+	if got := nextRoundBeforePR(own, prev, true, "", ""); !reflect.DeepEqual(got.Paths, prev.Paths) {
+		t.Errorf("Waypoint's ship: paths %v, want the round's", got.Paths)
+	}
+}
+
+// WP-2119: shipOpen sends the time a later ship recorded only with that
+// ship's commit; any other pinned commit goes with the round's own time.
+func TestOpenHeadTimePairsShippedTimeWithItsCommit(t *testing.T) {
+	bp := &beforePR{HeadSHA: lineageSHA1, HeadTime: 10, ShippedHeadSHA: lineageSHA2, ShippedHeadTime: 20}
+	for _, c := range []struct {
+		head string
+		want int64
+	}{{lineageSHA2, 20}, {lineageSHA1, 10}, {lineageSHA3, 10}, {"", 10}} {
+		if got := openHeadTime(bp, c.head); got != c.want {
+			t.Errorf("openHeadTime(%q) = %d, want %d", c.head, got, c.want)
+		}
+	}
+	if got := openHeadTime(&beforePR{HeadTime: 10, ShippedHeadSHA: lineageSHA2}, lineageSHA2); got != 10 {
+		t.Errorf("openHeadTime with no shipped time = %d, want the round's 10", got)
+	}
+}
+
 // WP-2119: reviewedHead takes the mark check's commit only from a check that
 // finished, agreed on every mark, marked none of its own findings fixed, and
 // read the commit the session shipped; else the round's review's commit; and
@@ -892,5 +978,143 @@ func TestReviewLineageRestartedRoundAskedAgainWithoutItsHead(t *testing.T) {
 	want.Title, want.HeadSHA, want.HeadTime, want.PrevHeadSHA = "Kept title", "", 0, ""
 	if got == nil || !reflect.DeepEqual(*got, want) {
 		t.Fatalf("round asked again: before_pr = %+v, want %+v", got, want)
+	}
+}
+
+// WP-2119 (audit 2554.26): Waypoint's own ship carries a copy of the round's
+// words, so it never writes them back over what a session's ship recorded; a
+// session's ship does.
+func TestReviewLineageOnlySessionShipRefreshesWords(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	_, _ = e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+		in.byWaypoint, in.HeadSHA = true, lineageSHA2
+		in.Message, in.Summary = ptrOf("Waypoint's copy"), ptrOf("Waypoint's summary")
+	})
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.Message != "Initial fix commit" || bp.ShippedHeadSHA != "" {
+		t.Fatalf("round 1 before_pr after Waypoint's ship = %+v, want the session's words and no shipped head", bp)
+	}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Message = lineageSHA2, ptrOf("Session's words") })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || bp.Message != "Session's words" || !sameSHA(bp.ShippedHeadSHA, lineageSHA2) {
+		t.Fatalf("round 1 before_pr after the session's ship = %+v, want its words and head", bp)
+	}
+}
+
+// WP-2119 (audit 2554.31): a round's audit under any of its keys (:sonnet,
+// :other) is bound to the round's task and keeps the round's audit alive; a
+// key of another round that starts with the same digits is neither.
+func TestReviewLineageRoundKeysBindOnlyTheirRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, primaryID, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Merge loses concurrent update")
+	e.exec(`UPDATE code_audits SET status = 'failed' WHERE id = ?`, primaryID)
+	for _, c := range []struct {
+		key  string
+		task int64
+		live bool
+	}{
+		{fmt.Sprintf(reviewerAuditKey, r1), e.task.ID, true},
+		{fmt.Sprintf(reviewOtherAuditKey, r1), e.task.ID, true},
+		{fmt.Sprintf("review-round:%d9:other", r1), 0, false},
+		{fmt.Sprintf("review-round:%d9", r1), 0, false},
+	} {
+		e.exec(`UPDATE code_audits SET request_key = ? WHERE id = ?`, c.key, sonnetID)
+		if task, bound := messageTask(e.ctx, e.s.db.R, fmt.Sprintf("audit:%d:done", sonnetID)); task != c.task || !bound {
+			t.Errorf("%s: messageTask = (%d, %v), want (%d, true)", c.key, task, bound, c.task)
+		}
+		if live := e.s.roundAuditLives(e.ctx, r1); live != c.live {
+			t.Errorf("%s: roundAuditLives = %v, want %v", c.key, live, c.live)
+		}
+	}
+}
+
+// WP-2119 (audit 2554.33): effectiveRoundAuditID is the winning reviewer's
+// audit of a round whose primary gave way, and 0 with no error for no round
+// or a missing one.
+func TestEffectiveRoundAuditID(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Merge loses concurrent update")
+	for _, c := range []struct {
+		round, want int64
+	}{{r1, sonnetID}, {0, 0}, {r1 + 1000, 0}} {
+		if got, err := e.s.effectiveRoundAuditID(e.ctx, e.s.db.R, c.round); err != nil || got != c.want {
+			t.Errorf("effectiveRoundAuditID(%d) = %d, %v, want %d", c.round, got, err, c.want)
+		}
+	}
+}
+
+// WP-2119 (review c8059): once a round's decision scheduled the next round on
+// the session's step, what the finished round's tick ends (its stop, or its
+// unshipped stop) leaves that step to the next round.
+func TestReviewLineageFinishedRoundLeavesNextRoundsStep(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	st := e.step()
+	if r2 == 0 || st.reviewID.Int64 != r2 || st.state != StepDue {
+		t.Fatalf("step = %+v after round 2 (%d) was scheduled, want due for it", st, r2)
+	}
+	old := *st
+	old.reviewID = sql.NullInt64{Int64: r1, Valid: true}
+	if !e.s.stepMovedOn(e.ctx, &old) {
+		t.Error("stepMovedOn = false for round 1's reading, want true")
+	}
+	if e.s.stepMovedOn(e.ctx, st) {
+		t.Error("stepMovedOn = true for round 2's reading, want false")
+	}
+	if err := e.s.stepEndRound(e.ctx, st.id, r1, "reviewed", "the adversarial review finished"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.step(); got.state != StepDue || got.reviewID.Int64 != r2 {
+		t.Fatalf("step after round 1's stop = %s (%s) for round %d, want due for round %d", got.state, got.reason, got.reviewID.Int64, r2)
+	}
+	if r := roundByIDOrFail(t, e, r2); r.state != RoundPending {
+		t.Fatalf("round 2 = %s after round 1's stop, want pending", r.state)
+	}
+	if err := e.s.stepEndRound(e.ctx, st.id, r2, "reviewed", "the adversarial review finished"); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.step(); got.state != StepStopped {
+		t.Fatalf("step after round 2's own stop = %s, want stopped", got.state)
+	}
+}
+
+func roundByIDOrFail(t *testing.T, e *loopEnv, id int64) *roundRow {
+	t.Helper()
+	r, err := roundByID(e.ctx, e.s.db.R, id)
+	if err != nil || r == nil {
+		t.Fatalf("round %d: %v", id, err)
+	}
+	return r
+}
+
+// WP-2119 (review c8061): a later held ship's --urgent is kept on the round
+// it ships, so Waypoint's ship after the mark check and the next round have
+// it; a ship after that which leaves it out doesn't take it back.
+func TestReviewLineageLaterUrgentIsKept(t *testing.T) {
+	e, r1 := highFindingFixed(t, nil)
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA, in.Urgent = lineageSHA2, true })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || !bp.Urgent {
+		t.Fatalf("round 1 before_pr = %+v after an urgent ship, want urgent", bp)
+	}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r1); bp == nil || !bp.Urgent {
+		t.Fatalf("round 1 before_pr = %+v after a ship without --urgent, want still urgent", bp)
+	}
+	e.stopWith("Waiting for mark check.")
+	e.s.Wait()
+	check := e.poll(e.admin, e.box, RunnerPoll{})
+	if check.Job == nil {
+		t.Fatal("no check job")
+	}
+	e.finishAuditAtSHA(check.Job, lineageSHA2, "high")
+	_, _, _, _, r2 := e.decision(r1)
+	if bp := roundBeforePR(e.ctx, e.s.db.R, r2); bp == nil || !bp.Urgent {
+		t.Fatalf("round 2 before_pr = %+v, want urgent", bp)
 	}
 }

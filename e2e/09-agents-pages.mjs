@@ -5,6 +5,7 @@
 import { chromium } from "playwright";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
+import { fillMarkdown } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -162,7 +163,7 @@ async function run(width, scheme) {
   await page
     .getByRole("button", { name: "Write the page… (markdown)" })
     .click();
-  await page.locator("textarea").first().fill("## Goal\n\nShip the thing.");
+  await fillMarkdown(page.locator(".rich-editor[contenteditable=true]"), "## Goal\n\nShip the thing.");
   await page.getByRole("button", { name: "Done", exact: true }).click();
   await page.getByRole("heading", { name: "Goal" }).waitFor();
   await page.getByRole("button", { name: /^Category$/ }).click();
@@ -246,18 +247,58 @@ async function run(width, scheme) {
     .getByRole("textbox", { name: "Name", exact: true })
     .fill(`Review flow ${tag}`);
   await page.getByLabel("Step 1 name").fill("Write");
+  await page.getByLabel("Step 1 done condition").fill("All invariants verified");
   await page.getByLabel("Step 2 name").fill("Review");
   await page.getByRole("combobox", { name: "Step 2 agent" }).click();
   await page
     .getByRole("option", { name: "A different agent than before" })
     .click();
+  await page.getByRole("checkbox", { name: "Fresh session" }).first().check();
+  await page.getByRole("checkbox", { name: "Blind (hide upcoming steps)" }).first().check();
+  await page.getByRole("checkbox", { name: "Adversarial review loop" }).first().check();
+  await page.getByLabel("Step 1 first review model").fill("cursor/grok-4.7-high");
   await page.getByRole("button", { name: "Save workflow" }).click();
   await page.getByText(`Review flow ${tag}`).waitFor();
   const wfs = await api("GET", "/workflows?project=WAYP");
   const wf = wfs.find((w) => w.name === `Review flow ${tag}`);
-  ok(wf?.steps[1]?.agent === "different", `${tag} project workflow saved`);
+  ok(
+    wf?.steps[1]?.agent === "different" &&
+      wf?.steps[0]?.fresh_session === true &&
+      wf?.steps[0]?.blind === true &&
+      wf?.steps[0]?.review_enabled === true &&
+      wf?.steps[0]?.first_review_model === "cursor/grok-4.7-high" &&
+      wf?.steps[0]?.done_condition === "All invariants verified",
+    `${tag} project workflow saved with structured step fields`,
+  );
   await shot("workflows");
   await api("DELETE", `/workflows/${wf.id}`);
+
+  // Adaptive multi-stage strategy panel (WP-2076): save mode + threshold, verify via API, then reset.
+  await page.getByRole("heading", { name: "Adaptive multi-stage strategy" }).waitFor();
+  await page.getByRole("combobox", { name: "Structured strategy mode" }).click();
+  await page.getByRole("option", { name: /Structured \(always multi-stage\)/ }).click();
+  await page.getByRole("button", { name: "Save strategy" }).click();
+  let scfg = await until(
+    () => api("GET", "/projects/WAYP/structured/config"),
+    (x) => x.source === "project" && x.config?.mode === "structured",
+  );
+  ok(
+    scfg.source === "project" && scfg.config?.mode === "structured",
+    `${tag} adaptive structured strategy saved from project settings`,
+  );
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth > window.innerWidth + 1,
+  );
+  ok(!overflow, `${tag} workflows + adaptive strategy tab has no horizontal overflow`);
+  await page.getByRole("button", { name: "Reset" }).click();
+  scfg = await until(
+    () => api("GET", "/projects/WAYP/structured/config"),
+    (x) => x.source === "system",
+  );
+  ok(
+    scfg.source === "system",
+    `${tag} adaptive structured strategy reset to system defaults`,
+  );
 
   await page.goto(`${base}/settings?tab=tokens`);
   await page.getByRole("button", { name: "New token" }).click();

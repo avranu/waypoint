@@ -13,7 +13,7 @@ import (
 
 // prRepoParam and prParam are shared by the steps that act on a pull request.
 var prParam = ParamDef{Name: "pr", Label: "Pull request", Type: PTemplate, Advanced: true, Placeholder: "{{.Steps.pr.Number}}",
-	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made."}
+	Help: "A number, or owner/repo#number. Empty is the trigger's pull request, else the one the last “open a pull request” step made (not one running beside it in parallel)."}
 
 var prNumRE = lazyre.New(`^(?:([\w.-]+/[\w./-]+))?#?(\d+)$`)
 
@@ -37,15 +37,19 @@ func (c *StepCtx) PullRequest(param string) (*PullRequest, error) {
 	case c.data.PR != nil:
 		pr, err = c.S.prByID(c.Ctx, c.S.db.R, c.data.PR.ID)
 	default:
-		for i := len(c.x.order) - 1; i >= 0; i-- {
-			row := c.x.order[i]
-			if row.Type != "open_pr" || row.Outputs == nil {
-				continue
-			}
-			if id, ok := anyFloat(row.Outputs["ID"]); ok && id > 0 {
-				pr, err = c.S.prByID(c.Ctx, c.S.db.R, int64(id))
-				break
-			}
+		// Inside a parallel block, use the immutable pre-parallel open_pr
+		// snapshot so a branch never races on a sibling's open_pr. Outside a
+		// parallel block, pick the last open_pr by (Position, Iteration).
+		var bestID int64
+		if c.inParallel {
+			bestID = c.snapOpenPR
+		} else {
+			c.x.mu.Lock()
+			bestID = c.x.lastOpenPRIDLocked(-1)
+			c.x.mu.Unlock()
+		}
+		if bestID > 0 {
+			pr, err = c.S.prByID(c.Ctx, c.S.db.R, bestID)
 		}
 		if pr == nil && err == nil {
 			err = invalid("%s needs a pull request: name one, or open one in an earlier step", c.def.Name)
@@ -236,13 +240,62 @@ func openPR(c *StepCtx) error {
 			return err
 		}
 	}
+	var issueKey string
+	if d := c.Data(); d.Issue != nil {
+		issueKey = d.Issue.Key
+	}
+	var headSHA string
+	if kit, ok := c.S.Forges.(ForgeKitReader); ok {
+		if headSHA, err = kit.BranchHead(c.Ctx, repo.Forge, repo.Repo, head); err != nil {
+			c.Logf("couldn't read %s's head commit, so no test evidence counts: %v", head, err)
+			headSHA = ""
+		}
+	}
+	// What can be told before there is a diff (test evidence, screenshots)
+	// blocks before anything is opened.
+	detRep, err := c.S.evalShipDeterministic(c.Ctx, c.Actor, c.Automation.ProjectID, repo.Repo, issueKey, head, headSHA, nil, false)
+	if err != nil {
+		return fmt.Errorf("open_pr pre-ship quality check: %w", err)
+	}
+	if detRep.Blocked {
+		return invalid("pre-ship quality gate blocked: %s", strings.Join(detRep.Failures, "; "))
+	}
 	footer := fmt.Sprintf("Opened by the “%s” automation in Waypoint.", c.Automation.Name)
 	if strings.TrimSpace(body) != "" {
 		body += "\n\n"
 	}
 	fp, err := cl.CreatePR(c.Ctx, repo.Forge, repo.Repo, NewPR{Title: strings.TrimSpace(title), Body: body + footer, Head: head, Base: base, Draft: c.Bool("draft")})
 	if err != nil {
+		// Another branch (e.g. parallel open_pr) or an out-of-band open may have
+		// created the PR between our initial lookup and CreatePR; adopt it.
+		var again int64
+		_ = c.S.db.R.QueryRowContext(c.Ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open','draft') AND outside = 0 ORDER BY id DESC LIMIT 1`,
+			repo.Forge.ID, repo.Repo, head).Scan(&again)
+		if again != 0 {
+			pr, perr := c.S.prByID(c.Ctx, c.S.db.R, again)
+			if perr != nil {
+				return perr
+			}
+			c.Logf("%s is already open from %s", pr.URL, head)
+			c.setPROutputs(pr)
+			c.Set("Existing", true)
+			return nil
+		}
+		if open := c.S.openOnForge(c.Ctx, repo.Forge, repo.Repo, head, base); open != nil {
+			pr, rerr := c.S.recordPR(c.Ctx, repo.Forge, repo.Repo, open, true)
+			if rerr != nil {
+				return rerr
+			}
+			c.S.afterPRRecorded(c.Ctx, repo.Forge, pr)
+			c.Logf("%s is already open from %s", pr.URL, head)
+			c.setPROutputs(pr)
+			c.Set("Existing", true)
+			return nil
+		}
 		return fmt.Errorf("open the pull request: %w", err)
+	}
+	if err := c.gateOpenedPR(repo.Forge, repo.Repo, issueKey, head, headSHA, fp); err != nil {
+		return err
 	}
 	pr, err := c.S.recordPR(c.Ctx, repo.Forge, repo.Repo, fp, true)
 	if err != nil {
@@ -253,6 +306,42 @@ func openPR(c *StepCtx) error {
 	c.setPROutputs(pr)
 	c.Set("Existing", false)
 	return nil
+}
+
+// gateOpenedPR runs the pre-ship gates on the diff of the pull request
+// open_pr just opened, which the forge gives only once there is one, and
+// closes it again when they block (audit 2467.9).
+func (c *StepCtx) gateOpenedPR(f *Forge, repo, issueKey, head, headSHA string, fp *ForgePR) error {
+	var ch *ChangeFacts
+	unread := errors.New("this forge client can't read a pull request's diff")
+	if prs, ok := c.S.Forges.(ForgePRs); ok {
+		var diff string
+		if diff, unread = prs.PRDiff(c.Ctx, f, repo, fp); unread == nil {
+			ch = &ChangeFacts{Diff: diff}
+		}
+	}
+	rep, err := c.S.evalShipDeterministic(c.Ctx, c.Actor, c.Automation.ProjectID, repo, issueKey, head, cmp(fp.HeadSHA, headSHA), ch, true)
+	if err == nil {
+		if unread != nil {
+			failUnread(rep, unread)
+		}
+		for _, w := range rep.Warnings {
+			c.Logf("quality warning: %s", w)
+		}
+		if !rep.Blocked {
+			return nil
+		}
+		err = invalid("pre-ship quality gate blocked: %s", strings.Join(rep.Failures, "; "))
+	}
+	closed := "it couldn't be closed, so close it by hand"
+	if fb, ok := c.S.Forges.(ForgeBranches); ok {
+		if cerr := fb.ClosePR(c.Ctx, f, repo, fp.Number); cerr == nil {
+			closed = "closed again"
+		} else {
+			c.Logf("close %s#%d: %v", repo, fp.Number, cerr)
+		}
+	}
+	return fmt.Errorf("%w (#%d was opened to read its diff; %s)", err, fp.Number, closed)
 }
 
 // mustRender is Render for a setting whose template was checked when the

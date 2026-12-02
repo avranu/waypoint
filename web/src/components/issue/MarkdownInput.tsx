@@ -5,7 +5,14 @@ import { q } from '@/lib/queries'
 import { Textarea } from '@/components/ui/input'
 import { useEscapeLayer } from '@/components/ui/layers'
 import { toastError } from '@/components/ui/toast'
-import { issueTarget, refreshAttachments, uploadAttachment } from '@/lib/attachments'
+import {
+  issueTarget,
+  refreshAttachments,
+  trackUpload,
+  uploadAttachment,
+  markdownLabel,
+  uploadPlaceholder,
+} from '@/lib/attachments'
 import type { UserRef } from '@/lib/types'
 import { MENTION_RE, MentionList, useMentionMatches } from './userMention'
 
@@ -16,21 +23,52 @@ type Props = Omit<React.TextareaHTMLAttributes<HTMLTextAreaElement>, 'value' | '
   issueKey?: string
   /** Same for anything files attach to: page:12, design:3 (wins over issueKey). */
   attachTo?: string
+  /**
+   * For a form with no target yet (a new issue): a pasted or dropped file goes
+   * in as a link to the address this returns (see deferredFiles).
+   */
+  deferUploads?: (file: File) => string
+  /**
+   * The text as it is now, from whoever holds it: an upload can finish after
+   * this box has gone (switched to the formatted editor), when its own copy
+   * is old.
+   */
+  getValue?: () => string
   autoGrow?: boolean
 }
 
 export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function MarkdownInput(
-  { value, onValueChange, issueKey, attachTo, onKeyDown, className, ...rest },
+  {
+    value,
+    onValueChange,
+    issueKey,
+    attachTo,
+    deferUploads,
+    getValue,
+    onKeyDown,
+    className,
+    ...rest
+  },
   outerRef,
 ) {
   const qc = useQueryClient()
   const target = attachTo ?? (issueKey ? issueTarget(issueKey) : undefined)
+  const takesFiles = !!(target || deferUploads)
   const ref = useRef<HTMLTextAreaElement | null>(null)
   const latest = useRef(value)
   latest.current = value
   const setValue = (v: string) => {
     latest.current = v
     onValueChange(v)
+  }
+  const current = useRef(getValue)
+  current.current = getValue
+  // An upload's placeholder swapped for what took its place; one no longer
+  // there (deleted, or the text moved on) leaves the text alone.
+  const fill = (ph: string, by: string) => {
+    const v = current.current?.() ?? latest.current
+    if (!v.includes(ph)) return
+    setValue(by ? v.replace(ph, () => by) : v.replace(ph + '\n', '').replace(ph, ''))
   }
   const users = useQuery(q.users()).data ?? []
   const [mention, setMention] = useState<{ start: number; text: string } | null>(null)
@@ -53,8 +91,8 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     if (!el || !mention) return
     const end = el.selectionStart
     const insert = '@' + u.username + ' '
-    const next = value.slice(0, mention.start) + insert + value.slice(end)
-    onValueChange(next)
+    const v = latest.current
+    setValue(v.slice(0, mention.start) + insert + v.slice(end))
     setMention(null)
     const caret = mention.start + insert.length
     requestAnimationFrame(() => {
@@ -73,23 +111,38 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
   }
 
   const upload = (files: File[]) => {
-    if (!target || !files.length) return
-    const placeholders = files.map((f) => `[Uploading ${f.name || 'pasted image'}…]()`)
-    const v = latest.current
-    const caret = ref.current?.selectionStart ?? v.length
-    const lead = caret > 0 && !v.slice(0, caret).endsWith('\n') ? '\n' : ''
+    if (!files.length) return
+    const v0 = latest.current
+    const at = ref.current?.selectionStart ?? v0.length
+    const lead = at > 0 && !v0.slice(0, at).endsWith('\n') ? '\n' : ''
+    if (!target) {
+      if (!deferUploads) return
+      const tokens = files.map((f) => {
+        const url = deferUploads(f)
+        const name = markdownLabel(f.name || 'pasted file')
+        const media = f.type.startsWith('image/') || f.type.startsWith('video/')
+        return `${media ? '!' : ''}[${name}](${url})`
+      })
+      insertAtCaret(lead + tokens.join('\n') + '\n')
+      return
+    }
+    const held = files.map((f) => uploadPlaceholder(f.name || 'pasted image', { avoid: v0 }))
+    const placeholders = held.map((h) => h.text)
     insertAtCaret(lead + placeholders.join('\n') + '\n')
     files.forEach((f, i) => {
-      uploadAttachment(target, f).then(
+      const p = uploadAttachment(target, f).then(
         (a) => {
-          setValue(latest.current.replace(placeholders[i], a.markdown))
+          fill(placeholders[i], a.markdown)
+          held[i].done()
           refreshAttachments(qc, target)
         },
         (err) => {
-          setValue(latest.current.replace(placeholders[i] + '\n', '').replace(placeholders[i], ''))
+          fill(placeholders[i], '')
+          held[i].done()
           toastError(err)
         },
       )
+      trackUpload(target, p)
     })
   }
 
@@ -97,13 +150,13 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
     <div
       className="relative"
       onDragOver={(e) => {
-        if (!target || !e.dataTransfer.types.includes('Files')) return
+        if (!takesFiles || !e.dataTransfer.types.includes('Files')) return
         e.preventDefault()
         setDragging(true)
       }}
       onDragLeave={() => setDragging(false)}
       onDrop={(e) => {
-        if (!target || !e.dataTransfer.files.length) return
+        if (!takesFiles || !e.dataTransfer.files.length) return
         e.preventDefault()
         setDragging(false)
         ref.current?.focus()
@@ -120,14 +173,14 @@ export const MarkdownInput = forwardRef<HTMLTextAreaElement, Props>(function Mar
         value={value}
         className={clsx(className, dragging && 'border-accent ring-2 ring-accent/20')}
         onChange={(e) => {
-          onValueChange(e.target.value)
+          setValue(e.target.value)
           detect(e.target)
         }}
         onClick={(e) => detect(e.currentTarget)}
         onBlur={() => setTimeout(() => setMention(null), 150)}
         onPaste={(e) => {
           const files = [...e.clipboardData.files]
-          if (!target || !files.length) return
+          if (!takesFiles || !files.length) return
           e.preventDefault()
           upload(files)
         }}

@@ -115,6 +115,12 @@ type beforePR struct {
 	// whose audit carryover failed), so the notice tells the person it was
 	// disarmed rather than "wasn't armed" (WP-2094, Audit 2539.5).
 	FailoverDisarmed bool `json:"failover_disarmed,omitempty"`
+	// Paths and Domains capture the shipped diff's changed file paths (up to
+	// 500) and WP-2064 domains so round 2+ (scheduled by reviewAgain without a
+	// new review_triage row) and held PR opens always see the latest diff's
+	// file types and diff-content domains (WP-2064, WP-2068).
+	Paths   []string `json:"paths,omitempty"`
+	Domains []string `json:"domains,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -147,8 +153,9 @@ func (f *shipFacts) noticeAsksAgent(notice string) bool {
 // (WP-1370). The title and body are replaced when the ship has them (a new
 // body takes its body inputs with it); message and summary follow the
 // ship's flags: nil is not given and keeps what the round holds, a given
-// empty one clears it. The branch, base and flags stay as the round was
-// scheduled with them. Best effort: a failure leaves the older words, which
+// empty one clears it. --draft or --ready replaces both flags, --urgent sets
+// Urgent and its absence keeps it, and the commit shipped is recorded with
+// its time. The branch and base stay as the round was scheduled with them. Best effort: a failure leaves the older words, which
 // still open a pull request.
 func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, fresh beforePR, message, summary *string) {
 	err := s.write(ctx, actor, func(t *tx) error {
@@ -169,9 +176,15 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 		if len(fresh.Also) > 0 {
 			next.Also = fresh.Also
 		}
+		if len(fresh.Paths) > 0 {
+			next.Paths, next.Domains = fresh.Paths, fresh.Domains
+		}
 		if fresh.Draft || fresh.Ready {
 			next.Draft, next.Ready = fresh.Draft, fresh.Ready
 		}
+		// --urgent from any ship of the round holds, as nextRoundBeforePR
+		// carries it: a later ship that leaves it out doesn't take it back.
+		next.Urgent = next.Urgent || fresh.Urgent
 		if message != nil {
 			next.Message = *message
 		}
@@ -644,7 +657,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	if asked == "" && slices.ContainsFunc(in.StackedOn, func(b string) bool { return strings.TrimSpace(b) == base }) {
 		stacked = base
 	}
-	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, Existing: existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA}
+	var bpPaths, bpDomains []string
+	if in.Change != nil {
+		tf := triageFeatures(in.Change)
+		bpPaths = tf.Paths
+		bpDomains = tf.Domains
+	}
+	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, Existing: existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
 	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
 	if existing {
 		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)

@@ -7,6 +7,8 @@ loaded with HF_HUB_OFFLINE=1. See docs/DEPLOY.md and deploy/meaning/Dockerfile.
 import hmac
 import json
 import os
+import select
+import socket
 import sys
 import threading
 import time
@@ -19,6 +21,8 @@ import torch
 MAX_ITEMS = 256
 MAX_CHARS = 2000
 BATCH = 32
+NLI_BATCH = 16
+LOCK_POLL_S = 0.5
 MAX_BODY = 4 * 1024 * 1024
 MAX_TOKENS = 512
 
@@ -49,14 +53,67 @@ _beat = None  # time.monotonic() when the batch running now started; None when i
 _loaded = {}
 
 
+class ClientDisconnected(Exception):
+    pass
+
+
+def client_gone(conn):
+    """True when the peer has closed or reset the HTTP connection while
+    waiting for a response (after the request body has been read). Uses
+    poll() rather than select() so high file descriptors (>=1024) work."""
+    if conn is None:
+        return False
+    try:
+        fd = conn.fileno()
+        if fd < 0:
+            return True
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+        events = poller.poll(0)
+        if not events:
+            return False
+        _, mask = events[0]
+        if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            return True
+        peek = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        return len(peek) == 0
+    except BlockingIOError:
+        return False
+    except OSError:
+        return True
+
+
 @contextmanager
-def forward(wait=-1):
-    """Holds the model lock for a forward pass; False when it can't be had in wait seconds."""
+def forward(wait=-1, gone=None):
+    """Holds the model lock for a forward pass; False when it can't be had in wait seconds.
+    While waiting, checks gone() periodically so a disconnected client does not pile up
+    behind an active batch and run work nobody will read."""
     global _beat
-    if not (_lock.acquire(blocking=False) if wait == 0 else _lock.acquire(timeout=wait)):
+    if wait == 0:
+        got = _lock.acquire(blocking=False)
+    elif gone is None:
+        got = _lock.acquire(timeout=wait)
+    else:
+        deadline = None if wait < 0 else time.monotonic() + wait
+        got = False
+        while True:
+            if gone():
+                raise ClientDisconnected()
+            step = LOCK_POLL_S
+            if deadline is not None:
+                rem = deadline - time.monotonic()
+                if rem <= 0:
+                    break
+                step = min(step, rem)
+            if _lock.acquire(timeout=step):
+                got = True
+                break
+    if not got:
         yield False
         return
     try:
+        if gone and gone():
+            raise ClientDisconnected()
         with torch.inference_mode():
             beat()
             yield True
@@ -143,7 +200,7 @@ def pick(body, kind):
     return mid, m, f"{mid}@{m['revision']}"
 
 
-def embed(body):
+def embed(body, gone=None):
     mid, m, tag = pick(body, "embed")
     texts = body.get("input")
     if isinstance(texts, str):
@@ -154,8 +211,10 @@ def embed(body):
         raise BadRequest(f"at most {MAX_ITEMS} inputs per request")
     texts = [m["prefix"] + clip(t, "input item") for t in texts]
     out = []
-    with forward():
+    with forward(gone=gone):
         for i in range(0, len(texts), BATCH):
+            if gone and gone():
+                raise ClientDisconnected()
             beat()
             vecs = _loaded[mid].encode(
                 texts[i : i + BATCH],
@@ -172,7 +231,7 @@ def embed(body):
     }
 
 
-def nli(body):
+def nli(body, gone=None):
     mid, m, tag = pick(body, "nli")
     pairs = body.get("pairs")
     if not isinstance(pairs, list) or not pairs:
@@ -186,21 +245,27 @@ def nli(body):
         prem.append(clip(p.get("premise"), "premise"))
         hyp.append(clip(p.get("hypothesis"), "hypothesis"))
     tok, model, labels = _loaded[mid]
-    scores = []
-    with forward():
-        for i in range(0, len(pairs), BATCH):
+    # Sort by combined length before sub-batching so a few long task texts do
+    # not pad a whole sub-batch of short goal titles to MAX_TOKENS.
+    order = sorted(range(len(pairs)), key=lambda i: len(prem[i]) + len(hyp[i]))
+    scores = [None] * len(pairs)
+    with forward(gone=gone):
+        for i in range(0, len(order), NLI_BATCH):
+            if gone and gone():
+                raise ClientDisconnected()
             beat()
+            idx = order[i : i + NLI_BATCH]
             enc = tok(
-                prem[i : i + BATCH],
-                hyp[i : i + BATCH],
+                [prem[k] for k in idx],
+                [hyp[k] for k in idx],
                 padding=True,
                 truncation=True,
                 max_length=MAX_TOKENS,
                 return_tensors="pt",
             )
             probs = torch.softmax(model(**enc).logits.float(), dim=-1).tolist()
-            for row in probs:
-                scores.append({labels[j]: row[j] for j in range(len(row))})
+            for k, row in zip(idx, probs):
+                scores[k] = {labels[j]: row[j] for j in range(len(row))}
     return {"model": tag, "scores": scores}
 
 
@@ -289,7 +354,10 @@ class Handler(BaseHTTPRequestHandler):
             body = json.loads(self.rfile.read(length) or b"null")
             if not isinstance(body, dict):
                 raise BadRequest("body must be a JSON object")
-            self.send(200, fn(body))
+            self.send(200, fn(body, gone=lambda: client_gone(self.connection)))
+        except (ClientDisconnected, BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+            sys.stderr.write(f"meaning: {path}: client disconnected before response\n")
         except (BadRequest, ValueError) as e:
             self.err(400, str(e))
         except Exception as e:  # keep serving

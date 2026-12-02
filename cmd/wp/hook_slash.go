@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/harness"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -281,30 +282,39 @@ const (
 	exeTailBytes = 3000
 )
 
-// hookClaudeSlash handles UserPromptSubmit for /wp help, btw and exe, and
+// evalHookSlash evaluates UserPromptSubmit for /wp help, btw and exe, and
 // hands what /wp btw and /wp exe left for the agent to any other prompt.
-// Silent for everything else; local only, never an error.
-func hookClaudeSlash(c *cli, stdin io.Reader, stdout io.Writer) {
-	var in hookEventInput
-	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil || in.SessionID == "" {
-		return
+func evalHookSlash(c *cli, in hookEventInput) harness.Reply {
+	if in.SessionID == "" {
+		return harness.Reply{}
 	}
 	in.Prompt = core.UnwrapPasted(in.Prompt)
 	p := strings.TrimSpace(in.Prompt)
 	cmd, word, rest, ok := parseWpCommand(p)
 	if !ok {
 		if strings.EqualFold(p, "/keep") || core.IsKeepWarmPing(p) || p == "/compact" {
-			return
+			return harness.Reply{}
 		}
 		if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {
-			_, _ = stdout.Write(hookContext("UserPromptSubmit", note))
+			return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, Context: note}
 		}
-		return
+		return harness.Reply{}
 	}
 	if wpServerCommand(cmd) {
+		return harness.Reply{}
+	}
+	return harness.Reply{Event: harness.EventUserPromptSubmit, RawEvent: in.RawEvent, StopTurn: true, StopReason: c.slashAnswer(in, p, cmd, word, rest)}
+}
+
+// hookClaudeSlash handles UserPromptSubmit for /wp help, btw and exe, and
+// hands what /wp btw and /wp exe left for the agent to any other prompt.
+// Silent for everything else; local only, never an error.
+func hookClaudeSlash(c *cli, stdin io.Reader, stdout io.Writer) {
+	var in hookEventInput
+	if err := json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in); err != nil {
 		return
 	}
-	_, _ = stdout.Write(promptStop(c.slashAnswer(in, p, cmd, word, rest)))
+	writeClaudeReply(stdout, evalHookSlash(c, in))
 }
 
 // slashAnswer runs a local /wp command and is the line the person sees.
