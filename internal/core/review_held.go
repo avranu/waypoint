@@ -61,11 +61,15 @@ const runHeldForReview = `EXISTS (SELECT 1 FROM work_log held WHERE held.kind = 
 // session's Stop never reached reviewFirstAtStop, or its step went away.
 func (s *Service) reviveHeldRounds(ctx context.Context) {
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.session_id, w.run_id, coalesce(x.project_id, i.project_id)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN agent_sessions x ON x.id = w.session_id JOIN agent_runs r ON r.id = w.run_id
-		WHERE w.kind = 'review' AND w.state = 'pending' AND w.before_pr != '' AND w.created_at < ? AND x.ended_at IS NULL AND r.ended_at IS NULL
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.run_id, 0), coalesce(x.project_id, w.project_id, i.project_id, 0)
+		FROM work_log w
+		JOIN agent_sessions x ON x.id = w.session_id
+		LEFT JOIN issues i ON i.id = w.issue_id
+		LEFT JOIN agent_runs r ON r.id = w.run_id
+		WHERE w.kind = 'review' AND w.state = 'pending' AND w.before_pr != '' AND w.created_at < ? AND x.ended_at IS NULL
+			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND `+movedOnAt+` = 0)
+				OR (w.run_id IS NULL AND w.issue_id IS NULL AND NOT EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at)))
 			AND NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND (st.state IN ('due', 'waiting', 'starting') OR st.updated_at > ?))
-			AND `+movedOnAt+` = 0
 		LIMIT 50`, now-heldStopLost.Milliseconds(), now-heldReviveEvery.Milliseconds())
 	if err != nil {
 		return
@@ -230,8 +234,12 @@ func (s *Service) shipRead(ctx context.Context, in shipRoundIn) (*shipRun, error
 	}
 	title := bp.Title
 	if strings.TrimSpace(title) == "" {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE id = ?`, r.issueID).Scan(&title); err != nil {
-			return nil, err
+		if r.issueID != 0 {
+			if err := s.db.R.QueryRowContext(ctx, `SELECT title FROM issues WHERE id = ?`, r.issueID).Scan(&title); err != nil {
+				return nil, err
+			}
+		} else {
+			title = bp.Branch
 		}
 	}
 	sh.title = title
@@ -268,23 +276,33 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 		if err != nil {
 			return true, err
 		}
-		if len(keys) == 0 {
-			var by, url string
-			var unlinked bool
-			if s.db.R.QueryRowContext(ctx, `SELECT p.agent, p.url, EXISTS (SELECT 1 FROM issue_unlinks u WHERE u.issue_id = ? AND u.url = p.url) FROM pull_requests p WHERE p.id = ?`, r.issueID, id).Scan(&by, &url, &unlinked) == nil && by != "" && by == in.agent && !unlinked {
-				if _, lerr := s.AddLink(ctx, actor, r.key, url, ""); lerr == nil {
-					keys = []string{r.key}
-				} else {
-					s.log.WarnContext(ctx, "link a pull request Waypoint opened", "round", r.id, "pr", id, "err", lerr)
+		if r.issueID == 0 {
+			if len(keys) > 0 {
+				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s and is linked to %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, strings.Join(keys, ", ")))
+			}
+			var by string
+			if s.db.R.QueryRowContext(ctx, `SELECT agent FROM pull_requests WHERE id = ?`, id).Scan(&by) == nil && by != "" && by != in.agent {
+				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s by %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, by))
+			}
+		} else {
+			if len(keys) == 0 {
+				var by, url string
+				var unlinked bool
+				if s.db.R.QueryRowContext(ctx, `SELECT p.agent, p.url, EXISTS (SELECT 1 FROM issue_unlinks u WHERE u.issue_id = ? AND u.url = p.url) FROM pull_requests p WHERE p.id = ?`, r.issueID, id).Scan(&by, &url, &unlinked) == nil && by != "" && by == in.agent && !unlinked {
+					if _, lerr := s.AddLink(ctx, actor, r.key, url, ""); lerr == nil {
+						keys = []string{r.key}
+					} else {
+						s.log.WarnContext(ctx, "link a pull request Waypoint opened", "round", r.id, "pr", id, "err", lerr)
+					}
 				}
 			}
-		}
-		if !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
-			owner := "isn't linked to any task"
-			if len(keys) > 0 {
-				owner = "is linked to " + strings.Join(keys, ", ")
+			if !slices.ContainsFunc(keys, func(k string) bool { return strings.EqualFold(k, r.key) }) {
+				owner := "isn't linked to any task"
+				if len(keys) > 0 {
+					owner = "is linked to " + strings.Join(keys, ", ")
+				}
+				return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s and %s, not to %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, owner, r.key))
 			}
-			return true, s.stopShip(ctx, r, in, fmt.Sprintf("%s#%d is already open from %s and %s, not to %s, so Waypoint didn't arm or babysit it or take it over", repo, number, bp.Branch, owner, r.key))
 		}
 	}
 	if reviewed {
@@ -307,8 +325,8 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 	if opened != "" {
 		what = "so " + opened + " is at a commit the review didn't see; Waypoint left it unarmed."
 	}
-	s.notifyURL(ctx, in.userID, nil, NotifyAutopilot, r.key+": its branch moved after its review",
-		fmt.Sprintf("%s was pushed to after %s's adversarial review read it, %s Run `wp ship` again and the review starts over on what is pushed now.", bp.Branch, r.key, what), "/agents?tab=autopilot")
+	s.notifyURL(ctx, in.userID, nil, NotifyAutopilot, r.label()+": its branch moved after its review",
+		fmt.Sprintf("%s was pushed to after %s's adversarial review read it, %s Run `wp ship` again and the review starts over on what is pushed now.", bp.Branch, r.label(), what), "/agents?tab=autopilot")
 	return nil
 }
 
@@ -430,37 +448,39 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				babysat = true
 			}
 		}
-		if reviewed && strings.TrimSpace(bp.Message) != "" && !res.Existing {
-			if _, err := s.AddComment(ctx, actor, r.key, bp.Message); err != nil {
-				notes = append(notes, "couldn't post its message on the task: "+err.Error())
-			}
-		}
-		var status string
-		var resolved bool
-		statusErr := s.db.R.QueryRowContext(ctx, `SELECT s.name, i.resolved_at IS NOT NULL FROM issues i JOIN statuses s ON s.id = i.status_id WHERE i.id = ?`, r.issueID).Scan(&status, &resolved)
-		if statusErr != nil {
-			notes = append(notes, "left the task's status alone: couldn't read it: "+statusErr.Error())
-		}
-		if statusErr == nil && !resolved && status != "In Review" {
-			next := "In Review"
-			comment := fmt.Sprintf("No adversarial review ran before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
-			if ran {
-				comment = fmt.Sprintf("The adversarial review wasn't settled before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; what it found and nobody decided goes to the pull request's review gate, which still applies with CI.%s", in.why, pr.URL, panel)
-			}
-			if !given {
-				comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
-			}
-			if reviewed {
-				comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
-				if res.Existing {
-					comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
-				}
-				if unchecked != "" {
-					comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+		if r.issueID != 0 {
+			if reviewed && strings.TrimSpace(bp.Message) != "" && !res.Existing {
+				if _, err := s.AddComment(ctx, actor, r.key, bp.Message); err != nil {
+					notes = append(notes, "couldn't post its message on the task: "+err.Error())
 				}
 			}
-			if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
-				notes = append(notes, "left the task's status alone: "+err.Error())
+			var status string
+			var resolved bool
+			statusErr := s.db.R.QueryRowContext(ctx, `SELECT s.name, i.resolved_at IS NOT NULL FROM issues i JOIN statuses s ON s.id = i.status_id WHERE i.id = ?`, r.issueID).Scan(&status, &resolved)
+			if statusErr != nil {
+				notes = append(notes, "left the task's status alone: couldn't read it: "+statusErr.Error())
+			}
+			if statusErr == nil && !resolved && status != "In Review" {
+				next := "In Review"
+				comment := fmt.Sprintf("No adversarial review ran before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
+				if ran {
+					comment = fmt.Sprintf("The adversarial review wasn't settled before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; what it found and nobody decided goes to the pull request's review gate, which still applies with CI.%s", in.why, pr.URL, panel)
+				}
+				if !given {
+					comment = fmt.Sprintf("The adversarial review's findings weren't given to the session before this pull request: %s. Waypoint opened %s so the task doesn't sit unshipped; CI and the review gate still apply.%s", in.why, pr.URL, panel)
+				}
+				if reviewed {
+					comment = fmt.Sprintf("The adversarial review left nothing for the session to do, so Waypoint opened %s; CI and the review gate still apply.", pr.URL)
+					if res.Existing {
+						comment = fmt.Sprintf("The adversarial review left nothing for the session to do; %s was already open, so Waypoint moved the task on; CI and the review gate still apply.", pr.URL)
+					}
+					if unchecked != "" {
+						comment = uncheckedLines(unchecked).Comment(pr.URL, res.Existing)
+					}
+				}
+				if _, err := s.UpdateIssue(ctx, actor, r.key, IssuePatch{Status: &next, ViaLink: pr.URL, Comment: comment}); err != nil {
+					notes = append(notes, "left the task's status alone: "+err.Error())
+				}
 			}
 		}
 		for _, k := range res.AlsoLinked {
@@ -507,25 +527,26 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 	unchecked, given, panel, ran := sh.unchecked, sh.given, sh.panel, sh.ran
 	notes, armed, babysat := sh.notes, sh.armed, sh.babysat
 	pr := res.Pull
+	label := r.label()
 	if reviewed {
-		head = r.key + " is in review: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
-		text = s.shippedText(r.key, pr, armed, babysat, res.Existing, bp.Summary, notes)
+		head = label + " is in review: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
+		text = s.shippedText(r.key, label, pr, armed, babysat, res.Existing, bp.Summary, notes)
 		if unchecked != "" {
-			head = r.key + " is in review, its marks unchecked: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
+			head = label + " is in review, its marks unchecked: " + pr.Repo + "#" + strconv.Itoa(pr.Number)
 			text = uncheckedLines(unchecked).Session + "\n\n" +
 				strings.Replace(strings.Replace(text, " after its adversarial review left nothing for you to do", "", 1), " when its adversarial review left nothing for you to do", "", 1)
 		}
 		session = text
 	} else {
-		head = r.key + " opened without its adversarial review"
-		text = fmt.Sprintf("%s's adversarial review didn't run (%s), so Waypoint opened %s#%d without it. CI and the review gate still apply.", r.key, in.why, pr.Repo, pr.Number)
+		head = label + " opened without its adversarial review"
+		text = fmt.Sprintf("%s's adversarial review didn't run (%s), so Waypoint opened %s#%d without it. CI and the review gate still apply.", label, in.why, pr.Repo, pr.Number)
 		if ran {
-			head = r.key + " opened before its adversarial review was settled"
-			text = fmt.Sprintf("%s's adversarial review wasn't settled (%s), so Waypoint opened %s#%d anyway. What it found and nobody decided is carried to the pull request's review gate; CI and the gate still apply.", r.key, in.why, pr.Repo, pr.Number)
+			head = label + " opened before its adversarial review was settled"
+			text = fmt.Sprintf("%s's adversarial review wasn't settled (%s), so Waypoint opened %s#%d anyway. What it found and nobody decided is carried to the pull request's review gate; CI and the gate still apply.", label, in.why, pr.Repo, pr.Number)
 		}
 		if !given {
-			head = r.key + " opened without the review's findings given to its session"
-			text = fmt.Sprintf("%s's adversarial review findings weren't given to the session (%s), so Waypoint opened %s#%d without them. What it found and nobody decided is carried to the pull request's review gate; CI and the gate still apply.", r.key, in.why, pr.Repo, pr.Number)
+			head = label + " opened without the review's findings given to its session"
+			text = fmt.Sprintf("%s's adversarial review findings weren't given to the session (%s), so Waypoint opened %s#%d without them. What it found and nobody decided is carried to the pull request's review gate; CI and the gate still apply.", label, in.why, pr.Repo, pr.Number)
 		}
 		text += panel
 		if len(notes) > 0 {
@@ -533,14 +554,14 @@ func (s *Service) shipWords(ctx context.Context, sh *shipRun) (head, text, sessi
 		}
 	}
 	if len(notes) > 0 {
-		s.log.WarnContext(ctx, "autopilot: after opening a held pull request", "task", r.key, "notes", notes)
+		s.log.WarnContext(ctx, "autopilot: after opening a held pull request", "task", label, "notes", notes)
 	}
 	if res.Notice != "" {
 		text += " " + res.Notice
 	}
 	if bp.Urgent && pr.Urgent {
 		text += fmt.Sprintf(" Its wp ship marked it urgent, so it delays other CI runs to cut the line: `wp pr urgent %d --off` takes that off.", pr.Number)
-	} else if pr.Urgent && !res.Existing && !strings.Contains(res.Notice, taggedUrgentNotice(r.key, pr.Number)) {
+	} else if pr.Urgent && !res.Existing && r.key != "" && !strings.Contains(res.Notice, taggedUrgentNotice(r.key, pr.Number)) {
 		text += " " + taggedUrgentNotice(r.key, pr.Number)
 	}
 	return head, text, session
@@ -568,12 +589,12 @@ func (s *Service) shipTell(ctx context.Context, sh *shipRun) {
 // shippedText is what Waypoint tells the session, and the person, after it
 // opened the pull request the session's ship would have: the pull request,
 // what was done to it, and the summary the ship left, filled in.
-func (s *Service) shippedText(key string, pr *PRDetail, armed, babysat, existing bool, summary string, notes []string) string {
+func (s *Service) shippedText(key, label string, pr *PRDetail, armed, babysat, existing bool, summary string, notes []string) string {
 	var b strings.Builder
 	if existing {
-		fmt.Fprintf(&b, "%s#%d for %s was already open when its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, key, pr.URL)
+		fmt.Fprintf(&b, "%s#%d for %s was already open when its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, label, pr.URL)
 	} else {
-		fmt.Fprintf(&b, "Waypoint opened %s#%d for %s after its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, key, pr.URL)
+		fmt.Fprintf(&b, "Waypoint opened %s#%d for %s after its adversarial review left nothing for you to do: %s.", pr.Repo, pr.Number, label, pr.URL)
 	}
 	switch {
 	case armed && babysat:
@@ -586,7 +607,11 @@ func (s *Service) shippedText(key string, pr *PRDetail, armed, babysat, existing
 	if len(notes) > 0 {
 		b.WriteString(" It " + strings.Join(notes, "; ") + ".")
 	}
-	b.WriteString(" The task is In Review; there is nothing more to run.")
+	if key != "" {
+		b.WriteString(" The task is In Review; there is nothing more to run.")
+	} else {
+		b.WriteString(" There is nothing more to run.")
+	}
 	if t := strings.TrimSpace(summary); t != "" {
 		what := cmp(key, pr.Title)
 		t = strings.NewReplacer("{task}", what, "{pr}", strconv.Itoa(pr.Number), "{url}", pr.URL).Replace(t)
@@ -666,10 +691,17 @@ func heldOwed(ctx context.Context, q queryer, roundID int64) (string, error) {
 		return "", nil
 	}
 	var key string
-	err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM work_log w JOIN agent_runs r ON r.id = w.run_id
-		JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
-		WHERE w.id = ? AND w.before_pr != '' AND r.ended_at IS NULL AND i.resolved_at IS NULL
-		  AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull')`, roundID).Scan(&key)
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END
+		FROM work_log w
+		LEFT JOIN agent_runs r ON r.id = w.run_id
+		LEFT JOIN issues i ON i.id = w.issue_id
+		LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
+		WHERE w.id = ? AND w.before_pr != ''
+		  AND ((w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND r.ended_at IS NULL AND i.resolved_at IS NULL
+		        AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'))
+		       OR (w.issue_id IS NULL AND w.run_id IS NULL AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+		        AND NOT EXISTS (SELECT 1 FROM pull_requests pr WHERE pr.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
+		            AND pr.head_ref = `+roundBranchSQL("w")+` AND pr.state IN ('open', 'draft'))))`, roundID).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -696,7 +728,8 @@ func roundLive(ctx context.Context, q queryer, roundID int64) (string, error) {
 		return "", nil
 	}
 	var key string
-	err := q.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+	err := q.QueryRowContext(ctx, `SELECT CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
 		WHERE w.id = ? AND w.kind = 'review' AND w.state IN (?, ?)`, roundID, RoundPending, RoundRunning).Scan(&key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
@@ -784,17 +817,19 @@ func (s *Service) endHeldRun(ctx context.Context, actor *Actor, issueID int64, a
 // endHeldRunWith is endHeldRun with more written in the same transaction.
 func (s *Service) endHeldRunWith(ctx context.Context, actor *Actor, issueID int64, agent string, also func(t *tx) error) error {
 	return s.write(ctx, actor, func(t *tx) error {
-		var open int
-		if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, issueID, agent).Scan(&open); err != nil {
-			return err
-		}
-		if open > 0 {
-			if err := s.endRun(ctx, t, issueID, agent, "done", nil); err != nil {
+		if issueID != 0 {
+			var open int
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM agent_runs WHERE issue_id = ? AND agent = ? AND ended_at IS NULL`, issueID, agent).Scan(&open); err != nil {
 				return err
 			}
-		}
-		if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, issueID, agent); err != nil {
-			return err
+			if open > 0 {
+				if err := s.endRun(ctx, t, issueID, agent, "done", nil); err != nil {
+					return err
+				}
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, issueID, agent); err != nil {
+				return err
+			}
 		}
 		if also != nil {
 			return also(t)
@@ -864,14 +899,18 @@ func (s *Service) sessionReviews(ctx context.Context, actor *Actor, list []*Agen
 	}
 	now := s.nowMS()
 	// #nosec G202 -- only ? placeholders and a fixed clause are joined in
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.session_id, p.key || '-' || i.number, w.state, w.reason, w.created_at,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.session_id,
+			CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END,
+			w.state, w.reason, w.created_at,
 			CASE WHEN w.state IN ('pending', 'running') THEN 0 ELSE coalesce(w.ended_at, w.updated_at) END, coalesce(w.audit_id, 0),
 			coalesce(st.state, ''), coalesce(st.reason, ''), coalesce(st.detail, ''), coalesce(aj.state, ''), w.audit_alt,
-			EXISTS (SELECT 1 FROM agent_runs later WHERE later.session_id = w.session_id AND later.id > w.run_id)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+			CASE WHEN w.run_id IS NOT NULL
+				THEN EXISTS (SELECT 1 FROM agent_runs later WHERE later.session_id = w.session_id AND later.id > w.run_id)
+				ELSE EXISTS (SELECT 1 FROM agent_runs later WHERE later.session_id = w.session_id AND later.started_at > w.created_at) END
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
 		LEFT JOIN autopilot_steps st ON st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')
 		LEFT JOIN code_audits au ON au.id = w.audit_id LEFT JOIN runner_jobs aj ON aj.id = au.job_id
-		WHERE w.id IN (SELECT max(id) FROM work_log WHERE kind = 'review' AND session_id IN (`+placeholders(len(ids))+`) GROUP BY session_id) AND `+draftsHidden(actor, "i"), int64Args(ids)...)
+		WHERE w.id IN (SELECT max(id) FROM work_log WHERE kind = 'review' AND session_id IN (`+placeholders(len(ids))+`) GROUP BY session_id) AND (i.id IS NULL OR `+draftsHidden(actor, "i")+`)`, int64Args(ids)...)
 	if err != nil {
 		return err
 	}

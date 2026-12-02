@@ -732,7 +732,8 @@ func (s *Service) nitpickStats(ctx context.Context, actor *Actor, projectID, sin
 		iargs = append(iargs, projectID)
 	}
 	// #nosec G202 -- fixed conditions; values are bound
-	arows, err := s.db.R.QueryContext(ctx, `SELECT d.arm, count(*), count(d.next_round_id) FROM review_again_decisions d JOIN issues i ON i.id = d.issue_id
+	arows, err := s.db.R.QueryContext(ctx, `SELECT d.arm, count(*), count(d.next_round_id) FROM review_again_decisions d
+		JOIN (SELECT id AS project_id FROM projects) i ON i.project_id = coalesce(d.project_id, (SELECT ii.project_id FROM issues ii WHERE ii.id = d.issue_id))
 		WHERE `+ivis+` AND d.created_at >= ? GROUP BY d.arm`, append(iargs, since)...)
 	if err != nil {
 		return nil, err

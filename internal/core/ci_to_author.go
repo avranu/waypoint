@@ -289,19 +289,44 @@ func handoffCounts(raw string, since time.Time) (t handoffTally) {
 // session a failed check instead of sending a round (WP-1878). Neither in
 // time: waiting, with what is still going.
 func (s *Service) AwaitShipChecks(ctx context.Context, actor *Actor, cliID, machine, taskKey string, prID int64, head string, wait time.Duration) (*ShipNews, error) {
-	session, task, err := s.shipWaitTarget(ctx, actor, cliID, machine, taskKey)
+	return s.AwaitShipChecksFor(ctx, actor, cliID, machine, taskKey, "", prID, head, wait)
+}
+
+// AwaitShipChecksFor is AwaitShipChecks with an optional branch fallback for
+// taskless ships (WP-2158).
+func (s *Service) AwaitShipChecksFor(ctx context.Context, actor *Actor, cliID, machine, taskKey, branch string, prID int64, head string, wait time.Duration) (*ShipNews, error) {
+	if actor == nil || actor.User == nil || actor.User.ID == 0 {
+		return nil, ErrUnauthorized
+	}
+	var session, task int64
+	var br string
+	var pr *PullRequest
+	var err error
+	if strings.TrimSpace(taskKey) == "" && strings.TrimSpace(branch) == "" {
+		pr, err = s.prByID(ctx, s.db.R, prID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
+			return nil, err
+		}
+		branch = pr.HeadRef
+	}
+	session, task, br, err = s.shipWaitTargetFor(ctx, actor, cliID, machine, taskKey, branch)
 	if err != nil {
 		return nil, err
 	}
-	pr, err := s.prByID(ctx, s.db.R, prID)
-	if err != nil {
-		return nil, err
-	}
-	if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
-		return nil, err
+	if pr == nil {
+		pr, err = s.prByID(ctx, s.db.R, prID)
+		if err != nil {
+			return nil, err
+		}
+		if _, err := s.prAuthority(ctx, actor, pr, RoleViewer); err != nil {
+			return nil, err
+		}
 	}
 	wait = min(max(wait, 0), shipNewsMax)
-	end := s.openWait(session, task, prID)
+	end := s.openWaitKey(session, waitKey(task, br), prID)
 	s.shipWaits.noteHead(session, prID, head, s.now())
 	finished := true
 	defer func() { end(!finished) }()

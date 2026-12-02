@@ -201,21 +201,52 @@ type WorkIssue struct {
 }
 
 type roundRow struct {
-	id, issueID       int64
-	state, readState  string
-	createdAt         int64
-	updatedAt         int64
-	startedAt, ended  sql.NullInt64
-	sessionID, runID  sql.NullInt64
-	body, prompt, key string
+	id, issueID, projectID int64
+	state, readState       string
+	createdAt              int64
+	updatedAt              int64
+	startedAt, ended       sql.NullInt64
+	sessionID, runID       sql.NullInt64
+	body, prompt, key      string
+	branch                 string
+}
+
+// label names the round in messages and logs: the task key when it belongs to
+// a task, else its branch name (for taskless pre-PR reviews, WP-2158).
+func (r *roundRow) label() string {
+	if r == nil {
+		return ""
+	}
+	if r.key != "" {
+		return r.key
+	}
+	if r.branch != "" {
+		return r.branch
+	}
+	return fmt.Sprintf("round #%d", r.id)
 }
 
 // reviewRound is the session's newest round for the issue (nil: none).
 func reviewRound(ctx context.Context, q queryer, sessionID, issueID int64) (*roundRow, error) {
 	r := &roundRow{}
-	err := q.QueryRowContext(ctx, `SELECT id, issue_id, state, read_state, created_at, started_at, ended_at, session_id, run_id, body, prompt FROM work_log
-		WHERE kind = 'review' AND session_id = ? AND issue_id = ? ORDER BY id DESC LIMIT 1`, sessionID, issueID).
-		Scan(&r.id, &r.issueID, &r.state, &r.readState, &r.createdAt, &r.startedAt, &r.ended, &r.sessionID, &r.runID, &r.body, &r.prompt)
+	err := q.QueryRowContext(ctx, `SELECT w.id, coalesce(w.issue_id, 0), coalesce(w.project_id, 0), w.state, w.read_state, w.created_at, w.started_at, w.ended_at, w.session_id, w.run_id, w.body, w.prompt, coalesce(`+roundBranchSQL("w")+`, '')
+		FROM work_log w WHERE w.kind = 'review' AND w.session_id = ? AND w.issue_id = ? ORDER BY w.id DESC LIMIT 1`, sessionID, issueID).
+		Scan(&r.id, &r.issueID, &r.projectID, &r.state, &r.readState, &r.createdAt, &r.startedAt, &r.ended, &r.sessionID, &r.runID, &r.body, &r.prompt, &r.branch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return r, err
+}
+
+// reviewRoundBranch is the session's newest taskless review round for branch (nil: none).
+func reviewRoundBranch(ctx context.Context, q queryer, sessionID int64, branch string) (*roundRow, error) {
+	if branch == "" {
+		return nil, nil
+	}
+	r := &roundRow{}
+	err := q.QueryRowContext(ctx, `SELECT w.id, 0, coalesce(w.project_id, 0), w.state, w.read_state, w.created_at, w.started_at, w.ended_at, w.session_id, w.run_id, w.body, w.prompt, coalesce(`+roundBranchSQL("w")+`, '')
+		FROM work_log w WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ? ORDER BY w.id DESC LIMIT 1`, sessionID, branch).
+		Scan(&r.id, &r.issueID, &r.projectID, &r.state, &r.readState, &r.createdAt, &r.startedAt, &r.ended, &r.sessionID, &r.runID, &r.body, &r.prompt, &r.branch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -228,9 +259,10 @@ func roundByID(ctx context.Context, q queryer, id int64) (*roundRow, error) {
 		return nil, nil
 	}
 	r := &roundRow{}
-	err := q.QueryRowContext(ctx, `SELECT w.id, w.issue_id, w.state, w.read_state, w.created_at, w.updated_at, w.started_at, w.ended_at, w.session_id, w.run_id, w.body, w.prompt,
-		p.key || '-' || i.number FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id WHERE w.id = ? AND w.kind = 'review'`, id).
-		Scan(&r.id, &r.issueID, &r.state, &r.readState, &r.createdAt, &r.updatedAt, &r.startedAt, &r.ended, &r.sessionID, &r.runID, &r.body, &r.prompt, &r.key)
+	err := q.QueryRowContext(ctx, `SELECT w.id, coalesce(w.issue_id, 0), coalesce(w.project_id, i.project_id, 0), w.state, w.read_state, w.created_at, w.updated_at, w.started_at, w.ended_at, w.session_id, w.run_id, w.body, w.prompt,
+		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END, coalesce(`+roundBranchSQL("w")+`, '')
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id) WHERE w.id = ? AND w.kind = 'review'`, id).
+		Scan(&r.id, &r.issueID, &r.projectID, &r.state, &r.readState, &r.createdAt, &r.updatedAt, &r.startedAt, &r.ended, &r.sessionID, &r.runID, &r.body, &r.prompt, &r.key, &r.branch)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -239,12 +271,37 @@ func roundByID(ctx context.Context, q queryer, id int64) (*roundRow, error) {
 
 // newReviewRound asks for a round on the task the session finished (run).
 func (s *Service) newReviewRound(ctx context.Context, t *tx, x *AgentSession, run, issueID int64, prompt string, at int64) (int64, error) {
+	return s.newReviewRoundIn(ctx, t, x, run, issueID, 0, prompt, at)
+}
+
+// newReviewRoundIn asks for a review round in projectID (derived from issueID
+// when 0). Both run and issueID may be 0 for taskless pre-PR reviews (WP-2158).
+func (s *Service) newReviewRoundIn(ctx context.Context, t *tx, x *AgentSession, run, issueID, projectID int64, prompt string, at int64) (int64, error) {
 	var agent string
-	if err := t.QueryRowContext(ctx, `SELECT agent FROM agent_runs WHERE id = ?`, run).Scan(&agent); err != nil {
-		return 0, err
+	if run != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT agent FROM agent_runs WHERE id = ?`, run).Scan(&agent); err != nil {
+			return 0, err
+		}
+	} else if x != nil {
+		agent = x.Agent
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, kind, state, session_id, run_id, user_id, agent, prompt, created_at, updated_at)
-		VALUES (?, 'review', 'pending', ?, ?, ?, ?, ?, ?, ?)`, issueID, x.ID, run, x.userID, agent, prompt, at, at)
+	if projectID == 0 && issueID != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&projectID); err != nil {
+			return 0, err
+		}
+	}
+	var issueArg, runArg, projArg any
+	if issueID != 0 {
+		issueArg = issueID
+	}
+	if run != 0 {
+		runArg = run
+	}
+	if projectID != 0 {
+		projArg = projectID
+	}
+	res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, user_id, agent, prompt, created_at, updated_at)
+		VALUES (?, ?, 'review', 'pending', ?, ?, ?, ?, ?, ?, ?)`, issueArg, projArg, x.ID, runArg, x.userID, agent, prompt, at, at)
 	if err != nil {
 		return 0, err
 	}
@@ -259,6 +316,9 @@ func (s *Service) newReviewRound(ctx context.Context, t *tx, x *AgentSession, ru
 // emitWorkLog tells the issue page (and, for an ended round, the merge of
 // its pull requests) that the log changed.
 func (s *Service) emitWorkLog(ctx context.Context, t *tx, issueID, entryID int64, state string) {
+	if issueID == 0 {
+		return
+	}
 	var pid int64
 	var key string
 	if err := t.QueryRowContext(ctx, `SELECT i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, issueID).Scan(&pid, &key); err != nil {
@@ -291,7 +351,7 @@ func (s *Service) setRound(ctx context.Context, t *tx, id int64, from []string, 
 		return false, nil
 	}
 	var issue int64
-	if err := t.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, id).Scan(&issue); err == nil {
+	if err := t.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, id).Scan(&issue); err == nil && issue != 0 {
 		s.emitWorkLog(ctx, t, issue, id, state)
 	}
 	return true, nil
@@ -317,13 +377,15 @@ func (s *Service) startRound(ctx context.Context, t *tx, id int64, at int64) (bo
 	if err != nil || r == nil || r.state != RoundPending {
 		return false, err
 	}
-	heads, err := prHeads(ctx, t, r.issueID)
-	if err != nil {
-		return false, err
-	}
 	raw := map[string]map[string]string{}
-	for k, v := range heads {
-		raw[k] = map[string]string{"start": v}
+	if r.issueID != 0 {
+		heads, err := prHeads(ctx, t, r.issueID)
+		if err != nil {
+			return false, err
+		}
+		for k, v := range heads {
+			raw[k] = map[string]string{"start": v}
+		}
 	}
 	b, _ := json.Marshal(raw)
 	if _, err := t.ExecContext(ctx, `UPDATE work_log SET state = 'running', started_at = ?, heads = ?, updated_at = ? WHERE id = ? AND state = 'pending'`,
@@ -332,7 +394,7 @@ func (s *Service) startRound(ctx context.Context, t *tx, id int64, at int64) (bo
 	}
 	s.emitWorkLog(ctx, t, r.issueID, id, RoundRunning)
 	if r.sessionID.Valid {
-		if err := s.sessionTimeline(ctx, t, r.sessionID.Int64, at, "autopilot", "", 0, "review", "", "Autopilot asked for an adversarial review of "+r.key, sql.NullInt64{}, map[string]any{"round": id}); err != nil {
+		if err := s.sessionTimeline(ctx, t, r.sessionID.Int64, at, "autopilot", "", 0, "review", "", "Autopilot asked for an adversarial review of "+r.label(), sql.NullInt64{}, map[string]any{"round": id}); err != nil {
 			if readFault(err) {
 				s.log.WarnContext(ctx, "session timeline failed", "sessionid", r.sessionID.Int64, "err", err)
 			}
@@ -374,6 +436,14 @@ func (s *Service) roundAtStop(ctx context.Context, t *tx, x *AgentSession, issue
 	if err != nil || r == nil || r.state != RoundRunning {
 		return false, err
 	}
+	return s.roundAtStopByID(ctx, t, x, r.id, msg, at)
+}
+
+func (s *Service) roundAtStopByID(ctx context.Context, t *tx, x *AgentSession, roundID int64, msg string, at int64) (bool, error) {
+	r, err := roundByID(ctx, t, roundID)
+	if err != nil || r == nil || r.state != RoundRunning {
+		return false, err
+	}
 	var raw string
 	if err := t.QueryRowContext(ctx, `SELECT bg_seen FROM agent_sessions WHERE id = ?`, x.ID).Scan(&raw); err != nil {
 		return false, err
@@ -409,15 +479,13 @@ func (s *Service) roundAtStop(ctx context.Context, t *tx, x *AgentSession, issue
 		body, reason, at, read, at+reviewReadDelay.Milliseconds(), s.nowMS(), r.id); err != nil {
 		return false, err
 	}
-	s.emitWorkLog(ctx, t, issueID, r.id, RoundDone)
+	s.emitWorkLog(ctx, t, r.issueID, r.id, RoundDone)
 	if own != 0 {
-		if err := s.countOwnRound(ctx, t, issueID, r.id, total, fixed, rejected, at); err != nil {
+		if err := s.countOwnRound(ctx, t, r.issueID, r.id, total, fixed, rejected, at); err != nil {
 			return false, err
 		}
 	}
-	key := ""
-	_ = t.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, issueID).Scan(&key)
-	if err := s.sessionTimeline(ctx, t, x.ID, at, "autopilot", "", 0, "reviewed", "", "Finished the adversarial review of "+key, x.projectID, map[string]any{"round": r.id}); err != nil {
+	if err := s.sessionTimeline(ctx, t, x.ID, at, "autopilot", "", 0, "reviewed", "", "Finished the adversarial review of "+r.label(), x.projectID, map[string]any{"round": r.id}); err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "session timeline failed", "x", x.ID, "projectid", x.projectID, "err", err)
 		}
@@ -488,9 +556,19 @@ const (
 // before it reported, is to be asked for again (fewer than
 // reviewInterruptsMax of the session's rounds of the task were).
 func askAgainAfterInterrupt(ctx context.Context, q queryer, sessionID, issueID int64) (bool, error) {
+	return askAgainAfterInterruptFor(ctx, q, sessionID, issueID, "")
+}
+
+func askAgainAfterInterruptFor(ctx context.Context, q queryer, sessionID, issueID int64, branch string) (bool, error) {
 	var n int
-	err := q.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = 'review' AND session_id = ? AND issue_id = ? AND state = 'interrupted' AND coalesce(reason, '') NOT IN (?, ?)`,
-		sessionID, issueID, roundReplaced, roundRestarted).Scan(&n)
+	var err error
+	if issueID != 0 {
+		err = q.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = 'review' AND session_id = ? AND issue_id = ? AND state = 'interrupted' AND coalesce(reason, '') NOT IN (?, ?)`,
+			sessionID, issueID, roundReplaced, roundRestarted).Scan(&n)
+	} else {
+		err = q.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = 'review' AND session_id = ? AND issue_id IS NULL AND before_pr != '' AND `+roundBranchSQL("work_log")+` = ? AND state = 'interrupted' AND coalesce(reason, '') NOT IN (?, ?)`,
+			sessionID, branch, roundReplaced, roundRestarted).Scan(&n)
+	}
 	return n < reviewInterruptsMax, err
 }
 
@@ -541,13 +619,18 @@ func reviewStarted(ctx context.Context, q queryer, sessionID, issueID int64) boo
 // so long (reviewHoldPending, reviewHoldRunning). until is when the hold
 // lapses by itself. A failed read is an error, not "no round holds it".
 func (s *Service) reviewHold(ctx context.Context, pr *PullRequest) (reason string, until *time.Time, err error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.state, w.created_at, coalesce(w.started_at, 0), coalesce(w.audit_at, 0), p.key || '-' || i.number,
+	// #nosec G202 -- constant SQL fragments
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.state, w.created_at, coalesce(w.started_at, 0), coalesce(w.audit_at, 0),
+			CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END,
 			coalesce(a.status = 'queued' OR (a.status = 'running' AND j.state = 'queued'), 0), coalesce(j.started_at, 0), coalesce(a.finished_at, 0) FROM work_log w
-		JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+		LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
 		LEFT JOIN code_audits a ON a.id = w.audit_id LEFT JOIN runner_jobs j ON j.id = a.job_id
 		WHERE w.kind = 'review' AND w.state IN ('pending', 'running')
-		AND EXISTS (SELECT 1 FROM external_links el WHERE el.issue_id = w.issue_id AND el.kind = 'pull' AND (el.url = ? OR (el.repo = ? COLLATE NOCASE AND el.number = ?)))`,
-		pr.URL, pr.Repo, pr.Number)
+		AND (
+			(w.issue_id IS NOT NULL AND EXISTS (SELECT 1 FROM external_links el WHERE el.issue_id = w.issue_id AND el.kind = 'pull' AND (el.url = ? OR (el.repo = ? COLLATE NOCASE AND el.number = ?))))
+			OR (w.issue_id IS NULL AND w.before_pr != '' AND json_valid(w.before_pr) AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE AND json_extract(w.before_pr, '$.branch') = ?)
+		)`,
+		pr.URL, pr.Repo, pr.Number, pr.Repo, pr.HeadRef)
 	if err != nil {
 		return "", nil, err
 	}
@@ -726,7 +809,7 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 	var body string
 	var tries int
 	var ended, issue int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT body, read_tries, coalesce(ended_at, created_at), issue_id FROM work_log WHERE id = ? AND read_state = 'pending'`, id).
+	if err := s.db.R.QueryRowContext(ctx, `SELECT body, read_tries, coalesce(ended_at, created_at), coalesce(issue_id, 0) FROM work_log WHERE id = ? AND read_state = 'pending'`, id).
 		Scan(&body, &tries, &ended, &issue); errors.Is(err, sql.ErrNoRows) {
 		return nil
 	} else if err != nil {
@@ -1405,8 +1488,8 @@ func (s *Service) GetWorkLogStats(ctx context.Context, actor *Actor, projectRef 
 		if p.Role == "guest" {
 			continue
 		}
-		rows, err := s.db.R.QueryContext(ctx, `SELECT w.issue_id, w.state, w.found, w.fixed, w.rejected, w.heads, w.read_by FROM work_log w JOIN issues i ON i.id = w.issue_id
-			WHERE i.project_id = ? AND w.kind = 'review' AND w.created_at >= ?`, p.ID, since)
+		rows, err := s.db.R.QueryContext(ctx, `SELECT coalesce(w.issue_id, 0), w.state, w.found, w.fixed, w.rejected, w.heads, w.read_by FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id
+			WHERE coalesce(w.project_id, i.project_id) = ? AND w.kind = 'review' AND w.created_at >= ?`, p.ID, since)
 		if err != nil {
 			return nil, err
 		}
@@ -1423,7 +1506,9 @@ func (s *Service) GetWorkLogStats(ctx context.Context, actor *Actor, projectRef 
 			pushed := pushedFixes(heads)
 			pt.add(state, readBy, found, fixed, rejected, pushed)
 			out.Total.add(state, readBy, found, fixed, rejected, pushed)
-			ptasks[issue], tasks[issue] = true, true
+			if issue != 0 {
+				ptasks[issue], tasks[issue] = true, true
+			}
 		}
 		_ = rows.Close()
 		if pt.Rounds == 0 {

@@ -892,18 +892,31 @@ func auditReport(c *cli, args []string) error {
 		return err
 	}
 	key, rest, err := c.currentKey(pos)
+	branch := ""
 	if err != nil {
-		return err
+		if len(pos) == 0 {
+			if br, berr := localGit("rev-parse", "--abbrev-ref", "HEAD"); berr == nil && br != "" && br != "HEAD" {
+				branch, err = br, nil
+			}
+		}
+		if err != nil {
+			return err
+		}
+	}
+	label := cmpStr(key, branch)
+	targetArg := ""
+	if key != "" {
+		targetArg = " " + key
 	}
 	switch {
 	case len(rest) > 0:
-		return c.usage("unexpected %q: the findings come from a file (wp audit report %s -f FILE)", joinArgs(rest), key)
+		return c.usage("unexpected %q: the findings come from a file (wp audit report%s -f FILE)", joinArgs(rest), targetArg)
 	case *none && *file != "":
 		return c.usage("give the findings (-f FILE) or say --none, not both")
 	case !*none && *file == "":
-		return c.usage("give the findings as JSON (wp audit report %s -f FILE, - for stdin; wp audit report -h shows the form), or --none -m \"what the review covered\" if it raised nothing", key)
+		return c.usage("give the findings as JSON (wp audit report%s -f FILE, - for stdin; wp audit report -h shows the form), or --none -m \"what the review covered\" if it raised nothing", targetArg)
 	case *none && strings.TrimSpace(*summary) == "":
-		return c.usage("say what the review covered: wp audit report %s --none -m \"who reviewed what, and how\"", key)
+		return c.usage("say what the review covered: wp audit report%s --none -m \"who reviewed what, and how\"", targetArg)
 	}
 	body := map[string]any{"none": *none, "summary": *summary}
 	if *file != "" {
@@ -916,7 +929,13 @@ func auditReport(c *cli, args []string) error {
 		}
 		body["report"] = text
 	}
-	raw, err := c.call("POST", "/api/v1/issues/"+url.PathEscape(key)+"/review-report", body)
+	var raw []byte
+	if key != "" {
+		raw, err = c.call("POST", "/api/v1/issues/"+url.PathEscape(key)+"/review-report", body)
+	} else {
+		body["branch"] = branch
+		raw, err = c.call("POST", "/api/v1/audits/report", body)
+	}
 	if err != nil {
 		return err
 	}
@@ -936,7 +955,7 @@ func auditReport(c *cli, args []string) error {
 			what = "Replaced"
 		}
 		n := len(out.Audit.Findings)
-		fmt.Fprintf(&b, "%s your review of %s as audit #%d: %d finding%s.", what, key, out.Audit.ID, n, plural(n))
+		fmt.Fprintf(&b, "%s your review of %s as audit #%d: %d finding%s.", what, label, out.Audit.ID, n, plural(n))
 		if out.Dropped > 0 {
 			fmt.Fprintf(&b, " %d more, the least severe, were left out: an audit keeps its worst %d.", out.Dropped, n)
 		}

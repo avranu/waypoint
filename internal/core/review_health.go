@@ -269,16 +269,21 @@ type AgainHoldStat struct {
 // after marks, and a refusal's first hold of an audit is a session being
 // told what to decide; neither is a loop.
 const shipHoldRepeatSQL = `coalesce((SELECT h0.findings <= h.findings FROM review_ship_holds h0
-	WHERE h0.issue_id = h.issue_id AND h0.audit_id = h.audit_id AND h0.check_name = h.check_name AND h0.id < h.id
+	WHERE ((h.issue_id IS NOT NULL AND h0.issue_id = h.issue_id) OR (h.issue_id IS NULL AND h0.issue_id IS NULL AND h0.round_id = h.round_id))
+	  AND h0.audit_id = h.audit_id AND h0.check_name = h.check_name AND h0.id < h.id
 	ORDER BY h0.id DESC LIMIT 1), 0)`
 
-// againHolds reads the ship holds of the issues the condition (on i) lets
-// through, in the order the tasks were made.
+// againHolds reads the ship holds of the issues (and taskless rounds) the
+// condition (on i.project_id) lets through.
 func (s *Service) againHolds(ctx context.Context, ivis string, iargs []any, since int64) ([]AgainHoldStat, error) {
 	// #nosec G202 -- fixed conditions; values are bound
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.key || '-' || i.number, h.created_at, h.audit_id, `+shipHoldRepeatSQL+`
-		FROM review_ship_holds h JOIN issues i ON i.id = h.issue_id JOIN projects p ON p.id = i.project_id
-		WHERE `+ivis+` AND h.created_at >= ? ORDER BY h.issue_id, h.created_at, h.id`, append(slices.Clone(iargs), since)...)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT CASE WHEN iss.id IS NOT NULL THEN p.key || '-' || iss.number ELSE coalesce((SELECT `+roundBranchSQL("w")+` FROM work_log w WHERE w.id = h.round_id), 'round #' || h.round_id) END,
+			h.created_at, h.audit_id, `+shipHoldRepeatSQL+`
+		FROM review_ship_holds h
+		LEFT JOIN issues iss ON iss.id = h.issue_id
+		JOIN (SELECT id AS project_id FROM projects) i ON i.project_id = coalesce(h.project_id, iss.project_id)
+		JOIN projects p ON p.id = i.project_id
+		WHERE `+ivis+` AND h.created_at >= ? ORDER BY coalesce(h.issue_id, -h.round_id), h.created_at, h.id`, append(slices.Clone(iargs), since)...)
 	if err != nil {
 		return nil, err
 	}
@@ -327,10 +332,24 @@ func (s *Service) againHolds(ctx context.Context, ivis string, iargs []any, sinc
 // its condition, so only a repeat sets off the check. A record that can't
 // be written is logged and the hold goes on: the refusal must reach the
 // session either way.
-func (s *Service) recordShipHold(ctx context.Context, actor *Actor, issue, audit, round int64, check string, findings int) {
+func (s *Service) recordShipHold(ctx context.Context, actor *Actor, issue, projectID, audit, round int64, check string, findings int) {
 	err := s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `INSERT INTO review_ship_holds(issue_id, audit_id, round_id, check_name, findings, created_at) VALUES (?,?,?,?,?,?)`,
-			issue, audit, round, check, findings, s.nowMS())
+		project := projectID
+		if project == 0 && issue != 0 {
+			_ = t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issue).Scan(&project)
+		}
+		if project == 0 && round != 0 {
+			_ = t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM work_log WHERE id = ?`, round).Scan(&project)
+		}
+		var issueArg, projArg any
+		if issue != 0 {
+			issueArg = issue
+		}
+		if project != 0 {
+			projArg = project
+		}
+		res, err := t.ExecContext(ctx, `INSERT INTO review_ship_holds(issue_id, project_id, audit_id, round_id, check_name, findings, created_at) VALUES (?,?,?,?,?,?,?)`,
+			issueArg, projArg, audit, round, check, findings, s.nowMS())
 		if err != nil {
 			return err
 		}
@@ -339,11 +358,10 @@ func (s *Service) recordShipHold(ctx context.Context, actor *Actor, issue, audit
 			return err
 		}
 		var repeat bool
-		var project int64
-		if err := t.QueryRowContext(ctx, `SELECT `+shipHoldRepeatSQL+`, i.project_id FROM review_ship_holds h JOIN issues i ON i.id = h.issue_id WHERE h.id = ?`, id).Scan(&repeat, &project); err != nil {
+		if err := t.QueryRowContext(ctx, `SELECT `+shipHoldRepeatSQL+` FROM review_ship_holds h WHERE h.id = ?`, id).Scan(&repeat); err != nil {
 			return err
 		}
-		if repeat {
+		if repeat && project != 0 {
 			t.emit(&Event{Kind: EvReviewLoopRecorded, ProjectID: project})
 		}
 		return nil

@@ -159,9 +159,9 @@ func newTriageRuleStats(rule string) *TriageRuleStats {
 }
 
 func (s *Service) triageProject(ctx context.Context, p *Project, since int64, withRows bool, rules map[string]*TriageRuleStats, out *ReviewTriageStats) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT t.id, t.issue_id, t.repo, t.head, t.rule, t.would_skip, t.action, t.why, t.version, t.features, t.created_at,
-			coalesce(w.state, ''), w.found, w.fixed, w.rejected, i.number
-		FROM review_triage t JOIN issues i ON i.id = t.issue_id LEFT JOIN work_log w ON w.id = t.round_id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT t.id, coalesce(t.issue_id, 0), t.repo, t.head, t.rule, t.would_skip, t.action, t.why, t.version, t.features, t.created_at,
+			coalesce(w.state, ''), w.found, w.fixed, w.rejected, coalesce(i.number, 0)
+		FROM review_triage t LEFT JOIN issues i ON i.id = t.issue_id LEFT JOIN work_log w ON w.id = t.round_id
 		WHERE t.project_id = ? AND t.created_at >= ? AND t.why != ? ORDER BY t.id DESC`, p.ID, since, triageWhySuperseded)
 	if err != nil {
 		return err
@@ -185,7 +185,11 @@ func (s *Service) triageProject(ctx context.Context, p *Project, since int64, wi
 		r.e.WouldSkip = would != 0
 		r.e.Features = json.RawMessage(features)
 		r.e.Found, r.e.Fixed, r.e.Rejected = triageCount(found), triageCount(fixed), triageCount(rejected)
-		r.e.Task = p.Key + "-" + itoa64(r.number)
+		if r.issue != 0 {
+			r.e.Task = p.Key + "-" + itoa64(r.number)
+		} else {
+			r.e.Task = r.e.Head
+		}
 		all = append(all, &r)
 	}
 	if err := rows.Err(); err != nil {
@@ -336,7 +340,7 @@ func (s *Service) triageAvoided(ctx context.Context, projects []int64, since int
 	var rounds, audited int
 	// #nosec G202 -- only "?" placeholders are joined in
 	err := s.db.R.QueryRowContext(ctx, `SELECT avg(CASE WHEN w.started_at IS NOT NULL AND w.ended_at IS NOT NULL THEN w.ended_at - w.started_at END) / 60000.0, count(*), count(w.audit_id)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE i.project_id IN (`+in+`) AND w.kind = 'review' AND w.state = 'done' AND w.created_at >= ?`, args...).Scan(&mean, &rounds, &audited)
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id WHERE coalesce(w.project_id, i.project_id) IN (`+in+`) AND w.kind = 'review' AND w.state = 'done' AND w.created_at >= ?`, args...).Scan(&mean, &rounds, &audited)
 	if err != nil {
 		return err
 	}
