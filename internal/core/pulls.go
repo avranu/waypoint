@@ -1150,10 +1150,14 @@ func runErrorText(err error, log []ModelAttempt) string {
 	case errors.As(err, &down):
 		return down.Error()
 	case errors.As(err, &wait) && (wait.why == "busy" || wait.why == "draining"):
-		if sum != "" {
-			return providersDownText + "was unavailable (" + wait.Error() + "): " + sum + downGaveUp
+		cause := "the AI gateway asked to wait"
+		if wait.why == "draining" {
+			cause = "local confined runners were draining"
 		}
-		return providersDownText + "was unavailable: " + wait.Error()
+		if sum != "" {
+			return providersDownText + "was unavailable (" + cause + "): " + sum + downGaveUp
+		}
+		return providersDownText + "was unavailable: " + cause
 	case sum != "" && (errors.Is(err, errAllModelsFailed) || strings.HasPrefix(err.Error(), "every model failed")):
 		return "every model failed: " + sum
 	}

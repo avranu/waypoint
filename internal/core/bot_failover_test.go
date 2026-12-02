@@ -303,6 +303,9 @@ func TestReviewRunBusyWaitDoesNotBurnAttempts(t *testing.T) {
 	if !strings.HasPrefix(finalRun.Error, providersDownText) {
 		t.Fatalf("permanently busy run error = %q, want prefix %q so reviews-down streak counts it", finalRun.Error, providersDownText)
 	}
+	if strings.Contains(finalRun.Error, "asked again at") || strings.Contains(finalRun.Error, "retrying at") {
+		t.Fatalf("permanently failed run error = %q, must not promise another retry", finalRun.Error)
+	}
 }
 
 // TestReviewPRFallsBackToLocalConfinedRunnerWhenGatewayFails proves WP-2137:
