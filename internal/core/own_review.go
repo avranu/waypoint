@@ -31,20 +31,26 @@ func (s *Service) recordOwnReview(ctx context.Context, t *tx, actor *Actor, x *A
 		return nil
 	}
 	text := ev.AgentDescription + "\n" + ev.AgentPrompt + "\n" + report
-	c, err := s.ownReviewTask(ctx, t, x.ID, at, text)
+	// A taskless round still running is the review in progress: it wins over
+	// a task run that ended recently (a session that finished a task and now
+	// ships a branch only).
+	c, err := s.ownReviewTaskless(ctx, t, x, at, text)
 	if err != nil {
 		s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "err", err)
 		return nil
 	}
-	if c == nil {
-		c, err = s.ownReviewTaskless(ctx, t, x, at, text)
+	if c == nil || !c.active {
+		task, err := s.ownReviewTask(ctx, t, x.ID, at, text)
 		if err != nil {
 			s.log.WarnContext(ctx, "own review not recorded", "session", x.ID, "err", err)
 			return nil
 		}
-		if c == nil {
-			return nil
+		if task != nil {
+			c = task
 		}
+	}
+	if c == nil {
+		return nil
 	}
 	run, issueID, pid, key := c.run, c.issueID, c.pid, c.key
 	var issueArg, runArg, projArg any
@@ -97,13 +103,14 @@ func (s *Service) ownReviewTaskless(ctx context.Context, t *tx, x *AgentSession,
 	}
 	var pid int64
 	var branch string
-	err := t.QueryRowContext(ctx, `SELECT coalesce(w.project_id, 0), coalesce(json_extract(w.before_pr, '$.branch'), '')
+	var active bool
+	err := t.QueryRowContext(ctx, `SELECT coalesce(w.project_id, 0), coalesce(json_extract(w.before_pr, '$.branch'), ''), w.state IN ('pending', 'running')
 		FROM work_log w
 		WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != ''
 			AND json_valid(w.before_pr)
 			AND (w.state IN ('pending', 'running') OR coalesce(w.ended_at, w.updated_at) >= ?)
 		ORDER BY (w.state IN ('pending', 'running')) DESC, w.id DESC LIMIT 1`,
-		x.ID, at-ownReviewAfterRun.Milliseconds()).Scan(&pid, &branch)
+		x.ID, at-ownReviewAfterRun.Milliseconds()).Scan(&pid, &branch, &active)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -113,7 +120,7 @@ func (s *Service) ownReviewTaskless(ctx context.Context, t *tx, x *AgentSession,
 	if pid == 0 && x.projectID.Valid {
 		pid = x.projectID.Int64
 	}
-	return &ownReviewRun{pid: pid, key: branch}, nil
+	return &ownReviewRun{pid: pid, key: branch, active: active}, nil
 }
 
 // ownReviewAttached: an own review's reviewer when an agent attached its
@@ -154,6 +161,7 @@ func (s *Service) attachOwnReview(ctx context.Context, t *tx, actor *Actor, i *I
 type ownReviewRun struct {
 	run, issueID, pid int64
 	key               string
+	active            bool // taskless: its round is pending or running
 }
 
 // ownReviewTask is the run of the task a session's review is of: the run

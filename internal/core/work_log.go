@@ -868,8 +868,10 @@ func (s *Service) countReport(ctx context.Context, id int64) error {
 			return err
 		}
 		if n, _ := res.RowsAffected(); n > 0 {
-			t.emit(&Event{Kind: EvIssueWorkLog, IssueID: issue, New: "counted", Data: map[string]any{"entry": id, "state": "counted", "found": found, "fixed": fixed}})
-			s.fillWorkLogEvent(ctx, t)
+			if issue != 0 {
+				t.emit(&Event{Kind: EvIssueWorkLog, IssueID: issue, New: "counted", Data: map[string]any{"entry": id, "state": "counted", "found": found, "fixed": fixed}})
+				s.fillWorkLogEvent(ctx, t)
+			}
 		}
 		return nil
 	})
@@ -896,8 +898,10 @@ func (s *Service) readGiveUp(ctx context.Context, id, issue int64, why string) e
 			clipText(why, 300), heads, now, now, id); err != nil {
 			return err
 		}
-		t.emit(&Event{Kind: EvIssueWorkLog, IssueID: issue, New: "counted", Data: map[string]any{"entry": id, "state": "counted"}})
-		s.fillWorkLogEvent(ctx, t)
+		if issue != 0 {
+			t.emit(&Event{Kind: EvIssueWorkLog, IssueID: issue, New: "counted", Data: map[string]any{"entry": id, "state": "counted"}})
+			s.fillWorkLogEvent(ctx, t)
+		}
 		return nil
 	})
 }

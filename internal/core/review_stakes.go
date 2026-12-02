@@ -574,7 +574,7 @@ func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, wi
 		if recomputed && x.action != triageSkip {
 			t.Recomputed++
 		}
-		if prev, ok := taskTier[x.issue]; !ok || stakesOrder(x.r.Tier) < stakesOrder(prev) {
+		if prev, ok := taskTier[x.issue]; x.issue != 0 && (!ok || stakesOrder(x.r.Tier) < stakesOrder(prev)) {
 			taskTier[x.issue] = x.r.Tier
 		}
 		t.Rounds++

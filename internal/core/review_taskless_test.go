@@ -449,6 +449,14 @@ func TestTasklessReportReviewBranch(t *testing.T) {
 		t.Fatalf("--none without reviewer report: err = %v, want refusal", err)
 	}
 
+	// A task run of the session that ended recently must not take the review
+	// of the branch-only round (audit 2687.1).
+	old := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Earlier task"})
+	if _, err := a.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id) VALUES (?, 'claude', 'work', ?, ?, ?, 'done', ?)`,
+		old.ID, a.admin.User.ID, a.s.nowMS()-1000, a.s.nowMS()-500, a.ag.Session); err != nil {
+		t.Fatal(err)
+	}
+
 	// Recording a taskless SubagentStop adversarial review stores a WorkOwnReview
 	// row and allows --none reporting.
 	if _, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
