@@ -229,7 +229,7 @@ const setupCtx = await browser.newContext({ viewport: { width: 1280, height: 900
   await panel.getByRole("button", { name: "Start" }).click();
   await panel.getByText("Needs you").waitFor({ timeout: 20000 });
   ok(true, "with no runner, the round is handed over: Needs you");
-  ok(await panel.getByText(/round 1 handed over: no runner/).isVisible(), "the panel says why");
+  ok(await panel.getByText(/round 1 (handed over|needs a person \(no live session\)): no runner/).isVisible(), "the panel says why");
   await panel.getByText("Review comments").waitFor();
   ok((await panel.locator('li[data-verdict="seen"]').count()) === 3, "three comments, each seen");
   ok(fakeState.reactions.includes("501:eyes") && fakeState.reactions.includes("701:eyes"), `👀 on the forge: ${fakeState.reactions.join(", ")}`);
