@@ -395,12 +395,16 @@ export interface PipelineSimulateResult {
   counts: PipelineSimulateCounts
 }
 
-/** Canonicalizes a repository slug identically to backend pipeline.NormalizeRepo. */
+/**
+ * Canonicalizes a repository slug identically to backend pipeline.NormalizeRepo:
+ * the ".git" suffix is trimmed case-sensitively before lowercasing, so
+ * "Org/Repo.GIT" stays "org/repo.git" as it does on the server.
+ */
 export function normalizeRepoSlug(repo: string): string {
   return repo
     .trim()
     .replace(/^\/+|\/+$/g, '')
-    .replace(/\.git$/i, '')
+    .replace(/\.git$/, '')
     .toLowerCase()
 }
 
