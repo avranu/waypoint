@@ -1181,7 +1181,9 @@ someone checks them. Not the audit log above.
                                      note, issue, by, evidence, decided_model, decided_effort, decided_strength}], comment_url, fix_issue. limited: every model was out
                                      of quota
     POST /audits/{id}/rerun          the same audit again as a new one (a pull request's at its head now)
-    POST /audits/{id}/cancel         stop one that hasn't ended
+    POST /audits/{id}/cancel         stop one that hasn't ended; optional {requeue: true, via?} atomically
+                                     cancels, releases its pr-audit head key, links requeued_as, and returns
+                                     the fresh replacement audit
     POST /audits/{id}/fix            the task for Claude to check and fix a finished audit's open findings
     POST /audits/findings {ids: ["12.3"], state: open|confirmed|fixed|rejected, note, issue, evidence (rejected only)}
                                      your verdict on findings

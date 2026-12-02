@@ -123,14 +123,24 @@ func (s *Service) fallbackRunnerOwner(ctx context.Context, projectID int64, pr *
 	return 0
 }
 
-// localReviewFallback picks all online confined runner CLIs (in priority order)
-// to save a review or reply whose provider chain failed. It preserves every
-// runner security gate (D14 / WP-6): fork and non-member pull requests
-// (sc.denied != "") and untrusted thread commenters never fail over; explicit
-// CLI chains are left alone; a rule saved by a person (sc.owner != 0) uses only
-// that person's runners; and agent-authored rules or unreadable rules
-// (!sc.systemRule) never fall back to someone else's runner.
-func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chains [][]ChainModel) ([]ChainModel, int64, bool) {
+// runnerDraining reports whether runner r's latest fresh capacity report says
+// it is draining for an upgrade and taking no new jobs (WP-2159).
+func (s *Service) runnerDraining(r *Runner) bool {
+	c := s.capacityOf(r.ID)
+	return c != nil && c.DrainingFor != ""
+}
+
+// localReviewFallback picks all online, non-draining confined runner CLIs (in
+// priority order) to save a review or reply whose provider chain failed. When
+// matching online runners exist but are all draining, candidates is nil and
+// draining is true so callers defer cleanly instead of blocking bot workers on
+// doomed runner timeouts (WP-2159). It preserves every runner security gate
+// (D14 / WP-6): fork and non-member pull requests (sc.denied != "") and
+// untrusted thread commenters never fail over; explicit CLI chains are left
+// alone; a rule saved by a person (sc.owner != 0) uses only that person's
+// runners; and agent-authored rules or unreadable rules (!sc.systemRule) never
+// fall back to someone else's runner.
+func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chains [][]ChainModel) (candidates []ChainModel, owner int64, draining bool) {
 	if ctx.Err() != nil {
 		return nil, 0, false
 	}
@@ -145,7 +155,7 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 	if sc == nil || sc.denied != "" {
 		return nil, 0, false
 	}
-	owner := sc.owner
+	owner = sc.owner
 	if owner == 0 {
 		if !sc.systemRule {
 			return nil, 0, false
@@ -162,18 +172,29 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		}
 		return nil, 0, false
 	}
-	var candidates []ChainModel
 	for _, candidate := range localReviewFallbackCLIs {
-		if slices.ContainsFunc(runners, func(r *Runner) bool {
-			return r.Online && runnerCanTake(r, jobNeeds{kind: JobReview, cli: candidate.CLI})
-		}) {
+		var ready, sawDraining bool
+		for _, r := range runners {
+			if !r.Online || !runnerCanTake(r, jobNeeds{kind: JobReview, cli: candidate.CLI}) {
+				continue
+			}
+			if s.runnerDraining(r) {
+				sawDraining = true
+				continue
+			}
+			ready = true
+			break
+		}
+		if ready {
 			candidates = append(candidates, candidate)
+		} else if sawDraining {
+			draining = true
 		}
 	}
 	if len(candidates) == 0 {
-		return nil, 0, false
+		return nil, owner, draining
 	}
-	return candidates, owner, true
+	return candidates, owner, false
 }
 
 // runnerEntryName is how an attempt names a runner entry: "claude sonnet

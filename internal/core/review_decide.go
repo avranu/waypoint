@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -807,6 +808,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	case doEnd:
 		if out.Told != "" {
 			err = s.endUnreviewed(ctx, id, r, out)
+			if err == nil {
+				s.cancelEndedRoundNews(ctx, id, r)
+			}
 			return out, err
 		}
 		if bp := roundBeforePR(ctx, s.db.R, id); bp != nil && bp.ShipFirst != 0 && bp.ShipStop == "" {
@@ -815,10 +819,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 				why = "its last try left no error"
 			}
 			if s.shipEnds(ctx, id, errors.New(why), true) {
+				s.cancelEndedRoundNews(ctx, id, r)
 				return out, nil
 			}
 		}
 		s.setRoundNow(ctx, id, []string{in.State}, out.To, out.Why)
+		s.cancelEndedRoundNews(ctx, id, r)
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
@@ -829,11 +835,11 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.shipReviewed(ctx, id)
 	case doRelease:
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
-		if err == nil && r != nil && r.state == RoundRunning {
-			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key LIKE 'check:%' AND session_id = ?`, r.sessionID.Int64); cerr != nil {
-				s.log.WarnContext(ctx, "drop the check news of a released round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+		if err == nil {
+			if r != nil && r.state == RoundRunning {
+				s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
 			}
+			s.cancelEndedRoundNews(ctx, id, r)
 		}
 	}
 	if out.Do == doShip || out.Do == doShipCarried || out.Do == doRelease || out.Do == doFinish || out.Do == doReleaseAfterRunEnded {
@@ -843,10 +849,60 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		}
 		s.shipTried(ctx, id, key, s.nowMS(), err)
 		if err != nil && s.shipEnds(ctx, id, err, false) {
+			s.cancelEndedRoundNews(ctx, id, r)
 			err = nil
 		}
 	}
 	return out, err
+}
+
+// cancelEndedRoundNews cancels queued review:<id> and check:<auditID>:% rows
+// belonging to round id once work_log confirms the round actually ended for
+// each message type: review: cancels on any state outside pending/running,
+// while check: cancels only when the round is no longer live (not pending,
+// running, or RoundDone still awaiting marks before ship; 2619.2, 2619.5, 2621.2).
+func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRow) {
+	if r == nil || !r.sessionID.Valid {
+		return
+	}
+	var state, rawBP string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, before_pr FROM work_log WHERE id = ?`, id).Scan(&state, &rawBP); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read round state before cancelling news", "round", id, "err", err)
+			return
+		}
+		state = RoundFailed
+	}
+	if state == RoundPending || state == RoundRunning {
+		return
+	}
+	cancelCheck := true
+	if state == RoundDone {
+		var bp beforePR
+		if rawBP == "" || json.Unmarshal([]byte(rawBP), &bp) != nil || (bp.ShipStop == "" && !bp.ShipDone) {
+			var decided bool
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, id).Scan(&decided); err != nil {
+				s.log.WarnContext(ctx, "read round decision before cancelling check news", "round", id, "err", err)
+				cancelCheck = false
+			} else {
+				cancelCheck = decided
+			}
+		}
+	}
+	if cancelCheck {
+		if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+			WHERE state = 'queued' AND session_id = ?
+			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+			r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id)); cerr != nil {
+			s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+		}
+		return
+	}
+	if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+		WHERE state = 'queued' AND session_id = ? AND step_key = ?`,
+		r.sessionID.Int64, fmt.Sprintf("review:%d", id)); cerr != nil {
+		s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+	}
 }
 
 func errOr(err, fallback error) error {

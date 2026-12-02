@@ -1159,6 +1159,7 @@ var errAllModelsFailed = errors.New("every model failed on every part of the dif
 // public error. Counts and outcomes only; a provider's text stays in the log.
 func runErrorText(err error, log []ModelAttempt) string {
 	var down *errProvidersDown
+	var wait *aiWaitError
 	sum := attemptSummary(log)
 	switch {
 	case sum != "" && errors.As(err, &down) && down.noBar:
@@ -1167,6 +1168,15 @@ func runErrorText(err error, log []ModelAttempt) string {
 		return providersDownText + "was unavailable: " + sum + downGaveUp
 	case errors.As(err, &down):
 		return down.Error()
+	case errors.As(err, &wait) && (wait.why == "busy" || wait.why == "draining"):
+		cause := "the AI gateway asked to wait"
+		if wait.why == "draining" {
+			cause = "local confined runners were draining"
+		}
+		if sum != "" {
+			return providersDownText + "was unavailable (" + cause + "): " + sum
+		}
+		return providersDownText + "was unavailable: " + cause
 	case sum != "" && (errors.Is(err, errAllModelsFailed) || strings.HasPrefix(err.Error(), "every model failed")):
 		return "every model failed: " + sum
 	}
@@ -1254,19 +1264,23 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	switch {
 	case err == nil:
 		_, err = s.endBotRunCoverage(done, r.ID, "done", res.summary, "", res.log, res.reviewURL, res.droppedFiles, res.diffCut)
-	case errors.As(err, &wait) && (wait.why == "quota" || (wait.why == "busy" && s.now().Sub(r.CreatedAt) < botBusyWaitMax)):
+	case errors.As(err, &wait) && (wait.why == "quota" || ((wait.why == "busy" || wait.why == "draining") && s.now().Sub(r.CreatedAt) < botBusyWaitMax)):
 		not := wait.until.Add(time.Duration(r.ID%20) * 30 * time.Second)
-		if wait.why == "busy" {
-			// Floor busy-wait requeues at botRetryAfter so short Retry-After
-			// values cannot hot-loop, and clamp to CreatedAt + botBusyWaitMax
-			// so a long Retry-After still stays bounded (WP-2137).
+		if wait.why == "busy" || wait.why == "draining" {
+			// Floor busy/draining requeues at botRetryAfter so short waits
+			// cannot hot-loop, and clamp to CreatedAt + botBusyWaitMax so a
+			// persistent wait still stays bounded (WP-2137, WP-2159).
 			if floor := s.now().Add(botRetryAfter); not.Before(floor) {
 				not = floor
 			}
 			if maxAt := r.CreatedAt.Add(botBusyWaitMax); not.After(maxAt) {
 				not = maxAt
 			}
-			s.log.WarnContext(ctx, "bot run waits for the AI gateway to cool down", "run", r.ID, "until", not)
+			if wait.why == "draining" {
+				s.log.WarnContext(ctx, "bot run waits for a draining local runner", "run", r.ID, "until", not)
+			} else {
+				s.log.WarnContext(ctx, "bot run waits for the AI gateway to cool down", "run", r.ID, "until", not)
+			}
 		} else {
 			s.log.WarnContext(ctx, "bot run waits for the AI key's daily limit to reset", "run", r.ID, "until", wait.until)
 		}
@@ -1628,7 +1642,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 				return res, ctx.Err()
 			}
 			if !reviewed && !fallbackFailed {
-				if cands, ownerID, ok := s.localReviewFallback(ctx, cur, chains); ok {
+				cands, ownerID, draining := s.localReviewFallback(ctx, cur, chains)
+				if len(cands) > 0 {
 					if fbCtx == nil || fbOwnerID != ownerID {
 						fbCtx = withRunnerFallback(ctx, ownerID)
 						fbOwnerID = ownerID
@@ -1647,6 +1662,12 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 						useFallback = true
 					} else {
 						fallbackFailed = true
+					}
+				} else if draining {
+					s.log.InfoContext(ctx, "review provider chain failed; local confined runner is draining, deferring",
+						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
+					if w := quotaWait(answers); w != nil && w.until.After(s.now().Add(botRetryAfter)) && w.why == "busy" {
+						return res, &aiWaitError{until: s.now().Add(botRetryAfter), why: "draining"}
 					}
 				}
 			}

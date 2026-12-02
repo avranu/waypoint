@@ -31,6 +31,14 @@ const (
 	// maxGatewayWait is the longest Retry-After believed: a key's day ends
 	// within a day, so a longer one is a fault and counts as no wait.
 	maxGatewayWait = 24 * time.Hour
+	// maxBusyWait caps how long a non-quota Retry-After ("busy": 503 cooling
+	// down, no_model_at_bar, rate limits) or surplus refusal (503 no_surplus,
+	// 429, 4xx) parks asks before Waypoint probes the gateway again. Multi-hour
+	// breaker/upstream rests can end early on a gateway deploy, breaker reset,
+	// new free model, or pacing upgrade, and an hourly probe is negligible
+	// against the gateway's daily limit (WP-2159). Not botBusyWaitMax, which
+	// bounds how long a bot run is requeued for such waits.
+	maxBusyWait = time.Hour
 )
 
 // keyUsageLLM is an LLM client that can read a gateway key's limits.
@@ -41,7 +49,9 @@ type keyUsageLLM interface {
 }
 
 // aiWaitError: the gateway can't be asked until `until`: the key's daily
-// limit is spent ("quota"), or the gateway asked this task to wait ("busy").
+// limit is spent ("quota"), the gateway asked this task to wait ("busy"), no
+// spare capacity is left for optional work ("surplus"), or a local runner is
+// draining ("draining"). Any other kind reads as a quota wait.
 // Nothing was sent, so callers don't count it as a failed try.
 type aiWaitError struct {
 	until time.Time
@@ -57,6 +67,8 @@ func (e *aiWaitError) Error() string {
 	switch e.why {
 	case "busy":
 		return "the AI gateway asked to wait; it is asked again at " + at
+	case "draining":
+		return "local confined runners are draining; retrying at " + at
 	case "surplus":
 		return "the AI gateway has no spare capacity for optional work; it is asked again at " + at
 	}
@@ -202,6 +214,10 @@ func (s *Service) noteWait(ctx context.Context, pid int64, names string, err err
 	if wait <= 0 || (le.status != 429 && le.status < 500) {
 		return nil
 	}
+	if wait > maxBusyWait {
+		s.log.InfoContext(ctx, "capped long gateway Retry-After", "task", aiTaskOf(ctx), "models", names, "requested", wait, "capped", maxBusyWait)
+		wait = maxBusyWait
+	}
 	until := now.Add(wait)
 	s.parkAsk(pid, names, priorityOf(ctx), aiTaskOf(ctx), until)
 	return &aiWaitError{until: until, why: "busy"}
@@ -268,9 +284,11 @@ func (s *Service) askParked(pid int64, names, priority string) *aiWaitError {
 	return w
 }
 
-// normalWaits says whether the gateway has asked any normal request to
+// normalWaits says whether the gateway has asked any normal chat request to
 // provider pid to wait, or the key's day is spent: free capacity is short
 // now, so surplus work isn't sent (WP-906), whatever the gateway would say.
+// The decision model's own wait (jev-latest) is separate from chat capacity
+// and does not hold surplus chat work (WP-2159).
 func (s *Service) normalWaits(pid int64) bool {
 	now := s.now()
 	b := &s.aib
@@ -280,7 +298,7 @@ func (s *Service) normalWaits(pid int64) bool {
 		return true
 	}
 	for k, bp := range b.busy {
-		if k.pid == pid && k.priority == "" && now.Before(bp.until) {
+		if k.pid == pid && k.priority == "" && k.names != jevModel && !strings.HasSuffix(bp.task, decisionSuffix) && now.Before(bp.until) {
 			return true
 		}
 	}

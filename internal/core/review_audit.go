@@ -388,6 +388,21 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
+	// If the reused audit was atomically requeued while this round was planning,
+	// follow its replacement chain instead of falling back on the cancellation (WP-2155).
+	for range 8 {
+		if a.Status != AuditCancelled || a.RequeuedAs == nil {
+			break
+		}
+		next, nerr := s.auditRow(ctx, *a.RequeuedAs)
+		if nerr != nil {
+			if errors.Is(nerr, ErrNotFound) {
+				break
+			}
+			return reviewPlan{}, nerr
+		}
+		a = next
+	}
 	ours := a.Purpose == AuditReview
 	stakes, err := s.roundStakes(ctx, review.id)
 	if err != nil {
