@@ -298,7 +298,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	// Review/check findings of a round that has ended are stale: cancel them
 	// rather than posting them to the agent's inbox (WP-2139, 2639.1).
 	msgs = slices.DeleteFunc(msgs, func(m *SessionMessage) bool {
-		if m.passive || !(strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+		if m.passive || (!strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:")) {
 			return false
 		}
 		if ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey); err != nil || ended {
