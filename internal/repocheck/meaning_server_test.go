@@ -14,9 +14,6 @@ import (
 // deploy/meaning/test_server.py tests deploy/meaning/server.py using stdlib
 // only (no torch); running it here gates server.py in both wp test and CI.
 func TestMeaningServerPythonUnitTests(t *testing.T) {
-	if _, err := exec.LookPath("python3"); err != nil {
-		t.Skip("no python3")
-	}
 	dir, err := filepath.Abs("../../deploy/meaning")
 	if err != nil {
 		t.Fatal(err)
