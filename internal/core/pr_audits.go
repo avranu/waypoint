@@ -262,18 +262,28 @@ func (s *Service) prAuthorModel(ctx context.Context, pr *PullRequest) string {
 	return strings.TrimSpace(model + " " + pr.Agent)
 }
 
+// cancelledRequeuedSQL matches a cancelled audit whose slot was released for a
+// replacement (CancelAndRequeueAudit, WP-2155): it neither satisfies
+// headAudited nor shadows earlier or later finished audits in newestOf, while
+// plain cancellations retain their fail-open waive semantics.
+const cancelledRequeuedSQL = `(a.status = 'cancelled' AND a.requeued_as IS NOT NULL)`
+
 // headAudited: some audit of the pull request, in any state, read this
 // head's change (a footprint check isn't one). A review round's audit handed
 // to the pull request that ended without an answer doesn't count: it was the
-// change's review, and nothing else would replace it (WP-1250). The pull
-// request's own audit still counts in any state, even when a round reused
-// it: asking again by its key would only find it.
+// change's review, and nothing else would replace it (WP-1250). A cancelled
+// audit that was requeued (requeued_as IS NOT NULL, WP-2155) also does not
+// count: only its replacement covers the head. Plain cancelled audits still
+// count (waived), and the pull request's own audit still counts in any other
+// state, even when a round reused it: asking again by its key would only find
+// it.
 func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error) {
 	heads, err := s.sameChangeHeads(ctx, pr)
 	if err != nil {
 		return false, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+		AND NOT `+cancelledRequeuedSQL+`
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'
 			AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = a.id))`, pr.ID, AuditFailed, AuditLimited)
 	if err != nil {
@@ -456,14 +466,16 @@ func (s *Service) newestAudit(ctx context.Context, prID int64) (int64, string, e
 
 // newestOf is newestAudit for audits of a purpose ("" or AuditFootprint):
 // a footprint check finishing doesn't make an audit's findings go away.
-// A rerun (endAuditFailed) read the head it was first asked for, so one
-// that ends after a later-asked audit is done doesn't take its place.
+// A rerun (endAuditFailed) or a stale cancelled audit (WP-2155) that ends
+// after a later-asked audit is done doesn't take its place, and a cancelled
+// audit replaced via requeue never shadows other audits.
 // No finished audit is the answer (0, ""); a failed read is an error.
 func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int64, string, error) {
 	var id int64
 	var status string
 	err := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ? AND a.status IN ('done','failed','limited','cancelled')
-		AND NOT (EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun'))
+		AND NOT `+cancelledRequeuedSQL+`
+		AND NOT ((a.status = 'cancelled' OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun')))
 			AND EXISTS (SELECT 1 FROM code_audits n WHERE n.pr_id = a.pr_id AND n.purpose = a.purpose AND n.id > a.id AND n.status = 'done'))
 		ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`, prID, purpose).Scan(&id, &status)
 	if errors.Is(err, sql.ErrNoRows) {
