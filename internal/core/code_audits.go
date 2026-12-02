@@ -898,11 +898,19 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	}
 	switch a.Target {
 	case "repo":
-		b.WriteString("The checkout is the whole repository")
-		if a.Ref != "" {
-			b.WriteString(" at " + a.Ref)
+		if a.Purpose == AuditStageReview {
+			where := "at its default branch"
+			if a.Ref != "" {
+				where = "at branch " + a.Ref
+			}
+			b.WriteString("The checkout is the repository " + where + " for verifying the stage deliverable/plan below against the live codebase. Audit ONLY the deliverable/plan itself: check whether every referenced file, symbol, schema, invariant, security boundary, edge case, and done condition holds. Do NOT report unrelated pre-existing bugs in untouched code.\n\n")
+		} else {
+			b.WriteString("The checkout is the whole repository")
+			if a.Ref != "" {
+				b.WriteString(" at " + a.Ref)
+			}
+			b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 		}
-		b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 	case "pr":
 		if a.Purpose == AuditFootprint {
 			b.WriteString("The checkout is the pull request's head. Read what the rounds changed in the checkout, enough to tell what each change is for.\n\n")
@@ -924,6 +932,8 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 		b.WriteString("What to look for: " + a.Instructions + "\n\n")
 	case AuditCheck:
 		b.WriteString("What to check: " + a.Instructions + "\n\n" + a.claims)
+	case AuditStageReview:
+		b.WriteString("What to verify: " + a.Instructions + "\n\n")
 	default:
 		b.WriteString("What to look for: " + a.Instructions + " Report other serious problems you come across too.\n\n")
 	}
@@ -1224,7 +1234,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 	}
 	a.Attempts = append(a.Attempts, att)
 	next := a.Slot + 1
-	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective
+	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective || a.Purpose == AuditStageReview
 	if !rounds && att.Outcome == "error" && next < len(a.chain) {
 		var rerr error
 		if rounds, rerr = s.roundsAudit(ctx, a.ID); rerr != nil {

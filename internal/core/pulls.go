@@ -999,6 +999,7 @@ const (
 	botWorkers     = 4
 	botMaxAttempts = 3
 	botRetryAfter  = 10 * time.Minute
+	botBusyWaitMax = 6 * time.Hour
 	botRunTimeout  = 40 * time.Minute
 )
 
@@ -1234,12 +1235,31 @@ func (s *Service) carryOut(ctx context.Context, r *BotRun) {
 	switch {
 	case err == nil:
 		_, err = s.endBotRunCoverage(done, r.ID, "done", res.summary, "", res.log, res.reviewURL, res.droppedFiles, res.diffCut)
-	case errors.As(err, &wait) && wait.why == "quota":
-		s.log.WarnContext(ctx, "bot run waits for the AI key's daily limit to reset", "run", r.ID, "until", wait.until)
-		lb, _ := json.Marshal(res.log)
+	case errors.As(err, &wait) && (wait.why == "quota" || (wait.why == "busy" && s.now().Sub(r.CreatedAt) < botBusyWaitMax)):
 		not := wait.until.Add(time.Duration(r.ID%20) * 30 * time.Second)
+		if wait.why == "busy" {
+			// Floor busy-wait requeues at botRetryAfter so short Retry-After
+			// values cannot hot-loop, and clamp to CreatedAt + botBusyWaitMax
+			// so a long Retry-After still stays bounded (WP-2137).
+			if floor := s.now().Add(botRetryAfter); not.Before(floor) {
+				not = floor
+			}
+			if maxAt := r.CreatedAt.Add(botBusyWaitMax); not.After(maxAt) {
+				not = maxAt
+			}
+			s.log.WarnContext(ctx, "bot run waits for the AI gateway to cool down", "run", r.ID, "until", not)
+		} else {
+			s.log.WarnContext(ctx, "bot run waits for the AI key's daily limit to reset", "run", r.ID, "until", wait.until)
+		}
+		lb, _ := json.Marshal(res.log)
 		_, err = s.db.W.ExecContext(done, `UPDATE bot_runs SET status = 'queued', error = ?, log = ?, not_before = ?, attempts = max(attempts - 1, 0) WHERE id = ? AND status = 'running'`,
 			wait.Error(), string(lb), not.UnixMilli(), r.ID)
+		if err == nil && r.Kind == "review" {
+			if gerr := s.evalGate(done, r.PR.ID); gerr != nil {
+				s.log.WarnContext(ctx, "review gate", "pull request", r.PR.ID, "err", gerr)
+				s.markGatePending(done, r.PR.ID)
+			}
+		}
 	case errors.As(err, &skip):
 		if r.commentID != "" {
 			s.replySkipped(done, r, skip.why)
@@ -1336,7 +1356,8 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if on == 0 {
 		return res, &errSkip{"bots are off for " + pr.Repo + " in this project"}
 	}
-	if cur, err := s.prByID(ctx, s.db.R, pr.ID); err != nil || cur.Outside {
+	cur, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil || cur.Outside {
 		return res, cmpErr(err, &errSkip{"it is from outside and waits for a person to approve it"})
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
@@ -1506,6 +1527,51 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 			}
 		}
 	}()
+	recordAnswer := func(i int, a reviewerAnswer) {
+		if !slices.Contains(o.models, a.model) {
+			o.models = append(o.models, a.model)
+		}
+		if slotModels[i] == "" {
+			slotModels[i] = a.model
+		}
+		if len(a.findings) == 0 && a.requestID != "" {
+			o.emptyRequests = append(o.emptyRequests, a.requestID)
+		}
+		if a.salvaged > 0 {
+			o.salvagedAnswers++
+			o.salvagedFindings += a.salvaged
+		}
+		raised := normalizeFindings(a.findings, 0)
+		o.guardCut += max(0, len(raised)-findingsGuard)
+		for _, fnd := range raised[:min(len(raised), findingsGuard)] {
+			fnd.Model = a.model
+			fnd.Strategy, fnd.PromptVersion = arms[i].strategy.name, arms[i].strategy.promptVersion()
+			if a.requestID != "" {
+				fnd.Requests = []string{a.requestID}
+			}
+			if severityRank(fnd.Severity) > severityRank("high") && isNonDefectClaim(fnd.Claim) {
+				fnd.Verify, fnd.VerifyReason = VerifyDropped, nonDefectReason
+				nonDefect = append(nonDefect, droppedFinding{Finding: fnd, reason: nonDefectReason})
+				continue
+			}
+			if fnd.Evidence != "" {
+				path := fnd.File
+				if fd, ok := resolvePath(fnd.File, files); ok {
+					path = fd.path
+				}
+				if !evidenceHolds(fnd.Evidence, hf.get(path)) {
+					fnd.Verify, fnd.VerifyReason = VerifyUnchecked, evidenceMissing
+					noEvidence = append(noEvidence, droppedFinding{Finding: fnd, reason: evidenceMissing})
+					continue
+				}
+			}
+			byReviewer[i] = append(byReviewer[i], fnd)
+		}
+	}
+	var fbCtx context.Context
+	var fbOwnerID int64
+	var fbChain []ChainModel
+	var useFallback, fallbackFailed bool
 	answered := 0
 	for n, ch := range chunks {
 		o.cut = o.cut || ch.cut
@@ -1514,56 +1580,57 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 		for i := range chains {
 			prompts[i] = reviewPrompt(fp, rules, opts.Focus, conversation, intent, history, ch, n+1, len(chunks), arms[i].strategy, hf.get, budget)
 		}
-		answers := s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
+		var answers []reviewerAnswer
 		reviewed := false
-		for i, a := range answers {
-			res.log = append(res.log, a.log...)
-			if a.err != nil {
-				continue
+		if useFallback && !fallbackFailed {
+			fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
+			res.log = append(res.log, fbAns.log...)
+			if ctx.Err() != nil {
+				return res, ctx.Err()
 			}
-			reviewed = true
-			if !slices.Contains(o.models, a.model) {
-				o.models = append(o.models, a.model)
+			if fbAns.err == nil {
+				recordAnswer(0, fbAns)
+				reviewed = true
+			} else {
+				fallbackFailed = true
+				answers = []reviewerAnswer{fbAns}
 			}
-			if slotModels[i] == "" {
-				slotModels[i] = a.model
-			}
-			if len(a.findings) == 0 && a.requestID != "" {
-				o.emptyRequests = append(o.emptyRequests, a.requestID)
-			}
-			if a.salvaged > 0 {
-				o.salvagedAnswers++
-				o.salvagedFindings += a.salvaged
-			}
-			raised := normalizeFindings(a.findings, 0)
-			o.guardCut += max(0, len(raised)-findingsGuard)
-			for _, fnd := range raised[:min(len(raised), findingsGuard)] {
-				fnd.Model = a.model
-				fnd.Strategy, fnd.PromptVersion = arms[i].strategy.name, arms[i].strategy.promptVersion()
-				if a.requestID != "" {
-					fnd.Requests = []string{a.requestID}
-				}
-				if severityRank(fnd.Severity) > severityRank("high") && isNonDefectClaim(fnd.Claim) {
-					fnd.Verify, fnd.VerifyReason = VerifyDropped, nonDefectReason
-					nonDefect = append(nonDefect, droppedFinding{Finding: fnd, reason: nonDefectReason})
+		} else {
+			answers = s.reviewChunk(withLLMTools(withGatewayRouting(aiContext(ctx, "review"), reviewRouting(r.ID)), reviewToolCfg), chains, prompts)
+			for i, a := range answers {
+				res.log = append(res.log, a.log...)
+				if a.err != nil {
 					continue
 				}
-				if fnd.Evidence != "" {
-					path := fnd.File
-					if fd, ok := resolvePath(fnd.File, files); ok {
-						path = fd.path
+				reviewed = true
+				recordAnswer(i, a)
+			}
+			if ctx.Err() != nil {
+				return res, ctx.Err()
+			}
+			if !reviewed && !fallbackFailed {
+				if cands, ownerID, ok := s.localReviewFallback(ctx, cur, chains); ok {
+					if fbCtx == nil || fbOwnerID != ownerID {
+						fbCtx = withRunnerFallback(ctx, ownerID)
+						fbOwnerID = ownerID
 					}
-					if !evidenceHolds(fnd.Evidence, hf.get(path)) {
-						fnd.Verify, fnd.VerifyReason = VerifyUnchecked, evidenceMissing
-						noEvidence = append(noEvidence, droppedFinding{Finding: fnd, reason: evidenceMissing})
-						continue
+					fbChain = cands
+					s.log.InfoContext(ctx, "review provider chain failed; failing over to local confined runner",
+						"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", fbChain[0].CLI, "model", fbChain[0].Model, "candidates", len(fbChain), "owner", ownerID)
+					fbAns := s.reviewOnce(withLLMTools(aiContext(fbCtx, "review"), reviewToolCfg), fbChain, prompts[0])
+					res.log = append(res.log, fbAns.log...)
+					if ctx.Err() != nil {
+						return res, ctx.Err()
+					}
+					if fbAns.err == nil {
+						recordAnswer(0, fbAns)
+						reviewed = true
+						useFallback = true
+					} else {
+						fallbackFailed = true
 					}
 				}
-				byReviewer[i] = append(byReviewer[i], fnd)
 			}
-		}
-		if ctx.Err() != nil {
-			return res, ctx.Err()
 		}
 		if !reviewed {
 			if w := quotaWait(answers); w != nil {

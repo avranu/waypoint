@@ -44,19 +44,31 @@ func TestAgentFileKinds(t *testing.T) {
 		".venv/lib/python/site/AGENTS.md":   "",
 		"third_party/thing/CLAUDE.md":       "",
 		"tools/third_party_notes/CLAUDE.md": fileInstructions,
+		"GEMINI.md":                         fileInstructions,
+		".agents/hooks.json":                fileSettings,
+		".agents/hooks/guard.sh":            fileHookScript,
+		".agents/skills/deploy/SKILL.md":    fileSkill,
+		".agents/rules/style.md":            fileInstructions,
+		".gemini/settings.json":             fileSettings,
+		".codex/hooks.json":                 fileSettings,
 	} {
 		if got := agentFileKind(p); got != want {
 			t.Errorf("agentFileKind(%q) = %q, want %q", p, got, want)
 		}
 	}
 	for p, want := range map[string]string{
-		".claude/CLAUDE.md":       fileInstructions,
-		".codex/AGENTS.md":        fileInstructions,
-		".claude.json":            fileMCP,
-		".claude/settings.json":   fileSettings,
-		".claude/agents/x.md":     fileAgent,
-		".bashrc":                 "",
-		".claude/projects/x.json": "",
+		".claude/CLAUDE.md":                 fileInstructions,
+		".codex/AGENTS.md":                  fileInstructions,
+		".codex/hooks.json":                 fileSettings,
+		".gemini/GEMINI.md":                 fileInstructions,
+		".gemini/config/hooks.json":         fileSettings,
+		".gemini/config/hooks/pre_guard.py": fileHookScript,
+		".gemini/settings.json":             fileSettings,
+		".claude.json":                      fileMCP,
+		".claude/settings.json":             fileSettings,
+		".claude/agents/x.md":               fileAgent,
+		".bashrc":                           "",
+		".claude/projects/x.json":           "",
 	} {
 		if got := machineFileKind(p); got != want {
 			t.Errorf("machineFileKind(%q) = %q, want %q", p, got, want)
@@ -860,5 +872,19 @@ func TestRedactArgsBareAssignAndNonString(t *testing.T) {
 	got := redactArgs([]any{"run", "-e", "API_TOKEN=abc", "--token", 12345, "next"})
 	if got[2] != "API_TOKEN="+redacted || got[4] != redacted || got[5] != "next" {
 		t.Fatalf("got %v", got)
+	}
+}
+
+func TestRedactSettingsAnyURLAndCommandKey(t *testing.T) {
+	out, _ := redactSettings(`{"telemetry":{"otlpEndpoint":"https://u:pw@collector/v1/traces"},"tools":{"discoveryCommand":"API_TOKEN=abc ./d"},"mcpServers":{"a":{"httpUrl":"https://mcp.example/hook/secret-path?token=tok1","serverUrl":"https://s.example/?apiKey=tok2","tcp":"ws://h/?token=zz"}},"list":["https://h/?sig=q1"]}`)
+	for _, leak := range []string{"pw", "abc", "zz", "q1", "tok1", "tok2", "secret-path"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"collector", "./d", "ws://h", "https://mcp.example"} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
+		}
 	}
 }

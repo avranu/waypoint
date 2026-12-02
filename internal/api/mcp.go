@@ -269,6 +269,14 @@ var mcpTools = []mcpTool{
 		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key"), "comment": str("Summary of what you did (markdown)"),
 			"agent":        str("Your identity, e.g. anthropic/claude-opus-5-5, if your token doesn't say"),
 			"input_tokens": map[string]any{"type": "integer"}, "output_tokens": map[string]any{"type": "integer"}, "cost_usd": map[string]any{"type": "number"}})},
+	{Name: "finish_stage", Title: "Complete the current deliverable stage",
+		Description: "Completes the active deliverable stage on a task (equivalent to `wp stage done`).",
+		InputSchema: obj([]string{"key"}, map[string]any{"key": str("Issue key, e.g. WP-123"), "summary": str("Brief summary of what this stage completed"),
+			"plan_text": str("Plan markdown body for non-diff plan stages"), "artifact_ref": str("Plan page code (e.g. PL12) or artifact reference"),
+			"repo": str("Repository slug (OWNER/REPO)"), "branch": str("Git feature branch carrying this stage's commits"),
+			"head_sha": str("Full commit id of the branch head you pushed; required when the stage's code diff is reviewed (push first: this tool does not push)"),
+			"worktree": str("Git worktree directory"), "red_tests_ok": map[string]any{"type": "boolean", "description": "Confirm TDD tests were run and failed red before implementation"},
+			"no_code_change": map[string]any{"type": "boolean", "description": "Explicitly submit a stage with no repository diff (requires rationale in summary)"}})},
 	{Name: "release_task", Title: "Give a task back",
 		Description: "Release a claimed task without finishing it; say why in the comment. Say what it waits for (until, after, requests, reviewed, person) and it stays on hold until then. With none it isn't handed out for 30 minutes, doubling each time it is given back again.",
 		InputSchema: obj([]string{"key"}, holdSchema(map[string]any{"key": str("Issue key"), "comment": str("Why"), "agent": str("Your identity, if your token doesn't say"),
@@ -715,6 +723,28 @@ func (s *Server) mcpCall(ctx context.Context, actor *core.Actor, name string, ra
 			in.Usage.CostUSD, _ = args["cost_usd"].(float64)
 		}
 		res, err := svc.AgentDone(ctx, actor, args.str("key"), in)
+		if err != nil {
+			return "", err
+		}
+		return res.Message, nil
+	case "finish_stage":
+		key := strings.ToUpper(strings.TrimSpace(args.str("key")))
+		proj, _, ok := strings.Cut(key, "-")
+		if !ok || proj == "" {
+			return "", &core.InvalidError{Msg: "key must be an issue key like WP-123"}
+		}
+		res, err := svc.FinishStructuredStage(ctx, actor, proj, key, core.StageFinishInput{
+			Repo:         args.str("repo"),
+			Branch:       args.str("branch"),
+			Worktree:     args.str("worktree"),
+			ArtifactRef:  args.str("artifact_ref"),
+			PlanText:     args.str("plan_text"),
+			Summary:      args.str("summary"),
+			RedTestsOK:   args.flag("red_tests_ok"),
+			NoCodeChange: args.flag("no_code_change"),
+			HeadSHA:      args.str("head_sha"),
+			RequireHead:  true,
+		})
 		if err != nil {
 			return "", err
 		}

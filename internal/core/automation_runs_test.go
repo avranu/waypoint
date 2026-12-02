@@ -14,6 +14,7 @@ var (
 	testActionsOnce sync.Once
 	flakyMu         sync.Mutex
 	flakyCalls      = map[string]int{}
+	ctxBlockStart   = map[string]chan struct{}{}
 )
 
 // registerTestActions adds a long action that fails its first `fail` calls
@@ -43,6 +44,42 @@ func registerTestActions() {
 				n := flakyCalls[c.Str("key")]
 				flakyMu.Unlock()
 				c.Set("N", n)
+				return nil
+			}})
+		// test_wait_count counts its calls, then waits an hour for an event
+		// that never comes.
+		registerAction(ActionDef{Name: "test_wait_count", Label: "Count and wait", Group: "Flow", Phrase: "count and wait",
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				flakyMu.Lock()
+				flakyCalls[c.Str("key")]++
+				flakyMu.Unlock()
+				_, timedOut, err := c.Wait("test.never", "", "", time.Hour)
+				c.Set("TimedOut", timedOut)
+				return err
+			}})
+		// test_ctx_block signals ctxBlockStart[key] and waits on c.Ctx.Done() on
+		// its first call; subsequent calls succeed immediately.
+		registerAction(ActionDef{Name: "test_ctx_block", Label: "Block until cancel", Group: "Flow", Phrase: "block until cancel", Long: true,
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				key := c.Str("key")
+				flakyMu.Lock()
+				flakyCalls[key]++
+				n := flakyCalls[key]
+				ch := ctxBlockStart[key]
+				flakyMu.Unlock()
+				c.Set("Calls", n)
+				if n == 1 {
+					if ch != nil {
+						select {
+						case ch <- struct{}{}:
+						default:
+						}
+					}
+					<-c.Ctx.Done()
+					return c.Ctx.Err()
+				}
 				return nil
 			}})
 	})

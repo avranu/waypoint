@@ -23,6 +23,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
@@ -92,6 +93,7 @@ type Service struct {
 	mailer    *email.Mailer   // no access checks: automation sends through it
 	users     *users.Store    // no access checks: sign-in, and what other domains need
 	pipelines *pipeline.Store // no access checks: review rounds & efficacy sync
+	stages    *stages.Store   // no access checks: structured multi-stage workflows (WP-2076)
 
 	afterTranscriptFile func()
 
@@ -261,6 +263,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
 			p, err := s.projectByKey(ctx, key)

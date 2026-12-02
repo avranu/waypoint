@@ -170,7 +170,7 @@ export function SkillPage({
                 onChange={setDraft}
                 onSave={save}
                 autoFocus
-                minHeight="min-h-[24rem]"
+                rows={16}
                 preview={(t) => <SkillDoc assistantId={id} content={t} known={known} />}
               />
               <EditorActions

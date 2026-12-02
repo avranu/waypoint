@@ -26,19 +26,20 @@ const (
 
 // Waiting reasons (and the stopped ones), as the person reads them in Reason.
 const (
-	WaitBackground = "background"
-	WaitUnknown    = "unknown"
-	WaitNews       = "news"
-	WaitPrompted   = "prompted"
-	WaitRunner     = "runner"
-	WaitNothing    = "nothing"
-	WaitMerge      = "merge"
-	WaitScreen     = "screen"
-	WaitNoTmux     = "no_tmux"
-	WaitJob        = "job"
-	WaitRate       = "rate"
-	WaitRepeat     = "repeat"
-	WaitReviewing  = "reviewing"
+	WaitBackground   = "background"
+	WaitUnknown      = "unknown"
+	WaitNews         = "news"
+	WaitPrompted     = "prompted"
+	WaitRunner       = "runner"
+	WaitNothing      = "nothing"
+	WaitMerge        = "merge"
+	WaitScreen       = "screen"
+	WaitNoTmux       = "no_tmux"
+	WaitJob          = "job"
+	WaitRate         = "rate"
+	WaitRepeat       = "repeat"
+	WaitReviewing    = "reviewing"
+	WaitStageHandoff = "stage_handoff"
 	// WaitAudit (review_audit.go): another model's audit before the round (WP-687).
 	StopLoop    = "loop"
 	StopCleared = "cleared"
@@ -153,11 +154,14 @@ const JobAutopilotStart = "autopilot_start"
 type AutopilotJob struct {
 	CLIID string `json:"cli_id"` // the session to restart
 	Dir   string `json:"dir"`    // where wp next runs
-	Key   string `json:"key"`    // the task to start
-	Title string `json:"title"`
-	Done  string `json:"done"`  // the task the session finished
-	Agent string `json:"agent"` // the identity wp next takes it as
-	Step  int64  `json:"step"`  // the step, for AutopilotStepWanted
+	// Worktree pins a specific existing worktree directory for clean-session
+	// structured stage continuity (WP-2076).
+	Worktree string `json:"worktree,omitempty"`
+	Key      string `json:"key"` // the task to start
+	Title    string `json:"title"`
+	Done     string `json:"done"`  // the task the session finished
+	Agent    string `json:"agent"` // the identity wp next takes it as
+	Step     int64  `json:"step"`  // the step, for AutopilotStepWanted
 	// Prompt is the template of what to paste (WP-308): the project's
 	// wording, else the admins', else DefaultAutopilotPrompt. The runner
 	// fills in {key}, {title}, {done} and {next}.
@@ -224,17 +228,18 @@ type stepRow struct {
 	nextIssue, jobID                 sql.NullInt64
 	attempts                         int
 	reviewID                         sql.NullInt64
+	stageRunID                       sql.NullInt64
 	spend                            bool
 	byHand                           bool
 	asked                            bool
 }
 
-const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, updated_at, spend, asked`
+const stepCols = `id, user_id, project_id, coalesce(session_id, 0), run_id, stop_at, state, reason, detail, due_at, next_issue, job_id, attempts, notified, created_at, review_id, stage_run_id, updated_at, spend, asked`
 
 func scanStep(sc interface{ Scan(...any) error }) (*stepRow, error) {
 	var r stepRow
 	err := sc.Scan(&r.id, &r.userID, &r.projectID, &r.sessionID, &r.runID, &r.stopAt, &r.state, &r.reason, &r.detail, &r.dueAt, &r.nextIssue, &r.jobID,
-		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.updatedAt, &r.spend, &r.asked)
+		&r.attempts, &r.notified, &r.createdAt, &r.reviewID, &r.stageRunID, &r.updatedAt, &r.spend, &r.asked)
 	return &r, err
 }
 
@@ -318,7 +323,8 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 		}
 	}
 	var issueID, runStart int64
-	if err := t.QueryRowContext(ctx, `SELECT issue_id, started_at FROM agent_runs WHERE id = ?`, run).Scan(&issueID, &runStart); err != nil {
+	var runAgent string
+	if err := t.QueryRowContext(ctx, `SELECT issue_id, started_at, agent FROM agent_runs WHERE id = ?`, run).Scan(&issueID, &runStart, &runAgent); err != nil {
 		return "", err
 	}
 	reviewOf := issueID
@@ -363,6 +369,14 @@ func (s *Service) autopilotAtStop(ctx context.Context, t *tx, x *AgentSession, e
 			return "", err
 		}
 		return fmt.Sprintf("Autopilot is off: %s's adversarial review still runs here, and nothing starts after it.", owed), nil
+	}
+	// Structured multi-stage workflow guard (WP-2076): only when autopilot is ON,
+	// the issue was not released (H8, 2465.16), and this session actually owns the
+	// active stage (2525.5, 2547.13), hold autopilot from moving the session to another task.
+	if s.stages != nil && issueID > 0 && !released {
+		if activeStage, serr := s.stages.ActiveStage(ctx, issueID); serr == nil && activeStage != nil && (activeStage.SessionID == nil || *activeStage.SessionID == x.ID) && !s.stageRequiresDifferentAgent(ctx, &Issue{ID: issueID, ClaimedBy: runAgent}, *activeStage) {
+			return fmt.Sprintf("Autopilot: %s is in structured stage %q (%s); holding session for stage progression.", key, activeStage.StageName, activeStage.State), nil
+		}
 	}
 	mine, err := autopilotOwns(ctx, t, x.ID)
 	if err != nil {
@@ -907,7 +921,7 @@ func (s *Service) putStep(ctx context.Context, t *tx, x *AgentSession, projectID
 			detail = excluded.detail, due_at = excluded.due_at, updated_at = excluded.updated_at, review_id = excluded.review_id,
 			attempts = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.review_id IS excluded.review_id THEN autopilot_steps.attempts ELSE 0 END,
 			created_at = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.created_at ELSE excluded.created_at END,
-			next_issue = NULL, job_id = NULL,
+			next_issue = NULL, job_id = NULL, stage_run_id = NULL,
 			asked = CASE WHEN autopilot_steps.run_id IS excluded.run_id AND autopilot_steps.state IN ('due', 'waiting') THEN autopilot_steps.asked ELSE 0 END
 		WHERE autopilot_steps.state != 'starting'`,
 		x.userID, projectID, x.ID, runID, stopAt, state, reason, excerpt(detail, 300), due, now, now, review)
@@ -1169,6 +1183,7 @@ func (s *Service) autopilotSessionNote(ctx context.Context, sessionID, orProject
 // RunAutopilot moves on the steps that are due: each in its own write.
 func (s *Service) RunAutopilot(ctx context.Context) {
 	s.sweepTypedPrompts(ctx)
+	s.reconcileReviewingStages(ctx)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+stepCols+` FROM autopilot_steps WHERE state IN (?, ?) AND due_at <= ? AND session_id IS NOT NULL ORDER BY due_at LIMIT 50`,
 		StepDue, StepWaiting, s.nowMS())
 	if err != nil {
@@ -1344,13 +1359,51 @@ func (s *Service) cutStuckJob(ctx context.Context, step, userID, queuedAt int64,
 // again. A step that ended (stopped, started, failed) stays ended: a tick
 // working from an older reading never revives it.
 func (s *Service) stepUpdate(ctx context.Context, id int64, state, reason, detail string, due int64) error {
+	return s.stepUpdateOf(ctx, id, 0, state, reason, detail, due)
+}
+
+// stepEndRound stops a step only while it still names the round that
+// finished: a decision that scheduled the next round put that one on the
+// same step, and it is not this stop's to end (WP-2119).
+func (s *Service) stepEndRound(ctx context.Context, id, round int64, reason, detail string) error {
+	return s.stepUpdateOf(ctx, id, round, StepStopped, reason, detail, 0)
+}
+
+// stepMovedOn: the step names another round than st read, as when the
+// round's decision scheduled the next one on the same step (reviewAgain's
+// putStep); what st decided of its round isn't that one's (WP-2119).
+func (s *Service) stepMovedOn(ctx context.Context, st *stepRow) bool {
+	if !st.reviewID.Valid || st.reviewID.Int64 == 0 {
+		return false
+	}
+	var round sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, st.id).Scan(&round); err != nil {
+		return false
+	}
+	if round.Int64 == st.reviewID.Int64 {
+		return false
+	}
+	s.log.InfoContext(ctx, "autopilot step left to the next round", "step", st.id, "round", st.reviewID.Int64, "step_round", round.Int64)
+	return true
+}
+
+// stepUpdateOf is stepUpdate, changing nothing when onlyRound is nonzero and
+// the step names another round.
+func (s *Service) stepUpdateOf(ctx context.Context, id, onlyRound int64, state, reason, detail string, due int64) error {
 	var was, wasWhy string
 	var round sql.NullInt64
-	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) {
+	if s.db.R.QueryRowContext(ctx, `SELECT state, reason, review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&was, &wasWhy, &round) == nil && (was != state || wasWhy != reason) &&
+		(onlyRound == 0 || round.Int64 == onlyRound) {
 		s.log.InfoContext(ctx, "autopilot step changed", "step", id, "round", round.Int64, "from", was, "from_why", wasWhy, "to", state, "why", reason, "due", due)
 	}
-	_, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
-		WHERE id = ? AND state IN (?, ?, ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting)
+	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = ?, detail = ?, due_at = CASE WHEN ? > 0 THEN ? ELSE due_at END, updated_at = ?
+		WHERE id = ? AND state IN (?, ?, ?) AND (? = 0 OR review_id = ?)`, state, reason, excerpt(detail, 300), due, due, s.nowMS(), id, StepDue, StepWaiting, StepStarting, onlyRound, onlyRound)
+	if onlyRound != 0 && n == 0 {
+		if err == nil {
+			s.log.InfoContext(ctx, "autopilot step left to the next round", "step", id, "round", onlyRound, "step_round", round.Int64)
+		}
+		return err
+	}
 	if err == nil && (state == StepStopped || state == StepFailed) {
 		var review sql.NullInt64
 		if s.db.R.QueryRowContext(ctx, `SELECT review_id FROM autopilot_steps WHERE id = ?`, id).Scan(&review) == nil && review.Valid {
@@ -1513,7 +1566,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
 					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
 				}
-				return s.stepUpdate(ctx, st.id, StepStopped, "prompted", "you prompted the session", 0)
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "prompted", "you prompted the session")
+			}
+			if x.State == SessionWorking && !s.freshSession(ctx, x.ID) && !cliPolledSession(x) {
+				if _, err := s.shipOwed(ctx, st.reviewID.Int64); err != nil {
+					s.log.WarnContext(ctx, "autopilot: open a reviewed pull request", "step", st.id, "err", err)
+				}
+				return s.stepEndRound(ctx, st.id, st.reviewID.Int64, "reviewed", "the adversarial review finished")
 			}
 		}
 	}
@@ -1706,6 +1765,9 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 			return s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't open "+r.key+"'s pull request, trying again: "+forgeSaid(shipErr), now+autopilotRetry.Milliseconds())
 		}
 	}
+	if s.stepMovedOn(ctx, st) {
+		return nil
+	}
 	why, err = s.heldUnshipped(ctx, st)
 	if err != nil {
 		return err
@@ -1797,14 +1859,64 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 		return nil
 	}
 	actor := &Actor{User: user, Agent: agent, Session: x.ID}
-	next, waitDetail, err := s.pickAutopilotTask(ctx, actor, st, x, lim)
-	if err != nil {
-		if err := s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't pick the next task: "+err.Error(), now+autopilotNothingRetry.Milliseconds()); err != nil {
-			if readFault(err) {
-				s.log.WarnContext(ctx, "step update failed", "step", st.id, "err", err)
-			}
+	var next *Issue
+	var waitDetail string
+	var pinnedWorktree string
+	var freshStage *StructuredStageRun
+	// Only honor a fresh-session stage handoff when this autopilot step carries
+	// an explicit stage_run_id set by scheduleFreshStageStep (never hijack normal
+	// release/stop/Start-in-session retries — 2525.1, 2547.2). Because stage_run_id
+	// is preserved across stepUpdate/pauseStep retries, WaitRunner/WaitRate/held
+	// retries keep stage affinity. Also honor agent pauses, project pauses, issue
+	// holds, blockers, and safety waits before restarting (2547.9).
+	isStageHandoff := st.stageRunID.Valid && st.stageRunID.Int64 > 0
+	if s.stages != nil && isStageHandoff {
+		fs, ferr := s.stages.PendingFreshStageForSession(ctx, x.ID)
+		if ferr != nil {
+			s.log.WarnContext(ctx, "structured stage: check pending fresh stage", "session", x.ID, "err", ferr)
+			return ferr
 		}
-		return err
+		if fs != nil && fs.ID == st.stageRunID.Int64 {
+			if p, perr := s.pauseFor(ctx, actor, actor.Agent); perr != nil {
+				return perr
+			} else if p != nil {
+				return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, "paused: "+cmp(p.Note, "agents paused"), now+autopilotNothingRetry.Milliseconds())
+			}
+			if iss, ierr := s.issueByID(ctx, s.db.R, fs.IssueID, false); ierr == nil && iss != nil && !iss.Closed() {
+				switch {
+				case s.agentsPausedIn(ctx, iss.ProjectID):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, "agents are paused in this project", now+autopilotNothingRetry.Milliseconds())
+				case iss.Hold.on(s.now()):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, iss.Key+" is on hold", now+autopilotNothingRetry.Milliseconds())
+				case s.isBlocked(ctx, iss.ID):
+					return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, iss.Key+" is blocked", now+autopilotNothingRetry.Milliseconds())
+				default:
+					if d, held := s.safetyWait(ctx, s.db.R, iss); held || d != "" {
+						return s.stepUpdate(ctx, st.id, StepWaiting, WaitNothing, cmp(d, "waiting on safety review"), now+autopilotNothingRetry.Milliseconds())
+					}
+					next = iss
+					pinnedWorktree = fs.Worktree
+					freshStage = fs
+				}
+			} else {
+				// Stage's issue was closed; end the handoff step instead of picking an unrelated task.
+				return s.stepUpdate(ctx, st.id, StepStopped, "done", "stage issue closed before fresh handoff", 0)
+			}
+		} else {
+			// Stage was aborted, released, or finished before handoff ran; end the handoff step cleanly.
+			return s.stepUpdate(ctx, st.id, StepStopped, "done", "stage handoff no longer pending", 0)
+		}
+	}
+	if next == nil {
+		next, waitDetail, err = s.pickAutopilotTask(ctx, actor, st, x, lim)
+		if err != nil {
+			if err := s.stepUpdate(ctx, st.id, StepWaiting, WaitJob, "couldn't pick the next task: "+err.Error(), now+autopilotNothingRetry.Milliseconds()); err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "step update failed", "step", st.id, "err", err)
+				}
+			}
+			return err
+		}
 	}
 	if next == nil {
 		if waitDetail != "" {
@@ -1837,11 +1949,13 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if heldErr != nil {
 		s.log.WarnContext(ctx, "autopilot: what other sessions hold", "step", st.id, "err", heldErr)
 	}
-	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Key: next.Key, Title: excerpt(next.Title, 200), Done: doneKey, Agent: agent, Step: st.id, Prompt: prompt, Held: held, HeldUnknown: heldErr != nil})
+	raw, _ := json.Marshal(AutopilotJob{CLIID: x.CLIID, Dir: x.Cwd, Worktree: pinnedWorktree, Key: next.Key, Title: excerpt(next.Title, 200), Done: doneKey, Agent: agent, Step: st.id, Prompt: prompt, Held: held, HeldUnknown: heldErr != nil})
 	job, err := enqueueRunnerJob(ctx, s, &Actor{User: user}, RunnerJobInput{Kind: JobAutopilot, OwnerID: st.userID, Label: x.Machine, Input: raw,
 		Source: autopilotSource, SourceID: st.id, ProjectID: st.projectID})
 	if err != nil {
-		s.releaseReserved(ctx, next.ID, agent)
+		if freshStage == nil {
+			s.releaseReserved(ctx, next.ID, agent)
+		}
 		return s.stepUpdate(ctx, st.id, StepWaiting, WaitRunner, "couldn't queue the runner job: "+err.Error(), now+autopilotNothingRetry.Milliseconds())
 	}
 	n, err := s.writeRows(ctx, `UPDATE autopilot_steps SET state = ?, reason = '', detail = ?, next_issue = ?, job_id = ?, updated_at = ? WHERE id = ? AND state = ?`,
@@ -1849,7 +1963,7 @@ func (s *Service) advanceStep(ctx context.Context, st *stepRow) error {
 	if err != nil {
 		return err
 	}
-	if n == 0 {
+	if n == 0 && freshStage == nil {
 		s.releaseReserved(ctx, next.ID, agent)
 	}
 	return nil
@@ -2571,6 +2685,25 @@ func (s *Service) autopilotHeld(ctx context.Context, x *AgentSession) ([]Autopil
 		}
 		out = append(out, AutopilotHeld{Key: i.Key, Cwd: h.cwd})
 	}
+	// Preserve worktrees owned by active structured workflow stages across clean
+	// session boundaries so sweepWorktrees never deletes them (WP-2076, H8).
+	// Scope strictly to projects visible to x's owner (2465.38).
+	if s.stages != nil {
+		activeWTs, err := s.stages.ActiveWorktrees(ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+		if len(activeWTs) > 0 {
+			user, uerr := s.userByID(ctx, s.db.R, x.userID)
+			if uerr != nil {
+				return nil, uerr
+			}
+			visible := s.filterVisibleWorktrees(ctx, &Actor{User: user}, activeWTs)
+			for _, w := range visible {
+				out = append(out, AutopilotHeld{Key: w.IssueKey, Cwd: w.Worktree})
+			}
+		}
+	}
 	return out, nil
 }
 
@@ -2658,6 +2791,12 @@ func (s *Service) autopilotJobFinished(ctx context.Context, e *Event) {
 		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE autopilot_steps SET state = ?, reason = '', notified = '', detail = ?, next_session = ?, next_session_at = ?, attempts = 0, updated_at = ? WHERE id = ? AND state = ?`,
 			StepStarted, excerpt(detail, 300), next, now, now, st.id, StepStarting)
+		if st.nextIssue.Valid {
+			// Hand off active structured stage session ownership to the newly restarted session (2465.3).
+			s.writeLogged(ctx, "rebind active structured stage session after fresh-session restart",
+				`UPDATE structured_stage_runs SET session_id = ?, updated_at = ? WHERE issue_id = ? AND session_id = ? AND state IN ('working', 'revising')`,
+				next, now, st.nextIssue.Int64, st.sessionID)
+		}
 		s.writeLogged(ctx, "write a step's bookkeeping; the sweep tries again", `UPDATE task_summaries SET autopilot = 1 WHERE run_id = ?`, st.runID.Int64)
 		var project sql.NullInt64
 		project.Int64, project.Valid = st.projectID, true
@@ -2895,10 +3034,12 @@ func (s *Service) roundOverdue(ctx context.Context, st *stepRow, review *roundRo
 	if st.reason == WaitScreen && st.detail != "" {
 		reason = fmt.Sprintf("the session stayed busy for %d hours, so it couldn't be started: %s", int(heldScreenWait.Hours()), st.detail)
 	}
-	if ra, err := s.roundAuditOf(ctx, review.id); err == nil && ra.id != 0 {
-		todo, err := s.findingsToDo(ctx, ra.id, false)
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, review.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit on deadline", "round", review.id, "err", err)
+	} else if aid != 0 {
+		todo, err := s.findingsToDo(ctx, aid, false)
 		if err != nil {
-			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", ra.id, "err", err)
+			s.log.WarnContext(ctx, "read what a round's audit found nobody decided; the failure's reason says nothing of it", "round", review.id, "audit", aid, "err", err)
 		}
 		if len(todo) > 0 {
 			n := len(todo)

@@ -610,11 +610,11 @@ const (
 	hookTakePage = 200
 )
 
-// shipReviewNewsSQL matches active (passive = 0) pre-PR review/audit/check
+// shipReviewNewsSQL matches active (passive = 0) pre-PR review/audit/check/stage
 // news rows read by shipNewsNow. Failed-check ci: news (the fourth prefix in
 // shipNewsKey) is queued with passive = 1, so prompt delivery already takes
 // unheld ci: rows via the passive branch.
-const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')`
+const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'stage:%')`
 
 // promptReviewNewsSQL matches the active (passive = 0) pre-PR review and mark-
 // check news delivered on UserPromptSubmit for CLI-polled harnesses (WP-2139).
@@ -1122,6 +1122,11 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	kind, id := stepKeySource(stepKey)
 	n, err := strconv.ParseInt(id, 10, 64)
 	switch kind {
+	case "stage":
+		bound = true
+		if err == nil {
+			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
+		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {
@@ -1140,7 +1145,7 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 				return 0, false
 			}
 			_ = q.QueryRowContext(ctx, `SELECT coalesce(
-				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check') WHERE c.id = ? LIMIT 1),
+				(SELECT w.issue_id FROM code_audits c JOIN work_log w ON (c.request_key = 'review-round:' || w.id OR c.request_key LIKE 'review-round:' || w.id || ':%') WHERE c.id = ? LIMIT 1),
 				(SELECT el.issue_id FROM code_audits c JOIN pull_requests p ON p.id = c.pr_id
 					JOIN external_links el ON el.kind = 'pull' AND (el.url = p.url OR (el.repo = p.repo COLLATE NOCASE AND el.number = p.number)) WHERE c.id = ? LIMIT 1), 0)`, n, n).Scan(&task)
 		}

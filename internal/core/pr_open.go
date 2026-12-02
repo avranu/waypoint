@@ -44,6 +44,7 @@ type OpenPRInput struct {
 	noSweep    bool
 	facts      *shipFacts
 	byWaypoint bool
+	holdOnly   bool
 	stillMay   func(context.Context) string
 	Force      bool
 	// HeadTime is the branch head's commit time (unix seconds; 0: unknown),
@@ -161,6 +162,30 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if err := s.refuseDiagnoseShip(ctx, actor, append([]string{in.Issue, in.For}, in.Also...)); err != nil {
 		return nil, err
 	}
+	var shipIssueIDs []int64
+	seenShipIssue := map[int64]bool{}
+	var gateKeys []string
+	if taskKey := cmp(in.For, in.Issue); taskKey != "" {
+		gateKeys = append(gateKeys, taskKey)
+	}
+	gateKeys = append(gateKeys, in.Also...)
+	for _, taskKey := range gateKeys {
+		iss, _, ierr := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
+		// A failed read must not skip the gate; a missing or hidden task is
+		// the later checks' to refuse.
+		if readFault(ierr) && !missingOrDenied(ierr) {
+			return nil, ierr
+		}
+		if ierr == nil {
+			if msg := s.checkStructuredShipGate(ctx, iss.ID, iss.Key); msg != "" {
+				return nil, invalid("%s", msg)
+			}
+			if !seenShipIssue[iss.ID] {
+				seenShipIssue[iss.ID] = true
+				shipIssueIDs = append(shipIssueIDs, iss.ID)
+			}
+		}
+	}
 	repos, err := s.ListProjectRepos(ctx, actor, p.Key)
 	if err != nil {
 		return nil, err
@@ -210,6 +235,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, invalid("the pull request needs a title")
 	}
 	if existing != 0 {
+		if in.holdOnly {
+			return &OpenPRResult{Existing: true}, nil
+		}
 		res.Existing = true
 		if res.Notice, err = s.moveToBase(ctx, actor, existing, in.Base, task); err != nil {
 			return nil, err
@@ -275,6 +303,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 				return nil, invalid("%s", strings.TrimSpace(notice+" "+held))
 			}
 			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}, nil
+		}
+		if in.holdOnly {
+			return &OpenPRResult{}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
 		if id, err := s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); err == nil && in.Review != ShipSkip && actor.Session != 0 {
@@ -402,6 +433,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
+	for _, id := range shipIssueIDs {
+		s.recordShippedOutcome(ctx, id)
+	}
 	return res, nil
 }
 
@@ -553,11 +587,15 @@ func (s *Service) reviewedRound(ctx context.Context, issueID, run int64, branch 
 	_ = rows.Close()
 	leads := s.putOffLeads(ctx, issueID)
 	for _, id := range rounds {
-		ra, err := s.roundAuditOf(ctx, id)
-		if err != nil || ra.id == 0 {
+		aid, err := s.effectiveRoundAuditID(ctx, s.db.R, id)
+		if err != nil {
+			s.log.WarnContext(ctx, "read a round's effective audit", "round", id, "err", err)
 			continue
 		}
-		au, err := s.auditRow(ctx, ra.id)
+		if aid == 0 {
+			continue
+		}
+		au, err := s.auditRow(ctx, aid)
 		if err != nil || au.Status != AuditDone {
 			continue
 		}

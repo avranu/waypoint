@@ -7,39 +7,20 @@ import { renderMarkdown, toggleTask } from '@/lib/markdown'
 import { refsQuery } from '@/lib/knowledge'
 import type { TextRef } from '@/lib/types'
 import { MarkdownInput } from './MarkdownInput'
-import { DESCRIPTION_BOX, RichTextInput } from './RichTextInput'
-import { survivesRichEdit } from '@/lib/richtext'
+import { DESCRIPTION_BOX } from '@/components/editor/styles'
+import { readMode, writeMode } from '@/components/editor/mode'
+import {
+  EDITOR_NOT_LOADED,
+  loadedEditor,
+  preloadEditor,
+  tryLoadEditor,
+} from '@/components/editor/lazy'
 import { clearDraft, readDraft, tracked, useUnsaved, writeDraft } from '@/lib/drafts'
-
-// The editor a description opens in is remembered (WP-628).
-const MODE_KEY = 'wp.editor.mode'
-// A choice whose write failed, with what storage held then: it applies only
-// while storage still holds that, so another tab's later choice shows.
-let chosen: { mode: 'rich' | 'md'; stored: string | null } | null = null
-const stored = (): string | null => {
-  try {
-    return localStorage.getItem(MODE_KEY)
-  } catch {
-    return null
-  }
-}
-const readMode = (): 'rich' | 'md' => {
-  const now = stored()
-  if (chosen && chosen.stored === now) return chosen.mode
-  chosen = null
-  return now === 'md' ? 'md' : 'rich'
-}
-const writeMode = (m: 'rich' | 'md') => {
-  try {
-    localStorage.setItem(MODE_KEY, m)
-    chosen = null
-  } catch {
-    chosen = { mode: m, stored: stored() }
-  }
-}
+import { hasPendingUploads, issueTarget, waitForUploads } from '@/lib/attachments'
 
 // How long typing pauses before an autosave goes out.
 const AUTOSAVE_MS = 1800
+const CANT_KEEP = "Opened as markdown: this text has formatting the editor can't keep."
 
 type SaveState = 'idle' | 'saving' | 'saved' | 'error'
 
@@ -58,7 +39,7 @@ export function MarkdownEditor({
   draftKey,
   autosave = false,
   batchedRefs,
-  rich = false,
+  rich = true,
   ariaLabel,
 }: {
   value: string
@@ -73,7 +54,7 @@ export function MarkdownEditor({
   /** Same for a page or design note: page:12, design:3. */
   attachTo?: string
   /**
-   * Edits with formatting shown in place (WP-628), for a task description.
+   * Edits with formatting shown in place (WP-628); false opens the markdown.
    * The value is still markdown, so everything that reads it is unchanged.
    */
   rich?: boolean
@@ -117,6 +98,8 @@ export function MarkdownEditor({
       void flush()
       return
     }
+    // settle reads it before the next render can.
+    latest.current.draft = v
     setDraftState(v)
     if (draftKey) setKept(writeDraft(draftKey, v !== shown ? v : null))
   }
@@ -134,8 +117,20 @@ export function MarkdownEditor({
   const refs = batchedRefs ? batchedRefs.refs : own
   const html = useMemo(() => renderMarkdown(shown, { project, refs }), [shown, project, refs])
 
+  const target = attachTo ?? (issueKey ? issueTarget(issueKey) : undefined)
+  const [saving, setSaving] = useState(false)
+  const savingRef = useRef(false)
   const save = async () => {
-    const text = draft
+    if (savingRef.current) return
+    if (hasPendingUploads(target)) {
+      savingRef.current = true
+      setSaving(true)
+      await waitForUploads(target)
+      savingRef.current = false
+      setSaving(false)
+      if (!latest.current.editing) return
+    }
+    const text = latest.current.draft
     setEditing(false)
     if (text === shown) return (forget(), onCancel?.())
     setShown(text)
@@ -195,7 +190,16 @@ export function MarkdownEditor({
     queue.current = p
     return p
   }
-  const settle = () => flush().then((ok) => ok && (setEditing(false), onCancel?.()))
+  // Closing waits for the text as it is when the save lands: an upload that
+  // finishes while the save is in flight changes the draft, and closing on the
+  // first save would drop that change. Each pass saves what came in during
+  // the one before, so this ends once the text stops changing, and closes
+  // only on a save of the text as it is (a failed one stays open).
+  const settle = async () => {
+    let ok = await flush()
+    while (ok && latest.current.draft !== base.current) ok = await flush()
+    if (ok) (setEditing(false), onCancel?.())
+  }
   const dirty = autosave && editing && draft !== base.current
   useEffect(() => {
     if (!dirty || conflict) return
@@ -213,35 +217,54 @@ export function MarkdownEditor({
     [],
   )
 
+  // The formatted editor is a chunk of its own: the app fetches it when an
+  // editable description mounts (idle), and opening an edit waits for it only
+  // if it hasn't arrived, the rendered text staying on screen meanwhile.
+  const [mod, setMod] = useState(loadedEditor)
+  const [failed, setFailed] = useState(false)
+  useEffect(() => {
+    if (rich && editable) preloadEditor()
+  }, [rich, editable])
+  useEffect(() => {
+    if (rich && editing && !mod && !failed) {
+      void tryLoadEditor().then((m) => (m ? setMod(m) : setFailed(true)))
+    }
+  }, [rich, editing, mod, failed])
   const opening = useMemo(
     () => {
       if (!rich || !editing) return null
-      if (readMode() === 'md') return { mode: 'md' as const, note: false }
-      return survivesRichEdit(draft)
-        ? { mode: 'rich' as const, note: false }
-        : { mode: 'md' as const, note: true }
+      if (readMode() === 'md') return { mode: 'md' as const, note: null }
+      if (!mod) return failed ? { mode: 'md' as const, note: null } : null
+      return mod.survivesRichEdit(draft)
+        ? { mode: 'rich' as const, note: null }
+        : { mode: 'md' as const, note: CANT_KEEP }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- decided once per edit
-    [rich, editing],
+    [rich, editing, mod, failed],
   )
-  const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: boolean } | null>(null)
+  const [picked, setPicked] = useState<{ mode: 'rich' | 'md'; note: string | null } | null>(null)
   useEffect(() => {
-    if (!editing) setPicked(null)
+    if (!editing) (setPicked(null), setFailed(false))
   }, [editing])
   const editor = picked ?? opening
   // The click that opened the editor placed its caret once; a later switch of
   // mode must not reuse the point, the layout under it having changed.
-  const toRich = () => {
+  const toRich = async () => {
     setClicked(undefined)
-    if (survivesRichEdit(draft)) {
+    const m = mod ?? (await tryLoadEditor())
+    // The click is answered beside the button, whether or not a toast said
+    // so a moment ago (tryLoadEditor shows one per few seconds).
+    if (!m) return setPicked({ mode: 'md', note: EDITOR_NOT_LOADED })
+    setMod(m)
+    if (m.survivesRichEdit(latest.current.draft)) {
       writeMode('rich')
-      setPicked({ mode: 'rich', note: false })
-    } else setPicked({ mode: 'md', note: true })
+      setPicked({ mode: 'rich', note: null })
+    } else setPicked({ mode: 'md', note: CANT_KEEP })
   }
   const toMarkdown = () => {
     setClicked(undefined)
     writeMode('md')
-    setPicked({ mode: 'md', note: false })
+    setPicked({ mode: 'md', note: null })
   }
 
   const editorKeyDown = (e: React.KeyboardEvent) => {
@@ -288,11 +311,14 @@ export function MarkdownEditor({
       )}
     </>
   )
+  if (editing && rich && !editor) {
+    return <div className={DESCRIPTION_BOX} dangerouslySetInnerHTML={{ __html: html }} />
+  }
   if (editing) {
     return (
       <div className="space-y-2" onBlur={autosave && !conflict ? () => void flush() : undefined}>
-        {rich && editor?.mode === 'rich' ? (
-          <RichTextInput
+        {rich && editor?.mode === 'rich' && mod ? (
+          <mod.RichTextInput
             autoFocus
             value={draft}
             onValueChange={setDraft}
@@ -316,6 +342,7 @@ export function MarkdownEditor({
             issueKey={issueKey}
             attachTo={attachTo}
             onKeyDown={editorKeyDown}
+            getValue={() => latest.current.draft}
             aria-label={ariaLabel}
             placeholder={`Markdown supported: **bold**, - [ ] tasks, \`code\`, links, WAY-12 references, [[wikilinks]], @mentions${uploads ? '; paste or drop files' : ''}`}
             className="font-[450]"
@@ -324,13 +351,13 @@ export function MarkdownEditor({
         {rich && editor?.mode === 'md' && (
           <div className="flex flex-wrap items-center gap-2 text-xs">
             {editor.note && (
-              <span className="text-subtle">
-                Opened as markdown: this text has formatting the editor can't keep.
+              <span role="status" className="text-subtle">
+                {editor.note}
               </span>
             )}
             <button
               type="button"
-              onClick={toRich}
+              onClick={() => void toRich()}
               className="ml-auto rounded-md px-1.5 py-0.5 text-subtle hover:bg-hover hover:text-fg"
             >
               Edit formatted
@@ -362,7 +389,7 @@ export function MarkdownEditor({
           </div>
         ) : (
           <div className="flex items-center gap-2">
-            <Button size="sm" variant="primary" onClick={save}>
+            <Button size="sm" variant="primary" loading={saving} onClick={() => void save()}>
               Save
             </Button>
             <Button size="sm" variant="ghost" onClick={cancel}>
@@ -385,7 +412,7 @@ export function MarkdownEditor({
     const a = t.closest('a')
     if (a) {
       const href = a.getAttribute('href') ?? ''
-      if (href.startsWith('/') && !href.startsWith('//') && !e.metaKey && !e.ctrlKey) {
+      if (/^\/(?![/\\])/.test(href) && !e.metaKey && !e.ctrlKey) {
         e.preventDefault()
         navigate({ to: href })
       }

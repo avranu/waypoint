@@ -274,7 +274,7 @@ func (s *Service) claimOwnStart(ctx context.Context, userID, projectID int64, la
 
 // startOwnSession picks the task for a claimed start and queues its job.
 func (s *Service) startOwnSession(ctx context.Context, st *stepRow, actor *Actor, user *User, place *TaskSessionPlace, lim AutopilotLimits, now int64) error {
-	x := &AgentSession{Machine: place.machine}
+	x := &AgentSession{Machine: place.machine, userID: st.userID}
 	next, _, err := s.pickAutopilotTask(ctx, actor, st, x, lim)
 	if err != nil || next == nil {
 		if _, derr := s.db.W.ExecContext(ctx, `DELETE FROM autopilot_steps WHERE id = ? AND state = ? AND job_id IS NULL`, st.id, StepStarting); derr != nil && err == nil {

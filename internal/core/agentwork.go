@@ -8,6 +8,8 @@ import (
 	"slices"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 )
 
 // ClaimLease is how long a claim lasts without being finished or renewed.
@@ -71,6 +73,13 @@ type AgentTask struct {
 	// of the task that the answer doesn't already list (WP-385): another
 	// session may be changing the same thing (WP-232 and WP-233 were).
 	Nearby []GraphHit
+	// StructuredStage is the active blind structured workflow stage for this
+	// task (WP-2076), StagePrompt is its rendered prompt (including any
+	// Reflexion findings during revision), and StructuredFinalStage is true
+	// when this stage is the final ship/non-reviewed stage.
+	StructuredStage      *StructuredStageRun
+	StagePrompt          string
+	StructuredFinalStage bool
 }
 
 // namedMax caps the tasks listed as named in a task's text; namedLookups
@@ -193,7 +202,10 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 				return nil, err
 			}
 		}
-		t, err := s.agentTaskWith(ctx, actor, iid, true, "")
+		// Do not re-evaluate/convert an already-held in-progress task into a
+		// structured workflow mid-work (2547.8); agentTaskOpts still loads any
+		// existing active structured stage when evaluateStrategy is false.
+		t, err := s.agentTaskOpts(ctx, actor, iid, true, "", false)
 		if err != nil {
 			return nil, err
 		}
@@ -243,7 +255,7 @@ func (s *Service) AgentNext(ctx context.Context, actor *Actor, q AgentQuery) (*A
 		if q.Peek {
 			via = ""
 		}
-		t, err := s.agentTaskWith(ctx, actor, i.ID, true, via)
+		t, err := s.agentTaskOpts(ctx, actor, i.ID, true, via, !q.Peek)
 		if t != nil {
 			t.Why, t.Skipped = why, skipped
 		}
@@ -316,14 +328,17 @@ func (s *Service) AgentTake(ctx context.Context, actor *Actor, ref, agent string
 			return t, err
 		}
 	}
-	resumed := i.ClaimedBy == id && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > s.nowMS()
+	sameAgent := i.ClaimedBy == id
+	resumed := sameAgent && i.ClaimedUntil != nil && i.ClaimedUntil.UnixMilli() > s.nowMS()
 	if err := s.claimIssue(ctx, actor, i.ID, id, true); err != nil {
 		if errors.Is(err, errAlreadyClaimed) {
 			return nil, invalid("%s was just taken by another agent", i.Key)
 		}
 		return nil, err
 	}
-	t, err := s.agentTaskWith(ctx, actor, i.ID, true, "take")
+	// Do not re-evaluate/convert an already-in-progress task held (or just
+	// lease-lapsed) by the same agent into a structured workflow mid-work (2547.8).
+	t, err := s.agentTaskOpts(ctx, actor, i.ID, true, "take", !sameAgent)
 	if err != nil {
 		return nil, err
 	}
@@ -363,7 +378,7 @@ func (s *Service) agentCanTake(ctx context.Context, i *Issue, id string, now int
 	if handed, err := s.handedOn(ctx, s.db.R, i); handed || err != nil {
 		return false
 	}
-	if s.fanoutOf(ctx, i.ID) != 0 || !s.agentEligible(ctx, i, id, now) {
+	if s.fanoutOf(ctx, i.ID) != 0 || s.stageBlocksTake(ctx, i.ID) || !s.agentEligible(ctx, i, id, now) {
 		return false
 	}
 	d, _ := s.safetyWait(ctx, s.db.R, i)
@@ -621,7 +636,8 @@ func (s *Service) stepSpec(ctx context.Context, i *Issue) (spec, rule string) {
 // dropClaim ends a claim that no longer fits (the issue closed, stopped
 // being delegated or shipped), with the run's outcome.
 func (s *Service) dropClaim(ctx context.Context, actor *Actor, issueID int64, id, outcome string) error {
-	return s.write(ctx, actor, func(t *tx) error {
+	dropped := false
+	err := s.write(ctx, actor, func(t *tx) error {
 		res, err := t.ExecContext(ctx, `UPDATE issues SET claimed_by = '', claimed_until = NULL, claimed_at = NULL WHERE id = ? AND claimed_by = ?`, issueID, id)
 		if err != nil {
 			return err
@@ -629,8 +645,13 @@ func (s *Service) dropClaim(ctx context.Context, actor *Actor, issueID int64, id
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
+		dropped = true
 		return s.endRun(ctx, t, issueID, id, outcome, nil)
 	})
+	if err == nil && dropped && outcome == "released" {
+		s.recordReleasedOutcome(ctx, issueID)
+	}
+	return err
 }
 
 var errAlreadyClaimed = errors.New("claimed by another agent")
@@ -941,6 +962,10 @@ func (s *Service) agentTask(ctx context.Context, actor *Actor, issueID int64) (*
 // context arm is drawn only when nearby is true (WP-1035); via is how the
 // agent got the task (next, take).
 func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string) (*AgentTask, error) {
+	return s.agentTaskOpts(ctx, actor, issueID, nearby, via, nearby && via != "")
+}
+
+func (s *Service) agentTaskOpts(ctx context.Context, actor *Actor, issueID int64, nearby bool, via string, evaluateStrategy bool) (*AgentTask, error) {
 	d, err := s.GetIssue(ctx, actor, itoa64(issueID))
 	if err != nil {
 		return nil, err
@@ -966,6 +991,40 @@ func (s *Service) agentTaskWith(ctx context.Context, actor *Actor, issueID int64
 	}
 	t.Resume = s.strandedFor(ctx, s.db.R, issueID)
 	t.ParentText = s.parentText(ctx, actor, d)
+	if evaluateStrategy {
+		if activeStage, totalStages := s.ensureTaskStrategy(ctx, actor, d.Issue, ""); activeStage != nil {
+			// Bind the claiming/resuming session to the active stage so fresh-session
+			// restarts automatically attach the new session ID (2465.3), but never
+			// rebind a stage currently in reviewing state (2507.7).
+			if actor != nil && actor.Session > 0 && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+				sid := actor.Session
+				activeStage.SessionID = &sid
+				if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, sid, activeStage.State); uerr != nil {
+					s.log.WarnContext(ctx, "structured stage: bind claiming session", "issue_id", issueID, "session", sid, "err", uerr)
+				}
+			}
+			t.StructuredStage = activeStage
+			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, totalStages)
+			t.StructuredFinalStage = (activeStage.StageID == "ship" || (totalStages > 0 && activeStage.StageIndex == totalStages-1)) && !activeStage.ReviewEnabled
+		}
+	} else if s.stages != nil {
+		if activeStage, err := s.stages.ActiveStage(ctx, issueID); err == nil && activeStage != nil {
+			if via != "" && actor != nil && actor.Session > 0 && !actor.ReadOnly && activeStage.State != stages.StateReviewing && (activeStage.SessionID == nil || *activeStage.SessionID != actor.Session) {
+				sid := actor.Session
+				activeStage.SessionID = &sid
+				if uerr := s.stages.BindSession(ctx, SystemActor(), *activeStage, sid, activeStage.State); uerr != nil {
+					s.log.WarnContext(ctx, "structured stage: bind resuming session", "issue_id", issueID, "session", sid, "err", uerr)
+				}
+			}
+			runs, lerr := s.stages.ListStages(ctx, issueID)
+			if lerr != nil {
+				s.log.WarnContext(ctx, "structured stage: list stages for task view", "issue_id", issueID, "err", lerr)
+			}
+			t.StructuredStage = activeStage
+			t.StagePrompt = stages.BuildStagePrompt(*activeStage, d.Key, len(runs))
+			t.StructuredFinalStage = (activeStage.StageID == "ship" || (len(runs) > 0 && activeStage.StageIndex == len(runs)-1)) && !activeStage.ReviewEnabled
+		}
+	}
 	return t, nil
 }
 
@@ -1060,6 +1119,13 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 	if in.Usage != nil {
 		if err := in.Usage.check(); err != nil {
 			return nil, err
+		}
+	}
+	if s.stages != nil {
+		if pre, _, perr := s.getIssueFor(ctx, s.db.R, actor, ref, RoleEditor, false); perr == nil && pre != nil {
+			if gate := s.checkStructuredShipGate(ctx, pre.ID, pre.Key); gate != "" {
+				return nil, invalid("%s", gate)
+			}
 		}
 	}
 	res := &AgentResult{}
@@ -1161,6 +1227,7 @@ func (s *Service) AgentDone(ctx context.Context, actor *Actor, ref string, in Ag
 		}
 	case res.Finished:
 		res.Message = fmt.Sprintf("%s done (%s).", res.Key, res.Status)
+		s.recordShippedOutcome(ctx, issueID)
 	default:
 		res.Message = fmt.Sprintf("%s moved to step %s and released for the next agent.", res.Key, res.Step)
 	}

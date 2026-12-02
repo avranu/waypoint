@@ -395,7 +395,8 @@ func TestDailyQuotaIsToldFromARateLimit(t *testing.T) {
 // parks until the reset, a busy answer parks nothing, and a huge one doesn't
 // overflow.
 func TestRetryAfterBeyondADay(t *testing.T) {
-	e, _ := newBudgetEnv(t)
+	e, g := newBudgetEnv(t)
+	g.set(func(g *budgetGateway) { g.day = g.rpd })
 	if d, ok := retryAfter("99999999999999", e.clockNow()); !ok || d <= 0 || d > 366*24*time.Hour {
 		t.Errorf("huge Retry-After = %v %v", d, ok)
 	}

@@ -20,13 +20,14 @@ import (
 )
 
 type autopilotJob struct {
-	CLIID string `json:"cli_id"`
-	Dir   string `json:"dir"`
-	Key   string `json:"key"`
-	Title string `json:"title"`
-	Done  string `json:"done"`
-	Agent string `json:"agent"`
-	Step  int64  `json:"step"`
+	CLIID    string `json:"cli_id"`
+	Dir      string `json:"dir"`
+	Worktree string `json:"worktree,omitempty"`
+	Key      string `json:"key"`
+	Title    string `json:"title"`
+	Done     string `json:"done"`
+	Agent    string `json:"agent"`
+	Step     int64  `json:"step"`
 	// Prompt is the template to paste (WP-308), core.AutopilotJob's; empty
 	// from a server that sends none: defaultAutopilotPrompt.
 	Prompt string `json:"prompt,omitempty"`

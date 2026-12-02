@@ -127,6 +127,7 @@ type tidyOpts struct {
 	worktreeBranches    bool
 	noPrune             bool
 	sessionEnded        func(path, branch string) bool
+	activeStage         func(path, branch string) string
 	intoDefault         bool
 }
 
@@ -391,6 +392,11 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 			if tidyReal(w.path) == top {
 				f.inUse = "the worktree you are in"
 			}
+			if f.inUse == "" && o.activeStage != nil {
+				if why := o.activeStage(w.path, w.branch); why != "" {
+					f.inUse = why
+				}
+			}
 			if w.prunable || (w.locked && !dirExists(w.path)) {
 				row.prunable = true
 				row.Verdict, row.Reason = tidyRemovable, "the directory is gone (git worktree prune)"
@@ -468,6 +474,11 @@ func tidyScan(ctx context.Context, dir string, merged []tidyPR, o tidyOpts) (*ti
 				f.checks = append(f.checks, "checked out in "+w.path)
 				if w.main {
 					f.inUse = "checked out in the main checkout"
+				}
+			}
+			if f.inUse == "" && o.activeStage != nil {
+				if why := o.activeStage("", b); why != "" {
+					f.inUse = why
 				}
 			}
 			row.Verdict, row.Reason = decide(f)
@@ -680,7 +691,7 @@ func cmdTidy(c *cli, args []string) error {
 		return err
 	}
 	ctx := context.Background()
-	o := tidyOpts{worktrees: !*brOnly, branches: !*wtOnly, sessionEnded: c.tidySessionEnded()}
+	o := tidyOpts{worktrees: !*brOnly, branches: !*wtOnly, sessionEnded: c.tidySessionEnded(), activeStage: c.tidyActiveStage()}
 	if *apply {
 		if _, err := tidyGit(ctx, dir, "fetch", "--prune", "--quiet"); err != nil {
 			c.println("note: fetch --prune failed (" + err.Error() + "); judging by the refs as they are")
