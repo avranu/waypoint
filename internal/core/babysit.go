@@ -1853,7 +1853,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			last := b.Rounds[n-1]
 			if !s.babysitSessionActive(ctx, b.sessionID) {
-				ok, err := s.canRecoverSessionRound(ctx, b, pr, last)
+				ok, err := s.recoverSessionRound(ctx, b, pr, last)
 				if err != nil {
 					if readFault(err) {
 						s.log.WarnContext(ctx, "read runners to recover session round", "pr", pr.ID, "owner", b.ownerID, "err", err)

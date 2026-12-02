@@ -421,14 +421,17 @@ func isRecoverableSessionRound(r BabysitRound) bool {
 	return r.Recoverable || isRecoverableHandoverWhy(r.Why)
 }
 
-// canRecoverSessionRound reports whether a babysit whose last round fell back
+// recoverSessionRound reports whether a babysit whose last round fell back
 // to "session" (and whose session is no longer active) can now recover onto an
 // eligible runner — including via project fallback ownership (WP-2152).
-func (s *Service) canRecoverSessionRound(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound) (bool, error) {
+// It is not a pure query: when the owner has 0 runners it first moves the
+// babysit onto the project fallback owner (see maybeRecoverBabysitOwner), and
+// the gate and runner checks then run against that new owner.
+func (s *Service) recoverSessionRound(ctx context.Context, b *Babysit, pr *PullRequest, last BabysitRound) (bool, error) {
+	recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
 	if why, _ := s.babysitGateFor(ctx, b, pr); why != "" {
 		return false, nil
 	}
-	recoveredOwner := s.maybeRecoverBabysitOwner(ctx, b, pr)
 	if !recoveredOwner && !isRecoverableSessionRound(last) {
 		return false, nil
 	}
