@@ -492,34 +492,23 @@ func (s *Service) supersededRefs(ctx context.Context, pr *PullRequest, refs []st
 	defer cancel()
 	var older []int
 	for i, ref := range refs {
-		ok, err := strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA)
-		if err != nil {
-			s.noteSupersessionDoubt(ctx, pr, ref, "ancestry couldn't be read: "+err.Error())
-		}
-		if ok {
+		if ok, err := strictAncestor(rctx, ucl, f, pr.Repo, ref, pr.HeadSHA); err == nil && ok {
 			older = append(older, i)
 		}
 	}
 	if len(older) == 0 {
 		return out
 	}
-	doubtAll := func(why string) {
-		for _, i := range older {
-			s.noteSupersessionDoubt(ctx, pr, refs[i], why)
-		}
-	}
 	// The live head is read before its diff and again after (below): the
 	// diff is read by pull request, not by commit.
 	fp, why := livePRAtHead(rctx, prc, f, pr)
 	if why != "" {
-		doubtAll(why)
 		return out
 	}
 	hc := &headChange{s: s, prc: prc, f: f, pr: pr, fp: fp}
 	found := false
 	for _, i := range older {
-		if why := hc.doubt(rctx, refs[i]); why != "" {
-			s.noteSupersessionDoubt(ctx, pr, refs[i], why)
+		if hc.doubt(rctx, refs[i]) != "" {
 			continue
 		}
 		out[i], found = true, true
@@ -528,24 +517,9 @@ func (s *Service) supersededRefs(ctx context.Context, pr *PullRequest, refs []st
 		return out
 	}
 	if _, why := livePRAtHead(rctx, prc, f, pr); why != "" {
-		doubtAll(why)
 		return make([]bool, len(refs))
 	}
 	return out
-}
-
-// noteSupersessionDoubt logs, once per pull request head, audited ref and
-// reason, an audit left live because its head couldn't be shown superseded
-// by a different change: the fail-safe outcome of WP-2153, which periodic
-// sweeps would otherwise repeat in silence. A head plainly not older (a
-// diverged force-push) is no doubt and isn't logged.
-func (s *Service) noteSupersessionDoubt(ctx context.Context, pr *PullRequest, ref, why string) {
-	key := fmt.Sprintf("%d:%s:%s:%s", pr.ID, pr.HeadSHA, ref, why)
-	if _, seen := s.supersessionDoubt.LoadOrStore(key, struct{}{}); seen {
-		return
-	}
-	s.log.InfoContext(ctx, "left a pull request audit live: not shown superseded", "repo", pr.Repo, "number", pr.Number,
-		"old_head", kernel.ShortSHA(ref), "new_head", kernel.ShortSHA(pr.HeadSHA), "why", why)
 }
 
 // headChange is what the forge says of a pull request's live head, read at

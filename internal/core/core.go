@@ -144,7 +144,6 @@ type Service struct {
 	renumberingPR        map[int64]int
 	supersededSweeping   atomic.Bool
 	supersessionChecking sync.Map // audit id -> a background safety-net check is under way (advanceAudit)
-	supersessionDoubt    sync.Map // "pr:head:ref" -> an older audit left running was logged (noteSupersessionDoubt)
 	poolSat              sync.Map
 	poolSatReading       atomic.Bool
 	workLogReading       atomic.Bool
