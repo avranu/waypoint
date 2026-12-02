@@ -235,7 +235,7 @@ func (p *runnerProc) checkJobRefs(ctx context.Context, in agentJob) error {
 func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in agentJob) (o outcome) {
 	var hx *helperEnv
 	defer func() {
-		if hx != nil {
+		if hx != nil && !o.handoff {
 			o = hx.attach(o)
 		}
 	}()
@@ -296,7 +296,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		return failed("%v", err)
 	}
 	pushed := false
+	handedOff := false
 	defer func() {
+		if handedOff {
+			return
+		}
 		bg := context.WithoutCancel(ctx)
 		_, _ = p.git(bg, bare, "worktree", "remove", "--force", work)
 		_ = os.RemoveAll(work)
@@ -370,7 +374,11 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	if in.Helpers != nil {
 		hx = p.newHelpers(run, in.Helpers, work)
 		hx.startPanel(ctx, change, changeRange)
-		defer hx.finish()
+		defer func() {
+			if !handedOff {
+				hx.finish()
+			}
+		}()
 	}
 	if gateway {
 		result := map[string]any{"cli": in.CLI, "base": baseSHA, "commits": []string{}}
@@ -385,7 +393,21 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 		if changeRange != nil {
 			changed = changeRange.files
 		}
-		out := p.execGatewayAudit(ctx, run, in, work, changed, result)
+		out := p.runGatewayPoll(ctx, run, in, &gatewayPollState{
+			hx:        hx,
+			bare:      bare,
+			baseSHA:   baseSHA,
+			diffFrom:  diffFrom,
+			work:      work,
+			changed:   changed,
+			prompt:    in.Prompt,
+			result:    result,
+			startedAt: started,
+		})
+		if out.handoff {
+			handedOff = true
+			return out
+		}
 		if hx != nil && out.State == "done" {
 			hx.join(ctx, result)
 		} else if hx != nil {

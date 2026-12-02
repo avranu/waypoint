@@ -114,6 +114,9 @@ type outcome struct {
 	ExitCode *int
 	Result   any
 	Error    string
+	// handoff means the job suspended cleanly for an in-place runner upgrade
+	// restart and must not be reported finished to the server (WP-2154).
+	handoff bool
 }
 
 func failed(format string, a ...any) outcome {

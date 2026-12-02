@@ -562,3 +562,145 @@ func TestDrainingRunnerFallsBackWhenServerRejectsDrainingFor(t *testing.T) {
 		t.Fatalf("second poll should remember server lacks draining_for (3 total calls), got %d", calls)
 	}
 }
+
+// WP-2154: when the server responds with hold_drain=true, a runner past
+// runnerDrainAfter stays active (lanes open, not draining) until the server
+// grants drain permission, then transitions to draining.
+func TestRunnerStaggersDrainWhenServerHoldsDrain(t *testing.T) {
+	setVersion(t, "v1.1.0")
+	hold := true
+	var gotWantDrain []bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runner/poll" {
+			http.NotFound(w, r)
+			return
+		}
+		var req map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		wd, _ := req["want_drain"].(bool)
+		gotWantDrain = append(gotWantDrain, wd)
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"server_version": "v1.2.0", "hold_drain": hold})
+	}))
+	defer srv.Close()
+
+	var log strings.Builder
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	c := &cli{out: &log, err: &log, cfg: Config{Server: srv.URL, Token: "tok"}}
+	p := &runnerProc{
+		c:             c,
+		id:            2,
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
+		freed:         make(chan struct{}, 1),
+		updatedTo:     "v1.2.0",
+		updatedAt:     now.Add(-runnerDrainAfter - time.Minute),
+		serverVersion: "v1.2.0",
+		now:           func() time.Time { return now },
+	}
+	// Before asking the server, drainDue waits for a grant.
+	if p.drainDue() {
+		t.Fatal("registered runner should ask server before closing lanes")
+	}
+	// First poll: server holds drain -> runner stays active with lanes open.
+	if _, err := p.poll(t.Context(), 2, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll while held: %v", err)
+	}
+	if p.drainDue() || p.draining {
+		t.Fatal("runner must not drain while server holds drain")
+	}
+	if lanes, free := p.lanesNow(); len(lanes) == 0 || free == 0 {
+		t.Fatalf("held runner must keep lanes open: %v %d", lanes, free)
+	}
+	if !strings.Contains(log.String(), "Another runner is draining for wp v1.2.0") {
+		t.Errorf("expected hold log, got:\n%s", log.String())
+	}
+
+	// Second poll: peer finished -> server stops holding drain -> runner drains.
+	hold = false
+	if _, err := p.poll(t.Context(), 2, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll when granted: %v", err)
+	}
+	if !p.drainDue() {
+		t.Fatal("runner must enter draining once server grants permission")
+	}
+	if len(gotWantDrain) != 2 || !gotWantDrain[0] || !gotWantDrain[1] {
+		t.Fatalf("want_drain flags = %v, want [true true]", gotWantDrain)
+	}
+}
+
+// WP-2154: talking to an older server that knows capacity.draining_for but
+// rejects want_drain with 400 falls back cleanly to standalone draining.
+func TestRunnerWantDrainFallsBackOnLegacyServer(t *testing.T) {
+	setVersion(t, "v1.1.0")
+	type v167Poll struct {
+		Runner   int64          `json:"runner"`
+		Running  []int64        `json:"running"`
+		Free     int            `json:"free"`
+		Lanes    []string       `json:"lanes"`
+		Wait     float64        `json:"wait"`
+		Capacity map[string]any `json:"capacity"`
+	}
+	calls := 0
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/runner/poll" {
+			http.NotFound(w, r)
+			return
+		}
+		calls++
+		dec := json.NewDecoder(r.Body)
+		dec.DisallowUnknownFields()
+		var req v167Poll
+		if err := dec.Decode(&req); err != nil {
+			http.Error(w, `{"error":"invalid request body"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"server_version":"v1.2.0"}`))
+	}))
+	defer srv.Close()
+
+	now := time.Date(2026, 12, 2, 10, 0, 0, 0, time.UTC)
+	c := &cli{out: &strings.Builder{}, err: &strings.Builder{}, cfg: Config{Server: srv.URL, Token: "tok"}}
+	p := &runnerProc{
+		c:             c,
+		id:            2,
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
+		freed:         make(chan struct{}, 1),
+		updatedTo:     "v1.2.0",
+		updatedAt:     now.Add(-runnerDrainAfter - time.Minute),
+		serverVersion: "v1.2.0",
+		now:           func() time.Time { return now },
+	}
+	if _, err := p.poll(t.Context(), 2, []string{laneHeavy}); err != nil {
+		t.Fatalf("poll against legacy server must fall back: %v", err)
+	}
+	if calls != 2 || !p.noWantDrain || !p.drainDue() {
+		t.Fatalf("calls=%d noWantDrain=%v drainDue=%v", calls, p.noWantDrain, p.drainDue())
+	}
+
+	// Unrelated 400 (still fails after stripping want_drain) must NOT disable
+	// want_drain or grant drain permission.
+	badSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, `{"error":"invalid clis"}`, http.StatusBadRequest)
+	}))
+	defer badSrv.Close()
+	p2 := &runnerProc{
+		c:             &cli{out: &strings.Builder{}, err: &strings.Builder{}, cfg: Config{Server: badSrv.URL, Token: "tok"}},
+		id:            2,
+		opts:          runnerOpts{Name: "runner2", MaxJobs: 3, PollWait: 0},
+		jobs:          map[int64]*activeJob{1: {id: 1, lane: laneHeavy}},
+		freed:         make(chan struct{}, 1),
+		updatedTo:     "v1.2.0",
+		updatedAt:     now.Add(-runnerDrainAfter - time.Minute),
+		serverVersion: "v1.2.0",
+		now:           func() time.Time { return now },
+	}
+	if _, err := p2.poll(t.Context(), 2, []string{laneHeavy}); err == nil {
+		t.Fatal("unrelated 400 must still return error")
+	}
+	if p2.noWantDrain || p2.drainGranted || p2.drainDue() {
+		t.Fatalf("unrelated 400 must not disable drain coordination: noWantDrain=%v drainGranted=%v", p2.noWantDrain, p2.drainGranted)
+	}
+}
