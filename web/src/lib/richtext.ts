@@ -1,10 +1,16 @@
-import { renderMarkdownForEdit, hasRawHtml, isPieceSrc, pieceText, PIECE_SRC } from '@/lib/markdown'
-import { PARK } from '@/lib/richinput'
+import { isPieceSrc, pieceText, PIECE_SRC } from '@/lib/markdown'
+
+// A root-relative path never starts "//" or "/\": browsers read a backslash
+// there as a slash, and the link would leave the site.
+export const SAFE_HREF = /^(?:https?:\/\/|mailto:|\/(?![/\\])|#)\S+$/i
+// An image is fetched, so only a web address or a path on this site.
+export const SAFE_SRC = /^(?:https?:\/\/|\/(?![/\\]))\S+$/i
 
 // `label`: text inside a link label or image alt, where any bracket would end
 // it early. `cell`: inside a table cell, which is one line (its pipes are
-// escaped once, by table()).
-type Opts = { code?: boolean; label?: boolean; cell?: boolean }
+// escaped once, by table()). `exactCode`: code blocks hold their exact text
+// without marked's trailing structural newline (the editor's export path).
+type Opts = { code?: boolean; label?: boolean; cell?: boolean; exactCode?: boolean }
 
 // Descriptions are read raw by agents, so only what would change meaning when
 // the markdown is rendered again is escaped: backticks and `*` (except a
@@ -148,18 +154,23 @@ function codeSpan(text: string) {
 }
 
 // A link or image destination. A backslash before punctuation would be read
-// as an escape, a line break can't be in one, and `<` or `>` would end the
-// angle form, so those are escaped or encoded.
+// as an escape, an `&` that starts an entity as the character it names, a line
+// break can't be in one, and `<` or `>` would end the angle form, so those are
+// escaped or encoded.
 function target(url: string) {
-  const u = url.replace(/\\(?=[!-/:-@[-`{-~])/g, '\\\\').replace(/[\r\n]/g, encodeURIComponent)
+  const u = url
+    .replace(/\\(?=[!-/:-@[-`{-~])/g, '\\\\')
+    .replace(/&(?=(?:#\d+|#[xX][\da-fA-F]+|[A-Za-z][A-Za-z\d]*);)/g, '&amp;')
+    .replace(/[\r\n]/g, encodeURIComponent)
   return /[()\s<>]/.test(u) ? `<${u.replace(/[\\<>]/g, (c) => (c === '\\' ? c : `\\${c}`))}>` : u
 }
 
 // A code block's text. The browser writes a newline typed in one as <br>, and
 // a <br> at the very end only holds the last line open, so it is no text; the
 // rendered form of a block likewise ends in a newline. Exactly one trailing
-// newline goes, so a blank last line the person made is kept.
-function codeText(node: Node): string {
+// newline goes, so a blank last line the person made is kept (unless the caller
+// already stripped marked's structural newline, as fromEditorHtml does).
+function codeText(node: Node, exact = false): string {
   const text = (n: Node): string =>
     n.nodeType === Node.TEXT_NODE
       ? (n as Text).data
@@ -167,7 +178,7 @@ function codeText(node: Node): string {
         ? '\n'
         : (pieceOf(n) ?? Array.from(n.childNodes).map(text).join(''))
   const all = text(node)
-  return all.endsWith('\n') ? all.slice(0, -1) : all
+  return exact || !all.endsWith('\n') ? all : all.slice(0, -1)
 }
 
 // The markdown of a wikilink or @mention the editor drew, or null. Only one
@@ -180,7 +191,7 @@ function pieceOf(node: Node): string | null {
   return piece !== null &&
     el.getAttribute('contenteditable') === 'false' &&
     isPieceSrc(piece) &&
-    el.textContent?.replaceAll(PARK, '') === pieceText(piece)
+    el.textContent === pieceText(piece)
     ? piece
     : null
 }
@@ -240,7 +251,7 @@ function serialize(node: Node, opts: Opts = {}): string {
     case 'pre': {
       const code = el.querySelector('code')
       const lang = (code?.className.match(/(?:^|\s)language-(\S+)/) ?? [])[1] ?? ''
-      const body = codeText(code ?? el)
+      const body = codeText(code ?? el, opts.exactCode)
       if (opts.cell) return codeSpan(oneLine(body))
       const longest = Math.max(0, ...(body.match(/`+/g) ?? []).map((r) => r.length))
       const fence = '`'.repeat(Math.max(3, longest + 1))
@@ -272,6 +283,7 @@ function serialize(node: Node, opts: Opts = {}): string {
       if (!href) return inner().trim()
       const own = escapeText(href, { label: true })
       const label = inner({ ...opts, label: true }).trim() || own
+      // An autolink, marked for autolinks(), which writes it bare or <angled>.
       if (label === own && AUTOLINK.test(href)) return `\0${href}\0`
       return `[${label}](${target(href)})`
     }
@@ -496,31 +508,24 @@ function autolinks(md: string) {
 }
 
 /** The markdown behind a rich editor's HTML. */
-export function htmlToMarkdown(html: string): string {
+export function htmlToMarkdown(html: string, opts: { exactCode?: boolean } = {}): string {
   const tpl = document.createElement('template')
-  // The editor parks the caret after an element in a PARK character; only that
-  // one goes, so a zero-width space in the person's own text is kept.
-  tpl.innerHTML = withoutPark(html)
-  return autolinks(tidy(serialize(tpl.content)))
+  tpl.innerHTML = html
+  return autolinks(tidy(serialize(tpl.content, opts)))
 }
 
-const withoutPark = (s: string) => s.split(PARK).join('')
-const norm = (html: string) => withoutPark(html).replace(/\s+/g, ' ').trim()
-
 /**
- * Whether markdown can be opened in the rich editor without losing anything.
- * Editing re-spells untouched markdown into the editor's canonical form
- * (`__x__` becomes `**x**`, a `+` bullet `-`, and so on), so this checks
- * what the text renders as, not its bytes: it must render the same after a
- * round trip. Raw HTML (comments included) fails outright, since the
- * sanitiser would drop it from both sides of that comparison and the first
- * edit would delete it; footnotes and the like fail by the comparison.
+ * Whether markdown starts with a YAML front-matter block (a `---` line,
+ * `key: value` lines, a closing `---`), as skills and memory files do. The
+ * editor would read it as a rule and a heading, so such text opens as source.
  */
-export function survivesRichEdit(md: string): boolean {
-  if (hasRawHtml(md)) return false
-  // The editor drops every PARK on save, its own parked carets and any in the
-  // text alike, which no comparison can see: such text stays in markdown.
-  if (md.includes(PARK)) return false
-  const html = renderMarkdownForEdit(md)
-  return norm(renderMarkdownForEdit(htmlToMarkdown(html))) === norm(html)
+export function hasFrontMatter(md: string): boolean {
+  const lines = md.replace(/^\uFEFF/, '').split(/\r?\n/)
+  if (!/^---[ \t]*$/.test(lines[0])) return false
+  let keys = 0
+  for (const line of lines.slice(1)) {
+    if (/^---[ \t]*$/.test(line)) return keys > 0
+    if (/^(?:[\w.-]+|"(?:[^"\\]|\\.)*"|'(?:[^']|'')*')[ \t]*:/.test(line)) keys++
+  }
+  return false
 }
