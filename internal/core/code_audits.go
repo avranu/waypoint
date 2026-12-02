@@ -1026,8 +1026,30 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	return b.String()
 }
 
-// advanceAudit queues the next model's job for a queued audit.
+// advanceAudit queues the next model's job for a queued audit. A PR-owned
+// audit that may be superseded (supersessionCandidate) is checked against the
+// forge, and then cancelled or advanced, in the background, so a slow forge
+// holds neither CheckAudits' loop nor a review round (WP-2153).
 func (s *Service) advanceAudit(ctx context.Context, id int64) {
+	pr, ref, stale := s.supersessionCandidate(ctx, id)
+	if !stale {
+		s.advanceAuditNow(ctx, id)
+		return
+	}
+	if _, busy := s.supersessionChecking.LoadOrStore(id, struct{}{}); busy {
+		return
+	}
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() {
+		defer s.supersessionChecking.Delete(id)
+		if !s.cancelIfSupersededPRAudit(bg, pr, id, ref) {
+			s.advanceAuditNow(bg, id)
+		}
+	})
+}
+
+// advanceAuditNow is advanceAudit past the superseded-audit safety net.
+func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	unlock := s.auditLocks.lock(id)
 	defer unlock()
 	a, err := s.auditRow(ctx, id)
@@ -1812,6 +1834,15 @@ func (s *Service) CheckAudits(ctx context.Context) {
 		case r.status == AuditRunning && r.state == "queued" && now-r.queuedAt >= auditRunnerWait.Milliseconds():
 			s.passQueuedAudit(ctx, r.id, r.job)
 		}
+	}
+	if s.supersededSweeping.CompareAndSwap(false, true) {
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() {
+			defer s.supersededSweeping.Store(false)
+			sctx, cancel := context.WithTimeout(bg, supersessionTimeout)
+			defer cancel()
+			s.sweepSupersededPRAudits(sctx)
+		})
 	}
 }
 
@@ -2768,6 +2799,15 @@ func cancelActorName(actor *Actor) string {
 
 // CancelAudit stops an audit that hasn't ended.
 func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*CodeAudit, error) {
+	return s.cancelAudit(ctx, actor, id, "Cancelled by "+cancelActorName(actor)+".", "The audit was cancelled.", false)
+}
+
+// cancelAudit stops an audit that hasn't ended with an explicit reason and
+// runner-job cancellation message. When releaseKey is true (for superseded
+// auto-cancels), request_key is suffixed with ":superseded:<id>" so resetting
+// the branch back to that commit can request a fresh audit while keeping the
+// pr-audit: prefix (WP-2153).
+func (s *Service) cancelAudit(ctx context.Context, actor *Actor, id int64, reason, jobReason string, releaseKey bool) (*CodeAudit, error) {
 	if seen, err := s.auditToChange(ctx, actor, id); err != nil {
 		return nil, err
 	} else if seen.Purpose == AuditObjective && actor.ID() != 0 && !objectivePerson(actor) {
@@ -2787,10 +2827,11 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		unlock()
 		return nil, invalid("audit #%d is Waypoint's check of a review round's marks: it ends by itself, and only a person can cancel it", id)
 	}
-	who := cancelActorName(actor)
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status IN (?, ?)`,
-			AuditCancelled, "Cancelled by "+who+".", s.nowMS(), id, AuditQueued, AuditRunning)
+		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, finished_at = ?,
+			request_key = CASE WHEN ? AND request_key != '' THEN request_key || ':superseded:' || id ELSE request_key END
+			WHERE id = ? AND status IN (?, ?)`,
+			AuditCancelled, reason, s.nowMS(), releaseKey, id, AuditQueued, AuditRunning)
 		if err != nil {
 			return err
 		}
@@ -2805,7 +2846,7 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		return nil, err
 	}
 	if a.JobID != nil {
-		s.cancelStepJob(context.WithoutCancel(ctx), *a.JobID, "The audit was cancelled.")
+		s.cancelStepJob(context.WithoutCancel(ctx), *a.JobID, jobReason)
 	}
 	return s.GetAudit(ctx, actor, id)
 }

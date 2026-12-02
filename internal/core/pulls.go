@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
@@ -294,6 +295,8 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared bool
+	var renumberRetroOld *PullRequest
+	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		old, err := s.prByNumber(ctx, t, f.ID, repo, fp.Number)
 		if err != nil {
@@ -383,6 +386,18 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				return err
 			}
 			pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = pr.HeadSHA, carry.contentSHA, ptrTime(sql.NullInt64{Int64: carry.contentAt, Valid: true})
+		} else if carry == nil && old != nil && old.HeadSHA != "" && pr.HeadSHA == fp.HeadSHA && !kernel.SameSHA(old.HeadSHA, pr.HeadSHA) && pr.carriedSHA == "" && isRenumberCommitTx(ctx, t, pr.ID, pr.HeadSHA) {
+			// recordRenumber wrote the renumber event between carryDecision and
+			// this transaction: apply the carry atomically here so the push
+			// never drops the renumber carry (WP-2153).
+			csha, cat, copied, err := s.applyRenumberCarryTx(ctx, t, old, pr.HeadSHA)
+			if err != nil {
+				return err
+			}
+			pr.carriedSHA, pr.carriedFromSHA, pr.carriedAt = pr.HeadSHA, csha, ptrTime(sql.NullInt64{Int64: cat, Valid: true})
+			if copied {
+				renumberRetroOld, renumberRetroSHA = old, pr.HeadSHA
+			}
 		}
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
@@ -462,6 +477,10 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 		return nil
 	})
+	if err == nil && renumberRetroOld != nil {
+		oldPR, sha := renumberRetroOld, renumberRetroSHA
+		s.goBG(func() { s.renumberedHash(withoutLineLocks(context.WithoutCancel(ctx)), oldPR, sha) })
+	}
 	if err == nil && len(later) > 0 {
 		at := s.now().UTC()
 		for _, e := range later {
