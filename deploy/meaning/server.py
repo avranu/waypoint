@@ -59,18 +59,27 @@ class ClientDisconnected(Exception):
 
 def client_gone(conn):
     """True when the peer has closed or reset the HTTP connection while
-    waiting for a response (after the request body has been read)."""
+    waiting for a response (after the request body has been read). Uses
+    poll() rather than select() so high file descriptors (>=1024) work."""
     if conn is None:
         return False
     try:
-        r, _, _ = select.select([conn], [], [], 0)
-        if not r:
+        fd = conn.fileno()
+        if fd < 0:
+            return True
+        poller = select.poll()
+        poller.register(fd, select.POLLIN | select.POLLERR | select.POLLHUP)
+        events = poller.poll(0)
+        if not events:
             return False
+        _, mask = events[0]
+        if mask & (select.POLLERR | select.POLLHUP | select.POLLNVAL):
+            return True
         peek = conn.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
         return len(peek) == 0
     except BlockingIOError:
         return False
-    except (OSError, ValueError):
+    except OSError:
         return True
 
 

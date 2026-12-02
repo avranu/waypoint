@@ -34,14 +34,14 @@ type NLIPair struct {
 	Hypothesis string `json:"hypothesis"`
 }
 
-// Batch: texts in one embedding request (the service takes 256, and runs one
-// forward pass of 32 at a time). Keeping each request to one forward pass
-// avoids hitting Timeout under host CPU load and persists progress sooner.
+// Batch: texts in one embedding request. Matches deploy/meaning/server.py's
+// BATCH = 32 (within MAX_ITEMS = 256) so each HTTP call is one forward pass
+// and callers persist progress every 32 vectors.
 const Batch = 32
 
-// NLIBatch: pairs in one entailment request. Cross-encoding with DeBERTa on
-// CPU is several times heavier per item than embeddings, so a smaller batch
-// keeps each HTTP call well inside Timeout under load.
+// NLIBatch: pairs in one entailment request. Matches deploy/meaning/server.py's
+// NLI_BATCH = 16 (within MAX_ITEMS = 256) so each HTTP call is one DeBERTa
+// forward pass and callers persist progress every 16 pairs.
 const NLIBatch = 16
 
 var _ Models = (*Client)(nil)

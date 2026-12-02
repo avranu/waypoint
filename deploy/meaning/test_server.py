@@ -1,7 +1,9 @@
 """Unit tests for deploy/meaning/server.py (stdlib-only, no torch required)."""
 
 import contextlib
+import http.client
 import importlib.util
+import json
 import pathlib
 import socket
 import sys
@@ -9,31 +11,28 @@ import threading
 import time
 import types
 import unittest
+from http.server import ThreadingHTTPServer
 
 
 def _load_server():
-    """Import deploy/meaning/server.py with a lightweight torch stub."""
+    """Import deploy/meaning/server.py with a lightweight torch stub, restoring sys.modules."""
     torch_stub = types.ModuleType("torch")
-
-    class _FakeTensor:
-        def __init__(self, rows):
-            self._rows = rows
-
-        def float(self):
-            return self
-
-        def tolist(self):
-            return self._rows
-
     torch_stub.inference_mode = contextlib.nullcontext
     torch_stub.softmax = lambda tensor, dim=-1: tensor
-    sys.modules["torch"] = torch_stub
 
-    path = pathlib.Path(__file__).with_name("server.py")
-    spec = importlib.util.spec_from_file_location("meaning_server_under_test", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
+    prev_torch = sys.modules.get("torch")
+    sys.modules["torch"] = torch_stub
+    try:
+        path = pathlib.Path(__file__).with_name("server.py")
+        spec = importlib.util.spec_from_file_location("meaning_server_under_test", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    finally:
+        if prev_torch is None:
+            sys.modules.pop("torch", None)
+        else:
+            sys.modules["torch"] = prev_torch
 
 
 server = _load_server()
@@ -99,6 +98,15 @@ class MeaningServerTests(unittest.TestCase):
         self.assertFalse(entered_body.is_set())
         self.assertEqual(len(err_box), 1)
         self.assertIsInstance(err_box[0], server.ClientDisconnected)
+
+    def test_forward_finite_wait_times_out_for_live_client(self):
+        server.LOCK_POLL_S = 0.01
+        server._lock.acquire()
+        try:
+            with server.forward(wait=0.04, gone=lambda: False) as got:
+                self.assertFalse(got)
+        finally:
+            server._lock.release()
 
     def test_nli_sorts_by_length_and_preserves_order(self):
         server.NLI_BATCH = 2
@@ -166,6 +174,59 @@ class MeaningServerTests(unittest.TestCase):
         with self.assertRaises(server.ClientDisconnected):
             server.embed({"input": ["a", "b", "c"]}, gone=lambda: gone)
         self.assertEqual(calls, 1)
+
+    def test_http_handler_drops_disconnected_client_and_serves_next(self):
+        server.LOCK_POLL_S = 0.02
+        model_calls = []
+
+        def fake_tok(prems, hyps, **kwargs):
+            return {"pairs": list(zip(prems, hyps))}
+
+        def fake_model(pairs):
+            model_calls.append(pairs)
+            return FakeLogits([[0.75, 0.15, 0.10]] * len(pairs))
+
+        labels = {0: "entailment", 1: "neutral", 2: "contradiction"}
+        server._loaded[server.DEFAULTS["nli"]] = (fake_tok, fake_model, labels)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), server.Handler)
+        srv.daemon_threads = True
+        port = srv.server_address[1]
+        t = threading.Thread(target=srv.serve_forever, daemon=True)
+        t.start()
+        try:
+            # Hold _lock while a client sends a POST /v1/nli and then closes its socket.
+            server._lock.acquire()
+            try:
+                body = json.dumps({"pairs": [{"premise": "dead", "hypothesis": "client"}]}).encode()
+                s = socket.create_connection(("127.0.0.1", port), timeout=2)
+                s.sendall(
+                    b"POST /v1/nli HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(body)}\r\n\r\n".encode()
+                    + body
+                )
+                time.sleep(0.05)
+                s.close()
+                time.sleep(0.08)
+            finally:
+                server._lock.release()
+
+            # Follow up with a live request; the dead request must not have run the model.
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            live_body = json.dumps({"pairs": [{"premise": "live", "hypothesis": "client"}]}).encode()
+            conn.request("POST", "/v1/nli", body=live_body, headers={"Content-Type": "application/json"})
+            res = conn.getresponse()
+            payload = json.loads(res.read())
+            conn.close()
+
+            self.assertEqual(res.status, 200)
+            self.assertEqual(len(payload["scores"]), 1)
+            self.assertEqual(model_calls, [[("live", "client")]])
+        finally:
+            srv.shutdown()
+            srv.server_close()
 
 
 if __name__ == "__main__":

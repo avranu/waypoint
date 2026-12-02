@@ -112,9 +112,13 @@ type block struct {
 
 // flexBool decodes a JSON boolean or a stringified boolean ("true"/"false"),
 // which models occasionally pass for run_in_background and Claude Code accepts.
-// Keeping the pointer inside the struct ensures a failed decode leaves v nil,
-// never false (ADR145: unknown is not zero).
-type flexBool struct{ v *bool }
+// Invalid values set bad and return nil instead of an error, so encoding/json
+// finishes decoding sibling fields in the same struct while v stays nil
+// (ADR145: unknown is not zero).
+type flexBool struct {
+	v   *bool
+	bad bool
+}
 
 func (b *flexBool) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
@@ -136,13 +140,17 @@ func (b *flexBool) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("not a bool: %s", data)
+	b.bad = true
+	return nil
 }
 
 // flexInt decodes a JSON integer or a decimal integer string (e.g. "50"),
-// which Claude Code coerces for Read's offset and limit. Keeping the pointer
-// inside the struct ensures a failed decode leaves v nil, never 0.
-type flexInt struct{ v *int64 }
+// which Claude Code coerces for Read's offset and limit. Invalid values set
+// bad and return nil so sibling fields still decode while v stays nil.
+type flexInt struct {
+	v   *int64
+	bad bool
+}
 
 func (n *flexInt) UnmarshalJSON(data []byte) error {
 	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
@@ -160,7 +168,8 @@ func (n *flexInt) UnmarshalJSON(data []byte) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("not an int: %s", data)
+	n.bad = true
+	return nil
 }
 
 type toolResult struct {
@@ -573,14 +582,12 @@ func urlHead(raw string) string {
 	return clip(u.String(), targetRunes)
 }
 
-func (p *parser) decodeToolInput(raw json.RawMessage, dst any) {
-	raw = bytes.TrimSpace(raw)
-	if len(raw) == 0 || string(raw) == "null" {
-		return
-	}
+func (p *parser) decodeToolInput(raw json.RawMessage, dst any) bool {
 	if err := json.Unmarshal(raw, dst); err != nil {
 		p.undecoded("tool_input")
+		return false
 	}
+	return true
 }
 
 func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byScript bool) {
@@ -617,7 +624,9 @@ func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byS
 			Offset   flexInt `json:"offset"`
 			Limit    flexInt `json:"limit"`
 		}
-		p.decodeToolInput(bl.Input, &in)
+		if p.decodeToolInput(bl.Input, &in) && (in.Offset.bad || in.Limit.bad) {
+			p.undecoded("tool_input")
+		}
 		set("file", clip(in.FilePath, targetRunes))
 		t.ReadOffset, t.ReadLimit = in.Offset.v, in.Limit.v
 	case bl.Name == "Bash" || bl.Name == "PowerShell":
@@ -625,7 +634,9 @@ func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byS
 			Command    string   `json:"command"`
 			Background flexBool `json:"run_in_background"`
 		}
-		p.decodeToolInput(bl.Input, &in)
+		if p.decodeToolInput(bl.Input, &in) && in.Background.bad {
+			p.undecoded("tool_input")
+		}
 		set("command", commandHead(in.Command))
 		t.Background = in.Background.v
 		if bl.Name == "Bash" {
@@ -691,13 +702,20 @@ func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byS
 			Model        string   `json:"model"`
 			Background   flexBool `json:"run_in_background"`
 		}
-		p.decodeToolInput(bl.Input, &in)
+		if p.decodeToolInput(bl.Input, &in) && in.Background.bad {
+			p.undecoded("tool_input")
+		}
 		t.Detail = strp(clip(in.SubagentType, 80))
 		t.Background = in.Background.v
 		sp := Spawn{Row: p.row(bl.ID, ts, thread), ToolUseID: bl.ID, PromptID: p.prompt, AgentType: strp(clip(in.SubagentType, 80)),
 			Purpose: strp(clip(in.Description, purposeRunes)), RequestedModel: strp(in.Model), Background: in.Background.v}
 		p.spawns[bl.ID] = len(p.res.Spawns)
 		p.res.Spawns = append(p.res.Spawns, sp)
+	default:
+		// Tools whose fields we do not read still require a JSON object input;
+		// non-object or missing input is counted as undecoded/tool_input.
+		var obj struct{}
+		p.decodeToolInput(bl.Input, &obj)
 	}
 	p.tools[bl.ID] = len(p.res.ToolCalls)
 	p.res.ToolCalls = append(p.res.ToolCalls, t)

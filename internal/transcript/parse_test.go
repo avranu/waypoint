@@ -441,6 +441,7 @@ func TestNestedMemoryAndReplMode(t *testing.T) {
 		j(m{"type": "repl-mode", "replMode": true}),
 		j(m{"type": "repl-mode", "replMode": false}),
 		j(m{"type": "repl-mode"}),
+		j(m{"type": "repl-mode", "agentId": "sub1", "replMode": true}),
 		j(m{"type": "attachment", "uuid": "nm1", "timestamp": ts(2), "attachment": m{
 			"type": "nested_memory", "path": "/r/sub/CLAUDE.md", "displayPath": "CLAUDE.md",
 			"content": m{"path": "/r/sub/CLAUDE.md", "type": "Project", "content": "hello world", "contentDiffersFromDisk": false},
@@ -466,8 +467,8 @@ func TestNestedMemoryAndReplMode(t *testing.T) {
 		repl[1].Value != "false" || repl[1].Prev == nil || *repl[1].Prev != "true" {
 		t.Fatalf("repl_mode settings = %+v", repl)
 	}
-	if r.Ignored["repl-mode"] != 1 {
-		t.Errorf("repl-mode without value ignored = %d, want 1", r.Ignored["repl-mode"])
+	if r.Ignored["repl-mode"] != 2 {
+		t.Errorf("repl-mode ignored (missing value + subagent) = %d, want 2", r.Ignored["repl-mode"])
 	}
 	if len(r.Injected) != 3 {
 		t.Fatalf("injected = %d, want 3", len(r.Injected))
@@ -519,20 +520,30 @@ func TestNewClaudeCodeRecordTypesAreIgnoredNotUnknown(t *testing.T) {
 }
 
 func TestPerToolInputDecodingAndCoercedTypes(t *testing.T) {
+	// Use raw JSON strings for rd2 and ag2 so the malformed coerced field comes
+	// BEFORE sibling fields (map marshaling would sort keys alphabetically).
+	rawLine := `{"type":"assistant","uuid":"u-raw","timestamp":"` + ts(2) + `","requestId":"req-raw","message":{"id":"m2","model":"model-a","usage":{"output_tokens":1},"content":[` +
+		`{"type":"tool_use","id":"rd2","name":"Read","input":{"offset":[1,140],"file_path":"/r/b.go","limit":"50"}},` +
+		`{"type":"tool_use","id":"ag2","name":"Agent","input":{"run_in_background":"yes","subagent_type":"probe","description":"scan"}},` +
+		`{"type":"tool_use","id":"rd3","name":"Read","input":{"limit":"abc","file_path":"/r/c.go"}},` +
+		`{"type":"tool_use","id":"mcp2","name":"mcp__x__y","input":[1,2]},` +
+		`{"type":"tool_use","id":"mcp3","name":"mcp__x__y"}` +
+		`]}}`
 	r := parse(t, "main",
 		assistant("m1", 1, m{"output_tokens": 1},
 			// Tools that do not read offset/limit/model/path/todos must not fail on colliding field types.
 			toolUse("so1", "StructuredOutput", m{"offset": "762", "limit": "32", "model": m{"id": "x"}, "todos": m{"a": 1}}),
 			toolUse("mcp1", "mcp__t3__configure", m{"path": []string{"a"}, "query": m{"q": 1}, "limit": "10"}),
-			// Stringified bool/int accepted by Claude Code on Agent and Read.
+			// Stringified bool/int accepted by Claude Code on Agent, Bash, and Read.
 			toolUse("ag1", "Agent", m{"subagent_type": "probe", "description": "scan", "run_in_background": "true"}),
+			toolUse("sh1", "Bash", m{"command": "echo hi", "run_in_background": "false"}),
 			toolUse("rd1", "Read", m{"file_path": "/r/a.go", "offset": "10", "limit": "50"}),
-			// Truly invalid input for a field Read actually uses still counts as undecoded/tool_input.
-			toolUse("rd2", "Read", m{"file_path": "/r/b.go", "offset": []int{1, 140}}),
 		),
+		rawLine,
 	)
-	if r.Ignored["undecoded/tool_input"] != 1 {
-		t.Fatalf("undecoded/tool_input = %d, want 1 (only rd2; ignored %v)", r.Ignored["undecoded/tool_input"], r.Ignored)
+	// rd2 (list offset), ag2 ("yes" bool), rd3 ("abc" limit), mcp2 (array input), mcp3 (missing input) = 5.
+	if r.Ignored["undecoded/tool_input"] != 5 {
+		t.Fatalf("undecoded/tool_input = %d, want 5 (ignored %v)", r.Ignored["undecoded/tool_input"], r.Ignored)
 	}
 	by := map[string]ToolCall{}
 	for _, tc := range r.ToolCalls {
@@ -541,13 +552,22 @@ func TestPerToolInputDecodingAndCoercedTypes(t *testing.T) {
 	if b := by["ag1"].Background; b == nil || !*b {
 		t.Errorf("Agent string run_in_background: tool Background = %v, want true", b)
 	}
-	if len(r.Spawns) != 1 || r.Spawns[0].Background == nil || !*r.Spawns[0].Background {
-		t.Errorf("Agent spawn Background = %+v, want true", r.Spawns)
+	if b := by["sh1"].Background; b == nil || *b {
+		t.Errorf("Bash string run_in_background=false: tool Background = %v, want false", b)
+	}
+	if len(r.Spawns) != 2 || r.Spawns[0].Background == nil || !*r.Spawns[0].Background {
+		t.Errorf("Agent spawns = %+v", r.Spawns)
+	}
+	if ag2 := r.Spawns[1]; ag2.Background != nil || ag2.AgentType == nil || *ag2.AgentType != "probe" || ag2.Purpose == nil || *ag2.Purpose != "scan" {
+		t.Errorf("Agent bad run_in_background must keep sibling fields and nil Background: %+v", ag2)
 	}
 	if rd := by["rd1"]; rd.ReadOffset == nil || *rd.ReadOffset != 10 || rd.ReadLimit == nil || *rd.ReadLimit != 50 {
 		t.Errorf("Read string offset/limit: %+v", rd)
 	}
-	if rd := by["rd2"]; rd.ReadOffset != nil {
-		t.Errorf("Read list offset must stay nil, got %v", *rd.ReadOffset)
+	if rd := by["rd2"]; rd.ReadOffset != nil || rd.Target == nil || *rd.Target != "/r/b.go" || rd.ReadLimit == nil || *rd.ReadLimit != 50 {
+		t.Errorf("Read bad offset must keep file_path and limit while leaving offset nil: %+v", rd)
+	}
+	if rd := by["rd3"]; rd.ReadLimit != nil || rd.Target == nil || *rd.Target != "/r/c.go" {
+		t.Errorf("Read non-numeric limit must keep file_path and leave limit nil: %+v", rd)
 	}
 }
