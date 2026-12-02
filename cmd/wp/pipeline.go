@@ -729,7 +729,7 @@ func cmdPipelineSimulate(c *cli, args []string) error {
 		if err != nil {
 			return err
 		}
-		ov, _, _, err := decodePipelineOverride(raw, strings.TrimSpace(*repo) != "")
+		ov, _, err := decodePipelineOverride(raw)
 		if err != nil {
 			return err
 		}
