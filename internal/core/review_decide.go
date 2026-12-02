@@ -627,12 +627,14 @@ func carriesRound(o string) string {
 }
 
 // roundRunOpen: a run carries the round (carriesRound: open, or paused with
-// its agent's claim): the round waits on its marks and ships by the
-// session's ship, and is not released behind a session still holding it. The round keeps its own run_id:
-// a later run carries it rather than the round moving onto the new run.
+// its agent's claim), or for a taskless round (WP-2158), its session is still
+// alive: the round waits on its marks and ships by the session's ship, and is
+// not released behind a session still holding it. The round keeps its own
+// run_id: a later run carries it rather than the round moving onto the new run.
 func roundRunOpen(ctx context.Context, q queryer, round int64) (open bool, err error) {
-	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN agent_runs o ON `+carriesRound("o")+`
-		WHERE w.id = ? AND w.run_id IS NOT NULL)`, round).Scan(&open)
+	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w LEFT JOIN agent_runs o ON w.run_id IS NOT NULL AND `+carriesRound("o")+`
+		LEFT JOIN agent_sessions x ON x.id = w.session_id
+		WHERE w.id = ? AND ((w.run_id IS NOT NULL AND o.id IS NOT NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL AND x.id IS NOT NULL AND x.ended_at IS NULL)))`, round).Scan(&open)
 	return open, err
 }
 
@@ -723,17 +725,30 @@ func (s *Service) takenText(ctx context.Context, r *roundRow) string {
 func (s *Service) endedFacts(ctx context.Context, r *roundRow, in *roundIn) error {
 	now := s.nowMS()
 	var updated, runEnd, sessEnd, moved, heldEnd int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, coalesce((SELECT ended_at FROM agent_runs WHERE id = w.run_id), 0),
-			coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
-			`+movedOnAt+`,
-			`+heldRunEnd+`,
-			i.resolved_at IS NOT NULL,
-			EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'),
-			w.id != (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id),
-			EXISTS (SELECT 1 FROM agent_runs o WHERE `+takenRun+`)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
-	if err != nil {
-		return err
+	if r.issueID != 0 {
+		err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, coalesce((SELECT ended_at FROM agent_runs WHERE id = w.run_id), 0),
+				coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
+				`+movedOnAt+`,
+				`+heldRunEnd+`,
+				i.resolved_at IS NOT NULL,
+				EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'),
+				w.id != (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id),
+				EXISTS (SELECT 1 FROM agent_runs o WHERE `+takenRun+`)
+			FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
+		if err != nil {
+			return err
+		}
+	} else {
+		err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, 0,
+				coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
+				coalesce((SELECT min(mv.started_at) FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at), 0),
+				0,
+				EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
+			FROM work_log w WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Newer)
+		if err != nil {
+			return err
+		}
+		in.Resolved, in.Linked, in.Taken = false, false, false
 	}
 	in.SinceEnd = time.Duration(max(now-max(updated, runEnd, sessEnd, moved, heldEnd), 0)) * time.Millisecond
 	// A ship that has been failing counts its window from its first try:
@@ -824,7 +839,7 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	if out.Do == doShip || out.Do == doShipCarried || out.Do == doRelease || out.Do == doFinish || out.Do == doReleaseAfterRunEnded {
 		key := ""
 		if r != nil {
-			key = r.key
+			key = r.label()
 		}
 		s.shipTried(ctx, id, key, s.nowMS(), err)
 		if err != nil && s.shipEnds(ctx, id, err, false) {
@@ -898,7 +913,7 @@ func (s *Service) releaseWhy(ctx context.Context, r *roundRow, runEnded bool) (s
 			return cmp(reason, "its adversarial review didn't run"), nil
 		}
 	case RoundInterrupted:
-		again, err := askAgainAfterInterrupt(ctx, s.db.R, nonzero(r.sessionID.Int64, 0), r.issueID)
+		again, err := askAgainAfterInterruptFor(ctx, s.db.R, nonzero(r.sessionID.Int64, 0), r.issueID, r.branch)
 		if err != nil {
 			return "", err
 		}

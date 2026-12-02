@@ -107,7 +107,7 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 		return
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "Waypoint's check of your marks on %s's adversarial review (audit #%d) disagrees with %s. These are another model's claims: read the code before you accept one.\n\n", r.key, a.ID, plural1(len(todo), "mark"))
+	fmt.Fprintf(&b, "Waypoint's check of your marks on %s's adversarial review (audit #%d) disagrees with %s. These are another model's claims: read the code before you accept one.\n\n", r.label(), a.ID, plural1(len(todo), "mark"))
 	if facts, _ := s.roundFacts(ctx, r); facts != "" {
 		fmt.Fprintf(&b, "Where the round stands: %s.\n\n", facts)
 	}
@@ -123,7 +123,7 @@ func (s *Service) tellCheck(ctx context.Context, a *CodeAudit) {
 	fmt.Fprintf(&b, "Mark each one (`wp audit mark %s fixed -m \"what you did\"`, or `wp audit mark %s rejected -m \"why your mark stands\"`), then run `wp ship --summary \"what you fixed, filed and rejected\"` once. Nothing else is needed after that.\n%s/audits/%d",
 		todo[0].ID, todo[0].ID, s.BaseURL(), a.ID)
 	s.messageSession(ctx, a, b.String(), fmt.Sprintf("check:%d:%s", a.ID, a.Status))
-	s.log.InfoContext(ctx, "check news queued for a session", "audit", a.ID, "round", round, "session", a.sessionID, "task", r.key, "marks", len(todo))
+	s.log.InfoContext(ctx, "check news queued for a session", "audit", a.ID, "round", round, "session", a.sessionID, "task", r.label(), "marks", len(todo))
 }
 
 // checkProblemMax clips what the check says is wrong with one mark (as the
@@ -197,22 +197,38 @@ func scanIDs(rows *sql.Rows) ([]int64, error) {
 // its step's (advanceStep), unless the step has stopped.
 func (s *Service) shipSettledRounds(ctx context.Context) {
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN agent_runs r ON r.id = w.run_id
-		JOIN agent_sessions x ON x.id = w.session_id JOIN issues i ON i.id = w.issue_id
+	since := now - strandedShipWindow.Milliseconds()
+	// #nosec G202 -- constant SQL fragments
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w
+		JOIN agent_sessions x ON x.id = w.session_id
+		LEFT JOIN agent_runs r ON r.id = w.run_id
+		LEFT JOIN issues i ON i.id = w.issue_id
 		WHERE w.kind = 'review' AND w.before_pr != '' AND (
-			(r.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
-				NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-				OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
-					AND c.settled_at IS NOT NULL))))
-			OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
-				AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
-					OR `+movedOnAt+` > 0)
-				AND w.id = (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id)
-				AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull')
-				AND (max(w.updated_at, coalesce(r.ended_at, 0), coalesce(x.ended_at, 0), `+heldRunEnd+`,
-					`+movedOnAt+`) > ?
-					OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))
-		ORDER BY w.id DESC LIMIT 50`, now-strandedShipWindow.Milliseconds())
+			(w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND (
+				(r.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
+					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
+					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
+						AND c.settled_at IS NOT NULL))))
+				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
+					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
+						OR `+movedOnAt+` > 0)
+					AND w.id = (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id)
+					AND NOT EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull')
+					AND (max(w.updated_at, coalesce(r.ended_at, 0), coalesce(x.ended_at, 0), `+heldRunEnd+`,
+						`+movedOnAt+`) > ?
+						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0))))
+			OR (w.issue_id IS NULL AND w.run_id IS NULL AND (
+				(x.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
+					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
+					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
+						AND c.settled_at IS NOT NULL))))
+				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done')
+					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
+					AND NOT EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
+					AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+					AND (max(w.updated_at, coalesce(x.ended_at, 0)) > ?
+						OR coalesce(json_extract(w.before_pr, '$.ship_first'), 0) > 0)))))
+		ORDER BY w.id DESC LIMIT 50`, since, since)
 	if err != nil {
 		s.log.WarnContext(ctx, "rounds due a ship of Waypoint's", "err", err)
 		return
@@ -245,7 +261,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		_, err = s.advanceRound(rctx, id)
 		cancel()
 		if err != nil {
-			s.log.WarnContext(ctx, "autopilot: advance a settled round", "round", id, "task", r.key, "err", err)
+			s.log.WarnContext(ctx, "autopilot: advance a settled round", "round", id, "task", r.label(), "err", err)
 		}
 	}
 }
@@ -305,7 +321,10 @@ func (s *Service) shipTried(ctx context.Context, round int64, key string, now in
 			return nil
 		}
 		var userID int64
-		if t.QueryRowContext(ctx, `SELECT coalesce(user_id, 0) FROM agent_runs WHERE id = (SELECT run_id FROM work_log WHERE id = ?)`, round).Scan(&userID) != nil || userID == 0 {
+		if t.QueryRowContext(ctx, `SELECT coalesce(
+			(SELECT r.user_id FROM agent_runs r WHERE r.id = w.run_id),
+			(SELECT x.user_id FROM agent_sessions x WHERE x.id = w.session_id),
+			w.user_id, 0) FROM work_log w WHERE w.id = ?`, round).Scan(&userID) != nil || userID == 0 {
 			return nil
 		}
 		_, e = t.storeNotice(ctx, userID, NotifyAutopilot, "Waypoint can't open "+key+"'s pull request",

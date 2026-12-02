@@ -655,8 +655,12 @@ func (r *triageRow) insert(ctx context.Context, t *tx, round int64) error {
 	if err != nil {
 		return err
 	}
+	var issueArg any
+	if r.issueID != 0 {
+		issueArg = r.issueID
+	}
 	_, err = t.ExecContext(ctx, `INSERT INTO review_triage(round_id, issue_id, project_id, repo, head, base, rule, would_skip, action, why, version, features, created_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, round, r.issueID, r.projectID, r.repo, r.head, r.base, r.decision.Rule, boolInt(r.decision.WouldSkip), r.decision.Action, r.decision.Why, TriageVersion, string(raw), r.at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`, round, issueArg, r.projectID, r.repo, r.head, r.base, r.decision.Rule, boolInt(r.decision.WouldSkip), r.decision.Action, r.decision.Why, TriageVersion, string(raw), r.at)
 	return err
 }
 
@@ -699,17 +703,19 @@ func (s *Service) addTriageFacts(ctx context.Context, actor *Actor, f *TriageFea
 	if f.NoFacts {
 		return
 	}
-	risk, err := s.issueRiskByID(ctx, s.db.R, actor, g.issueID)
-	if err != nil || risk == nil {
-		f.RiskErr = true
-	} else {
-		f.Provenance = risk.Level
-	}
-	if err := s.db.R.QueryRowContext(ctx, `SELECT type, priority FROM issues WHERE id = ?`, g.issueID).Scan(&f.TaskType, &f.Priority); err != nil {
-		f.RiskErr = true
+	if g.issueID != 0 {
+		risk, err := s.issueRiskByID(ctx, s.db.R, actor, g.issueID)
+		if err != nil || risk == nil {
+			f.RiskErr = true
+		} else {
+			f.Provenance = risk.Level
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT type, priority FROM issues WHERE id = ?`, g.issueID).Scan(&f.TaskType, &f.Priority); err != nil {
+			f.RiskErr = true
+		}
 	}
 	var forgeID, repoID int64
-	err = s.db.R.QueryRowContext(ctx, `SELECT forge_id, forge_repo_id FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE LIMIT 1`, projectID, repo).Scan(&forgeID, &repoID)
+	err := s.db.R.QueryRowContext(ctx, `SELECT forge_id, forge_repo_id FROM project_repos WHERE project_id = ? AND repo = ? COLLATE NOCASE LIMIT 1`, projectID, repo).Scan(&forgeID, &repoID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return
 	}
