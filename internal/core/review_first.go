@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // reviewStartDelay: a review starts a minute after the Stop that asks for
@@ -448,7 +450,7 @@ func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID
 	if (issueID == 0 && (projectID == 0 || repo == "" || branch == "")) || actor.ID() == 0 {
 		return ""
 	}
-	label := cmp(key, branch)
+	label := kernel.FirstNonEmpty(key, branch)
 	why := "the agent skipped it: " + strings.TrimSpace(reason)
 	var skipped []int64
 	err := s.write(ctx, actor, func(t *tx) error {
@@ -603,7 +605,7 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
 func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (open bool, held, notice string, err error) {
-	intent := cmp(in.Review, ShipAuto)
+	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {
 		intent = ShipAuto
 	}
@@ -619,7 +621,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateForBranch(ctx, actor, p.ID, cmp(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -628,16 +630,16 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		switch {
 		case intent == ShipSkip:
 			issueID := g.issueID
-			if issueID == 0 && cmp(in.For, in.Issue) != "" {
+			if issueID == 0 && kernel.FirstNonEmpty(in.For, in.Issue) != "" {
 				var rerr error
-				if issueID, rerr = s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); readFault(rerr) && !missingOrDenied(rerr) {
+				if issueID, rerr = s.resolveIssueID(ctx, s.db.R, kernel.FirstNonEmpty(in.For, in.Issue)); readFault(rerr) && !missingOrDenied(rerr) {
 					s.log.WarnContext(ctx, "skip review: find the task whose waiting rounds end", "err", rerr)
 				}
 			}
 			if in.noSweep {
 				return true, "", "", nil
 			}
-			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, cmp(in.For, in.Issue), repo, head, in.Reason), nil
+			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, kernel.FirstNonEmpty(in.For, in.Issue), repo, head, in.Reason), nil
 		case intent == ShipReview && existing:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
 		case intent == ShipReview:
@@ -958,7 +960,7 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		items = append(items, WorkIssue{Claim: f.Title, File: f.Path, Outcome: out})
 	}
 	raw, _ := json.Marshal(cleanIssues(items))
-	who := cmp(a.Model, "Grok")
+	who := kernel.FirstNonEmpty(a.Model, "Grok")
 	body := fmt.Sprintf("%s audited the change (audit #%d: %s/audits/%d) and found nothing to fix; the session shipped it with wp ship.", who, a.ID, s.BaseURL(), a.ID)
 	if n := len(a.Findings); n > 0 {
 		body = fmt.Sprintf("%s audited the change (audit #%d: %s/audits/%d) and found %d. The session marked %d fixed and %d rejected itself and shipped it with wp ship.",

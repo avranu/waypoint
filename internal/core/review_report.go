@@ -9,6 +9,8 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 const (
@@ -128,12 +130,12 @@ func parseReviewReport(text string) (summary string, findings []reportedFinding,
 		if !slices.Contains(auditSeverities, sev) {
 			return "", nil, 0, invalid("%s: its severity is %q, which isn't one of %s", name, f.Severity, strings.Join(auditSeverities, ", "))
 		}
-		outcome := strings.ToLower(strings.TrimSpace(cmp(f.Outcome, f.State)))
+		outcome := strings.ToLower(strings.TrimSpace(kernel.FirstNonEmpty(f.Outcome, f.State)))
 		if outcome == "" {
 			outcome = "open"
 		}
 		if !slices.Contains(auditFindingStates, outcome) {
-			return "", nil, 0, invalid("%s: its outcome is %q, which isn't one of %s", name, cmp(f.Outcome, f.State), strings.Join(auditFindingStates, ", "))
+			return "", nil, 0, invalid("%s: its outcome is %q, which isn't one of %s", name, kernel.FirstNonEmpty(f.Outcome, f.State), strings.Join(auditFindingStates, ", "))
 		}
 		note := strings.TrimSpace(f.Note)
 		if outcome == "rejected" && note == "" {
@@ -142,7 +144,7 @@ func parseReviewReport(text string) (summary string, findings []reportedFinding,
 		if utf8.RuneCountInString(note) > 2000 {
 			return "", nil, 0, invalid("%s: its note is over 2000 characters", name)
 		}
-		p, line := cleanAuditPath(cmp(f.Path, f.File), int(f.Line))
+		p, line := cleanAuditPath(kernel.FirstNonEmpty(f.Path, f.File), int(f.Line))
 		findings = append(findings, reportedFinding{CodeAuditFinding: CodeAuditFinding{Title: excerpt(title, 200), Path: p, Line: line, Severity: sev,
 			Problem: excerpt(problem, 4000), Confirm: excerpt(strings.TrimSpace(f.Confirm), 2000)}, outcome: outcome, note: note})
 	}
@@ -201,7 +203,7 @@ func (s *Service) ReportReviewBranch(ctx context.Context, actor *Actor, branch s
 }
 
 func (s *Service) reportReviewFor(ctx context.Context, actor *Actor, issueID int64, key, branch string, in ReviewReportInput) (*ReviewReportResult, error) {
-	label := cmp(key, branch)
+	label := kernel.FirstNonEmpty(key, branch)
 	var summary string
 	var findings []reportedFinding
 	var dropped int
@@ -221,7 +223,7 @@ func (s *Service) reportReviewFor(ctx context.Context, actor *Actor, issueID int
 		if summary, findings, dropped, err = parseReviewReport(in.Report); err != nil {
 			return nil, err
 		}
-		summary = cmp(summary, strings.TrimSpace(in.Summary))
+		summary = kernel.FirstNonEmpty(summary, strings.TrimSpace(in.Summary))
 	}
 	summary = excerpt(summary, 2000)
 	if summary == "" {
