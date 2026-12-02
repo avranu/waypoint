@@ -321,7 +321,7 @@ func (s *Service) SessionForHeader(ctx context.Context, userID int64, cliID, mac
 }
 
 // cliPolledSession reports whether x is any non-Claude coding agent harness
-// (e.g. Antigravity, Codex, OpenCode, Gemini CLI, Cursor) that does not use
+// (e.g. Antigravity, Codex, OpenCode, Gemini CLI) that does not use
 // Waypoint's tmux prompt-typing runner and instead receives review findings
 // via wp ship's AwaitShipNews or, when unheld, via UserPromptSubmit
 // (marked delivered directly by the hook without AckShipNews; WP-2021, WP-2139).

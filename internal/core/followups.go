@@ -627,7 +627,8 @@ const promptReviewNewsSQL = `(m.step_key LIKE 'check:%' OR m.step_key LIKE 'revi
 // instructions to fix findings or re-mark checks aren't delivered after
 // endStepRound, startOverAfterMove, doEnd, or ship; 2619.4, 2624.1).
 // A check:<auditID>:% row stays live while its round is pending, running, or
-// done-awaiting-ship (ship_stop == "" && !ship_done). Read errors are
+// done-awaiting-ship (ship_stop == "" && !ship_done) and not yet decided
+// (no review_again_decisions row). Read errors are
 // propagated rather than failing open.
 func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error) {
 	kind, id := stepKeySource(stepKey)
