@@ -637,15 +637,31 @@ func TestCancelAndRequeueConcurrentRace(t *testing.T) {
 	}
 }
 
-// Requeueing a session-linked blocking audit as a person (no session) carries
-// session_id and blocking onto the replacement, suppresses premature
-// cancellation wakeups for the replaced row, and delivers the replacement's
-// findings to the original waiting session (WP-2155, audit 2701.1).
+// Requeueing a session-linked blocking audit as a different person (no session)
+// carries session_id, blocking, requested_by, and requested_agent onto the
+// replacement, suppresses premature cancellation wakeups for the replaced row,
+// and delivers the replacement's findings to the original waiting session
+// (WP-2155, audits 2701.1 & 2705.1).
 func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
 	be := newBabysitEnv(t)
-	box := be.auditBox()
+	be.auditBox()
 
-	// Ask for a blocking repo audit from the agent's session.
+	// Create a second project editor with their own audit runner who will
+	// requeue the agent's wedged session-linked audit.
+	otherU, err := be.s.CreateUser(be.ctx, SystemActor(), CreateUserInput{Username: "ops", Email: "ops@example.com", Password: "password123"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, otherU.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	otherActor := &Actor{User: otherU}
+	otherBox := be.runner(otherActor, "ops-box", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "cursor"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
+
+	// Ask for a blocking repo audit from the agent's session (owned by be.admin).
 	orig, err := be.s.RequestAudit(be.ctx, be.agent, AuditInput{
 		Project:  be.p.Key,
 		Repo:     "me/app",
@@ -662,8 +678,8 @@ func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
 		t.Fatalf("original audit = session:%d blocking:%v, want session:%d blocking:true", orig.sessionID, orig.blocking, be.agent.Session)
 	}
 
-	// A person with no session requeues the wedged audit.
-	repl, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, orig.ID, "cli")
+	// A different person with no session requeues the wedged audit.
+	repl, err := be.s.CancelAndRequeueAudit(be.ctx, otherActor, orig.ID, "cli")
 	if err != nil {
 		t.Fatalf("CancelAndRequeueAudit: %v", err)
 	}
@@ -671,6 +687,12 @@ func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
 
 	if repl.sessionID != be.agent.Session || !repl.blocking {
 		t.Fatalf("replacement audit = session:%d blocking:%v, want session:%d blocking:true", repl.sessionID, repl.blocking, be.agent.Session)
+	}
+	if repl.RequestedBy == nil || repl.RequestedBy.ID != be.agent.User.ID {
+		t.Fatalf("replacement requested_by = %+v, want original asker %d (not requeuer %d)", repl.RequestedBy, be.agent.User.ID, otherU.ID)
+	}
+	if repl.Agent != be.agent.AgentName() {
+		t.Fatalf("replacement agent = %q, want original asking agent %q", repl.Agent, be.agent.AgentName())
 	}
 
 	// The replaced cancellation must not prematurely wake the waiting session.
@@ -683,8 +705,18 @@ func TestCancelAndRequeuePreservesSessionAndBlocking(t *testing.T) {
 		t.Fatalf("requeued cancellation sent %d premature message(s) to waiting session", cancelMsgs)
 	}
 
-	// Finish the replacement audit: the waiting session receives its news.
-	be.endAudit(box, "done", [2]string{"medium", "Missing guard"})
+	// Finish the replacement audit on ops-box: the waiting session receives its news.
+	w := be.env.poll(otherActor, otherBox, RunnerPoll{})
+	if w.Job == nil {
+		t.Fatal("expected replacement audit job on ops-box")
+	}
+	res := auditResult("Read it.", map[string]any{"title": "Missing guard", "path": "internal/export.go", "line": 10, "severity": "medium", "problem": "p", "confirm": "c"})
+	if _, err := be.s.FinishRunnerJob(be.ctx, otherActor, w.Job.ID, RunnerFinish{State: "done", Result: []byte(mustJSON(res))}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.s.Wait()
+
 	var doneMsgs int
 	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND step_key = ?`,
 		be.agent.Session, auditNewsKey(repl.ID, AuditDone)).Scan(&doneMsgs); err != nil {

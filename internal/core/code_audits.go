@@ -343,8 +343,10 @@ type AuditInput struct {
 	head                     string // the commit a pull request's audit is asked for; empty: the forge's head
 	chain                    []AgentModel
 	owner                    int64
-	forceOwner               bool  // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
-	sessionID                int64 // internal: carry the waiting session across CancelAndRequeueAudit (WP-2155)
+	forceOwner               bool   // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
+	sessionID                int64  // internal: carry the waiting session across CancelAndRequeueAudit (WP-2155)
+	requestedBy              int64  // internal: preserve the asking user for session-linked requeues (WP-2155)
+	requestedAgent           string // internal: preserve the asking agent for session-linked requeues (WP-2155)
 	purpose                  string
 	prContext                string
 	ledger                   string
@@ -778,6 +780,13 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if actor.User != nil && actor.User.ID != 0 {
 		by = actor.User.ID
 	}
+	if in.requestedBy != 0 {
+		by = in.requestedBy
+	}
+	agent := actor.AgentName()
+	if in.requestedAgent != "" {
+		agent = in.requestedAgent
+	}
 	if actor.Session != 0 {
 		session = actor.Session
 	}
@@ -793,7 +802,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		sinceAt = a.SinceAt.UnixMilli()
 	}
 	return &preparedAudit{
-		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: actor.AgentName(), via: via,
+		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
 		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
 		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
 	}, nil, nil
@@ -2955,7 +2964,7 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 			return AuditInput{}, err
 		}
 		comment := true
-		return AuditInput{
+		in := AuditInput{
 			PRID:           pr.ID,
 			Via:            via,
 			Fix:            a.Fix,
@@ -2969,11 +2978,20 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 			requestKey:     fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
 			replaceAuditID: a.ID,
 			Comment:        &comment,
-		}, nil
+		}
+		if a.sessionID != 0 {
+			in.requestedBy = a.requestedBy
+			in.requestedAgent = a.Agent
+		}
+		return in, nil
 	}
 	in := s.rerunAuditInput(ctx, a, via)
 	in.Blocking = a.blocking
 	in.sessionID = a.sessionID
+	if a.sessionID != 0 {
+		in.requestedBy = a.requestedBy
+		in.requestedAgent = a.Agent
+	}
 	in.replaceAuditID = a.ID
 	return in, nil
 }
