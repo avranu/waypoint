@@ -2345,7 +2345,7 @@ type dispatched struct {
 func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest, round *BabysitRound, plan *roundPlan) dispatched {
 	n := round.N
 	if why, transient := s.babysitGateFor(ctx, b, pr); why != "" {
-		return dispatched{why: why, transient: transient, recoverable: true}
+		return dispatched{why: why, transient: transient, recoverable: transient}
 	}
 	s.maybeRecoverBabysitOwner(ctx, b, pr)
 	runners, err := s.ownerRunners(ctx, b.ownerID)
