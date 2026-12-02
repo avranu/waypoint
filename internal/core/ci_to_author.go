@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -66,8 +67,48 @@ func (s *Service) authorWaiting(ctx context.Context, b *Babysit, pr *PullRequest
 }
 
 func (s *Service) sessionLive(ctx context.Context, session int64) bool {
-	var live bool
-	return s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, session).Scan(&live) == nil && live
+	if session == 0 {
+		return false
+	}
+	var endedAt sql.NullInt64
+	var state string
+	var lastSeen int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT ended_at, state, last_seen_at FROM agent_sessions WHERE id = ?`, session).Scan(&endedAt, &state, &lastSeen); err != nil {
+		return false
+	}
+	return !endedAt.Valid && sessionState(state, lastSeen, s.nowMS()) != SessionEnded
+}
+
+// babysitSessionStaleAfter is how long a session handed a babysit round may go
+// silent before Waypoint treats it as stale/abandoned and allows automatic
+// recovery onto an eligible runner (WP-2152). Long enough not to race a single
+// build or test turn, short enough to recover well before sessionEndedAfter.
+const babysitSessionStaleAfter = 2 * time.Hour
+
+// babysitSessionActive reports whether session exists and is still plausibly
+// working on a handed-over round: neither ended, nor explicitly idle past
+// sessionIdleAfter, nor unheard from for babysitSessionStaleAfter.
+func (s *Service) babysitSessionActive(ctx context.Context, session int64) bool {
+	if session == 0 {
+		return false
+	}
+	var endedAt sql.NullInt64
+	var state string
+	var lastSeen int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT ended_at, state, last_seen_at FROM agent_sessions WHERE id = ?`, session).Scan(&endedAt, &state, &lastSeen); err != nil {
+		return false
+	}
+	if endedAt.Valid {
+		return false
+	}
+	nowMS := s.nowMS()
+	if sessionState(state, lastSeen, nowMS) == SessionEnded {
+		return false
+	}
+	if state == SessionIdle && nowMS-lastSeen >= sessionIdleAfter.Milliseconds() {
+		return false
+	}
+	return nowMS-lastSeen < babysitSessionStaleAfter.Milliseconds()
 }
 
 // handToAuthor is the decision babysitting makes before it sends a round for
