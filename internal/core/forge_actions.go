@@ -108,6 +108,20 @@ type ForgeActions interface {
 	ActionRunners(ctx context.Context, f *Forge) ([]ActionRunner, error)
 }
 
+// ForgeActionRunCancel is the optional part of a ForgeClient that cancels a
+// single workflow run by ID (used to cancel a superseded draft run once a full
+// run for the same PR and head exists).
+type ForgeActionRunCancel interface {
+	CancelActionRun(ctx context.Context, f *Forge, repo string, runID int64) error
+}
+
+func (c *httpForgeClient) CancelActionRun(ctx context.Context, f *Forge, repo string, runID int64) error {
+	if f.Kind == "github" || f.Kind == "gitlab" {
+		return fmt.Errorf("%w: %s", ErrUnsupported, f.Kind)
+	}
+	return c.do(ctx, f, http.MethodPost, fmt.Sprintf("/repos/%s/actions/runs/%d/cancel", repo, runID), nil, nil)
+}
+
 // errRunnersHidden: Forgejo lists global runners to site administrators only.
 var errRunnersHidden = errors.New("the forge lists runners only to a site administrator's token")
 

@@ -91,6 +91,16 @@ type beforePR struct {
 	// of the same second apart.
 	HeadTime int64  `json:"head_time,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	// PrevHeadSHA is the commit the immediately preceding review round in this
+	// loop audited, when this round was scheduled after fixes (WP-2119).
+	PrevHeadSHA string `json:"prev_head_sha,omitempty"`
+	// ShippedHeadSHA and ShippedHeadTime record the commit a later wp ship
+	// pushed while this round was running/done (e.g. with fixes to findings).
+	// They preserve the fix commit's timestamp for Round N+1 without modifying
+	// HeadSHA (which roundBehind compares against) and are never trusted as
+	// proof of review without a matching done check audit (WP-2119).
+	ShippedHeadSHA  string `json:"shipped_head_sha,omitempty"`
+	ShippedHeadTime int64  `json:"shipped_head_time,omitempty"`
 	// Paths and Domains capture the shipped diff's changed file paths (up to
 	// 500) and WP-2064 domains so round 2+ (scheduled by reviewAgain without a
 	// new review_triage row) and held PR opens always see the latest diff's
@@ -129,46 +139,65 @@ func (f *shipFacts) noticeAsksAgent(notice string) bool {
 // (WP-1370). The title and body are replaced when the ship has them (a new
 // body takes its body inputs with it); message and summary follow the
 // ship's flags: nil is not given and keeps what the round holds, a given
-// empty one clears it. The branch, base and flags stay as the round was
-// scheduled with them. Best effort: a failure leaves the older words, which
+// empty one clears it. --draft or --ready replaces both flags, --urgent sets
+// Urgent and its absence keeps it, and the commit shipped is recorded with
+// its time. The branch and base stay as the round was scheduled with them. Best effort: a failure leaves the older words, which
 // still open a pull request.
 func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, fresh beforePR, message, summary *string) {
-	old := roundBeforePR(ctx, s.db.R, id)
-	if old == nil || old.Branch != fresh.Branch {
-		return
-	}
-	next := *old
-	if strings.TrimSpace(fresh.Title) != "" {
-		next.Title = fresh.Title
-	}
-	if strings.TrimSpace(fresh.Body) != "" {
-		next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
-	}
-	if fresh.TokenID != 0 {
-		next.TokenID = fresh.TokenID
-	}
-	if len(fresh.Also) > 0 {
-		next.Also = fresh.Also
-	}
-	if len(fresh.Paths) > 0 {
-		next.Paths = fresh.Paths
-		next.Domains = fresh.Domains
-	}
-	if message != nil {
-		next.Message = *message
-	}
-	if summary != nil {
-		next.Summary = *summary
-	}
-	if reflect.DeepEqual(next, *old) {
-		return
-	}
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return
-	}
-	err = s.write(ctx, actor, func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
+	err := s.write(ctx, actor, func(t *tx) error {
+		old := roundBeforePR(ctx, t, id)
+		if old == nil || old.Branch != fresh.Branch {
+			return nil
+		}
+		next := *old
+		if strings.TrimSpace(fresh.Title) != "" {
+			next.Title = fresh.Title
+		}
+		if strings.TrimSpace(fresh.Body) != "" {
+			next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
+		}
+		if fresh.TokenID != 0 {
+			next.TokenID = fresh.TokenID
+		}
+		if len(fresh.Also) > 0 {
+			next.Also = fresh.Also
+		}
+		if len(fresh.Paths) > 0 {
+			next.Paths, next.Domains = fresh.Paths, fresh.Domains
+		}
+		if fresh.Draft || fresh.Ready {
+			next.Draft, next.Ready = fresh.Draft, fresh.Ready
+		}
+		// --urgent from any ship of the round holds, as nextRoundBeforePR
+		// carries it: a later ship that leaves it out doesn't take it back.
+		next.Urgent = next.Urgent || fresh.Urgent
+		if message != nil {
+			next.Message = *message
+		}
+		if summary != nil {
+			next.Summary = *summary
+		}
+		if fresh.HeadSHA != "" {
+			if !sameSHA(fresh.HeadSHA, old.ShippedHeadSHA) && fresh.HeadTime == 0 {
+				next.ShippedHeadTime = 0
+			}
+			next.ShippedHeadSHA = fresh.HeadSHA
+			if fresh.HeadTime > 0 {
+				next.ShippedHeadTime = fresh.HeadTime
+			}
+		} else if fresh.HeadTime > next.ShippedHeadTime {
+			// A newer commit an older wp didn't name: the SHA recorded
+			// before isn't it.
+			next.ShippedHeadSHA, next.ShippedHeadTime = "", fresh.HeadTime
+		}
+		if reflect.DeepEqual(next, *old) {
+			return nil
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return nil
+		}
+		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
 		return err
 	})
 	if err != nil {
@@ -731,7 +760,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				state = ""
 			}
 		}
-		if (state == RoundPending || state == RoundRunning) && id != 0 {
+		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
 			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 		}
 		if roundDecidable(state, started) {
@@ -884,11 +913,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 // request opens. Findings still to decide hold it, and the notice names them
 // and how to decide them here; so does an audit still under way.
 func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, roundID int64) (bool, string, error) {
-	ra, err := s.roundAuditOf(ctx, roundID)
-	if err != nil || ra.id == 0 || ra.note != "" {
+	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+	if err != nil || aid == 0 {
 		return false, "", err
 	}
-	a, err := s.auditRow(ctx, ra.id)
+	a, err := s.auditRow(ctx, aid)
 	if errors.Is(err, ErrNotFound) {
 		return false, "", nil
 	}
@@ -1168,8 +1197,10 @@ func (s *Service) roundAuditReady(ctx context.Context, round int64) (bool, error
 		return false, nil
 	}
 	var ready bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id JOIN code_audit_findings f ON f.audit_id = a.id
-		WHERE w.id = ? AND w.state = 'pending' AND w.audit_note = '' AND a.status = ?)`, round, AuditDone).Scan(&ready)
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = `+againReviewerSQL+` OR (a.request_key = 'review-round:' || w.id || ':sonnet' AND a.status = ?))
+		JOIN code_audit_findings f ON f.audit_id = a.id
+		WHERE w.id = ? AND w.state = 'pending' AND a.status = ?)`, AuditDone, round, AuditDone).Scan(&ready)
 	return ready, err
 }
 
@@ -1321,7 +1352,8 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 // (handOverRoundAudits, WP-1059).
 func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 	var ok bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = w.audit_id OR a.request_key IN ('review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other'))
 		WHERE w.id = ? AND a.purpose = ? AND a.status IN ('queued', 'running', 'done'))`, roundID, AuditReview).Scan(&ok)
 	if err != nil {
 		if readFault(err) {
@@ -1341,12 +1373,12 @@ func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 // (WP-816).
 func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at int64) error {
 	var id, run, issueID, projID, createdAt int64
-	var state, prompt, bp, branch string
-	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, 0), w.created_at, w.state, w.prompt, w.before_pr, coalesce(`+roundBranchSQL("w")+`, '')
+	var state, reason, prompt, bp, branch string
+	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, 0), w.created_at, w.state, w.reason, w.prompt, w.before_pr, coalesce(`+roundBranchSQL("w")+`, '')
 		FROM work_log w LEFT JOIN agent_runs r ON r.id = w.run_id
 		WHERE w.kind = 'review' AND w.session_id = ?
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND r.session_id = w.session_id) OR (w.run_id IS NULL AND w.issue_id IS NULL AND w.state = ?))
-		ORDER BY w.id DESC LIMIT 1`, x.ID, RoundInterrupted).Scan(&id, &run, &issueID, &projID, &createdAt, &state, &prompt, &bp, &branch)
+		ORDER BY w.id DESC LIMIT 1`, x.ID, RoundInterrupted).Scan(&id, &run, &issueID, &projID, &createdAt, &state, &reason, &prompt, &bp, &branch)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != RoundInterrupted || bp == "")) {
 		return nil
 	}
@@ -1383,6 +1415,16 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 		}
 		s.log.InfoContext(ctx, "review round interrupted for the last time: step made to release it", "round", id, "session", x.ID, "interrupts", reviewInterruptsMax)
 		return s.putStep(ctx, t, x, pid, run, at, StepDue, "", "", at, id)
+	}
+	var parsed beforePR
+	if json.Unmarshal([]byte(bp), &parsed) == nil {
+		parsed.clearShip()
+		if reason == roundRestarted {
+			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
+		}
+		if raw, err := json.Marshal(parsed); err == nil {
+			bp = string(raw)
+		}
 	}
 	next, err := s.newReviewRoundIn(ctx, t, x, run, issueID, projID, prompt, at)
 	if err != nil {

@@ -1034,6 +1034,14 @@ func scriptReadsAt(script string, from, to int) bool {
 
 var scriptHeldRE = lazyre.New(`^[ \t]*(?:const |let |var )?([A-Za-z_][A-Za-z0-9_]*)\s*=\s*$`)
 
+func isScriptIdentByte(b byte) bool {
+	return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+func isRE2Space(b byte) bool {
+	return b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == '\f'
+}
+
 // scriptNameOnlyRead says the string at from..to is all a name is set to
 // (p = '.claude/settings.json') and every other place the script spells the
 // name, at least one, reads it (open(p)). A use that is anything else, or a
@@ -1051,17 +1059,31 @@ func scriptNameOnlyRead(script string, from, to int) bool {
 	if strings.Trim(rest, " \t\r;") != "" {
 		return false
 	}
+	name := m[1]
 	uses := 0
-	for _, u := range scriptIdentRE.FindAllStringIndex(script, 4096) {
-		if script[u[0]:u[1]] != m[1] || u[0] >= start && u[1] <= from {
+	for off := 0; off < len(script); {
+		i := strings.Index(script[off:], name)
+		if i < 0 {
+			break
+		}
+		u0 := off + i
+		u1 := u0 + len(name)
+		off = u1
+		if (u0 > 0 && isScriptIdentByte(script[u0-1])) || (u1 < len(script) && isScriptIdentByte(script[u1])) {
 			continue
 		}
-		if !scriptReadsAt(script, u[0], u[1]) {
+		if u0 >= start && u1 <= from {
+			continue
+		}
+		if !scriptReadsAt(script, u0, u1) {
 			return false
 		}
 		uses++
+		if uses >= 4096 {
+			return false
+		}
 	}
-	return uses > 0 && uses < 4096
+	return uses > 0
 }
 
 var scriptInNameRE = lazyre.New(`^\s+(?:not\s+)?in\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:[:)\]]|and\b|or\b|$)`)
@@ -1131,25 +1153,58 @@ func traceScriptExpr(script, expr string, depth int, budget *int) []string {
 	}
 	*budget--
 	var out []string
-	set := regexp.MustCompile(`(?m)(?:^|[;\s])(?:const |let |var )?` + expr + `\s*=\s*([^=\n;][^\n;]*)`)
-	// Every setting of the name is followed (the budget bounds the searches,
-	// the script's length the matches): a value past a fixed count would be
-	// one the guard let through.
-	for _, m := range set.FindAllStringSubmatch(script, -1) {
-		out = append(out, traceScriptExpr(script, m[1], depth+1, budget)...)
+	// Match assignments `(?:^|[;\s])(?:const |let |var )?<expr>\s*=\s*([^=\n;][^\n;]*)`
+	// directly in O(len(script)) time without per-identifier regex compilation or
+	// full-script scans. Because const/let/var end with a space, the byte before
+	// expr is always start-of-string, ';', or RE2 whitespace [\t\n\f\r ].
+	for off := 0; off < len(script); {
+		i := strings.Index(script[off:], expr)
+		if i < 0 {
+			break
+		}
+		u0 := off + i
+		u1 := u0 + len(expr)
+		off = u1
+		if (u0 > 0 && script[u0-1] != ';' && !isRE2Space(script[u0-1])) || (u1 < len(script) && isScriptIdentByte(script[u1])) {
+			continue
+		}
+		j := u1
+		for j < len(script) && isRE2Space(script[j]) {
+			j++
+		}
+		if j >= len(script) || script[j] != '=' {
+			continue
+		}
+		j++
+		for j < len(script) && isRE2Space(script[j]) {
+			j++
+		}
+		if j >= len(script) || script[j] == '=' || script[j] == '\n' || script[j] == ';' {
+			continue
+		}
+		rhsStart := j
+		for j < len(script) && script[j] != '\n' && script[j] != ';' {
+			j++
+		}
+		off = j
+		out = append(out, traceScriptExpr(script, script[rhsStart:j], depth+1, budget)...)
 	}
-	loop := regexp.MustCompile(`\bfor\s+` + expr + `\s+in\s+[\[(]([^\n]*)[\])]\s*:`)
-	for _, m := range loop.FindAllStringSubmatch(script, -1) {
-		for _, s := range traceScriptStrRE.FindAllStringSubmatch(m[1], -1) {
-			out = append(out, s[1]+s[2])
+	if strings.Contains(script, "for") {
+		loop := regexp.MustCompile(`\bfor\s+` + expr + `\s+in\s+[\[(]([^\n]*)[\])]\s*:`)
+		for _, m := range loop.FindAllStringSubmatch(script, -1) {
+			for _, s := range traceScriptStrRE.FindAllStringSubmatch(m[1], -1) {
+				out = append(out, s[1]+s[2])
+			}
 		}
 	}
-	def := regexp.MustCompile(`\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\(\s*` + expr + `\s*[,):=]`)
-	for _, m := range def.FindAllStringSubmatch(script, -1) {
-		call := regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])` + m[1] + `\(\s*([^,()\n]+?)\s*[,)]`)
-		for _, c := range call.FindAllStringSubmatch(script, -1) {
-			if c[1] != expr {
-				out = append(out, traceScriptExpr(script, c[1], depth+1, budget)...)
+	if strings.Contains(script, "def") {
+		def := regexp.MustCompile(`\bdef\s+([A-Za-z_][A-Za-z0-9_]*)\(\s*` + expr + `\s*[,):=]`)
+		for _, m := range def.FindAllStringSubmatch(script, -1) {
+			call := regexp.MustCompile(`(?:^|[^A-Za-z0-9_.])` + m[1] + `\(\s*([^,()\n]+?)\s*[,)]`)
+			for _, c := range call.FindAllStringSubmatch(script, -1) {
+				if c[1] != expr {
+					out = append(out, traceScriptExpr(script, c[1], depth+1, budget)...)
+				}
 			}
 		}
 	}

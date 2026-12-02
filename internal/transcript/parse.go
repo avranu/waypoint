@@ -66,6 +66,7 @@ type rec struct {
 	} `json:"origin"`
 	PromptSource   string `json:"promptSource"`
 	PermissionMode string `json:"permissionMode"`
+	ReplMode       *bool  `json:"replMode"`
 	TurnPosition   *struct {
 		PromptIndex *int64 `json:"promptIndex"`
 		TurnIndex   *int64 `json:"turnIndex"`
@@ -109,25 +110,66 @@ type block struct {
 	Text      string          `json:"text"`
 }
 
-type toolInput struct {
-	FilePath     string `json:"file_path"`
-	NotebookPath string `json:"notebook_path"`
-	Path         string `json:"path"`
-	Pattern      string `json:"pattern"`
-	Command      string `json:"command"`
-	URL          string `json:"url"`
-	Query        string `json:"query"`
-	Skill        string `json:"skill"`
-	To           string `json:"to"`
-	RecipientKnd string `json:"recipient_kind"`
-	SubagentType string `json:"subagent_type"`
-	Description  string `json:"description"`
-	Model        string `json:"model"`
-	Plan         string `json:"plan"`
-	Offset       *int64 `json:"offset"`
-	Limit        *int64 `json:"limit"`
-	Background   *bool  `json:"run_in_background"`
-	Todos        []any  `json:"todos"`
+// flexBool decodes a JSON boolean or a stringified boolean ("true"/"false"),
+// which models occasionally pass for run_in_background and Claude Code accepts.
+// Invalid values set bad and return nil instead of an error, so encoding/json
+// finishes decoding sibling fields in the same struct while v stays nil
+// (ADR145: unknown is not zero).
+type flexBool struct {
+	v   *bool
+	bad bool
+}
+
+func (b *flexBool) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var v bool
+	if err := json.Unmarshal(data, &v); err == nil {
+		b.v = &v
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		switch s {
+		case "true":
+			b.v = ptr(true)
+			return nil
+		case "false":
+			b.v = ptr(false)
+			return nil
+		}
+	}
+	b.bad = true
+	return nil
+}
+
+// flexInt decodes a JSON integer or a decimal integer string (e.g. "50"),
+// which Claude Code coerces for Read's offset and limit. Invalid values set
+// bad and return nil so sibling fields still decode while v stays nil.
+type flexInt struct {
+	v   *int64
+	bad bool
+}
+
+func (n *flexInt) UnmarshalJSON(data []byte) error {
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return nil
+	}
+	var v int64
+	if err := json.Unmarshal(data, &v); err == nil {
+		n.v = &v
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(data, &s); err == nil {
+		if v, err := strconv.ParseInt(strings.TrimSpace(s), 10, 64); err == nil {
+			n.v = &v
+			return nil
+		}
+	}
+	n.bad = true
+	return nil
 }
 
 type toolResult struct {
@@ -170,14 +212,18 @@ type attach struct {
 var ignoredTypes = setOf("file-history-snapshot", "file-history-delta", "queue-operation", "mode", "bridge-session", "atis-latch",
 	"last-prompt", "ai-title", "custom-title", "agent-name", "session-owner", "worktree-state", "tools-used", "cost-state",
 	"api-request-blob", "api-request-shape", "pr-link", "summary", "progress", "tag", "frame-link", "fork-context-ref",
-	"artifact-autoreact-ledger", "artifact-comment-monitor", "relocated")
+	"artifact-autoreact-ledger", "artifact-comment-monitor", "relocated", "data-flow-records", "derived-from")
 
-var ignoredSystem = setOf("local_command", "stop_hook_summary", "away_summary", "bridge_status", "informational", "scheduled_task_fire")
+var ignoredSystem = setOf("local_command", "stop_hook_summary", "away_summary", "bridge_status", "informational", "scheduled_task_fire",
+	"model_refusal_no_fallback", "api_error")
 
 var ignoredAttach = setOf("total_tokens_reminder", "deferred_tools_record", "environment", "prompt_snapshot", "hook_success",
 	"hook_additional_context", "date", "agent_listing_delta", "mcp_instructions_delta", "deferred_tools_delta", "session_context",
-	"credential_org", "auto_mode", "remote_session_change", "thinking_drop", "queued_command", "task_status", "hook_system_message",
-	"hook_cancelled", "command_permissions", "hook_blocking_error", "hook_stopped_continuation", "model")
+	"credential_org", "auto_mode", "auto_mode_exit", "plan_mode_exit", "remote_session_change", "thinking_drop", "queued_command",
+	"task_status", "task_reminder", "hook_system_message", "hook_cancelled", "command_permissions", "hook_blocking_error",
+	"hook_non_blocking_error", "hook_stopped_continuation", "async_hook_response", "model", "structured_output", "poll_events",
+	"silent_turn_reminder", "read_truncation_notice", "repl_mcp_needs_auth", "repl_mcp_servers", "critical_system_reminder",
+	"session_cron_carry", "skill_mention", "ultra_effort_enter", "ultra_effort_exit")
 
 func setOf(s ...string) map[string]bool {
 	m := make(map[string]bool, len(s))
@@ -327,6 +373,12 @@ func (p *parser) line(b []byte) {
 		p.attachment(&r, ts, thread)
 	case "permission-mode":
 		p.observe("permission_mode", r.PermissionMode, "permission-mode", &r, nil)
+	case "repl-mode":
+		if main && r.ReplMode != nil {
+			p.observe("repl_mode", strconv.FormatBool(*r.ReplMode), "repl-mode", &r, ts)
+		} else {
+			p.ignored("repl-mode")
+		}
 	case "api-request":
 		if r.ID != "" && ts != nil {
 			p.reqs[r.ID] = reqInfo{*ts, r.QuerySource}
@@ -530,13 +582,17 @@ func urlHead(raw string) string {
 	return clip(u.String(), targetRunes)
 }
 
+func (p *parser) decodeToolInput(raw json.RawMessage, dst any) bool {
+	if err := json.Unmarshal(raw, dst); err != nil {
+		p.undecoded("tool_input")
+		return false
+	}
+	return true
+}
+
 func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byScript bool) {
 	if _, dup := p.tools[bl.ID]; dup {
 		return
-	}
-	var in toolInput
-	if err := json.Unmarshal(bl.Input, &in); err != nil {
-		p.undecoded("tool_input")
 	}
 	t := ToolCall{Row: p.row(bl.ID, ts, thread), ToolUseID: bl.ID, MsgID: strp(msgID), PromptID: p.prompt, Tool: bl.Name, ByScript: byScript}
 	set := func(kind, target string) {
@@ -544,25 +600,45 @@ func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byS
 			t.Target, t.TargetKind = ptr(target), ptr(kind)
 		}
 	}
-	if IsEditTool(bl.Name) {
+	switch {
+	case IsEditTool(bl.Name):
+		var in struct {
+			FilePath     string `json:"file_path"`
+			NotebookPath string `json:"notebook_path"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		f := in.FilePath
 		if f == "" {
 			f = in.NotebookPath
 		}
 		set("file", clip(f, targetRunes))
 		t.IsTest = ptr(isTestPath(f))
-	}
-	switch bl.Name {
-	case "Write":
-		if !p.shell.Scripts.KeepWriteInput(bl.Input, r.Cwd) {
-			p.undecoded("write_content")
+		if bl.Name == "Write" {
+			if !p.shell.Scripts.KeepWriteInput(bl.Input, r.Cwd) {
+				p.undecoded("write_content")
+			}
 		}
-	case "Read":
+	case bl.Name == "Read":
+		var in struct {
+			FilePath string  `json:"file_path"`
+			Offset   flexInt `json:"offset"`
+			Limit    flexInt `json:"limit"`
+		}
+		if p.decodeToolInput(bl.Input, &in) && (in.Offset.bad || in.Limit.bad) {
+			p.undecoded("tool_input")
+		}
 		set("file", clip(in.FilePath, targetRunes))
-		t.ReadOffset, t.ReadLimit = in.Offset, in.Limit
-	case "Bash", "PowerShell":
+		t.ReadOffset, t.ReadLimit = in.Offset.v, in.Limit.v
+	case bl.Name == "Bash" || bl.Name == "PowerShell":
+		var in struct {
+			Command    string   `json:"command"`
+			Background flexBool `json:"run_in_background"`
+		}
+		if p.decodeToolInput(bl.Input, &in) && in.Background.bad {
+			p.undecoded("tool_input")
+		}
 		set("command", commandHead(in.Command))
-		t.Background = in.Background
+		t.Background = in.Background.v
 		if bl.Name == "Bash" {
 			// Read as the client reads it (only the command): input that does
 			// not decode is a command never read, so its fact stays unknown.
@@ -575,28 +651,71 @@ func (p *parser) toolUse(bl *block, r *rec, ts *int64, thread, msgID string, byS
 				}
 			}
 		}
-	case "Grep", "Glob":
+	case bl.Name == "Grep" || bl.Name == "Glob":
+		var in struct {
+			Pattern string `json:"pattern"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		set("pattern", clip(in.Pattern, patternRunes))
-	case "WebFetch":
+	case bl.Name == "WebFetch":
+		var in struct {
+			URL string `json:"url"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		set("url", urlHead(in.URL))
-	case "WebSearch":
+	case bl.Name == "WebSearch":
+		var in struct {
+			Query string `json:"query"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		set("query", clip(in.Query, patternRunes))
-	case "Skill":
+	case bl.Name == "Skill":
+		var in struct {
+			Skill string `json:"skill"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		set("skill", clip(in.Skill, 100))
-	case "SendMessage":
+	case bl.Name == "SendMessage":
+		var in struct {
+			To           string `json:"to"`
+			RecipientKnd string `json:"recipient_kind"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		set("recipient", clip(in.To, 100))
 		t.Detail = strp(clip(in.RecipientKnd, 40))
-	case "TodoWrite":
+	case bl.Name == "TodoWrite":
+		var in struct {
+			Todos []any `json:"todos"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		t.TodoItems = ptr(int64(len(in.Todos)))
-	case "ExitPlanMode":
+	case bl.Name == "ExitPlanMode":
+		var in struct {
+			Plan string `json:"plan"`
+		}
+		p.decodeToolInput(bl.Input, &in)
 		t.PlanChars = ptr(int64(len(in.Plan)))
-	case "Agent", "Task":
+	case bl.Name == "Agent" || bl.Name == "Task":
+		var in struct {
+			SubagentType string   `json:"subagent_type"`
+			Description  string   `json:"description"`
+			Model        string   `json:"model"`
+			Background   flexBool `json:"run_in_background"`
+		}
+		if p.decodeToolInput(bl.Input, &in) && in.Background.bad {
+			p.undecoded("tool_input")
+		}
 		t.Detail = strp(clip(in.SubagentType, 80))
-		t.Background = in.Background
+		t.Background = in.Background.v
 		sp := Spawn{Row: p.row(bl.ID, ts, thread), ToolUseID: bl.ID, PromptID: p.prompt, AgentType: strp(clip(in.SubagentType, 80)),
-			Purpose: strp(clip(in.Description, purposeRunes)), RequestedModel: strp(in.Model), Background: in.Background}
+			Purpose: strp(clip(in.Description, purposeRunes)), RequestedModel: strp(in.Model), Background: in.Background.v}
 		p.spawns[bl.ID] = len(p.res.Spawns)
 		p.res.Spawns = append(p.res.Spawns, sp)
+	default:
+		// Tools whose fields we do not read still require a JSON object input;
+		// non-object or missing input is counted as undecoded/tool_input.
+		var obj struct{}
+		p.decodeToolInput(bl.Input, &obj)
 	}
 	p.tools[bl.ID] = len(p.res.ToolCalls)
 	p.res.ToolCalls = append(p.res.ToolCalls, t)
@@ -855,6 +974,31 @@ func (p *parser) attachment(r *rec, ts *int64, thread string) {
 		for i, f := range a.Files {
 			add(i, InjectedFile{Kind: "instructions", FileType: strp(f.Type), Name: strp(f.Path), Bytes: sizeOf(f.Content)})
 		}
+	case "nested_memory":
+		var nm struct {
+			Path        string `json:"path"`
+			DisplayPath string `json:"displayPath"`
+			Content     *struct {
+				Path    string  `json:"path"`
+				Type    string  `json:"type"`
+				Content *string `json:"content"`
+			} `json:"content"`
+		}
+		if err := json.Unmarshal(r.Attachment, &nm); err != nil {
+			p.undecoded("nested_memory")
+		}
+		f := InjectedFile{Kind: "nested_memory", Name: strp(nm.Path)}
+		if nm.Content != nil {
+			if f.Name == nil {
+				f.Name = strp(nm.Content.Path)
+			}
+			f.FileType = strp(nm.Content.Type)
+			f.Bytes = sizeOf(nm.Content.Content)
+		}
+		if f.Name == nil {
+			f.Name = strp(nm.DisplayPath)
+		}
+		add(0, f)
 	case "file":
 		f := InjectedFile{Kind: "file", Name: strp(a.Filename)}
 		var c struct {

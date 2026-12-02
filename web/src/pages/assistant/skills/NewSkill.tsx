@@ -143,7 +143,6 @@ export function NewSkill({
             value={body}
             onChange={setBody}
             onSave={create}
-            minHeight="min-h-[16rem]"
             preview={() => <SkillDoc assistantId={id} content={content} />}
           />
           {tried && bodyError && <p className="text-xs text-danger">{bodyError}</p>}

@@ -142,6 +142,8 @@ type shipRun struct {
 	notes            []string
 	armed, babysat   bool
 	pin              string
+	holdOnly         bool
+	holdHead         string
 }
 
 // shipRound is the one server-side ship of a round's branch: a release (the
@@ -306,9 +308,19 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 		}
 	}
 	if reviewed {
-		if moved, err := s.branchMovedSinceReview(ctx, actor, r, bp); err != nil {
+		moved, tip, err := s.branchMovedSinceReview(ctx, actor, r, bp)
+		if err != nil {
 			return true, err
-		} else if moved {
+		}
+		if moved {
+			// When the mark check failed on the commit the session shipped,
+			// route through reviewAgain in holdOnly mode so findings that need
+			// Round N+1 advance cleanly with lineage instead of restarting,
+			// while still refusing to create any PR on the unchecked commit.
+			if tip != "" && bp.ShippedHeadSHA != "" && sameSHA(tip, bp.ShippedHeadSHA) && s.checkDidntRun(ctx, r.id) != "" {
+				sh.holdOnly, sh.holdHead = true, tip
+				return false, nil
+			}
 			return true, s.startOverAfterMove(ctx, r, in, bp, "")
 		}
 	}
@@ -330,16 +342,48 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 	return nil
 }
 
-// reviewedHead is the commit a round's review read: its audit's ToSHA when it
-// reported one, else the commit the round was shipped at ("" when neither).
+// reviewedHead is the commit a round's review read: its latest mark check's
+// ToSHA only when that check finished cleanly, read something, agreed on all
+// marks (with none of its own findings marked fixed), and matches
+// bp.ShippedHeadSHA; else its winning audit's ToSHA (when done and read
+// something); else bp.HeadSHA, the head of the ship that scheduled the round
+// (not ShippedHeadSHA, which no review is known to have read), "" when none.
+// A session's older wp sends no SHA, so its checked commit isn't trusted and
+// the review's is used: a branch that moved since then starts over. Which of
+// the three it took is logged at debug level, so a wrong pin can be traced.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
-	read := bp.HeadSHA
-	if ra, err := s.roundAuditOf(ctx, r.id); err == nil && ra.id != 0 && ra.note == "" {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && a != nil && a.ToSHA != "" {
-			read = a.ToSHA
+	var cid int64
+	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`,
+		fmt.Sprintf(checkAuditKey, r.id)).Scan(&cid) == nil && cid != 0 {
+		if ca, err := s.auditRow(ctx, cid); err == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() && ca.ToSHA != "" &&
+			bp.ShippedHeadSHA != "" && sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
+			if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
+				var fixedOnCheck bool
+				if s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audit_findings WHERE audit_id = ? AND state = 'fixed')`, cid).Scan(&fixedOnCheck) == nil && !fixedOnCheck {
+					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
+					return ca.ToSHA
+				}
+			}
 		}
 	}
-	return read
+	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err == nil && aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && a != nil && a.Status == AuditDone && !a.readNothing() && a.ToSHA != "" {
+			s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", a.ToSHA, "from", "round audit", "audit", aid)
+			return a.ToSHA
+		}
+	}
+	s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", bp.HeadSHA, "from", "scheduled head")
+	return bp.HeadSHA
+}
+
+// openHeadTime is the commit time shipOpen sends with headSHA: the time a
+// later wp ship recorded when headSHA is that ship's commit, else the time of
+// the ship that scheduled the round (WP-2119).
+func openHeadTime(bp *beforePR, headSHA string) int64 {
+	if bp.ShippedHeadTime > 0 && headSHA != "" && sameSHA(headSHA, bp.ShippedHeadSHA) {
+		return bp.ShippedHeadTime
+	}
+	return bp.HeadTime
 }
 
 // shipOpen opens the pull request as the ship's actor, or records that it
@@ -352,10 +396,25 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if bp.Stacked != "" {
 		base, stackedOn = bp.Asked, []string{bp.Stacked}
 	}
+	headSHA := s.reviewedHead(ctx, r, bp)
+	if sh.holdOnly && sh.holdHead != "" {
+		headSHA = sh.holdHead
+	}
+	headTime := openHeadTime(bp, headSHA)
+	var msgPtr, sumPtr *string
+	if bp.Message != "" {
+		msg := bp.Message
+		msgPtr = &msg
+	}
+	if bp.Summary != "" {
+		sum := bp.Summary
+		sumPtr = &sum
+	}
 	in2 := OpenPRInput{
 		Project: bp.Project, Repo: bp.Repo, Head: bp.Branch, Base: base, StackedOn: stackedOn,
+		HeadSHA: headSHA, HeadTime: headTime, Message: msgPtr, Summary: sumPtr,
 		Title: title, Draft: bp.Draft, Ready: bp.Ready, Urgent: bp.Urgent,
-		Issue: r.key, For: r.key, Also: bp.Also, HeadSHA: bp.HeadSHA, noSweep: true, byWaypoint: true, BodyInputs: bp.BodyInputs,
+		Issue: r.key, For: r.key, Also: bp.Also, noSweep: true, byWaypoint: true, holdOnly: sh.holdOnly, BodyInputs: bp.BodyInputs,
 	}
 	if reviewed {
 		in2.Review, in2.Body = ShipAuto, body
@@ -386,8 +445,11 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 	if err != nil {
 		return true, err
 	}
+	if sh.holdOnly && res.Held == "" {
+		return true, s.startOverAfterMove(ctx, r, in, bp, "")
+	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
-	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && sh.pin != "" && !sameSHA(res.Pull.HeadSHA, sh.pin) {
+	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
 		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number))
 	}
 	if res.Stopped != "" && res.Pull != nil {
@@ -634,8 +696,14 @@ func (s *Service) endRoundReviewed(ctx context.Context, r *roundRow, unchecked s
 		opened = "The pull request was already open."
 	}
 	body := "The adversarial review left nothing for the session to do. " + opened
-	if ra, err := s.roundAuditOf(ctx, r.id); err == nil && ra.id != 0 {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && s.loadFindings(ctx, a) == nil {
+	var aid int64
+	if id, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit", "round", r.id, "err", err)
+	} else {
+		aid = id
+	}
+	if aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && s.loadFindings(ctx, a) == nil {
 			for _, f := range a.Findings {
 				found++
 				switch f.State {
@@ -902,14 +970,14 @@ func (s *Service) sessionReviews(ctx context.Context, actor *Actor, list []*Agen
 	rows, err := s.db.R.QueryContext(ctx, `SELECT w.session_id,
 			CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END,
 			w.state, w.reason, w.created_at,
-			CASE WHEN w.state IN ('pending', 'running') THEN 0 ELSE coalesce(w.ended_at, w.updated_at) END, coalesce(w.audit_id, 0),
+			CASE WHEN w.state IN ('pending', 'running') THEN 0 ELSE coalesce(w.ended_at, w.updated_at) END, coalesce(`+againReviewerSQL+`, w.audit_id, 0),
 			coalesce(st.state, ''), coalesce(st.reason, ''), coalesce(st.detail, ''), coalesce(aj.state, ''), w.audit_alt,
 			CASE WHEN w.run_id IS NOT NULL
 				THEN EXISTS (SELECT 1 FROM agent_runs later WHERE later.session_id = w.session_id AND later.id > w.run_id)
 				ELSE EXISTS (SELECT 1 FROM agent_runs later WHERE later.session_id = w.session_id AND later.started_at > w.created_at) END
 		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
 		LEFT JOIN autopilot_steps st ON st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')
-		LEFT JOIN code_audits au ON au.id = w.audit_id LEFT JOIN runner_jobs aj ON aj.id = au.job_id
+		LEFT JOIN code_audits au ON au.id = coalesce(`+againReviewerSQL+`, w.audit_id) LEFT JOIN runner_jobs aj ON aj.id = au.job_id
 		WHERE w.id IN (SELECT max(id) FROM work_log WHERE kind = 'review' AND session_id IN (`+placeholders(len(ids))+`) GROUP BY session_id) AND (i.id IS NULL OR `+draftsHidden(actor, "i")+`)`, int64Args(ids)...)
 	if err != nil {
 		return err
@@ -961,8 +1029,14 @@ func (s *Service) liveStepRound(ctx context.Context, q queryer, sessionID int64)
 func (s *Service) roundFacts(ctx context.Context, r *roundRow) (facts string, ran bool) {
 	round := r.id
 	var parts []string
-	if ra, err := s.roundAuditOf(ctx, round); err == nil && ra.id != 0 {
-		if a, err := s.auditRow(ctx, ra.id); err == nil && a.Status == AuditDone && s.loadFindings(ctx, a) == nil {
+	var aid int64
+	if id, err := s.effectiveRoundAuditID(ctx, s.db.R, round); err != nil {
+		s.log.WarnContext(ctx, "read a round's effective audit", "round", round, "err", err)
+	} else {
+		aid = id
+	}
+	if aid != 0 {
+		if a, err := s.auditRow(ctx, aid); err == nil && a.Status == AuditDone && s.loadFindings(ctx, a) == nil {
 			ran = true
 			todo := len(s.roundTodo(ctx, a))
 			parts = append(parts, fmt.Sprintf("its audit found %s, %d undecided", plural1(len(a.Findings), "thing"), todo))
@@ -1061,25 +1135,33 @@ func (l release) Comment(url string, existing bool) string {
 // request's newest finished audit): the round's own and the check of its
 // marks.
 func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int) {
+	auditFor := func(roundID int64) int64 {
+		aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read a round's effective audit to carry", "round", roundID, "err", err)
+			return 0
+		}
+		return aid
+	}
 	if r, _ := roundByID(ctx, s.db.R, round); r != nil {
 		for _, e := range s.loopRounds(ctx, r) {
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}
-			if ra, err := s.roundAuditOf(ctx, e); err == nil && ra.id != 0 {
-				s.reopenUnverified(ctx, ra.id)
-				if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", ra.id, "err", err)
+			if aid := auditFor(e); aid != 0 {
+				s.reopenUnverified(ctx, aid)
+				if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", aid, "err", err)
 				}
 			}
 		}
 	}
-	if ra, err := s.roundAuditOf(ctx, round); err == nil && ra.id != 0 {
+	if aid := auditFor(round); aid != 0 {
 		if s.checkDidntRun(ctx, round) != "" {
-			s.reopenUnverified(ctx, ra.id)
+			s.reopenUnverified(ctx, aid)
 		}
-		if err := s.handOverRoundAudit(ctx, ra.id, prID); err != nil {
-			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", ra.id, "err", err)
+		if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
 		}
 	}
 	var id int64
@@ -1212,37 +1294,37 @@ func (s *Service) pullTaskKeys(ctx context.Context, repo string, number int) ([]
 // can't say where the branch is leaves the answer unknown, and that is an
 // error: shipRound's caller tries again (shipTried), and nothing opens
 // meanwhile.
-func (s *Service) branchMovedSinceReview(ctx context.Context, actor *Actor, r *roundRow, bp *beforePR) (bool, error) {
+func (s *Service) branchMovedSinceReview(ctx context.Context, actor *Actor, r *roundRow, bp *beforePR) (bool, string, error) {
 	read := s.reviewedHead(ctx, r, bp)
 	if read == "" {
-		return false, fmt.Errorf("waypoint can't tell which commit %s's review read, so it didn't open a pull request for %s", r.key, bp.Branch)
+		return false, "", fmt.Errorf("waypoint can't tell which commit %s's review read, so it didn't open a pull request for %s", r.key, bp.Branch)
 	}
 	cl, ok := s.Forges.(ForgeKitReader)
 	if !ok {
-		return false, fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request after a review", bp.Branch)
+		return false, "", fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request after a review", bp.Branch)
 	}
 	repos, err := s.ListProjectRepos(ctx, actor, bp.Project)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	i := slices.IndexFunc(repos, func(pr ProjectRepo) bool { return strings.EqualFold(pr.Repo, bp.Repo) })
 	if i < 0 {
-		return false, nil
+		return false, "", nil
 	}
 	f, err := s.forgeByID(ctx, repos[i].ForgeID)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	fctx, cancel := context.WithTimeout(forgePatient(ctx), openPRBudget)
 	defer cancel()
 	tip, err := cl.BranchHead(fctx, f, bp.Repo, bp.Branch)
 	if errors.Is(err, ErrNotFound) {
-		return false, fmt.Errorf("%s isn't on the forge any more, so Waypoint didn't open its pull request: %w", bp.Branch, err)
+		return false, "", fmt.Errorf("%s isn't on the forge any more, so Waypoint didn't open its pull request: %w", bp.Branch, err)
 	}
 	if err != nil || tip == "" {
-		return false, fmt.Errorf("the forge couldn't say the tip of %s, so Waypoint didn't open its pull request: %v", bp.Branch, cmp(errString(err), "no commit"))
+		return false, "", fmt.Errorf("the forge couldn't say the tip of %s, so Waypoint didn't open its pull request: %v", bp.Branch, cmp(errString(err), "no commit"))
 	}
-	return !strings.EqualFold(tip, read), nil
+	return !strings.EqualFold(tip, read), tip, nil
 }
 
 func errString(err error) string {

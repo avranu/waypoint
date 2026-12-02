@@ -85,6 +85,23 @@ func (s *Service) roundAuditOf(ctx context.Context, roundID int64) (roundAudit, 
 	return ra, err
 }
 
+// effectiveRoundAuditID is the audit whose findings are the round's
+// (againAuditSQL: the session's own report, else the round's primary audit
+// when nothing took its place, else its finished Claude reviewer's audit;
+// 0: none). Use this rather than work_log.audit_id whenever reading the
+// round's completed review (WP-2119).
+func (s *Service) effectiveRoundAuditID(ctx context.Context, q queryer, roundID int64) (int64, error) {
+	if roundID == 0 {
+		return 0, nil
+	}
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT coalesce(`+againAuditSQL+`, 0) FROM work_log w WHERE w.id = ?`, roundID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // noteRoundAudit records the audit asked for a round that has none, so its
 // wait counts from now. The guard on the note is right for both callers:
 // each has just read the round with no note, and a note written since (its

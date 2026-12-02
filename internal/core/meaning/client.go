@@ -34,8 +34,15 @@ type NLIPair struct {
 	Hypothesis string `json:"hypothesis"`
 }
 
-// Batch: texts or pairs in one request (the service takes 256).
-const Batch = 128
+// Batch: texts in one embedding request. Matches deploy/meaning/server.py's
+// BATCH = 32 (within MAX_ITEMS = 256) so each HTTP call is one forward pass
+// and callers persist progress every 32 vectors.
+const Batch = 32
+
+// NLIBatch: pairs in one entailment request. Matches deploy/meaning/server.py's
+// NLI_BATCH = 16 (within MAX_ITEMS = 256) so each HTTP call is one DeBERTa
+// forward pass and callers persist progress every 16 pairs.
+const NLIBatch = 16
 
 var _ Models = (*Client)(nil)
 
@@ -93,8 +100,8 @@ func (m *Client) Embed(ctx context.Context, texts []string) (string, [][]float32
 func (m *Client) Entail(ctx context.Context, pairs []NLIPair) (string, []float64, error) {
 	var model string
 	out := make([]float64, 0, len(pairs))
-	for start := 0; start < len(pairs); start += Batch {
-		part := pairs[start:min(start+Batch, len(pairs))]
+	for start := 0; start < len(pairs); start += NLIBatch {
+		part := pairs[start:min(start+NLIBatch, len(pairs))]
 		var res struct {
 			Model  string `json:"model"`
 			Scores []struct {
