@@ -328,20 +328,7 @@ func (s *Service) ensureCouncilSiblings(ctx context.Context, st *stepRow, review
 	var primarySlot int
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(model, ''), coalesce(models, ''), coalesce(target_family, ''), slot FROM code_audits WHERE id = ?`, primaryID).
 		Scan(&primaryModel, &primaryModels, &primaryTargetFamily, &primarySlot)
-	primaryFamily := cmp(primaryTargetFamily, modelFamilyOf(primaryModel))
-	if primaryFamily == "" && primaryModels != "" {
-		var pChain []AgentModel
-		if json.Unmarshal([]byte(primaryModels), &pChain) == nil && len(pChain) > 0 {
-			idx := primarySlot
-			if idx < 0 {
-				idx = 0
-			}
-			if idx >= len(pChain) {
-				idx = len(pChain) - 1
-			}
-			primaryFamily = modelFamilyOf(auditModelName(pChain[idx]))
-		}
-	}
+	primaryFamily := councilPrimaryFamily(primaryTargetFamily, primaryModel, primaryModels, primarySlot)
 
 	stakes, err := s.roundStakes(ctx, review.id)
 	if err != nil {
@@ -485,7 +472,13 @@ func (s *Service) missingCouncilFamilies(ctx context.Context, st *stepRow, revie
 	if err != nil || !mm.ShouldRunMultiModel(tier, s.roundIndexInRun(ctx, review)) {
 		return nil
 	}
-	primaryFamily := cmp(primary.targetFamily, modelFamilyOf(primary.Model))
+	primaryFamily := primary.targetFamily
+	if primaryFamily == "" {
+		primaryFamily = modelFamilyOf(primary.Model)
+	}
+	if primaryFamily == "" && len(primary.chain) > 0 {
+		primaryFamily = modelFamilyOf(auditModelName(primary.chain[min(max(primary.Slot, 0), len(primary.chain)-1)]))
+	}
 
 	maxGW := mm.MaxConcurrentGateway
 	if maxGW <= 0 {
@@ -1220,4 +1213,19 @@ func formatCouncilTitle(title string, families []string, consensus int, isPrimar
 		}
 	}
 	return t
+}
+
+// councilPrimaryFamily derives a round's primary family: the audit's target
+// family, else its model's family, else the family of the models-chain entry at
+// its slot. ensureCouncilSiblings uses it; missingCouncilFamilies applies the
+// same order to the loaded audit so the two never disagree.
+func councilPrimaryFamily(targetFamily, model, modelsJSON string, slot int) string {
+	if fam := cmp(targetFamily, modelFamilyOf(model)); fam != "" {
+		return fam
+	}
+	var chain []AgentModel
+	if modelsJSON == "" || json.Unmarshal([]byte(modelsJSON), &chain) != nil || len(chain) == 0 {
+		return ""
+	}
+	return modelFamilyOf(auditModelName(chain[min(max(slot, 0), len(chain)-1)]))
 }
