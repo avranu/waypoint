@@ -19,3 +19,40 @@ useDefault = true
 description = "fake credentials in wp's redaction tests"
 targetRules = ["generic-api-key", "private-key", "curl-auth-header", "slack-app-token"]
 paths = ['''^cmd/wp/(usage_archive[a-z0-9_]*|usage_heads|usage_otel|testsum[a-z0-9_]*|audit_fixes)_test\.go$''']
+
+# Shared redaction package tests feed synthetic URLs/credentials (e.g. admin:PW1) to redact().
+[[allowlists]]
+description = "fake credentials in internal/redact tests"
+targetRules = ["generic-api-key", "private-key", "curl-auth-header", "curl-auth-user", "slack-app-token"]
+paths = ['''^internal/redact/.*_test\.go$''']
+
+# Waypoint's deterministic secret-scanner tests mark synthetic fixtures inline with
+# `wp:allow-secret`. Requiring both `_test.go` AND the explicit directive keeps real
+# secrets caught everywhere (including unmarked test files).
+[[allowlists]]
+description = "synthetic secret fixtures explicitly marked wp:allow-secret in Go tests"
+condition = "AND"
+paths = ['''_test\.go$''']
+regexTarget = "line"
+regexes = ['''wp:allow-secret''']
+
+# Known AWS placeholder assertions in pipeline secret-scanner tests (historical commits
+# before inline `wp:allow-secret` was added on assertion lines).
+[[allowlists]]
+description = "known AWS placeholder assertions in pipeline secret-scanner tests"
+condition = "AND"
+paths = ['''^internal/core/pipeline/.*_test\.go$''']
+regexes = [
+  '''AKIAIOSFODNN7REALKEY1?''',
+  '''AKIA1234567890ABCDEF''',
+]
+
+# Go identifier names (not credentials) in internal/core/review_audit.go that trip
+# generic-api-key whenever lines shift around them (previously WP-1422 / WP-1425).
+[[allowlists]]
+description = "reviewerKeyLike and familyKeyLike identifiers in review_audit.go"
+condition = "AND"
+targetRules = ["generic-api-key"]
+paths = ['''^internal/core/review_audit\.go$''']
+regexTarget = "line"
+regexes = ['''\b(reviewer|family)KeyLike\b''']
