@@ -28,6 +28,7 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 		"wp pipeline show --repo owner/app",
 		"wp pipeline export --repo owner/app > override.json",
 		"wp pipeline import -f override.json --repo owner/app",
+		"wp pipeline simulate --paths internal/api/auth.go,web/src/App.tsx --stakes high",
 		"wp pipeline efficacy --days 30",
 	},
 	subs: []*command{
@@ -73,6 +74,22 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 			run:      cmdQualityPipelineReport,
 			examples: []string{"wp pipeline efficacy --days 30"},
 		},
+		{
+			name: "pre-task", args: "KEY [--repo OWNER/NAME] [--json]",
+			summary:  "inspect the resolved pre-task plan, stack base, prep freshness, and custom command trust",
+			run:      cmdPipelinePreTask,
+			examples: []string{"wp pipeline pre-task WP-42", "wp pipeline pre-task WP-42 --repo owner/app"},
+		},
+		{
+			name: "simulate", args: "[--repo OWNER/NAME] [--paths A,B] [--diff-file FILE] [--stakes TIER] [--round N] [--human=true|false] [--override-file FILE] [--json]",
+			summary: "dry-run the effective pipeline against custom paths, diff, stakes, and round",
+			run:     cmdPipelineSimulate,
+			examples: []string{
+				"wp pipeline simulate --paths internal/api/auth.go,web/src/App.tsx --stakes high",
+				"wp pipeline simulate --repo owner/app --paths docs/DEPLOY.md --round 2",
+				"wp pipeline simulate --diff-file patch.diff --override-file draft.json --json",
+			},
+		},
 	},
 }
 
@@ -110,22 +127,53 @@ func pipelinePath(proj, repo string) string {
 func cmdPipelineDefaults(c *cli, args []string) error {
 	fs := c.flags()
 	expanded := fs.String("expanded", "", "set the account-wide expanded checks opt-in to `BOOL` (true or false)")
+	multiModel := fs.String("multi-model", "", "set the account-wide multi-model adversarial council opt-in to `BOOL` (true or false)")
 	version := fs.Int("version", -1, "expected version `N` for compare-and-swap")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
-	var ud core.UserPipelineDefaults
-	if strings.TrimSpace(*expanded) != "" {
-		var val bool
-		switch strings.ToLower(strings.TrimSpace(*expanded)) {
+	parseBoolFlag := func(flagName, raw string) (bool, error) {
+		switch strings.ToLower(strings.TrimSpace(raw)) {
 		case "true", "1", "on", "yes":
-			val = true
+			return true, nil
 		case "false", "0", "off", "no":
-			val = false
+			return false, nil
 		default:
-			return c.usage("--expanded must be true or false")
+			return false, c.usage("%s must be true or false", flagName)
 		}
-		in := core.SaveUserPipelineDefaultsInput{ExpandedChecks: &val}
+	}
+	var ud core.UserPipelineDefaults
+	hasExp := strings.TrimSpace(*expanded) != ""
+	hasMM := strings.TrimSpace(*multiModel) != ""
+	if hasExp || hasMM {
+		var in core.SaveUserPipelineDefaultsInput
+		if hasExp {
+			val, err := parseBoolFlag("--expanded", *expanded)
+			if err != nil {
+				return err
+			}
+			in.ExpandedChecks = &val
+		}
+		if hasMM {
+			val, err := parseBoolFlag("--multi-model", *multiModel)
+			if err != nil {
+				return err
+			}
+			// Preserve any existing user overrides while updating multi_model.enabled.
+			if err := c.do("GET", "/api/v1/me/pipeline-defaults", nil, &ud); err != nil {
+				return err
+			}
+			ov := ud.Overrides
+			if ov.MultiModel == nil {
+				ov.MultiModel = &core.PipelineMultiModelOverride{}
+			}
+			ov.MultiModel.Enabled = &val
+			in.Overrides = &ov
+			if *version < 0 {
+				v := ud.Version
+				in.ExpectedVersion = &v
+			}
+		}
 		if *version >= 0 {
 			v := *version
 			in.ExpectedVersion = &v
@@ -145,7 +193,11 @@ func cmdPipelineDefaults(c *cli, args []string) error {
 	if ud.ExpandedChecks {
 		state = "on (applies to all your repos unless a repo opts out)"
 	}
-	_, _ = fmt.Fprintf(c.out, "User quality pipeline defaults (v%d): expanded_checks=%s\n", ud.Version, state)
+	mmState := "off (opt-in)"
+	if ud.Overrides.MultiModel != nil && ud.Overrides.MultiModel.Enabled != nil && *ud.Overrides.MultiModel.Enabled {
+		mmState = "on (applies to all your repos unless a repo opts out)"
+	}
+	_, _ = fmt.Fprintf(c.out, "User quality pipeline defaults (v%d): expanded_checks=%s, multi_model=%s\n", ud.Version, state, mmState)
 	return nil
 }
 
@@ -173,6 +225,9 @@ func cmdPipelineShow(c *cli, args []string) error {
 	_, _ = fmt.Fprintf(c.out, "Loop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v (from %s)\n",
 		res.Effective.Loop.MaxRounds, res.Effective.Loop.YieldFloor, res.Effective.Loop.NeedBase, res.Effective.Loop.NeedGrowth, res.Effective.Loop.DisableProbes, res.Provenance.Loop)
 	_, _ = fmt.Fprintf(c.out, "Aggregator: max_findings=%d (from %s)\n", res.Effective.Aggregator.MaxFindings, res.Provenance.Aggregator)
+	mm := res.Effective.MultiModel
+	_, _ = fmt.Fprintf(c.out, "Multi-model council: enabled=%v families=[%s] trigger_stakes=[%s] first_round_only=%v max_concurrent_gateway=%d report_openllms=%v (from %s)\n",
+		mm.Enabled, strings.Join(mm.Families, ","), strings.Join(mm.TriggerStakes, ","), mm.FirstRoundOnly, mm.MaxConcurrentGateway, mm.ReportOpenLLMs, res.Provenance.MultiModel)
 	if len(res.RepoOverrides) > 0 {
 		_, _ = fmt.Fprintf(c.out, "Repo overrides: %s\n", strings.Join(res.RepoOverrides, ", "))
 	}
@@ -212,6 +267,135 @@ func cmdPipelineShow(c *cli, args []string) error {
 			note = ", expanded checks off"
 		}
 		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-12s%s (from %s%s)\n", onOff(res.Effective.Runs(id)), id, chk.Model, judge, src, note)
+	}
+	if len(res.Effective.PreTask) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nPre-task steps:")
+		for _, blk := range res.Effective.PreTask {
+			mode := "advisory"
+			if blk.Blocking {
+				mode = "blocking"
+			}
+			extra := ""
+			if blk.StaleHours > 0 {
+				extra += fmt.Sprintf(" stale=%dh", blk.StaleHours)
+			}
+			if blk.Kind == "custom_command" {
+				extra += fmt.Sprintf(" custom sha256=%.12s", blk.CommandSHA256)
+			}
+			_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s (from %s)%s\n",
+				onOff(blk.Enabled), blk.ID, blk.EffectivePhase(), mode, cmpStr(blk.Source, "system"), extra)
+		}
+	}
+	return nil
+}
+
+func cmdPipelinePreTask(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if len(pos) != 1 {
+		return c.usage("wp pipeline pre-task requires one issue KEY")
+	}
+	key := strings.ToUpper(strings.TrimSpace(pos[0]))
+	if !keyRE.MatchString(key) {
+		return c.usage("%q isn't an issue key like APP-12", pos[0])
+	}
+	proj, _, _ := strings.Cut(key, "-")
+	if proj == "" {
+		if proj, err = c.pipelineProject(sf); err != nil {
+			return err
+		}
+	}
+	r := strings.TrimSpace(*repo)
+	if r == "" {
+		if dir, err := os.Getwd(); err == nil {
+			r = repoSlugFor(dir)
+		}
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
+	if r != "" {
+		q := url.Values{"repo": {r}}
+		// As the runner does, the checkout's origin host goes with its slug, so
+		// the same slug on another forge isn't shown this repo's plan (audit
+		// 2540.13).
+		dir := cmpStr(c.dir, ".")
+		if host := repoHostFor(dir); host != "" && strings.EqualFold(core.PipelineNormalizeRepo(repoSlugFor(dir)), core.PipelineNormalizeRepo(r)) {
+			q.Set("host", host)
+		}
+		path += "?" + q.Encode()
+	}
+	var pl core.PipelinePreTaskPlan
+	if err := c.do("GET", path, nil, &pl); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(pl)
+	}
+	_, _ = fmt.Fprintf(c.out, "Pre-task plan for %s [%s] repo=%s\n", pl.IssueKey, pl.ProjectKey, cmpStr(pl.Repo, "(project)"))
+	if pl.RecommendedBase != "" {
+		_, _ = fmt.Fprintf(c.out, "Recommended base: origin/%s (%s)\n", pl.RecommendedBase, pl.StackReason)
+	} else {
+		_, _ = fmt.Fprintln(c.out, "Recommended base: default branch")
+	}
+	switch {
+	case pl.PrepMissing:
+		_, _ = fmt.Fprintf(c.out, "Task prep: missing (%s)\n", pl.PrepReason)
+	case pl.PrepStale:
+		_, _ = fmt.Fprintf(c.out, "Task prep: stale (%s)\n", pl.PrepReason)
+	case pl.PrepReason != "":
+		// Pending or lately failed: not redone yet (audit 2540.52).
+		_, _ = fmt.Fprintf(c.out, "Task prep: not refreshed (%s)\n", pl.PrepReason)
+	default:
+		_, _ = fmt.Fprintln(c.out, "Task prep: fresh")
+	}
+	if len(pl.BaselineNotes) > 0 {
+		_, _ = fmt.Fprintln(c.out, "\nBaseline notes:")
+		for _, n := range pl.BaselineNotes {
+			_, _ = fmt.Fprintf(c.out, "  - %s\n", n)
+		}
+	}
+	st := c.loadState()
+	_, _ = fmt.Fprintln(c.out, "\nSteps:")
+	for _, blk := range pl.Blocks {
+		mode := "advisory"
+		if blk.Blocking {
+			mode = "blocking"
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s (from %s)\n",
+			onOff(blk.Enabled), blk.ID, blk.EffectivePhase(), mode, cmpStr(blk.Source, "system"))
+		if blk.Kind == "custom_command" {
+			// What the runner would judge: the digest of the command text, not
+			// the one the server states (audit 2540.12). Without the text the
+			// server's digest is all there is.
+			digest := blk.CommandSHA256
+			if strings.TrimSpace(blk.Command) != "" {
+				digest = blockCommandDigest(blk)
+			}
+			var runnerRepos []string
+			if st.Runner != nil {
+				runnerRepos = st.Runner.TrustPreTaskRepos
+			}
+			localTrusted, via := preTaskLocalTrust(runnerRepos, st.PreTaskTrust, pl.Repo, digest)
+			local := "untrusted"
+			if localTrusted {
+				local = "trusted (" + via + ")"
+			}
+			_, _ = fmt.Fprintf(c.out, "        cmd: %s\n", cmpStr(blk.Command, "(hidden: shown to project editors)"))
+			_, _ = fmt.Fprintf(c.out, "        sha256: %s · server=%s · local=%s\n",
+				digest, cmpStr(blk.TrustStatus, "unknown"), local)
+			if blk.CommandSHA256 != "" && !strings.EqualFold(blk.CommandSHA256, digest) {
+				_, _ = fmt.Fprintf(c.out, "        warning: the server states digest %s, which doesn't match the command; the runner refuses it\n", blk.CommandSHA256)
+			}
+			if !blk.Authorized && blk.TrustReason != "" {
+				_, _ = fmt.Fprintf(c.out, "        refused: %s\n", blk.TrustReason)
+			} else if blk.Authorized && !localTrusted && pl.Repo != "" {
+				_, _ = fmt.Fprintf(c.out, "        trust locally: wp runner trust-pretask --repo %s --digest %s\n", pl.Repo, digest)
+			}
+		}
 	}
 	return nil
 }
@@ -471,6 +655,181 @@ func cmdQualityPipelineReport(c *cli, args []string) error {
 			_, _ = fmt.Fprintf(c.out, "  [%s] %s: %s\n", strings.ToUpper(a.Severity), a.Target, a.Message)
 		}
 	}
+	return nil
+}
+
+func cmdPipelineSimulate(c *cli, args []string) error {
+	fs := c.flags()
+	sf := addScopeFlags(fs)
+	repo := fs.String("repo", "", "repository `OWNER/NAME`")
+	pathsRaw := fs.String("paths", "", "comma-separated changed file `PATHS`")
+	diffFile := fs.String("diff-file", "", "unified diff `FILE` (- for stdin)")
+	overrideFile := fs.String("override-file", "", "optional unsaved sparse override JSON `FILE` to preview")
+	stakes := fs.String("stakes", "", "stakes `TIER` (high, elevated, normal, unknown; default unknown)")
+	round := fs.Int("round", 1, fmt.Sprintf("1-based review `ROUND` (1-%d)", core.PipelineMaxSimulateRound))
+	humanRaw := fs.String("human", "true", "whether task is human-filed (`BOOL`: true or false)")
+	pos, err := c.parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if *round < 1 || *round > core.PipelineMaxSimulateRound {
+		return c.usage("--round must be between 1 and %d", core.PipelineMaxSimulateRound)
+	}
+	var humanTask bool
+	switch strings.ToLower(strings.TrimSpace(*humanRaw)) {
+	case "true", "1", "yes", "on":
+		humanTask = true
+	case "false", "0", "no", "off":
+		humanTask = false
+	default:
+		return c.usage("--human must be true or false")
+	}
+	proj, err := c.pipelineProject(sf)
+	if err != nil {
+		return err
+	}
+	var paths []string
+	if strings.TrimSpace(*pathsRaw) != "" {
+		for _, p := range strings.Split(*pathsRaw, ",") {
+			if p = strings.TrimSpace(p); p != "" {
+				paths = append(paths, p)
+			}
+		}
+	}
+	for _, p := range pos {
+		if p = strings.TrimSpace(p); p != "" {
+			paths = append(paths, p)
+		}
+	}
+	var diffText string
+	if strings.TrimSpace(*diffFile) != "" {
+		const maxDiffBytes = core.PipelineMaxSimulateDiffBytes
+		var raw []byte
+		if *diffFile == "-" {
+			raw, err = io.ReadAll(io.LimitReader(os.Stdin, maxDiffBytes+1))
+		} else {
+			f, openErr := os.Open(*diffFile)
+			if openErr != nil {
+				return openErr
+			}
+			raw, err = io.ReadAll(io.LimitReader(f, maxDiffBytes+1))
+			_ = f.Close()
+		}
+		if err != nil {
+			return err
+		}
+		if len(raw) > maxDiffBytes {
+			return fmt.Errorf("diff exceeds %d bytes limit", maxDiffBytes)
+		}
+		diffText = string(raw)
+	}
+	var ovPtr *core.PipelineConfigOverride
+	if strings.TrimSpace(*overrideFile) != "" {
+		raw, err := os.ReadFile(*overrideFile)
+		if err != nil {
+			return err
+		}
+		ov, _, err := decodePipelineOverride(raw)
+		if err != nil {
+			return err
+		}
+		ovPtr = &ov
+	}
+
+	in := core.PipelineSimulateInput{
+		Repo:      strings.TrimSpace(*repo),
+		Overrides: ovPtr,
+		Paths:     paths,
+		Diff:      diffText,
+		Stakes:    strings.TrimSpace(*stakes),
+		Round:     *round,
+		HumanTask: &humanTask,
+	}
+	var res core.PipelineSimulateResult
+	if err := c.do("POST", fmt.Sprintf("/api/v1/projects/%s/pipeline/simulate", url.PathEscape(proj)), in, &res); err != nil {
+		return err
+	}
+	if c.asJSON {
+		return c.emitIndentedJSON(res)
+	}
+	author := "human"
+	if !res.HumanTask {
+		author = "agent"
+	}
+	_, _ = fmt.Fprintf(c.out, "Pipeline Simulation [%s] scope=%s source=%s stakes=%s round=%d author=%s\n",
+		proj, cmpStr(res.Repo, "project"), res.Source, res.Stakes, res.Round, author)
+	domains := "none"
+	if len(res.DiffProfile.Domains) > 0 {
+		domains = strings.Join(res.DiffProfile.Domains, ", ")
+	}
+	diffType := res.DiffProfile.DiffType
+	if res.DiffProfile.Unknown {
+		diffType += " (no paths/diff provided)"
+	}
+	_, _ = fmt.Fprintf(c.out, "Diff profile: type=%s rendered_ui=%v domains=[%s]\n",
+		diffType, res.DiffProfile.RenderedUI, domains)
+
+	_, _ = fmt.Fprintf(c.out, "\nPre-task steps (%d/%d active):\n", res.Counts.PreTaskActive, res.Counts.PreTaskTotal)
+	for _, st := range res.PreTask {
+		state := "RUN "
+		reason := ""
+		if !st.WillRun {
+			state = "SKIP"
+			reason = " (" + st.SkipReason + ")"
+		} else if st.Condition != "" {
+			state = "COND"
+		}
+		mode := "advisory"
+		if st.Blocking {
+			mode = "blocking"
+		}
+		cond := ""
+		if st.Condition != "" {
+			cond = " · " + st.Condition
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-23s phase=%-13s %-8s%s%s\n", state, st.ID, st.Phase, mode, reason, cond)
+	}
+
+	_, _ = fmt.Fprintf(c.out, "\nDeterministic gates (%d block, %d warn, %d off):\n",
+		res.Counts.DeterministicBlock, res.Counts.DeterministicWarn, res.Counts.DeterministicOff)
+	for _, g := range res.Deterministic {
+		note := g.TriggeredHint
+		if !g.WillRun {
+			note = g.SkipReason
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%-5s] %-22s %s\n", g.Mode, g.ID, note)
+	}
+
+	_, _ = fmt.Fprintf(c.out, "\nLLM panel checks (%d run, %d skipped):\n", res.Counts.ChecksActive, res.Counts.ChecksSkipped)
+	for _, ch := range res.Checks {
+		state := "RUN "
+		note := ""
+		if !ch.WillRun {
+			state = "SKIP"
+			note = " — " + ch.SkipReason
+		}
+		modelDesc := ch.Model
+		if ch.JudgeModel != "" {
+			modelDesc += "->" + ch.JudgeModel
+		}
+		_, _ = fmt.Fprintf(c.out, "  [%s] %-24s model=%-16s tier=%-13s%s\n", state, ch.ID, modelDesc, ch.Tier, note)
+	}
+
+	_, _ = fmt.Fprintln(c.out, "\nMulti-model adversarial council:")
+	if res.Council.WillRun {
+		_, _ = fmt.Fprintf(c.out, "  [RUN ] families=[%s] max_concurrent=%d openllms=%v\n",
+			strings.Join(res.Council.Families, ","), res.Council.MaxConcurrentGateway, res.Council.ReportOpenLLMs)
+		if res.Council.FamilyCaveat != "" {
+			_, _ = fmt.Fprintf(c.out, "         (%s)\n", res.Council.FamilyCaveat)
+		}
+	} else {
+		_, _ = fmt.Fprintf(c.out, "  [SKIP] %s\n", res.Council.SkipReason)
+	}
+	if res.LoopEnded {
+		_, _ = fmt.Fprintf(c.out, "\nRound %d is past max_rounds=%d: the review loop ends before it, so no panel check or council runs.\n", res.Round, res.Loop.MaxRounds)
+	}
+	_, _ = fmt.Fprintf(c.out, "\nLoop policy: max_rounds=%d yield_floor=%.2f need_base=%d need_growth=%d disable_probes=%v | Aggregator: max_findings=%d\n",
+		res.Loop.MaxRounds, res.Loop.YieldFloor, res.Loop.NeedBase, res.Loop.NeedGrowth, res.Loop.DisableProbes, res.Aggregator.MaxFindings)
 	return nil
 }
 

@@ -1209,10 +1209,19 @@ func (s *Service) RunAutopilot(ctx context.Context) {
 	s.sweepAutopilot(ctx)
 }
 
-// autopilotJobStuck: a starting step whose job hasn't answered in this long
-// is looked at: a job no runner took is cancelled (its lease would lapse
-// anyway), and one whose answer was missed (a restart) is read.
+// autopilotJobStuck: a queued starting step whose job no runner took within
+// this long is cancelled (its lease would lapse anyway).
 const autopilotJobStuck = 12 * time.Minute
+
+// autopilotRunningJobMax: a running non-review autopilot start/restart job
+// (whose runner holds a live lease) can legitimately spend up to 11m in
+// pre-task steps (including a 600s custom gate), 10m in worktree-setup, and
+// ~8m in restart waits (audit 2516.1, 2516.3, 2516.9).
+const autopilotRunningJobMax = 30 * time.Minute
+
+// AutopilotRunningJobMax is autopilotRunningJobMax, for the runner's checks
+// that its own budgets fit inside it.
+const AutopilotRunningJobMax = autopilotRunningJobMax
 
 // reviewJobTimeout (seconds): a review job compacts the session first, which
 // takes minutes on a full context; still under autopilotJobStuck.
@@ -1318,7 +1327,11 @@ func (s *Service) cutStuckJob(ctx context.Context, step, userID, queuedAt int64,
 		}
 		why = fmt.Sprintf("The runner took it and didn't finish it within %d minutes.", int(limit.Minutes()))
 	} else if job.State == "running" {
-		why = fmt.Sprintf("No runner finished it within %d minutes.", int(autopilotJobStuck.Minutes()))
+		since, limit = queuedAt, autopilotRunningJobMax
+		if job.StartedAt != nil {
+			since = job.StartedAt.UnixMilli()
+		}
+		why = fmt.Sprintf("No runner finished it within %d minutes.", int(limit.Minutes()))
 	}
 	if now-since < limit.Milliseconds() {
 		return

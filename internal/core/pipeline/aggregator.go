@@ -219,3 +219,316 @@ func significantTokens(s string) map[string]bool {
 	flush()
 	return out
 }
+
+// CouncilFinding is one finding produced by an audit in a multi-model
+// adversarial council (WP-2067).
+type CouncilFinding struct {
+	FindingID int64
+	AuditID   int64
+	IsPrimary bool
+	Family    string
+	Model     string
+	Title     string
+	Path      string
+	Line      int
+	Severity  string
+	Problem   string
+	Confirm   string
+	RefersTo  string
+	Verdict   string
+	Evidence  string
+}
+
+// CouncilMember links one source audit finding into a deduplicated cluster.
+type CouncilMember struct {
+	FindingID int64
+	AuditID   int64
+	Family    string
+	Model     string
+	Severity  string
+	Verdict   string
+	Evidence  string
+	IsPrimary bool
+}
+
+// CouncilCluster is a deduplicated finding across distinct council audits.
+// Invariant (WP-2067 C4): no two Members in a cluster ever share an AuditID.
+type CouncilCluster struct {
+	PrimaryFindingID int64
+	PrimarySeverity  string
+	OriginAuditID    int64
+	OriginFindingID  int64
+	Title            string
+	Path             string
+	Line             int
+	Severity         string
+	Problem          string
+	Confirm          string
+	RefersTo         string
+	Verdict          string
+	Evidence         string
+	Families         []string
+	Consensus        int
+	Members          []CouncilMember
+	Capped           bool
+	origOrder        int
+	auditIDs         map[int64]bool
+}
+
+// AggregateCouncilFindings deduplicates findings across distinct council audits,
+// preserves worst severity (upgrading a primary medium when a sibling raises
+// critical/high), keeps corroborating descriptions, and applies maxFindings
+// without ever dropping primary findings or critical/high findings (WP-2067).
+//
+// Two findings from the same audit (same AuditID) are NEVER merged (C4).
+func AggregateCouncilFindings(in []CouncilFinding, maxFindings int) (kept, dropped []CouncilCluster) {
+	if len(in) == 0 {
+		return nil, nil
+	}
+	if maxFindings <= 0 {
+		maxFindings = DefaultAggregatorMaxFindings
+	}
+
+	var clusters []CouncilCluster
+	var headFamily []string
+	for i, raw := range in {
+		sev := normalizeAggSeverity(raw.Severity)
+		normPath := strings.TrimPrefix(strings.TrimSpace(raw.Path), "./")
+		fam := strings.ToLower(strings.TrimSpace(raw.Family))
+		if fam == "" {
+			fam = "unknown"
+		}
+		member := CouncilMember{
+			FindingID: raw.FindingID,
+			AuditID:   raw.AuditID,
+			Family:    fam,
+			Model:     raw.Model,
+			Severity:  sev,
+			Verdict:   raw.Verdict,
+			Evidence:  strings.TrimSpace(raw.Evidence),
+			IsPrimary: raw.IsPrimary,
+		}
+
+		hit := -1
+		for idx := range clusters {
+			if canMergeCouncil(clusters[idx], raw.AuditID, normPath, raw.Line, raw.Title, raw.Problem) {
+				hit = idx
+				break
+			}
+		}
+		if hit < 0 {
+			c := CouncilCluster{
+				OriginAuditID:   raw.AuditID,
+				OriginFindingID: raw.FindingID,
+				Title:           strings.TrimSpace(raw.Title),
+				Path:            normPath,
+				Line:            raw.Line,
+				Severity:        sev,
+				Problem:         strings.TrimSpace(raw.Problem),
+				Confirm:         strings.TrimSpace(raw.Confirm),
+				RefersTo:        strings.TrimSpace(raw.RefersTo),
+				Verdict:         raw.Verdict,
+				Evidence:        strings.TrimSpace(raw.Evidence),
+				Families:        []string{fam},
+				Consensus:       1,
+				Members:         []CouncilMember{member},
+				origOrder:       i,
+				auditIDs:        map[int64]bool{raw.AuditID: true},
+			}
+			if raw.IsPrimary {
+				c.PrimaryFindingID = raw.FindingID
+				c.PrimarySeverity = sev
+			}
+			clusters = append(clusters, c)
+			headFamily = append(headFamily, fam)
+			continue
+		}
+
+		dst := &clusters[hit]
+		dst.auditIDs[raw.AuditID] = true
+		dst.Members = append(dst.Members, member)
+		if !slices.Contains(dst.Families, fam) {
+			dst.Families = append(dst.Families, fam)
+		}
+		dst.Consensus = len(dst.Families)
+		if raw.IsPrimary && dst.PrimaryFindingID == 0 {
+			dst.PrimaryFindingID = raw.FindingID
+			dst.PrimarySeverity = sev
+		}
+
+		inProb := strings.TrimSpace(raw.Problem)
+		otherProb := inProb
+		otherFam := fam
+		priorTail := ""
+		if aggSeverityRank(sev) < aggSeverityRank(dst.Severity) {
+			// Sibling raised a strictly worse severity: upgrade stored severity
+			// and promote its description while keeping the prior head description
+			// under its original family label and preserving any already-labelled
+			// "\nAlso noted (...)" lines intact (Audit #2493.16).
+			prev := strings.TrimSpace(dst.Problem)
+			if head, tail, hasTail := strings.Cut(prev, "\nAlso noted ("); hasTail {
+				otherProb = strings.TrimSpace(head)
+				priorTail = "\nAlso noted (" + tail
+			} else {
+				otherProb = prev
+			}
+			otherFam = headFamily[hit]
+			headFamily[hit] = fam
+			dst.Severity = sev
+			if strings.TrimSpace(raw.Title) != "" {
+				dst.Title = strings.TrimSpace(raw.Title)
+			}
+			if inProb != "" {
+				dst.Problem = inProb
+			}
+			if raw.Line > 0 {
+				dst.Line = raw.Line
+			}
+		}
+		if otherProb != "" && !strings.Contains(dst.Problem, otherProb) {
+			dst.Problem = strings.TrimSpace(dst.Problem) + "\nAlso noted (" + otherFam + "): " + otherProb
+		}
+		if priorTail != "" && !strings.Contains(dst.Problem, priorTail) {
+			dst.Problem = strings.TrimSpace(dst.Problem) + priorTail
+		}
+		if conf := strings.TrimSpace(raw.Confirm); conf != "" && dst.Confirm == "" {
+			dst.Confirm = conf
+		}
+		if ref := strings.TrimSpace(raw.RefersTo); ref != "" && dst.RefersTo == "" {
+			dst.RefersTo = ref
+		}
+		// Merge verifier verdicts conservatively: confirmed > unrefuted > refuted
+		// so one sibling's refutation never labels a finding that another family
+		// asserted (or the verifier confirmed) as refuted, and replace the
+		// verdict evidence note when the winning verdict changes (Audit #2509.2,
+		// #2518.10).
+		if councilVerdictRank(raw.Verdict) < councilVerdictRank(dst.Verdict) {
+			dst.Verdict = strings.TrimSpace(raw.Verdict)
+			dst.Evidence = strings.TrimSpace(raw.Evidence)
+		} else if councilVerdictRank(raw.Verdict) == councilVerdictRank(dst.Verdict) {
+			if ev := strings.TrimSpace(raw.Evidence); ev != "" && !strings.Contains(dst.Evidence, ev) {
+				if dst.Evidence == "" {
+					dst.Evidence = ev
+				} else {
+					dst.Evidence += "\n" + ev
+				}
+			}
+		}
+	}
+
+	for i := range clusters {
+		unconfirmRefutedSeverity(&clusters[i])
+	}
+
+	slices.SortStableFunc(clusters, func(a, b CouncilCluster) int {
+		if c := aggSeverityRank(a.Severity) - aggSeverityRank(b.Severity); c != 0 {
+			return c
+		}
+		if c := b.Consensus - a.Consensus; c != 0 {
+			return c
+		}
+		return a.origOrder - b.origOrder
+	})
+
+	// Never drop findings already on the canonical primary audit or any
+	// critical/high finding from a sibling (WP-2067 H11). Only cap excess
+	// medium/low sibling-only clusters beyond maxFindings.
+	var mandatory, optional []CouncilCluster
+	for _, c := range clusters {
+		if c.PrimaryFindingID > 0 || c.Severity == "critical" || c.Severity == "high" {
+			mandatory = append(mandatory, c)
+		} else {
+			optional = append(optional, c)
+		}
+	}
+	kept = append(kept, mandatory...)
+	rem := max(maxFindings-len(kept), 0)
+	if len(optional) <= rem {
+		kept = append(kept, optional...)
+	} else {
+		kept = append(kept, optional[:rem]...)
+		for _, d := range optional[rem:] {
+			d.Capped = true
+			dropped = append(dropped, d)
+		}
+	}
+	slices.SortStableFunc(kept, func(a, b CouncilCluster) int {
+		if c := aggSeverityRank(a.Severity) - aggSeverityRank(b.Severity); c != 0 {
+			return c
+		}
+		if c := b.Consensus - a.Consensus; c != 0 {
+			return c
+		}
+		return a.origOrder - b.origOrder
+	})
+	return kept, dropped
+}
+
+// unconfirmRefutedSeverity keeps a cluster from reading "confirmed" at a
+// severity the verifier refuted: when every report at the cluster's severity
+// was refuted and only a lower one confirmed, the severity stands for the
+// session to decide, marked unsupported with both notes (Audit #2544.6).
+func unconfirmRefutedSeverity(c *CouncilCluster) {
+	if councilVerdictRank(c.Verdict) != councilVerdictRank("confirmed") {
+		return
+	}
+	var refuted []string
+	for _, m := range c.Members {
+		if m.Severity != c.Severity {
+			continue
+		}
+		if councilVerdictRank(m.Verdict) != councilVerdictRank("refuted") {
+			return
+		}
+		note := "refuted the " + m.Severity + " report from " + m.Family
+		if m.Evidence != "" {
+			note += ": " + m.Evidence
+		}
+		refuted = append(refuted, note)
+	}
+	if len(refuted) == 0 {
+		return
+	}
+	note := "The verifier confirmed only a lower-severity report; it " + strings.Join(refuted, "; it ")
+	if c.Evidence != "" {
+		note += "\nOn the lower-severity report: " + c.Evidence
+	}
+	c.Verdict, c.Evidence = "unsupported", note
+}
+
+func councilVerdictRank(verdict string) int {
+	switch strings.ToLower(strings.TrimSpace(verdict)) {
+	case "confirmed":
+		return 0
+	case "refuted":
+		return 2
+	default:
+		return 1
+	}
+}
+
+func canMergeCouncil(dst CouncilCluster, auditID int64, normPath string, line int, title, problem string) bool {
+	// C4 invariant: NEVER merge two findings from the same audit.
+	if auditID != 0 && dst.auditIDs[auditID] {
+		return false
+	}
+	if dst.Path == "" || normPath == "" || !strings.EqualFold(dst.Path, normPath) {
+		return false
+	}
+	if (dst.Line == 0) != (line == 0) {
+		return false
+	}
+	if dst.Line > 0 && line > 0 {
+		diff := dst.Line - line
+		if diff < 0 {
+			diff = -diff
+		}
+		if diff > 5 {
+			return false
+		}
+	}
+	if dst.Line == 0 && line == 0 {
+		return claimsOverlapRatio(dst.Title+" "+dst.Problem, title+" "+problem, 4, 0.70)
+	}
+	return claimsOverlapRatio(dst.Title+" "+dst.Problem, title+" "+problem, 4, 0.60)
+}

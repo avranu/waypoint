@@ -85,7 +85,7 @@ func heldWork(top, base string) []string {
 // for every read there). It prints what it does as it goes, so a command cut
 // off during the setup has already said where to work, and answers with the
 // folder whose git state to report.
-func (c *cli) ownWorktree(dir, key string) (at string) {
+func (c *cli) ownWorktree(dir, key string, stackBase ...string) (at string) {
 	if c.noOwnWorktree || os.Getenv(noWorktreeEnv) != "" || c.agentHeader() == "" {
 		return dir
 	}
@@ -133,13 +133,17 @@ func (c *cli) ownWorktree(dir, key string) (at string) {
 	}
 	var made madeWorktree
 	if existing == "" {
+		fromBase := ""
+		if len(stackBase) > 0 {
+			fromBase = stackBase[0]
+		}
 		switch {
 		case held.revive != "":
 			made, err = makeWorktree(ctx, repo, slug, held.revive, "", false, c.note)
 		case cont.branch != "":
 			made, err = makeWorktree(ctx, repo, cont.slug, cont.branch, cont.from, false, c.note)
 		default:
-			made, err = makeWorktree(ctx, repo, slug, "", "", false, c.note)
+			made, err = makeWorktree(ctx, repo, slug, "", fromBase, false, c.note)
 		}
 		if err != nil {
 			if again, e2 := worktreeRepoAt(ctx, top); e2 == nil {

@@ -13,10 +13,14 @@ import "time"
 
 // Check phases, categories, tiers, diff types, modes, and verdicts.
 const (
+	PhasePreTask = "pre_task"
 	PhasePreShip = "pre_ship"
 
 	CategoryLLMCheck      = "llm_check"
 	CategoryDeterministic = "deterministic"
+	CategoryMultiModel    = "multi_model"
+	CategoryPreTask       = "pre_task"
+	CategoryPreTaskCustom = "pre_task_custom"
 
 	TierMechanical   = "mechanical"
 	TierJudgment     = "judgment"
@@ -38,6 +42,28 @@ const (
 	VerdictFail    = "fail"
 	VerdictSkipped = "skipped"
 	VerdictError   = "error"
+)
+
+// Pre-task execution phases and built-in block kinds (WP-2075).
+const (
+	PreTaskPhasePreLaunch    = "pre_launch"
+	PreTaskPhasePostWorktree = "post_worktree"
+
+	PreTaskGitSync        = "git_sync"
+	PreTaskStackBase      = "stack_base_detect"
+	PreTaskPrepRefresh    = "prep_refresh"
+	PreTaskContextMetrics = "context_metrics_refresh"
+	PreTaskCustomCommand  = "custom_command"
+)
+
+// TrustStatus values for custom pre-task commands (WP-2075, C2).
+const (
+	TrustOwnerAuthorized  = "owner_authorized"
+	TrustRevokedAuthor    = "revoked_author"
+	TrustViewerNotAllowed = "viewer_not_allowed"
+	TrustRepoNotAttached  = "repo_not_attached"
+	TrustLocalTrusted     = "local_trusted"
+	TrustLocalUntrusted   = "local_untrusted"
 )
 
 // Inheritance layer names reported in Provenance.
@@ -141,6 +167,148 @@ func (o *AggregatorOverride) IsEmpty() bool {
 	return o == nil || o.MaxFindings == nil
 }
 
+// MultiModelConfig controls multi-model adversarial reviews across model
+// families (grok, claude, gemini, mistral, deepseek) and OpenLLMs /feedback
+// reporting (WP-2067, WP-ADR167).
+type MultiModelConfig struct {
+	Enabled              bool              `json:"enabled"`
+	Families             []string          `json:"families"`
+	FamilyTargets        map[string]string `json:"family_targets,omitempty"`
+	TriggerStakes        []string          `json:"trigger_stakes"`
+	FirstRoundOnly       bool              `json:"first_round_only"`
+	MaxConcurrentGateway int               `json:"max_concurrent_gateway"`
+	ReportOpenLLMs       bool              `json:"report_openllms"`
+}
+
+// MultiModelOverride is a sparse override for MultiModelConfig.
+type MultiModelOverride struct {
+	Enabled              *bool              `json:"enabled,omitempty"`
+	Families             *[]string          `json:"families,omitempty"`
+	FamilyTargets        map[string]*string `json:"family_targets,omitempty"`
+	TriggerStakes        *[]string          `json:"trigger_stakes,omitempty"`
+	FirstRoundOnly       *bool              `json:"first_round_only,omitempty"`
+	MaxConcurrentGateway *int               `json:"max_concurrent_gateway,omitempty"`
+	ReportOpenLLMs       *bool              `json:"report_openllms,omitempty"`
+}
+
+// IsEmpty reports whether the multi-model override sets no fields.
+func (o *MultiModelOverride) IsEmpty() bool {
+	if o == nil {
+		return true
+	}
+	if o.Enabled != nil || o.Families != nil || o.TriggerStakes != nil || o.FirstRoundOnly != nil || o.MaxConcurrentGateway != nil || o.ReportOpenLLMs != nil {
+		return false
+	}
+	for _, v := range o.FamilyTargets {
+		if v != nil {
+			return false
+		}
+	}
+	return true
+}
+
+// PreTaskBlockMeta describes one built-in pre-task step supported by the runtime.
+type PreTaskBlockMeta struct {
+	ID                string `json:"id"`
+	Kind              string `json:"kind"`
+	Label             string `json:"label"`
+	DefaultPhase      string `json:"default_phase"`
+	DefaultEnabled    bool   `json:"default_enabled"`
+	DefaultStaleHours int    `json:"default_stale_hours,omitempty"`
+	DefaultTimeoutSec int    `json:"default_timeout_sec"`
+	Description       string `json:"description"`
+}
+
+// PreTaskBlock is a resolved effective pre-task step (built-in or custom command).
+type PreTaskBlock struct {
+	ID            string `json:"id"`
+	Kind          string `json:"kind"`
+	Label         string `json:"label"`
+	Phase         string `json:"phase"`
+	Enabled       bool   `json:"enabled"`
+	Blocking      bool   `json:"blocking,omitempty"`
+	StaleHours    int    `json:"stale_hours,omitempty"`
+	TimeoutSec    int    `json:"timeout_sec,omitempty"`
+	Command       string `json:"command,omitempty"`
+	CommandSHA256 string `json:"command_sha256,omitempty"`
+	Source        string `json:"source,omitempty"`
+	// Trust metadata populated by GetPreTaskPlan for custom_command blocks (C2).
+	AuthorID     int64  `json:"-"`
+	Authorized   bool   `json:"authorized,omitempty"`
+	TrustStatus  string `json:"trust_status,omitempty"`
+	TrustReason  string `json:"trust_reason,omitempty"`
+	ConfiguredBy string `json:"configured_by,omitempty"`
+}
+
+// EffectivePhase returns the canonical phase for b so default-phase custom
+// commands always run in post_worktree and never fall through (WP-2075, H10).
+func (b PreTaskBlock) EffectivePhase() string {
+	switch b.Phase {
+	case PreTaskPhasePreLaunch, PreTaskPhasePostWorktree:
+		return b.Phase
+	}
+	if b.Kind == PreTaskCustomCommand {
+		return PreTaskPhasePostWorktree
+	}
+	return PreTaskPhasePreLaunch
+}
+
+// PreTaskBlockOverride is a sparse override for one built-in pre-task block.
+type PreTaskBlockOverride struct {
+	Enabled    *bool `json:"enabled,omitempty"`
+	Blocking   *bool `json:"blocking,omitempty"`
+	StaleHours *int  `json:"stale_hours,omitempty"`
+	TimeoutSec *int  `json:"timeout_sec,omitempty"`
+}
+
+// CustomPreTaskCommand is an owner-configured shell command run during pre-task
+// preparation once authorized by an active project owner and trusted locally on
+// the runner (WP-2075, C2).
+type CustomPreTaskCommand struct {
+	ID         string `json:"id"`
+	Label      string `json:"label,omitempty"`
+	Phase      string `json:"phase,omitempty"` // "" or "post_worktree" (default) | "pre_launch"
+	Command    string `json:"command"`
+	Enabled    bool   `json:"enabled"`
+	Blocking   bool   `json:"blocking,omitempty"`
+	TimeoutSec int    `json:"timeout_sec,omitempty"`
+	// AuthorID is server-managed: the user ID of the project owner who authored
+	// or last modified this specific command (audit 2455.10). Unrelated saves
+	// by another owner preserve AuthorID so a demoted owner's command is never
+	// silently re-authorized.
+	AuthorID int64 `json:"author_id,omitempty"`
+}
+
+// PreTaskPlan is returned by GET /api/v1/projects/{key}/pipeline/pre-task/{issueKey}.
+type PreTaskPlan struct {
+	ProjectKey      string         `json:"project_key"`
+	IssueKey        string         `json:"issue_key"`
+	Repo            string         `json:"repo,omitempty"`
+	Blocks          []PreTaskBlock `json:"blocks"`
+	RecommendedBase string         `json:"recommended_base,omitempty"`
+	StackPRNumber   int            `json:"stack_pr_number,omitempty"`
+	StackPRTitle    string         `json:"stack_pr_title,omitempty"`
+	StackReason     string         `json:"stack_reason,omitempty"`
+	PrepMissing     bool           `json:"prep_missing,omitempty"`
+	PrepStale       bool           `json:"prep_stale,omitempty"`
+	PrepReason      string         `json:"prep_reason,omitempty"`
+	BaselineNotes   []string       `json:"baseline_notes"`
+}
+
+// RecordPreTaskRunInput is posted by a runner to record and audit one pre-task
+// step execution against an issue (WP-2075).
+type RecordPreTaskRunInput struct {
+	Repo          string `json:"repo,omitempty"`
+	BlockID       string `json:"block_id"`
+	Phase         string `json:"phase,omitempty"`
+	Verdict       string `json:"verdict"`
+	DurationMS    int64  `json:"duration_ms"`
+	Summary       string `json:"summary,omitempty"`
+	CommandSHA256 string `json:"command_sha256,omitempty"`
+	RunnerName    string `json:"runner_name,omitempty"`
+	TrustStatus   string `json:"trust_status,omitempty"`
+}
+
 // Config is the fully resolved effective pipeline configuration for a
 // (user, project, repo) tuple.
 type Config struct {
@@ -149,6 +317,8 @@ type Config struct {
 	Deterministic  map[string]DeterministicConfig `json:"deterministic"`
 	Loop           LoopPolicy                     `json:"loop"`
 	Aggregator     AggregatorConfig               `json:"aggregator"`
+	MultiModel     MultiModelConfig               `json:"multi_model"`
+	PreTask        []PreTaskBlock                 `json:"pre_task"`
 }
 
 // ConfigOverride is a sparse patch stored at the user, project, or repo layer.
@@ -159,11 +329,14 @@ type ConfigOverride struct {
 	Deterministic  map[string]DeterministicOverride `json:"deterministic,omitempty"`
 	Loop           *LoopPolicyOverride              `json:"loop,omitempty"`
 	Aggregator     *AggregatorOverride              `json:"aggregator,omitempty"`
+	MultiModel     *MultiModelOverride              `json:"multi_model,omitempty"`
+	PreTask        map[string]PreTaskBlockOverride  `json:"pre_task,omitempty"`
+	CustomPreTask  []CustomPreTaskCommand           `json:"custom_pre_task,omitempty"`
 }
 
 // IsEmpty reports whether the override contains no explicit fields.
 func (o ConfigOverride) IsEmpty() bool {
-	if o.ExpandedChecks != nil {
+	if o.ExpandedChecks != nil || len(o.CustomPreTask) > 0 {
 		return false
 	}
 	for _, c := range o.Checks {
@@ -176,8 +349,13 @@ func (o ConfigOverride) IsEmpty() bool {
 			return false
 		}
 	}
-	if !o.Loop.IsEmpty() || !o.Aggregator.IsEmpty() {
+	if !o.Loop.IsEmpty() || !o.Aggregator.IsEmpty() || !o.MultiModel.IsEmpty() {
 		return false
+	}
+	for _, p := range o.PreTask {
+		if p.Enabled != nil || p.Blocking != nil || p.StaleHours != nil || p.TimeoutSec != nil {
+			return false
+		}
 	}
 	return true
 }
@@ -212,6 +390,8 @@ type LayerProvenance struct {
 	Deterministic  map[string]string `json:"deterministic"`   // det_id -> system | user | project | repo
 	Loop           string            `json:"loop"`            // system | user | project | repo
 	Aggregator     string            `json:"aggregator"`      // system | user | project | repo
+	MultiModel     string            `json:"multi_model"`     // system | user | project | repo
+	PreTask        map[string]string `json:"pre_task"`        // block_id -> system | user | project | repo
 }
 
 // ResolvedPipeline is returned by GET/PUT/DELETE /api/v1/projects/{key}/pipeline.
@@ -228,6 +408,7 @@ type ResolvedPipeline struct {
 	RepoOverrides        []string            `json:"repo_overrides"`
 	Catalog              []CheckMeta         `json:"catalog"`
 	DeterministicCatalog []DeterministicMeta `json:"deterministic_catalog"`
+	PreTaskCatalog       []PreTaskBlockMeta  `json:"pre_task_catalog"`
 	UpdatedAt            *time.Time          `json:"updated_at,omitempty"`
 }
 
@@ -255,6 +436,24 @@ type CheckRunRecord struct {
 	DurationMS     int64     `json:"duration_ms"`
 	Summary        string    `json:"summary,omitempty"`
 	CreatedAt      time.Time `json:"created_at"`
+}
+
+// ListCheckRunsFilter narrows server-side quality_check_runs queries so repo
+// scopes, efficacy drill-down slices, and search filters never truncate behind
+// unrelated rows (WP-2078).
+type ListCheckRunsFilter struct {
+	IssueID    int64
+	Repo       string
+	Phase      string
+	Category   string
+	CheckName  string
+	Verdict    string
+	Model      *string // nil = any; non-nil = exact match (including "")
+	JudgeModel *string // nil = any; non-nil = exact match (including "")
+	DiffType   *string // nil = any; non-nil = exact match (including "")
+	Query      string  // case-insensitive substring on issue_key, check_name, model, summary
+	Days       int     // >0 restricts created_at >= now - days*24h
+	Limit      int     // default 50; max 200 (or 500 when IssueID > 0)
 }
 
 // AuditCheckMarkCounts holds recomputed author-settled counts per check name for an audit.

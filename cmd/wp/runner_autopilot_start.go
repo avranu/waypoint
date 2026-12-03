@@ -160,9 +160,91 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	worktree := filepath.Join(rl.root, autopilotWorktrees, name)
 	freeStaleLocks(ctx, rl.root, in.Key, say)
 	base := autopilotResult{Via: "start", Kept: p.sweepWorktrees(ctx, run, in, rl, worktree)}
+	jobStart := time.Now()
+	projKey, _, _ := strings.Cut(in.Key, "-")
+	// Track pre-task budget separately from worktree-setup time so a slow
+	// .waypoint/worktree-setup never starves a blocking 600s post_worktree
+	// custom command (audit 2530.1).
+	preLaunchStart := time.Now()
+	preLaunchCtx, preLaunchCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+	preLaunch := p.runPreTaskPreLaunch(preLaunchCtx, rl.root, projKey, in.Key, say)
+	preLaunchCancel()
+	preTaskSpent := time.Since(preLaunchStart)
+	if w := preLaunch.warningText(); w != "" {
+		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	}
+	if preLaunch.Blocked {
+		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
+	}
+	preNotes := append([]string{}, preLaunch.Notes...)
 	if !p.stepWanted(ctx, in.Step, run.id) {
 		say("the step no longer wants this job: nothing started")
 		return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
+	}
+	// Prepare the worktree (using RecommendedBase when stack_base_detect found
+	// one) and run worktree setup + post_worktree pre-task blocks BEFORE
+	// launching Claude Code so refs, setup, and blocking gates settle first (WP-2075, H10).
+	setupRan := false
+	prepOpts := worktreePrepOpts{
+		StackBase:     preLaunch.StackBase,
+		BlockingStack: hasBlockingStackBase(preLaunch.Plan),
+		// Without git_sync a new worktree would start from stale refs (audit
+		// 2540.14).
+		FetchIfNew: !preLaunch.GitSynced,
+	}
+	if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, name, prepOpts, say); prepErr != nil {
+		// Fail closed if any blocking post_worktree or blocking stack_base step
+		// depends on the prepared worktree (audit 2455.5).
+		if hasBlockingPostWorktree(preLaunch.Plan) || (preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
+			return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
+		}
+		say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
+	} else if wt != "" {
+		worktree = wt
+		if prepWarn != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+			preNotes = append(preNotes, prepWarn)
+		}
+		if preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
+			return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
+		}
+		effectiveStackBase := ""
+		if stacked {
+			effectiveStackBase = preLaunch.StackBase
+		}
+		if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
+			preNotes = append(preNotes, note)
+		}
+		// Run worktree setup under the job's ctx (not preTaskCtx) so it keeps
+		// its full 10-minute autopilotSetupLimit, and only mark setupRan when
+		// it succeeds so retries/post-launch can recover a failed setup (2516.1).
+		if created || fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+			if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			} else {
+				setupRan = true
+			}
+		}
+		postBudget := max(maxPreTaskPhaseBudget-preTaskSpent, 0)
+		postCtx, postCancel := context.WithTimeout(ctx, postBudget)
+		postOut := p.runPreTaskPostWorktree(postCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+		postCancel()
+		if w := postOut.warningText(); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
+		preNotes = append(preNotes, postOut.Notes...)
+		if postOut.Blocked {
+			return held(postOut.holdReason(), "%s", postOut.BlockReason)
+		}
+	}
+	// Refuse to launch tmux if pre-task + setup left too little time before the
+	// 30m autopilot job deadline (audit 2541.1).
+	preLaunchLimit := restartPreExitMaxElapsed
+	if setupStillToRun(rl.root, worktree, setupRan) {
+		preLaunchLimit = restartPreExitMaxNoSetup
+	}
+	if time.Since(jobStart) >= preLaunchLimit {
+		return held("pre_task_timeout", "pre-task preparation left too little time before the autopilot job deadline to start safely")
 	}
 	tmuxName := fmt.Sprintf("%s%s-%d", autopilotStartingPrefix(p.id), name, run.id)
 	args := []string{"new-session", "-d", "-P", "-F", "#{pane_id}", "-s", tmuxName, "-c", rl.root, "-x", "200", "-y", "50"}
@@ -207,14 +289,16 @@ func (p *runnerProc) execAutopilotStart(ctx context.Context, run *jobRun, in aut
 	if !waitUntil(ctx, 10*time.Second, func() bool { return dirExists(worktree) }) {
 		return ended("the new session's worktree didn't appear at %s", worktree)
 	}
-	if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
-		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	if !setupRan {
+		if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
+			base.Warning = strings.TrimSpace(base.Warning + " " + w)
+		}
 	}
 	if !p.stepWanted(ctx, in.Step, run.id) {
 		say("the step no longer wants this job: closing the new session")
 		return giveUp(autopilotResult{Outcome: "unwanted"})
 	}
-	o := p.promptSession(ctx, run, in, worktree, "", pane, next.PID, next.SessionID, base)
+	o := p.promptSession(ctx, run, in, worktree, "", pane, next.PID, next.SessionID, base, dedupeStrings(preNotes))
 	r, ok := o.Result.(autopilotResult)
 	if ok && (r.Outcome == "cleared" || r.Outcome == "unwanted") {
 		return giveUp(r)

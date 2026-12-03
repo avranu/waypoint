@@ -183,9 +183,166 @@ func shellWord(s string) string {
 // screen checks have passed.
 func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopilotJob, dir string, s *ccSession, socket, pane string, rl *relaunch) outcome {
 	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }
+	held := func(reason, format string, a ...any) outcome {
+		d := fmt.Sprintf(format, a...)
+		say("held: %s", d)
+		return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: reason, Detail: d}}
+	}
 	base := autopilotResult{Via: "restart", Warning: p.planWorktree(ctx, rl)}
 	if base.Warning != "" {
 		say("%s", base.Warning)
+	}
+	jobStart := time.Now()
+	projKey, _, _ := strings.Cut(in.Key, "-")
+	// Track pre-task budget separately from worktree-setup time so a slow
+	// .waypoint/worktree-setup never starves a blocking 600s post_worktree
+	// custom command (audit 2530.1).
+	preLaunchStart := time.Now()
+	preLaunchCtx, preLaunchCancel := context.WithTimeout(ctx, maxPreTaskPhaseBudget)
+	// Always resolve the pre-task plan even when rl.root is empty so blocking
+	// pre-task gates and server errors fail closed before /exit (audit 2472.2).
+	preLaunch := p.runPreTaskPreLaunch(preLaunchCtx, rl.root, projKey, in.Key, say)
+	preLaunchCancel()
+	preTaskSpent := time.Since(preLaunchStart)
+	// preparedSinceIdle: pre-task steps or worktree preparation ran since the
+	// session was seen idle, so it is looked at again before /exit (audit
+	// 2540.46).
+	preparedSinceIdle := preLaunch.Plan != nil
+	if w := preLaunch.warningText(); w != "" {
+		base.Warning = strings.TrimSpace(base.Warning + " " + w)
+	}
+	if preLaunch.Blocked {
+		return held(preLaunch.holdReason(), "%s", preLaunch.BlockReason)
+	}
+	preNotes := append([]string{}, preLaunch.Notes...)
+
+	// Prepare the new task's worktree and run setup + ALL post_worktree
+	// pre-task blocks BEFORE typing /exit (including when reusing the idle
+	// session's own worktree) so any blocking failure or slow setup holds
+	// without killing the running session (audit 2455.4, 2455.5, 2472.1).
+	worktree := ""
+	worktreeNamePicked := ""
+	setupRan := false
+	if !rl.worktree && hasBlockingPostWorktree(preLaunch.Plan) {
+		return held("pre_task_blocked", "blocking post_worktree pre-task step requires a worktree")
+	}
+	if !rl.worktree && preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan) {
+		return held("pre_task_blocked", "blocking stack_base_detect requires a worktree to stack onto %s", preLaunch.StackBase)
+	}
+	pinnedWorktree := false
+	if rl.worktree {
+		// Reuse a pinned structured stage worktree when it already exists under
+		// .claude/worktrees/ so clean-session transitions stay on the same branch
+		// without clobbering unpushed stage commits (WP-2076 + WP-2075).
+		if in.Worktree != "" {
+			picked, fallbackReason := resolvePinnedWorktreeNameForPID(ctx, rl.root, in.Worktree, s.PID, say)
+			if picked != "" {
+				worktreeNamePicked = picked
+				pinnedWorktree = true
+			} else if fallbackReason != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + fallbackReason)
+				preNotes = append(preNotes, fallbackReason)
+			}
+		}
+		if worktreeNamePicked == "" {
+			// Allow reusing the idle session's own locked worktree before /exit (audit 2481.4).
+			worktreeNamePicked = worktreeNameForPID(ctx, rl.root, in.Key, s.PID)
+		}
+		if worktreeNamePicked == "" {
+			return held("no_worktree", "no worktree for this session: every name for %s is taken", in.Key)
+		}
+		worktree = filepath.Join(rl.root, autopilotWorktrees, worktreeNamePicked)
+		// Always clear dead-owner locks and missing-folder records before
+		// preparing; freeStaleLocks only unlocks locks whose owner PID is gone
+		// so s.PID's own live lock is never disturbed here.
+		freeStaleLocks(ctx, rl.root, in.Key, say)
+		if pinnedWorktree {
+			freeStaleWorktreeLock(ctx, rl.root, worktree, say)
+		}
+		prepOpts := worktreePrepOpts{
+			StackBase:     preLaunch.StackBase,
+			BlockingStack: hasBlockingStackBase(preLaunch.Plan),
+			FetchIfNew:    !preLaunch.GitSynced,
+			Pinned:        pinnedWorktree,
+		}
+		if wt, created, stacked, prepWarn, prepErr := p.prepareAutopilotWorktree(ctx, rl.root, worktreeNamePicked, prepOpts, say); prepErr != nil {
+			if hasBlockingPostWorktree(preLaunch.Plan) || (!pinnedWorktree && preLaunch.StackBase != "" && hasBlockingStackBase(preLaunch.Plan)) {
+				return held("pre_task_blocked", "couldn't prepare worktree for blocking pre-task step: %v", prepErr)
+			}
+			say("pre-launch worktree prepare skipped (%v); Claude Code will create %s", prepErr, worktree)
+		} else if wt != "" {
+			worktree = wt
+			if prepWarn != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + prepWarn)
+				preNotes = append(preNotes, prepWarn)
+			}
+			if !pinnedWorktree && preLaunch.StackBase != "" && !stacked && hasBlockingStackBase(preLaunch.Plan) {
+				return held("pre_task_blocked", "worktree %s is not based on blocking stack base %s", worktree, preLaunch.StackBase)
+			}
+			effectiveStackBase := ""
+			if stacked {
+				effectiveStackBase = preLaunch.StackBase
+			}
+			if note := stackNoteForWorktree(preLaunch.Plan, stacked); note != "" {
+				preNotes = append(preNotes, note)
+			}
+			// Run worktree setup under the job's ctx (not preTaskCtx) so it
+			// keeps its full 10m autopilotSetupLimit, and only mark setupRan
+			// on success so failed setups are retried (audit 2516.1).
+			if created || fileExists(filepath.Join(worktree, autopilotSetupFile)) {
+				if w := runWorktreeSetup(ctx, run, worktree, "", in.Agent); w != "" {
+					base.Warning = strings.TrimSpace(base.Warning + " " + w)
+				} else {
+					setupRan = true
+				}
+			}
+			postBudget := max(maxPreTaskPhaseBudget-preTaskSpent, 0)
+			postCtx, postCancel := context.WithTimeout(ctx, postBudget)
+			postOut := p.runPreTaskPostWorktree(postCtx, preLaunch.Plan, preLaunch.LocalRepo, worktree, projKey, in.Key, effectiveStackBase, say)
+			postCancel()
+			if w := postOut.warningText(); w != "" {
+				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			}
+			preNotes = append(preNotes, postOut.Notes...)
+			if postOut.Blocked {
+				return held(postOut.holdReason(), "%s", postOut.BlockReason)
+			}
+		}
+		preparedSinceIdle = true
+	}
+
+	// Refuse to type /exit if pre-task/setup work left too little time before
+	// the server's 30m autopilotRunningJobMax cutoff (leaving 9m for ~8m05s
+	// post-/exit waits when setup already ran, or 19m when setup still needs
+	// to run after /exit; audit 2481.2, 2503.1, 2516.9).
+	preExitLimit := restartPreExitMaxElapsed
+	if setupStillToRun(rl.root, worktree, setupRan) {
+		preExitLimit = restartPreExitMaxNoSetup
+	}
+	if time.Since(jobStart) >= preExitLimit {
+		return held("pre_task_timeout", "pre-task preparation left too little time before the autopilot job deadline to restart safely")
+	}
+
+	// Re-verify session idle status, empty input box, and stepWanted right
+	// before sending /exit whenever pre-task/worktree preparation ran above
+	// (audit 2455.3).
+	if preparedSinceIdle {
+		if cur, err := readCCSession(claudeConfigDir(), s.PID); err != nil {
+			return held("gone", "the session exited while pre-task steps ran")
+		} else if cur.Status != "idle" {
+			return held("busy", "the session became %s while pre-task steps ran", cmpStr(cur.Status, "busy"))
+		}
+		if box, err := readPenBox(ctx, socket, pane); err != nil {
+			return held("screen", "can't read its tmux pane after pre-task steps: %v", err)
+		} else if !box.found {
+			return held("screen", "its input box isn't on the screen after pre-task steps")
+		} else if box.text != "" {
+			return held("draft", "%s: it waits until that is sent or cleared", draftHeldWhy(box.text, ""))
+		}
+		if !p.stepWanted(ctx, in.Step, run.id) {
+			say("the step no longer wants this job: nothing typed")
+			return outcome{State: "done", Result: autopilotResult{Outcome: "unwanted"}}
+		}
 	}
 	var unshipped chan []string
 	ended := func(format string, a ...any) outcome {
@@ -234,21 +391,17 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if !waitUntil(ctx, 30*time.Second, gone) {
 		return failed("typed /exit, but Claude Code was still running 30 s later")
 	}
-	worktree := ""
-	if rl.worktree {
-		// Distinguish reusing a pinned structured stage worktree (reusedPinned=true:
-		// carries the previous stage's branch and commits and must not be recreated
-		// or re-stacked by pre-task worktree prep) from picking a fresh worktree
-		// (WP-2076, composable with WP-2075). Always call freeStaleLocks so a
-		// dead-owner lock left by a crashed earlier stage is still lifted.
-		name, reusedPinned := pickRestartWorktree(ctx, rl.root, in.Key, in.Worktree, say)
-		_ = reusedPinned
-		if name == "" {
-			return ended("no worktree for this session: every name for %s is taken", in.Key)
-		}
-		worktree = filepath.Join(rl.root, autopilotWorktrees, name)
+	// Always lift stale locks after the old session has exited (including any
+	// lock left by s.PID or a crashed earlier stage on a pinned worktree) so
+	// Claude Code's --worktree never meets an orphaned lock.
+	if rl.root != "" {
 		freeStaleLocks(ctx, rl.root, in.Key, say)
-		rl.args = append([]string{"--worktree", name}, rl.args...)
+		if pinnedWorktree && worktree != "" {
+			freeStaleWorktreeLock(ctx, rl.root, worktree, say)
+		}
+	}
+	if rl.worktree && worktreeNamePicked != "" {
+		rl.args = append([]string{"--worktree", worktreeNamePicked}, rl.args...)
 	}
 	if rl.root != "" {
 		spare := worktree
@@ -298,14 +451,16 @@ func (p *runnerProc) restartSession(ctx context.Context, run *jobRun, in autopil
 	if worktree != "" {
 		if waitUntil(ctx, 10*time.Second, func() bool { return dirExists(worktree) }) {
 			dir = worktree
-			if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
-				base.Warning = strings.TrimSpace(base.Warning + " " + w)
+			if !setupRan {
+				if w := runWorktreeSetup(ctx, run, worktree, next.SessionID, in.Agent); w != "" {
+					base.Warning = strings.TrimSpace(base.Warning + " " + w)
+				}
 			}
 		} else {
 			return ended("the new session's worktree didn't appear at %s, so it isn't prompted from the checkout", worktree)
 		}
 	}
-	done := p.promptSession(ctx, run, in, dir, socket, pane, next.PID, next.SessionID, base)
+	done := p.promptSession(ctx, run, in, dir, socket, pane, next.PID, next.SessionID, base, dedupeStrings(preNotes))
 	if r, ok := done.Result.(autopilotResult); ok && unshipped != nil {
 		r.Unshipped = <-unshipped
 		done.Result = r
@@ -339,6 +494,61 @@ func waitUntil(ctx context.Context, limit time.Duration, ok func() bool) bool {
 		}
 		if !time.Now().Before(end) || !sleepCtx(ctx, autopilotPoll) {
 			return false
+		}
+	}
+}
+
+// resolvePinnedWorktreeNameForPID validates a pinned structured stage worktree
+// path against <root>/.claude/worktrees/<single-child> and returns its name if
+// it is a registered git worktree unlocked by other processes (ignoring
+// allowPID, the restarting session itself). When it falls back, fallbackReason
+// explains why so both the run log and the next stage's prompt record it
+// (WP-2076, WP-2075).
+func resolvePinnedWorktreeNameForPID(ctx context.Context, root, pinned string, allowPID int, say func(string, ...any)) (name, fallbackReason string) {
+	if pinned == "" {
+		return "", ""
+	}
+	fallback := func(format string, a ...any) (string, string) {
+		msg := fmt.Sprintf(format, a...)
+		if say != nil {
+			say("%s", msg)
+		}
+		return "", msg
+	}
+	if !dirExists(pinned) {
+		return fallback("pinned worktree %s does not exist; falling back to a fresh worktree", pinned)
+	}
+	wtBase := filepath.Join(root, autopilotWorktrees)
+	rel, err := filepath.Rel(tidyReal(wtBase), tidyReal(pinned))
+	if err != nil || rel == "" || rel == "." || strings.HasPrefix(rel, "..") || strings.ContainsRune(rel, filepath.Separator) {
+		return fallback("pinned worktree %s is outside %s; falling back to a fresh worktree", pinned, wtBase)
+	}
+	if !isRegisteredWorktree(ctx, root, pinned) {
+		return fallback("pinned worktree %s is not a registered git worktree; falling back to a fresh worktree", pinned)
+	}
+	if lockedByOtherExcept(ctx, root, pinned, allowPID) {
+		return fallback("pinned worktree %s is locked by another process; falling back to a fresh worktree", pinned)
+	}
+	return rel, ""
+}
+
+// freeStaleWorktreeLock unlocks path if it is a registered worktree whose lock
+// owner PID is dead (WP-1370, WP-2076), without touching live locks.
+func freeStaleWorktreeLock(ctx context.Context, root, path string, say func(format string, a ...any)) {
+	if root == "" || path == "" {
+		return
+	}
+	repo, err := worktreeRepoAt(ctx, root)
+	if err != nil {
+		return
+	}
+	want := tidyReal(path)
+	_, held := reclaimWhere(ctx, repo, root, func(w tidyWorktree) bool {
+		return tidyReal(w.path) == want
+	}, "")
+	for _, t := range held.taken {
+		if say != nil {
+			say("took over %s: the agent that locked it is gone", t)
 		}
 	}
 }

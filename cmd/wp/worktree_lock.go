@@ -453,9 +453,17 @@ func (c continuation) explain() string {
 		who, c.heldAt, c.why, c.from, c.branch, c.maps(), c.branch, c.heldAt)
 }
 
-// lockedByOther says whether the worktree at path is locked and its owner
+// lockedByOther reports whether the worktree at path is locked and its owner
 // isn't shown gone.
 func lockedByOther(ctx context.Context, root, path string) bool {
+	return lockedByOtherExcept(ctx, root, path, 0)
+}
+
+// lockedByOtherExcept reports whether the worktree at path is locked and its
+// owner isn't shown gone, ignoring a lock held by ignorePID on this host so an
+// autopilot restart can pick its own idle session's worktree before typing
+// /exit (audit 2481.4).
+func lockedByOtherExcept(ctx context.Context, root, path string, ignorePID int) bool {
 	repo, err := worktreeRepoAt(ctx, root)
 	if err != nil {
 		return false
@@ -464,6 +472,25 @@ func lockedByOther(ctx context.Context, root, path string) bool {
 	if w == nil || !w.locked {
 		return false
 	}
+	if ignorePID > 0 && lockMatchesPID(w.lockReason, ignorePID) {
+		return false
+	}
 	gone, _ := lockJudge(repo.common, *w)
 	return !gone
+}
+
+// lockMatchesPID reports whether a worktree lock reason names pid on this host.
+func lockMatchesPID(reason string, pid int) bool {
+	m := lockReasonRE.FindStringSubmatch(strings.TrimSpace(reason))
+	if m == nil {
+		return false
+	}
+	got, err := strconv.Atoi(m[1])
+	if err != nil || got != pid {
+		return false
+	}
+	if m[3] != "" && m[3] != lockHost() {
+		return false
+	}
+	return true
 }

@@ -932,7 +932,25 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		if err := s.loadFindings(ctx, a); err != nil {
 			return false, "", err
 		}
-		in.ReadNothing = a.readNothing()
+		// Never close a pending round via wp ship while multi-model council
+		// siblings are unsettled: wait while siblings are running, or settle
+		// finished siblings onto a before checking roundTodo (Audit #2518.2).
+		// Derive the audit anchor timestamp from work_log/a directly so this
+		// works identically whether a is the primary, :other, or :sonnet audit.
+		var createdAt, auditAt int64
+		var runID sql.NullInt64
+		_ = s.db.R.QueryRowContext(ctx, `SELECT created_at, coalesce(audit_at, 0), run_id FROM work_log WHERE id = ?`, roundID).Scan(&createdAt, &auditAt, &runID)
+		if !a.CreatedAt.IsZero() && a.CreatedAt.UnixMilli() > auditAt {
+			auditAt = a.CreatedAt.UnixMilli()
+		}
+		rev := &roundRow{id: roundID, issueID: g.issueID, key: g.key, createdAt: createdAt, runID: runID}
+		st := &stepRow{userID: g.x.userID, projectID: a.projectID, sessionID: g.x.ID}
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, roundBeforePR(ctx, s.db.R, roundID), a, auditAt, s.nowMS()); cerr != nil {
+			return false, "", cerr
+		} else if waitCouncil != "" {
+			return false, "", nil
+		}
+		in.ReadNothing = a.readNothing() && len(a.Findings) == 0
 		todo = s.roundTodo(ctx, a)
 		in.Undecided = len(todo)
 	}

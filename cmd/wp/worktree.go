@@ -298,6 +298,18 @@ type madeWorktree struct {
 // fetch is set; setupWorktree prepares it. A worktree that already holds the
 // branch, or is at that path, is answered as it is.
 func makeWorktree(ctx context.Context, repo *worktreeRepo, slug, branch, from string, fetch bool, note func(string, ...any)) (madeWorktree, error) {
+	return makeWorktreeOpts(ctx, repo, slug, branch, from, fetch, false, note)
+}
+
+// makeWorktreeScrubbed is makeWorktree for the unattended runner: it disables
+// repo-controlled git hooks and runs git worktree add with a scrubbed env
+// while leaving interactive `wp worktree` / `wp next` hooks and SSH agent
+// intact (audit 2516.4, 2541.3).
+func makeWorktreeScrubbed(ctx context.Context, repo *worktreeRepo, slug, branch, from string, fetch bool, note func(string, ...any)) (madeWorktree, error) {
+	return makeWorktreeOpts(ctx, repo, slug, branch, from, fetch, true, note)
+}
+
+func makeWorktreeOpts(ctx context.Context, repo *worktreeRepo, slug, branch, from string, fetch, scrubbed bool, note func(string, ...any)) (madeWorktree, error) {
 	for _, v := range []struct{ what, ref string }{{"--branch", branch}, {"--from", from}} {
 		if err := codeindex.CheckRef(v.ref); err != nil {
 			return madeWorktree{}, fmt.Errorf("%s: %w", v.what, err)
@@ -325,12 +337,12 @@ func makeWorktree(ctx context.Context, repo *worktreeRepo, slug, branch, from st
 		slug = filepath.Base(freePath(repo.home(), slug, nil))
 		note("note: %s is %s; making %s instead", path, held.why, slug)
 	}
-	m, err := makeWorktreeIn(ctx, repo, slug, branch, from, fetch, note)
+	m, err := makeWorktreeIn(ctx, repo, slug, branch, from, fetch, scrubbed, note)
 	m.took, m.cont = took, cont
 	return m, err
 }
 
-func makeWorktreeIn(ctx context.Context, repo *worktreeRepo, slug, branch, from string, fetch bool, note func(string, ...any)) (madeWorktree, error) {
+func makeWorktreeIn(ctx context.Context, repo *worktreeRepo, slug, branch, from string, fetch, scrubbed bool, note func(string, ...any)) (madeWorktree, error) {
 	if branch != "" {
 		for _, w := range repo.wts {
 			if w.branch == branch {
@@ -379,8 +391,20 @@ func makeWorktreeIn(ctx context.Context, repo *worktreeRepo, slug, branch, from 
 		note("note: couldn't keep %s out of git status: %v", autopilotWorktrees, err)
 	}
 	worktreeAddHook()
-	if _, err := tidyGit(ctx, repo.root, gitArgs...); err != nil {
-		return madeWorktree{}, err
+	if scrubbed {
+		// Unattended runner: disable repo-controlled post-checkout hooks and
+		// scrub runner secrets from env (audit 2516.4).
+		addArgs := append([]string{"-C", repo.root, "-c", "core.hooksPath=/dev/null"}, gitArgs...)
+		addCmd := exec.CommandContext(ctx, "git", addArgs...) // #nosec G204 G702 -- fixed git subcommand with validated worktree args
+		addCmd.Env = runnerScrubbedGitEnv()
+		if out, err := addCmd.CombinedOutput(); err != nil {
+			return madeWorktree{}, fmt.Errorf("git %s: %w: %s", strings.Join(gitArgs, " "), err, strings.TrimSpace(string(out)))
+		}
+	} else {
+		// Interactive wp worktree / wp next: preserve repo hooks and SSH agent (audit 2541.3).
+		if _, err := tidyGit(ctx, repo.root, gitArgs...); err != nil {
+			return madeWorktree{}, err
+		}
 	}
 	return madeWorktree{path: path, made: made}, nil
 }

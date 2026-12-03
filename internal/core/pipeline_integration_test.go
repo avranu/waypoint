@@ -381,7 +381,7 @@ func TestInsertHelperRunsAndMarkAuditFindingsSyncEfficacy(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("insert reused helper run: %v", err)
 	}
-	reuseRuns, err := e.s.ListCheckRuns(ctx, e.admin, p.Key, issReuse.ID, "", "security", 10)
+	reuseRuns, err := e.s.ListCheckRunsFiltered(ctx, e.admin, p.Key, PipelineListCheckRunsFilter{IssueID: issReuse.ID, Phase: "", CheckName: "security", Limit: 10})
 	if err != nil {
 		t.Fatalf("ListPipelineRuns reuse: %v", err)
 	}

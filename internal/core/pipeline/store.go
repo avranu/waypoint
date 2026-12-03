@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -19,6 +20,9 @@ type RoleChecker struct {
 	ProjectIDByKey func(ctx context.Context, key string) (int64, error)
 	RequireRead    func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 	RequireOwner   func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	// RequireEdit gates custom pre-task command text; unset, nobody reads it
+	// through GetPipeline.
+	RequireEdit func(ctx context.Context, actor *kernel.Actor, projectID int64) error
 }
 
 // Store provides low-level persistence for quality pipeline configuration and
@@ -84,7 +88,28 @@ func (s *Service) GetPipeline(ctx context.Context, actor *kernel.Actor, projectK
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	return s.st.Resolve(ctx, actor.ID(), pid, repo)
+	res, err := s.st.Resolve(ctx, actor.ID(), pid, repo)
+	if err != nil {
+		return nil, err
+	}
+	if s.roles.RequireEdit == nil || s.roles.RequireEdit(ctx, actor, pid) != nil {
+		redactCustomCommands(res)
+	}
+	return res, nil
+}
+
+// redactCustomCommands blanks custom pre-task command text, which may hold
+// internal paths or hosts, for a caller who may only read (audit 2557.1). The
+// digests stay.
+func redactCustomCommands(res *ResolvedPipeline) {
+	for i := range res.Effective.PreTask {
+		res.Effective.PreTask[i].Command = ""
+	}
+	for _, cmds := range [][]CustomPreTaskCommand{res.ProjectOverride.CustomPreTask, res.RepoOverride.CustomPreTask} {
+		for i := range cmds {
+			cmds[i].Command = ""
+		}
+	}
 }
 
 // SavePipeline saves a sparse override at project scope (repo == "") or
@@ -134,8 +159,10 @@ func (s *Service) ResetPipeline(ctx context.Context, actor *kernel.Actor, projec
 	return s.st.Resolve(ctx, actor.ID(), pid, repo)
 }
 
-// ListCheckRuns returns recent server-derived check runs for a project.
-func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projectKey string, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
+// ListCheckRunsFiltered returns server-derived check runs filtered server-side
+// by issue, repo, phase, category, check name, verdict, model slice, time
+// window, and free-text query (WP-2078).
+func (s *Service) ListCheckRunsFiltered(ctx context.Context, actor *kernel.Actor, projectKey string, f ListCheckRunsFilter) ([]CheckRunRecord, error) {
 	if actor == nil || actor.User == nil {
 		return nil, kernel.ErrUnauthorized
 	}
@@ -146,7 +173,7 @@ func (s *Service) ListCheckRuns(ctx context.Context, actor *kernel.Actor, projec
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
 	}
-	return s.st.ListCheckRuns(ctx, pid, issueID, phase, checkName, limit)
+	return s.st.ListCheckRunsFiltered(ctx, pid, f)
 }
 
 // PipelineEfficacy returns server-derived check precision, cost, latency,
@@ -207,10 +234,7 @@ func (st *Store) SaveUserDefaults(ctx context.Context, actor *kernel.Actor, in S
 		if in.Overrides.ExpandedChecks != nil {
 			return nil, kernel.Invalid("set top-level expanded_checks rather than overrides.expanded_checks")
 		}
-		if err := ValidateOverride(*in.Overrides); err != nil {
-			return nil, err
-		}
-		if err := validateUserOverride(*in.Overrides); err != nil {
+		if err := ValidateUserOverride(*in.Overrides); err != nil {
 			return nil, err
 		}
 	}
@@ -351,6 +375,7 @@ func (st *Store) Resolve(ctx context.Context, userID, projectID int64, repo stri
 		RepoOverrides:        repoList,
 		Catalog:              KnownChecks(),
 		DeterministicCatalog: KnownDeterministicChecks(),
+		PreTaskCatalog:       KnownPreTaskBlocks(),
 		UpdatedAt:            activeUpd,
 	}, nil
 }
@@ -435,6 +460,42 @@ func (st *Store) SaveOverride(ctx context.Context, actor *kernel.Actor, projectI
 			return fmt.Errorf("pipeline override for %q changed concurrently (expected v%d, current v%d): %w",
 				normRepo, *in.ExpectedVersion, curVer, kernel.ErrConflict)
 		}
+
+		// Preserve per-command AuthorID for unchanged custom commands so an
+		// unrelated save by another owner cannot silently re-authorize a
+		// command added by a demoted/disabled owner or one lacking AuthorID
+		// (audit 2455.10, 2472.3).
+		if len(cleaned.CustomPreTask) > 0 {
+			existingByID := map[string]CustomPreTaskCommand{}
+			if curRaw != "" && curRaw != "{}" {
+				var curOv ConfigOverride
+				if json.Unmarshal([]byte(curRaw), &curOv) == nil {
+					for _, prev := range curOv.CustomPreTask {
+						existingByID[prev.ID] = prev
+					}
+				}
+			}
+			var actorID int64
+			if actor != nil && actor.User != nil {
+				actorID = actor.ID()
+			}
+			for i := range cleaned.CustomPreTask {
+				c := &cleaned.CustomPreTask[i]
+				if prev, ok := existingByID[c.ID]; ok &&
+					strings.TrimSpace(prev.Command) == c.Command &&
+					effectiveCustomPhase(prev.Phase) == effectiveCustomPhase(c.Phase) &&
+					(!c.Enabled || prev.Enabled) {
+					c.AuthorID = prev.AuthorID
+				} else {
+					c.AuthorID = actorID
+				}
+			}
+			raw, err = json.Marshal(cleaned)
+			if err != nil {
+				return err
+			}
+		}
+
 		nextVer := curVer + 1
 		if !exists {
 			if _, err := t.ExecContext(ctx,
@@ -590,37 +651,99 @@ func (st *Store) UpdateReusedCheckRunTx(ctx context.Context, exec interface {
 }
 
 // SyncAuditMarksTx updates fixed_count and rejected_count on quality_check_runs
-// for auditID inside MarkAuditFindings's write transaction so efficacy metrics
-// reflect real author verdicts immediately (audit H13).
+// for auditID's LLM panel checks inside MarkAuditFindings's write transaction so
+// efficacy metrics reflect real author verdicts immediately (audit H13).
 func (st *Store) SyncAuditMarksTx(ctx context.Context, exec interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
 }, auditID int64, byCheck map[string]AuditCheckMarkCounts) error {
 	if auditID <= 0 {
 		return nil
 	}
-	// Reset counts for this audit first so re-marking a finding (e.g. rejected -> fixed)
-	// never leaves stale counts behind.
+	// Reset LLM check counts for this audit first so re-marking a finding
+	// (e.g. rejected -> fixed) never leaves stale counts behind.
 	if _, err := exec.ExecContext(ctx,
-		`UPDATE quality_check_runs SET fixed_count = 0, rejected_count = 0 WHERE audit_id = ?`,
-		auditID); err != nil {
+		`UPDATE quality_check_runs SET fixed_count = 0, rejected_count = 0 WHERE audit_id = ? AND category = ?`,
+		auditID, CategoryLLMCheck); err != nil {
 		return err
 	}
 	for checkName, cnt := range byCheck {
 		if _, err := exec.ExecContext(ctx,
 			`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ?
-			WHERE id = (SELECT id FROM quality_check_runs WHERE audit_id = ? AND check_name = ? ORDER BY created_at DESC, id DESC LIMIT 1)`,
-			cnt.Fixed, cnt.Rejected, auditID, checkName); err != nil {
+			WHERE id = (SELECT id FROM quality_check_runs WHERE audit_id = ? AND category = ? AND check_name = ? ORDER BY created_at DESC, id DESC LIMIT 1)`,
+			cnt.Fixed, cnt.Rejected, auditID, CategoryLLMCheck, checkName); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-// ListCheckRuns queries recent server-derived check runs using static SQL.
-func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, phase, checkName string, limit int) ([]CheckRunRecord, error) {
-	if limit <= 0 || limit > 200 {
+// SyncAuditMultiModelMarksTx updates fixed_count and rejected_count on
+// multi_model council quality_check_runs rows for auditID (WP-2067).
+func (st *Store) SyncAuditMultiModelMarksTx(ctx context.Context, exec interface {
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}, auditID int64, fixed, rejected int) error {
+	if auditID <= 0 {
+		return nil
+	}
+	_, err := exec.ExecContext(ctx,
+		`UPDATE quality_check_runs SET fixed_count = ?, rejected_count = ? WHERE audit_id = ? AND category = ?`,
+		fixed, rejected, auditID, CategoryMultiModel)
+	return err
+}
+
+func escapeLike(s string) string {
+	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+	return r.Replace(strings.ToLower(strings.TrimSpace(s)))
+}
+
+// ListCheckRunsFiltered queries server-derived check runs using static SQL
+// with optional server-side repo, category, verdict, slice, window, and search
+// filters (WP-2078).
+func (st *Store) ListCheckRunsFiltered(ctx context.Context, projectID int64, f ListCheckRunsFilter) ([]CheckRunRecord, error) {
+	maxLimit := 200
+	if f.IssueID > 0 {
+		maxLimit = 500
+	}
+	limit := f.Limit
+	if limit <= 0 || limit > maxLimit {
 		limit = 50
 	}
+	normRepo := NormalizeRepo(f.Repo)
+	phase := strings.TrimSpace(f.Phase)
+	category := strings.TrimSpace(f.Category)
+	checkName := strings.TrimSpace(f.CheckName)
+	verdict := strings.TrimSpace(f.Verdict)
+
+	hasModel, modelVal := 0, ""
+	if f.Model != nil {
+		hasModel = 1
+		modelVal = *f.Model
+	}
+	hasJudge, judgeVal := 0, ""
+	if f.JudgeModel != nil {
+		hasJudge = 1
+		judgeVal = *f.JudgeModel
+	}
+	hasDiffType, diffTypeVal := 0, ""
+	if f.DiffType != nil {
+		hasDiffType = 1
+		diffTypeVal = *f.DiffType
+	}
+	hasSince, sinceMS := 0, int64(0)
+	if f.Days > 0 {
+		days := f.Days
+		if days > 365 {
+			days = 365
+		}
+		hasSince = 1
+		sinceMS = st.k.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
+	}
+	qRaw := strings.TrimSpace(f.Query)
+	qLike := ""
+	if qRaw != "" {
+		qLike = "%" + escapeLike(qRaw) + "%"
+	}
+
 	const query = `SELECT q.id, q.project_id, q.repo, q.issue_id,
 		CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END,
 		q.audit_id, q.helper_run_id, q.phase, q.category, q.check_name, q.model,
@@ -632,10 +755,36 @@ func (st *Store) ListCheckRuns(ctx context.Context, projectID, issueID int64, ph
 		LEFT JOIN projects p ON p.id = i.project_id
 		WHERE q.project_id = ?
 		  AND (? = 0 OR q.issue_id = ?)
-		  AND (? = '' OR q.phase = ?)
+		  AND (? = '' OR q.repo = ?)
+		  AND (? = '' OR (? = 'checks' AND q.phase != 'pre_task') OR q.phase = ?)
+		  AND (? = '' OR q.category = ?)
 		  AND (? = '' OR q.check_name = ?)
+		  AND (? = '' OR q.verdict = ?)
+		  AND (? = 0 OR q.model = ?)
+		  AND (? = 0 OR q.judge_model = ?)
+		  AND (? = 0 OR q.diff_type = ?)
+		  AND (? = 0 OR q.created_at >= ?)
+		  AND (? = ''
+		       OR lower(CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE '' END) LIKE ? ESCAPE '\'
+		       OR lower(q.check_name) LIKE ? ESCAPE '\'
+		       OR lower(q.model) LIKE ? ESCAPE '\'
+		       OR lower(q.summary) LIKE ? ESCAPE '\')
 		ORDER BY q.created_at DESC, q.id DESC LIMIT ?`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, issueID, issueID, phase, phase, checkName, checkName, limit)
+	rows, err := st.k.DB.R.QueryContext(ctx, query,
+		projectID,
+		f.IssueID, f.IssueID,
+		normRepo, normRepo,
+		phase, phase, phase,
+		category, category,
+		checkName, checkName,
+		verdict, verdict,
+		hasModel, modelVal,
+		hasJudge, judgeVal,
+		hasDiffType, diffTypeVal,
+		hasSince, sinceMS,
+		qRaw, qLike, qLike, qLike, qLike,
+		limit,
+	)
 	if err != nil {
 		return nil, err
 	}
@@ -695,10 +844,10 @@ func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, day
 		sum(findings_count), sum(confirmed_count), sum(fixed_count), sum(rejected_count),
 		avg(duration_ms), sum(cost_usd)
 		FROM quality_check_runs
-		WHERE project_id = ? AND created_at >= ? AND (? = '' OR repo = ?)
+		WHERE project_id = ? AND created_at >= ? AND phase != ? AND (? = '' OR repo = ?)
 		GROUP BY check_name, phase, category, model, judge_model, diff_type
 		ORDER BY count(*) DESC, check_name ASC, model ASC, judge_model ASC, diff_type ASC`
-	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, normRepo, normRepo)
+	rows, err := st.k.DB.R.QueryContext(ctx, query, projectID, since, PhasePreTask, normRepo, normRepo)
 	if err != nil {
 		return nil, err
 	}
@@ -842,4 +991,11 @@ func nullInt64Ptr(p *int64) any {
 		return nil
 	}
 	return *p
+}
+func effectiveCustomPhase(p string) string {
+	p = strings.TrimSpace(p)
+	if p == PreTaskPhasePreLaunch {
+		return PreTaskPhasePreLaunch
+	}
+	return PreTaskPhasePostWorktree
 }
