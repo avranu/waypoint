@@ -115,6 +115,16 @@ func (c *cli) keepSummary(key, text string) {
 	c.keepSummaryFor(key, text, c.thisSession())
 }
 
+// branchSummaryKey keys a kept --summary when wp ship ran without a task
+// key (WP-2158), without colliding with issue keys.
+func branchSummaryKey(branch string) string {
+	branch = strings.TrimSpace(branch)
+	if branch == "" {
+		return ""
+	}
+	return "BRANCH:" + branch
+}
+
 // keepSummaries keeps text under every task a ship names (WP-1426), else
 // under fallback: whichever of them the next wp ship is run for finds it.
 func (c *cli) keepSummaries(keys []string, fallback, text string) {
@@ -429,7 +439,7 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	if end == nil {
 		return nil, ""
 	}
-	ev := sessionEvent{Event: "Stop", At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: "claude", Cwd: in.Cwd,
+	ev := sessionEvent{Event: "Stop", At: time.Now().UnixMilli(), SessionID: in.SessionID, Machine: machineName(), CLI: cmpStr(in.Harness, "claude"), Cwd: in.Cwd,
 		Task: taskBinding(), Reason: shipStopReason, LastMessage: end.Text}
 	if filepath.IsAbs(in.Cwd) {
 		ev.Repo, ev.Branch, ev.Worktree = gitInfo(in.Cwd)
@@ -455,10 +465,15 @@ func (c *cli) shipStop(in hookEventInput, bg string) (stop []byte, context strin
 	}
 	c.shipSession(in.SessionID, func(e *shipEnd) { e.Stopped = time.Now() })
 	c.keepSummary(end.Key, "")
+	// endBackgroundSession runs `claude stop`; another harness's session
+	// can't be ended that way.
+	isClaude := cmpStr(in.Harness, "claude") == "claude"
 	if over, spent := c.fanoutSessionOver(in.SessionID); over {
-		endBackgroundSession(in.SessionID)
+		if isClaude {
+			endBackgroundSession(in.SessionID)
+		}
 		fanoutEnded("budget", in.TranscriptPath, spent)
-	} else if res.End {
+	} else if res.End && isClaude {
 		endBackgroundSession(in.SessionID)
 	}
 	return promptStop(joinParts(end.Text, res.Note)), ""

@@ -198,6 +198,9 @@ type CodeAudit struct {
 	// with the findings).
 	Helpers    *AuditHelpers    `json:"helpers,omitempty"`
 	HelperRuns []AuditHelperRun `json:"helper_runs,omitempty"`
+	// RequeuedAs is the replacement audit created when this audit was
+	// cancelled with requeue (CancelAndRequeueAudit, WP-2155).
+	RequeuedAs *int64 `json:"requeued_as,omitempty"`
 
 	projectID                int64
 	forgeID                  int64
@@ -209,6 +212,7 @@ type CodeAudit struct {
 	sessionID                int64
 	blocking                 bool
 	fixIssueID               int64
+	requestKey               string
 	overRef                  string
 	authorModel              string
 	targetFamily             string
@@ -290,6 +294,11 @@ type AuditAttempt struct {
 	// Rerun marks the attempt after which a pull request's own audit was
 	// queued to run its whole chain once more (WP-1916).
 	Rerun bool `json:"rerun,omitempty"`
+	// FellBackTo marks the attempt after which Waypoint added this model
+	// (claude/sonnet) to the end of the chain as its local fallback
+	// (tryLocalAuditFallback, WP-2101): the chain's last entry is then
+	// Waypoint's, not what was asked.
+	FellBackTo string `json:"fell_back_to,omitempty"`
 }
 
 // AuditInput asks for an audit.
@@ -331,9 +340,15 @@ type AuditInput struct {
 	Via      string `json:"via"`      // web, cli, api, automation
 
 	requestKey               string
+	replaceAuditID           int64  // when non-zero, requestKey matching this audit ID is being replaced atomically (WP-2155)
 	head                     string // the commit a pull request's audit is asked for; empty: the forge's head
 	chain                    []AgentModel
 	owner                    int64
+	forceOwner               bool   // internal: run a requeued PR audit on the PR's resolved runner owner (WP-2155)
+	sessionID                int64  // internal: carry the waiting session across CancelAndRequeueAudit (WP-2155)
+	preserveRequester        bool   // internal: keep the original audit's requested_by/requested_agent (including NULL for system PR audits) (WP-2155)
+	requestedBy              int64  // internal: original requested_by when preserveRequester is true
+	requestedAgent           string // internal: original requested_agent when preserveRequester is true
 	purpose                  string
 	prContext                string
 	ledger                   string
@@ -424,19 +439,69 @@ func parseAuditModel(v string) (AgentModel, error) {
 	return m, nil
 }
 
+// preparedAudit holds everything validated and rendered for an audit row
+// before it is written in a transaction (RequestAudit, CancelAndRequeueAudit).
+type preparedAudit struct {
+	projectID          int64
+	forgeID            int64
+	owner              int64
+	by                 any
+	agent              string
+	via                string
+	auto               any
+	session            any
+	blocking           bool
+	requestKey         string
+	prID               any
+	pr                 *PullRequest
+	audit              *CodeAudit
+	modelsJSON         string
+	sinceAt            int64
+	authorModel        string
+	targetFamily       string
+	noOpenLLMsFeedback bool
+}
+
 // RequestAudit records an audit and sets it going on the runner of whoever
 // asked (an automation: of the person who last saved it).
 func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput) (*CodeAudit, error) {
-	if err := actor.CanWrite(); err != nil {
+	prep, existing, err := s.prepareAudit(ctx, actor, in)
+	if err != nil || existing != nil {
+		return existing, err
+	}
+	var id int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var err error
+		id, err = s.insertAuditTx(ctx, t, prep)
+		return err
+	})
+	if err != nil {
 		return nil, err
 	}
+	return s.auditFor(ctx, actor, id, true)
+}
+
+func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput) (*preparedAudit, *CodeAudit, error) {
+	if err := actor.CanWrite(); err != nil {
+		return nil, nil, err
+	}
 	if err := actor.Need(PermAuditsRun); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if in.requestKey != "" {
 		var id int64
-		if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, in.requestKey).Scan(&id); err == nil {
-			return s.auditFor(ctx, actor, id, false)
+		var status string
+		err := s.db.R.QueryRowContext(ctx, `SELECT id, status FROM code_audits WHERE request_key = ?`, in.requestKey).Scan(&id, &status)
+		if err == nil {
+			if in.replaceAuditID == 0 {
+				existing, err := s.auditFor(ctx, actor, id, false)
+				return nil, existing, err
+			}
+			if id != in.replaceAuditID {
+				return nil, nil, invalid("audit #%d (%s) already covers this head: cancel audit #%d without requeuing instead", id, status, in.replaceAuditID)
+			}
+		} else if in.replaceAuditID != 0 && !errors.Is(err, sql.ErrNoRows) {
+			return nil, nil, err
 		}
 	}
 	var p *Project
@@ -444,29 +509,29 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	var err error
 	if in.PRID != 0 {
 		if known, err = s.prByID(ctx, s.db.R, in.PRID); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		pid, err := s.attachedProject(ctx, s.db.R, known.ForgeID, known.Repo)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		if pid == 0 {
-			return nil, invalid("%s isn't attached to a project, and an audit belongs to one", known.Repo)
+			return nil, nil, invalid("%s isn't attached to a project, and an audit belongs to one", known.Repo)
 		}
 		if p, err = s.projectByID(ctx, s.db.R, pid); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		in.PR, in.Repo, in.Target = known.Number, known.Repo, "pr"
 	} else {
 		if strings.TrimSpace(in.Project) == "" {
-			return nil, invalid("say which project")
+			return nil, nil, invalid("say which project")
 		}
 		if p, err = s.projectByRef(ctx, s.db.R, in.Project); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	if err := s.requireProjectRole(ctx, s.db.R, actor, p.ID, RoleEditor); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	target := strings.ToLower(strings.TrimSpace(in.Target))
 	if target == "" {
@@ -482,11 +547,11 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 	}
 	if !slices.Contains(auditTargets, target) {
-		return nil, invalid("an audit's target is one of %s", strings.Join(auditTargets, ", "))
+		return nil, nil, invalid("an audit's target is one of %s", strings.Join(auditTargets, ", "))
 	}
 	repo, err := s.auditRepo(ctx, p, in, target, known)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	chain := in.chain
 	if chain == nil {
@@ -496,7 +561,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 			}
 			m, err := parseAuditModel(v)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 			chain = append(chain, m)
 		}
@@ -505,7 +570,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 		chain = s.defaultAuditChain(ctx)
 	}
 	if len(chain) > auditMaxModels {
-		return nil, invalid("an audit can try at most %d models", auditMaxModels)
+		return nil, nil, invalid("an audit can try at most %d models", auditMaxModels)
 	}
 	if in.chain == nil {
 		for _, m := range chain {
@@ -513,38 +578,38 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 				continue
 			}
 			if _, _, why := s.gatewayTasksLLM(ctx); why != "" {
-				return nil, invalid("%s can't run: %s", auditModelName(m), why)
+				return nil, nil, invalid("%s can't run: %s", auditModelName(m), why)
 			}
 		}
 	}
 	owner := actor.ID()
 	if actor.Automation != nil {
 		if owner = actor.Automation.RunnerOwner(); owner == 0 {
-			return nil, invalid("this automation has no owner for its runners: an agent saved it, or it was never saved. Save it yourself to use your runners")
+			return nil, nil, invalid("this automation has no owner for its runners: an agent saved it, or it was never saved. Save it yourself to use your runners")
 		}
 	}
-	if owner == 0 && actor.Automation == nil {
+	if actor.Automation == nil && (owner == 0 || (in.forceOwner && in.owner != 0)) {
 		owner = in.owner
 	}
 	if owner == 0 {
-		return nil, invalid("an audit runs on your own runner: sign in as a person")
+		return nil, nil, invalid("an audit runs on your own runner: sign in as a person")
 	}
 	if why := s.auditRunnersWhy(ctx, owner, chain); why != "" {
-		return nil, invalid("%s", why)
+		return nil, nil, invalid("%s", why)
 	}
 	instructions := strings.TrimSpace(in.Instructions)
 	if instructions == "" {
 		instructions = DefaultAuditInstructions
 	}
 	if utf8.RuneCountInString(instructions) > auditInstructionsMax {
-		return nil, invalid("say what to look for in at most %d characters", auditInstructionsMax)
+		return nil, nil, invalid("say what to look for in at most %d characters", auditInstructionsMax)
 	}
 	crit, err := cleanAuditCriteria(in)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if strings.TrimSpace(in.Since) != "" && target != "recent" {
-		return nil, invalid("a period (since) is for recent changes: what landed on a branch since then")
+		return nil, nil, invalid("a period (since) is for recent changes: what landed on a branch since then")
 	}
 	a := &CodeAudit{Target: target, Repo: repo.Repo, Instructions: instructions, chain: chain, Fix: in.Fix,
 		Focus: crit.focus, Paths: crit.paths, Exclude: crit.exclude, MinSeverity: crit.minSeverity, MaxFindings: crit.maxFindings}
@@ -553,18 +618,21 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	switch target {
 	case "pr":
 		if in.PR <= 0 {
-			return nil, invalid("say which pull request")
+			return nil, nil, invalid("say which pull request")
 		}
 		fprs, ok := s.Forges.(ForgePRs)
 		if !ok {
-			return nil, invalid("this forge can't show pull requests")
+			return nil, nil, invalid("this forge can't show pull requests")
 		}
 		fp, err := fprs.GetPR(ctx, botForge(repo.Forge), repo.Repo, in.PR)
 		if err != nil {
-			return nil, invalid("can't read %s#%d from the forge: %s", repo.Repo, in.PR, PublicError(err))
+			return nil, nil, invalid("can't read %s#%d from the forge: %s", repo.Repo, in.PR, PublicError(err))
 		}
 		if why := s.runnerGate(ctx, p.ID, repo.Repo, fp); why != "" {
-			return nil, invalid("%s", why)
+			return nil, nil, invalid("%s", why)
+		}
+		if in.replaceAuditID != 0 && (fp.State == "merged" || fp.State == "closed") {
+			return nil, nil, invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", repo.Repo, fp.Number, fp.State, in.replaceAuditID)
 		}
 		switch {
 		case fp.State == "merged" && fp.MergeSHA != "":
@@ -633,7 +701,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 				a.Base, _ = fc.DefaultBranch(ctx, botForge(repo.Forge), repo.Repo)
 			}
 			if a.Base == "" {
-				return nil, invalid("can't find %s's default branch: say what to compare the branch with (--base)", repo.Repo)
+				return nil, nil, invalid("can't find %s's default branch: say what to compare the branch with (--base)", repo.Repo)
 			}
 		}
 		if a.Ref == "" {
@@ -648,7 +716,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	case "commit":
 		a.Ref = strings.TrimSpace(in.Ref)
 		if a.Ref == "" {
-			return nil, invalid("say which commit")
+			return nil, nil, invalid("say which commit")
 		}
 		a.Base = a.Ref + "^1"
 		a.Title = fmt.Sprintf("%s commit %s", repo.Repo, short(a.Ref))
@@ -658,7 +726,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 			from, to, ok = strings.Cut(strings.TrimSpace(in.Ref), "..")
 		}
 		if !ok || from == "" || to == "" {
-			return nil, invalid("a range is FROM..TO")
+			return nil, nil, invalid("a range is FROM..TO")
 		}
 		a.Ref, a.Base = to, from
 		a.Title = fmt.Sprintf("%s %s..%s", repo.Repo, short(from), short(to))
@@ -671,7 +739,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 		}
 		at, spec, err := parseAuditSince(in.Since, s.now())
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 		a.Since, a.SinceAt = spec, &at
 		a.Title = fmt.Sprintf("%s %s, %s", repo.Repo, cmp(a.Ref, "default branch"), sinceWords(spec, at))
@@ -687,7 +755,7 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	}
 	for _, r := range []string{a.Ref, a.Base} {
 		if r != "" && (!gitRefRE.MatchString(r) || strings.Contains(r, "..")) {
-			return nil, invalid("%q isn't a branch, tag or commit", r)
+			return nil, nil, invalid("%q isn't a branch, tag or commit", r)
 		}
 	}
 	a.Purpose, a.Weakest = in.purpose, in.weakest
@@ -714,42 +782,56 @@ func (s *Service) RequestAudit(ctx context.Context, actor *Actor, in AuditInput)
 	case via == "":
 		via = "api"
 	}
-	var by, session, auto, key any
-	if actor.User != nil && actor.User.ID != 0 {
+	var by, session, auto any
+	agent := actor.AgentName()
+	if in.preserveRequester {
+		if in.requestedBy != 0 {
+			by = in.requestedBy
+		}
+		agent = in.requestedAgent
+	} else if actor.User != nil && actor.User.ID != 0 {
 		by = actor.User.ID
 	}
 	if actor.Session != 0 {
 		session = actor.Session
 	}
+	if in.sessionID != 0 {
+		session = in.sessionID
+	}
 	if id := actor.ViaAutomation(); id != nil {
 		auto = id
-	}
-	if in.requestKey != "" {
-		key = in.requestKey
 	}
 	models, _ := json.Marshal(chain)
 	var sinceAt int64
 	if a.SinceAt != nil {
 		sinceAt = a.SinceAt.UnixMilli()
 	}
-	var id int64
-	err = s.write(ctx, actor, func(t *tx) error {
-		if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
-			post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
-			since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
-			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-			p.ID, repo.Forge.ID, repo.Repo, a.Target, a.Ref, a.Base, prID, a.PRNumber, a.Title, a.Instructions, a.prompt, string(models),
-			a.PostComment, a.Fix, owner, by, actor.AgentName(), via, auto, session, in.Blocking, key, s.nowMS(),
-			a.Since, sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, excerpt(strings.TrimSpace(in.authorModel), 100), a.Weakest, helpersJSON(a.Helpers), a.overRef, strings.ToLower(strings.TrimSpace(in.targetFamily)), in.noOpenLLMsFeedback).Scan(&id); err != nil {
-			return err
-		}
-		t.emit(&Event{Kind: EvCodeAudit, ProjectID: p.ID, New: AuditQueued, Data: map[string]any{"audit": id, "title": a.Title}})
-		return nil
-	})
-	if err != nil {
-		return nil, err
+	return &preparedAudit{
+		projectID: p.ID, forgeID: repo.Forge.ID, owner: owner, by: by, agent: agent, via: via,
+		auto: auto, session: session, blocking: in.Blocking, requestKey: in.requestKey, prID: prID, pr: known,
+		audit: a, modelsJSON: string(models), sinceAt: sinceAt, authorModel: excerpt(strings.TrimSpace(in.authorModel), 100),
+		targetFamily: strings.ToLower(strings.TrimSpace(in.targetFamily)), noOpenLLMsFeedback: in.noOpenLLMsFeedback,
+	}, nil, nil
+}
+
+func (s *Service) insertAuditTx(ctx context.Context, t *tx, prep *preparedAudit) (int64, error) {
+	a := prep.audit
+	var key any
+	if prep.requestKey != "" {
+		key = prep.requestKey
 	}
-	return s.auditFor(ctx, actor, id, true)
+	var id int64
+	if err := t.QueryRowContext(ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, base, pr_id, pr_number, title, instructions, prompt, models,
+		post_comment, fix, owner_id, requested_by, requested_agent, requested_via, automation_id, session_id, blocking, request_key, created_at,
+		since_spec, since_at, focus, paths, exclude, min_severity, max_findings, purpose, author_model, weakest, helpers, over_ref, target_family, no_openllms_feedback)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,coalesce(?, ''),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+		prep.projectID, prep.forgeID, a.Repo, a.Target, a.Ref, a.Base, prep.prID, a.PRNumber, a.Title, a.Instructions, a.prompt, prep.modelsJSON,
+		a.PostComment, a.Fix, prep.owner, prep.by, prep.agent, prep.via, prep.auto, prep.session, prep.blocking, key, s.nowMS(),
+		a.Since, prep.sinceAt, jsonList(a.Focus), jsonList(a.Paths), jsonList(a.Exclude), a.MinSeverity, a.MaxFindings, a.Purpose, prep.authorModel, a.Weakest, helpersJSON(a.Helpers), a.overRef, prep.targetFamily, prep.noOpenLLMsFeedback).Scan(&id); err != nil {
+		return 0, err
+	}
+	t.emit(&Event{Kind: EvCodeAudit, ProjectID: prep.projectID, New: AuditQueued, Data: map[string]any{"audit": id, "title": a.Title}})
+	return id, nil
 }
 
 // prHeadRef is the forge's ref for a pull request's head, which outlives
@@ -896,11 +978,19 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	}
 	switch a.Target {
 	case "repo":
-		b.WriteString("The checkout is the whole repository")
-		if a.Ref != "" {
-			b.WriteString(" at " + a.Ref)
+		if a.Purpose == AuditStageReview {
+			where := "at its default branch"
+			if a.Ref != "" {
+				where = "at branch " + a.Ref
+			}
+			b.WriteString("The checkout is the repository " + where + " for verifying the stage deliverable/plan below against the live codebase. Audit ONLY the deliverable/plan itself: check whether every referenced file, symbol, schema, invariant, security boundary, edge case, and done condition holds. Do NOT report unrelated pre-existing bugs in untouched code.\n\n")
+		} else {
+			b.WriteString("The checkout is the whole repository")
+			if a.Ref != "" {
+				b.WriteString(" at " + a.Ref)
+			}
+			b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 		}
-		b.WriteString(". Read the code itself, across the repository, not only the parts that look important.\n\n")
 	case "pr":
 		if a.Purpose == AuditFootprint {
 			b.WriteString("The checkout is the pull request's head. Read what the rounds changed in the checkout, enough to tell what each change is for.\n\n")
@@ -922,6 +1012,8 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 		b.WriteString("What to look for: " + a.Instructions + "\n\n")
 	case AuditCheck:
 		b.WriteString("What to check: " + a.Instructions + "\n\n" + a.claims)
+	case AuditStageReview:
+		b.WriteString("What to verify: " + a.Instructions + "\n\n")
 	default:
 		b.WriteString("What to look for: " + a.Instructions + " Report other serious problems you come across too.\n\n")
 	}
@@ -940,8 +1032,30 @@ func codeAuditPrompt(a *CodeAudit, prContext string) string {
 	return b.String()
 }
 
-// advanceAudit queues the next model's job for a queued audit.
+// advanceAudit queues the next model's job for a queued audit. A PR-owned
+// audit that may be superseded (supersessionCandidate) is checked against the
+// forge, and then cancelled or advanced, in the background, so a slow forge
+// holds neither CheckAudits' loop nor a review round (WP-2153).
 func (s *Service) advanceAudit(ctx context.Context, id int64) {
+	pr, ref, stale := s.supersessionCandidate(ctx, id)
+	if !stale {
+		s.advanceAuditNow(ctx, id)
+		return
+	}
+	if _, busy := s.supersessionChecking.LoadOrStore(id, struct{}{}); busy {
+		return
+	}
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() {
+		defer s.supersessionChecking.Delete(id)
+		if !s.cancelIfSupersededPRAudit(bg, pr, id, ref) {
+			s.advanceAuditNow(bg, id)
+		}
+	})
+}
+
+// advanceAuditNow is advanceAudit past the superseded-audit safety net.
+func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	unlock := s.auditLocks.lock(id)
 	defer unlock()
 	a, err := s.auditRow(ctx, id)
@@ -966,13 +1080,7 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 	ran := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
-		in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
-			JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
-		if a.SinceAt != nil {
-			in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
-		} else if a.overRef != "" {
-			in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
-		}
+		in := auditJob(a, repo, m)
 		timeout := auditTimeout + a.Helpers.extraTimeout()
 		if m.CLI == GatewayCLI {
 			if outcome, why := s.gatewaySkip(ctx, a, m); why != "" {
@@ -1039,6 +1147,12 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 			if a.Weakest != reviewFloorBar || m.Model == gatewayAuditModel {
 				in.GatewayWeakest = a.Weakest
 			}
+			// Only an audit with a model to go on to stops waiting on a
+			// backed-up gateway; any other waits as long as its job has.
+			later := slices.ContainsFunc(a.chain[a.Slot+1:], func(x AgentModel) bool { return x.CLI != GatewayCLI })
+			if later || a.Slot == len(a.chain)-1 && s.localAuditFallback(ctx, a, repo) {
+				in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
+			}
 		}
 		raw, _ := json.Marshal(in)
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
@@ -1074,12 +1188,28 @@ func (s *Service) advanceAudit(ctx context.Context, id int64) {
 		s.failAudit(ctx, a, "no model of the chain could be started: its chain names none left to try")
 		return
 	}
+	if s.tryLocalAuditFallback(ctx, a, repo) {
+		return
+	}
 	last := a.Attempts[len(a.Attempts)-1].Error
 	if ran {
 		s.endAuditChain(ctx, a, last)
 		return
 	}
 	s.failAudit(ctx, a, "no model of the chain could be started: "+last)
+}
+
+// auditJob is the runner job that asks m for the audit, less what only the
+// gateway's takes.
+func auditJob(a *CodeAudit, repo *stepRepo, m AgentModel) AgentJob {
+	in := AgentJob{CLI: m.CLI, Model: m.Model, Prompt: a.prompt, Repo: repo.cloneURL(), Base: a.Ref, DiffFrom: a.Base, ReadOnly: true, Permission: AgentRead,
+		JSONSchema: auditSchema, DiffPaths: a.Paths, DiffExclude: a.Exclude, Helpers: a.Helpers}
+	if a.SinceAt != nil {
+		in.DiffFrom, in.DiffSince = "", a.SinceAt.Unix()
+	} else if a.overRef != "" {
+		in.DiffOver, in.OverPrompt = a.overRef, followUpInstructions
+	}
+	return in
 }
 
 func attemptsJSON(list []AuditAttempt) string {
@@ -1259,16 +1389,33 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 	}
 	a.Attempts = append(a.Attempts, att)
 	next := a.Slot + 1
-	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective
+	rounds := a.Purpose == AuditReview || a.Purpose == AuditObjective || a.Purpose == AuditStageReview
 	if !rounds && att.Outcome == "error" && next < len(a.chain) {
 		var rerr error
 		if rounds, rerr = s.roundsAudit(ctx, a.ID); rerr != nil {
 			rounds = true
 		}
 	}
-	toGateway := m.CLI != GatewayCLI && next < len(a.chain) && slices.ContainsFunc(a.chain[next:], func(x AgentModel) bool { return x.CLI == GatewayCLI })
+	otherCLIIdx := -1
+	for k := next; k < len(a.chain); k++ {
+		if a.chain[k].CLI != m.CLI {
+			otherCLIIdx = k
+			break
+		}
+	}
+	gwErr := anyString(j.Result["gateway_error"])
+	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && gwErr != gatewayNoModelAtBar) || j.State == "expired")
 	switch {
-	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && !toGateway:
+	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
+		if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil) {
+			return
+		}
+		if next >= len(a.chain) && fellBack(a) {
+			// The fallback Waypoint added failed: what the chain met
+			// before it decides, so a busy gateway is still tried again.
+			s.endAuditChain(ctx, a, att.Error)
+			return
+		}
 		s.endAuditFailed(ctx, a, att.Error)
 		return
 	case next < len(a.chain):
@@ -1278,7 +1425,80 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		s.requeueAudit(ctx, a, a.Slot, a.Retries, nil)
 		return
 	}
+	if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil) {
+		return
+	}
 	s.endAuditChain(ctx, a, att.Error)
+}
+
+// localAuditFallback says whether a's chain, which ends at the gateway, may
+// fall back to claude/sonnet on its owner's own runner when the gateway
+// fails it (WP-2101): only the built-in chain, which no admin replaced and
+// which doesn't name claude/sonnet already, only when Claude's family may
+// audit the code (auditFamilyExclude: not a Claude session's, below the
+// high-stakes bar), and only with a runner online that would take the job.
+// repo is a's, nil to read it.
+func (s *Service) localAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
+	n := len(a.chain)
+	if n == 0 || n >= auditMaxModels || a.chain[n-1].CLI != GatewayCLI || slices.Contains(a.chain, claudeSonnetAuditModel) {
+		return false
+	}
+	if gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), auditModelName(claudeSonnetAuditModel)) {
+		return false
+	}
+	st, err := readAuditModelSettings(ctx, s.db.R)
+	if err != nil {
+		s.log.WarnContext(ctx, "read audit model settings for a local fallback", "audit", a.ID, "err", err)
+		return false
+	}
+	if len(st.Models) > 0 || !s.isDefaultAuditModels(ctx, a.Models) {
+		return false
+	}
+	if repo == nil {
+		f, err := s.forgeByID(ctx, a.forgeID)
+		if err != nil {
+			s.log.WarnContext(ctx, "read an audit's forge for its local fallback", "audit", a.ID, "repo", a.Repo, "err", err)
+			return false
+		}
+		repo = &stepRepo{Forge: f, Repo: a.Repo}
+	}
+	// The whole job: hasOnlineRunner passes one that doesn't read as a job.
+	raw, _ := json.Marshal(auditJob(a, repo, claudeSonnetAuditModel))
+	return s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw)
+}
+
+// tryLocalAuditFallback adds claude/sonnet to the end of a's chain and
+// queues it, when the gateway's failure just ended the chain and
+// localAuditFallback allows, so Waypoint still audits the change rather than
+// failing or skipping it. The attempt that ended the chain says so
+// (FellBackTo).
+func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo *stepRepo) bool {
+	if len(a.Attempts) == 0 || !s.localAuditFallback(ctx, a, repo) {
+		return false
+	}
+	name := auditModelName(claudeSonnetAuditModel)
+	a.Attempts[len(a.Attempts)-1].FellBackTo = name
+	slot := len(a.chain)
+	a.chain = append(a.chain, claudeSonnetAuditModel)
+	a.Models = append(a.Models, name)
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name)
+	s.requeueAudit(ctx, a, slot, a.Retries, nil)
+	return true
+}
+
+// fellBack says whether the last entry of a's chain is the local fallback
+// Waypoint added (tryLocalAuditFallback), not one that was asked for.
+func fellBack(a *CodeAudit) bool {
+	return slices.ContainsFunc(a.Attempts, func(x AuditAttempt) bool { return x.FellBackTo != "" })
+}
+
+// askedModels is a's chain as it was asked for: without the local fallback
+// Waypoint added.
+func askedModels(a *CodeAudit) []string {
+	if fellBack(a) && len(a.Models) > 0 {
+		return a.Models[:len(a.Models)-1]
+	}
+	return a.Models
 }
 
 // unreadableTries counts the audit's answers out of form at its current
@@ -1420,8 +1640,9 @@ func (s *Service) requeueAuditTx(ctx context.Context, t *tx, a *CodeAudit, slot,
 	if at != nil {
 		retryAt = at.UnixMilli()
 	}
-	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ? WHERE id = ? AND status IN (?, ?)`,
-		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, a.ID, AuditRunning, AuditQueued)
+	mb, _ := json.Marshal(a.chain)
+	res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, job_id = NULL, slot = ?, retries = ?, retry_at = ?, attempts = ?, answer = ?, models = ? WHERE id = ? AND status IN (?, ?)`,
+		AuditQueued, slot, retries, retryAt, attemptsJSON(a.Attempts), a.Answer, string(mb), a.ID, AuditRunning, AuditQueued)
 	if err != nil {
 		return err
 	}
@@ -1672,6 +1893,15 @@ func (s *Service) CheckAudits(ctx context.Context) {
 		case r.status == AuditRunning && r.state == "queued" && now-r.queuedAt >= auditRunnerWait.Milliseconds():
 			s.passQueuedAudit(ctx, r.id, r.job)
 		}
+	}
+	if s.supersededSweeping.CompareAndSwap(false, true) {
+		bg := withoutLineLocks(context.WithoutCancel(ctx))
+		s.goBG(func() {
+			defer s.supersededSweeping.Store(false)
+			sctx, cancel := context.WithTimeout(bg, supersessionTimeout)
+			defer cancel()
+			s.sweepSupersededPRAudits(sctx)
+		})
 	}
 }
 
@@ -2084,6 +2314,11 @@ func (s *Service) tellAudit(ctx context.Context, a *CodeAudit) {
 		s.tellCheck(ctx, a)
 		return
 	}
+	// A cancelled audit that was atomically replaced via requeue hands delivery
+	// to its replacement so a waiting session is not prematurely woken (WP-2155).
+	if a.Status == AuditCancelled && a.RequeuedAs != nil {
+		return
+	}
 	text := auditNews(a, s.BaseURL())
 	if a.sessionID != 0 {
 		quiet := a.Status == AuditDone && a.Counts.Total == 0 && a.Via == "system"
@@ -2263,7 +2498,7 @@ const auditCols = `a.id, a.project_id, p.key, p.name, a.forge_id, a.repo, a.targ
 	a.prompt, a.models, a.post_comment, a.fix, a.status, a.slot, a.job_id, coalesce(j.state, ''), a.attempts, a.retries, a.retry_at, a.model, a.summary, a.answer,
 	a.error, a.tokens, a.comment_url, coalesce(a.fix_issue_id, 0), coalesce(fp.key || '-' || fi.number, ''), a.owner_id, coalesce(a.requested_by, 0),
 	a.requested_agent, a.requested_via, coalesce(a.automation_id, 0), coalesce(au.name, ''), coalesce(a.session_id, 0), a.blocking, a.created_at, a.started_at, a.finished_at,
-	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback`
+	a.since_spec, a.since_at, a.focus, a.paths, a.exclude, a.min_severity, a.max_findings, a.from_sha, a.to_sha, a.commit_count, a.purpose, a.author_model, a.weakest, a.helpers, a.over_ref, a.followed_up, a.target_family, a.no_openllms_feedback, a.request_key, a.requeued_as`
 
 const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 	LEFT JOIN pull_requests pr ON pr.id = a.pr_id
@@ -2273,7 +2508,7 @@ const auditFrom = ` FROM code_audits a JOIN projects p ON p.id = a.project_id
 
 func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 	var a CodeAudit
-	var prID, jobID, retryAt, started, finished sql.NullInt64
+	var prID, jobID, retryAt, started, finished, requeuedAs sql.NullInt64
 	var models, attempts, tokens, focus, paths, exclude, helpers string
 	var created, sinceAt int64
 	var commits int
@@ -2281,7 +2516,7 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 		&a.Instructions, &a.prompt, &models, &a.PostComment, &a.Fix, &a.Status, &a.Slot, &jobID, &a.JobState, &attempts, &a.Retries, &retryAt, &a.Model,
 		&a.Summary, &a.Answer, &a.Error, &tokens, &a.CommentURL, &a.fixIssueID, &a.FixIssue, &a.ownerID, &a.requestedBy, &a.Agent, &a.Via, &a.automationID,
 		&a.Automation, &a.sessionID, &a.blocking, &created, &started, &finished,
-		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback)
+		&a.Since, &sinceAt, &focus, &paths, &exclude, &a.MinSeverity, &a.MaxFindings, &a.FromSHA, &a.ToSHA, &commits, &a.Purpose, &a.authorModel, &a.Weakest, &helpers, &a.overRef, &a.FollowUpOf, &a.targetFamily, &a.noOpenLLMsFeedback, &a.requestKey, &requeuedAs)
 	if err != nil {
 		return nil, err
 	}
@@ -2290,6 +2525,9 @@ func scanAudit(sc interface{ Scan(...any) error }) (*CodeAudit, error) {
 	}
 	if jobID.Valid {
 		a.JobID = &jobID.Int64
+	}
+	if requeuedAs.Valid {
+		a.RequeuedAs = &requeuedAs.Int64
 	}
 	ts := func(v sql.NullInt64) *time.Time {
 		if !v.Valid {
@@ -2607,8 +2845,28 @@ func (s *Service) roundOnAudit(ctx context.Context, job, id int64) bool {
 		WHERE b.job_id = ? AND b.ended_at IS NULL AND a.id = ?`, job, id).Scan(&one) == nil
 }
 
+func cancelActorName(actor *Actor) string {
+	if actor == nil {
+		return "someone"
+	}
+	who := cmp(actor.AgentName(), "")
+	if who == "" && actor.User != nil {
+		who = actor.User.DisplayName
+	}
+	return cmp(who, "someone")
+}
+
 // CancelAudit stops an audit that hasn't ended.
 func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*CodeAudit, error) {
+	return s.cancelAudit(ctx, actor, id, "Cancelled by "+cancelActorName(actor)+".", "The audit was cancelled.", false)
+}
+
+// cancelAudit stops an audit that hasn't ended with an explicit reason and
+// runner-job cancellation message. When releaseKey is true (for superseded
+// auto-cancels), request_key is suffixed with ":superseded:<id>" so resetting
+// the branch back to that commit can request a fresh audit while keeping the
+// pr-audit: prefix (WP-2153).
+func (s *Service) cancelAudit(ctx context.Context, actor *Actor, id int64, reason, jobReason string, releaseKey bool) (*CodeAudit, error) {
 	if seen, err := s.auditToChange(ctx, actor, id); err != nil {
 		return nil, err
 	} else if seen.Purpose == AuditObjective && actor.ID() != 0 && !objectivePerson(actor) {
@@ -2628,13 +2886,11 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		unlock()
 		return nil, invalid("audit #%d is Waypoint's check of a review round's marks: it ends by itself, and only a person can cancel it", id)
 	}
-	who := cmp(actor.AgentName(), "")
-	if who == "" && actor.User != nil {
-		who = actor.User.DisplayName
-	}
 	err = s.write(ctx, actor, func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, finished_at = ? WHERE id = ? AND status IN (?, ?)`,
-			AuditCancelled, "Cancelled by "+cmp(who, "someone")+".", s.nowMS(), id, AuditQueued, AuditRunning)
+		res, err := t.ExecContext(ctx, `UPDATE code_audits SET status = ?, error = ?, finished_at = ?,
+			request_key = CASE WHEN ? AND request_key != '' THEN request_key || ':superseded:' || id ELSE request_key END
+			WHERE id = ? AND status IN (?, ?)`,
+			AuditCancelled, reason, s.nowMS(), releaseKey, id, AuditQueued, AuditRunning)
 		if err != nil {
 			return err
 		}
@@ -2649,26 +2905,234 @@ func (s *Service) CancelAudit(ctx context.Context, actor *Actor, id int64) (*Cod
 		return nil, err
 	}
 	if a.JobID != nil {
-		s.cancelStepJob(ctx, *a.JobID, "The audit was cancelled.")
+		s.cancelStepJob(context.WithoutCancel(ctx), *a.JobID, jobReason)
 	}
 	return s.GetAudit(ctx, actor, id)
 }
 
-// RerunAudit asks for the same audit again, as a new one (a pull request's
-// at its head now), on the actor's runner.
-func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via string) (*CodeAudit, error) {
-	a, err := s.auditToChange(ctx, actor, id)
+// CancelAndRequeueAudit stops an unfinished audit, marks it as requeued so it
+// neither satisfies headAudited nor shadows other audits in newestOf, releases
+// any per-head pr-audit request key, repoints any active review round reusing
+// it, and atomically queues a fresh replacement audit in the same transaction
+// so auto-merge cannot slip through between cancellation and replacement (WP-2155).
+func (s *Service) CancelAndRequeueAudit(ctx context.Context, actor *Actor, id int64, via string) (*CodeAudit, error) {
+	seen, err := s.auditToChange(ctx, actor, id)
 	if err != nil {
 		return nil, err
 	}
-	if ownReport(a) {
-		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, a.Ref)
+	if seen.Purpose == AuditObjective && actor.ID() != 0 && !objectivePerson(actor) {
+		return nil, forbidden("audit #%d judges an objective: a person stops it, or ends the objective (wp objective end)", id)
 	}
+	if err := checkRequeueableAudit(seen); err != nil {
+		return nil, err
+	}
+	if seen.Status != AuditQueued && seen.Status != AuditRunning {
+		return nil, invalid("audit #%d has ended (%s); run a new audit with rerun instead", id, seen.Status)
+	}
+	in, err := s.requeueAuditInput(ctx, actor, seen, via)
+	if err != nil {
+		return nil, err
+	}
+	prep, _, err := s.prepareAudit(ctx, actor, in)
+	if err != nil {
+		return nil, err
+	}
+	unlock := s.auditLocks.lock(id)
+	cur, err := s.auditRow(ctx, id)
+	if err != nil {
+		unlock()
+		return nil, err
+	}
+	if cur.Status != AuditQueued && cur.Status != AuditRunning {
+		unlock()
+		return nil, invalid("audit #%d has ended (%s)", id, cur.Status)
+	}
+	if err := checkRequeueableAudit(cur); err != nil {
+		unlock()
+		return nil, err
+	}
+	who := cancelActorName(actor)
+	var newID int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		if prep.pr != nil {
+			var prState, prHead string
+			if qerr := t.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, prep.pr.ID).Scan(&prState, &prHead); qerr != nil {
+				if errors.Is(qerr, sql.ErrNoRows) {
+					return notFound("pull request")
+				}
+				return qerr
+			}
+			if prState != "open" && prState != "draft" {
+				return invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", prep.pr.Repo, prep.pr.Number, prState, id)
+			}
+			if strings.HasPrefix(prep.requestKey, "pr-audit:") && !sameSHA(prHead, prep.audit.Ref) {
+				return invalid("pull request %s#%d moved to %s while requeuing audit #%d: try again", prep.pr.Repo, prep.pr.Number, short(prHead), id)
+			}
+		}
+		if prep.requestKey != "" {
+			var otherID int64
+			var otherStatus string
+			qerr := t.QueryRowContext(ctx, `SELECT id, status FROM code_audits WHERE request_key = ? AND id != ?`, prep.requestKey, id).Scan(&otherID, &otherStatus)
+			if qerr == nil {
+				return invalid("audit #%d (%s) already covers this head: cancel audit #%d without requeuing instead", otherID, otherStatus, id)
+			}
+			if !errors.Is(qerr, sql.ErrNoRows) {
+				return qerr
+			}
+		}
+		now := s.nowMS()
+		res, err := t.ExecContext(ctx, `UPDATE code_audits
+			SET status = ?, error = ?, finished_at = ?,
+			    request_key = CASE WHEN request_key LIKE 'pr-audit:%' THEN request_key || ':requeued:' || id ELSE request_key END
+			WHERE id = ? AND status IN (?, ?)`,
+			AuditCancelled, "Cancelled and requeued by "+who+".", now, id, AuditQueued, AuditRunning)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return invalid("audit #%d has ended", id)
+		}
+		newID, err = s.insertAuditTx(ctx, t, prep)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE code_audits SET requeued_as = ?, error = ? WHERE id = ?`,
+			newID, fmt.Sprintf("Cancelled and requeued as audit #%d by %s.", newID, who), id); err != nil {
+			return err
+		}
+		// Keep any active waiting review round that reused this audit attached
+		// to the replacement instead of falling back on the cancellation (WP-2155).
+		if _, err := t.ExecContext(ctx, `UPDATE work_log SET audit_id = ?, audit_at = ?, updated_at = ?
+			WHERE kind = 'review' AND state IN ('pending', 'running') AND audit_id = ? AND audit_note = ''`,
+			newID, now, now, id); err != nil {
+			return err
+		}
+		t.emit(&Event{Kind: EvCodeAudit, ProjectID: cur.projectID, Old: cur.Status, New: AuditCancelled, Data: map[string]any{"audit": id, "requeued_as": newID}})
+		return nil
+	})
+	unlock()
+	if err != nil {
+		return nil, err
+	}
+	bg := context.WithoutCancel(ctx)
+	if cur.JobID != nil {
+		s.cancelStepJob(bg, *cur.JobID, fmt.Sprintf("The audit was cancelled and requeued as audit #%d.", newID))
+	}
+	if strings.HasPrefix(prep.requestKey, "pr-audit:") && prep.pr != nil {
+		s.clearPRAuditDeferred(bg, prep.pr.ID)
+		prCopy := *prep.pr
+		s.goBG(func() { s.noteAuditHeadDiff(withoutLineLocks(bg), &prCopy) })
+	}
+	return s.auditFor(ctx, actor, newID, true)
+}
+
+func checkRequeueableAudit(a *CodeAudit) error {
+	if a.Purpose != "" {
+		return invalid("audit #%d (%s) is managed by Waypoint and cannot be requeued directly", a.ID, a.Purpose)
+	}
+	if strings.HasPrefix(a.requestKey, "review-round:") {
+		return invalid("audit #%d belongs to a review round and cannot be requeued directly: cancel it or let the round fall back", a.ID)
+	}
+	if a.automationID != 0 || (a.requestKey != "" && !strings.HasPrefix(a.requestKey, "pr-audit:")) {
+		return invalid("audit #%d is managed by an automation or workflow and cannot be requeued directly", a.ID)
+	}
+	return nil
+}
+
+func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAudit, via string) (AuditInput, error) {
+	if a.PRID != nil && *a.PRID != 0 && strings.HasPrefix(a.requestKey, "pr-audit:") {
+		pr, err := s.prByID(ctx, s.db.R, *a.PRID)
+		if err != nil {
+			return AuditInput{}, err
+		}
+		if pr.State != "open" && pr.State != "draft" {
+			return AuditInput{}, invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, pr.State, a.ID)
+		}
+		if pr.HeadSHA == "" {
+			return AuditInput{}, invalid("pull request %s#%d has no head commit yet: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, a.ID)
+		}
+		ledger, err := s.auditLedger(ctx, pr)
+		if err != nil {
+			return AuditInput{}, err
+		}
+		over, err := s.auditedBefore(ctx, pr)
+		if err != nil {
+			return AuditInput{}, err
+		}
+		owner, err := s.requeuePRAuditOwner(ctx, actor, a.projectID, pr, a.ownerID)
+		if err != nil {
+			return AuditInput{}, err
+		}
+		comment := true
+		return AuditInput{
+			PRID:              pr.ID,
+			Via:               via,
+			Fix:               a.Fix,
+			Blocking:          a.blocking,
+			owner:             owner,
+			forceOwner:        owner != 0,
+			sessionID:         a.sessionID,
+			preserveRequester: true,
+			requestedBy:       a.requestedBy,
+			requestedAgent:    a.Agent,
+			head:              pr.HeadSHA,
+			ledger:            ledger,
+			over:              over,
+			requestKey:        fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+			replaceAuditID:    a.ID,
+			Comment:           &comment,
+		}, nil
+	}
+	in := s.rerunAuditInput(ctx, a, via)
+	in.Blocking = a.blocking
+	in.sessionID = a.sessionID
+	if a.sessionID != 0 {
+		in.preserveRequester = true
+		in.requestedBy = a.requestedBy
+		in.requestedAgent = a.Agent
+	}
+	in.replaceAuditID = a.ID
+	return in, nil
+}
+
+// requeuePRAuditOwner picks the runner owner for a requeued PR audit: the PR's
+// babysit owner when they have a capable runner, else the caller, else the
+// cancelled audit's original owner if they are still an active project editor.
+func (s *Service) requeuePRAuditOwner(ctx context.Context, actor *Actor, projectID int64, pr *PullRequest, prevOwner int64) (int64, error) {
+	babysitOwner, err := s.babysitOwnerErr(ctx, pr)
+	if err != nil {
+		return 0, err
+	}
+	if prevOwner != 0 && prevOwner != babysitOwner && prevOwner != actor.ID() {
+		u, uerr := s.userByID(ctx, s.db.R, prevOwner)
+		if uerr != nil || u.Disabled {
+			prevOwner = 0
+		} else if role, rerr := s.projectRole(ctx, s.db.R, &Actor{User: u}, projectID); rerr != nil || role < RoleEditor {
+			prevOwner = 0
+		}
+	}
+	chain := s.defaultAuditChain(ctx)
+	var first int64
+	for _, uid := range []int64{babysitOwner, actor.ID(), prevOwner} {
+		if uid == 0 {
+			continue
+		}
+		if first == 0 {
+			first = uid
+		}
+		if s.auditRunnersWhy(ctx, uid, chain) == "" {
+			return uid, nil
+		}
+	}
+	return first, nil
+}
+
+func (s *Service) rerunAuditInput(ctx context.Context, a *CodeAudit, via string) AuditInput {
 	comment := a.PostComment
-	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: a.Models, Comment: &comment, Fix: a.Fix, Via: via,
+	in := AuditInput{Project: a.Project, Repo: a.Repo, Target: a.Target, Instructions: a.Instructions, Models: askedModels(a), Comment: &comment, Fix: a.Fix, Via: via,
 		Focus: a.Focus, Paths: a.Paths, Exclude: a.Exclude, MinSeverity: a.MinSeverity, MaxFindings: a.MaxFindings, weakest: a.Weakest,
 		targetFamily: a.targetFamily, noOpenLLMsFeedback: a.noOpenLLMsFeedback}
-	if s.isDefaultAuditModels(ctx, a.Models) {
+	if s.isDefaultAuditModels(ctx, in.Models) {
 		in.Models = nil
 	}
 	if a.Agent == leftoverAgent {
@@ -2686,7 +3150,115 @@ func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via st
 	case "recent":
 		in.Ref, in.Since = a.Ref, a.Since
 	}
-	return s.RequestAudit(ctx, actor, in)
+	return in
+}
+
+// RerunAudit asks for the same audit again, as a new one (a pull request's
+// at its head now), on the actor's runner. When rerunning a plain-cancelled
+// canonical PR audit (pr-audit:*) on an open/draft PR whose current head has
+// no other canonical audit, it releases the cancelled row's key, records
+// requeued_as, and creates a canonical pr-audit replacement (WP-2155).
+func (s *Service) RerunAudit(ctx context.Context, actor *Actor, id int64, via string) (*CodeAudit, error) {
+	a, err := s.auditToChange(ctx, actor, id)
+	if err != nil {
+		return nil, err
+	}
+	if ownReport(a) {
+		return nil, invalid("audit #%d is a session's report of its own review: there is no model to ask again. Audit the branch instead (`wp audit branch %s`)", a.ID, a.Ref)
+	}
+	if a.Status == AuditCancelled && a.RequeuedAs == nil && a.Purpose == "" && a.PRID != nil && *a.PRID != 0 && strings.HasPrefix(a.requestKey, "pr-audit:") {
+		if repl, handled, rerr := s.rerunCancelledPRAudit(ctx, actor, a, via); handled {
+			return repl, rerr
+		}
+	}
+	return s.RequestAudit(ctx, actor, s.rerunAuditInput(ctx, a, via))
+}
+
+// rerunCancelledPRAudit repairs an already-cancelled canonical PR audit
+// (e.g. a wedged audit plain-cancelled before --requeue was used) by releasing
+// its pr-audit:* key, linking requeued_as, and queueing a canonical replacement
+// for the open PR's current head. Returns handled=false when the PR is closed/
+// merged or another audit already covers the current head so RerunAudit falls
+// back to a standard manual rerun (WP-2155).
+func (s *Service) rerunCancelledPRAudit(ctx context.Context, actor *Actor, a *CodeAudit, via string) (*CodeAudit, bool, error) {
+	pr, err := s.prByID(ctx, s.db.R, *a.PRID)
+	if err != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return nil, false, nil
+	}
+	newKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	var otherID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND id != ?`, newKey, a.ID).Scan(&otherID); err == nil {
+		return nil, false, nil
+	}
+	in, err := s.requeueAuditInput(ctx, actor, a, via)
+	if err != nil {
+		return nil, true, err
+	}
+	prep, _, err := s.prepareAudit(ctx, actor, in)
+	if err != nil {
+		return nil, true, err
+	}
+	unlock := s.auditLocks.lock(a.ID)
+	cur, err := s.auditRow(ctx, a.ID)
+	if err != nil {
+		unlock()
+		return nil, true, err
+	}
+	if cur.Status != AuditCancelled || cur.RequeuedAs != nil || !strings.HasPrefix(cur.requestKey, "pr-audit:") {
+		unlock()
+		return nil, false, nil
+	}
+	var newID int64
+	err = s.write(ctx, actor, func(t *tx) error {
+		var prState, prHead string
+		if qerr := t.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&prState, &prHead); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return notFound("pull request")
+			}
+			return qerr
+		}
+		if prState != "open" && prState != "draft" {
+			return invalid("pull request %s#%d is %s", pr.Repo, pr.Number, prState)
+		}
+		if !sameSHA(prHead, prep.audit.Ref) {
+			return invalid("pull request %s#%d moved to %s while rerunning audit #%d: try again", pr.Repo, pr.Number, short(prHead), a.ID)
+		}
+		var clashID int64
+		var clashStatus string
+		if qerr := t.QueryRowContext(ctx, `SELECT id, status FROM code_audits WHERE request_key = ? AND id != ?`, prep.requestKey, a.ID).Scan(&clashID, &clashStatus); qerr == nil {
+			return invalid("audit #%d (%s) already covers this head", clashID, clashStatus)
+		} else if !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
+		res, err := t.ExecContext(ctx, `UPDATE code_audits
+			SET request_key = request_key || ':requeued:' || id
+			WHERE id = ? AND status = ? AND requeued_as IS NULL AND request_key LIKE 'pr-audit:%'`,
+			a.ID, AuditCancelled)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return invalid("audit #%d was already replaced", a.ID)
+		}
+		newID, err = s.insertAuditTx(ctx, t, prep)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE code_audits SET requeued_as = ? WHERE id = ?`, newID, a.ID); err != nil {
+			return err
+		}
+		return nil
+	})
+	unlock()
+	if err != nil {
+		return nil, true, err
+	}
+	bg := context.WithoutCancel(ctx)
+	s.clearPRAuditDeferred(bg, pr.ID)
+	prCopy := *pr
+	s.goBG(func() { s.noteAuditHeadDiff(withoutLineLocks(bg), &prCopy) })
+	out, err := s.auditFor(ctx, actor, newID, true)
+	return out, true, err
 }
 
 // FixAudit asks for the task for Claude to check and fix an audit's open

@@ -610,21 +610,106 @@ const (
 	hookTakePage = 200
 )
 
+// shipReviewNewsSQL matches active (passive = 0) pre-PR review/audit/check/stage
+// news rows read by shipNewsNow. Failed-check ci: news (the fourth prefix in
+// shipNewsKey) is queued with passive = 1, so prompt delivery already takes
+// unheld ci: rows via the passive branch.
+const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'stage:%')`
+
+// promptReviewNewsSQL matches the active (passive = 0) pre-PR review and mark-
+// check news delivered on UserPromptSubmit for CLI-polled harnesses (WP-2139).
+// Standalone and round audit: rows are excluded here (passive audit notices
+// continue to use the pre-existing m.passive = 1 branch).
+const promptReviewNewsSQL = `(m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')`
+
+// roundNewsEnded reports whether a review:<roundID> or check:<auditID>:%
+// message refers to a review round that is missing or already ended (so stale
+// instructions to fix findings or re-mark checks aren't delivered after
+// endStepRound, startOverAfterMove, doEnd, or ship; 2619.4, 2624.1).
+// A check:<auditID>:% row stays live while its round is pending, running, or
+// done-awaiting-ship (ship_stop == "" && !ship_done) and not yet decided
+// (no review_again_decisions row). Read errors are
+// propagated rather than failing open.
+func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error) {
+	kind, id := stepKeySource(stepKey)
+	switch kind {
+	case "review":
+		roundID, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return true, nil
+		}
+		var state string
+		if err := q.QueryRowContext(ctx, `SELECT state FROM work_log WHERE id = ?`, roundID).Scan(&state); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, nil
+			}
+			return false, err
+		}
+		return state != RoundPending && state != RoundRunning, nil
+	case "check":
+		auditID, err := strconv.ParseInt(id, 10, 64)
+		if err != nil {
+			return true, nil
+		}
+		var roundID int64
+		var state, rawBP string
+		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, w.before_pr
+			FROM code_audits c JOIN work_log w ON c.request_key = 'review-round:' || w.id || ':check'
+			WHERE c.id = ? LIMIT 1`, auditID).Scan(&roundID, &state, &rawBP)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, nil
+			}
+			return false, err
+		}
+		if state == RoundPending || state == RoundRunning {
+			return false, nil
+		}
+		if state == RoundDone {
+			var bp beforePR
+			if rawBP != "" && json.Unmarshal([]byte(rawBP), &bp) == nil && (bp.ShipStop != "" || bp.ShipDone) {
+				return true, nil
+			}
+			// A RoundDone round that already has a review_again_decisions row was
+			// either superseded by a next round or approved for client-side OpenPR.
+			var decided bool
+			if derr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, roundID).Scan(&decided); derr != nil {
+				return false, derr
+			}
+			return decided, nil
+		}
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
 // takeMessages delivers a session's queued messages through a hook: they are
-// marked delivered by being returned, and the agent counts as working.
-// Passive ones (news) are taken when the agent starts a turn (via start or
-// prompt), never to continue a stop by themselves, but along with what does
-// continue it (WP-209): that turn is paid for anyway. Work for the agent
-// ("tell it what's next") waits for its start or its stop, not a prompt it
-// is already answering. Batched news goes with any of them, but news held
-// because the agent needn't see it quickly doesn't continue a stop alone.
-func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string) ([]*SessionMessage, error) {
+// marked delivered by being returned (without waiting for AckShipNews), and
+// the agent counts as working. Passive ones (news) are taken when the agent
+// starts a turn (via start or prompt), never to continue a stop by themselves,
+// but along with what does continue it (WP-209): that turn is paid for anyway.
+// Work for the agent ("tell it what's next") waits for its start or its stop,
+// not a prompt it is already answering — except unheld review: and check:
+// findings for non-Claude CLI-polled harnesses whose hooks send
+// UserPromptSubmit (Antigravity today; others as their prompt hooks land),
+// unless the session is paused or left alone via /wp stop (WP-2139).
+// Batched news goes with any of them, but news held because the agent needn't
+// see it quickly doesn't continue a stop alone.
+func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused bool) ([]*SessionMessage, error) {
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
 		}
 	}
 	passiveOK, activeOK := true, via != "prompt"
+	promptReviewNews := via == "prompt" && cliPolledSession(x) && !paused
+	if promptReviewNews {
+		// /wp stop holds this news: a read that fails can't tell, so it holds
+		// it too (2680.2).
+		left, err := sessionLeftAloneErr(ctx, t, x.ID)
+		promptReviewNews = err == nil && !left
+	}
 	// The round's news a wp ship waits for is that wait's (WP-1669), and is
 	// left out before the count, so what a wait holds doesn't keep the
 	// messages behind it back: the queue is read on until hookTakeMax others
@@ -633,7 +718,9 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	var out []*SessionMessage
 	for after, more := int64(0), true; more && len(out) < hookTakeMax; {
 		rows, err := t.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-			WHERE m.session_id = ? AND m.state = 'queued' AND ((m.passive = 0 AND ?) OR (m.passive = 1 AND ?)) AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, passiveOK, after, hookTakePage)
+			WHERE m.session_id = ? AND m.state = 'queued'
+			AND ((m.passive = 0 AND (? OR (? AND `+promptReviewNewsSQL+`))) OR (m.passive = 1 AND ?))
+			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, promptReviewNews, passiveOK, after, hookTakePage)
 		if err != nil {
 			return nil, err
 		}
@@ -651,9 +738,23 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			return nil, err
 		}
 		for _, m := range page {
-			if after = m.ID; len(out) < hookTakeMax && !held(m) {
-				out = append(out, m)
+			after = m.ID
+			if len(out) >= hookTakeMax || held(m) {
+				continue
 			}
+			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return nil, err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			out = append(out, m)
 		}
 		more = len(page) == hookTakePage
 	}
@@ -679,7 +780,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			return nil, err
 		}
 		m.State, m.Via = MessageDelivered, via
-		s.log.InfoContext(ctx, "session message delivered by the hook", "message", m.ID, "session", x.ID, "via", via, "step_key", m.stepKey)
+		s.log.InfoContext(ctx, "session message delivered by the hook", "message", m.ID, "session", x.ID, "cli", x.CLI, "via", via, "step_key", m.stepKey)
 		m.deliveredAt = sql.NullInt64{Int64: now, Valid: true}
 		t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": m.ID, "via": via}))
 	}
@@ -720,9 +821,23 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 			return nil, err
 		}
 		for _, m := range page {
-			if after = m.ID; wakes(m) {
-				return m, nil
+			after = m.ID
+			if !wakes(m) {
+				continue
 			}
+			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+				ended, err := roundNewsEnded(ctx, t, m.stepKey)
+				if err != nil {
+					return nil, err
+				}
+				if ended {
+					if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+						return nil, err
+					}
+					continue
+				}
+			}
+			return m, nil
 		}
 		if len(page) < hookTakePage {
 			return nil, nil
@@ -756,6 +871,10 @@ func MessagesText(list []*SessionMessage) string {
 		}
 		if strings.HasPrefix(m.stepKey, "check:") {
 			parts = append(parts, "Waypoint, the check of your marks on the adversarial review's findings:\n\n"+m.Body)
+			continue
+		}
+		if strings.HasPrefix(m.stepKey, "review:") {
+			parts = append(parts, "Waypoint, findings from your adversarial review:\n\n"+m.Body)
 			continue
 		}
 		if strings.HasPrefix(m.stepKey, "ci:") {
@@ -896,7 +1015,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 			if err != nil {
 				return err
 			}
-			res.Messages, err = s.takeMessages(ctx, t, x, "stop")
+			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false)
 			return err
 		})
 		if err != nil {
@@ -980,9 +1099,17 @@ func (s *Service) moveOrphanMessages(ctx context.Context, t *tx, x *AgentSession
 		return err
 	}
 	for _, c := range list {
-		if task, bound := messageTask(ctx, t, c.key); bound && (!mine.Valid || task != mine.Int64) {
-			s.log.InfoContext(ctx, "session message stays with its task", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_task", task, "session_task", mine.Int64)
-			continue
+		if task, bound := messageTask(ctx, t, c.key); bound {
+			if task != 0 && (!mine.Valid || task != mine.Int64) {
+				s.log.InfoContext(ctx, "session message stays with its task", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_task", task, "session_task", mine.Int64)
+				continue
+			}
+			if task == 0 {
+				if br, ok := messageBranch(ctx, t, c.key); !ok || br == "" || x.Branch != br {
+					s.log.InfoContext(ctx, "session message stays with its branch", "message", c.id, "key", c.key, "from_session", c.from, "to_session", x.ID, "its_branch", br, "session_branch", x.Branch)
+					continue
+				}
+			}
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET session_id = ? WHERE id = ? AND state = 'queued'`, x.ID, c.id); err != nil {
 			return err
@@ -1009,10 +1136,15 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	kind, id := stepKeySource(stepKey)
 	n, err := strconv.ParseInt(id, 10, 64)
 	switch kind {
+	case "stage":
+		bound = true
+		if err == nil {
+			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM structured_stage_runs WHERE id = ?`, n).Scan(&task)
+		}
 	case "shipped", "review":
 		bound = true
 		if err == nil {
-			_ = q.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, n).Scan(&task)
+			_ = q.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0) FROM work_log WHERE id = ?`, n).Scan(&task)
 		}
 	case "ci":
 		bound = true
@@ -1035,6 +1167,36 @@ func messageTask(ctx context.Context, q queryer, stepKey string) (task int64, bo
 	return task, bound
 }
 
+// messageBranch is the branch of a taskless review round a message belongs
+// to (WP-2158): bound is true only for review-round messages whose work_log
+// row has no issue_id.
+func messageBranch(ctx context.Context, q queryer, stepKey string) (branch string, bound bool) {
+	kind, id := stepKeySource(stepKey)
+	n, err := strconv.ParseInt(id, 10, 64)
+	if err != nil {
+		return "", false
+	}
+	var roundID int64
+	switch kind {
+	case "shipped", "review":
+		if q.QueryRowContext(ctx, `SELECT id FROM work_log WHERE id = ? AND issue_id IS NULL`, n).Scan(&roundID) != nil {
+			return "", false
+		}
+	case "audit", "check":
+		if q.QueryRowContext(ctx, `SELECT w.id FROM code_audits c JOIN work_log w
+			ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check')
+			WHERE c.id = ? AND w.issue_id IS NULL LIMIT 1`, n).Scan(&roundID) != nil {
+			return "", false
+		}
+	default:
+		return "", false
+	}
+	if bp := roundBeforePR(ctx, q, roundID); bp != nil && bp.Branch != "" {
+		return bp.Branch, true
+	}
+	return "", true
+}
+
 // prTaskID is the task a pull request is linked to (0: none).
 func prTaskID(ctx context.Context, q queryer, pr int64) (task int64) {
 	_ = q.QueryRowContext(ctx, `SELECT el.issue_id FROM pull_requests p
@@ -1051,7 +1213,7 @@ func prTaskID(ctx context.Context, q queryer, pr int64) (task int64) {
 func (s *Service) expireOrphanNews(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.id, m.step_key, m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued' AND x.ended_at IS NOT NULL AND x.ended_at < ?
-		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
+		AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'ci:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'shipped:%') LIMIT 100`, s.nowMS()-orphanMessageAge.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "orphan news to expire", "err", err)
 		return

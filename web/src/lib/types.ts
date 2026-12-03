@@ -281,8 +281,10 @@ export interface Relation {
   state: Category
   /** narrows the kind: a follow-up that fixes the earlier work, or expands it */
   subkind?: 'fix' | 'expansion'
-  /** How Waypoint knew a follow-up (WP-255); absent when someone chose it. */
-  found?: 'session' | 'files' | 'after'
+  /** How Waypoint knew a relation (WP-255, WP-1003, WP-1370); absent when someone chose it. */
+  found?: 'session' | 'files' | 'after' | 'rewrite' | (string & {})
+  /** What Waypoint saw when it made the relation itself (found "rewrite", WP-1370). */
+  note?: string
   /** who stands behind it; absent when it was made before Waypoint recorded that */
   basis?: 'person' | 'agent' | 'automation' | 'inferred'
   created_by?: UserRef
@@ -741,6 +743,13 @@ export interface WorkflowStep {
   /** an agent spec, or "different"/"same" relative to the previous step */
   agent?: string
   instructions?: string
+  fresh_session?: boolean
+  blind?: boolean
+  review_enabled?: boolean
+  first_review_model?: string
+  followup_review_model?: string
+  max_review_rounds?: number
+  done_condition?: string
 }
 
 export interface Workflow {
@@ -2140,4 +2149,66 @@ export interface GraphPath {
   hops: number
   path: GraphEdge[] | null
   nodes: GraphNode[] | null
+}
+
+/** One configurable stage in an adaptive blind structured workflow (WP-2076). */
+export interface StructuredStageSpec {
+  id: string
+  name: string
+  enabled: boolean
+  fresh_session: boolean
+  blind: boolean
+  allow_red_tests?: boolean
+  non_diff_review?: boolean
+  instructions: string
+  done_condition?: string
+  review_enabled: boolean
+  first_review_model?: string
+  followup_review_model?: string
+  max_review_rounds: number
+}
+
+/** Strategy configuration controlling one-shot vs blind structured multi-stage execution (WP-2076). */
+export interface StructuredStrategyConfig {
+  mode: 'adaptive' | 'oneshot' | 'structured'
+  risk_threshold: number
+  escalate_on_prior_failure: boolean
+  escalate_on_subtasks: boolean
+  escalate_on_high_risk: boolean
+  match_query?: string
+  stages: StructuredStageSpec[]
+}
+
+/** Effective strategy configuration resolved for a project or repo. */
+export interface ResolvedStructuredConfig {
+  project_id: number
+  repo: string
+  source: 'system' | 'project' | 'repo'
+  version: number
+  config: StructuredStrategyConfig
+  repo_overrides: string[]
+  updated_at?: string
+}
+
+/** Measured outcome metrics for one strategy (oneshot or structured). */
+export interface StrategyOutcomeBucket {
+  strategy: string
+  total: number
+  shipped: number
+  failed: number
+  aborted: number
+  released: number
+  in_flight: number
+  ship_rate: number
+  avg_risk_score: number
+  avg_review_rounds: number
+  total_findings: number
+}
+
+/** Evidence-based strategy comparison report for a project. */
+export interface StrategyOutcomeReport {
+  days: number
+  repo?: string
+  total: number
+  buckets: StrategyOutcomeBucket[]
 }

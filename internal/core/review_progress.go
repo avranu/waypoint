@@ -88,11 +88,13 @@ func (s *Service) reviewProgress(ctx context.Context, ask *reviewAsk) string {
 		sessionSeen                       sql.NullInt64
 	}
 	// #nosec G202 -- where is one of two fixed clauses; values are bound
-	err := q.QueryRowContext(ctx, `SELECT w.id, w.created_at, w.updated_at, p.key || '-' || i.number, w.state, w.reason, w.before_pr, w.audit_alt,
+	err := q.QueryRowContext(ctx, `SELECT w.id, w.created_at, w.updated_at,
+			CASE WHEN i.id IS NOT NULL THEN p.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END,
+			w.state, w.reason, w.before_pr, w.audit_alt,
 			w.started_at, w.ended_at, w.audit_id, w.found, w.fixed, w.rejected,
 			coalesce(st.state, ''), coalesce(st.reason, ''), coalesce(st.detail, ''), st.due_at,
 			w.session_id, coalesce(x.state, ''), x.last_seen_at
-		FROM work_log w JOIN issues i ON i.id = w.issue_id JOIN projects p ON p.id = i.project_id
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id LEFT JOIN projects p ON p.id = coalesce(i.project_id, w.project_id)
 		LEFT JOIN autopilot_steps st ON st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting')
 		LEFT JOIN agent_sessions x ON x.id = w.session_id
 		WHERE w.kind = 'review' AND `+where+` ORDER BY w.id DESC LIMIT 1`, args...).

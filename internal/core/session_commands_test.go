@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"strings"
 	"testing"
 	"time"
@@ -127,6 +128,16 @@ func TestWpStopAndContinue(t *testing.T) {
 	}
 	if sessionLeftAlone(a.ctx, a.s.db.R, a.session) {
 		t.Fatal("still left alone")
+	}
+	// A read that fails says so, for the callers that hold news when they
+	// can't tell (2680.2); a session that isn't there isn't left alone.
+	gone, cancel := context.WithCancel(a.ctx)
+	cancel()
+	if _, err := sessionLeftAloneErr(gone, a.s.db.R, a.session); err == nil {
+		t.Fatal("a failed read gave no error")
+	}
+	if left, err := sessionLeftAloneErr(a.ctx, a.s.db.R, -1); left || err != nil {
+		t.Fatalf("a missing session = %v, %v", left, err)
 	}
 	if res := a.command("/wp continue"); !strings.Contains(res.Block, "wasn't stopped") {
 		t.Errorf("a second /wp continue = %q", res.Block)

@@ -107,28 +107,47 @@ async function run(width, scheme) {
 
   // The fastest of up to three opens: a busy CI runner can stall one past the
   // limit (407 ms there, 82 ms alone), but a slow picker is slow every time.
-  const time = async (what, trigger, ready) => {
+  // No open may fetch the lists the picker shows.
+  const openLocally = async (what, trigger, ready) => {
     await trigger.waitFor();
+    const apiCalls = [];
+    const onReq = (req) => {
+      const url = req.url();
+      if (/\/api\/v1\/(projects|users|statuses|members)\b/.test(url)) {
+        apiCalls.push(url);
+      }
+    };
     let ms = Infinity;
     for (let tries = 0; tries < 3 && ms >= 400; tries++) {
       await page.waitForTimeout(300);
-      const t0 = Date.now();
-      await trigger.click();
-      await ready.waitFor();
-      ms = Math.min(ms, Date.now() - t0);
+      page.on("request", onReq);
+      try {
+        const t0 = Date.now();
+        await trigger.click();
+        await ready.waitFor();
+        ms = Math.min(ms, Date.now() - t0);
+        await page.evaluate(
+          () => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))),
+        );
+      } finally {
+        page.off("request", onReq);
+      }
       await page.keyboard.press("Escape");
       await ready.waitFor({ state: "hidden" });
     }
     timings.push(`${what} ${width}: ${ms} ms`);
-    ok(ms < 400, `${tag} ${what} opened in ${ms} ms`);
+    ok(
+      apiCalls.length === 0 && ms < 400,
+      `${tag} ${what} opened locally in ${ms} ms (calls: ${apiCalls.join(", ") || "none"})`,
+    );
   };
-  await time(
+  await openLocally(
     "status category",
     page.getByRole("combobox", { name: "Category" }).first(),
     page.getByRole("option", { name: "Canceled" }),
   );
   await settings("WAYP", "members");
-  await time(
+  await openLocally(
     "member role",
     page.getByRole("combobox", { name: /^Role of / }).first(),
     page.getByRole("option", { name: "Viewer" }),

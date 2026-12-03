@@ -23,6 +23,7 @@ import (
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/core/meaning"
 	"git.jmann.me/claude/waypoint/internal/core/pipeline"
+	"git.jmann.me/claude/waypoint/internal/core/stages"
 	"git.jmann.me/claude/waypoint/internal/core/users"
 	"git.jmann.me/claude/waypoint/internal/db"
 )
@@ -92,6 +93,7 @@ type Service struct {
 	mailer    *email.Mailer   // no access checks: automation sends through it
 	users     *users.Store    // no access checks: sign-in, and what other domains need
 	pipelines *pipeline.Store // no access checks: review rounds & efficacy sync
+	stages    *stages.Store   // no access checks: structured multi-stage workflows (WP-2076)
 
 	afterTranscriptFile func()
 
@@ -125,6 +127,11 @@ type Service struct {
 
 	failFanoutItems func() error
 
+	// Per-Service test hooks for runner job enqueue/lookup so parallel tests
+	// don't race on the package-level enqueueRunnerJob/lookupRunnerJob vars.
+	enqueueJobFn func(ctx context.Context, s *Service, a *Actor, in RunnerJobInput) (*RunnerJob, error)
+	lookupJobFn  func(ctx context.Context, s *Service, id int64) (*RunnerJob, error)
+
 	baseUpdated     sync.Map
 	gatewayRefused  sync.Map
 	gatewayLimits   sync.Map
@@ -132,16 +139,23 @@ type Service struct {
 
 	footprintUnknown sync.Map
 
-	baseMerged     sync.Map
-	baseGen        atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
-	baseRed        sync.Map
-	rerunRefusedAt sync.Map
-	stackOpt       sync.Map
-	stackCommits   sync.Map
-	poolSat        sync.Map
-	poolSatReading atomic.Bool
-	workLogReading atomic.Bool
-	prBodyWriting  atomic.Bool
+	baseMerged           sync.Map
+	baseGen              atomic.Uint64 // bumped by each merge Waypoint makes into a base: tips read before it are dropped
+	baseRed              sync.Map
+	rerunRefusedAt       sync.Map
+	cancelDraftMu        sync.Mutex
+	cancelledDraftRuns   map[string]time.Time
+	stackOpt             sync.Map
+	stackCommits         sync.Map
+	renumberMu           sync.Mutex
+	renumberingPR        map[int64]int
+	supersededSweeping   atomic.Bool
+	supersededCursor     atomic.Int64 // last pr_id the superseded sweep visited
+	supersessionChecking sync.Map     // audit id -> a background safety-net check is under way (advanceAudit)
+	poolSat              sync.Map
+	poolSatReading       atomic.Bool
+	workLogReading       atomic.Bool
+	prBodyWriting        atomic.Bool
 
 	contains sync.Map
 
@@ -261,6 +275,7 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		BeforeDelete: s.handOverProjects,
 	})
 	s.usersService = users.New(s.users)
+	s.stages = stages.NewStore(s.k)
 	s.pipelines, s.pipelineService = pipeline.New(s.k, pipeline.RoleChecker{
 		ProjectIDByKey: func(ctx context.Context, key string) (int64, error) {
 			p, err := s.projectByKey(ctx, key)

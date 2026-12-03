@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"runtime"
 	"strings"
@@ -408,4 +409,511 @@ func TestFaultHostsWithOneReader(t *testing.T) {
 	if len(got) != 1 || !strings.Contains(got[0].Detail, "On runner2.") {
 		t.Fatalf("time limits: %+v (%v)", got, ctx.Err())
 	}
+}
+
+const timeLimitLog = "runner1(version:v6.3.1) received task 5001 of job test, be triggered by event: pull_request\n" +
+	`⚙️ [runner]: context deadline exceeded\nunable to copy "/var/run/act/workflow/SUMMARY.md" from container` + "\n"
+
+func TestTimeLimitOnlyEmptyIsFalse(t *testing.T) {
+	if timeLimitOnly(nil) || timeLimitOnly(map[string]*RunnerFault{}) {
+		t.Fatal("empty faults map must not report timeLimitOnly")
+	}
+}
+
+// On healthy runners, two consecutive timeout-minutes failures on the same SHA
+// (initial failure + 1 automatic re-run) escalate to a babysitter fix round
+// with the timeout evidence rather than burning 3 re-runs (WP-2156). Another
+// PR in the same repo timing out does not count as broad runner degradation.
+func TestBabysitTimeLimitEscalatesAfterTwoConsecutiveFailures(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+		Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 1.0,
+		DiskTotal: 100 << 30, DiskFree: 80 << 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Another commit in the same repo hitting timeout-minutes indicates a slow
+	// suite in this repo, not broad runner degradation.
+	be.s.runnerFaults.add(seenFault{
+		at: be.clockNow(), forgeID: be.f.ID, repo: "me/app", check: "ci / test",
+		fault: RunnerFault{Kind: faultTimeLimit, What: "the job hit its workflow's time limit (timeout-minutes)", Runner: "runner1"},
+	})
+	pr := be.open()
+	be.start(pr)
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = timeLimitLog
+	be.sg.sm.Unlock()
+	// Failure #1 on healthy runner1 -> immediate 1st automatic re-run.
+	be.ci("7777777aaaa", CheckFailed)
+	be.step()
+	if got := len(be.retries()); got != 1 || len(be.jobs()) != 0 {
+		t.Fatalf("after 1st timeout: retries=%d jobs=%d wait=%q", got, len(be.jobs()), be.babysit().Wait)
+	}
+	// Failure #2 on the same SHA after settle window -> escalate immediately
+	// without triggering a 2nd re-run.
+	be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+	be.runnerOnline()
+	if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+		Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 1.0,
+		DiskTotal: 100 << 30, DiskFree: 80 << 30,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.step()
+	if got := len(be.retries()); got != 1 {
+		t.Fatalf("after 2nd consecutive timeout on healthy runner: retries=%d, want 1 (wait=%q)", got, be.babysit().Wait)
+	}
+	jobs := be.jobs()
+	if len(jobs) != 1 || len(be.runnerFaultTexts()) != 0 {
+		t.Fatalf("expected 1 babysit fix round and 0 runner-fault tasks: jobs=%v tasks=%q wait=%q", jobs, be.runnerFaultTexts(), be.babysit().Wait)
+	}
+	prompt := be.jobInput(jobs[0]).Prompt
+	if !strings.Contains(prompt, "2 consecutive times") || !strings.Contains(prompt, "timeout-minutes") {
+		t.Errorf("fix round prompt lacks repeated timeout evidence:\n%s", prompt)
+	}
+	todo, err := be.s.PRWorkPacket(be.ctx, be.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(todo.Text, "2 consecutive times") || strings.Contains(todo.Text, timeLimitAdvice) {
+		t.Errorf("work packet lacks exhausted timeout evidence:\n%s", todo.Text)
+	}
+	wait, err := be.s.prWaitState(be.ctx, pr.ID, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if wait.Verdict != PRWaitFailed || !strings.Contains(wait.Why, "2 consecutive times") {
+		t.Errorf("prWaitState = %+v, want failed with repeated timeout evidence", wait)
+	}
+}
+
+// When runners are broadly degraded (multiple other repos hitting
+// timeout-minutes, or an actively unhealthy/saturated host), time-limit
+// failures keep extra automatic re-runs before escalating, while still
+// capping retries. An old retired stale host does not count as active
+// degradation (WP-2156).
+func TestBabysitTimeLimitDegradedRunnersKeepExtraReruns(t *testing.T) {
+	t.Run("cross-repo timeouts keep 3 reruns then escalate", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		// Seed 2 other repos on the same forge hitting timeout-minutes in DB
+		// (verifies durable detection even without in-memory runnerFaults).
+		nowMS := be.clockNow().UnixMilli()
+		for i, repo := range []string{"other/repo-a", "other/repo-b"} {
+			var hid int64
+			if err := be.s.db.W.QueryRowContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at, checked_at) VALUES (?,?,?,?,?,?) RETURNING id`,
+				be.f.ID, repo, fmt.Sprintf("aaa000%d", i), CIFailed, nowMS, nowMS).Scan(&hid); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, log, updated_at) VALUES (?,?,?,?,?)`,
+				hid, "ci / test", CheckFailed, timeLimitLog, nowMS); err != nil {
+				t.Fatal(err)
+			}
+		}
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		be.setClock(be.clockNow().Add(faultRerunAfter))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 1 {
+			t.Fatalf("after 1st timeout: retries=%d", len(be.retries()))
+		}
+		// 2nd failure under broad degradation -> re-runs again instead of escalating early.
+		be.setClock(be.clockNow().Add(faultBackoff(1)))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 2 || len(be.jobs()) != 0 {
+			t.Fatalf("degraded 2nd failure: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		// 3rd failure -> 3rd re-run; 4th failure -> capped and escalated.
+		be.setClock(be.clockNow().Add(faultBackoff(2)))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 3 || len(be.jobs()) != 0 {
+			t.Fatalf("degraded 3rd failure: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		be.setClock(be.clockNow().Add(faultBackoff(3)))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 3 || len(be.jobs()) != 1 {
+			t.Fatalf("degraded cap exhausted: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+	})
+
+	t.Run("old retired stale host does not suppress fast escalation", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		oldAt := be.clockNow().Add(-3 * 24 * time.Hour).UnixMilli()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_hosts(forge_id, name, labels, capacity, cpus, memory, pool_cpus, pool_memory, job_cpus, job_memory,
+			disk_total, disk_free, load1, running, version, reported_at) VALUES (?,'retired','[]',2,4,0,0,0,0,0,100,80,0.5,0,'v1',?)`,
+			be.f.ID, oldAt); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 0.5,
+			DiskTotal: 100 << 30, DiskFree: 80 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		if len(be.retries()) != 1 {
+			t.Fatalf("1st failure: retries=%d", len(be.retries()))
+		}
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		be.runnerOnline()
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 0.5,
+			DiskTotal: 100 << 30, DiskFree: 80 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		if len(be.retries()) != 1 || len(be.jobs()) != 1 {
+			t.Fatalf("old stale host should not delay escalation: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+	})
+
+	t.Run("overloaded fault host keeps degraded reruns", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 10.0,
+			DiskTotal: 100 << 30, DiskFree: 80 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		if len(be.retries()) != 1 {
+			t.Fatalf("1st failure: retries=%d", len(be.retries()))
+		}
+		be.setClock(be.clockNow().Add(faultBackoff(1)))
+		be.runnerOnline()
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner1", Capacity: 2, CPUs: 4, Load1: 10.0,
+			DiskTotal: 100 << 30, DiskFree: 80 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.step()
+		if len(be.retries()) != 2 || len(be.jobs()) != 0 {
+			t.Fatalf("overloaded host should get extra rerun: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+	})
+}
+
+// When timeout-minutes escalates and either the author session is waiting in
+// wp ship or no runner can take a fix round, the watching session is woken
+// with the timeout evidence (WP-2156).
+func TestBabysitTimeLimitWakesWatchingSessionWithEvidence(t *testing.T) {
+	t.Run("waiting author session", func(t *testing.T) {
+		be, pr, _ := authorEnv(t)
+		be.openWait(pr.ID)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		be.later(faultRerunAfter)
+		be.step()
+		if len(be.retries()) != 1 || len(be.ciNews(pr.ID)) != 0 {
+			t.Fatalf("1st timeout should re-run before waking author: retries=%d news=%v", len(be.retries()), be.ciNews(pr.ID))
+		}
+		be.later(faultRerunSettle + time.Minute)
+		be.step()
+		if len(be.retries()) != 1 || len(be.jobs()) != 0 || len(be.ciNews(pr.ID)) != 1 {
+			t.Fatalf("2nd timeout should wake waiting author: retries=%d jobs=%d news=%v wait=%q", len(be.retries()), len(be.jobs()), be.ciNews(pr.ID), be.babysit().Wait)
+		}
+		var body string
+		if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT body FROM session_messages WHERE step_key = ?`, ciNewsKey(pr.ID, "7777777aaaa")).Scan(&body); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(body, "2 consecutive times") || !strings.Contains(body, "timeout-minutes") {
+			t.Errorf("author wake message lacks timeout evidence:\n%s", body)
+		}
+	})
+
+	t.Run("no runner hands over to watching session", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		be.setClock(be.clockNow().Add(faultRerunAfter))
+		be.step()
+		if len(be.retries()) != 1 || len(be.told()) != 0 {
+			t.Fatalf("1st timeout: retries=%d told=%v", len(be.retries()), be.told())
+		}
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		be.step()
+		if len(be.retries()) != 1 || len(be.told()) != 1 {
+			t.Fatalf("2nd timeout should hand over to watching session: retries=%d told=%v wait=%q", len(be.retries()), be.told(), be.babysit().Wait)
+		}
+		msg := lastOf(be.told())
+		if !strings.Contains(msg, "2 consecutive times") || !strings.Contains(msg, "timeout-minutes") {
+			t.Errorf("handover message lacks timeout evidence:\n%s", msg)
+		}
+	})
+}
+
+// When waitForRunner refreshes a failed head whose webhook was missed and the
+// re-run failed with a code error (no longer timeout-minutes), escalation must
+// use the refreshed failure rather than claiming repeated timeout-minutes.
+func TestBabysitTimeLimitRefreshChangesFailureToCodeError(t *testing.T) {
+	be, pr, _ := authorEnv(t)
+	be.openWait(pr.ID)
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = timeLimitLog
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	be.step()
+	be.later(faultRerunAfter)
+	be.step()
+	if len(be.retries()) != 1 {
+		t.Fatalf("1st timeout: retries=%d", len(be.retries()))
+	}
+	// Simulate the re-run failing with a normal test failure on a new run URL
+	// whose webhook was missed (so DB still holds the old time_limit log until
+	// waitForRunner calls rereadHead).
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = "--- FAIL: TestExport (0.01s)\n    export_test.go:12: got 1, want 2\nFAIL\tapp\n"
+	be.sg.sm.Unlock()
+	be.sg.setChecks("7777777aaaa", CommitCheck{Name: "ci / test", State: CheckFailed, URL: "https://ci.example.com/run/2"})
+	be.later(faultRerunSettle + time.Minute)
+	be.step()
+	// Because faults became nil after refresh, flake rerun runs once; settle it
+	// as failed to reach author handoff and verify no false repeated-timeout message.
+	be.rerunFails()
+	if len(be.ciNews(pr.ID)) != 1 {
+		t.Fatalf("expected author handoff after code failure: news=%v wait=%q", be.ciNews(pr.ID), be.babysit().Wait)
+	}
+	var body string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT body FROM session_messages WHERE step_key = ?`, ciNewsKey(pr.ID, "7777777aaaa")).Scan(&body); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(body, "2 consecutive times") || strings.Contains(body, "timeout-minutes") {
+		t.Errorf("code failure after refresh falsely claimed repeated timeout-minutes:\n%s", body)
+	}
+}
+
+// A transient RetryChecks API error on a time-limit fault must not consume
+// st.streak or falsely claim 2 consecutive timeouts after 0 actual re-runs,
+// while persistent API errors still cap at faultTimeLimitDegradedReruns.
+func TestBabysitTimeLimitRefusedRerunDoesNotConsumeBudget(t *testing.T) {
+	t.Run("transient error retries and then escalates truthfully", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.retryErr = errors.New("502 bad gateway")
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		be.setClock(be.clockNow().Add(faultRerunAfter))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("refused attempt: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		if st := parseFaultRerun(be.babysit().faultReruns); st.n != 1 || st.streak != 0 {
+			t.Fatalf("refused attempt must keep n=1 and roll back streak=0: %+v", st)
+		}
+		// Forge recovers: next step after settle window retries instead of escalating early.
+		be.sg.sm.Lock()
+		be.sg.retryErr = nil
+		be.sg.sm.Unlock()
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 2 || len(be.jobs()) != 0 {
+			t.Fatalf("recovered retry: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		// Now the actual re-run fails -> escalates with truthful "2 consecutive times".
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		be.runnerOnline()
+		be.step()
+		if len(be.jobs()) != 1 {
+			t.Fatalf("after real rerun failed: jobs=%v wait=%q", be.jobs(), be.babysit().Wait)
+		}
+		if prompt := be.jobInput(be.jobs()[0]).Prompt; !strings.Contains(prompt, "2 consecutive times") {
+			t.Errorf("prompt lacks truthful timeout evidence:\n%s", prompt)
+		}
+	})
+
+	t.Run("persistent errors cap without false consecutive-timeout claim", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		pr := be.open()
+		be.start(pr)
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.retryErr = errors.New("502 bad gateway")
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		be.setClock(be.clockNow().Add(faultRerunAfter))
+		be.step()
+		for range faultTimeLimitDegradedReruns {
+			be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+			be.step()
+		}
+		if len(be.told()) != 1 {
+			t.Fatalf("persistent refused reruns should cap and hand over: retries=%d told=%v wait=%q", len(be.retries()), be.told(), be.babysit().Wait)
+		}
+		if msg := lastOf(be.told()); strings.Contains(msg, "consecutive times") || strings.Contains(msg, "automatic re-run") {
+			t.Errorf("handover after 0 real re-runs falsely claimed re-runs happened:\n%s", msg)
+		}
+	})
+}
+
+// When babysitRoundBy hands over because of a merge conflict while a time-limit
+// re-run is still settling, the handover message must not falsely claim that
+// automatic re-runs are exhausted.
+func TestBabysitTimeLimitHandoverDuringSettleDoesNotClaimExhausted(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	be.start(pr)
+	be.sg.sm.Lock()
+	be.sg.logs["ci / test"] = timeLimitLog
+	be.sg.sm.Unlock()
+	be.ci("7777777aaaa", CheckFailed)
+	be.step()
+	be.setClock(be.clockNow().Add(faultRerunAfter))
+	be.step()
+	if len(be.retries()) != 1 {
+		t.Fatalf("1st retry: %d", len(be.retries()))
+	}
+	// Still within faultRerunSettle; introduce a merge conflict to bypass waitForRunner.
+	be.conflicts(pr.ID)
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.step()
+	if len(be.told()) != 1 {
+		t.Fatalf("expected conflict handover: told=%v wait=%q", be.told(), be.babysit().Wait)
+	}
+	if msg := lastOf(be.told()); strings.Contains(msg, "automatic re-runs are exhausted") {
+		t.Errorf("handover during settle falsely claimed exhaustion:\n%s", msg)
+	}
+}
+
+// Additional runner-degradation branches (low_disk, recent stale, infra faults,
+// cross-forge isolation) and base-branch time-limit handling.
+func TestBabysitTimeLimitDegradedBranchesAndBaseFault(t *testing.T) {
+	t.Run("low_disk and recent stale and infraFaultRepos and forge isolation", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		faults := map[string]*RunnerFault{"ci / test": {Kind: faultTimeLimit, Runner: "runner1"}}
+		if be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("fresh env should not be degraded")
+		}
+		// Faults on another forge must not mark this forge degraded.
+		be.s.runnerFaults.add(seenFault{at: be.clockNow(), forgeID: be.f.ID + 99, repo: "other/a", fault: RunnerFault{Kind: faultDisk, Runner: "runner1"}})
+		be.s.runnerFaults.add(seenFault{at: be.clockNow(), forgeID: be.f.ID + 99, repo: "other/b", fault: RunnerFault{Kind: faultDisk, Runner: "runner2"}})
+		if be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("other forge's faults must not affect this forge")
+		}
+		// Low-disk host on this forge marks it degraded.
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner2", Capacity: 2, CPUs: 4, Load1: 0.5,
+			DiskTotal: 100 << 30, DiskFree: 2 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if !be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("low_disk host should mark forge degraded")
+		}
+		// Recover disk, then let host go recently stale (within runnerFaultWindow).
+		if _, err := be.s.ReportCIHost(be.ctx, be.admin, CIHostReport{
+			Forge: be.f.Name, Host: "runner2", Capacity: 2, CPUs: 4, Load1: 0.5,
+			DiskTotal: 100 << 30, DiskFree: 80 << 30,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("healthy host should clear degradation")
+		}
+		be.setClock(be.clockNow().Add(ciHostFresh + time.Minute))
+		if !be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("recently stale host should mark forge degraded")
+		}
+		// After runnerFaultWindow, stale host ages out; cross-repo infra faults still trigger.
+		be.setClock(be.clockNow().Add(runnerFaultWindow))
+		if be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("old stale host should age out")
+		}
+		be.s.runnerFaults.add(seenFault{at: be.clockNow(), forgeID: be.f.ID, repo: "other/x", fault: RunnerFault{Kind: faultDNS, Runner: "runner9"}})
+		be.s.runnerFaults.add(seenFault{at: be.clockNow(), forgeID: be.f.ID, repo: "other/y", fault: RunnerFault{Kind: faultLost, Runner: "runner8"}})
+		if !be.s.runnersBroadlyDegraded(be.ctx, be.f.ID, "me/app", faults) {
+			t.Fatal("cross-repo infra faults should mark forge degraded")
+		}
+	})
+
+	t.Run("base branch time_limit stops after 1 rerun on healthy runners", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		af := &baseFaultForge{shipForge: se.sg, jobs: map[int64][]ActionJob{}, logs: map[int64]string{}}
+		se.s.Forges = af
+		af.add(1, "main", "aaaaaaa1111", "failure", timeLimitLog, se.clockNow().Add(-5*time.Minute))
+		se.s.RecordCIHistory(se.ctx)
+		if got := len(af.rerun()); got != 1 {
+			t.Fatalf("1st base timeout should re-run once: reruns=%d", got)
+		}
+		af.end(1, "failure")
+		se.setClock(se.clockNow().Add(faultRerunSettle + time.Minute))
+		se.s.RecordCIHistory(se.ctx)
+		if got := len(af.rerun()); got != 1 {
+			t.Fatalf("2nd base timeout on healthy runners should stop re-running: reruns=%d", got)
+		}
+		if st := se.s.baseFaults(se.ctx, se.f.ID, "me/app")["main"]; st.ended != baseFaultOther {
+			t.Fatalf("base fault state = %+v, want ended=%q", st, baseFaultOther)
+		}
+	})
+
+	t.Run("earlier other-kind reruns do not skip a fresh time_limit rerun", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		pr := be.open()
+		be.start(pr)
+		// Seed 3 earlier disk re-runs on the same head before a time_limit failure.
+		st := faultRerun{sha: "7777777aaaa", n: 3, first: be.clockNow().Add(-time.Hour).UnixMilli(), last: be.clockNow().Add(-10 * time.Minute).UnixMilli(), streak: 3, kinds: faultDisk}
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET fault_reruns = ?`, st.String()); err != nil {
+			t.Fatal(err)
+		}
+		be.sg.sm.Lock()
+		be.sg.logs["ci / test"] = timeLimitLog
+		be.sg.sm.Unlock()
+		be.ci("7777777aaaa", CheckFailed)
+		be.step()
+		if len(be.retries()) != 1 || len(be.jobs()) != 0 {
+			t.Fatalf("fresh time_limit after 3 disk reruns should still get 1 rerun: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		be.setClock(be.clockNow().Add(faultRerunSettle + time.Minute))
+		be.runnerOnline()
+		be.step()
+		if len(be.retries()) != 1 || len(be.jobs()) != 1 {
+			t.Fatalf("2nd time_limit after mixed streak should escalate: retries=%d jobs=%d wait=%q", len(be.retries()), len(be.jobs()), be.babysit().Wait)
+		}
+		// Mixed-kind streak must not falsely claim "2 consecutive times".
+		if prompt := be.jobInput(be.jobs()[0]).Prompt; strings.Contains(prompt, "consecutive times") || !strings.Contains(prompt, "automatic re-runs are exhausted") {
+			t.Errorf("mixed-kind prompt wording wrong:\n%s", prompt)
+		}
+	})
 }

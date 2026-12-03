@@ -302,6 +302,7 @@ func TestForgeReadFailureLeavesTheRecord(t *testing.T) {
 	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
 	se.pullHook("opened", testPR)
 	se.drain()
+	se.s.Wait()
 	se.s.Forges = getFailForge{se.sg}
 	id := se.pr(5).ID
 	if se.s.forgeEnded(se.ctx, id) {
@@ -437,6 +438,7 @@ func TestBaseEditNeedsOnlyARetargeter(t *testing.T) {
 	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
 	se.pullHook("opened", testPR)
 	se.drain()
+	se.s.Wait()
 	se.s.Forges = baseOnlyForge{se.sg, se.sg, se.sg, se.sg}
 	base, title := "release", "x"
 	if err := se.s.EditPullRequest(se.ctx, se.admin, se.pr(5).ID, EditPRInput{Base: &base}); err != nil {

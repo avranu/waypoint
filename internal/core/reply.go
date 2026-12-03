@@ -36,7 +36,8 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	if opts.FindingID == 0 {
 		return res, &errSkip{"no finding to answer"}
 	}
-	if cur, err := s.prByID(ctx, s.db.R, pr.ID); err != nil || cur.Outside {
+	cur, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil || cur.Outside {
 		return res, cmpErr(err, &errSkip{"it is from outside and waits for a person to approve it"})
 	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
@@ -122,6 +123,25 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	used, attempts, err := s.runChain(withGatewayRouting(aiContext(ctx, "reply"), replyRouting(r.ID)), chain, replySystem, p.String(), replySchema, &ans, 3*time.Minute)
 	res.log = attempts
+	if err != nil && ctx.Err() == nil {
+		cands, ownerID, draining := s.localReviewFallback(ctx, cur, [][]ChainModel{chain})
+		if len(cands) > 0 {
+			s.log.InfoContext(ctx, "reply provider chain failed; failing over to local confined runner",
+				"run", r.ID, "repo", pr.Repo, "number", pr.Number, "cli", cands[0].CLI, "model", cands[0].Model, "candidates", len(cands), "owner", ownerID)
+			fbUsed, fbAttempts, fbErr := s.runChain(aiContext(withRunnerFallback(ctx, ownerID), "reply"), cands, replySystem, p.String(), replySchema, &ans, 3*time.Minute)
+			res.log = append(res.log, fbAttempts...)
+			if fbErr == nil {
+				used, err = fbUsed, nil
+			}
+		} else if draining {
+			s.log.InfoContext(ctx, "reply provider chain failed; local confined runner is draining, deferring",
+				"run", r.ID, "repo", pr.Repo, "number", pr.Number, "owner", ownerID)
+			var w *aiWaitError
+			if errors.As(err, &w) && w.until.After(s.now().Add(botRetryAfter)) && w.why == "busy" {
+				err = &aiWaitError{until: s.now().Add(botRetryAfter), why: "draining"}
+			}
+		}
+	}
 	if err != nil {
 		return res, err
 	}

@@ -225,9 +225,10 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 					}
 					in.GatewayTargetFamily = fam
 				}
+				in.GatewayQueueMax = max(in.GatewayQueueMax, 0)
 			} else {
 				in.GatewayExclude, in.GatewayWeakest, in.GatewayPriority, in.GatewayPaid, in.GatewayArm = nil, "", "", "", ""
-				in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
+				in.GatewayTargetFamily, in.GatewayNoFeedback, in.GatewayQueueMax = "", false, 0
 			}
 			// The gateway's limits are Waypoint's to write (EnqueueRunnerJob
 			// does, for a job of the gateway's), never the caller's.
@@ -254,7 +255,7 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		} else {
 			in.DiffFrom, in.DiffSince, in.DiffPaths, in.DiffExclude, in.GatewayExclude, in.GatewayWeakest = "", 0, nil, nil, nil, ""
 			in.DiffOver, in.OverPrompt = "", ""
-			in.GatewayPriority, in.GatewayPaid, in.GatewayArm = "", "", ""
+			in.GatewayPriority, in.GatewayPaid, in.GatewayArm, in.GatewayQueueMax = "", "", "", 0
 			in.GatewayTargetFamily, in.GatewayNoFeedback = "", false
 			in.GatewayArchiveMax, in.GatewayFileMax = 0, 0
 		}
@@ -378,8 +379,8 @@ func checkRunnerInput(kind string, raw json.RawMessage) (jobNeeds, string, json.
 		}
 		review := in.ReviewOf != ""
 		switch {
-		case review && (in.Key != "" || !taskKeyRE.MatchString(in.ReviewOf)):
-			return n, "", nil, invalid("an autopilot review job needs the finished task's key, and no task to start")
+		case review && (in.Key != "" || strings.TrimSpace(in.ReviewOf) == "" || len(in.ReviewOf) > 200 || strings.ContainsFunc(in.ReviewOf, unicode.IsControl)):
+			return n, "", nil, invalid("an autopilot review job needs what to review, and no task to start")
 		case review && (strings.TrimSpace(in.Review) == "" || utf8.RuneCountInString(in.Review) > maxReviewJobPrompt ||
 			strings.ContainsFunc(in.Review, func(r rune) bool { return r != '\n' && unicode.IsControl(r) })):
 			return n, "", nil, invalid("an autopilot review job needs its prompt (up to %d characters)", maxReviewJobPrompt)

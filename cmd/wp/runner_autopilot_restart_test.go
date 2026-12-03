@@ -230,6 +230,43 @@ func TestAutopilotJobRestartsTheSession(t *testing.T) {
 	}
 }
 
+// A job with a structured stage's worktree restarts in it; one another
+// process has locked gets a fresh worktree instead (2546.32).
+func TestAutopilotRestartUsesTheStageWorktree(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"id":1,"pulls":[]}`))
+	}))
+	t.Cleanup(srv.Close)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_runner")
+	for _, locked := range []bool{false, true} {
+		f := &fakePane{}
+		repo, p := restartFixture(t, f)
+		pinned := filepath.Join(repo, ".claude", "worktrees", "stage-wt")
+		tgit(t, repo, "worktree", "add", "-q", "-b", "worktree-stage-wt", pinned, "main")
+		name, dir := "stage-wt", pinned
+		if locked {
+			tgit(t, repo, "worktree", "lock", "--reason", "kept by a person", pinned)
+			name, dir = "app-2", f.worktree
+		}
+		var nextDir string
+		runWpNext = func(_ context.Context, d string, _ []string, _, _ string) (string, error) {
+			nextDir = d
+			return "APP-2  Second", nil
+		}
+		o := p.execAutopilot(context.Background(), newRun(time.Minute), autopilotJob{CLIID: "old-123", Dir: repo, Key: "APP-2", Worktree: pinned})
+		if r, _ := o.Result.(autopilotResult); r.Outcome != "started" {
+			t.Fatalf("locked %v: %+v %+v", locked, o, r)
+		}
+		if !strings.Contains(f.started, "claude --worktree "+name+" ") {
+			t.Errorf("locked %v: started %q", locked, f.started)
+		}
+		if nextDir != dir {
+			t.Errorf("locked %v: wp next ran in %s, want %s", locked, nextDir, dir)
+		}
+	}
+}
+
 // Leaving a worktree with commits asks a question: Keep is the answer, and
 // the session starts once it has gone.
 func TestAutopilotRestartAnswersKeepAtTheExitDialog(t *testing.T) {

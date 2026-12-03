@@ -199,8 +199,9 @@ func (s *Service) roundRisk(ctx context.Context, roundID int64) (string, error) 
 // one asked for by hand), the tier its task's last round was given, at that
 // tier's bar now; else unknown.
 func (s *Service) decideStakes(ctx context.Context, roundID int64) (roundStakes, error) {
-	var issueID int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT issue_id FROM work_log WHERE id = ?`, roundID).Scan(&issueID); err != nil {
+	var issueID, sessionID int64
+	var branch string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(issue_id, 0), coalesce(session_id, 0), coalesce(`+roundBranchSQL("work_log")+`, '') FROM work_log WHERE id = ?`, roundID).Scan(&issueID, &sessionID, &branch); err != nil {
 		return roundStakes{}, err
 	}
 	var r roundStakes
@@ -213,22 +214,35 @@ func (s *Service) decideStakes(ctx context.Context, roundID int64) (roundStakes,
 		r.tier, r.why = changeStakes(f)
 	} else {
 		var prev int64
-		err := s.db.R.QueryRowContext(ctx, `SELECT round_id, tier, why FROM review_stakes WHERE issue_id = ? AND round_id < ? AND tier != ?
-			ORDER BY round_id DESC LIMIT 1`, issueID, roundID, StakesUnknown).Scan(&prev, &r.tier, &r.why)
+		var qerr error
+		if issueID != 0 {
+			qerr = s.db.R.QueryRowContext(ctx, `SELECT round_id, tier, why FROM review_stakes WHERE issue_id = ? AND round_id < ? AND tier != ?
+				ORDER BY round_id DESC LIMIT 1`, issueID, roundID, StakesUnknown).Scan(&prev, &r.tier, &r.why)
+		} else if branch != "" {
+			qerr = s.db.R.QueryRowContext(ctx, `SELECT s.round_id, s.tier, s.why FROM review_stakes s JOIN work_log w ON w.id = s.round_id
+				WHERE w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ? AND s.round_id < ? AND s.tier != ?
+				ORDER BY s.round_id DESC LIMIT 1`, sessionID, branch, roundID, StakesUnknown).Scan(&prev, &r.tier, &r.why)
+		} else {
+			qerr = sql.ErrNoRows
+		}
 		switch {
-		case err == nil:
+		case qerr == nil:
 			source = "inherited"
 			r.why = fmt.Sprintf("round %d's tier: %s", prev, r.why)
-		case errors.Is(err, sql.ErrNoRows):
+		case errors.Is(qerr, sql.ErrNoRows):
 			r.tier, r.why, source = StakesUnknown, "triage never saw the change", "none"
 		default:
-			return roundStakes{}, err
+			return roundStakes{}, qerr
 		}
 	}
 	r.bar = tierBar(r.tier)
+	var issueArg any
+	if issueID != 0 {
+		issueArg = issueID
+	}
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `INSERT OR IGNORE INTO review_stakes(round_id, issue_id, rule, tier, why, bar, source, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, roundID, issueID, StakesRule, r.tier, r.why, r.bar, source, s.nowMS()); err != nil {
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, roundID, issueArg, StakesRule, r.tier, r.why, r.bar, source, s.nowMS()); err != nil {
 			return err
 		}
 		return t.QueryRowContext(ctx, `SELECT tier, why, bar FROM review_stakes WHERE round_id = ?`, roundID).Scan(&r.tier, &r.why, &r.bar)
@@ -499,13 +513,14 @@ func (s *Service) stakesAuditOf(ctx context.Context, where string, arg any) (*st
 
 func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, withRows bool, tiers map[string]*StakesTierStats, models map[[2]string]*StakesModelStats,
 	taskTier map[int64]string, out *ReviewStakesStats) error {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, w.issue_id, i.number, w.state, w.created_at, coalesce(w.audit_id, 0), w.audit_note, w.audit_alt,
+	// #nosec G202 -- constant SQL fragments
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, coalesce(w.issue_id, 0), coalesce(i.number, 0), coalesce(`+roundBranchSQL("w")+`, ''), w.state, w.created_at, coalesce(w.audit_id, 0), w.audit_note, w.audit_alt,
 			coalesce(w.found, 0), coalesce(w.fixed, 0), coalesce(w.rejected, 0), coalesce(t.features, ''), coalesce(t.repo, ''), coalesce(t.head, ''),
 			coalesce(rs.tier, ''), coalesce(rs.why, ''), coalesce(rs.rule, ''), coalesce(t.action, '')
-		FROM work_log w JOIN issues i ON i.id = w.issue_id
+		FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id
 		LEFT JOIN review_triage t ON t.id = (SELECT max(x.id) FROM review_triage x WHERE x.round_id = w.id)
 		LEFT JOIN review_stakes rs ON rs.round_id = w.id
-		WHERE i.project_id = ? AND w.kind = 'review' AND w.created_at >= ?
+		WHERE coalesce(w.project_id, i.project_id) = ? AND w.kind = 'review' AND w.created_at >= ?
 		ORDER BY w.id DESC`, p.ID, since)
 	if err != nil {
 		return err
@@ -521,12 +536,17 @@ func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, wi
 	for rows.Next() {
 		var x round
 		var number int64
-		if err := rows.Scan(&x.r.Round, &x.issue, &number, &x.r.State, &x.r.At, &x.auditID, &x.r.Note, &x.r.Alt,
+		var branch string
+		if err := rows.Scan(&x.r.Round, &x.issue, &number, &branch, &x.r.State, &x.r.At, &x.auditID, &x.r.Note, &x.r.Alt,
 			&x.r.Found, &x.r.Fixed, &x.r.Rejected, &x.features, &x.repo, &x.hd, &x.r.Tier, &x.r.Why, &x.r.Rule, &x.action); err != nil {
 			_ = rows.Close()
 			return err
 		}
-		x.r.Task = p.Key + "-" + itoa64(number)
+		if x.issue != 0 {
+			x.r.Task = p.Key + "-" + itoa64(number)
+		} else {
+			x.r.Task = cmp(branch, x.hd)
+		}
 		all = append(all, &x)
 	}
 	if err := rows.Err(); err != nil {
@@ -556,7 +576,7 @@ func (s *Service) stakesProject(ctx context.Context, p *Project, since int64, wi
 		if recomputed && x.action != triageSkip {
 			t.Recomputed++
 		}
-		if prev, ok := taskTier[x.issue]; !ok || stakesOrder(x.r.Tier) < stakesOrder(prev) {
+		if prev, ok := taskTier[x.issue]; x.issue != 0 && (!ok || stakesOrder(x.r.Tier) < stakesOrder(prev)) {
 			taskTier[x.issue] = x.r.Tier
 		}
 		t.Rounds++

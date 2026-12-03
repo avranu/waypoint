@@ -470,6 +470,8 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 		return fail(what, err)
 	}
 	msg, lines := renumberMessage(pr, moves)
+	s.renumberBegin(pr.ID)
+	defer s.renumberEnd(pr.ID)
 	sha, err := rt.cl.CommitToBranch(ctx, rt.f, pr.Repo, pr.HeadRef, msg, files)
 	if err != nil {
 		return fail("commit", err)
@@ -477,6 +479,36 @@ func (s *Service) renumberCarry(ctx context.Context, rt *renumberTools, pr *Pull
 	s.log.InfoContext(ctx, "renumbered a pull request's files", "repo", pr.Repo, "number", pr.Number, "files", len(moves), "commit", short(sha))
 	s.recordRenumber(ctx, pr, sha, strings.Join(lines, "\n"))
 	return true, false
+}
+
+// renumberBegin, renumberEnd and renumbering track pull requests with an
+// in-flight Waypoint renumber commit (from CommitToBranch through
+// recordRenumber) so a push webhook beating recordRenumber does not cancel
+// audits that the renumber carries (WP-2153).
+func (s *Service) renumberBegin(prID int64) {
+	s.renumberMu.Lock()
+	if s.renumberingPR == nil {
+		s.renumberingPR = map[int64]int{}
+	}
+	s.renumberingPR[prID]++
+	s.renumberMu.Unlock()
+}
+
+func (s *Service) renumberEnd(prID int64) {
+	s.renumberMu.Lock()
+	if n := s.renumberingPR[prID] - 1; n <= 0 {
+		delete(s.renumberingPR, prID)
+	} else {
+		s.renumberingPR[prID] = n
+	}
+	s.renumberMu.Unlock()
+}
+
+func (s *Service) renumbering(prID int64) bool {
+	s.renumberMu.Lock()
+	n := s.renumberingPR[prID]
+	s.renumberMu.Unlock()
+	return n > 0
 }
 
 // renumberEdits are the file changes of the commit: each move, its content
@@ -582,49 +614,11 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 		// and reviewed_heads retroactively so queued reviews and audits don't re-run.
 		var h, carried string
 		if err := t.QueryRowContext(ctx, `SELECT head_sha, carried_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&h, &carried); err == nil && sameSHA(h, sha) && carried == "" {
-			contentSHA := pr.contentHeadSHA()
-			contentAt := pr.UpdatedAt.UnixMilli()
-			if ct := pr.contentSince(); ct != nil {
-				contentAt = ct.UnixMilli()
-			}
-			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET carried_sha = ?, carried_from_sha = ?, carried_at = ? WHERE id = ?`,
-				sha, contentSHA, contentAt, pr.ID); err != nil {
+			_, _, copied, err := s.applyRenumberCarryTx(ctx, t, pr, sha)
+			if err != nil {
 				return err
 			}
-			rows, rerr := t.QueryContext(ctx, `SELECT automation_id, diff_hash, summary, content_sha, content_at FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`,
-				pr.ID, pr.HeadSHA)
-			if rerr != nil {
-				return rerr
-			}
-			type rh struct {
-				aid       int64
-				hash, sum string
-				csha      string
-				cat       int64
-			}
-			var copied []rh
-			for rows.Next() {
-				var it rh
-				if err := rows.Scan(&it.aid, &it.hash, &it.sum, &it.csha, &it.cat); err != nil {
-					rows.Close()
-					return err
-				}
-				copied = append(copied, it)
-			}
-			if err := rows.Err(); err != nil {
-				rows.Close()
-				return err
-			}
-			rows.Close()
-			for _, it := range copied {
-				// No diff hash yet, never the pre-renumber one: renumberedHash
-				// fills it in once the transaction is done.
-				if _, err := t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
-					VALUES (?,?,?,'',?,?,?,1,?,?)`, pr.ID, it.aid, sha, it.sum, cmp(it.csha, contentSHA), it.cat, pr.HeadSHA, s.nowMS()); err != nil {
-					return err
-				}
-			}
-			retro = len(copied) > 0
+			retro = copied
 		}
 		t.emit(&Event{Kind: EvPRActivity, ProjectID: project, New: row.kind, Data: map[string]any{"pr_id": pr.ID}})
 		return nil
@@ -636,6 +630,71 @@ func (s *Service) recordRenumber(ctx context.Context, pr *PullRequest, sha, body
 	if pr.ArmedAt != nil {
 		s.armNote(ctx, pr.ID, "renumbered "+strings.ReplaceAll(body, "\n", "; ")+"; waiting for checks")
 	}
+}
+
+// isRenumberCommitTx reports whether sha is recorded as a Waypoint-authored
+// merge-queue renumber commit for prID on queryer q (transaction or read DB).
+func isRenumberCommitTx(ctx context.Context, q queryer, prID int64, sha string) bool {
+	if prID == 0 || sha == "" {
+		return false
+	}
+	var n int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND kind = 'renumbered' AND ext_id = ? AND own = 1`,
+		prID, "renumber:"+sha).Scan(&n); err != nil {
+		return false
+	}
+	return n > 0
+}
+
+// applyRenumberCarryTx writes pull_requests.carried_* and copies
+// reviewed_heads rows from prev.HeadSHA onto sha with an empty diff_hash
+// (filled afterward by renumberedHash). Shared between recordRenumber's
+// retroactive branch and recordPR's in-transaction guard against the
+// carryDecision/recordRenumber interleaving (WP-2153).
+func (s *Service) applyRenumberCarryTx(ctx context.Context, t *tx, prev *PullRequest, sha string) (contentSHA string, contentAt int64, copied bool, err error) {
+	contentSHA = prev.contentHeadSHA()
+	contentAt = prev.UpdatedAt.UnixMilli()
+	if ct := prev.contentSince(); ct != nil {
+		contentAt = ct.UnixMilli()
+	}
+	if _, err = t.ExecContext(ctx, `UPDATE pull_requests SET carried_sha = ?, carried_from_sha = ?, carried_at = ? WHERE id = ?`,
+		sha, contentSHA, contentAt, prev.ID); err != nil {
+		return "", 0, false, err
+	}
+	rows, err := t.QueryContext(ctx, `SELECT automation_id, diff_hash, summary, content_sha, content_at FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`,
+		prev.ID, prev.HeadSHA)
+	if err != nil {
+		return "", 0, false, err
+	}
+	type rh struct {
+		aid       int64
+		hash, sum string
+		csha      string
+		cat       int64
+	}
+	var list []rh
+	for rows.Next() {
+		var it rh
+		if err = rows.Scan(&it.aid, &it.hash, &it.sum, &it.csha, &it.cat); err != nil {
+			_ = rows.Close()
+			return "", 0, false, err
+		}
+		list = append(list, it)
+	}
+	if err = rows.Err(); err != nil {
+		_ = rows.Close()
+		return "", 0, false, err
+	}
+	_ = rows.Close()
+	for _, it := range list {
+		// No diff hash yet, never the pre-renumber one: renumberedHash
+		// fills it in once the transaction is done.
+		if _, err = t.ExecContext(ctx, `INSERT OR REPLACE INTO reviewed_heads(pr_id, automation_id, head_sha, diff_hash, summary, content_sha, content_at, carried, from_sha, created_at)
+			VALUES (?,?,?,'',?,?,?,1,?,?)`, prev.ID, it.aid, sha, it.sum, cmp(it.csha, contentSHA), it.cat, prev.HeadSHA, s.nowMS()); err != nil {
+			return "", 0, false, err
+		}
+	}
+	return contentSHA, contentAt, len(list) > 0, nil
 }
 
 // renumberedHash records the renumbered diff's hash on the heads

@@ -631,6 +631,12 @@ func (s *Service) ReportMachine(ctx context.Context, actor *Actor, in MachineRep
 				r = ""
 			}
 			body = r
+		case p == ".gemini/settings.json":
+			r, ok := redactGeminiSettings(body)
+			if !ok {
+				r = ""
+			}
+			body = r
 		case strings.HasSuffix(p, ".json"):
 			r, ok := redactSettings(body)
 			if !ok {

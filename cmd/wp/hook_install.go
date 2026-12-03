@@ -1,0 +1,173 @@
+package main
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+)
+
+func (c *cli) recordHarnessHooks(name, path string, res harness.InstallResult, exe string, uninstall bool) {
+	_ = c.updateState(func(s *State) {
+		if uninstall {
+			if s.HarnessHooks != nil {
+				delete(s.HarnessHooks, name)
+			}
+			return
+		}
+		if s.HarnessHooks == nil {
+			s.HarnessHooks = map[string]*hooksInstalled{}
+		}
+		a := harness.ByName(name)
+		schema := 1
+		if a != nil {
+			schema = a.SchemaVersion()
+		}
+		s.HarnessHooks[name] = &hooksInstalled{Schema: schema, Exe: exe, Settings: path, NoPrompts: res.NoPrompts}
+	})
+}
+
+func (c *cli) refreshHarnessHooks(adapter harness.Adapter) {
+	defer func() { _ = recover() }()
+	if adapter == nil || adapter.Name() == "claude" {
+		c.refreshHooks()
+		return
+	}
+	// Never silently rewrite hooks for harnesses that require explicit user
+	// trust (e.g. Codex /hooks), as modifying commands would disable them.
+	if adapter.Caps().RequiresHookTrust {
+		return
+	}
+	exe := hookExe()
+	if exe == "wp" || throwawayBuild(exe) || os.Getenv("WAYPOINT_NO_HOOK_REFRESH") != "" {
+		return
+	}
+	name := adapter.Name()
+	wantSchema := adapter.SchemaVersion()
+	due := func(h *hooksInstalled) bool {
+		stale := h == nil || h.Schema < wantSchema || (h.Schema == wantSchema && h.Exe != exe)
+		return stale && (h == nil || time.Since(h.Tried) >= hookRefreshEvery)
+	}
+	if !due(c.state.HarnessHooks[name]) {
+		return
+	}
+	var path string
+	claimed := false
+	_ = c.updateState(func(s *State) {
+		if s.HarnessHooks == nil {
+			s.HarnessHooks = map[string]*hooksInstalled{}
+		}
+		if !due(s.HarnessHooks[name]) {
+			return
+		}
+		if s.HarnessHooks[name] == nil {
+			s.HarnessHooks[name] = &hooksInstalled{}
+		}
+		s.HarnessHooks[name].Tried = time.Now()
+		path, claimed = s.HarnessHooks[name].Settings, true
+	})
+	if !claimed {
+		return
+	}
+	if path == "" {
+		home, _ := os.UserHomeDir()
+		path = adapter.ConfigPath(home, os.Getenv)
+	}
+	if path == "" {
+		return
+	}
+	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, KeepNoPrompts: true, OnlyIfInstalled: true})
+	if err != nil || !res.Present {
+		return
+	}
+	c.recordHarnessHooks(name, path, res, exe, false)
+}
+
+func hookInstallHarnessCmd(c *cli, harnessName string, args []string) error {
+	fs := c.flags()
+	uninstall := fs.Bool("uninstall", false, "remove the hooks")
+	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	adapter := harness.ByName(harnessName)
+	if adapter == nil {
+		return fmt.Errorf("unknown harness %q", harnessName)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return err
+	}
+	path := adapter.ConfigPath(home, os.Getenv)
+	if path == "" {
+		return fmt.Errorf("could not determine hook config path for %s", adapter.Label())
+	}
+	exe := hookExe()
+	res, err := adapter.Install(path, harness.InstallOpts{Exe: exe, NoPrompts: *noPrompts, Uninstall: *uninstall})
+	if err != nil {
+		return err
+	}
+	c.recordHarnessHooks(adapter.Name(), path, res, exe, *uninstall)
+	if !res.Changed {
+		if *uninstall {
+			c.println(adapter.Label() + " hooks weren't installed.")
+		} else {
+			c.println(adapter.Label() + " hooks are already installed in " + res.Path + ".")
+		}
+		return nil
+	}
+	if res.Backup != "" {
+		c.println("Backed up", res.Path, "to", res.Backup)
+	}
+	if *uninstall {
+		c.println("Removed the Waypoint hooks from", res.Path)
+	} else {
+		c.println("Installed " + adapter.Label() + " hooks in " + res.Path + ".")
+		if adapter.Caps().RequiresHookTrust {
+			c.println("Run /hooks in " + adapter.Label() + " to approve the new or updated hooks before they run.")
+		}
+		if res.NoPrompts {
+			c.println("Prompts are not sent.")
+		}
+	}
+	return nil
+}
+
+func hookAllCmd(c *cli, args []string) error {
+	fs := c.flags()
+	uninstall := fs.Bool("uninstall", false, "remove the hooks")
+	noPrompts := fs.Bool("no-prompts", false, "leave prompt text out of the reports")
+	if _, err := c.parse(fs, args); err != nil {
+		return err
+	}
+	var pass []string
+	if *uninstall {
+		pass = append(pass, "--uninstall")
+	}
+	if *noPrompts {
+		pass = append(pass, "--no-prompts")
+	}
+	found := 0
+	var errs []error
+	for _, a := range harness.All() {
+		if !harnessInstalledFn(a) {
+			continue
+		}
+		found++
+		var err error
+		if a.Name() == "claude" {
+			err = hookClaude(c, pass)
+		} else {
+			err = hookInstallHarnessCmd(c, a.Name(), pass)
+		}
+		if err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", a.Label(), err))
+		}
+	}
+	if found == 0 {
+		c.println("No supported coding-agent harnesses found on this machine.")
+	}
+	return errors.Join(errs...)
+}

@@ -2,6 +2,8 @@ package core
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -500,6 +502,106 @@ func TestConflictOnTipStartsARoundThroughTheBabysit(t *testing.T) {
 			if b := se.babysitOf(8); (b.JobID != 0) != tc.round {
 				t.Errorf("#8 round started %v, want %v: %+v", b.JobID != 0, tc.round, b)
 			}
+		})
+	}
+}
+
+// An unbabysat armed pull request ejected for a conflict with the base's
+// current tip must not immediately rejoin the merge line on the same head; once
+// its head moves (or the base tip moves), it can rejoin.
+func TestUnbabysatConflictOnTipDoesNotRejoinLine(t *testing.T) {
+	se := newStackEnv(t)
+	se.draftGreen(head8s, 7)
+	se.s.Wait()
+	pr := se.pr(8)
+	// Simulate an unbabysat armed PR that is outside the line after being
+	// ejected for a base conflict on tip-1 at head8s.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `DELETE FROM babysits WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET queued_at = NULL WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.stackBaseConflict(&queueStack{BaseSHA: "tip-1"}, stackHead{PRID: pr.ID, Number: pr.Number, SHA: head8s})
+	if se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR with recorded base conflict on tip-1 rejoined the line on the same head")
+	}
+	if se.pr(8).QueuedAt != nil {
+		t.Fatal("queued_at was set despite recorded base conflict")
+	}
+	// Persisted queue_stacks base conflict also prevents rejoining after a server
+	// restart clears in-memory baseUpdated state.
+	se.s.baseUpdated.Range(func(k, _ any) bool { se.s.baseUpdated.Delete(k); return true })
+	headsRaw, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: head8s}})
+	now := se.clockNow().UnixMilli()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, conflict_pr, conflict_ahead, note, created_at, ended_at)
+		VALUES (?, ?, 'main', ?, 'tip-1', ?, -1, 'wp-queue/main/8', 'cand-8', ?, ?, ?, 0, 'conflict', ?, ?)`,
+		pr.ForgeID, pr.Repo, pr.ID, string(headsRaw), stackConflict, endConflict, pr.ID, now-60000, now); err != nil {
+		t.Fatal(err)
+	}
+	if se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR rejoined after restart despite persisted base conflict on tip-1")
+	}
+
+	// Advancing the base tip clears the conflict memory for the old tip, so the PR may rejoin.
+	se.sg.baseTip = "tip-2"
+	if !se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+		t.Fatal("unbabysat PR did not rejoin after the base tip moved past the conflicting tip")
+	}
+}
+
+// A head's base conflict holds it out of the line however many other heads have
+// conflicted since, and while the base can't be read: unknown isn't "no
+// conflict". A read that shows the base has moved lets it in.
+func TestUnbabysatBaseConflictHeldPastOtherHeadsAndUnreadBase(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		persisted bool
+	}{{"recorded in a candidate", true}, {"found by a branch update", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			se := newStackEnv(t)
+			se.draftGreen(head8s, 7)
+			se.s.Wait()
+			pr := se.pr(8)
+			for _, q := range []string{`DELETE FROM babysits WHERE pr_id = ?`, `UPDATE pull_requests SET queued_at = NULL, merge_wake_at = NULL WHERE id = ?`} {
+				if _, err := se.s.db.W.ExecContext(se.ctx, q, pr.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.persisted {
+				now := se.clockNow().UnixMilli()
+				for _, head := range []string{head8s, "aaaaaaa1111", "bbbbbbb2222", "ccccccc3333"} {
+					raw, _ := json.Marshal([]stackHead{{PRID: pr.ID, Number: pr.Number, SHA: head}})
+					if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO queue_stacks(forge_id, repo, base_ref, pr_id, base_sha, heads, pos, branch, commit_sha, state, end_reason, conflict_pr, conflict_ahead, note, created_at, ended_at)
+						VALUES (?, ?, 'main', ?, 'tip-1', ?, -1, 'wp-queue/main/8', 'cand-8', ?, ?, ?, 0, 'conflict', ?, ?)`,
+						pr.ForgeID, pr.Repo, pr.ID, string(raw), stackConflict, endConflict, pr.ID, now, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+					t.Fatal("rejoined though an older candidate recorded this head's conflict on tip-1")
+				}
+			} else {
+				se.s.stackBaseConflict(&queueStack{BaseSHA: "tip-1"}, stackHead{PRID: pr.ID, Number: pr.Number, SHA: head8s})
+				se.s.Wait()
+			}
+			se.sg.sm.Lock()
+			se.sg.behindErr = errors.New("the forge is down")
+			se.sg.sm.Unlock()
+			if se.s.joinUnbabysat(se.ctx, se.pr(8)) || se.pr(8).QueuedAt != nil {
+				t.Fatal("joined the line while its base couldn't be read")
+			}
+			var wake *int64
+			if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT merge_wake_at FROM pull_requests WHERE id = ?`, pr.ID).Scan(&wake); err != nil || wake == nil {
+				t.Fatalf("no later look was scheduled: %v %v", wake, err)
+			}
+			se.sg.sm.Lock()
+			se.sg.behindErr, se.sg.baseTip = nil, "tip-2"
+			se.sg.sm.Unlock()
+			if !se.s.joinUnbabysat(se.ctx, se.pr(8)) {
+				t.Fatal("did not join after the base tip moved")
+			}
+			se.s.Wait()
 		})
 	}
 }

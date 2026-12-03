@@ -176,6 +176,22 @@ func pkgArgs(pkg string) []any { return []any{pkg, pkg, len(pkg) + 1, pkg + "/"}
 const ciTestsSummarySQL = `SELECT min(r.at), count(DISTINCT r.task_id), count(DISTINCT r.test_id), count(*)
 		FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)`
 
+const ciTestsFlakySQL = `WITH failed AS (
+			SELECT DISTINCT test_id
+			FROM ci_test_runs INDEXED BY ci_test_runs_fail_at
+			WHERE outcome = 'fail' AND at >= ?
+		),
+		per AS (
+			SELECT r.test_id, r.sha AS sha, sum(r.outcome = 'pass') AS p, sum(r.outcome = 'fail') AS f, max(r.at) AS at
+			FROM failed
+			JOIN ci_tests t ON t.id = failed.test_id
+			JOIN ci_test_runs r ON r.test_id = failed.test_id
+			WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)
+			GROUP BY r.test_id, r.sha, r.tier)
+		SELECT t.package, t.name, count(DISTINCT sha), count(DISTINCT CASE WHEN p > 0 AND f > 0 THEN sha END), sum(f), sum(p + f), max(CASE WHEN p > 0 AND f > 0 THEN at END)
+		FROM per JOIN ci_tests t ON t.id = per.test_id
+		GROUP BY per.test_id HAVING sum(p > 0 AND f > 0) > 0`
+
 func (s *Service) ciTestsOf(ctx context.Context, r ciRepoRef, since int64, pkg, view string, out *CITests) error {
 	base := append([]any{r.forge.ID, r.repo, since}, pkgArgs(pkg)...)
 	var first sql.NullInt64
@@ -193,14 +209,8 @@ func (s *Service) ciTestsOf(ctx context.Context, r ciRepoRef, since int64, pkg, 
 		return nil
 	}
 	if view == "" || view == "flaky" {
-		rows, err := s.db.R.QueryContext(ctx, `WITH per AS (
-				SELECT r.test_id, r.sha AS sha, sum(r.outcome = 'pass') AS p, sum(r.outcome = 'fail') AS f, max(r.at) AS at
-				FROM ci_test_runs r JOIN ci_tests t ON t.id = r.test_id
-				WHERE t.forge_id = ? AND t.repo = ? AND r.at >= ? AND (? = '' OR t.package = ? OR substr(t.package, 1, ?) = ?)
-				GROUP BY r.test_id, r.sha, r.tier)
-			SELECT t.package, t.name, count(DISTINCT sha), count(DISTINCT CASE WHEN p > 0 AND f > 0 THEN sha END), sum(f), sum(p + f), max(CASE WHEN p > 0 AND f > 0 THEN at END)
-			FROM per JOIN ci_tests t ON t.id = per.test_id
-			GROUP BY per.test_id HAVING sum(p > 0 AND f > 0) > 0`, base...)
+		flakyArgs := append([]any{since}, base...)
+		rows, err := s.db.R.QueryContext(ctx, ciTestsFlakySQL, flakyArgs...)
 		if err != nil {
 			return err
 		}

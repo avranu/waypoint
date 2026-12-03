@@ -22,15 +22,28 @@ func (g *shipForge) BehindBase(ctx context.Context, f *Forge, repo, baseRef, hea
 	return cmp(g.baseTip, "tip-1"), g.behind[headSHA], nil
 }
 
+func (g *shipForge) setContainsFn(fn func(sha, headSHA string) (bool, error)) {
+	g.sm.Lock()
+	g.containsFn = fn
+	g.sm.Unlock()
+}
+
 // Contains on the fake: every commit is in the base's tip except those listed
-// in hidden (a read of the base that doesn't show a merge yet).
+// in hidden (a read of the base that doesn't show a merge yet). When
+// containsFn is set, it decides ancestry directly.
 func (g *shipForge) Contains(ctx context.Context, f *Forge, repo, sha, headSHA string) (bool, error) {
 	g.sm.Lock()
-	defer g.sm.Unlock()
-	if g.containsErr != nil {
-		return false, g.containsErr
+	fn := g.containsFn
+	err := g.containsErr
+	hidden := g.hidden[sha]
+	g.sm.Unlock()
+	if fn != nil {
+		return fn(sha, headSHA)
 	}
-	return !g.hidden[sha], nil
+	if err != nil {
+		return false, err
+	}
+	return !hidden, nil
 }
 
 func (g *shipForge) UpdateBranch(ctx context.Context, f *Forge, repo string, number int) error {

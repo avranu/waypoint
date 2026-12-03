@@ -1,0 +1,547 @@
+//go:build !windows
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"net/http/httputil"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+)
+
+// WP-2154: a runner running only a gateway/audit job parked in remote gateway
+// polling hands it off across an in-place upgrade restart instead of pinning
+// itself in draining for hours or cancelling the remote task. The restarted
+// runner resumes polling the same task without re-uploading, reports it in
+// running on its first poll, and finishes the job when the gateway answers.
+func TestGatewayAuditHandoffAcrossRunnerRestart(t *testing.T) {
+	quickGatewayPolls(t)
+	e := cliServer(t, "v1.2.0", "v1.2.0", false)
+	me := e.runnerUser("robin")
+	exe := installedWP(t)
+	setVersion(t, "v1.1.0")
+	remoteDir := newGitRepo(t)
+	bareRepo := filepath.Join(t.TempDir(), "repo.git")
+	gitOut(t, remoteDir, "clone", "--bare", "-q", remoteDir, bareRepo)
+	gitOut(t, bareRepo, "update-server-info")
+	gitSrv := httptest.NewServer(http.FileServer(http.Dir(filepath.Dir(bareRepo))))
+	defer gitSrv.Close()
+	remote := gitSrv.URL + "/repo.git"
+	cacheDir := t.TempDir()
+	ctx := context.Background()
+
+	var announceUpgrade atomic.Bool
+	var finishTask atomic.Bool
+	var uploads, polls, cancels atomic.Int32
+	var resumedRunningSeen atomic.Bool
+
+	target, _ := url.Parse(e.url)
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.ModifyResponse = func(res *http.Response) error {
+		if p := res.Request.URL.Path; p != "/api/v1/runner/poll" && p != "/api/v1/runner/register" {
+			return nil
+		}
+		if announceUpgrade.Load() {
+			return nil
+		}
+		b, _ := io.ReadAll(res.Body)
+		var m map[string]any
+		if json.Unmarshal(b, &m) == nil {
+			m["server_version"] = "v1.1.0"
+			b, _ = json.Marshal(m)
+		}
+		res.Body = io.NopCloser(bytes.NewReader(b))
+		res.ContentLength, res.Header["Content-Length"] = int64(len(b)), []string{strconv.Itoa(len(b))}
+		return nil
+	}
+
+	var jobID atomic.Int64
+	var secondPhase atomic.Bool
+	front := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/runner/poll" && secondPhase.Load() {
+			b, _ := io.ReadAll(r.Body)
+			r.Body = io.NopCloser(bytes.NewReader(b))
+			var m struct {
+				Running []int64 `json:"running"`
+			}
+			if json.Unmarshal(b, &m) == nil {
+				for _, id := range m.Running {
+					if id == jobID.Load() {
+						resumedRunningSeen.Store(true)
+					}
+				}
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/runner/jobs/") && strings.HasSuffix(r.URL.Path, "/gateway") {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost {
+				uploads.Add(1)
+				_ = json.NewEncoder(w).Encode(gatewayTaskView{ID: "task_handoff", Status: "running"})
+				return
+			}
+			if r.Method == http.MethodGet {
+				polls.Add(1)
+				if finishTask.Load() {
+					_ = json.NewEncoder(w).Encode(gatewayTaskView{
+						ID:           "task_handoff",
+						Status:       "succeeded",
+						Model:        "deepseek/deepseek-v4.1-flash",
+						Text:         "All clear.",
+						JSON:         json.RawMessage(`{"summary":"All clear.","findings":[]}`),
+						InputTokens:  1200,
+						OutputTokens: 150,
+					})
+					return
+				}
+				_ = json.NewEncoder(w).Encode(gatewayTaskView{ID: "task_handoff", Status: "running"})
+				return
+			}
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/v1/runner/jobs/") && strings.HasSuffix(r.URL.Path, "/gateway/cancel") {
+			cancels.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
+	defer front.Close()
+	t.Setenv("WAYPOINT_SERVER", front.URL)
+
+	// Register runner so EnqueueRunnerJob accepts a gateway audit.
+	regRunner, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{
+		Name:     "runner1",
+		Features: []string{core.FeatureAudit, core.FeatureGatewayAudit, core.FeatureGatewayLane},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inRaw, err := json.Marshal(core.AgentJob{
+		CLI:        core.GatewayCLI,
+		Model:      "audit",
+		Prompt:     "Audit this checkout.",
+		Repo:       remote,
+		Base:       "main",
+		ReadOnly:   true,
+		JSONSchema: `{"type":"object"}`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := e.svc.EnqueueRunnerJob(ctx, me, core.RunnerJobInput{
+		Kind:   core.JobAudit,
+		Input:  inRaw,
+		Source: "audit",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobID.Store(job.ID)
+
+	// Phase 1: old runner (v1.1.0) claims the gateway audit, uploads once, and
+	// parks in the remote poll loop.
+	var out1 syncBuffer
+	c1 := &cli{dir: e.dir, out: &out1, err: &out1}
+	ctx1, cancel1 := context.WithCancel(ctx)
+	defer cancel1()
+	done1 := make(chan error, 1)
+	go func() {
+		done1 <- runRunner(ctx1, c1, runnerOpts{
+			Name:            "runner1",
+			MaxJobs:         2,
+			PollWait:        0.2,
+			NoUsageSync:     true,
+			NoPrep:          true,
+			AllowLocalRepos: true,
+			CacheDir:        cacheDir,
+		})
+	}()
+
+	waitFor(t, "runner 1 to upload and poll the gateway task", 20*time.Second, func() bool {
+		return uploads.Load() == 1 && polls.Load() >= 2
+	})
+
+	// Announce v1.2.0: runner 1 should upgrade and restart promptly WITHOUT
+	// waiting runnerDrainAfter (15m) or cancelling the remote gateway task!
+	announceUpgrade.Store(true)
+	select {
+	case err := <-done1:
+		var re *restartError
+		if !errors.As(err, &re) || re.exe != exe {
+			t.Fatalf("phase 1 ended with %v, want restartError(%q)\nlog:\n%s", err, exe, out1.String())
+		}
+	case <-time.After(20 * time.Second):
+		cancel1()
+		t.Fatalf("runner 1 did not restart with parked gateway job:\n%s", out1.String())
+	}
+	if cancels.Load() != 0 {
+		t.Fatalf("handoff must not cancel the remote gateway task (%d cancels)", cancels.Load())
+	}
+	// Job must still be running on the server (not finished or failed).
+	mid, err := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
+	if err != nil || mid.State != "running" {
+		t.Fatalf("job state after handoff = %v (%v), want running", mid, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(cacheDir, "gateway-handoff-*-"+strconv.FormatInt(regRunner.ID, 10)+".json"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("expected 1 checkpoint file in %s, got %v (%v)", cacheDir, matches, err)
+	}
+	handoffFile := matches[0]
+	if raw, err := os.ReadFile(handoffFile); err != nil {
+		t.Fatal(err)
+	} else {
+		var cps []gatewayCheckpoint
+		if err := json.Unmarshal(raw, &cps); err != nil || len(cps) != 1 || cps[0].Job.Token != "" {
+			t.Fatalf("checkpoint should strip job token: %+v (%v)", cps, err)
+		}
+	}
+
+	// Phase 2: new runner (v1.2.0) starts with the same cacheDir, resumes the
+	// job before its first poll, finishes when the gateway answers, and never
+	// uploads a second time.
+	setVersion(t, "v1.2.0")
+	secondPhase.Store(true)
+	var out2 syncBuffer
+	c2 := &cli{dir: e.dir, out: &out2, err: &out2}
+	ctx2, cancel2 := context.WithCancel(ctx)
+	defer cancel2()
+	done2 := make(chan error, 1)
+	go func() {
+		done2 <- runRunner(ctx2, c2, runnerOpts{
+			Name:            "runner1",
+			MaxJobs:         2,
+			PollWait:        0.2,
+			NoUsageSync:     true,
+			NoPrep:          true,
+			AllowLocalRepos: true,
+			CacheDir:        cacheDir,
+		})
+	}()
+
+	waitFor(t, "restarted runner to report resumed job in poll", 15*time.Second, func() bool {
+		return resumedRunningSeen.Load()
+	})
+	finishTask.Store(true)
+	waitFor(t, "resumed gateway audit job to finish done", 20*time.Second, func() bool {
+		j, err := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
+		return err == nil && j.State == "done"
+	})
+	cancel2()
+	<-done2
+
+	if uploads.Load() != 1 {
+		t.Fatalf("expected 1 upload across restart, got %d", uploads.Load())
+	}
+	if cancels.Load() != 0 {
+		t.Fatalf("expected 0 cancels across restart, got %d", cancels.Load())
+	}
+	fin, err := e.svc.GetRunnerJob(ctx, me, job.ID, 0)
+	if err != nil || fin.State != "done" || !strings.Contains(string(fin.Result), "deepseek/deepseek-v4.1-flash") {
+		t.Fatalf("final job = %+v (%v)\nlog2:\n%s", fin, err, out2.String())
+	}
+	if fin.Log == nil || !strings.Contains(*fin.Log, "Resumed waiting on gateway task task_handoff after runner restart") {
+		t.Errorf("expected resumed log line in server log, got:\n%v", fin.Log)
+	}
+	if _, err := os.Stat(handoffFile); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("checkpoint file should be removed on resume, stat err = %v", err)
+	}
+}
+
+// WP-2154: blocking jobs and downgrades must not hand off; a gateway job with
+// an in-flight local panel blocks restart until the panel finishes, then wakes
+// and becomes handoff-ready; and a resumed job whose task is interrupted by a
+// gateway restart lazily re-packs from the preserved worktree and re-uploads.
+func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
+	t.Run("blocking job and downgrade prevent handoff", func(t *testing.T) {
+		e := cliServer(t, "v1.2.0", "v1.2.0", false)
+		u := newUpdRunner(t, e, "v1.2.0")
+		u.p.id = 7
+		u.noted("v1.2.0", u.now)
+
+		// Only a parked gateway job on a forward upgrade -> restarts and claims it.
+		var cancelled atomic.Bool
+		gw := &activeJob{id: 10, lane: laneGateway, handoff: handoffReady, cancel: func() { cancelled.Store(true) }}
+		heavy := &activeJob{id: 11, lane: laneHeavy, handoff: handoffNone}
+		u.p.jobs = map[int64]*activeJob{10: gw, 11: heavy}
+		if exe, _ := u.step(); exe != "" {
+			t.Fatalf("heavy job alongside parked gateway job must block restart: %q", exe)
+		}
+		// Downgrade (v1.2.0 -> v1.1.0) must not hand off parked gateway job.
+		setVersion(t, "v1.2.0")
+		u.p.serverVersion = "v1.1.0"
+		u.noted("v1.1.0", u.now)
+		u.p.jobs = map[int64]*activeJob{10: gw}
+		if exe, _ := u.step(); exe != "" || cancelled.Load() {
+			t.Fatalf("downgrade must wait instead of handing off: exe=%q cancelled=%v", exe, cancelled.Load())
+		}
+		// Forward upgrade (v1.1.0 -> v1.2.0) with only parked gateway job -> claims & restarts.
+		setVersion(t, "v1.1.0")
+		u.p.serverVersion = "v1.2.0"
+		u.noted("v1.2.0", u.now)
+		if exe, _ := u.step(); exe != u.exe || !cancelled.Load() || len(u.p.restartClaimed) != 1 {
+			t.Fatalf("forward upgrade should claim parked gateway job: exe=%q cancelled=%v claimed=%d", exe, cancelled.Load(), len(u.p.restartClaimed))
+		}
+	})
+
+	t.Run("panel in flight blocks handoff until done then wakes", func(t *testing.T) {
+		quickGatewayPolls(t)
+		relay := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_p", Status: "running"}},
+			polls:  []any{gatewayTaskView{ID: "task_p", Status: "running"}},
+		}
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("one\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := newTestProc(t)
+		p.id = 7
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		aj := &activeJob{id: 7, lane: laneGateway, cancel: cancel}
+		p.jobs[7] = aj
+		run := newRun(time.Minute)
+		run.job = aj
+		run.claimed = &claimedJob{ID: 7, Kind: "audit", Lane: laneGateway, Timeout: 60}
+
+		panelDone := make(chan struct{})
+		hx := &helperEnv{run: run, pj: &panelJob{done: panelDone, cancel: func() {}, runs: []helperRun{{Check: "sec", State: "done"}}}}
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		var out outcome
+		go func() {
+			defer wg.Done()
+			out = p.runGatewayPoll(ctx, run, agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit."}, &gatewayPollState{
+				hx:        hx,
+				work:      work,
+				prompt:    "Audit.",
+				result:    map[string]any{"cli": gatewayCLI},
+				startedAt: time.Now(),
+			})
+		}()
+
+		waitFor(t, "task to be uploaded and polled", 5*time.Second, func() bool {
+			_, asked, _ := relay.counts()
+			return asked >= 2
+		})
+		setVersion(t, "v1.1.0")
+		if !p.hasBlockingJobs("v1.2.0") {
+			t.Fatal("in-flight panel must keep gateway job blocking restart")
+		}
+		close(panelDone)
+		waitFor(t, "job to become handoff-ready after panel completes", 5*time.Second, func() bool {
+			return !p.hasBlockingJobs("v1.2.0")
+		})
+		ok, claimed := p.tryClaimForRestart("v1.2.0")
+		if !ok || len(claimed) != 1 {
+			t.Fatalf("tryClaimForRestart = %v, %d", ok, len(claimed))
+		}
+		wg.Wait()
+		if !out.handoff || aj.checkpoint == nil || len(aj.checkpoint.HelperRuns) != 1 || aj.checkpoint.HelperRuns[0].Check != "sec" {
+			t.Fatalf("expected handoff with saved helper runs, got out=%+v cp=%+v", out, aj.checkpoint)
+		}
+	})
+
+	t.Run("resumed job lazily repacks and resends on interrupted", func(t *testing.T) {
+		quickGatewayPolls(t)
+		relay := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_2", Status: "running"}},
+			polls: []any{
+				gatewayTaskView{ID: "task_1", Status: "failed", ErrorKind: "interrupted", Error: "gateway restarted"},
+				gatewayTaskView{ID: "task_2", Status: "succeeded", Model: "m/x", Text: "Clean."},
+			},
+		}
+		relay.serve(t)
+		work := t.TempDir()
+		if err := os.WriteFile(filepath.Join(work, "a.txt"), []byte("hello\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		p := newTestProc(t)
+		if err := os.MkdirAll(p.cacheDir(), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it."})
+		cp := gatewayCheckpoint{
+			Job:       claimedJob{ID: 7, Kind: "audit", Input: inRaw, Timeout: 60, Lane: laneGateway},
+			WorkDir:   work,
+			Prompt:    "Audit it.",
+			Result:    map[string]any{"cli": gatewayCLI},
+			View:      gatewayTaskView{ID: "task_1", Status: "running"},
+			StartedAt: time.Now(),
+			SavedAt:   time.Now(),
+		}
+		run := newRun(time.Minute)
+		out := p.execResumedGatewayAudit(context.Background(), run, cp)
+		res, _ := out.Result.(map[string]any)
+		uploads, _, _ := relay.counts()
+		if out.State != "done" || res["gateway_task"] != "task_2" || uploads != 1 {
+			t.Fatalf("outcome=%+v res=%v uploads=%d\nlog:\n%s", out, res, uploads, run.out.text())
+		}
+	})
+
+	t.Run("missing worktree is recreated from bare repo on resume", func(t *testing.T) {
+		quickGatewayPolls(t)
+		remoteDir := newGitRepo(t)
+		bareDir := filepath.Join(t.TempDir(), "bare.git")
+		gitOut(t, remoteDir, "clone", "--bare", "-q", remoteDir, bareDir)
+		baseSHA := gitOut(t, bareDir, "rev-parse", "main")
+		relay := &fakeRelay{
+			starts: []any{gatewayTaskView{ID: "task_2", Status: "running"}},
+			polls: []any{
+				gatewayTaskView{ID: "task_1", Status: "failed", ErrorKind: "interrupted", Error: "gateway restarted"},
+				gatewayTaskView{ID: "task_2", Status: "succeeded", Model: "m/x", Text: "Clean."},
+			},
+		}
+		relay.serve(t)
+		p := newTestProc(t)
+		inRaw, _ := json.Marshal(agentJob{CLI: gatewayCLI, Model: "audit", Prompt: "Audit it."})
+		cp := gatewayCheckpoint{
+			Job:       claimedJob{ID: 7, Kind: "audit", Input: inRaw, Timeout: 60, Lane: laneGateway},
+			BareDir:   bareDir,
+			BaseSHA:   baseSHA,
+			WorkDir:   "", // empty WorkDir must still trigger git worktree add
+			Prompt:    "Audit it.",
+			Result:    map[string]any{"cli": gatewayCLI},
+			View:      gatewayTaskView{ID: "task_1", Status: "running"},
+			StartedAt: time.Now(),
+			SavedAt:   time.Now(),
+		}
+		run := newRun(time.Minute)
+		out := p.execResumedGatewayAudit(context.Background(), run, cp)
+		if out.State != "done" || len(relay.packed) != 1 {
+			t.Fatalf("outcome=%+v packed=%d\nlog:\n%s", out, len(relay.packed), run.out.text())
+		}
+		if files := unpack(t, relay.packed[0]); files["a.txt"] != "-rw-r--r-- one\n" {
+			t.Fatalf("recreated worktree missing repo files: %v", files)
+		}
+	})
+
+	t.Run("expired checkpoint cancels remote task and finishes job", func(t *testing.T) {
+		var cancelled, finished atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch r.URL.Path {
+			case "/api/v1/runner/jobs/7/gateway/cancel":
+				cancelled.Add(1)
+				w.WriteHeader(http.StatusNoContent)
+			case "/api/v1/runner/jobs/7/finish":
+				finished.Add(1)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"state":"cancelled"}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "wp_test")
+		p := newTestProc(t)
+		p.id = 9
+		cp := gatewayCheckpoint{
+			Job:     claimedJob{ID: 7, Kind: "audit", Lane: laneGateway},
+			View:    gatewayTaskView{ID: "task_old", Status: "running"},
+			SavedAt: time.Now().Add(-gatewayHandoffMaxAge - time.Minute),
+		}
+		if err := p.writeGatewayCheckpoints([]gatewayCheckpoint{cp}); err != nil {
+			t.Fatal(err)
+		}
+		p.resumeGatewayHandoffs(context.Background())
+		if cancelled.Load() != 1 || finished.Load() != 1 {
+			t.Fatalf("expired checkpoint should cancel & finish job: cancelled=%d finished=%d", cancelled.Load(), finished.Load())
+		}
+	})
+
+	t.Run("claimed job still running past the wait without a checkpoint is stopped", func(t *testing.T) {
+		old := restartJobWait
+		restartJobWait = 50 * time.Millisecond
+		t.Cleanup(func() { restartJobWait = old })
+		var mu sync.Mutex
+		calls := map[string]int{}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			calls[r.URL.Path]++
+			mu.Unlock()
+			if strings.HasSuffix(r.URL.Path, "/gateway/cancel") {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{}`))
+		}))
+		defer srv.Close()
+		t.Setenv("WAYPOINT_SERVER", srv.URL)
+		t.Setenv("WAYPOINT_TOKEN", "wp_test")
+		p := newTestProc(t)
+		p.id = 9
+		reportCtx, reportStop := context.WithCancel(context.Background())
+		p.reportCtx = reportCtx
+
+		// Each goroutine unregisters itself before wg.Done, as start() does.
+		launch := func(aj *activeJob, body func()) {
+			p.mu.Lock()
+			p.jobs[aj.id] = aj
+			p.mu.Unlock()
+			p.wg.Add(1)
+			go func() {
+				defer p.wg.Done()
+				defer func() {
+					p.mu.Lock()
+					delete(p.jobs, aj.id)
+					p.mu.Unlock()
+				}()
+				body()
+			}()
+		}
+		slow := &activeJob{id: 7, lane: laneGateway, handoff: handoffClaimed}
+		saved := &activeJob{id: 8, lane: laneGateway, handoff: handoffClaimed}
+		ended := &activeJob{id: 6, lane: laneGateway, handoff: handoffClaimed}
+		// slow: stuck flushing its log until the reports are cut off, then
+		// gives up with no checkpoint and no report that can get through.
+		launch(slow, func() { <-reportCtx.Done() })
+		// saved: checkpoints in time.
+		launch(saved, func() {
+			saved.checkpoint = &gatewayCheckpoint{Job: claimedJob{ID: 8, Kind: "audit"}, View: gatewayTaskView{ID: "task_8"}}
+		})
+		// ended: finished and reported on its own before the wait ran out.
+		launch(ended, func() {})
+
+		p.finishRestart(reportStop, []*activeJob{slow, saved, ended})
+
+		mu.Lock()
+		defer mu.Unlock()
+		if calls["/api/v1/runner/jobs/7/gateway/cancel"] != 1 || calls["/api/v1/runner/jobs/7/finish"] != 1 {
+			t.Fatalf("job still running past the wait must be stopped and reported: %v", calls)
+		}
+		for _, id := range []int{6, 8} {
+			if calls[fmt.Sprintf("/api/v1/runner/jobs/%d/gateway/cancel", id)] != 0 || calls[fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id)] != 0 {
+				t.Fatalf("job %d settled before the wait ran out and must not be stopped: %v", id, calls)
+			}
+		}
+		raw, err := os.ReadFile(p.handoffPath())
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cps []gatewayCheckpoint
+		if err := json.Unmarshal(raw, &cps); err != nil || len(cps) != 1 || cps[0].Job.ID != 8 {
+			t.Fatalf("checkpoint file = %s (%v)", raw, err)
+		}
+	})
+}

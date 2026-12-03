@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
-	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,7 +11,8 @@ import (
 	"strings"
 	"time"
 
-	"git.jmann.me/claude/waypoint/internal/lazyre"
+	"git.jmann.me/claude/waypoint/internal/harness"
+	wpredact "git.jmann.me/claude/waypoint/internal/redact"
 )
 
 var kitReportCmd = &command{
@@ -147,6 +147,8 @@ func (c *cli) machineReport() machineReport {
 		switch {
 		case rel == ".claude.json" || rel == ".gemini/config/mcp_config.json":
 			body = mcpNamesOnly(body)
+		case rel == ".gemini/settings.json":
+			body, _ = wpredact.JSONWithMCPNamesOnly(body)
 		case rel == ".gemini/config/hooks.json" || rel == ".agents/hooks.json" || rel == ".agent/hooks.json":
 			body = redactAntigravityHooks(body)
 		case strings.HasSuffix(rel, ".json"):
@@ -196,8 +198,14 @@ func (c *cli) machineReport() machineReport {
 	if home != "" {
 		add(".claude.json", filepath.Join(home, ".claude.json"))
 		add(".codex/AGENTS.md", filepath.Join(home, ".codex", "AGENTS.md"))
+		if cx := harness.ByName("codex"); cx != nil {
+			if p := cx.ConfigPath(home, os.Getenv); p != "" {
+				add(".codex/hooks.json", p)
+			}
+		}
 		geminiCfg := filepath.Join(home, ".gemini", "config")
 		add(".gemini/GEMINI.md", filepath.Join(home, ".gemini", "GEMINI.md"))
+		add(".gemini/settings.json", filepath.Join(home, ".gemini", "settings.json"))
 		add(".gemini/config/hooks.json", filepath.Join(geminiCfg, "hooks.json"))
 		add(".gemini/config/mcp_config.json", filepath.Join(geminiCfg, "mcp_config.json"))
 		for _, sub := range []string{"rules", "agents"} {
@@ -224,8 +232,11 @@ func (c *cli) machineReport() machineReport {
 		}
 	}
 	r.Checks = append(r.Checks, hooksCheck())
-	if antigravityInstalled() {
-		r.Checks = append(r.Checks, antigravityHooksCheck())
+	for _, a := range harness.NonClaude() {
+		if !harnessInstalledFn(a) {
+			continue
+		}
+		r.Checks = append(r.Checks, harnessHooksCheck(a, home))
 	}
 	if k, ok := c.kitMarketplaceCheck(); ok {
 		r.Checks = append(r.Checks, k)
@@ -233,23 +244,34 @@ func (c *cli) machineReport() machineReport {
 	return r
 }
 
-func antigravityHooksCheck() machineCheck {
-	ch := machineCheck{Key: "antigravity_hooks", Label: "Antigravity wp hooks installed"}
-	path, err := antigravityHooksPath()
-	if err != nil {
-		ch.State, ch.Note = "warn", err.Error()
+func harnessHooksCheck(a harness.Adapter, home string) machineCheck {
+	ch := machineCheck{Key: "hooks_" + a.Name(), Label: "wp " + a.Label() + " hooks installed"}
+	path := a.ConfigPath(home, os.Getenv)
+	if path == "" {
+		ch.State, ch.Note = "warn", "could not find config path"
 		return ch
 	}
-	res, err := installAntigravityHooks(path, hookInstallOpts{exe: hookExe(), keepNoPrompts: true, dryRun: true})
+	res, err := a.Install(path, harness.InstallOpts{Exe: hookExe(), KeepNoPrompts: true, DryRun: true})
 	switch {
 	case err != nil:
 		ch.State, ch.Note = "fail", "couldn't read "+path+": "+err.Error()
-	case !res.changed:
+	case res.Disabled:
+		ch.State, ch.Note = "warn", "installed but disabled: run wp hook "+a.Name()
+	case !res.Changed:
 		ch.State = "ok"
-	case res.present:
-		ch.State, ch.Note = "warn", "an older set: run wp hook antigravity"
+		if a.Caps().RequiresHookTrust {
+			ch.Note = "confirm hooks are approved in " + a.Label() + " (/hooks)"
+		}
+	case res.Present:
+		ch.State, ch.Note = "warn", "an older set: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
 	default:
-		ch.State, ch.Note = "fail", "not installed: run wp hook antigravity"
+		ch.State, ch.Note = "fail", "not installed: run wp hook "+a.Name()
+		if a.Caps().RequiresHookTrust {
+			ch.Note += ", then approve in /hooks"
+		}
 	}
 	return ch
 }
@@ -309,163 +331,20 @@ func (c *cli) kitMarketplaceCheck() (machineCheck, bool) {
 }
 
 // The client cleans settings before they leave the machine; the server
-// cleans them again.
-var secretKeyCLI = lazyre.New(`(?i)(token|secret|password|passwd|api[_-]?key|apikey|auth|credential|private|cookie|session)|(^|[^a-z])(key|pat|jwt|bearer)([^a-z]|$)`)
+// cleans them again using the same internal/redact rules.
+var secretKeyCLI = wpredact.SecretKeyRE
 
-// redactJSON replaces every env value, header and secret-looking value with
-// •••; text that isn't JSON isn't sent.
-func redactJSON(raw string) string { return redactJSONRoot(raw, "") }
-
-// redactAntigravityHooks redacts an Antigravity hooks.json file whose top-level
-// keys are named hook groups (e.g. "waypoint") mapping directly to event names
-// (e.g. "SessionStart") without a wrapping "hooks" object.
-func redactAntigravityHooks(raw string) string { return redactJSONRoot(raw, "hooksRoot") }
-
-func redactJSONRoot(raw, startUnder string) string {
-	var v any
-	if json.Unmarshal([]byte(raw), &v) != nil {
-		return ""
-	}
-	var walk func(x any, under string) any
-	walk = func(x any, under string) any {
-		switch t := x.(type) {
-		case map[string]any:
-			for k, val := range t {
-				m, isMap := val.(map[string]any)
-				switch {
-				case under == "hooksRoot" && isMap && k != "env" && k != "headers":
-					// A hook group; an env or headers object beside them is masked.
-					t[k] = walk(val, "hooks")
-				case k == "env" || k == "headers" || under == "env":
-					if isMap {
-						for ek := range m {
-							m[ek] = "•••"
-						}
-					} else {
-						t[k] = "•••"
-					}
-				case k == "apiKeyHelper" || k == "awsAuthRefresh" || k == "awsCredentialExport":
-					t[k] = "•••"
-				case k == "command" && isStr(val):
-					t[k] = redactCommand(val.(string))
-				case k == "url" && isStr(val):
-					t[k] = redactURL(val.(string))
-				case k == "args" && isArr(val):
-					t[k] = redactArgs(val.([]any))
-				// Under hooks, event names ("SessionStart") hold lists of
-				// handlers; anything else with a secret's name is masked.
-				case (under != "hooks" || !isArr(val)) && secretKeyCLI.MatchString(k):
-					if isMap {
-						t[k] = walk(val, "env")
-					} else {
-						t[k] = "•••"
-					}
-				default:
-					t[k] = walk(val, k)
-				}
-			}
-			return t
-		case []any:
-			for i := range t {
-				if under == "hooks" {
-					t[i] = walk(t[i], "hook")
-				} else {
-					t[i] = walk(t[i], under)
-				}
-			}
-			return t
-		}
-		return x
-	}
-	b, err := json.MarshalIndent(walk(v, startUnder), "", "  ")
-	if err != nil {
-		return ""
-	}
-	return string(b) + "\n"
+func redactJSON(raw string) string {
+	out, _ := wpredact.JSON(raw)
+	return out
 }
 
-// secretAssignRE finds NAME=value (quoted or bare) and --flag value pairs in a
-// command line; only those whose name sounds secret are blanked.
-var secretAssignRE = lazyre.New(`([A-Za-z_][A-Za-z0-9_-]*)=('[^']*'|"(?:\\.|[^"\\])*"|\S*)`)
-var secretFlagRE = lazyre.New(`(--?[A-Za-z][A-Za-z0-9_-]*)(\s+)('[^']*'|"(?:\\.|[^"\\])*"|[^\s-]\S*)`)
-
-// attachedHeaderRE finds a header glued to its flag: -H'Authorization: x'.
-var attachedHeaderRE = lazyre.New(`(^|\s)-H('[^']*'|"(?:\\.|[^"\\])*"|\S+)`)
-
-// redactCommand blanks secrets typed inline in a command (API_TOKEN='a b' wp
-// hook, --token abc), keeping the rest.
-func redactCommand(s string) string {
-	s = attachedHeaderRE.ReplaceAllString(s, "${1}-H"+"•••")
-	s = secretAssignRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretAssignRE.FindStringSubmatch(m)
-		if secretKeyCLI.MatchString(sub[1]) || sub[1] == "header" {
-			return sub[1] + "=" + "•••"
-		}
-		return m
-	})
-	return secretFlagRE.ReplaceAllStringFunc(s, func(m string) string {
-		sub := secretFlagRE.FindStringSubmatch(m)
-		if secretKeyCLI.MatchString(sub[1]) || sub[1] == "-H" || sub[1] == "--header" {
-			return sub[1] + sub[2] + "•••"
-		}
-		return m
-	})
+func redactAntigravityHooks(raw string) string {
+	out, _ := wpredact.AntigravityHooks(raw)
+	return out
 }
 
-// redactArgs blanks the value after a secret-looking flag (--api-key X) and
-// the value of --flag=value ones.
-func redactArgs(args []any) []any {
-	hide := false
-	for i, a := range args {
-		s, ok := a.(string)
-		if !ok {
-			if hide {
-				args[i], hide = "•••", false
-			}
-			continue
-		}
-		switch {
-		case hide:
-			args[i], hide = "•••", false
-		case strings.HasPrefix(s, "-H") && len(s) > 2 && !strings.HasPrefix(s, "--"):
-			args[i] = "-H•••"
-		case strings.HasPrefix(s, "-") && strings.Contains(s, "="):
-			k, v, _ := strings.Cut(s, "=")
-			switch {
-			case secretKeyCLI.MatchString(k) || k == "--header":
-				args[i] = k + "=" + "•••"
-			case strings.Contains(v, "://"):
-				args[i] = k + "=" + redactURL(v)
-			}
-		case strings.HasPrefix(s, "-") && (secretKeyCLI.MatchString(s) || s == "--header" || s == "-H"):
-			hide = true
-		case strings.Contains(s, "://"):
-			args[i] = redactURL(s)
-		case strings.Contains(s, "="):
-			if k, _, _ := strings.Cut(s, "="); secretKeyCLI.MatchString(k) {
-				args[i] = k + "=" + "•••"
-			}
-		}
-	}
-	return args
-}
-
-// redactURL drops a URL's query string, credentials and path (webhook URLs
-// carry secrets there).
-func redactURL(s string) string {
-	u, err := url.Parse(s)
-	if err != nil {
-		return "•••"
-	}
-	if u.RawQuery == "" && u.Fragment == "" && u.RawFragment == "" && u.User == nil && (u.Path == "" || u.Path == "/") {
-		return s
-	}
-	u.RawQuery, u.Fragment, u.RawFragment, u.User, u.Path, u.RawPath = "", "", "", nil, "", ""
-	return u.String()
-}
-
-func isStr(v any) bool { _, ok := v.(string); return ok }
-func isArr(v any) bool { _, ok := v.([]any); return ok }
+func redactCommand(s string) string { return wpredact.Command(s) }
 
 // mcpNamesOnly keeps ~/.claude.json's MCP server names: the rest is Claude
 // Code's own state, and servers carry keys.

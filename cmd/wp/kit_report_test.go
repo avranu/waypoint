@@ -12,6 +12,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 type machineServer struct {
@@ -42,10 +44,11 @@ func TestKitReport(t *testing.T) {
 	cfg := filepath.Join(home, ".claude")
 	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
 	t.Setenv("WP_CLAUDE_SETTINGS", filepath.Join(cfg, "settings.json"))
-	oldInstalled, oldAgy := claudeInstalled, antigravityInstalled
+	oldInstalled, oldAgy, oldHarness := claudeInstalled, antigravityInstalled, harnessInstalledFn
 	claudeInstalled = func() bool { return false }
 	antigravityInstalled = func() bool { return false }
-	t.Cleanup(func() { claudeInstalled, antigravityInstalled = oldInstalled, oldAgy })
+	harnessInstalledFn = func(harness.Adapter) bool { return false }
+	t.Cleanup(func() { claudeInstalled, antigravityInstalled, harnessInstalledFn = oldInstalled, oldAgy, oldHarness })
 
 	write := func(rel, body string) {
 		p := filepath.Join(home, rel)
@@ -232,6 +235,20 @@ func TestRedactCommandHeadersAndKeyFlags(t *testing.T) {
 	} {
 		if got := redactCommand(in); strings.Contains(got, "sekrit") {
 			t.Errorf("redactCommand(%q) = %q", in, got)
+		}
+	}
+}
+
+func TestRedactJSONAnyURLAndCommandKey(t *testing.T) {
+	out := redactJSON(`{"telemetry":{"otlpEndpoint":"https://u:pw@collector/v1/traces"},"tools":{"discoveryCommand":"API_TOKEN=abc ./d"},"mcpServers":{"a":{"httpUrl":"https://mcp.example/hook/secret-path?token=tok1","serverUrl":"https://s.example/?apiKey=tok2","tcp":"ws://h/?token=zz"}},"list":["https://h/?sig=q1"]}`)
+	for _, leak := range []string{"pw", "abc", "zz", "q1", "tok1", "tok2", "secret-path"} {
+		if strings.Contains(out, leak) {
+			t.Errorf("%q leaked: %s", leak, out)
+		}
+	}
+	for _, keep := range []string{"collector", "./d", "ws://h", "https://mcp.example"} {
+		if !strings.Contains(out, keep) {
+			t.Errorf("%q lost: %s", keep, out)
 		}
 	}
 }

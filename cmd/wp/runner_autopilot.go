@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -143,8 +144,8 @@ func (p *runnerProc) execAutopilot(ctx context.Context, run *jobRun, in autopilo
 		return failed("%v", err)
 	}
 	if in.ReviewOf != "" {
-		if !keyRE.MatchString(in.ReviewOf) || strings.TrimSpace(in.Review) == "" {
-			return failed("a review job needs the task's key and its prompt")
+		if strings.TrimSpace(in.ReviewOf) == "" || len(in.ReviewOf) > 200 || strings.ContainsFunc(in.ReviewOf, unicode.IsControl) || strings.TrimSpace(in.Review) == "" {
+			return failed("a review job needs the subject and its prompt")
 		}
 	} else if !keyRE.MatchString(in.Key) {
 		return failed("%q isn't an issue key", in.Key)

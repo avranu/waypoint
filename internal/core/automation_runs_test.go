@@ -14,6 +14,7 @@ var (
 	testActionsOnce sync.Once
 	flakyMu         sync.Mutex
 	flakyCalls      = map[string]int{}
+	ctxBlockStart   = map[string]chan struct{}{}
 )
 
 // registerTestActions adds a long action that fails its first `fail` calls
@@ -43,6 +44,42 @@ func registerTestActions() {
 				n := flakyCalls[c.Str("key")]
 				flakyMu.Unlock()
 				c.Set("N", n)
+				return nil
+			}})
+		// test_wait_count counts its calls, then waits an hour for an event
+		// that never comes.
+		registerAction(ActionDef{Name: "test_wait_count", Label: "Count and wait", Group: "Flow", Phrase: "count and wait",
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				flakyMu.Lock()
+				flakyCalls[c.Str("key")]++
+				flakyMu.Unlock()
+				_, timedOut, err := c.Wait("test.never", "", "", time.Hour)
+				c.Set("TimedOut", timedOut)
+				return err
+			}})
+		// test_ctx_block signals ctxBlockStart[key] and waits on c.Ctx.Done() on
+		// its first call; subsequent calls succeed immediately.
+		registerAction(ActionDef{Name: "test_ctx_block", Label: "Block until cancel", Group: "Flow", Phrase: "block until cancel", Long: true,
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				key := c.Str("key")
+				flakyMu.Lock()
+				flakyCalls[key]++
+				n := flakyCalls[key]
+				ch := ctxBlockStart[key]
+				flakyMu.Unlock()
+				c.Set("Calls", n)
+				if n == 1 {
+					if ch != nil {
+						select {
+						case ch <- struct{}{}:
+						default:
+						}
+					}
+					<-c.Ctx.Done()
+					return c.Ctx.Err()
+				}
 				return nil
 			}})
 	})
@@ -1086,5 +1123,79 @@ func TestEventTriggersFromWithinWaypoint(t *testing.T) {
 	}
 	if gr[0].ProjectID != 0 || !strings.Contains(e.run(gr[0].ID).Event.Data["name"].(string), "Second") || p2.Key == "" {
 		t.Errorf("project_created run = %+v", gr[0])
+	}
+}
+
+// TestAutomationRepeatChildOutputsSurviveResume proves that after a repeat
+// finishes and a later step parks on a wait, resuming the run restores the
+// repeat's child step outputs into .Steps (from the final iteration) so later
+// steps' only_if conditions and templates still see them.
+func TestAutomationRepeatChildOutputsSurviveResume(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "RepeatResume", "")
+	a := e.addAuto(p, "RepeatThenWait", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type:  "repeat",
+				ID:    "loop",
+				Extra: map[string]any{"max": 2},
+				Steps: []Action{
+					{Type: "create_issue", ID: "child", Title: "Loop child"},
+				},
+			},
+			{
+				Type:   "create_issue",
+				ID:     "before",
+				OnlyIf: "{{.Steps.child.OK}}",
+				Title:  "Before wait {{.Steps.child.Key}}",
+			},
+			{
+				Type:  "delay",
+				ID:    "pause",
+				Extra: map[string]any{"duration": "5m"},
+			},
+			{
+				Type:   "create_issue",
+				ID:     "after",
+				OnlyIf: "{{.Steps.child.OK}}",
+				Title:  "After wait {{.Steps.child.Key}}",
+			},
+		},
+	})
+
+	run := e.manual(a, nil)
+	e.s.DrainAutomationRuns(e.ctx)
+	if got := e.run(run.ID); got.Status != RunWaiting {
+		t.Fatalf("expected run to park at delay, got %s (%s)", got.Status, got.Error)
+	}
+
+	e.setClock(e.clockNow().Add(10 * time.Minute))
+	e.s.DrainAutomationRuns(e.ctx)
+	got := e.run(run.ID)
+	if got.Status != RunSucceeded {
+		t.Fatalf("expected resumed run to succeed, got %s (%s)", got.Status, got.Error)
+	}
+	before := stepByID(got, "before")
+	after := stepByID(got, "after")
+	if before == nil || before.Status != "succeeded" {
+		t.Fatalf("before step = %+v, want succeeded", before)
+	}
+	if after == nil || after.Status != "succeeded" {
+		t.Fatalf("after step = %+v, want succeeded (repeat child output .Steps.child must survive resume)", after)
+	}
+	// Both before and after should have seen the final iteration's child Key.
+	var lastChildKey string
+	for _, st := range got.Steps {
+		if st.StepID == "child" && st.Iteration == 2 {
+			lastChildKey, _ = st.Outputs["Key"].(string)
+		}
+	}
+	afterIss, err := e.s.GetIssue(e.ctx, e.admin, after.Outputs["Key"].(string))
+	if err != nil {
+		t.Fatalf("GetIssue(after): %v", err)
+	}
+	if want := "After wait " + lastChildKey; afterIss.Title != want {
+		t.Fatalf("after issue title = %q, want %q", afterIss.Title, want)
 	}
 }

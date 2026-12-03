@@ -87,6 +87,23 @@ func (s *Service) roundAuditOf(ctx context.Context, roundID int64) (roundAudit, 
 	return ra, err
 }
 
+// effectiveRoundAuditID is the audit whose findings are the round's
+// (againAuditSQL: the session's own report, else the round's primary audit
+// when nothing took its place, else its finished Claude reviewer's audit;
+// 0: none). Use this rather than work_log.audit_id whenever reading the
+// round's completed review (WP-2119).
+func (s *Service) effectiveRoundAuditID(ctx context.Context, q queryer, roundID int64) (int64, error) {
+	if roundID == 0 {
+		return 0, nil
+	}
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT coalesce(`+againAuditSQL+`, 0) FROM work_log w WHERE w.id = ?`, roundID).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
 // noteRoundAudit records the audit asked for a round that has none, so its
 // wait counts from now. The guard on the note is right for both callers:
 // each has just read the round with no note, and a note written since (its
@@ -378,6 +395,21 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 	if err != nil {
 		return reviewPlan{}, err
 	}
+	// If the reused audit was atomically requeued while this round was planning,
+	// follow its replacement chain instead of falling back on the cancellation (WP-2155).
+	for range 8 {
+		if a.Status != AuditCancelled || a.RequeuedAs == nil {
+			break
+		}
+		next, nerr := s.auditRow(ctx, *a.RequeuedAs)
+		if nerr != nil {
+			if errors.Is(nerr, ErrNotFound) {
+				break
+			}
+			return reviewPlan{}, nerr
+		}
+		a = next
+	}
 	ours := a.Purpose == AuditReview
 	stakes, err := s.roundStakes(ctx, review.id)
 	if err != nil {
@@ -452,7 +484,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		if rv == nil {
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
 			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
-				what, who, a.ID, review.key, then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
+				what, who, a.ID, review.label(), then, ShortDuration(time.Duration(patience-now)*time.Millisecond))
 			if odds.known {
 				wait += fmt.Sprintf(" (%s)", odds)
 			}
@@ -463,7 +495,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 			fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
 			if err != nil || fault == "" {
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d and for %s (a new Claude Code session) of %s; the round uses whichever ends first",
-					what, who, a.ID, reviewerLabel(rv), review.key)}, err
+					what, who, a.ID, reviewerLabel(rv), review.label())}, err
 			}
 			s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 			s.dropReviewer(ctx, rv)
@@ -473,7 +505,7 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		if ended != "ended first" && now < patience {
 			return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s %s, so the session reviews it itself in %s if the audit hasn't ended",
-				what, who, a.ID, review.key, reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
+				what, who, a.ID, review.label(), reviewerLabel(rv), ended, ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 		}
 		if err := note(fmt.Sprintf("%s%s audit #%d was still going when %s %s; the audit goes on as the pull request's",
 			roundAuditOutwaited, who, a.ID, reviewerLabel(rv), ended)); err != nil {
@@ -592,7 +624,7 @@ func (s *Service) planByReviewer(ctx context.Context, st *stepRow, review *round
 			if rv.Status == AuditRunning && rv.JobState == "running" {
 				what = "waiting for"
 			}
-			return reviewPlan{wait: fmt.Sprintf("%s %s (a new Claude Code session) of %s, in place of another model's audit", what, reviewerLabel(rv), review.key)}, nil
+			return reviewPlan{wait: fmt.Sprintf("%s %s (a new Claude Code session) of %s, in place of another model's audit", what, reviewerLabel(rv), review.label())}, nil
 		}
 		s.log.Info("review round: its Claude review can't go on", "round", review.id, "reviewer", rv.ID, "why", fault)
 		s.dropReviewer(ctx, rv)
@@ -782,21 +814,27 @@ func (s *Service) writePanelReview(ctx context.Context, review *roundRow, text s
 	now := s.nowMS()
 	key := fmt.Sprintf("review-round:%d", review.id)
 	body := clipText(text, reviewReportMax)
-	var run any
+	var run, issueArg, projArg any
 	if review.runID.Valid {
 		run = review.runID.Int64
+	}
+	if review.issueID != 0 {
+		issueArg = review.issueID
+	}
+	if review.projectID != 0 {
+		projArg = review.projectID
 	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		var id int64
 		var found int
 		var old string
-		err := t.QueryRowContext(ctx, `SELECT id, found, body FROM work_log WHERE kind = ? AND session_id = ? AND issue_id = ? AND reason = ? AND prompt = ? ORDER BY id DESC LIMIT 1`,
-			WorkOwnReview, review.sessionID.Int64, review.issueID, ownReviewPanel, key).Scan(&id, &found, &old)
+		err := t.QueryRowContext(ctx, `SELECT id, found, body FROM work_log WHERE kind = ? AND session_id = ? AND issue_id IS ? AND reason = ? AND prompt = ? ORDER BY id DESC LIMIT 1`,
+			WorkOwnReview, review.sessionID.Int64, issueArg, ownReviewPanel, key).Scan(&id, &found, &old)
 		switch {
 		case errors.Is(err, sql.ErrNoRows):
-			res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, kind, state, session_id, run_id, agent, prompt, body, reason, found, read_state, read_at, ended_at, created_at, updated_at)
-				VALUES (?, ?, ?, ?, ?, 'Waypoint', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-				review.issueID, WorkOwnReview, RoundDone, review.sessionID.Int64, run, key, body, ownReviewPanel, n, readDone, now, now, now, now)
+			res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, project_id, kind, state, session_id, run_id, agent, prompt, body, reason, found, read_state, read_at, ended_at, created_at, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?, 'Waypoint', ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+				issueArg, projArg, WorkOwnReview, RoundDone, review.sessionID.Int64, run, key, body, ownReviewPanel, n, readDone, now, now, now, now)
 			if err != nil {
 				return err
 			}
@@ -808,8 +846,8 @@ func (s *Service) writePanelReview(ctx context.Context, review *roundRow, text s
 				return nil
 			}
 			var reported int
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = ? AND session_id = ? AND issue_id = ? AND id > ? AND reason <> ?`,
-				WorkOwnReview, review.sessionID.Int64, review.issueID, id, ownReviewPanel).Scan(&reported); err != nil {
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log WHERE kind = ? AND session_id = ? AND issue_id IS ? AND id > ? AND reason <> ?`,
+				WorkOwnReview, review.sessionID.Int64, issueArg, id, ownReviewPanel).Scan(&reported); err != nil {
 				return err
 			}
 			if reported > 0 {
@@ -819,9 +857,11 @@ func (s *Service) writePanelReview(ctx context.Context, review *roundRow, text s
 				return err
 			}
 		}
-		e := &Event{Kind: EvIssueWorkLog, IssueID: review.issueID, New: WorkOwnReview, Data: map[string]any{"entry": id, "state": WorkOwnReview}}
-		_ = t.QueryRowContext(ctx, `SELECT i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, review.issueID).Scan(&e.ProjectID, &e.IssueKey)
-		t.emit(e)
+		if review.issueID != 0 {
+			e := &Event{Kind: EvIssueWorkLog, IssueID: review.issueID, New: WorkOwnReview, Data: map[string]any{"entry": id, "state": WorkOwnReview}}
+			_ = t.QueryRowContext(ctx, `SELECT i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = ?`, review.issueID).Scan(&e.ProjectID, &e.IssueKey)
+			t.emit(e)
+		}
 		return nil
 	})
 }
@@ -1736,9 +1776,11 @@ const (
 // outwaiting the audit (the first argument, roundAuditOutwaited), not
 // because a person cancelled the review (the second), and no later round
 // reviews the task.
+const sameRoundSubjectSQL = `((w.issue_id IS NOT NULL AND l.issue_id = w.issue_id) OR (w.issue_id IS NULL AND l.issue_id IS NULL AND l.session_id IS w.session_id AND (CASE WHEN json_valid(l.before_pr) THEN json_extract(l.before_pr, '$.branch') END) = (CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.branch') END)))`
+
 const roundAuditOutlives = `((w.state IN ('skipped', 'failed', 'interrupted') AND w.audit_note = '') OR (w.state != 'pending' AND w.audit_note LIKE ?))
 		AND coalesce(w.reason, '') NOT LIKE ?
-		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))`
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND ` + sameRoundSubjectSQL + ` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))`
 
 // reviewerOutlives says, in SQL over the round w, that its reviewer's
 // finished findings outlive it (WP-1306): the round ended before its prompt
@@ -1748,7 +1790,7 @@ const roundAuditOutlives = `((w.state IN ('skipped', 'failed', 'interrupted') AN
 // no later round reviews the task. A round whose prompt went in had them.
 const reviewerOutlives = `w.state IN ('skipped', 'failed', 'interrupted') AND w.started_at IS NULL
 		AND coalesce(w.reason, '') NOT LIKE ?
-		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))`
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND ` + sameRoundSubjectSQL + ` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))`
 
 // handOverRoundAudits gives the audits of rounds that ended without them,
 // and the finished reviews of rounds that ended before typing them, to
@@ -1764,26 +1806,26 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 	const prOf = `coalesce(a.pr_id, (SELECT p.id FROM pull_requests p
 			WHERE p.forge_id = a.forge_id AND p.repo = a.repo COLLATE NOCASE AND p.head_ref = a.ref AND a.ref != '' AND p.state != 'closed'
 			ORDER BY p.id DESC LIMIT 1), 0)`
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, w.issue_id, `+prOf+`, a.status
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.audit_id = a.id AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND `+roundAuditOutlives+`
-		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
+		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.kind = 'review'
 			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND w.audit_id IS NOT NULL AND w.audit_id != a.id AND coalesce(w.reason, '') NOT LIKE ?
-		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
-		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND `+sameRoundSubjectSQL+` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
+		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
 		AND `+reviewerOutlives+`
-		UNION ALL SELECT a.id, w.issue_id, `+prOf+`, a.status
+		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ? AND a.request_key LIKE ?
 		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
 		AND coalesce(w.reason, '') NOT LIKE ?
-		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND l.issue_id = w.issue_id AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
+		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND `+sameRoundSubjectSQL+` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
 		ORDER BY 1 LIMIT ?`, AuditReview, since, roundAuditOutwaited+"%", roundCancelledBy+"%",
 		AuditReview, since, roundCancelledBy+"%",
 		AuditReview, since, reviewerKeyLike, roundCancelledBy+"%",

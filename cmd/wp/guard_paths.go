@@ -4,6 +4,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
 // guardRepo is a repository found from a directory: its top-level and the git
@@ -122,27 +124,38 @@ func claudeHome() string {
 	return ""
 }
 
-// loosensGuard: p is a file that would loosen the guard: any Claude Code
-// settings file, the user's settings, or the hooks, commands, agents, skills
-// and plugins of the user's Claude Code.
+// loosensGuard: p is a file that would loosen the guard: any harness's
+// settings, hooks, commands, agents, skills or plugins file.
 func loosensGuard(p string) bool {
-	base := filepath.Base(p)
-	if strings.HasPrefix(base, "settings") && strings.HasSuffix(base, ".json") {
-		if filepath.Base(filepath.Dir(p)) == ".claude" || filepath.Dir(p) == claudeHome() {
-			return true
+	home, _ := os.UserHomeDir()
+	if harness.IsProtectedConfigPath(p, home, os.Getenv) {
+		return true
+	}
+	// Resolve symlinks on $HOME and path env overrides so realPath(target)
+	// matches on hosts with symlinked /home or macOS /var -> /private/var,
+	// and check dotfiles-symlinked user hook/settings configs.
+	resolvedHome := ""
+	if home != "" {
+		resolvedHome = realPath(home)
+	}
+	resolvedEnv := func(k string) string {
+		v := os.Getenv(k)
+		if v == "" {
+			return ""
 		}
+		switch k {
+		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+			return realPath(v)
+		}
+		return v
 	}
-	if s := os.Getenv("WP_CLAUDE_SETTINGS"); s != "" && p == filepath.Clean(s) {
+	if harness.IsProtectedConfigPath(p, resolvedHome, resolvedEnv) {
 		return true
 	}
-	if h, err := os.UserHomeDir(); err == nil && p == filepath.Join(h, ".claude.json") {
-		return true
-	}
-	if ch := claudeHome(); ch != "" {
-		for _, d := range []string{"hooks", "commands", "agents", "skills", "plugins"} {
-			if within(filepath.Join(ch, d), p) {
-				return true
-			}
+	for _, a := range harness.All() {
+		if cfg := a.ConfigPath(home, os.Getenv); cfg != "" && p == realPath(cfg) {
+			return true
 		}
 	}
 	return false
@@ -195,18 +208,42 @@ func newGuardSite(cwd string) guardSite {
 	return s
 }
 
+// expandHomePrefix expands a leading ~, $HOME, or ${HOME} (at a path boundary)
+// using s.home while leaving any later $ literal.
+func (s guardSite) expandHomePrefix(raw string) (string, bool) {
+	if s.home == "" {
+		return raw, false
+	}
+	switch {
+	case raw == "~" || strings.HasPrefix(raw, "~/"):
+		return s.home + raw[1:], true
+	case raw == "$HOME" || strings.HasPrefix(raw, "$HOME/"):
+		return s.home + raw[len("$HOME"):], true
+	case raw == "${HOME}" || strings.HasPrefix(raw, "${HOME}/"):
+		return s.home + raw[len("${HOME}"):], true
+	}
+	return raw, false
+}
+
+// resolveLiteral is raw as a file name no shell expands, from dir.
+func (s guardSite) resolveLiteral(dir, raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if !filepath.IsAbs(raw) {
+		raw = filepath.Join(dir, raw)
+	}
+	return realPath(raw)
+}
+
 // resolve is raw as an absolute, cleaned, link-resolved path, from dir; ""
 // when it can't be known (it holds a substitution or an unknown variable).
 func (s guardSite) resolve(dir, raw string) string {
-	switch {
-	case strings.Contains(raw, subPlaceholder):
+	if strings.Contains(raw, subPlaceholder) {
 		return ""
-	case raw == "~" || strings.HasPrefix(raw, "~/"):
-		raw = s.home + raw[1:]
-	case strings.HasPrefix(raw, "$HOME"):
-		raw = s.home + raw[len("$HOME"):]
-	case strings.HasPrefix(raw, "${HOME}"):
-		raw = s.home + raw[len("${HOME}"):]
+	}
+	if exp, ok := s.expandHomePrefix(raw); ok {
+		raw = exp
 	}
 	if raw == "" || strings.Contains(raw, "$") {
 		return ""
@@ -305,6 +342,22 @@ func (s guardSite) confined(p string) bool {
 			if len(parts) >= 3 && parts[1] == "memory" {
 				return true
 			}
+		}
+	}
+	// Antigravity agents write conversation plans/tasks under brain/ artifacts.
+	agyRoots := []string{
+		os.Getenv("ANTIGRAVITY_APP_DATA_DIR"),
+		os.Getenv("ANTIGRAVITY_APPDATA_DIR"),
+	}
+	if s.home != "" {
+		agyRoots = append(agyRoots, filepath.Join(s.home, ".gemini", "antigravity"))
+	}
+	for _, root := range agyRoots {
+		if root == "" {
+			continue
+		}
+		if within(realPath(filepath.Join(root, "brain")), p) {
+			return true
 		}
 	}
 	return false

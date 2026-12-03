@@ -58,6 +58,7 @@ type shipForge struct {
 	retryErr       error
 	retryPartial   int
 	containsErr    error
+	containsFn     func(sha, headSHA string) (bool, error)
 	canRetryErr    error
 	notes          []PRNote
 	reactedTo      []string

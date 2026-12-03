@@ -453,6 +453,12 @@ func (c continuation) explain() string {
 		who, c.heldAt, c.why, c.from, c.branch, c.maps(), c.branch, c.heldAt)
 }
 
+// lockedByOther reports whether the worktree at path is locked and its owner
+// isn't shown gone.
+func lockedByOther(ctx context.Context, root, path string) bool {
+	return lockedByOtherExcept(ctx, root, path, 0)
+}
+
 // lockedByOtherExcept reports whether the worktree at path is locked and its
 // owner isn't shown gone, ignoring a lock held by ignorePID on this host so an
 // autopilot restart can pick its own idle session's worktree before typing
