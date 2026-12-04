@@ -733,9 +733,6 @@ func (p *runnerProc) checkCustomCommandTrust(localRepo string, blk core.Pipeline
 	if digest == "" && (blk.Authorized || blk.TrustStatus == "") {
 		return fmt.Sprintf("custom pre-task %q has an empty command", blk.ID), "invalid_command", ""
 	}
-	if blk.CommandSHA256 != "" && !strings.EqualFold(strings.TrimSpace(blk.CommandSHA256), digest) {
-		return fmt.Sprintf("custom pre-task %q refused (server digest %s does not match command text digest %s)", blk.ID, blk.CommandSHA256, digest), "digest_mismatch", digest
-	}
 	if !blk.Authorized {
 		ts := blk.TrustStatus
 		if ts == "" {
@@ -746,6 +743,9 @@ func (p *runnerProc) checkCustomCommandTrust(localRepo string, blk core.Pipeline
 			reason = "not authorized by an active project owner"
 		}
 		return fmt.Sprintf("custom pre-task %q refused (%s: %s)", blk.ID, ts, reason), ts, digest
+	}
+	if blk.CommandSHA256 != "" && !strings.EqualFold(strings.TrimSpace(blk.CommandSHA256), digest) {
+		return fmt.Sprintf("custom pre-task %q refused (server digest %s does not match command text digest %s)", blk.ID, blk.CommandSHA256, digest), "digest_mismatch", digest
 	}
 	if localRepo == "" {
 		return fmt.Sprintf("custom pre-task %q refused (local checkout has no origin repository slug to match local trust)", blk.ID), "local_untrusted", digest

@@ -214,16 +214,21 @@ func (s *Service) prepAgentCands(ctx context.Context, query string, args ...any)
 // open task is being prepared again; a done one stays as it is.
 var errPrepTextChanged = errors.New("the task's text changed since its prep")
 
-// resettlePrepAgents takes up agentic trials whose runner job ended but
-// whose try was never kept (the write failed, or the event was missed), so
-// a task's job row doesn't shut it out for good.
-func (s *Service) resettlePrepAgents(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT j.source_id, j.id FROM runner_jobs j
+// resettlePrepAgentsSQL is the query resettlePrepAgents runs on every 5-minute
+// sweep, shared with TestResettlePrepAgentsUsesIndexes so query-plan coverage
+// always checks the live SQL.
+const resettlePrepAgentsSQL = `SELECT j.source_id, j.id FROM runner_jobs j
 		WHERE j.source = ? AND j.state IN ('done','failed','cancelled','expired')
 		  AND NOT EXISTS (SELECT 1 FROM prep_trials t WHERE t.kind = ? AND t.job_id = j.id)
 		  AND EXISTS (SELECT 1 FROM issues i WHERE i.id = j.source_id) -- a deleted task's trial can't be kept, ever
 		ORDER BY j.id DESC
-		LIMIT 5`, prepAgentSource, prepAgentKind)
+		LIMIT 5`
+
+// resettlePrepAgents takes up agentic trials whose runner job ended but
+// whose try was never kept (the write failed, or the event was missed), so
+// a task's job row doesn't shut it out for good.
+func (s *Service) resettlePrepAgents(ctx context.Context) {
+	rows, err := s.db.R.QueryContext(ctx, resettlePrepAgentsSQL, prepAgentSource, prepAgentKind)
 	if err != nil {
 		s.log.WarnContext(ctx, "prep agent: find unsettled trials", "err", err)
 		return

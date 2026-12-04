@@ -174,6 +174,7 @@ type Service struct {
 	aiMu          sync.Mutex
 	cool          coolings
 	aib           aiBudget
+	auditSpent    auditSpentTracker
 	aiQueued      map[int64]bool
 	relating      int
 	titling       int
