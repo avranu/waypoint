@@ -12,12 +12,14 @@ import (
 
 // Checks, as the decision sees them.
 const (
-	checkAbsent    = ""
-	checkQueued    = "queued"
-	checkRunning   = "running"
-	checkAgreed    = "agreed"
-	checkDisagreed = "disagreed"
-	checkDidnt     = "didn't run"
+	checkAbsent        = ""
+	checkQueued        = "queued"
+	checkRunning       = "running"
+	checkAgreed        = "agreed"
+	checkDisagreed     = "disagreed"
+	checkResolvedNoFix = "resolved_no_fix"
+	checkResolvedFixed = "resolved_fixed"
+	checkDidnt         = "didn't run"
 )
 
 // roundIn is every fact the decision rests on.
@@ -27,10 +29,11 @@ type roundIn struct {
 	Audit      string // "" none, or an audit status
 	Undecided  int    // findings of the round's audits nobody decided
 	Decided    int
-	Check      string // check*
-	CheckMarks int    // marks the check disagrees with
-	Session    bool   // a live session could take what Waypoint tells it
-	RunOpen    bool
+	Check          string // check*
+	CheckMarks     int    // marks the check disagrees with
+	Session        bool   // a live session could take what Waypoint tells it
+	SessionWorking bool   // live session is actively working in a turn (SessionWorking)
+	RunOpen        bool
 	PROpen     bool
 	// Superseded: the round's decision scheduled another review round, which
 	// (or one its own decision scheduled, and so on) is what the branch waits
@@ -281,6 +284,12 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doWait, For: "the review's background agents", Until: readWait}
 		case in.Check == checkQueued || in.Check == checkRunning:
 			return roundOut{Do: doWait, For: "the check of the marks", Until: checkPatience}
+		case in.Check == checkDisagreed:
+			return roundOut{Do: doWait, For: "the session to decide the marks the check disagrees with", Until: heldScreenWait}
+		case in.Check == checkResolvedFixed:
+			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: heldScreenWait}
+		case in.Check == checkResolvedNoFix, in.Check == checkAgreed:
+			return roundOut{Do: doWait, For: "Waypoint to carry the round on after its check", Until: heldScreenWait}
 		}
 		return roundOut{Do: doReport}
 	}
@@ -323,10 +332,22 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doRelease, Why: fmt.Sprintf("the check of its marks disagreed with %s, and no session was left to take it up", plural1(in.CheckMarks, "mark"))}
 		}
 		return roundOut{Do: doRelease, Why: fmt.Sprintf("the check of its marks disagreed with %s, and the session didn't take it up in %d hours", plural1(in.CheckMarks, "mark"), int(heldScreenWait.Hours()))}
+	case checkResolvedFixed:
+		if in.Session && in.SinceChange < heldScreenWait {
+			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: left(heldScreenWait, in.SinceChange)}
+		}
+		if !in.Session {
+			return roundOut{Do: doRelease, Why: "the session marked a fix after the check of its marks, and no session was left to push it"}
+		}
+		return roundOut{Do: doRelease, Why: fmt.Sprintf("the session marked a fix after the check of its marks, and didn't push it in %d hours", int(heldScreenWait.Hours()))}
+	case checkResolvedNoFix:
+		if in.Session && in.SessionWorking && in.SinceChange < heldScreenWait {
+			return roundOut{Do: doWait, For: "the session to finish its turn after deciding the check's marks", Until: left(heldScreenWait, in.SinceChange)}
+		}
 	}
 	switch in.State {
 	case RoundRunning:
-		if in.Check == checkAgreed {
+		if in.Check == checkAgreed || in.Check == checkResolvedNoFix {
 			return roundOut{Do: doShip}
 		}
 		if in.Check == checkDidnt {
@@ -455,8 +476,10 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	}
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
 		var live bool
-		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live) == nil {
+		var sessState string
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live, &sessState) == nil {
 			in.Session, in.SessionEnded = live, !live
+			in.SessionWorking = live && sessState == SessionWorking
 		}
 	}
 	if in.State == RoundSkipped || in.State == RoundFailed || in.State == RoundInterrupted {
@@ -469,39 +492,24 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		return in, err
 	}
 	in.Carried = stepLive || (in.Unshipped && in.Session && in.RunOpen)
-	var cid, checkSession int64
-	switch err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, id)).Scan(&cid); {
-	case err == nil:
-		a, err := s.auditRow(ctx, cid)
+	if err := s.reviewFacts(ctx, id, &in); err != nil {
+		return in, err
+	}
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, id)
+	if err != nil {
+		return in, err
+	}
+	var checkSession int64
+	if cid != 0 {
+		chk, err := s.roundCheckState(ctx, s.db.R, id, in.AuditID, cid)
 		if err != nil {
 			return in, err
 		}
-		checkSession = a.sessionID
-		switch todo, err := s.checkTodo(ctx, a); {
-		case err != nil:
-			return in, err
-		case a.Status == AuditQueued:
-			in.Check = checkQueued
-		case a.Status == AuditRunning:
-			in.Check = checkRunning
-		case a.Status != AuditDone:
-			in.Check = checkDidnt
-		case len(todo) > 0:
-			in.Check, in.CheckMarks = checkDisagreed, len(todo)
-		default:
-			in.Check = checkAgreed
+		in.Check, in.CheckMarks = chk.state, chk.todo
+		checkSession = chk.sessionID
+		if chk.since > 0 {
+			in.SinceChange = time.Duration(max(now-chk.since, 0)) * time.Millisecond
 		}
-		var asked, settled int64
-		_ = s.db.R.QueryRowContext(ctx, `SELECT created_at, coalesce(settled_at, 0) FROM code_audits WHERE id = ?`, cid).Scan(&asked, &settled)
-		since := settled
-		if in.Check == checkQueued || in.Check == checkRunning || settled == 0 {
-			since = asked
-		}
-		if since > 0 {
-			in.SinceChange = time.Duration(max(now-since, 0)) * time.Millisecond
-		}
-	case !errors.Is(err, sql.ErrNoRows):
-		return in, err
 	}
 	if in.Superseded && successorUpdated > 0 {
 		since := time.Duration(max(now-successorUpdated, 0)) * time.Millisecond
@@ -510,15 +518,93 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		}
 	}
 	if cid != 0 && checkSession == 0 {
-		in.Session = false
+		in.Session, in.SessionWorking = false, false
 	} else if cid != 0 && checkSession != r.sessionID.Int64 {
 		var live bool
-		in.Session = s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live) == nil && live
-	}
-	if err := s.reviewFacts(ctx, id, &in); err != nil {
-		return in, err
+		var sessState string
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live, &sessState) == nil {
+			in.Session = live
+			in.SessionWorking = live && sessState == SessionWorking
+		} else {
+			in.Session, in.SessionWorking = false, false
+		}
 	}
 	return in, nil
+}
+
+// roundCheckInfo is the pure-SQL state of a round's latest check audit.
+type roundCheckInfo struct {
+	id        int64
+	state     string
+	todo      int
+	sessionID int64
+	since     int64
+}
+
+// roundCheckState computes a round's check state (checkQueued, checkRunning,
+// checkDisagreed, checkResolvedFixed, checkResolvedNoFix, checkAgreed,
+// checkDidnt) purely in SQL with zero forge RPCs (WP-2120).
+func (s *Service) roundCheckState(ctx context.Context, q queryer, round, auditID, cid int64) (roundCheckInfo, error) {
+	if cid == 0 {
+		return roundCheckInfo{}, nil
+	}
+	var info roundCheckInfo
+	info.id = cid
+	var status string
+	var asked, settled int64
+	var sess sql.NullInt64
+	if err := q.QueryRowContext(ctx, `SELECT status, coalesce(session_id, 0), created_at, coalesce(settled_at, 0) FROM code_audits WHERE id = ?`, cid).
+		Scan(&status, &sess, &asked, &settled); err != nil {
+		return info, err
+	}
+	info.sessionID = sess.Int64
+	switch status {
+	case AuditQueued:
+		info.state, info.since = checkQueued, asked
+		return info, nil
+	case AuditRunning:
+		info.state, info.since = checkRunning, asked
+		return info, nil
+	case AuditDone:
+	default:
+		info.state, info.since = checkDidnt, nonzero(settled, asked)
+		return info, nil
+	}
+	base := fmt.Sprintf(checkAuditKey, round)
+	var todoCount int
+	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
+		WHERE f.audit_id IN (SELECT ca.id FROM code_audits ca WHERE (ca.request_key = ? OR ca.request_key LIKE ?) AND ca.status = ?)
+		AND f.state IN ('open', 'confirmed') AND NOT `+findingFiledSQL,
+		base, base+":%", AuditDone).Scan(&todoCount); err != nil {
+		return info, err
+	}
+	if todoCount > 0 {
+		info.state, info.todo, info.since = checkDisagreed, todoCount, nonzero(settled, asked)
+		return info, nil
+	}
+	fixedPost, maxFixedAt, err := s.fixedAfterCheck(ctx, q, round, auditID, cid, asked)
+	if err != nil {
+		return info, err
+	}
+	if fixedPost {
+		info.state = checkResolvedFixed
+		info.since = max(nonzero(settled, asked), maxFixedAt)
+		return info, nil
+	}
+	var findingsCount int
+	var maxDecidedAt int64
+	if err := q.QueryRowContext(ctx, `SELECT count(*), coalesce(max(coalesce(decided_at, 0)), 0) FROM code_audit_findings WHERE audit_id = ?`, cid).
+		Scan(&findingsCount, &maxDecidedAt); err != nil {
+		return info, err
+	}
+	if findingsCount > 0 {
+		info.state = checkResolvedNoFix
+		info.since = max(nonzero(settled, asked), maxDecidedAt)
+		return info, nil
+	}
+	info.state = checkAgreed
+	info.since = nonzero(settled, asked)
+	return info, nil
 }
 
 // reviewFacts reads, once and for every decider, what a review of the round
@@ -890,10 +976,11 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 		}
 	}
 	if cancelCheck {
+		base := fmt.Sprintf(checkAuditKey, id)
 		if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
 			WHERE state = 'queued' AND session_id = ?
-			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
-			r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id)); cerr != nil {
+			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE (c.request_key = ? OR c.request_key LIKE ?) AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+			r.sessionID.Int64, fmt.Sprintf("review:%d", id), base, base+":%"); cerr != nil {
 			s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
 		}
 		return

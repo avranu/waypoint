@@ -3626,11 +3626,12 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	if state == "confirmed" && hasIssue && sev != "critical" && sev != "high" {
 		return nil
 	}
-	var check int64
-	if err := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&check); errors.Is(err, sql.ErrNoRows) {
-		return nil
-	} else if err != nil {
+	check, err := s.latestRoundCheckID(ctx, t, round)
+	if err != nil {
 		return err
+	}
+	if check == 0 {
+		return nil
 	}
 	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or, a medium or low one, confirmed --issue KEY) now. What the check disputes is the check's own finding to mark", audit, n, check)
 }

@@ -1093,10 +1093,15 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 }
 
 // isCheckAudit: the audit is a review round's check of the session's marks
-// (its findings are marks the check disagrees with, whatever their severity).
+// (its findings are marks the check disagrees with, whatever their severity,
+// including commit-keyed :check:<sha> audits, WP-2120).
 func (s *Service) isCheckAudit(ctx context.Context, id int64) bool {
-	var n int
-	return s.db.R.QueryRowContext(ctx, `SELECT 1 FROM code_audits WHERE id = ? AND request_key LIKE 'review-round:%:check'`, id).Scan(&n) == nil
+	var key string
+	if s.db.R.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, id).Scan(&key) != nil {
+		return false
+	}
+	_, _, ok := parseCheckAuditKey(key)
+	return ok
 }
 
 // auditHoldReason: a readiness reason an audit gave (only a fix or a verdict

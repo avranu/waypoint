@@ -17,8 +17,8 @@ func (s *Service) checkRound(ctx context.Context, a *CodeAudit) int64 {
 	if s.db.R.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, a.ID).Scan(&key) != nil {
 		return 0
 	}
-	var round int64
-	if _, err := fmt.Sscanf(key, checkAuditKey, &round); err != nil {
+	round, _, ok := parseCheckAuditKey(key)
+	if !ok {
 		return 0
 	}
 	return round
@@ -26,9 +26,17 @@ func (s *Service) checkRound(ctx context.Context, a *CodeAudit) int64 {
 
 // onCheckSettled: a round's check of its marks settled; when it leaves
 // nothing for the session to mark, the round goes on without it, off the
-// request path. A failed open is retried by shipSettledRounds.
+// request path. Also handles post-Stop check resolution (Field "check_stop",
+// WP-2120). A failed open is retried by shipSettledRounds.
 func (s *Service) onCheckSettled(ctx context.Context, e *Event) {
-	if e.Kind != EvCodeAudit || e.Field != "settled" {
+	if e.Kind != EvCodeAudit {
+		return
+	}
+	if e.Field == "check_stop" {
+		s.onCheckStop(ctx, e)
+		return
+	}
+	if e.Field != "settled" {
 		return
 	}
 	id, _ := e.Data["audit"].(int64)
@@ -40,6 +48,115 @@ func (s *Service) onCheckSettled(ctx context.Context, e *Event) {
 		defer cancel()
 		s.continueAfterCheck(ctx, id)
 	})
+}
+
+// onCheckStop handles post-Stop advancement or commit-keyed re-check after a
+// session resolved check disagreements and stopped without calling wp ship
+// (WP-2120).
+func (s *Service) onCheckStop(ctx context.Context, e *Event) {
+	roundID, _ := e.Data["round"].(int64)
+	checkState, _ := e.Data["check"].(string)
+	checkID, _ := e.Data["check_id"].(int64)
+	if roundID == 0 {
+		return
+	}
+	s.goBG(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), shipBudget)
+		defer cancel()
+		switch checkState {
+		case checkResolvedNoFix:
+			out, err := s.advanceRound(ctx, roundID)
+			s.log.InfoContext(ctx, "round advanced after check resolved at Stop", "round", roundID, "check", checkID, "do", out.Do, "why", out.Why, "err", err)
+		case checkResolvedFixed:
+			s.recheckFixedAfterStop(ctx, roundID, checkID)
+		}
+	})
+}
+
+// recheckFixedAfterStop inspects the forge branch tip once after a Stop with
+// checkResolvedFixed (outside roundInOf and any SQL tx). If the agent pushed a
+// new commit via git push, it updates ShippedHeadSHA and launches a commit-keyed
+// check audit automatically (zero extra turn); if the forge tip is still at
+// the old check's commit, it queues one check: reminder so the session knows
+// the fix wasn't pushed yet (WP-2120).
+func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCheckID int64) {
+	in, err := s.roundInOf(ctx, roundID)
+	if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
+		return
+	}
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, roundID)
+	if err != nil || cid == 0 || (expectedCheckID != 0 && cid != expectedCheckID) {
+		return
+	}
+	r, err := roundByID(ctx, s.db.R, roundID)
+	if err != nil || r == nil {
+		return
+	}
+	bp := roundBeforePR(ctx, s.db.R, roundID)
+	if bp == nil {
+		return
+	}
+	ca, err := s.auditRow(ctx, cid)
+	if err != nil || ca == nil {
+		return
+	}
+	shIn := s.endingShip(ctx, r)
+	actor, why, err := s.shipAuthority(ctx, r, bp, &shIn)
+	if err != nil || why != "" || actor == nil {
+		return
+	}
+	tip, err := s.branchTip(ctx, actor, bp)
+	if err != nil || tip == "" {
+		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't read branch tip", "round", roundID, "check", cid, "err", err)
+		return
+	}
+	if ca.ToSHA != "" && sameSHA(tip, ca.ToSHA) {
+		if ca.sessionID != 0 {
+			msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or update the mark if no code change was needed).",
+				r.label(), ca.ID, short(ca.ToSHA), bp.Branch)
+			s.messageSession(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
+			s.log.InfoContext(ctx, "post-Stop fixed-after-check: fix not pushed; queued reminder", "round", roundID, "check", ca.ID, "sha", short(tip))
+		}
+		return
+	}
+	newKey := checkAuditKeyFor(roundID, tip)
+	if newKey == ca.requestKey {
+		return
+	}
+	// Record the pushed commit on before_pr so reviewedHead matches the new check.
+	now := s.nowMS()
+	_ = s.write(ctx, SystemActor(), func(t *tx) error {
+		cur := roundBeforePR(ctx, t, roundID)
+		if cur == nil {
+			return nil
+		}
+		next := *cur
+		next.ShippedHeadSHA = tip
+		next.ShippedHeadTime = now / 1000
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return err
+		}
+		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), roundID)
+		return err
+	})
+	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, true)
+	if err != nil {
+		return
+	}
+	var sess *AgentSession
+	if ca.sessionID != 0 {
+		sess, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, ca.sessionID), now)
+	}
+	g := &reviewGate{x: sess, issueID: r.issueID, key: r.key, branch: bp.Branch}
+	a, _, _, err := s.startRoundCheck(ctx, actor, g, *bp, roundID, in.AuditID, in.Own, newKey, doneChecks)
+	if err != nil {
+		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't launch commit-keyed check", "round", roundID, "sha", short(tip), "err", err)
+		return
+	}
+	if a != nil {
+		s.log.InfoContext(ctx, "post-Stop fixed-after-check: launched commit-keyed check", "round", roundID, "audit", a.ID, "sha", short(tip))
+	}
 }
 
 // continueAfterCheck carries a round on after its check ended with nothing
@@ -54,6 +171,9 @@ func (s *Service) continueAfterCheck(ctx context.Context, auditID int64) {
 	}
 	round := s.checkRound(ctx, a)
 	if round == 0 {
+		return
+	}
+	if latest, err := s.latestRoundCheckID(ctx, s.db.R, round); err != nil || latest != auditID {
 		return
 	}
 	r, err := roundByID(ctx, s.db.R, round)
@@ -207,7 +327,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 			(w.issue_id IS NOT NULL AND w.run_id IS NOT NULL AND (
 				(r.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
 					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
+					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 						AND c.settled_at IS NOT NULL))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done') AND i.resolved_at IS NULL
 					AND (r.ended_at IS NOT NULL OR x.ended_at IS NOT NULL
@@ -220,7 +340,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 			OR (w.issue_id IS NULL AND w.run_id IS NULL AND (
 				(x.ended_at IS NULL AND w.state IN ('pending', 'running', 'done') AND (
 					NOT EXISTS (SELECT 1 FROM autopilot_steps st WHERE st.review_id = w.id AND st.state IN ('due', 'waiting', 'starting'))
-					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = 'review-round:' || w.id || ':check'
+					OR (w.state = 'running' AND EXISTS (SELECT 1 FROM code_audits c WHERE `+roundCheckMatchSQL("c", "w.id")+`
 						AND c.settled_at IS NOT NULL))))
 				OR (w.state IN ('skipped', 'failed', 'interrupted', 'done')
 					AND (x.ended_at IS NOT NULL OR EXISTS (SELECT 1 FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at))
@@ -250,6 +370,17 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		out := decideRound(in)
 		if out.Do == doNothing && out.Settled == takenWhy {
 			s.noteTaken(ctx, id)
+		}
+		if out.Do == doWait && in.Check == checkResolvedFixed && !in.SessionWorking && in.Session {
+			if cid, cerr := s.latestRoundCheckID(ctx, s.db.R, id); cerr == nil && cid != 0 {
+				var reminded int
+				if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE step_key = ?`, fmt.Sprintf("check:%d:unpushed", cid)).Scan(&reminded) == nil && reminded == 0 {
+					rctx, cancel := context.WithTimeout(ctx, shipBudget)
+					s.recheckFixedAfterStop(rctx, id, cid)
+					cancel()
+				}
+			}
+			continue
 		}
 		if out.Do != doShip && out.Do != doShipCarried && out.Do != doRelease && out.Do != doFinish && out.Do != doReleaseAfterRunEnded && out.Do != doSettle && (out.Do != doEnd || (!in.ShipSpent && out.Told == "")) {
 			continue

@@ -352,21 +352,21 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 // the review's is used: a branch that moved since then starts over. Which of
 // the three it took is logged at debug level, so a wrong pin can be traced.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
-	var cid int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? ORDER BY id DESC LIMIT 1`,
-		fmt.Sprintf(checkAuditKey, r.id)).Scan(&cid) == nil && cid != 0 {
+	aid, _ := s.effectiveRoundAuditID(ctx, s.db.R, r.id)
+	if cid, err := s.latestRoundCheckID(ctx, s.db.R, r.id); err == nil && cid != 0 {
 		if ca, err := s.auditRow(ctx, cid); err == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() && ca.ToSHA != "" &&
 			bp.ShippedHeadSHA != "" && sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
 			if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
-				var fixedOnCheck bool
-				if s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audit_findings WHERE audit_id = ? AND state = 'fixed')`, cid).Scan(&fixedOnCheck) == nil && !fixedOnCheck {
+				var created int64
+				_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created)
+				if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, r.id, aid, cid, created); ferr == nil && !fixedPost {
 					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
 					return ca.ToSHA
 				}
 			}
 		}
 	}
-	if aid, err := s.effectiveRoundAuditID(ctx, s.db.R, r.id); err == nil && aid != 0 {
+	if aid != 0 {
 		if a, err := s.auditRow(ctx, aid); err == nil && a != nil && a.Status == AuditDone && !a.readNothing() && a.ToSHA != "" {
 			s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", a.ToSHA, "from", "round audit", "audit", aid)
 			return a.ToSHA
@@ -1042,8 +1042,7 @@ func (s *Service) roundFacts(ctx context.Context, r *roundRow) (facts string, ra
 			parts = append(parts, fmt.Sprintf("its audit found %s, %d undecided", plural1(len(a.Findings), "thing"), todo))
 		}
 	}
-	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&id) == nil {
+	if id, err := s.latestRoundCheckID(ctx, s.db.R, round); err == nil && id != 0 {
 		if a, err := s.auditRow(ctx, id); err == nil {
 			todo, todoErr := s.checkTodo(ctx, a)
 			switch {
@@ -1164,29 +1163,32 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
 		}
 	}
-	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&id) != nil {
+	checkIDs, err := s.allRoundCheckIDs(ctx, s.db.R, round, true)
+	if err != nil {
+		s.log.WarnContext(ctx, "list a round's checks to carry", "round", round, "err", err)
 		return
 	}
-	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE code_audits SET purpose = '', pr_id = ?, pr_number = ? WHERE id = ? AND purpose = ?`, prID, number, id, AuditCheck)
-		if err != nil {
-			return err
-		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			var projectID int64
-			if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, id).Scan(&projectID); err != nil {
+	for _, id := range checkIDs {
+		err := s.write(ctx, SystemActor(), func(t *tx) error {
+			res, err := t.ExecContext(ctx, `UPDATE code_audits SET purpose = '', pr_id = ?, pr_number = ? WHERE id = ? AND purpose = ?`, prID, number, id, AuditCheck)
+			if err != nil {
 				return err
 			}
-			t.emit(&Event{Kind: EvCodeAudit, ProjectID: projectID, Field: "pr", Data: map[string]any{"audit": id, "pr_id": prID}})
+			if n, _ := res.RowsAffected(); n > 0 {
+				var projectID int64
+				if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, id).Scan(&projectID); err != nil {
+					return err
+				}
+				t.emit(&Event{Kind: EvCodeAudit, ProjectID: projectID, Field: "pr", Data: map[string]any{"audit": id, "pr_id": prID}})
+			}
+			return nil
+		})
+		if err != nil {
+			s.log.WarnContext(ctx, "carry a round's check to its pull request", "round", round, "audit", id, "err", err)
+			continue
 		}
-		return nil
-	})
-	if err != nil {
-		s.log.WarnContext(ctx, "carry a round's check to its pull request", "round", round, "audit", id, "err", err)
-		return
+		s.log.InfoContext(ctx, "round's check carried to its pull request", "round", round, "audit", id, "pr", prID)
 	}
-	s.log.InfoContext(ctx, "round's check carried to its pull request", "round", round, "audit", id, "pr", prID)
 }
 
 // uncheckedNote starts the note of a rejection nobody checked.
@@ -1275,8 +1277,8 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 // answer ("": it ran, or none was asked for): it failed, stopped at a limit,
 // or was cancelled, by a person too, who is named when the audit says so.
 func (s *Service) checkDidntRun(ctx context.Context, round int64) string {
-	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&id) != nil {
+	id, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	if err != nil || id == 0 {
 		var why string
 		if s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.check_err'), '') FROM work_log WHERE id = ? AND before_pr != ''`, round).Scan(&why) != nil || why == "" {
 			return ""
@@ -1333,35 +1335,45 @@ func (s *Service) pullTaskKeys(ctx context.Context, repo string, number int) ([]
 // can't say where the branch is leaves the answer unknown, and that is an
 // error: shipRound's caller tries again (shipTried), and nothing opens
 // meanwhile.
-func (s *Service) branchMovedSinceReview(ctx context.Context, actor *Actor, r *roundRow, bp *beforePR) (bool, string, error) {
-	read := s.reviewedHead(ctx, r, bp)
-	if read == "" {
-		return false, "", fmt.Errorf("waypoint can't tell which commit %s's review read, so it didn't open a pull request for %s", r.key, bp.Branch)
-	}
+// branchTip queries the forge for the current HEAD SHA of bp.Branch ("" when
+// the repository isn't configured under bp.Project).
+func (s *Service) branchTip(ctx context.Context, actor *Actor, bp *beforePR) (string, error) {
 	cl, ok := s.Forges.(ForgeKitReader)
 	if !ok {
-		return false, "", fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request after a review", bp.Branch)
+		return "", fmt.Errorf("this forge client can't say where %s is, so Waypoint didn't open its pull request after a review", bp.Branch)
 	}
 	repos, err := s.ListProjectRepos(ctx, actor, bp.Project)
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
 	i := slices.IndexFunc(repos, func(pr ProjectRepo) bool { return strings.EqualFold(pr.Repo, bp.Repo) })
 	if i < 0 {
-		return false, "", nil
+		return "", nil
 	}
 	f, err := s.forgeByID(ctx, repos[i].ForgeID)
 	if err != nil {
-		return false, "", err
+		return "", err
 	}
 	fctx, cancel := context.WithTimeout(forgePatient(ctx), openPRBudget)
 	defer cancel()
 	tip, err := cl.BranchHead(fctx, f, bp.Repo, bp.Branch)
 	if errors.Is(err, ErrNotFound) {
-		return false, "", fmt.Errorf("%s isn't on the forge any more, so Waypoint didn't open its pull request: %w", bp.Branch, err)
+		return "", fmt.Errorf("%s isn't on the forge any more, so Waypoint didn't open its pull request: %w", bp.Branch, err)
 	}
 	if err != nil || tip == "" {
-		return false, "", fmt.Errorf("the forge couldn't say the tip of %s, so Waypoint didn't open its pull request: %v", bp.Branch, cmp(errString(err), "no commit"))
+		return "", fmt.Errorf("the forge couldn't say the tip of %s, so Waypoint didn't open its pull request: %v", bp.Branch, cmp(errString(err), "no commit"))
+	}
+	return tip, nil
+}
+
+func (s *Service) branchMovedSinceReview(ctx context.Context, actor *Actor, r *roundRow, bp *beforePR) (bool, string, error) {
+	read := s.reviewedHead(ctx, r, bp)
+	if read == "" {
+		return false, "", fmt.Errorf("waypoint can't tell which commit %s's review read, so it didn't open a pull request for %s", r.key, bp.Branch)
+	}
+	tip, err := s.branchTip(ctx, actor, bp)
+	if err != nil || tip == "" {
+		return false, "", err
 	}
 	return !strings.EqualFold(tip, read), tip, nil
 }

@@ -536,7 +536,7 @@ func (s *Service) reportRoundFor(ctx context.Context, q queryer, session, issueI
 	var r reportRound
 	err = q.QueryRowContext(ctx, `SELECT w.id, w.state, w.started_at IS NOT NULL, w.before_pr, w.audit_note, coalesce(`+againReviewerSQL+`, 0), coalesce(`+againOwnSQL+`, 0),
 			(SELECT count(*) FROM review_again_decisions d WHERE d.round_id = w.id),
-			(SELECT count(*) FROM code_audits ca WHERE ca.request_key = 'review-round:' || w.id || ':check'),
+			(SELECT count(*) FROM code_audits ca WHERE `+roundCheckMatchSQL("ca", "w.id")+`),
 			(SELECT x.user_id FROM agent_sessions x WHERE x.id = w.session_id)
 		FROM work_log w WHERE w.id = ? AND w.kind = 'review' AND w.session_id = ? AND w.before_pr != ''`,
 		id, session).Scan(&r.id, &r.state, &r.started, &r.beforePR, &r.note, &r.reviewer, &r.own, &r.decided, &r.checks, &r.owner)

@@ -10,6 +10,7 @@ import (
 	"maps"
 	"math"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -181,12 +182,41 @@ var fixScale = []struct {
 // labelScore is a reviewer's own severity label as a score.
 var labelScore = map[string]float64{"critical": 10, "high": 8, "medium": 5, "low": 3}
 
-// markCounts counts the findings of a round's audit and its check of the
-// marks (0: none): all, fixed, rejected and filed (findingFiled).
-func (s *Service) markCounts(ctx context.Context, audit, check int64) (total, fixed, rejected, filed int, err error) {
+// markCounts counts the findings of a round's audit and its check(s) of the
+// marks (0s ignored): all, fixed, rejected and filed (findingFiled).
+func (s *Service) markCounts(ctx context.Context, audit int64, checks ...int64) (total, fixed, rejected, filed int, err error) {
+	ids, args := auditIDsIn(audit, checks...)
+	if len(args) == 0 {
+		return 0, 0, 0, 0, nil
+	}
+	// #nosec G202 -- ids is a placeholder list of "?"
 	err = s.db.R.QueryRowContext(ctx, `SELECT count(*), coalesce(sum(f.state = 'fixed'), 0), coalesce(sum(f.state = 'rejected'), 0), coalesce(sum(`+findingFiledSQL+`), 0)
-		FROM code_audit_findings f WHERE f.audit_id IN (?, ?)`, audit, check).Scan(&total, &fixed, &rejected, &filed)
+		FROM code_audit_findings f WHERE f.audit_id IN (`+ids+`)`, args...).Scan(&total, &fixed, &rejected, &filed)
 	return
+}
+
+// auditIDsIn builds a deduplicated placeholder list and args for non-zero audit IDs.
+func auditIDsIn(audit int64, more ...int64) (placeholders string, args []any) {
+	seen := map[int64]bool{}
+	add := func(id int64) {
+		if id <= 0 || seen[id] {
+			return
+		}
+		seen[id] = true
+		args = append(args, id)
+	}
+	add(audit)
+	for _, id := range more {
+		add(id)
+	}
+	if len(args) == 0 {
+		return "", nil
+	}
+	qs := make([]string, len(args))
+	for i := range qs {
+		qs[i] = "?"
+	}
+	return strings.Join(qs, ", "), args
 }
 
 // againFinding is one of a round's findings as the model reads it.
@@ -477,18 +507,19 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if audit == 0 {
 		return "", "", nil
 	}
-	var check int64
+	var checks []int64
+	var latestCheck int64
 	var passed, unread bool
 	// A cap lowered by the pipeline ends the loop sooner, but its last
 	// round's marks are still checked: only past reviewRoundsCap do they
 	// stand unchecked (audit 2467.6).
 	if index < max(p.cap, reviewRoundsCap) {
 		var held string
-		if check, held, passed, unread, err = s.checkMarks(ctx, actor, g, bp, round, audit, own != 0); err != nil || held != "" {
+		if checks, latestCheck, held, passed, unread, err = s.checkMarks(ctx, actor, g, bp, round, audit, own != 0); err != nil || held != "" {
 			return held, "", err
 		}
 	}
-	findings, err := s.againFindings(ctx, audit, check)
+	findings, err := s.againFindings(ctx, audit, checks...)
 	if err != nil {
 		return "", "", err
 	}
@@ -504,14 +535,14 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return s.countOwnRound(ctx, t, g.issueID, round, 0, 0, 0, at)
 		})
 	}
-	total, fixed, rejected, filed, err := s.markCounts(ctx, audit, check)
+	total, fixed, rejected, filed, err := s.markCounts(ctx, audit, checks...)
 	if err != nil {
 		return "", "", err
 	}
 	open := total - fixed - rejected
 	d := againDecision{round: round, issue: g.issueID, project: g.taskPID, audit: audit, findings: total, fixed: fixed, rejected: rejected, open: open, filed: filed, index: index, yieldP: -1, checked: checkNotAsked}
 	switch {
-	case check != 0:
+	case latestCheck != 0:
 		d.checked = checkScored
 	case passed:
 		d.checked = checkPassed
@@ -616,8 +647,8 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if a, err := s.auditRow(ctx, audit); err == nil && a != nil {
 		auditHead = a.ToSHA
 	}
-	if bp.HeadSHA == "" && check != 0 {
-		if ca, err := s.auditRow(ctx, check); err == nil && ca != nil {
+	if bp.HeadSHA == "" && latestCheck != 0 {
+		if ca, err := s.auditRow(ctx, latestCheck); err == nil && ca != nil {
 			checkHead = ca.ToSHA
 		}
 	}
@@ -1340,13 +1371,13 @@ const againReviewerSQL = `(CASE WHEN w.audit_note = '' THEN w.audit_id
 // (reviewAgain).
 const againAuditSQL = `coalesce(` + againOwnSQL + `, ` + againReviewerSQL + `)`
 
-// againCheckSQL is, in SQL over a round's work_log row w, its check of the
-// session's marks (checkMarks) when that ended done,
-// else NULL; againAuditsSQL is the list of the audits whose findings are
-// the round's: againAuditSQL's and its check's.
+// againCheckSQL is, in SQL over a round's work_log row w, its check(s) of the
+// session's marks (checkMarks) when done; againAuditsSQL is the set of audits
+// whose findings belong to the round: againAuditSQL and every done check audit
+// (both the initial :check and any commit-keyed :check:<sha>, WP-2120).
 const (
-	againCheckSQL  = `(SELECT ca.id FROM code_audits ca WHERE ca.request_key = 'review-round:' || w.id || ':check' AND ca.status = 'done')`
-	againAuditsSQL = `(` + againAuditSQL + `, ` + againCheckSQL + `)`
+	againCheckSQL  = `(SELECT ca.id FROM code_audits ca WHERE (ca.request_key = 'review-round:' || w.id || ':check' OR ca.request_key LIKE 'review-round:' || w.id || ':check:%') AND ca.status = 'done')`
+	againAuditsSQL = `(SELECT ca.id FROM code_audits ca WHERE ca.id = ` + againAuditSQL + ` OR ((ca.request_key = 'review-round:' || w.id || ':check' OR ca.request_key LIKE 'review-round:' || w.id || ':check:%') AND ca.status = 'done'))`
 )
 
 // againHeldSQL is, over code_audit_findings as f, whether a session's mark
@@ -1651,8 +1682,11 @@ func (s *Service) againTodoLines(ctx context.Context, audit int64) (ids []string
 // on its word; on WP-1320's live review a reviewer told it could fan out
 // to check claims never did, so Waypoint asks the check itself.
 const (
-	// checkAuditKey makes a round's check once.
-	checkAuditKey = "review-round:%d:check"
+	// checkAuditKey makes a round's initial check once; commit-keyed follow-up
+	// checks for newer commits pushed after a check use checkAuditKeySHA
+	// (WP-2120).
+	checkAuditKey    = "review-round:%d:check"
+	checkAuditKeySHA = "review-round:%d:check:%s"
 	// checkPatience: a check not ended by then is passed over, and
 	// expireChecks cancels it, which wakes the session.
 	checkPatience = 30 * time.Minute
@@ -1700,121 +1734,267 @@ const (
 // runner, read-only, as the round's Claude reviewer runs (roundStakes.reviewer).
 var checkChain = []AgentModel{{CLI: "claude", Model: "haiku"}}
 
+// shortCheckSHA normalizes sha to a 7..12-char lowercase hex prefix for
+// commit-keyed check audit request_keys ("" when sha is not valid hex).
+func shortCheckSHA(sha string) string {
+	h := hexSHA(sha)
+	if len(h) > 12 {
+		return h[:12]
+	}
+	return h
+}
+
+// checkAuditKeyFor returns the commit-keyed check request_key when sha is a
+// valid hex SHA, or the base per-round key when sha is empty.
+func checkAuditKeyFor(round int64, sha string) string {
+	if s := shortCheckSHA(sha); s != "" {
+		return fmt.Sprintf(checkAuditKeySHA, round, s)
+	}
+	return fmt.Sprintf(checkAuditKey, round)
+}
+
+// parseCheckAuditKey parses both "review-round:<id>:check" and
+// "review-round:<id>:check:<shortSHA>".
+func parseCheckAuditKey(key string) (round int64, sha string, ok bool) {
+	rest, found := strings.CutPrefix(key, "review-round:")
+	if !found {
+		return 0, "", false
+	}
+	num, tail, found := strings.Cut(rest, ":")
+	if !found {
+		return 0, "", false
+	}
+	r, err := strconv.ParseInt(num, 10, 64)
+	if err != nil || r <= 0 {
+		return 0, "", false
+	}
+	if tail == "check" {
+		return r, "", true
+	}
+	suffix, found := strings.CutPrefix(tail, "check:")
+	if !found || suffix == "" || strings.ContainsAny(suffix, ": \t\r\n") {
+		return 0, "", false
+	}
+	return r, suffix, true
+}
+
+// roundCheckMatchSQL returns a SQL predicate matching both the initial :check
+// and any commit-keyed :check:<sha> audit for roundExpr on table alias.
+func roundCheckMatchSQL(alias, roundExpr string) string {
+	return "(" + alias + ".request_key = 'review-round:' || " + roundExpr + " || ':check' OR " + alias + ".request_key LIKE 'review-round:' || " + roundExpr + " || ':check:%')"
+}
+
+// latestRoundCheckID returns the newest check audit ID for round (0 if none).
+func (s *Service) latestRoundCheckID(ctx context.Context, q queryer, round int64) (int64, error) {
+	base := fmt.Sprintf(checkAuditKey, round)
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? OR request_key LIKE ? ORDER BY id DESC LIMIT 1`,
+		base, base+":%").Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
+}
+
+// allRoundCheckIDs returns every check audit ID for round ordered oldest first.
+func (s *Service) allRoundCheckIDs(ctx context.Context, q queryer, round int64, doneOnly bool) ([]int64, error) {
+	base := fmt.Sprintf(checkAuditKey, round)
+	query := `SELECT id FROM code_audits WHERE (request_key = ? OR request_key LIKE ?)`
+	args := []any{base, base + ":%"}
+	if doneOnly {
+		query += ` AND status = ?`
+		args = append(args, AuditDone)
+	}
+	query += ` ORDER BY id ASC`
+	rows, err := q.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	return scanIDs(rows)
+}
+
+// fixedAfterCheck reports (pure SQL, zero forge RPCs) whether any finding on
+// latestCheckID was marked fixed, or any finding on auditID / an earlier check
+// of round was marked fixed strictly after checkCreatedAt. Also returns the
+// latest decided_at timestamp among such fixed findings (0 if none).
+func (s *Service) fixedAfterCheck(ctx context.Context, q queryer, round, auditID, latestCheckID, checkCreatedAt int64) (bool, int64, error) {
+	base := fmt.Sprintf(checkAuditKey, round)
+	var fixed bool
+	var maxAt int64
+	err := q.QueryRowContext(ctx, `SELECT count(*) > 0, coalesce(max(coalesce(f.decided_at, 0)), 0)
+		FROM code_audit_findings f
+		WHERE f.state = 'fixed' AND (
+			f.audit_id = ?
+			OR (
+				(f.audit_id = ? OR f.audit_id IN (
+					SELECT ca.id FROM code_audits ca
+					WHERE (ca.request_key = ? OR ca.request_key LIKE ?) AND ca.id < ?
+				))
+				AND coalesce(f.decided_at, 0) > ?
+			)
+		)`, latestCheckID, auditID, base, base+":%", latestCheckID, checkCreatedAt).Scan(&fixed, &maxAt)
+	return fixed, maxAt, err
+}
+
 // checkMarks checks, before a round is scored, the session's marks on the
 // round's findings of any severity, rejected, fixed or filed (findingFiled,
 // so filing can't dodge a finding the change causes; WP-1547): a check
-// audit of the branch by checkChain, asked once. Its findings are marks it
-// found wrong; the session marks each like the round's own, and they are
-// scored with them (check: the check's audit, done). held: the ship waits
-// for the check, or for the session's marks on what it found. A check that
-// can't be asked, failed, or is past checkPatience is passed over (passed),
-// and the marks stand unchecked: reviewAgain then counts the rejections
-// that would have been signals as unchecked (WP-1320's live review,
-// finding 1.2). unread: the same for an own report whose check was also to
-// read it against the reviewer's words: it passed with nothing having read it
-// so (reviewAgain counts that as unchecked too: a report nothing could read
-// against its reviewer must not open the pull request on its word alone).
-//
-// own: the audit is the session's own report of a review it ran (review_report.go).
-// The check then also reads the reviewer's words as Waypoint kept them
-// (ownReviewSaid) and reports what the report left out, so a report can't
-// drop or soften what its review found; it is asked even of a report with
-// no marks ("the review raised nothing"), when there are such words to
-// read it against that the work log hasn't read as raising nothing.
-func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round, audit int64, own bool) (check int64, held string, passed, unread bool, err error) {
-	key := fmt.Sprintf(checkAuditKey, round)
-	var status, asked string
-	var created int64
-	err = s.db.R.QueryRowContext(ctx, `SELECT id, status, created_at, instructions FROM code_audits WHERE request_key = ?`, key).Scan(&check, &status, &created, &asked)
-	if errors.Is(err, sql.ErrNoRows) {
-		claims, ids, err := s.checkClaims(ctx, audit)
-		if err != nil {
-			return 0, "", false, false, err
-		}
-		instructions, most, what := checkInstructions, len(ids), "your marks on "+plural1(len(ids), "finding")
-		due := false
-		if own {
-			said, counted, err := s.ownReviewSaid(ctx, actor.Session, g.issueID, round)
-			if err != nil {
-				return 0, "", false, false, err
-			}
-			if len(ids) == 0 && counted {
-				said = ""
-			}
-			if said != "" {
-				due = true
-				if len(ids) == 0 {
-					claims, what = "The author reported that its review raised nothing: there are no findings of its to check, only the reviewer's words to read that against.\n\n", "your report that the review raised nothing"
-				} else {
-					what += ", and your report against what your reviewer said,"
-				}
-				claims += said
-				instructions += checkLeftOut
-				most += checkLeftOutMax
-			}
-		}
-		if most == 0 {
-			return 0, "", false, false, nil
-		}
-		sys := SystemActor()
-		sys.Session = actor.Session
-		var owner int64
-		if actor.User != nil {
-			owner = actor.User.ID
-		}
-		var model string
-		if g.x != nil {
-			model = g.x.Model
-		}
-		off := false
-		a, err := s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
-			Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
-			requestKey: key, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+// audit of the branch by checkChain. The first check uses review-round:<id>:check;
+// when a finding is marked fixed after a check ran or a newer commit is pushed
+// after a check finished, a commit-keyed review-round:<id>:check:<shortSHA>
+// verifies the new commit before deciding (WP-2120).
+func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round, audit int64, own bool) (checks []int64, latestCheck int64, held string, passed, unread bool, err error) {
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	if err != nil {
+		return nil, 0, "", false, false, err
+	}
+	if cid == 0 {
+		key := fmt.Sprintf(checkAuditKey, round)
+		a, heldMsg, due, err := s.startRoundCheck(ctx, actor, g, bp, round, audit, own, key, nil)
 		if err != nil {
 			s.log.WarnContext(ctx, "couldn't check a round's marks; they stand unchecked", "round", round, "err", err)
 			s.noteCheckNotAsked(ctx, round, err)
-			return 0, "", true, due, nil
+			return nil, 0, "", true, due, nil
+		}
+		if a == nil {
+			return nil, 0, "", false, false, nil
 		}
 		bp.facts.idleHeld()
-		return 0, checkingText(bp.Branch, g.label(), what, a.ID), false, false, nil
+		return nil, 0, heldMsg, false, false, nil
 	}
+	var status, asked, reqKey, toSHA string
+	var created int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, instructions, request_key, coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).
+		Scan(&status, &created, &asked, &reqKey, &toSHA); err != nil {
+		return nil, 0, "", false, false, err
+	}
+	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, round, true)
 	if err != nil {
-		return 0, "", false, false, err
+		return nil, 0, "", false, false, err
 	}
 	switch status {
 	case AuditDone:
-		todo, lines, err := s.againTodoLines(ctx, check)
-		if err != nil {
-			return 0, "", false, false, err
-		}
-		if len(todo) > 0 {
-			s.recordShipHold(ctx, actor, g.issueID, g.taskPID, check, round, holdMarks, len(todo))
-			kinds := "rejections it thinks were wrong, fixes it thinks don't fix the problem, or filings of problems it thinks the change causes"
-			if own {
-				kinds += ", or what your review raised that your report of it left out or made milder"
+		for _, id := range doneChecks {
+			todo, lines, err := s.againTodoLines(ctx, id)
+			if err != nil {
+				return nil, 0, "", false, false, err
 			}
-			return 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.",
-				g.label(), check, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
+			if len(todo) > 0 {
+				s.recordShipHold(ctx, actor, g.issueID, g.taskPID, id, round, holdMarks, len(todo))
+				kinds := "rejections it thinks were wrong, fixes it thinks don't fix the problem, or filings of problems it thinks the change causes"
+				if own {
+					kinds += ", or what your review raised that your report of it left out or made milder"
+				}
+				return nil, 0, fmt.Sprintf("The check of your marks on %s's adversarial review round (audit #%d) found %s still to decide, %s:\n%s\nMark each (%s), then run `wp ship`.",
+					g.label(), id, plural1(len(todo), "finding"), kinds, lines, markHint(todo[0], "why your mark stands")), false, false, nil
+			}
 		}
-		return check, "", false, false, nil
+		fixedPost, _, err := s.fixedAfterCheck(ctx, s.db.R, round, audit, cid, created)
+		if err != nil {
+			return nil, 0, "", false, false, err
+		}
+		headSHA := strings.TrimSpace(bp.HeadSHA)
+		headMoved := headSHA != "" && toSHA != "" && !sameSHA(headSHA, toSHA)
+		if fixedPost || headMoved {
+			if headSHA == "" {
+				if toSHA != "" {
+					return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but no new commit SHA was sent. Commit and push your fix, then run `wp ship`.", cid, short(toSHA)), false, false, nil
+				}
+				// Legacy callers/tests with neither HeadSHA nor ToSHA cannot key a new commit check.
+				return doneChecks, cid, "", false, false, nil
+			}
+			if toSHA != "" && sameSHA(headSHA, toSHA) {
+				return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but %s is still at that same commit. Commit and push your fix (or update the mark if no code change was needed), then run `wp ship`.", cid, short(toSHA), bp.Branch), false, false, nil
+			}
+			newKey := checkAuditKeyFor(round, headSHA)
+			if newKey != reqKey {
+				a, heldMsg, due, err := s.startRoundCheck(ctx, actor, g, bp, round, audit, own, newKey, doneChecks)
+				if err != nil {
+					s.log.WarnContext(ctx, "couldn't check a round's post-fix commit; marks stand unchecked", "round", round, "sha", short(headSHA), "err", err)
+					s.noteCheckNotAsked(ctx, round, err)
+					return doneChecks, 0, "", true, due, nil
+				}
+				if a != nil {
+					bp.facts.idleHeld()
+					return nil, 0, heldMsg, false, false, nil
+				}
+			}
+		}
+		return doneChecks, cid, "", false, false, nil
 	case AuditQueued, AuditRunning:
 		if s.now().Sub(time.UnixMilli(created)) < checkPatience {
-			n, err := s.checkClaimCount(ctx, audit)
+			n, err := s.checkClaimCount(ctx, audit, doneChecks...)
 			if err != nil {
 				s.log.WarnContext(ctx, "couldn't count the marks a round's check reads", "round", round, "audit", audit, "err", err)
 			}
 			bp.facts.idleHeld()
 			what := "your marks on " + plural1(n, "finding")
-			return 0, checkingText(bp.Branch, g.label(), what, check), false, false, nil
+			return nil, 0, checkingText(bp.Branch, g.label(), what, cid), false, false, nil
 		}
-		s.log.WarnContext(ctx, "a round's check of its marks is past its patience; they stand unchecked", "round", round, "audit", check)
-		if _, err := s.CancelAudit(ctx, SystemActor(), check); err != nil {
-			s.log.WarnContext(ctx, "cancel a round's check past its patience", "audit", check, "err", err)
+		s.log.WarnContext(ctx, "a round's check of its marks is past its patience; they stand unchecked", "round", round, "audit", cid)
+		if _, err := s.CancelAudit(ctx, SystemActor(), cid); err != nil {
+			s.log.WarnContext(ctx, "cancel a round's check past its patience", "audit", cid, "err", err)
 		}
 	default:
-		s.log.WarnContext(ctx, "a round's check of its marks ended without an answer; they stand unchecked", "round", round, "audit", check, "status", status)
+		s.log.WarnContext(ctx, "a round's check of its marks ended without an answer; they stand unchecked", "round", round, "audit", cid, "status", status)
 	}
-	return 0, "", true, own && strings.Contains(asked, checkLeftOut), nil
+	return doneChecks, 0, "", true, own && strings.Contains(asked, checkLeftOut), nil
+}
+
+// startRoundCheck queues a mark-check audit with requestKey covering audit's
+// marks plus any findings marked fixed on prevChecks. Returns (nil, "", false, nil)
+// when there are no marks to check.
+func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGate, bp beforePR, round, audit int64, own bool, requestKey string, prevChecks []int64) (a *CodeAudit, held string, due bool, err error) {
+	claims, ids, err := s.checkClaims(ctx, audit, prevChecks...)
+	if err != nil {
+		return nil, "", false, err
+	}
+	instructions, most, what := checkInstructions, len(ids), "your marks on "+plural1(len(ids), "finding")
+	if own && len(prevChecks) == 0 {
+		said, counted, err := s.ownReviewSaid(ctx, actor.Session, g.issueID, round)
+		if err != nil {
+			return nil, "", false, err
+		}
+		if len(ids) == 0 && counted {
+			said = ""
+		}
+		if said != "" {
+			due = true
+			if len(ids) == 0 {
+				claims, what = "The author reported that its review raised nothing: there are no findings of its to check, only the reviewer's words to read that against.\n\n", "your report that the review raised nothing"
+			} else {
+				what += ", and your report against what your reviewer said,"
+			}
+			claims += said
+			instructions += checkLeftOut
+			most += checkLeftOutMax
+		}
+	}
+	if most == 0 {
+		return nil, "", false, nil
+	}
+	sys := SystemActor()
+	sys.Session = actor.Session
+	var owner int64
+	if actor.User != nil {
+		owner = actor.User.ID
+	}
+	var model string
+	if g != nil && g.x != nil {
+		model = g.x.Model
+	}
+	off := false
+	a, err = s.RequestAudit(ctx, sys, AuditInput{Project: bp.Project, Repo: bp.Repo, Target: "branch", Ref: bp.Branch, Base: bp.Base,
+		Instructions: instructions, MaxFindings: most, Comment: &off, Blocking: true, Via: "system",
+		requestKey: requestKey, purpose: AuditCheck, chain: checkChain, owner: owner, authorModel: model, claims: claims})
+	if err != nil {
+		return nil, "", due, err
+	}
+	label := bp.Branch
+	if g != nil {
+		label = g.label()
+	}
+	return a, checkingText(bp.Branch, label, what, a.ID), due, nil
 }
 
 // checkingText is what a ship is told while its marks are checked, whether
@@ -1825,10 +2005,18 @@ func checkingText(branch, key, what string, check int64) string {
 		branch, what, key, check)
 }
 
-// checkClaimCount is how many marks a round's audit has that a check reads.
-func (s *Service) checkClaimCount(ctx context.Context, audit int64) (int, error) {
+// checkClaimCount is how many marks a round's audit (and any fixed findings on
+// earlier check audits) have that a check reads.
+func (s *Service) checkClaimCount(ctx context.Context, audit int64, prevChecks ...int64) (int, error) {
 	var n int
-	err := s.db.R.QueryRowContext(ctx, `SELECT min(count(*), ?) FROM code_audit_findings WHERE audit_id = ? AND state IN ('rejected', 'fixed')`, checkClaimsMax, audit).Scan(&n)
+	where := `(f.audit_id = ? AND (f.state IN ('rejected', 'fixed') OR ` + findingFiledSQL + `))`
+	args := []any{checkClaimsMax, audit}
+	if ph, pArgs := auditIDsIn(0, prevChecks...); len(pArgs) > 0 {
+		where += ` OR (f.audit_id IN (` + ph + `) AND f.state = 'fixed')`
+		args = append(args, pArgs...)
+	}
+	// #nosec G202 -- ph is a placeholder list of "?"
+	err := s.db.R.QueryRowContext(ctx, `SELECT min(count(*), ?) FROM code_audit_findings f WHERE `+where, args...).Scan(&n)
 	return n, err
 }
 
@@ -1837,9 +2025,10 @@ func (s *Service) checkClaimCount(ctx context.Context, audit int64) (int, error)
 // end the round (reviewFirstAtStop), since the check's end, or
 // expireChecks cancelling it, wakes the session to ship again.
 func (s *Service) checkGoing(ctx context.Context, t *tx, round, at int64) (bool, error) {
+	base := fmt.Sprintf(checkAuditKey, round)
 	var going bool
-	err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits WHERE request_key = ? AND status IN (?, ?) AND created_at > ?)`,
-		fmt.Sprintf(checkAuditKey, round), AuditQueued, AuditRunning, at-checkPatience.Milliseconds()).Scan(&going)
+	err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits WHERE (request_key = ? OR request_key LIKE ?) AND status IN (?, ?) AND created_at > ?)`,
+		base, base+":%", AuditQueued, AuditRunning, at-checkPatience.Milliseconds()).Scan(&going)
 	return going, err
 }
 
@@ -1871,15 +2060,23 @@ func (s *Service) expireChecks(ctx context.Context) {
 }
 
 // checkClaims is what a check of an audit's marks reads: the findings of
-// any severity the session rejected, fixed or filed (the worst
-// checkClaimsMax, fixes last at a severity), each with the session's note, as data;
-// and their IDs (12.3).
-func (s *Service) checkClaims(ctx context.Context, audit int64) (string, []string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.ordinal, f.path, f.line, f.title, f.severity, f.problem, f.state, f.note,
+// any severity the session rejected, fixed or filed (plus any findings marked
+// fixed on earlier check audits of the round when verifying a follow-up push),
+// each with the session's note, as data; and their IDs (12.3).
+func (s *Service) checkClaims(ctx context.Context, audit int64, prevChecks ...int64) (string, []string, error) {
+	where := `(f.audit_id = ? AND (f.state IN ('rejected', 'fixed') OR ` + findingFiledSQL + `))`
+	args := []any{audit}
+	if ph, pArgs := auditIDsIn(0, prevChecks...); len(pArgs) > 0 {
+		where += ` OR (f.audit_id IN (` + ph + `) AND f.state = 'fixed')`
+		args = append(args, pArgs...)
+	}
+	args = append(args, checkClaimsMax)
+	// #nosec G202 -- ph is a placeholder list of "?"
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.audit_id, f.ordinal, f.path, f.line, f.title, f.severity, f.problem, f.state, f.note,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
 		FROM code_audit_findings f
-		WHERE f.audit_id = ? AND (f.state IN ('rejected', 'fixed') OR `+findingFiledSQL+`)
-		ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, f.state = 'fixed', f.ordinal LIMIT ?`, audit, checkClaimsMax)
+		WHERE `+where+`
+		ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, f.state = 'fixed', f.audit_id, f.ordinal LIMIT ?`, args...)
 	if err != nil {
 		return "", nil, err
 	}
@@ -1887,12 +2084,13 @@ func (s *Service) checkClaims(ctx context.Context, audit int64) (string, []strin
 	var b strings.Builder
 	var ids []string
 	for rows.Next() {
+		var aid int64
 		var n, line int
 		var path, title, sev, problem, state, note, issue string
-		if err := rows.Scan(&n, &path, &line, &title, &sev, &problem, &state, &note, &issue); err != nil {
+		if err := rows.Scan(&aid, &n, &path, &line, &title, &sev, &problem, &state, &note, &issue); err != nil {
 			return "", nil, err
 		}
-		id := fmt.Sprintf("%d.%d", audit, n)
+		id := fmt.Sprintf("%d.%d", aid, n)
 		ids = append(ids, id)
 		at := path
 		if line > 0 {
@@ -1916,12 +2114,18 @@ func (s *Service) checkClaims(ctx context.Context, audit int64) (string, []strin
 }
 
 // againFindings are a round's findings, worst first: its audit's, and
-// those of its check of the session's rejections (0: none).
-func (s *Service) againFindings(ctx context.Context, audit, check int64) ([]againFinding, error) {
+// those of its done check(s) of the session's marks (0s ignored).
+func (s *Service) againFindings(ctx context.Context, audit int64, checks ...int64) ([]againFinding, error) {
+	ph, args := auditIDsIn(audit, checks...)
+	if len(args) == 0 {
+		return nil, nil
+	}
+	args = append(args, reviewAgainFindings)
+	// #nosec G202 -- ph is a placeholder list of "?"
 	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.audit_id, f.ordinal, f.title, f.severity, f.problem, f.state, f.note, f.path, f.line, f.verdict, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
-		FROM code_audit_findings f WHERE f.audit_id IN (?, ?)
-		ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, f.audit_id, f.ordinal LIMIT ?`, audit, check, reviewAgainFindings)
+		FROM code_audit_findings f WHERE f.audit_id IN (`+ph+`)
+		ORDER BY CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 ELSE 3 END, f.audit_id, f.ordinal LIMIT ?`, args...)
 	if err != nil {
 		return nil, err
 	}

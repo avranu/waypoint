@@ -21,17 +21,21 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 		for _, read := range []string{readPending, readDone, readFailed} {
 			for _, audit := range []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed} {
 				for _, undecided := range []int{0, 2} {
-					for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
+					for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt} {
 						for _, session := range []bool{false, true} {
-							for _, runOpen := range []bool{false, true} {
-								for _, prOpen := range []bool{false, true} {
-									for _, since := range ages {
-										for _, change := range ages {
-											for _, unshipped := range []bool{false, true} {
-												for _, carried := range []bool{false, true} {
-													for _, ended := range []bool{false, true} {
-														in := roundIn{Carried: carried, SessionEnded: ended, State: state, Read: read, Audit: audit, Undecided: undecided, Check: check, CheckMarks: 1,
-															Session: session, RunOpen: runOpen, PROpen: prOpen, Unshipped: unshipped, SinceStart: since, SinceChange: change}
+							for _, working := range []bool{false, true} {
+								if working && !session {
+									continue
+								}
+								for _, runOpen := range []bool{false, true} {
+									for _, prOpen := range []bool{false, true} {
+										for _, since := range ages {
+											for _, change := range ages {
+												for _, unshipped := range []bool{false, true} {
+													for _, carried := range []bool{false, true} {
+														for _, ended := range []bool{false, true} {
+															in := roundIn{Carried: carried, SessionEnded: ended, State: state, Read: read, Audit: audit, Undecided: undecided, Check: check, CheckMarks: 1,
+																Session: session, SessionWorking: working, RunOpen: runOpen, PROpen: prOpen, Unshipped: unshipped, SinceStart: since, SinceChange: change}
 														if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
 															in.Release = "the review " + state
 														}
@@ -82,13 +86,13 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 														if (out.Do == doRelease || out.Do == doShipCarried) && out.Why == "" {
 															t.Fatalf("a release says nothing: %s", name())
 														}
-														if check == checkDisagreed && (out.Do == doShip) {
-															t.Fatalf("shipped clean around a disagreeing check: %s", name())
+														if (check == checkDisagreed || check == checkResolvedFixed) && (out.Do == doShip) {
+															t.Fatalf("shipped clean around a disagreeing or fixed-after-check check: %s", name())
 														}
 														if (check == checkQueued || check == checkRunning) && (out.Do == doShip || out.Do == doRelease) && since < 48*time.Hour {
 															t.Fatalf("ended a round whose check is going: %s", name())
 														}
-														if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed) && out.Do == doShip {
+														if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed || check == checkResolvedNoFix) && out.Do == doShip {
 															t.Fatalf("shipped clean with findings undecided: %s", name())
 														}
 													}
@@ -104,8 +108,9 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 			}
 		}
 	}
+	}
 	for _, state := range []string{RoundPending, RoundRunning, RoundDone} {
-		for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
+		for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt} {
 			in := roundIn{State: state, Read: readDone, Audit: AuditDone, Undecided: 1, Check: check, RunOpen: true,
 				SinceStart: 48 * time.Hour, SinceChange: 48 * time.Hour}
 			if out := decideRound(in); out.Do == doWait || out.Do == doTell {
@@ -236,7 +241,7 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
 	reads := []string{"", "rules", readPending, readDone, readFailed}
 	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
-	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
+	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt}
 	n := 0
 	// With RunOpen=false, decideRound delegates to endOf and decideEnded, which
 	// do not inspect Read or Check. Sweep the full 11-bit flag space once and

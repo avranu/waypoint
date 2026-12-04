@@ -654,7 +654,7 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 		var roundID int64
 		var state, rawBP string
 		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, w.before_pr
-			FROM code_audits c JOIN work_log w ON c.request_key = 'review-round:' || w.id || ':check'
+			FROM code_audits c JOIN work_log w ON `+roundCheckMatchSQL("c", "w.id")+`
 			WHERE c.id = ? LIMIT 1`, auditID).Scan(&roundID, &state, &rawBP)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -1184,7 +1184,7 @@ func messageBranch(ctx context.Context, q queryer, stepKey string) (branch strin
 		}
 	case "audit", "check":
 		if q.QueryRowContext(ctx, `SELECT w.id FROM code_audits c JOIN work_log w
-			ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check')
+			ON (c.request_key = 'review-round:' || w.id OR c.request_key LIKE 'review-round:' || w.id || ':%')
 			WHERE c.id = ? AND w.issue_id IS NULL LIMIT 1`, n).Scan(&roundID) != nil {
 			return "", false
 		}

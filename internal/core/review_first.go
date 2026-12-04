@@ -1467,13 +1467,18 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 	}
 	var id, run, issueID, projID, since int64
 	var state, key string
+	// #nosec G202 -- constant SQL fragments
 	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, i.project_id, 0), w.state,
 			CASE WHEN i.id IS NOT NULL THEN pj.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END, coalesce(w.started_at, w.created_at)
 		FROM work_log w
 		LEFT JOIN agent_runs r ON r.id = w.run_id
 		LEFT JOIN issues i ON i.id = w.issue_id
 		LEFT JOIN projects pj ON pj.id = coalesce(i.project_id, w.project_id)
-		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != '' AND w.state IN ('pending', 'running')
+		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != ''
+			AND (w.state IN ('pending', 'running')
+				OR (w.state = 'done'
+					AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
+					AND EXISTS (SELECT 1 FROM code_audits ca WHERE `+roundCheckMatchSQL("ca", "w.id")+`)))
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL))
 		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &projID, &state, &key, &since)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1488,16 +1493,39 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 	} else if pid == 0 && x.projectID.Valid {
 		pid = x.projectID.Int64
 	}
-	if state == RoundRunning {
-		going, err := s.checkGoing(ctx, t, id, at)
+	if state == RoundRunning || state == RoundDone {
+		aid, err := s.effectiveRoundAuditID(ctx, t, id)
 		if err != nil {
 			return "", true, err
 		}
-		in := roundIn{State: state, Stopped: true, Subagents: subagentsSince(seen, since, at)}
-		if going {
-			in.Check = checkRunning
+		cid, err := s.latestRoundCheckID(ctx, t, id)
+		if err != nil {
+			return "", true, err
 		}
+		var chk roundCheckInfo
+		if cid != 0 {
+			chk, err = s.roundCheckState(ctx, t, id, aid, cid)
+			if err != nil {
+				return "", true, err
+			}
+			if (chk.state == checkQueued || chk.state == checkRunning) && at-chk.since >= checkPatience.Milliseconds() {
+				chk.state = checkAbsent
+			}
+		}
+		if state == RoundDone {
+			if chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed {
+				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
+					Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+				return "", true, nil
+			}
+			return "", false, nil
+		}
+		in := roundIn{State: state, Stopped: true, Subagents: subagentsSince(seen, since, at), Check: chk.state}
 		if decideRound(in).Do != doReport {
+			if chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed {
+				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
+					Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+			}
 			return "", true, nil
 		}
 		if _, err := s.roundAtStopByID(ctx, t, x, id, ev.LastMessage, at); err != nil {
