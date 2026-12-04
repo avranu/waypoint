@@ -440,7 +440,9 @@ func TestLoadPRFilesDoesNotCacheStaleHeadDiff(t *testing.T) {
 		t.Fatalf("loadPRFiles populated filesKnown from a moved head: files=%v", rec.files)
 	}
 	var sha string
-	_ = se.s.db.R.QueryRowContext(se.ctx, `SELECT files_sha FROM pull_requests WHERE id = ?`, rec.ID).Scan(&sha)
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT files_sha FROM pull_requests WHERE id = ?`, rec.ID).Scan(&sha); err != nil {
+		t.Fatal(err)
+	}
 	if sha != "" {
 		t.Fatalf("cached stale head diff under files_sha=%q", sha)
 	}

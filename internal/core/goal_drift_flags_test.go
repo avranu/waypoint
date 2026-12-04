@@ -461,7 +461,10 @@ func TestDriftCheckReadsTheChangeAsItIsNow(t *testing.T) {
 
 	push := func(sha string, paths ...string) {
 		t.Helper()
+		de.fg.mu.Lock()
+		live.HeadSHA = sha
 		de.fg.diffs[sha] = driftDiff(paths...)
+		de.fg.mu.Unlock()
 		if _, err := de.s.db.W.Exec(`UPDATE pull_requests SET head_sha = ? WHERE id = ?`, sha, pr.ID); err != nil {
 			t.Fatal(err)
 		}
