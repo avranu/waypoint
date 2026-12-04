@@ -88,7 +88,7 @@ type antigravityWire struct {
 	LastUserInput         string   `json:"lastUserInput"`
 	HookEventName         string   `json:"hookEventName"`
 	Cwd                   string   `json:"cwd"`
-	InvocationNum         int      `json:"invocationNum"`
+	InvocationNum         *int     `json:"invocationNum"`
 	InitialNumSteps       int      `json:"initialNumSteps"`
 	ExecutionNum          int      `json:"executionNum"`
 	TerminationReason     string   `json:"terminationReason"`
@@ -142,9 +142,12 @@ func (antigravityAdapter) Decode(raw []byte) (Event, error) {
 		StopHookActive:  w.ContinuationActive,
 		Reason:          w.TerminationReason,
 		ToolError:       w.Error,
-		InvocationNum:   w.InvocationNum,
 		InitialNumSteps: w.InitialNumSteps,
 		FullyIdle:       w.FullyIdle,
+	}
+	if w.InvocationNum != nil {
+		ev.InvocationNum = *w.InvocationNum
+		ev.HasInvocationNum = true
 	}
 	if w.ToolCall != nil {
 		ev.RawToolName = w.ToolCall.Name

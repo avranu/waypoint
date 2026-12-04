@@ -1,0 +1,113 @@
+//go:build !windows
+
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"sync"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/harness"
+)
+
+// WP-2166: idle prompt digest TTL expires without Stop when invocationNum is
+// absent, but never overrides an advancing invocationNum or active PostToolUse.
+func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
+	var mu sync.Mutex
+	var prompts int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/sessions/hook" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Events []struct {
+				Event string `json:"event"`
+			} `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		for _, ev := range req.Events {
+			if ev.Event == harness.EventUserPromptSubmit {
+				prompts++
+			}
+		}
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("WAYPOINT_MACHINE", "agy-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	count := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return prompts
+	}
+
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	prevNow := hookNow
+	hookNow = func() time.Time { return now }
+	t.Cleanup(func() { hookNow = prevNow })
+
+	// PostToolUse refreshes UpdatedAt across a long turn; idle past TTL expires.
+	const sidTTL = "conv-agy-ttl"
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	now = now.Add(20 * time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPostTool, map[string]any{
+		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PostToolUse",
+		"toolCall": map[string]any{"id": "tc-1", "name": "run_command", "args": map[string]any{"CommandLine": "go test ./..."}},
+	}, false)
+	now = now.Add(20 * time.Minute) // 40m since PreInvocation, 20m since PostToolUse
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := count(); got != 1 {
+		t.Fatalf("long active turn with PostToolUse should not expire: prompts = %d, want 1", got)
+	}
+	now = now.Add(harnessPromptTTL + time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	if got := count(); got != 2 {
+		t.Fatalf("expired digest after crash without Stop: prompts = %d, want 2", got)
+	}
+
+	// An advancing invocationNum proves same turn even across a gap > TTL.
+	const sidLongModel = "conv-agy-long-model"
+	before := count()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidLongModel, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	now = now.Add(harnessPromptTTL + 5*time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidLongModel, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 1 {
+		t.Fatalf("advancing invocationNum after >TTL gap should stay same turn: prompts = %d, want 1", got)
+	}
+}

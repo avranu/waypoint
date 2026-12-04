@@ -139,9 +139,10 @@ type Event struct {
 	SessionCrons    json.RawMessage
 
 	// Harness-specific lifecycle metadata used by the dispatcher.
-	InvocationNum   int   // Antigravity PreInvocation: step counter within turn
-	InitialNumSteps int   // Antigravity PreInvocation: step count at start of turn
-	FullyIdle       *bool // Antigravity Stop: false while background tasks run
+	InvocationNum    int   // Antigravity PreInvocation: step counter within turn
+	HasInvocationNum bool  // whether invocationNum was explicitly present in wire JSON
+	InitialNumSteps  int   // Antigravity PreInvocation: step count at start of turn
+	FullyIdle        *bool // Antigravity Stop: false while background tasks run
 }
 
 // EffortLevel extracts effort.level from EffortRaw when present.

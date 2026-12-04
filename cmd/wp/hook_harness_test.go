@@ -8,9 +8,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -849,5 +852,309 @@ func TestCodexApplyPatchAndArgvGuarded(t *testing.T) {
 		if got := strings.Contains(out, `"permissionDecision":"deny"`); got != c.deny {
 			t.Errorf("%s %v: deny = %v, want %v: %s", c.tool, c.input, got, c.deny, out)
 		}
+	}
+}
+
+// WP-2166: Antigravity PreInvocation prompt deduplication must not suppress a
+// repeated prompt in a new turn when the previous turn ended without a clearing
+// Stop (crash/kill mid-turn or StopTurn termination).
+func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
+	var mu sync.Mutex
+	var promptEvents []string
+	var nextText string
+	var nextBlock string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/sessions/hook" {
+			http.NotFound(w, r)
+			return
+		}
+		var req struct {
+			Events []struct {
+				Event  string `json:"event"`
+				Prompt string `json:"prompt"`
+			} `json:"events"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		mu.Lock()
+		for _, ev := range req.Events {
+			if ev.Event == harness.EventUserPromptSubmit {
+				promptEvents = append(promptEvents, ev.Prompt)
+			}
+		}
+		text, block := nextText, nextBlock
+		nextText, nextBlock = "", ""
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": text, "block": block})
+	}))
+	defer srv.Close()
+
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "test-token")
+	t.Setenv("WAYPOINT_MACHINE", "agy-box")
+	t.Setenv("WAYPOINT_NO_HOOK_REFRESH", "1")
+	cwd := t.TempDir()
+
+	newC := func() *cli {
+		c, err := newCLI(io.Discard, io.Discard)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return c
+	}
+	countPrompts := func() int {
+		mu.Lock()
+		defer mu.Unlock()
+		return len(promptEvents)
+	}
+	setReply := func(text, block string) {
+		mu.Lock()
+		nextText, nextBlock = text, block
+		mu.Unlock()
+	}
+
+	// 1. Mid-turn crash after multiple model calls (invocationNum 0 -> 1, no Stop),
+	//    then the person sends the same prompt again (invocationNum 0).
+	const sidCrash = "conv-agy-crash"
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidCrash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts(); got != 1 {
+		t.Fatalf("first turn call 0: prompts = %d, want 1", got)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidCrash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts(); got != 1 {
+		t.Fatalf("same turn call 1: prompts = %d, want 1", got)
+	}
+	// No Stop hook fires; new turn starts with the same prompt.
+	setReply("queued review finding", "")
+	out := runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidCrash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts(); got != 2 {
+		t.Fatalf("new turn after crash (invocationNum 0): prompts = %d, want 2", got)
+	}
+	if !strings.Contains(out, "queued review finding") {
+		t.Fatalf("new turn after crash did not deliver server findings: %s", out)
+	}
+
+	// 2. Single-call turn crash (explicit invocationNum 0, no Stop), same prompt again.
+	const sidSingle = "conv-agy-single"
+	before := countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSingle, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSingle, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 2, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("single-call crash (0 -> 0): prompts = %d, want 2", got)
+	}
+
+	// 3. Proto3 zero-value omission: call 0 omits invocationNum, call 1 sends 1,
+	//    crash (no Stop), next turn call 0 omits invocationNum again.
+	const sidProto = "conv-agy-proto3"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidProto, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidProto, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 1 {
+		t.Fatalf("proto3 same turn call 1: prompts = %d, want 1", got)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidProto, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("proto3 new turn after crash (omitted 0 after 1): prompts = %d, want 2", got)
+	}
+
+	// 4. Turn ended by a deferred StopTurn (wp ship), no Stop, same prompt again
+	//    (even when invocationNum is absent).
+	const sidStopTurn = "conv-agy-stopturn"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "ship it",
+	}, false)
+	newC().setDeferredStop(sidStopTurn, "Shipped.")
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "ship it",
+	}, false)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
+		t.Fatalf("deferred stop did not terminate turn: %s", out)
+	}
+	// No Stop hook fires; user repeats the same prompt.
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 4, "lastUserInput": "ship it",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("same prompt after deferred StopTurn: prompts = %d, want 2", got)
+	}
+
+	// 5. Turn ended by slash StopTurn (/wp btw) marks any prior turn ended.
+	const sidSlash = "conv-agy-slash"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSlash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSlash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 2, "lastUserInput": "/wp btw check nil",
+	}, false)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
+		t.Fatalf("/wp btw did not terminate turn: %s", out)
+	}
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSlash, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("same prompt after /wp btw StopTurn: prompts = %d, want 2", got)
+	}
+	if !strings.Contains(out, "check nil") {
+		t.Fatalf("deferred /wp btw note missing after StopTurn: %s", out)
+	}
+
+	// 6. initialNumSteps going backward without invocationNum starts a new turn.
+	const sidSteps = "conv-agy-steps"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSteps, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSteps, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 2, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("initialNumSteps going backward: prompts = %d, want 2", got)
+	}
+
+	// 7. Server-blocked prompt (evRep.StopTurn) marks any prior turn ended.
+	const sidBlock = "conv-agy-block"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBlock, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	setReply("", "paused by server")
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBlock, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 2, "lastUserInput": "try something else",
+	}, false)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
+		t.Fatalf("server block did not terminate turn: %s", out)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBlock, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 3 {
+		t.Fatalf("same prompt after evRep.StopTurn: prompts = %d, want 3", got)
+	}
+
+	// 8. Identical PreInvocation delivered twice (same invocationNum and non-zero
+	//    initialNumSteps) is deduped rather than treated as a second turn.
+	const sidDup = "conv-agy-dup"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidDup, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidDup, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 1 {
+		t.Fatalf("duplicate PreInvocation delivery: prompts = %d, want 1", got)
+	}
+
+	// 9. Deferred StopTurn followed by Stop(fullyIdle=false) still arms the
+	//    background-work continuation so the resume does not count as a person's prompt.
+	const sidDefBG = "conv-agy-def-bg"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidDefBG, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "ship it",
+	}, false)
+	markSessionUnattended(t, newC(), sidDefBG)
+	newC().setDeferredStop(sidDefBG, "Shipped.")
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidDefBG, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "ship it",
+	}, false)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
+		t.Fatalf("deferred stop before background Stop did not terminate: %s", out)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidDefBG, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidDefBG, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 5, "lastUserInput": "ship it",
+	}, false)
+	if got := countPrompts() - before; got != 1 {
+		t.Fatalf("background resume after deferred StopTurn fired UserPromptSubmit: prompts = %d, want 1", got)
+	}
+	if newC().loadState().Unattended[sidDefBG].IsZero() {
+		t.Fatalf("background resume after deferred StopTurn cleared unattended flag")
+	}
+
+	// 10. SessionStart clears both the prompt digest and any stale continuation
+	//     flag so a fresh prompt after a crash + restart is never swallowed.
+	const sidRestart = "conv-agy-restart"
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "build it",
+	}, false)
+	markSessionUnattended(t, newC(), sidRestart)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": sidRestart, "cwd": cwd,
+	}, false)
+	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "/wp btw after restart",
+	}, false)
+	if !strings.Contains(out, `"terminationBehavior":"terminate"`) || !strings.Contains(out, "noted") {
+		t.Fatalf("SessionStart left stale continuation that swallowed /wp btw: %s", out)
+	}
+
+	// 11. SessionEnd clears the prompt digest so the same prompt later fires.
+	const sidEnd = "conv-agy-end"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidEnd, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindSessionEnd, map[string]any{
+		"conversationId": sidEnd, "cwd": cwd, "hookEventName": "SessionEnd",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidEnd, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("same prompt after SessionEnd: prompts = %d, want 2", got)
 	}
 }

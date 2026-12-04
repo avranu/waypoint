@@ -246,11 +246,76 @@ func (c *cli) sessionRoot(sessionID string) string {
 	return c.loadState().SessionRoots[sessionID]
 }
 
+const (
+	// harnessPromptTTL bounds how long a PreInvocation prompt digest survives
+	// without activity before the same prompt starts a fresh turn (WP-2166).
+	harnessPromptTTL           = 30 * time.Minute
+	harnessPromptTouchInterval = time.Minute
+)
+
+var hookNow = time.Now
+
+type harnessPromptMeta struct {
+	InvocationNum    int       `json:"invocation_num,omitempty"`
+	SawInvocationNum bool      `json:"saw_invocation_num,omitempty"`
+	InitialNumSteps  int       `json:"initial_num_steps,omitempty"`
+	Ended            bool      `json:"ended,omitempty"`
+	UpdatedAt        time.Time `json:"updated_at,omitzero"`
+}
+
 func (c *cli) isNewHarnessPrompt(sessionID, promptKey string) bool {
 	if sessionID == "" || promptKey == "" {
 		return false
 	}
 	return c.loadState().HarnessPrompts[sessionID] != promptKey
+}
+
+// isNewHarnessTurn reports whether a PreInvocation event starts a new turn
+// rather than another model call inside the active turn (WP-2166).
+func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
+	if sessionID == "" || pHash == "" {
+		return false
+	}
+	st := c.loadState()
+	prevHash := st.HarnessPrompts[sessionID]
+	if _, h, ok := strings.Cut(prevHash, "|"); ok {
+		prevHash = h
+	}
+	if prevHash != pHash {
+		return true
+	}
+	meta := st.HarnessPromptMeta[sessionID]
+	if meta == nil {
+		return false
+	}
+	if meta.Ended {
+		return true
+	}
+	// invocationNum counts model calls within a turn (0, 1, 2...). An advancing
+	// invocationNum proves this is still the same turn (even after a long gap);
+	// a reset means a new turn started after a crash/kill without Stop,
+	// including proto3 omitting 0 after an earlier call >= 1. Identical
+	// invocationNum + identical non-zero initialNumSteps is treated as a
+	// duplicate delivery rather than a new turn.
+	if ev.InvocationNum > meta.InvocationNum {
+		return false
+	}
+	if meta.InvocationNum > 0 && ev.InvocationNum < meta.InvocationNum {
+		return true
+	}
+	if ev.HasInvocationNum && meta.SawInvocationNum && ev.InvocationNum == meta.InvocationNum {
+		if ev.InitialNumSteps == 0 || ev.InitialNumSteps != meta.InitialNumSteps {
+			return true
+		}
+		return false
+	}
+	if ev.InitialNumSteps > 0 && meta.InitialNumSteps > 0 && ev.InitialNumSteps < meta.InitialNumSteps {
+		return true
+	}
+	if !meta.UpdatedAt.IsZero() && hookNow().Sub(meta.UpdatedAt) > harnessPromptTTL {
+		return true
+	}
+	return false
 }
 
 func (c *cli) rememberHarnessPrompt(sessionID, promptKey string) {
@@ -268,8 +333,135 @@ func (c *cli) rememberHarnessPrompt(sessionID, promptKey string) {
 			}
 			if k != sessionID {
 				delete(s.HarnessPrompts, k)
+				delete(s.HarnessPromptMeta, k)
 			}
 		}
+	})
+}
+
+func (c *cli) rememberHarnessTurn(sessionID, pHash string, ev harness.Event) {
+	if sessionID == "" || pHash == "" || c.dir == "" {
+		return
+	}
+	now := hookNow()
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts == nil {
+			s.HarnessPrompts = map[string]string{}
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		s.HarnessPrompts[sessionID] = pHash
+		s.HarnessPromptMeta[sessionID] = &harnessPromptMeta{
+			InvocationNum:    ev.InvocationNum,
+			SawInvocationNum: ev.HasInvocationNum || ev.InvocationNum > 0,
+			InitialNumSteps:  ev.InitialNumSteps,
+			UpdatedAt:        now,
+		}
+		for k := range s.HarnessPrompts {
+			if len(s.HarnessPrompts) <= 50 {
+				break
+			}
+			if k != sessionID {
+				delete(s.HarnessPrompts, k)
+				delete(s.HarnessPromptMeta, k)
+			}
+		}
+		for k := range s.HarnessPromptMeta {
+			if len(s.HarnessPromptMeta) <= 50 {
+				break
+			}
+			if k != sessionID {
+				delete(s.HarnessPromptMeta, k)
+			}
+		}
+	})
+}
+
+func (c *cli) advanceHarnessTurn(sessionID string, ev harness.Event) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	now := hookNow()
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		if ev.HasInvocationNum || ev.InvocationNum > meta.InvocationNum {
+			meta.InvocationNum = ev.InvocationNum
+			meta.SawInvocationNum = true
+		}
+		if ev.InitialNumSteps > meta.InitialNumSteps {
+			meta.InitialNumSteps = ev.InitialNumSteps
+		}
+		meta.UpdatedAt = now
+	})
+}
+
+func (c *cli) touchHarnessPrompt(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	now := hookNow()
+	if meta := st.HarnessPromptMeta[sessionID]; meta != nil && !meta.UpdatedAt.IsZero() && now.Sub(meta.UpdatedAt) < harnessPromptTouchInterval {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		meta.UpdatedAt = now
+	})
+}
+
+// markHarnessTurnEnded records that the active turn ended via StopTurn while
+// preserving the prompt digest so a subsequent Stop(fullyIdle=false) can still
+// arm a background-work continuation, yet a repeated prompt counts as new.
+func (c *cli) markHarnessTurnEnded(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		meta.Ended = true
 	})
 }
 
@@ -277,11 +469,13 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 	if sessionID == "" || c.dir == "" {
 		return
 	}
-	if c.loadState().HarnessPrompts[sessionID] == "" {
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" && st.HarnessPromptMeta[sessionID] == nil {
 		return
 	}
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		delete(s.HarnessPrompts, sessionID)
+		delete(s.HarnessPromptMeta, sessionID)
 	})
 }
 

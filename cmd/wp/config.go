@@ -59,10 +59,13 @@ type State struct {
 	// DeferredStops holds a pending turn-stop reason (e.g. from wp ship) for
 	// harnesses whose PostToolUse hook cannot terminate a turn directly.
 	DeferredStops map[string]string `json:"deferred_stops,omitempty"`
-	// HarnessPrompts remembers the last prompt digest (step count + sha256,
-	// never raw prompt text) reported per session so PreInvocation fires
-	// UserPromptSubmit once per turn.
-	HarnessPrompts map[string]string `json:"harness_prompts,omitempty"`
+	// HarnessPrompts remembers the last prompt digest (sha256, never raw
+	// prompt text) reported per session so PreInvocation fires
+	// UserPromptSubmit once per turn. HarnessPromptMeta tracks per-turn
+	// counters, turn-ended markers, and recency so a turn that ends without a
+	// clearing Stop does not suppress the same prompt on a later turn (WP-2166).
+	HarnessPrompts    map[string]string             `json:"harness_prompts,omitempty"`
+	HarnessPromptMeta map[string]*harnessPromptMeta `json:"harness_prompt_meta,omitempty"`
 	// HarnessContinuation records the sha256 digest of a Stop continuation
 	// reason per session so the resulting continuation is not mistaken for a
 	// person typing a new prompt.
