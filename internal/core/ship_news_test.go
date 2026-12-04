@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -1044,5 +1045,152 @@ func TestPostToSessionCancelsOnlyActiveRoundNews(t *testing.T) {
 	}
 	if st, _ := a.messageState(checkKey); st != MessageDelivered {
 		t.Errorf("delivered %s state = %s, want %s", checkKey, st, MessageDelivered)
+	}
+}
+
+// roundNewsEnded's outcomes for every round state: review: news lives only
+// while its round is pending or running; check: news also through a done
+// round that is neither shipped, stopped nor decided (audit 2746.5, 2746.9).
+func TestRoundNewsEndedOutcomes(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	reviewKey := "review:" + itoa64(round)
+	checkKey := newsKey(t, a, "check:", round)
+	set := func(state, beforePR string, decided bool) {
+		t.Helper()
+		if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ?, before_pr = ? WHERE id = ?`, state, beforePR, round); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`DELETE FROM review_again_decisions WHERE round_id = ?`, round); err != nil {
+			t.Fatal(err)
+		}
+		if decided {
+			if _, err := a.s.db.W.Exec(`INSERT INTO review_again_decisions(round_id, issue_id, arm, created_at)
+				SELECT id, issue_id, 'again', 0 FROM work_log WHERE id = ?`, round); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	var bp string
+	if err := a.s.db.R.QueryRow(`SELECT before_pr FROM work_log WHERE id = ?`, round).Scan(&bp); err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(bp), &fields); err != nil {
+		t.Fatal(err)
+	}
+	with := func(k string, v any) string {
+		m := map[string]any{k: v}
+		for k2, v2 := range fields {
+			if k2 != k {
+				m[k2] = v2
+			}
+		}
+		raw, _ := json.Marshal(m)
+		return string(raw)
+	}
+	cases := []struct {
+		name          string
+		state, bp     string
+		decided       bool
+		review, check bool // ended
+	}{
+		{"pending", RoundPending, bp, false, false, false},
+		{"running", RoundRunning, bp, false, false, false},
+		{"done awaiting ship", RoundDone, bp, false, true, false},
+		{"done and decided", RoundDone, bp, true, true, true},
+		{"done and shipped", RoundDone, with("ship_done", true), false, true, true},
+		{"done and ship stopped", RoundDone, with("ship_stop", "closed"), false, true, true},
+		{"interrupted", RoundInterrupted, bp, false, true, true},
+		{"failed", RoundFailed, bp, false, true, true},
+		{"skipped", RoundSkipped, bp, false, true, true},
+	}
+	for _, c := range cases {
+		set(c.state, c.bp, c.decided)
+		for _, k := range []struct {
+			key  string
+			want bool
+		}{{reviewKey, c.review}, {checkKey, c.check}} {
+			got, err := roundNewsEnded(a.ctx, a.s.db.R, k.key)
+			if err != nil || got != k.want {
+				t.Errorf("%s: roundNewsEnded(%s) = %v, %v; want %v", c.name, k.key, got, err, k.want)
+			}
+		}
+	}
+	for _, key := range []string{"review:x", "review:999999", "check:x:done", "check:999999:done"} {
+		if got, err := roundNewsEnded(a.ctx, a.s.db.R, key); err != nil || !got {
+			t.Errorf("roundNewsEnded(%s) = %v, %v; want ended", key, got, err)
+		}
+	}
+	// An audit that isn't a round's check has no round to end.
+	plain := newsKey(t, a, "audit:", round)
+	orphanCheck := "check:" + strings.TrimSuffix(strings.TrimPrefix(plain, "audit:"), ":done") + ":done"
+	if got, err := roundNewsEnded(a.ctx, a.s.db.R, orphanCheck); err != nil || !got {
+		t.Errorf("roundNewsEnded(%s) for an audit outside a round = %v, %v; want ended", orphanCheck, got, err)
+	}
+}
+
+// Through postToSession, a done round's review: news and malformed review:
+// news are cancelled while its undecided check: news is still posted
+// (audit 2746.5, 2746.9).
+func TestPostToSessionDoneRoundNews(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	for key, body := range map[string]string{reviewKey: "done round's review findings", "review:x": "malformed review findings"} {
+		if _, err := a.s.storeMessage(a.ctx, a.session, body, key, messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkKey := a.queueNews(t, "check:", round, "re-mark before ship")
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore := len(a.jobs)
+	a.s.postToSession(a.ctx, a.session, false)
+
+	for _, key := range []string{reviewKey, "review:x"} {
+		if st, _ := a.messageState(key); st != "cancelled" {
+			t.Errorf("%s state = %s, want cancelled", key, st)
+		}
+	}
+	if st, _ := a.messageState(checkKey); st != MessageSending {
+		t.Errorf("undecided done round's %s state = %s, want %s", checkKey, st, MessageSending)
+	}
+	if len(a.jobs) != jobsBefore+1 {
+		t.Fatalf("postToSession enqueued %d job(s), want 1", len(a.jobs)-jobsBefore)
+	}
+	if got := string(a.jobs[jobsBefore].Input); !strings.Contains(got, "re-mark before ship") || strings.Contains(got, "review findings") {
+		t.Errorf("posted job body = %s, want only the check news", got)
+	}
+}
+
+// When the round's state can't be read, postToSession holds its news back:
+// neither posted nor cancelled (audit 2746.3). The read fails in
+// roundNewsEnded's decision lookup, which the message query doesn't touch.
+func TestPostToSessionHoldsRoundNewsOnReadError(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	checkKey := a.queueNews(t, "check:", round, "re-mark before ship")
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`ALTER TABLE review_again_decisions RENAME TO review_again_decisions_gone`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := roundNewsEnded(a.ctx, a.s.db.R, checkKey); err == nil {
+		t.Fatal("roundNewsEnded read no error; the test needs one")
+	}
+	jobsBefore := len(a.jobs)
+	a.s.postToSession(a.ctx, a.session, false)
+
+	if st, _ := a.messageState(checkKey); st != MessageQueued {
+		t.Errorf("%s state = %s, want %s", checkKey, st, MessageQueued)
+	}
+	if len(a.jobs) != jobsBefore {
+		t.Errorf("postToSession enqueued %d job(s) for unreadable round news, want 0", len(a.jobs)-jobsBefore)
 	}
 }

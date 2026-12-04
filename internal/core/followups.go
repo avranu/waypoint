@@ -622,10 +622,20 @@ const shipReviewNewsSQL = `(m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:
 // continue to use the pre-existing m.passive = 1 branch).
 const promptReviewNewsSQL = `(m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%')`
 
+// isRoundNews reports whether a message's step key is a review round's news
+// that roundNewsEnded can judge: review:<roundID> or check:<auditID>:%.
+func isRoundNews(stepKey string) bool {
+	return strings.HasPrefix(stepKey, "review:") || strings.HasPrefix(stepKey, "check:")
+}
+
 // roundNewsEnded reports whether a review:<roundID> or check:<auditID>:%
 // message refers to a review round that is missing or already ended (so stale
 // instructions to fix findings or re-mark checks aren't delivered after
-// endStepRound, startOverAfterMove, doEnd, or ship; 2619.4, 2624.1).
+// endStepRound, startOverAfterMove, doEnd, or ship; 2619.4, 2624.1). Every
+// path that hands such news on asks it: takeMessages and firstWake (hooks)
+// cancel ended rows in their transaction, cancelEndedRoundMessages
+// (postToSession, keep-warm) cancels them and holds a row back on a read
+// error, and shipNewsNowFor (wp ship's wait) skips them.
 // A check:<auditID>:% row stays live while its round is pending, running, or
 // done-awaiting-ship (ship_stop == "" && !ship_done) and not yet decided
 // (no review_again_decisions row). Read errors are
@@ -742,7 +752,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			if len(out) >= hookTakeMax || held(m) {
 				continue
 			}
-			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+			if !m.passive && isRoundNews(m.stepKey) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
@@ -825,7 +835,7 @@ func (s *Service) firstWake(ctx context.Context, t *tx, sessionID, after int64, 
 			if !wakes(m) {
 				continue
 			}
-			if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			if isRoundNews(m.stepKey) {
 				ended, err := roundNewsEnded(ctx, t, m.stepKey)
 				if err != nil {
 					return nil, err
