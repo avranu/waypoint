@@ -261,6 +261,14 @@ const (
 	// repeated prompt before starting a fresh turn (WP-2166).
 	harnessPromptTTL           = 30 * time.Minute
 	harnessPromptTouchInterval = time.Minute
+	// harnessBackgroundTTL bounds a Stop(fullyIdle=false) background-work
+	// continuation: long enough for long builds and test runs to resume as
+	// a continuation (2784.1), short enough that work that never resumes
+	// (killed, hung, or a server that never ends) cannot swallow the person's
+	// repeated prompt for days (2786.1).
+	harnessBackgroundTTL = 4 * time.Hour
+	// harnessStateCap bounds the per-session prompt and continuation maps.
+	harnessStateCap = 50
 )
 
 var hookNow = time.Now
@@ -334,24 +342,37 @@ func (c *cli) rememberHarnessTurn(sessionID, pHash string, ev harness.Event) {
 			InitialNumSteps: ev.InitialNumSteps,
 			UpdatedAt:       now,
 		}
-		for k := range s.HarnessPrompts {
-			if len(s.HarnessPrompts) <= 50 {
-				break
-			}
-			if k != sessionID {
-				delete(s.HarnessPrompts, k)
-				delete(s.HarnessPromptMeta, k)
-			}
+		// Evict the least recently active sessions first, never at random:
+		// a live session must not lose its entry to an abandoned one (2786.3).
+		for len(s.HarnessPrompts) > harnessStateCap {
+			delete(s.HarnessPrompts, oldestPromptSession(s, sessionID))
 		}
 		for k := range s.HarnessPromptMeta {
-			if len(s.HarnessPromptMeta) <= 50 {
-				break
-			}
-			if k != sessionID {
+			if _, ok := s.HarnessPrompts[k]; !ok {
 				delete(s.HarnessPromptMeta, k)
 			}
 		}
 	})
+}
+
+// oldestPromptSession is the session other than keep whose prompt entry was
+// last active longest ago; entries without metadata (older wp) go first.
+func oldestPromptSession(s *State, keep string) string {
+	var oldest string
+	var oldestAt time.Time
+	for k := range s.HarnessPrompts {
+		if k == keep {
+			continue
+		}
+		var at time.Time
+		if m := s.HarnessPromptMeta[k]; m != nil {
+			at = m.UpdatedAt
+		}
+		if oldest == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldest) {
+			oldest, oldestAt = k, at
+		}
+	}
+	return oldest
 }
 
 func (c *cli) advanceHarnessTurn(sessionID string, ev harness.Event) {
@@ -454,59 +475,76 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 	})
 }
 
+// continuationExpired reports whether a session's continuation is past its
+// deadline. An entry without one was written by an older wp, which kept
+// continuations for ever: it counts as expired, so a crashed turn from before
+// the upgrade never swallows the person's next prompt (2786.2).
 func continuationExpired(st State, sessionID string) bool {
-	at := st.HarnessContinuationAt[sessionID]
-	// Only Stop(decision="continue") continuations carry a timestamp and
-	// expire after harnessPromptTTL; Stop(fullyIdle=false) background-work
-	// continuations intentionally have no timestamp so >30m background work
-	// never drops the session's Unattended guard on resume (2784.1).
-	return !at.IsZero() && hookNow().Sub(at) > harnessPromptTTL
+	until := st.HarnessContinuationUntil[sessionID]
+	return until.IsZero() || hookNow().After(until)
 }
 
-func (c *cli) setHarnessContinuation(sessionID, digest string) {
-	c.saveHarnessContinuation(sessionID, digest, true)
+// setHarnessContinuation arms a Stop(decision=continue) continuation, which
+// the harness resumes at once, so it lasts harnessPromptTTL (2776.1).
+func (c *cli) setHarnessContinuation(sessionID, digest string) bool {
+	return c.saveHarnessContinuation(sessionID, digest, harnessPromptTTL)
 }
 
-func (c *cli) setBackgroundContinuation(sessionID, digest string) {
-	c.saveHarnessContinuation(sessionID, digest, false)
+// setBackgroundContinuation arms a Stop(fullyIdle=false) continuation: the
+// harness resumes it when its background work ends, which may be well past
+// harnessPromptTTL (2784.1), but not never (2786.1).
+func (c *cli) setBackgroundContinuation(sessionID, digest string) bool {
+	return c.saveHarnessContinuation(sessionID, digest, harnessBackgroundTTL)
 }
 
-func (c *cli) saveHarnessContinuation(sessionID, digest string, expires bool) {
+func (c *cli) saveHarnessContinuation(sessionID, digest string, ttl time.Duration) bool {
 	if sessionID == "" || digest == "" || c.dir == "" {
-		return
+		return false
 	}
-	now := hookNow()
-	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+	until := hookNow().Add(ttl)
+	// A Stop hook has 20 s; wait longer than the usual 500 ms for the lock,
+	// since a lost continuation makes the resume count as a person's prompt.
+	err := c.updateStateWithin(2*time.Second, func(s *State) {
 		if s.HarnessContinuation == nil {
 			s.HarnessContinuation = map[string]string{}
 		}
+		if s.HarnessContinuationUntil == nil {
+			s.HarnessContinuationUntil = map[string]time.Time{}
+		}
 		s.HarnessContinuation[sessionID] = digest
-		if expires {
-			if s.HarnessContinuationAt == nil {
-				s.HarnessContinuationAt = map[string]time.Time{}
-			}
-			s.HarnessContinuationAt[sessionID] = now
-		} else {
-			delete(s.HarnessContinuationAt, sessionID)
-		}
+		s.HarnessContinuationUntil[sessionID] = until
 		for k := range s.HarnessContinuation {
-			if len(s.HarnessContinuation) <= 50 {
-				break
-			}
-			if k != sessionID {
+			if continuationExpired(*s, k) {
 				delete(s.HarnessContinuation, k)
-				delete(s.HarnessContinuationAt, k)
 			}
 		}
-		for k := range s.HarnessContinuationAt {
-			if len(s.HarnessContinuationAt) <= 50 {
-				break
-			}
-			if k != sessionID {
-				delete(s.HarnessContinuationAt, k)
+		// Evict the entries nearest their deadline first, never at random,
+		// so a live session's continuation outlasts abandoned ones (2786.3).
+		for len(s.HarnessContinuation) > harnessStateCap {
+			delete(s.HarnessContinuation, soonestContinuation(s, sessionID))
+		}
+		for k := range s.HarnessContinuationUntil {
+			if _, ok := s.HarnessContinuation[k]; !ok {
+				delete(s.HarnessContinuationUntil, k)
 			}
 		}
 	})
+	return err == nil
+}
+
+func soonestContinuation(s *State, keep string) string {
+	var soonest string
+	var soonestAt time.Time
+	for k := range s.HarnessContinuation {
+		if k == keep {
+			continue
+		}
+		at := s.HarnessContinuationUntil[k]
+		if soonest == "" || at.Before(soonestAt) || (at.Equal(soonestAt) && k < soonest) {
+			soonest, soonestAt = k, at
+		}
+	}
+	return soonest
 }
 
 func (c *cli) hasHarnessContinuation(sessionID string) bool {
@@ -522,12 +560,12 @@ func (c *cli) clearHarnessContinuation(sessionID string) {
 		return
 	}
 	st := c.loadState()
-	if st.HarnessContinuation[sessionID] == "" && st.HarnessContinuationAt[sessionID].IsZero() {
+	if st.HarnessContinuation[sessionID] == "" && st.HarnessContinuationUntil[sessionID].IsZero() {
 		return
 	}
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		delete(s.HarnessContinuation, sessionID)
-		delete(s.HarnessContinuationAt, sessionID)
+		delete(s.HarnessContinuationUntil, sessionID)
 	})
 }
 
@@ -550,7 +588,7 @@ func (c *cli) consumeMatchingContinuation(sessionID, digest string) bool {
 		}
 		if s.HarnessContinuation[sessionID] == digest {
 			delete(s.HarnessContinuation, sessionID)
-			delete(s.HarnessContinuationAt, sessionID)
+			delete(s.HarnessContinuationUntil, sessionID)
 		}
 	})
 	return matched

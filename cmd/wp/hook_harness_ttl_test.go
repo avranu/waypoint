@@ -173,7 +173,8 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 
 	// Same guarantee when Stop(fullyIdle=false) also receives non-empty server
 	// reply text (which produces Decision="continue"): must still store a
-	// non-expiring background continuation so >TTL resumes keep Unattended (2785.1).
+	// background continuation (harnessBackgroundTTL) so >TTL resumes keep
+	// Unattended (2785.1).
 	const sidContBGText = "conv-agy-cont-bg-text"
 	before = count()
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{

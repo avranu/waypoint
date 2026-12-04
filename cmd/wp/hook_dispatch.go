@@ -241,8 +241,15 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		isContinuation := false
 		if in.SessionID != "" && pHash != "" {
 			prevHash := c.lastHarnessPrompt(in.SessionID)
+			// Only the harness's own continuation flag lets a prompt with no
+			// recorded predecessor count as a continuation: a stored
+			// continuation whose prompt entry is gone (evicted, or written by
+			// an older wp) must not swallow whatever the person types next
+			// (2786.2, 2786.3). A background continuation stores the prompt
+			// itself, so consumeMatchingContinuation still matches its resume.
 			if c.consumeMatchingContinuation(in.SessionID, pHash) ||
-				((ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && (prevHash == pHash || prevHash == "")) {
+				(ev.StopHookActive && (prevHash == pHash || prevHash == "")) ||
+				(prevHash == pHash && c.hasHarnessContinuation(in.SessionID)) {
 				isContinuation = true
 				c.clearHarnessContinuation(in.SessionID)
 				c.rememberHarnessTurn(in.SessionID, pHash, ev)
@@ -269,7 +276,10 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			isNewPrompt = false
 		}
 		if isNewPrompt {
-			c.clearHarnessContinuation(in.SessionID)
+			// The pending continuation is dropped only once this prompt
+			// starts a turn: a /wp command or a prompt the server stops
+			// starts none, and background work still resumes the old turn
+			// (2786.4).
 			promptIn := in
 			promptIn.HookEventName = harness.EventUserPromptSubmit
 			slashRep := evalHookSlash(c, promptIn)
@@ -296,6 +306,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				runPostWrite(postFns...)
 				return
 			}
+			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			if slashRep.Context != "" {
 				parts = append(parts, slashRep.Context)
@@ -477,26 +488,34 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// The event and the reply come first, the usage report after: it
 		// makes requests of its own, and a slow server must not cost the
 		// turn's end or its continuation (Audit 2460.13, 2501.6).
+		// Background work still runs: Antigravity calls the model again when
+		// it ends, with the same last prompt, which is no new one. Arm that
+		// before the event's server requests, so a slow server or a Stop hook
+		// cut off at its timeout cannot lose it (2786.5). It lasts
+		// harnessBackgroundTTL, past the 30m prompt TTL (2784.1), but not
+		// for ever (2786.1).
+		bgRunning := ev.FullyIdle != nil && !*ev.FullyIdle
+		bgArmed := false
+		if bgRunning {
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
+				bgArmed = c.setBackgroundContinuation(in.SessionID, h)
+			}
+		}
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
-		bgRunning := ev.FullyIdle != nil && !*ev.FullyIdle
 		switch {
 		case rep.Decision == "continue" && rep.Reason != "":
 			if bgRunning {
-				// Background work is still running: even with a Stop continue
-				// reply, Antigravity may resume with the last prompt after >30m,
-				// so do not expire this continuation on the 30m TTL (2785.1).
+				// Even with a Stop continue reply, Antigravity may resume
+				// with the last prompt only when the background work ends
+				// (2785.1).
 				c.setBackgroundContinuation(in.SessionID, promptDigest(rep.Reason))
 			} else {
 				c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
 			}
 		case bgRunning:
-			// Background work still runs: Antigravity calls the model again
-			// when it ends, with the same last prompt, which is no new one.
-			// Do not expire on the 30m prompt TTL so long background tasks
-			// never clear the session's Unattended guard on resume (2784.1).
-			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" && !bgArmed {
 				c.setBackgroundContinuation(in.SessionID, h)
 			}
 		default:

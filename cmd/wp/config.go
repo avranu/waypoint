@@ -69,12 +69,14 @@ type State struct {
 	// HarnessContinuation records the sha256 digest of a Stop continuation
 	// reason (or last prompt for Stop(fullyIdle=false) background work) per
 	// session so the resulting continuation is not mistaken for a person typing
-	// a new prompt. HarnessContinuationAt timestamps Stop(continue) entries so
-	// an abandoned continuation expires after harnessPromptTTL; background-work
-	// continuations carry no timestamp so >30m background jobs keep Unattended
-	// on resume (WP-2166, 2784.1).
-	HarnessContinuation   map[string]string    `json:"harness_continuation,omitempty"`
-	HarnessContinuationAt map[string]time.Time `json:"harness_continuation_at,omitempty"`
+	// a new prompt. HarnessContinuationUntil is each entry's deadline: a
+	// Stop(continue) continuation lasts harnessPromptTTL and a background-work
+	// one harnessBackgroundTTL, so >30m background jobs keep Unattended on
+	// resume (2784.1) yet one that never resumes cannot swallow the person's
+	// repeated prompt for ever (2786.1). An entry without a deadline (written
+	// by an older wp) counts as expired (WP-2166).
+	HarnessContinuation      map[string]string    `json:"harness_continuation,omitempty"`
+	HarnessContinuationUntil map[string]time.Time `json:"harness_continuation_until,omitempty"`
 	// SubagentPrompts holds the sha256 digests of the prompts an Antigravity
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.
