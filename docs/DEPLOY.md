@@ -26,6 +26,7 @@ All configuration is environment variables.
 | `OPENLLMS_BASE_URL`, `OPENLLMS_API_KEY` | none | the names of `LLM_GATEWAY_URL` and `LLM_GATEWAY_API_KEY` before WP-1187, read for one release with a warning when the new name isn't set; a gateway set up through them keeps every extension (a first setup through them declares them all) unless `LLM_GATEWAY_EXTENSIONS` says otherwise |
 | `WAYPOINT_ASSISTANT_KEY_HEADER` | `X-Gate-Key` | the header an assistant's gate reads Waypoint's key from (Admin → Assistants); each assistant can set its own |
 | `WAYPOINT_ASSISTANT_AGENT_URL` | none | an assistant gate's address as the assistant's own agent reaches it (`http://host:port`), where the gate serves each connection as an MCP server at `/conn/NAME/mcp`. Without it (or an assistant's own), the assistant's Tools page lists connections but can't add them to the agent for you |
+| `WAYPOINT_CHAT_URL` | none | origin of a self-hosted `wp-chat` instance to embed at `/chat` (for example `https://chat.waypoint.example.com` or `http://localhost:3773`). Must be an `https://` origin or a loopback `http://` origin (`localhost` or `127.0.0.1`; IPv6 literals are rejected because browser CSP `frame-src` does not permit them) with no credentials, path, query, or fragment; invalid values log a startup warning and leave chat disabled |
 | `WAYPOINT_CLI_DIR` | `cli/` next to the binary (Docker image: `/cli`) | where the `wp` binaries served at `/cli` live (the installers `/cli` and `/setup`, and `wp upgrade`, which runners and hooks run when the server's version changes, download them) |
 | `WAYPOINT_AI_MODEL` | `opencode/big-pickle` | the model the default provider gets for every AI task (a free one) |
 | `WAYPOINT_LOG_LEVEL` | `info` | `debug` logs every API request |
@@ -858,3 +859,36 @@ location = /api/v1/usage/transcript {
     client_max_body_size 25m;
 }
 ```
+
+### Embedding `wp-chat`
+
+To embed a self-hosted `wp-chat` instance inside Waypoint at `/chat` (without Cloudflare Workers, T3 Connect, or external auth):
+
+1. **Host `wp-chat` on a same-site origin** alongside Waypoint so browsers send `SameSite=Lax` session cookies inside the iframe:
+   - Production: `https://chat.waypoint.example.com` alongside `https://waypoint.example.com` (same scheme and registrable site).
+   - Local development: `http://localhost:3773` alongside `http://localhost:8080` (same loopback hostname — do not mix `localhost` with `127.0.0.1`).
+   - Same-site and loopback hosting place `wp-chat` inside Waypoint's cookie trust boundary (browsers send cookies across ports on the same loopback host, and subdomains can set parent-domain cookies), so operate `wp-chat` with the same trust level as Waypoint itself.
+   - Cross-site origins still load, but Waypoint shows a warning banner because browsers withhold `SameSite=Lax` cookies in cross-site iframes.
+2. **Proxy HTTP and WebSockets** (`/ws`) to `wp-chat` (default `127.0.0.1:3773`), forwarding `Host`, `X-Forwarded-Proto: https`, and WebSocket `Upgrade` / `Connection` headers:
+
+```nginx
+server {
+    listen 443 ssl;
+    server_name chat.waypoint.example.com;
+
+    location / {
+        proxy_pass http://127.0.0.1:3773;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_read_timeout 1h;
+    }
+}
+```
+
+3. **Allow Waypoint to frame `wp-chat`** by starting `wp-chat` with `T3CODE_ALLOWED_FRAME_ANCESTORS` set to Waypoint's origin (for example `T3CODE_ALLOWED_FRAME_ANCESTORS="https://waypoint.example.com"`, or `"http://localhost:8080"` locally). Waypoint keeps `X-Frame-Options: DENY` on its own responses; that only stops other sites from framing Waypoint and does not block Waypoint from framing `wp-chat`.
+4. **Point Waypoint at `wp-chat`** by setting `WAYPOINT_CHAT_URL=https://chat.waypoint.example.com` (in `deploy/.env` when using `deploy/compose.yaml`) and restarting Waypoint.
+5. **Pair once in the browser**: open **Chat** in Waypoint (or visit `wp-chat`'s `/pair` page directly) and paste the one-time token from `t3 pair`. The resulting `HttpOnly; SameSite=Lax` cookie persists across visits inside the same-site iframe.

@@ -15,6 +15,7 @@ import {
   Target,
   Keyboard,
   Lightbulb,
+  MessageSquare,
   Moon,
   Play,
   PenLine,
@@ -112,6 +113,7 @@ function Palette({
     savePrefs.mutate({ theme: next })
   }
   const assistants = (useQuery(assistantsQuery()).data ?? []).filter((a) => a.mine)
+  const chatEnabled = useQuery(q.chatConfig()).data?.enabled ?? false
   const search = useQuery({
     ...q.search(debounced || 'is:open order:-updated', {
       limit: debounced ? 30 : 8,
@@ -250,6 +252,17 @@ function Palette({
         icon: <Inbox />,
         run: go('/inbox'),
       },
+      ...(chatEnabled
+        ? [
+            {
+              id: 'chat',
+              label: 'Go to Chat',
+              text: 'chat wp-chat t3',
+              icon: <MessageSquare />,
+              run: go('/chat'),
+            },
+          ]
+        : []),
       {
         id: 'objectives',
         label: 'Go to Objectives',
@@ -404,7 +417,20 @@ function Palette({
         (a, b) => (a.group === 'Recent issues' ? 1 : 0) - (b.group === 'Recent issues' ? 1 : 0),
       )
     return out
-  }, [results, projects, views, pages, knowledge, pageText, text, debounced, timer, me, assistants])
+  }, [
+    results,
+    projects,
+    views,
+    pages,
+    knowledge,
+    pageText,
+    text,
+    debounced,
+    timer,
+    me,
+    assistants,
+    chatEnabled,
+  ])
 
   useEffect(() => setActive(0), [debounced])
   useEffect(() => {

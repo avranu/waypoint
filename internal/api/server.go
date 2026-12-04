@@ -43,6 +43,7 @@ type Config struct {
 	MetricsToken   string // if set, /metrics requires this bearer token
 	DevProxy       string // proxy non-API requests to a Vite dev server
 	CLIDir         string // where the wp binaries are, for /cli
+	ChatURL        string // optional wp-chat origin for the embedded /chat view (WAYPOINT_CHAT_URL)
 	Version        string
 }
 
@@ -72,6 +73,16 @@ const statusClientClosed = 499
 
 // New builds a Server.
 func New(svc *core.Service, cfg Config, log *slog.Logger) *Server {
+	if cfg.ChatURL != "" {
+		if normalized, err := ParseChatURL(cfg.ChatURL); err != nil {
+			if log != nil {
+				log.Warn("invalid ChatURL; embedded chat disabled", "value", cfg.ChatURL, "err", err)
+			}
+			cfg.ChatURL = ""
+		} else {
+			cfg.ChatURL = normalized
+		}
+	}
 	return &Server{done: make(chan struct{}), svc: svc, cfg: cfg, log: log,
 		limiter:                newRateLimiter(10, time.Minute),
 		loginAddrLimiter:       newRateLimiter(10, time.Minute),

@@ -225,6 +225,15 @@ const agentsRoute = createRoute({
   component: lazyRouteComponent(() => import('@/pages/Agents'), 'AgentsPage'),
 })
 
+const chatRoute = createRoute({
+  getParentRoute: () => appRoute,
+  path: '/chat',
+  loader: ({ context }) => {
+    context.qc.prefetchQuery(q.chatConfig())
+  },
+  component: lazyRouteComponent(() => import('@/pages/Chat'), 'ChatPage'),
+})
+
 const agentSessionRoute = createRoute({
   getParentRoute: () => appRoute,
   path: '/agents/sessions/$id',
@@ -632,6 +641,7 @@ const routeTree = rootRoute.addChildren([
     settingsRoute,
     adminRoute,
     agentsRoute,
+    chatRoute,
     agentSessionRoute,
     assistantsRoute,
     assistantRoute,

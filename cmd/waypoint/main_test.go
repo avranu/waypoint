@@ -105,3 +105,32 @@ func TestPreDeployBackupKeep(t *testing.T) {
 		}
 	}
 }
+
+func TestChatURL(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+
+	for in, want := range map[string]string{
+		"":                                   "",
+		"   ":                                "",
+		"https://chat.waypoint.example.com":  "https://chat.waypoint.example.com",
+		"https://chat.waypoint.example.com/": "https://chat.waypoint.example.com",
+		"http://localhost:3773":              "http://localhost:3773",
+		"http://127.0.0.1:3773":              "http://127.0.0.1:3773",
+		"http://[::1]:3773":                  "",
+		"http://chat.example.com":            "",
+		"javascript:alert(1)":                "",
+		"https://user:pass@chat.example.com": "",
+		"https://chat.example.com/subpath":   "",
+	} {
+		logs.Reset()
+		t.Setenv("WAYPOINT_CHAT_URL", in)
+		got := chatURL(log)
+		if got != want {
+			t.Errorf("chatURL(%q) = %q, want %q", in, got, want)
+		}
+		if strings.TrimSpace(in) != "" && want == "" && !strings.Contains(logs.String(), "WAYPOINT_CHAT_URL") {
+			t.Errorf("chatURL(%q): expected startup warning, got %q", in, logs.String())
+		}
+	}
+}

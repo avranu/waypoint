@@ -113,6 +113,13 @@ export interface TaskSessionStart {
   place: TaskSessionPlace
 }
 
+/** Embedded wp-chat configuration from GET /api/v1/chat/config (WP-2189). */
+export interface ChatConfig {
+  enabled: boolean
+  url: string
+  same_site: boolean
+}
+
 export const q = {
   me: () =>
     queryOptions({
@@ -120,6 +127,12 @@ export const q = {
       queryFn: () => api.get<User>('/me'),
       staleTime: 5 * MIN,
       retry: false,
+    }),
+  chatConfig: () =>
+    queryOptions({
+      queryKey: ['chatConfig'],
+      queryFn: () => api.get<ChatConfig>('/chat/config'),
+      staleTime: 5 * MIN,
     }),
   users: () =>
     queryOptions({

@@ -25,6 +25,7 @@ var routePermissions = map[string]core.Permission{
 	"POST /mcp": permMCP,
 
 	"GET /api/v1/me":                         permAlways,
+	"GET /api/v1/chat/config":                permAlways,
 	"GET /api/v1/me/token-permissions":       permAlways,
 	"GET /api/v1/users/{id}/avatar":          permAlways,
 	"GET /api/v1/agent":                      permAlways,

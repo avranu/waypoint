@@ -35,6 +35,7 @@ import {
   Inbox,
   Lightbulb,
   LogOut,
+  MessageSquare,
   MoreHorizontal,
   Moon,
   PanelLeftClose,
@@ -226,6 +227,7 @@ function Sidebar({
   const unread = (useQuery(q.inboxCounts()).data?.live_unread ?? 0) + (waiting?.total ?? 0)
   const closes = waiting?.closes ?? 0
   const envsDown = useQuery(envSummaryQuery()).data?.down ?? 0
+  const chatEnabled = useQuery(q.chatConfig()).data?.enabled ?? false
   const assistants = useMyAssistants()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
   const owns = projects.some((p) => p.role === 'owner')
@@ -328,6 +330,11 @@ function Sidebar({
         <NavLink to="/agents" icon={<Bot />} collapsed={collapsed}>
           Agents
         </NavLink>
+        {chatEnabled && (
+          <NavLink to="/chat" icon={<MessageSquare />} collapsed={collapsed}>
+            Chat
+          </NavLink>
+        )}
         {assistants.map((a) => (
           <NavLink
             key={a.id}
@@ -865,10 +872,11 @@ function MobileNav({
   const { tree } = useProjectOrder()
   const reviews = useQuery({ ...designReviewQuery(), enabled: projectsOpen }).data?.length ?? 0
   const envsDown = useQuery({ ...envSummaryQuery(), enabled: projectsOpen }).data?.down ?? 0
+  const chatEnabled = useQuery(q.chatConfig()).data?.enabled ?? false
   const assistants = useMyAssistants()
   const anchor = usePopover()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
-  const showFab = !/^\/(issue|settings|admin|device|assistant)/.test(pathname)
+  const showFab = !/^\/(issue|settings|admin|device|assistant|chat)/.test(pathname)
   const scrollingDown = useScrollingDown(pathname)
   const item =
     'flex flex-1 flex-col items-center justify-center gap-0.5 text-[10px] text-muted data-[status=active]:text-accent [&_svg]:size-5'
@@ -972,6 +980,15 @@ function MobileNav({
         >
           <Bot className="size-5 text-muted" /> Agents
         </Link>
+        {chatEnabled && (
+          <Link
+            to="/chat"
+            onClick={close}
+            className="flex h-11 items-center gap-3 rounded-lg px-2 text-sm hover:bg-hover"
+          >
+            <MessageSquare className="size-5 text-muted" /> Chat
+          </Link>
+        )}
         {assistants.map((a) => (
           <Link
             key={a.id}
