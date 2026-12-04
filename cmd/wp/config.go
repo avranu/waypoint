@@ -68,8 +68,11 @@ type State struct {
 	HarnessPromptMeta map[string]*harnessPromptMeta `json:"harness_prompt_meta,omitempty"`
 	// HarnessContinuation records the sha256 digest of a Stop continuation
 	// reason per session so the resulting continuation is not mistaken for a
-	// person typing a new prompt.
-	HarnessContinuation map[string]string `json:"harness_continuation,omitempty"`
+	// person typing a new prompt. HarnessContinuationAt records when it was
+	// armed so a never-resumed continuation expires instead of swallowing a
+	// later repeated prompt (WP-2166).
+	HarnessContinuation   map[string]string    `json:"harness_continuation,omitempty"`
+	HarnessContinuationAt map[string]time.Time `json:"harness_continuation_at,omitempty"`
 	// SubagentPrompts holds the sha256 digests of the prompts an Antigravity
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.

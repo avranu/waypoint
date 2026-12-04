@@ -1210,4 +1210,69 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	if got := countPrompts() - before; got != 2 {
 		t.Fatalf("same prompt after SessionEnd: prompts = %d, want 2", got)
 	}
+
+	// 12. SessionEnd also clears an armed HarnessContinuation (2776.10).
+	const sidEndCont = "conv-agy-end-cont"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidEndCont, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "build it",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidEndCont, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindSessionEnd, map[string]any{
+		"conversationId": sidEndCont, "cwd": cwd, "hookEventName": "SessionEnd",
+	}, false)
+	if newC().hasHarnessContinuation(sidEndCont) {
+		t.Fatalf("SessionEnd did not clear HarnessContinuation")
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidEndCont, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "build it",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("same prompt after Stop(fullyIdle=false) + SessionEnd: prompts = %d, want 2", got)
+	}
+
+	// 13. Codex SessionStart (e.g. source=compact) keeps its pending continuation
+	//     because the SessionStart clear is gated on caps.DeferredContextHook (2776.10).
+	const sidCodex = "codex-compact-cont"
+	newC().setHarnessContinuation(sidCodex, promptDigest("keep going"))
+	runHarnessHook(t, newC(), "codex", harness.KindEvent, map[string]any{
+		"session_id": sidCodex, "cwd": cwd, "hook_event_name": "SessionStart", "source": "compact",
+	}, false)
+	if !newC().hasHarnessContinuation(sidCodex) {
+		t.Fatalf("Codex SessionStart cleared HarnessContinuation")
+	}
+
+	// 14. Isolated backward invocationNum with identical initialNumSteps (2776.9).
+	const sidBackInv = "conv-agy-back-inv"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBackInv, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBackInv, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("backward invocationNum with identical steps: prompts = %d, want 2", got)
+	}
+
+	// 15. Repeated prompt with equal invocationNum and zero/omitted initialNumSteps (2776.9).
+	const sidZeroSteps = "conv-agy-zero-steps"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidZeroSteps, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidZeroSteps, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("equal invocationNum with zero initialNumSteps: prompts = %d, want 2", got)
+	}
 }

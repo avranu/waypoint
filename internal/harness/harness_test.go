@@ -158,6 +158,10 @@ func TestAntigravityCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if !stopIn.StopHookActive || len(stopIn.BackgroundTasks) == 0 {
+		t.Fatalf("Stop decode = %+v", stopIn)
+	}
+
 	// PreInvocation invocationNum decodes explicit 0, omitted, and null as 0 (proto3 default) and positive values verbatim (WP-2166).
 	for _, tc := range []struct {
 		name    string
@@ -176,9 +180,6 @@ func TestAntigravityCodec(t *testing.T) {
 		if got.InvocationNum != tc.wantNum {
 			t.Errorf("%s: InvocationNum=%d, want %d", tc.name, got.InvocationNum, tc.wantNum)
 		}
-	}
-	if !stopIn.StopHookActive || len(stopIn.BackgroundTasks) == 0 {
-		t.Fatalf("Stop decode = %+v", stopIn)
 	}
 
 	// ask_question normalizes string[] options and is_multi_select to canonical AskUserQuestion

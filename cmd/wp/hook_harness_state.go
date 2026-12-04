@@ -256,8 +256,9 @@ func (c *cli) sessionRoot(sessionID string) string {
 }
 
 const (
-	// harnessPromptTTL bounds how long a PreInvocation prompt digest survives
-	// without activity before the same prompt starts a fresh turn (WP-2166).
+	// harnessPromptTTL bounds how long an idle equal-invocation/unchanged-step
+	// PreInvocation digest or a pending HarnessContinuation suppresses a
+	// repeated prompt before starting a fresh turn (WP-2166).
 	harnessPromptTTL           = 30 * time.Minute
 	harnessPromptTouchInterval = time.Minute
 )
@@ -450,21 +451,40 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 	})
 }
 
+func continuationExpired(st State, sessionID string) bool {
+	at := st.HarnessContinuationAt[sessionID]
+	return !at.IsZero() && hookNow().Sub(at) > harnessPromptTTL
+}
+
 func (c *cli) setHarnessContinuation(sessionID, digest string) {
 	if sessionID == "" || digest == "" || c.dir == "" {
 		return
 	}
+	now := hookNow()
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		if s.HarnessContinuation == nil {
 			s.HarnessContinuation = map[string]string{}
 		}
+		if s.HarnessContinuationAt == nil {
+			s.HarnessContinuationAt = map[string]time.Time{}
+		}
 		s.HarnessContinuation[sessionID] = digest
+		s.HarnessContinuationAt[sessionID] = now
 		for k := range s.HarnessContinuation {
 			if len(s.HarnessContinuation) <= 50 {
 				break
 			}
 			if k != sessionID {
 				delete(s.HarnessContinuation, k)
+				delete(s.HarnessContinuationAt, k)
+			}
+		}
+		for k := range s.HarnessContinuationAt {
+			if len(s.HarnessContinuationAt) <= 50 {
+				break
+			}
+			if k != sessionID {
+				delete(s.HarnessContinuationAt, k)
 			}
 		}
 	})
@@ -474,18 +494,21 @@ func (c *cli) hasHarnessContinuation(sessionID string) bool {
 	if sessionID == "" {
 		return false
 	}
-	return c.loadState().HarnessContinuation[sessionID] != ""
+	st := c.loadState()
+	return st.HarnessContinuation[sessionID] != "" && !continuationExpired(st, sessionID)
 }
 
 func (c *cli) clearHarnessContinuation(sessionID string) {
 	if sessionID == "" || c.dir == "" {
 		return
 	}
-	if !c.hasHarnessContinuation(sessionID) {
+	st := c.loadState()
+	if st.HarnessContinuation[sessionID] == "" && st.HarnessContinuationAt[sessionID].IsZero() {
 		return
 	}
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		delete(s.HarnessContinuation, sessionID)
+		delete(s.HarnessContinuationAt, sessionID)
 	})
 }
 
@@ -493,14 +516,22 @@ func (c *cli) consumeMatchingContinuation(sessionID, digest string) bool {
 	if sessionID == "" || digest == "" || c.dir == "" {
 		return false
 	}
-	if c.loadState().HarnessContinuation[sessionID] != digest {
+	st := c.loadState()
+	if st.HarnessContinuation[sessionID] != digest {
+		return false
+	}
+	if continuationExpired(st, sessionID) {
+		c.clearHarnessContinuation(sessionID)
 		return false
 	}
 	matched := false
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
-		if s.HarnessContinuation[sessionID] == digest {
+		if s.HarnessContinuation[sessionID] == digest && !continuationExpired(*s, sessionID) {
 			matched = true
+		}
+		if s.HarnessContinuation[sessionID] == digest {
 			delete(s.HarnessContinuation, sessionID)
+			delete(s.HarnessContinuationAt, sessionID)
 		}
 	})
 	return matched

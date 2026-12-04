@@ -111,4 +111,70 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	if got := count() - before; got != 1 {
 		t.Fatalf("advancing invocationNum after >TTL gap should stay same turn: prompts = %d, want 1", got)
 	}
+
+	// Exact TTL boundary: equal to harnessPromptTTL does not expire; +1ns does (2776.9).
+	const sidBoundary = "conv-agy-ttl-boundary"
+	before = count()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBoundary, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	now = now.Add(harnessPromptTTL)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBoundary, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 1 {
+		t.Fatalf("exact TTL boundary should not expire: prompts = %d, want 1", got)
+	}
+	now = now.Add(harnessPromptTTL + time.Nanosecond)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidBoundary, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 2 {
+		t.Fatalf("TTL + 1ns should expire: prompts = %d, want 2", got)
+	}
+
+	// A pending Stop(fullyIdle=false) continuation expires after harnessPromptTTL
+	// so a never-resumed background task does not swallow a later repeated prompt
+	// or keep unattended mode stuck (2776.1 / 2777.1).
+	const sidContTTL = "conv-agy-cont-ttl"
+	before = count()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	markSessionUnattended(t, newC(), sidContTTL)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	now = now.Add(harnessPromptTTL + time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 2 {
+		t.Fatalf("expired Stop(fullyIdle=false) continuation should not swallow prompt: prompts = %d, want 2", got)
+	}
+	if !newC().loadState().Unattended[sidContTTL].IsZero() {
+		t.Fatalf("expired Stop(fullyIdle=false) continuation kept unattended flag")
+	}
+
+	// Same expiry for a Stop(decision=continue) continuation that never ran.
+	const sidContReasonTTL = "conv-agy-cont-reason-ttl"
+	before = count()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContReasonTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	newC().setHarnessContinuation(sidContReasonTTL, promptDigest("please keep going"))
+	now = now.Add(harnessPromptTTL + time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContReasonTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 2 {
+		t.Fatalf("expired Stop(continue) continuation should not swallow prompt: prompts = %d, want 2", got)
+	}
 }
