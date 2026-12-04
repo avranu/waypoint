@@ -627,9 +627,9 @@ const promptReviewNewsSQL = `(m.step_key LIKE 'check:%' OR m.step_key LIKE 'revi
 // instructions to fix findings or re-mark checks aren't delivered after
 // endStepRound, startOverAfterMove, doEnd, or ship; 2619.4, 2624.1).
 // A check:<auditID>:% row stays live while its round is pending, running, or
-// done-awaiting-ship (ship_stop == "" && !ship_done) and not yet decided
-// (no review_again_decisions row). Read errors are
-// propagated rather than failing open.
+// done-awaiting-ship (ship_stop == "" && !ship_done), not yet decided
+// (no review_again_decisions row), and its pull request isn't merged or
+// closed (roundPRGone). Read errors are propagated rather than failing open.
 func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error) {
 	kind, id := stepKeySource(stepKey)
 	switch kind {
@@ -651,12 +651,22 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 		if err != nil {
 			return true, nil
 		}
-		var roundID int64
+		// Two primary-key reads: joining work_log on the request key's
+		// string would walk the table (2801.3).
+		var key string
+		if err := q.QueryRowContext(ctx, `SELECT request_key FROM code_audits WHERE id = ?`, auditID).Scan(&key); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return true, nil
+			}
+			return false, err
+		}
+		roundID, ok := checkAuditRound(key)
+		if !ok {
+			return true, nil
+		}
 		var state, rawBP string
-		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, w.before_pr
-			FROM code_audits c JOIN work_log w ON c.request_key = 'review-round:' || w.id || ':check'
-			WHERE c.id = ? LIMIT 1`, auditID).Scan(&roundID, &state, &rawBP)
-		if err != nil {
+		var created int64
+		if err := q.QueryRowContext(ctx, `SELECT state, before_pr, created_at FROM work_log WHERE id = ?`, roundID).Scan(&state, &rawBP, &created); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
 				return true, nil
 			}
@@ -670,6 +680,16 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			if rawBP != "" && json.Unmarshal([]byte(rawBP), &bp) == nil && (bp.ShipStop != "" || bp.ShipDone) {
 				return true, nil
 			}
+			// The pull request the round was scheduled for was merged or
+			// closed: nothing is left to re-mark or ship, whether doSettle
+			// ran or the run ended first (decideEnded leaves it alone). A
+			// done round records neither, so it is read here (2801.1).
+			if bp.Branch != "" {
+				gone, err := roundPRGone(ctx, q, &bp, created)
+				if err != nil || gone {
+					return gone, err
+				}
+			}
 			// A RoundDone round that already has a review_again_decisions row was
 			// either superseded by a next round or approved for client-side OpenPR.
 			var decided bool
@@ -682,6 +702,34 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 	default:
 		return false, nil
 	}
+}
+
+// checkAuditRound is the round a mark check's request key (checkAuditKey)
+// names; false for any other key.
+func checkAuditRound(key string) (int64, bool) {
+	rest, ok := strings.CutPrefix(key, "review-round:")
+	if !ok {
+		return 0, false
+	}
+	rest, ok = strings.CutSuffix(rest, ":check")
+	if !ok {
+		return 0, false
+	}
+	id, err := strconv.ParseInt(rest, 10, 64)
+	if err != nil || fmt.Sprintf(checkAuditKey, id) != key {
+		return 0, false
+	}
+	return id, true
+}
+
+// roundPRGone: the pull request that existed on a before-PR round's branch
+// when the round (created at created) was scheduled has been merged or
+// closed since (roundIn.PRGone).
+func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (bool, error) {
+	var gone bool
+	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('merged', 'closed')
+		AND created_at <= ? AND updated_at >= ?)`, bp.Repo, bp.Branch, created, created).Scan(&gone)
+	return gone, err
 }
 
 // takeMessages delivers a session's queued messages through a hook: they are

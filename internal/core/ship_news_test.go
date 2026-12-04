@@ -959,40 +959,104 @@ func TestPostToSessionCancelsEndedRoundReviewNews(t *testing.T) {
 	}
 }
 
-// A done round still waiting on the session's marks settles when its pull
-// request is merged or closed: its check: news must not reach the idle session
-// afterwards (audit 2746.1).
+// A done round's pull request is merged or closed while it waits on the
+// session's marks: its check: news must not reach the idle session
+// afterwards, whether the open run settles (audit 2746.1), the run ended
+// first so nothing settles it (2801.1), or the row was being sent when the
+// round settled and its job put it back (2801.2).
 func TestSettledDoneRoundCheckNewsIsNotPosted(t *testing.T) {
-	a, _, round := shipNewsEnv(t)
-	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
-		t.Fatal(err)
-	}
-	checkKey := a.queueNews(t, "check:", round, "re-mark the findings")
-	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round); err != nil {
-		t.Fatal(err)
-	}
-	var made int64
-	if err := a.s.db.R.QueryRow(`SELECT created_at FROM work_log WHERE id = ?`, round).Scan(&made); err != nil {
-		t.Fatal(err)
-	}
-	bp := roundBeforePR(a.ctx, a.s.db.R, round)
-	if _, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, url, state, head_ref, created_at, updated_at)
-		VALUES ((SELECT id FROM forges LIMIT 1), ?, 77, 'u', 'merged', ?, ?, ?)`, bp.Repo, bp.Branch, made-1000, made+1000); err != nil {
-		t.Fatal(err)
-	}
-	out, err := a.s.advanceRound(a.ctx, round)
-	if err != nil || out.Do != doSettle {
-		t.Fatalf("advanceRound = %+v, %v; want doSettle", out, err)
-	}
-	jobsBefore := len(a.jobs)
-	a.s.postToSession(a.ctx, a.session, false)
+	for _, tc := range []struct {
+		name    string
+		runEnds bool  // the run is paused, and its claim lapses, before the pull request goes
+		sending int64 // the row is in this batch when the round settles
+		want    int   // advanceRound's outcome
+	}{
+		{name: "open run settles", want: doSettle},
+		{name: "run ended first", runEnds: true, want: doNothing},
+		{name: "sent back after settling", sending: 1, want: doSettle},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, held, round := shipNewsEnv(t)
+			if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+				t.Fatal(err)
+			}
+			checkKey := a.queueNews(t, "check:", round, "re-mark the findings")
+			if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundDone, round); err != nil {
+				t.Fatal(err)
+			}
+			if tc.runEnds {
+				if _, err := a.s.AgentPause(a.ctx, a.ag, held.Key, ""); err != nil {
+					t.Fatal(err)
+				}
+				// The claim lapses, so the paused run no longer carries the round.
+				if _, err := a.s.db.W.Exec(`UPDATE issues SET claimed_by = '' WHERE id = ?`, held.ID); err != nil {
+					t.Fatal(err)
+				}
+				if open, err := roundRunOpen(a.ctx, a.s.db.R, round); err != nil || open {
+					t.Fatalf("roundRunOpen = %v, %v after the pause; want false", open, err)
+				}
+			}
+			if tc.sending != 0 {
+				if _, err := a.s.db.W.Exec(`INSERT INTO message_batches(id, session_id, created_at) VALUES (?, ?, 1)`, tc.sending, a.session); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := a.s.db.W.Exec(`UPDATE session_messages SET state = ?, sent_with = ? WHERE step_key = ?`, MessageSending, tc.sending, checkKey); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var made int64
+			if err := a.s.db.R.QueryRow(`SELECT created_at FROM work_log WHERE id = ?`, round).Scan(&made); err != nil {
+				t.Fatal(err)
+			}
+			bp := roundBeforePR(a.ctx, a.s.db.R, round)
+			if ended, err := roundNewsEnded(a.ctx, a.s.db.R, checkKey); err != nil || ended {
+				t.Fatalf("roundNewsEnded = %v, %v before the pull request went; want live", ended, err)
+			}
+			if _, err := a.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, url, state, head_ref, created_at, updated_at)
+				VALUES ((SELECT id FROM forges LIMIT 1), ?, 77, 'u', 'merged', ?, ?, ?)`, bp.Repo, bp.Branch, made-1000, made+1000); err != nil {
+				t.Fatal(err)
+			}
+			out, err := a.s.advanceRound(a.ctx, round)
+			if err != nil || out.Do != tc.want {
+				t.Fatalf("advanceRound = %+v, %v; want Do %d", out, err, tc.want)
+			}
+			if tc.sending != 0 {
+				a.s.unsendBatch(a.ctx, tc.sending)
+				if st, _ := a.messageState(checkKey); st != MessageQueued {
+					t.Fatalf("%s state = %s after unsendBatch, want %s", checkKey, st, MessageQueued)
+				}
+			}
+			jobsBefore := len(a.jobs)
+			a.s.postToSession(a.ctx, a.session, false)
 
-	if st, _ := a.messageState(checkKey); st != "cancelled" {
-		t.Errorf("settled round %s state = %s, want cancelled", checkKey, st)
+			if st, _ := a.messageState(checkKey); st != "cancelled" {
+				t.Errorf("settled round %s state = %s, want %s", checkKey, st, "cancelled")
+			}
+			for _, j := range a.jobs[jobsBefore:] {
+				if strings.Contains(string(j.Input), "re-mark the findings") {
+					t.Errorf("the settled round's news was posted: %s", j.Input)
+				}
+			}
+		})
 	}
-	for _, j := range a.jobs[jobsBefore:] {
-		if strings.Contains(string(j.Input), "re-mark the findings") {
-			t.Errorf("the settled round's news was posted: %s", j.Input)
+}
+
+// A check: row's audit must be the round's mark check, named by its request
+// key exactly: any other key leaves no round, so its news has ended (2801.3).
+func TestCheckAuditRound(t *testing.T) {
+	for key, want := range map[string]int64{
+		"review-round:12:check":  12,
+		"review-round:12:sonnet": 0,
+		"review-round:12":        0,
+		"review-round:012:check": 0,
+		"review-round:x:check":   0,
+		"review-round:+12:check": 0,
+		"xreview-round:12:check": 0,
+		"review-round:12:checkx": 0,
+	} {
+		got, ok := checkAuditRound(key)
+		if want == 0 && ok || want != 0 && (!ok || got != want) {
+			t.Errorf("checkAuditRound(%q) = %d, %v; want %d", key, got, ok, want)
 		}
 	}
 }

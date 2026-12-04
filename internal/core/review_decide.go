@@ -445,8 +445,7 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('merged', 'closed')
-			AND created_at <= ? AND updated_at >= ?)`, bp.Repo, bp.Branch, r.createdAt, r.createdAt).Scan(&in.PRGone); err != nil {
+		if in.PRGone, err = roundPRGone(ctx, s.db.R, bp, r.createdAt); err != nil {
 			return in, err
 		}
 		if err := s.endedFacts(ctx, r, &in); err != nil {
@@ -828,9 +827,6 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
-		if err == nil {
-			s.cancelSettledRoundNews(ctx, id)
-		}
 		return out, err
 	case doReleaseAfterRunEnded:
 		err = s.releaseEnded(ctx, id, out)
@@ -905,22 +901,6 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 		WHERE state = 'queued' AND session_id = ? AND step_key = ?`,
 		r.sessionID.Int64, fmt.Sprintf("review:%d", id)); cerr != nil {
 		s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
-	}
-}
-
-// cancelSettledRoundNews cancels a settled round's queued review: and check:
-// rows, in whichever session they wait. Its pull request is merged or closed,
-// so there is nothing left to re-mark or ship, and a done round that settles
-// records nothing roundNewsEnded could tell that from at delivery.
-func (s *Service) cancelSettledRoundNews(ctx context.Context, id int64) {
-	n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
-		WHERE state = 'queued'
-		AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
-		fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id))
-	if err != nil {
-		s.log.WarnContext(ctx, "drop the review and check news of a settled round", "round", id, "err", err)
-	} else if n > 0 {
-		s.log.InfoContext(ctx, "session messages cancelled: their review round settled", "round", id, "messages", n)
 	}
 }
 
