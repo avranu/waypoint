@@ -401,13 +401,12 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			}
 		}
 		wasQueued := pr.QueuedAt != nil
-		wasGateGreen := pr.GateState == GateSuccess && pr.gateSHA == pr.HeadSHA
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
 		}
 		if pr.Outside {
 			reholdQueued = wasQueued
-			reholdGateGreen = wasGateGreen
+			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
 		}
 		if fp.wipAuto || s.ownDraftComing(f.ID, repo, fp) {
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
@@ -514,7 +513,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 		if reholdGateGreen {
 			s.goBG(func() {
-				if perr := s.postGateStatus(bg, prCopy, GatePending, outsideGateNote); perr != nil && readFault(perr) {
+				if perr := s.revokeOutsideGate(bg, prCopy.ID); perr != nil && readFault(perr) {
 					s.log.WarnContext(bg, "revoke stale review gate on re-held outside pull request", "repo", prCopy.Repo, "number", prCopy.Number, "err", perr)
 				}
 			})

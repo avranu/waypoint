@@ -272,15 +272,25 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	wasArmed := pr.ArmedAt != nil
 	wasQueued := pr.QueuedAt != nil
 	oldTitle := pr.Title
+	needsGateRevoke := pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState != "" && pr.gateNote != outsideGateNote
+	keepRevokedGate := pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote == outsideGateNote
 	pr.Outside, pr.Title = true, shown
 	pr.ArmedAt, pr.ArmedLabel, pr.ArmedAgent, pr.ArmedStyle, pr.armedBy, pr.armedNote, pr.QueuedAt = nil, false, "", "", nil, "", nil
-	pr.GateState, pr.gateNote, pr.gateSHA, pr.gateOpen = "", "", "", 0
+	switch {
+	case needsGateRevoke:
+		pr.GateState, pr.gateNote, pr.gateOpen = GatePending, "", 0
+	case keepRevokedGate:
+		pr.gateOpen = 0
+	default:
+		pr.GateState, pr.gateNote, pr.gateSHA, pr.gateOpen = "", "", "", 0
+	}
 	_, err = t.ExecContext(ctx, `UPDATE pull_requests SET outside = 1, title = ?,
 		armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
 		armed_label = CASE WHEN armed_label = 1 THEN 0 ELSE armed_label END,
 		merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL,
-		gate_state = '', gate_note = '', gate_sha = '', gate_open = 0
-		WHERE id = ?`, shown, pr.ID)
+		gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = 0,
+		gate_checked_at = CASE WHEN ? THEN 0 ELSE gate_checked_at END
+		WHERE id = ?`, shown, pr.GateState, pr.gateNote, pr.gateSHA, needsGateRevoke, pr.ID)
 	if err != nil {
 		return err
 	}
@@ -462,20 +472,30 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 	if err != nil {
 		return err
 	}
-	if projects, err := s.botProjects(ctx, pr.ForgeID, pr.Repo); err == nil && (cur.State == "open" || cur.State == "draft") {
-		if err := s.write(ctx, SystemActor(), func(t *tx) error {
-			for _, p := range projects {
-				t.emit(&Event{Kind: EvPRUpdated, ProjectID: p, New: "opened", Data: prEventData(cur, map[string]any{"reason": "opened"})})
-			}
-			return nil
-		}); err != nil {
-			if readFault(err) {
-				s.log.WarnContext(ctx, "approve an outside pull request", "pr", id, "err", err)
+	s.openReleasedPR(ctx, f, cur)
+	return nil
+}
+
+// openReleasedPR announces a newly approved or released outside pull request
+// as opened (so review automations queue their run before checkPR/evalGate and
+// autoArm run in afterPRRecorded).
+func (s *Service) openReleasedPR(ctx context.Context, f *Forge, cur *PullRequest) {
+	if cur == nil || cur.Outside || (cur.State != "open" && cur.State != "draft") {
+		return
+	}
+	if cur.HeadSHA != "" {
+		if projects, err := s.botProjects(ctx, cur.ForgeID, cur.Repo); err == nil && len(projects) > 0 {
+			if err := s.write(ctx, SystemActor(), func(t *tx) error {
+				for _, p := range projects {
+					t.emit(&Event{Kind: EvPRUpdated, ProjectID: p, New: "opened", Data: prEventData(cur, map[string]any{"reason": "opened"})})
+				}
+				return nil
+			}); err != nil && readFault(err) {
+				s.log.WarnContext(ctx, "announce released outside pull request", "pr", cur.ID, "err", err)
 			}
 		}
 	}
-	s.afterPRRecorded(bg, f, cur)
-	return nil
+	s.afterPRRecorded(context.WithoutCancel(ctx), f, cur)
 }
 
 // DiscardOutsidePR keeps a comment from outside out for good, as a person
@@ -505,26 +525,30 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 // Copied GitHub PRs whose forge_author differs from author stay held until the
 // GitHub author is mapped on a GitHub forge (authorOutsideErr).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
-	releasedIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM pull_requests
-		WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login)
-	if err != nil {
+	var releasedIDs []int64
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var err error
+		releasedIDs, err = queryIDs(ctx, t, `SELECT id FROM pull_requests
+			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
+				WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title)
+			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login); err != nil {
+			return err
+		}
+		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
+			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID)
 		return err
-	}
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
-			WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title)
-		WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login); err != nil {
-		return err
-	}
-	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
-		AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID); err != nil {
+	}); err != nil {
 		return err
 	}
 	if len(releasedIDs) > 0 {
 		if f, err := s.forgeByID(ctx, forgeID); err == nil {
-			bg := context.WithoutCancel(ctx)
 			for _, id := range releasedIDs {
 				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
-					s.afterPRRecorded(bg, f, pr)
+					s.openReleasedPR(ctx, f, pr)
 				}
 			}
 		}

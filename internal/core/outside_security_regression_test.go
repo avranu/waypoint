@@ -1,8 +1,10 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -547,8 +549,8 @@ func TestForgedGateAndReholdAtSameHeadRevokeGreenStatus(t *testing.T) {
 	se.s.Wait()
 
 	pr := se.pr(101)
-	if !pr.Outside || pr.GateState != "" || pr.gateSHA != "" {
-		t.Fatalf("re-held PR kept stale gate: outside=%v state=%q sha=%q", pr.Outside, pr.GateState, pr.gateSHA)
+	if !pr.Outside || pr.GateState != GatePending || pr.gateNote != outsideGateNote || pr.gateSHA != theirs.HeadSHA {
+		t.Fatalf("re-held PR gate state = (outside=%v state=%q note=%q sha=%q), want pending revoke", pr.Outside, pr.GateState, pr.gateNote, pr.gateSHA)
 	}
 	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
 		t.Fatalf("expected stale green gate revoked to pending on re-hold, got %+v", st)
@@ -654,3 +656,166 @@ func TestListedBotResolvingOwnThreadHonoredNotOthers(t *testing.T) {
 		t.Fatalf("person resolving a bot's thread was ignored: resolved=%v verdict=%q", c.Resolved, c.Verdict)
 	}
 }
+
+// Audit #2797.1: Releasing an outside PR by mapping its author in
+// SetForgePeople must emit EvPRUpdated("opened") so the review automation
+// queues a review BEFORE afterPRRecorded evaluates the gate or auto-arms —
+// never posting green "No open findings" or auto-merging unreviewed.
+func TestReleaseOutsidePRsQueuesReviewBeforeGatingOrMerging(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	if err := se.s.SetRepoMergePolicy(se.ctx, se.admin, se.p.Key, se.repo.ID, MergePolicyInput{
+		AutoMerge:         boolPtr(true),
+		ReviewWaitMinutes: intPtr(0),
+		QuietMinutes:      intPtr(0),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	theirs := ForgePR{
+		Number: 105, Title: "Unreviewed PR", Body: "body", Author: "mallory",
+		HeadRef: "mallory-105", HeadSHA: "aaaa1051055", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", theirs, sampleDiff)
+	se.sg.setChecks(theirs.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	se.pullHook("opened", theirs)
+	se.s.Wait()
+	se.poll()
+	if !se.pr(105).Outside {
+		t.Fatal("expected PR #105 to be outside before mapping")
+	}
+
+	// Map mallory: releaseOutsidePRs must queue a review run, keep the gate
+	// pending (never green "No open findings"), and not auto-merge unreviewed.
+	se.forgePeople(se.f, "me", "sam", "mallory")
+	se.s.Wait()
+
+	var queued int
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND kind = 'review' AND head_sha = ? AND status = 'queued'`,
+		se.pr(105).ID, theirs.HeadSHA).Scan(&queued); err != nil {
+		t.Fatal(err)
+	}
+	if queued != 1 {
+		t.Fatalf("queued review runs after releaseOutsidePRs = %d, want 1", queued)
+	}
+	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending {
+		t.Fatalf("gate status before review ran = %+v, want pending", st)
+	}
+	if m := se.sg.merged(); len(m) != 0 {
+		t.Fatalf("released PR merged before review ran: %+v", m)
+	}
+
+	// When the review runs and finds a high issue, the gate fails and it still does not merge.
+	se.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":11,"severity":"high","claim":"Missing auth check.","suggestion":""}]}`
+	se.drain()
+	se.s.Wait()
+	if pr := se.pr(105); pr.GateState != GateFailure {
+		t.Fatalf("gate after review finding = %q, want failure", pr.GateState)
+	}
+	if m := se.sg.merged(); len(m) != 0 {
+		t.Fatalf("PR with blocking finding merged: %+v", m)
+	}
+}
+
+type failOnceStatusForge struct {
+	*shipForge
+	failNext atomic.Bool
+}
+
+func (f *failOnceStatusForge) SetCommitStatus(ctx context.Context, fg *Forge, repo, sha string, st CommitStatusPost) error {
+	if f.failNext.Swap(false) {
+		return errors.New("transient forge 503")
+	}
+	return f.shipForge.SetCommitStatus(ctx, fg, repo, sha, st)
+}
+
+// Audit #2797.2: Revoking a green gate on a re-held PR retries via CheckGates
+// if the initial SetCommitStatus fails, and still revokes if markGatePending
+// had flipped the stored state to pending before the re-hold.
+func TestReholdGateRevokeRetriesAfterFailureAndAfterMarkGatePending(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	flaky := &failOnceStatusForge{shipForge: se.sg}
+	se.s.Forges = flaky
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	// Case 1: SetCommitStatus fails transiently on re-hold; CheckGates retries and revokes to pending.
+	pr1 := ForgePR{
+		Number: 106, Title: "Retry revoke", Body: "v1", Author: "mallory",
+		HeadRef: "mallory-106", HeadSHA: "aaaa1061066", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", pr1, sampleDiff)
+	se.pullHook("opened", pr1)
+	se.s.Wait()
+	held, err := se.s.ListOutsidePR(se.ctx, se.admin, se.pr(106).ID)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("held = %+v %v", held, err)
+	}
+	se.llm.answers[museModel] = `{"findings":[]}`
+	if err := se.s.ApproveOutsidePR(se.ctx, se.admin, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	se.drain()
+	se.s.Wait()
+	if st := se.sg.lastStatus(pr1.HeadSHA); st.State != GateSuccess {
+		t.Fatalf("expected green gate before re-hold, got %+v", st)
+	}
+
+	flaky.failNext.Store(true)
+	pr1.Body = "v2 untrusted"
+	se.sg.setPR(se.f, "me/app", pr1, sampleDiff)
+	se.pullHook("edited", pr1)
+	se.s.Wait()
+	if st := se.sg.lastStatus(pr1.HeadSHA); st.State != GateSuccess {
+		t.Fatalf("expected initial revoke to fail transiently, got %+v", st)
+	}
+
+	// CheckGates must pick up the unrevoked outside PR and post pending.
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+	if st := se.sg.lastStatus(pr1.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("CheckGates did not retry revoking stale green status: %+v", st)
+	}
+
+	// Case 2: markGatePending flipped stored gate_state to pending while forge
+	// still shows success; re-hold must still revoke the forge status.
+	pr2 := ForgePR{
+		Number: 107, Title: "MarkPending revoke", Body: "v1", Author: "mallory",
+		HeadRef: "mallory-107", HeadSHA: "aaaa1071077", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", pr2, sampleDiff)
+	se.pullHook("opened", pr2)
+	se.s.Wait()
+	held2, err := se.s.ListOutsidePR(se.ctx, se.admin, se.pr(107).ID)
+	if err != nil || len(held2) != 1 {
+		t.Fatalf("held2 = %+v %v", held2, err)
+	}
+	if err := se.s.ApproveOutsidePR(se.ctx, se.admin, held2[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	se.drain()
+	se.s.Wait()
+	if st := se.sg.lastStatus(pr2.HeadSHA); st.State != GateSuccess {
+		t.Fatalf("expected green gate on PR #107, got %+v", st)
+	}
+
+	se.s.markGatePending(se.ctx, se.pr(107).ID)
+	pr2.Body = "v2 untrusted"
+	se.sg.setPR(se.f, "me/app", pr2, sampleDiff)
+	se.pullHook("edited", pr2)
+	se.s.Wait()
+	if st := se.sg.lastStatus(pr2.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("re-hold after markGatePending did not revoke forge green status: %+v", st)
+	}
+}
+
+func intPtr(n int) *int { return &n }

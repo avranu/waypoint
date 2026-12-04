@@ -234,9 +234,52 @@ func (s *Service) evalGate(ctx context.Context, prID int64) error {
 		}
 		return nil
 	})
+	if err == nil && !stored && state != GatePending {
+		// The pull request became outside=1 while we posted status; revoke the
+		// non-pending status under the gate lock so branch protection doesn't
+		// keep it, and mark gate_checked_at=0 for CheckGates retry if posting fails.
+		var nowOutside bool
+		var curHead string
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT outside, head_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&nowOutside, &curHead); qerr == nil && nowOutside && curHead == pr.HeadSHA {
+			if rerr := s.postGateStatus(ctx, pr, GatePending, outsideGateNote); rerr != nil {
+				_, _ = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = '', gate_sha = ?, gate_open = 0, gate_checked_at = 0 WHERE id = ? AND outside = 1 AND head_sha = ?`,
+					GatePending, pr.HeadSHA, pr.ID, pr.HeadSHA)
+			} else {
+				_, _ = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = 0, gate_checked_at = ? WHERE id = ? AND outside = 1 AND head_sha = ?`,
+					GatePending, outsideGateNote, pr.HeadSHA, s.nowMS(), pr.ID, pr.HeadSHA)
+			}
+		}
+	}
 	if err == nil && stored && state == GateSuccess {
 		s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), pr.ID) })
 	}
+	return err
+}
+
+// revokeOutsideGate overwrites a stale gate status on a re-held outside pull
+// request with pending under the per-PR gate lock, and records gate_note =
+// outsideGateNote only once the forge accepts it (so CheckGates retries on
+// transient forge failures).
+func (s *Service) revokeOutsideGate(ctx context.Context, prID int64) error {
+	defer forgeLocks.lock(fmt.Sprintf("gate:%d", prID))()
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !pr.Outside || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+		return nil
+	}
+	if pr.gateSHA != pr.HeadSHA || pr.GateState == "" || pr.gateNote == outsideGateNote {
+		return nil
+	}
+	if err := s.postGateStatus(ctx, pr, GatePending, outsideGateNote); err != nil {
+		return err
+	}
+	_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = 0, gate_checked_at = ?
+		WHERE id = ? AND outside = 1 AND head_sha = ?`, GatePending, outsideGateNote, pr.HeadSHA, s.nowMS(), pr.ID, pr.HeadSHA)
 	return err
 }
 
@@ -329,7 +372,10 @@ func (s *Service) checkPRErr(ctx context.Context, prID int64, why string) error 
 // review may have stopped.
 func (s *Service) CheckGates(ctx context.Context) {
 	cut := s.nowMS() - gateRecheck.Milliseconds() + 5000
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, gate_state FROM pull_requests WHERE gate_state IN ('failure','pending') AND state IN ('open','draft') AND outside = 0 AND gate_checked_at < ? ORDER BY id LIMIT 100`, cut)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, gate_state, outside FROM pull_requests
+		WHERE gate_state IN ('failure','pending') AND state IN ('open','draft') AND gate_checked_at < ?
+			AND (outside = 0 OR (gate_state = 'pending' AND gate_sha = head_sha AND gate_note != ?))
+		ORDER BY id LIMIT 100`, cut, outsideGateNote)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list the pull requests whose gate is due", "err", err)
@@ -337,13 +383,14 @@ func (s *Service) CheckGates(ctx context.Context) {
 		return
 	}
 	type item struct {
-		id    int64
-		state string
+		id      int64
+		state   string
+		outside bool
 	}
 	var list []item
 	for rows.Next() {
 		var x item
-		if rows.Scan(&x.id, &x.state) == nil {
+		if rows.Scan(&x.id, &x.state, &x.outside) == nil {
 			list = append(list, x)
 		}
 	}
@@ -352,10 +399,17 @@ func (s *Service) CheckGates(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		if x.state == GateFailure {
+		switch {
+		case x.outside:
+			if err := s.revokeOutsideGate(ctx, x.id); err != nil {
+				s.log.WarnContext(ctx, "revoke stale review gate on outside pull request", "pull request", x.id, "err", err)
+			}
+		case x.state == GateFailure:
 			s.checkPR(ctx, x.id, "periodic")
-		} else if err := s.evalGate(ctx, x.id); err != nil {
-			s.log.WarnContext(ctx, "review gate", "pull request", x.id, "err", err)
+		default:
+			if err := s.evalGate(ctx, x.id); err != nil {
+				s.log.WarnContext(ctx, "review gate", "pull request", x.id, "err", err)
+			}
 		}
 	}
 }
