@@ -107,6 +107,24 @@ func TestTokenCreateActorRevoke(t *testing.T) {
 	if _, _, err := r.svc.CreateToken(r.Ctx, &kernel.Actor{User: person.User, Permissions: kernel.PermissionSet{}}, TokenSpec{Name: "wider"}); err == nil {
 		t.Error("a restricted token made a token")
 	}
+	if _, _, err := r.svc.CreateToken(r.Ctx, a, TokenSpec{Name: "person-escalated"}); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token made a token: %v", err)
+	}
+	if _, err := r.svc.ListAPITokens(r.Ctx, a); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token listed tokens: %v", err)
+	}
+	if err := r.svc.RevokeAPIToken(r.Ctx, a, made.ID); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token revoked a token: %v", err)
+	}
+	if err := r.svc.ChangePassword(r.Ctx, a, "correct horse battery", "new horse battery staple"); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token changed password: %v", err)
+	}
+	if _, err := r.svc.ListSessions(r.Ctx, a); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token listed sessions: %v", err)
+	}
+	if err := r.svc.RevokeSession(r.Ctx, a, "others"); !errors.Is(err, kernel.ErrForbidden) {
+		t.Errorf("an unrestricted agent token revoked sessions: %v", err)
+	}
 	if _, _, err := r.svc.CreateToken(r.Ctx, person, TokenSpec{Name: "both", ReadOnly: true, Permissions: []kernel.Permission{kernel.PermIssuesRead}}); !kernel.IsInvalid(err) {
 		t.Errorf("read-only with permissions: %v", err)
 	}

@@ -72,12 +72,12 @@ func (s *Service) SuggestGoals(ctx context.Context, actor *Actor, project string
 	}
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), goalSuggestTimeout)
 	defer cancel()
-	return s.suggestGoals(ctx, p.ID)
+	return s.suggestGoals(ctx, actor, p.ID)
 }
 
 // suggestGoals runs the model once for a project, one run per project at
 // a time.
-func (s *Service) suggestGoals(ctx context.Context, projectID int64) (*GoalSuggestResult, error) {
+func (s *Service) suggestGoals(ctx context.Context, actor *Actor, projectID int64) (*GoalSuggestResult, error) {
 	task, ok := s.goalSuggestChain(ctx)
 	if !ok {
 		t, _ := aiTaskByName(goalSuggestTask)
@@ -103,7 +103,7 @@ func (s *Service) suggestGoals(ctx context.Context, projectID int64) (*GoalSugge
 	if err != nil {
 		return nil, err
 	}
-	in, err := s.goalSuggestInput(ctx, p)
+	in, err := s.goalSuggestInput(ctx, actor, p)
 	if err != nil {
 		return nil, err
 	}
@@ -150,11 +150,7 @@ type goalSuggestInputs struct {
 // themselves, never an agent's words (reviewed or not: a review checks an
 // agent's text, it doesn't make it what the person wants), a draft or a
 // forge stranger's text.
-func (s *Service) goalSuggestInput(ctx context.Context, p *Project) (*goalSuggestInputs, error) {
-	subtree, err := s.projectSubtree(ctx, p.ID)
-	if err != nil {
-		return nil, err
-	}
+func (s *Service) goalSuggestInput(ctx context.Context, actor *Actor, p *Project) (*goalSuggestInputs, error) {
 	in := &goalSuggestInputs{}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT g.id, g.title, g.status, coalesce(g.project_id, 0)
 		FROM design_notes g WHERE g.kind = 'goal' AND (g.project_id IS NULL OR g.project_id = ?
@@ -213,16 +209,24 @@ func (s *Service) goalSuggestInput(ctx context.Context, p *Project) (*goalSugges
 		}
 		in.flagged = kept
 	}
-	// #nosec G202 -- placeholders only; values are bound
+	// Read only this project's own issues (never child projects' issues): the
+	// suggested goal is saved on p.ID and readable by every member of p, even
+	// those without access to private child projects, including on weekly runs
+	// (WP-2179).
+	vis, visArgs := visibleSQL("i.project_id", actor)
+	qArgs := append([]any{p.ID}, visArgs...)
+	qArgs = append(qArgs, s.nowMS()-goalRecentDays*24*3600*1000*2, goalSuggestTexts)
+	// #nosec G202 -- vis is a fixed condition; values are bound
 	rows, err = s.db.R.QueryContext(ctx, `SELECT i.id, p.key || '-' || i.number, i.title, i.description
 		FROM goal_traces gt JOIN issues i ON i.id = gt.item_id JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		WHERE gt.item_type = 'issue' AND gt.grounding = 'person_request' AND i.project_id IN (`+idList(len(subtree))+`)
+		WHERE gt.item_type = 'issue' AND gt.grounding = 'person_request' AND i.project_id = ?
+		AND `+vis+`
 		AND i.draft = 0 AND i.outside = 0 AND i.text_agent = '' AND coalesce(i.text_by, i.reporter_id) IS NOT NULL
 		AND (st.category NOT IN ('done', 'canceled') OR i.updated_at >= ?)
 		AND NOT EXISTS (SELECT 1 FROM knowledge_links kl JOIN design_notes g ON g.id = kl.dst_id
 			WHERE kl.src_type = 'issue' AND kl.src_id = i.id AND kl.rel = 'serves' AND kl.dst_type = 'design' AND g.status = 'active')
 		ORDER BY st.category IN ('done', 'canceled'), i.id DESC LIMIT ?`,
-		append(anyIDs(subtree), s.nowMS()-goalRecentDays*24*3600*1000*2, goalSuggestTexts)...)
+		qArgs...)
 	if err != nil {
 		return nil, err
 	}
@@ -489,7 +493,7 @@ func (s *Service) suggestGoalsWeekly(ctx context.Context, projectID int64) {
 	}
 	ctx, cancel := context.WithTimeout(ctx, goalSuggestTimeout)
 	defer cancel()
-	if _, err := s.suggestGoals(ctx, projectID); err != nil {
+	if _, err := s.suggestGoals(ctx, SystemActor(), projectID); err != nil {
 		s.log.WarnContext(ctx, "goal suggestions", "project", projectID, "err", err)
 	}
 }

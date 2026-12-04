@@ -100,6 +100,9 @@ func (s *Service) DeviceLoginRequest(ctx context.Context, actor *Actor, userCode
 	if actor == nil || actor.User == nil {
 		return nil, ErrUnauthorized
 	}
+	if err := actor.RequirePersonDirect("reading a sign-in request"); err != nil {
+		return nil, err
+	}
 	var r DeviceRequest
 	var created, exp int64
 	err := s.db.R.QueryRowContext(ctx, `SELECT user_code, name, agent, ip, user_agent, created_at, expires_at FROM device_logins

@@ -575,6 +575,9 @@ func (s *Store) Tokens(ctx context.Context, actor *kernel.Actor, id int64) ([]AP
 	if actor.Restricted() {
 		return nil, actor.CanManageTokens()
 	}
+	if err := actor.RequirePersonDirect("reading tokens"); err != nil {
+		return nil, err
+	}
 	rows, err := s.k.DB.R.QueryContext(ctx, `SELECT id, name, prefix, read_only, agent, permissions, created_at, last_used_at, expires_at
 		FROM api_tokens WHERE user_id = ? AND (? = 0 OR id = ?) AND runner_job_id IS NULL ORDER BY id DESC`, actor.ID(), id, id)
 	if err != nil {
@@ -714,6 +717,9 @@ func (s *Service) CreateInvite(ctx context.Context, actor *kernel.Actor, email s
 	if err := actor.CanWrite(); err != nil {
 		return nil, err
 	}
+	if err := actor.RequirePersonDirect("creating invites"); err != nil {
+		return nil, err
+	}
 	if !actor.IsAdmin() {
 		return nil, kernel.ErrForbidden
 	}
@@ -749,6 +755,9 @@ func (s *Service) CreateInvite(ctx context.Context, actor *kernel.Actor, email s
 // the CLI via SystemActor).
 func (s *Service) CreateResetLink(ctx context.Context, actor *kernel.Actor, userID int64) (*UserLink, error) {
 	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	if err := actor.RequirePersonDirect("creating reset links"); err != nil {
 		return nil, err
 	}
 	if !actor.IsAdmin() {
@@ -812,6 +821,9 @@ func (s *Service) ListInvites(ctx context.Context, actor *kernel.Actor) ([]Pendi
 // RevokeInvite deletes a pending invite by the ID from ListInvites.
 func (s *Service) RevokeInvite(ctx context.Context, actor *kernel.Actor, id string) error {
 	if err := actor.CanWrite(); err != nil {
+		return err
+	}
+	if err := actor.RequirePersonDirect("revoking invites"); err != nil {
 		return err
 	}
 	if !actor.IsAdmin() {
@@ -953,6 +965,9 @@ func (s *Service) ChangePassword(ctx context.Context, actor *kernel.Actor, oldPW
 	if err := actor.CanWrite(); err != nil {
 		return err
 	}
+	if err := actor.RequirePersonDirect("changing passwords"); err != nil {
+		return err
+	}
 	u, err := s.st.ByID(ctx, s.st.k.DB.R, actor.ID())
 	if err != nil {
 		return err
@@ -996,6 +1011,9 @@ func (s *Service) ListSessions(ctx context.Context, actor *kernel.Actor) ([]Sess
 	if actor == nil || actor.User == nil {
 		return nil, kernel.ErrUnauthorized
 	}
+	if err := actor.RequirePersonDirect("listing sessions"); err != nil {
+		return nil, err
+	}
 	rows, err := s.st.k.DB.R.QueryContext(ctx, `SELECT token_hash, created_at, last_seen_at, user_agent, ip FROM sessions
 		WHERE user_id = ? AND expires_at > ? ORDER BY last_seen_at DESC`, actor.ID(), s.st.k.NowMS())
 	if err != nil {
@@ -1020,6 +1038,9 @@ func (s *Service) ListSessions(ctx context.Context, actor *kernel.Actor) ([]Sess
 // every session except the current one.
 func (s *Service) RevokeSession(ctx context.Context, actor *kernel.Actor, id string) error {
 	if err := actor.CanWrite(); err != nil {
+		return err
+	}
+	if err := actor.RequirePersonDirect("revoking sessions"); err != nil {
 		return err
 	}
 	if id == "others" {
@@ -1056,6 +1077,9 @@ type CreateUserInput struct {
 // CreateUser creates an account directly (admin only).
 func (s *Service) CreateUser(ctx context.Context, actor *kernel.Actor, in CreateUserInput) (*kernel.User, error) {
 	if err := actor.CanWrite(); err != nil {
+		return nil, err
+	}
+	if err := actor.RequirePersonDirect("creating users"); err != nil {
 		return nil, err
 	}
 	if !actor.IsAdmin() {
@@ -1110,6 +1134,11 @@ func (s *Service) UpdateUser(ctx context.Context, actor *kernel.Actor, id int64,
 	}
 	if actor.ID() != id && !actor.IsAdmin() {
 		return nil, kernel.ErrForbidden
+	}
+	if p.Username != nil || p.Email != nil || p.IsAdmin != nil || p.Disabled != nil {
+		if err := actor.RequirePersonDirect("changing account access"); err != nil {
+			return nil, err
+		}
 	}
 	u, err := s.st.ByID(ctx, s.st.k.DB.R, id)
 	if err != nil {
@@ -1258,6 +1287,9 @@ func (s *Service) DeleteUser(ctx context.Context, actor *kernel.Actor, id int64)
 	if err := actor.CanWrite(); err != nil {
 		return err
 	}
+	if err := actor.RequirePersonDirect("deleting users"); err != nil {
+		return err
+	}
 	if !actor.IsAdmin() {
 		return kernel.ErrForbidden
 	}
@@ -1292,6 +1324,9 @@ const maxAvatarBytes = 2 << 20
 // SetAvatar stores an avatar image for a user (themself, or by an admin).
 func (s *Service) SetAvatar(ctx context.Context, actor *kernel.Actor, id int64, data []byte) error {
 	if err := actor.CanWrite(); err != nil {
+		return err
+	}
+	if err := actor.RequirePersonDirect("changing avatars"); err != nil {
 		return err
 	}
 	if actor.ID() != id && !actor.IsAdmin() {

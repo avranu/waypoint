@@ -144,6 +144,76 @@ func TestSuggestGoals(t *testing.T) {
 	}
 }
 
+// WP-2179: SuggestGoals must not read child-project issues the requesting
+// parent-project editor is not allowed to see.
+func TestSuggestGoalsHidesNonMemberChildProjectIssues(t *testing.T) {
+	e := newEnv(t)
+	llm := &fakeLLM{}
+	e.s.LLM = llm
+	if err := e.s.EnsureDefaultAI(e.ctx, "http://opencode:4096", "", "opencode/big-pickle"); err != nil {
+		t.Fatal(err)
+	}
+	parent := e.project(e.admin, "Parent", "")
+	childName, childKey := "SecretChild", "SECR"
+	child, err := e.s.CreateProject(e.ctx, e.admin, ProjectInput{
+		Name:   &childName,
+		Key:    &childKey,
+		Parent: Opt[string]{Set: true, Value: &parent.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	bob := e.user("bob", false)
+	if err := e.s.SetMember(e.ctx, e.admin, parent.Key, bob.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	e.goal(e.admin, parent.Key, "Users keep their projects organized")
+	parentIssue := e.issue(e.admin, IssueInput{Project: parent.Key, Title: "Parent visible task", Description: "Visible parent details."})
+	childIssue := e.issue(e.admin, IssueInput{Project: child.Key, Title: "Secret child roadmap", Description: "Confidential child details."})
+	e.goals(e.admin, parent.Key)
+
+	raw, _ := json.Marshal(map[string]any{"goals": []any{}, "rewordings": []any{}})
+	e.s.quiesceGoals(t)
+	llm.set(string(raw))
+
+	res, err := e.s.SuggestGoals(e.ctx, bob, parent.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const marker = "Tasks people wrote that no goal covers yet"
+	asked := llm.with(marker)
+	if len(asked) == 0 {
+		t.Fatalf("expected goal-suggest prompt, got none")
+	}
+	prompt := asked[len(asked)-1]
+	if !strings.Contains(prompt, parentIssue.Key) {
+		t.Errorf("prompt missing visible parent issue %s:\n%s", parentIssue.Key, prompt)
+	}
+	for _, secret := range []string{childIssue.Key, "Secret child roadmap", "Confidential child details"} {
+		if strings.Contains(prompt, secret) {
+			t.Errorf("prompt leaked non-member child issue text %q:\n%s", secret, prompt)
+		}
+	}
+	if res.Read != 1 {
+		t.Errorf("res.Read = %d, want 1 (parent issue only)", res.Read)
+	}
+
+	// Weekly run (SystemActor) and admin manual run on parent must also never
+	// pull child-project issues into parent-project goal suggestions.
+	before := len(llm.with(marker))
+	e.s.suggestGoalsWeekly(e.ctx, parent.ID)
+	after := llm.with(marker)
+	if len(after) <= before {
+		t.Fatalf("expected weekly goal-suggest prompt, got none")
+	}
+	weeklyPrompt := after[len(after)-1]
+	for _, secret := range []string{childIssue.Key, "Secret child roadmap", "Confidential child details"} {
+		if strings.Contains(weeklyPrompt, secret) {
+			t.Errorf("weekly prompt leaked child issue text %q:\n%s", secret, weeklyPrompt)
+		}
+	}
+}
+
 // A model's goal must not repeat one people have, nearly or exactly.
 func TestGoalRepeats(t *testing.T) {
 	have := []string{"Travellers find a route in one tap.", "Nobody loses work when the server restarts"}

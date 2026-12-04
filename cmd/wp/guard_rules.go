@@ -138,7 +138,7 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				return h
 			}
 		}
-		rest, h := g.unwrap(c.Words)
+		rest, restOpen, assigns, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
 			return h
 		}
@@ -148,15 +148,15 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			name, args = path.Base(rest[0]), rest[1:]
 		}
 		if isFetcher(name) {
-			for _, w := range c.Words[:len(c.Words)-len(rest)] {
+			for _, w := range assigns {
 				if h := fetchHomeHit(w); h != nil {
 					return h
 				}
 			}
 		}
 		prev := g.open
-		if n := len(c.Words) - len(args); len(args) > 0 && len(c.Open) == len(c.Words) {
-			g.open = c.Open[n:]
+		if len(args) > 0 && len(restOpen) == len(rest) {
+			g.open = restOpen[1:]
 		} else {
 			g.open = nil
 		}
@@ -204,7 +204,7 @@ func isFetcher(name string) bool { return fetchers[name] }
 // hasFetcher: a command of cmds, or of the substitutions in them, downloads.
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
-		rest, _ := g.unwrap(c.Words)
+		rest, _, _, _ := g.unwrap(c.Words, c.Open)
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
@@ -332,54 +332,77 @@ func fetchHomeHit(w string) *guardHit {
 	return nil
 }
 
+func sliceOpen(open []bool, start int) []bool {
+	if len(open) == 0 || start >= len(open) {
+		return nil
+	}
+	return open[start:]
+}
+
+func openAt(open []bool, i int) bool {
+	return i >= 0 && i < len(open) && open[i]
+}
+
 // unwrap strips assignments and wrappers off a command's words and returns
-// the command proper.
-func (g *guard) unwrap(words []string) ([]string, *guardHit) {
+// the command proper, aligned shell-expansion marks, and stripped assignments.
+func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string, *guardHit) {
+	if len(open) != len(words) {
+		open = nil
+	}
+	var assigns []string
 	for range 16 {
 		for len(words) > 0 && isAssignment(words[0]) {
 			if h := g.keep(g.assignHit(words[0])); h != nil {
-				return nil, h
+				return nil, nil, nil, h
 			}
+			assigns = append(assigns, words[0])
 			words = words[1:]
+			open = sliceOpen(open, 1)
 		}
 		if len(words) == 0 {
-			return nil, nil
+			return nil, nil, assigns, nil
 		}
 		args := words[1:]
+		argsOpen := sliceOpen(open, 1)
 		switch path.Base(words[0]) {
 		case "nohup", "builtin", "setsid", "time":
-			words = dropFlags(args)
+			words, open = dropFlagsOpen(args, argsOpen)
 		case "exec":
-			words = dropFlags(args, "-a")
+			words, open = dropFlagsOpen(args, argsOpen, "-a")
 		case "command":
 			if sc := scanArgs(args, ""); sc.flags["-v"] || sc.flags["-V"] {
-				return nil, nil
+				return nil, nil, assigns, nil
 			}
-			words = dropFlags(args)
+			words, open = dropFlagsOpen(args, argsOpen)
 		case "nice":
-			words = dropFlags(args, "-n")
+			words, open = dropFlagsOpen(args, argsOpen, "-n")
 		case "ionice":
-			words = dropFlags(args, "-c", "-n", "-p")
+			words, open = dropFlagsOpen(args, argsOpen, "-c", "-n", "-p")
 		case "stdbuf":
-			words = dropFlags(args, "-i", "-o", "-e")
+			words, open = dropFlagsOpen(args, argsOpen, "-i", "-o", "-e")
 		case "timeout":
-			words = dropFlags(args, "-s", "-k", "--signal", "--kill-after")
+			words, open = dropFlagsOpen(args, argsOpen, "-s", "-k", "--signal", "--kill-after")
 			if len(words) > 0 {
 				words = words[1:]
+				open = sliceOpen(open, 1)
 			}
 		case "xargs":
-			words = dropFlags(args, "-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file")
+			words, open = dropFlagsOpen(args, argsOpen, "-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file")
 		case "env":
-			rest, h := g.unwrapEnv(args)
+			rest, restOpen, envAssigns, h := g.unwrapEnv(args, argsOpen)
 			if h != nil {
-				return nil, h
+				return nil, nil, nil, h
 			}
-			words = rest
+			assigns = append(assigns, envAssigns...)
+			words, open = rest, restOpen
 		default:
-			return words, nil
+			return words, open, assigns, nil
 		}
 	}
-	return words, nil
+	if len(words) == 0 {
+		return nil, nil, assigns, nil
+	}
+	return nil, nil, nil, hit(ruleGuard, "too many command wrappers for the guard to read", words[0])
 }
 
 // dropFlags removes leading flags (and the values of those named in valued).
@@ -401,47 +424,370 @@ func dropFlags(args []string, valued ...string) []string {
 	return args[i:]
 }
 
-// unwrapEnv reads env's options and assignments; env -i and env -u of a
-// marker are refused.
-func (g *guard) unwrapEnv(args []string) ([]string, *guardHit) {
+func dropFlagsOpen(args []string, open []bool, valued ...string) ([]string, []bool) {
+	rest := dropFlags(args, valued...)
+	return rest, sliceOpen(open, len(args)-len(rest))
+}
+
+var envLongOpts = []string{
+	"ignore-environment",
+	"null",
+	"unset",
+	"chdir",
+	"default-signal",
+	"ignore-signal",
+	"block-signal",
+	"list-signal-handling",
+	"debug",
+	"split-string",
+	"argv0",
+	"help",
+	"version",
+}
+
+// resolveEnvLongOpt resolves GNU env's long options (including unambiguous
+// prefixes). Returns "", false for unknown or ambiguous names.
+func resolveEnvLongOpt(name string) (string, bool) {
+	if name == "" {
+		return "", false
+	}
+	match := ""
+	for _, cand := range envLongOpts {
+		if cand == name {
+			return cand, true
+		}
+		if strings.HasPrefix(cand, name) {
+			if match != "" {
+				return "", false
+			}
+			match = cand
+		}
+	}
+	return match, match != ""
+}
+
+// unwrapEnv reads env's options and assignments; env -i, env -, and env -u of
+// a marker are refused, and -S / --split-string payloads are split and
+// inspected while preserving shell-expansion marks (WP-2177).
+func (g *guard) unwrapEnv(args []string, open []bool) ([]string, []bool, []string, *guardHit) {
+	if len(open) != len(args) {
+		open = nil
+	}
+	var assigns []string
+	endOpts := false
+	seenAssign := false
+	splits := 0
+	splice := func(payload string, payloadOpen bool, next int) *guardHit {
+		splits++
+		if splits > 8 {
+			return hit(ruleGuard, "nested env -S that the guard can't read", "env -S", payload)
+		}
+		toks, ok := splitEnvString(payload)
+		if !ok {
+			return hit(ruleGuard, "running a command through env -S that the guard can't read", "env -S", payload)
+		}
+		remArgs := args[next:]
+		args = append(toks, remArgs...)
+		if open != nil || payloadOpen {
+			newOpen := make([]bool, len(args))
+			for k := range toks {
+				newOpen[k] = payloadOpen
+			}
+			if open != nil {
+				copy(newOpen[len(toks):], open[next:])
+			}
+			open = newOpen
+		}
+		return nil
+	}
 	i := 0
 	for i < len(args) {
 		w := args[i]
-		switch {
-		case w == "-i" || w == "--ignore-environment" || w == "-":
-			return nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
-		case w == "-u" || w == "--unset":
-			if i+1 < len(args) && guardMarkers[args[i+1]] {
-				return nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", args[i+1])
+		if !endOpts {
+			switch {
+			case w == "--":
+				endOpts = true
+				i++
+				continue
+			case w == "-":
+				return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+			case strings.HasPrefix(w, "--"):
+				optName, optVal, hasVal := strings.Cut(strings.TrimPrefix(w, "--"), "=")
+				canon, ok := resolveEnvLongOpt(optName)
+				if !ok {
+					return nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
+				}
+				switch canon {
+				case "ignore-environment":
+					return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+				case "unset":
+					var name string
+					if hasVal {
+						name = optVal
+						i++
+					} else {
+						if i+1 < len(args) {
+							name = args[i+1]
+						}
+						i += 2
+					}
+					if guardMarkers[name] {
+						return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
+					}
+					continue
+				case "chdir":
+					// env -C moves the command's directory; mark lost so relative
+					// apply_patch paths fail closed instead of resolving under the old dir.
+					g.lost = true
+					if hasVal {
+						i++
+					} else {
+						i += 2
+					}
+					continue
+				case "argv0":
+					if hasVal {
+						i++
+					} else {
+						i += 2
+					}
+					continue
+				case "split-string":
+					var payload string
+					var payloadOpen bool
+					next := i + 1
+					if hasVal {
+						payload = optVal
+						payloadOpen = openAt(open, i)
+					} else {
+						if i+1 >= len(args) {
+							return nil, nil, assigns, nil
+						}
+						payload = args[i+1]
+						payloadOpen = openAt(open, i+1)
+						next = i + 2
+					}
+					if h := splice(payload, payloadOpen, next); h != nil {
+						return nil, nil, nil, h
+					}
+					i = 0
+					continue
+				default:
+					i++
+					continue
+				}
+			case strings.HasPrefix(w, "-") && len(w) > 1:
+				// Parse bundled short flags (e.g. -vS, -S'cmd', -uWP_TASK, -C/tmp, -iS).
+				next := i + 1
+				respliced := false
+				for j := 1; j < len(w); j++ {
+					switch w[j] {
+					case 'i':
+						return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+					case '0', 'v':
+						continue
+					case 'u':
+						name := w[j+1:]
+						if name == "" {
+							if next < len(args) {
+								name = args[next]
+								next++
+							}
+						}
+						if guardMarkers[name] {
+							return nil, nil, nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env -u", name)
+						}
+						j = len(w)
+					case 'C':
+						g.lost = true
+						if j+1 == len(w) && next < len(args) {
+							next++
+						}
+						j = len(w)
+					case 'a':
+						if j+1 == len(w) && next < len(args) {
+							next++
+						}
+						j = len(w)
+					case 'S':
+						payload := w[j+1:]
+						payloadOpen := openAt(open, i)
+						if payload == "" {
+							if next >= len(args) {
+								return nil, nil, assigns, nil
+							}
+							payload = args[next]
+							payloadOpen = openAt(open, next)
+							next++
+						}
+						if h := splice(payload, payloadOpen, next); h != nil {
+							return nil, nil, nil, h
+						}
+						i = 0
+						respliced = true
+						j = len(w)
+					default:
+						return nil, nil, nil, hit(ruleGuard, "running env with an option the guard can't read", "env", w)
+					}
+				}
+				if !respliced {
+					i = next
+				}
+				continue
 			}
-			i += 2
-		case strings.HasPrefix(w, "--unset="):
-			if guardMarkers[strings.TrimPrefix(w, "--unset=")] {
-				return nil, hit(ruleGuard, "unsetting what marks the session as unattended", "env", w)
-			}
-			i++
-		case w == "-C" || w == "--chdir":
-			// env -C moves the command's directory; mark lost so relative
-			// apply_patch paths fail closed instead of resolving under the old dir.
-			g.lost = true
-			i += 2
-		case strings.HasPrefix(w, "--chdir=") || (strings.HasPrefix(w, "-C") && len(w) > 2):
-			g.lost = true
-			i++
-		case w == "-S" || w == "--split-string":
-			i += 2
-		case strings.HasPrefix(w, "-"):
-			i++
-		case isAssignment(w):
+		}
+		// Even after `--`, GNU env treats a lone `-` before any assignment as -i.
+		if !seenAssign && w == "-" {
+			return nil, nil, nil, hit(ruleGuard, "clearing what marks the session as unattended", "env", w)
+		}
+		// GNU env treats any operand containing '=' as an environment assignment
+		// (even non-POSIX names like a.b=1 or 1=1) and stops option parsing at
+		// the first non-option operand.
+		if strings.Contains(w, "=") {
 			if h := g.keep(g.assignHit(w)); h != nil {
-				return nil, h
+				return nil, nil, nil, h
 			}
+			assigns = append(assigns, w)
+			seenAssign = true
+			endOpts = true
 			i++
-		default:
-			return args[i:], nil
+			continue
+		}
+		return args[i:], sliceOpen(open, i), assigns, nil
+	}
+	return nil, nil, assigns, nil
+}
+
+// splitEnvString splits a GNU env -S / --split-string argument into tokens.
+// Returns ok=false on unclosed quotes, trailing backslashes, or variable
+// expansion ($/${) so the caller fails closed.
+func splitEnvString(s string) ([]string, bool) {
+	var out []string
+	var buf strings.Builder
+	hasTok := false
+	inSingle := false
+	inDouble := false
+	flush := func() {
+		if hasTok {
+			out = append(out, buf.String())
+			buf.Reset()
+			hasTok = false
 		}
 	}
-	return nil, nil
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case inSingle:
+			if ch == '\'' {
+				inSingle = false
+				continue
+			}
+			if ch == '\\' {
+				if i+1 >= len(s) {
+					return nil, false
+				}
+				if s[i+1] == '\'' || s[i+1] == '\\' {
+					i++
+					buf.WriteByte(s[i])
+					continue
+				}
+			}
+			buf.WriteByte(ch)
+		case inDouble:
+			switch ch {
+			case '"':
+				inDouble = false
+			case '$':
+				return nil, false
+			case '\\':
+				if i+1 >= len(s) {
+					return nil, false
+				}
+				i++
+				switch s[i] {
+				case 'c':
+					flush()
+					return out, true
+				case '_':
+					buf.WriteByte(' ')
+				case 'f':
+					buf.WriteByte('\f')
+				case 'n':
+					buf.WriteByte('\n')
+				case 'r':
+					buf.WriteByte('\r')
+				case 't':
+					buf.WriteByte('\t')
+				case 'v':
+					buf.WriteByte('\v')
+				case '"', '\'', '\\', '#', '$':
+					buf.WriteByte(s[i])
+				default:
+					return nil, false
+				}
+			default:
+				buf.WriteByte(ch)
+			}
+		default:
+			switch ch {
+			case ' ', '\t', '\n', '\v', '\f', '\r':
+				flush()
+			case '#':
+				if !hasTok {
+					return out, true
+				}
+				buf.WriteByte(ch)
+			case '\'':
+				inSingle = true
+				hasTok = true
+			case '"':
+				inDouble = true
+				hasTok = true
+			case '$':
+				return nil, false
+			case '\\':
+				if i+1 >= len(s) {
+					return nil, false
+				}
+				i++
+				switch s[i] {
+				case 'c':
+					flush()
+					return out, true
+				case '_':
+					flush()
+				case 'f':
+					buf.WriteByte('\f')
+					hasTok = true
+				case 'n':
+					buf.WriteByte('\n')
+					hasTok = true
+				case 'r':
+					buf.WriteByte('\r')
+					hasTok = true
+				case 't':
+					buf.WriteByte('\t')
+					hasTok = true
+				case 'v':
+					buf.WriteByte('\v')
+					hasTok = true
+				case '"', '\'', '\\', '#', '$':
+					buf.WriteByte(s[i])
+					hasTok = true
+				default:
+					return nil, false
+				}
+			default:
+				buf.WriteByte(ch)
+				hasTok = true
+			}
+		}
+	}
+	if inSingle || inDouble {
+		return nil, false
+	}
+	flush()
+	return out, true
 }
 
 // argScan is a command line split into positional words and flags.
