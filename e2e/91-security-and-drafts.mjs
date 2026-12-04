@@ -549,8 +549,13 @@ async function run(width, scheme) {
   await dialog.waitFor();
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
-  await page.getByText(/Kept what you wrote/).first().waitFor();
-  ok(true, `${tag} unedited Quick-Add close shows truthful Kept toast`);
+  const keptToastVisible = await page
+    .getByText(/Kept what you wrote/)
+    .first()
+    .waitFor({ state: "visible", timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  ok(keptToastVisible, `${tag} unedited Quick-Add close shows truthful Kept toast`);
 
   await page.locator("body").press("c");
   await dialog.waitFor();
@@ -627,7 +632,9 @@ async function run(width, scheme) {
   await qDialog.waitFor({ state: "detached" });
   const falseToast = await qpage
     .getByText(/Kept what you wrote/)
-    .isVisible()
+    .first()
+    .waitFor({ state: "visible", timeout: 1000 })
+    .then(() => true)
     .catch(() => false);
   ok(!falseToast, `${tag} QuotaExceededError suppresses false Kept toast`);
   ok(
@@ -666,11 +673,15 @@ async function run(width, scheme) {
   await page.goBack();
   await page.waitForURL((u) => !u.searchParams.has("issue") && !u.pathname.startsWith("/issue/"));
   await unmountPatch;
-  await page.waitForFunction(
-    (k) => localStorage.getItem(`wp:draft:description:${k}`) === null,
-    unmountIssue.key,
-  );
-  ok(true, `${tag} unmount flush clears wp:draft:description localStorage key on success`);
+  const draftCleared = await page
+    .waitForFunction(
+      (k) => localStorage.getItem(`wp:draft:description:${k}`) === null,
+      unmountIssue.key,
+      { timeout: 5000 },
+    )
+    .then(() => true)
+    .catch(() => false);
+  ok(draftCleared, `${tag} unmount flush clears wp:draft:description localStorage key on success`);
 
   // Teammate edits remotely; returning to the issue must show the remote edit.
   await page.request.patch(base + `/api/v1/issues/${unmountIssue.key}`, {
@@ -741,8 +752,14 @@ async function run(width, scheme) {
       r.ok(),
   );
   await retryBtn.click();
-  await manualRetryOk;
-  ok(true, `${tag} manual retry button saves after failure`);
+  const retryResp = await manualRetryOk;
+  const retrySaved = await (
+    await clockPage.request.get(base + `/api/v1/issues/${retryIssue.key}`, { headers: H })
+  ).json();
+  ok(
+    retryResp.ok() && retrySaved.description === `Offline note ${tag}`,
+    `${tag} manual retry button saves after failure (${JSON.stringify(retrySaved.description)})`,
+  );
 
   // 6. WP-2187 #3: Gateway restart UI exits busy state after 180s timeout.
   await clockPage.goto(`${base}/assistant/1?tab=settings&view=system`);
