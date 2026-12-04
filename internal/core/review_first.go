@@ -117,8 +117,12 @@ type beforePR struct {
 	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
 	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
 	// autoArm, and armByLabel also refuse to arm it until reviewed.
-	CapBlocking        int  `json:"cap_blocking,omitempty"`
-	UncheckedPostCheck bool `json:"unchecked_post_check,omitempty"`
+	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
+	// retry after a transient CreatePR error when check_err != "" (cid == 0)
+	// isn't wrongly rejected as a moved branch (Audit #2825.6).
+	CapBlocking        int    `json:"cap_blocking,omitempty"`
+	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
+	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -131,6 +135,7 @@ type beforePR struct {
 // Notice, which the table test over every producer pins. Nil-safe.
 type shipFacts struct {
 	heldIdle, noticeAsks bool
+	holdOnly, capNoOpen  bool
 	released             int64
 	capUnarmed           int64
 	capBlocking          int
@@ -1536,17 +1541,20 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 				chk.state = checkAbsent
 			}
 		}
+		subagents := subagentsSince(seen, since, at)
 		if state == RoundDone {
 			if chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed {
-				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
-					Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+				if !subagents {
+					t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
+						Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+				}
 				return "", true, nil
 			}
 			return "", false, nil
 		}
-		in := roundIn{State: state, Stopped: true, Subagents: subagentsSince(seen, since, at), Check: chk.state}
+		in := roundIn{State: state, Stopped: true, Subagents: subagents, Check: chk.state}
 		if decideRound(in).Do != doReport {
-			if chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed {
+			if !subagents && (chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed) {
 				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
 					Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
 			}

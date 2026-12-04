@@ -554,6 +554,9 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	if sh.holdOnly && res.Held == "" {
+		if res.Stopped != "" {
+			return true, s.stopShipWith(ctx, r, in, res.Stopped, "review loop hit cap without converging", "review cap reached on an unchecked commit")
+		}
 		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
@@ -1186,7 +1189,11 @@ func (s *Service) roundFacts(ctx context.Context, r *roundRow) (facts string, ra
 				parts = append(parts, fmt.Sprintf("the check of its marks disagreed with %s", plural1(len(todo), "mark")))
 			default:
 				ran = true
-				parts = append(parts, "the check of its marks agreed")
+				if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, aid, id, a.CreatedAt.UnixMilli()); ferr == nil && fixedPost {
+					parts = append(parts, "the check of its marks disagreed and a post-check fix was never verified")
+				} else {
+					parts = append(parts, "the check of its marks agreed")
+				}
 			}
 		}
 	}
@@ -1219,13 +1226,44 @@ func (s *Service) loopRounds(ctx context.Context, r *roundRow) []int64 {
 	return append(slices.Clone(loop.earlier), r.id)
 }
 
+// auditLoopRounds returns loopRounds(ctx, r) unioned (oldest first) with any
+// earlier restarted rounds from earlierFindingsRounds whose mark check failed
+// (checkDidntRun != ""), so uncheckedOf and carryAudits never lose unverified
+// marks from holdOnly restarts while againLoopOf still excludes restarted
+// rounds from cap/index accounting (Audit #2825.4).
+func (s *Service) auditLoopRounds(ctx context.Context, r *roundRow) []int64 {
+	base := s.loopRounds(ctx, r)
+	seen := make(map[int64]bool, len(base))
+	for _, id := range base {
+		seen[id] = true
+	}
+	var extra []int64
+	if ef, _, _, _, err := s.earlierFindingsRounds(ctx, r.id, r.runID.Int64); err == nil && ef != nil {
+		for _, id := range ef.earlier {
+			if seen[id] {
+				continue
+			}
+			if s.checkDidntRun(ctx, id) != "" {
+				seen[id] = true
+				extra = append(extra, id)
+			}
+		}
+	}
+	if len(extra) == 0 {
+		return base
+	}
+	out := append(slices.Clone(base), extra...)
+	slices.Sort(out)
+	return out
+}
+
 // uncheckedOf says why marks of the round, or of an earlier round of its
 // loop, stand unchecked ("": none do): the round's own check, or one of an
 // earlier round that didn't run (own: the round's own check counts). One
 // reason once, however many rounds share it.
 func (s *Service) uncheckedOf(ctx context.Context, r *roundRow, own bool) string {
 	var whys []string
-	for _, id := range s.loopRounds(ctx, r) {
+	for _, id := range s.auditLoopRounds(ctx, r) {
 		if id == r.id && !own {
 			continue
 		}
@@ -1272,7 +1310,7 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 		return aid
 	}
 	if r, _ := roundByID(ctx, s.db.R, round); r != nil {
-		for _, e := range s.loopRounds(ctx, r) {
+		for _, e := range s.auditLoopRounds(ctx, r) {
 			if e == round || s.checkDidntRun(ctx, e) == "" {
 				continue
 			}

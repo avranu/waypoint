@@ -1131,3 +1131,239 @@ func TestWP2120PostDecisionFailedFollowupCheckPersistsUnarmedBlock(t *testing.T)
 		t.Fatalf("agent MergePR after clean follow-up check = %+v, %v; want armed", mrClean, err)
 	}
 }
+
+// Audit 2825.1: releasing a round stuck in checkResolvedFixed (post-check fix
+// marked fixed, never pushed, heldScreenWait elapsed) must persist
+// unchecked_post_check so MergePR/autoArm refuse to arm the stale commit, and
+// roundFacts must not falsely claim "the check of its marks agreed".
+func TestWP2120CheckResolvedFixedReleasePersistsUnarmedBlockAndFacts(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "SQL injection in handler")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "critical", fmt.Sprintf("[%d.1] Fix missed parameterized query", sonnetID))
+	e.s.Wait()
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	chkFull, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+	if err != nil || len(chkFull.Findings) != 1 {
+		t.Fatalf("check 1 = %+v, %v", chkFull, err)
+	}
+	// Mark the check finding fixed, then NEVER push!
+	e.setClock(e.clockNow().Add(2 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "fixed", Note: "Fixed locally"}); err != nil {
+		t.Fatal(err)
+	}
+	facts, _ := e.s.factsOfRound(e.ctx, r1)
+	if strings.Contains(facts, "the check of its marks agreed") {
+		t.Fatalf("roundFacts falsely reported check agreed despite unverified post-check fix: %q", facts)
+	}
+	// Advance past heldScreenWait and sweep so decideRound releases the stuck round.
+	e.setClock(e.clockNow().Add(heldScreenWait + time.Minute))
+	if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
+		t.Fatalf("advanceRound release: %v", err)
+	}
+	e.s.Wait()
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck {
+		t.Fatalf("before_pr.unchecked_post_check was not persisted on checkResolvedFixed release: %+v", bp)
+	}
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+		t.Fatalf("expected released PR: %v", err)
+	}
+	mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatalf("agent MergePR: %v", err)
+	}
+	if mr == nil || !mr.ByHand || mr.Armed {
+		t.Fatalf("agent MergePR armed stale released PR from checkResolvedFixed: %+v", mr)
+	}
+}
+
+// Audit 2825.2: per-round commit-keyed follow-up checks are bounded so an
+// endless check-dispute -> mark fixed -> push loop at the cap cannot spin
+// forever; hitting the check cap fails closed and reaches AgainCap.
+func TestWP2120FollowupCheckCapBoundsLoop(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Auth bypass")
+	// Seed reviewRoundsCap-1 earlier rounds so r1 sits at index == reviewRoundsCap.
+	for i := 1; i < reviewRoundsCap; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r1)
+	}
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
+		t.Fatal(err)
+	}
+	// Run 5 commit-keyed checks, each returning a disputed finding that the
+	// session marks fixed and pushes a new SHA for.
+	for i := 1; i <= 5; i++ {
+		sha := fmt.Sprintf("%07d%033d", i+1, i)
+		e.g.tips = map[string]string{"wp-1-first": sha}
+		e.g.heads = map[string]string{"wp-1-first": sha}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = sha
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || !strings.Contains(res.Held, "checking") {
+			t.Fatalf("check %d ship = %+v, %v; want checking hold", i, res, err)
+		}
+		e.s.Wait()
+		chk := e.poll(e.admin, e.box, RunnerPoll{})
+		if chk.Job == nil {
+			t.Fatalf("expected check %d job", i)
+		}
+		e.finishAuditAtSHA(chk.Job, sha, "high", fmt.Sprintf("[%d.1] Still broken attempt %d", sonnetID, i))
+		e.s.Wait()
+		var cid int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&cid); err != nil {
+			t.Fatal(err)
+		}
+		cf, err := e.s.GetAudit(e.ctx, e.admin, cid)
+		if err != nil || len(cf.Findings) != 1 {
+			t.Fatalf("check %d findings = %+v, %v", i, cf, err)
+		}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 6th ship pushes a new SHA: must hit maxRoundChecks, fail closed, and reach
+	// AgainCap (opening unarmed with notification) instead of queueing check #6!
+	sha6 := "9999999000000000000000000000000000000006"
+	e.g.tips = map[string]string{"wp-1-first": sha6}
+	e.g.heads = map[string]string{"wp-1-first": sha6}
+	e.setClock(e.clockNow().Add(2 * time.Second))
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = sha6
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship at follow-up check cap: %v", err)
+	}
+	if res.Pull == nil || res.UnarmedReason == "" {
+		t.Fatalf("expected unarmed cap PR at follow-up check cap, got %+v", res)
+	}
+	var arm string
+	if err := e.s.db.R.QueryRow(`SELECT arm FROM review_again_decisions WHERE round_id = ?`, r1).Scan(&arm); err != nil || arm != AgainCap {
+		t.Fatalf("decision arm = %q, %v; want %q", arm, err, AgainCap)
+	}
+	var checkCount int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE purpose = ? OR request_key LIKE ?`, AuditCheck, fmt.Sprintf("review-round:%d:check%%", r1)).Scan(&checkCount)
+	if checkCount > 5 {
+		t.Fatalf("check loop was not bounded: %d checks created", checkCount)
+	}
+}
+
+// Audit 2825.6: when the initial mark check could not be asked (RequestAudit
+// failed, cid == 0) and CreatePR then returned a transient 502, retrying wp
+// ship with the SAME HeadSHA must succeed instead of being rejected as a moved
+// branch, while a DIFFERENT commit is still refused.
+func TestWP2120RetryAfter502WhenCheckCouldNotBeAskedAllowsSameHead(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	_, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`CREATE TRIGGER fail_initial_check BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	if _, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	}); err == nil {
+		t.Fatal("expected 502 on first ship")
+	}
+	e.g.createErr = nil
+	// A DIFFERENT new commit C3 must still be refused as moved.
+	resMoved, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship with new commit C3: %v", err)
+	}
+	if resMoved.Pull != nil || !strings.Contains(resMoved.Held, "moved") {
+		t.Fatalf("expected moved hold on new commit C3, got %+v", resMoved)
+	}
+	// Retrying the SAME decided commit C2 must open cleanly!
+	resRetry, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry same commit C2 after 502: %v", err)
+	}
+	if resRetry.Pull == nil {
+		t.Fatalf("retry same commit C2 was refused instead of opening PR: %+v", resRetry)
+	}
+}
+
+// Audit 2825.7: at a Stop while a background subagent is still running,
+// reviewFirstAtStop must NOT emit check_stop to ship the round early even when
+// every check finding has been rejected or filed.
+func TestWP2120StopWithRunningSubagentDoesNotShipCheckResolved(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor style nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Intentional"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA1 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA1, "low", fmt.Sprintf("[%d.1] Please verify style nit", sonnetID))
+	e.s.Wait()
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	chkFull, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+	if err != nil || len(chkFull.Findings) != 1 {
+		t.Fatalf("check 1 = %+v, %v", chkFull, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "rejected", Note: "Confirmed intentional"}); err != nil {
+		t.Fatal(err)
+	}
+	// Stop while a background subagent is still running: must NOT open PR!
+	e.stopWith("Waiting on background helper.", PendingTask{Type: "agent", Status: "running", Description: "verifying edge cases"})
+	e.s.Wait()
+	if len(e.g.created) != 0 {
+		t.Fatalf("Stop with running background subagent opened %d PRs early", len(e.g.created))
+	}
+}

@@ -140,7 +140,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, err
 	}
 	in.Head, in.Title = strings.TrimSpace(in.Head), strings.TrimSpace(in.Title)
-	in.facts = &shipFacts{}
+	in.facts = &shipFacts{holdOnly: in.holdOnly}
 	if in.Head == "" {
 		return nil, invalid("say which branch to open the pull request from")
 	}
@@ -308,6 +308,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}, nil
 		}
 		if in.holdOnly {
+			if in.facts != nil && in.facts.capNoOpen {
+				return &OpenPRResult{Stopped: cmp(notice, "reached the pre-PR review cap on an unchecked commit")}, nil
+			}
 			return &OpenPRResult{}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
@@ -486,13 +489,17 @@ func humanArmedAfter(pr *PullRequest, afterMS int64) bool {
 }
 
 // roundDecidedAt returns when roundID's review_again_decisions row was written
-// (unix ms, 0 if none).
+// (unix ms), falling back to work_log's ended_at/updated_at for released rounds
+// without a decision row (0 if none).
 func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
 	if roundID == 0 {
 		return 0
 	}
 	var at int64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at)
+	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at); err == nil && at > 0 {
+		return at
+	}
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
 	return at
 }
 

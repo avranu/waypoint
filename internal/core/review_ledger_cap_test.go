@@ -743,3 +743,158 @@ func TestWP2121UpheldRejectionsStayVerifiedAndRetainedWhenAnotherMarkDisputed(t 
 		}
 	}
 }
+
+// Audit 2825.3: at the review cap in holdOnly mode (server-side ship after a
+// failed mark check on ShippedHeadSHA), Waypoint must NOT falsely notify that
+// it opened the PR unarmed and must NOT schedule a successor round past the cap.
+func TestWP2121HoldOnlyCapDoesNotClaimOpenedOrSchedulePastCap(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Standing race condition")
+	for i := 1; i < reviewRoundsCap; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r1)
+	}
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix attempt"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	// Fail the mark check on ShippedHeadSHA so shipAuthorize enters holdOnly mode!
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	if len(e.g.created) != 0 {
+		t.Fatalf("holdOnly at cap opened %d PRs on unchecked commit", len(e.g.created))
+	}
+	// Must NOT schedule a successor round past the cap!
+	if newest := e.newestRoundID(); newest != r1 {
+		t.Fatalf("holdOnly at cap scheduled successor round #%d past cap (r1=%d)", newest, r1)
+	}
+	// Notification must NOT falsely claim a PR was opened!
+	var badNotice int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%opened the pull request unarmed%'`).Scan(&badNotice)
+	if badNotice != 0 {
+		t.Fatal("holdOnly cap notification falsely claimed Waypoint opened the pull request unarmed")
+	}
+	var goodNotice int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%did not open a pull request or start another review round%'`).Scan(&goodNotice)
+	if goodNotice == 0 {
+		t.Fatal("expected accurate cap-without-PR notification")
+	}
+}
+
+// Audit 2825.4: when a holdOnly restart interrupts r1 after its mark check
+// failed (with a rejected high finding), uncheckedOf and carryAudits on clean
+// successor r2 must STILL report r1's unchecked marks and reopen/carry r1's
+// audit to the PR gate.
+func TestWP2121HoldOnlyRestartPreservesUncheckedMarksOnSuccessor(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Unchecked high auth issue")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Not a bug"}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate holdOnly restart after mark check failed on r1.
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, arm, round_index, created_at)
+		VALUES (?, ?, ?, ?, ?, 1, ?)`, r1, e.task.ID, e.p.ID, sonnetID, AgainEnough, e.s.nowMS())
+	e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.check_err', 'runner down', '$.check_err_at', ?) WHERE id = ?`, e.s.nowMS(), r1)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("expected successor round r2")
+	}
+	if un := e.s.uncheckedOf(e.ctx, e.round(r2), true); !strings.Contains(un, "runner down") {
+		t.Fatalf("uncheckedOf(r2) lost r1's failed mark check: %q", un)
+	}
+	// Carry audits for r2 onto a PR and verify r1's rejected high finding is reopened and carried!
+	var forgeID int64
+	if err := e.s.db.R.QueryRow(`SELECT forge_id FROM code_audits WHERE id = ?`, sonnetID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	e.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, created_at, updated_at)
+		VALUES (?, 'acme/app', 404, 'Test PR', 'https://git.example/acme/app/pull/404', 'open', 'wp-1-first', 'main', ?, ?, ?)`,
+		forgeID, lineageSHA2, now, now)
+	var prRowID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 404`).Scan(&prRowID); err != nil {
+		t.Fatal(err)
+	}
+	e.s.carryAudits(e.ctx, r2, prRowID, 404)
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, sonnetID).Scan(&prID); err != nil || prID != prRowID {
+		t.Fatalf("r1 audit was not carried to PR: pr_id=%d, err=%v", prID, err)
+	}
+	var state string
+	if err := e.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&state); err != nil || state != "open" {
+		t.Fatalf("r1 unverified rejected high finding was not reopened: state=%q, err=%v", state, err)
+	}
+}
+
+// Audit 2825.5: when round 1's rejection was verified by a clean done mark
+// check and an external push then restarts the round via startOverAfterMove,
+// the successor's roundContext and againEarlier must keep that rejection as
+// verified (not unverified/dropped).
+func TestWP2121ExternalPushPreservesCheckVerifiedRejections(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Already-verified false positive")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Guarded upstream"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA1 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	chk := e.poll(e.admin, e.box, RunnerPoll{})
+	if chk.Job == nil {
+		t.Fatal("expected check job")
+	}
+	// Mark check agrees (0 findings), but an external push happened before PR open!
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.finishAuditAtSHA(chk.Job, lineageSHA1, "low")
+	e.s.Wait()
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("expected successor round r2 after external push")
+	}
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	if strings.Contains(ctxText, "rejected, unverified") {
+		t.Fatalf("check-verified rejection was mislabeled unverified after external push:\n%s", ctxText)
+	}
+	if !strings.Contains(ctxText, "(high, rejected): Already-verified false positive") {
+		t.Fatalf("roundContext missing verified rejection:\n%s", ctxText)
+	}
+	loop, err := e.s.againLoopOf(e.ctx, r2, e.round(r2).runID.Int64)
+	if err != nil {
+		t.Fatalf("againLoopOf: %v", err)
+	}
+	earlier, err := e.s.againEarlier(e.ctx, loop, nil)
+	if err != nil {
+		t.Fatalf("againEarlier: %v", err)
+	}
+	foundVerified := false
+	for _, f := range earlier {
+		if f.title == "Already-verified false positive" && f.verified && f.state == "rejected" {
+			foundVerified = true
+		}
+	}
+	if !foundVerified {
+		t.Fatalf("againEarlier dropped or unverified check-verified rejection after external push: %+v", earlier)
+	}
+}

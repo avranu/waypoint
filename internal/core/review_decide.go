@@ -924,6 +924,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	case doShip, doShipCarried, doFinish:
 		err = s.shipReviewed(ctx, id)
 	case doRelease:
+		if in.Check == checkResolvedFixed {
+			// Audit #2825.1: releasing a round whose post-check fix was never
+			// pushed must persist unchecked_post_check so MergePR/autoArm/
+			// armByLabel refuse to arm the stale commit until verified.
+			s.noteUncheckedPostCheck(ctx, id)
+		}
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		if err == nil {
 			if r != nil && r.state == RoundRunning {

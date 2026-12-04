@@ -620,6 +620,8 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 		didnt := s.checkDidntRun(ctx, e.id)
 		if e.state != RoundDone || didnt != "" {
 			unverified[e.id] = true
+		}
+		if didnt != "" {
 			continue
 		}
 		doneChecks, derr := s.allRoundCheckIDs(ctx, s.db.R, e.id, true)
@@ -713,9 +715,17 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 					return held, "", err
 				}
 			} else if in.AuditID != 0 && shortCheckSHA(headSHA) != "" {
-				var toSHA string
-				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-					return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+				// Audit #2825.6: if the initial mark check could not be asked
+				// (check_err != "", cid == 0) and a decision was already recorded
+				// for this exact commit before a transient CreatePR failure, allow
+				// retrying the same commit rather than rejecting it as moved.
+				storedBP := roundBeforePR(ctx, s.db.R, round)
+				sameDecidedUnchecked := storedBP != nil && storedBP.CheckErr != "" && storedBP.DecidedHeadSHA != "" && sameSHA(headSHA, storedBP.DecidedHeadSHA)
+				if !sameDecidedUnchecked {
+					var toSHA string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+					}
 				}
 			}
 		}
@@ -747,6 +757,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return reportHold(g.key, g.label(), index, bp.Base), "", nil
 	case doRelease:
 		s.writeLogged(ctx, "record why a round was released at its ship", `UPDATE work_log SET reason = ? WHERE id = ? AND state = ?`, out.Why, round, in.State)
+		if in.Check == checkResolvedFixed {
+			s.noteUncheckedPostCheck(ctx, round)
+			if bp.facts != nil {
+				bp.facts.uncheckedPostCheck = round
+			}
+		}
 		if bp.facts != nil {
 			bp.facts.released = round
 		}
@@ -809,6 +825,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			if err := d.insertOnce(ctx, t, at); err != nil {
 				return err
 			}
+			if decidedSHA := strings.TrimSpace(bp.HeadSHA); shortCheckSHA(decidedSHA) != "" {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.decided_head_sha', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, decidedSHA, round); err != nil {
+					return err
+				}
+			}
 			if capBlocking > 0 {
 				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != ''`, capBlocking, round); err != nil {
 					return err
@@ -843,6 +864,21 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		capBlocking = capBlockingCount(findings, audit, passed)
 		if err := record(); err != nil {
 			return "", "", err
+		}
+		// Audit #2825.3: in holdOnly mode (server-side ship after a failed mark
+		// check), no PR will be created by OpenPullRequest — report that
+		// accurately and stop instead of lying about an opened PR or scheduling
+		// a successor round past the cap.
+		if bp.facts != nil && bp.facts.holdOnly {
+			bp.facts.capNoOpen = true
+			if capBlocking > 0 {
+				bp.facts.capUnarmed = round
+				bp.facts.capBlocking = capBlocking
+				return "", fmt.Sprintf("%s reached the %d-round pre-PR review cap with %s still standing, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
+					g.label(), p.cap, plural1(capBlocking, "critical or high finding")), nil
+			}
+			return "", fmt.Sprintf("%s reached the %d-round pre-PR review cap, and its latest commit wasn't verified by a mark check; Waypoint did not open a pull request or start another review round.",
+				g.label(), p.cap), nil
 		}
 		if capBlocking > 0 {
 			if bp.facts != nil {
@@ -1740,16 +1776,19 @@ func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, p
 	}
 	var arm string
 	var uncheckedPost int
-	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, d.arm,
+	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, coalesce(d.arm, ''),
 			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.cap_blocking') END, 0),
 			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0)
 		FROM work_log w
-		JOIN review_again_decisions d ON d.round_id = w.id
+		LEFT JOIN review_again_decisions d ON d.round_id = w.id
 		WHERE w.kind = 'review' AND w.before_pr != ''
 			AND json_valid(w.before_pr)
 			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
 			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
-			AND d.arm NOT IN (?, ?)
+			AND (
+				(d.round_id IS NOT NULL AND d.arm NOT IN (?, ?))
+				OR coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0) != 0
+			)
 		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking, &uncheckedPost)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, 0, "", nil
@@ -1857,11 +1896,11 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
 		f.verified = checked[roundID] && purpose != AuditCheck && !disputed[fmt.Sprintf("%d.%d", auditID, ordinal)]
 		// Drop unverified non-filed marks from interrupted/failed rounds so they
-		// never act as repeat-suppression targets; keep completed RoundDone rounds
-		// whose mark check didn't run (with f.verified=false) so a healthy decision
-		// model can still detect repeats while parked fallback refuses suppression
-		// (WP-2121, Audit #2814.1).
-		if roundState != RoundDone && unverified[roundID] && !f.filed {
+		// never act as repeat-suppression targets; keep check-verified rejections
+		// (Audit #2825.5) and completed RoundDone rounds whose mark check didn't
+		// run (with f.verified=false) so a healthy decision model can still detect
+		// repeats while parked fallback refuses suppression (WP-2121, Audit #2814.1).
+		if roundState != RoundDone && unverified[roundID] && !f.filed && (f.state != "rejected" || !f.verified) {
 			continue
 		}
 		out = append(out, f)
@@ -2571,6 +2610,19 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			}
 		}
 		if fixedPost || headMoved {
+			// Audit #2825.2: bound per-round commit-keyed follow-up checks so a
+			// check-dispute/fix/push loop cannot spin forever past reviewRoundsCap.
+			const maxRoundChecks = 5
+			if len(doneChecks) >= maxRoundChecks {
+				capErr := fmt.Errorf("reached the %d-check cap for round #%d", maxRoundChecks, round)
+				s.log.WarnContext(ctx, "round reached its follow-up mark-check cap; marks stand unchecked", "round", round, "checks", len(doneChecks), "sha", short(headSHA))
+				s.noteCheckNotAsked(ctx, round, capErr)
+				s.noteUncheckedPostCheck(ctx, round)
+				if bp.facts != nil {
+					bp.facts.uncheckedPostCheck = round
+				}
+				return doneChecks, 0, "", true, false, nil
+			}
 			if shortCheckSHA(headSHA) == "" && toSHA != "" {
 				// Audit #2817.2: older wp clients omit HeadSHA; look up the live
 				// branch tip on the forge so post-check fixes still get verified.
@@ -3108,6 +3160,7 @@ func (bp *beforePR) clearShip() {
 	bp.TakenBy, bp.TakenAt, bp.CheckErr, bp.CheckErrAt = 0, 0, "", 0
 	bp.CapBlocking = 0
 	bp.UncheckedPostCheck = false
+	bp.DecidedHeadSHA = ""
 	bp.facts = nil
 }
 
