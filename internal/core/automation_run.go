@@ -112,7 +112,7 @@ func (s *Service) runAutomations(ctx context.Context, actor *Actor, e *Event) {
 			continue
 		}
 		if d := triggerDef(a.Rule.Trigger.Event); d != nil && d.Watch != nil {
-			s.startWatch(ctx, a, d, e)
+			s.startWatch(ctx, actor, a, d, e)
 			continue
 		}
 		s.runAutomation(ctx, actor, a, e)
@@ -508,9 +508,12 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	a.Rule = *rule
 	user := SystemActor().User
 	if run.actorID != 0 {
-		if u, err := s.userByID(ctx, s.db.R, run.actorID); err == nil && !u.Disabled {
-			user = u
+		u, err := s.userByID(ctx, s.db.R, run.actorID)
+		if err != nil || u.Disabled {
+			fail(errors.New("the user who triggered this automation is disabled or gone"))
+			return
 		}
+		user = u
 	}
 	n := automationBudget
 	e := run.Event
@@ -682,6 +685,9 @@ type pendingWait struct {
 	projectID    sql.NullInt64
 	key, match   string
 	event        string
+	actorID      sql.NullInt64
+	permissions  sql.NullString
+	depth        int
 }
 
 // matchWaits resolves the waits an arriving event satisfies; the runs
@@ -695,7 +701,7 @@ func (s *Service) matchWaits(ctx context.Context, e *Event) {
 			return
 		}
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, automation_id, run_id, project_id, key, match, event FROM automation_waits WHERE resolved_at IS NULL AND kind = ?`, e.Kind)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, automation_id, run_id, project_id, key, match, event, actor_id, permissions, depth FROM automation_waits WHERE resolved_at IS NULL AND kind = ?`, e.Kind)
 	if err != nil {
 		s.log.ErrorContext(ctx, "load automation waits", "err", err)
 		return
@@ -705,7 +711,7 @@ func (s *Service) matchWaits(ctx context.Context, e *Event) {
 	var unscoped []pendingWait
 	for rows.Next() {
 		var w pendingWait
-		if err := rows.Scan(&w.id, &w.automationID, &w.runID, &w.projectID, &w.key, &w.match, &w.event); err != nil {
+		if err := rows.Scan(&w.id, &w.automationID, &w.runID, &w.projectID, &w.key, &w.match, &w.event, &w.actorID, &w.permissions, &w.depth); err != nil {
 			continue
 		}
 		if w.projectID.Valid && w.projectID.Int64 != e.ProjectID {
@@ -813,15 +819,34 @@ func (s *Service) resolveWait(ctx context.Context, w pendingWait, outcome string
 	if json.Unmarshal([]byte(w.event), &ev) != nil || ev.Kind == "" {
 		return
 	}
+	if w.depth >= maxAutomationDepth {
+		s.log.WarnContext(ctx, "automation watch skipped: depth limit reached", "automation", a.Name, "depth", w.depth)
+		return
+	}
+	user := SystemActor().User
+	if w.actorID.Valid && w.actorID.Int64 != 0 {
+		u, err := s.userByID(ctx, s.db.R, w.actorID.Int64)
+		if err != nil || u.Disabled {
+			s.log.WarnContext(ctx, "automation watch skipped: triggering user disabled or gone",
+				"automation", a.Name, "actor_id", w.actorID.Int64, "err", err)
+			return
+		}
+		user = u
+	}
+	waitActor := &Actor{
+		User:        user,
+		Depth:       w.depth,
+		Permissions: permissionSet(parsePermissions(w.permissions)),
+	}
 	ev.At = s.now().UTC()
-	if _, err := s.startRun(ctx, SystemActor(), a, &ev, fireOpts{Via: "event"}); err != nil {
+	if _, err := s.startRun(ctx, waitActor, a, &ev, fireOpts{Via: "event"}); err != nil {
 		s.log.WarnContext(ctx, "automation failed to start", "automation", a.Name, "err", err)
 	}
 }
 
 // ExpireAutomationWaits ends the waits whose time has come.
 func (s *Service) ExpireAutomationWaits(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, automation_id, run_id, project_id, key, match, event FROM automation_waits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, automation_id, run_id, project_id, key, match, event, actor_id, permissions, depth FROM automation_waits
 		WHERE resolved_at IS NULL AND timeout_at <= ? ORDER BY timeout_at LIMIT 200`, s.nowMS())
 	if err != nil {
 		s.log.ErrorContext(ctx, "load automation waits", "err", err)
@@ -830,7 +855,7 @@ func (s *Service) ExpireAutomationWaits(ctx context.Context) {
 	var due []pendingWait
 	for rows.Next() {
 		var w pendingWait
-		if err := rows.Scan(&w.id, &w.automationID, &w.runID, &w.projectID, &w.key, &w.match, &w.event); err == nil {
+		if err := rows.Scan(&w.id, &w.automationID, &w.runID, &w.projectID, &w.key, &w.match, &w.event, &w.actorID, &w.permissions, &w.depth); err == nil {
 			due = append(due, w)
 		}
 	}
@@ -842,8 +867,9 @@ func (s *Service) ExpireAutomationWaits(ctx context.Context) {
 }
 
 // startWatch begins watching for the event that should follow this one; if
-// it doesn't come within the trigger's time, the automation runs.
-func (s *Service) startWatch(ctx context.Context, a *Automation, d *TriggerDef, e *Event) {
+// it doesn't come within the trigger's time, the automation runs with the
+// triggering actor's identity, permissions, and depth (WP-2190).
+func (s *Service) startWatch(ctx context.Context, actor *Actor, a *Automation, d *TriggerDef, e *Event) {
 	after, err := ParseWaitDuration(a.Rule.Trigger.str(d.Watch.After))
 	if err != nil || after <= 0 {
 		return
@@ -852,13 +878,24 @@ func (s *Service) startWatch(ctx context.Context, a *Automation, d *TriggerDef, 
 	if d.Watch.Key != nil {
 		key = d.Watch.Key(e)
 	}
-	var pid any
+	var pid, actorID any
 	if e.ProjectID != 0 {
 		pid = e.ProjectID
 	}
+	var perms []Permission
+	depth := 0
+	if actor != nil {
+		if actor.User != nil && actor.User.ID != 0 {
+			actorID = actor.User.ID
+		}
+		if actor.Permissions != nil {
+			perms = actor.Permissions.List()
+		}
+		depth = actor.Depth
+	}
 	now := s.nowMS()
-	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO automation_waits(automation_id, project_id, kind, key, match, timeout_at, created_at, event) VALUES (?,?,?,?,?,?,?,?)`,
-		a.ID, pid, d.Watch.Until, key, d.Watch.Match, now+after.Milliseconds(), now, eventJSON(e)); err != nil {
+	if _, err := s.db.W.ExecContext(ctx, `INSERT INTO automation_waits(automation_id, project_id, kind, key, match, timeout_at, created_at, event, actor_id, permissions, depth) VALUES (?,?,?,?,?,?,?,?,?,?,?)`,
+		a.ID, pid, d.Watch.Until, key, d.Watch.Match, now+after.Milliseconds(), now, eventJSON(e), actorID, permissionsJSON(perms), depth); err != nil {
 		s.log.ErrorContext(ctx, "watch for an event", "automation", a.Name, "err", err)
 	}
 }

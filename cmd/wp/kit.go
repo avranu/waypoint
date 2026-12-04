@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -14,6 +15,9 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 var kitCmd = &command{
@@ -680,16 +684,59 @@ func kitAdd(c *cli, args []string) error {
 		Path    string `json:"path"`
 		Content string `json:"content"`
 	}
+	const maxKitAddFileBytes = 1 << 20
 	var files []file
+	checkText := func(label string, b []byte) (string, error) {
+		if !utf8.Valid(b) || slices.Contains(b, 0) {
+			return "", fmt.Errorf("%s isn't a text file: the kit takes text files only", label)
+		}
+		text := string(b)
+		if core.KitSensitiveContent(text) {
+			return "", fmt.Errorf("refusing to upload %s: looks like a private key", label)
+		}
+		return text, nil
+	}
+	readBounded := func(label string, r io.Reader) ([]byte, error) {
+		b, err := io.ReadAll(io.LimitReader(r, maxKitAddFileBytes+1))
+		if err != nil {
+			return nil, err
+		}
+		if len(b) > maxKitAddFileBytes {
+			return nil, fmt.Errorf("%s is too large (at most 1 MB)", label)
+		}
+		return b, nil
+	}
 	readText := func(p string) (string, error) {
-		b, err := os.ReadFile(p) // #nosec G304 -- the file the person asked to share
+		st, err := os.Lstat(p)
 		if err != nil {
 			return "", err
 		}
-		if !utf8.Valid(b) || slices.Contains(b, 0) {
-			return "", fmt.Errorf("%s isn't a text file: the kit takes text files only", p)
+		if st.Mode()&os.ModeSymlink != 0 {
+			return "", fmt.Errorf("refusing to upload symlink %s: replace it with a regular file", p)
 		}
-		return string(b), nil
+		if !st.Mode().IsRegular() {
+			return "", fmt.Errorf("refusing to upload non-regular file %s", p)
+		}
+		abs, err := filepath.Abs(p)
+		if err != nil {
+			return "", err
+		}
+		if core.KitSensitivePath(filepath.ToSlash(abs)) {
+			return "", fmt.Errorf("refusing to upload sensitive file %s", p)
+		}
+		if st.Size() > maxKitAddFileBytes {
+			return "", fmt.Errorf("%s is too large (at most 1 MB)", p)
+		}
+		f, err := os.Open(p) // #nosec G304 -- the file the person asked to share
+		if err != nil {
+			return "", err
+		}
+		defer func() { _ = f.Close() }()
+		b, err := readBounded(p, f)
+		if err != nil {
+			return "", err
+		}
+		return checkText(p, b)
 	}
 	n := *name
 	switch kind {
@@ -701,24 +748,70 @@ func kitAdd(c *cli, args []string) error {
 		if _, err := os.Stat(filepath.Join(dir, "SKILL.md")); err != nil {
 			return fmt.Errorf("%s has no SKILL.md", dir)
 		}
-		abs, _ := filepath.Abs(dir)
+		abs, err := filepath.Abs(dir)
+		if err != nil {
+			return err
+		}
 		n = cmpStr(n, filepath.Base(abs))
-		err := filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
+		walkRoot, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return err
+		}
+		root, err := os.OpenRoot(walkRoot)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = root.Close() }()
+		err = filepath.WalkDir(walkRoot, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
 			}
+			if p == walkRoot {
+				return nil
+			}
+			rel, err := filepath.Rel(walkRoot, p)
+			if err != nil {
+				return err
+			}
+			relSlash := filepath.ToSlash(rel)
 			if d.IsDir() {
-				if d.Name() == ".git" || d.Name() == "__pycache__" || d.Name() == "node_modules" {
+				if kitSkippedDir(d.Name()) {
 					return filepath.SkipDir
+				}
+				if core.KitSensitiveDir(d.Name()) {
+					return fmt.Errorf("refusing to upload sensitive directory %s: remove it from %s before running wp kit add", relSlash, dir)
 				}
 				return nil
 			}
-			rel, _ := filepath.Rel(dir, p)
-			text, err := readText(p)
+			if d.Type()&fs.ModeSymlink != 0 {
+				return fmt.Errorf("refusing to upload symlink %s: replace it with a regular file or remove it", relSlash)
+			}
+			if !d.Type().IsRegular() {
+				return fmt.Errorf("refusing to upload non-regular file %s", relSlash)
+			}
+			if d.Name() == ".DS_Store" {
+				return nil
+			}
+			if core.KitSensitivePath(relSlash) {
+				return fmt.Errorf("refusing to upload sensitive file %s: remove it from %s before running wp kit add", relSlash, dir)
+			}
+			if info, ierr := d.Info(); ierr == nil && info.Size() > maxKitAddFileBytes {
+				return fmt.Errorf("%s is too large (at most 1 MB)", relSlash)
+			}
+			f, err := root.Open(rel)
 			if err != nil {
 				return err
 			}
-			files = append(files, file{Path: filepath.ToSlash(rel), Content: text})
+			b, rerr := readBounded(relSlash, f)
+			_ = f.Close()
+			if rerr != nil {
+				return rerr
+			}
+			text, err := checkText(relSlash, b)
+			if err != nil {
+				return err
+			}
+			files = append(files, file{Path: relSlash, Content: text})
 			return nil
 		})
 		if err != nil {
@@ -786,10 +879,32 @@ func kitAdd(c *cli, args []string) error {
 	})
 }
 
+var hookBaseSafeRE = lazyre.New(`^[A-Za-z0-9._-]+$`)
+
+func kitSkippedDir(name string) bool {
+	switch name {
+	case ".git", "__pycache__", "node_modules", ".venv", "venv":
+		return true
+	}
+	return false
+}
+
+// shellSingleQuote quotes s for POSIX sh so no character inside is expanded.
+func shellSingleQuote(s string) string {
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
 // hookScriptCommand runs a hook script shipped in a plugin through its
 // interpreter (the forge API commits it without the executable bit).
+// Any filename with characters outside [A-Za-z0-9._-] is single-quoted so
+// shell metacharacters ($, `, ", \, spaces, etc.) cannot execute (WP-2190).
 func hookScriptCommand(base string) string {
-	p := `"${CLAUDE_PLUGIN_ROOT}/hooks/` + base + `"`
+	var p string
+	if hookBaseSafeRE.MatchString(base) {
+		p = `"${CLAUDE_PLUGIN_ROOT}/hooks/` + base + `"`
+	} else {
+		p = `"${CLAUDE_PLUGIN_ROOT}"` + shellSingleQuote("/hooks/"+base)
+	}
 	switch filepath.Ext(base) {
 	case ".sh", ".bash":
 		return "bash " + p

@@ -467,3 +467,135 @@ func TestOldRunnersNeverGetAReview(t *testing.T) {
 	}
 	_ = ctx
 }
+
+// WP-2190: a bot-review runner owner who is removed from the project or
+// disabled must not receive review jobs on their runner (neither explicit CLI
+// chains nor localReviewFallback nor direct EnqueueRunnerJob).
+func TestBotReviewSkipsRemovedAndDisabledRunnerOwner(t *testing.T) {
+	ae, _ := runnerChainEnv(t)
+	oldMin := runnerCallMin
+	runnerCallMin = 500 * time.Millisecond
+	t.Cleanup(func() { runnerCallMin = oldMin })
+	bob := ae.user("bob", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "bob", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	bobBox := ae.runner(bob, "bob-review", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine}
+	})
+
+	list, err := ae.s.ListAutomations(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var rule *Automation
+	for _, a := range list {
+		if a.Name == "Review pull requests" {
+			rule = a
+		}
+	}
+	if rule == nil {
+		t.Fatal("no review rule")
+	}
+	r := rule.Rule
+	r.Actions[0].Models = []ChainModel{{CLI: "claude", Model: "sonnet"}, {ProviderID: ae.providerID(), Model: museModel}}
+	if _, err := ae.s.UpdateAutomation(ae.ctx, bob, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+	ae.llm.answers[museModel] = `{"findings":[]}`
+
+	// Remove bob from the project: bob's runner must NOT receive the PR review job.
+	if err := ae.s.RemoveMember(ae.ctx, ae.admin, ae.p.Key, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	pr := ForgePR{Number: 41, Title: "Private fix", Author: "robin", HeadRef: "priv-fix", HeadSHA: "4141414aaaa", State: "open", HeadRepo: "me/app"}
+	ae.pullHook("opened", pr)
+	runs := ae.drain()
+	if len(runs) != 1 || runs[0].Status != "done" || len(runs[0].Log) < 2 || runs[0].Log[0].Outcome != "unavailable" {
+		t.Fatalf("removed owner explicit runner: runs = %+v", runs)
+	}
+	if w := ae.rpoll(bob, bobBox); w.Job != nil {
+		t.Fatalf("removed member bob received a review runner job: %+v", w.Job)
+	}
+
+	// localReviewFallback must also refuse bob's runner when bob is not a member.
+	scCtx := withRunnerScope(ae.ctx, &runnerScope{
+		owner: bob.User.ID, projectID: ae.p.ID, author: "robin",
+		repo: "https://git.example.com/me/app.git", base: "4141414aaaa", runID: 41, attempt: 1,
+	})
+	if cands, owner, _ := ae.s.localReviewFallback(scCtx, nil, [][]ChainModel{{{ProviderID: ae.providerID(), Model: museModel}}}); len(cands) != 0 || owner != 0 {
+		t.Fatalf("localReviewFallback offered removed member's runner: cands=%+v owner=%d", cands, owner)
+	}
+
+	// Disabled project member: even while still listed in project_members, disabling
+	// carol stops bot-review runner jobs and ownerRunners / EnqueueRunnerJob.
+	carol := ae.user("carol", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "carol", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	carolBox := ae.runner(carol, "carol-review", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+		r.Features = []string{FeatureConfine}
+	})
+	if _, err := ae.s.UpdateAutomation(ae.ctx, carol, rule.ID, AutomationInput{Rule: &r}); err != nil {
+		t.Fatal(err)
+	}
+	off := true
+	if _, err := ae.s.UpdateUser(ae.ctx, ae.admin, carol.User.ID, UserPatch{Disabled: &off}); err != nil {
+		t.Fatal(err)
+	}
+	pr2 := ForgePR{Number: 42, Title: "Private fix 2", Author: "robin", HeadRef: "priv-fix-2", HeadSHA: "4242424aaaa", State: "open", HeadRepo: "me/app"}
+	ae.pullHook("opened", pr2)
+	runs = ae.drain()
+	if len(runs) != 1 || runs[0].Status != "done" || len(runs[0].Log) < 2 || runs[0].Log[0].Outcome != "unavailable" {
+		t.Fatalf("disabled owner explicit runner: runs = %+v", runs)
+	}
+	if w := ae.rpoll(carol, carolBox); w.Job != nil {
+		t.Fatalf("disabled user carol received a review runner job: %+v", w.Job)
+	}
+	raw, _ := json.Marshal(AgentJob{CLI: "claude", Prompt: "review", Repo: "https://git.example.com/me/app.git"})
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: carol.User.ID, ProjectID: ae.p.ID, Source: "bot_run", Input: raw}); err == nil {
+		t.Fatal("EnqueueRunnerJob accepted a job for a disabled owner")
+	}
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: bob.User.ID, ProjectID: ae.p.ID, Source: "bot_run", Input: raw}); err == nil {
+		t.Fatal("EnqueueRunnerJob accepted a bot_run job for a removed project member")
+	}
+
+	// Non-bot_run sources (e.g. babysit on a repo attached to multiple projects)
+	// remain allowed for an enabled user even when ProjectID is another attached project.
+	agentRaw, _ := json.Marshal(AgentJob{CLI: "claude", Prompt: "fix", Repo: "https://git.example.com/me/app.git"})
+	if _, err := ae.s.EnqueueRunnerJob(ae.ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: bob.User.ID, ProjectID: ae.p.ID, Source: babysitSource, Input: agentRaw}); err != nil {
+		t.Fatalf("EnqueueRunnerJob regressed babysit for multi-project repo owner: %v", err)
+	}
+
+	// A run_command project automation saved by a user who is later removed from
+	// the project must also refuse to run on their runner.
+	dave := ae.user("dave", false)
+	if err := ae.s.SetMember(ae.ctx, ae.admin, ae.p.Key, "dave", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	daveBox := ae.runner(dave, "dave-box", nil)
+	cmdAuto, err := ae.s.CreateAutomation(ae.ctx, dave, ae.p.Key, AutomationInput{
+		Name: str("Dave command"),
+		Rule: &Rule{
+			Trigger: Trigger{Event: "created"},
+			Actions: []Action{{Type: "run_command", Extra: map[string]any{"command": "echo hi", "dir": "/work"}}},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := ae.s.RemoveMember(ae.ctx, ae.admin, ae.p.Key, "dave"); err != nil {
+		t.Fatal(err)
+	}
+	ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Trigger removed saver"})
+	ae.work()
+	if w := ae.rpoll(dave, daveBox); w.Job != nil {
+		t.Fatalf("removed member dave received a run_command runner job: %+v", w.Job)
+	}
+	cmdRuns, err := ae.s.ListAutomationRuns(ae.ctx, ae.admin, cmdAuto.ID, 5, 0)
+	if err != nil || len(cmdRuns) != 1 || ae.runStatus(cmdRuns[0]).Status != RunFailed {
+		t.Fatalf("removed saver run_command runs = %+v (err=%v), want 1 failed run", cmdRuns, err)
+	}
+}

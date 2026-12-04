@@ -22,7 +22,75 @@ const (
 	maxKitAddBytes = 1 << 20
 )
 
-var kitCompNameRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+var (
+	kitCompNameRE = lazyre.New(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	kitPEMKeyRE   = lazyre.New(`-----BEGIN [A-Z0-9 ]*PRIVATE KEY( BLOCK)?-----`)
+)
+
+// KitSensitiveDir reports whether a directory name should never be uploaded to
+// the shared agent kit (WP-2190).
+func KitSensitiveDir(name string) bool {
+	switch strings.ToLower(name) {
+	case ".ssh", ".aws", ".gnupg", ".kube", "secrets":
+		return true
+	}
+	return false
+}
+
+// KitSensitivePath reports whether a slash-separated file path looks like a
+// secret, private key, or credential file that must not be uploaded to the
+// shared agent kit (WP-2190). Committed .env templates (.env.example,
+// .env.sample, .env.template, .env.dist) and SSH public keys (*.pub) are allowed.
+func KitSensitivePath(p string) bool {
+	parts := strings.Split(strings.Trim(p, "/"), "/")
+	if len(parts) == 0 {
+		return false
+	}
+	for _, dir := range parts[:len(parts)-1] {
+		if KitSensitiveDir(dir) {
+			return true
+		}
+	}
+	base := strings.ToLower(parts[len(parts)-1])
+	if base == "" {
+		return false
+	}
+	if len(parts) >= 2 && strings.EqualFold(parts[len(parts)-2], ".docker") && base == "config.json" {
+		return true
+	}
+	switch base {
+	case ".env.example", ".env.sample", ".env.template", ".env.dist":
+		return false
+	case ".env", ".envrc", "credentials", "credentials.json", ".git-credentials", ".netrc", ".npmrc", ".pypirc", ".htpasswd", ".pgpass",
+		"secrets.yaml", "secrets.yml", "secrets.json", "secrets.toml",
+		"terraform.tfstate",
+		"id_rsa", "id_ed25519", "id_ecdsa", "id_dsa":
+		return true
+	}
+	if strings.HasPrefix(base, ".env.") || strings.HasSuffix(base, ".env") || strings.HasPrefix(base, "terraform.tfstate.") {
+		return true
+	}
+	for _, ext := range []string{".pem", ".key", ".ppk", ".p12", ".pfx", ".jks", ".keystore", ".credentials"} {
+		if strings.HasSuffix(base, ext) {
+			return true
+		}
+	}
+	if strings.Contains(base, ".sops.") {
+		return true
+	}
+	for _, pfx := range []string{"id_rsa.", "id_rsa_", "id_rsa-", "id_ed25519.", "id_ed25519_", "id_ed25519-", "id_ecdsa.", "id_ecdsa_", "id_ecdsa-", "id_dsa.", "id_dsa_", "id_dsa-"} {
+		if strings.HasPrefix(base, pfx) && !strings.HasSuffix(base, ".pub") {
+			return true
+		}
+	}
+	return false
+}
+
+// KitSensitiveContent reports whether text appears to contain private key
+// material that must not be uploaded to the shared agent kit (WP-2190).
+func KitSensitiveContent(content string) bool {
+	return kitPEMKeyRE.MatchString(content)
+}
 
 // KitAddInput is one thing to share.
 type KitAddInput struct {
@@ -76,6 +144,8 @@ func (s *Service) AddToKit(ctx context.Context, actor *Actor, in KitAddInput) (*
 		return nil, invalid("at most %d files", maxKitAddFiles)
 	case len(in.Message) > 4096 || len(in.Description) > 500:
 		return nil, invalid("the message can be at most 4 KB and the description 500 characters")
+	case KitSensitiveContent(in.Hooks) || KitSensitiveContent(in.Message) || KitSensitiveContent(in.Description):
+		return nil, invalid("refusing to add private key material to the agent kit")
 	}
 	total := 0
 	seen := map[string]bool{}
@@ -86,6 +156,12 @@ func (s *Service) AddToKit(ctx context.Context, actor *Actor, in KitAddInput) (*
 		seen[f.Path] = true
 		if !utf8.ValidString(f.Content) || strings.ContainsRune(f.Content, 0) {
 			return nil, invalid("%s isn't a text file: the kit takes text files only", f.Path)
+		}
+		if KitSensitivePath(f.Path) {
+			return nil, invalid("refusing to add sensitive file %s to the agent kit", f.Path)
+		}
+		if KitSensitiveContent(f.Content) {
+			return nil, invalid("refusing to add %s to the agent kit: looks like a private key", f.Path)
 		}
 		total += len(f.Content)
 	}

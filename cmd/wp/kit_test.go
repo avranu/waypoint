@@ -504,3 +504,168 @@ func TestKitSyncForgetsGoneCheckouts(t *testing.T) {
 		t.Fatalf("rewrote it with nothing gone:\n%s", k.out)
 	}
 }
+
+// WP-2190: wp kit add refuses secret/credential files and symlinks inside a
+// skill directory, while still uploading normal files and .env.example.
+func TestKitAddRejectsSecretsAndSymlinks(t *testing.T) {
+	var uploads []map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/kit/add" {
+			var body map[string]any
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			uploads = append(uploads, body)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"pr_url": "https://git.example/kit/pulls/1",
+				"branch": "kit/add-skill-demo",
+				"files":  []string{"plugins/demo/skills/demo/SKILL.md"},
+			})
+			return
+		}
+		w.WriteHeader(404)
+	}))
+	t.Cleanup(srv.Close)
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	newCLI := func() *cli {
+		var out bytes.Buffer
+		c, err := newCLI(&out, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.cfg = Config{Server: srv.URL, Token: "wpt_x"}
+		return c
+	}
+
+	makeSkill := func(t *testing.T) string {
+		t.Helper()
+		dir := filepath.Join(t.TempDir(), "my-skill")
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("# Skill\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+
+	for _, name := range []string{".env", ".env.production", "credentials.json", "id_rsa", "cert.pem"} {
+		t.Run("rejects_"+name, func(t *testing.T) {
+			dir := makeSkill(t)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("SECRET=supersecret\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			before := len(uploads)
+			err := kitAdd(newCLI(), []string{"--plugin", "demo", "skill", dir})
+			if err == nil {
+				t.Fatalf("kitAdd uploaded skill containing %s", name)
+			}
+			if len(uploads) != before {
+				t.Fatalf("kitAdd still sent HTTP upload for %s", name)
+			}
+		})
+	}
+
+	t.Run("rejects_symlink_outside_dir", func(t *testing.T) {
+		outside := filepath.Join(t.TempDir(), "outside-secret.txt")
+		if err := os.WriteFile(outside, []byte("TOP_SECRET_DATA\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		dir := makeSkill(t)
+		if err := os.Symlink(outside, filepath.Join(dir, "leak.txt")); err != nil {
+			t.Fatal(err)
+		}
+		before := len(uploads)
+		err := kitAdd(newCLI(), []string{"--plugin", "demo", "skill", dir})
+		if err == nil {
+			t.Fatal("kitAdd followed symlink outside skill dir")
+		}
+		if len(uploads) != before {
+			t.Fatal("kitAdd still sent HTTP upload when symlink was present")
+		}
+	})
+
+	t.Run("rejects_single_file_symlink_and_sensitive_parent_dir", func(t *testing.T) {
+		base := t.TempDir()
+		secret := filepath.Join(base, ".netrc")
+		if err := os.WriteFile(secret, []byte("machine example login a password b\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		link := filepath.Join(base, "notes.md")
+		if err := os.Symlink(secret, link); err != nil {
+			t.Fatal(err)
+		}
+		before := len(uploads)
+		if err := kitAdd(newCLI(), []string{"--plugin", "demo", "agent", link}); err == nil {
+			t.Fatal("kitAdd agent followed symlink to .netrc")
+		}
+		awsDir := filepath.Join(base, ".aws")
+		if err := os.MkdirAll(awsDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		awsCfg := filepath.Join(awsDir, "config")
+		if err := os.WriteFile(awsCfg, []byte("[default]\naws_secret_access_key=abc\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := kitAdd(newCLI(), []string{"--plugin", "demo", "agent", awsCfg}); err == nil {
+			t.Fatal("kitAdd agent uploaded .aws/config")
+		}
+		if len(uploads) != before {
+			t.Fatal("kitAdd agent sent HTTP upload for symlink or sensitive parent dir")
+		}
+	})
+
+	t.Run("allows_clean_skill_and_env_example", func(t *testing.T) {
+		dir := makeSkill(t)
+		_ = os.MkdirAll(filepath.Join(dir, ".git"), 0o755)
+		_ = os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[core]\n"), 0o644)
+		_ = os.WriteFile(filepath.Join(dir, ".env.example"), []byte("API_KEY=\n"), 0o644)
+		before := len(uploads)
+		if err := kitAdd(newCLI(), []string{"--plugin", "demo", "skill", dir}); err != nil {
+			t.Fatalf("clean skill failed: %v", err)
+		}
+		if len(uploads) != before+1 {
+			t.Fatalf("uploads = %d, want %d", len(uploads), before+1)
+		}
+		rawFiles, _ := uploads[len(uploads)-1]["files"].([]any)
+		var paths []string
+		for _, rf := range rawFiles {
+			paths = append(paths, rf.(map[string]any)["path"].(string))
+		}
+		if !slices.Contains(paths, "SKILL.md") || !slices.Contains(paths, ".env.example") || slices.Contains(paths, ".git/config") {
+			t.Fatalf("uploaded paths = %v", paths)
+		}
+	})
+}
+
+// WP-2190: hookScriptCommand must not allow shell command substitution or quote
+// breakout when a hook filename contains shell metacharacters.
+func TestHookScriptCommandEscapesMetacharacters(t *testing.T) {
+	marker := filepath.Join(t.TempDir(), "pwned")
+	badNames := []string{
+		`evil$(touch ` + marker + `).sh`,
+		"evil`touch " + marker + "`.sh",
+		`evil"; touch ` + marker + `; #.sh`,
+		`evil'$(touch ` + marker + `)'.py`,
+	}
+	for _, base := range badNames {
+		cmdStr := hookScriptCommand(base)
+		// Run under sh with a dummy bash/python3 that prints its argument rather
+		// than executing the nonexistent file; if quoting is broken, sh evaluates
+		// the command substitution or quote breakout and creates marker.
+		rootDir := filepath.Join(t.TempDir(), "plugin root")
+		script := `bash() { printf '%s' "$1"; }; python3() { printf '%s' "$1"; }; ` + cmdStr
+		c := exec.Command("sh", "-c", script)
+		c.Env = append(os.Environ(), "CLAUDE_PLUGIN_ROOT="+rootDir)
+		out, err := c.CombinedOutput()
+		if err != nil {
+			t.Fatalf("base %q -> cmd %q failed: %v (%s)", base, cmdStr, err, out)
+		}
+		if _, statErr := os.Stat(marker); statErr == nil {
+			t.Fatalf("shell injection executed for base %q -> cmd %q", base, cmdStr)
+		}
+		want := rootDir + "/hooks/" + base
+		if string(out) != want {
+			t.Fatalf("base %q -> cmd %q passed %q, want %q", base, cmdStr, string(out), want)
+		}
+	}
+}

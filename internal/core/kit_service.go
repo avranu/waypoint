@@ -231,7 +231,7 @@ func (s *Service) GetKit(ctx context.Context, actor *Actor) (*KitInfo, error) {
 		out.RepoURL = strings.TrimRight(f.BaseURL, "/") + "/" + k.repo
 	}
 	if k.kit != nil {
-		repos, err := s.attachedRepos(ctx)
+		repos, err := s.attachedRepos(ctx, actor)
 		if err != nil {
 			return nil, err
 		}
@@ -255,10 +255,19 @@ type attachedRepo struct {
 	projects []string
 }
 
-// attachedRepos are the repos attached to projects, each with its
-// projects' keys.
-func (s *Service) attachedRepos(ctx context.Context) ([]attachedRepo, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT r.repo, p.key FROM project_repos r JOIN projects p ON p.id = r.project_id ORDER BY lower(r.repo), p.key`)
+// attachedRepos are the repos attached to projects the actor may see, each
+// with its visible projects' keys (WP-2190).
+func (s *Service) attachedRepos(ctx context.Context, actor *Actor) ([]attachedRepo, error) {
+	if actor == nil || actor.User == nil {
+		return nil, nil
+	}
+	admin := actor.IsAdmin() || actor.Scope != nil
+	rows, err := s.db.R.QueryContext(ctx, `SELECT r.repo, p.key, p.id
+		FROM project_repos r
+		JOIN projects p ON p.id = r.project_id
+		LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
+		WHERE (? OR m.user_id IS NOT NULL)
+		ORDER BY lower(r.repo), p.key`, actor.ID(), admin)
 	if err != nil {
 		return nil, err
 	}
@@ -266,8 +275,12 @@ func (s *Service) attachedRepos(ctx context.Context) ([]attachedRepo, error) {
 	var out []attachedRepo
 	for rows.Next() {
 		var repo, key string
-		if err := rows.Scan(&repo, &key); err != nil {
+		var pid int64
+		if err := rows.Scan(&repo, &key, &pid); err != nil {
 			return nil, err
+		}
+		if actor.Scope != nil && actor.Scope[pid] == RoleNone {
+			continue
 		}
 		if n := len(out); n > 0 && strings.EqualFold(out[n-1].repo, repo) {
 			out[n-1].projects = append(out[n-1].projects, key)

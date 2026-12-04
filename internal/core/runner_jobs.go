@@ -564,6 +564,22 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 	case a.User.ID != 0 && owner != a.User.ID:
 		return nil, fmt.Errorf("a job runs only on your own runners: %w", ErrForbidden)
 	}
+	ownerUser, err := s.userByID(ctx, s.db.R, owner)
+	if err != nil {
+		return nil, err
+	}
+	if ownerUser.Disabled {
+		return nil, fmt.Errorf("this runner's owner is disabled: %w", ErrForbidden)
+	}
+	if in.ProjectID != 0 && in.Source == "bot_run" {
+		role, err := s.projectRole(ctx, s.db.R, &Actor{User: ownerUser}, in.ProjectID)
+		if err != nil {
+			return nil, err
+		}
+		if role == RoleNone {
+			return nil, fmt.Errorf("this runner's owner isn't a member of this project: %w", ErrForbidden)
+		}
+	}
 	if candidates == nil {
 		all, err := s.ownerRunners(ctx, owner)
 		if err != nil {
@@ -659,7 +675,7 @@ func (s *Service) EnqueueRunnerJob(ctx context.Context, a *Actor, in RunnerJobIn
 }
 
 func (s *Service) ownerRunners(ctx context.Context, owner int64) ([]*Runner, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? ORDER BY r.id`, owner)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+runnerCols+` FROM runners r JOIN users u ON u.id = r.owner_id WHERE r.owner_id = ? AND u.disabled = 0 ORDER BY r.id`, owner)
 	if err != nil {
 		return nil, err
 	}
