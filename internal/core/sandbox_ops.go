@@ -123,13 +123,14 @@ func (s *Service) RequestSandboxOp(ctx context.Context, actor *Actor, runnerID i
 	}
 	var id int64
 	err = s.write(ctx, actor, func(t *tx) error {
-		err := t.QueryRowContext(ctx, `SELECT id FROM sandbox_ops WHERE runner_id = ? AND op = ? AND user_name = ? AND done_at IS NULL`,
-			r.ID, in.Op, in.User).Scan(&id)
+		now := s.nowMS()
+		err := t.QueryRowContext(ctx, `SELECT id FROM sandbox_ops WHERE runner_id = ? AND op = ? AND user_name = ? AND done_at IS NULL AND requested_at >= ? ORDER BY id DESC LIMIT 1`,
+			r.ID, in.Op, in.User, now-sandboxOpExpiry.Milliseconds()).Scan(&id)
 		if err == nil || !errors.Is(err, sql.ErrNoRows) {
 			return err
 		}
 		if err := t.QueryRowContext(ctx, `INSERT INTO sandbox_ops(runner_id, op, user_name, user_kind, user_key, requested_by, requested_at)
-			VALUES (?,?,?,?,?,?,?) RETURNING id`, r.ID, in.Op, in.User, kind, key, actor.ID(), s.nowMS()).Scan(&id); err != nil {
+			VALUES (?,?,?,?,?,?,?) RETURNING id`, r.ID, in.Op, in.User, kind, key, actor.ID(), now).Scan(&id); err != nil {
 			return err
 		}
 		t.emit(&Event{Kind: EvSandboxOp, AdminOnly: true, Data: map[string]any{"runner": r.ID, "name": r.Name,

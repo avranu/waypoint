@@ -234,6 +234,13 @@ func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *Fo
 				if full.OpenedAt == nil {
 					full.OpenedAt = fp.OpenedAt
 				}
+				if fp.HeadRepo != "" && !strings.EqualFold(fp.HeadRepo, repo) &&
+					(full.HeadRepo == "" || strings.HasPrefix(full.HeadRepo, gitlabForkRepoPrefix)) {
+					full.HeadRepo = fp.HeadRepo
+					full.fromFork = full.fromFork || fp.fromFork
+				} else if fp.fromFork && !full.sameRepo && full.HeadRepo == "" {
+					full.fromFork = true
+				}
 				fp = full
 			} else {
 				s.log.WarnContext(ctx, "read pull request", "repo", repo, "number", fp.Number, "err", err)

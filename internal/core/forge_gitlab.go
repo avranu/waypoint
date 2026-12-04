@@ -39,14 +39,19 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 			DefaultBranch     string `json:"default_branch"`
 		} `json:"project"`
 		ObjectAttributes struct {
-			ID             int64  `json:"id"`
-			IID            int    `json:"iid"`
-			Title          string `json:"title"`
-			Description    string `json:"description"`
-			State          string `json:"state"`
-			URL            string `json:"url"`
-			Action         string `json:"action"`
-			SourceBranch   string `json:"source_branch"`
+			ID              int64  `json:"id"`
+			IID             int    `json:"iid"`
+			Title           string `json:"title"`
+			Description     string `json:"description"`
+			State           string `json:"state"`
+			URL             string `json:"url"`
+			Action          string `json:"action"`
+			SourceBranch    string `json:"source_branch"`
+			SourceProjectID int64  `json:"source_project_id"`
+			TargetProjectID int64  `json:"target_project_id"`
+			Source          *struct {
+				PathWithNamespace string `json:"path_with_namespace"`
+			} `json:"source"`
 			Draft          bool   `json:"draft"`
 			WorkInProgress bool   `json:"work_in_progress"`
 			Confidential   bool   `json:"confidential"`
@@ -128,7 +133,19 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 		ev.kind, ev.branch = "pull", a.SourceBranch
 		ev.item = &ForgeItem{Number: a.IID, Title: a.Title, Body: a.Description, State: state, URL: a.URL, IsPR: true}
 		ev.pr = &ForgePR{Number: a.IID, Title: a.Title, Body: a.Description, URL: a.URL, State: state,
-			BaseRef: a.TargetBranch, HeadRef: a.SourceBranch, HeadSHA: a.LastCommit.ID, OpenedAt: a.CreatedAt.ptr(), actor: p.User.Username}
+			BaseRef: a.TargetBranch, HeadRef: a.SourceBranch, HeadSHA: a.LastCommit.ID, OpenedAt: a.CreatedAt.ptr(), actor: p.User.Username,
+			sameRepo: a.SourceProjectID != 0 && a.SourceProjectID == a.TargetProjectID,
+			fromFork: a.SourceProjectID != 0 && a.TargetProjectID != 0 && a.SourceProjectID != a.TargetProjectID}
+		if a.Source != nil {
+			ev.pr.HeadRepo = a.Source.PathWithNamespace
+		}
+		if ev.pr.fromFork {
+			if ev.pr.HeadRepo == "" || strings.EqualFold(ev.pr.HeadRepo, ev.repo) {
+				ev.pr.HeadRepo = glForkHeadRepo(a.SourceProjectID)
+			}
+		} else if ev.pr.HeadRepo == "" && ev.pr.sameRepo {
+			ev.pr.HeadRepo = ev.repo
+		}
 		for _, l := range p.Labels {
 			ev.pr.Labels = append(ev.pr.Labels, l.Title)
 		}
