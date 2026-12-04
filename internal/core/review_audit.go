@@ -1327,7 +1327,9 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		held = append(held, elevatedAuditBar, trustedAuditBar)
 		named = 1
 	}
-	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, '') FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
+	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
+		EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+		FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
 		AND (? = '' OR weakest IN (` + strings.TrimSuffix(strings.Repeat("?,", len(held)), ",") + `)
 			OR (? = 1 AND weakest = '' AND models != '' AND instr(models, '"cli":"gateway"') = 0))`
 	args := []any{pr.ID, weakest}
@@ -1345,28 +1347,44 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	}
 	defer func() { _ = rows.Close() }()
 	sessionFam := modelFamilyOf(sessionModel)
+	// Rank eligible candidates so a finished audit with findings beats a clean
+	// sibling, done beats running/queued, and the primary audit beats :2.
+	var bestID int64
+	bestRank := -1
+	bestPrimary := false
 	for rows.Next() {
 		var id int64
-		var ref, status, models, model, author, bar, targetFam string
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam) != nil || !sameSHA(ref, pr.HeadSHA) {
+		var ref, status, models, model, author, bar, targetFam, reqKey string
+		var hasFindings bool
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil || !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
 		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {
 			continue
 		}
+		var rank int
 		if status == AuditDone {
-			if model != "" && !gatewayExcludes(own, model) {
-				return id, nil
+			if model == "" || gatewayExcludes(own, model) {
+				continue
 			}
-			continue
+			rank = 2
+			if hasFindings {
+				rank = 3
+			}
+		} else {
+			var chain []AgentModel
+			if json.Unmarshal([]byte(models), &chain) != nil || !otherFamilyChain(chain, author, own) {
+				continue
+			}
+			rank = 1
 		}
-		var chain []AgentModel
-		if json.Unmarshal([]byte(models), &chain) == nil && otherFamilyChain(chain, author, own) {
-			return id, nil
+		primary := !isPRAuditSecondKey(reqKey)
+		if rank > bestRank || (rank == bestRank && primary && !bestPrimary) {
+			bestID, bestRank, bestPrimary = id, rank, primary
 		}
 	}
-	return 0, rows.Err()
+	return bestID, rows.Err()
 }
 
 // otherFamilyChain: no model of an audit's chain is of a family the globs

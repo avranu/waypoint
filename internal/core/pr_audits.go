@@ -7,10 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
+	"git.jmann.me/claude/waypoint/internal/core/pipeline"
 	"git.jmann.me/claude/waypoint/internal/core/udiff"
 )
 
@@ -21,8 +23,12 @@ const (
 	// round on it) must not stall a pull request: the feature fails open.
 	auditWaitMax   = 5 * time.Hour
 	auditQueueWait = 15 * time.Minute
-	// prAuditKey makes the request once for a pull request's head.
-	prAuditKey = "pr-audit:%d:%s"
+	// prAuditKey makes the request once for a pull request's head;
+	// prAuditSecondKey is its side-by-side first-head pair from a different
+	// model family when the audit chain (or multi-model council config) has one
+	// (WP-1938, WP-2037).
+	prAuditKey       = "pr-audit:%d:%s"
+	prAuditSecondKey = "pr-audit:%d:%s:2"
 	// supersededAuditPrefix begins the cancellation error on PR audits
 	// auto-cancelled by a push so newestOf skips them instead of letting them
 	// hide an earlier done audit's findings (WP-2153).
@@ -72,9 +78,11 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 		id, _ := e.Data["audit"].(int64)
 		var prID int64
 		var handed bool
+		var reqKey string
 		if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT coalesce(pr_id, 0), purpose = '' AND request_key NOT LIKE 'pr-audit:%'
-				AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id)
-			FROM code_audits WHERE id = ?`, id).Scan(&prID, &handed) != nil || prID == 0 {
+				AND EXISTS (SELECT 1 FROM work_log w WHERE w.kind = 'review' AND w.audit_id = code_audits.id),
+				coalesce(request_key, '')
+			FROM code_audits WHERE id = ?`, id).Scan(&prID, &handed, &reqKey) != nil || prID == 0 {
 			return
 		}
 		if ended && handed && (e.New == AuditFailed || e.New == AuditLimited) && e.ProjectID != 0 {
@@ -82,7 +90,13 @@ func (s *Service) onPRAudit(ctx context.Context, e *Event) {
 				s.requestPRAudit(context.WithoutCancel(ctx), prID)
 			}
 		}
-		s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), prID) })
+		s.goBG(func() {
+			bg := withoutLineLocks(context.WithoutCancel(ctx))
+			if ended {
+				s.wakePRAuditPeerSync(bg, reqKey)
+			}
+			s.maybeAutoMerge(bg, prID)
+		})
 	}
 }
 
@@ -185,10 +199,86 @@ func (s *Service) auditsWanted(ctx context.Context, pr *PullRequest) (bool, erro
 	return false, nil
 }
 
+// parsePRAuditKey parses a canonical PR audit request_key:
+//   - "pr-audit:<prID>:<sha>"   -> (prID, sha, false, true)
+//   - "pr-audit:<prID>:<sha>:2" -> (prID, sha, true, true)
+//
+// Suffixed keys (e.g. ":requeued:<id>" or ":superseded:<id>") and non-PR keys
+// return ok=false.
+func parsePRAuditKey(key string) (prID int64, sha string, second bool, ok bool) {
+	rest, found := strings.CutPrefix(key, "pr-audit:")
+	if !found {
+		return 0, "", false, false
+	}
+	idStr, afterID, found := strings.Cut(rest, ":")
+	if !found || idStr == "" {
+		return 0, "", false, false
+	}
+	id, err := strconv.ParseInt(idStr, 10, 64)
+	if err != nil || id <= 0 {
+		return 0, "", false, false
+	}
+	if s, extra, hasExtra := strings.Cut(afterID, ":"); hasExtra {
+		if extra != "2" || s == "" {
+			return 0, "", false, false
+		}
+		return id, s, true, true
+	}
+	if afterID == "" {
+		return 0, "", false, false
+	}
+	return id, afterID, false, true
+}
+
+// prAuditPeerKey returns the request_key of the paired first-head PR audit, or
+// "" when key is not a canonical pr-audit key.
+func prAuditPeerKey(key string) string {
+	prID, sha, second, ok := parsePRAuditKey(key)
+	if !ok {
+		return ""
+	}
+	if second {
+		return fmt.Sprintf(prAuditKey, prID, sha)
+	}
+	return fmt.Sprintf(prAuditSecondKey, prID, sha)
+}
+
+// prAuditPeerKeyForWake returns the peer key for waking a deferred paired
+// audit, stripping any trailing ":requeued:<id>" or ":superseded:<id>" suffix
+// stamped when the finished/cancelled audit released its canonical key.
+func prAuditPeerKeyForWake(key string) string {
+	if peer := prAuditPeerKey(key); peer != "" {
+		return peer
+	}
+	for _, marker := range []string{":requeued:", ":superseded:"} {
+		if base, _, ok := strings.Cut(key, marker); ok {
+			if peer := prAuditPeerKey(base); peer != "" {
+				return peer
+			}
+		}
+	}
+	return ""
+}
+
+// prAuditPairLockBase offsets negative PR-pair lock keys in Service.auditLocks
+// away from positive audit IDs and negative review-round IDs (review_helpers.go).
+const prAuditPairLockBase int64 = -(1 << 40)
+
+// isPRAuditSecondKey reports whether key is a second first-head PR audit key.
+func isPRAuditSecondKey(key string) bool {
+	_, _, second, ok := parsePRAuditKey(key)
+	return ok && second
+}
+
 // requestHeadAudit asks for pr's audit when its head owes one, and says
 // whether an audit of the head now exists to wait for: false when none is
 // owed, RequestAudit refused (logged), or the request's key already names an
 // audit of another commit, which nothing would replace.
+//
+// On a pull request's first audited head (over == ""), when the audit chain
+// (or enabled multi-model council config) can run a second model family, two
+// full audits from different families are inserted atomically side by side
+// (WP-1938, WP-2037). Later heads get a single follow-up audit.
 func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, error) {
 	owner, err := s.auditOwed(ctx, pr)
 	if err != nil || owner == 0 {
@@ -204,18 +294,439 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		s.log.WarnContext(ctx, "read what a pull request's earlier audit read", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
 		return false, err
 	}
-	a, err := s.RequestAudit(ctx, SystemActor(), AuditInput{PRID: pr.ID, Via: "system", owner: owner, head: pr.HeadSHA, ledger: ledger, over: over,
-		requestKey: fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))})
+	firstIn := AuditInput{
+		PRID:       pr.ID,
+		Via:        "system",
+		owner:      owner,
+		head:       pr.HeadSHA,
+		ledger:     ledger,
+		over:       over,
+		requestKey: fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
+	}
+	var projectID int64
+	if pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+		projectID = pid
+	}
+	mm, _, hasMM := s.councilConfigFor(ctx, owner, projectID, pr.Repo)
+	if hasMM && !mm.ReportOpenLLMs {
+		firstIn.noOpenLLMsFeedback = true
+	}
+	var secondIn *AuditInput
+	if over == "" {
+		firstIn, secondIn = s.planFirstHeadPRAudits(ctx, pr, owner, firstIn, mm, hasMM)
+	}
+	prep1, existing1, err := s.prepareAudit(ctx, SystemActor(), firstIn)
 	if err != nil {
 		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false, nil
 	}
-	if sameSHA(a.Ref, pr.HeadSHA) {
+	if existing1 != nil {
+		if sameSHA(existing1.Ref, pr.HeadSHA) {
+			s.clearPRAuditDeferred(ctx, pr.ID)
+			s.noteAuditHeadDiff(ctx, pr)
+			return true, nil
+		}
+		return false, nil
+	}
+	var prep2 *preparedAudit
+	if secondIn != nil {
+		p2, ex2, serr := s.prepareAudit(ctx, SystemActor(), *secondIn)
+		if serr != nil {
+			s.log.Info("second first-head audit skipped", "repo", pr.Repo, "number", pr.Number, "err", serr)
+		} else if ex2 == nil {
+			prep2 = p2
+		}
+	}
+	var ref string
+	err = s.write(ctx, SystemActor(), func(t *tx) error {
+		var existingRef string
+		qerr := t.QueryRowContext(ctx, `SELECT ref FROM code_audits WHERE request_key = ?`, prep1.requestKey).Scan(&existingRef)
+		if qerr == nil {
+			ref = existingRef
+			return nil
+		}
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
+		if _, err := s.insertAuditTx(ctx, t, prep1); err != nil {
+			return err
+		}
+		ref = prep1.audit.Ref
+		if prep2 != nil {
+			var dup int64
+			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, prep2.requestKey).Scan(&dup); errors.Is(qerr, sql.ErrNoRows) {
+				if _, err := s.insertAuditTx(ctx, t, prep2); err != nil {
+					return err
+				}
+			} else if qerr != nil {
+				return qerr
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		s.log.Info("audit a pull request skipped", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return false, nil
+	}
+	if sameSHA(ref, pr.HeadSHA) {
 		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
 		return true, nil
 	}
 	return false, nil
+}
+
+// planFirstHeadPRAudits selects the side-by-side second full audit for a pull
+// request's first audited head when a second distinct model family can run
+// (WP-1938, WP-2037). Never pairs two untargeted gateway/audit runs that could
+// land on the same model family.
+func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, owner int64, firstIn AuditInput, mm pipeline.MultiModelConfig, hasMM bool) (AuditInput, *AuditInput) {
+	baseChain := s.defaultAuditChain(ctx)
+	if len(baseChain) == 0 {
+		return firstIn, nil
+	}
+	authorFam := modelFamilyOf(s.prAuthorModel(ctx, pr))
+	now := s.now()
+
+	probeOnline := func(m AgentModel) bool {
+		raw, _ := json.Marshal(AgentJob{
+			CLI:        m.CLI,
+			Model:      m.Model,
+			Prompt:     "probe",
+			Repo:       "https://example.invalid/probe.git",
+			Base:       "main",
+			ReadOnly:   true,
+			Permission: AgentRead,
+		})
+		return s.hasOnlineRunner(ctx, owner, JobAudit, raw)
+	}
+	gwRunnable := func(model, targetFam string) bool {
+		if s.gatewayAuditWhyFor(ctx, model, targetFam) != "" {
+			return false
+		}
+		m := AgentModel{CLI: GatewayCLI, Model: model}
+		return s.auditRunnersWhy(ctx, owner, []AgentModel{m}) == "" && probeOnline(m)
+	}
+	hasOtherRunnable := func(skipCLI string) bool {
+		for _, m := range baseChain {
+			if m.CLI == GatewayCLI {
+				if gwRunnable(m.Model, "") {
+					return true
+				}
+				continue
+			}
+			if m.CLI == skipCLI {
+				continue
+			}
+			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && probeOnline(m) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// Determine Audit 1's effective first runnable slot, matching advanceAuditNow.
+	firstIdx := -1
+	for i, m := range baseChain {
+		if m.CLI == GatewayCLI {
+			if !gwRunnable(m.Model, "") {
+				continue
+			}
+			firstIdx = i
+			break
+		}
+		if i < len(baseChain)-1 {
+			if s.auditSpent.active(now, owner, m.CLI, m.Model) && hasOtherRunnable(m.CLI) {
+				continue
+			}
+			if !probeOnline(m) {
+				continue
+			}
+		}
+		firstIdx = i
+		break
+	}
+	if firstIdx < 0 {
+		return firstIn, nil
+	}
+
+	firstModel := baseChain[firstIdx]
+	firstFam := ""
+	if firstModel.CLI != GatewayCLI || firstModel.Model != gatewayAuditModel {
+		firstFam = modelFamilyOf(auditModelName(firstModel))
+	}
+
+	makeSecond := func(chain []AgentModel, targetFam string) *AuditInput {
+		sec := firstIn
+		sec.requestKey = fmt.Sprintf(prAuditSecondKey, pr.ID, strings.ToLower(pr.HeadSHA))
+		sec.chain = chain
+		sec.targetFamily = targetFam
+		return &sec
+	}
+
+	if firstFam != "" {
+		// Audit 1 starts on a concrete known family (e.g. cursor/grok-4.7-high
+		// -> "grok", claude/sonnet -> "claude"). Build Audit 2 from remaining
+		// runnable entries of different families (including untargeted
+		// gateway/audit, which dynamically excludes Audit 1's family).
+		var nonAuthor, authorFallback []AgentModel
+		for _, m := range baseChain {
+			if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
+				if gwRunnable(m.Model, "") {
+					nonAuthor = append(nonAuthor, m)
+				}
+				continue
+			}
+			fam := modelFamilyOf(auditModelName(m))
+			if fam == "" || fam == firstFam {
+				continue
+			}
+			if m.CLI == GatewayCLI {
+				if !gwRunnable(m.Model, "") {
+					continue
+				}
+			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !probeOnline(m) {
+				continue
+			}
+			if authorFam != "" && fam == authorFam {
+				authorFallback = append(authorFallback, m)
+			} else {
+				nonAuthor = append(nonAuthor, m)
+			}
+		}
+		secondChain := append(nonAuthor, authorFallback...)
+		if len(secondChain) == 0 {
+			return firstIn, nil
+		}
+		return firstIn, makeSecond(secondChain, "")
+	}
+
+	// Audit 1 starts on untargeted gateway/audit. First check whether baseChain
+	// also has a runnable concrete-family entry (e.g. [gateway/audit, cursor/grok-*]).
+	var nonAuthor, authorFallback []AgentModel
+	for _, m := range baseChain {
+		if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
+			continue
+		}
+		fam := modelFamilyOf(auditModelName(m))
+		if fam == "" {
+			continue
+		}
+		if m.CLI == GatewayCLI {
+			if !gwRunnable(m.Model, "") {
+				continue
+			}
+		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !probeOnline(m) {
+			continue
+		}
+		if authorFam != "" && fam == authorFam {
+			authorFallback = append(authorFallback, m)
+		} else {
+			nonAuthor = append(nonAuthor, m)
+		}
+	}
+	if secondChain := append(nonAuthor, authorFallback...); len(secondChain) > 0 {
+		return firstIn, makeSecond(secondChain, "")
+	}
+
+	// Gateway-only with multi-model council explicitly enabled on the project:
+	// pick two distinct runnable families from mm.Families (preferring
+	// non-author families) within MaxConcurrentGateway.
+	if hasMM && mm.Enabled && len(mm.Families) >= 2 {
+		type famPlan struct {
+			fam    string
+			chain  []AgentModel
+			usesGW bool
+		}
+		var pref, fallback []famPlan
+		seenFam := map[string]bool{}
+		for _, raw := range mm.Families {
+			fam := strings.ToLower(strings.TrimSpace(raw))
+			if fam == "" || seenFam[fam] {
+				continue
+			}
+			seenFam[fam] = true
+			fChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+			if len(fChain) == 0 {
+				continue
+			}
+			if usesGW {
+				if !gwRunnable(fChain[0].Model, fam) {
+					continue
+				}
+			} else if !s.chainHasOnlineRunner(ctx, owner, fChain) || s.auditRunnersWhy(ctx, owner, fChain) != "" {
+				continue
+			}
+			p := famPlan{fam: fam, chain: fChain, usesGW: usesGW}
+			if authorFam != "" && fam == authorFam {
+				fallback = append(fallback, p)
+			} else {
+				pref = append(pref, p)
+			}
+		}
+		candidates := append(pref, fallback...)
+		if len(candidates) >= 2 {
+			maxGW := mm.MaxConcurrentGateway
+			if maxGW <= 0 {
+				maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
+			}
+			if maxGW > GatewayTasksInFlight {
+				maxGW = GatewayTasksInFlight
+			}
+			gwNeed := 0
+			if candidates[0].usesGW {
+				gwNeed++
+			}
+			if candidates[1].usesGW {
+				gwNeed++
+			}
+			if gwNeed == 0 || s.gatewayInFlightCount(ctx, owner)+gwNeed <= maxGW {
+				firstIn.chain = candidates[0].chain
+				firstIn.targetFamily = candidates[0].fam
+				return firstIn, makeSecond(candidates[1].chain, candidates[1].fam)
+			}
+		}
+	}
+
+	return firstIn, nil
+}
+
+// prAuditPeerState inspects the paired first-head PR audit (if any) of a so
+// advanceAuditNow can exclude the peer's model family on untargeted gateway
+// slots and avoid launching two concurrent untargeted gateway audits of the
+// same family (WP-2037).
+func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam string, deferWait bool) {
+	if a == nil || a.Purpose != "" {
+		return "", false
+	}
+	peerKey := prAuditPeerKey(a.requestKey)
+	if peerKey == "" {
+		return "", false
+	}
+	var peerID, peerOwner int64
+	var status, targetFam, model, modelsJSON string
+	var slot int
+	var jobID, retryAt sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT id, owner_id, status, coalesce(target_family, ''), coalesce(model, ''), coalesce(models, ''), slot, job_id, retry_at
+		FROM code_audits WHERE request_key = ? AND purpose = ''`, peerKey).
+		Scan(&peerID, &peerOwner, &status, &targetFam, &model, &modelsJSON, &slot, &jobID, &retryAt)
+	if err != nil {
+		return "", false
+	}
+	if status != AuditQueued && status != AuditRunning && status != AuditDone {
+		return "", false
+	}
+	if fam := cmp(targetFam, modelFamilyOf(model)); fam != "" {
+		return fam, false
+	}
+	if jobID.Valid {
+		var served string
+		if s.db.R.QueryRowContext(ctx, `SELECT served_by FROM gateway_tasks WHERE job_id = ? AND served_by != '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID.Int64).Scan(&served) == nil {
+			if fam := modelFamilyOf(served); fam != "" {
+				return fam, false
+			}
+		}
+	}
+	if status == AuditDone {
+		return "", false
+	}
+	var chain []AgentModel
+	if modelsJSON != "" && json.Unmarshal([]byte(modelsJSON), &chain) == nil && len(chain) > 0 {
+		idx := min(max(slot, 0), len(chain)-1)
+		if !jobID.Valid {
+			// Peer hasn't enqueued a job yet: skip leading non-gateway slots
+			// that have no online runner or are spent, matching advanceAuditNow,
+			// so an offline slot doesn't falsely represent the peer's family.
+			now := s.now()
+			for idx < len(chain)-1 {
+				m := chain[idx]
+				if m.CLI == GatewayCLI {
+					break
+				}
+				raw, _ := json.Marshal(AgentJob{
+					CLI:        m.CLI,
+					Model:      m.Model,
+					Prompt:     "probe",
+					Repo:       "https://example.invalid/probe.git",
+					Base:       "main",
+					ReadOnly:   true,
+					Permission: AgentRead,
+				})
+				if s.hasOnlineRunner(ctx, peerOwner, JobAudit, raw) && !s.auditSpent.active(now, peerOwner, m.CLI, m.Model) {
+					break
+				}
+				idx++
+			}
+		}
+		m := chain[idx]
+		if m.CLI != GatewayCLI || m.Model != gatewayAuditModel {
+			if fam := modelFamilyOf(auditModelName(m)); fam != "" {
+				return fam, false
+			}
+		}
+	}
+	// Peer is active on untargeted gateway/audit and its served model is not
+	// known yet. Keep deferring while peer's gateway job is queued or running
+	// (never dropping exclusion on timeout so two untargeted gateway jobs can't
+	// collide on the same family), or when both are jobless and peer has the
+	// lower ID (acyclic tie-breaker). A peer parked on a future retry_at is not
+	// active yet and will see our served_by/model when its retry wakes.
+	if jobID.Valid {
+		var jState string
+		if s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID.Int64).Scan(&jState) == nil {
+			if jState == "running" || jState == "queued" {
+				return "", true
+			}
+		}
+		return "", false
+	}
+	if retryAt.Valid && retryAt.Int64 > s.nowMS() {
+		return "", false
+	}
+	if peerID < a.ID {
+		return "", true
+	}
+	return "", false
+}
+
+func (s *Service) wakePRAuditPeerForAudit(ctx context.Context, auditID int64) {
+	if auditID == 0 {
+		return
+	}
+	var reqKey string
+	if s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, '') FROM code_audits WHERE id = ?`, auditID).Scan(&reqKey) != nil {
+		return
+	}
+	s.wakePRAuditPeer(ctx, reqKey)
+}
+
+func (s *Service) wakePRAuditPeer(ctx context.Context, reqKey string) {
+	peerID := s.queuedPRAuditPeerID(ctx, reqKey)
+	if peerID == 0 {
+		return
+	}
+	bg := withoutLineLocks(context.WithoutCancel(ctx))
+	s.goBG(func() { s.advanceAudit(bg, peerID) })
+}
+
+func (s *Service) wakePRAuditPeerSync(ctx context.Context, reqKey string) {
+	peerID := s.queuedPRAuditPeerID(ctx, reqKey)
+	if peerID == 0 {
+		return
+	}
+	s.advanceAudit(ctx, peerID)
+}
+
+func (s *Service) queuedPRAuditPeerID(ctx context.Context, reqKey string) int64 {
+	peerKey := prAuditPeerKeyForWake(reqKey)
+	if peerKey == "" {
+		return 0
+	}
+	var peerID int64
+	if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND status = ? AND job_id IS NULL`, peerKey, AuditQueued).Scan(&peerID) != nil {
+		return 0
+	}
+	return peerID
 }
 
 // auditedBefore is the earlier head a later head's audit follows up (WP-1938):
@@ -702,11 +1213,22 @@ func (s *Service) cancelVerifiedSupersededPRAudit(ctx context.Context, pr *PullR
 	return true
 }
 
+// pairedPeerFinishedSQL is the finished_at (or 0) of a's paired first-head
+// PR audit (pr-audit:<pr>:<sha> <-> pr-audit:<pr>:<sha>:2): when one audit of
+// a pair finishes after holding runner capacity (or after unblocking a deferred
+// peer), the other audit gets a fresh auditQueueWait window from that moment
+// instead of immediately expiring against its original created_at (WP-2037).
+const pairedPeerFinishedSQL = `coalesce((SELECT max(p.finished_at) FROM code_audits p
+	WHERE p.pr_id = a.pr_id AND p.purpose = '' AND p.status IN ('done','failed','limited','cancelled') AND p.finished_at IS NOT NULL
+	AND ((a.request_key LIKE 'pr-audit:%' AND a.request_key NOT LIKE 'pr-audit:%:2' AND p.request_key = a.request_key || ':2')
+		OR (a.request_key LIKE 'pr-audit:%:2' AND p.request_key || ':2' = a.request_key))), 0)`
+
 // auditHoldingSQL is true of a queued or running audit a (its job j) that
 // holds its pull request: bound, in order, to the earliest start of a running
-// job, the earliest creation of an audit no runner has taken, and the earliest
-// failure whose rerun is still waited for (auditHoldingArgs).
-const auditHoldingSQL = `((j.state = 'running' AND j.started_at > ?) OR (coalesce(j.state, 'queued') = 'queued' AND a.created_at > ?)
+// job, the earliest creation of an audit no runner has taken (or its paired
+// first-head audit's completion), and the earliest failure whose rerun is
+// still waited for (auditHoldingArgs).
+const auditHoldingSQL = `((j.state = 'running' AND j.started_at > ?) OR (coalesce(j.state, 'queued') = 'queued' AND max(a.created_at, ` + pairedPeerFinishedSQL + `) > ?)
 	OR EXISTS (SELECT 1 FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun') AND json_extract(x.value, '$.at') > ?))`
 
 // auditRerunWait is how long after the failure that queued it a rerun holds
@@ -806,19 +1328,19 @@ func (s *Service) roundRunning(ctx context.Context, prID int64) (bool, error) {
 // An audit that is gone has no deadline (nil, nil); a read that failed is an
 // error, so the caller keeps a time to look again (WP-1406).
 func (s *Service) auditDeadline(ctx context.Context, id int64) (*time.Time, error) {
-	var created int64
+	var created, peerFinished int64
 	var state string
 	var started, rerun *int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT a.created_at, coalesce(j.state, 'queued'), j.started_at,
+	err := s.db.R.QueryRowContext(ctx, `SELECT a.created_at, `+pairedPeerFinishedSQL+`, coalesce(j.state, 'queued'), j.started_at,
 		(SELECT max(json_extract(x.value, '$.at')) FROM json_each(a.attempts) x WHERE json_extract(x.value, '$.rerun'))
-		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).Scan(&created, &state, &started, &rerun)
+		FROM code_audits a LEFT JOIN runner_jobs j ON j.id = a.job_id WHERE a.id = ?`, id).Scan(&created, &peerFinished, &state, &started, &rerun)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
 	if err != nil {
 		return nil, err
 	}
-	at := time.UnixMilli(created).Add(auditQueueWait)
+	at := time.UnixMilli(max(created, peerFinished)).Add(auditQueueWait)
 	if state == "running" && started != nil {
 		at = time.UnixMilli(*started).Add(auditWaitMax)
 	}
@@ -859,6 +1381,87 @@ func (s *Service) newestOf(ctx context.Context, prID int64, purpose string) (int
 		return 0, "", err
 	}
 	return id, status, nil
+}
+
+type finishedAudit struct {
+	id     int64
+	status string
+}
+
+// newestAudits returns the pull request's newest finished audit together with:
+//   - its paired first-head audit (pr-audit:<pr>:<sha> <-> pr-audit:<pr>:<sha>:2)
+//     when both have finished, so neither shadows the other; and
+//   - when the newest finished audit is a follow-up (over_ref != ""), any
+//     finished done PR audit on over_ref that completed AFTER the follow-up was
+//     created (so findings that missed the follow-up's ledger still hold).
+//
+// Ordered by audit ID ascending (WP-2037).
+func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit, error) {
+	id, status, err := s.newestOf(ctx, prID, "")
+	if err != nil || id == 0 {
+		return nil, err
+	}
+	out := []finishedAudit{{id: id, status: status}}
+	var reqKey, overRef string
+	var createdAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, ''), coalesce(over_ref, ''), created_at FROM code_audits WHERE id = ?`, id).
+		Scan(&reqKey, &overRef, &createdAt); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return out, nil
+		}
+		return nil, err
+	}
+	seen := map[int64]bool{id: true}
+	if peerKey := prAuditPeerKey(reqKey); peerKey != "" {
+		var peer finishedAudit
+		err = s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a
+			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key = ? AND a.status IN ('done','failed','limited','cancelled')
+			AND NOT `+cancelledRequeuedSQL+`
+			AND NOT (a.status = 'cancelled' AND a.error LIKE ?)`,
+			prID, peerKey, supersededAuditPrefix+"%").Scan(&peer.id, &peer.status)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil && !seen[peer.id] {
+			seen[peer.id] = true
+			out = append(out, peer)
+		}
+	}
+	if overRef != "" {
+		k1 := fmt.Sprintf(prAuditKey, prID, strings.ToLower(overRef))
+		k2 := fmt.Sprintf(prAuditSecondKey, prID, strings.ToLower(overRef))
+		rows, qerr := s.db.R.QueryContext(ctx, `SELECT a.id, a.status FROM code_audits a
+			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key IN (?, ?) AND a.status = ?
+			AND coalesce(a.finished_at, a.created_at) > ?`,
+			prID, k1, k2, AuditDone, createdAt)
+		if qerr != nil {
+			return nil, qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var late finishedAudit
+			if serr := rows.Scan(&late.id, &late.status); serr != nil {
+				return nil, serr
+			}
+			if !seen[late.id] {
+				seen[late.id] = true
+				out = append(out, late)
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			return nil, rerr
+		}
+	}
+	slices.SortFunc(out, func(a, b finishedAudit) int {
+		if a.id < b.id {
+			return -1
+		}
+		if a.id > b.id {
+			return 1
+		}
+		return 0
+	})
+	return out, nil
 }
 
 // carriedAudits are the finished audits a review round's release carried to
@@ -902,28 +1505,40 @@ func (s *Service) auditTodo(ctx context.Context, prID int64) []TodoFinding {
 func (s *Service) auditTodoErr(ctx context.Context, prID int64) ([]TodoFinding, error) {
 	var out []TodoFinding
 	seen := map[int64]bool{}
-	for _, purpose := range []string{"", AuditFootprint} {
-		id, status, err := s.newestOf(ctx, prID, purpose)
-		if err != nil {
-			return out, err
-		}
-		if id == 0 || status != AuditDone {
+	newest, err := s.newestAudits(ctx, prID)
+	if err != nil {
+		return out, err
+	}
+	for _, a := range newest {
+		if a.status != AuditDone {
 			continue
 		}
-		seen[id] = true
-		todo, err := s.findingsToDo(ctx, id, purpose == AuditFootprint)
+		seen[a.id] = true
+		todo, err := s.findingsToDo(ctx, a.id, false)
 		if err != nil {
 			return out, err
 		}
 		for _, f := range todo {
-			out = append(out, TodoFinding{CodeAuditFinding: f, Audit: id, Footprint: purpose == AuditFootprint})
+			out = append(out, TodoFinding{CodeAuditFinding: f, Audit: a.id})
 		}
-		if purpose == "" {
-			un, err := s.uncheckedRejections(ctx, id)
-			if err != nil {
-				return out, err
-			}
-			out = append(out, un...)
+		un, err := s.uncheckedRejections(ctx, a.id)
+		if err != nil {
+			return out, err
+		}
+		out = append(out, un...)
+	}
+	fid, fstatus, err := s.newestOf(ctx, prID, AuditFootprint)
+	if err != nil {
+		return out, err
+	}
+	if fid != 0 && fstatus == AuditDone {
+		seen[fid] = true
+		todo, err := s.findingsToDo(ctx, fid, true)
+		if err != nil {
+			return out, err
+		}
+		for _, f := range todo {
+			out = append(out, TodoFinding{CodeAuditFinding: f, Audit: fid, Footprint: true})
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
@@ -1034,18 +1649,25 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 				id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
 	}
-	id, status, err := s.newestAudit(ctx, prID)
+	newest, err := s.newestAudits(ctx, prID)
 	if err != nil {
 		return nil, "", err
 	}
 	var held []string
-	if id != 0 && status == AuditDone {
+	var nonDone []string
+	seen := map[int64]bool{}
+	for _, a := range newest {
+		seen[a.id] = true
+		if a.status != AuditDone {
+			nonDone = append(nonDone, fmt.Sprintf("audit #%d ended %s", a.id, a.status))
+			continue
+		}
 		var ids []string
-		todo, err := s.findingsToDo(ctx, id, false)
+		todo, err := s.findingsToDo(ctx, a.id, false)
 		if err != nil {
 			return nil, "", err
 		}
-		check := s.isCheckAudit(ctx, id)
+		check := s.isCheckAudit(ctx, a.id)
 		for _, f := range todo {
 			if auditHoldsMerge(f.Severity) || check {
 				ids = append(ids, f.ID)
@@ -1057,7 +1679,7 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 				what = "finding%s of the check of the session's marks nobody decided"
 			}
 			held = append(held, fmt.Sprintf("audit #%d has %d "+what+" (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
-				id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
+				a.id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
@@ -1065,7 +1687,7 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 		return nil, "", err
 	}
 	for _, cid := range carried {
-		if cid == id {
+		if seen[cid] {
 			continue
 		}
 		var ids []string
@@ -1086,8 +1708,8 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 	switch {
 	case len(held) > 0:
 		return append(held, reasons...), "", nil
-	case id != 0 && status != AuditDone:
-		return reasons, fmt.Sprintf("audit #%d ended %s: not holding the merge", id, status), nil
+	case len(nonDone) > 0:
+		return reasons, strings.Join(nonDone, ", ") + ": not holding the merge", nil
 	}
 	return reasons, "", nil
 }
@@ -1143,7 +1765,19 @@ func renderFindings(b *strings.Builder, all []TodoFinding) {
 		}
 	}
 	if len(audit) > 0 {
-		fmt.Fprintf(b, "\n## Audit findings (%d), from audit #%d\n", len(audit), audit[0].Audit)
+		var auditRefs []string
+		seenAudit := map[int64]bool{}
+		for _, f := range audit {
+			if !seenAudit[f.Audit] {
+				seenAudit[f.Audit] = true
+				auditRefs = append(auditRefs, fmt.Sprintf("#%d", f.Audit))
+			}
+		}
+		label := "audit " + auditRefs[0]
+		if len(auditRefs) > 1 {
+			label = "audits " + strings.Join(auditRefs, ", ")
+		}
+		fmt.Fprintf(b, "\n## Audit findings (%d), from %s\n", len(audit), label)
 		b.WriteString("A model's claims: check each, fix the real ones, then mark each: " + markHint("ID", "WHY") + ". Low ones are optional.\n")
 		writeFindings(b, audit)
 	}
