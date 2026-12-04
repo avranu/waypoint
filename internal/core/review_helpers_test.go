@@ -923,3 +923,59 @@ func TestHelperCheckVerdictStoppedIsSkipped(t *testing.T) {
 		}
 	}
 }
+
+// KnownChecks() in internal/core/pipeline and panelChecks+expandedPanelChecks
+// must stay 1:1 so SimulateConfig never predicts a check the live panel lacks (2575.27).
+func TestKnownChecksMatchesLivePanelChecks(t *testing.T) {
+	live := map[string]bool{}
+	for _, c := range panelChecks {
+		live[c.name] = false
+	}
+	for _, c := range expandedPanelChecks {
+		live[c.name] = true
+	}
+	catalog := pipeline.KnownChecks()
+	if len(catalog) != len(live) {
+		t.Fatalf("KnownChecks count = %d, live panelChecks+expandedPanelChecks = %d", len(catalog), len(live))
+	}
+	for _, meta := range catalog {
+		exp, ok := live[meta.ID]
+		if !ok {
+			t.Errorf("KnownChecks contains %q missing from live panelChecks/expandedPanelChecks", meta.ID)
+		} else if exp != meta.Expanded {
+			t.Errorf("check %q: KnownChecks.Expanded=%v, live expanded=%v", meta.ID, meta.Expanded, exp)
+		}
+	}
+}
+
+// The simulator's round > 1 skip list is the live panel's: roundHelpers drops
+// a check on a later round only when it is not every-round and a recorded run
+// of it exists, so the simulator, assuming round 1 answered every once-per-run
+// check, must skip exactly the live non-every checks and no others (2575.23 /
+// 2603.30).
+func TestSimulateRoundTwoSkipsMatchLiveOncePerRunChecks(t *testing.T) {
+	every := map[string]bool{}
+	for _, c := range append(slices.Clone(panelChecks), expandedPanelChecks...) {
+		every[c.name] = c.every
+	}
+	eff, prov := pipeline.Merge(pipeline.UserDefaults{}, pipeline.ConfigOverride{}, pipeline.ConfigOverride{})
+	eff.ExpandedChecks = true
+	res := pipeline.SimulateConfig(eff, prov, pipeline.SimulateOptions{Paths: []string{"internal/app/x.go"}, Round: 2, HumanTask: true})
+	for _, c := range res.Checks {
+		e, ok := every[c.ID]
+		if !ok {
+			t.Errorf("simulated check %q is not a live panel check", c.ID)
+			continue
+		}
+		if c.EveryRound != e {
+			t.Errorf("check %q: simulator EveryRound=%v, live every=%v", c.ID, c.EveryRound, e)
+		}
+		skippedOnce := strings.HasPrefix(c.SkipReason, "once per run")
+		if skippedOnce != !e {
+			t.Errorf("round 2, check %q (live every=%v): simulator skip reason %q", c.ID, e, c.SkipReason)
+		}
+		if e && !c.WillRun {
+			t.Errorf("round 2, every-round check %q should run, skip reason %q", c.ID, c.SkipReason)
+		}
+	}
+}

@@ -1,15 +1,28 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useMemo, useState } from 'react'
 import { useBlocker } from '@tanstack/react-router'
 import { useQuery } from '@tanstack/react-query'
-import { Activity, AlertTriangle, BarChart3, Layers, RotateCcw, Save } from 'lucide-react'
+import {
+  Activity,
+  BarChart3,
+  Layers,
+  Play,
+  Plus,
+  RotateCcw,
+  Save,
+  ShieldAlert,
+  Trash2,
+  Workflow,
+} from 'lucide-react'
 import { q, useResetPipeline, useSavePipeline } from '@/lib/queries'
 import type {
   DeterministicGateMode,
   PipelineCheckOverride,
   PipelineConfigOverride,
+  PipelineCustomPreTaskCommand,
   PipelineDeterministicOverride,
-  PipelineLayerSource,
   PipelineLoopPolicyOverride,
+  PipelineMultiModelOverride,
+  PipelinePreTaskBlockOverride,
   ResolvedPipeline,
 } from '@/lib/pipeline'
 import { checkStateLabel } from '@/lib/pipeline'
@@ -17,11 +30,25 @@ import type { Project } from '@/lib/types'
 import { Button } from '@/components/ui/button'
 import { Confirm } from '@/components/ui/dialog'
 import { Input, Select } from '@/components/ui/input'
-import { Badge, Empty, LoadError, Skeleton } from '@/components/ui/misc'
+import { Badge, LoadError, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
 import { ReadOnlyNote, TabIntro } from './shared'
+import {
+  COUNCIL_FAMILIES,
+  activeOverrideForScope,
+  detModeLabel,
+  normalizeRepoSlug,
+  resolveInheritedConfig,
+  sourceLabel,
+  tierLabel,
+  triState,
+} from './pipeline/helpers'
+import { PipelineFlowCanvas } from './pipeline/PipelineFlowCanvas'
+import { PipelineSimulator } from './pipeline/PipelineSimulator'
+import { PipelineEfficacyView } from './pipeline/PipelineEfficacyView'
+import { PipelineRunsTrace } from './pipeline/PipelineRunsTrace'
 
-type SubTab = 'config' | 'efficacy' | 'runs'
+type SubTab = 'flow' | 'config' | 'simulate' | 'efficacy' | 'runs'
 
 interface ScopedDraft {
   scopeRepo: string
@@ -31,54 +58,6 @@ interface ScopedDraft {
   dirty: boolean
 }
 
-function sourceLabel(src: PipelineLayerSource): string {
-  switch (src) {
-    case 'repo':
-      return 'Repo override'
-    case 'project':
-      return 'Project override'
-    case 'user':
-      return 'User default'
-    default:
-      return 'System default'
-  }
-}
-
-function tierLabel(tier: string): string {
-  switch (tier) {
-    case 'two_stage':
-      return 'Two-stage'
-    case 'propose_judge':
-      return 'Propose→Judge'
-    case 'judgment':
-      return 'Judgment'
-    default:
-      return ''
-  }
-}
-
-function detModeLabel(mode: DeterministicGateMode | undefined): string {
-  switch (mode) {
-    case 'block':
-      return 'Block'
-    case 'warn':
-      return 'Warn'
-    case 'off':
-      return 'Off'
-    default:
-      return 'Warn'
-  }
-}
-
-function triState(v: boolean | undefined): '' | 'on' | 'off' {
-  return v === undefined ? '' : v ? 'on' : 'off'
-}
-
-function activeOverrideForScope(res: ResolvedPipeline, repo: string): PipelineConfigOverride {
-  const src = repo ? res.repo_override : res.project_override
-  return structuredClone(src ?? {})
-}
-
 export function QualityPipelineTab({ project }: { project: Project }) {
   const admin = !!useQuery(q.me()).data?.is_admin
   const owner = project.role === 'owner' || admin
@@ -86,24 +65,30 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   const [repo, setRepo] = useState('')
   const [pendingRepo, setPendingRepo] = useState<string | null>(null)
   const [confirmReset, setConfirmReset] = useState(false)
-  const [subTab, setSubTab] = useState<SubTab>('config')
+  const [subTab, setSubTab] = useState<SubTab>('flow')
   const [draft, setDraft] = useState<ScopedDraft | null>(null)
+  // Flow Builder's remembered deterministic gate mode (restored when a gate is
+  // toggled off and back on), per repo scope. Held here so it survives the
+  // canvas unmounting on sub-tab switches and remounting per repo.
+  const [lastDetModesByRepo, setLastDetModesByRepo] = useState<
+    Record<string, Record<string, DeterministicGateMode>>
+  >({})
 
   const reposQ = useQuery(q.repos(project.key))
   const pipeQ = useQuery(q.pipeline(project.key, repo))
-  const effQ = useQuery(q.pipelineEfficacy(project.key, repo, 30))
-  const runsQ = useQuery(q.pipelineRuns(project.key, { limit: 40 }))
 
   const save = useSavePipeline()
   const reset = useResetPipeline()
   const writing = save.isPending || reset.isPending
+
+  const normRepo = normalizeRepoSlug(repo)
 
   // Synchronize draft strictly to the loaded scope so a newly selected repo can
   // NEVER inherit the previous repo's unsaved draft (audit C7), while never
   // silently discarding dirty edits on a background refetch (audit 2383.19).
   useEffect(() => {
     const data = pipeQ.data
-    if (!data || data.repo !== repo.toLowerCase()) return
+    if (!data || data.repo !== normRepo) return
     setDraft((prev) => {
       if (prev && prev.scopeRepo === repo && prev.dirty) {
         return prev
@@ -117,18 +102,15 @@ export function QualityPipelineTab({ project }: { project: Project }) {
         dirty: false,
       }
     })
-  }, [pipeQ.data, repo])
+  }, [pipeQ.data, repo, normRepo])
 
   const isDirty = !!draft?.dirty && draft.scopeRepo === repo
   const versionStale =
-    isDirty &&
-    !!pipeQ.data &&
-    pipeQ.data.repo === repo.toLowerCase() &&
-    draft!.version !== pipeQ.data.version
+    isDirty && !!pipeQ.data && pipeQ.data.repo === normRepo && draft!.version !== pipeQ.data.version
 
   const reloadLatest = () => {
     const d = pipeQ.data
-    if (!d || d.repo !== repo.toLowerCase()) return
+    if (!d || d.repo !== normRepo) return
     const loaded = activeOverrideForScope(d, repo)
     setDraft({
       scopeRepo: repo,
@@ -274,6 +256,166 @@ export function QualityPipelineTab({ project }: { project: Project }) {
     })
   }
 
+  const setMultiModelOverride = (patch: Partial<PipelineMultiModelOverride>) => {
+    updateOverrides((ov) => {
+      const next: PipelineMultiModelOverride = { ...(ov.multi_model ?? {}), ...patch }
+      if (next.enabled === undefined) delete next.enabled
+      if (next.families === undefined) delete next.families
+      if (next.trigger_stakes === undefined) delete next.trigger_stakes
+      if (next.first_round_only === undefined) delete next.first_round_only
+      if (next.max_concurrent_gateway === undefined) delete next.max_concurrent_gateway
+      if (next.report_openllms === undefined) delete next.report_openllms
+      if (next.family_targets !== undefined && Object.keys(next.family_targets).length === 0) {
+        delete next.family_targets
+      }
+      if (Object.keys(next).length === 0) {
+        delete ov.multi_model
+      } else {
+        ov.multi_model = next
+      }
+      return ov
+    })
+  }
+
+  const setPreTaskOverride = (blockId: string, patch: Partial<PipelinePreTaskBlockOverride>) => {
+    updateOverrides((ov) => {
+      const pre = { ...(ov.pre_task ?? {}) }
+      const next: PipelinePreTaskBlockOverride = { ...(pre[blockId] ?? {}), ...patch }
+      if (next.enabled === undefined) delete next.enabled
+      if (next.blocking === undefined) delete next.blocking
+      if (next.stale_hours === undefined || Number.isNaN(next.stale_hours) || next.stale_hours <= 0)
+        delete next.stale_hours
+      if (next.timeout_sec === undefined || Number.isNaN(next.timeout_sec) || next.timeout_sec <= 0)
+        delete next.timeout_sec
+      if (
+        next.enabled === undefined &&
+        next.blocking === undefined &&
+        next.stale_hours === undefined &&
+        next.timeout_sec === undefined
+      ) {
+        delete pre[blockId]
+      } else {
+        pre[blockId] = next
+      }
+      if (Object.keys(pre).length === 0) {
+        delete ov.pre_task
+      } else {
+        ov.pre_task = pre
+      }
+      return ov
+    })
+  }
+
+  const addCustomPreTask = (): { id: string; index: number } => {
+    const taken = new Set<string>([
+      ...(draft?.overrides.custom_pre_task ?? []).map((c) => c.id),
+      ...(data?.project_override?.custom_pre_task ?? []).map((c) => c.id),
+      ...(data?.effective?.pre_task ?? []).map((b) => b.id),
+    ])
+    let n = 1
+    while (taken.has(`custom_step_${n}`)) n++
+    const newId = `custom_step_${n}`
+    const newIndex = (draft?.overrides.custom_pre_task ?? []).length
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      list.push({
+        id: newId,
+        label: `Custom step ${n}`,
+        phase: 'post_worktree',
+        command: '',
+        enabled: true,
+        blocking: false,
+        timeout_sec: 120,
+      })
+      ov.custom_pre_task = list
+      return ov
+    })
+    return { id: newId, index: newIndex }
+  }
+
+  const resolveCustomIndex = (
+    list: PipelineCustomPreTaskCommand[],
+    index: number,
+    expectedId?: string,
+  ): number => {
+    if (expectedId !== undefined) {
+      if (index >= 0 && index < list.length && list[index].id === expectedId) return index
+      return list.findIndex((c) => c.id === expectedId)
+    }
+    return index >= 0 && index < list.length ? index : -1
+  }
+
+  const updateCustomPreTask = (
+    index: number,
+    patch: Partial<PipelineCustomPreTaskCommand>,
+    expectedId?: string,
+  ) => {
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const target = resolveCustomIndex(list, index, expectedId)
+      if (target < 0) return ov
+      list[target] = { ...list[target], ...patch }
+      ov.custom_pre_task = list
+      return ov
+    })
+  }
+
+  const removeCustomPreTask = (index: number, expectedId?: string) => {
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const target = resolveCustomIndex(list, index, expectedId)
+      if (target < 0) return ov
+      list.splice(target, 1)
+      if (list.length === 0) {
+        delete ov.custom_pre_task
+      } else {
+        ov.custom_pre_task = list
+      }
+      return ov
+    })
+  }
+
+  const reorderCustomPreTask = (fromIdx: number, toIdx: number, fromId?: string, toId?: string) => {
+    if (fromIdx === toIdx && fromId === toId) return
+    updateOverrides((ov) => {
+      const list = [...(ov.custom_pre_task ?? [])]
+      const from = resolveCustomIndex(list, fromIdx, fromId)
+      const to = resolveCustomIndex(list, toIdx, toId)
+      if (from < 0 || to < 0 || from === to) return ov
+      const [item] = list.splice(from, 1)
+      list.splice(to, 0, item)
+      ov.custom_pre_task = list
+      return ov
+    })
+  }
+
+  const updateUiGlobsText = (raw: string) => {
+    const parts = raw
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const patch = (ov: PipelineConfigOverride): PipelineConfigOverride => {
+      const det = { ...(ov.deterministic ?? {}) }
+      const next: PipelineDeterministicOverride = {
+        ...(det.ui_screenshots ?? {}),
+        ui_globs: parts.length > 0 ? parts : undefined,
+      }
+      if (next.ui_globs === undefined) delete next.ui_globs
+      if (next.mode === undefined && next.ui_globs === undefined) {
+        delete det.ui_screenshots
+      } else {
+        det.ui_screenshots = next
+      }
+      if (Object.keys(det).length === 0) {
+        delete ov.deterministic
+      } else {
+        ov.deterministic = det
+      }
+      return ov
+    }
+    updateOverrides(patch, { uiGlobsText: raw })
+  }
+
   // Save is strictly gated on matching scopeRepo and non-fetching state (C7).
   const canSave =
     owner && isDirty && !pipeQ.isFetching && !writing && draft !== null && draft.scopeRepo === repo
@@ -340,15 +482,19 @@ export function QualityPipelineTab({ project }: { project: Project }) {
   }
 
   const attachedRepos = reposQ.data ?? []
-  const data = pipeQ.data && pipeQ.data.repo === repo.toLowerCase() ? pipeQ.data : null
+  const data = pipeQ.data && pipeQ.data.repo === normRepo ? pipeQ.data : null
   const scopeHasRow = !!data && data.version > 0
 
-  // Inherited expanded_checks value shown inside the "Inherit (...)" option label.
-  const inheritedExpanded = data
-    ? repo
-      ? (data.project_override.expanded_checks ?? data.user_defaults.expanded_checks)
-      : data.user_defaults.expanded_checks
-    : false
+  // Inherited config from layers above the active scope, used for all "Inherit (...)" labels.
+  const inherited = useMemo(() => (data ? resolveInheritedConfig(data, repo) : null), [data, repo])
+  const inheritedExpanded = inherited?.expanded_checks ?? false
+  // Council fields the draft leaves unset (e.g. after "Inherit") come from the
+  // layers above this scope, not data.effective, which still holds this
+  // scope's saved override.
+  const draftFamilies =
+    draft?.overrides.multi_model?.families ?? inherited?.multi_model.families ?? []
+  const draftCouncilEnabled =
+    draft?.overrides.multi_model?.enabled ?? inherited?.multi_model.enabled ?? false
 
   return (
     <div className="space-y-4">
@@ -404,7 +550,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             >
               <option value="">Project scope (all repos)</option>
               {attachedRepos.map((r) => {
-                const norm = r.repo.toLowerCase()
+                const norm = normalizeRepoSlug(r.repo)
                 const customized = data?.repo_overrides?.includes(norm)
                 return (
                   <option key={r.id} value={norm}>
@@ -423,10 +569,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
           )}
         </div>
 
-        <div className="flex shrink-0 flex-wrap gap-1">
+        <div
+          role="tablist"
+          aria-label="Quality pipeline sections"
+          className="flex shrink-0 flex-wrap gap-1"
+        >
           {(
             [
+              { id: 'flow', label: 'Flow Builder', icon: Workflow },
               { id: 'config', label: 'Overrides', icon: Layers },
+              { id: 'simulate', label: 'Simulator', icon: Play },
               { id: 'efficacy', label: 'Efficacy', icon: BarChart3 },
               { id: 'runs', label: 'Check Runs', icon: Activity },
             ] as const
@@ -434,6 +586,8 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             <button
               key={t.id}
               type="button"
+              role="tab"
+              aria-selected={subTab === t.id}
               onClick={() => setSubTab(t.id)}
               className={`inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg px-2.5 py-1.5 text-xs font-medium transition-colors ${
                 subTab === t.id
@@ -463,6 +617,60 @@ export function QualityPipelineTab({ project }: { project: Project }) {
             Reload latest
           </Button>
         </div>
+      )}
+
+      {subTab === 'flow' && (
+        <>
+          {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
+            <Skeleton className="h-72" />
+          ) : (
+            <PipelineFlowCanvas
+              key={repo}
+              data={data}
+              repo={repo}
+              owner={owner}
+              overrides={draft.overrides}
+              uiGlobsText={draft.uiGlobsText}
+              isDirty={isDirty}
+              onExpandedChange={setExpandedOverride}
+              onCheckChange={setCheckOverride}
+              onDeterministicChange={setDeterministicOverride}
+              onUiGlobsTextChange={updateUiGlobsText}
+              onLoopChange={setLoopOverride}
+              onMaxFindingsChange={setMaxFindingsOverride}
+              onMultiModelChange={setMultiModelOverride}
+              onPreTaskChange={setPreTaskOverride}
+              onAddCustomPreTask={addCustomPreTask}
+              onUpdateCustomPreTask={updateCustomPreTask}
+              onRemoveCustomPreTask={removeCustomPreTask}
+              onReorderCustomPreTask={reorderCustomPreTask}
+              onOpenSimulator={() => setSubTab('simulate')}
+              lastDetModes={lastDetModesByRepo[repo] ?? {}}
+              onRememberDetMode={(detId, mode) =>
+                setLastDetModesByRepo((prev) => ({
+                  ...prev,
+                  [repo]: { ...prev[repo], [detId]: mode },
+                }))
+              }
+            />
+          )}
+        </>
+      )}
+
+      {subTab === 'simulate' && (
+        <>
+          {pipeQ.isPending || !data || !draft || draft.scopeRepo !== repo ? (
+            <Skeleton className="h-64" />
+          ) : (
+            <PipelineSimulator
+              projectKey={project.key}
+              repo={repo}
+              scopeVersion={data.version}
+              overrides={draft.overrides}
+              isDirty={isDirty}
+            />
+          )}
+        </>
       )}
 
       {subTab === 'config' && (
@@ -520,6 +728,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   <div className="divide-y divide-line">
                     {data.deterministic_catalog.map((dm) => {
                       const eff = data.effective.deterministic?.[dm.id]
+                      const inhDet = inherited?.deterministic?.[dm.id]
                       const prov = data.provenance.deterministic?.[dm.id] ?? 'system'
                       const ov = draft.overrides.deterministic?.[dm.id]
                       return (
@@ -542,22 +751,11 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   aria-label="UI screenshot custom path globs"
                                   value={draft.uiGlobsText}
                                   placeholder={
-                                    eff?.ui_globs && eff.ui_globs.length > 0
-                                      ? `Inherit (${eff.ui_globs.join(', ')})`
+                                    inhDet?.ui_globs && inhDet.ui_globs.length > 0
+                                      ? `Inherit (${inhDet.ui_globs.join(', ')})`
                                       : 'UI globs, e.g. web/src/**/*.tsx'
                                   }
-                                  onChange={(e) => {
-                                    const raw = e.target.value
-                                    const parts = raw
-                                      .split(',')
-                                      .map((s) => s.trim())
-                                      .filter(Boolean)
-                                    setDeterministicOverride(
-                                      dm.id,
-                                      { ui_globs: parts.length > 0 ? parts : undefined },
-                                      { uiGlobsText: raw },
-                                    )
-                                  }}
+                                  onChange={(e) => updateUiGlobsText(e.target.value)}
                                 />
                               </div>
                             )}
@@ -575,7 +773,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                 })
                               }
                             >
-                              <option value="">Inherit ({detModeLabel(eff?.mode)})</option>
+                              <option value="">
+                                Inherit ({detModeLabel(inhDet?.mode ?? dm.default_mode)})
+                              </option>
                               <option value="off">Off</option>
                               <option value="warn">Warn</option>
                               <option value="block">Block</option>
@@ -619,7 +819,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       max={20}
                       aria-label="Max review rounds"
                       value={draft.overrides.loop?.max_rounds ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.max_rounds ?? 10})`}
+                      placeholder={`Inherit (${inherited?.loop.max_rounds ?? 10})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ max_rounds: Number.isFinite(n) ? n : undefined })
@@ -637,7 +837,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       max={1}
                       aria-label="Yield stop floor"
                       value={draft.overrides.loop?.yield_floor ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.yield_floor ?? 0.25})`}
+                      placeholder={`Inherit (${inherited?.loop.yield_floor ?? 0.25})`}
                       onChange={(e) => {
                         const n = parseFloat(e.target.value)
                         setLoopOverride({ yield_floor: Number.isFinite(n) ? n : undefined })
@@ -654,7 +854,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       max={100}
                       aria-label="Max panel findings"
                       value={draft.overrides.aggregator?.max_findings ?? ''}
-                      placeholder={`Inherit (${data.effective.aggregator?.max_findings ?? 25})`}
+                      placeholder={`Inherit (${inherited?.aggregator.max_findings ?? 25})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setMaxFindingsOverride(Number.isFinite(n) ? n : undefined)
@@ -671,7 +871,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       max={10}
                       aria-label="Medium need base"
                       value={draft.overrides.loop?.need_base ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.need_base ?? 1})`}
+                      placeholder={`Inherit (${inherited?.loop.need_base ?? 1})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ need_base: Number.isFinite(n) ? n : undefined })
@@ -688,7 +888,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       max={5}
                       aria-label="Medium need growth"
                       value={draft.overrides.loop?.need_growth ?? ''}
-                      placeholder={`Inherit (${data.effective.loop?.need_growth ?? 2})`}
+                      placeholder={`Inherit (${inherited?.loop.need_growth ?? 2})`}
                       onChange={(e) => {
                         const n = parseInt(e.target.value, 10)
                         setLoopOverride({ need_growth: Number.isFinite(n) ? n : undefined })
@@ -708,11 +908,215 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                       }
                     >
                       <option value="">
-                        Inherit ({data.effective.loop?.disable_probes ? 'Disabled' : 'Enabled'})
+                        Inherit ({inherited?.loop.disable_probes ? 'Disabled' : 'Enabled'})
                       </option>
                       <option value="off">Enabled</option>
                       <option value="on">Disabled</option>
                     </Select>
+                  </div>
+                </div>
+              </section>
+
+              {/* Multi-Model Adversarial Council (WP-2067) */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+                  <div className="space-y-1">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h3 className="text-sm font-semibold text-fg">
+                        Multi-model adversarial council
+                      </h3>
+                      <Badge>Council: {data.effective.multi_model?.enabled ? 'On' : 'Off'}</Badge>
+                      <Badge>{sourceLabel(data.provenance.multi_model ?? 'system')}</Badge>
+                    </div>
+                    <p className="text-xs text-muted">
+                      Runs parallel adversarial reviews across configured model families (preferring
+                      a different model family first without excluding the author&apos;s own
+                      family), merges findings onto the round&apos;s canonical audit, reports
+                      verdicts for gateway-routed families to OpenLLMs, and tracks per-family
+                      efficacy locally for all families.
+                    </p>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-4">
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">Council reviews</label>
+                    <Select
+                      aria-label="Multi-model council override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.enabled)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          enabled: e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit ({inherited?.multi_model.enabled ? 'On' : 'Off'})
+                      </option>
+                      <option value="on">Enabled (On)</option>
+                      <option value="off">Disabled (Off)</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">Round scope</label>
+                    <Select
+                      aria-label="Multi-model first round only override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.first_round_only)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          first_round_only:
+                            e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit (
+                        {inherited?.multi_model.first_round_only
+                          ? 'First round only'
+                          : 'Every round'}
+                        )
+                      </option>
+                      <option value="on">First round only</option>
+                      <option value="off">Every round</option>
+                    </Select>
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Max concurrent gateway (1–6)
+                    </label>
+                    <Input
+                      type="number"
+                      min={1}
+                      max={6}
+                      aria-label="Multi-model max concurrent gateway"
+                      disabled={!owner}
+                      value={draft.overrides.multi_model?.max_concurrent_gateway ?? ''}
+                      placeholder={`Inherit (${inherited?.multi_model.max_concurrent_gateway ?? 4})`}
+                      onChange={(e) => {
+                        const n = parseInt(e.target.value, 10)
+                        setMultiModelOverride({
+                          max_concurrent_gateway: Number.isFinite(n) ? n : undefined,
+                        })
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
+                    <label className="text-[11px] font-medium text-muted">
+                      Report feedback to OpenLLMs
+                    </label>
+                    <Select
+                      aria-label="Multi-model report OpenLLMs override"
+                      disabled={!owner}
+                      value={triState(draft.overrides.multi_model?.report_openllms)}
+                      onChange={(e) =>
+                        setMultiModelOverride({
+                          report_openllms:
+                            e.target.value === '' ? undefined : e.target.value === 'on',
+                        })
+                      }
+                    >
+                      <option value="">
+                        Inherit ({inherited?.multi_model.report_openllms ? 'On' : 'Off'})
+                      </option>
+                      <option value="on">Report (On)</option>
+                      <option value="off">Suppress (Off)</option>
+                    </Select>
+                  </div>
+                </div>
+
+                <div className="mt-3 grid grid-cols-1 gap-3 sm:grid-cols-2">
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-muted">
+                        Model families ({draftFamilies.length})
+                      </span>
+                      {draft.overrides.multi_model?.families !== undefined && owner && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-accent hover:underline"
+                          onClick={() => setMultiModelOverride({ families: undefined })}
+                        >
+                          Inherit
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {COUNCIL_FAMILIES.map((fam) => {
+                        const activeList = draftFamilies
+                        const active = activeList.includes(fam)
+                        return (
+                          <button
+                            key={fam}
+                            type="button"
+                            disabled={!owner}
+                            aria-pressed={active}
+                            onClick={() => {
+                              const base = [...activeList]
+                              const next = active ? base.filter((f) => f !== fam) : [...base, fam]
+                              setMultiModelOverride({ families: next })
+                            }}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              active
+                                ? 'border-accent bg-accent/15 text-fg'
+                                : 'border-line bg-bg text-muted hover:text-fg'
+                            } disabled:cursor-not-allowed disabled:opacity-60`}
+                          >
+                            {fam}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    {draftCouncilEnabled && draftFamilies.length < 2 && (
+                      <p role="status" className="text-[11px] text-amber-500">
+                        The council needs at least 2 model families to run; with{' '}
+                        {draftFamilies.length} selected it will be skipped.
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[11px] font-medium text-muted">Trigger stakes</span>
+                      {draft.overrides.multi_model?.trigger_stakes !== undefined && owner && (
+                        <button
+                          type="button"
+                          className="text-[11px] text-accent hover:underline"
+                          onClick={() => setMultiModelOverride({ trigger_stakes: undefined })}
+                        >
+                          Inherit
+                        </button>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5">
+                      {(['high', 'elevated', 'normal', 'all'] as const).map((tier) => {
+                        const activeList =
+                          draft.overrides.multi_model?.trigger_stakes ??
+                          inherited?.multi_model.trigger_stakes ??
+                          []
+                        const active = activeList.includes(tier)
+                        return (
+                          <button
+                            key={tier}
+                            type="button"
+                            disabled={!owner}
+                            aria-pressed={active}
+                            onClick={() => {
+                              const base = [...activeList]
+                              const next = active ? base.filter((t) => t !== tier) : [...base, tier]
+                              setMultiModelOverride({ trigger_stakes: next })
+                            }}
+                            className={`rounded-md border px-2.5 py-1 text-xs font-medium transition-colors ${
+                              active
+                                ? 'border-accent bg-accent/15 text-fg'
+                                : 'border-line bg-bg text-muted hover:text-fg'
+                            } disabled:cursor-not-allowed disabled:opacity-60`}
+                          >
+                            {tier}
+                          </button>
+                        )
+                      })}
+                    </div>
                   </div>
                 </div>
               </section>
@@ -731,6 +1135,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                 <div className="divide-y divide-line sm:hidden">
                   {data.catalog.map((meta) => {
                     const eff = data.effective.checks[meta.id]
+                    const inhChk = inherited?.checks[meta.id]
                     const prov = data.provenance.checks[meta.id] ?? 'system'
                     const ov = draft.overrides.checks?.[meta.id]
                     const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
@@ -760,14 +1165,16 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                               })
                             }
                           >
-                            <option value="">Inherit</option>
+                            <option value="">
+                              Inherit ({inhChk?.enabled === false ? 'Off' : 'On'})
+                            </option>
                             <option value="on">On</option>
                             <option value="off">Off</option>
                           </Select>
                           <Input
                             aria-label={`${meta.label} model override (mobile)`}
                             value={ov?.model ?? ''}
-                            placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                            placeholder={`Inherit (${inhChk?.model || meta.default_model})`}
                             maxLength={80}
                             onChange={(e) => setCheckOverride(meta.id, { model: e.target.value })}
                           />
@@ -776,7 +1183,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                           <Input
                             aria-label={`${meta.label} judge model override (mobile)`}
                             value={ov?.judge_model ?? ''}
-                            placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                            placeholder={`Judge (${inhChk?.judge_model || meta.default_judge_model || 'sonnet'})`}
                             maxLength={80}
                             onChange={(e) =>
                               setCheckOverride(meta.id, { judge_model: e.target.value })
@@ -803,6 +1210,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                     <tbody className="divide-y divide-line">
                       {data.catalog.map((meta) => {
                         const eff = data.effective.checks[meta.id]
+                        const inhChk = inherited?.checks[meta.id]
                         const prov = data.provenance.checks[meta.id] ?? 'system'
                         const ov = draft.overrides.checks?.[meta.id]
                         const effLabel = checkStateLabel(meta, eff, data.effective.expanded_checks)
@@ -834,7 +1242,9 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   })
                                 }
                               >
-                                <option value="">Inherit</option>
+                                <option value="">
+                                  Inherit ({inhChk?.enabled === false ? 'Off' : 'On'})
+                                </option>
                                 <option value="on">On</option>
                                 <option value="off">Off</option>
                               </Select>
@@ -844,7 +1254,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                 <Input
                                   aria-label={`${meta.label} model override`}
                                   value={ov?.model ?? ''}
-                                  placeholder={`Inherit (${eff?.model || meta.default_model})`}
+                                  placeholder={`Inherit (${inhChk?.model || meta.default_model})`}
                                   maxLength={80}
                                   onChange={(e) =>
                                     setCheckOverride(meta.id, { model: e.target.value })
@@ -854,7 +1264,7 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                                   <Input
                                     aria-label={`${meta.label} judge model override`}
                                     value={ov?.judge_model ?? ''}
-                                    placeholder={`Judge (${eff?.judge_model || meta.default_judge_model || 'sonnet'})`}
+                                    placeholder={`Judge (${inhChk?.judge_model || meta.default_judge_model || 'sonnet'})`}
                                     maxLength={80}
                                     onChange={(e) =>
                                       setCheckOverride(meta.id, { judge_model: e.target.value })
@@ -870,170 +1280,405 @@ export function QualityPipelineTab({ project }: { project: Project }) {
                   </table>
                 </div>
               </section>
+
+              {/* Pre-Task Automated Steps (WP-2075) */}
+              <section className="rounded-xl border border-line bg-panel p-4">
+                <div className="mb-3 space-y-1">
+                  <h3 className="text-sm font-semibold text-fg">Pre-task preparation steps</h3>
+                  <p className="text-xs text-muted">
+                    Runs automatically before autopilot launches or restarts a session (git fetch,
+                    open PR stack-base detection, stale prep refresh, and code index update;{' '}
+                    <code className="font-mono">wp next</code> also receives stack base and baseline
+                    notes). Marking a step blocking holds autopilot launch if it fails.
+                  </p>
+                </div>
+
+                {/* Mobile stacked rows */}
+                <div className="divide-y divide-line sm:hidden">
+                  {(data.pre_task_catalog ?? []).map((meta) => {
+                    const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                    const inhBlk = inherited?.pre_task.find((b) => b.id === meta.id)
+                    const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
+                    const ov = draft.overrides.pre_task?.[meta.id]
+                    return (
+                      <div key={meta.id} className="space-y-2.5 py-3 first:pt-0 last:pb-0">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="font-medium text-xs text-fg">{meta.label}</div>
+                          <div className="flex items-center gap-1.5">
+                            <Badge>
+                              {eff?.enabled ? (eff.blocking ? 'Blocking' : 'On') : 'Off'}
+                            </Badge>
+                            <span className="text-[11px] text-muted">{sourceLabel(prov)}</span>
+                          </div>
+                        </div>
+                        <p className="text-[11px] text-muted">{meta.description}</p>
+                        <div className="grid grid-cols-2 gap-2">
+                          <Select
+                            aria-label={`${meta.label} enabled override (mobile)`}
+                            value={triState(ov?.enabled)}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                enabled:
+                                  e.target.value === '' ? undefined : e.target.value === 'on',
+                              })
+                            }
+                          >
+                            <option value="">
+                              Inherit ({(inhBlk?.enabled ?? meta.default_enabled) ? 'On' : 'Off'})
+                            </option>
+                            <option value="on">On</option>
+                            <option value="off">Off</option>
+                          </Select>
+                          <Select
+                            aria-label={`${meta.label} blocking override (mobile)`}
+                            value={triState(ov?.blocking)}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                blocking:
+                                  e.target.value === '' ? undefined : e.target.value === 'on',
+                              })
+                            }
+                          >
+                            <option value="">
+                              Inherit ({inhBlk?.blocking ? 'Blocking' : 'Advisory'})
+                            </option>
+                            <option value="off">Advisory</option>
+                            <option value="on">Blocking</option>
+                          </Select>
+                        </div>
+                        {meta.id === 'prep_refresh' && (
+                          <Input
+                            aria-label="Task Prep Refresh stale hours (mobile)"
+                            type="number"
+                            min={1}
+                            max={720}
+                            value={ov?.stale_hours ?? ''}
+                            placeholder={`Stale hours (inherit ${inhBlk?.stale_hours ?? meta.default_stale_hours ?? 24}h)`}
+                            onChange={(e) =>
+                              setPreTaskOverride(meta.id, {
+                                stale_hours:
+                                  e.target.value === '' ? undefined : Number(e.target.value),
+                              })
+                            }
+                          />
+                        )}
+                      </div>
+                    )
+                  })}
+                </div>
+
+                {/* Desktop table */}
+                <div className="hidden overflow-x-auto sm:block">
+                  <table className="w-full text-left text-xs">
+                    <thead className="border-b border-line text-[11px] text-subtle">
+                      <tr>
+                        <th className="py-2 pr-3">Step</th>
+                        <th className="py-2 pr-3">Effective</th>
+                        <th className="py-2 pr-3">Source</th>
+                        <th className="py-2 pr-3">Enabled</th>
+                        <th className="py-2 pr-3">On failure</th>
+                        <th className="py-2">Stale limit</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line">
+                      {(data.pre_task_catalog ?? []).map((meta) => {
+                        const eff = data.effective.pre_task?.find((b) => b.id === meta.id)
+                        const inhBlk = inherited?.pre_task.find((b) => b.id === meta.id)
+                        const prov = data.provenance.pre_task?.[meta.id] ?? 'system'
+                        const ov = draft.overrides.pre_task?.[meta.id]
+                        return (
+                          <tr key={meta.id}>
+                            <td className="py-2.5 pr-3">
+                              <div className="font-medium text-fg">{meta.label}</div>
+                              <div className="text-[11px] text-muted">{meta.description}</div>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap">
+                              <Badge>
+                                {eff?.enabled ? (eff.blocking ? 'Blocking' : 'On') : 'Off'}
+                              </Badge>
+                            </td>
+                            <td className="py-2.5 pr-3 whitespace-nowrap text-muted">
+                              {sourceLabel(prov)}
+                            </td>
+                            <td className="w-32 py-2.5 pr-3">
+                              <Select
+                                aria-label={`${meta.label} enabled override`}
+                                value={triState(ov?.enabled)}
+                                onChange={(e) =>
+                                  setPreTaskOverride(meta.id, {
+                                    enabled:
+                                      e.target.value === '' ? undefined : e.target.value === 'on',
+                                  })
+                                }
+                              >
+                                <option value="">
+                                  Inherit (
+                                  {(inhBlk?.enabled ?? meta.default_enabled) ? 'On' : 'Off'})
+                                </option>
+                                <option value="on">On</option>
+                                <option value="off">Off</option>
+                              </Select>
+                            </td>
+                            <td className="w-36 py-2.5 pr-3">
+                              <Select
+                                aria-label={`${meta.label} blocking override`}
+                                value={triState(ov?.blocking)}
+                                onChange={(e) =>
+                                  setPreTaskOverride(meta.id, {
+                                    blocking:
+                                      e.target.value === '' ? undefined : e.target.value === 'on',
+                                  })
+                                }
+                              >
+                                <option value="">
+                                  Inherit ({inhBlk?.blocking ? 'Blocking' : 'Advisory'})
+                                </option>
+                                <option value="off">Advisory</option>
+                                <option value="on">Blocking</option>
+                              </Select>
+                            </td>
+                            <td className="w-32 py-2.5">
+                              {meta.id === 'prep_refresh' ? (
+                                <Input
+                                  aria-label="Task Prep Refresh stale hours"
+                                  type="number"
+                                  min={1}
+                                  max={720}
+                                  value={ov?.stale_hours ?? ''}
+                                  placeholder={`${inhBlk?.stale_hours ?? meta.default_stale_hours ?? 24}h`}
+                                  onChange={(e) =>
+                                    setPreTaskOverride(meta.id, {
+                                      stale_hours:
+                                        e.target.value === '' ? undefined : Number(e.target.value),
+                                    })
+                                  }
+                                />
+                              ) : (
+                                <span className="text-muted">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Custom Pre-Task Commands (C2 trust-gated) */}
+                <div className="mt-4 border-t border-line pt-4">
+                  <div className="mb-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="space-y-0.5">
+                      <h4 className="text-xs font-semibold text-fg">
+                        Custom pre-task commands ({repo ? 'repo scope' : 'project scope'})
+                      </h4>
+                      <p className="text-[11px] text-muted">
+                        Run in a scrubbed environment before Claude Code launches. Each runner must
+                        explicitly trust a command digest or repository locally before execution.
+                      </p>
+                    </div>
+                    {owner && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Plus className="size-3.5" />}
+                        onClick={addCustomPreTask}
+                      >
+                        Add custom command
+                      </Button>
+                    )}
+                  </div>
+
+                  <div className="mb-3 flex items-start gap-2 rounded-lg border border-line bg-bg/50 px-3 py-2 text-[11px] text-muted">
+                    <ShieldAlert className="mt-0.5 size-3.5 shrink-0 text-amber-500" />
+                    <span>
+                      Trust model: only active project owners can authorize custom commands, secrets
+                      and Waypoint tokens are stripped, and runners skip untrusted commands until
+                      approved locally via{' '}
+                      <code className="font-mono text-fg">
+                        wp runner trust-pretask --repo {repo || 'OWNER/NAME'} --digest
+                        &lt;sha256&gt;
+                      </code>
+                      .
+                    </span>
+                  </div>
+
+                  {(draft.overrides.custom_pre_task ?? []).length === 0 ? (
+                    <div className="text-xs text-muted">
+                      No custom pre-task commands configured for this{' '}
+                      {repo ? 'repository' : 'project'}.
+                    </div>
+                  ) : (
+                    <div className="space-y-3">
+                      {(draft.overrides.custom_pre_task ?? []).map((cmd, idx) => {
+                        const effBlk = data.effective.pre_task?.find(
+                          (b) => b.kind === 'custom_command' && b.id === cmd.id,
+                        )
+                        const overridesProjectCmd =
+                          Boolean(repo) &&
+                          (data.project_override?.custom_pre_task ?? []).some(
+                            (p) => p.id === cmd.id,
+                          )
+                        return (
+                          <div
+                            key={idx}
+                            className="space-y-2.5 rounded-lg border border-line bg-bg/40 p-3"
+                          >
+                            {overridesProjectCmd && (
+                              <div className="rounded border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-[11px] text-amber-300">
+                                Overrides project-scope custom command{' '}
+                                <code className="font-mono">{cmd.id}</code> for this repository.
+                              </div>
+                            )}
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Step ID
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} ID`}
+                                  value={cmd.id}
+                                  maxLength={48}
+                                  placeholder="e.g. deps_check"
+                                  onChange={(e) =>
+                                    updateCustomPreTask(idx, { id: e.target.value }, cmd.id)
+                                  }
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">Phase</label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} phase`}
+                                  value={cmd.phase || 'post_worktree'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        phase: e.target.value as 'pre_launch' | 'post_worktree',
+                                      },
+                                      cmd.id,
+                                    )
+                                  }
+                                >
+                                  <option value="post_worktree">After worktree (default)</option>
+                                  <option value="pre_launch">Before worktree (root)</option>
+                                </Select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="mb-1 block text-[11px] text-subtle">Status</label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} enabled`}
+                                  value={cmd.enabled ? 'on' : 'off'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        enabled: e.target.value === 'on',
+                                      },
+                                      cmd.id,
+                                    )
+                                  }
+                                >
+                                  <option value="on">Enabled</option>
+                                  <option value="off">Disabled</option>
+                                </Select>
+                              </div>
+                              <div className="sm:col-span-2">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  On failure
+                                </label>
+                                <Select
+                                  aria-label={`Custom step ${idx + 1} blocking`}
+                                  value={cmd.blocking ? 'block' : 'warn'}
+                                  onChange={(e) =>
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        blocking: e.target.value === 'block',
+                                      },
+                                      cmd.id,
+                                    )
+                                  }
+                                >
+                                  <option value="warn">Advisory</option>
+                                  <option value="block">Blocking</option>
+                                </Select>
+                              </div>
+                              <div className="flex items-end justify-end sm:col-span-2">
+                                {owner && (
+                                  <Button
+                                    size="sm"
+                                    variant="ghost"
+                                    icon={<Trash2 className="size-3.5" />}
+                                    aria-label={`Remove custom step ${idx + 1}`}
+                                    onClick={() => removeCustomPreTask(idx, cmd.id)}
+                                  >
+                                    Remove
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-1 gap-2 sm:grid-cols-12">
+                              <div className="sm:col-span-9">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Shell command
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} command`}
+                                  value={cmd.command}
+                                  placeholder="e.g. make generate-check"
+                                  className="font-mono text-xs"
+                                  onChange={(e) =>
+                                    updateCustomPreTask(idx, { command: e.target.value }, cmd.id)
+                                  }
+                                />
+                              </div>
+                              <div className="sm:col-span-3">
+                                <label className="mb-1 block text-[11px] text-subtle">
+                                  Timeout (sec)
+                                </label>
+                                <Input
+                                  aria-label={`Custom step ${idx + 1} timeout`}
+                                  type="number"
+                                  min={5}
+                                  max={600}
+                                  value={cmd.timeout_sec ?? ''}
+                                  placeholder="120"
+                                  onChange={(e) => {
+                                    const n = parseInt(e.target.value, 10)
+                                    updateCustomPreTask(
+                                      idx,
+                                      {
+                                        timeout_sec: Number.isFinite(n) ? n : undefined,
+                                      },
+                                      cmd.id,
+                                    )
+                                  }}
+                                />
+                              </div>
+                            </div>
+
+                            {effBlk?.command_sha256 && (
+                              <div className="break-all text-[11px] text-muted">
+                                Saved digest:{' '}
+                                <code className="font-mono text-fg">{effBlk.command_sha256}</code>
+                              </div>
+                            )}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  )}
+                </div>
+              </section>
             </fieldset>
           )}
         </>
       )}
 
-      {subTab === 'efficacy' && (
-        <div className="space-y-4">
-          {effQ.isError && <LoadError what="Pipeline Efficacy" error={effQ.error} />}
-          {effQ.isPending && <Skeleton className="h-48" />}
-          {effQ.data && (
-            <>
-              <div className="grid grid-cols-2 gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Check Runs ({effQ.data.days}d)</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">{effQ.data.total_runs}</div>
-                </div>
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Total Check Cost</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">
-                    ${effQ.data.total_cost_usd.toFixed(3)}
-                  </div>
-                </div>
-                <div className="rounded-xl border border-line bg-panel p-3.5">
-                  <div className="text-[11px] text-subtle">Active Efficacy Alarms</div>
-                  <div className="mt-1 text-xl font-semibold text-fg">
-                    {effQ.data.alarms.length}
-                  </div>
-                </div>
-              </div>
+      {subTab === 'efficacy' && <PipelineEfficacyView projectKey={project.key} repo={repo} />}
 
-              {effQ.data.alarms.length > 0 && (
-                <div className="space-y-1.5 rounded-xl border border-amber-500/40 bg-amber-500/10 p-3.5">
-                  <div className="flex items-center gap-2 text-xs font-semibold text-amber-500">
-                    <AlertTriangle className="size-4" />
-                    Active Efficacy Alarms
-                  </div>
-                  {effQ.data.alarms.map((a, idx) => (
-                    <div key={idx} className="text-xs text-fg">
-                      <span className="font-medium uppercase">[{a.severity}]</span> {a.message}
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="rounded-xl border border-line bg-panel p-4">
-                {effQ.data.by_check.length === 0 ? (
-                  <Empty icon={<BarChart3 />} title="No server-derived check runs yet">
-                    Check confirmation rates, author-settled precision, and Bayesian priors appear
-                    here automatically as pre-ship reviews run and findings are marked.
-                  </Empty>
-                ) : (
-                  <div className="overflow-x-auto">
-                    <table className="w-full text-left text-xs">
-                      <thead className="border-b border-line text-[11px] text-subtle">
-                        <tr>
-                          <th className="py-2 pr-3">Check</th>
-                          <th className="py-2 pr-3">Model</th>
-                          <th className="py-2 pr-3">Runs</th>
-                          <th className="py-2 pr-3">Verifier Conf.</th>
-                          <th className="py-2 pr-3">Settled Precision</th>
-                          <th className="py-2 pr-3">Fixed / Rej</th>
-                          <th className="py-2 pr-3">Prior</th>
-                          <th className="py-2">Cost</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-line">
-                        {effQ.data.by_check.map((c) => (
-                          <tr
-                            key={`${c.check_name}-${c.phase}-${c.category}-${c.model}-${c.judge_model ?? ''}-${c.diff_type ?? ''}`}
-                          >
-                            <td className="py-2 pr-3 font-medium text-fg">
-                              <div className="flex flex-wrap items-center gap-1.5">
-                                <span>{c.check_name}</span>
-                                {c.category === 'deterministic' && <Badge>Deterministic</Badge>}
-                                {c.diff_type && <Badge>{c.diff_type}</Badge>}
-                              </div>
-                            </td>
-                            <td className="py-2 pr-3 text-muted">
-                              {c.model ||
-                                (c.category === 'deterministic' ? 'zero-token' : 'default')}
-                              {c.judge_model ? ` → ${c.judge_model}` : ''}
-                            </td>
-                            <td className="py-2 pr-3">{c.runs}</td>
-                            <td className="py-2 pr-3">
-                              {c.findings > 0 ? `${Math.round(c.confirmation_rate * 100)}%` : '—'}
-                            </td>
-                            <td className="py-2 pr-3">
-                              {c.fixed + c.rejected > 0
-                                ? `${Math.round(c.settled_precision * 100)}%`
-                                : '—'}
-                            </td>
-                            <td className="py-2 pr-3">
-                              {c.fixed} / {c.rejected}
-                            </td>
-                            <td className="py-2 pr-3">{c.prior_weight.toFixed(2)}</td>
-                            <td className="py-2">${c.total_cost_usd.toFixed(3)}</td>
-                          </tr>
-                        ))}
-                      </tbody>
-                    </table>
-                  </div>
-                )}
-              </div>
-            </>
-          )}
-        </div>
-      )}
-
-      {subTab === 'runs' && (
-        <div className="rounded-xl border border-line bg-panel p-4">
-          {runsQ.isError && <LoadError what="Check Runs" error={runsQ.error} />}
-          {runsQ.isPending && <Skeleton className="h-40" />}
-          {runsQ.data && runsQ.data.length === 0 && (
-            <Empty icon={<Activity />} title="No quality check runs yet">
-              Runs appear here automatically as pre-ship review checks execute.
-            </Empty>
-          )}
-          {runsQ.data && runsQ.data.length > 0 && (
-            <div className="overflow-x-auto">
-              <table className="w-full text-left text-xs">
-                <thead className="border-b border-line text-[11px] text-subtle">
-                  <tr>
-                    <th className="py-2 pr-3">Issue</th>
-                    <th className="py-2 pr-3">Check</th>
-                    <th className="py-2 pr-3">Model</th>
-                    <th className="py-2 pr-3">Verdict</th>
-                    <th className="py-2 pr-3">Conf / Raised</th>
-                    <th className="py-2 pr-3">Fixed / Rej</th>
-                    <th className="py-2">Latency</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-line">
-                  {runsQ.data.map((r) => (
-                    <tr key={r.id}>
-                      <td className="py-2 pr-3 font-medium text-fg">{r.issue_key || '—'}</td>
-                      <td className="py-2 pr-3 font-medium text-fg">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span>{r.check_name}</span>
-                          {r.category === 'deterministic' && <Badge>Deterministic</Badge>}
-                          {r.diff_type && <Badge>{r.diff_type}</Badge>}
-                        </div>
-                      </td>
-                      <td className="py-2 pr-3 text-muted">
-                        {r.model || (r.category === 'deterministic' ? 'zero-token' : 'default')}
-                        {r.judge_model ? ` → ${r.judge_model}` : ''}
-                      </td>
-                      <td className="py-2 pr-3">
-                        <Badge>{r.verdict}</Badge>
-                      </td>
-                      <td className="py-2 pr-3">
-                        {r.confirmed_count} / {r.findings_count}
-                      </td>
-                      <td className="py-2 pr-3">
-                        {r.fixed_count} / {r.rejected_count}
-                      </td>
-                      <td className="py-2 text-muted">{r.duration_ms}ms</td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </div>
-      )}
+      {subTab === 'runs' && <PipelineRunsTrace projectKey={project.key} repo={repo} />}
 
       <Confirm
         open={confirmReset}

@@ -65,6 +65,24 @@ func isRelease(v string) bool {
 
 var releaseRE = lazyre.New(`^v\d+\.\d+\.\d+$`)
 
+// releaseAfter reports whether release tag a is strictly newer than b.
+func releaseAfter(a, b string) bool {
+	if !isRelease(a) || !isRelease(b) {
+		return false
+	}
+	pa := strings.Split(strings.TrimPrefix(a, "v"), ".")
+	pb := strings.Split(strings.TrimPrefix(b, "v"), ".")
+	for i := range 3 {
+		var na, nb int
+		_, _ = fmt.Sscanf(pa[i], "%d", &na)
+		_, _ = fmt.Sscanf(pb[i], "%d", &nb)
+		if na != nb {
+			return na > nb
+		}
+	}
+	return false
+}
+
 // autoUpdateOff: the person asked for wp to stay as it is.
 func autoUpdateOff() bool {
 	v := strings.ToLower(strings.TrimSpace(os.Getenv("WAYPOINT_NO_AUTO_UPDATE")))

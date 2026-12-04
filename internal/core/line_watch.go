@@ -73,6 +73,19 @@ func (s *Service) resumeBabysit(ctx context.Context, prID int64) bool {
 	if ok {
 		if owner = b.ownerID; owner == 0 {
 			owner = s.babysitOwnerFor(ctx, pr)
+		} else if b.Via != "automation" || b.StartedBy == "" {
+			projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
+			if err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "read project for babysit resume", "pr", prID, "err", err)
+				}
+			} else if resolved, err := s.resolveBabysitRunnerOwner(ctx, projectID, owner); err != nil {
+				if readFault(err) {
+					s.log.WarnContext(ctx, "resolve runner owner for babysit resume", "pr", prID, "owner", owner, "err", err)
+				}
+			} else if resolved != 0 {
+				owner = resolved
+			}
 		}
 		ok = owner != 0 && (b.Model == "" || modelRE.MatchString(b.Model))
 	}

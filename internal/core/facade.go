@@ -208,6 +208,20 @@ type (
 
 const CacheWarmCompact = users.CacheWarmCompact
 
+// PipelinePreTaskStackBase is the stack_base_detect step's ID.
+const PipelinePreTaskStackBase = pipeline.PreTaskStackBase
+
+// The bounds of a pre-task step's timeout, in seconds, and its default.
+const (
+	PipelinePreTaskTimeoutDefault = pipeline.DefaultPreTaskTimeoutSec
+	PipelinePreTaskTimeoutMin     = pipeline.MinPreTaskTimeoutSec
+	PipelinePreTaskTimeoutMax     = pipeline.MaxPreTaskTimeoutSec
+)
+
+// PipelineTrustRevokedAuthor is a custom pre-task command's trust status when
+// its author can no longer authorize it.
+const PipelineTrustRevokedAuthor = pipeline.TrustRevokedAuthor
+
 func HashPassword(pw string) string      { return users.HashPassword(pw) }
 func CheckPassword(hash, pw string) bool { return users.CheckPassword(hash, pw) }
 func WarmLogin()                         { users.WarmLogin() }
@@ -256,7 +270,7 @@ func (s *Service) BootstrapInvite(ctx context.Context) (*UserLink, error) {
 func (s *Service) Permissions() PermissionCatalog { return s.users.Permissions() }
 
 // Quality pipeline types re-exported so internal/api and cmd/wp import only
-// internal/core (WP-ADR151, WP-2077, WP-2069, WP-2068).
+// internal/core (WP-ADR151, WP-2077, WP-2069, WP-2068, WP-2067, WP-2075).
 type (
 	PipelineCheckMeta             = pipeline.CheckMeta
 	PipelineDeterministicMeta     = pipeline.DeterministicMeta
@@ -268,6 +282,14 @@ type (
 	PipelineLoopPolicyOverride    = pipeline.LoopPolicyOverride
 	PipelineAggregatorConfig      = pipeline.AggregatorConfig
 	PipelineAggregatorOverride    = pipeline.AggregatorOverride
+	PipelineMultiModelConfig      = pipeline.MultiModelConfig
+	PipelineMultiModelOverride    = pipeline.MultiModelOverride
+	PipelinePreTaskBlockMeta      = pipeline.PreTaskBlockMeta
+	PipelinePreTaskBlock          = pipeline.PreTaskBlock
+	PipelinePreTaskBlockOverride  = pipeline.PreTaskBlockOverride
+	PipelineCustomPreTaskCommand  = pipeline.CustomPreTaskCommand
+	PipelinePreTaskPlan           = pipeline.PreTaskPlan
+	RecordPreTaskRunInput         = pipeline.RecordPreTaskRunInput
 	PipelineConfig                = pipeline.Config
 	PipelineConfigOverride        = pipeline.ConfigOverride
 	UserPipelineDefaults          = pipeline.UserDefaults
@@ -276,6 +298,7 @@ type (
 	PipelineLayerProvenance       = pipeline.LayerProvenance
 	ResolvedPipeline              = pipeline.ResolvedPipeline
 	PipelineCheckRunRecord        = pipeline.CheckRunRecord
+	PipelineListCheckRunsFilter   = pipeline.ListCheckRunsFilter
 	PipelineCheckEfficacyStat     = pipeline.CheckEfficacyStat
 	PipelineEfficacyAlarm         = pipeline.EfficacyAlarm
 	PipelineEfficacyReport        = pipeline.EfficacyReport
@@ -284,6 +307,13 @@ type (
 	PipelineDeterministicResult   = pipeline.DeterministicResult
 	PipelineDeterministicReport   = pipeline.DeterministicReport
 	PipelineAggregatedFinding     = pipeline.AggregatedFinding
+	PipelineSimulateInput         = pipeline.SimulateInput
+	PipelineSimulateResult        = pipeline.SimulateResult
+	PipelineSimulatedPreTaskStep  = pipeline.SimulatedPreTaskStep
+	PipelineSimulatedGate         = pipeline.SimulatedDeterministicGate
+	PipelineSimulatedCheck        = pipeline.SimulatedCheck
+	PipelineSimulatedCouncil      = pipeline.SimulatedCouncil
+	PipelineSimulateCounts        = pipeline.SimulateCounts
 )
 
 // PipelineScanDiffLeaks scans every added line in a unified diff for leaked
@@ -297,3 +327,17 @@ func PipelineScanDiffLeaks(diff string) []PipelineDeterministicFinding {
 func PipelineAggregateFindings(in []PipelineAggregatedFinding, maxFindings int) ([]PipelineAggregatedFinding, []PipelineAggregatedFinding) {
 	return pipeline.AggregateFindings(in, maxFindings)
 }
+
+// PipelineNormalizeRepo normalizes a repository slug ("Owner/Repo.git" -> "owner/repo").
+func PipelineNormalizeRepo(repo string) string { return pipeline.NormalizeRepo(repo) }
+
+// PipelineSimulate limits re-exported so cmd/wp and internal/api stay in sync
+// with internal/core/pipeline (WP-2078).
+const (
+	PipelineMaxSimulateDiffBytes = pipeline.MaxSimulateDiffBytes
+	PipelineMaxSimulateRound     = pipeline.MaxSimulateRound
+)
+
+// PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom
+// pre-task command (WP-2075, C2).
+func PipelineCommandDigest(cmd string) string { return pipeline.CommandDigest(cmd) }

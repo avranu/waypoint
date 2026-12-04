@@ -547,3 +547,112 @@ func (s *Service) markReadyByEdit(ctx context.Context, t *tx, pr *PullRequest, n
 	pr.ReadyAt, pr.readySHA, pr.readyStatusID, pr.readyChecks, pr.readySkipped, pr.CIState = &at, pr.HeadSHA, maxID, names, nil, CIPending
 	return nil
 }
+
+const (
+	cancelDraftCooldown     = 5 * time.Minute
+	cancelDraftFailCooldown = 2 * time.Minute
+)
+
+const promotedHeadSQL = `SELECT EXISTS(SELECT 1 FROM pull_requests
+	WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND state IN ('open', 'draft') AND state = 'open' AND head_sha = ? AND ready_sha = ? AND ready_status_id != 0)`
+
+// supersededDraftRuns returns active draft pull_request runs on sha that are
+// superseded by a newer active non-draft (full-tier) run for the same workflow
+// and pull request ref. When a draft PR is pushed and promoted to ready shortly
+// after, Forgejo queues the full run behind the draft run in the same
+// concurrency group even though the draft run's results do not count for the
+// full tier.
+func supersededDraftRuns(sha string, runs []ActionRun) []ActionRun {
+	type key struct{ workflow, ref string }
+	newestFull := map[key]int64{}
+	for _, r := range runs {
+		if r.Event != "pull_request" || bool(r.Draft) || runDone(r.Status) || r.ID <= 0 || r.Index <= 0 || r.WorkflowID == "" || r.PrettyRef == "" || !sameSHA(r.CommitSHA, sha) {
+			continue
+		}
+		k := key{r.WorkflowID, r.PrettyRef}
+		if r.Index > newestFull[k] {
+			newestFull[k] = r.Index
+		}
+	}
+	if len(newestFull) == 0 {
+		return nil
+	}
+	var out []ActionRun
+	for _, r := range runs {
+		if r.Event != "pull_request" || !bool(r.Draft) || runDone(r.Status) || r.ID <= 0 || r.Index <= 0 || r.WorkflowID == "" || r.PrettyRef == "" || !sameSHA(r.CommitSHA, sha) {
+			continue
+		}
+		if fullIdx := newestFull[key{r.WorkflowID, r.PrettyRef}]; fullIdx > r.Index {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
+// claimDraftCancel atomically claims a cancel slot for key until until,
+// returning false if an earlier attempt's cooldown has not expired.
+func (s *Service) claimDraftCancel(key string, now, until time.Time) bool {
+	s.cancelDraftMu.Lock()
+	defer s.cancelDraftMu.Unlock()
+	if s.cancelledDraftRuns == nil {
+		s.cancelledDraftRuns = map[string]time.Time{}
+	}
+	if exp, ok := s.cancelledDraftRuns[key]; ok && now.Before(exp) {
+		return false
+	}
+	for k, exp := range s.cancelledDraftRuns {
+		if !now.Before(exp) {
+			delete(s.cancelledDraftRuns, k)
+		}
+	}
+	s.cancelledDraftRuns[key] = until
+	return true
+}
+
+func (s *Service) setDraftCancelUntil(key string, until time.Time) {
+	s.cancelDraftMu.Lock()
+	defer s.cancelDraftMu.Unlock()
+	if s.cancelledDraftRuns == nil {
+		s.cancelledDraftRuns = map[string]time.Time{}
+	}
+	s.cancelledDraftRuns[key] = until
+}
+
+// cancelSupersededDraftRuns cancels any active draft-tier workflow run on sha
+// once a newer active full-tier run for the same PR and workflow exists. Only
+// runs when an open pull request on (f.ID, repo, sha) was promoted to ready at
+// this exact SHA (ready_sha = sha) and expects a full run, so ordinary PR polls
+// pay zero extra forge calls.
+func (s *Service) cancelSupersededDraftRuns(ctx context.Context, f *Forge, repo, sha string) {
+	al, ok1 := s.Forges.(ForgeActionLogs)
+	cc, ok2 := s.Forges.(ForgeActionRunCancel)
+	if !ok1 || !ok2 || f == nil || f.token == "" || f.Kind == "github" || f.Kind == "gitlab" || sha == "" {
+		return
+	}
+	var promoted bool
+	if err := s.db.R.QueryRowContext(ctx, promotedHeadSQL, f.ID, repo, sha, sha).Scan(&promoted); err != nil || !promoted {
+		return
+	}
+	runs, err := al.ActionRunsAt(ctx, f, repo, sha)
+	if err != nil && !errors.Is(err, errTooManyRuns) {
+		s.log.Debug("read runs for superseded draft cancellation", "repo", repo, "sha", short(sha), "err", err)
+		return
+	}
+	now := s.now()
+	for _, r := range supersededDraftRuns(sha, runs) {
+		k := fmt.Sprintf("%d/%s/%d", f.ID, strings.ToLower(repo), r.ID)
+		if !s.claimDraftCancel(k, now, now.Add(cancelDraftCooldown)) {
+			continue
+		}
+		if err := cc.CancelActionRun(ctx, f, repo, r.ID); err != nil {
+			s.setDraftCancelUntil(k, now.Add(cancelDraftFailCooldown))
+			if isStatus(err, http.StatusNotFound) || isStatus(err, http.StatusConflict) {
+				s.log.Debug("cancel superseded draft CI run", "repo", repo, "sha", short(sha), "run", r.Index, "err", err)
+			} else {
+				s.log.WarnContext(ctx, "cancel superseded draft CI run", "repo", repo, "sha", short(sha), "run", r.Index, "err", err)
+			}
+			continue
+		}
+		s.log.InfoContext(ctx, "cancelled superseded draft CI run", "repo", repo, "sha", short(sha), "run", r.Index, "workflow", r.WorkflowID)
+	}
+}

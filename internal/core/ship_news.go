@@ -57,15 +57,30 @@ type ShipNews struct {
 	Checks bool `json:"checks,omitempty"`
 }
 
-// shipWaits is the registry of waits, by session and task.
+// shipWaitKey identifies what a session's wp ship is waiting on: either a
+// task (issue ID) or, for a taskless branch-only ship (WP-2158), a branch.
+type shipWaitKey struct {
+	task   int64
+	branch string
+}
+
+func waitKey(task int64, branch string) shipWaitKey {
+	if task != 0 {
+		return shipWaitKey{task: task}
+	}
+	return shipWaitKey{branch: strings.TrimSpace(branch)}
+}
+
+// shipWaits is the registry of waits, by session and task (or branch).
 type shipWaits struct {
 	mu sync.Mutex
-	by map[int64]map[int64]*shipWaitEntry
+	by map[int64]map[shipWaitKey]*shipWaitEntry
 }
 
 type shipWaitEntry struct {
-	open  int
-	until time.Time
+	open        int
+	until       time.Time
+	reviewUntil time.Time
 	// checks: a wait for the checks of the pull request pr is open or was
 	// (AwaitShipChecks), and its news goes to the wait; only such a wait lets
 	// the babysit hand a failed check to the session instead of a round.
@@ -82,6 +97,13 @@ type shipWaitEntry struct {
 	head  string // the head the wait asked about last
 }
 
+func (e *shipWaitEntry) syncUntil() {
+	e.until = e.reviewUntil
+	if e.checksUntil.After(e.until) {
+		e.until = e.checksUntil
+	}
+}
+
 // holder says, for one session's messages, whether a wp ship waits for each
 // (audit or check news of its task). An audit's or check's task is looked up
 // once, however many of its messages are asked about.
@@ -92,7 +114,7 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 	if n == 0 {
 		return func(*SessionMessage) bool { return false }
 	}
-	tasks := map[string]int64{}
+	keys := map[string]shipWaitKey{}
 	return func(m *SessionMessage) bool {
 		if !shipNewsKey(m.stepKey) {
 			return false
@@ -102,14 +124,16 @@ func (w *shipWaits) holder(ctx context.Context, q queryer, now time.Time, sessio
 			pr, _ := strconv.ParseInt(id, 10, 64)
 			return w.checksHeld(session, pr, now)
 		}
-		task, ok := tasks[kind+":"+id]
+		k, ok := keys[kind+":"+id]
 		if !ok {
-			if t, bound := messageTask(ctx, q, m.stepKey); bound {
-				task = t
+			if t, bound := messageTask(ctx, q, m.stepKey); bound && t != 0 {
+				k = shipWaitKey{task: t}
+			} else if br, bound := messageBranch(ctx, q, m.stepKey); bound && br != "" {
+				k = shipWaitKey{branch: br}
 			}
-			tasks[kind+":"+id] = task
+			keys[kind+":"+id] = k
 		}
-		return task != 0 && w.held(session, task, now)
+		return (k.task != 0 || k.branch != "") && w.held(session, k, now)
 	}
 }
 
@@ -151,17 +175,21 @@ func (w *shipWaits) noteHead(session, pr int64, head string, now time.Time) {
 	}
 }
 
-func (w *shipWaits) held(session, task int64, now time.Time) bool {
+func (w *shipWaits) held(session int64, key shipWaitKey, now time.Time) bool {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	e := w.by[session][task]
+	e := w.by[session][key]
 	return e != nil && (e.open > 0 || now.Before(e.until))
 }
 
 // openShipWait registers a wait of the session on the task's round; the
 // returned func ends the call's hold, which lasts shipWaitLinger more.
 func (s *Service) openShipWait(session, task int64) func() {
-	end := s.openWait(session, task, 0)
+	return s.openShipWaitKey(session, shipWaitKey{task: task})
+}
+
+func (s *Service) openShipWaitKey(session int64, key shipWaitKey) func() {
+	end := s.openWaitKey(session, key, 0)
 	return func() { end(true) }
 }
 
@@ -175,18 +203,22 @@ const ciWaitWindow = time.Minute
 // hold: it lingers (ciWaitWindow for checks) when the client is expected to
 // ask again, and ends at once when the wait is over.
 func (s *Service) openWait(session, task, pr int64) func(linger bool) {
+	return s.openWaitKey(session, shipWaitKey{task: task}, pr)
+}
+
+func (s *Service) openWaitKey(session int64, key shipWaitKey, pr int64) func(linger bool) {
 	w := &s.shipWaits
 	w.mu.Lock()
 	if w.by == nil {
-		w.by = map[int64]map[int64]*shipWaitEntry{}
+		w.by = map[int64]map[shipWaitKey]*shipWaitEntry{}
 	}
 	if w.by[session] == nil {
-		w.by[session] = map[int64]*shipWaitEntry{}
+		w.by[session] = map[shipWaitKey]*shipWaitEntry{}
 	}
-	e := w.by[session][task]
+	e := w.by[session][key]
 	if e == nil {
 		e = &shipWaitEntry{}
-		w.by[session][task] = e
+		w.by[session][key] = e
 	}
 	e.open++
 	if pr != 0 {
@@ -195,7 +227,16 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 		}
 		e.checks, e.pr = true, pr
 		e.checksOpen++
+		if e.checksOpen == 1 {
+			e.checksUntil = time.Time{}
+		}
+	} else if e.open-e.checksOpen == 1 {
+		// Clear any previous review-wait linger when a fresh review waiter takes
+		// ownership so an immediate disconnect (linger=false) releases the hold,
+		// while preserving any active checks linger.
+		e.reviewUntil = time.Time{}
 	}
+	e.syncUntil()
 	w.mu.Unlock()
 	var once sync.Once
 	return func(linger bool) {
@@ -209,13 +250,19 @@ func (s *Service) openWait(session, task, pr int64) func(linger bool) {
 			}
 			w.mu.Lock()
 			e.open--
-			e.until = s.now().Add(hold)
 			if pr != 0 {
 				e.checksOpen--
-				e.checksUntil = e.until
-			} else if e.checksUntil.After(e.until) {
-				e.until = e.checksUntil
+				if hold > 0 {
+					if until := s.now().Add(hold); until.After(e.checksUntil) {
+						e.checksUntil = until
+					}
+				}
+			} else if hold > 0 {
+				if until := s.now().Add(hold); until.After(e.reviewUntil) {
+					e.reviewUntil = until
+				}
 			}
+			e.syncUntil()
 			w.mu.Unlock()
 			time.AfterFunc(hold+time.Second, func() {
 				s.goBG(func() { s.shipWaitLapsed(context.Background(), session) })
@@ -293,23 +340,30 @@ func (s *Service) logShipNews(ctx context.Context, session, task int64, got *Shi
 	s.log.InfoContext(context.WithoutCancel(ctx), "ship news returned", "session", session, "task", task, "outcome", outcome)
 }
 
-// shipWaitTarget resolves the session and task of a wait and checks the actor may.
-func (s *Service) shipWaitTarget(ctx context.Context, actor *Actor, cliID, machine, taskKey string) (session, task int64, err error) {
+// shipWaitTargetFor resolves the session and either task or branch (for
+// taskless pre-PR reviews, WP-2158) of a wait and checks the actor may.
+func (s *Service) shipWaitTargetFor(ctx context.Context, actor *Actor, cliID, machine, taskKey, branch string) (session, task int64, br string, err error) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
-		return 0, 0, ErrUnauthorized
+		return 0, 0, "", ErrUnauthorized
 	}
 	session = s.SessionForHeader(ctx, actor.ID(), cliID, machine)
 	if session == 0 {
-		return 0, 0, notFound("session")
+		return 0, 0, "", notFound("session")
 	}
 	if _, err := s.sessionByID(ctx, s.db.R, actor, session); err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
-	i, _, err := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
-	if err != nil {
-		return 0, 0, err
+	if strings.TrimSpace(taskKey) != "" {
+		i, _, err := s.getIssueFor(ctx, s.db.R, actor, taskKey, RoleViewer, false)
+		if err != nil {
+			return 0, 0, "", err
+		}
+		return session, i.ID, "", nil
 	}
-	return session, i.ID, nil
+	if br = strings.TrimSpace(branch); br != "" {
+		return session, 0, br, nil
+	}
+	return 0, 0, "", notFound("issue")
 }
 
 // AwaitShipNews holds a wp ship that was held for its task's review round
@@ -317,12 +371,20 @@ func (s *Service) shipWaitTarget(ctx context.Context, actor *Actor, cliID, machi
 // agent: its audit or check news (delivered once the client acks it:
 // AckShipNews), the pull request Waypoint shipped, or the round's end. Neither in time: waiting.
 func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machine, taskKey string, wait time.Duration) (*ShipNews, error) {
-	session, task, err := s.shipWaitTarget(ctx, actor, cliID, machine, taskKey)
+	return s.AwaitShipNewsFor(ctx, actor, cliID, machine, taskKey, "", wait)
+}
+
+// AwaitShipNewsFor is AwaitShipNews with an optional branch fallback for
+// taskless review rounds (WP-2158).
+func (s *Service) AwaitShipNewsFor(ctx context.Context, actor *Actor, cliID, machine, taskKey, branch string, wait time.Duration) (*ShipNews, error) {
+	session, task, br, err := s.shipWaitTargetFor(ctx, actor, cliID, machine, taskKey, branch)
 	if err != nil {
 		return nil, err
 	}
 	wait = min(max(wait, 0), shipNewsMax)
-	defer s.openShipWait(session, task)()
+	end := s.openWaitKey(session, waitKey(task, br), 0)
+	linger := true
+	defer func() { end(linger) }()
 	ch := s.stopWaits.addShip(session)
 	defer s.stopWaits.removeShip(session, ch)
 	deadline := time.NewTimer(wait)
@@ -330,7 +392,10 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 	recheck := time.NewTicker(shipNewsRecheck)
 	defer recheck.Stop()
 	for {
-		if got, err := s.shipNewsNow(ctx, session, task); err != nil || got != nil {
+		if got, err := s.shipNewsNowFor(ctx, session, task, br); err != nil || got != nil {
+			if ctx.Err() != nil || (err == nil && (got.Outcome == ShipNewsPull || got.Outcome == ShipNewsEnded)) {
+				linger = false
+			}
 			s.logShipNews(ctx, session, task, got)
 			return got, err
 		}
@@ -341,6 +406,9 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		case <-ctx.Done():
+			// Caller disconnected or cancelled: release the hold immediately so
+			// a prompt or stop hook can deliver findings without a 15s delay (WP-2139).
+			linger = false
 			s.logShipNews(ctx, session, task, &ShipNews{Outcome: ShipNewsWaiting})
 			return &ShipNews{Outcome: ShipNewsWaiting}, nil
 		}
@@ -351,8 +419,12 @@ func (s *Service) AwaitShipNews(ctx context.Context, actor *Actor, cliID, machin
 // not taken: AckShipNews delivers it once the client has it), then what the
 // round's state says.
 func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNews, error) {
+	return s.shipNewsNowFor(ctx, session, task, "")
+}
+
+func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branch string) (*ShipNews, error) {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND (m.step_key LIKE 'audit:%' OR m.step_key LIKE 'check:%' OR m.step_key LIKE 'review:%' OR m.step_key LIKE 'stage:%') ORDER BY m.id`, session)
+		WHERE m.session_id = ? AND m.state = 'queued' AND `+shipReviewNewsSQL+` ORDER BY m.id`, session)
 	if err != nil {
 		return nil, err
 	}
@@ -372,15 +444,36 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 	var found []*SessionMessage
 	var ids []int64
 	for _, m := range mine {
-		if n, bound := messageTask(ctx, s.db.R, m.stepKey); bound && n == task {
-			found = append(found, m)
-			ids = append(ids, m.ID)
+		if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
+			ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
+			if err != nil {
+				return nil, err
+			}
+			if ended {
+				continue
+			}
+		}
+		if task != 0 {
+			if n, bound := messageTask(ctx, s.db.R, m.stepKey); bound && n == task {
+				found = append(found, m)
+				ids = append(ids, m.ID)
+			}
+		} else if branch != "" {
+			if br, bound := messageBranch(ctx, s.db.R, m.stepKey); bound && br == branch {
+				found = append(found, m)
+				ids = append(ids, m.ID)
+			}
 		}
 	}
 	if len(found) > 0 {
 		return &ShipNews{Outcome: ShipNewsFindings, Text: MessagesText(found), IDs: ids}, nil
 	}
-	r, err := reviewRound(ctx, s.db.R, session, task)
+	var r *roundRow
+	if task != 0 {
+		r, err = reviewRound(ctx, s.db.R, session, task)
+	} else if branch != "" {
+		r, err = reviewRoundBranch(ctx, s.db.R, session, branch)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -391,6 +484,10 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 	if bp == nil {
 		return &ShipNews{Outcome: ShipNewsNone}, nil
 	}
+	what := "this task"
+	if task == 0 {
+		what = "this branch"
+	}
 	if bp.ShipDone {
 		p, err := s.branchPull(ctx, bp)
 		switch {
@@ -400,13 +497,13 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 			if p.live() {
 				return &ShipNews{Outcome: ShipNewsPull, Pull: p, Text: fmt.Sprintf("The review ended and Waypoint shipped the pull request: PR %d (%s): %s", p.Number, p.State, p.URL)}, nil
 			}
-			text := fmt.Sprintf("Waypoint's review round for this task is over, and its pull request, PR %d, is %s: %s Nothing more is waiting on you here.", p.Number, p.State, p.URL)
+			text := fmt.Sprintf("Waypoint's review round for %s is over, and its pull request, PR %d, is %s: %s Nothing more is waiting on you here.", what, p.Number, p.State, p.URL)
 			if p.State != "merged" {
 				p = nil // closed without merging: the agent's to read
 			}
 			return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: text}, nil
 		default:
-			return &ShipNews{Outcome: ShipNewsEnded, Text: fmt.Sprintf("Waypoint's review round for this task is over and it shipped the round, but no pull request from %s in %s is recorded. Nothing more is waiting on you here.", bp.Branch, bp.Repo)}, nil
+			return &ShipNews{Outcome: ShipNewsEnded, Text: fmt.Sprintf("Waypoint's review round for %s is over and it shipped the round, but no pull request from %s in %s is recorded. Nothing more is waiting on you here.", what, bp.Branch, bp.Repo)}, nil
 		}
 	}
 	in, err := s.roundInOf(ctx, r.id)
@@ -435,7 +532,7 @@ func (s *Service) shipNewsNow(ctx context.Context, session, task int64) (*ShipNe
 		if bp.ShipStop != "" || (p != nil && !p.live()) {
 			p = nil
 		}
-		return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: fmt.Sprintf("Waypoint's review round for this task is over (%s)%s.%s Nothing more is waiting on you here.", in.State, colonIf(why), line)}, nil
+		return &ShipNews{Outcome: ShipNewsEnded, Pull: p, Text: fmt.Sprintf("Waypoint's review round for %s is over (%s)%s.%s Nothing more is waiting on you here.", what, in.State, colonIf(why), line)}, nil
 	}
 	if bp.ShipStop != "" {
 		return ended(bp.ShipStop)
@@ -474,11 +571,17 @@ func (s *Service) branchPull(ctx context.Context, bp *beforePR) (*ShipPull, erro
 // ship's wait returns can be acked (the task's queued audit and check news,
 // and the session's failed-check news); any other id is left as it is.
 func (s *Service) AckShipNews(ctx context.Context, actor *Actor, cliID, machine, taskKey string, ids []int64) error {
-	session, task, err := s.shipWaitTarget(ctx, actor, cliID, machine, taskKey)
+	return s.AckShipNewsFor(ctx, actor, cliID, machine, taskKey, "", ids)
+}
+
+// AckShipNewsFor is AckShipNews with an optional branch fallback for taskless
+// review rounds (WP-2158).
+func (s *Service) AckShipNewsFor(ctx context.Context, actor *Actor, cliID, machine, taskKey, branch string, ids []int64) error {
+	session, task, br, err := s.shipWaitTargetFor(ctx, actor, cliID, machine, taskKey, branch)
 	if err != nil {
 		return err
 	}
-	defer s.openShipWait(session, task)()
+	defer s.openShipWaitKey(session, waitKey(task, br))()
 	delivered := false
 	err = s.write(ctx, actor, func(t *tx) error {
 		x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, session), s.nowMS())
@@ -498,7 +601,11 @@ func (s *Service) AckShipNews(ctx context.Context, actor *Actor, cliID, machine,
 				// A ci: key (AwaitShipChecks) is bound by this session and its
 				// exact step key, not by task: a pull request may link to
 				// several.
-				if of, bound := messageTask(ctx, t, key); !bound || of != task {
+				if task != 0 {
+					if of, bound := messageTask(ctx, t, key); !bound || of != task {
+						continue
+					}
+				} else if b, bound := messageBranch(ctx, t, key); !bound || b != br {
 					continue
 				}
 			}
@@ -524,10 +631,12 @@ func (s *Service) AckShipNews(ctx context.Context, actor *Actor, cliID, machine,
 	return nil
 }
 
-// shipNewsKey: the step key is news a wp ship's wait delivers: an audit's,
-// a CLI-delivered adversarial review round's (WP-2021), the check of a
-// session's marks (the review's wait), or the failed checks of its pull
-// request (the checks' wait).
+// shipNewsKey: the step key is news a wp ship's wait delivers (acked via
+// AckShipNews, or marked delivered directly by takeMessages once unheld —
+// with review: and check: also delivered on UserPromptSubmit for CLI-polled
+// sessions, WP-2139): an audit's, a CLI-delivered adversarial review round's
+// (WP-2021), the check of a session's marks (the review's wait), or the failed
+// checks of its pull request (the checks' wait).
 func shipNewsKey(key string) bool {
 	return strings.HasPrefix(key, "audit:") || strings.HasPrefix(key, "check:") || strings.HasPrefix(key, "review:") || strings.HasPrefix(key, "ci:")
 }

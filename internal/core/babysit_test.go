@@ -947,8 +947,17 @@ func TestBabysitArmedPullRequests(t *testing.T) {
 	forget(pr)
 	arm(pr, nil)
 	be.s.maybeAutoMerge(be.ctx, pr.ID)
+	// Author has 0 runners, so auto-babysit falls back to the project owner's runner (WP-2152).
+	if b := latest(pr); b == nil || b.ownerID != be.admin.User.ID {
+		t.Fatalf("armed with nobody (author has 0 runners): %+v", b)
+	}
+	// Once the author registers a runner, auto-babysit uses the author's own runner.
+	yes := true
+	be.runner(author, "claude-box", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}} })
+	forget(pr)
+	be.s.maybeAutoMerge(be.ctx, pr.ID)
 	if b := latest(pr); b == nil || b.ownerID != author.User.ID {
-		t.Fatalf("armed with nobody: %+v", b)
+		t.Fatalf("armed with nobody (author has a runner): %+v", b)
 	}
 	if _, err := be.s.StopBabysit(be.ctx, be.admin, pr.ID); err != nil {
 		t.Fatal(err)

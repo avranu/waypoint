@@ -23,6 +23,7 @@ type unionFake struct {
 	commits           [][]FileChange    // the files of each commit to a branch
 	commitErr         error             // CommitToBranch fails with it
 	head              map[string]string // the head branch's files, as committed
+	onCommit          func()            // CommitToBranch calls it, as the push lands
 }
 
 func (g *shipForge) MergeBase(ctx context.Context, f *Forge, repo string, number int) (string, error) {
@@ -53,6 +54,9 @@ func (g *shipForge) CommitToBranch(ctx context.Context, f *Forge, repo, branch, 
 	}
 	if strings.Contains(message, "take ") {
 		g.union.dropped = true
+	}
+	if g.union.onCommit != nil {
+		g.union.onCommit()
 	}
 	return "c0ffee", nil
 }

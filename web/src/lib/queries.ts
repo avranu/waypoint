@@ -87,6 +87,8 @@ import type {
 import type {
   PipelineCheckRunRecord,
   PipelineEfficacyReport,
+  PipelineSimulateInput,
+  PipelineSimulateResult,
   ResolvedPipeline,
   SavePipelineOverrideInput,
   SaveUserPipelineDefaultsInput,
@@ -572,19 +574,42 @@ export const q = {
     }),
   pipelineRuns: (
     projectKey: string,
-    opts?: { issue?: string; phase?: string; check?: string; limit?: number },
+    opts?: {
+      issue?: string
+      repo?: string
+      phase?: string
+      category?: string
+      check?: string
+      verdict?: string
+      model?: string
+      judge_model?: string
+      diff_type?: string
+      days?: number
+      q?: string
+      limit?: number
+    },
   ) =>
     queryOptions({
       queryKey: ['pipelineRuns', projectKey, opts ?? {}],
-      queryFn: () =>
-        api.get<PipelineCheckRunRecord[]>(
-          `/projects/${enc(projectKey)}/pipeline/runs${qs({
-            issue: opts?.issue || undefined,
-            phase: opts?.phase || undefined,
-            check: opts?.check || undefined,
-            limit: opts?.limit,
-          })}`,
-        ),
+      queryFn: () => {
+        const u = new URLSearchParams()
+        if (opts?.issue) u.set('issue', opts.issue)
+        if (opts?.repo) u.set('repo', opts.repo)
+        if (opts?.phase) u.set('phase', opts.phase)
+        if (opts?.category) u.set('category', opts.category)
+        if (opts?.check) u.set('check', opts.check)
+        if (opts?.verdict) u.set('verdict', opts.verdict)
+        if (opts?.model !== undefined) u.set('model', opts.model)
+        if (opts?.judge_model !== undefined) u.set('judge_model', opts.judge_model)
+        if (opts?.diff_type !== undefined) u.set('diff_type', opts.diff_type)
+        if (opts?.days) u.set('days', String(opts.days))
+        if (opts?.q) u.set('q', opts.q)
+        if (opts?.limit) u.set('limit', String(opts.limit))
+        const suffix = u.toString() ? `?${u.toString()}` : ''
+        return api.get<PipelineCheckRunRecord[]>(
+          `/projects/${enc(projectKey)}/pipeline/runs${suffix}`,
+        )
+      },
     }),
   pipelineEfficacy: (projectKey: string, repo = '', days = 30) =>
     queryOptions({
@@ -1369,5 +1394,12 @@ export function useResetPipeline() {
     onSettled: (_res, _err, { projectKey }) => {
       qc.invalidateQueries({ queryKey: ['pipeline', projectKey] })
     },
+  })
+}
+
+export function useSimulatePipeline(projectKey: string) {
+  return useMutation({
+    mutationFn: (input: PipelineSimulateInput) =>
+      api.post<PipelineSimulateResult>(`/projects/${enc(projectKey)}/pipeline/simulate`, input),
   })
 }

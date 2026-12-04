@@ -3,7 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/codeindex"
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // fetchTimeout bounds the fetch wp next starts: a hung remote shows as a
@@ -99,22 +102,197 @@ func fetchRemote(top string) string {
 // printCheckout waits for the fetch and prints the checkout report for the
 // task taken. It never fails the command.
 func (c *cli) printCheckout(key string, wait func() error) {
-	if wait == nil {
-		return
-	}
 	if key == "" {
 		return
 	}
-	fetchErr := wait()
 	dir, err := os.Getwd()
 	if err != nil {
 		return
 	}
-	at := c.ownWorktree(dir, key)
+	if wait == nil {
+		// Git is off (--no-git, WP_NO_GIT): no worktree is made, but the plan
+		// needs no git, so the session still hears it (audit 2540.50).
+		c.printPreTaskNotesWithoutGit(dir, key)
+		return
+	}
+	fetchErr := wait()
+	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
+	stackBase := verifiedStackBase(dir, plan)
+	blockingStackMissing := plan != nil && plan.RecommendedBase != "" && stackBase == "" && hasBlockingStackBase(plan)
+	// Always isolate the agent in the task's own worktree (or reuse an existing
+	// one for key) rather than leaving it in the main checkout or another task's
+	// worktree, while emitting an unmistakable STOP warning when a blocking
+	// stack base ref is missing locally (audit 2503.3, 2516.7).
+	at := c.ownWorktree(dir, key, stackBase)
 	if text := checkoutReport(at, key, fetchErr); text != "" {
 		c.println()
 		c.print(text)
 	}
+	if planErr != nil {
+		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
+	}
+	// Autopilot runners append their own verified Pre-task preparation block
+	// directly to the kickoff prompt and set WP_PRETASK_HANDLED=1 so baseline
+	// notes are not duplicated (audit 2481.12). However, if ownWorktree just
+	// created/switched to a stacked worktree itself (at != dir, e.g. on an
+	// untrusted-root restart where rl.worktree was false), still emit the
+	// stacking --base note so the agent knows its branch is stacked (2541.10).
+	if plan != nil {
+		handled := os.Getenv("WP_PRETASK_HANDLED") != ""
+		var notes []string
+		if !handled {
+			notes = append(notes, plan.BaselineNotes...)
+		}
+		if !handled || tidyReal(at) != tidyReal(dir) {
+			switch {
+			case blockingStackMissing:
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), which is missing locally; STOP before editing — run `git fetch origin` and rebase %s onto origin/%s (or wait for the parent PR branch to be pushed) before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+			case stackBase != "" && gitRefIsAncestor(context.Background(), at, stackBase):
+				// Only emit the stacking note when the active checkout actually sits on
+				// stackBase (audit 2455.7).
+				if note := stackNoteForWorktree(plan, true); note != "" {
+					notes = append(notes, note)
+				}
+			case stackBase != "" && hasBlockingStackBase(plan):
+				notes = append(notes, fmt.Sprintf("Warning: blocking stack_base_detect requires origin/%s (%s), but active checkout %s is not based on it; STOP and rebase onto origin/%s before making changes.", plan.RecommendedBase, plan.StackReason, at, plan.RecommendedBase))
+			}
+		}
+		if !handled {
+			notes = append(notes, leftToRunnerNote(plan, key)...)
+		}
+		c.printPreTaskNotes(notes)
+	}
+}
+
+// printPreTaskNotesWithoutGit is printCheckout's report when git is off: the
+// plan's notes, and the stack base it asks for, which nothing here checked.
+func (c *cli) printPreTaskNotesWithoutGit(dir, key string) {
+	plan, planErr := c.bestEffortPreTaskPlan(dir, key)
+	if planErr != nil {
+		c.printPreTaskNotes([]string{planFetchWarning(planErr)})
+	}
+	if plan == nil || os.Getenv("WP_PRETASK_HANDLED") != "" {
+		return
+	}
+	notes := append([]string(nil), plan.BaselineNotes...)
+	if stackBaseEnabled(plan) && plan.RecommendedBase != "" {
+		n := fmt.Sprintf("Warning: git is off here (--no-git or WP_NO_GIT), so nothing checked that this checkout is based on origin/%s (%s), which the pre-task plan builds on.", plan.RecommendedBase, plan.StackReason)
+		if hasBlockingStackBase(plan) {
+			n += fmt.Sprintf(" It is blocking: STOP and make sure your branch is based on origin/%s before making changes.", plan.RecommendedBase)
+		}
+		notes = append(notes, n)
+	}
+	c.printPreTaskNotes(append(notes, leftToRunnerNote(plan, key)...))
+}
+
+// printPreTaskNotes prints the non-empty notes under one heading.
+func (c *cli) printPreTaskNotes(notes []string) {
+	var kept []string
+	for _, n := range notes {
+		if n = strings.TrimSpace(n); n != "" {
+			kept = append(kept, n)
+		}
+	}
+	if len(kept) == 0 {
+		return
+	}
+	c.println("Pre-task notes:")
+	for _, n := range kept {
+		c.println("  - " + n)
+	}
+}
+
+func planFetchWarning(err error) string {
+	return fmt.Sprintf("Warning: the pre-task plan couldn't be fetched (%v): the stack base and any blocking steps are unchecked.", err)
+}
+
+// leftToRunnerNote names plan's blocking steps that wp next doesn't run.
+func leftToRunnerNote(plan *core.PipelinePreTaskPlan, key string) []string {
+	ids := blockingStepsLeftToRunner(plan)
+	if len(ids) == 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("Warning: only a Waypoint runner runs pre-task steps, so these blocking steps have not run here: %s (see `wp pipeline pre-task %s`).", strings.Join(ids, ", "), key)}
+}
+
+// stackBaseEnabled says whether plan's stack_base_detect step is on.
+func stackBaseEnabled(plan *core.PipelinePreTaskPlan) bool {
+	for _, b := range plan.Blocks {
+		if b.ID == core.PipelinePreTaskStackBase && b.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// blockingStepsLeftToRunner are plan's enabled blocking steps that wp next
+// doesn't act on itself (stack_base_detect it does).
+func blockingStepsLeftToRunner(plan *core.PipelinePreTaskPlan) []string {
+	var ids []string
+	for _, b := range plan.Blocks {
+		if b.Enabled && b.Blocking && b.ID != core.PipelinePreTaskStackBase {
+			ids = append(ids, b.ID)
+		}
+	}
+	return ids
+}
+
+// bestEffortPreTaskPlan fetches the issue's pre-task plan for wp next so
+// interactive/direct sessions also receive stack-base detection and baseline
+// notes (WP-2075). It never fails wp next.
+func (c *cli) bestEffortPreTaskPlan(dir, key string) (*core.PipelinePreTaskPlan, error) {
+	if c == nil || c.server() == "" || c.asJSON || key == "" {
+		return nil, nil
+	}
+	proj, _, ok := strings.Cut(key, "-")
+	if !ok || proj == "" {
+		return nil, nil
+	}
+	path := fmt.Sprintf("/api/v1/projects/%s/pipeline/pre-task/%s", url.PathEscape(proj), url.PathEscape(key))
+	q := url.Values{}
+	if repo := core.PipelineNormalizeRepo(repoSlugFor(dir)); repo != "" {
+		q.Set("repo", repo)
+	}
+	if host := repoHostFor(dir); host != "" {
+		q.Set("host", host)
+	}
+	if enc := q.Encode(); enc != "" {
+		path += "?" + enc
+	}
+	var pl core.PipelinePreTaskPlan
+	if err := c.do("GET", path, nil, &pl); err != nil {
+		// An older server has no plan to give (404); anything else is worth
+		// saying (audit 2540.6).
+		var ae *apiError
+		if errors.As(err, &ae) && ae.status == 404 {
+			return nil, nil
+		}
+		return nil, err
+	}
+	if pl.IssueKey == "" {
+		return nil, nil
+	}
+	return &pl, nil
+}
+
+// verifiedStackBase returns "origin/<RecommendedBase>" when stack_base_detect
+// is enabled in plan and the remote ref exists in dir's git repo.
+func verifiedStackBase(dir string, plan *core.PipelinePreTaskPlan) string {
+	if plan == nil || plan.RecommendedBase == "" {
+		return ""
+	}
+	if !stackBaseEnabled(plan) || codeindex.CheckRef(plan.RecommendedBase) != nil {
+		return ""
+	}
+	top := gitTop(dir)
+	if top == "" {
+		return ""
+	}
+	ref := "origin/" + plan.RecommendedBase
+	if _, err := gitIn(top, "rev-parse", "--verify", "--quiet", "refs/remotes/"+ref); err != nil {
+		return ""
+	}
+	return ref
 }
 
 const (

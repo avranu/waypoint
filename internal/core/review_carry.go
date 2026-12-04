@@ -168,15 +168,7 @@ func (s *Service) forgetReviewedHead(ctx context.Context, prID, automationID int
 // isRenumberCommit reports whether sha is a Waypoint-authored merge-queue
 // renumber commit recorded for prID (WP-2088).
 func (s *Service) isRenumberCommit(ctx context.Context, prID int64, sha string) bool {
-	if prID == 0 || sha == "" {
-		return false
-	}
-	var n int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM pr_events WHERE pr_id = ? AND kind = 'renumbered' AND ext_id = ? AND own = 1`,
-		prID, "renumber:"+sha).Scan(&n); err != nil {
-		return false
-	}
-	return n > 0
+	return isRenumberCommitTx(ctx, s.db.R, prID, sha)
 }
 
 // carryDecision says whether the push from old's head to fp's changed no

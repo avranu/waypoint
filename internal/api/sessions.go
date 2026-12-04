@@ -145,6 +145,7 @@ func (s *Server) sessionShipNews(w http.ResponseWriter, r *http.Request) (any, e
 		SessionID string `json:"session_id"`
 		Machine   string `json:"machine"`
 		Task      string `json:"task"`
+		Branch    string `json:"branch"`
 		Wait      int    `json:"wait"` // seconds
 		// PullID, with Head, makes it a wait for the checks of a pull request
 		// the ship opened (WP-1878): a server without it answers as a wait for
@@ -158,15 +159,15 @@ func (s *Server) sessionShipNews(w http.ResponseWriter, r *http.Request) (any, e
 		return nil, err
 	}
 	if len(in.Ack) > 0 {
-		if err := s.svc.AckShipNews(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, in.Ack); err != nil {
+		if err := s.svc.AckShipNewsFor(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, in.Branch, in.Ack); err != nil {
 			return nil, err
 		}
 		return map[string]string{"outcome": "acked"}, nil
 	}
 	if in.PullID != 0 {
-		return s.svc.AwaitShipChecks(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, in.PullID, in.Head, time.Duration(in.Wait)*time.Second)
+		return s.svc.AwaitShipChecksFor(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, in.Branch, in.PullID, in.Head, time.Duration(in.Wait)*time.Second)
 	}
-	return s.svc.AwaitShipNews(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, time.Duration(in.Wait)*time.Second)
+	return s.svc.AwaitShipNewsFor(r.Context(), actorFrom(r), in.SessionID, in.Machine, in.Task, in.Branch, time.Duration(in.Wait)*time.Second)
 }
 
 func (s *Server) getFollowUp(w http.ResponseWriter, r *http.Request) (any, error) {

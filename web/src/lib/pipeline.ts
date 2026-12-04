@@ -69,12 +69,80 @@ export interface PipelineAggregatorOverride {
   max_findings?: number
 }
 
+export interface PipelineMultiModelConfig {
+  enabled: boolean
+  families: string[]
+  family_targets?: Record<string, string>
+  trigger_stakes: string[]
+  first_round_only: boolean
+  max_concurrent_gateway: number
+  report_openllms: boolean
+}
+
+export interface PipelineMultiModelOverride {
+  enabled?: boolean
+  families?: string[]
+  family_targets?: Record<string, string | undefined>
+  trigger_stakes?: string[]
+  first_round_only?: boolean
+  max_concurrent_gateway?: number
+  report_openllms?: boolean
+}
+
+export interface PipelinePreTaskBlockMeta {
+  id: string
+  kind: string
+  label: string
+  default_phase: 'pre_launch' | 'post_worktree' | string
+  default_enabled: boolean
+  default_stale_hours?: number
+  default_timeout_sec: number
+  description: string
+}
+
+export interface PipelinePreTaskBlock {
+  id: string
+  kind: string
+  label: string
+  phase: 'pre_launch' | 'post_worktree' | string
+  enabled: boolean
+  blocking?: boolean
+  stale_hours?: number
+  timeout_sec?: number
+  command?: string
+  command_sha256?: string
+  source?: PipelineLayerSource
+  authorized?: boolean
+  trust_status?: string
+  trust_reason?: string
+  configured_by?: string
+}
+
+export interface PipelinePreTaskBlockOverride {
+  enabled?: boolean
+  blocking?: boolean
+  stale_hours?: number
+  timeout_sec?: number
+}
+
+export interface PipelineCustomPreTaskCommand {
+  id: string
+  label?: string
+  phase?: 'pre_launch' | 'post_worktree' | ''
+  command: string
+  enabled: boolean
+  blocking?: boolean
+  timeout_sec?: number
+}
+
 export interface PipelineConfig {
   expanded_checks: boolean
   checks: Record<string, PipelineCheckConfig>
   deterministic: Record<string, PipelineDeterministicConfig>
   loop: PipelineLoopPolicy
   aggregator: PipelineAggregatorConfig
+  multi_model: PipelineMultiModelConfig
+  pre_task: PipelinePreTaskBlock[]
 }
 
 export interface PipelineConfigOverride {
@@ -83,6 +151,9 @@ export interface PipelineConfigOverride {
   deterministic?: Record<string, PipelineDeterministicOverride>
   loop?: PipelineLoopPolicyOverride
   aggregator?: PipelineAggregatorOverride
+  multi_model?: PipelineMultiModelOverride
+  pre_task?: Record<string, PipelinePreTaskBlockOverride>
+  custom_pre_task?: PipelineCustomPreTaskCommand[]
 }
 
 // checkStateLabel is what a check's Effective badge says, driven by the
@@ -124,6 +195,8 @@ export interface PipelineLayerProvenance {
   deterministic: Record<string, PipelineLayerSource>
   loop: PipelineLayerSource
   aggregator: PipelineLayerSource
+  multi_model: PipelineLayerSource
+  pre_task: Record<string, PipelineLayerSource>
 }
 
 export interface ResolvedPipeline {
@@ -139,6 +212,7 @@ export interface ResolvedPipeline {
   repo_overrides: string[]
   catalog: PipelineCheckMeta[]
   deterministic_catalog: PipelineDeterministicMeta[]
+  pre_task_catalog: PipelinePreTaskBlockMeta[]
   updated_at?: string
 }
 
@@ -204,4 +278,150 @@ export interface PipelineEfficacyReport {
   total_cost_usd: number
   by_check: PipelineCheckEfficacyStat[]
   alarms: PipelineEfficacyAlarm[]
+}
+
+export interface PipelineDiffFile {
+  path: string
+  added: number
+  deleted: number
+  is_new?: boolean
+  is_deleted?: boolean
+  binary?: boolean
+}
+
+export interface PipelineDiffProfile {
+  diff_type: 'code' | 'docs_only' | 'config_only' | 'tests_only' | 'mixed' | string
+  unknown?: boolean
+  files?: PipelineDiffFile[]
+  code_files?: string[]
+  test_files?: string[]
+  doc_files?: string[]
+  config_files?: string[]
+  other_files?: string[]
+  ui_files?: string[]
+  new_code_files?: string[]
+  added_code_lines?: number
+  rendered_ui?: boolean
+  domains?: string[]
+}
+
+export interface PipelineSimulateInput {
+  repo?: string
+  overrides?: PipelineConfigOverride
+  paths?: string[]
+  diff?: string
+  stakes?: 'high' | 'elevated' | 'normal' | 'unknown'
+  round?: number
+  human_task?: boolean
+}
+
+export interface PipelineSimulatedPreTaskStep {
+  id: string
+  label: string
+  kind: string
+  phase: string
+  enabled: boolean
+  blocking?: boolean
+  will_run: boolean
+  skip_reason?: string
+  condition?: string
+  source: PipelineLayerSource
+  timeout_sec?: number
+  command_sha256?: string
+}
+
+export interface PipelineSimulatedGate {
+  id: string
+  label: string
+  mode: DeterministicGateMode
+  will_run: boolean
+  skip_reason?: string
+  triggered_hint?: string
+  source: PipelineLayerSource
+  ui_globs?: string[]
+}
+
+export interface PipelineSimulatedCheck {
+  id: string
+  label: string
+  tier: string
+  expanded?: boolean
+  every_round: boolean
+  human_only?: boolean
+  model: string
+  judge_model?: string
+  will_run: boolean
+  skip_reason?: string
+  source: PipelineLayerSource
+}
+
+export interface PipelineSimulatedCouncil {
+  enabled: boolean
+  will_run: boolean
+  skip_reason?: string
+  families: string[]
+  family_targets?: Record<string, string>
+  trigger_stakes: string[]
+  first_round_only: boolean
+  max_concurrent_gateway: number
+  report_openllms: boolean
+  /** Set when the council runs: families may still be skipped at run time. */
+  family_caveat?: string
+  source: PipelineLayerSource
+}
+
+export interface PipelineSimulateCounts {
+  pre_task_active: number
+  pre_task_total: number
+  deterministic_block: number
+  deterministic_warn: number
+  deterministic_off: number
+  checks_active: number
+  checks_skipped: number
+  council_families: number
+}
+
+export interface PipelineSimulateResult {
+  repo?: string
+  source: PipelineLayerSource | 'draft'
+  stakes: string
+  round: number
+  human_task: boolean
+  diff_profile: PipelineDiffProfile
+  pre_task: PipelineSimulatedPreTaskStep[]
+  deterministic: PipelineSimulatedGate[]
+  checks: PipelineSimulatedCheck[]
+  council: PipelineSimulatedCouncil
+  /** True when round is past loop.max_rounds: the review loop ends before it. */
+  loop_ended?: boolean
+  loop: PipelineLoopPolicy
+  aggregator: PipelineAggregatorConfig
+  counts: PipelineSimulateCounts
+}
+
+/**
+ * Canonicalizes a repository slug identically to backend pipeline.NormalizeRepo:
+ * the ".git" suffix is trimmed case-sensitively before lowercasing, so
+ * "Org/Repo.GIT" stays "org/repo.git" as it does on the server.
+ */
+export function normalizeRepoSlug(repo: string): string {
+  return repo
+    .trim()
+    .replace(/^\/+|\/+$/g, '')
+    .replace(/\.git$/, '')
+    .toLowerCase()
+}
+
+export function verdictTone(verdict: string): string {
+  switch (verdict) {
+    case 'pass':
+      return 'border-emerald-500/30 bg-emerald-500/10 text-emerald-500'
+    case 'warn':
+      return 'border-amber-500/30 bg-amber-500/10 text-amber-500'
+    case 'fail':
+    case 'error':
+      return 'border-rose-500/30 bg-rose-500/10 text-rose-500'
+    default:
+      return 'border-line bg-bg/60 text-muted'
+  }
 }

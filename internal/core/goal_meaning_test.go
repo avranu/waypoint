@@ -7,10 +7,13 @@ import (
 	"fmt"
 	"hash/fnv"
 	"math"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -861,5 +864,200 @@ func TestMeaningDoesNotBlockTraces(t *testing.T) {
 	e.meaning()
 	if e.coverJudged(i.ID) == 0 {
 		t.Error("the judgement didn't land after release")
+	}
+}
+
+// When the meaning service fails to answer a call, the rest of the pass does
+// not pile more calls onto it (preventing a lock queue pile-up on slow batches),
+// and a retry is scheduled even before the circuit breaker opens.
+func TestMeaningDownShortCircuitsPassAndSchedulesRetry(t *testing.T) {
+	e := newGoalCtxEnv(t)
+	e.goal(e.admin, e.p.Key, "Reports export cleanly to spreadsheets")
+	e.goal(e.admin, e.p.Key, "Finance staff download figures as workbooks")
+
+	var embedHits, nliHits atomic.Int64
+	var failEmbed atomic.Bool
+	failEmbed.Store(true)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			embedHits.Add(1)
+			if failEmbed.Load() {
+				http.Error(w, "overloaded", http.StatusServiceUnavailable)
+				return
+			}
+			var body struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, len(body.Input))
+			for i := range body.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{1, 0}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "e5@1", "data": data})
+		case "/v1/nli":
+			nliHits.Add(1)
+			var body struct {
+				Pairs []meaning.NLIPair `json:"pairs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			scores := make([]map[string]any, len(body.Pairs))
+			for i := range body.Pairs {
+				scores[i] = map[string]any{"entailment": 0.2}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "nli@1", "scores": scores})
+		}
+	}))
+	defer srv.Close()
+
+	e.useMeaning(meaning.NewHTTP(srv.URL, "", srv.Client(), nil, func() time.Time { return e.s.now() }))
+	e.s.refreshMeaning(e.ctx)
+
+	if embedHits.Load() != 1 || nliHits.Load() != 0 {
+		t.Fatalf("after failed embed probe: embed=%d nli=%d, want 1 and 0", embedHits.Load(), nliHits.Load())
+	}
+	e.s.goals.mu.Lock()
+	hasTimer := e.s.goals.judgeTimer != nil
+	e.s.cancelJudgeTimerLocked()
+	e.s.goals.mu.Unlock()
+	if !hasTimer {
+		t.Fatal("a failing (not yet open) meaning service must still schedule a retry")
+	}
+
+	// Next pass: probes succeed, then the batch embed fails; meaningNLI must
+	// not pile onto the same pass.
+	embedHits.Store(0)
+	nliHits.Store(0)
+	var batchFails atomic.Bool
+	batchFails.Store(true)
+	srv2 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			n := embedHits.Add(1)
+			if n > 1 && batchFails.Load() {
+				http.Error(w, "slow", http.StatusServiceUnavailable)
+				return
+			}
+			var body struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, len(body.Input))
+			for i := range body.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{1, 0}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "e5@1", "data": data})
+		case "/v1/nli":
+			nliHits.Add(1)
+			var body struct {
+				Pairs []meaning.NLIPair `json:"pairs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			scores := make([]map[string]any, len(body.Pairs))
+			for i := range body.Pairs {
+				scores[i] = map[string]any{"entailment": 0.2}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "nli@1", "scores": scores})
+		}
+	}))
+	defer srv2.Close()
+
+	e.useMeaning(meaning.NewHTTP(srv2.URL, "", srv2.Client(), nil, func() time.Time { return e.s.now() }))
+	e.s.refreshMeaning(e.ctx)
+	// meaningModels called Embed(1) + Entail(1); meaningEmbed failed on Embed(2);
+	// meaningNLI must have been skipped (nliHits stays 1).
+	if embedHits.Load() != 2 || nliHits.Load() != 1 {
+		t.Fatalf("after failed batch embed: embed=%d nli=%d, want 2 and 1", embedHits.Load(), nliHits.Load())
+	}
+	e.s.goals.mu.Lock()
+	hasTimer = e.s.goals.judgeTimer != nil
+	e.s.cancelJudgeTimerLocked()
+	e.s.goals.mu.Unlock()
+	if !hasTimer {
+		t.Fatal("a failed batch embed must schedule a retry")
+	}
+
+	// Third case: NLI model is already cached ("nli@1"), embed probe answers,
+	// and NLI probe returns 503 (ErrDown). meaningNLI must skip the real batch.
+	embedHits.Store(0)
+	nliHits.Store(0)
+	srv3 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			embedHits.Add(1)
+			var body struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, len(body.Input))
+			for i := range body.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{1, 0}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "e5@1", "data": data})
+		case "/v1/nli":
+			nliHits.Add(1)
+			http.Error(w, "busy", http.StatusServiceUnavailable)
+		}
+	}))
+	defer srv3.Close()
+	e.useMeaning(meaning.NewHTTP(srv3.URL, "", srv3.Client(), nil, func() time.Time { return e.s.now() }))
+	e.s.refreshMeaning(e.ctx)
+	if nliHits.Load() != 1 {
+		t.Fatalf("after failed NLI probe with cached nliModel: nli=%d, want 1 (probe only)", nliHits.Load())
+	}
+	e.s.goals.mu.Lock()
+	e.s.cancelJudgeTimerLocked()
+	e.s.goals.mu.Unlock()
+
+	// Fourth case: non-ErrDown embed error (HTTP 400) must still probe NLI,
+	// and a healthy pass (Failures==0) must not arm a retry timer.
+	embedHits.Store(0)
+	nliHits.Store(0)
+	var embedStatus atomic.Int32
+	embedStatus.Store(http.StatusBadRequest)
+	srv4 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/embeddings":
+			embedHits.Add(1)
+			if st := int(embedStatus.Load()); st != http.StatusOK {
+				http.Error(w, "unsupported", st)
+				return
+			}
+			var body struct {
+				Input []string `json:"input"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			data := make([]map[string]any, len(body.Input))
+			for i := range body.Input {
+				data[i] = map[string]any{"index": i, "embedding": []float32{1, 0}}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "e5@1", "data": data})
+		case "/v1/nli":
+			nliHits.Add(1)
+			var body struct {
+				Pairs []meaning.NLIPair `json:"pairs"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&body)
+			scores := make([]map[string]any, len(body.Pairs))
+			for i := range body.Pairs {
+				scores[i] = map[string]any{"entailment": 0.2}
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"model": "nli@1", "scores": scores})
+		}
+	}))
+	defer srv4.Close()
+	e.useMeaning(meaning.NewHTTP(srv4.URL, "", srv4.Client(), nil, func() time.Time { return e.s.now() }))
+	e.s.refreshMeaning(e.ctx)
+	if nliHits.Load() == 0 {
+		t.Fatal("a 400 from the embed probe is not ErrDown and must still probe NLI")
+	}
+	embedStatus.Store(http.StatusOK)
+	e.s.refreshMeaning(e.ctx)
+	e.s.goals.mu.Lock()
+	hasTimer = e.s.goals.judgeTimer != nil
+	e.s.cancelJudgeTimerLocked()
+	e.s.goals.mu.Unlock()
+	if hasTimer {
+		t.Fatal("a healthy meaning pass (Failures==0, RetryAt==nil) must not schedule a retry timer")
 	}
 }

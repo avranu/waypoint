@@ -164,7 +164,8 @@ func (c *httpLLM) send(ctx context.Context, p *AIProvider, method, path string, 
 		}
 		eb, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
 		resp.Body.Close()
-		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300)}
+		errType, errCode, hasEnv := gatewayErrorFields(string(eb))
+		le := &llmError{status: resp.StatusCode, body: excerpt(string(eb), 300), errType: errType, errCode: errCode, hasEnvelope: hasEnv}
 		wait, ok := retryAfter(resp.Header.Get("Retry-After"), time.Now())
 		if ok {
 			le.retryAfter = wait
@@ -207,17 +208,30 @@ type modelError struct{ name, msg string }
 func (e *modelError) Error() string { return e.name + ": " + e.msg }
 
 type llmError struct {
-	status     int
-	body       string
-	retryAfter time.Duration
+	status      int
+	body        string
+	retryAfter  time.Duration
+	errType     string
+	errCode     string
+	hasEnvelope bool
+}
+
+// envelope returns the gateway error type and code parsed before body
+// truncation (falling back to parsing body when constructed directly).
+func (e *llmError) envelope() (errType, errCode string, ok bool) {
+	if e.hasEnvelope {
+		return e.errType, e.errCode, true
+	}
+	return gatewayErrorFields(e.body)
 }
 
 // noModelAtBar: the gateway has no model at the request's routing.weakest
 // (a 503 whose error envelope has that code; Retry-After when some are only
-// busy). The code is read as the task path reads it (gatewayErrorCode), so a
+// busy). The code is read as the task path reads it (gatewayErrorFields), so a
 // model's own text that mentions it, or another status, is not this.
 func (e *llmError) noModelAtBar() bool {
-	return e.status == http.StatusServiceUnavailable && gatewayErrorCode(e.body) == gatewayNoModelAtBar
+	_, code, _ := e.envelope()
+	return e.status == http.StatusServiceUnavailable && code == gatewayNoModelAtBar
 }
 
 func (e *llmError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.status, e.body) }

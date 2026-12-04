@@ -78,6 +78,7 @@ for (const vp of looks([
 
   await who.lock().click();
   ok((await stored(issue.key, "none")) === "none", `${tag}: one click makes it humans only (stored none)`);
+  await who.lock().and(page.locator('[aria-pressed="true"]')).waitFor();
   ok(await pressed(), `${tag}: Humans only is on`);
   await page.screenshot({ path: `${out}/${tag}-humans.png` });
 

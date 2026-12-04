@@ -616,6 +616,16 @@ func wpHit(args []string) *guardHit {
 	if len(args) == 0 {
 		return nil
 	}
+	// Local consent to run server-defined commands is a person's to give
+	// (audit 2540.1).
+	runner := false
+	for _, a := range args {
+		runner = runner || a == "runner"
+		flag, _, _ := strings.Cut(strings.TrimLeft(a, "-"), "=")
+		if runner && (a == "trust-pretask" || strings.HasPrefix(a, "-") && flag == "trust-pretask-repo") {
+			return hit(ruleGuard, "changing which custom pre-task commands this machine trusts", "wp runner", a)
+		}
+	}
 	// The words wp runs: an alias, or a task or issue prefix, still runs hook.
 	if words, _ := commandWords(args); len(words) > 0 && findCommand(words[0]) == hookCmd {
 		if len(words) > 1 {

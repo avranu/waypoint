@@ -144,12 +144,18 @@ func ParseNumstat(numstat string) []DiffFile {
 }
 
 // ParseDiffFiles extracts file paths and IsNew/IsDeleted metadata from a
-// unified diff, merging into any files already discovered from numstat.
+// unified diff, merging into any files already discovered from numstat. Each
+// +/- hunk line counts into Added/Deleted for a file numstat did not already
+// count, so a caller with a diff and no numstat (the simulator, or an
+// automation that renders only the diff) sees the same counts numstat would
+// give rather than 0, which let the coverage-delta gate pass on missing data.
 func ParseDiffFiles(diff string, existing []DiffFile) []DiffFile {
 	byPath := make(map[string]int, len(existing))
+	fromNumstat := make(map[string]bool, len(existing))
 	out := slices.Clone(existing)
 	for i, f := range out {
 		byPath[f.Path] = i
+		fromNumstat[f.Path] = true
 	}
 	ensure := func(p string) *DiffFile {
 		if idx, ok := byPath[p]; ok {
@@ -170,7 +176,9 @@ func ParseDiffFiles(diff string, existing []DiffFile) []DiffFile {
 		if inHunk && wantDel+wantAdd > 0 {
 			switch {
 			case strings.HasPrefix(line, `\`):
-			case strings.HasPrefix(line, " "):
+			// An empty line is a context line whose leading space an editor
+			// stripped; it must not end the hunk (audit 2603.24).
+			case line == "" || strings.HasPrefix(line, " "):
 				if wantDel > 0 {
 					wantDel--
 				}
@@ -179,8 +187,14 @@ func ParseDiffFiles(diff string, existing []DiffFile) []DiffFile {
 				}
 			case strings.HasPrefix(line, "-") && wantDel > 0:
 				wantDel--
+				if curPath != "" && !fromNumstat[curPath] {
+					ensure(curPath).Deleted++
+				}
 			case strings.HasPrefix(line, "+") && wantAdd > 0:
 				wantAdd--
+				if curPath != "" && !fromNumstat[curPath] {
+					ensure(curPath).Added++
+				}
 			default:
 				wantDel, wantAdd = 0, 0
 				inHunk = false
@@ -305,7 +319,8 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 			}
 		}
 
-		if isRenderedUIPath(f.Path, uiGlobs) {
+		isUI := isRenderedUIPath(f.Path, uiGlobs)
+		if isUI {
 			prof.RenderedUI = true
 			prof.UIFiles = append(prof.UIFiles, f.Path)
 		}
@@ -327,7 +342,7 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 			if jobsPathRE.MatchString(f.Path) {
 				domains[DomainJobsWorkflows] = true
 			}
-			if uiPathRE.MatchString(f.Path) || isRenderedUIPath(f.Path, uiGlobs) {
+			if uiPathRE.MatchString(f.Path) || isUI {
 				domains[DomainFrontendUI] = true
 			}
 			if opsPathRE.MatchString(f.Path) || cls == "config" {
@@ -341,12 +356,19 @@ func ClassifyDiff(paths []string, diff, numstat string, uiGlobs []string) DiffPr
 
 	// Domain detection from added diff lines (only when non-doc files exist).
 	if diff != "" && len(prof.DocFiles) < len(files) {
+		// Every added line, in a hunk or not, but no file header: the hunk
+		// parser tells an added "++ x" line from a "+++ " header (2649.2).
 		var addedBuf strings.Builder
-		for _, line := range strings.Split(diff, "\n") {
-			if strings.HasPrefix(line, "+") && !strings.HasPrefix(line, "+++ ") {
-				addedBuf.WriteString(line[1:])
+		hunks, stray := splitDiffHunks(diff)
+		for _, h := range hunks {
+			for _, al := range h.added {
+				addedBuf.WriteString(al.text)
 				addedBuf.WriteByte('\n')
 			}
+		}
+		for _, text := range stray {
+			addedBuf.WriteString(text)
+			addedBuf.WriteByte('\n')
 		}
 		added := addedBuf.String()
 		if dataDiffRE.MatchString(added) {
@@ -503,30 +525,36 @@ func matchPathGlob(pattern, target string) bool {
 	return matchSegs(pSegs, tSegs)
 }
 
+// segMatch matches one glob segment; a test counts its calls to show
+// matchSegs's work is bounded by |p|*|t| (audit 2603.32).
+var segMatch = path.Match
+
+// matchSegs matches pattern segments p against target segments t in O(|p|*|t|)
+// time using bottom-up dynamic programming so pathological `**` globs never
+// backtrack exponentially.
 func matchSegs(p, t []string) bool {
-	for len(p) > 0 {
-		if p[0] == "**" {
-			for len(p) > 1 && p[1] == "**" {
-				p = p[1:]
-			}
-			if len(p) == 1 {
-				return true
-			}
-			for i := 0; i <= len(t); i++ {
-				if matchSegs(p[1:], t[i:]) {
-					return true
+	m, n := len(p), len(t)
+	dp := make([]bool, n+1)
+	dp[0] = true
+	for i := 0; i < m; i++ {
+		if p[i] == "**" {
+			for j := 1; j <= n; j++ {
+				if dp[j-1] {
+					dp[j] = true
 				}
 			}
-			return false
+			continue
 		}
-		if len(t) == 0 {
-			return false
+		next := make([]bool, n+1)
+		for j := 1; j <= n; j++ {
+			if !dp[j-1] {
+				continue
+			}
+			if ok, err := segMatch(p[i], t[j-1]); err == nil && ok {
+				next[j] = true
+			}
 		}
-		ok, err := path.Match(p[0], t[0])
-		if err != nil || !ok {
-			return false
-		}
-		p, t = p[1:], t[1:]
+		dp = next
 	}
-	return len(t) == 0
+	return dp[n]
 }

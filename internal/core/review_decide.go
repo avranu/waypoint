@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -32,8 +33,13 @@ type roundIn struct {
 	RunOpen    bool
 	PROpen     bool
 	// Superseded: the round's decision scheduled another review round, which
-	// is what the branch waits on now; the round is not shipped again.
-	Superseded bool
+	// (or one its own decision scheduled, and so on) is what the branch waits
+	// on now; the round is not shipped again while one is live, and
+	// SinceChange is then the time since the newest of them changed.
+	// SuccessorLive: a round anywhere in that chain is still pending or
+	// running (even past heldScreenWait, e.g. a 5h audit).
+	Superseded    bool
+	SuccessorLive bool
 	// Unshipped: the round is before a pull request, the branch is recorded as
 	// pushed and no pull request is open for it.
 	Unshipped bool
@@ -295,8 +301,11 @@ func decideRound(in roundIn) roundOut {
 	}
 	left := func(limit time.Duration, since time.Duration) time.Duration { return max(limit-since, 0) }
 	if in.Superseded {
+		if in.SuccessorLive {
+			return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: heldScreenWait}
+		}
 		if in.SinceChange >= heldScreenWait {
-			return roundOut{Do: doShipCarried, Why: "the review round its decision scheduled never settled"}
+			return roundOut{Do: doRelease, Why: "the review round its decision scheduled never settled"}
 		}
 		return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: left(heldScreenWait, in.SinceChange)}
 	}
@@ -418,7 +427,16 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	if in.RunOpen, err = roundRunOpen(ctx, s.db.R, id); err != nil {
 		return in, err
 	}
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0)`, id).Scan(&in.Superseded); err != nil {
+	var successorUpdated int64
+	// UNION, not UNION ALL: it ends on a record that names an earlier round.
+	if err := s.db.R.QueryRowContext(ctx, `WITH RECURSIVE chain(id) AS (
+			SELECT next_round_id FROM review_again_decisions WHERE round_id = ? AND coalesce(next_round_id, 0) != 0
+			UNION
+			SELECT d.next_round_id FROM review_again_decisions d JOIN chain c ON d.round_id = c.id WHERE coalesce(d.next_round_id, 0) != 0
+		)
+		SELECT EXISTS (SELECT 1 FROM chain),
+			EXISTS (SELECT 1 FROM chain c JOIN work_log w ON w.id = c.id WHERE w.state IN ('pending', 'running')),
+			coalesce((SELECT max(w.updated_at) FROM chain c JOIN work_log w ON w.id = c.id), 0)`, id).Scan(&in.Superseded, &in.SuccessorLive, &successorUpdated); err != nil {
 		return in, err
 	}
 	if bp := roundBeforePR(ctx, s.db.R, id); bp != nil {
@@ -484,6 +502,12 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		}
 	case !errors.Is(err, sql.ErrNoRows):
 		return in, err
+	}
+	if in.Superseded && successorUpdated > 0 {
+		since := time.Duration(max(now-successorUpdated, 0)) * time.Millisecond
+		if since < in.SinceChange {
+			in.SinceChange = since
+		}
 	}
 	if cid != 0 && checkSession == 0 {
 		in.Session = false
@@ -604,12 +628,14 @@ func carriesRound(o string) string {
 }
 
 // roundRunOpen: a run carries the round (carriesRound: open, or paused with
-// its agent's claim): the round waits on its marks and ships by the
-// session's ship, and is not released behind a session still holding it. The round keeps its own run_id:
-// a later run carries it rather than the round moving onto the new run.
+// its agent's claim), or for a taskless round (WP-2158), its session is still
+// alive: the round waits on its marks and ships by the session's ship, and is
+// not released behind a session still holding it. The round keeps its own
+// run_id: a later run carries it rather than the round moving onto the new run.
 func roundRunOpen(ctx context.Context, q queryer, round int64) (open bool, err error) {
-	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN agent_runs o ON `+carriesRound("o")+`
-		WHERE w.id = ? AND w.run_id IS NOT NULL)`, round).Scan(&open)
+	err = q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w LEFT JOIN agent_runs o ON w.run_id IS NOT NULL AND `+carriesRound("o")+`
+		LEFT JOIN agent_sessions x ON x.id = w.session_id
+		WHERE w.id = ? AND ((w.run_id IS NOT NULL AND o.id IS NOT NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL AND x.id IS NOT NULL AND x.ended_at IS NULL)))`, round).Scan(&open)
 	return open, err
 }
 
@@ -700,17 +726,30 @@ func (s *Service) takenText(ctx context.Context, r *roundRow) string {
 func (s *Service) endedFacts(ctx context.Context, r *roundRow, in *roundIn) error {
 	now := s.nowMS()
 	var updated, runEnd, sessEnd, moved, heldEnd int64
-	err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, coalesce((SELECT ended_at FROM agent_runs WHERE id = w.run_id), 0),
-			coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
-			`+movedOnAt+`,
-			`+heldRunEnd+`,
-			i.resolved_at IS NOT NULL,
-			EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'),
-			w.id != (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id),
-			EXISTS (SELECT 1 FROM agent_runs o WHERE `+takenRun+`)
-		FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
-	if err != nil {
-		return err
+	if r.issueID != 0 {
+		err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, coalesce((SELECT ended_at FROM agent_runs WHERE id = w.run_id), 0),
+				coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
+				`+movedOnAt+`,
+				`+heldRunEnd+`,
+				i.resolved_at IS NOT NULL,
+				EXISTS (SELECT 1 FROM external_links l WHERE l.issue_id = w.issue_id AND l.kind = 'pull'),
+				w.id != (SELECT max(m.id) FROM work_log m WHERE m.kind = 'review' AND m.issue_id = w.issue_id),
+				EXISTS (SELECT 1 FROM agent_runs o WHERE `+takenRun+`)
+			FROM work_log w JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Resolved, &in.Linked, &in.Newer, &in.Taken)
+		if err != nil {
+			return err
+		}
+	} else {
+		err := s.db.R.QueryRowContext(ctx, `SELECT w.updated_at, 0,
+				coalesce((SELECT ended_at FROM agent_sessions WHERE id = w.session_id), 0),
+				coalesce((SELECT min(mv.started_at) FROM agent_runs mv WHERE mv.session_id = w.session_id AND mv.started_at > w.created_at), 0),
+				0,
+				EXISTS (SELECT 1 FROM work_log m WHERE m.kind = 'review' AND m.issue_id IS NULL AND m.session_id IS w.session_id AND m.before_pr != '' AND `+roundBranchSQL("m")+` = `+roundBranchSQL("w")+` AND m.id > w.id)
+			FROM work_log w WHERE w.id = ?`, r.id).Scan(&updated, &runEnd, &sessEnd, &moved, &heldEnd, &in.Newer)
+		if err != nil {
+			return err
+		}
+		in.Resolved, in.Linked, in.Taken = false, false, false
 	}
 	in.SinceEnd = time.Duration(max(now-max(updated, runEnd, sessEnd, moved, heldEnd), 0)) * time.Millisecond
 	// A ship that has been failing counts its window from its first try:
@@ -769,6 +808,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 	case doEnd:
 		if out.Told != "" {
 			err = s.endUnreviewed(ctx, id, r, out)
+			if err == nil {
+				s.cancelEndedRoundNews(ctx, id, r)
+			}
 			return out, err
 		}
 		if bp := roundBeforePR(ctx, s.db.R, id); bp != nil && bp.ShipFirst != 0 && bp.ShipStop == "" {
@@ -777,10 +819,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 				why = "its last try left no error"
 			}
 			if s.shipEnds(ctx, id, errors.New(why), true) {
+				s.cancelEndedRoundNews(ctx, id, r)
 				return out, nil
 			}
 		}
 		s.setRoundNow(ctx, id, []string{in.State}, out.To, out.Why)
+		s.cancelEndedRoundNews(ctx, id, r)
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
@@ -791,24 +835,74 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.shipReviewed(ctx, id)
 	case doRelease:
 		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
-		if err == nil && r != nil && r.state == RoundRunning {
-			s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
-			if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE state = 'queued' AND step_key LIKE 'check:%' AND session_id = ?`, r.sessionID.Int64); cerr != nil {
-				s.log.WarnContext(ctx, "drop the check news of a released round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+		if err == nil {
+			if r != nil && r.state == RoundRunning {
+				s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
 			}
+			s.cancelEndedRoundNews(ctx, id, r)
 		}
 	}
 	if out.Do == doShip || out.Do == doShipCarried || out.Do == doRelease || out.Do == doFinish || out.Do == doReleaseAfterRunEnded {
 		key := ""
 		if r != nil {
-			key = r.key
+			key = r.label()
 		}
 		s.shipTried(ctx, id, key, s.nowMS(), err)
 		if err != nil && s.shipEnds(ctx, id, err, false) {
+			s.cancelEndedRoundNews(ctx, id, r)
 			err = nil
 		}
 	}
 	return out, err
+}
+
+// cancelEndedRoundNews cancels queued review:<id> and check:<auditID>:% rows
+// belonging to round id once work_log confirms the round actually ended for
+// each message type: review: cancels on any state outside pending/running,
+// while check: cancels only when the round is no longer live (not pending,
+// running, or RoundDone still awaiting marks before ship; 2619.2, 2619.5, 2621.2).
+func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRow) {
+	if r == nil || !r.sessionID.Valid {
+		return
+	}
+	var state, rawBP string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, before_pr FROM work_log WHERE id = ?`, id).Scan(&state, &rawBP); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.log.WarnContext(ctx, "read round state before cancelling news", "round", id, "err", err)
+			return
+		}
+		state = RoundFailed
+	}
+	if state == RoundPending || state == RoundRunning {
+		return
+	}
+	cancelCheck := true
+	if state == RoundDone {
+		var bp beforePR
+		if rawBP == "" || json.Unmarshal([]byte(rawBP), &bp) != nil || (bp.ShipStop == "" && !bp.ShipDone) {
+			var decided bool
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, id).Scan(&decided); err != nil {
+				s.log.WarnContext(ctx, "read round decision before cancelling check news", "round", id, "err", err)
+				cancelCheck = false
+			} else {
+				cancelCheck = decided
+			}
+		}
+	}
+	if cancelCheck {
+		if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+			WHERE state = 'queued' AND session_id = ?
+			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+			r.sessionID.Int64, fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id)); cerr != nil {
+			s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+		}
+		return
+	}
+	if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+		WHERE state = 'queued' AND session_id = ? AND step_key = ?`,
+		r.sessionID.Int64, fmt.Sprintf("review:%d", id)); cerr != nil {
+		s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+	}
 }
 
 func errOr(err, fallback error) error {
@@ -875,7 +969,7 @@ func (s *Service) releaseWhy(ctx context.Context, r *roundRow, runEnded bool) (s
 			return cmp(reason, "its adversarial review didn't run"), nil
 		}
 	case RoundInterrupted:
-		again, err := askAgainAfterInterrupt(ctx, s.db.R, nonzero(r.sessionID.Int64, 0), r.issueID)
+		again, err := askAgainAfterInterruptFor(ctx, s.db.R, nonzero(r.sessionID.Int64, 0), r.issueID, r.branch)
 		if err != nil {
 			return "", err
 		}

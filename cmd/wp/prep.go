@@ -339,14 +339,17 @@ func (p *runnerProc) prepTasks(ctx context.Context) {
 
 // prepSection is the prep printed in a brief: for the agent taking the task
 // (shown records that it was shown), with each picked symbol resolved in ix.
-// Empty when there is no ready prep, or it is held out.
+// Empty when there are no notes, or they are held out. Notes from a prep
+// that is pending, failed or stale still print, marked as prior notes.
 func (c *cli) prepSection(ix *codeindex.Index, key string, budget int, compact, shown bool) string {
 	path := "/api/v1/issues/" + esc(key) + "/prep"
 	if shown {
 		path += "?shown=1"
 	}
 	var p prepView
-	if c.do("GET", path, nil, &p) != nil || p.State != "ready" || p.Notes == nil {
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if c.do("GET", path, nil, &p) != nil || p.Notes == nil {
 		return ""
 	}
 	return c.renderPrepShown(key, &p, prepIndex(ix, p.Repo), budget, compact)
@@ -402,7 +405,9 @@ func (c *cli) showPrep(key string) string {
 		return ""
 	}
 	var p prepView
-	if c.do("GET", "/api/v1/issues/"+esc(key)+"/prep?shown=1", nil, &p) != nil || p.State != "ready" || p.Notes == nil {
+	// Keep showing existing notes while a background refresh is pending or if a
+	// refresh failed, so prep_refresh never hides a ready prep (audit 2455.6).
+	if c.do("GET", "/api/v1/issues/"+esc(key)+"/prep?shown=1", nil, &p) != nil || p.Notes == nil {
 		return ""
 	}
 	var ix *codeindex.Index
@@ -435,10 +440,14 @@ func prepModelName(m string) string {
 func renderPrepNotes(p *prepView, ix *codeindex.Index, budget int, compact bool) string {
 	n := p.Notes
 	var b strings.Builder
+	staleTag := ""
+	if p.Stale || (p.State != "" && p.State != "ready") {
+		staleTag = " (prior notes; refresh pending or task changed)"
+	}
 	if m := prepModelName(p.Model); m != "" {
-		fmt.Fprintf(&b, "A weaker model, `%s`, suggested these places to start.\n", m)
+		fmt.Fprintf(&b, "A weaker model, `%s`, suggested these places to start%s.\n", m, staleTag)
 	} else {
-		b.WriteString("A weaker model suggested these places to start.\n")
+		fmt.Fprintf(&b, "A weaker model suggested these places to start%s.\n", staleTag)
 	}
 	type resolved struct {
 		pick prepPick

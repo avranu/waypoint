@@ -76,7 +76,7 @@ const (
 // bound has passed. nil: nothing to show, and why; the ship goes on as it did
 // before the wait existed. announce runs once the server has said it is
 // waiting.
-func (c *cli) waitShipNews(task string, bound time.Duration, announce func()) (*shipNews, waitStop, error) {
+func (c *cli) waitShipNews(task, branch string, bound time.Duration, announce func()) (*shipNews, waitStop, error) {
 	announced := false
 	quit := func(why waitStop, err error) (*shipNews, waitStop, error) {
 		if !announced {
@@ -86,7 +86,7 @@ func (c *cli) waitShipNews(task string, bound time.Duration, announce func()) (*
 	}
 	var news *shipNews
 	err := longPoll(shipChunk, time.Second, time.Now().Add(bound), func(hold time.Duration, probe bool, limit time.Duration) (bool, error) {
-		n, err := c.shipNewsOnce(task, hold, limit)
+		n, err := c.shipNewsOnce(task, branch, hold, limit)
 		if err != nil {
 			var ae *apiError
 			if errors.As(err, &ae) && (ae.status == http.StatusNotFound || ae.status == http.StatusMethodNotAllowed) {
@@ -121,15 +121,18 @@ func (c *cli) waitShipNews(task string, bound time.Duration, announce func()) (*
 // ackShipNews tells the server the findings were printed, so it delivers
 // them and nothing types them again. A failure is ignored: the news then
 // reaches the agent the usual way as well.
-func (c *cli) ackShipNews(task string, ids []int64) {
+func (c *cli) ackShipNews(task, branch string, ids []int64) {
 	if len(ids) == 0 {
 		return
 	}
 	c.longPoll = 10 * time.Second
 	defer func() { c.longPoll = 0 }()
+	body := map[string]any{"session_id": c.thisSession(), "machine": machineName(), "task": task, "ack": ids}
+	if branch != "" {
+		body["branch"] = branch
+	}
 	for try := 0; ; try++ {
-		_, err := c.call("POST", "/api/v1/sessions/hook/ship-news", map[string]any{
-			"session_id": c.thisSession(), "machine": machineName(), "task": task, "ack": ids})
+		_, err := c.call("POST", "/api/v1/sessions/hook/ship-news", body)
 		if err == nil || !transientErr(err) || try >= 2 {
 			return
 		}
@@ -139,11 +142,14 @@ func (c *cli) ackShipNews(task string, ids []int64) {
 
 // shipNewsOnce asks the server to hold up to hold for the task's news, taking
 // at most limit.
-func (c *cli) shipNewsOnce(task string, hold, limit time.Duration) (*shipNews, error) {
+func (c *cli) shipNewsOnce(task, branch string, hold, limit time.Duration) (*shipNews, error) {
 	c.longPoll = limit
 	defer func() { c.longPoll = 0 }()
-	raw, err := c.call("POST", "/api/v1/sessions/hook/ship-news", map[string]any{
-		"session_id": c.thisSession(), "machine": machineName(), "task": task, "wait": int(hold.Seconds())})
+	body := map[string]any{"session_id": c.thisSession(), "machine": machineName(), "task": task, "wait": int(hold.Seconds())}
+	if branch != "" {
+		body["branch"] = branch
+	}
+	raw, err := c.call("POST", "/api/v1/sessions/hook/ship-news", body)
 	if err != nil {
 		return nil, err
 	}
@@ -172,13 +178,14 @@ var reopenPR = func(c *cli, f prOpenFlags) (*openedPR, []byte, error) { return c
 // Otherwise the ship goes on with o: the pull request Waypoint opened, or the
 // held answer as it was when nothing came.
 func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, task, summary string) (*openedPR, []byte, bool, error) {
+	branch := o.branch
 	if summary != "" {
-		c.keepSummary(task, summary)
+		c.keepSummary(cmpStr(task, branchSummaryKey(branch)), summary)
 	}
 	announce := func() {
-		c.println(fmt.Sprintf("Pushed; waiting for %s's review (it can take a while; you are woken when this command exits).", cmpStr(task, "the task")))
+		c.println(fmt.Sprintf("Pushed; waiting for %s's review (it can take a while; you are woken when this command exits).", cmpStr(cmpStr(task, branch), "the task")))
 	}
-	n, why, werr := c.waitShipNews(task, so.waitLeft(), announce)
+	n, why, werr := c.waitShipNews(task, branch, so.waitLeft(), announce)
 	switch {
 	case n == nil:
 		switch why {
@@ -203,13 +210,13 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 	if _, err := fmt.Fprintln(c.out, n.Text); err != nil {
 		return nil, nil, true, fmt.Errorf("printing the review's findings: %w", err)
 	}
-	c.ackShipNews(task, n.IDs)
+	c.ackShipNews(task, branch, n.IDs)
 	if n.Outcome == "ended" && summary != "" && n.Pull != nil {
 		t := readShipTurn(o)
 		if t.putOff != "" {
 			c.println(t.putOff)
 		}
-		if shipNeedsAgent(o, so.before, nil, t) == "" && c.endTurnAfterShip(task, endedSummary(summary, task, n.Pull, n.Text)) {
+		if shipNeedsAgent(o, so.before, nil, t) == "" && c.endTurnAfterShip(task, endedSummary(summary, cmpStr(task, branch), n.Pull, n.Text)) {
 			c.println(shipEndsLine)
 		}
 	}
@@ -218,11 +225,14 @@ func (c *cli) waitHeldShip(f prOpenFlags, so shipOpts, o *openedPR, raw []byte, 
 
 // shipChecksOnce asks the server to hold up to hold for the outcome of the
 // pull request's checks on head, taking at most limit.
-func (c *cli) shipChecksOnce(task string, pull int64, head string, hold, limit time.Duration) (*shipNews, error) {
+func (c *cli) shipChecksOnce(task, branch string, pull int64, head string, hold, limit time.Duration) (*shipNews, error) {
 	c.longPoll = limit
 	defer func() { c.longPoll = 0 }()
-	raw, err := c.call("POST", "/api/v1/sessions/hook/ship-news", map[string]any{
-		"session_id": c.thisSession(), "machine": machineName(), "task": task, "wait": int(hold.Seconds()), "pull_id": pull, "head": head})
+	body := map[string]any{"session_id": c.thisSession(), "machine": machineName(), "task": task, "wait": int(hold.Seconds()), "pull_id": pull, "head": head}
+	if branch != "" {
+		body["branch"] = branch
+	}
+	raw, err := c.call("POST", "/api/v1/sessions/hook/ship-news", body)
 	if err != nil {
 		return nil, err
 	}
@@ -266,12 +276,12 @@ const checksAfterWait = "a failure within a minute still comes to this session a
 // findings). Otherwise the ship goes on: the checks passed, something else
 // has the pull request, the wait ended, or the server doesn't know this wait
 // (it answers without Checks, and the ship stops at "opened" as it did).
-func (c *cli) waitShipChecks(task string, pull int64, number int, head string, bound time.Duration) (done bool, err error) {
+func (c *cli) waitShipChecks(task, branch string, pull int64, number int, head string, bound time.Duration) (done bool, err error) {
 	announced := false
 	var news *shipNews
 	var still string
 	err = longPoll(shipChunk, time.Second, time.Now().Add(bound), func(hold time.Duration, probe bool, limit time.Duration) (bool, error) {
-		n, err := c.shipChecksOnce(task, pull, head, hold, limit)
+		n, err := c.shipChecksOnce(task, branch, pull, head, hold, limit)
 		if err != nil {
 			var ae *apiError
 			if errors.As(err, &ae) && olderServer(ae) {
@@ -322,7 +332,7 @@ func (c *cli) waitShipChecks(task string, pull int64, number int, head string, b
 		if _, err := fmt.Fprintln(c.out, news.Text); err != nil {
 			return true, fmt.Errorf("printing the failed checks: %w", err)
 		}
-		c.ackShipNews(task, news.IDs)
+		c.ackShipNews(task, branch, news.IDs)
 		return true, nil
 	}
 	c.println(news.Text)

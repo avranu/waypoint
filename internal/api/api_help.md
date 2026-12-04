@@ -1181,7 +1181,9 @@ someone checks them. Not the audit log above.
                                      note, issue, by, evidence, decided_model, decided_effort, decided_strength}], comment_url, fix_issue. limited: every model was out
                                      of quota
     POST /audits/{id}/rerun          the same audit again as a new one (a pull request's at its head now)
-    POST /audits/{id}/cancel         stop one that hasn't ended
+    POST /audits/{id}/cancel         stop one that hasn't ended; optional {requeue: true, via?} atomically
+                                     cancels, releases its pr-audit head key, links requeued_as, and returns
+                                     the fresh replacement audit
     POST /audits/{id}/fix            the task for Claude to check and fix a finished audit's open findings
     POST /audits/findings {ids: ["12.3"], state: open|confirmed|fixed|rejected, note, issue, evidence (rejected only)}
                                      your verdict on findings
@@ -1468,6 +1470,12 @@ browser; API tokens are refused, whatever their permissions. Admins connect them
     GET /ai/tasks                   AI tasks and whether a model is set up
     GET /tags                       tag names used across your projects, most used first
     POST /projects/{key}/ai/estimate  estimate open unestimated issues in the background
+    GET|PUT|DELETE /projects/{key}/pipeline[?repo=]   3-tier sparse quality pipeline config
+    GET /projects/{key}/pipeline/runs[?issue=&repo=&phase=&category=&check=&verdict=&model=&judge_model=&diff_type=&days=&q=&limit=]  server-derived check runs
+    GET /projects/{key}/pipeline/efficacy[?repo=&days=]  per-check precision, priors, alarms
+    POST /projects/{key}/pipeline/simulate               dry-run pipeline against custom paths/diff, stakes, round, and optional unsaved draft overrides
+    GET /projects/{key}/pipeline/pre-task/{issueKey}[?repo=]  resolved pre-task plan, stack base, prep staleness, baseline notes, custom-command trust
+    POST /projects/{key}/pipeline/pre-task/{issueKey}/record  record & audit one pre-task step run (editor+)
     GET /help                       this page
 
 Outside `/api/v1`: `POST /api/v1/hooks/forge/{id}` (signed forge webhooks),

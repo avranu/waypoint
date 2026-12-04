@@ -279,6 +279,12 @@ type AgentJob struct {
 	GatewayPriority string `json:"gateway_priority,omitempty"`
 	GatewayPaid     string `json:"gateway_paid,omitempty"`
 	GatewayArm      string `json:"gateway_arm,omitempty"`
+	// GatewayTargetFamily isolates multi-model council gateway routing and
+	// refusal cooldowns to one canonical model family (WP-2067).
+	GatewayTargetFamily string `json:"gateway_target_family,omitempty"`
+	// GatewayNoFeedback suppresses OpenLLMs /feedback reporting for this task
+	// when multi_model.report_openllms is explicitly disabled (WP-2067).
+	GatewayNoFeedback bool `json:"gateway_no_feedback,omitempty"`
 	// GatewayQueueMax, for such a job (seconds): how long its task may wait
 	// in the gateway's queue before the runner stops it and reports
 	// gateway_error queued_too_long. Waypoint sets it only on an audit with a

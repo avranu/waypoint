@@ -319,7 +319,7 @@ func (s *Service) handleBaseFault(ctx context.Context, cl ForgeActionLogs, f *Fo
 	if st.last > 0 && now.Sub(msTime(st.last)) < faultRerunSettle {
 		return
 	}
-	if timeLimitOnly(faults) && st.streak >= faultTimeLimitReruns {
+	if timeLimitOnly(faults) && (s.timeLimitRerunsSpent(ctx, f.ID, repo, faults, st.streak) || timeLimitAttemptsCapped(st.faultRerun)) {
 		st.ended = baseFaultOther
 		return
 	}
@@ -356,6 +356,10 @@ func (s *Service) handleBaseFault(ctx context.Context, cl ForgeActionLogs, f *Fo
 		ran++
 	}
 	if rerr != nil && ran == 0 && n == 0 {
+		if timeLimitOnly(faults) {
+			st.streak--
+			_ = record()
+		}
 		s.log.WarnContext(ctx, "re-run a base branch's runner-fault jobs", "repo", repo, "branch", branch, "sha", short(st.sha), "err", rerr)
 	}
 	s.log.Info("re-ran a base branch's runner-fault jobs", "repo", repo, "branch", branch, "sha", short(st.sha), "jobs", n, "rerun", st.n, "faults", faultSummary(faults))

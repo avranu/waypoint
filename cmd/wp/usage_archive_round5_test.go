@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -127,30 +128,31 @@ func TestHookHourCountsStopAtTheirBudget(t *testing.T) {
 		files = append(files, usageTranscript(t, dir, i))
 	}
 	lowerVar(t, &usageBatchChunks, 1)
-	lowerVar(t, &usageHookUploadTimeout, 400*time.Millisecond)
-	lowerVar(t, &usageHookUploadBudget, 600*time.Millisecond)
-	var posts int
-	tap.onIngest = func(w http.ResponseWriter, r *http.Request) bool {
-		posts++
+	lowerVar(t, &usageHookUploadBudget, 2*time.Second)
+	var posts atomic.Int32
+	// Each upload succeeds, slowly: only the budget ends the pass.
+	tap.onIngest = func(_ http.ResponseWriter, r *http.Request) bool {
+		posts.Add(1)
 		select {
 		case <-r.Context().Done():
-		case <-time.After(350 * time.Millisecond):
+		case <-time.After(600 * time.Millisecond):
 		}
-		answerError(w, 500, "slow")
-		return true
+		return false
 	}
 	started := time.Now()
-	res, err := usageSync(hookCLI(t), usageSyncOptions{Hook: true, Dir: dir, Files: files})
-	if err == nil || !strings.Contains(err.Error(), "budget") && posts > 2 {
-		t.Logf("err %v", err)
+	res, err := usageSync(hookCLI(t), usageSyncOptions{Hook: true, NoArchive: true, Dir: dir, Files: files})
+	if err == nil {
+		t.Fatal("expected an error when uploads exhaust the budget, got nil")
 	}
-	if d := time.Since(started); d > 1500*time.Millisecond {
-		t.Errorf("the hook sync took %v for a budget of 600ms", d)
+	if d := time.Since(started); d > 4*time.Second {
+		t.Errorf("the hook sync took %v for a budget of 2s", d)
 	}
-	if posts > 3 {
-		t.Errorf("%d hour-count uploads", posts)
+	if n := posts.Load(); n < 2 || n > 4 {
+		t.Errorf("%d hour-count uploads, want 2..4", n)
 	}
-	_ = res
+	if res.Accepted == 0 {
+		t.Errorf("no upload was accepted before the budget ran out: %v", err)
+	}
 }
 
 // When the budget is spent the stage stops with a clear error, no request is made.

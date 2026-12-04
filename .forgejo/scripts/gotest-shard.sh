@@ -3,8 +3,8 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 
 declare -A seconds=(
-  [cmd/waypoint]=5
-  [internal/api]=200
+  [cmd/waypoint]=17
+  [internal/api]=120
   [internal/cilint]=35
   [internal/codeindex]=60
   [internal/core/email]=5
@@ -13,7 +13,7 @@ declare -A seconds=(
   [internal/core/meaning]=5
   [internal/core/numbering]=5
   [internal/core/strength]=5
-  [internal/core/udiff]=10
+  [internal/core/udiff]=82
   [internal/core/users]=15
   [internal/coremap]=15
   [internal/db]=105
@@ -25,7 +25,8 @@ declare -A seconds=(
   [internal/sandbox/pushgate]=40
   [internal/sandbox/sandboxd]=15
   [internal/tracing]=5
-  [internal/wplint]=105
+  [internal/transcript]=40
+  [internal/wplint]=172
   [internal/wql]=5
   [web]=10
 )

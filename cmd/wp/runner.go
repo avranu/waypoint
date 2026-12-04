@@ -67,6 +67,10 @@ func init() {
 			examples: []string{"wp runner uninstall"}, run: cmdRunnerUninstall},
 		{name: "status", aliases: []string{"ls"}, summary: "show whether the runner is installed and running",
 			examples: []string{"wp runner status"}, run: cmdRunnerStatus},
+		{name: "trust-pretask", args: "[--repo OWNER/NAME] [--digest SHA256 | --all-commands] [--revoke] [--list]",
+			summary:  "manage local machine trust for custom pre-task commands",
+			examples: []string{"wp runner trust-pretask --list", "wp runner trust-pretask --repo owner/app --digest <sha256>", "wp runner trust-pretask --repo owner/app --all-commands", "wp runner trust-pretask --revoke --repo owner/app"},
+			run:      cmdRunnerTrustPreTask},
 	}
 }
 
@@ -77,8 +81,12 @@ type runnerOpts struct {
 	Allow  []string
 	// Env names variables of the runner's environment its jobs get beyond
 	// the allowlist (WP-418).
-	Env     []string
-	MaxJobs int
+	Env []string
+	// TrustPreTaskRepos are repositories ("owner/name") where this runner
+	// explicitly opts in to running owner-authorized custom pre-task commands
+	// (WP-2075, C2).
+	TrustPreTaskRepos []string
+	MaxJobs           int
 	// MaxAgents is --max-agents; 0 means the default.
 	MaxAgents int
 	Once      bool
@@ -102,11 +110,12 @@ type runnerOpts struct {
 // `wp runner install`, which doesn't run anything itself.
 func runnerFlags(c *cli, o *runnerOpts, install bool) func([]string) ([]string, error) {
 	fs := c.flags()
-	var labels, allow, env listFlag
+	var labels, allow, env, trustPreTask listFlag
 	fs.StringVar(&o.Name, "name", "", "`NAME`: runner name (default: host name)")
 	fs.Var(&labels, "label", "`LABEL`: label jobs can ask for (repeatable)")
 	fs.Var(&allow, "allow", "`DIR`: directory (and below) command/apply jobs may use (repeatable)")
 	fs.Var(&env, "env", "`NAME`: extra environment variable to pass to jobs (repeatable)")
+	fs.Var(&trustPreTask, "trust-pretask-repo", "`OWNER/REPO`: trust owner-authorized custom pre-task commands for this repo on this machine (repeatable)")
 	fs.IntVar(&o.MaxJobs, "max-jobs", 1, "`N`: most jobs at once")
 	fs.IntVar(&o.MaxAgents, "max-agents", 0, fmt.Sprintf("`N`: most agent jobs at once, each counting toward --max-jobs only while it holds a slot, under any name (0, the default, means %d; where memory can't be measured, as on macOS and Windows, --max-jobs if lower)", core.DefaultMaxAgents))
 	fs.BoolVar(&o.NoUsageSync, "no-usage-sync", false, "don't upload Claude Code usage")
@@ -119,7 +128,7 @@ func runnerFlags(c *cli, o *runnerOpts, install bool) func([]string) ([]string, 
 	}
 	return func(args []string) ([]string, error) {
 		pos, err := c.parse(fs, args)
-		o.Labels, o.Allow, o.Env = labels, allow, env
+		o.Labels, o.Allow, o.Env, o.TrustPreTaskRepos = labels, allow, env, trustPreTask
 		o.given = map[string]bool{}
 		fs.Visit(func(f *flag.Flag) { o.given[f.Name] = true })
 		return pos, err
@@ -154,6 +163,9 @@ func (e *restartError) Error() string { return "restart on the updated wp at " +
 
 // runRunner is the runner: register, poll, run jobs, until ctx ends.
 func runRunner(ctx context.Context, c *cli, o runnerOpts) error {
+	if len(o.TrustPreTaskRepos) > 0 && inAgentShell(c) {
+		return errors.New("--trust-pretask-repo can only be set directly by a person on this machine, not from an agent shell")
+	}
 	if c.token() == "" {
 		return errors.New("not logged in: run wp auth login first (as yourself, not as an agent)")
 	}
@@ -220,8 +232,13 @@ type runnerProc struct {
 	diskLookedAt                      time.Time // the last look at the disk's release
 	drainLoggedFor                    string
 	draining                          bool // takes no new jobs until idle, then restarts
+	drainGranted                      bool // server granted permission to drain in a multi-runner fleet (WP-2154)
+	drainHeldLoggedFor                string
 	noDrainingFor                     bool // server rejected capacity.draining_for (older/rolled-back server)
 	noDrainingForVer                  string
+	noWantDrain                       bool // server rejected want_drain (older/rolled-back server)
+	noWantDrainVer                    string
+	restartClaimed                    []*activeJob     // parked gateway jobs claimed for handoff across restart
 	now                               func() time.Time // tests swap it; nil: runnerClock
 	updating                          bool             // a download runs beside the loop
 	updateDone                        chan updateResult
@@ -254,7 +271,9 @@ type activeJob struct {
 	lane        string
 	cancel      context.CancelFunc
 	cancelled   atomic.Bool
-	slotHolding bool // a command of the job holds a slot, under any name (agent lane)
+	slotHolding bool               // a command of the job holds a slot, under any name (agent lane)
+	handoff     handoffState       // protected by runnerProc.mu
+	checkpoint  *gatewayCheckpoint // filled by job goroutine when handoff == handoffClaimed
 }
 
 // jobRun is what an executor gets besides the input.
@@ -268,6 +287,7 @@ type jobRun struct {
 	launch    *sessionPrefs
 	cancelled *atomic.Bool
 	job       *activeJob
+	claimed   *claimedJob
 }
 
 type claimedJob struct {
@@ -296,6 +316,9 @@ type pollAnswer struct {
 	ServerVersion string      `json:"server_version"`
 	// Sandbox are helper actions a person asked for (WP-448).
 	Sandbox []sandboxOp `json:"sandbox"`
+	// HoldDrain tells this runner to stay active because another online runner
+	// of the same owner is already draining (WP-2154).
+	HoldDrain bool `json:"hold_drain"`
 }
 
 var errRunnerRemoved = errors.New("this runner was removed in Waypoint")
@@ -436,6 +459,11 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	if cp != nil {
 		body["capacity"] = cp
 	}
+	sentWantDrain := false
+	if p.drainWaiting() && !p.draining && p.drainNeedsGrant() {
+		body["want_drain"] = true
+		sentWantDrain = true
+	}
 	switch {
 	case p.opts.PollWait >= 0:
 		body["wait"] = p.opts.PollWait
@@ -458,6 +486,23 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 	}
 	var a pollAnswer
 	err := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a)
+	if err != nil && sentWantDrain && isBadRequest(err) {
+		// Older or rolled-back servers decode RunnerPoll with
+		// DisallowUnknownFields() and reject want_drain with 400. Retry
+		// without want_drain and latch legacy fallback only when removing
+		// want_drain actually resolves the 400 (so an unrelated 400 never
+		// disables staggered draining).
+		delete(body, "want_drain")
+		sentWantDrain = false
+		if retryErr := p.c.callInto(ctx, "POST", "/api/v1/runner/poll", body, &a); retryErr == nil {
+			p.noWantDrain = true
+			p.noWantDrainVer = p.serverVersion
+			p.drainGranted = true
+			err = nil
+		} else {
+			err = retryErr
+		}
+	}
 	if err != nil && sentDraining && isBadRequest(err) {
 		// Older or rolled-back servers decode RunnerPoll with
 		// DisallowUnknownFields() and reject capacity.draining_for with 400.
@@ -480,7 +525,29 @@ func (p *runnerProc) poll(ctx context.Context, free int, lanes []string) (*pollA
 		}
 		return nil, err
 	}
+	p.applyDrainAnswer(&a, sentWantDrain)
 	return &a, nil
+}
+
+func (p *runnerProc) applyDrainAnswer(a *pollAnswer, sentWantDrain bool) {
+	if a.HoldDrain {
+		p.drainGranted = false
+		p.draining = false
+		p.drainLoggedFor = ""
+		target := p.updatedTo
+		if target == "" {
+			target = p.serverVersion
+		}
+		if target != "" && p.drainHeldLoggedFor != target {
+			p.drainHeldLoggedFor = target
+			p.logf("Another runner is draining for wp %s; staying active until it finishes.", target)
+		}
+		return
+	}
+	if sentWantDrain {
+		p.drainGranted = true
+		p.drainHeldLoggedFor = ""
+	}
 }
 
 // run is the runner's main loop.
@@ -515,6 +582,7 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	}
 	if !p.opts.Once {
 		p.reapInterruptedStarts(ctx)
+		p.resumeGatewayHandoffs(ctx)
 	}
 	// A one-job runner watches too: memory stops its agent jobs, and its
 	// report says how many it runs at once.
@@ -593,7 +661,11 @@ func (p *runnerProc) run(ctx context.Context, reportStop context.CancelFunc) err
 	if p.opts.Once && ctx.Err() == nil {
 		p.waitJobs(0)
 	}
-	p.stopAll(reportStop)
+	if len(p.restartClaimed) > 0 {
+		p.finishRestart(reportStop, p.restartClaimed)
+	} else {
+		p.stopAll(reportStop)
+	}
 	return err
 }
 
@@ -710,17 +782,24 @@ func (p *runnerProc) updateStep(ctx context.Context) (restart string) {
 	p.collectUpdate()
 	if !p.mayUpdate() {
 		p.draining = false
+		p.drainGranted = false
+		p.drainHeldLoggedFor = ""
 		return ""
 	}
 	restart = p.restartNow(ctx, true)
+	if !p.restartPending() {
+		p.drainGranted = false
+		p.drainHeldLoggedFor = ""
+	}
 	p.draining = restart == "" && p.drainDue()
 	return restart
 }
 
 // restartNow does what updateStep does but drain: it downloads, looks at
-// the disk, and returns the path to restart on when the runner is idle and
-// the disk holds the release to restart on. A file found changed since it
-// was noted (another wp replaced it) is decided on afresh once, at once.
+// the disk, and returns the path to restart on when the runner has no jobs
+// blocking restart (only idle or handoff-ready gateway polling jobs) and the
+// disk holds the release to restart on. A file found changed since it was
+// noted (another wp replaced it) is decided on afresh once, at once.
 func (p *runnerProc) restartNow(ctx context.Context, again bool) string {
 	sv := p.serverVersion
 	if p.updating {
@@ -746,7 +825,7 @@ func (p *runnerProc) restartNow(ctx context.Context, again bool) string {
 	if ready == "" || (ready != sv && (sv == version || inFlight || p.updateDue())) {
 		return ""
 	}
-	if len(p.activeIDs()) > 0 {
+	if p.hasBlockingJobs(ready) {
 		return ""
 	}
 	if !p.diskStill() {
@@ -755,7 +834,16 @@ func (p *runnerProc) restartNow(ctx context.Context, again bool) string {
 		}
 		return ""
 	}
-	p.logf("Restarting on wp %s at %s.", ready, p.updatedExe)
+	ok, claimed := p.tryClaimForRestart(ready)
+	if !ok {
+		return ""
+	}
+	p.restartClaimed = claimed
+	if len(claimed) > 0 {
+		p.logf("Restarting on wp %s at %s (handing off %d gateway audit job%s).", ready, p.updatedExe, len(claimed), pluralS(len(claimed)))
+	} else {
+		p.logf("Restarting on wp %s at %s.", ready, p.updatedExe)
+	}
 	return p.updatedExe
 }
 
@@ -767,11 +855,31 @@ func (p *runnerProc) restartPending() bool {
 	return p.updatedTo != "" && p.serverVersion != version
 }
 
+// drainWaiting reports whether a restart has been pending at least
+// runnerDrainAfter (past the grace period, ready to drain once the server
+// allows it).
+func (p *runnerProc) drainWaiting() bool {
+	return p.mayUpdate() && p.restartPending() && p.clock().Sub(p.updatedAt) >= runnerDrainAfter
+}
+
+// drainNeedsGrant reports whether this runner asks the server for drain
+// permission before stopping job intake (false for unit tests without a
+// registered runner id, and false when talking to an older server that
+// rejected want_drain).
+func (p *runnerProc) drainNeedsGrant() bool {
+	return p.id != 0 && (!p.noWantDrain || p.noWantDrainVer != p.serverVersion)
+}
+
 // drainDue: a restart has been pending since longer than runnerDrainAfter
 // (across newer releases: one that replaces another doesn't start the wait
-// again). It logs the drain once per release on disk.
+// again) and, in a registered runner talking to a server that supports
+// staggered drains, the server has granted permission. It logs the drain once
+// per release on disk.
 func (p *runnerProc) drainDue() bool {
-	if !p.restartPending() || p.clock().Sub(p.updatedAt) < runnerDrainAfter {
+	if !p.drainWaiting() {
+		return false
+	}
+	if p.drainNeedsGrant() && !p.drainGranted {
 		return false
 	}
 	if ready := p.updatedTo; p.drainLoggedFor != ready {
@@ -1115,8 +1223,16 @@ func (p *runnerProc) start(ctx context.Context, job *claimedJob) {
 func (p *runnerProc) cancelJob(id int64) {
 	p.mu.Lock()
 	aj := p.jobs[id]
+	if aj == nil || aj.handoff == handoffClaimed {
+		// Restart handoff already claimed this job; the restarted runner will
+		// receive this cancel on its first poll and stop the remote task.
+		p.mu.Unlock()
+		return
+	}
+	aj.handoff = handoffNone
+	first := !aj.cancelled.Swap(true)
 	p.mu.Unlock()
-	if aj != nil && !aj.cancelled.Swap(true) {
+	if first {
 		p.logf("Job %d: Waypoint says to stop it (a person cancelled it, or it ended there)", id)
 		aj.cancel()
 	}
@@ -1180,7 +1296,7 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 		timeout = 10 * time.Minute
 	}
 	p.ensureSandboxUsers(ctx, job)
-	run := &jobRun{id: job.ID, kind: job.Kind, title: job.Title, timeout: timeout, out: sink, token: job.Token, launch: job.Launch, cancelled: &aj.cancelled, job: aj}
+	run := &jobRun{id: job.ID, kind: job.Kind, title: job.Title, timeout: timeout, out: sink, token: job.Token, launch: job.Launch, cancelled: &aj.cancelled, job: aj, claimed: job}
 	var logs sync.WaitGroup
 	logs.Add(1)
 	go func() {
@@ -1188,6 +1304,19 @@ func (p *runnerProc) runJob(ctx context.Context, aj *activeJob, job *claimedJob)
 		sink.run(p.reportCtx, p.sendLog(job.ID), func() { p.cancelJob(job.ID) })
 	}()
 	o := p.execute(ctx, run, job)
+	if o.handoff {
+		sink.close()
+		logs.Wait()
+		if aj.checkpoint != nil {
+			aj.checkpoint.LogOffset = sink.sentOffset()
+		}
+		taskID := ""
+		if aj.checkpoint != nil {
+			taskID = aj.checkpoint.View.ID
+		}
+		p.logf("Job %d: checkpointed gateway task %s for runner restart", job.ID, taskID)
+		return
+	}
 	o = settleOutcome(ctx, &aj.cancelled, o)
 	o = fitResult(o, resultLimit, sink)
 	sink.close()
@@ -1276,6 +1405,10 @@ func (p *runnerProc) sendLog(id int64) func(ctx context.Context, offset int64, t
 // finish reports a job's end, again and again while the server can't be
 // reached: a job outlives a server restart.
 func (p *runnerProc) finish(id int64, o outcome) {
+	p.finishCtx(p.reportCtx, id, o)
+}
+
+func (p *runnerProc) finishCtx(ctx context.Context, id int64, o outcome) {
 	body := map[string]any{"state": o.State, "error": o.Error}
 	if o.ExitCode != nil {
 		body["exit_code"] = *o.ExitCode
@@ -1286,7 +1419,7 @@ func (p *runnerProc) finish(id int64, o outcome) {
 	delay := 2 * time.Second
 	reduced := false
 	for {
-		err := p.c.callInto(p.reportCtx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id), body, nil)
+		err := p.c.callInto(ctx, "POST", fmt.Sprintf("/api/v1/runner/jobs/%d/finish", id), body, nil)
 		if err == nil {
 			return
 		}
@@ -1300,7 +1433,7 @@ func (p *runnerProc) finish(id int64, o outcome) {
 				continue
 			}
 		}
-		if p.reportCtx.Err() != nil {
+		if ctx.Err() != nil {
 			p.logf("Job %d: couldn't report its end (%v); the server will expire it", id, err)
 			return
 		}
@@ -1309,7 +1442,7 @@ func (p *runnerProc) finish(id int64, o outcome) {
 			return
 		}
 		p.logf("Job %d: can't report its end yet (%v); trying again in %s", id, err, delay)
-		if !sleepCtx(p.reportCtx, delay) {
+		if !sleepCtx(ctx, delay) {
 			return
 		}
 		delay = min(delay*2, 30*time.Second)

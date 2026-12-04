@@ -388,10 +388,44 @@ func (s *Service) RunAutomationRuns(ctx context.Context) {
 }
 
 // resumeRuns queues the runs a restart interrupted; their finished steps are
-// read back and the one in progress runs again.
+// read back and the one in progress runs again. It also reconciles any waiting
+// runs whose waits already resolved before a requeue write succeeded.
 func (s *Service) resumeRuns(ctx context.Context) {
 	if _, err := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued' WHERE status = 'running'`); err != nil {
 		s.log.ErrorContext(ctx, "requeue automation runs", "err", err)
+	}
+	s.reconcileWaitingRuns(ctx)
+}
+
+// reconcileWaitingRuns requeues waiting runs that have a waiting step whose
+// waits have all resolved (e.g. if a requeue write failed after a wait
+// resolved while the run was still parking).
+func (s *Service) reconcileWaitingRuns(ctx context.Context) {
+	res, err := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0
+		WHERE status = 'waiting'
+		  AND EXISTS (
+		    SELECT 1 FROM automation_run_steps st
+		    WHERE st.run_id = automation_runs.id
+		      AND st.status = 'waiting'
+		      AND EXISTS (
+		        SELECT 1 FROM automation_waits w
+		        WHERE w.run_id = st.run_id AND w.step_id = st.step_id AND w.iteration = st.iteration
+		          AND w.resolved_at IS NOT NULL AND w.outcome != 'cancelled'
+		      )
+		      AND NOT EXISTS (
+		        SELECT 1 FROM automation_waits w
+		        WHERE w.run_id = st.run_id AND w.step_id = st.step_id AND w.iteration = st.iteration
+		          AND w.resolved_at IS NULL
+		      )
+		  )`)
+	if err != nil {
+		if ctx.Err() == nil {
+			s.log.ErrorContext(ctx, "reconcile waiting automation runs", "err", err)
+		}
+		return
+	}
+	if n, _ := res.RowsAffected(); n > 0 {
+		s.kickRuns()
 	}
 }
 
@@ -433,10 +467,12 @@ const autoRunTimeout = 2 * time.Hour
 // executeRun walks a durable run's steps and records where it got to.
 func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	s.autoRuns.init()
-	ctx, cancel := context.WithTimeout(ctx, autoRunTimeout)
-	defer cancel()
+	ctx, cancelTimeout := context.WithTimeout(ctx, autoRunTimeout)
+	defer cancelTimeout()
+	ctx, cancelUser := context.WithCancelCause(ctx)
+	defer cancelUser(nil)
 	s.autoRuns.mu.Lock()
-	s.autoRuns.cancels[run.ID] = cancel
+	s.autoRuns.cancels[run.ID] = func() { cancelUser(errRunCancelledByUser) }
 	s.autoRuns.mu.Unlock()
 	defer func() {
 		s.autoRuns.mu.Lock()
@@ -445,6 +481,9 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	}()
 	done := context.WithoutCancel(ctx)
 	fail := func(err error) {
+		if s.isShutdownCancel(ctx) {
+			return
+		}
 		s.log.WarnContext(ctx, "automation run can't continue", "run", run.ID, "err", err)
 		s.endDurable(done, nil, run, err)
 	}
@@ -484,10 +523,18 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 		x.order = append(x.order, st)
 	}
 	err = x.walk(ctx)
-	if s.bgCtx.Err() != nil {
+	if s.isShutdownCancel(ctx) {
 		return
 	}
 	s.endDurable(done, x, run, err)
+}
+
+// isShutdownCancel reports whether ctx was cancelled due to server shutdown
+// (rather than user cancellation or run timeout). Graceful shutdown cancels
+// the signal ctx before svc.Close() cancels bgCtx, so the run must stay
+// 'running' for resumeRuns to pick it up on restart.
+func (s *Service) isShutdownCancel(ctx context.Context) bool {
+	return s.bgCtx.Err() != nil || (ctx.Err() != nil && !errors.Is(context.Cause(ctx), errRunCancelledByUser) && !errors.Is(ctx.Err(), context.DeadlineExceeded))
 }
 
 // runBy: who a manual run's templates say started it.
@@ -514,10 +561,16 @@ func (s *Service) endDurable(ctx context.Context, x *execution, run *AutomationR
 			s.log.ErrorContext(ctx, "park automation run", "run", run.ID, "err", uerr)
 			return
 		}
-		var resolved sql.NullInt64
-		if s.db.R.QueryRowContext(ctx, `SELECT resolved_at FROM automation_waits WHERE id = ?`, p.waitID).Scan(&resolved) == nil && resolved.Valid {
-			_, _ = s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID)
-			s.kickRuns()
+		for _, wid := range p.allWaitIDs() {
+			var resolved sql.NullInt64
+			if s.db.R.QueryRowContext(ctx, `SELECT resolved_at FROM automation_waits WHERE id = ?`, wid).Scan(&resolved) == nil && resolved.Valid {
+				if _, rerr := s.db.W.ExecContext(ctx, `UPDATE automation_runs SET status = 'queued', not_before = 0 WHERE id = ? AND status = 'waiting'`, run.ID); rerr != nil {
+					s.log.ErrorContext(ctx, "requeue automation run", "run", run.ID, "wait", wid, "err", rerr)
+					continue
+				}
+				s.kickRuns()
+				break
+			}
 		}
 		s.Hub.Publish(s.runLiveScope(ctx, run.AutomationID, &Event{Kind: EvAutomationRunFinished, ProjectID: run.ProjectID, AdminOnly: run.ProjectID == 0, New: RunWaiting, Data: map[string]any{"automation": run.AutomationID, "run": run.ID, "status": RunWaiting}}))
 		return
@@ -537,6 +590,9 @@ func (s *Service) endDurable(ctx context.Context, x *execution, run *AutomationR
 		return
 	}
 	if _, uerr := s.db.W.ExecContext(ctx, `UPDATE automation_waits SET resolved_at = ?, outcome = 'cancelled' WHERE run_id = ? AND resolved_at IS NULL`, now, run.ID); uerr != nil {
+		s.log.WarnContext(ctx, "best-effort write failed", "err", uerr)
+	}
+	if _, uerr := s.db.W.ExecContext(ctx, `UPDATE automation_run_steps SET status = 'cancelled', finished_at = ? WHERE run_id = ? AND status IN ('running','waiting')`, now, run.ID); uerr != nil {
 		s.log.WarnContext(ctx, "best-effort write failed", "err", uerr)
 	}
 	s.cancelRunMessages(ctx, run.ID)
@@ -774,6 +830,7 @@ func (s *Service) ExpireAutomationWaits(ctx context.Context) {
 	for _, w := range due {
 		s.resolveWait(ctx, w, "timeout", nil)
 	}
+	s.reconcileWaitingRuns(ctx)
 }
 
 // startWatch begins watching for the event that should follow this one; if

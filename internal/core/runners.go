@@ -150,16 +150,41 @@ const FeatureWorkClock = "work_clock"
 // WP-2068).
 const FeatureTieredHelpers = "tiered_helpers"
 
-var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers}
+// FeatureStaggerDrain: the runner's wp coordinates upgrade drains with the
+// server via want_drain / hold_drain on POST /api/v1/runner/poll (WP-2154).
+const FeatureStaggerDrain = "stagger_drain"
+
+var runnerFeatures = []string{FeatureWorkClock, FeatureConfine, FeatureAutopilot, FeatureAutopilotStart, FeatureAudit, FeatureAutopilotReview, FeatureRequestLane, FeatureMessageLane, FeatureGatewayAudit, FeatureGatewayLane, FeatureSandboxDrill, FeatureTaskKickoff, FeatureObjective, FeatureAgentLane, FeatureLightLane, FeatureTieredHelpers, FeatureStaggerDrain}
 
 // runnerState is the Service's in-memory part of runners: a broadcast that
 // wakes held polls, and when each job's last live update went out.
 type runnerState struct {
-	mu       sync.Mutex
-	wake     chan struct{}
-	lastEmit map[int64]time.Time
-	pruned   time.Time
-	capacity map[int64]RunnerCapacity
+	mu          sync.Mutex
+	wake        chan struct{}
+	lastEmit    map[int64]time.Time
+	pruned      time.Time
+	capacity    map[int64]RunnerCapacity
+	drainLeases map[int64]drainLease
+}
+
+// drainLease records which runner of an owner currently holds permission to
+// drain for an upgrade, so a multi-runner fleet staggers drains instead of
+// freezing all runners at once (WP-2154).
+type drainLease struct {
+	runnerID int64
+	at       time.Time
+}
+
+// releaseDrainLease drops ownerID's drain lease when runnerID holds it.
+func (s *Service) releaseDrainLease(ownerID, runnerID int64) bool {
+	s.runners.mu.Lock()
+	defer s.runners.mu.Unlock()
+	lease, ok := s.runners.drainLeases[ownerID]
+	if !ok || lease.runnerID != runnerID {
+		return false
+	}
+	delete(s.runners.drainLeases, ownerID)
+	return true
 }
 
 // kickRunners wakes every held poll to look for work again.
@@ -420,6 +445,8 @@ func (s *Service) RegisterRunner(ctx context.Context, actor *Actor, reg RunnerRe
 	if err != nil {
 		return nil, err
 	}
+	s.clearCapacity(id)
+	s.releaseDrainLease(actor.User.ID, id)
 	s.kickRunners()
 	return s.runnerByID(ctx, s.db.R, id)
 }
@@ -522,6 +549,10 @@ func (s *Service) DeleteRunner(ctx context.Context, actor *Actor, id int64) erro
 		t.audit(AuditEntry{Action: "runner.remove", Category: AuditSettings, TargetType: "runner", TargetID: id, Target: r.Name, Detail: "removed the runner " + r.Name + " of " + r.Owner.Username})
 		return nil
 	})
+	if err == nil {
+		s.clearCapacity(id)
+		s.releaseDrainLease(r.Owner.ID, id)
+	}
 	s.kickRunners()
 	return err
 }
@@ -549,6 +580,9 @@ type RunnerPoll struct {
 	Sandbox *sandbox.Report `json:"sandbox"`
 	// SandboxDone says how the helper actions it was handed went (WP-448).
 	SandboxDone []RunnerSandboxResult `json:"sandbox_done,omitempty"`
+	// WantDrain says the runner has an updated wp on disk past its wait and is
+	// asking to stop taking new jobs until its running work finishes (WP-2154).
+	WantDrain bool `json:"want_drain,omitempty"`
 }
 
 // RunnerWork is what a poll returns: a job to start, and jobs to kill.
@@ -558,6 +592,9 @@ type RunnerWork struct {
 	// Sandbox are actions for the machine's sandbox helper that a person
 	// asked for (WP-448), each with its signed spec.
 	Sandbox []RunnerSandboxOp `json:"sandbox,omitempty"`
+	// HoldDrain tells a runner that wants to drain to keep taking jobs because
+	// another online runner of the same owner is already draining (WP-2154).
+	HoldDrain bool `json:"hold_drain,omitempty"`
 }
 
 // RunnerClaim is a job handed to a runner.
@@ -623,17 +660,38 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 	} else {
 		s.clearCapacity(r.ID)
 	}
+	storedCap := s.capacityOf(r.ID)
+	alreadyDraining := storedCap != nil && storedCap.DrainingFor != ""
+	supportsStagger := slices.Contains(r.Features, FeatureStaggerDrain)
+	if !supportsStagger && alreadyDraining {
+		// An older runner that does not understand hold_drain started draining:
+		// wake any newer draining peer immediately so it can yield and keep the
+		// fleet serving jobs (WP-2154).
+		s.kickRunners()
+	}
 	wait := runnerMaxWait
 	if in.Wait != nil {
 		wait = min(max(time.Duration(*in.Wait*float64(time.Second)), 0), runnerMaxWait)
 	}
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
+	var holdDrain bool
 	for first := true; ; first = false {
 		wake := s.runnerWake()
 		if !first {
 			if r, err = s.runnerByID(ctx, s.db.R, r.ID); err != nil {
 				return nil, err
+			}
+			supportsStagger = slices.Contains(r.Features, FeatureStaggerDrain)
+		}
+		if supportsStagger && (first || in.WantDrain || alreadyDraining) {
+			holdDrain, err = s.coordinateDrain(ctx, r, in.WantDrain, alreadyDraining)
+			if err != nil {
+				return nil, err
+			}
+		} else if !supportsStagger && first && !alreadyDraining {
+			if s.releaseDrainLease(r.Owner.ID, r.ID) {
+				s.kickRunners()
 			}
 		}
 		cancel, err := s.cancelsFor(ctx, r.ID, in.Running)
@@ -644,6 +702,17 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 		if err != nil {
 			return nil, err
 		}
+		if supportsStagger && in.WantDrain && !alreadyDraining && !holdDrain {
+			// Drain permission was just granted: return immediately without
+			// handing this runner a new job so it can transition to draining.
+			return &RunnerWork{Cancel: cancel, Sandbox: ops}, nil
+		}
+		if supportsStagger && alreadyDraining && holdDrain {
+			// Another runner is also draining (e.g. an older binary that did not
+			// request permission): return immediately so this runner can resume
+			// taking jobs without waiting out a heartbeat poll.
+			return &RunnerWork{Cancel: cancel, Sandbox: ops, HoldDrain: true}, nil
+		}
 		var claim *RunnerClaim
 		if free > 0 && len(cancel) == 0 {
 			if claim, err = s.claimRunnerJob(ctx, actor, r, in.Lanes); err != nil {
@@ -651,18 +720,81 @@ func (s *Service) RunnerPoll(ctx context.Context, actor *Actor, in RunnerPoll) (
 			}
 		}
 		if claim != nil || len(cancel) > 0 || len(ops) > 0 || wait == 0 {
-			return &RunnerWork{Job: claim, Cancel: cancel, Sandbox: ops}, nil
+			return &RunnerWork{Job: claim, Cancel: cancel, Sandbox: ops, HoldDrain: holdDrain}, nil
 		}
 		select {
 		case <-wake:
 		case <-timer.C:
-			return &RunnerWork{Cancel: []int64{}}, nil
+			return &RunnerWork{Cancel: []int64{}, HoldDrain: holdDrain}, nil
 		case <-ctx.Done():
-			return &RunnerWork{Cancel: []int64{}}, nil
+			return &RunnerWork{Cancel: []int64{}, HoldDrain: holdDrain}, nil
 		case <-s.bgCtx.Done():
-			return &RunnerWork{Cancel: []int64{}}, nil
+			return &RunnerWork{Cancel: []int64{}, HoldDrain: holdDrain}, nil
 		}
 	}
+}
+
+// coordinateDrain staggers upgrade drains across an owner's online runners so
+// a release never freezes the entire fleet at once (WP-2154). When two or more
+// runners are online for the same owner, at most one may drain at a time (a
+// single online runner always drains normally). Any other online runner that
+// already reports DrainingFor (including older wp binaries that do not send
+// want_drain) or holds a fresh drain lease causes this runner to keep taking
+// jobs (hold=true) until that runner finishes restarting or goes offline.
+func (s *Service) coordinateDrain(ctx context.Context, r *Runner, wantDrain, alreadyDraining bool) (bool, error) {
+	if !wantDrain && !alreadyDraining {
+		if s.releaseDrainLease(r.Owner.ID, r.ID) {
+			s.kickRunners()
+		}
+		return false, nil
+	}
+	cutoff := s.nowMS() - runnerOnlineFor.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM runners WHERE owner_id = ? AND id != ? AND last_seen_at >= ?`, r.Owner.ID, r.ID, cutoff)
+	if err != nil {
+		return false, err
+	}
+	var others []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			rows.Close()
+			return false, err
+		}
+		others = append(others, id)
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return false, err
+	}
+
+	now := s.now()
+	s.runners.mu.Lock()
+	defer s.runners.mu.Unlock()
+	if s.runners.drainLeases == nil {
+		s.runners.drainLeases = map[int64]drainLease{}
+	}
+	yield := func() (bool, error) {
+		if lease, ok := s.runners.drainLeases[r.Owner.ID]; ok && lease.runnerID == r.ID {
+			delete(s.runners.drainLeases, r.Owner.ID)
+		}
+		if alreadyDraining {
+			if c, ok := s.runners.capacity[r.ID]; ok && c.DrainingFor != "" {
+				c.DrainingFor = ""
+				s.runners.capacity[r.ID] = c
+			}
+		}
+		return true, nil
+	}
+	for _, oid := range others {
+		if c, ok := s.runners.capacity[oid]; ok && now.Sub(c.At) <= runnerOnlineFor && c.DrainingFor != "" {
+			return yield()
+		}
+	}
+	if lease, ok := s.runners.drainLeases[r.Owner.ID]; ok && lease.runnerID != r.ID && now.Sub(lease.at) < runnerOnlineFor {
+		return yield()
+	}
+	s.runners.drainLeases[r.Owner.ID] = drainLease{runnerID: r.ID, at: now}
+	return false, nil
 }
 
 // runnerSeen stamps the poll, announces coming online, takes a new CLI
@@ -1184,6 +1316,7 @@ func jobUpdated(c *RunnerClaim, state string, runner, owner, size int64) *Event 
 // quiet, expires jobs nobody finished or took, and forgets old finished ones.
 func (s *Service) CheckRunners(ctx context.Context) {
 	now := s.nowMS()
+	var wentOffline []*Runner
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
 		rows, err := t.QueryContext(ctx, `SELECT id, name, owner_id FROM runners WHERE online = 1 AND (last_seen_at IS NULL OR last_seen_at < ?)`, now-runnerOnlineFor.Milliseconds())
 		if err != nil {
@@ -1205,6 +1338,7 @@ func (s *Service) CheckRunners(ctx context.Context) {
 			}
 			t.emit(runnerStatus(r.ID, r.Name, r.Owner.ID, false))
 		}
+		wentOffline = gone
 		rows, err = t.QueryContext(ctx, `SELECT id, state FROM runner_jobs WHERE (state = 'running' AND started_at + (timeout + ?) * 1000 < ?) OR (state = 'queued' AND created_at < ?)`,
 			int(runnerExpireAfter.Seconds()), now, now-runnerQueuedFor.Milliseconds())
 		if err != nil {
@@ -1236,6 +1370,17 @@ func (s *Service) CheckRunners(ctx context.Context) {
 		return nil
 	}); err != nil {
 		s.log.WarnContext(ctx, "check runners", "err", err)
+	} else if len(wentOffline) > 0 {
+		released := false
+		for _, r := range wentOffline {
+			s.clearCapacity(r.ID)
+			if s.releaseDrainLease(r.Owner.ID, r.ID) {
+				released = true
+			}
+		}
+		if released {
+			s.kickRunners()
+		}
 	}
 	s.runners.mu.Lock()
 	prune := s.now().Sub(s.runners.pruned) > time.Hour

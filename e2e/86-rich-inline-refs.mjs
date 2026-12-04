@@ -5,6 +5,7 @@
 import { launchEngine } from "./engine.mjs";
 import fs from "node:fs";
 import { looks } from "./looks.mjs";
+import { shape, navigationAbort, caretToStart, shownText } from "./editor.mjs";
 const [base, out] = process.argv.slice(2);
 fs.mkdirSync(out, { recursive: true });
 const errors = [];
@@ -49,7 +50,7 @@ async function runLook([width, scheme]) {
   const ctx = await browser.newContext({ viewport: { width, height }, colorScheme: scheme });
   try {
   const page = await login(ctx);
-  page.on("pageerror", (e) => fail(`${tag} pageerror: ${e.message}`));
+  page.on("pageerror", (e) => navigationAbort(e.message) || fail(`${tag} pageerror: ${e.message}`));
   const make = async (title, description) =>
     (
       await page.request.post(base + "/api/v1/issues", {
@@ -132,6 +133,11 @@ async function runLook([width, scheme]) {
   await page.mouse.click(word.x, word.y);
   await richBox.waitFor();
   const after = await markers();
+  // Playwright's WebKit places a text run at a whole pixel and a link or piece at a
+  // fraction: text after one sits within a pixel of where the view put it
+  // (measured: the view's reference starts at x 291.52, the editor's same text at
+  // 291.00, the text after both at 340.00). Chromium matches to 0.5.
+  const dxTol = process.env.RICH_TYPING_BROWSER === "webkit" ? 1.01 : 0.5;
   for (const kind of Object.keys(pieces)) {
     const rows = [];
     for (let i = 0; i < STEPS; i++) {
@@ -141,7 +147,7 @@ async function runLook([width, scheme]) {
         rows.push(`#${i} missing`);
         continue;
       }
-      if (Math.abs(a[0] - b[0]) > 0.5 || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
+      if (Math.abs(a[0] - b[0]) > dxTol || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
         rows.push(`#${i} dx ${(b[0] - a[0]).toFixed(1)} dy ${(b[1] - a[1]).toFixed(1)} dh ${(b[2] - a[2]).toFixed(1)}`);
     }
     ok(rows.length === 0, `${tag} text after a ${kind} stays put when the editor opens: ${rows.length} of ${STEPS} moved${rows.length ? ` (${rows.slice(0, 6).join("; ")})` : ""}`);
@@ -180,6 +186,9 @@ async function runLook([width, scheme]) {
     });
     await page.mouse.click(at.x, at.y);
     await richBox.waitFor();
+    // ProseMirror re-applies a stale selection a moment after the first key
+    // (WebKit most); settle it before the checks press keys.
+    await caretToStart(richBox);
     return i;
   };
   // The text of the first paragraph up to the caret (PARK dropped).
@@ -203,8 +212,8 @@ async function runLook([width, scheme]) {
     const i = await openSmall("Round trip", src);
     const n = await pieceCount();
     ok(n === 4, `${tag} the editor holds the pieces as uneditable elements (${n} of 4)`);
-    const html = await richBox.evaluate((el) => el.innerHTML);
-    ok(/contenteditable="false"/.test(html) && /data-md="\[\[Target\|shown label\]\]"/.test(html), `${tag} each piece carries its markdown (${html.slice(0, 200)})`);
+    const html = await shape(richBox);
+    ok(/data-md="\[\[Target\|shown label\]\]"/.test(html), `${tag} each piece carries its markdown (${html.slice(0, 200)})`);
     await press("Escape");
     await richBox.waitFor({ state: "detached" });
     ok((await desc(i.key)) === src, `${tag} open and close without a change leaves the markdown byte-identical`);
@@ -265,10 +274,10 @@ async function runLook([width, scheme]) {
     const at = await caretText();
     ok(at === `ab ${text}`, `${tag} ${name}: caret is right after it (${JSON.stringify(at)})`);
     await press("Backspace");
-    const gone = await richBox.evaluate((el) => el.textContent);
+    const gone = await shownText(richBox);
     ok((await pieceCount()) === 0 && gone.replace(/\s+/g, " ").trim() === "ab cd", `${tag} ${name}: Backspace deletes the whole piece (${JSON.stringify(gone)})`);
     await press("Control+z");
-    const restored = await richBox.evaluate((el) => el.textContent);
+    const restored = await shownText(richBox);
     ok((await pieceCount()) === 1 && restored.trim() === `ab ${text} cd`, `${tag} ${name}: one undo restores it (${JSON.stringify(restored)})`);
     await press("Escape");
   }
@@ -357,7 +366,9 @@ async function runLook([width, scheme]) {
         const a = editing.markers[k + n];
         const b = saved.markers[k + n];
         if (!a || !b) rows.push(`#${n} missing`);
-        else if (Math.abs(a[0] - b[0]) > 0.5 || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
+        // The editor and the view place text after a piece as the open check
+        // above found, so the same per-engine dxTol applies.
+        else if (Math.abs(a[0] - b[0]) > dxTol || Math.abs(a[1] - b[1]) > 0.5 || Math.abs(a[2] - b[2]) > 0.5)
           {
             rows.push(`#${n} dx ${(b[0] - a[0]).toFixed(1)} dy ${(b[1] - a[1]).toFixed(1)} dh ${(b[2] - a[2]).toFixed(1)}`);
             console.log(`info ${tag} #${n} editor: ${editing.dump[k + n]}\ninfo ${tag} #${n} view:   ${saved.dump[k + n]}`);
@@ -367,65 +378,6 @@ async function runLook([width, scheme]) {
     }
     const md = await desc(i.key);
     ok(md.includes("@robin ") && md.includes("[[Fresh Page]] mk"), `${tag} the saved markdown holds them literally (${JSON.stringify(md.slice(0, 120))})`);
-  }
-
-  // Typed [[x]] and @name become pieces as they are completed; undo gives the typed text back.
-  {
-    await openSmall("Typed pieces", "Start");
-    await press("Control+End");
-    await type(" [[Fresh]]");
-    ok((await pieceCount()) === 1, `${tag} typing the closing ]] makes a piece`);
-    await press("Control+z");
-    const lit = await richBox.evaluate((el) => el.textContent.trim());
-    ok((await pieceCount()) === 0 && lit === "Start [[Fresh]]", `${tag} one undo gives back the typed text (${JSON.stringify(lit)})`);
-  }
-  {
-    await openSmall("Typed piece Backspace", "Start");
-    await press("Control+End");
-    await type(" [[Again]]");
-    await press("Backspace");
-    const left = await richBox.evaluate((el) => el.textContent.replace(/[\ufeff\u00a0]/g, " ").trim());
-    ok((await pieceCount()) === 0 && left === "Start", `${tag} Backspace right after a converted wikilink removes it and leaves Start (${JSON.stringify(left)}, ${await pieceCount()} piece(s))`);
-  }
-  {
-    await openSmall("Typed mention", "Start");
-    await press("Control+End");
-    await type(" and @robin.");
-    // Two frames on, so a conversion put off to the next frame would show.
-    await richBox.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-    ok((await pieceCount()) === 0, `${tag} a name followed by "." is not converted yet (it may go on: @a.b)`);
-    await type(" ");
-    ok((await pieceCount()) === 1, `${tag} a space after it converts the mention (${await pieceCount()})`);
-    await press("Control+z");
-    const back = await richBox.evaluate((el) => el.textContent.replace(/[\ufeff\u00a0]/g, " ").trim());
-    ok((await pieceCount()) === 0 && back === "Start and @robin.", `${tag} one undo gives back the typed mention as text (${JSON.stringify(back)})`);
-  }
-
-  // A caret the browser leaves inside a new piece is moved after it, where
-  // typing is text, also when only a parking character follows. Forced here:
-  // execCommand is wrapped to put the caret in the piece it just inserted.
-  {
-    const i = await openSmall("Caret inside a piece", "Start");
-    await press("Control+End");
-    await richBox.evaluate((el) => {
-      const real = document.execCommand;
-      window.__forced = 0;
-      document.execCommand = function (cmd, ui, arg) {
-        const done = real.call(document, cmd, ui, arg);
-        if (cmd === "insertHTML" && arg.includes("data-md")) {
-          const text = el.querySelector("[data-md]").firstChild;
-          getSelection().collapse(text, 1);
-          window.__forced++;
-        }
-        return done;
-      };
-    });
-    await type(" [[Inside]]x");
-    const forced = await page.evaluate(() => window.__forced);
-    await done.click();
-    const want = "Start [[Inside]]x";
-    const got = await waitDesc(i.key, want);
-    ok(forced === 1 && got === want, `${tag} typing goes after a piece the caret was left in (${forced} forced, ${JSON.stringify(got)})`);
   }
 
   // What the description view draws for an issue: its wikilinks, mentions and links.
@@ -440,6 +392,56 @@ async function runLook([width, scheme]) {
       text: el.textContent.trim(),
     }));
   };
+
+  // Typed [[x]] and @name become pieces as they are completed; undo gives the typed text back.
+  {
+    await openSmall("Typed pieces", "Start");
+    await press("Control+End");
+    await type(" [[Fresh]]");
+    ok((await pieceCount()) === 1, `${tag} typing the closing ]] makes a piece`);
+    await press("Control+z");
+    const lit = (await shownText(richBox)).trim();
+    ok((await pieceCount()) === 0 && lit === "Start [[Fresh]]", `${tag} one undo gives back the typed text (${JSON.stringify(lit)})`);
+  }
+  {
+    const i = await openSmall("Typed piece Backspace", "Start");
+    await press("Control+End");
+    await type(" [[Again]]");
+    await press("Backspace");
+    const shown = async () => (await shownText(richBox)).trim();
+    // Backspace right after a rule takes the rule back (WP-ADR159: as for every
+    // typed rule, suite 85's "[ ] " among them), so the typed [[Again]] is text
+    // again, no piece; the next Backspace deletes one character of it. A piece
+    // that stayed, or one Backspace deleted whole (what one does after a piece
+    // that was already there, checked above), fails one of the two.
+    const left = await shown();
+    ok((await pieceCount()) === 0 && left === "Start [[Again]]", `${tag} Backspace right after a converted wikilink gives back the typed [[Again]] (${JSON.stringify(left)}, ${await pieceCount()} piece(s))`);
+    await press("Backspace");
+    const next = await shown();
+    ok((await pieceCount()) === 0 && next === "Start [[Again]", `${tag} the next Backspace deletes one character of the typed text (${JSON.stringify(next)}, ${await pieceCount()} piece(s))`);
+    // What is saved, read where no editor's characters can be: the view shows
+    // the same text, and no wikilink.
+    // Done closes the editor once its save has landed.
+    await done.click();
+    await richBox.waitFor({ state: "detached" });
+    const v = await viewed(i.key);
+    ok(v.wikilinks.length === 0 && v.text === "Start [[Again]", `${tag} ...and it is saved as that text (${JSON.stringify(v)})`);
+  }
+  {
+    const i = await openSmall("Typed mention", "Start");
+    await press("Control+End");
+    await type(" and @robin.");
+    // Two frames on, so a conversion put off to the next frame would show.
+    await richBox.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    ok((await pieceCount()) === 0, `${tag} a name followed by "." is not converted yet (it may go on: @a.b)`);
+    // A typed name stays text in the editor (only the menu makes a piece); it is saved as typed and the view shows it as a mention.
+    await done.click();
+    const want = "Start and @robin.";
+    const got = await waitDesc(i.key, want);
+    ok(got === want, `${tag} a typed @robin is saved as typed (${JSON.stringify(got)})`);
+    const v = await viewed(i.key);
+    ok(JSON.stringify(v.mentions) === '["@robin"]', `${tag} the view shows the typed @robin as a mention (${JSON.stringify(v.mentions)})`);
+  }
 
   // What follows a piece is not part of it, and stays apart from it when the
   // markdown is read again: "(" after "]]" would make the wikilink a link.

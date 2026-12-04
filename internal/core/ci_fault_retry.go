@@ -9,17 +9,29 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 const (
-	faultRerunAfter      = 2 * time.Minute
-	faultRerunSettle     = 3 * time.Minute
-	faultSickFor         = 30 * time.Minute
-	faultBackoffBase     = 5 * time.Minute
-	faultBackoffMax      = 2 * time.Hour
-	faultReportAfter     = 3
-	faultTimeLimitReruns = 3
-	cancelledReruns      = 2
+	faultRerunAfter  = 2 * time.Minute
+	faultRerunSettle = 3 * time.Minute
+	faultSickFor     = 30 * time.Minute
+	faultBackoffBase = 5 * time.Minute
+	faultBackoffMax  = 2 * time.Hour
+	faultReportAfter = 3
+	// faultTimeLimitReruns is how many automatic re-runs a head's
+	// timeout-minutes failure gets when the runner fleet looks healthy:
+	// 1 re-run = 2 consecutive timeout-minutes failures on the same SHA
+	// before escalating to a fix round or author hand-off (WP-2156).
+	faultTimeLimitReruns = 1
+	// faultTimeLimitDegradedReruns is the cap when the forge's runners are
+	// broadly degraded, keeping extra re-runs while still bounding retries.
+	faultTimeLimitDegradedReruns = 3
+	cancelledReruns              = 2
+	runnerDegradedWindow         = time.Hour
+	runnerDegradedOtherRepos     = 2
+	runnerDegradedLoadFactor     = 2.0
 )
 
 // faultRerun is a head's runner-fault re-runs, kept as "sha n first last
@@ -144,9 +156,191 @@ func faultKinds(faults map[string]*RunnerFault) string {
 	return strings.Join(kinds, ",")
 }
 
-// timeLimitOnly says whether every failure is a job's own time limit.
+// timeLimitOnly says whether faults is non-empty and every failure is a job's
+// own time limit.
 func timeLimitOnly(faults map[string]*RunnerFault) bool {
-	return !slices.ContainsFunc(slices.Collect(maps.Values(faults)), func(f *RunnerFault) bool { return f.Kind != faultTimeLimit })
+	return len(faults) > 0 && !slices.ContainsFunc(slices.Collect(maps.Values(faults)), func(f *RunnerFault) bool { return f.Kind != faultTimeLimit })
+}
+
+// timeLimitRerunsSpent reports whether a head's consecutive timeout-minutes
+// re-run budget is exhausted: after faultTimeLimitReruns (1 re-run, i.e. 2
+// consecutive failures) when runners look healthy, or after
+// faultTimeLimitDegradedReruns (3) when the forge's runners are broadly
+// degraded (WP-2156).
+func (s *Service) timeLimitRerunsSpent(ctx context.Context, forgeID int64, repo string, faults map[string]*RunnerFault, streak int) bool {
+	if streak < faultTimeLimitReruns {
+		return false
+	}
+	if streak >= faultTimeLimitDegradedReruns {
+		return true
+	}
+	return !s.runnersBroadlyDegraded(ctx, forgeID, repo, faults)
+}
+
+// timeLimitAttemptsCapped bounds repeated refused RetryChecks/RetryRun API
+// calls on a head without short-circuiting a fresh time_limit streak that
+// followed earlier re-runs of other fault kinds (such as disk or DNS).
+func timeLimitAttemptsCapped(st faultRerun) bool {
+	if st.kinds == faultTimeLimit {
+		return st.n >= faultTimeLimitDegradedReruns
+	}
+	return st.n >= faultReportAfter+faultTimeLimitDegradedReruns
+}
+
+// runnersBroadlyDegraded reports whether the forge's CI runner fleet shows
+// active, broad degradation rather than a single repo's suite outgrowing its
+// timeout-minutes: a host with low disk or recently stale, severe CPU overload
+// on the failing host (or across all active hosts), a non-time-limit runner
+// fault on the same host or across at least two repos on the forge, or multiple
+// other repos on the same forge also hitting timeout-minutes recently.
+func (s *Service) runnersBroadlyDegraded(ctx context.Context, forgeID int64, repo string, faults map[string]*RunnerFault) bool {
+	now := s.now()
+	faultHosts := map[string]bool{}
+	for _, f := range faults {
+		if f != nil && f.Runner != "" {
+			faultHosts[strings.ToLower(f.Runner)] = true
+		}
+	}
+	otherTimeLimitRepos := map[string]bool{}
+	infraFaultRepos := map[string]bool{}
+	for _, sf := range s.runnerFaults.since(now.Add(-runnerDegradedWindow)) {
+		if sf.forgeID != forgeID {
+			continue
+		}
+		if sf.fault.Kind == faultTimeLimit {
+			if !strings.EqualFold(sf.repo, repo) {
+				otherTimeLimitRepos[strings.ToLower(sf.repo)] = true
+				if len(otherTimeLimitRepos) >= runnerDegradedOtherRepos {
+					return true
+				}
+			}
+			continue
+		}
+		if sf.fault.Runner != "" && faultHosts[strings.ToLower(sf.fault.Runner)] {
+			return true
+		}
+		infraFaultRepos[strings.ToLower(sf.repo)] = true
+		if len(infraFaultRepos) >= runnerDegradedOtherRepos {
+			return true
+		}
+	}
+	if hostsByForge, err := s.ciHosts(ctx); err == nil {
+		active, overloaded := 0, 0
+		for _, h := range hostsByForge[forgeID] {
+			age := now.Sub(h.ReportedAt)
+			switch h.Health {
+			case "low_disk":
+				return true
+			case "stale":
+				if age <= runnerFaultWindow {
+					return true
+				}
+			case "ok":
+				active++
+				if h.CPUs > 0 && h.Load1 >= float64(h.CPUs)*runnerDegradedLoadFactor {
+					if faultHosts[strings.ToLower(h.Name)] {
+						return true
+					}
+					overloaded++
+				}
+			}
+		}
+		if active > 0 && overloaded == active {
+			return true
+		}
+	} else if kernel.ReadFault(err) {
+		s.log.WarnContext(ctx, "read CI hosts to check runner degradation", "forge", forgeID, "err", err)
+	}
+	// Only a log's tail is read: the time-limit line ends the job's log, and
+	// whole CI logs can be megabytes. The row count is bounded too.
+	rows, err := s.db.R.QueryContext(ctx, `SELECT h.repo, substr(c.log, -16384) FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
+		WHERE h.forge_id = ? AND h.repo != ? COLLATE NOCASE AND c.state = 'failed'
+		  AND c.updated_at >= ? AND substr(c.log, -16384) LIKE '%unable to copy%'
+		ORDER BY c.updated_at DESC LIMIT 200`,
+		forgeID, repo, now.Add(-runnerDegradedWindow).UnixMilli())
+	if err != nil {
+		if kernel.ReadFault(err) {
+			s.log.WarnContext(ctx, "read recent timeout-minutes checks across repos", "forge", forgeID, "err", err)
+		}
+		return false
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var otherRepo, log string
+		if rows.Scan(&otherRepo, &log) != nil {
+			continue
+		}
+		if f := logRunnerFault(log); f != nil && f.Kind == faultTimeLimit {
+			otherTimeLimitRepos[strings.ToLower(otherRepo)] = true
+			if len(otherTimeLimitRepos) >= runnerDegradedOtherRepos {
+				return true
+			}
+		}
+	}
+	if err := rows.Err(); err != nil && kernel.ReadFault(err) {
+		s.log.WarnContext(ctx, "read recent timeout-minutes checks across repos", "forge", forgeID, "err", err)
+	}
+	return false
+}
+
+// timeLimitEscalationNote summarizes exhausted automatic timeout-minutes
+// re-runs on headSHA for escalation messages, or "" when none were spent.
+func timeLimitEscalationNote(b *Babysit, headSHA string) string {
+	if b == nil {
+		return ""
+	}
+	st := parseFaultRerun(b.faultReruns)
+	if !kernel.SameSHA(st.sha, headSHA) || st.streak <= 0 || !st.coversKinds(faultTimeLimit) {
+		return ""
+	}
+	if st.kinds == faultTimeLimit {
+		return fmt.Sprintf("Its CI checks hit timeout-minutes %d consecutive times on %s (after %d automatic re-run%s); automatic re-runs are exhausted, so speed up the slow tests/steps or raise timeout-minutes.",
+			st.streak+1, kernel.ShortSHA(headSHA), st.streak, kernel.PluralS(st.streak))
+	}
+	return fmt.Sprintf("Its CI checks hit timeout-minutes on %s after %d automatic re-run%s; automatic re-runs are exhausted, so speed up the slow tests/steps or raise timeout-minutes.",
+		kernel.ShortSHA(headSHA), st.streak, kernel.PluralS(st.streak))
+}
+
+// timeLimitExhaustedReruns reports how many automatic time-limit re-runs b has
+// exhausted on pr's current head (0 when re-runs have not been spent or are
+// still settling), and whether every failure in the streak was a time limit.
+func (s *Service) timeLimitExhaustedReruns(ctx context.Context, b *Babysit, pr *PullRequest, faults map[string]*RunnerFault) (reruns int, consecutive bool) {
+	if b == nil || !timeLimitOnly(faults) {
+		return 0, false
+	}
+	st := parseFaultRerun(b.faultReruns)
+	if !kernel.SameSHA(st.sha, pr.HeadSHA) || st.streak <= 0 || !st.coversKinds(faultTimeLimit) {
+		return 0, false
+	}
+	if st.last > 0 && s.now().Sub(kernel.MillisToTime(st.last)) < faultRerunSettle {
+		return 0, false
+	}
+	if !s.timeLimitRerunsSpent(ctx, pr.ForgeID, pr.Repo, faults, st.streak) {
+		return 0, false
+	}
+	return st.streak, st.kinds == faultTimeLimit
+}
+
+// timeLimitExhaustedNoteFor returns the escalation note when b has exhausted
+// automatic timeout-minutes re-runs on pr's current head, or "".
+func (s *Service) timeLimitExhaustedNoteFor(ctx context.Context, b *Babysit, pr *PullRequest, faults map[string]*RunnerFault) string {
+	if reruns, _ := s.timeLimitExhaustedReruns(ctx, b, pr, faults); reruns == 0 {
+		return ""
+	}
+	return timeLimitEscalationNote(b, pr.HeadSHA)
+}
+
+// timeLimitExhaustedNote returns the escalation note for pr when its active
+// babysit has already exhausted automatic timeout-minutes re-runs on HeadSHA.
+func (s *Service) timeLimitExhaustedNote(ctx context.Context, pr *PullRequest, faults map[string]*RunnerFault) string {
+	if !timeLimitOnly(faults) {
+		return ""
+	}
+	b, err := s.activeBabysit(ctx, s.db.R, pr.ID)
+	if err != nil || b == nil {
+		return ""
+	}
+	return s.timeLimitExhaustedNoteFor(ctx, b, pr, faults)
 }
 
 // timeLimitRerunning says whether a babysit of pr is still re-running its
@@ -171,16 +365,18 @@ func (s *Service) timeLimitRerunning(ctx context.Context, pr *PullRequest, fault
 	switch {
 	case st.sha != pr.HeadSHA, !st.coversKinds(faultKinds(faults)):
 		return true
-	case st.last > 0 && s.now().Sub(msTime(st.last)) < faultRerunSettle:
+	case st.last > 0 && s.now().Sub(kernel.MillisToTime(st.last)) < faultRerunSettle:
 		return true
+	case timeLimitAttemptsCapped(st):
+		return false
 	}
-	return st.streak < faultTimeLimitReruns
+	return !s.timeLimitRerunsSpent(ctx, pr.ForgeID, pr.Repo, faults, st.streak)
 }
 
 // faultRetryWords says what happens next, for someone reading a failed head.
 func faultRetryWords(faults map[string]*RunnerFault) string {
 	if timeLimitOnly(faults) {
-		return "Waypoint re-runs it a few times; if it keeps happening, raise the workflow's timeout-minutes or make the job faster"
+		return "Waypoint re-runs it automatically before escalating; if it keeps happening, raise the workflow's timeout-minutes or make the job faster"
 	}
 	return "Waypoint re-runs them itself, backing off, once the runner is fit; don't push to re-run"
 }
@@ -245,7 +441,7 @@ func (s *Service) rerunRunnerFaults(ctx context.Context, b *Babysit, pr *PullReq
 		wait(fmt.Sprintf("re-ran it (attempt %d), waiting for the jobs", st.n))
 		return "", true
 	}
-	if limit && st.streak >= faultTimeLimitReruns {
+	if limit && (s.timeLimitRerunsSpent(ctx, pr.ForgeID, pr.Repo, faults, st.streak) || timeLimitAttemptsCapped(st)) {
 		return "", false
 	}
 	if !limit && st.n >= faultReportAfter {
@@ -279,7 +475,18 @@ func (s *Service) rerunRunnerFaults(ctx context.Context, b *Babysit, pr *PullReq
 	switch {
 	case err != nil:
 		s.log.WarnContext(ctx, "re-run a head's runner-fault jobs", "repo", pr.Repo, "pr", pr.Number, "err", err)
-		wait(fmt.Sprintf("the forge refused the re-run; Waypoint tries again at %s", st.nextTry().UTC().Format("15:04 UTC")))
+		if limit && n == 0 {
+			// A refused API call that re-ran nothing did not run the job; keep
+			// st.n and st.last so failed calls still settle and cap, without
+			// spending st.streak or falsely claiming a re-run happened.
+			st.streak--
+			_ = save()
+		}
+		at := st.nextTry()
+		if at.IsZero() {
+			at = kernel.MillisToTime(st.last).Add(faultRerunSettle)
+		}
+		wait(fmt.Sprintf("the forge refused the re-run; Waypoint tries again at %s", at.UTC().Format("15:04 UTC")))
 	case n == 0:
 		wait(fmt.Sprintf("waiting for the forge's new results (attempt %d)", st.n))
 	default:

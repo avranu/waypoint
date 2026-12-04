@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"git.jmann.me/claude/waypoint/internal/core"
 )
@@ -143,8 +144,8 @@ func (p *runnerProc) execAutopilot(ctx context.Context, run *jobRun, in autopilo
 		return failed("%v", err)
 	}
 	if in.ReviewOf != "" {
-		if !keyRE.MatchString(in.ReviewOf) || strings.TrimSpace(in.Review) == "" {
-			return failed("a review job needs the task's key and its prompt")
+		if strings.TrimSpace(in.ReviewOf) == "" || len(in.ReviewOf) > 200 || strings.ContainsFunc(in.ReviewOf, unicode.IsControl) || strings.TrimSpace(in.Review) == "" {
+			return failed("a review job needs the subject and its prompt")
 		}
 	} else if !keyRE.MatchString(in.Key) {
 		return failed("%q isn't an issue key", in.Key)
@@ -430,7 +431,7 @@ func pastedOnly(box, review string) bool {
 // promptSession gives the fresh session newID (process pid, in pane) the
 // task's wp next answer as its prompt, once it is ready for one. base carries
 // what the restart already has to report; dir is where wp next runs.
-func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilotJob, dir, socket, pane string, pid int, newID string, base autopilotResult) outcome {
+func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilotJob, dir, socket, pane string, pid int, newID string, base autopilotResult, preTaskNotes []string) outcome {
 	say := func(format string, a ...any) { fmt.Fprintf(run.out, format+"\n", a...) }
 	cleared := func(format string, a ...any) outcome {
 		d := fmt.Sprintf(format, a...)
@@ -461,7 +462,7 @@ func (p *runnerProc) promptSession(ctx context.Context, run *jobRun, in autopilo
 		res.Warning = strings.TrimSpace(res.Warning + " " + w)
 		say("%s", w)
 	}
-	prompt := autopilotPrompt(in, answer, nextErr)
+	prompt := promptWithPreTaskNotes(in, answer, nextErr, preTaskNotes)
 	p.c.notePastedPrompt(newID, in.Key, prompt)
 	if err := p.noteTyped(ctx, in.Step, run.id, newID, prompt); err != nil {
 		return cleared("its prompt couldn't be recorded with Waypoint, so it wasn't typed: %v", err)
@@ -524,6 +525,20 @@ const defaultAutopilotPrompt = "{next}"
 func autopilotPrompt(in autopilotJob, answer string, nextErr error) string {
 	return kickoffPrompt(kickoff{key: in.Key, title: in.Title, done: in.Done, template: in.Prompt,
 		opener: "Autopilot assigned " + in.Key + " to you"}, answer, nextErr)
+}
+
+// promptWithPreTaskNotes is autopilotPrompt with what the pre-task steps
+// found. A failed wp next's answer isn't in the prompt, so the notes (the
+// --base to ship with among them) then follow it (audit 2540.7).
+func promptWithPreTaskNotes(in autopilotJob, answer string, nextErr error, notes []string) string {
+	block := formatPreTaskNotes(notes)
+	if nextErr != nil {
+		return strings.TrimSpace(autopilotPrompt(in, answer, nextErr) + block)
+	}
+	if block != "" {
+		answer = strings.TrimRight(answer, "\n") + block
+	}
+	return autopilotPrompt(in, answer, nil)
 }
 
 // kickoff is what a session Waypoint starts on a task gets as its first
@@ -813,7 +828,7 @@ func autopilotEnv(base []string, session, agent, server, token string) []string 
 		}
 		out = append(out, kv)
 	}
-	out = append(out, "WAYPOINT_UNATTENDED=1", "WAYPOINT_SESSION="+session, "WAYPOINT_MACHINE="+machineName())
+	out = append(out, "WAYPOINT_UNATTENDED=1", "WAYPOINT_SESSION="+session, "WAYPOINT_MACHINE="+machineName(), "WP_PRETASK_HANDLED=1")
 	if agent != "" {
 		out = append(out, "WAYPOINT_AGENT="+agent)
 	}

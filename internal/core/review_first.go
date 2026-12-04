@@ -9,6 +9,8 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // reviewStartDelay: a review starts a minute after the Stop that asks for
@@ -91,6 +93,16 @@ type beforePR struct {
 	// of the same second apart.
 	HeadTime int64  `json:"head_time,omitempty"`
 	HeadSHA  string `json:"head_sha,omitempty"`
+	// PrevHeadSHA is the commit the immediately preceding review round in this
+	// loop audited, when this round was scheduled after fixes (WP-2119).
+	PrevHeadSHA string `json:"prev_head_sha,omitempty"`
+	// ShippedHeadSHA and ShippedHeadTime record the commit a later wp ship
+	// pushed while this round was running/done (e.g. with fixes to findings).
+	// They preserve the fix commit's timestamp for Round N+1 without modifying
+	// HeadSHA (which roundBehind compares against) and are never trusted as
+	// proof of review without a matching done check audit (WP-2119).
+	ShippedHeadSHA  string `json:"shipped_head_sha,omitempty"`
+	ShippedHeadTime int64  `json:"shipped_head_time,omitempty"`
 	// Paths and Domains capture the shipped diff's changed file paths (up to
 	// 500) and WP-2064 domains so round 2+ (scheduled by reviewAgain without a
 	// new review_triage row) and held PR opens always see the latest diff's
@@ -129,46 +141,65 @@ func (f *shipFacts) noticeAsksAgent(notice string) bool {
 // (WP-1370). The title and body are replaced when the ship has them (a new
 // body takes its body inputs with it); message and summary follow the
 // ship's flags: nil is not given and keeps what the round holds, a given
-// empty one clears it. The branch, base and flags stay as the round was
-// scheduled with them. Best effort: a failure leaves the older words, which
+// empty one clears it. --draft or --ready replaces both flags, --urgent sets
+// Urgent and its absence keeps it, and the commit shipped is recorded with
+// its time. The branch and base stay as the round was scheduled with them. Best effort: a failure leaves the older words, which
 // still open a pull request.
 func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, fresh beforePR, message, summary *string) {
-	old := roundBeforePR(ctx, s.db.R, id)
-	if old == nil || old.Branch != fresh.Branch {
-		return
-	}
-	next := *old
-	if strings.TrimSpace(fresh.Title) != "" {
-		next.Title = fresh.Title
-	}
-	if strings.TrimSpace(fresh.Body) != "" {
-		next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
-	}
-	if fresh.TokenID != 0 {
-		next.TokenID = fresh.TokenID
-	}
-	if len(fresh.Also) > 0 {
-		next.Also = fresh.Also
-	}
-	if len(fresh.Paths) > 0 {
-		next.Paths = fresh.Paths
-		next.Domains = fresh.Domains
-	}
-	if message != nil {
-		next.Message = *message
-	}
-	if summary != nil {
-		next.Summary = *summary
-	}
-	if reflect.DeepEqual(next, *old) {
-		return
-	}
-	raw, err := json.Marshal(next)
-	if err != nil {
-		return
-	}
-	err = s.write(ctx, actor, func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
+	err := s.write(ctx, actor, func(t *tx) error {
+		old := roundBeforePR(ctx, t, id)
+		if old == nil || old.Branch != fresh.Branch {
+			return nil
+		}
+		next := *old
+		if strings.TrimSpace(fresh.Title) != "" {
+			next.Title = fresh.Title
+		}
+		if strings.TrimSpace(fresh.Body) != "" {
+			next.Body, next.BodyInputs = fresh.Body, fresh.BodyInputs
+		}
+		if fresh.TokenID != 0 {
+			next.TokenID = fresh.TokenID
+		}
+		if len(fresh.Also) > 0 {
+			next.Also = fresh.Also
+		}
+		if len(fresh.Paths) > 0 {
+			next.Paths, next.Domains = fresh.Paths, fresh.Domains
+		}
+		if fresh.Draft || fresh.Ready {
+			next.Draft, next.Ready = fresh.Draft, fresh.Ready
+		}
+		// --urgent from any ship of the round holds, as nextRoundBeforePR
+		// carries it: a later ship that leaves it out doesn't take it back.
+		next.Urgent = next.Urgent || fresh.Urgent
+		if message != nil {
+			next.Message = *message
+		}
+		if summary != nil {
+			next.Summary = *summary
+		}
+		if fresh.HeadSHA != "" {
+			if !sameSHA(fresh.HeadSHA, old.ShippedHeadSHA) && fresh.HeadTime == 0 {
+				next.ShippedHeadTime = 0
+			}
+			next.ShippedHeadSHA = fresh.HeadSHA
+			if fresh.HeadTime > 0 {
+				next.ShippedHeadTime = fresh.HeadTime
+			}
+		} else if fresh.HeadTime > next.ShippedHeadTime {
+			// A newer commit an older wp didn't name: the SHA recorded
+			// before isn't it.
+			next.ShippedHeadSHA, next.ShippedHeadTime = "", fresh.HeadTime
+		}
+		if reflect.DeepEqual(next, *old) {
+			return nil
+		}
+		raw, err := json.Marshal(next)
+		if err != nil {
+			return nil
+		}
+		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id)
 		return err
 	})
 	if err != nil {
@@ -179,17 +210,22 @@ func (s *Service) refreshBeforePR(ctx context.Context, actor *Actor, id int64, f
 // askedBase is the base wp ship named when the branch's latest round was
 // scheduled: the wp ship --pr that follows the review doesn't repeat it.
 func (s *Service) askedBase(ctx context.Context, actor *Actor, task, head string) string {
-	if task == "" {
-		return ""
-	}
-	i, _, err := s.getIssueFor(ctx, s.db.R, actor, task, RoleViewer, false)
-	if err != nil {
-		return ""
-	}
-	issue := i.ID
 	var raw string
-	if s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, issue).Scan(&raw) != nil {
-		return ""
+	if task != "" {
+		i, _, err := s.getIssueFor(ctx, s.db.R, actor, task, RoleViewer, false)
+		if err != nil {
+			return ""
+		}
+		if s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE kind = 'review' AND issue_id = ? AND before_pr != '' ORDER BY id DESC LIMIT 1`, i.ID).Scan(&raw) != nil {
+			return ""
+		}
+	} else {
+		if actor == nil || actor.Session == 0 || head == "" {
+			return ""
+		}
+		if s.db.R.QueryRowContext(ctx, `SELECT before_pr FROM work_log WHERE kind = 'review' AND issue_id IS NULL AND session_id = ? AND before_pr != '' AND `+roundBranchSQL("work_log")+` = ? ORDER BY id DESC LIMIT 1`, actor.Session, head).Scan(&raw) != nil {
+			return ""
+		}
 	}
 	var b beforePR
 	if json.Unmarshal([]byte(raw), &b) != nil || b.Branch != head {
@@ -217,17 +253,29 @@ func roundBeforePR(ctx context.Context, q queryer, id int64) *beforePR {
 // after the review doesn't have to say it again (WP-543). Only a pull
 // request not open yet asks, so taking the label off later stays off.
 func (s *Service) heldUrgent(ctx context.Context, actor *Actor, task, branch string) bool {
-	if actor == nil || actor.Session == 0 || strings.TrimSpace(task) == "" {
-		return false
-	}
-	issueID, err := s.resolveIssueID(ctx, s.db.R, task)
-	if err != nil {
+	if actor == nil || actor.Session == 0 {
 		return false
 	}
 	var round int64
-	if s.db.R.QueryRowContext(ctx, `SELECT w.id FROM work_log w JOIN agent_runs r ON r.id = w.run_id
-		WHERE w.kind = 'review' AND w.session_id = ? AND w.issue_id = ? AND r.ended_at IS NULL ORDER BY w.id DESC LIMIT 1`, actor.Session, issueID).Scan(&round) != nil {
-		return false
+	if strings.TrimSpace(task) != "" {
+		issueID, err := s.resolveIssueID(ctx, s.db.R, task)
+		if err != nil {
+			return false
+		}
+		if s.db.R.QueryRowContext(ctx, `SELECT w.id FROM work_log w JOIN agent_runs r ON r.id = w.run_id
+			WHERE w.kind = 'review' AND w.session_id = ? AND w.issue_id = ? AND r.ended_at IS NULL ORDER BY w.id DESC LIMIT 1`, actor.Session, issueID).Scan(&round) != nil {
+			return false
+		}
+	} else {
+		if branch == "" {
+			return false
+		}
+		if s.db.R.QueryRowContext(ctx, `SELECT w.id FROM work_log w
+			WHERE w.kind = 'review' AND w.session_id = ? AND w.issue_id IS NULL AND w.before_pr != ''
+				AND `+roundBranchSQL("w")+` = ? AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+			ORDER BY w.id DESC LIMIT 1`, actor.Session, branch).Scan(&round) != nil {
+			return false
+		}
 	}
 	bp := roundBeforePR(ctx, s.db.R, round)
 	return bp != nil && bp.Urgent && bp.Branch == branch
@@ -242,18 +290,28 @@ const (
 	ShipSkip   = "skip"
 )
 
-// reviewGate is the task's run that autopilot reviews before its pull
-// request, or why it can't (no).
+// reviewGate is the task's (or branch's, WP-2158) run that autopilot reviews
+// before its pull request, or why it can't (no).
 type reviewGate struct {
 	x            *AgentSession
 	run, issueID int64
 	pid          int64
 	taskPID      int64
 	key          string
+	branch       string
 	lim          AutopilotLimits
 	no           string
 	wanted       bool
 	byWaypoint   bool
+}
+
+// label names what the gate reviews in messages and logs: the task key when
+// one is named, else the branch name.
+func (g *reviewGate) label() string {
+	if g.key != "" {
+		return g.key
+	}
+	return g.branch
 }
 
 // gateFor finds the run a ship's review belongs to. The gate holds only
@@ -266,13 +324,19 @@ type reviewGate struct {
 // request (WP-803). Without take, no run open is a no. asked: the ship asked
 // for the review (wp ship --review), so the review setting doesn't decide.
 func (s *Service) gateFor(ctx context.Context, actor *Actor, task string, take, asked bool) (*reviewGate, error) {
-	g := &reviewGate{}
+	return s.gateForBranch(ctx, actor, 0, task, "", take, asked)
+}
+
+// gateForBranch is gateFor that also allows taskless pre-PR reviews when
+// projectID and branch are supplied (WP-2158).
+func (s *Service) gateForBranch(ctx context.Context, actor *Actor, projectID int64, task, branch string, take, asked bool) (*reviewGate, error) {
+	g := &reviewGate{branch: strings.TrimSpace(branch)}
 	task = strings.TrimSpace(task)
 	if actor == nil || actor.User == nil || actor.Session == 0 {
 		g.no = "this isn't an agent session"
 		return g, nil
 	}
-	if task == "" {
+	if task == "" && (projectID == 0 || g.branch == "") {
 		g.no = "no task is named or held"
 		return g, nil
 	}
@@ -296,17 +360,22 @@ func (s *Service) gateFor(ctx context.Context, actor *Actor, task string, take, 
 		return g, nil
 	}
 	g.x = x
-	if g.issueID, err = s.resolveIssueID(ctx, s.db.R, task); err != nil {
-		g.no = task + " isn't a task here"
-		return g, nil //nolint:nilerr // a task it can't name has no round
-	}
-	if err := s.db.R.QueryRowContext(ctx, `SELECT i.project_id, pj.key || '-' || i.number FROM issues i JOIN projects pj ON pj.id = i.project_id WHERE i.id = ?`,
-		g.issueID).Scan(&g.taskPID, &g.key); err != nil {
-		return nil, err
-	}
-	g.pid = g.taskPID
-	if x.projectID.Valid {
-		g.pid = x.projectID.Int64
+	if task != "" {
+		if g.issueID, err = s.resolveIssueID(ctx, s.db.R, task); err != nil {
+			g.no = task + " isn't a task here"
+			return g, nil //nolint:nilerr // a task it can't name has no round
+		}
+		if err := s.db.R.QueryRowContext(ctx, `SELECT i.project_id, pj.key || '-' || i.number FROM issues i JOIN projects pj ON pj.id = i.project_id WHERE i.id = ?`,
+			g.issueID).Scan(&g.taskPID, &g.key); err != nil {
+			return nil, err
+		}
+		g.pid = g.taskPID
+		if x.projectID.Valid {
+			g.pid = x.projectID.Int64
+		}
+	} else {
+		g.taskPID = projectID
+		g.pid = projectID
 	}
 	_, lim, err := s.autopilotFor(ctx, s.db.R, x.userID, g.pid)
 	if err != nil {
@@ -325,6 +394,9 @@ func (s *Service) gateFor(ctx context.Context, actor *Actor, task string, take, 
 		}
 	} else if r := s.runnerOnMachine(ctx, x.userID, x.Machine); r == nil || !r.Online || !slices.Contains(r.Features, FeatureAutopilot) || !slices.Contains(r.Features, FeatureAutopilotReview) {
 		g.no = "no runner online on this machine types reviews"
+		return g, nil
+	}
+	if g.issueID == 0 {
 		return g, nil
 	}
 	if g.run, err = s.openRunIn(ctx, s.db.R, x.ID, g.issueID); err != nil || g.run != 0 {
@@ -374,25 +446,36 @@ const skipReviewStep = "the agent skipped the review with wp ship --skip-review"
 // The notice says when a skipped round's audit goes on (key names the task).
 // A failed write is logged, not returned: the pull request the agent asked
 // for opens either way.
-func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID, except int64, key, reason string) string {
-	if issueID == 0 || actor.ID() == 0 {
+func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID, projectID, except int64, key, repo, branch, reason string) string {
+	if (issueID == 0 && (projectID == 0 || repo == "" || branch == "")) || actor.ID() == 0 {
 		return ""
 	}
+	label := kernel.FirstNonEmpty(key, branch)
 	why := "the agent skipped it: " + strings.TrimSpace(reason)
 	var skipped []int64
 	err := s.write(ctx, actor, func(t *tx) error {
 		skipped = skipped[:0]
-		rows, err := t.QueryContext(ctx, `SELECT w.id, w.session_id FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
-			WHERE w.kind = 'review' AND w.issue_id = ? AND w.state = ? AND w.id != ? AND x.user_id = ? ORDER BY w.id`,
-			issueID, RoundPending, except, actor.ID())
+		var rows *sql.Rows
+		var err error
+		if issueID != 0 {
+			rows, err = t.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.project_id, 0) FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
+				WHERE w.kind = 'review' AND w.issue_id = ? AND w.state = ? AND w.id != ? AND x.user_id = ? ORDER BY w.id`,
+				issueID, RoundPending, except, actor.ID())
+		} else {
+			rows, err = t.QueryContext(ctx, `SELECT w.id, w.session_id, coalesce(w.project_id, 0) FROM work_log w JOIN agent_sessions x ON x.id = w.session_id
+				WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.project_id = ? AND w.before_pr != ''
+					AND json_valid(w.before_pr) AND json_extract(w.before_pr, '$.repo') = ? COLLATE NOCASE AND json_extract(w.before_pr, '$.branch') = ?
+					AND w.state = ? AND w.id != ? AND x.user_id = ? ORDER BY w.id`,
+				projectID, repo, branch, RoundPending, except, actor.ID())
+		}
 		if err != nil {
 			return err
 		}
-		type pending struct{ round, session int64 }
+		type pending struct{ round, session, proj int64 }
 		var list []pending
 		for rows.Next() {
 			var p pending
-			if err := rows.Scan(&p.round, &p.session); err != nil {
+			if err := rows.Scan(&p.round, &p.session, &p.proj); err != nil {
 				rows.Close()
 				return err
 			}
@@ -413,7 +496,11 @@ func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID
 			if err := s.stopRoundStep(ctx, t, p.session, p.round, skipReviewStep); err != nil {
 				return err
 			}
-			if err := s.recordAgentSkip(ctx, t, issueID, p.round); err != nil {
+			pid := p.proj
+			if pid == 0 {
+				pid = projectID
+			}
+			if err := s.recordAgentSkip(ctx, t, issueID, pid, p.round); err != nil {
 				return err
 			}
 			skipped = append(skipped, p.round)
@@ -421,12 +508,12 @@ func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID
 		return nil
 	})
 	if err != nil {
-		s.log.WarnContext(ctx, "review skip: other sessions' rounds not skipped", "task", key, "err", err)
+		s.log.WarnContext(ctx, "review skip: other sessions' rounds not skipped", "task", label, "err", err)
 		return ""
 	}
 	for _, id := range skipped {
 		if s.roundAuditLives(ctx, id) {
-			return "The other model's audit for " + key + "'s review goes on without the round: its findings go to the pull request, and a high or critical one holds the merge until it's fixed or dismissed."
+			return "The other model's audit for " + label + "'s review goes on without the round: its findings go to the pull request, and a high or critical one holds the merge until it's fixed or dismissed."
 		}
 	}
 	return ""
@@ -436,7 +523,7 @@ func (s *Service) skipRoundsElsewhere(ctx context.Context, actor *Actor, issueID
 // review: its triage row, which had said review, now says skip; a round
 // scheduled with no assessment gets one, with the branch its wp ship
 // named and no facts about the change (this ship's are another session's).
-func (s *Service) recordAgentSkip(ctx context.Context, t *tx, issueID, round int64) error {
+func (s *Service) recordAgentSkip(ctx context.Context, t *tx, issueID, projectID, round int64) error {
 	res, err := t.ExecContext(ctx, `UPDATE review_triage SET action = ?, why = ? WHERE round_id = ?`, triageSkip, triageWhyAgentSkip, round)
 	if err != nil {
 		return err
@@ -444,9 +531,16 @@ func (s *Service) recordAgentSkip(ctx context.Context, t *tx, issueID, round int
 	if n, _ := res.RowsAffected(); n > 0 {
 		return nil
 	}
-	tr := triageRow{issueID: issueID, features: triageFeatures(nil), at: s.nowMS()}
-	if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&tr.projectID); err != nil {
-		return err
+	tr := triageRow{issueID: issueID, projectID: projectID, features: triageFeatures(nil), at: s.nowMS()}
+	if tr.projectID == 0 && issueID != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&tr.projectID); err != nil {
+			return err
+		}
+	}
+	if tr.projectID == 0 {
+		if err := t.QueryRowContext(ctx, `SELECT coalesce(project_id, 0) FROM work_log WHERE id = ?`, round).Scan(&tr.projectID); err != nil {
+			return err
+		}
 	}
 	if bp := roundBeforePR(ctx, t, round); bp != nil {
 		tr.repo, tr.head, tr.base = bp.Repo, bp.Branch, bp.Base
@@ -511,7 +605,7 @@ func (s *Service) ReviewsFirst(ctx context.Context, actor *Actor, task string) b
 // notice goes before either: what happened that the intent didn't say, and
 // how to get the other thing.
 func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (open bool, held, notice string, err error) {
-	intent := cmp(in.Review, ShipAuto)
+	intent := kernel.FirstNonEmpty(in.Review, ShipAuto)
 	if intent == ShipPR {
 		intent = ShipAuto
 	}
@@ -527,7 +621,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	default:
 		return false, "", "", invalid("review must be auto, review, pr or skip")
 	}
-	g, err := s.gateFor(ctx, actor, cmp(in.For, in.Issue), intent != ShipSkip, intent == ShipReview)
+	g, err := s.gateForBranch(ctx, actor, p.ID, kernel.FirstNonEmpty(in.For, in.Issue), head, intent != ShipSkip, intent == ShipReview)
 	if err != nil {
 		return false, "", "", err
 	}
@@ -536,16 +630,16 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		switch {
 		case intent == ShipSkip:
 			issueID := g.issueID
-			if issueID == 0 {
+			if issueID == 0 && kernel.FirstNonEmpty(in.For, in.Issue) != "" {
 				var rerr error
-				if issueID, rerr = s.resolveIssueID(ctx, s.db.R, cmp(in.For, in.Issue)); readFault(rerr) && !missingOrDenied(rerr) {
+				if issueID, rerr = s.resolveIssueID(ctx, s.db.R, kernel.FirstNonEmpty(in.For, in.Issue)); readFault(rerr) && !missingOrDenied(rerr) {
 					s.log.WarnContext(ctx, "skip review: find the task whose waiting rounds end", "err", rerr)
 				}
 			}
 			if in.noSweep {
 				return true, "", "", nil
 			}
-			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, 0, cmp(in.For, in.Issue), in.Reason), nil
+			return true, "", s.skipRoundsElsewhere(ctx, actor, issueID, p.ID, 0, kernel.FirstNonEmpty(in.For, in.Issue), repo, head, in.Reason), nil
 		case intent == ShipReview && existing:
 			return true, "", "No adversarial review can be scheduled here: " + g.no + "; the pull request stays open.", nil
 		case intent == ShipReview:
@@ -561,8 +655,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 	var state string
 	var started bool
 	id, state, ended, started, err = s.roundOfShip(ctx, s.db.R, g.x.ID, g.issueID, g.run, head)
-	var seen int64
-	if e := s.db.R.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND run_id = ?`, g.run).Scan(&seen); e != nil {
+	seen, e := s.latestRoundID(ctx, s.db.R, g)
+	if e != nil {
 		return false, "", "", e
 	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
@@ -579,9 +673,9 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		bpDomains = tf.Domains
 	}
 	bp := beforePR{Project: p.Key, Repo: repo, Branch: head, Base: base, Asked: asked, Stacked: stacked, Title: in.Title, Also: in.Also, Body: in.Body, BodyInputs: in.BodyInputs, TokenID: actor.TokenID, Message: deref(in.Message), Summary: deref(in.Summary), Draft: in.Draft, Ready: in.Ready, Urgent: in.Urgent && !existing, HeadTime: in.HeadTime, HeadSHA: in.HeadSHA, Paths: bpPaths, Domains: bpDomains}
-	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
+	wait := fmt.Sprintf("Pushed %s. Waypoint reviews %s before its pull request and opens the pull request itself when the review leaves nothing for you to do; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	if existing {
-		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.key)
+		wait = fmt.Sprintf("Pushed %s. Waypoint reviews %s, and its open pull request doesn't merge before the review ends; findings that need you come to this session. Nothing more to run: end your turn.", head, g.label())
 	}
 	var assessed *triageRow
 	bp.facts = in.facts
@@ -606,7 +700,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			return "", err
 		}
 		state = ""
-		return "More was committed since " + g.key + "'s adversarial review was asked for, so it starts over on what is pushed now.", nil
+		return "More was committed since " + g.label() + "'s adversarial review was asked for, so it starts over on what is pushed now.", nil
 	}
 	skipRound := func(why, triageWhy, stepWhy string) (string, error) {
 		switch state {
@@ -637,7 +731,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				return tr.insert(ctx, t, id)
 			})
 			if err == nil && moved && s.roundAuditLives(ctx, id) {
-				return "The other model's audit for " + g.key + "'s review goes on without the round: its findings go to the pull request, and a high or critical one holds the merge until it's fixed or dismissed.", nil
+				return "The other model's audit for " + g.label() + "'s review goes on without the round: its findings go to the pull request, and a high or critical one holds the merge until it's fixed or dismissed.", nil
 			}
 			return "", err
 		}
@@ -654,7 +748,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			s.noteUnscored(ctx, actor, g, id, in.Reason, in.byWaypoint)
 		}
 		if err == nil && !in.noSweep {
-			notice = strings.TrimSpace(notice + " " + s.skipRoundsElsewhere(ctx, actor, g.issueID, id, g.key, in.Reason))
+			notice = strings.TrimSpace(notice + " " + s.skipRoundsElsewhere(ctx, actor, g.issueID, g.taskPID, id, g.key, repo, head, in.Reason))
 		}
 		return err == nil, "", notice, err
 	case ShipAuto:
@@ -668,7 +762,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				state = ""
 			}
 		}
-		if (state == RoundPending || state == RoundRunning) && id != 0 {
+		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
 			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 		}
 		if roundDecidable(state, started) {
@@ -678,21 +772,24 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			}
 		}
 		if state == RoundInterrupted {
-			again, err := askAgainAfterInterrupt(ctx, s.db.R, g.x.ID, g.issueID)
+			again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
 			if err != nil {
 				return false, "", "", err
 			}
 			if !again {
-				return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.key, reviewInterruptsMax), nil
+				return true, "", fmt.Sprintf("%s's adversarial review was interrupted %d times before it reported, so the pull request goes ahead without it. To review it anyway: `wp ship --review`.", g.label(), reviewInterruptsMax), nil
 			}
 			state, reasked = "", true
 		}
 		if state != "" && state != RoundPending {
 			return true, "", "", nil
 		}
-		own, err := s.ownReviewFor(ctx, g)
-		if err != nil {
-			return false, "", "", err
+		var own ownReview
+		if g.issueID != 0 {
+			own, err = s.ownReviewFor(ctx, g)
+			if err != nil {
+				return false, "", "", err
+			}
 		}
 		ownStale := own.id != 0 && !own.covers(in.HeadTime)
 		if own.id != 0 && !ownStale && (state == RoundPending || assess().decision.Action != triageSkip) {
@@ -757,7 +854,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			}
 		}
 		if reasked {
-			notice = g.key + "'s adversarial review was interrupted before it reported, so it runs again and the pull request waits for it."
+			notice = g.label() + "'s adversarial review was interrupted before it reported, so it runs again and the pull request waits for it."
 		} else if auditNotice != "" {
 			notice = auditNotice
 		} else if ownStale {
@@ -779,7 +876,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		return false, waitHeld(), "", nil
 	case state == RoundRunning && !in.Force:
 		bp.facts.idleHeld()
-		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.key),
+		return false, fmt.Sprintf("Pushed %s. %s's adversarial review is this one, under way. Nothing more to run: end your turn, and Waypoint opens the pull request itself when it leaves nothing for you to do.", head, g.label()),
 			"A review of this change is already under way. To start another after this turn anyway: `wp ship --review --force`.", nil
 	case state == RoundRunning:
 		notice = "The review under way is replaced: another starts after this turn."
@@ -818,11 +915,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 // request opens. Findings still to decide hold it, and the notice names them
 // and how to decide them here; so does an audit still under way.
 func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, roundID int64) (bool, string, error) {
-	ra, err := s.roundAuditOf(ctx, roundID)
-	if err != nil || ra.id == 0 || ra.note != "" {
+	aid, err := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+	if err != nil || aid == 0 {
 		return false, "", err
 	}
-	a, err := s.auditRow(ctx, ra.id)
+	a, err := s.auditRow(ctx, aid)
 	if errors.Is(err, ErrNotFound) {
 		return false, "", nil
 	}
@@ -835,16 +932,34 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		if err := s.loadFindings(ctx, a); err != nil {
 			return false, "", err
 		}
-		in.ReadNothing = a.readNothing()
+		// Never close a pending round via wp ship while multi-model council
+		// siblings are unsettled: wait while siblings are running, or settle
+		// finished siblings onto a before checking roundTodo (Audit #2518.2).
+		// Derive the audit anchor timestamp from work_log/a directly so this
+		// works identically whether a is the primary, :other, or :sonnet audit.
+		var createdAt, auditAt int64
+		var runID sql.NullInt64
+		_ = s.db.R.QueryRowContext(ctx, `SELECT created_at, coalesce(audit_at, 0), run_id FROM work_log WHERE id = ?`, roundID).Scan(&createdAt, &auditAt, &runID)
+		if !a.CreatedAt.IsZero() && a.CreatedAt.UnixMilli() > auditAt {
+			auditAt = a.CreatedAt.UnixMilli()
+		}
+		rev := &roundRow{id: roundID, issueID: g.issueID, key: g.key, createdAt: createdAt, runID: runID}
+		st := &stepRow{userID: g.x.userID, projectID: a.projectID, sessionID: g.x.ID}
+		if waitCouncil, cerr := s.settleCouncilSiblings(ctx, st, rev, roundBeforePR(ctx, s.db.R, roundID), a, auditAt, s.nowMS()); cerr != nil {
+			return false, "", cerr
+		} else if waitCouncil != "" {
+			return false, "", nil
+		}
+		in.ReadNothing = a.readNothing() && len(a.Findings) == 0
 		todo = s.roundTodo(ctx, a)
 		in.Undecided = len(todo)
 	}
 	switch out := decideRound(in); out.Do {
 	case doReport:
 	case doTell:
-		s.recordShipHold(ctx, actor, g.issueID, a.ID, roundID, holdAudit, len(todo))
+		s.recordShipHold(ctx, actor, g.issueID, g.taskPID, a.ID, roundID, holdAudit, len(todo))
 		return false, fmt.Sprintf("%s's adversarial review is audit #%d, with %s still to decide:\n%s\nRead them (`wp audit show %d`), mark each (%s), then run `wp ship`; or end your turn, and the review gives them to you.",
-			g.key, a.ID, plural1(len(todo), "finding"), findingLines(todo), a.ID, markHint(todo[0].ID, "why")), nil
+			g.label(), a.ID, plural1(len(todo), "finding"), findingLines(todo), a.ID, markHint(todo[0].ID, "why")), nil
 	default:
 		return false, "", nil
 	}
@@ -863,7 +978,7 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 		items = append(items, WorkIssue{Claim: f.Title, File: f.Path, Outcome: out})
 	}
 	raw, _ := json.Marshal(cleanIssues(items))
-	who := cmp(a.Model, "Grok")
+	who := kernel.FirstNonEmpty(a.Model, "Grok")
 	body := fmt.Sprintf("%s audited the change (audit #%d: %s/audits/%d) and found nothing to fix; the session shipped it with wp ship.", who, a.ID, s.BaseURL(), a.ID)
 	if n := len(a.Findings); n > 0 {
 		body = fmt.Sprintf("%s audited the change (audit #%d: %s/audits/%d) and found %d. The session marked %d fixed and %d rejected itself and shipped it with wp ship.",
@@ -888,7 +1003,7 @@ func (s *Service) shipAudited(ctx context.Context, actor *Actor, g *reviewGate, 
 	if err != nil || !ended {
 		return false, "", err
 	}
-	return true, fmt.Sprintf("%s's adversarial review was audit #%d, and nothing in it is left to decide.", g.key, a.ID), nil
+	return true, fmt.Sprintf("%s's adversarial review was audit #%d, and nothing in it is left to decide.", g.label(), a.ID), nil
 }
 
 // stopRoundStep stops the session's autopilot step when it is about the
@@ -910,10 +1025,12 @@ func (s *Service) stopRoundStep(ctx context.Context, t *tx, sessionID, roundID i
 // once. A record that fails doesn't hold the pull request back.
 func (s *Service) noteUnreviewed(ctx context.Context, actor *Actor, g *reviewGate) string {
 	body := fmt.Sprintf("wp ship went on to the pull request without the adversarial review first: %s.", g.no)
-	if err := s.gateNote(ctx, actor, g, body); err != nil {
-		s.log.WarnContext(ctx, "unreviewed pull request not recorded", "task", g.key, "err", err)
+	if g.issueID != 0 {
+		if err := s.gateNote(ctx, actor, g, body); err != nil {
+			s.log.WarnContext(ctx, "unreviewed pull request not recorded", "task", g.label(), "err", err)
+		}
 	}
-	return fmt.Sprintf("%s's pull request opens without its adversarial review first: %s.", g.key, g.no)
+	return fmt.Sprintf("%s's pull request opens without its adversarial review first: %s.", g.label(), g.no)
 }
 
 // noteUnscored records in the task's work log that the agent opened the
@@ -924,6 +1041,9 @@ func (s *Service) noteUnreviewed(ctx context.Context, actor *Actor, g *reviewGat
 // nothing. byWaypoint: Waypoint opened it (shipHeld), not the agent, and the
 // note says so.
 func (s *Service) noteUnscored(ctx context.Context, actor *Actor, g *reviewGate, round int64, why string, byWaypoint bool) {
+	if g.issueID == 0 {
+		return
+	}
 	var decided int
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&decided); err != nil || decided > 0 {
 		return
@@ -962,6 +1082,20 @@ func (s *Service) gateNote(ctx context.Context, actor *Actor, g *reviewGate, bod
 	})
 }
 
+// latestRoundID is the CAS snapshot for scheduling or advancing a round in g:
+// the newest review round in g.run for tasked ships, or the newest taskless
+// review round for (g.x.ID, g.branch) for branch-only ships (WP-2158).
+func (s *Service) latestRoundID(ctx context.Context, q queryer, g *reviewGate) (int64, error) {
+	var latest int64
+	if g.run != 0 {
+		err := q.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND run_id = ?`, g.run).Scan(&latest)
+		return latest, err
+	}
+	err := q.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND issue_id IS NULL AND session_id = ? AND before_pr != '' AND `+roundBranchSQL("work_log")+` = ?`,
+		g.x.ID, g.branch).Scan(&latest)
+	return latest, err
+}
+
 // roundOfShip is the adversarial review round a ship of the branch decides,
 // and a report of the review (reportRoundOf) lands on: the newest of the
 // run's own, else the round of the same change from the task's run before
@@ -971,6 +1105,19 @@ func (s *Service) gateNote(ctx context.Context, actor *Actor, g *reviewGate, bod
 // newest round before a pull request of the task, for a caller that isn't
 // told one (a report); id 0 (and sql.ErrNoRows) when there is none.
 func (s *Service) roundOfShip(ctx context.Context, q queryer, session, issueID, run int64, branch string) (id int64, state string, ended int64, started bool, err error) {
+	if issueID == 0 {
+		if branch == "" {
+			return 0, "", 0, false, sql.ErrNoRows
+		}
+		err = q.QueryRowContext(ctx, `SELECT w.id, w.state, coalesce(w.ended_at, 0), w.started_at IS NOT NULL FROM work_log w
+			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id = ? AND w.before_pr != ''
+				AND `+roundBranchSQL("w")+` = ?
+				AND coalesce(json_extract(w.before_pr, '$.ship_done'), 0) = 0
+				AND NOT EXISTS (SELECT 1 FROM pull_requests p WHERE p.repo = json_extract(w.before_pr, '$.repo') COLLATE NOCASE
+					AND p.head_ref = ? AND p.state IN ('merged', 'closed') AND p.updated_at >= w.created_at)
+			ORDER BY w.id DESC LIMIT 1`, session, branch, branch).Scan(&id, &state, &ended, &started)
+		return id, state, ended, started, err
+	}
 	err = q.QueryRowContext(ctx, `SELECT id, state, coalesce(ended_at, 0), started_at IS NOT NULL FROM work_log WHERE kind = 'review' AND run_id = ? ORDER BY id DESC LIMIT 1`, run).Scan(&id, &state, &ended, &started)
 	if !errors.Is(err, sql.ErrNoRows) {
 		return id, state, ended, started, err
@@ -1014,12 +1161,12 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 	at := s.nowMS()
 	s.raced(ctx)
 	err := s.write(ctx, actor, func(t *tx) error {
-		var latest int64
-		if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND run_id = ?`, g.run).Scan(&latest); err != nil {
+		latest, err := s.latestRoundID(ctx, t, g)
+		if err != nil {
 			return err
 		}
 		if latest != seen {
-			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.key, ErrConflict)
+			return fmt.Errorf("another wp ship of %s was handling its adversarial review at the same moment and went first; end your turn, it carries the round on: %w", g.label(), ErrConflict)
 		}
 		moved, err := s.setRound(ctx, t, replace, []string{RoundPending, RoundRunning}, RoundInterrupted, replaceWhy)
 		if err != nil {
@@ -1030,7 +1177,7 @@ func (s *Service) scheduleRound(ctx context.Context, actor *Actor, g *reviewGate
 				return err
 			}
 		}
-		id, err := s.newReviewRound(ctx, t, g.x, g.run, g.issueID, g.lim.reviewPrompt(), at)
+		id, err := s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at)
 		if err != nil {
 			return err
 		}
@@ -1070,8 +1217,10 @@ func (s *Service) roundAuditReady(ctx context.Context, round int64) (bool, error
 		return false, nil
 	}
 	var ready bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id JOIN code_audit_findings f ON f.audit_id = a.id
-		WHERE w.id = ? AND w.state = 'pending' AND w.audit_note = '' AND a.status = ?)`, round, AuditDone).Scan(&ready)
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = `+againReviewerSQL+` OR (a.request_key = 'review-round:' || w.id || ':sonnet' AND a.status = ?))
+		JOIN code_audit_findings f ON f.audit_id = a.id
+		WHERE w.id = ? AND w.state = 'pending' AND a.status = ?)`, AuditDone, round, AuditDone).Scan(&ready)
 	return ready, err
 }
 
@@ -1098,17 +1247,17 @@ func (s *Service) ownReviewRound(ctx context.Context, actor *Actor, g *reviewGat
 	id := pending
 	s.raced(ctx)
 	err := s.write(ctx, actor, func(t *tx) error {
-		var latest int64
-		if err := t.QueryRowContext(ctx, `SELECT coalesce(max(id), 0) FROM work_log WHERE kind = 'review' AND run_id = ?`, g.run).Scan(&latest); err != nil {
+		latest, err := s.latestRoundID(ctx, t, g)
+		if err != nil {
 			return err
 		}
 		if latest != seen {
-			return fmt.Errorf("another wp ship changed %s's adversarial review just now; run wp ship again to see where it stands: %w", g.key, ErrConflict)
+			return fmt.Errorf("another wp ship changed %s's adversarial review just now; run wp ship again to see where it stands: %w", g.label(), ErrConflict)
 		}
 		note := ownReviewNote
 		if id == 0 {
 			var err error
-			if id, err = s.newReviewRound(ctx, t, g.x, g.run, g.issueID, g.lim.reviewPrompt(), at); err != nil {
+			if id, err = s.newReviewRoundIn(ctx, t, g.x, g.run, g.issueID, g.taskPID, g.lim.reviewPrompt(), at); err != nil {
 				return err
 			}
 			if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), id); err != nil {
@@ -1168,14 +1317,25 @@ func (s *Service) ownReviewRound(ctx context.Context, actor *Actor, g *reviewGat
 // of Waypoint's own, so Waypoint opens the pull request (shipRound); it says
 // why the review didn't run.
 func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, err error) {
-	if !st.runID.Valid || !st.reviewID.Valid || roundBeforePR(ctx, s.db.R, st.reviewID.Int64) == nil {
+	if !st.reviewID.Valid {
+		return "", nil
+	}
+	bp := roundBeforePR(ctx, s.db.R, st.reviewID.Int64)
+	if bp == nil {
 		return "", nil
 	}
 	var ended sql.NullInt64
 	var state, reason, key string
 	var sessionID, issueID int64
-	err = s.db.R.QueryRowContext(ctx, `SELECT r.ended_at, w.state, w.reason, p.key || '-' || i.number, coalesce(w.session_id, 0), w.issue_id FROM work_log w JOIN agent_runs r ON r.id = ?
-		JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id WHERE w.id = ?`, st.runID.Int64, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
+	if st.runID.Valid {
+		err = s.db.R.QueryRowContext(ctx, `SELECT r.ended_at, w.state, w.reason, p.key || '-' || i.number, coalesce(w.session_id, 0), w.issue_id FROM work_log w JOIN agent_runs r ON r.id = ?
+			JOIN issues i ON i.id = r.issue_id JOIN projects p ON p.id = i.project_id WHERE w.id = ?`, st.runID.Int64, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
+	} else {
+		if bp.ShipDone || s.openPROfBranch(ctx, bp) != 0 {
+			return "", nil
+		}
+		err = s.db.R.QueryRowContext(ctx, `SELECT NULL, w.state, w.reason, coalesce(`+roundBranchSQL("w")+`, ''), coalesce(w.session_id, 0), coalesce(w.issue_id, 0) FROM work_log w WHERE w.id = ? AND w.issue_id IS NULL`, st.reviewID.Int64).Scan(&ended, &state, &reason, &key, &sessionID, &issueID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", nil
 	}
@@ -1212,7 +1372,8 @@ func (s *Service) heldUnshipped(ctx context.Context, st *stepRow) (why string, e
 // (handOverRoundAudits, WP-1059).
 func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 	var ok bool
-	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a ON a.id = w.audit_id
+	err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log w JOIN code_audits a
+		ON (a.id = w.audit_id OR a.request_key IN ('review-round:' || w.id || ':sonnet', 'review-round:' || w.id || ':other'))
 		WHERE w.id = ? AND a.purpose = ? AND a.status IN ('queued', 'running', 'done'))`, roundID, AuditReview).Scan(&ok)
 	if err != nil {
 		if readFault(err) {
@@ -1231,11 +1392,13 @@ func (s *Service) roundAuditLives(ctx context.Context, roundID int64) bool {
 // held round, a minute later, and a person still at the session holds it
 // (WP-816).
 func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at int64) error {
-	var id, run, issueID int64
-	var state, prompt, bp string
-	err := t.QueryRowContext(ctx, `SELECT w.id, w.run_id, w.issue_id, w.state, w.prompt, w.before_pr FROM work_log w JOIN agent_runs r ON r.id = w.run_id
-		WHERE w.kind = 'review' AND w.session_id = ? AND r.ended_at IS NULL AND r.session_id = w.session_id
-		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &state, &prompt, &bp)
+	var id, run, issueID, projID, createdAt int64
+	var state, reason, prompt, bp, branch string
+	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, 0), w.created_at, w.state, w.reason, w.prompt, w.before_pr, coalesce(`+roundBranchSQL("w")+`, '')
+		FROM work_log w LEFT JOIN agent_runs r ON r.id = w.run_id
+		WHERE w.kind = 'review' AND w.session_id = ?
+			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL AND r.session_id = w.session_id) OR (w.run_id IS NULL AND w.issue_id IS NULL AND w.state = ?))
+		ORDER BY w.id DESC LIMIT 1`, x.ID, RoundInterrupted).Scan(&id, &run, &issueID, &projID, &createdAt, &state, &reason, &prompt, &bp, &branch)
 	if errors.Is(err, sql.ErrNoRows) || (err == nil && (state != RoundInterrupted || bp == "")) {
 		return nil
 	}
@@ -1243,23 +1406,47 @@ func (s *Service) reaskHeldRound(ctx context.Context, t *tx, x *AgentSession, at
 		return err
 	}
 	var moved bool
-	if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agent_runs WHERE session_id = ? AND id > ? AND issue_id != ?)`,
-		x.ID, run, issueID).Scan(&moved); err != nil || moved {
-		return err
+	if issueID != 0 {
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agent_runs WHERE session_id = ? AND id > ? AND issue_id != ?)`,
+			x.ID, run, issueID).Scan(&moved); err != nil || moved {
+			return err
+		}
+	} else {
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM agent_runs WHERE session_id = ? AND started_at > ?)`,
+			x.ID, createdAt).Scan(&moved); err != nil || moved {
+			return err
+		}
 	}
-	if again, err := askAgainAfterInterrupt(ctx, t, x.ID, issueID); err != nil {
+	if again, err := askAgainAfterInterruptFor(ctx, t, x.ID, issueID, branch); err != nil {
 		return err
 	} else if !again {
 		pid := x.projectID.Int64
-		if !x.projectID.Valid {
-			if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&pid); err != nil {
-				return err
+		switch {
+		case issueID == 0 && projID != 0:
+			pid = projID // a taskless round is the ship's project's, whatever the session's is
+		case !x.projectID.Valid:
+			if projID != 0 {
+				pid = projID
+			} else if issueID != 0 {
+				if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&pid); err != nil {
+					return err
+				}
 			}
 		}
 		s.log.InfoContext(ctx, "review round interrupted for the last time: step made to release it", "round", id, "session", x.ID, "interrupts", reviewInterruptsMax)
 		return s.putStep(ctx, t, x, pid, run, at, StepDue, "", "", at, id)
 	}
-	next, err := s.newReviewRound(ctx, t, x, run, issueID, prompt, at)
+	var parsed beforePR
+	if json.Unmarshal([]byte(bp), &parsed) == nil {
+		parsed.clearShip()
+		if reason == roundRestarted {
+			parsed.HeadSHA, parsed.HeadTime, parsed.PrevHeadSHA = "", 0, ""
+		}
+		if raw, err := json.Marshal(parsed); err == nil {
+			bp = string(raw)
+		}
+	}
+	next, err := s.newReviewRoundIn(ctx, t, x, run, issueID, projID, prompt, at)
 	if err != nil {
 		return err
 	}
@@ -1278,23 +1465,28 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 	if err := s.reaskHeldRound(ctx, t, x, at); err != nil {
 		return "", false, err
 	}
-	var id, run, issueID, since int64
+	var id, run, issueID, projID, since int64
 	var state, key string
-	err := t.QueryRowContext(ctx, `SELECT w.id, w.run_id, w.issue_id, w.state, pj.key || '-' || i.number, coalesce(w.started_at, w.created_at) FROM work_log w
-		JOIN agent_runs r ON r.id = w.run_id JOIN issues i ON i.id = w.issue_id JOIN projects pj ON pj.id = i.project_id
-		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != '' AND w.state IN ('pending', 'running') AND r.ended_at IS NULL
-		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &state, &key, &since)
+	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, i.project_id, 0), w.state,
+			CASE WHEN i.id IS NOT NULL THEN pj.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END, coalesce(w.started_at, w.created_at)
+		FROM work_log w
+		LEFT JOIN agent_runs r ON r.id = w.run_id
+		LEFT JOIN issues i ON i.id = w.issue_id
+		LEFT JOIN projects pj ON pj.id = coalesce(i.project_id, w.project_id)
+		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != '' AND w.state IN ('pending', 'running')
+			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL))
+		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &projID, &state, &key, &since)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", false, nil
 	}
 	if err != nil {
 		return "", false, err
 	}
-	pid := x.projectID.Int64
-	if !x.projectID.Valid {
-		if err := t.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, issueID).Scan(&pid); err != nil {
-			return "", false, err
-		}
+	pid := projID
+	if issueID != 0 && x.projectID.Valid {
+		pid = x.projectID.Int64
+	} else if pid == 0 && x.projectID.Valid {
+		pid = x.projectID.Int64
 	}
 	if state == RoundRunning {
 		going, err := s.checkGoing(ctx, t, id, at)
@@ -1308,7 +1500,7 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 		if decideRound(in).Do != doReport {
 			return "", true, nil
 		}
-		if _, err := s.roundAtStop(ctx, t, x, issueID, ev.LastMessage, at); err != nil {
+		if _, err := s.roundAtStopByID(ctx, t, x, id, ev.LastMessage, at); err != nil {
 			return "", true, err
 		}
 		return "", true, s.stopStep(ctx, t, x.ID, "working", key+" isn't shipped: the session stopped after its adversarial review without wp ship")

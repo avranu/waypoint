@@ -470,3 +470,63 @@ func TestCLIAuditModels(t *testing.T) {
 		t.Fatalf("invalid flag: code=%d out=%s", code, out)
 	}
 }
+
+func TestCLIAuditCancelRequeue(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	e.svc.Forges = &openForge{}
+	kind, base, token := "forgejo", "https://git.example.com", "tok"
+	f, err := e.svc.CreateForge(ctx, core.SystemActor(), core.ForgeInput{Kind: &kind, BaseURL: &base, Token: &token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AddProjectRepo(ctx, me, p.Key, f.ID, "robin/waypoint", false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{t.TempDir()},
+		CLIs: []core.RunnerCLI{{Name: "cursor"}}, Features: []string{core.FeatureAudit}}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+
+	dir := gitRepo(t, "git@git.example.com:robin/waypoint.git")
+	sh(t, dir, "checkout", "-q", "-b", "requeue-fix")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "first")
+
+	e.wp("audit", "-m", "Look closely.")
+	e.svc.Wait()
+
+	out := e.wp("audit", "cancel", "--requeue", "1")
+	if !strings.Contains(out, "Cancelled audit #1") || !strings.Contains(out, "Audit #2") {
+		t.Fatalf("wp audit cancel --requeue:\n%s", out)
+	}
+	oldOut := e.wp("audit", "show", "1")
+	if !strings.Contains(oldOut, "cancelled (requeued as #2)") || !strings.Contains(oldOut, "#2") {
+		t.Fatalf("old audit after requeue:\n%s", oldOut)
+	}
+	lsOut := e.wp("audit", "ls")
+	if !strings.Contains(lsOut, "cancelled (requeued as #2)") {
+		t.Fatalf("wp audit ls did not distinguish requeued cancel:\n%s", lsOut)
+	}
+	newOut := e.wp("audit", "show", "2")
+	if !strings.Contains(newOut, "Audit #2") || strings.Contains(newOut, "cancelled") {
+		t.Fatalf("new audit after requeue:\n%s", newOut)
+	}
+
+	// --json returns the replacement audit JSON.
+	jsonOut := e.wp("audit", "cancel", "--requeue", "2", "--json")
+	var repl auditView
+	if err := json.Unmarshal([]byte(jsonOut), &repl); err != nil || repl.ID != 3 {
+		t.Fatalf("wp audit cancel --requeue --json = %s (%v)", jsonOut, err)
+	}
+
+	plainOut := e.wp("audit", "cancel", "3")
+	if !strings.Contains(plainOut, "Cancelled audit #3") {
+		t.Fatalf("plain cancel:\n%s", plainOut)
+	}
+}
