@@ -828,6 +828,9 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		return out, nil
 	case doSettle:
 		err = s.settleRound(ctx, id, r, out)
+		if err == nil {
+			s.cancelSettledRoundNews(ctx, id)
+		}
 		return out, err
 	case doReleaseAfterRunEnded:
 		err = s.releaseEnded(ctx, id, out)
@@ -902,6 +905,19 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 		WHERE state = 'queued' AND session_id = ? AND step_key = ?`,
 		r.sessionID.Int64, fmt.Sprintf("review:%d", id)); cerr != nil {
 		s.log.WarnContext(ctx, "drop the review news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
+	}
+}
+
+// cancelSettledRoundNews cancels a settled round's queued review: and check:
+// rows, in whichever session they wait. Its pull request is merged or closed,
+// so there is nothing left to re-mark or ship, and a done round that settles
+// records nothing roundNewsEnded could tell that from at delivery.
+func (s *Service) cancelSettledRoundNews(ctx context.Context, id int64) {
+	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+		WHERE state = 'queued'
+		AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+		fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id)); err != nil {
+		s.log.WarnContext(ctx, "drop the review and check news of a settled round", "round", id, "err", err)
 	}
 }
 

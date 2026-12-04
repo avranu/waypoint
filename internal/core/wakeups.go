@@ -309,8 +309,10 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		if !ended {
 			return false
 		}
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
 			s.log.WarnContext(ctx, "postToSession: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "session message cancelled: its review round ended", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
 		}
 		return true
 	})
