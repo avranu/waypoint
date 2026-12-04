@@ -132,7 +132,8 @@ func chatURL(log *slog.Logger) string {
 	}
 	u, err := api.ParseChatURL(raw)
 	if err != nil {
-		log.Warn("WAYPOINT_CHAT_URL is invalid; embedded chat disabled", "value", raw, "err", err)
+		// Do not log the raw value: rejected values may hold embedded credentials or pairing tokens.
+		log.Warn("WAYPOINT_CHAT_URL is invalid; embedded chat disabled", "err", err)
 		return ""
 	}
 	return u

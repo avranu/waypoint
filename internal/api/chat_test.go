@@ -73,6 +73,12 @@ func TestParseChatURL(t *testing.T) {
 		"https://chat.waypoint.example.com.\n",
 		"https://.example.com",
 		"https://example.com.",
+		"https://192.168.1.300",
+		"https://192.168.1.300:3773",
+		"https://10.0.0.1.5",
+		"https://12345",
+		"https://192.168.1.0x10",
+		"https://chat.0x10",
 	}
 	for _, in := range invalid {
 		got, err := ParseChatURL(in)

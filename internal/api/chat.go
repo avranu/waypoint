@@ -2,7 +2,6 @@ package api
 
 import (
 	"errors"
-	"fmt"
 	"net/http"
 	"net/netip"
 	"net/url"
@@ -35,11 +34,11 @@ func ParseChatURL(raw string) (string, error) {
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
-		return "", err
+		return "", errors.New("malformed URL")
 	}
 	scheme := strings.ToLower(u.Scheme)
 	if scheme != "https" && scheme != "http" {
-		return "", fmt.Errorf("scheme %q is not allowed (use https or loopback http)", u.Scheme)
+		return "", errors.New("scheme is not allowed (use https or loopback http)")
 	}
 	if u.Opaque != "" {
 		return "", errors.New("must be an origin URL (scheme://host)")
@@ -83,7 +82,7 @@ func ParseChatURL(raw string) (string, error) {
 			return "", errors.New("unsupported IP address form")
 		}
 		if scheme == "http" && addr != netip.AddrFrom4([4]byte{127, 0, 0, 1}) {
-			return "", fmt.Errorf("plaintext http is only allowed for loopback origins, not %q", host)
+			return "", errors.New("plaintext http is only allowed for loopback origins (localhost or 127.0.0.1)")
 		}
 		normHost = addr.String()
 	} else {
@@ -92,10 +91,10 @@ func ParseChatURL(raw string) (string, error) {
 		}
 		host = strings.ToLower(host)
 		if !isValidHostname(host) {
-			return "", fmt.Errorf("invalid hostname %q", host)
+			return "", errors.New("invalid hostname")
 		}
 		if scheme == "http" && host != "localhost" {
-			return "", fmt.Errorf("plaintext http is only allowed for loopback origins, not %q", host)
+			return "", errors.New("plaintext http is only allowed for loopback origins (localhost or 127.0.0.1)")
 		}
 		normHost = host
 	}
@@ -109,12 +108,12 @@ func ParseChatURL(raw string) (string, error) {
 func parsePort(p string) (int, error) {
 	for i := 0; i < len(p); i++ {
 		if p[i] < '0' || p[i] > '9' {
-			return 0, fmt.Errorf("invalid port %q", p)
+			return 0, errors.New("invalid port")
 		}
 	}
 	n, err := strconv.Atoi(p)
 	if err != nil || n < 1 || n > 65535 {
-		return 0, fmt.Errorf("invalid port %q", p)
+		return 0, errors.New("invalid port")
 	}
 	return n, nil
 }
@@ -136,6 +135,34 @@ func isValidHostname(h string) bool {
 			if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
 				return false
 			}
+		}
+	}
+	// Per WHATWG URL "ends in a number" and DNS rules, a host whose final label
+	// is numeric (decimal or 0x hex) is parsed as IPv4 and rejected by browsers
+	// when not a valid IPv4 address (e.g. 192.168.1.300, 10.0.0.1.5).
+	return !isNumericLabel(labels[len(labels)-1])
+}
+
+func isNumericLabel(label string) bool {
+	if len(label) == 0 {
+		return false
+	}
+	if strings.HasPrefix(label, "0x") {
+		hex := label[2:]
+		if len(hex) == 0 {
+			return true
+		}
+		for i := 0; i < len(hex); i++ {
+			c := hex[i]
+			if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+				return false
+			}
+		}
+		return true
+	}
+	for i := 0; i < len(label); i++ {
+		if label[i] < '0' || label[i] > '9' {
+			return false
 		}
 	}
 	return true

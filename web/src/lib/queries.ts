@@ -132,7 +132,10 @@ export const q = {
     queryOptions({
       queryKey: ['chatConfig'],
       queryFn: () => api.get<ChatConfig>('/chat/config'),
-      staleTime: 5 * MIN,
+      // Locked to the current document: CSP frame-src is fixed when index.html loads.
+      staleTime: Infinity,
+      refetchOnWindowFocus: false,
+      refetchOnReconnect: false,
     }),
   users: () =>
     queryOptions({

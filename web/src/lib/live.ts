@@ -290,7 +290,8 @@ export function startLive(qc: QueryClient): () => void {
     }
     es.addEventListener('hello', () => {
       backoff = 2000
-      if (connectedOnce) qc.invalidateQueries()
+      if (connectedOnce)
+        qc.invalidateQueries({ predicate: (query) => query.queryKey[0] !== 'chatConfig' })
       connectedOnce = true
     })
     for (const k of kinds) {

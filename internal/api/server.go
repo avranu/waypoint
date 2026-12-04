@@ -76,7 +76,7 @@ func New(svc *core.Service, cfg Config, log *slog.Logger) *Server {
 	if cfg.ChatURL != "" {
 		if normalized, err := ParseChatURL(cfg.ChatURL); err != nil {
 			if log != nil {
-				log.Warn("invalid ChatURL; embedded chat disabled", "value", cfg.ChatURL, "err", err)
+				log.Warn("invalid ChatURL; embedded chat disabled", "err", err)
 			}
 			cfg.ChatURL = ""
 		} else {

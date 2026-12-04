@@ -310,6 +310,24 @@ try {
       }
       await checkNoOverflow(page, `${tag} enabled`);
       await page.screenshot({ path: `${out}/${tag}-chat-enabled.png` });
+
+      // Transient /api/v1/chat/config failure after initial load must not unmount the active iframe (audit 2765.1).
+      await page.route("**/api/v1/chat/config", (route) =>
+        route.fulfill({
+          status: 502,
+          contentType: "application/json",
+          body: JSON.stringify({ error: "bad gateway" }),
+        }),
+      );
+      await page.evaluate(() => {
+        window.dispatchEvent(new Event("focus"));
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      ok(
+        (await iframe.isVisible()) &&
+          (await frame.getByText("Mock wp-chat").isVisible()),
+        `${tag}: iframe stays mounted when chatConfig endpoint fails after load`,
+      );
       await ctx.close();
     }
 

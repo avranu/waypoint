@@ -1,8 +1,8 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ExternalLink, MessageSquare, X } from 'lucide-react'
+import { AlertTriangle, ExternalLink, MessageSquare, RefreshCw, X } from 'lucide-react'
 import { q } from '@/lib/queries'
-import { IconButton } from '@/components/ui/button'
+import { Button, IconButton } from '@/components/ui/button'
 import { LoadError, PageHeader, Section, Skeleton } from '@/components/ui/misc'
 
 function parseSafeOrigin(raw: string): URL | null {
@@ -18,6 +18,27 @@ function parseSafeOrigin(raw: string): URL | null {
 export function ChatPage() {
   const chat = useQuery(q.chatConfig())
   const [dismissed, setDismissed] = useState(false)
+  const [cspBlocked, setCspBlocked] = useState(false)
+
+  const parsed = chat.data?.enabled && chat.data.url ? parseSafeOrigin(chat.data.url) : null
+  const url = parsed ? chat.data!.url : ''
+
+  useEffect(() => {
+    setCspBlocked(false)
+    if (!url) return
+    const onViolation = (e: SecurityPolicyViolationEvent) => {
+      const directive = e.effectiveDirective || e.violatedDirective
+      if (
+        (directive.startsWith('frame-src') || directive.startsWith('default-src')) &&
+        e.blockedURI &&
+        url.startsWith(e.blockedURI.replace(/\/$/, ''))
+      ) {
+        setCspBlocked(true)
+      }
+    }
+    window.addEventListener('securitypolicyviolation', onViolation)
+    return () => window.removeEventListener('securitypolicyviolation', onViolation)
+  }, [url])
 
   if (chat.isPending) {
     return (
@@ -27,15 +48,15 @@ export function ChatPage() {
     )
   }
 
-  if (chat.isError) {
+  // Only show LoadError when we have no prior config; a transient background
+  // refetch error must not unmount an active wp-chat iframe.
+  if (chat.isError && !chat.data) {
     return (
       <div className="flex h-full min-h-0 flex-1 flex-col">
         <LoadError what="Chat configuration" error={chat.error} />
       </div>
     )
   }
-
-  const parsed = chat.data.enabled && chat.data.url ? parseSafeOrigin(chat.data.url) : null
 
   if (!parsed) {
     return (
@@ -89,8 +110,6 @@ export function ChatPage() {
     )
   }
 
-  const url = chat.data.url
-
   return (
     <div className="flex h-full min-h-0 flex-1 flex-col">
       <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line bg-panel px-3 py-1.5 sm:px-4">
@@ -110,7 +129,30 @@ export function ChatPage() {
         </a>
       </div>
 
-      {!chat.data.same_site && !dismissed && (
+      {cspBlocked && (
+        <div
+          role="alert"
+          className="flex shrink-0 items-center justify-between gap-2.5 border-b border-warn/30 bg-warn/10 px-3 py-2 text-xs text-fg sm:px-4"
+        >
+          <div className="flex min-w-0 items-center gap-2">
+            <AlertTriangle className="size-4 shrink-0 text-warn" />
+            <p className="min-w-0 leading-relaxed">
+              This tab loaded before Waypoint&rsquo;s chat security policy was updated. Reload the
+              page to allow the embedded chat frame.
+            </p>
+          </div>
+          <Button
+            size="xs"
+            variant="secondary"
+            icon={<RefreshCw className="size-3" />}
+            onClick={() => window.location.reload()}
+          >
+            Reload
+          </Button>
+        </div>
+      )}
+
+      {!chat.data?.same_site && !dismissed && (
         <div
           role="alert"
           className="flex shrink-0 items-start gap-2.5 border-b border-warn/30 bg-warn/10 px-3 py-2 text-xs text-fg sm:px-4"

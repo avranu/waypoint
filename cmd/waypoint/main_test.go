@@ -133,4 +133,25 @@ func TestChatURL(t *testing.T) {
 			t.Errorf("chatURL(%q): expected startup warning, got %q", in, logs.String())
 		}
 	}
+
+	// Rejected URLs may contain embedded credentials or pasted pairing tokens;
+	// startup warnings must never echo those secrets into logs (audit 2765.3).
+	for _, tc := range []struct {
+		in     string
+		secret string
+	}{
+		{"https://user:hunter2@chat.example.com", "hunter2"},
+		{"https://sekrettoken@chat.example.com", "sekrettoken"},
+		{"https://chat.example.com/pair#token=pairsecret99", "pairsecret99"},
+		{"https://user:badpass@bad host.example.com", "badpass"},
+	} {
+		logs.Reset()
+		t.Setenv("WAYPOINT_CHAT_URL", tc.in)
+		if got := chatURL(log); got != "" {
+			t.Errorf("chatURL(%q) = %q, want empty", tc.in, got)
+		}
+		if strings.Contains(logs.String(), tc.secret) {
+			t.Errorf("chatURL warning leaked secret %q in %q", tc.secret, logs.String())
+		}
+	}
 }
