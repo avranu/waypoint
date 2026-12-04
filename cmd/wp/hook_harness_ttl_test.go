@@ -177,4 +177,28 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	if got := count() - before; got != 2 {
 		t.Fatalf("expired Stop(continue) continuation should not swallow prompt: prompts = %d, want 2", got)
 	}
+
+	// Pre-upgrade HarnessContinuation entries lack HarnessContinuationAt and
+	// must be treated as expired rather than suppressing prompts forever (2781.1).
+	const sidLegacyCont = "conv-agy-legacy-cont"
+	before = count()
+	if err := newC().updateState(func(s *State) {
+		if s.HarnessContinuation == nil {
+			s.HarnessContinuation = map[string]string{}
+		}
+		s.HarnessContinuation[sidLegacyCont] = promptDigest("continue")
+		delete(s.HarnessContinuationAt, sidLegacyCont)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidLegacyCont, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 1 {
+		t.Fatalf("pre-upgrade timestampless continuation should not swallow prompt: prompts = %d, want 1", got)
+	}
+	if newC().loadState().HarnessContinuation[sidLegacyCont] != "" {
+		t.Fatalf("expired pre-upgrade continuation entry was not cleared")
+	}
 }

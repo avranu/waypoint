@@ -453,7 +453,9 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 
 func continuationExpired(st State, sessionID string) bool {
 	at := st.HarnessContinuationAt[sessionID]
-	return !at.IsZero() && hookNow().Sub(at) > harnessPromptTTL
+	// Pre-upgrade continuations lack a timestamp; treat them as expired so
+	// they cannot suppress repeated prompts indefinitely (WP-2166, 2781.1).
+	return at.IsZero() || hookNow().Sub(at) > harnessPromptTTL
 }
 
 func (c *cli) setHarnessContinuation(sessionID, digest string) {
