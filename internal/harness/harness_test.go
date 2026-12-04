@@ -158,24 +158,23 @@ func TestAntigravityCodec(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// PreInvocation invocationNum presence distinguishes explicit 0 from omitted/null (WP-2166).
+	// PreInvocation invocationNum decodes explicit 0, omitted, and null as 0 (proto3 default) and positive values verbatim (WP-2166).
 	for _, tc := range []struct {
 		name    string
 		payload string
 		wantNum int
-		wantHas bool
 	}{
-		{"explicit zero", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":0}`, 0, true},
-		{"positive", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":2}`, 2, true},
-		{"omitted", `{"conversationId":"conv-42","hookEventName":"PreInvocation"}`, 0, false},
-		{"null", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":null}`, 0, false},
+		{"explicit zero", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":0}`, 0},
+		{"positive", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":2}`, 2},
+		{"omitted", `{"conversationId":"conv-42","hookEventName":"PreInvocation"}`, 0},
+		{"null", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":null}`, 0},
 	} {
 		got, err := a.Decode([]byte(tc.payload))
 		if err != nil {
 			t.Fatalf("%s: Decode = %v", tc.name, err)
 		}
-		if got.InvocationNum != tc.wantNum || got.HasInvocationNum != tc.wantHas {
-			t.Errorf("%s: InvocationNum=%d HasInvocationNum=%v, want %d/%v", tc.name, got.InvocationNum, got.HasInvocationNum, tc.wantNum, tc.wantHas)
+		if got.InvocationNum != tc.wantNum {
+			t.Errorf("%s: InvocationNum=%d, want %d", tc.name, got.InvocationNum, tc.wantNum)
 		}
 	}
 	if !stopIn.StopHookActive || len(stopIn.BackgroundTasks) == 0 {

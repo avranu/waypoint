@@ -67,7 +67,8 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	hookNow = func() time.Time { return now }
 	t.Cleanup(func() { hookNow = prevNow })
 
-	// PostToolUse refreshes UpdatedAt across a long turn; idle past TTL expires.
+	// PostToolUse refreshes UpdatedAt across a long turn; idle past TTL expires
+	// even when invocationNum and initialNumSteps match identically.
 	const sidTTL = "conv-agy-ttl"
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
@@ -81,7 +82,7 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	now = now.Add(20 * time.Minute) // 40m since PreInvocation, 20m since PostToolUse
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "continue",
+		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
 	if got := count(); got != 1 {
 		t.Fatalf("long active turn with PostToolUse should not expire: prompts = %d, want 1", got)
@@ -89,7 +90,7 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	now = now.Add(harnessPromptTTL + time.Minute)
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidTTL, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 5, "lastUserInput": "continue",
+		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
 	if got := count(); got != 2 {
 		t.Fatalf("expired digest after crash without Stop: prompts = %d, want 2", got)

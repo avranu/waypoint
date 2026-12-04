@@ -160,8 +160,8 @@ func TestAntigravityHookPayloadAndReplyTranslation(t *testing.T) {
 
 	// Verify PreInvocation prompt deduplication resets on Stop so identical prompts across turns still fire.
 	pHash := promptDigest("first prompt")
-	call0 := harness.Event{InvocationNum: 0, HasInvocationNum: true, InitialNumSteps: 1}
-	call1 := harness.Event{InvocationNum: 1, HasInvocationNum: true, InitialNumSteps: 2}
+	call0 := harness.Event{InvocationNum: 0, InitialNumSteps: 1}
+	call1 := harness.Event{InvocationNum: 1, InitialNumSteps: 2}
 	if !c.isNewHarnessTurn("conv-42", pHash, call0) {
 		t.Error("first prompt should be new")
 	}

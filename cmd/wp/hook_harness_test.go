@@ -438,11 +438,15 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pre := func(sid, prompt string, steps int) string {
-		return runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, map[string]any{
+	pre := func(sid, prompt string, inv, steps int) string {
+		payload := map[string]any{
 			"conversationId": sid, "cwd": repo, "hookEventName": "PreInvocation",
 			"initialNumSteps": steps, "lastUserInput": prompt,
-		}, true)
+		}
+		if inv > 0 {
+			payload["invocationNum"] = inv
+		}
+		return runHarnessHook(t, c, "antigravity", harness.KindPreInvocation, payload, true)
 	}
 	stop := func(sid string, idle bool) {
 		runHarnessHook(t, c, "antigravity", harness.KindStop, map[string]any{
@@ -452,37 +456,37 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 
 	// A ship stop left in the turn ends its next model call, even when
 	// initialNumSteps grows mid-turn as Antigravity adds trajectory steps...
-	pre("agy-d", "ship it", 1)
+	pre("agy-d", "ship it", 0, 1)
 	c.setDeferredStop("agy-d", "Shipped.")
-	if out := pre("agy-d", "ship it", 3); !strings.Contains(out, "terminate") {
+	if out := pre("agy-d", "ship it", 1, 3); !strings.Contains(out, "terminate") {
 		t.Fatalf("deferred stop not taken when initialNumSteps grew mid-turn: %s", out)
 	}
 	// ...but not the person's next prompt, after the turn ended or not.
 	c.setDeferredStop("agy-d", "Shipped.")
 	stop("agy-d", true)
-	if out := pre("agy-d", "next thing", 4); strings.Contains(out, "terminate") {
+	if out := pre("agy-d", "next thing", 0, 4); strings.Contains(out, "terminate") {
 		t.Fatalf("deferred stop ended the next prompt after Stop: %s", out)
 	}
 	c.setDeferredStop("agy-d", "Shipped.")
-	if out := pre("agy-d", "another thing", 6); strings.Contains(out, "terminate") {
+	if out := pre("agy-d", "another thing", 0, 6); strings.Contains(out, "terminate") {
 		t.Fatalf("deferred stop ended a new prompt: %s", out)
 	}
 
 	// Growing initialNumSteps across a Stop continuation must keep the session unattended.
-	pre("agy-cont-steps", "build it", 1)
+	pre("agy-cont-steps", "build it", 0, 1)
 	markSessionUnattended(t, c, "agy-cont-steps")
 	c.setHarnessContinuation("agy-cont-steps", promptDigest("keep going"))
-	pre("agy-cont-steps", "build it", 5)
-	pre("agy-cont-steps", "build it", 8)
+	pre("agy-cont-steps", "build it", 0, 5)
+	pre("agy-cont-steps", "build it", 1, 8)
 	if c.loadState().Unattended["agy-cont-steps"].IsZero() {
 		t.Fatal("growing initialNumSteps across continuation cleared unattended flag")
 	}
 
 	// Background work ending calls the model with the same last prompt.
-	pre("agy-bg", "build it", 3)
+	pre("agy-bg", "build it", 0, 3)
 	markSessionUnattended(t, c, "agy-bg")
 	stop("agy-bg", false)
-	pre("agy-bg", "build it", 9)
+	pre("agy-bg", "build it", 0, 9)
 	if c.loadState().Unattended["agy-bg"].IsZero() {
 		t.Fatal("a resume after background work counted as a person's prompt")
 	}
@@ -530,7 +534,7 @@ func TestAntigravityTurnBoundaries(t *testing.T) {
 			"Subagents": []any{map[string]any{"TypeName": "x", "Prompt": "look around"}, map[string]any{"TypeName": "y", "Prompt": prompt}},
 		}},
 	}, true)
-	out := pre("agy-child", prompt, 0)
+	out := pre("agy-child", prompt, 0, 0)
 	if _, err := os.Stat(marker); err == nil || strings.Contains(out, "terminate") {
 		t.Fatalf("a subagent's prompt ran as /wp exe: %s", out)
 	}
@@ -967,6 +971,22 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 		t.Fatalf("single-call crash (0 -> 0): prompts = %d, want 2", got)
 	}
 
+	// 2b. Single-call turn crash when proto3 omits invocationNum=0 on both calls
+	//     and initialNumSteps advances (Audit 2763.1 / 2774.1).
+	const sidSingleOmitted = "conv-agy-single-omitted"
+	before = countPrompts()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSingleOmitted, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidSingleOmitted, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "continue",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("single-call crash (omitted 0 -> omitted 0): prompts = %d, want 2", got)
+	}
+
 	// 3. Proto3 zero-value omission: call 0 omits invocationNum, call 1 sends 1,
 	//    crash (no Stop), next turn call 0 omits invocationNum again.
 	const sidProto = "conv-agy-proto3"
@@ -991,7 +1011,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}
 
 	// 4. Turn ended by a deferred StopTurn (wp ship), no Stop, same prompt again
-	//    (even when invocationNum is absent).
+	//    (even with identical invocationNum and initialNumSteps, exercising meta.Ended).
 	const sidStopTurn = "conv-agy-stopturn"
 	before = countPrompts()
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
@@ -1001,7 +1021,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	newC().setDeferredStop(sidStopTurn, "Shipped.")
 	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "ship it",
+		"invocationNum": 1, "initialNumSteps": 3, "lastUserInput": "ship it",
 	}, false)
 	if !strings.Contains(out, `"terminationBehavior":"terminate"`) {
 		t.Fatalf("deferred stop did not terminate turn: %s", out)
@@ -1009,7 +1029,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	// No Stop hook fires; user repeats the same prompt.
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidStopTurn, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 4, "lastUserInput": "ship it",
+		"initialNumSteps": 1, "lastUserInput": "ship it",
 	}, false)
 	if got := countPrompts() - before; got != 2 {
 		t.Fatalf("same prompt after deferred StopTurn: prompts = %d, want 2", got)
@@ -1031,7 +1051,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}
 	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidSlash, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "continue",
+		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
 	if got := countPrompts() - before; got != 2 {
 		t.Fatalf("same prompt after /wp btw StopTurn: prompts = %d, want 2", got)
@@ -1072,7 +1092,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidBlock, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "continue",
+		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
 	if got := countPrompts() - before; got != 3 {
 		t.Fatalf("same prompt after evRep.StopTurn: prompts = %d, want 3", got)
@@ -1144,7 +1164,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}, false)
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidRestartSame, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "build it",
+		"initialNumSteps": 1, "lastUserInput": "build it",
 	}, false)
 	if got := countPrompts() - before; got != 2 {
 		t.Fatalf("same prompt after SessionStart restart: prompts = %d, want 2", got)
@@ -1185,7 +1205,7 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}, false)
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId": sidEnd, "cwd": cwd, "hookEventName": "PreInvocation",
-		"initialNumSteps": 3, "lastUserInput": "continue",
+		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
 	if got := countPrompts() - before; got != 2 {
 		t.Fatalf("same prompt after SessionEnd: prompts = %d, want 2", got)

@@ -265,11 +265,10 @@ const (
 var hookNow = time.Now
 
 type harnessPromptMeta struct {
-	InvocationNum    int       `json:"invocation_num,omitempty"`
-	SawInvocationNum bool      `json:"saw_invocation_num,omitempty"`
-	InitialNumSteps  int       `json:"initial_num_steps,omitempty"`
-	Ended            bool      `json:"ended,omitempty"`
-	UpdatedAt        time.Time `json:"updated_at,omitzero"`
+	InvocationNum   int       `json:"invocation_num,omitempty"`
+	InitialNumSteps int       `json:"initial_num_steps,omitempty"`
+	Ended           bool      `json:"ended,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitzero"`
 }
 
 // isNewHarnessTurn reports whether a PreInvocation event starts a new turn
@@ -289,25 +288,22 @@ func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
 	if meta.Ended {
 		return true
 	}
-	// invocationNum counts model calls within a turn (0, 1, 2...). An advancing
-	// invocationNum proves this is still the same turn (even after a long gap);
-	// a reset means a new turn started after a crash/kill without Stop,
-	// including proto3 omitting 0 after an earlier call >= 1. Identical
-	// invocationNum + identical non-zero initialNumSteps is treated as a
-	// duplicate delivery rather than a new turn.
+	// invocationNum is the 0-based model-call counter within a turn (proto3
+	// omits 0 on call 0; mid-turn calls 1+ are always non-zero):
+	// - advancing (> stored) proves this is a later call in the same turn,
+	//   even across a gap longer than the idle TTL;
+	// - going backward (< stored) means a new turn started after a crash/kill;
+	// - equal (including 0 -> 0, explicit or omitted) means a new turn when
+	//   initialNumSteps changed or is absent, or once the idle TTL elapses;
+	//   identical invocationNum + identical non-zero initialNumSteps within
+	//   the TTL is treated as a duplicate delivery of the same call.
 	if ev.InvocationNum > meta.InvocationNum {
 		return false
 	}
-	if meta.InvocationNum > 0 && ev.InvocationNum < meta.InvocationNum {
+	if ev.InvocationNum < meta.InvocationNum {
 		return true
 	}
-	if ev.HasInvocationNum && meta.SawInvocationNum && ev.InvocationNum == meta.InvocationNum {
-		if ev.InitialNumSteps == 0 || ev.InitialNumSteps != meta.InitialNumSteps {
-			return true
-		}
-		return false
-	}
-	if ev.InitialNumSteps > 0 && meta.InitialNumSteps > 0 && ev.InitialNumSteps < meta.InitialNumSteps {
+	if ev.InitialNumSteps == 0 || ev.InitialNumSteps != meta.InitialNumSteps {
 		return true
 	}
 	if !meta.UpdatedAt.IsZero() && hookNow().Sub(meta.UpdatedAt) > harnessPromptTTL {
@@ -330,10 +326,9 @@ func (c *cli) rememberHarnessTurn(sessionID, pHash string, ev harness.Event) {
 		}
 		s.HarnessPrompts[sessionID] = pHash
 		s.HarnessPromptMeta[sessionID] = &harnessPromptMeta{
-			InvocationNum:    ev.InvocationNum,
-			SawInvocationNum: ev.HasInvocationNum || ev.InvocationNum > 0,
-			InitialNumSteps:  ev.InitialNumSteps,
-			UpdatedAt:        now,
+			InvocationNum:   ev.InvocationNum,
+			InitialNumSteps: ev.InitialNumSteps,
+			UpdatedAt:       now,
 		}
 		for k := range s.HarnessPrompts {
 			if len(s.HarnessPrompts) <= 50 {
@@ -376,9 +371,8 @@ func (c *cli) advanceHarnessTurn(sessionID string, ev harness.Event) {
 			meta = &harnessPromptMeta{}
 			s.HarnessPromptMeta[sessionID] = meta
 		}
-		if ev.HasInvocationNum || ev.InvocationNum > meta.InvocationNum {
+		if ev.InvocationNum > meta.InvocationNum {
 			meta.InvocationNum = ev.InvocationNum
-			meta.SawInvocationNum = true
 		}
 		if ev.InitialNumSteps > meta.InitialNumSteps {
 			meta.InitialNumSteps = ev.InitialNumSteps
