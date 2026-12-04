@@ -80,87 +80,96 @@ func (s *Service) onCheckStop(ctx context.Context, e *Event) {
 // the old check's commit, it queues one check: reminder so the session knows
 // the fix wasn't pushed yet (WP-2120).
 func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCheckID int64) {
-	defer s.shipLocks.lock(roundID)()
-	in, err := s.roundInOf(ctx, roundID)
-	if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
-		return
-	}
-	cid, err := s.latestRoundCheckID(ctx, s.db.R, roundID)
-	if err != nil || cid == 0 || (expectedCheckID != 0 && cid != expectedCheckID) {
-		return
-	}
-	r, err := roundByID(ctx, s.db.R, roundID)
-	if err != nil || r == nil {
-		return
-	}
-	bp := roundBeforePR(ctx, s.db.R, roundID)
-	if bp == nil {
-		return
-	}
-	ca, err := s.auditRow(ctx, cid)
-	if err != nil || ca == nil {
-		return
-	}
-	shIn := s.endingShip(ctx, r)
-	actor, why, err := s.shipAuthority(ctx, r, bp, &shIn)
-	if err != nil || why != "" || actor == nil {
-		return
-	}
-	tip, err := s.branchTip(ctx, actor, bp)
-	if err != nil || tip == "" {
-		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't read branch tip", "round", roundID, "check", cid, "err", err)
-		return
-	}
-	if ca.ToSHA != "" && sameSHA(tip, ca.ToSHA) {
-		if ca.sessionID != 0 {
-			msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or, for a finding on check audit #%d itself, update its mark if no code change was needed).",
-				r.label(), ca.ID, short(ca.ToSHA), bp.Branch, ca.ID)
-			s.messageSession(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
-			s.log.InfoContext(ctx, "post-Stop fixed-after-check: fix not pushed; queued reminder", "round", roundID, "check", ca.ID, "sha", short(tip))
+	advanceAfter := false
+	func() {
+		defer s.shipLocks.lock(roundID)()
+		in, err := s.roundInOf(ctx, roundID)
+		if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
+			return
 		}
-		return
-	}
-	newKey, err := s.nextCheckAuditKey(ctx, roundID, tip)
-	if err != nil {
-		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't allocate check key", "round", roundID, "sha", short(tip), "err", err)
-		return
-	}
-	// Record the pushed commit on before_pr so reviewedHead matches the new check.
-	now := s.nowMS()
-	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
-		cur := roundBeforePR(ctx, t, roundID)
-		if cur == nil {
-			return nil
+		cid, err := s.latestRoundCheckID(ctx, s.db.R, roundID)
+		if err != nil || cid == 0 || (expectedCheckID != 0 && cid != expectedCheckID) {
+			return
 		}
-		next := *cur
-		next.ShippedHeadSHA = tip
-		next.ShippedHeadTime = now / 1000
-		raw, err := json.Marshal(next)
+		r, err := roundByID(ctx, s.db.R, roundID)
+		if err != nil || r == nil {
+			return
+		}
+		bp := roundBeforePR(ctx, s.db.R, roundID)
+		if bp == nil {
+			return
+		}
+		ca, err := s.auditRow(ctx, cid)
+		if err != nil || ca == nil {
+			return
+		}
+		shIn := s.endingShip(ctx, r)
+		actor, why, err := s.shipAuthority(ctx, r, bp, &shIn)
+		if err != nil || why != "" || actor == nil {
+			return
+		}
+		tip, err := s.branchTip(ctx, actor, bp)
+		if err != nil || tip == "" {
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't read branch tip", "round", roundID, "check", cid, "err", err)
+			return
+		}
+		if ca.ToSHA != "" && sameSHA(tip, ca.ToSHA) {
+			if ca.sessionID != 0 {
+				msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or, for a finding on check audit #%d itself, update its mark if no code change was needed).",
+					r.label(), ca.ID, short(ca.ToSHA), bp.Branch, ca.ID)
+				s.messageSession(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
+				s.log.InfoContext(ctx, "post-Stop fixed-after-check: fix not pushed; queued reminder", "round", roundID, "check", ca.ID, "sha", short(tip))
+			}
+			return
+		}
+		newKey, err := s.nextCheckAuditKey(ctx, roundID, tip)
 		if err != nil {
-			return err
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't allocate check key", "round", roundID, "sha", short(tip), "err", err)
+			return
 		}
-		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), roundID)
-		return err
-	}); werr != nil {
-		s.log.WarnContext(ctx, "post-Stop fixed-after-check: failed to record pushed tip on round", "round", roundID, "sha", short(tip), "err", werr)
-		return
-	}
-	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, true)
-	if err != nil {
-		return
-	}
-	var sess *AgentSession
-	if ca.sessionID != 0 {
-		sess, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, ca.sessionID), now)
-	}
-	g := &reviewGate{x: sess, issueID: r.issueID, key: r.key, branch: bp.Branch}
-	a, _, _, err := s.startRoundCheck(ctx, actor, g, *bp, roundID, in.AuditID, in.Own, newKey, doneChecks)
-	if err != nil {
-		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't launch commit-keyed check", "round", roundID, "sha", short(tip), "err", err)
-		return
-	}
-	if a != nil {
-		s.log.InfoContext(ctx, "post-Stop fixed-after-check: launched commit-keyed check", "round", roundID, "audit", a.ID, "sha", short(tip))
+		// Record the pushed commit on before_pr so reviewedHead matches the new check.
+		now := s.nowMS()
+		if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+			cur := roundBeforePR(ctx, t, roundID)
+			if cur == nil {
+				return nil
+			}
+			next := *cur
+			next.ShippedHeadSHA = tip
+			next.ShippedHeadTime = now / 1000
+			raw, err := json.Marshal(next)
+			if err != nil {
+				return err
+			}
+			_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), roundID)
+			return err
+		}); werr != nil {
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: failed to record pushed tip on round", "round", roundID, "sha", short(tip), "err", werr)
+			return
+		}
+		doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, true)
+		if err != nil {
+			return
+		}
+		var sess *AgentSession
+		if ca.sessionID != 0 {
+			sess, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, ca.sessionID), now)
+		}
+		g := &reviewGate{x: sess, issueID: r.issueID, key: r.key, branch: bp.Branch}
+		a, _, _, err := s.startRoundCheck(ctx, actor, g, *bp, roundID, in.AuditID, in.Own, newKey, doneChecks)
+		if err != nil {
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't launch commit-keyed check; advancing with marks unchecked", "round", roundID, "sha", short(tip), "err", err)
+			s.noteCheckNotAsked(ctx, roundID, err)
+			advanceAfter = true
+			return
+		}
+		if a != nil {
+			s.log.InfoContext(ctx, "post-Stop fixed-after-check: launched commit-keyed check", "round", roundID, "audit", a.ID, "sha", short(tip))
+		}
+	}()
+	if advanceAfter {
+		out, aerr := s.advanceRound(ctx, roundID)
+		s.log.InfoContext(ctx, "post-Stop fixed-after-check: advanced after failed check request", "round", roundID, "do", out.Do, "why", out.Why, "err", aerr)
 	}
 }
 

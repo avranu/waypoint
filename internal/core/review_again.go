@@ -2506,6 +2506,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				bp.facts.idleHeld()
 				return nil, 0, heldMsg, false, false, nil
 			}
+			if headMoved {
+				return nil, 0, fmt.Sprintf("Branch %s moved to %s after audit #%d checked %s and there are no open marks to re-check; run `wp ship --review` to review the new commits.", bp.Branch, short(headSHA), cid, short(toSHA)), false, false, nil
+			}
 		}
 		return doneChecks, cid, "", false, false, nil
 	case AuditQueued, AuditRunning:

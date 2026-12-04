@@ -566,6 +566,10 @@ func (s *Service) roundCheckState(ctx context.Context, q queryer, round, auditID
 		info.state, info.since = checkRunning, asked
 		return info, nil
 	case AuditDone:
+		if bp := roundBeforePR(ctx, q, round); bp != nil && bp.CheckErr != "" && bp.CheckErrAt >= asked {
+			info.state, info.since = checkDidnt, nonzero(bp.CheckErrAt, nonzero(settled, asked))
+			return info, nil
+		}
 	default:
 		info.state, info.since = checkDidnt, nonzero(settled, asked)
 		return info, nil

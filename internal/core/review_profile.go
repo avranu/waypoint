@@ -315,8 +315,9 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	}
 	defer func() { _ = rows.Close() }()
 	type earlierEntry struct {
-		group int // 0: verified rejections & filed issues, 1: unverified rejections/open/confirmed, 2: fixed
-		line  string
+		group   int // 0: verified rejections & filed issues, 1: unverified rejections/open/confirmed, 2: fixed
+		line    string
+		compact string
 	}
 	var entries []earlierEntry
 	for rows.Next() {
@@ -349,13 +350,15 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 			}
 			group = 2
 		}
-		item := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(strings.TrimSpace(title), 200)))
+		trimmedTitle := strings.TrimSpace(title)
+		item := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(trimmedTitle, 200)))
+		compact := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(trimmedTitle, 80)))
 		if state == "rejected" && strings.TrimSpace(note) != "" {
 			item += " (rejected because: " + driftEscape(clipText(strings.TrimSpace(note), 200)) + ")"
 		} else if filed && issueKey != "" && strings.TrimSpace(note) != "" {
 			item += " (" + driftEscape(clipText(strings.TrimSpace(note), 120)) + ")"
 		}
-		entries = append(entries, earlierEntry{group: group, line: item})
+		entries = append(entries, earlierEntry{group: group, line: item, compact: compact})
 	}
 	slices.SortStableFunc(entries, func(a, b earlierEntry) int { return a.group - b.group })
 	var lines []string
@@ -364,6 +367,13 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	for _, e := range entries {
 		add := len(e.line) + 1
 		if chars > 0 && chars+add > roundEarlierChars {
+			if e.group == 0 {
+				// Never drop verified rejections or filed issues: keep a compact line
+				// even past the soft budget so the next reviewer always sees them (WP-2121).
+				lines = append(lines, e.compact)
+				chars += len(e.compact) + 1
+				continue
+			}
 			omitted++
 			continue
 		}

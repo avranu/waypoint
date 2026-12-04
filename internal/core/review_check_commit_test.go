@@ -724,3 +724,83 @@ func TestWP2120CheckAuditQueriesUseRequestKeyIndex(t *testing.T) {
 		`SELECT w.id FROM work_log w WHERE w.id = ? AND `+againUsefulSQL,
 		42)
 }
+
+// Audit 2811.1: if HEAD moved after a done mark check and startRoundCheck finds
+// nothing claimable to re-check (e.g. an own-review round that reported 0
+// findings), checkMarks must hold instead of accepting the old check's commit.
+func TestWP2120MovedHeadAfterEmptyCheckHoldsInsteadOfAcceptingOldCheck(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1 := e.review("Placeholder")
+	_, au := e.roundAuditRow(r1)
+	e.exec(`DELETE FROM code_audit_findings WHERE audit_id = ?`, au.ID)
+	// Record an agreeing done check audit at lineageSHA1 (0 findings on round audit).
+	e.exec(`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, base, purpose, request_key, status, to_sha, created_at, settled_at)
+		SELECT project_id, forge_id, owner_id, repo, target, ref, base, ?, ?, ?, ?, ?, ? FROM code_audits WHERE id = ?`,
+		AuditCheck, fmt.Sprintf(checkAuditKey, r1), AuditDone, lineageSHA1, e.s.nowMS(), e.s.nowMS(), au.ID)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	bp.HeadSHA = lineageSHA2
+	g := &reviewGate{issueID: e.task.ID, taskPID: e.p.ID, key: e.task.Key, branch: "wp-1-first"}
+	_, latestCheck, held, _, _, err := e.s.checkMarks(e.ctx, e.ag, g, *bp, r1, au.ID, true)
+	if err != nil {
+		t.Fatalf("checkMarks: %v", err)
+	}
+	if held == "" || latestCheck != 0 {
+		t.Fatalf("checkMarks accepted old C1 check for moved C2: latestCheck=%d held=%q", latestCheck, held)
+	}
+}
+
+// Audit 2811.2: when recheckFixedAfterStop fails to create the commit-keyed
+// follow-up check (e.g., RequestAudit errors), it must persist check_err and
+// roundCheckState must transition to checkDidnt instead of looping for 2h at
+// checkResolvedFixed.
+func TestWP2120FailedPostStopRecheckRecordsCheckErrAndTransitionsToCheckDidnt(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low", "[1.1] Fix incomplete")
+	var check1ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&check1ID); err != nil {
+		t.Fatal(err)
+	}
+	checkFull, err := e.s.GetAudit(e.ctx, e.admin, check1ID)
+	if err != nil || len(checkFull.Findings) != 1 {
+		t.Fatalf("check1 = %+v, %v", checkFull, err)
+	}
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkFull.Findings[0].ID}, State: "fixed", Note: "Fix 2"}); err != nil {
+		t.Fatal(err)
+	}
+	// Push C3 on the forge, but make RequestAudit fail for the follow-up check.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	e.exec(`CREATE TRIGGER fail_followup_check BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check:%' BEGIN SELECT RAISE(ABORT, 'runner queue full'); END`)
+	e.stopWith("Pushed fix 2.")
+	e.s.Wait()
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !strings.Contains(bp.CheckErr, "runner queue full") || bp.CheckErrAt == 0 {
+		t.Fatalf("recheckFixedAfterStop did not record check_err: %+v", bp)
+	}
+	chk, err := e.s.roundCheckState(e.ctx, e.s.db.R, r1, sonnetID, check1ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chk.state != checkDidnt {
+		t.Fatalf("roundCheckState = %q after failed follow-up check, want %q", chk.state, checkDidnt)
+	}
+}

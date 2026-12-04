@@ -585,3 +585,46 @@ func TestWP2121HoldOnlySuccessorPreservesFindingsAndClearsCheckErr(t *testing.T)
 		t.Fatalf("holdOnly successor lost filed finding in againEarlier: %+v", earlier)
 	}
 }
+
+// Audit 2811.4: even when Round 1 has 25+ verified rejections with 200-char
+// titles and reasons (far exceeding the 8000-char soft budget), roundContext
+// must retain ALL of them (falling back to compact lines instead of dropping).
+func TestWP2121LargeRound1RetainsAllLongVerifiedRejectionsBeyondBudget(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	const nRejects = 25
+	titles := make([]string, nRejects+1)
+	titles[0] = "Trigger round 2 real fix"
+	pad := strings.Repeat("x", 160)
+	for i := 1; i <= nRejects; i++ {
+		titles[i] = fmt.Sprintf("LongRejected-%02d %s", i, pad)
+	}
+	r1 := e.review(titles...)
+	_, au := e.roundAuditRow(r1)
+	full, err := e.s.GetAudit(e.ctx, e.admin, au.ID)
+	if err != nil || len(full.Findings) != len(titles) {
+		t.Fatalf("audit findings = %d, want %d (err=%v)", len(full.Findings), len(titles), err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	longNote := "Verified architectural invariant: " + strings.Repeat("r", 170)
+	var rejIDs []string
+	for i := 1; i <= nRejects; i++ {
+		rejIDs = append(rejIDs, full.Findings[i].ID)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: rejIDs, State: "rejected", Note: longNote}); err != nil {
+		t.Fatal(err)
+	}
+	e.j.choice = map[string]string{"": "critical", "fixes": "complete"}
+	if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+		t.Fatalf("round 1 ship = %+v, %v", res, err)
+	}
+	r2 := e.newestRoundID()
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	for i := 1; i <= nRejects; i++ {
+		marker := fmt.Sprintf("LongRejected-%02d", i)
+		if !strings.Contains(ctxText, marker) {
+			t.Errorf("round 2 roundContext dropped verified rejection %s past 8000-char budget", marker)
+		}
+	}
+}
