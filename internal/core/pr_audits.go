@@ -138,7 +138,7 @@ func (s *Service) requestPRAudit(ctx context.Context, prID int64) {
 // must never wait for an audit nobody will create (WP-1852). A read that
 // fails is an error: whether one is owed isn't known.
 func (s *Service) auditOwed(ctx context.Context, pr *PullRequest) (int64, error) {
-	if pr.Outside || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+	if pr.Outside || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return 0, nil
 	}
 	if pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo) {

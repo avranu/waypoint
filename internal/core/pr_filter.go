@@ -44,6 +44,22 @@ type PRFilter struct {
 // skip says why the filter leaves pr out, or "". Paths and, when the forge
 // didn't say, size need the pull request's files (loadPRFiles).
 func (f *PRFilter) skip(pr *PullRequest, kind string) string {
+	return f.skipWith(pr, kind, false)
+}
+
+// skipExpect is skip for deciding whether a review rule is expected on pr
+// (reviewRulesFor, WP-2185): unread files or an unknown size that wasn't
+// caused by a too-large diff fail closed (returns ""), so a transient diff
+// read failure cannot let a PR merge, enter the merge line, start a round,
+// or carry a review without waiting for the rule.
+func (f *PRFilter) skipExpect(pr *PullRequest, kind string) string {
+	return f.skipWith(pr, kind, true)
+}
+
+// skipWithoutFiles checks every condition of f that does not need pr's diff
+// (files or size), so callers can skip rules for other repos, bases, authors,
+// labels, or states before loading PR files.
+func (f *PRFilter) skipWithoutFiles(pr *PullRequest, kind string) string {
 	var flt PRFilter
 	if f != nil {
 		flt = *f
@@ -51,6 +67,8 @@ func (f *PRFilter) skip(pr *PullRequest, kind string) string {
 	switch {
 	case pr.State == "closed" || pr.State == "merged":
 		return "closed"
+	case pr.SupersededAt != nil:
+		return "superseded"
 	case kind == EvPRUpdated && pr.BotsPaused:
 		return "paused with @waypoint pause"
 	case kind == EvPRUpdated && pr.State == "draft" && !flt.Drafts && !pr.WipAuto:
@@ -90,12 +108,23 @@ func (f *PRFilter) skip(pr *PullRequest, kind string) string {
 	if gs, err := newGlobSet(flt.SkipHeads); err == nil && gs.match(pr.HeadRef) {
 		return "from " + pr.HeadRef
 	}
+	return ""
+}
+
+func (f *PRFilter) skipWith(pr *PullRequest, kind string, failClosed bool) string {
+	if why := f.skipWithoutFiles(pr, kind); why != "" {
+		return why
+	}
+	var flt PRFilter
+	if f != nil {
+		flt = *f
+	}
 	if flt.MinChangedLines > 0 || flt.MaxChangedLines > 0 {
 		n, known := pr.changedLines()
 		switch {
 		case !known && pr.tooLarge && flt.MaxChangedLines > 0:
 			return "too large to read"
-		case !known && flt.MaxChangedLines > 0:
+		case !known && flt.MaxChangedLines > 0 && !failClosed:
 			return "its size is unknown"
 		case known && flt.MinChangedLines > 0 && n < flt.MinChangedLines:
 			return fmt.Sprintf("only %d changed line%s", n, plural(n))
@@ -107,7 +136,9 @@ func (f *PRFilter) skip(pr *PullRequest, kind string) string {
 		gs, err := newGlobSet(flt.Paths)
 		switch {
 		case !pr.filesKnown:
-			return "its files couldn't be read"
+			if !failClosed || pr.tooLarge {
+				return "its files couldn't be read"
+			}
 		case err != nil || !slices.ContainsFunc(pr.files, gs.match):
 			return "touches none of " + strings.Join(flt.Paths, ", ")
 		}
@@ -203,33 +234,45 @@ type prFiles struct {
 	TooLarge  bool     `json:"too_large,omitempty"`
 }
 
+// loadCachedPRFiles populates pr's files from the head-keyed cache stored in
+// pull_requests without calling the forge. Returns true when a cached entry
+// matching pr.HeadSHA was found and applied.
+func (s *Service) loadCachedPRFiles(ctx context.Context, pr *PullRequest) bool {
+	if pr.HeadSHA == "" {
+		return false
+	}
+	var raw, sha string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT files, files_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&raw, &sha); err != nil {
+		s.log.WarnContext(ctx, "read a pull request's files", "pr", pr.ID, "err", err)
+		return false
+	}
+	var pf prFiles
+	if sha != pr.HeadSHA || json.Unmarshal([]byte(raw), &pf) != nil {
+		return false
+	}
+	pr.applyFiles(pf)
+	return true
+}
+
 // loadPRFiles fills in the files pr touches (and its size, when the forge
 // didn't report one) from its diff at the head, read once per head and
 // kept with the pull request. A diff that can't be read leaves them
 // unknown: a paths condition then leaves the pull request out.
 func (s *Service) loadPRFiles(ctx context.Context, pr *PullRequest) {
-	if pr.HeadSHA == "" {
+	if pr.HeadSHA == "" || s.loadCachedPRFiles(ctx, pr) {
 		return
 	}
-	var raw, sha string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT files, files_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&raw, &sha); err != nil {
-		s.log.WarnContext(ctx, "read a pull request's files", "pr", pr.ID, "err", err)
+	pf, ok := s.readPRFiles(ctx, pr)
+	if !ok {
 		return
 	}
-	var pf prFiles
-	if sha != pr.HeadSHA || json.Unmarshal([]byte(raw), &pf) != nil {
-		var ok bool
-		if pf, ok = s.readPRFiles(ctx, pr); !ok {
-			return
-		}
-		b, _ := json.Marshal(pf)
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET files = ?, files_sha = ? WHERE id = ?`, string(b), pr.HeadSHA, pr.ID)
-			return err
-		})
-		if err != nil {
-			s.log.WarnContext(ctx, "keep a pull request's files", "pr", pr.ID, "err", err)
-		}
+	b, _ := json.Marshal(pf)
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET files = ?, files_sha = ? WHERE id = ? AND head_sha = ?`, string(b), pr.HeadSHA, pr.ID, pr.HeadSHA)
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "keep a pull request's files", "pr", pr.ID, "err", err)
 	}
 	pr.applyFiles(pf)
 }
@@ -245,7 +288,10 @@ func (pr *PullRequest) applyFiles(pf prFiles) {
 	}
 }
 
-// readPRFiles asks the forge for the diff; false when it couldn't.
+// readPRFiles asks the forge for the diff; false when it couldn't or the
+// forge's head does not match pr.HeadSHA before and after the read (WP-2185:
+// PRDiff reads by pull request number, so a stale or moved head must never be
+// cached under pr.HeadSHA).
 func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bool) {
 	cl, ok := s.Forges.(ForgePRs)
 	if !ok {
@@ -255,11 +301,20 @@ func (s *Service) readPRFiles(ctx context.Context, pr *PullRequest) (prFiles, bo
 	if err != nil {
 		return prFiles{}, false
 	}
+	if cur, err := cl.GetPR(ctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+		return prFiles{}, false
+	}
 	diff, err := cl.PRDiff(ctx, f, pr.Repo, &ForgePR{Number: pr.Number, HeadSHA: pr.HeadSHA, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef})
 	if errors.Is(err, errDiffTooLarge) {
+		if cur, cerr := cl.GetPR(ctx, f, pr.Repo, pr.Number); cerr != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
+			return prFiles{}, false
+		}
 		return prFiles{TooLarge: true}, true
 	} else if err != nil {
 		s.log.WarnContext(ctx, "read a pull request's diff for its files", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return prFiles{}, false
+	}
+	if cur, err := cl.GetPR(ctx, f, pr.Repo, pr.Number); err != nil || cur == nil || !sameSHA(cur.HeadSHA, pr.HeadSHA) {
 		return prFiles{}, false
 	}
 	return diffFiles(diff), true
