@@ -375,7 +375,7 @@ func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
 func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
 	keep := msgs[:0]
 	for _, m := range msgs {
-		if !isRoundNews(m.stepKey) {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
 			keep = append(keep, m)
 			continue
 		}

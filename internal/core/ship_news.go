@@ -444,7 +444,7 @@ func (s *Service) shipNewsNowFor(ctx context.Context, session, task int64, branc
 	var found []*SessionMessage
 	var ids []int64
 	for _, m := range mine {
-		if isRoundNews(m.stepKey) {
+		if strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:") {
 			ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
 			if err != nil {
 				return nil, err
