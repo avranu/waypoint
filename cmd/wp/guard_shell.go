@@ -5,6 +5,7 @@ import trscript "git.jmann.me/claude/waypoint/internal/transcript"
 // The shell reader lives in internal/transcript, where the usage report's
 // write recogniser needs it too.
 type guardCmd = trscript.ShellCmd
+type guardGroup = trscript.ShellGroup
 
 const subPlaceholder = trscript.ShellSubPlaceholder
 

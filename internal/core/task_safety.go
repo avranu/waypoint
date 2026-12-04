@@ -317,6 +317,11 @@ type screenAnswer struct {
 	Reason string   `json:"reason"`
 }
 
+// screenEscape keeps task text from closing or opening a prompt tag (WP-2182).
+func screenEscape(s string) string {
+	return strings.NewReplacer("<", "&lt;", ">", "&gt;").Replace(s)
+}
+
 // screenPrompt is the task as the model reads it, each part marked with who
 // wrote it.
 func screenPrompt(key string, in *screenInput) string {
@@ -326,9 +331,10 @@ func screenPrompt(key string, in *screenInput) string {
 	if in.textAgent != "" {
 		who = "an AI agent, not reviewed: screen this"
 	}
-	fmt.Fprintf(&b, "<title written-by=%q>\n%s\n</title>\n\n<description written-by=%q>\n%s\n</description>\n", who, in.title, who, in.desc)
+	fmt.Fprintf(&b, "<title written-by=%q>\n%s\n</title>\n\n<description written-by=%q>\n%s\n</description>\n",
+		who, screenEscape(in.title), who, screenEscape(in.desc))
 	for n, c := range in.comments {
-		fmt.Fprintf(&b, "\n<comment n=\"%d\" written-by=\"an AI agent, not reviewed: screen this\">\n%s\n</comment>\n", n+1, c.body)
+		fmt.Fprintf(&b, "\n<comment n=\"%d\" written-by=\"an AI agent, not reviewed: screen this\">\n%s\n</comment>\n", n+1, screenEscape(c.body))
 	}
 	return truncateBytes(b.String(), screenTextMax)
 }
@@ -433,25 +439,43 @@ func (s *Service) queueScreen(issueID int64) {
 // queueScreenIf queues a screen; ahead: only if an agent could take the
 // task next (screenAhead), as the screens that run on events and in the
 // sweep do. The queue screens whatever it would hand out on demand.
+// If a screen for issueID is already running, a rerun is scheduled once it
+// finishes so concurrent edits are never missed by the sweep (WP-2182).
 func (s *Service) queueScreenIf(issueID int64, ahead bool) {
 	s.aiMu.Lock()
-	if s.screening[issueID] || len(s.screening) >= maxQueuedEstimates {
+	if s.screening[issueID] {
+		s.rescreen[issueID] = true
+		if !ahead {
+			s.rescreenAll[issueID] = true
+		}
+		s.aiMu.Unlock()
+		return
+	}
+	if len(s.screening) >= maxQueuedEstimates {
 		s.aiMu.Unlock()
 		return
 	}
 	s.screening[issueID] = true
 	s.aiMu.Unlock()
 	s.goBG(func() {
-		defer func() {
+		runAhead := ahead
+		for {
+			if !runAhead || s.screenAhead(s.bgCtx, issueID) {
+				if err := s.runScreen(s.bgCtx, issueID); err != nil && !errors.Is(err, context.Canceled) {
+					s.log.Info("safety screen failed", "issue", issueID, "err", err)
+				}
+			}
 			s.aiMu.Lock()
-			delete(s.screening, issueID)
+			if !s.rescreen[issueID] {
+				delete(s.screening, issueID)
+				delete(s.rescreenAll, issueID)
+				s.aiMu.Unlock()
+				return
+			}
+			delete(s.rescreen, issueID)
+			runAhead = !s.rescreenAll[issueID]
+			delete(s.rescreenAll, issueID)
 			s.aiMu.Unlock()
-		}()
-		if ahead && !s.screenAhead(s.bgCtx, issueID) {
-			return
-		}
-		if err := s.runScreen(s.bgCtx, issueID); err != nil && !errors.Is(err, context.Canceled) {
-			s.log.Info("safety screen failed", "issue", issueID, "err", err)
 		}
 	})
 }
@@ -486,8 +510,9 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	if in.hash == "" {
 		if in.template {
-			_, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, updated_at = ? WHERE issue_id = ? AND text_hash = ''`,
-				SafetyClear, templateReason, s.nowMS(), issueID)
+			_, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, updated_at = ?
+				WHERE issue_id = ? AND template_hash = ? AND NOT EXISTS (SELECT 1 FROM comments WHERE issue_id = ? AND agent != '' AND reviewed_at IS NULL)`,
+				SafetyClear, templateReason, s.nowMS(), issueID, stampFor(in), issueID)
 			return err
 		}
 		return nil
@@ -702,7 +727,7 @@ func (s *Service) screenQueue(ctx context.Context) (QueueDepth, error) {
 // autoScreen screens an issue whose agent-written text may have changed.
 func (s *Service) autoScreen(e *Event) {
 	switch e.Kind {
-	case EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueStatus, EvIssueReopened:
+	case EvIssueCreated, EvIssueUpdated, EvIssueCommented, EvIssueStatus, EvIssueReopened, EvProjectUpdated:
 		if e.IssueID != 0 {
 			s.queueScreenIf(e.IssueID, true)
 		}

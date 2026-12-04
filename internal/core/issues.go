@@ -3116,13 +3116,18 @@ func (s *Service) UpdateComment(ctx context.Context, actor *Actor, commentID int
 		if err != nil {
 			return err
 		}
+		now := s.nowMS()
+		commentAgent := cmp(actor.TextAgent, actor.AgentName())
 		if _, err := t.ExecContext(ctx, `UPDATE comments SET body = ?, updated_at = ?, agent = ?, reviewed_by = NULL, reviewed_at = NULL WHERE id = ?`,
-			body, s.nowMS(), actor.AgentName(), commentID); err != nil {
+			body, now, commentAgent, commentID); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET updated_at = ? WHERE id = ?`, now, issueID); err != nil {
 			return err
 		}
 		project := i.ProjectID
 		s.recordMentions(ctx, t, mentionSource{typ: "comment", id: commentID, project: &project, text: body,
-			user: actor.ID(), agent: actor.AgentName()})
+			user: actor.ID(), agent: commentAgent})
 		t.emit(withHint(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key}, fc))
 		s.noteIssueMentions(ctx, t, actor, issueID)
 		return s.reindex(ctx, t, issueID)
@@ -3158,6 +3163,9 @@ func (s *Service) DeleteComment(ctx context.Context, actor *Actor, commentID int
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM comments WHERE id = ?`, commentID); err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE issues SET updated_at = ? WHERE id = ?`, s.nowMS(), issueID); err != nil {
 			return err
 		}
 		t.emit(withHint(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key}, fc))
