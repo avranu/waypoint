@@ -69,28 +69,34 @@ func (h *apiHermes) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
 		io.WriteString(w, `{"sessions":[{"id":"s1"}]}`)
 	case "/api/files/download":
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Header().Set("Content-Disposition", `inline; filename="report.html"`)
-		io.WriteString(w, `<script>alert(document.cookie)</script>`)
-	case "/api/files/nameless":
-		w.Header().Set("Content-Type", "application/javascript")
-		io.WriteString(w, `alert(1)`)
-	case "/api/media/pic.png":
-		w.Header().Set("Content-Type", "image/png")
-		w.Header().Set("Content-Length", "4")
-		io.WriteString(w, "\x89PNG")
-	case "/api/media/pic.svg":
-		w.Header().Set("Content-Type", "image/svg+xml")
-		io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
-	case "/api/media/notes.txt":
-		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
-		io.WriteString(w, "hello")
-	case "/api/media/doc.pdf":
-		w.Header().Set("Content-Type", "application/pdf")
-		io.WriteString(w, "%PDF-1.4")
-	case "/api/media/untyped":
-		w.Header()["Content-Type"] = nil
-		io.WriteString(w, "<html>")
+		switch r.URL.Query().Get("path") {
+		case "/tmp/nameless":
+			w.Header().Set("Content-Type", "application/javascript")
+			io.WriteString(w, `alert(1)`)
+		default:
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Content-Disposition", `inline; filename="report.html"`)
+			io.WriteString(w, `<script>alert(document.cookie)</script>`)
+		}
+	case "/api/files/stream":
+		switch r.URL.Query().Get("path") {
+		case "/tmp/pic.png":
+			w.Header().Set("Content-Type", "image/png")
+			w.Header().Set("Content-Length", "4")
+			io.WriteString(w, "\x89PNG")
+		case "/tmp/pic.svg":
+			w.Header().Set("Content-Type", "image/svg+xml")
+			io.WriteString(w, `<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`)
+		case "/tmp/notes.txt":
+			w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+			io.WriteString(w, "hello")
+		case "/tmp/doc.pdf":
+			w.Header().Set("Content-Type", "application/pdf")
+			io.WriteString(w, "%PDF-1.4")
+		case "/tmp/untyped":
+			w.Header()["Content-Type"] = nil
+			io.WriteString(w, "<html>")
+		}
 	case "/api/auth/ws-ticket":
 		h.mu.Lock()
 		h.tickets["t1"] = true
@@ -406,12 +412,12 @@ func TestAssistantProxy(t *testing.T) {
 	}{
 		{"/api/sessions", "application/json", ""},
 		{"/api/files/download?path=/tmp/report.html", "application/octet-stream", `attachment; filename=report.html`},
-		{"/api/files/nameless", "application/octet-stream", `attachment; filename=download`},
-		{"/api/media/pic.png", "image/png", "inline"},
-		{"/api/media/pic.svg", "application/octet-stream", "attachment; filename=download"},
-		{"/api/media/notes.txt", "text/plain", "inline"},
-		{"/api/media/doc.pdf", "application/pdf", "inline"},
-		{"/api/media/untyped", "application/octet-stream", "attachment; filename=download"},
+		{"/api/files/download?path=/tmp/nameless", "application/octet-stream", `attachment; filename=download`},
+		{"/api/files/stream?path=/tmp/pic.png", "image/png", "inline"},
+		{"/api/files/stream?path=/tmp/pic.svg", "application/octet-stream", "attachment; filename=download"},
+		{"/api/files/stream?path=/tmp/notes.txt", "text/plain", "inline"},
+		{"/api/files/stream?path=/tmp/doc.pdf", "application/pdf", "inline"},
+		{"/api/files/stream?path=/tmp/untyped", "application/octet-stream", "attachment; filename=download"},
 	} {
 		code, b, h := e.ann.do("GET", e.path(c.path), nil)
 		if code != 200 {
@@ -431,6 +437,7 @@ func TestAssistantProxy(t *testing.T) {
 	}
 
 	for _, p := range []string{"env/reveal", "env/reveal/OPENAI_API_KEY", "hermes/update", "auth/password-login", "auth/ws-ticket",
+		"files/nameless", "media/pic.png", "ops/backup/download",
 		"sessions/%2e%2e/auth/me", "env/%2e/reveal", "env%2Freveal", "sessions/../auth/me", "env/./reveal", "cron/%2e/fire", "skills/%2E/hub/install"} {
 		code, b, _ := e.ann.do("GET", e.path("/api/"+p), nil)
 		if code == 200 {

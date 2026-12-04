@@ -111,6 +111,7 @@ export function useGatewayRestart(id: number) {
   const [phase, setPhase] = useState<'idle' | 'running' | 'done' | 'failed'>('idle')
   const [lines, setLines] = useState<string[]>([])
   const alive = useRef(true)
+  const running = useRef(false)
   useEffect(() => {
     alive.current = true
     return () => {
@@ -118,10 +119,13 @@ export function useGatewayRestart(id: number) {
     }
   }, [])
   const start = async () => {
+    if (running.current) return
+    running.current = true
     setPhase('running')
     setLines([])
     try {
       await hermes(id, 'POST', 'gateway/restart')
+      let finished = false
       for (let i = 0; i < 180 && alive.current; i++) {
         await new Promise((r) => setTimeout(r, 1000))
         const st = await hermes<ActionStatus>(
@@ -136,6 +140,7 @@ export function useGatewayRestart(id: number) {
         if (!st || !alive.current) continue
         setLines(st.lines)
         if (!st.running && (i > 1 || st.exit_code !== null)) {
+          finished = true
           const ok = !st.exit_code
           setPhase(ok ? 'done' : 'failed')
           if (ok) toast('Gateway restarted', { kind: 'success' })
@@ -143,10 +148,15 @@ export function useGatewayRestart(id: number) {
           break
         }
       }
+      if (!finished && alive.current) {
+        setPhase('failed')
+        toast('Gateway restart timed out', { kind: 'error' })
+      }
     } catch (e) {
-      setPhase('failed')
+      if (alive.current) setPhase('failed')
       toastError(e)
     } finally {
+      running.current = false
       qc.invalidateQueries({ queryKey: ['assistant', id, 'status'] })
       qc.invalidateQueries({ queryKey: ['assistant', id, 'messaging/platforms'] })
     }
