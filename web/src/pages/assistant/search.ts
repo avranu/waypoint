@@ -21,8 +21,6 @@ export interface AssistantSearch {
   ask?: string
   /** Chat: the issue a new conversation is about. */
   issue?: string
-  /** Chat: send `ask` at once rather than leaving it in the box. */
-  send?: '1'
   /** Files: the folder or file shown. */
   path?: string
   /** A tab's own sub-view (activity: timeline, approvals, audit, logs). */
@@ -37,7 +35,6 @@ export function validateAssistantSearch(s: Record<string, unknown>): AssistantSe
     s: str(s.s),
     ask: str(s.ask),
     issue: str(s.issue),
-    send: s.send === '1' || s.send === 1 ? '1' : undefined,
     path: str(s.path),
     view: str(s.view),
   }

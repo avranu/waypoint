@@ -1,3 +1,4 @@
+import { useSyncExternalStore } from 'react'
 import { queryOptions, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ApiError, api, enc, qs } from './api'
 import type { UserRef } from './types'
@@ -386,4 +387,69 @@ export const iso = (sec: number | null | undefined) =>
 export function sessionTitle(s: Pick<HermesSession, 'title' | 'preview' | 'id'>): string {
   const t = (s.title?.trim() || s.preview?.trim() || '').replace(/^#+\s*/, '')
   return t || 'Untitled conversation'
+}
+
+export interface PendingAssistantAsk {
+  token: number
+  assistantId: number
+  text: string
+  at: number
+}
+
+// In-memory one-shot handoff for in-app "Ask assistant" actions (CommandPalette,
+// AssistantDesk). Never read from URL query params so a crafted link cannot
+// auto-send a prompt on page load (WP-2187).
+const PENDING_ASK_TTL_MS = 30_000
+let pendingAsk: PendingAssistantAsk | null = null
+let pendingAskSeq = 0
+const pendingAskSubs = new Set<() => void>()
+const notifyPendingAsk = () => pendingAskSubs.forEach((fn) => fn())
+
+function activePendingAsk(): PendingAssistantAsk | null {
+  if (!pendingAsk) return null
+  if (Date.now() - pendingAsk.at > PENDING_ASK_TTL_MS) {
+    pendingAsk = null
+    return null
+  }
+  return pendingAsk
+}
+
+export function queueAssistantAsk(assistantId: number, text: string): number {
+  const trimmed = text.trim()
+  if (!trimmed) return 0
+  const token = ++pendingAskSeq
+  pendingAsk = { token, assistantId, text: trimmed, at: Date.now() }
+  notifyPendingAsk()
+  return token
+}
+
+export function peekPendingAssistantAsk(assistantId: number): PendingAssistantAsk | null {
+  const cur = activePendingAsk()
+  return cur && cur.assistantId === assistantId ? cur : null
+}
+
+export function consumePendingAssistantAsk(assistantId: number, token: number): boolean {
+  const cur = activePendingAsk()
+  if (!cur || cur.assistantId !== assistantId || cur.token !== token) return false
+  pendingAsk = null
+  notifyPendingAsk()
+  return true
+}
+
+export function clearPendingAssistantAsk(assistantId?: number): void {
+  if (!pendingAsk) return
+  if (assistantId !== undefined && pendingAsk.assistantId !== assistantId) return
+  pendingAsk = null
+  notifyPendingAsk()
+}
+
+export function usePendingAssistantAsk(assistantId: number): PendingAssistantAsk | null {
+  const snap = useSyncExternalStore(
+    (cb) => {
+      pendingAskSubs.add(cb)
+      return () => pendingAskSubs.delete(cb)
+    },
+    () => activePendingAsk(),
+  )
+  return snap && snap.assistantId === assistantId ? snap : null
 }

@@ -168,12 +168,12 @@ export function AssistantPage() {
       <Banners assistant={assistant} />
       {tab.full ? (
         <div role="tabpanel" className="flex min-h-0 flex-1 flex-col">
-          <Tab key={tab.id} assistant={assistant} />
+          <Tab key={`${assistant.id}:${tab.id}`} assistant={assistant} />
         </div>
       ) : (
         <div className="min-h-0 flex-1 overflow-y-auto pb-16">
           <div role="tabpanel" className="mx-auto w-full max-w-5xl px-4 pt-4 sm:px-6">
-            <Tab key={tab.id} assistant={assistant} />
+            <Tab key={`${assistant.id}:${tab.id}`} assistant={assistant} />
           </div>
         </div>
       )}

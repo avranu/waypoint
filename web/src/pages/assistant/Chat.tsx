@@ -25,12 +25,16 @@ import {
 } from 'lucide-react'
 import {
   assistantLinksQuery,
+  clearPendingAssistantAsk,
+  consumePendingAssistantAsk,
   hermes,
   iso,
+  peekPendingAssistantAsk,
   sessionSearchQuery,
   sessionsQuery,
   sessionTitle,
   sourceLabel,
+  usePendingAssistantAsk,
   type Assistant,
   type AssistantLink,
   type HermesSession,
@@ -56,12 +60,24 @@ export function ChatTab({ assistant }: { assistant: Assistant }) {
   const navigate = useNavigate({ from: '/assistant/$id' })
   const wide = useMediaQuery('(min-width: 900px)')
   const [listOpen, setListOpen] = useState(false)
-  const [convKey, setConvKey] = useState(() => search.s ?? 'new')
+  const pending = usePendingAssistantAsk(assistant.id)
+  const [queued, setQueued] = useState<{ token: number; text: string } | null>(() => {
+    const p = peekPendingAssistantAsk(assistant.id)
+    return p && !search.s ? { token: p.token, text: p.text } : null
+  })
+  const [convKey, setConvKey] = useState(() =>
+    queued ? `ask-${queued.token}` : (search.s ?? 'new'),
+  )
   useEffect(() => {
-    if (search.send === '1' && search.ask && !search.s) setConvKey(`ask-${Date.now()}`)
-  }, [search.send, search.ask, search.s])
+    if (!pending || search.s) return
+    if (queued?.token === pending.token) return
+    setQueued({ token: pending.token, text: pending.text })
+    setConvKey(`ask-${pending.token}`)
+  }, [pending, search.s, queued?.token])
   const open = (s?: string) => {
     setListOpen(false)
+    clearPendingAssistantAsk(assistant.id)
+    setQueued(null)
     setConvKey(s ?? `new-${Date.now()}`)
     navigate({
       search: (p: AssistantSearch) => ({
@@ -69,7 +85,6 @@ export function ChatTab({ assistant }: { assistant: Assistant }) {
         s,
         ask: undefined,
         issue: undefined,
-        send: undefined,
       }),
     })
   }
@@ -103,21 +118,21 @@ export function ChatTab({ assistant }: { assistant: Assistant }) {
         key={convKey}
         assistant={assistant}
         stored={search.s ?? null}
-        ask={search.ask}
+        ask={search.s ? undefined : (queued?.text ?? search.ask)}
         issue={search.issue}
-        sendNow={search.send === '1'}
-        onCreated={(s) =>
+        sendToken={search.s ? undefined : queued?.token}
+        onCreated={(s) => {
+          setQueued(null)
           navigate({
             search: (p: AssistantSearch) => ({
               ...p,
               s,
               ask: undefined,
               issue: undefined,
-              send: undefined,
             }),
             replace: true,
           })
-        }
+        }}
         onList={wide ? undefined : () => setListOpen(true)}
         onNew={() => open(undefined)}
       />
@@ -531,7 +546,7 @@ function Conversation({
   stored,
   ask,
   issue,
-  sendNow,
+  sendToken,
   onCreated,
   onList,
   onNew,
@@ -540,7 +555,7 @@ function Conversation({
   stored: string | null
   ask?: string
   issue?: string
-  sendNow?: boolean
+  sendToken?: number
   onCreated: (s: string) => void
   onList?: () => void
   onNew: () => void
@@ -602,11 +617,26 @@ function Conversation({
     [c, onCreated, issue, stored, assistant.id, qc],
   )
   const sentNow = useRef(false)
+  const [fallbackAsk, setFallbackAsk] = useState<string | undefined>(undefined)
   useEffect(() => {
-    if (!sendNow || !ask || stored || sentNow.current || blocked || live.state !== 'open') return
+    if (sendToken === undefined || !ask || stored || sentNow.current) return
+    if (blocked) {
+      consumePendingAssistantAsk(assistant.id, sendToken)
+      setFallbackAsk(ask)
+      return
+    }
+    if (live.state !== 'open') return
+    if (!consumePendingAssistantAsk(assistant.id, sendToken)) {
+      // TTL expired or already cleared before live opened: keep text in composer.
+      setFallbackAsk(ask)
+      return
+    }
     sentNow.current = true
-    send(ask, []).catch(toastError)
-  }, [sendNow, ask, stored, blocked, live.state, send])
+    send(ask, []).catch((e) => {
+      setFallbackAsk(ask)
+      toastError(e)
+    })
+  }, [assistant.id, sendToken, ask, stored, blocked, live.state, send])
   return (
     <div className="flex min-w-0 flex-1 flex-col">
       <div className="flex h-11 shrink-0 items-center gap-2 border-b border-line px-3">
@@ -716,7 +746,8 @@ function Conversation({
           assistant={assistant}
           disabled={blocked}
           running={c.running && !!c.runtime}
-          initial={sendNow ? undefined : ask}
+          initial={sendToken !== undefined && !blocked ? undefined : ask}
+          prefill={fallbackAsk}
           onSend={
             editing
               ? async (text) => {
@@ -860,6 +891,7 @@ function Composer({
   disabled,
   running,
   initial,
+  prefill,
   onSend,
   onStop,
   onSlash,
@@ -871,6 +903,8 @@ function Composer({
   disabled: boolean
   running: boolean
   initial?: string
+  /** fallback text recovered if an auto-send expired or failed */
+  prefill?: string
   /** the question being edited, to send again in its place */
   editing?: string
   onCancelEdit: () => void
@@ -899,10 +933,16 @@ function Composer({
     setText(editing)
     ta.current?.focus()
   }, [editing])
+  useEffect(() => {
+    if (!prefill) return
+    setText((cur) => cur || prefill)
+    if (!touch) ta.current?.focus()
+  }, [prefill, touch])
 
   useEffect(() => {
+    if (initial && text === initial) return
     try {
-      if (text && !initial) localStorage.setItem(key, text)
+      if (text) localStorage.setItem(key, text)
       else localStorage.removeItem(key)
     } catch {}
   }, [key, text, initial])
