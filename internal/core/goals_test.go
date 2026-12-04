@@ -361,3 +361,52 @@ func TestGoalTraceNoteParentBasis(t *testing.T) {
 		t.Errorf("proposal after approval: basis = %s, want person", got)
 	}
 }
+
+// WP-2179: Trace by commit SHA must work for non-admin project members (whose
+// prVisible predicate adds a user_id placeholder before ORDER BY merge_sha).
+func TestTraceCommitForNonAdmin(t *testing.T) {
+	e := newEnv(t)
+	p := e.project(e.admin, "Beta", "")
+	bob := e.user("bob", false)
+	if err := e.s.SetMember(e.ctx, e.admin, p.Key, bob.User.Username, "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	g := e.goal(e.admin, p.Key, "Exports stay fast under load")
+	iss := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Stream CSV rows"})
+	e.serve(e.admin, iss.Key, g.ID)
+	f, err := e.s.CreateForge(e.ctx, e.admin, ForgeInput{Name: str("git"), Kind: str("forgejo"), BaseURL: str("https://git.example"), Token: str("tok")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddProjectRepo(e.ctx, e.admin, p.Key, f.ID, "acme/beta", false); err != nil {
+		t.Fatal(err)
+	}
+	const mergeSHA = "abcdef1234567890abcdef1234567890abcdef12"
+	const prURL = "https://git.example/acme/beta/pulls/7"
+	now := e.s.nowMS()
+	if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO pull_requests(forge_id, repo, number, url, title, state, merge_sha, head_sha, merged_at, created_at, updated_at)
+		VALUES (?, 'acme/beta', 7, ?, 'Stream CSV rows', 'merged', ?, '1111111111111111111111111111111111111111', ?, ?, ?)`,
+		f.ID, prURL, mergeSHA, now, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddLink(e.ctx, e.admin, iss.Key, prURL, "Stream CSV rows"); err != nil {
+		t.Fatal(err)
+	}
+	e.goals(e.admin, p.Key)
+
+	adminTr, err := e.s.Trace(e.ctx, e.admin, TraceQuery{Commit: "abcdef1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if adminTr.Grounding != GroundPersonGoal || len(adminTr.Through) == 0 {
+		t.Fatalf("admin commit trace failed: grounding=%s through=%+v note=%q", adminTr.Grounding, adminTr.Through, adminTr.Note)
+	}
+
+	bobTr, err := e.s.Trace(e.ctx, bob, TraceQuery{Commit: "abcdef1234"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if bobTr.Grounding != GroundPersonGoal || len(bobTr.Through) == 0 {
+		t.Errorf("non-admin commit trace failed: grounding=%s through=%+v note=%q", bobTr.Grounding, bobTr.Through, bobTr.Note)
+	}
+}

@@ -24,6 +24,9 @@ func TestEmailSettings(t *testing.T) {
 	if _, err := svc.SetEmailSettings(e.Ctx, &kernel.Actor{User: admin.User, Agent: "anthropic/claude-code"}, SettingsInput{Host: "smtp.example.com", From: "a@example.com"}); err == nil {
 		t.Error("an agent set up email")
 	}
+	if _, err := svc.SetEmailSettings(e.Ctx, &kernel.Actor{User: admin.User, AgentEnv: "claude"}, SettingsInput{Host: "smtp.example.com", From: "a@example.com"}); err == nil {
+		t.Error("a person token inside an agent shell set up email")
+	}
 	for _, bad := range []SettingsInput{
 		{Host: "smtp.example.com:587", From: "a@example.com"},
 		{Host: "smtp.example.com", From: "not an address"},

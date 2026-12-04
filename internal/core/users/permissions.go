@@ -192,9 +192,6 @@ func (s *Service) UpdateAPIToken(ctx context.Context, actor *kernel.Actor, id in
 	if err := actor.CanManageTokens(); err != nil {
 		return nil, err
 	}
-	if (p.SetPermissions || p.ReadOnly != nil) && actor.IsAgent() {
-		return nil, kernel.Forbidden("changing what a token may do is for people, not agents")
-	}
 	old, err := s.st.Token(ctx, actor, id)
 	if err != nil {
 		return nil, err

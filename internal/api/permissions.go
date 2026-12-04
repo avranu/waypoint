@@ -536,7 +536,7 @@ var routePermissions = map[string]core.Permission{
 	"POST /api/v1/projects/{key}/ai/estimate":                     core.PermAIUse,
 	"GET /api/v1/issues/{key}/prep":                               core.PermIssuesRead,
 	"POST /api/v1/issues/{key}/prep":                              core.PermAIUse,
-	"POST /api/v1/issues/{key}/arms":                              core.PermIssuesRead,
+	"POST /api/v1/issues/{key}/arms":                              core.PermTasksWork,
 	"GET /api/v1/prep/due":                                        core.PermRunnersRun,
 	"GET /api/v1/escapes/due":                                     core.PermRunnersRun,
 	"POST /api/v1/escapes/traces":                                 core.PermRunnersRun,

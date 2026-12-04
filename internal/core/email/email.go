@@ -124,7 +124,7 @@ func (s *Service) SetEmailSettings(ctx context.Context, actor *kernel.Actor, in 
 	if !actor.IsAdmin() {
 		return nil, kernel.Forbidden("only admins can set up email")
 	}
-	if err := actor.RequireHuman("setting up email"); err != nil {
+	if err := actor.RequirePersonDirect("setting up email"); err != nil {
 		return nil, err
 	}
 	old, err := s.m.Settings(ctx)

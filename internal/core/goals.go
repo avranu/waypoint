@@ -1420,9 +1420,11 @@ func (tr *tracer) commit(ctx context.Context, q TraceQuery) (*ItemTrace, error) 
 	item := KItem{Type: KURL, Kind: "commit", Title: "commit " + short, Repo: q.Repo}
 	vis, args := prVisible(tr.actor, 0)
 	var prID int64
+	qArgs := append([]any{sha + "%", sha + "%"}, args...)
+	qArgs = append(qArgs, sha+"%")
 	// #nosec G202 -- vis is a fixed condition; values are bound
 	err := tr.s.db.R.QueryRowContext(ctx, `SELECT p.id FROM pull_requests p WHERE (p.merge_sha LIKE ? OR p.head_sha LIKE ?) AND `+vis+` ORDER BY p.merge_sha LIKE ? DESC, p.id DESC LIMIT 1`,
-		append([]any{sha + "%", sha + "%", sha + "%"}, args...)...).Scan(&prID)
+		qArgs...).Scan(&prID)
 	if errors.Is(err, sql.ErrNoRows) && q.Pull > 0 && q.Project != "" {
 		prID, err = tr.s.FindPullRequest(ctx, tr.actor, q.Project, q.Repo, q.Pull)
 	}

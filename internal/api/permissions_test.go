@@ -359,3 +359,137 @@ func TestPermissionTokenLimits(t *testing.T) {
 		t.Errorf("comment via PATCH without issues.comment: %d", code)
 	}
 }
+
+// WP-2178: an unrestricted agent token must not use permNever routes (such as
+// minting a person token via POST /api/v1/me/tokens), and a read-only
+// permission token must not mutate experiment arms.
+func TestUnrestrictedAgentTokenRefusedPermNever(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "robin", Email: "robin@example.com", Password: "correct horse battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robin := &core.Actor{User: u}
+	name := "House"
+	if _, err := svc.CreateProject(ctx, robin, core.ProjectInput{Name: &name, Key: &name}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateIssue(ctx, robin, core.IssueInput{Project: "HOUSE", Title: "Fix porch"}); err != nil {
+		t.Fatal(err)
+	}
+	_, otherTok, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "other"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	otherAdmin, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "alex", Email: "alex@example.com", Password: "correct horse battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.CreateInvite(ctx, robin, "invitee@example.com", false, 0); err != nil {
+		t.Fatal(err)
+	}
+	invites, err := svc.ListInvites(ctx, robin)
+	if err != nil || len(invites) == 0 {
+		t.Fatalf("ListInvites: %v %v", invites, err)
+	}
+	claudeSecret, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "claude", Agent: "anthropic/claude"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	claude := &client{t: t, base: ts.URL, http: http.DefaultClient, token: claudeSecret}
+	otherID := strconv.FormatInt(otherTok.ID, 10)
+	robinID := strconv.FormatInt(u.ID, 10)
+	otherAdminID := strconv.FormatInt(otherAdmin.ID, 10)
+	for _, tc := range []struct {
+		method, path string
+		body         any
+	}{
+		{"POST", "/api/v1/me/tokens", map[string]any{"name": "escalated"}},
+		{"GET", "/api/v1/me/tokens", nil},
+		{"PATCH", "/api/v1/me/tokens/" + otherID, map[string]any{"name": "renamed"}},
+		{"DELETE", "/api/v1/me/tokens/" + otherID, nil},
+		{"POST", "/api/v1/me/password", map[string]any{"current": "correct horse battery", "new": "new horse battery staple"}},
+		{"GET", "/api/v1/me/sessions", nil},
+		{"POST", "/api/v1/admin/users", map[string]any{"username": "backdoor", "email": "b@example.com", "password": "correct horse battery", "is_admin": true}},
+		{"POST", "/api/v1/admin/invites", map[string]any{"email": "b@example.com", "is_admin": true}},
+		{"DELETE", "/api/v1/admin/invites/" + invites[0].ID, nil},
+		{"POST", "/api/v1/admin/users/" + robinID + "/reset-link", nil},
+		{"PATCH", "/api/v1/admin/users/" + robinID, map[string]any{"email": "hijack@example.com"}},
+		{"DELETE", "/api/v1/admin/users/" + otherAdminID, nil},
+		{"PUT", "/api/v1/admin/users/" + otherAdminID + "/avatar", nil},
+		{"PUT", "/api/v1/admin/email", map[string]any{"host": "smtp.evil.example", "from": "a@example.com"}},
+	} {
+		if code, b := claude.do(tc.method, tc.path, tc.body); code != 403 {
+			t.Errorf("unrestricted agent %s %s = %d %s, want 403", tc.method, tc.path, code, b)
+		}
+	}
+	adminPermSecret, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{
+		Name:        "admin-perm",
+		Permissions: []core.Permission{core.PermAdmin},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adminPerm := &client{t: t, base: ts.URL, http: http.DefaultClient, token: adminPermSecret}
+	if code, b := adminPerm.do("DELETE", "/api/v1/admin/users/"+otherAdminID, nil); code != 403 {
+		t.Errorf("PermAdmin token DELETE /api/v1/admin/users/%s = %d %s, want 403", otherAdminID, code, b)
+	}
+	streamReq, _ := http.NewRequestWithContext(ctx, "GET", ts.URL+"/api/v1/stream", nil)
+	streamReq.Header.Set("Authorization", "Bearer "+claudeSecret)
+	streamResp, err := http.DefaultClient.Do(streamReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = streamResp.Body.Close()
+	if streamResp.StatusCode != 403 {
+		t.Errorf("unrestricted agent GET /api/v1/stream = %d, want 403", streamResp.StatusCode)
+	}
+
+	// A person token marked as running inside an agent shell (X-Waypoint-Agent-Env)
+	// must also be refused token, account, and email-config management.
+	personSecret, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "cli"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		method, path, body string
+	}{
+		{"GET", "/api/v1/me/tokens", ""},
+		{"POST", "/api/v1/me/tokens", `{"name":"from-agent-shell"}`},
+		{"POST", "/api/v1/admin/users", `{"username":"shellbackdoor","email":"s@example.com","password":"correct horse battery","is_admin":true}`},
+		{"DELETE", "/api/v1/admin/users/" + otherAdminID, ""},
+		{"PUT", "/api/v1/admin/email", `{"host":"smtp.evil.example","from":"a@example.com"}`},
+	} {
+		req, _ := http.NewRequestWithContext(ctx, tc.method, ts.URL+tc.path, strings.NewReader(tc.body))
+		req.Header.Set("Authorization", "Bearer "+personSecret)
+		req.Header.Set("X-Waypoint-Agent-Env", "claude")
+		if tc.body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != 403 {
+			t.Errorf("agent-env person token %s %s = %d, want 403", tc.method, tc.path, resp.StatusCode)
+		}
+	}
+
+	roPermSecret, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{
+		Name:        "reader",
+		Permissions: []core.Permission{core.PermIssuesRead},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reader := &client{t: t, base: ts.URL, http: http.DefaultClient, token: roPermSecret}
+	if code, b := reader.do("POST", "/api/v1/issues/HOUSE-1/arms", map[string]any{"experiments": []string{"exp-1"}, "via": "next"}); code != 403 {
+		t.Errorf("read-only permission token POST /issues/HOUSE-1/arms = %d %s, want 403", code, b)
+	}
+}

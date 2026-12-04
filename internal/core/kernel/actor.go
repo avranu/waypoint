@@ -22,15 +22,19 @@ func (a *Actor) Need(p Permission) error {
 	return &PermissionError{Permission: p}
 }
 
-// CanManageTokens refuses permission tokens: whatever they were granted,
-// they can't make, change or reveal tokens, so they can't grant themselves
-// more.
+// CanManageTokens refuses permission tokens, agent actors, and agent-shell /
+// session / automation calls: whatever they were granted, they can't make,
+// change or reveal tokens, so they can't grant themselves more or mint a
+// person token (WP-2178).
 func (a *Actor) CanManageTokens() error {
 	if err := a.CanWrite(); err != nil {
 		return err
 	}
 	if a.Restricted() {
 		return fmt.Errorf("a token with permissions can't manage tokens: %w", ErrForbidden)
+	}
+	if err := a.RequirePersonDirect("managing tokens"); err != nil {
+		return err
 	}
 	return nil
 }
