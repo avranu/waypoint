@@ -1,0 +1,293 @@
+package core
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+	"time"
+)
+
+// WP-2122: when OpenLLMs is parked (*aiWaitError) on Round 2 and Round 3 with
+// new standing high/critical findings (or unchecked high/critical rejections),
+// settle must fail closed (order another round) instead of failing open to
+// AgainNoModel / AgainUnscored. Below-high (medium) findings still spend the
+// one unscored later round.
+func TestWP2122OpenLLMsParkedFailsClosedOnCriticalAndHigh(t *testing.T) {
+	t.Run("new high finding on round 3 does not fail open", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		// Park OpenLLMs for Round 2 and Round 3.
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Cache key misses tenant")
+		e.mark(r2, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 2 ship = %+v, %v; want held for round 3", res, err)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+
+		e.setClock(e.clockNow().Add(time.Minute))
+		r3 := e.review("Retry drops the second save") // high severity
+		e.mark(r3, "fixed")
+		res, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 3 failed open on high finding while OpenLLMs parked: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r3); arm != AgainReview || next == 0 {
+			t.Fatalf("round 3 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+
+	t.Run("unchecked critical rejection on round 3 does not fail open", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Cache key misses tenant")
+		e.mark(r2, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Pull != nil {
+			t.Fatalf("round 2 ship = %+v, %v", res, err)
+		}
+
+		e.setClock(e.clockNow().Add(time.Minute))
+		r3 := e.review("SQL injection in filter")
+		_, au3 := e.roundAuditRow(r3)
+		e.exec(`UPDATE code_audit_findings SET severity = 'critical' WHERE audit_id = ?`, au3.ID)
+		e.mark(r3, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 3 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 3 failed open on unchecked critical rejection: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r3); arm != AgainReview || next == 0 {
+			t.Fatalf("round 3 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+}
+
+// WP-2122: when OpenLLMs is parked (!scored), conservative repeat matching runs
+// exclusively against earlier verified rejections and already-filed issues
+// (never against earlier fixed findings, and never suppressing a finding the
+// agent marked fixed).
+func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
+	t.Run("re-raised verified Round 1 rejection converges without looping", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update", "Intentional legacy behavior")
+		e.mark(r1, "fixed", "rejected")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		// Park OpenLLMs. Round 2 re-raises the verified Round 1 rejection verbatim,
+		// agent rejects it again, and the check fails (so it would be unchecked
+		// if not recognized as a repeat of the verified Round 1 rejection).
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Intentional legacy behavior")
+		e.mark(r2, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull == nil || res.Held != "" {
+			t.Fatalf("round 2 looped on verbatim re-raise of verified Round 1 rejection: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); next != 0 {
+			t.Fatalf("round 2 scheduled round %d (arm=%q), want convergence", next, arm)
+		}
+	})
+
+	t.Run("re-raised already-filed Round 1 finding converges without looping", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "cosmetic", "fixes": "complete"})
+		followup := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Pre-existing refactor"})
+		r1 := e.review("Pre-existing helper leaks goroutine")
+		_, au1 := e.roundAuditRow(r1)
+		e.exec(`UPDATE code_audit_findings SET severity = 'medium' WHERE audit_id = ?`, au1.ID)
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", au1.ID)}, State: "confirmed", Note: "Filed for later", Issue: followup.Key,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		// Park OpenLLMs. Round 2 re-raises the exact same already-filed finding.
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Pre-existing helper leaks goroutine")
+		_, au2 := e.roundAuditRow(r2)
+		e.exec(`UPDATE code_audit_findings SET severity = 'medium' WHERE audit_id = ?`, au2.ID)
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{fmt.Sprintf("%d.1", au2.ID)}, State: "confirmed", Note: "Already filed", Issue: followup.Key,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		res, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull == nil || res.Held != "" {
+			t.Fatalf("round 2 looped on re-raised already-filed finding: %+v", res)
+		}
+	})
+
+	t.Run("earlier fixed finding is never suppressed as a repeat when parked", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		// Park OpenLLMs. Round 2 finds the same issue again (fix didn't work) and
+		// agent marks it fixed again: MUST NOT be suppressed as a repeat!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Merge loses an update")
+		e.mark(r2, "fixed")
+		res, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 2 suppressed regression of earlier fixed finding: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+}
+
+// WP-2122: a healthy LLM decider must NEVER be overridden or pre-filtered by
+// heuristic repeat matching — even when a Round 2 finding has the exact same
+// file/line/title as an earlier finding (e.g., regression or refuted rejection).
+func TestWP2122HealthyDeciderNeverSuppressedByPreMatcher(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "r1": "new", "fixes": "complete"})
+	r1 := e.review("Merge loses an update", "Intentional legacy behavior")
+	e.mark(r1, "fixed", "rejected")
+	if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+		t.Fatalf("round 1 ship = %+v, %v", res, err)
+	}
+	e.setClock(e.clockNow().Add(time.Minute))
+	// Exact same title/path/line as Round 1's rejection, but reviewer gave new
+	// evidence so agent fixed it and healthy Jev calls it "new".
+	r2 := e.review("Intentional legacy behavior")
+	e.mark(r2, "fixed")
+	res, err := e.shipChecked(e.box, e.task.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Pull != nil || res.Held == "" {
+		t.Fatalf("healthy decider was suppressed by pre-matcher: %+v", res)
+	}
+	if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+		t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+	}
+}
+
+// chatFallbackLLM wraps gatewayScoringLLM so Complete() answers structured
+// fallback scoring calls on a non-gateway provider when Jev is parked.
+type chatFallbackLLM struct {
+	*gatewayScoringLLM
+	reply map[string]any
+	calls int
+}
+
+func (c *chatFallbackLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
+	if p != nil && p.Kind == "openai" && c.reply != nil {
+		c.calls++
+		raw, _ := json.Marshal(c.reply)
+		return raw, model, nil
+	}
+	return c.gatewayScoringLLM.Complete(ctx, p, model, system, prompt, schema)
+}
+
+// WP-2122: when OpenLLMs is parked and a non-OpenLLMs synchronous chat provider
+// is configured, reviewAgain uses it synchronously before dropping to labelOnly.
+func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	// Configure a separate non-gateway synchronous chat provider on the review task.
+	p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
+		Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
+		t.Fatal(err)
+	}
+	fb := &chatFallbackLLM{
+		gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
+		reply: map[string]any{
+			"fixes": "complete",
+			"findings": []map[string]any{
+				{"finding": 1, "severity": "minor", "repeat_of": 1},
+			},
+		},
+	}
+	e.s.LLM = fb
+
+	r1 := e.review("Merge loses an update")
+	e.mark(r1, "fixed")
+	if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+		t.Fatalf("round 1 ship = %+v, %v", res, err)
+	}
+
+	// Park OpenLLMs; Round 2 should call the non-gateway chat fallback provider
+	// synchronously and score Finding 1 as repeat of E1 -> AgainRepeat (PR opens)!
+	e.j.err = &aiWaitError{}
+	e.setClock(e.clockNow().Add(time.Minute))
+	r2 := e.review("Merge loses an update again")
+	e.mark(r2, "fixed")
+	res, err := e.shipChecked(e.box, e.task.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fb.calls == 0 {
+		t.Fatal("non-OpenLLMs synchronous chat fallback provider was never called")
+	}
+	if res.Pull == nil || res.Held != "" {
+		t.Fatalf("round 2 ship = %+v, want PR opened via chat fallback repeat verdict", res)
+	}
+	var arm, model string
+	var labels int
+	if err := e.s.db.R.QueryRow(`SELECT arm, model, labels FROM review_again_decisions WHERE round_id = ?`, r2).Scan(&arm, &model, &labels); err != nil {
+		t.Fatal(err)
+	}
+	if arm != AgainRepeat || labels != 0 || !strings.Contains(model, "fallback-model-1") {
+		t.Fatalf("round 2 decision arm=%q model=%q labels=%d, want %q containing fallback-model-1 with labels=0", arm, model, labels, AgainRepeat)
+	}
+}

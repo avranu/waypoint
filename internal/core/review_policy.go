@@ -80,7 +80,7 @@ func (p againPolicy) settle(c *againDecision, fs, earlier []againFinding, ans ma
 	bar, floor := p.bar(f.tier), p.floor(f.tier)
 	scored := answered && c.score(fs, earlier, ans)
 	if !scored {
-		c.labelOnly(fs)
+		c.labelOnly(fs, earlier...)
 		c.labels = 1
 	}
 	c.scored = fs
@@ -91,12 +91,16 @@ func (p againPolicy) settle(c *againDecision, fs, earlier []againFinding, ans ma
 	}
 	unscoredLater := !scored && len(earlier) > 0
 	c.need = p.needFor(c.index)
-	calls := c.serious > 0 || c.weight > 0 && c.weight >= c.need || c.unchecked > 0
+	seriousCalls := c.serious > 0 || c.seriousUnchecked > 0
+	calls := seriousCalls || c.weight > 0 && c.weight >= c.need || c.unchecked > 0
 	calls = calls || unscoredLater && c.signals > 0
-	if unscoredLater && calls && f.historyErr != nil {
+	if unscoredLater && calls && !seriousCalls && f.historyErr != nil {
 		return false, errors.Join(errAgainRead, f.historyErr)
 	}
-	spent := unscoredLater && f.spent
+	// Fail closed on standing critical/high defects and unchecked critical/high
+	// rejections even when OpenLLMs is parked and the one unscored medium/low
+	// round was already spent (WP-2122).
+	spent := unscoredLater && f.spent && !seriousCalls
 	switch {
 	case calls && !spent:
 		c.arm = ""
