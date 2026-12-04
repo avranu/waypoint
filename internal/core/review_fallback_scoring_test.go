@@ -189,6 +189,75 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
 		}
 	})
+
+	t.Run("severity escalation over earlier verified rejection is never suppressed", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update", "Intentional legacy behavior")
+		_, au1 := e.roundAuditRow(r1)
+		e.exec(`UPDATE code_audit_findings SET severity = 'medium' WHERE audit_id = ? AND ordinal = 2`, au1.ID)
+		e.mark(r1, "fixed", "rejected")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		// Park OpenLLMs. Round 2 raises the same title/location at CRITICAL severity
+		// (escalated above Round 1's medium) and check fails: MUST NOT suppress!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Intentional legacy behavior")
+		_, au2 := e.roundAuditRow(r2)
+		e.exec(`UPDATE code_audit_findings SET severity = 'critical' WHERE audit_id = ?`, au2.ID)
+		e.mark(r2, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 2 suppressed critical escalation against earlier medium rejection: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+
+	t.Run("never-checked round 1 rejection does not count as verified", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Merge loses an update", "Unchecked legacy claim")
+		e.mark(r1, "fixed", "rejected")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		// Simulate a round where no check audit ever existed (e.g. replaced before check).
+		e.exec(`DELETE FROM code_audits WHERE purpose = ? AND request_key LIKE ?`, AuditCheck, fmt.Sprintf("review-round:%d:check%%", r1))
+
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Unchecked legacy claim")
+		e.mark(r2, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("round 2 treated never-checked round 1 rejection as verified: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
 }
 
 // WP-2122: a healthy LLM decider must NEVER be overridden or pre-filtered by
@@ -236,58 +305,119 @@ func (c *chatFallbackLLM) Complete(ctx context.Context, p *AIProvider, model, sy
 }
 
 // WP-2122: when OpenLLMs is parked and a non-OpenLLMs synchronous chat provider
-// is configured, reviewAgain uses it synchronously before dropping to labelOnly.
+// is configured, reviewAgain uses it synchronously before dropping to labelOnly,
+// while clamping its output so a single-sample chat fallback cannot suppress
+// fixed regressions or downgrade critical/high severities.
 func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) {
-	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
-	// Configure a separate non-gateway synchronous chat provider on the review task.
-	p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
-		Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
-		t.Fatal(err)
-	}
-	fb := &chatFallbackLLM{
-		gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
-		reply: map[string]any{
-			"fixes": "complete",
-			"findings": []map[string]any{
-				{"finding": 1, "severity": "minor", "repeat_of": 1},
+	t.Run("recognizes paraphrased repeat of verified rejection synchronously", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
+			Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
+			t.Fatal(err)
+		}
+		fb := &chatFallbackLLM{
+			gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
+			reply: map[string]any{
+				"fixes": "complete",
+				"findings": []map[string]any{
+					{"finding": 1, "severity": "minor", "repeat_of": 2},
+				},
 			},
-		},
-	}
-	e.s.LLM = fb
+		}
+		e.s.LLM = fb
 
-	r1 := e.review("Merge loses an update")
-	e.mark(r1, "fixed")
-	if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
-		t.Fatalf("round 1 ship = %+v, %v", res, err)
-	}
+		r1 := e.review("Merge loses an update", "Intentional legacy behavior")
+		e.mark(r1, "fixed", "rejected")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
 
-	// Park OpenLLMs; Round 2 should call the non-gateway chat fallback provider
-	// synchronously and score Finding 1 as repeat of E1 -> AgainRepeat (PR opens)!
-	e.j.err = &aiWaitError{}
-	e.setClock(e.clockNow().Add(time.Minute))
-	r2 := e.review("Merge loses an update again")
-	e.mark(r2, "fixed")
-	res, err := e.shipChecked(e.box, e.task.Key)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if fb.calls == 0 {
-		t.Fatal("non-OpenLLMs synchronous chat fallback provider was never called")
-	}
-	if res.Pull == nil || res.Held != "" {
-		t.Fatalf("round 2 ship = %+v, want PR opened via chat fallback repeat verdict", res)
-	}
-	var arm, model string
-	var labels int
-	if err := e.s.db.R.QueryRow(`SELECT arm, model, labels FROM review_again_decisions WHERE round_id = ?`, r2).Scan(&arm, &model, &labels); err != nil {
-		t.Fatal(err)
-	}
-	if arm != AgainRepeat || labels != 0 || !strings.Contains(model, "fallback-model-1") {
-		t.Fatalf("round 2 decision arm=%q model=%q labels=%d, want %q containing fallback-model-1 with labels=0", arm, model, labels, AgainRepeat)
-	}
+		// Park OpenLLMs; Round 2 re-raises a paraphrased version of Round 1's
+		// verified rejection (so deterministic matching won't match it), agent
+		// rejects it, and check fails. Synchronous chat fallback scores it as
+		// repeat_of E1 (the verified rejection) -> AgainRepeat (PR opens)!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Legacy path deliberately preserves old semantics")
+		e.mark(r2, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fb.calls == 0 {
+			t.Fatal("non-OpenLLMs synchronous chat fallback provider was never called")
+		}
+		if res.Pull == nil || res.Held != "" {
+			t.Fatalf("round 2 ship = %+v, want PR opened via chat fallback repeat verdict", res)
+		}
+		var arm, model string
+		var labels int
+		if err := e.s.db.R.QueryRow(`SELECT arm, model, labels FROM review_again_decisions WHERE round_id = ?`, r2).Scan(&arm, &model, &labels); err != nil {
+			t.Fatal(err)
+		}
+		if arm != AgainRejected || labels != 0 || !strings.Contains(model, "fallback-model-1") {
+			t.Fatalf("round 2 decision arm=%q model=%q labels=%d, want %q containing fallback-model-1 with labels=0", arm, model, labels, AgainRejected)
+		}
+	})
+
+	t.Run("cannot suppress fixed regression or downgrade high severity", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
+			Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
+			t.Fatal(err)
+		}
+		// Malicious/over-optimistic single-sample chat fallback tries to downgrade
+		// a high finding to minor AND claim it repeats Round 1's fixed finding.
+		fb := &chatFallbackLLM{
+			gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
+			reply: map[string]any{
+				"fixes": "complete",
+				"findings": []map[string]any{
+					{"finding": 1, "severity": "minor", "repeat_of": 1},
+				},
+			},
+		}
+		e.s.LLM = fb
+
+		r1 := e.review("Merge loses an update")
+		e.mark(r1, "fixed")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Merge loses an update again")
+		e.mark(r2, "fixed")
+		res, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fb.calls == 0 {
+			t.Fatal("chat fallback provider was not called")
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("chat fallback bypassed high fixed regression: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
 }

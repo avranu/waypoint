@@ -655,6 +655,14 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, errPROutside(pr)
 		}
 		if actor.IsAgent() {
+			if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+				return nil, cerr
+			} else if blk > 0 {
+				return &MergeResult{
+					ByHand:  true,
+					Reasons: []string{fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing: a person reviews and arms or merges it", plural1(blk, "critical or high finding"))},
+				}, nil
+			}
 			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
 			if err != nil {
 				return nil, err
@@ -684,6 +692,13 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, invalid("its head is %s, not %s; not armed", short(pr.HeadSHA), short(in.Head))
 		}
 		return s.armMerge(ctx, actor, pr, in.Style)
+	}
+	if actor.IsAgent() {
+		if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			return nil, cerr
+		} else if blk > 0 {
+			return nil, invalid("the pre-PR review loop hit its round cap with %s still standing; a person must review and merge this pull request", plural1(blk, "critical or high finding"))
+		}
 	}
 	s.settleStack(ctx, pr, false)
 	pr = s.afterSettle(ctx, pr)

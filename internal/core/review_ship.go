@@ -80,6 +80,7 @@ func (s *Service) onCheckStop(ctx context.Context, e *Event) {
 // the old check's commit, it queues one check: reminder so the session knows
 // the fix wasn't pushed yet (WP-2120).
 func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCheckID int64) {
+	defer s.shipLocks.lock(roundID)()
 	in, err := s.roundInOf(ctx, roundID)
 	if err != nil || in.Check != checkResolvedFixed || !in.RunOpen || in.PROpen || in.Superseded || !in.Unshipped {
 		return
@@ -119,13 +120,14 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 		}
 		return
 	}
-	newKey := checkAuditKeyFor(roundID, tip)
-	if newKey == ca.requestKey {
+	newKey, err := s.nextCheckAuditKey(ctx, roundID, tip)
+	if err != nil {
+		s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't allocate check key", "round", roundID, "sha", short(tip), "err", err)
 		return
 	}
 	// Record the pushed commit on before_pr so reviewedHead matches the new check.
 	now := s.nowMS()
-	_ = s.write(ctx, SystemActor(), func(t *tx) error {
+	if werr := s.write(ctx, SystemActor(), func(t *tx) error {
 		cur := roundBeforePR(ctx, t, roundID)
 		if cur == nil {
 			return nil
@@ -139,7 +141,10 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 		}
 		_, err = t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), roundID)
 		return err
-	})
+	}); werr != nil {
+		s.log.WarnContext(ctx, "post-Stop fixed-after-check: failed to record pushed tip on round", "round", roundID, "sha", short(tip), "err", werr)
+		return
+	}
 	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, true)
 	if err != nil {
 		return

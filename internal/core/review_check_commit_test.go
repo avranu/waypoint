@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 	"testing"
@@ -381,5 +382,139 @@ func TestWP2120PostCheckPushThroughDirectWpShipCannotSkipCheck(t *testing.T) {
 	var check2ID int64
 	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, wantKey).Scan(&check2ID); err != nil {
 		t.Fatalf("expected commit-keyed check %q: %v", wantKey, err)
+	}
+}
+
+// WP-2120: resetting the branch head back to an already-cleanly-checked commit
+// (A -> B -> A) must reuse the clean check instead of stranding the round as
+// "checking" with no running audit.
+func TestWP2120RevisitedHeadSHADoesNotStrandRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed in A"}); err != nil {
+		t.Fatal(err)
+	}
+	// Check #1 runs at SHA A (lineageSHA2) and finishes with a disagreement.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check A.")
+	e.s.Wait()
+	checkA := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkA.Job == nil {
+		t.Fatal("expected check job A")
+	}
+	e.finishAuditAtSHA(checkA.Job, lineageSHA2, "low", "[1.1] Fix incomplete in A")
+	// Check #2 runs at SHA B (lineageSHA3) after agent marks fixed again, and finishes with a disagreement.
+	var checkAID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkAID); err != nil {
+		t.Fatal(err)
+	}
+	checkAFull, err := e.s.GetAudit(e.ctx, e.admin, checkAID)
+	if err != nil || len(checkAFull.Findings) != 1 {
+		t.Fatalf("checkA = %+v, %v", checkAFull, err)
+	}
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkAFull.Findings[0].ID}, State: "fixed", Note: "Try B"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	resB, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(resB.Held, "checking") {
+		t.Fatalf("ship at B = %+v, %v", resB, err)
+	}
+	e.stopWith("Waiting for check B.")
+	e.s.Wait()
+	checkB := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkB.Job == nil {
+		t.Fatal("expected check job B")
+	}
+	e.finishAuditAtSHA(checkB.Job, lineageSHA3, "low", "[1.1] Still bad in B")
+	var checkBID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf("review-round:%d:check:%s", r1, lineageSHA3[:12])).Scan(&checkBID); err != nil {
+		t.Fatal(err)
+	}
+	checkBFull, err := e.s.GetAudit(e.ctx, e.admin, checkBID)
+	if err != nil || len(checkBFull.Findings) != 1 {
+		t.Fatalf("checkB = %+v, %v", checkBFull, err)
+	}
+	// Agent now resolves B's finding as rejected and resets branch head back to A (lineageSHA2).
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkBFull.Findings[0].ID}, State: "rejected", Note: "Reverted to A"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	resA2, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("revisited ship at A: %v", err)
+	}
+	// Must NOT strand as "checking" with no running job: either a new check job
+	// is actually queued, or it opens cleanly using the already-resolved A check.
+	if resA2.Pull == nil && strings.Contains(resA2.Held, "checking") {
+		var running int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE purpose = ? AND request_key LIKE ? AND status IN ('queued','running')`,
+			AuditCheck, fmt.Sprintf("review-round:%d:check%%", r1)).Scan(&running); err != nil {
+			t.Fatal(err)
+		}
+		if running == 0 {
+			t.Fatalf("round stranded on revisited SHA A as 'checking' with 0 running checks: %+v", resA2)
+		}
+	}
+}
+
+// WP-2120: a failed follow-up check request (check_err recorded after an earlier
+// finished check) must override the older check so the unchecked head is never
+// treated as verified/passed.
+func TestWP2120FailedFollowupCheckOverridesEarlierDoneCheck(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low")
+	r, err := roundByID(e.ctx, e.s.db.R, r1)
+	if err != nil || r == nil {
+		t.Fatalf("roundByID = %v, %v", r, err)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	// Before the follow-up check error, reviewedHead pins to check1's C2.
+	if pin := e.s.reviewedHead(e.ctx, r, bp); !sameSHA(pin, lineageSHA2) {
+		t.Fatalf("reviewedHead before check_err = %q, want %q", pin, lineageSHA2)
+	}
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	// Record a failed follow-up check request AFTER check1 finished.
+	e.s.noteCheckNotAsked(e.ctx, r1, errors.New("runner unavailable"))
+	if got := e.s.checkDidntRun(e.ctx, r1); got == "" {
+		t.Fatal("checkDidntRun ignored newer check_err because earlier check was done")
+	}
+	if pin := e.s.reviewedHead(e.ctx, r, bp); sameSHA(pin, lineageSHA2) {
+		t.Fatalf("reviewedHead still returned old check SHA %q despite newer check_err", pin)
 	}
 }

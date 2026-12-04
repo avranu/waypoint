@@ -280,7 +280,7 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	if !review.runID.Valid && (review.issueID != 0 || review.branch == "") {
 		return b.String()
 	}
-	ledger, unverified, err := s.earlierFindingsRounds(ctx, review.id, review.runID.Int64)
+	ledger, unverified, checked, err := s.earlierFindingsRounds(ctx, review.id, review.runID.Int64)
 	if err != nil || ledger == nil {
 		if err != nil {
 			s.log.WarnContext(ctx, "review round: its earlier rounds couldn't be read, so its reviewer isn't told what they raised", "round", review.id, "err", err)
@@ -338,7 +338,7 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		case filed && issueKey != "":
 			status = "filed as " + driftEscape(issueKey)
 			group = 0
-		case state == "rejected" && !unv:
+		case state == "rejected" && checked[roundID]:
 			group = 0
 		case state == "fixed":
 			if unv {

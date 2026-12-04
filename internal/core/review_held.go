@@ -365,6 +365,20 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 				return err
 			}
 		}
+		// Cap consecutive branch-move restarts so a perpetually moving branch
+		// cannot spawn unbounded successor rounds (WP-2121).
+		var restarts int
+		if r.issueID != 0 {
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id = ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
+				r.issueID, RoundInterrupted, roundRestarted, bp.Branch).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+				return err
+			}
+		} else {
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
+				r.sessionID.Int64, RoundInterrupted, roundRestarted, bp.Branch).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+				return err
+			}
+		}
 		at := s.nowMS()
 		x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, r.sessionID.Int64), at)
 		if err != nil || x.EndedAt != nil {
@@ -444,16 +458,21 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 // the review's is used: a branch that moved since then starts over. Which of
 // the three it took is logged at debug level, so a wrong pin can be traced.
 func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) string {
-	aid, _ := s.effectiveRoundAuditID(ctx, s.db.R, r.id)
-	if cid, err := s.latestRoundCheckID(ctx, s.db.R, r.id); err == nil && cid != 0 {
-		if ca, err := s.auditRow(ctx, cid); err == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() && ca.ToSHA != "" &&
-			bp.ShippedHeadSHA != "" && sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
-			if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
-				var created int64
-				_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created)
-				if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, r.id, aid, cid, created); ferr == nil && !fixedPost {
-					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
-					return ca.ToSHA
+	aid, aidErr := s.effectiveRoundAuditID(ctx, s.db.R, r.id)
+	if aidErr != nil {
+		s.log.WarnContext(ctx, "review: read effective round audit for reviewedHead", "round", r.id, "err", aidErr)
+	}
+	if s.checkDidntRun(ctx, r.id) == "" {
+		if cid, err := s.latestRoundCheckID(ctx, s.db.R, r.id); err == nil && cid != 0 {
+			if ca, err := s.auditRow(ctx, cid); err == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() && ca.ToSHA != "" &&
+				bp.ShippedHeadSHA != "" && sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
+				if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
+					var created int64
+					_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created)
+					if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, r.id, aid, cid, created); ferr == nil && !fixedPost {
+						s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
+						return ca.ToSHA
+					}
 				}
 			}
 		}
@@ -583,21 +602,25 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				// standing critical/high defects opens the PR so work isn't
 				// lost, but never arms auto-merge — and disarms any existing
 				// arm on the branch's PR.
+				if capUnarmed {
+					s.carryAudits(ctx, r.id, pr.ID, pr.Number)
+				}
 				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
 				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur.ArmedAt != nil {
-					err := s.DisarmMerge(ctx, actor, pr.ID)
-					if errors.Is(err, ErrForbidden) {
-						err = s.DisarmMerge(ctx, SystemActor(), pr.ID)
-					}
-					if err != nil {
+					if err := s.declineAutoArm(ctx, actor, pr.ID); err != nil {
 						notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
 					} else {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
+					if capUnarmed {
+						if err := s.declineAutoArm(ctx, actor, pr.ID); err != nil {
+							s.log.WarnContext(ctx, "decline auto-merge after round cap", "pr", pr.ID, "err", err)
+						}
+					}
 					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
 			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
@@ -1381,19 +1404,28 @@ func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 // or was cancelled, by a person too, who is named when the audit says so.
 func (s *Service) checkDidntRun(ctx context.Context, round int64) string {
 	id, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	var why string
+	var errAt int64
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.check_err'), ''), coalesce(json_extract(before_pr, '$.check_err_at'), 0)
+		FROM work_log WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round).Scan(&why, &errAt)
 	if err != nil || id == 0 {
-		var why string
-		if s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.check_err'), '') FROM work_log WHERE id = ? AND before_pr != ''`, round).Scan(&why) != nil || why == "" {
+		if why == "" {
 			return ""
 		}
 		return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, ".")
+	}
+	if why != "" {
+		var created int64
+		if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, id).Scan(&created) == nil && (errAt == 0 || errAt >= created) {
+			return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, ".")
+		}
 	}
 	a, err := s.auditRow(ctx, id)
 	if err != nil || a.Status == AuditQueued || a.Status == AuditRunning || a.Status == AuditDone {
 		return ""
 	}
-	why := strings.TrimSuffix(strings.TrimSpace(a.Error), ".")
-	return "the check of the marks didn't run: " + cmp(why, a.Status)
+	aWhy := strings.TrimSuffix(strings.TrimSpace(a.Error), ".")
+	return "the check of the marks didn't run: " + cmp(aWhy, a.Status)
 }
 
 // openPROfBranch is the open pull request from a round's branch (0: none).

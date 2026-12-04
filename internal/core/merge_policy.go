@@ -476,6 +476,9 @@ func (s *Service) autoArm(ctx context.Context, prID int64) bool {
 	case !known:
 		return pr.ArmedAt != nil
 	case pr.ArmedAt == nil && why == "" && baseWhy == "" && pr.armDeclined == 0:
+		if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr == nil && blk > 0 {
+			return false
+		}
 		return s.armBySetting(ctx, pr)
 	}
 	return pr.ArmedAt != nil

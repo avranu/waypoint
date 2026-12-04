@@ -256,6 +256,99 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%cap%' OR body LIKE '%cap%'`).Scan(&notices); err != nil || notices == 0 {
 			t.Fatalf("expected person notification explaining round cap without convergence, got %d (err=%v)", notices, err)
 		}
+		var armDeclined int
+		if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, prID).Scan(&armDeclined); err != nil || armDeclined != 1 {
+			t.Fatalf("expected arm_declined=1 on cap-unarmed PR #%d, got %d (err=%v)", prID, armDeclined, err)
+		}
+		// Second wp ship on the already-open PR must NOT clear UnarmedReason or arm it.
+		res2, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil {
+			t.Fatalf("second wp ship: %v", err)
+		}
+		if res2.Pull == nil || res2.UnarmedReason == "" {
+			t.Fatalf("second wp ship lost cap UnarmedReason: %+v", res2)
+		}
+		// Direct agent MergePR (both arm and direct merge) must be refused server-side.
+		mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+		if err != nil {
+			t.Fatalf("agent MergePR(WhenReady): %v", err)
+		}
+		if mr == nil || !mr.ByHand || mr.Armed {
+			t.Fatalf("agent MergePR(WhenReady) armed cap-blocked PR: %+v", mr)
+		}
+		if _, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: false}); err == nil {
+			t.Fatal("agent direct MergePR succeeded on cap-blocked PR, want refusal")
+		}
+		// A human actor CAN still arm it by hand.
+		hmr, err := e.s.MergePR(e.ctx, e.admin, prID, MergeInput{WhenReady: true})
+		if err != nil {
+			t.Fatalf("human MergePR(WhenReady): %v", err)
+		}
+		if hmr == nil || (!hmr.Armed && !hmr.Merged) {
+			t.Fatalf("human MergePR(WhenReady) = %+v, want armed or merged", hmr)
+		}
+	})
+
+	t.Run("forge 502 retry at cap preserves unarmed reason and carries audit", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r10, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Critical data race on retry")
+		for i := 1; i < reviewRoundsCap; i++ {
+			e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+				SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r10)
+		}
+		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+		if err != nil || len(full.Findings) != 1 {
+			t.Fatalf("sonnet audit = %+v, %v", full, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed race"}); err != nil {
+			t.Fatal(err)
+		}
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("initial ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.s.Wait()
+		checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
+		if checkClaim.Job == nil {
+			t.Fatal("expected check job")
+		}
+		// Inject a forge 502 on the first CreatePR attempt (when reviewAgain records AgainCap).
+		e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
+		e.s.Wait()
+		if len(e.g.created) != 0 {
+			t.Fatalf("unexpected PR created during 502: %d", len(e.g.created))
+		}
+		// Clear the forge error and retry wp ship: reviewAgain sees the existing
+		// AgainCap decision, yet OpenPullRequest MUST still carry the audit, set
+		// UnarmedReason, and mark arm_declined=1!
+		e.g.createErr = nil
+		resRetry, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil {
+			t.Fatalf("retry wp ship after 502: %v", err)
+		}
+		if resRetry.Pull == nil || resRetry.UnarmedReason == "" {
+			t.Fatalf("retry after forge 502 lost UnarmedReason: %+v", resRetry)
+		}
+		var carried, armDeclined int
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE id = ? AND pr_id = ?`, sonnetID, resRetry.Pull.ID).Scan(&carried); err != nil || carried != 1 {
+			t.Fatalf("retry after forge 502 did not carry audit (carried=%d, err=%v)", carried, err)
+		}
+		if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, resRetry.Pull.ID).Scan(&armDeclined); err != nil || armDeclined != 1 {
+			t.Fatalf("retry after forge 502 arm_declined=%d, want 1 (err=%v)", armDeclined, err)
+		}
 	})
 
 	t.Run("zero blocking defects at cap checks marks and arms normally", func(t *testing.T) {

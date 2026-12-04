@@ -95,10 +95,10 @@ func TestAgainPolicySettle(t *testing.T) {
 			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainNoModel},
 		{name: "the model failed on a later round, a short medium's round by labels spent", findings: fixedMedium, earlier: earlier, unanswered: true,
 			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainUnscored},
-		{name: "no model on a later round, its one round by labels spent", findings: fixedHigh, earlier: earlier, absent: true,
-			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainNoModel},
-		{name: "the model failed on a later round, its round by labels spent", findings: fixedHigh, earlier: earlier, unanswered: true,
-			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainUnscored},
+		{name: "no model on a later round, high defect still calls even when labels spent", findings: fixedHigh, earlier: earlier, absent: true,
+			facts: with(func(f *againFacts) { f.spent = true })},
+		{name: "the model failed on a later round, high defect still calls even when labels spent", findings: fixedHigh, earlier: earlier, unanswered: true,
+			facts: with(func(f *againFacts) { f.spent = true })},
 
 		{name: "a short yield record ends no loop", findings: fixedLow, severity: "serious", fixes: "complete",
 			facts: with(func(f *againFacts) { f.reviewYield = againYieldRead{p: 0.01, n: 9} })},
@@ -122,7 +122,7 @@ func TestAgainPolicySettle(t *testing.T) {
 			facts: with(func(f *againFacts) { f.tier, f.historyErr = StakesNormal, boom }), fails: true},
 		{name: "a probe, its record unreadable", findings: []againFinding{policyFinding(1, "medium", "fixed", "")}, severity: "minor", fixes: "complete",
 			facts: with(func(f *againFacts) { f.tier, f.probeErr = StakesNormal, boom }), fails: true},
-		{name: "a later round by labels, the loop's history unreadable", findings: fixedHigh, earlier: earlier, absent: true,
+		{name: "a later round by labels, the loop's history unreadable", findings: fixedMedium, earlier: earlier, absent: true,
 			facts: with(func(f *againFacts) { f.historyErr = boom }), fails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

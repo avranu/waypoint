@@ -435,13 +435,20 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if in.facts != nil && in.facts.released != 0 {
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
+	var capRound int64
+	var capBlocking int
 	if in.facts != nil && in.facts.capUnarmed != 0 {
-		s.carryAudits(ctx, in.facts.capUnarmed, res.Pull.ID, res.Pull.Number)
-		res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
-		if cur, perr := s.prByID(ctx, s.db.R, existing); perr == nil && cur.ArmedAt != nil {
-			if derr := s.DisarmMerge(ctx, actor, existing); errors.Is(derr, ErrForbidden) {
-				_ = s.DisarmMerge(ctx, SystemActor(), existing)
-			}
+		capRound, capBlocking = in.facts.capUnarmed, in.facts.capBlocking
+	} else if rID, blk, cerr := s.branchCapBlockingRound(ctx, pick.Repo, in.Head, existing); cerr != nil {
+		s.log.WarnContext(ctx, "read branch round-cap state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
+	} else if rID != 0 && blk > 0 {
+		capRound, capBlocking = rID, blk
+	}
+	if capRound != 0 && capBlocking > 0 {
+		s.carryAudits(ctx, capRound, res.Pull.ID, res.Pull.Number)
+		res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(capBlocking, "critical or high finding"))
+		if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
+			s.log.WarnContext(ctx, "decline auto-merge after round cap with standing blocking defects", "pr", existing, "err", derr)
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -449,6 +456,30 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.recordShippedOutcome(ctx, id)
 	}
 	return res, nil
+}
+
+// declineAutoArm marks a pull request so Merge automatically will not arm it,
+// and disarms it if already armed. Used when a pre-PR review round opens a PR
+// unarmed (e.g., round cap with standing critical/high defects, WP-2121).
+func (s *Service) declineAutoArm(ctx context.Context, actor *Actor, prID int64) error {
+	cur, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return err
+	}
+	if cur.ArmedAt != nil {
+		derr := s.DisarmMerge(ctx, actor, prID)
+		if errors.Is(derr, ErrForbidden) {
+			derr = s.DisarmMerge(ctx, SystemActor(), prID)
+		}
+		return derr
+	}
+	if cur.armDeclined == 1 {
+		return nil
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
+		return err
+	})
 }
 
 // disarmBlocked takes merge when ready off the open pull request of a branch

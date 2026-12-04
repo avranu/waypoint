@@ -770,11 +770,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
 			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 		}
+		var againNotice string
 		if roundDecidable(state, started) {
-			held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 			if err != nil || held != "" {
-				return false, held, notice, err
+				return false, held, n, err
 			}
+			againNotice = n
 		}
 		if state == RoundInterrupted {
 			again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
@@ -787,7 +789,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			state, reasked = "", true
 		}
 		if state != "" && state != RoundPending {
-			return true, "", "", nil
+			return true, "", againNotice, nil
 		}
 		var own ownReview
 		if g.issueID != 0 {
@@ -811,11 +813,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				if err != nil {
 					return false, "", "", err
 				}
-				held, notice, err := s.reviewAgain(ctx, actor, g, bp, round, round, head)
+				held, n, err := s.reviewAgain(ctx, actor, g, bp, round, round, head)
 				if err != nil || held != "" {
-					return false, held, notice, err
+					return false, held, n, err
 				}
-				return true, "", "", nil
+				return true, "", n, nil
 			}
 		}
 		var auditNotice string
@@ -836,11 +838,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				return false, "", "", err
 			}
 			if done {
-				held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+				held, againNote, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 				if err != nil || held != "" {
-					return false, held, notice, err
+					return false, held, againNote, err
 				}
-				return true, "", n, nil
+				return true, "", joinNotes(n, againNote), nil
 			}
 			auditNotice = n
 			if err := s.noteRoundHead(ctx, id, in.HeadTime, in.HeadSHA); err != nil {
@@ -892,6 +894,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
 		} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
 			return false, held, n, err
+		} else if n != "" {
+			notice = joinNotes(notice, n)
 		}
 		return true, "", notice, nil
 	case state == RoundDone && in.Force:

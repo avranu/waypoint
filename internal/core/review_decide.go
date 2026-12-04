@@ -24,17 +24,17 @@ const (
 
 // roundIn is every fact the decision rests on.
 type roundIn struct {
-	State      string // RoundPending ... RoundFailed
-	Read       string // readPending, readDone, readFailed
-	Audit      string // "" none, or an audit status
-	Undecided  int    // findings of the round's audits nobody decided
-	Decided    int
+	State          string // RoundPending ... RoundFailed
+	Read           string // readPending, readDone, readFailed
+	Audit          string // "" none, or an audit status
+	Undecided      int    // findings of the round's audits nobody decided
+	Decided        int
 	Check          string // check*
 	CheckMarks     int    // marks the check disagrees with
 	Session        bool   // a live session could take what Waypoint tells it
 	SessionWorking bool   // live session is actively working in a turn (SessionWorking)
 	RunOpen        bool
-	PROpen     bool
+	PROpen         bool
 	// Superseded: the round's decision scheduled another review round, which
 	// (or one its own decision scheduled, and so on) is what the branch waits
 	// on now; the round is not shipped again while one is live, and

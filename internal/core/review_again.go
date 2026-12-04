@@ -229,6 +229,7 @@ type againFinding struct {
 	line                                        int
 	filed                                       bool
 	void                                        bool
+	verified                                    bool
 	issue                                       string
 	ref                                         string
 	modelScore, sev, hold                       float64
@@ -373,11 +374,14 @@ func normFindingTitle(title string) string {
 
 // matchConservativeRepeat runs ONLY when no LLM decider answered (!scored):
 // matches exclusively against earlier verified rejections and already-filed
-// issues on the same normalized path and normalized title. Never suppresses a
-// finding the agent marked fixed, and never matches against earlier fixed
-// findings (WP-2122).
+// issues on the same normalized path and normalized title, never suppressing
+// severity escalations, agent-marked fixes, or unfiled open/confirmed findings
+// (WP-2122).
 func matchConservativeRepeat(f againFinding, earlier []againFinding) int64 {
-	if f.state == "fixed" || len(earlier) == 0 {
+	if len(earlier) == 0 {
+		return 0
+	}
+	if f.state != "rejected" && !f.filed {
 		return 0
 	}
 	fp := normalizeFindingPath(f.path)
@@ -385,8 +389,21 @@ func matchConservativeRepeat(f againFinding, earlier []againFinding) int64 {
 	if ft == "" {
 		return 0
 	}
+	fSev := findingLabel(f.severity)
 	for _, e := range earlier {
-		if e.state != "rejected" && !e.filed {
+		if fSev > findingLabel(e.severity) {
+			continue
+		}
+		switch {
+		case f.state == "rejected":
+			if e.state != "rejected" || !e.verified {
+				continue
+			}
+		case f.filed:
+			if !e.filed {
+				continue
+			}
+		default:
 			continue
 		}
 		if normalizeFindingPath(e.path) != fp {
@@ -515,19 +532,22 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 // audits hold findings for the cross-round ledger (roundContext and
 // againEarlier), kept separate from againLoopOf so interrupted/restarted
 // rounds preserve memory without inflating index, needFor(k), yield,
-// uncheckedOf, or carryAudits (WP-2121). unverified[id] is true for rounds
-// that did not finish cleanly (state != done) or whose mark check failed.
-func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (*againLoop, map[int64]bool, error) {
+// uncheckedOf, or carryAudits (WP-2121).
+//
+// unverified[id] is true for rounds that did not finish cleanly (state != done)
+// or whose mark check failed. checked[id] is true ONLY with positive evidence
+// of a finished done check audit and no check error (used to guard conservative
+// repeat suppression against never-checked rejections).
+func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (l *againLoop, unverified, checked map[int64]bool, err error) {
 	var before bool
 	var curIssue sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT before_pr != '', issue_id FROM work_log WHERE id = ? AND kind = 'review'`, round).Scan(&before, &curIssue); err != nil || !before {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	var rows *sql.Rows
-	var err error
 	if curIssue.Valid {
 		// #nosec G202 -- constant SQL fragments; values are bound
 		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id, w.state FROM work_log w JOIN work_log cur ON cur.id = ?
@@ -553,26 +573,46 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 			ORDER BY w.id`, round, AgainReview, AgainProbe, int64(math.MinInt64))
 	}
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	defer rows.Close()
-	l := &againLoop{round: round, run: run}
-	unverified := map[int64]bool{}
-	list := []string{"0"}
+	type roundEntry struct {
+		id    int64
+		state string
+	}
+	var entries []roundEntry
 	for rows.Next() {
-		var id int64
-		var state string
-		if err := rows.Scan(&id, &state); err != nil {
-			return nil, nil, err
+		var e roundEntry
+		if err := rows.Scan(&e.id, &e.state); err != nil {
+			_ = rows.Close()
+			return nil, nil, nil, err
 		}
-		l.earlier = append(l.earlier, id)
-		list = append(list, fmt.Sprint(id))
-		if state != RoundDone || s.checkDidntRun(ctx, id) != "" {
-			unverified[id] = true
+		entries = append(entries, e)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, nil, err
+	}
+	_ = rows.Close()
+
+	l = &againLoop{round: round, run: run}
+	unverified = map[int64]bool{}
+	checked = map[int64]bool{}
+	list := []string{"0"}
+	for _, e := range entries {
+		l.earlier = append(l.earlier, e.id)
+		list = append(list, fmt.Sprint(e.id))
+		didnt := s.checkDidntRun(ctx, e.id)
+		if e.state != RoundDone || didnt != "" {
+			unverified[e.id] = true
+			continue
+		}
+		doneChecks, derr := s.allRoundCheckIDs(ctx, s.db.R, e.id, true)
+		if derr == nil && len(doneChecks) > 0 {
+			checked[e.id] = true
 		}
 	}
 	l.in = "(" + strings.Join(list, ", ") + ")"
-	return l, unverified, rows.Err()
+	return l, unverified, checked, nil
 }
 
 // reviewAgain decides, at a wp ship that would open the pull request after
@@ -674,6 +714,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	case passed:
 		d.checked = checkPassed
 	}
+	capBlocking := 0
 	record := func() error {
 		err := s.write(ctx, actor, func(t *tx) error {
 			at := s.nowMS()
@@ -685,7 +726,15 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 					return err
 				}
 			}
-			return d.insertOnce(ctx, t, at)
+			if err := d.insertOnce(ctx, t, at); err != nil {
+				return err
+			}
+			if capBlocking > 0 {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != ''`, capBlocking, round); err != nil {
+					return err
+				}
+			}
+			return nil
 		})
 		if !errors.Is(err, errRoundDecided) {
 			return err
@@ -706,15 +755,15 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	if index >= p.cap {
 		d.arm = AgainCap
+		capBlocking = capBlockingCount(findings, audit, passed)
 		if err := record(); err != nil {
 			return "", "", err
 		}
-		if blocking := capBlockingCount(findings, audit, passed); blocking > 0 {
+		if capBlocking > 0 {
 			if bp.facts != nil {
 				bp.facts.capUnarmed = round
-				bp.facts.capBlocking = blocking
+				bp.facts.capBlocking = capBlocking
 			}
-			s.writeLogged(ctx, "record round cap blocking count", `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != ''`, blocking, round)
 			var userID int64
 			if actor != nil && actor.User != nil {
 				userID = actor.User.ID
@@ -724,10 +773,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			if userID != 0 {
 				s.notifyURL(ctx, userID, nil, NotifyAutopilot, g.label()+": review loop hit cap without converging",
 					fmt.Sprintf("%s reached the %d-round pre-PR review cap with %s still standing. Waypoint opened the pull request unarmed with unresolved findings carried to its review gate.",
-						g.label(), p.cap, plural1(blocking, "critical or high finding")), "/agents?tab=autopilot")
+						g.label(), p.cap, plural1(capBlocking, "critical or high finding")), "/agents?tab=autopilot")
 			}
 			return "", fmt.Sprintf("%s reached the %d-round review cap with %s still standing; opening unarmed with findings carried to the PR review gate.",
-				g.label(), p.cap, plural1(blocking, "critical or high finding")), nil
+				g.label(), p.cap, plural1(capBlocking, "critical or high finding")), nil
 		}
 		return "", "", nil
 	}
@@ -1167,7 +1216,10 @@ var againChatFallbackSchema = map[string]any{
 
 // decideAgainChatFallback attempts synchronous scoring on a configured
 // non-parked, non-OpenLLMs chat provider when the gateway decision model
-// cannot answer (WP-2122). Never starts async runner jobs inside OpenPullRequest.
+// cannot answer (WP-2122). Never starts async runner jobs inside OpenPullRequest,
+// never uses small title/estimate chains, never downgrades critical/high findings
+// below their reviewer label, and only accepts repeat suppression against
+// verified rejections or already-filed issues.
 func (s *Service) decideAgainChatFallback(ctx context.Context, state string, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
 	if s.LLM == nil || len(findings) == 0 {
 		return nil, "", errNoDecider
@@ -1175,7 +1227,7 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 	gwID := s.gatewayWith(ctx, GatewayDecide)
 	var chain []ChainModel
 	seen := map[ChainModel]bool{}
-	for _, task := range []string{"review", "triage", "estimate", "title"} {
+	for _, task := range []string{"review", "triage"} {
 		list, err := s.taskChain(ctx, task)
 		if err != nil {
 			continue
@@ -1227,21 +1279,38 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 			continue
 		}
 		validSev := false
+		var sevScore float64
 		for _, ss := range severityScale {
 			if ss.name == item.Severity {
-				validSev = true
+				validSev, sevScore = true, ss.score
 				break
 			}
 		}
 		if !validSev {
 			continue
 		}
-		ans[fmt.Sprintf("f%d", item.Finding)] = jevAnswer{Type: "choice", Choice: item.Severity, Confidence: 0.85}
+		// Never let single-sample chat fallback downgrade critical/high findings
+		// below their reviewer label.
+		f := findings[item.Finding-1]
+		sevChoice := item.Severity
+		if f.severity == "critical" && sevScore < labelScore["critical"] {
+			sevChoice = "critical"
+		} else if f.severity == "high" && sevScore < labelScore["high"] {
+			sevChoice = "serious"
+		}
+		ans[fmt.Sprintf("f%d", item.Finding)] = jevAnswer{Type: "choice", Choice: sevChoice, Confidence: 0.85}
 		scored++
 		if len(earlier) > 0 {
 			choice := "new"
 			if item.RepeatOf >= 1 && item.RepeatOf <= len(earlier) {
-				choice = fmt.Sprintf("e%d", item.RepeatOf)
+				target := earlier[item.RepeatOf-1]
+				// Only allow single-sample chat fallback to mark a repeat of an
+				// earlier verified rejection or already-filed issue (never an
+				// earlier fixed finding, and never a severity escalation).
+				if f.state != "fixed" && findingLabel(f.severity) <= findingLabel(target.severity) &&
+					((target.state == "rejected" && target.verified) || target.filed) {
+					choice = fmt.Sprintf("e%d", item.RepeatOf)
+				}
 			}
 			ans[fmt.Sprintf("r%d", item.Finding)] = jevAnswer{Type: "choice", Choice: choice, Confidence: 0.85}
 		}
@@ -1574,6 +1643,54 @@ func normalizeFindingPath(p string) string {
 	return p
 }
 
+// branchCapBlockingRound checks whether the newest decided before-PR review
+// round for (repo, branch) ended at AgainCap with standing critical/high
+// defects (before_pr.cap_blocking > 0). Used by OpenPullRequest, MergePR, and
+// autoArm so retries, second wp ship calls, older CLIs, Merge automatically,
+// and direct API arm calls all fail closed (WP-2121). When prID != 0 and the
+// cap round's audit was already carried to a different closed/merged PR, it
+// belonged to a prior branch lifecycle and does not block the new PR.
+func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, err error) {
+	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
+		return 0, 0, nil
+	}
+	var arm string
+	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, d.arm,
+			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.cap_blocking') END, 0)
+		FROM work_log w
+		JOIN review_again_decisions d ON d.round_id = w.id
+		WHERE w.kind = 'review' AND w.before_pr != ''
+			AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND d.arm NOT IN (?, ?)
+		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, 0, nil
+	}
+	if err != nil {
+		return 0, 0, err
+	}
+	if arm != AgainCap || blocking <= 0 {
+		return 0, 0, nil
+	}
+	if prID != 0 {
+		aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
+		if aerr == nil && aid != 0 {
+			var attachedPR int64
+			var prState string
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
+				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
+				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
+				if attachedPR != 0 && attachedPR != prID && (prState == "merged" || prState == "closed") {
+					return 0, 0, nil
+				}
+			}
+		}
+	}
+	return roundID, blocking, nil
+}
+
 // againEarlier are the findings earlier rounds of the change raised, for
 // repeats to be judged by: at most againEarlierMax, prioritizing same
 // normalized path, then verified rejections & filed issues, then fixed
@@ -1581,15 +1698,16 @@ func normalizeFindingPath(p string) string {
 // unchecked rounds are excluded as repeat-suppression targets.
 func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []againFinding) ([]againFinding, error) {
 	inClause := loop.in
-	var unverified map[int64]bool
+	var unverified, checked map[int64]bool
 	if loop.round != 0 {
-		ledger, unv, err := s.earlierFindingsRounds(ctx, loop.round, loop.run)
+		ledger, unv, chk, err := s.earlierFindingsRounds(ctx, loop.round, loop.run)
 		if err != nil {
 			return nil, err
 		}
 		if ledger != nil {
 			inClause = ledger.in
 			unverified = unv
+			checked = chk
 		}
 	}
 	// #nosec G202 -- inClause is a list of row IDs read from the database
@@ -1609,6 +1727,7 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 			return nil, err
 		}
 		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
+		f.verified = checked[roundID]
 		if unverified[roundID] && !f.filed {
 			continue
 		}
@@ -2176,6 +2295,57 @@ func (s *Service) fixedAfterCheck(ctx context.Context, q queryer, round, auditID
 	return fixed, maxAt, err
 }
 
+// nextCheckAuditKey allocates a fresh commit-keyed request_key for (round, sha),
+// appending -2, -3, ... if review-round:<id>:check:<shortSHA> already exists
+// (e.g. an A -> B -> A branch reset after fixing, or a shortSHA collision, WP-2120).
+func (s *Service) nextCheckAuditKey(ctx context.Context, round int64, sha string) (string, error) {
+	base := checkAuditKeyFor(round, sha)
+	var exists int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE request_key = ?`, base).Scan(&exists); err != nil {
+		return "", err
+	}
+	if exists == 0 {
+		return base, nil
+	}
+	for n := 2; n <= 100; n++ {
+		cand := fmt.Sprintf("%s-%d", base, n)
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE request_key = ?`, cand).Scan(&exists); err != nil {
+			return "", err
+		}
+		if exists == 0 {
+			return cand, nil
+		}
+	}
+	return fmt.Sprintf("%s-%d", base, s.nowMS()), nil
+}
+
+// roundCheckForHead returns the newest done check audit ID for round that
+// already read headSHA (0 if none), so an A -> B -> A revisit reuses the
+// finished check on A when no post-check fix invalidates it (WP-2120).
+func (s *Service) roundCheckForHead(ctx context.Context, round int64, headSHA string) (int64, error) {
+	if strings.TrimSpace(headSHA) == "" {
+		return 0, nil
+	}
+	base := fmt.Sprintf(checkAuditKey, round)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(to_sha, '') FROM code_audits
+		WHERE (request_key = ? OR request_key LIKE ?) AND status = ? ORDER BY id DESC`, base, base+":%", AuditDone)
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id int64
+		var toSHA string
+		if err := rows.Scan(&id, &toSHA); err != nil {
+			return 0, err
+		}
+		if toSHA != "" && sameSHA(toSHA, headSHA) {
+			return id, nil
+		}
+	}
+	return 0, rows.Err()
+}
+
 // checkMarks checks, before a round is scored, the session's marks on the
 // round's findings of any severity, rejected, fixed or filed (findingFiled,
 // so filing can't dodge a finding the change causes; WP-1547): a check
@@ -2202,10 +2372,10 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		bp.facts.idleHeld()
 		return nil, 0, heldMsg, false, false, nil
 	}
-	var status, asked, reqKey, toSHA string
+	var status, asked, toSHA string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, instructions, request_key, coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).
-		Scan(&status, &created, &asked, &reqKey, &toSHA); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, instructions, coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).
+		Scan(&status, &created, &asked, &toSHA); err != nil {
 		return nil, 0, "", false, false, err
 	}
 	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, round, true)
@@ -2235,29 +2405,46 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		}
 		headSHA := strings.TrimSpace(bp.HeadSHA)
 		headMoved := headSHA != "" && toSHA != "" && !sameSHA(headSHA, toSHA)
+		// If the branch returned to an earlier commit (A -> B -> A) that already
+		// has a clean done check audit with no subsequent fixed marks, reuse it
+		// instead of stranding on a deduped RequestAudit call.
+		if headMoved {
+			if prevID, perr := s.roundCheckForHead(ctx, round, headSHA); perr == nil && prevID != 0 {
+				var prevCreated int64
+				if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, prevID).Scan(&prevCreated) == nil {
+					if prevFixed, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, audit, prevID, prevCreated); ferr == nil && !prevFixed {
+						return doneChecks, prevID, "", false, false, nil
+					}
+				}
+			}
+		}
 		if fixedPost || headMoved {
-			if headSHA == "" {
+			if shortCheckSHA(headSHA) == "" {
 				if toSHA != "" {
 					return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but no new commit SHA was sent. Commit and push your fix, then run `wp ship`.", cid, short(toSHA)), false, false, nil
 				}
-				// Legacy callers/tests with neither HeadSHA nor ToSHA cannot key a new commit check.
+				// Legacy callers/tests with neither a hex HeadSHA nor ToSHA cannot key a new commit check.
 				return doneChecks, cid, "", false, false, nil
 			}
 			if toSHA != "" && sameSHA(headSHA, toSHA) {
 				return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but %s is still at that same commit. Commit and push your fix (or update the mark if no code change was needed), then run `wp ship`.", cid, short(toSHA), bp.Branch), false, false, nil
 			}
-			newKey := checkAuditKeyFor(round, headSHA)
-			if newKey != reqKey {
-				a, heldMsg, due, err := s.startRoundCheck(ctx, actor, g, bp, round, audit, own, newKey, doneChecks)
-				if err != nil {
-					s.log.WarnContext(ctx, "couldn't check a round's post-fix commit; marks stand unchecked", "round", round, "sha", short(headSHA), "err", err)
-					s.noteCheckNotAsked(ctx, round, err)
-					return doneChecks, 0, "", true, due, nil
+			newKey, err := s.nextCheckAuditKey(ctx, round, headSHA)
+			if err != nil {
+				return nil, 0, "", false, false, err
+			}
+			a, heldMsg, due, err := s.startRoundCheck(ctx, actor, g, bp, round, audit, own, newKey, doneChecks)
+			if err != nil {
+				s.log.WarnContext(ctx, "couldn't check a round's post-fix commit; marks stand unchecked", "round", round, "sha", short(headSHA), "err", err)
+				s.noteCheckNotAsked(ctx, round, err)
+				return doneChecks, 0, "", true, due, nil
+			}
+			if a != nil {
+				if a.Status == AuditDone {
+					return append(doneChecks, a.ID), a.ID, "", false, false, nil
 				}
-				if a != nil {
-					bp.facts.idleHeld()
-					return nil, 0, heldMsg, false, false, nil
-				}
+				bp.facts.idleHeld()
+				return nil, 0, heldMsg, false, false, nil
 			}
 		}
 		return doneChecks, cid, "", false, false, nil
@@ -2330,6 +2517,13 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if err != nil {
 		return nil, "", due, err
 	}
+	// Clear any prior check_err now that a check audit was successfully queued.
+	if cerr := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.check_err', '$.check_err_at') WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round)
+		return err
+	}); cerr != nil {
+		s.log.WarnContext(ctx, "clear prior check_err after queuing check", "round", round, "err", cerr)
+	}
 	label := bp.Branch
 	if g != nil {
 		label = g.label()
@@ -2358,18 +2552,6 @@ func (s *Service) checkClaimCount(ctx context.Context, audit int64, prevChecks .
 	// #nosec G202 -- ph is a placeholder list of "?"
 	err := s.db.R.QueryRowContext(ctx, `SELECT min(count(*), ?) FROM code_audit_findings f WHERE `+where, args...).Scan(&n)
 	return n, err
-}
-
-// checkGoing says whether a round's check of its marks is queued or
-// running, within checkPatience of being asked at at: a Stop then doesn't
-// end the round (reviewFirstAtStop), since the check's end, or
-// expireChecks cancelling it, wakes the session to ship again.
-func (s *Service) checkGoing(ctx context.Context, t *tx, round, at int64) (bool, error) {
-	base := fmt.Sprintf(checkAuditKey, round)
-	var going bool
-	err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits WHERE (request_key = ? OR request_key LIKE ?) AND status IN (?, ?) AND created_at > ?)`,
-		base, base+":%", AuditQueued, AuditRunning, at-checkPatience.Milliseconds()).Scan(&going)
-	return going, err
 }
 
 // expireChecks cancels the checks of rounds' marks past checkPatience
@@ -2777,7 +2959,7 @@ func againReadError(key string, byWaypoint bool, err error) error {
 func (s *Service) noteCheckNotAsked(ctx context.Context, round int64, cause error) {
 	why := clipRunes(strings.Join(strings.Fields(cause.Error()), " "), 300)
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.check_err', ?) WHERE id = ? AND before_pr != ''`, why, round)
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.check_err', ?, '$.check_err_at', ?) WHERE id = ? AND before_pr != ''`, why, s.nowMS(), round)
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "record why a round's check couldn't be asked", "round", round, "err", err)
