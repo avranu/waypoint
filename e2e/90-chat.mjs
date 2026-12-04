@@ -311,22 +311,84 @@ try {
       await checkNoOverflow(page, `${tag} enabled`);
       await page.screenshot({ path: `${out}/${tag}-chat-enabled.png` });
 
-      // Transient /api/v1/chat/config failure after initial load must not unmount the active iframe (audit 2765.1).
-      await page.route("**/api/v1/chat/config", (route) =>
-        route.fulfill({
+      // Once loaded, chatConfig is locked to the document (no refetch on focus/visibilitychange, iframe stays mounted).
+      let postLoadHits = 0;
+      await page.route("**/api/v1/chat/config", (route) => {
+        postLoadHits++;
+        return route.fulfill({
           status: 502,
           contentType: "application/json",
           body: JSON.stringify({ error: "bad gateway" }),
-        }),
-      );
+        });
+      });
       await page.evaluate(() => {
-        window.dispatchEvent(new Event("focus"));
-        document.dispatchEvent(new Event("visibilitychange"));
+        window.dispatchEvent(new Event("visibilitychange"));
       });
       ok(
-        (await iframe.isVisible()) &&
+        postLoadHits === 0 &&
+          (await iframe.isVisible()) &&
           (await frame.getByText("Mock wp-chat").isVisible()),
-        `${tag}: iframe stays mounted when chatConfig endpoint fails after load`,
+        `${tag}: chatConfig stays memoized on focus without unmounting iframe`,
+      );
+      await ctx.close();
+    }
+
+    // 2b. Failed initial /api/v1/chat/config load recovers automatically on window focus (audit 2769.1).
+    if (isDesktop) {
+      const ctx = await browser.newContext({
+        viewport: { width, height: 900 },
+        colorScheme: scheme,
+      });
+      let failedAttempts = 0;
+      let recovered = false;
+      let resolveThreeFailed;
+      const threeFailed = new Promise((r) => {
+        resolveThreeFailed = r;
+      });
+      ctx.on("response", (res) => {
+        if (
+          res.url().includes("/api/v1/chat/config") &&
+          res.status() === 502 &&
+          ++failedAttempts >= 3
+        ) {
+          resolveThreeFailed();
+        }
+      });
+      await ctx.route("**/api/v1/chat/config", (route) => {
+        if (!recovered) {
+          return route.fulfill({
+            status: 502,
+            contentType: "application/json",
+            body: JSON.stringify({ error: "bad gateway" }),
+          });
+        }
+        return route.continue();
+      });
+      const page = await login(ctx, sameSiteSrv.baseURL);
+      page.on("pageerror", (e) =>
+        fail(`${tag} recovery pageerror: ${e.message}`),
+      );
+      // Wait for initial request + 2 retries (3 total 502 responses) to settle in error state.
+      await threeFailed;
+      await page.evaluate(() => new Promise((r) => requestAnimationFrame(r)));
+      ok(
+        failedAttempts >= 3 &&
+          (await page.locator("aside a[href='/chat']").count()) === 0,
+        `${tag}: failed initial chatConfig leaves Chat nav hidden (${failedAttempts} failed attempts)`,
+      );
+      recovered = true;
+      const recoveryResp = page.waitForResponse(
+        (res) =>
+          res.url().includes("/api/v1/chat/config") && res.status() === 200,
+      );
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event("visibilitychange")),
+      );
+      await recoveryResp;
+      await page.locator("aside a[href='/chat']").waitFor();
+      ok(
+        await page.locator("aside a[href='/chat']").isVisible(),
+        `${tag}: Chat nav recovers automatically on window focus after initial load failure`,
       );
       await ctx.close();
     }

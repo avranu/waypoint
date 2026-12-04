@@ -146,10 +146,11 @@ export const q = {
     queryOptions({
       queryKey: ['chatConfig'],
       queryFn: fetchDocumentChatConfig,
-      // Locked to the current document: CSP frame-src is fixed when index.html loads.
+      // Once loaded, locked to the current document (CSP frame-src is fixed when
+      // index.html loads). If the initial load failed, retry on focus/reconnect.
       staleTime: Infinity,
-      refetchOnWindowFocus: false,
-      refetchOnReconnect: false,
+      refetchOnWindowFocus: (query) => (query.state.data ? false : 'always'),
+      refetchOnReconnect: (query) => (query.state.data ? false : 'always'),
     }),
   users: () =>
     queryOptions({
