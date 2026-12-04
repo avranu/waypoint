@@ -30,6 +30,7 @@ import {
   hermes,
   iso,
   peekPendingAssistantAsk,
+  pendingAskRemainingMs,
   sessionSearchQuery,
   sessionsQuery,
   sessionTitle,
@@ -620,12 +621,20 @@ function Conversation({
   const [fallbackAsk, setFallbackAsk] = useState<string | undefined>(undefined)
   useEffect(() => {
     if (sendToken === undefined || !ask || stored || sentNow.current) return
-    if (blocked) {
+    if (blocked || live.state === 'down') {
       consumePendingAssistantAsk(assistant.id, sendToken)
       setFallbackAsk(ask)
       return
     }
-    if (live.state !== 'open') return
+    if (live.state !== 'open') {
+      const remaining = pendingAskRemainingMs(assistant.id, sendToken)
+      const timer = window.setTimeout(() => {
+        if (sentNow.current) return
+        consumePendingAssistantAsk(assistant.id, sendToken)
+        setFallbackAsk(ask)
+      }, remaining)
+      return () => window.clearTimeout(timer)
+    }
     if (!consumePendingAssistantAsk(assistant.id, sendToken)) {
       // TTL expired or already cleared before live opened: keep text in composer.
       setFallbackAsk(ask)

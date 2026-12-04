@@ -428,6 +428,12 @@ export function peekPendingAssistantAsk(assistantId: number): PendingAssistantAs
   return cur && cur.assistantId === assistantId ? cur : null
 }
 
+export function pendingAskRemainingMs(assistantId: number, token: number): number {
+  const cur = activePendingAsk()
+  if (!cur || cur.assistantId !== assistantId || cur.token !== token) return 0
+  return Math.max(0, PENDING_ASK_TTL_MS - (Date.now() - cur.at))
+}
+
 export function consumePendingAssistantAsk(assistantId: number, token: number): boolean {
   const cur = activePendingAsk()
   if (!cur || cur.assistantId !== assistantId || cur.token !== token) return false

@@ -564,10 +564,13 @@ async function run(width, scheme) {
     (await titleInput.inputValue()) === `Unedited quick ${tag}`,
     `${tag} unedited Quick-Add text survived close (${await titleInput.inputValue()})`,
   );
-  ok(
-    await dialog.getByText("High", { exact: true }).first().isVisible(),
-    `${tag} unedited Quick-Add priority token (!high) survived close`,
-  );
+  const highVisible = await dialog
+    .getByText("High", { exact: true })
+    .first()
+    .waitFor({ state: "visible", timeout: 5000 })
+    .then(() => true)
+    .catch(() => false);
+  ok(highVisible, `${tag} unedited Quick-Add priority token (!high) survived close`);
   await page.keyboard.press("Escape");
   await dialog.waitFor({ state: "detached" });
 
@@ -792,6 +795,45 @@ async function run(width, scheme) {
   );
   await clockPage.clock.resume();
   await clockPage.screenshot({ path: `${out}/gateway-timeout-${width}-${scheme}.png` });
+
+  // 7. WP-2187 #1 fallback (c8163): if live never opens before the 30s TTL expires,
+  // the queued prompt falls back into the composer instead of vanishing.
+  const expiredRpcLog = [];
+  await clockPage.route("**/api/v1/assistants/1/rpc", (r) => {
+    expiredRpcLog.push(r.request().postDataJSON());
+    return r.fulfill({
+      status: 200,
+      contentType: "application/json",
+      body: JSON.stringify({ status: "ok" }),
+    });
+  });
+  await clockPage.goto(`${base}/`);
+  await clockPage.evaluate(() => {
+    window.__holdAssistant1Live = true;
+  });
+  const clockDesk = clockPage.getByLabel("Ask Sage");
+  await clockDesk.waitFor();
+  await clockDesk.fill(`Expired fallback ${tag}`);
+  await clockDesk.press("Enter");
+  const clockComposer = clockPage.getByLabel("Message Sage");
+  await clockComposer.waitFor();
+  await clockPage.clock.runFor(31000);
+  const fellBack = await clockPage
+    .waitForFunction(
+      (expected) => {
+        const el = document.querySelector('textarea[aria-label="Message Sage"]');
+        return el && el.value === expected;
+      },
+      `Expired fallback ${tag}`,
+      { timeout: 5000 },
+    )
+    .then(() => true)
+    .catch(() => false);
+  ok(
+    fellBack && expiredRpcLog.length === 0,
+    `${tag} pending ask falls back to composer when 30s TTL expires before live opens`,
+  );
+  await clockPage.clock.resume();
 
   await clockCtx.close();
   await ctx.close();
