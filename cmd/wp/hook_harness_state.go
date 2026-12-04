@@ -284,7 +284,10 @@ func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
 	}
 	meta := st.HarnessPromptMeta[sessionID]
 	if meta == nil {
-		return false
+		// Pre-upgrade state entries lack metadata: mid-turn calls
+		// (invocationNum > 0) stay in the same turn, while call 0 starts a
+		// new turn so a pre-upgrade crashed turn never suppresses a repeat.
+		return ev.InvocationNum == 0
 	}
 	if meta.Ended {
 		return true
@@ -453,12 +456,22 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 
 func continuationExpired(st State, sessionID string) bool {
 	at := st.HarnessContinuationAt[sessionID]
-	// Pre-upgrade continuations lack a timestamp; treat them as expired so
-	// they cannot suppress repeated prompts indefinitely (WP-2166, 2781.1).
-	return at.IsZero() || hookNow().Sub(at) > harnessPromptTTL
+	// Only Stop(decision="continue") continuations carry a timestamp and
+	// expire after harnessPromptTTL; Stop(fullyIdle=false) background-work
+	// continuations intentionally have no timestamp so >30m background work
+	// never drops the session's Unattended guard on resume (2784.1).
+	return !at.IsZero() && hookNow().Sub(at) > harnessPromptTTL
 }
 
 func (c *cli) setHarnessContinuation(sessionID, digest string) {
+	c.saveHarnessContinuation(sessionID, digest, true)
+}
+
+func (c *cli) setBackgroundContinuation(sessionID, digest string) {
+	c.saveHarnessContinuation(sessionID, digest, false)
+}
+
+func (c *cli) saveHarnessContinuation(sessionID, digest string, expires bool) {
 	if sessionID == "" || digest == "" || c.dir == "" {
 		return
 	}
@@ -467,11 +480,15 @@ func (c *cli) setHarnessContinuation(sessionID, digest string) {
 		if s.HarnessContinuation == nil {
 			s.HarnessContinuation = map[string]string{}
 		}
-		if s.HarnessContinuationAt == nil {
-			s.HarnessContinuationAt = map[string]time.Time{}
-		}
 		s.HarnessContinuation[sessionID] = digest
-		s.HarnessContinuationAt[sessionID] = now
+		if expires {
+			if s.HarnessContinuationAt == nil {
+				s.HarnessContinuationAt = map[string]time.Time{}
+			}
+			s.HarnessContinuationAt[sessionID] = now
+		} else {
+			delete(s.HarnessContinuationAt, sessionID)
+		}
 		for k := range s.HarnessContinuation {
 			if len(s.HarnessContinuation) <= 50 {
 				break

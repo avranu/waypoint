@@ -67,10 +67,12 @@ type State struct {
 	HarnessPrompts    map[string]string             `json:"harness_prompts,omitempty"`
 	HarnessPromptMeta map[string]*harnessPromptMeta `json:"harness_prompt_meta,omitempty"`
 	// HarnessContinuation records the sha256 digest of a Stop continuation
-	// reason per session so the resulting continuation is not mistaken for a
-	// person typing a new prompt. HarnessContinuationAt records when it was
-	// armed so a never-resumed continuation expires instead of swallowing a
-	// later repeated prompt (WP-2166).
+	// reason (or last prompt for Stop(fullyIdle=false) background work) per
+	// session so the resulting continuation is not mistaken for a person typing
+	// a new prompt. HarnessContinuationAt timestamps Stop(continue) entries so
+	// an abandoned continuation expires after harnessPromptTTL; background-work
+	// continuations carry no timestamp so >30m background jobs keep Unattended
+	// on resume (WP-2166, 2784.1).
 	HarnessContinuation   map[string]string    `json:"harness_continuation,omitempty"`
 	HarnessContinuationAt map[string]time.Time `json:"harness_continuation_at,omitempty"`
 	// SubagentPrompts holds the sha256 digests of the prompts an Antigravity

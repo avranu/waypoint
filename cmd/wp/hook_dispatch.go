@@ -486,11 +486,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		case ev.FullyIdle != nil && !*ev.FullyIdle:
 			// Background work still runs: Antigravity calls the model again
 			// when it ends, with the same last prompt, which is no new one.
+			// Do not expire on the 30m prompt TTL so long background tasks
+			// never clear the session's Unattended guard on resume (2784.1).
 			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
-				c.setHarnessContinuation(in.SessionID, h)
+				c.setBackgroundContinuation(in.SessionID, h)
 			}
 		default:
 			c.clearHarnessPrompt(in.SessionID)
+			c.clearHarnessContinuation(in.SessionID)
 		}
 		if rep.Event == "" {
 			rep.Event = harness.EventStop

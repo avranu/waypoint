@@ -136,32 +136,33 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 		t.Fatalf("TTL + 1ns should expire: prompts = %d, want 2", got)
 	}
 
-	// A pending Stop(fullyIdle=false) continuation expires after harnessPromptTTL
-	// so a never-resumed background task does not swallow a later repeated prompt
-	// or keep unattended mode stuck (2776.1 / 2777.1).
-	const sidContTTL = "conv-agy-cont-ttl"
+	// Background work (Stop with fullyIdle=false) can legitimately run longer
+	// than harnessPromptTTL: resuming with the same last prompt must stay a
+	// continuation and keep the session's Unattended guard intact (2784.1).
+	const sidContBG = "conv-agy-cont-bg-long"
 	before = count()
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
-		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"conversationId": sidContBG, "cwd": cwd, "hookEventName": "PreInvocation",
 		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
-	markSessionUnattended(t, newC(), sidContTTL)
+	markSessionUnattended(t, newC(), sidContBG)
 	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
-		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+		"conversationId": sidContBG, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
 	}, false)
-	now = now.Add(harnessPromptTTL + time.Minute)
+	now = now.Add(harnessPromptTTL + 30*time.Minute)
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
-		"conversationId": sidContTTL, "cwd": cwd, "hookEventName": "PreInvocation",
+		"conversationId": sidContBG, "cwd": cwd, "hookEventName": "PreInvocation",
 		"initialNumSteps": 5, "lastUserInput": "continue",
 	}, false)
-	if got := count() - before; got != 2 {
-		t.Fatalf("expired Stop(fullyIdle=false) continuation should not swallow prompt: prompts = %d, want 2", got)
+	if got := count() - before; got != 1 {
+		t.Fatalf("long background-work resume after >TTL should remain a continuation: prompts = %d, want 1", got)
 	}
-	if !newC().loadState().Unattended[sidContTTL].IsZero() {
-		t.Fatalf("expired Stop(fullyIdle=false) continuation kept unattended flag")
+	if newC().loadState().Unattended[sidContBG].IsZero() {
+		t.Fatalf("long background-work resume after >TTL cleared unattended flag")
 	}
 
-	// Same expiry for a Stop(decision=continue) continuation that never ran.
+	// A Stop(decision=continue) continuation (immediate continuation, not
+	// background work) expires after harnessPromptTTL if never resumed (2776.1).
 	const sidContReasonTTL = "conv-agy-cont-reason-ttl"
 	before = count()
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
@@ -178,27 +179,24 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 		t.Fatalf("expired Stop(continue) continuation should not swallow prompt: prompts = %d, want 2", got)
 	}
 
-	// Pre-upgrade HarnessContinuation entries lack HarnessContinuationAt and
-	// must be treated as expired rather than suppressing prompts forever (2781.1).
-	const sidLegacyCont = "conv-agy-legacy-cont"
+	// A clearing Stop(fullyIdle=true) clears any armed background continuation.
+	const sidClearBG = "conv-agy-clear-bg"
 	before = count()
-	if err := newC().updateState(func(s *State) {
-		if s.HarnessContinuation == nil {
-			s.HarnessContinuation = map[string]string{}
-		}
-		s.HarnessContinuation[sidLegacyCont] = promptDigest("continue")
-		delete(s.HarnessContinuationAt, sidLegacyCont)
-	}); err != nil {
-		t.Fatal(err)
-	}
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
-		"conversationId": sidLegacyCont, "cwd": cwd, "hookEventName": "PreInvocation",
+		"conversationId": sidClearBG, "cwd": cwd, "hookEventName": "PreInvocation",
 		"initialNumSteps": 1, "lastUserInput": "continue",
 	}, false)
-	if got := count() - before; got != 1 {
-		t.Fatalf("pre-upgrade timestampless continuation should not swallow prompt: prompts = %d, want 1", got)
-	}
-	if newC().loadState().HarnessContinuation[sidLegacyCont] != "" {
-		t.Fatalf("expired pre-upgrade continuation entry was not cleared")
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidClearBG, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidClearBG, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": true,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidClearBG, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 2 {
+		t.Fatalf("same prompt after Stop(fullyIdle=true) should fire: prompts = %d, want 2", got)
 	}
 }

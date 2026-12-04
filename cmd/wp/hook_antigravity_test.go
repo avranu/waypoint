@@ -175,7 +175,8 @@ func TestAntigravityHookPayloadAndReplyTranslation(t *testing.T) {
 	}
 
 	// Pre-upgrade state entries with no HarnessPromptMeta (bare or legacy "N|sha"
-	// prefix) still deduplicate matching prompts and treat different ones as new.
+	// prefix): mid-turn calls (invocationNum > 0) stay in the same turn, while
+	// call 0 starts a new turn so a pre-upgrade crashed turn never suppresses a repeat.
 	for _, tc := range []struct {
 		sid    string
 		stored string
@@ -192,10 +193,13 @@ func TestAntigravityHookPayloadAndReplyTranslation(t *testing.T) {
 		}); err != nil {
 			t.Fatal(err)
 		}
-		if c.isNewHarnessTurn(tc.sid, pHash, call0) {
-			t.Errorf("%s: matching no-meta digest should not be new", tc.sid)
+		if c.isNewHarnessTurn(tc.sid, pHash, call1) {
+			t.Errorf("%s: mid-turn call1 against matching no-meta digest should not be new", tc.sid)
 		}
-		if !c.isNewHarnessTurn(tc.sid, promptDigest("other prompt"), call0) {
+		if !c.isNewHarnessTurn(tc.sid, pHash, call0) {
+			t.Errorf("%s: call0 against matching no-meta digest should start a new turn", tc.sid)
+		}
+		if !c.isNewHarnessTurn(tc.sid, promptDigest("other prompt"), call1) {
 			t.Errorf("%s: different prompt against no-meta digest should be new", tc.sid)
 		}
 	}
