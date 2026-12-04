@@ -258,6 +258,96 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
 		}
 	})
+
+	t.Run("disputed rejection and rejected check finding never count as verified", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Disputed auth bypass")
+		e.mark(r1, "rejected")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		// Check disagrees with the agent's rejection of the high finding!
+		e.endCheck(e.box, "done", "[1.1] Rejection is wrong: bypass is reachable")
+		e.s.Wait()
+		var checkID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+			t.Fatal(err)
+		}
+		chkFull, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+		if err != nil || len(chkFull.Findings) != 1 {
+			t.Fatalf("check = %+v, %v", chkFull, err)
+		}
+		// Agent rejects the check's disagreement too -> Round 1 schedules Round 2.
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "rejected", Note: "Stand by rejection"}); err != nil {
+			t.Fatal(err)
+		}
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil || res.Held == "" {
+			t.Fatalf("round 1 after rejected check disagreement = %+v, %v", res, err)
+		}
+		// Park OpenLLMs on Round 2: reviewer re-raises the same high finding, agent
+		// rejects it again, and check fails. Because Round 1's check DISPUTED the
+		// rejection, it must NOT count as verified repeat-suppression!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Disputed auth bypass")
+		e.mark(r2, "rejected")
+		res2, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res2, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res2, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.Pull != nil || res2.Held == "" {
+			t.Fatalf("round 2 suppressed re-raise of DISPUTED round 1 rejection: %+v", res2)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+
+	t.Run("round 2 parked after unchecked round 1 still treats medium finding as unscoredLater", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Round 1 fixed finding")
+		e.mark(r1, "fixed")
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil || res.Held == "" {
+			t.Fatalf("round 1 after failed check = %+v, %v; want held for round 2", res, err)
+		}
+		// Park OpenLLMs on Round 2 with a new medium finding. Even though Round 1's
+		// unverified fixed finding was dropped from againEarlier, Round 2 has
+		// index == 2 > 1 so unscoredLater MUST still order Round 3 (not AgainNoModel)!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Round 2 medium finding")
+		_, au2 := e.roundAuditRow(r2)
+		e.exec(`UPDATE code_audit_findings SET severity = 'medium' WHERE audit_id = ?`, au2.ID)
+		e.mark(r2, "fixed")
+		res2, err := e.shipChecked(e.box, e.task.Key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.Pull != nil || res2.Held == "" {
+			t.Fatalf("round 2 failed open as first round after unchecked round 1: %+v", res2)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
 }
 
 // WP-2122: a healthy LLM decider must NEVER be overridden or pre-filtered by

@@ -490,25 +490,30 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 	if curIssue.Valid {
 		// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
 		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
-			WHERE w.kind = 'review' AND w.issue_id = cur.issue_id AND w.id < cur.id AND w.before_pr != '' AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
+			WHERE w.kind = 'review' AND w.issue_id = cur.issue_id AND w.id < cur.id AND w.before_pr != ''
+				AND NOT (w.state = ? AND w.reason = ?)
+				AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
 				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
 				AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = w.issue_id AND r.id >= w.run_id AND r.id < ?
 					AND (r.ended_at IS NULL OR r.outcome NOT IN ('paused', 'expired', 'timeout')))
 				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
 					WHERE dw.issue_id = cur.issue_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND NOT (dw.state = ? AND dw.reason = ?)
 						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
-			ORDER BY w.id`, round, run, AgainReview, AgainProbe, int64(math.MinInt64))
+			ORDER BY w.id`, round, RoundInterrupted, roundRestarted, run, AgainReview, AgainProbe, RoundInterrupted, roundRestarted, int64(math.MinInt64))
 	} else {
 		// #nosec G202 -- roundBranchSQL is a fixed expression over an alias named here; values are bound
 		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id FROM work_log w JOIN work_log cur ON cur.id = ?
 			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS cur.session_id AND w.id < cur.id AND w.before_pr != ''
 				AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
+				AND NOT (w.state = ? AND w.reason = ?)
 				AND (w.state IN ('running', 'done') OR EXISTS (SELECT 1 FROM review_again_decisions d0 WHERE d0.round_id = w.id))
 				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
 				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
 					WHERE dw.issue_id IS NULL AND dw.session_id IS cur.session_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND NOT (dw.state = ? AND dw.reason = ?)
 						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
-			ORDER BY w.id`, round, AgainReview, AgainProbe, int64(math.MinInt64))
+			ORDER BY w.id`, round, RoundInterrupted, roundRestarted, AgainReview, AgainProbe, RoundInterrupted, roundRestarted, int64(math.MinInt64))
 	}
 	if err != nil {
 		return nil, err
@@ -558,8 +563,9 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 					AND (r.ended_at IS NULL OR r.outcome NOT IN ('paused', 'expired', 'timeout')))
 				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
 					WHERE dw.issue_id = cur.issue_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND NOT (dw.state = ? AND dw.reason = ?)
 						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
-			ORDER BY w.id`, round, run, AgainReview, AgainProbe, int64(math.MinInt64))
+			ORDER BY w.id`, round, run, AgainReview, AgainProbe, RoundInterrupted, roundRestarted, int64(math.MinInt64))
 	} else {
 		// #nosec G202 -- constant SQL fragments; values are bound
 		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id, w.state FROM work_log w JOIN work_log cur ON cur.id = ?
@@ -569,8 +575,9 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
 				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
 					WHERE dw.issue_id IS NULL AND dw.session_id IS cur.session_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND NOT (dw.state = ? AND dw.reason = ?)
 						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
-			ORDER BY w.id`, round, AgainReview, AgainProbe, int64(math.MinInt64))
+			ORDER BY w.id`, round, AgainReview, AgainProbe, RoundInterrupted, roundRestarted, int64(math.MinInt64))
 	}
 	if err != nil {
 		return nil, nil, nil, err
@@ -608,7 +615,19 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 		}
 		doneChecks, derr := s.allRoundCheckIDs(ctx, s.db.R, e.id, true)
 		if derr == nil && len(doneChecks) > 0 {
-			checked[e.id] = true
+			// Only mark the round's rejections as verified when its done mark
+			// checks raised zero disagreements (disputed rejections never count
+			// as verified repeat-suppression targets, WP-2122).
+			var disputes int
+			args := make([]any, len(doneChecks))
+			for i, id := range doneChecks {
+				args[i] = id
+			}
+			ph := "(" + strings.TrimSuffix(strings.Repeat("?,", len(doneChecks)), ",") + ")"
+			// #nosec G202 -- ph is a placeholder list of "?"
+			if qerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id IN `+ph, args...).Scan(&disputes); qerr == nil && disputes == 0 {
+				checked[e.id] = true
+			}
 		}
 	}
 	l.in = "(" + strings.Join(list, ", ") + ")"
@@ -838,7 +857,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if d.arm != "" {
 		return "", "", record()
 	}
-	unscoredLater := d.labels == 1 && len(earlier) > 0
+	unscoredLater := d.labels == 1 && (len(earlier) > 0 || d.index > 1)
 	d.arm = AgainReview
 	why := d.why(bar)
 	if unscoredLater {
@@ -1674,6 +1693,26 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 	if arm != AgainCap || blocking <= 0 {
 		return 0, 0, nil
 	}
+	// A later clean review round (done, zero findings, no decision row) lifts
+	// the cap block: the defects were fixed and a fresh review confirmed it.
+	var cleanID int64
+	if qerr := s.db.R.QueryRowContext(ctx, `SELECT w.id
+		FROM work_log w
+		WHERE w.id > ? AND w.kind = 'review' AND w.state = 'done' AND w.before_pr != ''
+			AND json_valid(w.before_pr)
+			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
+			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
+			AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
+		ORDER BY w.id DESC LIMIT 1`, roundID, repo, branch).Scan(&cleanID); qerr == nil && cleanID != 0 {
+		if cleanAID, aerr := s.effectiveRoundAuditID(ctx, s.db.R, cleanID); aerr == nil && cleanAID != 0 {
+			if ca, cerr := s.auditRow(ctx, cleanAID); cerr == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() {
+				var cnt int
+				if ferr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id = ?`, cleanAID).Scan(&cnt); ferr == nil && cnt == 0 {
+					return 0, 0, nil
+				}
+			}
+		}
+	}
 	if prID != 0 {
 		aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, roundID)
 		if aerr == nil && aid != 0 {
@@ -1711,9 +1750,11 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 		}
 	}
 	// #nosec G202 -- inClause is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, coalesce(ca.purpose, ''), f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
-		FROM work_log w JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		FROM work_log w
+		JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		JOIN code_audits ca ON ca.id = f.audit_id
 		WHERE w.id IN `+inClause+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, againEarlierRead)
 	if err != nil {
 		return nil, err
@@ -1723,11 +1764,12 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 	for rows.Next() {
 		var f againFinding
 		var roundID int64
-		if err := rows.Scan(&f.id, &roundID, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
+		var purpose string
+		if err := rows.Scan(&f.id, &roundID, &purpose, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
 			return nil, err
 		}
 		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
-		f.verified = checked[roundID]
+		f.verified = checked[roundID] && purpose != AuditCheck
 		if unverified[roundID] && !f.filed {
 			continue
 		}
@@ -1834,9 +1876,12 @@ const againAuditSQL = `coalesce(` + againOwnSQL + `, ` + againReviewerSQL + `)`
 // session's marks (checkMarks) when done; againAuditsSQL is the set of audits
 // whose findings belong to the round: againAuditSQL and every done check audit
 // (both the initial :check and any commit-keyed :check:<sha>, WP-2120).
+// Uses a BINARY range [':check', ':check;') so SQLite uses code_audits_request_key
+// instead of scanning on LIKE.
 const (
-	againCheckSQL  = `(SELECT ca.id FROM code_audits ca WHERE (ca.request_key = 'review-round:' || w.id || ':check' OR ca.request_key LIKE 'review-round:' || w.id || ':check:%') AND ca.status = 'done')`
-	againAuditsSQL = `(SELECT ca.id FROM code_audits ca WHERE ca.id = ` + againAuditSQL + ` OR ((ca.request_key = 'review-round:' || w.id || ':check' OR ca.request_key LIKE 'review-round:' || w.id || ':check:%') AND ca.status = 'done'))`
+	againCheckRangeSQL = `(ca.request_key >= 'review-round:' || w.id || ':check' AND ca.request_key < 'review-round:' || w.id || ':check;' AND (ca.request_key = 'review-round:' || w.id || ':check' OR ca.request_key >= 'review-round:' || w.id || ':check:'))`
+	againCheckSQL      = `(SELECT ca.id FROM code_audits ca WHERE ` + againCheckRangeSQL + ` AND ca.status = 'done')`
+	againAuditsSQL     = `(SELECT ca.id FROM code_audits ca WHERE ca.id = ` + againAuditSQL + ` UNION SELECT ca.id FROM code_audits ca WHERE ` + againCheckRangeSQL + ` AND ca.status = 'done')`
 )
 
 // againHeldSQL is, over code_audit_findings as f, whether a session's mark
@@ -2237,18 +2282,22 @@ func parseCheckAuditKey(key string) (round int64, sha string, ok bool) {
 	return r, suffix, true
 }
 
-// roundCheckMatchSQL returns a SQL predicate matching both the initial :check
-// and any commit-keyed :check:<sha> audit for roundExpr on table alias.
+// roundCheckMatchSQL returns an index-friendly BINARY range predicate matching
+// both the initial :check and any commit-keyed :check:<sha> audit for
+// roundExpr on table alias (ASCII ':' 58 < ';' 59, using code_audits_request_key).
 func roundCheckMatchSQL(alias, roundExpr string) string {
-	return "(" + alias + ".request_key = 'review-round:' || " + roundExpr + " || ':check' OR " + alias + ".request_key LIKE 'review-round:' || " + roundExpr + " || ':check:%')"
+	base := "'review-round:' || " + roundExpr + " || ':check'"
+	return "(" + alias + ".request_key >= " + base + " AND " + alias + ".request_key < " + base + " || ';' AND (" + alias + ".request_key = " + base + " OR " + alias + ".request_key >= " + base + " || ':'))"
 }
 
 // latestRoundCheckID returns the newest check audit ID for round (0 if none).
 func (s *Service) latestRoundCheckID(ctx context.Context, q queryer, round int64) (int64, error) {
 	base := fmt.Sprintf(checkAuditKey, round)
 	var id int64
-	err := q.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? OR request_key LIKE ? ORDER BY id DESC LIMIT 1`,
-		base, base+":%").Scan(&id)
+	err := q.QueryRowContext(ctx, `SELECT id FROM code_audits
+		WHERE request_key >= ? AND request_key < ? AND (request_key = ? OR request_key >= ?)
+		ORDER BY id DESC LIMIT 1`,
+		base, base+";", base, base+":").Scan(&id)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, nil
 	}
@@ -2258,8 +2307,8 @@ func (s *Service) latestRoundCheckID(ctx context.Context, q queryer, round int64
 // allRoundCheckIDs returns every check audit ID for round ordered oldest first.
 func (s *Service) allRoundCheckIDs(ctx context.Context, q queryer, round int64, doneOnly bool) ([]int64, error) {
 	base := fmt.Sprintf(checkAuditKey, round)
-	query := `SELECT id FROM code_audits WHERE (request_key = ? OR request_key LIKE ?)`
-	args := []any{base, base + ":%"}
+	query := `SELECT id FROM code_audits WHERE request_key >= ? AND request_key < ? AND (request_key = ? OR request_key >= ?)`
+	args := []any{base, base + ";", base, base + ":"}
 	if doneOnly {
 		query += ` AND status = ?`
 		args = append(args, AuditDone)
@@ -2287,11 +2336,11 @@ func (s *Service) fixedAfterCheck(ctx context.Context, q queryer, round, auditID
 			OR (
 				(f.audit_id = ? OR f.audit_id IN (
 					SELECT ca.id FROM code_audits ca
-					WHERE (ca.request_key = ? OR ca.request_key LIKE ?) AND ca.id < ?
+					WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.id < ?
 				))
 				AND coalesce(f.decided_at, 0) > ?
 			)
-		)`, latestCheckID, auditID, base, base+":%", latestCheckID, checkCreatedAt).Scan(&fixed, &maxAt)
+		)`, latestCheckID, auditID, base, base+";", base, base+":", latestCheckID, checkCreatedAt).Scan(&fixed, &maxAt)
 	return fixed, maxAt, err
 }
 
@@ -2328,7 +2377,8 @@ func (s *Service) roundCheckForHead(ctx context.Context, round int64, headSHA st
 	}
 	base := fmt.Sprintf(checkAuditKey, round)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, coalesce(to_sha, '') FROM code_audits
-		WHERE (request_key = ? OR request_key LIKE ?) AND status = ? ORDER BY id DESC`, base, base+":%", AuditDone)
+		WHERE request_key >= ? AND request_key < ? AND (request_key = ? OR request_key >= ?) AND status = ? ORDER BY id DESC`,
+		base, base+";", base, base+":", AuditDone)
 	if err != nil {
 		return 0, err
 	}
@@ -2406,14 +2456,24 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		headSHA := strings.TrimSpace(bp.HeadSHA)
 		headMoved := headSHA != "" && toSHA != "" && !sameSHA(headSHA, toSHA)
 		// If the branch returned to an earlier commit (A -> B -> A) that already
-		// has a clean done check audit with no subsequent fixed marks, reuse it
-		// instead of stranding on a deduped RequestAudit call.
-		if headMoved {
+		// has a clean done check audit with no subsequent fixed marks (neither on
+		// the latest check nor on any check newer than A), reuse it instead of
+		// stranding on a deduped RequestAudit call.
+		if headMoved && !fixedPost {
 			if prevID, perr := s.roundCheckForHead(ctx, round, headSHA); perr == nil && prevID != 0 {
 				var prevCreated int64
 				if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, prevID).Scan(&prevCreated) == nil {
-					if prevFixed, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, audit, prevID, prevCreated); ferr == nil && !prevFixed {
-						return doneChecks, prevID, "", false, false, nil
+					base := fmt.Sprintf(checkAuditKey, round)
+					var newerFixed int
+					nerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
+						JOIN code_audits ca ON ca.id = f.audit_id
+						WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?)
+							AND ca.id > ? AND f.state = 'fixed'`,
+						base, base+";", base, base+":", prevID).Scan(&newerFixed)
+					if nerr == nil && newerFixed == 0 {
+						if prevFixed, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, audit, prevID, prevCreated); ferr == nil && !prevFixed {
+							return doneChecks, prevID, "", false, false, nil
+						}
 					}
 				}
 			}
@@ -2427,7 +2487,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				return doneChecks, cid, "", false, false, nil
 			}
 			if toSHA != "" && sameSHA(headSHA, toSHA) {
-				return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but %s is still at that same commit. Commit and push your fix (or update the mark if no code change was needed), then run `wp ship`.", cid, short(toSHA), bp.Branch), false, false, nil
+				return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but %s is still at that same commit. Commit and push your fix, then run `wp ship` (or, for a finding on check audit #%d itself, update its mark if no code change was needed).", cid, short(toSHA), bp.Branch, cid), false, false, nil
 			}
 			newKey, err := s.nextCheckAuditKey(ctx, round, headSHA)
 			if err != nil {
@@ -2929,7 +2989,8 @@ func (bp *beforePR) clearShip() {
 	bp.ShippedHeadSHA, bp.ShippedHeadTime = "", 0
 	bp.ShipTries, bp.ShipFirst, bp.ShipNext, bp.ShipTold = 0, 0, 0, false
 	bp.ShipErr, bp.ShipDone, bp.ShipRefused, bp.ShipStop = "", false, false, ""
-	bp.TakenBy, bp.TakenAt, bp.CheckErr = 0, 0, ""
+	bp.TakenBy, bp.TakenAt, bp.CheckErr, bp.CheckErrAt = 0, 0, "", 0
+	bp.CapBlocking = 0
 	bp.facts = nil
 }
 

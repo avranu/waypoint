@@ -518,3 +518,182 @@ func TestWP2120FailedFollowupCheckOverridesEarlierDoneCheck(t *testing.T) {
 		t.Fatalf("reviewedHead still returned old check SHA %q despite newer check_err", pin)
 	}
 }
+
+// Audit 2800.7: revisiting commit A (SHA2) after a newer check B (SHA3) found
+// a problem that the agent marked fixed must NOT reuse check A to bypass
+// verification of B's fix.
+func TestWP2120RevisitedHeadDoesNotIgnoreNewerCheckFix(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed in A"}); err != nil {
+		t.Fatal(err)
+	}
+	// Check A on SHA2 agrees cleanly (0 findings).
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check A.")
+	e.s.Wait()
+	checkA := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkA.Job == nil {
+		t.Fatal("expected check job A")
+	}
+	// Inject a transient forge error on CreatePR so the round stays open for SHA3.
+	e.g.createErr = &forgeAPIError{status: 502, body: "temp"}
+	e.finishAuditAtSHA(checkA.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Clear decision row so we can simulate pushing B (SHA3) before deciding.
+	e.exec(`DELETE FROM review_again_decisions WHERE round_id = ?`, r1)
+	e.exec(`UPDATE work_log SET state = 'running' WHERE id = ?`, r1)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	resB, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(resB.Held, "checking") {
+		t.Fatalf("ship at B = %+v, %v", resB, err)
+	}
+	e.stopWith("Waiting for check B.")
+	e.s.Wait()
+	checkB := e.poll(e.admin, e.box, RunnerPoll{})
+	if checkB.Job == nil {
+		t.Fatal("expected check job B")
+	}
+	e.finishAuditAtSHA(checkB.Job, lineageSHA3, "high", "[1.1] Broken fix in B")
+	var checkBID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf("review-round:%d:check:%s", r1, lineageSHA3[:12])).Scan(&checkBID); err != nil {
+		t.Fatal(err)
+	}
+	checkBFull, err := e.s.GetAudit(e.ctx, e.admin, checkBID)
+	if err != nil || len(checkBFull.Findings) != 1 {
+		t.Fatalf("checkB = %+v, %v", checkBFull, err)
+	}
+	// Agent marks B's finding fixed, then ships with HEAD back at SHA2 (A).
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkBFull.Findings[0].ID}, State: "fixed", Note: "Fixed B"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	resRevisit, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("revisited ship at A after B fixed: %v", err)
+	}
+	if resRevisit.Pull != nil || !strings.Contains(resRevisit.Held, "checking") {
+		t.Fatalf("revisited ship at A bypassed B's fixed mark by reusing check A: %+v", resRevisit)
+	}
+}
+
+// Audit 2800.8: reviewFirstAtStop must NOT swallow Stops for done rounds whose
+// before_pr already recorded ship_done=true or ship_stop!="".
+func TestWP2120StopHookIgnoresShippedOrStoppedDoneRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc fix")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check job")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low", "[1.1] Still bad")
+	var check1ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&check1ID); err != nil {
+		t.Fatal(err)
+	}
+	checkFull, err := e.s.GetAudit(e.ctx, e.admin, check1ID)
+	if err != nil || len(checkFull.Findings) != 1 {
+		t.Fatalf("check1 = %+v, %v", checkFull, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkFull.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	// Make it a taskless done round with ship_done=true and no decision row.
+	e.exec(`UPDATE work_log SET state = 'done', issue_id = NULL, run_id = NULL, before_pr = json_set(before_pr, '$.ship_done', json('true')) WHERE id = ?`, r1)
+	x, err := scanSession(e.s.db.R.QueryRow(`SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, e.session), e.s.nowMS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	var handled bool
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		_, h, err := e.s.reviewFirstAtStop(e.ctx, t, x, &HookEvent{Event: "Stop"}, nil, e.s.nowMS())
+		handled = h
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if handled {
+		t.Fatal("reviewFirstAtStop swallowed Stop for a done round with ship_done=true")
+	}
+	// Same when ship_stop is non-empty.
+	e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.ship_done', json('false'), '$.ship_stop', 'released') WHERE id = ?`, r1)
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		_, h, err := e.s.reviewFirstAtStop(e.ctx, t, x, &HookEvent{Event: "Stop"}, nil, e.s.nowMS())
+		handled = h
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if handled {
+		t.Fatal("reviewFirstAtStop swallowed Stop for a done round with ship_stop!=''")
+	}
+}
+
+// Audit 2800.9: check-audit lookups must use code_audits_request_key (INDEX
+// SEARCH) instead of a full table SCAN on code_audits.
+func TestWP2120CheckAuditQueriesUseRequestKeyIndex(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	assertUsesIndex := func(name, query string, args ...any) {
+		t.Helper()
+		rows, err := e.s.db.R.Query("EXPLAIN QUERY PLAN "+query, args...)
+		if err != nil {
+			t.Fatalf("%s EXPLAIN failed: %v", name, err)
+		}
+		defer rows.Close()
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		joined := strings.Join(plan, "\n")
+		if strings.Contains(joined, "SCAN code_audits") || strings.Contains(joined, "SCAN ca") {
+			t.Errorf("%s did a full table SCAN on code_audits:\n%s", name, joined)
+		}
+		if !strings.Contains(joined, "code_audits_request_key") {
+			t.Errorf("%s did not use code_audits_request_key:\n%s", name, joined)
+		}
+	}
+	base := fmt.Sprintf(checkAuditKey, 42)
+	assertUsesIndex("latestRoundCheckID",
+		`SELECT id FROM code_audits WHERE request_key >= ? AND request_key < ? AND (request_key = ? OR request_key >= ?) ORDER BY id DESC LIMIT 1`,
+		base, base+";", base, base+":")
+	assertUsesIndex("allRoundCheckIDs",
+		`SELECT id FROM code_audits WHERE request_key >= ? AND request_key < ? AND (request_key = ? OR request_key >= ?) AND status = ? ORDER BY id ASC`,
+		base, base+";", base, base+":", AuditDone)
+	assertUsesIndex("againUsefulSQL",
+		`SELECT w.id FROM work_log w WHERE w.id = ? AND `+againUsefulSQL,
+		42)
+}

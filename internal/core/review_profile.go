@@ -340,6 +340,9 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 			group = 0
 		case state == "rejected" && checked[roundID]:
 			group = 0
+		case state == "rejected":
+			status = "rejected, unverified"
+			group = 1
 		case state == "fixed":
 			if unv {
 				status = "fixed, unverified"
@@ -371,7 +374,7 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		lines = append(lines, fmt.Sprintf("... (%d additional earlier findings omitted for length)", omitted))
 	}
 	if len(lines) > 0 {
-		b.WriteString("Earlier review rounds of this change raised these, and the agent marked them as shown. Don't report them again unless a fix didn't work or a rejection's reason is wrong (then say so, and why); spend this review on what they missed.\n<earlier>\n")
+		b.WriteString("Earlier review rounds of this change raised these, and the agent marked them as shown. Don't report verified rejections or filed items again unless a rejection's reason is wrong (then say so, and why); re-check any entry marked `unverified` against the code and report it if the problem still stands; spend this review on what they missed.\n<earlier>\n")
 		b.WriteString(strings.Join(lines, "\n"))
 		b.WriteString("\n</earlier>\n\n")
 	}

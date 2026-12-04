@@ -573,9 +573,9 @@ func (s *Service) roundCheckState(ctx context.Context, q queryer, round, auditID
 	base := fmt.Sprintf(checkAuditKey, round)
 	var todoCount int
 	if err := q.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
-		WHERE f.audit_id IN (SELECT ca.id FROM code_audits ca WHERE (ca.request_key = ? OR ca.request_key LIKE ?) AND ca.status = ?)
+		WHERE f.audit_id IN (SELECT ca.id FROM code_audits ca WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?) AND ca.status = ?)
 		AND f.state IN ('open', 'confirmed') AND NOT `+findingFiledSQL,
-		base, base+":%", AuditDone).Scan(&todoCount); err != nil {
+		base, base+";", base, base+":", AuditDone).Scan(&todoCount); err != nil {
 		return info, err
 	}
 	if todoCount > 0 {
@@ -979,8 +979,8 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 		base := fmt.Sprintf(checkAuditKey, id)
 		if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
 			WHERE state = 'queued' AND session_id = ?
-			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE (c.request_key = ? OR c.request_key LIKE ?) AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
-			r.sessionID.Int64, fmt.Sprintf("review:%d", id), base, base+":%"); cerr != nil {
+			AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key >= ? AND c.request_key < ? AND (c.request_key = ? OR c.request_key >= ?) AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
+			r.sessionID.Int64, fmt.Sprintf("review:%d", id), base, base+";", base, base+":"); cerr != nil {
 			s.log.WarnContext(ctx, "drop the review and check news of an ended round", "round", id, "session", r.sessionID.Int64, "err", cerr)
 		}
 		return

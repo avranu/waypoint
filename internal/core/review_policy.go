@@ -89,7 +89,7 @@ func (p againPolicy) settle(c *againDecision, fs, earlier []againFinding, ans ma
 	if c.unread = f.unread; f.unread {
 		c.unchecked++
 	}
-	unscoredLater := !scored && len(earlier) > 0
+	unscoredLater := !scored && (len(earlier) > 0 || c.index > 1)
 	c.need = p.needFor(c.index)
 	seriousCalls := c.serious > 0 || c.seriousUnchecked > 0
 	calls := seriousCalls || c.weight > 0 && c.weight >= c.need || c.unchecked > 0

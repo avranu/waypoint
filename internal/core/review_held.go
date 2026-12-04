@@ -401,10 +401,7 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 		nextBP.HeadSHA = tip
 		nextBP.HeadTime = at / 1000
 		nextBP.PrevHeadSHA = prevHead
-		nextBP.ShippedHeadSHA, nextBP.ShippedHeadTime = "", 0
-		nextBP.ShipTries, nextBP.ShipFirst, nextBP.ShipNext, nextBP.ShipTold = 0, 0, 0, false
-		nextBP.ShipErr, nextBP.ShipRefused, nextBP.ShipStop, nextBP.ShipDone = "", false, "", false
-		nextBP.CapBlocking = 0
+		nextBP.clearShip()
 		raw, err := json.Marshal(nextBP)
 		if err != nil {
 			return err
@@ -609,7 +606,9 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
 				}
-				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur.ArmedAt != nil {
+				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedPR(cur) {
+					armed = true
+				} else if perr == nil && cur.ArmedAt != nil {
 					if err := s.declineAutoArm(ctx, actor, pr.ID); err != nil {
 						notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
 					} else {

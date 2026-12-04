@@ -446,9 +446,12 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	if capRound != 0 && capBlocking > 0 {
 		s.carryAudits(ctx, capRound, res.Pull.ID, res.Pull.Number)
-		res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(capBlocking, "critical or high finding"))
-		if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
-			s.log.WarnContext(ctx, "decline auto-merge after round cap with standing blocking defects", "pr", existing, "err", derr)
+		cur, perr := s.prByID(ctx, s.db.R, existing)
+		if perr != nil || !humanArmedPR(cur) {
+			res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(capBlocking, "critical or high finding"))
+			if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
+				s.log.WarnContext(ctx, "decline auto-merge after round cap with standing blocking defects", "pr", existing, "err", derr)
+			}
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -458,13 +461,23 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	return res, nil
 }
 
+// humanArmedPR reports whether a person explicitly armed pr (as opposed to an
+// agent, Merge automatically, an automation, or the automerge label).
+func humanArmedPR(pr *PullRequest) bool {
+	return pr != nil && pr.ArmedAt != nil && pr.ArmedAgent == "" && !pr.ArmedLabel
+}
+
 // declineAutoArm marks a pull request so Merge automatically will not arm it,
-// and disarms it if already armed. Used when a pre-PR review round opens a PR
-// unarmed (e.g., round cap with standing critical/high defects, WP-2121).
+// and disarms any non-human arm. Used when a pre-PR review round opens a PR
+// unarmed (e.g., round cap with standing critical/high defects, WP-2121). A
+// person who reviewed and armed the pull request by hand keeps their arm.
 func (s *Service) declineAutoArm(ctx context.Context, actor *Actor, prID int64) error {
 	cur, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return err
+	}
+	if humanArmedPR(cur) {
+		return nil
 	}
 	if cur.ArmedAt != nil {
 		derr := s.DisarmMerge(ctx, actor, prID)

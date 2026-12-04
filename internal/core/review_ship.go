@@ -113,8 +113,8 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 	}
 	if ca.ToSHA != "" && sameSHA(tip, ca.ToSHA) {
 		if ca.sessionID != 0 {
-			msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or update the mark if no code change was needed).",
-				r.label(), ca.ID, short(ca.ToSHA), bp.Branch)
+			msg := fmt.Sprintf("You marked a finding fixed after the check of your marks on %s's adversarial review (audit #%d at %s), but %s on the forge is still at that commit. Commit and push your fix and run `wp ship` (or, for a finding on check audit #%d itself, update its mark if no code change was needed).",
+				r.label(), ca.ID, short(ca.ToSHA), bp.Branch, ca.ID)
 			s.messageSession(ctx, ca, msg, fmt.Sprintf("check:%d:unpushed", ca.ID))
 			s.log.InfoContext(ctx, "post-Stop fixed-after-check: fix not pushed; queued reminder", "round", roundID, "check", ca.ID, "sha", short(tip))
 		}

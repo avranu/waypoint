@@ -74,8 +74,11 @@ type beforePR struct {
 	TakenBy int64 `json:"taken_by,omitempty"`
 	TakenAt int64 `json:"taken_at,omitempty"`
 	// CheckErr is why the check of the session's marks couldn't be asked
-	// (RequestAudit failed): the check didn't run (checkDidntRun).
-	CheckErr string `json:"check_err,omitempty"`
+	// (RequestAudit failed): the check didn't run (checkDidntRun). CheckErrAt
+	// records when it happened (unix ms) so a newer failed check request
+	// overrides an older finished check.
+	CheckErr   string `json:"check_err,omitempty"`
+	CheckErrAt int64  `json:"check_err_at,omitempty"`
 	// BodyInputs are what a model rewords the body from (WP-55): a pull
 	// request Waypoint opens keeps them as the direct open would. They go
 	// and come with Body.
@@ -1486,6 +1489,8 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != ''
 			AND (w.state IN ('pending', 'running')
 				OR (w.state = 'done'
+					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
+					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_stop') END, '') = ''
 					AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
 					AND EXISTS (SELECT 1 FROM code_audits ca WHERE `+roundCheckMatchSQL("ca", "w.id")+`)))
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL))

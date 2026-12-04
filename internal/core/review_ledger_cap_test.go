@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 )
 
 // WP-2121: filed follow-ups (confirmed --issue KEY) must render as filed with
@@ -290,6 +291,102 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if hmr == nil || (!hmr.Armed && !hmr.Merged) {
 			t.Fatalf("human MergePR(WhenReady) = %+v, want armed or merged", hmr)
 		}
+		// Audit 2800.1: a later agent wp ship on the human-armed PR must NOT disarm it.
+		res3, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil {
+			t.Fatalf("agent wp ship after human arm: %v", err)
+		}
+		if res3.UnarmedReason != "" {
+			t.Fatalf("agent wp ship set UnarmedReason=%q on human-armed PR", res3.UnarmedReason)
+		}
+		var armedAfter *int64
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&armedAfter); err != nil {
+			t.Fatal(err)
+		}
+		if armedAfter == nil {
+			t.Fatal("later agent wp ship disarmed auto-merge that a person explicitly set")
+		}
+	})
+
+	t.Run("clean later review lifts round-cap merge block", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r10, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Critical race")
+		for i := 1; i < reviewRoundsCap; i++ {
+			e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+				SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r10)
+		}
+		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+		if err != nil || len(full.Findings) != 1 {
+			t.Fatalf("sonnet audit = %+v, %v", full, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+			t.Fatal(err)
+		}
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+		if res, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		}); err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 10 ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for round 10 check.")
+		e.s.Wait()
+		checkClaim := e.poll(e.admin, e.box, RunnerPoll{})
+		if checkClaim.Job == nil {
+			t.Fatal("expected check job")
+		}
+		e.finishAuditAtSHA(checkClaim.Job, lineageSHA2, "low")
+		e.s.Wait()
+		var prID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+			t.Fatal(err)
+		}
+		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", prID); err != nil || blk == 0 {
+			t.Fatalf("expected active cap block before clean review, got blk=%d err=%v", blk, err)
+		}
+		// Now run a clean later review round (wp ship --review, 0 findings) on the same branch.
+		e.setClock(e.clockNow().Add(time.Minute))
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+		resRev, err := e.ship(e.task.Key, ShipReview, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA3
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || resRev.Held == "" {
+			t.Fatalf("ship --review after cap = %+v, %v", resRev, err)
+		}
+		e.stopWith("Waiting for clean review.")
+		e.tick(61 * time.Second)
+		cleanClaim := e.poll(e.admin, e.box, RunnerPoll{})
+		if cleanClaim.Job == nil {
+			t.Fatal("expected clean review audit job")
+		}
+		e.finishAuditAtSHA(cleanClaim.Job, lineageSHA3, "low")
+		e.s.Wait()
+		rClean := e.newestRoundID()
+		e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, rClean)
+		// Clean review must lift the cap block.
+		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", prID); err != nil || blk != 0 {
+			t.Fatalf("clean later review failed to lift cap block: blk=%d err=%v", blk, err)
+		}
+		resClean, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA3
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil {
+			t.Fatalf("ship after clean review: %v", err)
+		}
+		if resClean.UnarmedReason != "" {
+			t.Fatalf("ship after clean review still reported UnarmedReason=%q", resClean.UnarmedReason)
+		}
+		mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+		if err != nil || mr == nil || mr.ByHand || !mr.Armed {
+			t.Fatalf("agent MergePR after clean review = %+v, %v; want armed", mr, err)
+		}
 	})
 
 	t.Run("forge 502 retry at cap preserves unarmed reason and carries audit", func(t *testing.T) {
@@ -393,4 +490,98 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal("PR with zero blocking defects at round cap was NOT armed")
 		}
 	})
+}
+
+// Audit 2800.5: an unverified rejection from an interrupted or unchecked round
+// must be explicitly tagged "(high, rejected, unverified)" in roundContext so
+// the next reviewer is not steered away from re-checking it.
+func TestWP2121UnverifiedRejectionTaggedInRoundContext(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Unchecked rejected auth issue")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Not reachable"}); err != nil {
+		t.Fatal(err)
+	}
+	// Interrupt r1 before any mark check and schedule successor round 2.
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("expected successor round")
+	}
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	if !strings.Contains(ctxText, "(high, rejected, unverified)") {
+		t.Fatalf("roundContext missing '(high, rejected, unverified)' tag:\n%s", ctxText)
+	}
+}
+
+// Audit 2800.6 & 2800.11: when startOverAfterMove interrupts a round that
+// already recorded a non-review decision (holdOnly path) and had check_err set,
+// the successor round must (a) still preserve earlier findings in roundContext
+// and againEarlier, and (b) clear inherited CheckErr/CheckErrAt/TakenBy so
+// checkDidntRun(successor) is empty.
+func TestWP2121HoldOnlySuccessorPreservesFindingsAndClearsCheckErr(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	followup := e.issue(e.admin, IssueInput{Project: e.p.Key, Title: "Carried filed item"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "medium", "Settled filed issue")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "confirmed", Note: "Tracked", Issue: followup.Key}); err != nil {
+		t.Fatal(err)
+	}
+	// Simulate holdOnly path: reviewAgain recorded a non-review decision (AgainEnough)
+	// and before_pr carried a stale check_err + check_err_at + taken_by before
+	// startOverAfterMove interrupted r1 with roundRestarted and created r2.
+	e.exec(`INSERT INTO review_again_decisions(round_id, issue_id, project_id, audit_id, arm, round_index, created_at)
+		VALUES (?, ?, ?, ?, ?, 1, ?)`, r1, e.task.ID, e.p.ID, sonnetID, AgainEnough, e.s.nowMS())
+	e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.check_err', 'runner down', '$.check_err_at', ?, '$.taken_by', 99) WHERE id = ?`, e.s.nowMS(), r1)
+
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("expected successor round")
+	}
+	// Audit 2800.11: successor must NOT inherit check_err or taken_by.
+	if got := e.s.checkDidntRun(e.ctx, r2); got != "" {
+		t.Fatalf("successor inherited check_err from r1: checkDidntRun=%q", got)
+	}
+	bp2 := roundBeforePR(e.ctx, e.s.db.R, r2)
+	if bp2 == nil || bp2.CheckErr != "" || bp2.CheckErrAt != 0 || bp2.TakenBy != 0 {
+		t.Fatalf("successor before_pr did not clear ship/check state: %+v", bp2)
+	}
+	// Audit 2800.6: successor must STILL see r1's findings in roundContext and againEarlier!
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	if !strings.Contains(ctxText, "Settled filed issue") || !strings.Contains(ctxText, "filed as "+followup.Key) {
+		t.Fatalf("holdOnly successor lost earlier findings in roundContext:\n%s", ctxText)
+	}
+	loop, err := e.s.againLoopOf(e.ctx, r2, e.round(r2).runID.Int64)
+	if err != nil || loop == nil {
+		t.Fatalf("againLoopOf = %+v, %v", loop, err)
+	}
+	if len(loop.earlier) != 0 {
+		t.Fatalf("againLoopOf counted roundRestarted r1: %v", loop.earlier)
+	}
+	earlier, err := e.s.againEarlier(e.ctx, loop, nil)
+	if err != nil {
+		t.Fatalf("againEarlier: %v", err)
+	}
+	found := false
+	for _, f := range earlier {
+		if f.title == "Settled filed issue" && f.filed {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("holdOnly successor lost filed finding in againEarlier: %+v", earlier)
+	}
 }
