@@ -1588,6 +1588,21 @@ func TestGuardBashDollarPaths(t *testing.T) {
 	check(`echo x > "$DIR/.claude/settings.json"`, ruleGuard)
 	check(`echo x > /etc/$F`, ruleHost)
 	check(`D=/etc; echo x > $D/hosts`, ruleHost)
+	// An overwrite the guard can't read leaves the variable possibly unknown,
+	// not only its earlier value; the earlier one may still hold.
+	for _, over := range []string{`D=$(cat f)`, `read D`, `read -r D <<< x`, `IFS= read -r D`, `read -ra D`, `for D in $(ls); do :; done`} {
+		check(`D=notes; `+over+`; echo x > ~/.claude/$D`, ruleGuard)
+		check(`D=/etc; false && `+over+`; echo x > $D/hosts`, ruleHost)
+		check(`D=/tmp/a; `+over+`; echo x > $D/etc/app.conf`, "")
+	}
+	check(`read; echo x > ~/.claude/$REPLY`, ruleGuard)
+	check(`for "" in a b; do :; done`, "")
+	// Every combination of the loop values is checked, or the write refused.
+	nums := "1 2 3 4 5 6 7 8 9"
+	check(`for a in 1 2 3; do for b in `+nums+`; do echo x > out/$a-$b; done; done`, "")
+	check(`for a in `+nums+`; do for b in `+nums+`; do echo x > out/$a-$b; done; done`, ruleGuard)
+	// A variable whose name only occurs in the path's text is not combined.
+	check(`for o in `+nums+`; do for u in `+nums+`; do echo x > out/our; done; done`, "")
 	check(`echo x > `+other+`/$F`, ruleRepo)
 	check(`D=`+other+`; tee $D/a.go`, ruleRepo)
 	check(`echo x > "$DIR/daemon.json"`, ruleHost)

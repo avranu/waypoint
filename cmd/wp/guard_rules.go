@@ -255,6 +255,10 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		if scopedAssigns {
 			g.vars = savedVars
 		}
+		// After the restore: IFS= read -r D still overwrites D.
+		if name == "read" {
+			g.recordRead(args)
+		}
 		if h != nil {
 			return h
 		}
@@ -358,6 +362,20 @@ func (g *guard) setVarValues(name string, vals []string, merge bool) {
 	g.vars[name] = next
 }
 
+// markUnknown records that name may now hold a value the guard can't read.
+// Earlier values stay, since the overwrite may be conditional (WP-2182).
+func (g *guard) markUnknown(name string) {
+	vs, ok := g.vars[name]
+	if !ok {
+		g.setVarValues(name, []string{guardUnknownVal}, true)
+		return
+	}
+	// Added even to a full list, so it is never the value left out.
+	if !slices.Contains(vs, guardUnknownVal) {
+		g.vars[name] = append(slices.Clip(vs), guardUnknownVal)
+	}
+}
+
 func (g *guard) recordAssigns(assigns []string, merge bool) {
 	for _, w := range assigns {
 		name, val, ok := strings.Cut(w, "=")
@@ -373,13 +391,11 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 			continue
 		}
 		exps, fit := expandShellVars(val, g.site.home, g.vars, false)
-		if !fit {
-			delete(g.vars, name)
-			continue
-		}
+		unknown := !fit
 		var resolved []string
 		for _, exp := range exps {
 			if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || len(exp) > maxGuardVarVal {
+				unknown = true
 				continue
 			}
 			if appendOp {
@@ -388,21 +404,20 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 					prev = []string{""}
 				}
 				for _, p := range prev {
-					if len(p)+len(exp) <= maxGuardVarVal {
+					if p != guardUnknownVal && len(p)+len(exp) <= maxGuardVarVal {
 						resolved = append(resolved, p+exp)
+					} else {
+						unknown = true
 					}
 				}
 			} else {
 				resolved = append(resolved, exp)
 			}
 		}
-		if len(resolved) == 0 {
-			if !merge {
-				delete(g.vars, name)
-			}
-			continue
-		}
 		g.setVarValues(name, resolved, merge)
+		if unknown && merge {
+			g.markUnknown(name)
+		}
 	}
 }
 
@@ -1117,8 +1132,6 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		g.chdir(args)
 	case name == "for":
 		g.recordFor(args)
-	case name == "read":
-		g.clearReadVars(args)
 	case name == "git":
 		return g.keep(g.gitHit(args))
 	}
@@ -1126,27 +1139,60 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 }
 
 func (g *guard) recordFor(args []string) {
-	if len(args) < 3 || args[1] != "in" || !isShellVarStart(args[0][0]) {
+	if len(args) < 3 || args[1] != "in" || args[0] == "" || !isShellVarStart(args[0][0]) {
 		return
 	}
 	var vals []string
+	unknown := false
 	for _, raw := range args[2:] {
 		exps, fit := expandShellVars(raw, g.site.home, g.vars, false)
-		if !fit {
-			continue
-		}
+		unknown = unknown || !fit
 		for _, e := range exps {
 			if !strings.Contains(e, "$") && !strings.Contains(e, subPlaceholder) && len(e) <= maxGuardVarVal {
 				vals = append(vals, e)
+			} else {
+				unknown = true
 			}
 		}
 	}
 	g.setVarValues(args[0], vals, true)
+	if unknown {
+		g.markUnknown(args[0])
+	}
 }
 
-func (g *guard) clearReadVars(args []string) {
-	// read may fail or run conditionally, so keep prior tracked values while
-	// allowing dynamic/empty expansion checks to run.
+// recordRead marks the variables read fills from input as unknown.
+func (g *guard) recordRead(args []string) {
+	named := false
+	mark := func(name string) {
+		if name != "" && isShellVarStart(name[0]) {
+			named = true
+			g.markUnknown(name)
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(a) < 2 || a[0] != '-' {
+			mark(a)
+			continue
+		}
+		// The first letter taking a value ends the cluster: -ra NAME, -rp TEXT.
+		j := strings.IndexAny(a[1:], "adinNptu")
+		if j < 0 {
+			continue
+		}
+		letter, val := a[1+j], a[2+j:]
+		if val == "" && i+1 < len(args) {
+			i++
+			val = args[i]
+		}
+		if letter == 'a' {
+			mark(val)
+		}
+	}
+	if !named {
+		g.markUnknown("REPLY")
+	}
 }
 
 // shellBody checks the script given to `bash -c`.
@@ -2323,7 +2369,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 			add(exp)
 		}
 		if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
-			skipAbs := len(exps) > 0 && startsWithUnknownPrefixSlash(exps[0])
+			skipAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
 			for _, stripped := range g.expandPaths(raw, true) {
 				if stripped == "" || (skipAbs && strings.HasPrefix(stripped, "/")) {
 					continue
@@ -2411,12 +2457,16 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
 	for _, t := range targets {
-		exps := g.expandPaths(t, false)
-		skipStripAbs := len(exps) > 0
-		for _, exp := range exps {
-			if !startsWithUnknownPrefixSlash(exp) {
-				skipStripAbs = false
+		if tooManyCandidates(t, g.vars) {
+			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
+				return h
 			}
+		}
+		exps := g.expandPaths(t, false)
+		// One candidate with an unknown leading directory is enough: stripping
+		// it would turn a staged path into an absolute one.
+		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
+		for _, exp := range exps {
 			dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
 			if dynamic {
 				if rule, reason := protectedPathEnvVar(exp); rule != "" {

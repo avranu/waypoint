@@ -1,8 +1,10 @@
 package main
 
 import (
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
@@ -221,9 +223,13 @@ const (
 	maxGuardVarVal      = 4096
 	maxGuardVars        = 64
 	maxGuardVarValues   = 32
-	maxGuardExpandPaths = 32
+	maxGuardExpandPaths = 64
 	maxGuardExpandSteps = 4096
 )
+
+// guardUnknownVal is the tracked value of a variable overwritten with
+// something the guard can't read. No shell word can hold a NUL.
+const guardUnknownVal = "\x00unknown"
 
 // isKnownPathEnvName lists environment variables whose values guard paths
 // resolve against when expanding shell write targets.
@@ -242,7 +248,7 @@ func isKnownPathEnvName(name string) bool {
 func lookupPathVars(name, home string, vars map[string][]string) ([]string, bool) {
 	if vars != nil {
 		if vs, ok := vars[name]; ok {
-			return vs, true
+			return slices.DeleteFunc(slices.Clone(vs), func(v string) bool { return v == guardUnknownVal }), true
 		}
 	}
 	if name == "HOME" {
@@ -530,22 +536,64 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 	return b.String(), true
 }
 
+// refersToVar reports whether raw expands name: $name or ${name…}.
+func refersToVar(raw, name string) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '$' {
+			continue
+		}
+		rest, braced := strings.CutPrefix(raw[i+1:], "{")
+		if braced {
+			rest = strings.TrimLeft(rest, "!#")
+		}
+		if after, ok := strings.CutPrefix(rest, name); ok && (after == "" || !isShellVarChar(after[0])) {
+			return true
+		}
+	}
+	return false
+}
+
+// tooManyCandidates reports whether the variables raw refers to combine into
+// more values than expandShellVars returns.
+func tooManyCandidates(raw string, vars map[string][]string) bool {
+	n := 1
+	for name, vs := range vars {
+		if len(vs) > 1 && refersToVar(raw, name) {
+			if n *= len(vs); n > maxGuardExpandPaths {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // expandShellVars returns up to maxGuardExpandPaths candidate expansions of
 // raw across multi-valued tracked variables in vars (from conditionals or for
-// loops).
+// loops). It reports false when a candidate was left out or not fully
+// expanded within the limits.
 func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bool) ([]string, bool) {
 	if raw == "" || len(raw) > maxGuardVarVal {
 		return []string{raw}, len(raw) <= maxGuardVarVal
 	}
-	// Collect variables referenced in raw that have multiple tracked values.
+	// An unknown value is left out of the candidate's variables, so it
+	// expands like any variable never assigned.
+	set := func(m map[string]string, name, v string) {
+		if v != guardUnknownVal {
+			m[name] = v
+		}
+	}
+	// Combine the values of the multi-valued variables raw refers to, in name
+	// order so the same command always gets the same candidates.
 	envs := []map[string]string{{}}
-	for name, vs := range vars {
+	allFit := true
+	for _, name := range slices.Sorted(maps.Keys(vars)) {
+		vs := vars[name]
 		if len(vs) == 0 {
 			continue
 		}
-		if len(vs) == 1 || !strings.Contains(raw, name) {
+		if len(vs) == 1 || !refersToVar(raw, name) {
 			for _, m := range envs {
-				m[name] = vs[0]
+				set(m, name, vs[0])
 			}
 			continue
 		}
@@ -553,13 +601,11 @@ func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bo
 		for _, m := range envs {
 			for _, v := range vs {
 				if len(next) >= maxGuardExpandPaths {
+					allFit = false
 					break
 				}
-				cp := make(map[string]string, len(m)+1)
-				for k, mv := range m {
-					cp[k] = mv
-				}
-				cp[name] = v
+				cp := maps.Clone(m)
+				set(cp, name, v)
 				next = append(next, cp)
 			}
 		}
@@ -567,9 +613,8 @@ func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bo
 	}
 	seen := make(map[string]bool, len(envs))
 	var out []string
-	allFit := true
-	steps := 0
 	for _, m := range envs {
+		steps := 0
 		exp, fit := expandShellVarsOne(raw, home, m, stripUnknown, 0, &steps)
 		if !fit {
 			allFit = false
