@@ -120,6 +120,20 @@ export interface ChatConfig {
   same_site: boolean
 }
 
+// Memoized per loaded document so unfiltered invalidateQueries() or qc.clear()
+// cannot drift chatConfig away from the index.html document's CSP frame-src.
+let documentChatConfig: Promise<ChatConfig> | null = null
+
+function fetchDocumentChatConfig(): Promise<ChatConfig> {
+  if (!documentChatConfig) {
+    documentChatConfig = api.get<ChatConfig>('/chat/config').catch((err) => {
+      documentChatConfig = null
+      throw err
+    })
+  }
+  return documentChatConfig
+}
+
 export const q = {
   me: () =>
     queryOptions({
@@ -131,7 +145,7 @@ export const q = {
   chatConfig: () =>
     queryOptions({
       queryKey: ['chatConfig'],
-      queryFn: () => api.get<ChatConfig>('/chat/config'),
+      queryFn: fetchDocumentChatConfig,
       // Locked to the current document: CSP frame-src is fixed when index.html loads.
       staleTime: Infinity,
       refetchOnWindowFocus: false,

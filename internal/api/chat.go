@@ -137,9 +137,10 @@ func isValidHostname(h string) bool {
 			}
 		}
 	}
-	// Per WHATWG URL "ends in a number" and DNS rules, a host whose final label
-	// is numeric (decimal or 0x hex) is parsed as IPv4 and rejected by browsers
-	// when not a valid IPv4 address (e.g. 192.168.1.300, 10.0.0.1.5).
+	// Reject numeric-ending labels (decimal or 0x hex): valid canonical IPv4
+	// addresses were already accepted by netip.ParseAddr above, while malformed
+	// IPv4 (192.168.1.300) fails browser URL parsing and non-canonical IPv4
+	// shorthands (127.1, 12345, 192.168.1.0x10) mismatch canonical CSP frame-src.
 	return !isNumericLabel(labels[len(labels)-1])
 }
 
