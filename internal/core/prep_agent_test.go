@@ -545,11 +545,32 @@ func TestPrepAgentBacktest(t *testing.T) {
 
 func TestResettlePrepAgentsUsesIndexes(t *testing.T) {
 	ae := newAgentEnv(t)
-	rows, err := ae.s.db.R.QueryContext(ae.ctx, `EXPLAIN QUERY PLAN SELECT j.source_id, j.id FROM runner_jobs j
-		WHERE j.source = ? AND j.state IN ('done','failed','cancelled','expired')
-		  AND NOT EXISTS (SELECT 1 FROM prep_trials t WHERE t.kind = ? AND t.job_id = j.id)
-		  AND EXISTS (SELECT 1 FROM issues i WHERE i.id = j.source_id)
-		ORDER BY j.id DESC LIMIT 5`, prepAgentSource, prepAgentKind)
+	now := ae.clockNow().UnixMilli()
+	// Populate non-empty tables and run ANALYZE so the planner uses realistic
+	// row statistics rather than empty-table heuristics.
+	for n := range 20 {
+		iss := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: fmt.Sprintf("Task %d", n)})
+		res, err := ae.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, input, timeout, state, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			JobAudit, ae.admin.User.ID, `{}`, 60, "done", prepAgentSource, iss.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid, _ := res.LastInsertId()
+		if _, err := ae.s.db.W.Exec(`INSERT INTO prep_trials(issue_id, kind, text_hash, job_id, model, notes, created_at) VALUES (?,?,?,?,?,?,?)`,
+			iss.ID, prepAgentKind, "h", jid, "agent/m", `{}`, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n := range 100 {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, input, timeout, state, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			JobAudit, ae.admin.User.ID, `{}`, 60, "done", "audit", n+1, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ae.s.db.W.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ae.s.db.R.QueryContext(ae.ctx, "EXPLAIN QUERY PLAN "+resettlePrepAgentsSQL, prepAgentSource, prepAgentKind)
 	if err != nil {
 		t.Fatal(err)
 	}

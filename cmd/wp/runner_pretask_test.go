@@ -1376,7 +1376,7 @@ func TestCheckCustomCommandTrustUnauthorizedWithServerDigest(t *testing.T) {
 		TrustStatus:   "viewer_not_allowed",
 		TrustReason:   "viewer is not allowed to run custom commands",
 	}
-	reason, status, _ := p.checkCustomCommandTrust("Jess/waypoint", blk)
+	reason, status, _ := p.checkCustomCommandTrust("robin/waypoint", blk)
 	if status != "viewer_not_allowed" {
 		t.Fatalf("trustStatus = %q (reason=%q), want %q", status, reason, "viewer_not_allowed")
 	}
