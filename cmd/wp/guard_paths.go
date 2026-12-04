@@ -192,6 +192,491 @@ func isHostPath(p string) bool {
 	return false
 }
 
+// isProtectedGuardDir reports whether a dynamic write directly under dir
+// (e.g. ~/.claude/$F or .claude/$F) could land on a protected harness config,
+// hook, or skill file (WP-2182). Dedicated harness directories only — never
+// $HOME itself, so ~/backup-$(date).log stays allowed.
+func isProtectedGuardDir(dir string) bool {
+	if loosensGuard(dir) {
+		return true
+	}
+	for _, probe := range []string{"settings.json", "hooks.json", "config.toml", "cli.json", "mcp_config.json"} {
+		if loosensGuard(filepath.Join(dir, probe)) {
+			return true
+		}
+	}
+	return false
+}
+
+// isWaypointStateDir reports whether a dynamic write under dir could land on
+// Waypoint's local state files (WP-2182).
+func isWaypointStateDir(dir string) bool {
+	return isWaypointState(filepath.Join(dir, "state.json"))
+}
+
+// Limits on tracked shell variables and expansion work so adversarial
+// doubling assignments or unmatched ${ cannot push the guard toward its hook
+// timeout (WP-2182).
+const (
+	maxGuardVarVal      = 4096
+	maxGuardVars        = 64
+	maxGuardVarValues   = 32
+	maxGuardExpandPaths = 32
+	maxGuardExpandSteps = 4096
+)
+
+// isKnownPathEnvName lists environment variables whose values guard paths
+// resolve against when expanding shell write targets.
+func isKnownPathEnvName(name string) bool {
+	switch name {
+	case "HOME", "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+		"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS",
+		"WAYPOINT_CONFIG_DIR", "XDG_CONFIG_HOME",
+		"ANTIGRAVITY_APP_DATA_DIR", "ANTIGRAVITY_APPDATA_DIR",
+		"TMPDIR", "CLAUDE_CODE_TMPDIR", "GIT_DIR", "GIT_WORK_TREE":
+		return true
+	}
+	return false
+}
+
+func lookupPathVars(name, home string, vars map[string][]string) ([]string, bool) {
+	if vars != nil {
+		if vs, ok := vars[name]; ok {
+			return vs, true
+		}
+	}
+	if name == "HOME" {
+		if home != "" {
+			return []string{home}, true
+		}
+		return nil, false
+	}
+	if isKnownPathEnvName(name) {
+		v := strings.TrimSpace(os.Getenv(name))
+		if v != "" {
+			return []string{v}, true
+		}
+	}
+	return nil, false
+}
+
+func isShellVarStart(c byte) bool {
+	return c == '_' || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+}
+
+func isShellVarChar(c byte) bool {
+	return isShellVarStart(c) || (c >= '0' && c <= '9')
+}
+
+func isShellSpecialVar(c byte) bool {
+	return (c >= '0' && c <= '9') || strings.IndexByte("@*?#-$!", c) >= 0
+}
+
+// expandShellVarsOne expands raw once with a single value per tracked variable.
+// When stripUnknown is true, unresolved $VAR, positional/special params ($9),
+// command substitutions, and operator defaults/alternates are reduced to what
+// bash can produce when unknown variables are unset or empty (WP-2182).
+func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown bool, depth int, steps *int) (string, bool) {
+	if depth > 4 || raw == "" || len(raw) > maxGuardVarVal {
+		return raw, len(raw) <= maxGuardVarVal
+	}
+	if home != "" && (raw == "~" || strings.HasPrefix(raw, "~/")) {
+		raw = home + raw[1:]
+	}
+	if stripUnknown {
+		raw = strings.ReplaceAll(raw, subPlaceholder, "")
+	}
+	if !strings.Contains(raw, "$") {
+		return raw, len(raw) <= maxGuardVarVal
+	}
+	lookup := func(name string) (string, bool) {
+		if vars != nil {
+			if v, ok := vars[name]; ok {
+				return v, true
+			}
+		}
+		if name == "HOME" {
+			return home, home != ""
+		}
+		if isKnownPathEnvName(name) {
+			v := strings.TrimSpace(os.Getenv(name))
+			return v, v != ""
+		}
+		return "", false
+	}
+	lastClose := strings.LastIndexByte(raw, '}')
+	var b strings.Builder
+	writeStr := func(s string) bool {
+		if b.Len()+len(s) > maxGuardVarVal {
+			return false
+		}
+		b.WriteString(s)
+		return true
+	}
+	for i := 0; i < len(raw); {
+		*steps++
+		if *steps > maxGuardExpandSteps {
+			return raw, false
+		}
+		if raw[i] != '$' {
+			if b.Len()+1 > maxGuardVarVal {
+				return raw, false
+			}
+			b.WriteByte(raw[i])
+			i++
+			continue
+		}
+		if i+1 < len(raw) && raw[i+1] == '{' {
+			end := -1
+			if i+2 <= lastClose {
+				nest := 1
+				for j := i + 2; j <= lastClose; j++ {
+					*steps++
+					if *steps > maxGuardExpandSteps {
+						return raw, false
+					}
+					switch {
+					case raw[j] == '$' && j+1 <= lastClose && raw[j+1] == '{':
+						nest++
+						j++
+					case raw[j] == '}':
+						nest--
+						if nest == 0 {
+							end = j
+						}
+					}
+					if end >= 0 {
+						break
+					}
+				}
+			}
+			if end < 0 {
+				if b.Len()+1 > maxGuardVarVal {
+					return raw, false
+				}
+				b.WriteByte('$')
+				i++
+				continue
+			}
+			inner := raw[i+2 : end]
+			k := 0
+			if k < len(inner) && isShellVarStart(inner[k]) {
+				k++
+				for k < len(inner) && isShellVarChar(inner[k]) {
+					k++
+				}
+			} else if k < len(inner) && isShellSpecialVar(inner[k]) {
+				k = 1
+			}
+			name, rest := inner[:k], inner[k:]
+			if name != "" {
+				val, ok := lookup(name)
+				switch {
+				case rest == "":
+					if ok {
+						if !writeStr(val) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, ":-") || strings.HasPrefix(rest, "-") ||
+					strings.HasPrefix(rest, ":=") || strings.HasPrefix(rest, "="):
+					colon := rest[0] == ':'
+					def := rest[1:]
+					if colon {
+						def = rest[2:]
+					}
+					if ok && (!colon || val != "") {
+						if !writeStr(val) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if ok || isKnownPathEnvName(name) || stripUnknown {
+						expDef, fit := expandShellVarsOne(def, home, vars, stripUnknown, depth+1, steps)
+						if !fit || !writeStr(expDef) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, ":+") || strings.HasPrefix(rest, "+"):
+					colon := rest[0] == ':'
+					alt := rest[1:]
+					if colon {
+						alt = rest[2:]
+					}
+					if ok && (!colon || val != "") {
+						expAlt, fit := expandShellVarsOne(alt, home, vars, stripUnknown, depth+1, steps)
+						if !fit || !writeStr(expAlt) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if ok {
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						expAlt, fit := expandShellVarsOne(alt, home, vars, stripUnknown, depth+1, steps)
+						if !fit || !writeStr(expAlt) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, ":?") || strings.HasPrefix(rest, "?"):
+					colon := rest[0] == ':'
+					if ok && (!colon || val != "") {
+						if !writeStr(val) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, "%%") || strings.HasPrefix(rest, "%"):
+					pat := strings.TrimLeft(rest, "%")
+					if ok && !strings.ContainsAny(pat, "*?[") {
+						trimmed := val
+						if pat != "" {
+							trimmed = strings.TrimSuffix(val, pat)
+						}
+						if !writeStr(trimmed) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, "##") || strings.HasPrefix(rest, "#"):
+					pat := strings.TrimLeft(rest, "#")
+					if ok && !strings.ContainsAny(pat, "*?[") {
+						trimmed := val
+						if pat != "" {
+							trimmed = strings.TrimPrefix(val, pat)
+						}
+						if !writeStr(trimmed) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				}
+			}
+			if !writeStr(raw[i : end+1]) {
+				return raw, false
+			}
+			i = end + 1
+			continue
+		}
+		if i+1 < len(raw) && isShellVarStart(raw[i+1]) {
+			j := i + 2
+			for j < len(raw) && isShellVarChar(raw[j]) {
+				j++
+			}
+			name := raw[i+1 : j]
+			if val, ok := lookup(name); ok {
+				if !writeStr(val) {
+					return raw, false
+				}
+				i = j
+				continue
+			}
+			if stripUnknown {
+				i = j
+				continue
+			}
+			if !writeStr(raw[i:j]) {
+				return raw, false
+			}
+			i = j
+			continue
+		}
+		if i+1 < len(raw) && isShellSpecialVar(raw[i+1]) {
+			if stripUnknown {
+				i += 2
+				continue
+			}
+			if !writeStr(raw[i : i+2]) {
+				return raw, false
+			}
+			i += 2
+			continue
+		}
+		if b.Len()+1 > maxGuardVarVal {
+			return raw, false
+		}
+		b.WriteByte('$')
+		i++
+	}
+	return b.String(), true
+}
+
+// expandShellVars returns up to maxGuardExpandPaths candidate expansions of
+// raw across multi-valued tracked variables in vars (from conditionals or for
+// loops).
+func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bool) ([]string, bool) {
+	if raw == "" || len(raw) > maxGuardVarVal {
+		return []string{raw}, len(raw) <= maxGuardVarVal
+	}
+	// Collect variables referenced in raw that have multiple tracked values.
+	envs := []map[string]string{{}}
+	for name, vs := range vars {
+		if len(vs) == 0 {
+			continue
+		}
+		if len(vs) == 1 || !strings.Contains(raw, name) {
+			for _, m := range envs {
+				m[name] = vs[0]
+			}
+			continue
+		}
+		var next []map[string]string
+		for _, m := range envs {
+			for _, v := range vs {
+				if len(next) >= maxGuardExpandPaths {
+					break
+				}
+				cp := make(map[string]string, len(m)+1)
+				for k, mv := range m {
+					cp[k] = mv
+				}
+				cp[name] = v
+				next = append(next, cp)
+			}
+		}
+		envs = next
+	}
+	seen := make(map[string]bool, len(envs))
+	var out []string
+	allFit := true
+	steps := 0
+	for _, m := range envs {
+		exp, fit := expandShellVarsOne(raw, home, m, stripUnknown, 0, &steps)
+		if !fit {
+			allFit = false
+		}
+		if !seen[exp] {
+			seen[exp] = true
+			out = append(out, exp)
+		}
+	}
+	return out, allFit
+}
+
+// protectedPathEnvVar checks whether an unexpanded write target still names a
+// protected harness config or Waypoint state environment variable (WP-2182).
+func protectedPathEnvVar(raw string) (string, string) {
+	check := func(name string) (string, string) {
+		switch name {
+		case "CLAUDE_CONFIG_DIR", "CODEX_HOME",
+			"WP_CLAUDE_SETTINGS", "WP_ANTIGRAVITY_HOOKS", "WP_GEMINI_SETTINGS", "WP_CODEX_HOOKS":
+			return ruleGuard, "changing agent settings, hooks or skills"
+		case "WAYPOINT_CONFIG_DIR":
+			return ruleGuard, stateWhy
+		}
+		return "", ""
+	}
+	for i := 0; i < len(raw); i++ {
+		if raw[i] != '$' || i+1 >= len(raw) {
+			continue
+		}
+		j := i + 1
+		if raw[j] == '{' {
+			j++
+		}
+		if j >= len(raw) || !isShellVarStart(raw[j]) {
+			continue
+		}
+		k := j + 1
+		for k < len(raw) && isShellVarChar(raw[k]) {
+			k++
+		}
+		if rule, reason := check(raw[j:k]); rule != "" {
+			return rule, reason
+		}
+	}
+	return "", ""
+}
+
+// startsWithUnknownPrefixSlash reports whether exp begins with a plain
+// unresolved expansion ($VAR/, ${VAR}/, or $(…)/) followed directly by '/'.
+// Stripping such a prefix would falsely turn staged paths like "$STAGE/usr/bin"
+// or "$(mktemp -d)/etc/app.conf" into absolute host paths.
+func startsWithUnknownPrefixSlash(exp string) bool {
+	if strings.HasPrefix(exp, subPlaceholder+"/") {
+		return true
+	}
+	if !strings.HasPrefix(exp, "$") || len(exp) < 2 {
+		return false
+	}
+	if exp[1] == '{' {
+		closeIdx := strings.IndexByte(exp, '}')
+		if closeIdx <= 2 || closeIdx+1 >= len(exp) || exp[closeIdx+1] != '/' {
+			return false
+		}
+		name := exp[2:closeIdx]
+		if !isShellVarStart(name[0]) {
+			return false
+		}
+		for i := 1; i < len(name); i++ {
+			if !isShellVarChar(name[i]) {
+				return false
+			}
+		}
+		return true
+	}
+	if isShellVarStart(exp[1]) {
+		j := 2
+		for j < len(exp) && isShellVarChar(exp[j]) {
+			j++
+		}
+		return j < len(exp) && exp[j] == '/'
+	}
+	return false
+}
+
+// concreteDirPrefix resolves the leading path directory of raw before the
+// first segment containing a shell expansion ($ or subPlaceholder).
+func concreteDirPrefix(baseDir, raw string) string {
+	slash := filepath.ToSlash(raw)
+	abs := strings.HasPrefix(slash, "/")
+	parts := strings.Split(slash, "/")
+	var kept []string
+	for _, seg := range parts {
+		if strings.Contains(seg, "$") || strings.Contains(seg, subPlaceholder) {
+			break
+		}
+		kept = append(kept, seg)
+	}
+	if abs {
+		joined := "/" + strings.Join(kept, "/")
+		return realPath(filepath.FromSlash(joined))
+	}
+	if len(kept) == 0 {
+		return realPath(baseDir)
+	}
+	return realPath(filepath.Join(baseDir, filepath.FromSlash(strings.Join(kept, "/"))))
+}
+
 // guardSite knows where a session may write: its repository, from the hook's
 // cwd.
 type guardSite struct {

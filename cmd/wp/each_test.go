@@ -94,3 +94,68 @@ func TestSeveralTargets(t *testing.T) {
 		t.Errorf("open after withdrawing two: %+v", page.Requests)
 	}
 }
+
+// WP-2180: malformed tokens in request target lists must be rejected before
+// mutating anything, so stray digits like `wp request deny R-3 option 2` never
+// turn into R-2 and mutate unrelated requests.
+func TestRequestRejectsMalformedCodesBeforeMutating(t *testing.T) {
+	s := newSessionEnv(t)
+	ctx := context.Background()
+	for _, title := range []string{"Allow one", "Allow two", "Allow three"} {
+		if _, _, err := s.svc.CreateRequest(ctx, s.me, core.RequestInput{
+			Project: s.project.Key,
+			Kind:    core.RequestPermission,
+			Title:   title,
+			Tool:    "Bash",
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	assertAllOpen := func(label string) {
+		t.Helper()
+		page, err := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: "open"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(page.Requests) != 3 {
+			t.Fatalf("%s: open requests = %d, want 3 (%+v)", label, len(page.Requests), page.Requests)
+		}
+	}
+
+	s.asHuman()
+	for _, argv := range [][]string{
+		{"request", "deny", "R-3", "option", "2"},
+		{"request", "approve", "R-3", "option", "2"},
+		{"request", "done", "R-3", "option", "2"},
+		{"request", "dismiss", "R-3", "option", "2"},
+		{"request", "snooze", "R-3", "2h"},
+		{"request", "show", "R-3", "option", "2"},
+		{"request", "wait", "R-1,2"},
+		{"request", "wait", "option"},
+		{"request", "watch", "R-1,2", "pr-merged=#1"},
+		{"request", "watch", "option", "pr-merged=#1"},
+		{"request", "answer", "option", "yes"},
+		{"request", "deny", ","},
+	} {
+		if out, code := s.run(argv...); code != 2 {
+			t.Errorf("%v: exit %d, want 2:\n%s", argv, code, out)
+		}
+		assertAllOpen(strings.Join(argv, " "))
+	}
+
+	s.asAgent()
+	if out, code := s.run("request", "withdraw", "R-3", "duplicate", "2"); code != 2 {
+		t.Errorf("withdraw malformed: exit %d, want 2:\n%s", code, out)
+	}
+	assertAllOpen("withdraw malformed")
+
+	// Valid multi-target and flagged calls still work.
+	s.asHuman()
+	if out := s.wp("request", "deny", "R-3", "-m", "option 2"); !strings.Contains(out, "R-3 is now denied") {
+		t.Errorf("valid deny with -m: %s", out)
+	}
+	page, _ := s.svc.ListRequests(ctx, s.me, core.RequestQuery{State: "open"})
+	if len(page.Requests) != 2 {
+		t.Fatalf("after valid deny R-3: open = %d, want 2", len(page.Requests))
+	}
+}
