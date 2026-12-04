@@ -986,11 +986,12 @@ func TestWP2120PostDecisionPushAfterForge502TriggersCheckOnNewCommit(t *testing.
 	if len(e.g.created) != 0 {
 		t.Fatalf("expected 0 PRs during 502, got %d", len(e.g.created))
 	}
-	// Now push a brand-new commit C3 and retry direct wp ship.
+	// Now push a brand-new commit C3 and retry direct wp ship (including an older
+	// wp client omitting HeadSHA, Audit #2818.1).
 	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
 	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
 	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
-		in.HeadSHA = lineageSHA3
+		in.HeadSHA = ""
 		in.HeadTime = e.clockNow().Unix()
 	})
 	if err != nil {

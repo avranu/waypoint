@@ -666,18 +666,27 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", nil
 	}
 	if in.Decisions > 0 {
-		// Audit #2817.4: if a previous wp ship recorded an open decision before a
-		// transient CreatePR failure (e.g. 502) and the session then pushed a new
-		// commit C3, do not skip commit verification on the retry.
-		if headSHA := strings.TrimSpace(bp.HeadSHA); shortCheckSHA(headSHA) != "" {
-			var nextRound int64
-			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound)
-			if nextRound == 0 {
+		// Audit #2817.4 & #2818.1: if a previous wp ship recorded an open decision
+		// before a transient CreatePR failure (e.g. 502) and the session then
+		// pushed a new commit C3 (even from an older wp client omitting HeadSHA),
+		// do not skip commit verification on the retry.
+		var nextRound int64
+		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound)
+		if nextRound == 0 {
+			headSHA := strings.TrimSpace(bp.HeadSHA)
+			if shortCheckSHA(headSHA) == "" {
+				if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
+					headSHA = tip
+				}
+			}
+			if shortCheckSHA(headSHA) != "" {
 				cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)
 				if cerr == nil && cid != 0 {
 					var toSHA string
 					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bp, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
+						bpCheck := bp
+						bpCheck.HeadSHA = headSHA
+						if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
 							return held, "", err
 						}
 					}
