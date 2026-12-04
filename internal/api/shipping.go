@@ -36,6 +36,8 @@ func (s *Server) shippingRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/urgent", a(s.urgentPull))
 	mux.HandleFunc("POST /api/v1/pulls/{id}/after/{number}", a(s.mergeAfterPull))
 	mux.HandleFunc("DELETE /api/v1/pulls/{id}/after/{number}", a(s.mergeAfterPull))
+	mux.HandleFunc("POST /api/v1/pulls/{id}/supersede", a(s.supersedePull))
+	mux.HandleFunc("DELETE /api/v1/pulls/{id}/supersede", a(s.unsupersedePull))
 	mux.HandleFunc("POST /api/v1/findings/{id}/dismiss", a(s.dismissFinding))
 	mux.HandleFunc("POST /api/v1/findings/{id}/reopen", a(s.reopenFinding))
 	mux.HandleFunc("GET /api/v1/branches", a(s.listBranches))
@@ -299,6 +301,26 @@ func (s *Server) disarmPull(w http.ResponseWriter, r *http.Request) (any, error)
 		return nil, err
 	}
 	return nil, s.svc.DisarmMerge(r.Context(), actorFrom(r), id)
+}
+
+func (s *Server) supersedePull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	var in core.SupersedePRInput
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SupersedePullRequest(r.Context(), actorFrom(r), id, in)
+}
+
+func (s *Server) unsupersedePull(w http.ResponseWriter, r *http.Request) (any, error) {
+	id, err := pathID(r, "id")
+	if err != nil {
+		return nil, err
+	}
+	return s.svc.UnsupersedePullRequest(r.Context(), actorFrom(r), id)
 }
 
 func (s *Server) dismissFinding(w http.ResponseWriter, r *http.Request) (any, error) {

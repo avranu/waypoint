@@ -88,7 +88,7 @@ func ruleID(id *int64) int64 {
 // the PR has no applicable review rules, so subsequent clean base-merge pushes
 // can still carry carried_sha and audit coverage across merges (WP-2088).
 func (s *Service) noteAuditHeadDiff(ctx context.Context, pr *PullRequest) {
-	if pr == nil || pr.HeadSHA == "" {
+	if pr == nil || pr.HeadSHA == "" || pr.SupersededAt != nil {
 		return
 	}
 	cl, ok := s.Forges.(ForgePRs)
@@ -207,7 +207,7 @@ func (s *Service) carryDecision(ctx context.Context, f *Forge, repo string, old 
 	if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM reviewed_heads WHERE pr_id = ? AND head_sha = ?`, old.ID, fp.HeadSHA).Scan(&n) != nil || n > 0 {
 		return nil // a stale read bringing back a head it had
 	}
-	rules, err := s.reviewRulesFor(ctx, old)
+	rules, err := s.reviewRulesForCached(ctx, old)
 	if err != nil {
 		return nil
 	}
