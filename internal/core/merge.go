@@ -655,12 +655,12 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, errPROutside(pr)
 		}
 		if actor.IsAgent() {
-			if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 				return nil, cerr
-			} else if blk > 0 {
+			} else if why != "" {
 				return &MergeResult{
 					ByHand:  true,
-					Reasons: []string{fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing: a person reviews and arms or merges it", plural1(blk, "critical or high finding"))},
+					Reasons: []string{why + ": a person reviews and arms or merges it"},
 				}, nil
 			}
 			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
@@ -694,10 +694,10 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 		return s.armMerge(ctx, actor, pr, in.Style)
 	}
 	if actor.IsAgent() {
-		if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
 			return nil, cerr
-		} else if blk > 0 {
-			return nil, invalid("the pre-PR review loop hit its round cap with %s still standing; a person must review and merge this pull request", plural1(blk, "critical or high finding"))
+		} else if why != "" {
+			return nil, invalid("%s; a person must review and merge this pull request", why)
 		}
 	}
 	s.settleStack(ctx, pr, false)
@@ -808,7 +808,7 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		}
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
-		if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr == nil && blk > 0 {
+		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr == nil && why != "" {
 			return nil
 		}
 		now := s.now()

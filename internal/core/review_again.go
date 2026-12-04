@@ -753,6 +753,11 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 					return err
 				}
 			}
+			if bp.facts != nil && bp.facts.uncheckedPostCheck == round {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.unchecked_post_check', json('true')) WHERE id = ? AND before_pr != ''`, round); err != nil {
+					return err
+				}
+			}
 			return nil
 		})
 		if !errors.Is(err, errRoundDecided) {
@@ -1662,20 +1667,21 @@ func normalizeFindingPath(p string) string {
 	return p
 }
 
-// branchCapBlockingRound checks whether the newest decided before-PR review
-// round for (repo, branch) ended at AgainCap with standing critical/high
-// defects (before_pr.cap_blocking > 0). Used by OpenPullRequest, MergePR, and
-// autoArm so retries, second wp ship calls, older CLIs, Merge automatically,
-// and direct API arm calls all fail closed (WP-2121). When prID != 0 and the
-// cap round's audit was already carried to a different closed/merged PR, it
-// belonged to a prior branch lifecycle and does not block the new PR.
-func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, err error) {
+// branchUnarmedBlock checks whether the newest decided before-PR review round
+// for (repo, branch) ended with a persisted fail-closed unarmed hold:
+// either AgainCap with standing critical/high defects (before_pr.cap_blocking > 0,
+// WP-2121) or an unchecked post-fix commit (before_pr.unchecked_post_check,
+// WP-2120 / Audit #2815.1). Lifted by a newer clean review round or once the
+// round's audit was carried to a different merged PR.
+func (s *Service) branchUnarmedBlock(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, reason string, err error) {
 	if strings.TrimSpace(repo) == "" || strings.TrimSpace(branch) == "" {
-		return 0, 0, nil
+		return 0, 0, "", nil
 	}
 	var arm string
+	var uncheckedPost int
 	err = s.db.R.QueryRowContext(ctx, `SELECT w.id, d.arm,
-			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.cap_blocking') END, 0)
+			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.cap_blocking') END, 0),
+			coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.unchecked_post_check') END, 0)
 		FROM work_log w
 		JOIN review_again_decisions d ON d.round_id = w.id
 		WHERE w.kind = 'review' AND w.before_pr != ''
@@ -1683,18 +1689,19 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 			AND lower(coalesce(json_extract(w.before_pr, '$.repo'), '')) = lower(?)
 			AND coalesce(json_extract(w.before_pr, '$.branch'), '') = ?
 			AND d.arm NOT IN (?, ?)
-		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking)
+		ORDER BY w.id DESC LIMIT 1`, repo, branch, AgainReview, AgainProbe).Scan(&roundID, &arm, &blocking, &uncheckedPost)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, 0, nil
+		return 0, 0, "", nil
 	}
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, "", err
 	}
-	if arm != AgainCap || blocking <= 0 {
-		return 0, 0, nil
+	capBlocked := arm == AgainCap && blocking > 0
+	if !capBlocked && uncheckedPost == 0 {
+		return 0, 0, "", nil
 	}
 	// A later clean review round (done, zero findings, no decision row) lifts
-	// the cap block: the defects were fixed and a fresh review confirmed it.
+	// the block: the defects were fixed and a fresh review confirmed it.
 	var cleanID int64
 	if qerr := s.db.R.QueryRowContext(ctx, `SELECT w.id
 		FROM work_log w
@@ -1708,7 +1715,7 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 			if ca, cerr := s.auditRow(ctx, cleanAID); cerr == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() {
 				var cnt int
 				if ferr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id = ?`, cleanAID).Scan(&cnt); ferr == nil && cnt == 0 {
-					return 0, 0, nil
+					return 0, 0, "", nil
 				}
 			}
 		}
@@ -1722,12 +1729,26 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
 				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
 				if attachedPR != 0 && attachedPR != prID && prState == "merged" {
-					return 0, 0, nil
+					return 0, 0, "", nil
 				}
 			}
 		}
 	}
-	return roundID, blocking, nil
+	if capBlocked {
+		return roundID, blocking, fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing", plural1(blocking, "critical or high finding")), nil
+	}
+	return roundID, 0, "the follow-up mark check on the post-fix commit could not run", nil
+}
+
+// branchCapBlockingRound checks whether the newest decided before-PR review
+// round for (repo, branch) ended at AgainCap with standing critical/high
+// defects (before_pr.cap_blocking > 0).
+func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch string, prID int64) (roundID int64, blocking int, err error) {
+	rID, blk, _, err := s.branchUnarmedBlock(ctx, repo, branch, prID)
+	if err != nil || blk <= 0 {
+		return 0, 0, err
+	}
+	return rID, blk, nil
 }
 
 // againEarlier are the findings earlier rounds of the change raised, for
@@ -3005,6 +3026,7 @@ func (bp *beforePR) clearShip() {
 	bp.ShipErr, bp.ShipDone, bp.ShipRefused, bp.ShipStop = "", false, false, ""
 	bp.TakenBy, bp.TakenAt, bp.CheckErr, bp.CheckErrAt = 0, 0, "", 0
 	bp.CapBlocking = 0
+	bp.UncheckedPostCheck = false
 	bp.facts = nil
 }
 

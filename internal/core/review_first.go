@@ -114,7 +114,11 @@ type beforePR struct {
 	Domains []string `json:"domains,omitempty"`
 	// CapBlocking is >0 when the round hit reviewRoundsCap with critical/high
 	// defects still standing: the PR opens unarmed with audits carried (WP-2121).
-	CapBlocking int `json:"cap_blocking,omitempty"`
+	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
+	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
+	// autoArm, and armByLabel also refuse to arm it until reviewed.
+	CapBlocking        int  `json:"cap_blocking,omitempty"`
+	UncheckedPostCheck bool `json:"unchecked_post_check,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code

@@ -865,4 +865,37 @@ func TestWP2120DirectShipWithFailedFollowupCheckOpensUnarmedAndCarriesAudits(t *
 	if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&armDeclined); err != nil || armDeclined != 1 {
 		t.Fatalf("expected arm_declined=1 on PR #%d, got %d (err=%v)", res.Pull.ID, armDeclined, err)
 	}
+	// Audit 2815.1: agent MergePR (both arm and direct merge) AND automerge label
+	// must all refuse to arm the unchecked post-fix commit, while a human can arm.
+	mr, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatalf("agent MergePR(WhenReady): %v", err)
+	}
+	if mr == nil || !mr.ByHand || mr.Armed {
+		t.Fatalf("agent MergePR(WhenReady) armed unchecked post-fix PR: %+v", mr)
+	}
+	if _, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: false}); err == nil {
+		t.Fatal("agent direct MergePR succeeded on unchecked post-fix PR, want refusal")
+	}
+	prRow, err := e.s.prByID(e.ctx, e.s.db.R, res.Pull.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prRow.Labels = []string{automergeLabel}
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		return e.s.armByLabel(e.ctx, t, prRow, true)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var labelArmedAt *int64
+	if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&labelArmedAt); err != nil {
+		t.Fatal(err)
+	}
+	if labelArmedAt != nil {
+		t.Fatal("automerge label armed unchecked post-fix PR")
+	}
+	hmr, err := e.s.MergePR(e.ctx, e.admin, res.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil || hmr == nil || (!hmr.Armed && !hmr.Merged) {
+		t.Fatalf("human MergePR(WhenReady) = %+v, %v; want armed or merged", hmr, err)
+	}
 }

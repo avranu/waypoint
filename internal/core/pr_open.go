@@ -435,32 +435,30 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if in.facts != nil && in.facts.released != 0 {
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
-	if in.facts != nil && in.facts.uncheckedPostCheck != 0 {
-		s.carryAudits(ctx, in.facts.uncheckedPostCheck, res.Pull.ID, res.Pull.Number)
-		cur, perr := s.prByID(ctx, s.db.R, existing)
-		if perr != nil || !humanArmedPR(cur) {
-			res.UnarmedReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
-			if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
-				s.log.WarnContext(ctx, "decline auto-merge after unchecked post-fix commit", "pr", existing, "err", derr)
-			}
+	var blockRound int64
+	var blockReason string
+	switch {
+	case in.facts != nil && in.facts.capUnarmed != 0:
+		blockRound = in.facts.capUnarmed
+		blockReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
+	case in.facts != nil && in.facts.uncheckedPostCheck != 0:
+		blockRound = in.facts.uncheckedPostCheck
+		blockReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
+	default:
+		if rID, _, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
+			s.log.WarnContext(ctx, "read branch unarmed hold state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
+		} else if rID != 0 && why != "" {
+			blockRound = rID
+			blockReason = why + " (carried to the PR review gate)"
 		}
 	}
-	var capRound int64
-	var capBlocking int
-	if in.facts != nil && in.facts.capUnarmed != 0 {
-		capRound, capBlocking = in.facts.capUnarmed, in.facts.capBlocking
-	} else if rID, blk, cerr := s.branchCapBlockingRound(ctx, pick.Repo, in.Head, existing); cerr != nil {
-		s.log.WarnContext(ctx, "read branch round-cap state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
-	} else if rID != 0 && blk > 0 {
-		capRound, capBlocking = rID, blk
-	}
-	if capRound != 0 && capBlocking > 0 {
-		s.carryAudits(ctx, capRound, res.Pull.ID, res.Pull.Number)
+	if blockRound != 0 && blockReason != "" {
+		s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
 		cur, perr := s.prByID(ctx, s.db.R, existing)
 		if perr != nil || !humanArmedPR(cur) {
-			res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(capBlocking, "critical or high finding"))
+			res.UnarmedReason = blockReason
 			if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
-				s.log.WarnContext(ctx, "decline auto-merge after round cap with standing blocking defects", "pr", existing, "err", derr)
+				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold", "pr", existing, "err", derr)
 			}
 		}
 	}
