@@ -657,20 +657,21 @@ func TestListedBotResolvingOwnThreadHonoredNotOthers(t *testing.T) {
 	}
 }
 
-// Audit #2797.1: Releasing an outside PR by mapping its author in
-// SetForgePeople must emit EvPRUpdated("opened") so the review automation
-// queues a review BEFORE afterPRRecorded evaluates the gate or auto-arms —
-// never posting green "No open findings" or auto-merging unreviewed.
+// Audit #2797.1 & #2802.1: Releasing or approving an outside PR after the
+// default review wait (30m) has elapsed since head_at must reset head_at and
+// emit EvPRUpdated("opened") so reviewWaitOver does not discount the newly
+// queued review, keeping the gate pending and blocking auto-merge until the
+// review finishes.
 func TestReleaseOutsidePRsQueuesReviewBeforeGatingOrMerging(t *testing.T) {
 	se := newShipEnv(t, "forgejo")
 	on, sev := true, "high"
 	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
 		t.Fatal(err)
 	}
+	// Keep default ReviewWaitMinutes (30m) so reviewWaitOver is active!
 	if err := se.s.SetRepoMergePolicy(se.ctx, se.admin, se.p.Key, se.repo.ID, MergePolicyInput{
-		AutoMerge:         boolPtr(true),
-		ReviewWaitMinutes: intPtr(0),
-		QuietMinutes:      intPtr(0),
+		AutoMerge:    boolPtr(true),
+		QuietMinutes: intPtr(0),
 	}); err != nil {
 		t.Fatal(err)
 	}
@@ -689,8 +690,22 @@ func TestReleaseOutsidePRsQueuesReviewBeforeGatingOrMerging(t *testing.T) {
 		t.Fatal("expected PR #105 to be outside before mapping")
 	}
 
-	// Map mallory: releaseOutsidePRs must queue a review run, keep the gate
-	// pending (never green "No open findings"), and not auto-merge unreviewed.
+	// Also open a second outside PR by a different stranger to test ApproveOutsidePR after >30m.
+	other := ForgePR{
+		Number: 108, Title: "Delayed approval PR", Body: "body", Author: "stranger2",
+		HeadRef: "stranger-108", HeadSHA: "aaaa1081088", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", other, sampleDiff)
+	se.sg.setChecks(other.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	se.pullHook("opened", other)
+	se.s.Wait()
+	se.poll()
+
+	// Advance clock past the default 30m review wait while both PRs sit held outside.
+	se.setClock(se.clockNow().Add(45 * time.Minute))
+
+	// 1. Map mallory via SetForgePeople: releaseOutsidePRs must queue a review,
+	// reset head_at so reviewWaitOver is false, post pending (never green), and not merge.
 	se.forgePeople(se.f, "me", "sam", "mallory")
 	se.s.Wait()
 
@@ -703,13 +718,29 @@ func TestReleaseOutsidePRsQueuesReviewBeforeGatingOrMerging(t *testing.T) {
 		t.Fatalf("queued review runs after releaseOutsidePRs = %d, want 1", queued)
 	}
 	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending {
-		t.Fatalf("gate status before review ran = %+v, want pending", st)
+		t.Fatalf("gate status before review ran (after 45m hold) = %+v, want pending", st)
 	}
 	if m := se.sg.merged(); len(m) != 0 {
 		t.Fatalf("released PR merged before review ran: %+v", m)
 	}
 
-	// When the review runs and finds a high issue, the gate fails and it still does not merge.
+	// 2. Approve PR #108 via ApproveOutsidePR after 45m hold: must also stay pending and not merge.
+	held, err := se.s.ListOutsidePR(se.ctx, se.admin, se.pr(108).ID)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("held = %+v %v", held, err)
+	}
+	if err := se.s.ApproveOutsidePR(se.ctx, se.admin, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if st := se.sg.lastStatus(other.HeadSHA); st.State != GatePending {
+		t.Fatalf("gate status after delayed ApproveOutsidePR = %+v, want pending", st)
+	}
+	if m := se.sg.merged(); len(m) != 0 {
+		t.Fatalf("approved PR merged before review ran: %+v", m)
+	}
+
+	// When the review runs and finds a high issue, the gate fails and neither merges.
 	se.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":11,"severity":"high","claim":"Missing auth check.","suggestion":""}]}`
 	se.drain()
 	se.s.Wait()

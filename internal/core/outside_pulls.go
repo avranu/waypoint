@@ -234,8 +234,16 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 		if !pr.Outside {
 			return nil
 		}
+		now := s.nowMS()
 		pr.Outside = false
-		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, pr.ID)
+		if pr.HeadSHA != "" {
+			at := time.UnixMilli(now)
+			pr.headAt = &at
+		}
+		pr.carriedAt = nil
+		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0,
+			head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+			WHERE id = ?`, now, now, pr.ID)
 		return err
 	}
 	var state, okTitle, okHead, okHash string
@@ -246,8 +254,19 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 	}
 	approved := state == outsideApproved
 	if approved && okTitle == title && okHead == pr.HeadSHA && (fp.Body == "" || okHash == textHash(fp.Body)) {
+		if !pr.Outside {
+			return nil
+		}
+		now := s.nowMS()
 		pr.Outside = false
-		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0 WHERE id = ?`, pr.ID)
+		if pr.HeadSHA != "" {
+			at := time.UnixMilli(now)
+			pr.headAt = &at
+		}
+		pr.carriedAt = nil
+		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0,
+			head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+			WHERE id = ?`, now, now, pr.ID)
 		return err
 	}
 	shown := ""
@@ -436,7 +455,10 @@ func (s *Service) ApproveOutsidePR(ctx context.Context, actor *Actor, id int64) 
 		what := "a comment by " + cmp(o.author, "someone")
 		if o.kind == OutsidePull {
 			what = "the pull request by " + cmp(o.author, "someone") + " at " + short(o.headSHA)
-			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = ? WHERE id = ? AND head_sha = ?`, o.title, pr.ID, o.headSHA)
+			now := s.nowMS()
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = ?,
+				head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+				WHERE id = ? AND head_sha = ?`, o.title, now, now, pr.ID, o.headSHA)
 			if err != nil {
 				return err
 			}
@@ -533,9 +555,11 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 		if err != nil {
 			return err
 		}
+		now := s.nowMS()
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
-				WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title)
-			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login); err != nil {
+				WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title),
+			head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, now, now, forgeID, login); err != nil {
 			return err
 		}
 		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
