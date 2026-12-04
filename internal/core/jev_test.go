@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeJev mocks the gateway's /v1/systemone in front of a fakeGateway: it
@@ -192,4 +193,145 @@ func TestDecideRefusesOutOfRangeProbability(t *testing.T) {
 			t.Errorf("a probability of %v still returned answers: %+v", c.yes, ans)
 		}
 	}
+}
+
+// When the gateway's decision model (jev-latest) hits an upstream provider
+// quota 429 with no Retry-After (while the gateway key still has daily room)
+// or returns HTTP 400 "does not support chat", decide cools jev-latest down
+// for stockQuotaWait instead of hammering it on every screen while keeping
+// the gateway key unparked so chat fallback still clears tasks.
+func TestDecideCoolsDownOnUpstreamQuotaAndUnsupportedModel(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{
+			name:   "upstream quota 429 without Retry-After",
+			status: http.StatusTooManyRequests,
+			body:   `{"error":{"message":"Your organization has no available TypeSafe API credits (from typesafe/jev-latest)","type":"insufficient_quota","code":"quota"}}`,
+		},
+		{
+			name:   "400 model does not support chat",
+			status: http.StatusBadRequest,
+			body:   `{"error":{"message":"model \"jev-latest\" does not support chat","type":"invalid_request_error","code":"invalid_request"}}`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t)
+			var mu sync.Mutex
+			fail := true
+			jevHits := 0
+			g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/v1/key":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"id":     "key_x",
+						"policy": map[string]any{"limits": map[string]any{"rpm": 60, "rpd": 20000}},
+						"usage":  map[string]any{"day_requests": 15},
+					})
+					return
+				case "/v1/systemone":
+					mu.Lock()
+					jevHits++
+					failing := fail
+					mu.Unlock()
+					if failing {
+						w.WriteHeader(tc.status)
+						_, _ = w.Write([]byte(tc.body))
+						return
+					}
+					var body map[string]any
+					_ = json.NewDecoder(r.Body).Decode(&body)
+					answers := map[string]any{}
+					qs, _ := body["questions"].(map[string]any)
+					for name := range qs {
+						answers[name] = map[string]any{"type": "noul", "noul": 0.0}
+					}
+					_ = json.NewEncoder(w).Encode(map[string]any{"model": "jev-1.14.0", "answers": answers})
+					return
+				}
+				g.ServeHTTP(w, r)
+			}))
+			t.Cleanup(srv.Close)
+			e.s.LLM = gatewayClient()
+			if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+				t.Fatal(err)
+			}
+			p := e.project(e.admin, "Safe", "")
+			writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+			screen := func(title string) *TaskSafety {
+				t.Helper()
+				i := e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Rename a helper.", Agent: "claude"})
+				e.s.bg.Wait()
+				return e.get(e.admin, i.Key).Safety
+			}
+
+			ts1 := screen("First task")
+			ts2 := screen("Second task")
+			if ts1 == nil || ts1.Verdict != SafetyClear || ts2 == nil || ts2.Verdict != SafetyClear {
+				t.Fatalf("both tasks should clear via chat fallback: ts1=%+v ts2=%+v", ts1, ts2)
+			}
+			mu.Lock()
+			hits := jevHits
+			mu.Unlock()
+			if hits != 1 {
+				t.Fatalf("jev /v1/systemone hit %d times during cooldown, want 1", hits)
+			}
+			pid := e.s.gatewayID(e.ctx)
+			if w := e.s.gatewayParked(e.ctx, pid); w != nil {
+				t.Fatalf("gateway key must not be parked: %v", w)
+			}
+			if e.s.normalWaits(pid) {
+				t.Fatal("jev cooldown must not hold normal/surplus chat capacity")
+			}
+
+			// After stockQuotaWait, jev is probed again and recovers automatically.
+			mu.Lock()
+			fail = false
+			mu.Unlock()
+			e.setClock(e.clockNow().Add(stockQuotaWait + time.Second))
+			ts3 := screen("Third task")
+			if ts3 == nil || ts3.Verdict != SafetyClear || ts3.Model != "LLM gateway · jev-1.14.0" {
+				t.Fatalf("after cooldown, jev should recover and clear task: %+v", ts3)
+			}
+		})
+	}
+
+	t.Run("400 parameter error without model does not park jev", func(t *testing.T) {
+		e := newEnv(t)
+		var mu sync.Mutex
+		jevHits := 0
+		g := &fakeGateway{answer: `{"flags": [], "reason": ""}`}
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/v1/systemone" {
+				mu.Lock()
+				jevHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":{"message":"parameter foo is not supported","type":"invalid_request_error","code":"invalid_request"}}`))
+				return
+			}
+			g.ServeHTTP(w, r)
+		}))
+		t.Cleanup(srv.Close)
+		e.s.LLM = gatewayClient()
+		if err := e.s.EnsureLLMGateway(e.ctx, GatewaySetup{BaseURL: srv.URL, APIKey: "olm_test", Extensions: GatewayExtensions}); err != nil {
+			t.Fatal(err)
+		}
+		p := e.project(e.admin, "Safe", "")
+		writer := agentActor(e.admin, "anthropic/claude-opus-5-5")
+		for _, title := range []string{"One", "Two"} {
+			e.issue(writer, IssueInput{Project: p.Key, Title: title, Description: "Rename a helper.", Agent: "claude"})
+			e.s.bg.Wait()
+		}
+		mu.Lock()
+		hits := jevHits
+		mu.Unlock()
+		if hits != 2 {
+			t.Fatalf("non-model 400 should not park jev: /v1/systemone hit %d times, want 2", hits)
+		}
+	})
 }

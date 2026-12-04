@@ -223,6 +223,11 @@ func (a *auditView) counts() string {
 	return fmt.Sprintf("%d finding%s (%s), %d to do", n.Total, plural(n.Total), strings.Join(parts, ", "), n.Open)
 }
 
+// readNothing reports whether the runner found nothing to audit and ran no model.
+func (a *auditView) readNothing() bool {
+	return len(a.Attempts) > 0 && a.Attempts[len(a.Attempts)-1].Outcome == "nothing"
+}
+
 // state is where an audit stands, in a few words.
 func (a *auditView) state() string {
 	switch a.Status {
@@ -241,6 +246,12 @@ func (a *auditView) state() string {
 		}
 		return "running on " + m
 	case "done":
+		if a.readNothing() {
+			return "done (nothing to audit)"
+		}
+		if a.Model == "" {
+			return "done: " + a.counts()
+		}
 		return "done by " + a.Model + ": " + a.counts()
 	case "limited":
 		return "limited: every model was out of quota"

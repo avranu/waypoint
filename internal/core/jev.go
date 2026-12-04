@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -128,8 +129,35 @@ func (s *Service) decide(ctx context.Context, task, state string, questions map[
 		if w := s.noteWait(ctx, id, jevModel, err); w != nil {
 			return nil, "", w
 		}
+		var le *llmError
+		if errors.As(err, &le) && jevModelUnavailable(le) {
+			until := s.now().Add(stockQuotaWait)
+			s.log.WarnContext(ctx, "decision model unavailable; cooling down", "task", task, "model", jevModel, "until", until.UTC().Format(time.RFC3339), "err", err)
+			s.parkAsk(id, jevModel, priorityOf(ctx), task+decisionSuffix, until)
+			return nil, "", &aiWaitError{until: until, why: "busy"}
+		}
 		return nil, "", err
 	}
 	s.log.Info("AI decision", "task", task, "model", model, "ms", time.Since(start).Milliseconds())
 	return ans, p.Name + " · " + model, nil
+}
+
+// jevModelUnavailable reports an error from /v1/systemone that will keep
+// failing on every decision call until upstream billing or routing recovers:
+// an upstream provider quota 429 without Retry-After (when the gateway key
+// itself still has daily room, so noteWait left it unparked) or a 400 saying
+// the decision model itself is unsupported or unknown.
+func jevModelUnavailable(le *llmError) bool {
+	if le.dailyQuota() {
+		return true
+	}
+	if le.status != http.StatusBadRequest {
+		return false
+	}
+	b := strings.ToLower(le.body)
+	if !strings.Contains(b, "model") {
+		return false
+	}
+	return strings.Contains(b, "does not support") || strings.Contains(b, "not supported") ||
+		strings.Contains(b, "unknown model") || strings.Contains(b, "not found")
 }

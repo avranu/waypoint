@@ -1361,3 +1361,26 @@ func TestPreTaskBlockCtxKeepsTheServersBounds(t *testing.T) {
 		}
 	}
 }
+
+// Audit 2735.1: when the server blanks Command for an unauthorized caller while
+// keeping CommandSHA256, checkCustomCommandTrust must report the authorization
+// refusal reason rather than digest_mismatch.
+func TestCheckCustomCommandTrustUnauthorizedWithServerDigest(t *testing.T) {
+	p := &runnerProc{}
+	blk := core.PipelinePreTaskBlock{
+		ID:            "custom-lint",
+		Kind:          "custom_command",
+		Command:       "",
+		CommandSHA256: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+		Authorized:    false,
+		TrustStatus:   "viewer_not_allowed",
+		TrustReason:   "viewer is not allowed to run custom commands",
+	}
+	reason, status, _ := p.checkCustomCommandTrust("Jess/waypoint", blk)
+	if status != "viewer_not_allowed" {
+		t.Fatalf("trustStatus = %q (reason=%q), want %q", status, reason, "viewer_not_allowed")
+	}
+	if strings.Contains(reason, "digest") {
+		t.Fatalf("refusal misreported as digest mismatch: %q", reason)
+	}
+}

@@ -542,3 +542,32 @@ func TestPrepAgentBacktest(t *testing.T) {
 		t.Errorf("a backtest was queued with the comparison settled")
 	}
 }
+
+func TestResettlePrepAgentsUsesIndexes(t *testing.T) {
+	ae := newAgentEnv(t)
+	rows, err := ae.s.db.R.QueryContext(ae.ctx, `EXPLAIN QUERY PLAN SELECT j.source_id, j.id FROM runner_jobs j
+		WHERE j.source = ? AND j.state IN ('done','failed','cancelled','expired')
+		  AND NOT EXISTS (SELECT 1 FROM prep_trials t WHERE t.kind = ? AND t.job_id = j.id)
+		  AND EXISTS (SELECT 1 FROM issues i WHERE i.id = j.source_id)
+		ORDER BY j.id DESC LIMIT 5`, prepAgentSource, prepAgentKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	got := plan.String()
+	if !strings.Contains(got, "prep_trials_kind_job") || strings.Contains(got, "SCAN t") {
+		t.Errorf("expected query plan to use prep_trials_kind_job index without scanning prep_trials:\n%s", got)
+	}
+	if !strings.Contains(got, "runner_jobs_source_id_state") || strings.Contains(got, "TEMP B-TREE") {
+		t.Errorf("expected query plan to use runner_jobs_source_id_state index without temp B-tree sort:\n%s", got)
+	}
+}
