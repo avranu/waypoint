@@ -480,10 +480,18 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
+		bgRunning := ev.FullyIdle != nil && !*ev.FullyIdle
 		switch {
 		case rep.Decision == "continue" && rep.Reason != "":
-			c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
-		case ev.FullyIdle != nil && !*ev.FullyIdle:
+			if bgRunning {
+				// Background work is still running: even with a Stop continue
+				// reply, Antigravity may resume with the last prompt after >30m,
+				// so do not expire this continuation on the 30m TTL (2785.1).
+				c.setBackgroundContinuation(in.SessionID, promptDigest(rep.Reason))
+			} else {
+				c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
+			}
+		case bgRunning:
 			// Background work still runs: Antigravity calls the model again
 			// when it ends, with the same last prompt, which is no new one.
 			// Do not expire on the 30m prompt TTL so long background tasks

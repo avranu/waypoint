@@ -19,6 +19,7 @@ import (
 func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	var mu sync.Mutex
 	var prompts int
+	var stopReplyText string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/api/v1/sessions/hook" {
 			http.NotFound(w, r)
@@ -31,14 +32,23 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
 		mu.Lock()
+		isStop := false
 		for _, ev := range req.Events {
 			if ev.Event == harness.EventUserPromptSubmit {
 				prompts++
 			}
+			if ev.Event == harness.EventStop {
+				isStop = true
+			}
+		}
+		text := ""
+		if isStop && stopReplyText != "" {
+			text = stopReplyText
+			stopReplyText = ""
 		}
 		mu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{}`))
+		_ = json.NewEncoder(w).Encode(map[string]any{"text": text})
 	}))
 	defer srv.Close()
 
@@ -159,6 +169,34 @@ func TestAntigravityPreInvocationPromptTTL(t *testing.T) {
 	}
 	if newC().loadState().Unattended[sidContBG].IsZero() {
 		t.Fatalf("long background-work resume after >TTL cleared unattended flag")
+	}
+
+	// Same guarantee when Stop(fullyIdle=false) also receives non-empty server
+	// reply text (which produces Decision="continue"): must still store a
+	// non-expiring background continuation so >TTL resumes keep Unattended (2785.1).
+	const sidContBGText = "conv-agy-cont-bg-text"
+	before = count()
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContBGText, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "continue",
+	}, false)
+	markSessionUnattended(t, newC(), sidContBGText)
+	mu.Lock()
+	stopReplyText = "queued review finding while background runs"
+	mu.Unlock()
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidContBGText, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	now = now.Add(harnessPromptTTL + 30*time.Minute)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidContBGText, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 5, "lastUserInput": "continue",
+	}, false)
+	if got := count() - before; got != 1 {
+		t.Fatalf("Stop(fullyIdle=false) with server text resumed after >TTL should remain a continuation: prompts = %d, want 1", got)
+	}
+	if newC().loadState().Unattended[sidContBGText].IsZero() {
+		t.Fatalf("Stop(fullyIdle=false) with server text resumed after >TTL cleared unattended flag")
 	}
 
 	// A Stop(decision=continue) continuation (immediate continuation, not
