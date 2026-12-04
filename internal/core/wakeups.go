@@ -348,6 +348,26 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 }
 
+// cancelEndedBatchedNews cancels a session's batched review:/check: news
+// whose round has ended, so a keep-warm pass that releases batched news
+// doesn't count rows postToSession would only cancel (audit 2746.2).
+func (s *Service) cancelEndedBatchedNews(ctx context.Context, sessionID int64) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
+		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NOT NULL
+		AND (m.step_key LIKE 'review:%' OR m.step_key LIKE 'check:%') ORDER BY m.id`, sessionID)
+	if err != nil {
+		return
+	}
+	var msgs []*SessionMessage
+	for rows.Next() {
+		if m, err := scanMessage(rows); err == nil {
+			msgs = append(msgs, m)
+		}
+	}
+	rows.Close()
+	s.cancelEndedRoundMessages(ctx, sessionID, msgs)
+}
+
 // cancelEndedRoundMessages cancels the review:/check: news in msgs whose round
 // has ended (WP-2169) and returns the rest, which postToSession may post. A
 // row whose round state can't be read is held back without being cancelled.
