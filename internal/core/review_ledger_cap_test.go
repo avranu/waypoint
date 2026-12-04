@@ -283,6 +283,31 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 		if _, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: false}); err == nil {
 			t.Fatal("agent direct MergePR succeeded on cap-blocked PR, want refusal")
 		}
+		// Audit 2814.4: adding the automerge label must NOT arm a cap-blocked PR.
+		prRow, err := e.s.prByID(e.ctx, e.s.db.R, prID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prRow.Labels = []string{automergeLabel}
+		if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+			return e.s.armByLabel(e.ctx, t, prRow, true)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var labelArmedAt *int64
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&labelArmedAt); err != nil {
+			t.Fatal(err)
+		}
+		if labelArmedAt != nil {
+			t.Fatal("automerge label armed a cap-blocked PR")
+		}
+		// Audit 2814.3: closing the cap-blocked PR (unmerged) and opening a new PR on
+		// the same branch must NOT lift the cap block.
+		e.exec(`UPDATE pull_requests SET state = 'closed' WHERE id = ?`, prID)
+		if _, blk, err := e.s.branchCapBlockingRound(e.ctx, "acme/app", "wp-1-first", prID+999); err != nil || blk == 0 {
+			t.Fatalf("closing unmerged PR lifted cap block for new PR: blk=%d err=%v", blk, err)
+		}
+		e.exec(`UPDATE pull_requests SET state = 'open' WHERE id = ?`, prID)
 		// A human actor CAN still arm it by hand.
 		hmr, err := e.s.MergePR(e.ctx, e.admin, prID, MergeInput{WhenReady: true})
 		if err != nil {

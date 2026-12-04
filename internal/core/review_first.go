@@ -130,6 +130,7 @@ type shipFacts struct {
 	released             int64
 	capUnarmed           int64
 	capBlocking          int
+	uncheckedPostCheck   int64
 }
 
 func (f *shipFacts) idleHeld() {

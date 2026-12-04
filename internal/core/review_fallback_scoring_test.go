@@ -377,6 +377,36 @@ func TestWP2122HealthyDeciderNeverSuppressedByPreMatcher(t *testing.T) {
 	}
 }
 
+// Audit 2814.1: when mark checks fail to start across rounds (e.g., checkChain
+// unavailable), completed RoundDone rounds must STILL appear in againEarlier
+// (with verified=false) so a healthy decision model can detect repeats instead
+// of looping all the way to the 10-round cap.
+func TestWP2122HealthyDeciderDetectsRepeatsEvenWhenMarkChecksFail(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "r1": "e1", "fixes": "complete"})
+	// Make every mark-check audit insert fail.
+	e.exec(`CREATE TRIGGER fail_all_checks BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'haiku runner unavailable'); END`)
+	r1 := e.review("Intentional legacy behavior")
+	e.mark(r1, "rejected")
+	res1, err := e.ship(e.task.Key, ShipPR)
+	if err != nil || res1.Pull != nil || res1.Held == "" {
+		t.Fatalf("round 1 ship = %+v, %v; want held for round 2 (unchecked rejection)", res1, err)
+	}
+	e.setClock(e.clockNow().Add(time.Minute))
+	r2 := e.review("Intentional legacy behavior")
+	e.mark(r2, "rejected")
+	// Healthy decider identifies finding 1 as repeat e1 -> Round 2 must converge!
+	res2, err := e.ship(e.task.Key, ShipPR)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.Pull == nil || res2.Held != "" {
+		t.Fatalf("round 2 looped instead of converging via healthy decider repeat match: %+v", res2)
+	}
+	if arm, _, _, _, next := e.decision(r2); next != 0 {
+		t.Fatalf("round 2 scheduled round %d (arm=%q), want convergence", next, arm)
+	}
+}
+
 // chatFallbackLLM wraps gatewayScoringLLM so Complete() answers structured
 // fallback scoring calls on a non-gateway provider when Jev is parked.
 type chatFallbackLLM struct {

@@ -435,6 +435,16 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if in.facts != nil && in.facts.released != 0 {
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
+	if in.facts != nil && in.facts.uncheckedPostCheck != 0 {
+		s.carryAudits(ctx, in.facts.uncheckedPostCheck, res.Pull.ID, res.Pull.Number)
+		cur, perr := s.prByID(ctx, s.db.R, existing)
+		if perr != nil || !humanArmedPR(cur) {
+			res.UnarmedReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
+			if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
+				s.log.WarnContext(ctx, "decline auto-merge after unchecked post-fix commit", "pr", existing, "err", derr)
+			}
+		}
+	}
 	var capRound int64
 	var capBlocking int
 	if in.facts != nil && in.facts.capUnarmed != 0 {

@@ -1721,7 +1721,7 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 			if qerr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(a.pr_id, 0), coalesce(p.state, '')
 				FROM code_audits a LEFT JOIN pull_requests p ON p.id = a.pr_id
 				WHERE a.id = ?`, aid).Scan(&attachedPR, &prState); qerr == nil {
-				if attachedPR != 0 && attachedPR != prID && (prState == "merged" || prState == "closed") {
+				if attachedPR != 0 && attachedPR != prID && prState == "merged" {
 					return 0, 0, nil
 				}
 			}
@@ -1750,7 +1750,7 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 		}
 	}
 	// #nosec G202 -- inClause is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, coalesce(ca.purpose, ''), f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, w.state, coalesce(ca.purpose, ''), f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
 		FROM work_log w
 		JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
@@ -1764,13 +1764,18 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 	for rows.Next() {
 		var f againFinding
 		var roundID int64
-		var purpose string
-		if err := rows.Scan(&f.id, &roundID, &purpose, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
+		var roundState, purpose string
+		if err := rows.Scan(&f.id, &roundID, &roundState, &purpose, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
 			return nil, err
 		}
 		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
 		f.verified = checked[roundID] && purpose != AuditCheck
-		if unverified[roundID] && !f.filed {
+		// Drop unverified non-filed marks from interrupted/failed rounds so they
+		// never act as repeat-suppression targets; keep completed RoundDone rounds
+		// whose mark check didn't run (with f.verified=false) so a healthy decision
+		// model can still detect repeats while parked fallback refuses suppression
+		// (WP-2121, Audit #2814.1).
+		if roundState != RoundDone && unverified[roundID] && !f.filed {
 			continue
 		}
 		out = append(out, f)
@@ -2422,10 +2427,10 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		bp.facts.idleHeld()
 		return nil, 0, heldMsg, false, false, nil
 	}
-	var status, asked, toSHA string
+	var status, asked, toSHA, reqKey string
 	var created int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, instructions, coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).
-		Scan(&status, &created, &asked, &toSHA); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT status, created_at, instructions, coalesce(to_sha, ''), request_key FROM code_audits WHERE id = ?`, cid).
+		Scan(&status, &created, &asked, &toSHA, &reqKey); err != nil {
 		return nil, 0, "", false, false, err
 	}
 	doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, round, true)
@@ -2497,6 +2502,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			if err != nil {
 				s.log.WarnContext(ctx, "couldn't check a round's post-fix commit; marks stand unchecked", "round", round, "sha", short(headSHA), "err", err)
 				s.noteCheckNotAsked(ctx, round, err)
+				if bp.facts != nil {
+					bp.facts.uncheckedPostCheck = round
+				}
 				return doneChecks, 0, "", true, due, nil
 			}
 			if a != nil {
@@ -2527,6 +2535,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		}
 	default:
 		s.log.WarnContext(ctx, "a round's check of its marks ended without an answer; they stand unchecked", "round", round, "audit", cid, "status", status)
+	}
+	if _, sha, ok := parseCheckAuditKey(reqKey); ok && sha != "" && bp.facts != nil {
+		bp.facts.uncheckedPostCheck = round
 	}
 	return doneChecks, 0, "", true, own && strings.Contains(asked, checkLeftOut), nil
 }

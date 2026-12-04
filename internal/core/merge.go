@@ -808,6 +808,9 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		}
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
+		if _, blk, cerr := s.branchCapBlockingRound(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr == nil && blk > 0 {
+			return nil
+		}
 		now := s.now()
 		pr.ArmedAt, pr.ArmedLabel = &now, true
 		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = '', armed_style = '', armed_label = 1, armed_note = '' WHERE id = ?`, now.UnixMilli(), pr.ID)

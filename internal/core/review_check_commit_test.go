@@ -804,3 +804,65 @@ func TestWP2120FailedPostStopRecheckRecordsCheckErrAndTransitionsToCheckDidnt(t 
 		t.Fatalf("roundCheckState = %q after failed follow-up check, want %q", chk.state, checkDidnt)
 	}
 }
+
+// Audit 2814.2: on a direct wp ship after a post-check fix push, if the
+// commit-keyed follow-up check fails to queue, the PR must NOT open silently
+// armed — it must set UnarmedReason, set arm_declined=1, and carry the audits.
+func TestWP2120DirectShipWithFailedFollowupCheckOpensUnarmedAndCarriesAudits(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor wording typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low", "[1.1] Typo still there")
+	var check1ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&check1ID); err != nil {
+		t.Fatal(err)
+	}
+	checkFull, err := e.s.GetAudit(e.ctx, e.admin, check1ID)
+	if err != nil || len(checkFull.Findings) != 1 {
+		t.Fatalf("check1 = %+v, %v", checkFull, err)
+	}
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkFull.Findings[0].ID}, State: "fixed", Note: "Fix 2"}); err != nil {
+		t.Fatal(err)
+	}
+	// Make follow-up commit-keyed check insert fail, then direct wp ship at C3.
+	e.exec(`CREATE TRIGGER fail_direct_followup_check BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check:%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("direct ship: %v", err)
+	}
+	if res.Pull == nil {
+		t.Fatalf("expected PR opened on unchecked low fix, got %+v", res)
+	}
+	if res.UnarmedReason == "" {
+		t.Fatalf("direct ship with failed follow-up check left UnarmedReason empty: %+v", res)
+	}
+	var carried, armDeclined int
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE id = ? AND pr_id = ?`, sonnetID, res.Pull.ID).Scan(&carried); err != nil || carried != 1 {
+		t.Fatalf("expected round audit carried to PR #%d (carried=%d, err=%v)", res.Pull.ID, carried, err)
+	}
+	if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, res.Pull.ID).Scan(&armDeclined); err != nil || armDeclined != 1 {
+		t.Fatalf("expected arm_declined=1 on PR #%d, got %d (err=%v)", res.Pull.ID, armDeclined, err)
+	}
+}
