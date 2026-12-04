@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -1071,6 +1072,172 @@ func TestCheckGatesCleansUpLegacyOutsidePRGateAndArm(t *testing.T) {
 	se.sg.sm.Unlock()
 	if after != before {
 		t.Fatalf("second CheckGates re-posted status (%d -> %d)", before, after)
+	}
+}
+
+// Audit #2827.1: When an approved outside PR with an actively running babysit
+// runner job is re-held as outside=1, the running runner job must be cancelled
+// (not left running while withdrawQueuedRound skips non-queued jobs), and
+// babysits.job_id must be cleared as the babysit moves to NeedsPerson.
+func TestReheldOutsidePRCancelsRunningBabysitJob(t *testing.T) {
+	be := newBabysitEnv(t)
+	yes := true
+	r := be.runner(be.admin, "laptop", func(reg *RunnerRegistration) {
+		reg.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}}
+	})
+	be.online = true
+	alex := be.user("alex", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "alex", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, be.f.ID, []ForgePersonInput{
+		{Login: "sam", User: be.admin.User.Username, PersonOnly: true},
+		{Login: "alex", User: alex.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Open a PR by a mapped person ("sam"), post a reviewer comment from "alex",
+	// and start babysitting so a runner job is queued for the round.
+	prFP := ForgePR{
+		Number: 112, Title: "Babysat PR", Body: "body", Author: "sam",
+		HeadRef: "sam-112", HeadSHA: "aaaa1121122", State: "open", HeadRepo: "me/app",
+	}
+	be.sg.setPR(be.f, "me/app", prFP, sampleDiff)
+	be.pullHook("opened", prFP)
+	be.s.Wait()
+	be.drain()
+	be.s.Wait()
+
+	pr := be.pr(112)
+	be.sg.threads = []ReviewThread{{
+		ID: "t-112", Path: "app/login.go", Line: 11,
+		Comments: []ThreadComment{{ID: "9112", Author: "alex", Body: "Please fix this nil check.", At: be.clockNow()}},
+	}}
+	if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, pr.ID, BabysitInput{Via: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+	be.sg.setChecks(prFP.HeadSHA, CommitCheck{Name: "ci / test", State: CheckSuccess})
+	be.poll()
+	be.s.babysitStep(be.ctx, pr.ID, true)
+	be.s.Wait()
+
+	b, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID)
+	if err != nil || b == nil || b.JobID == 0 {
+		t.Fatalf("expected queued babysit job, got b=%+v err=%v", b, err)
+	}
+	jobID := b.JobID
+
+	// Have the runner claim the job so its state transitions from 'queued' to 'running'.
+	zero := 0.0
+	res, err := be.s.RunnerPoll(be.ctx, be.admin, RunnerPoll{Runner: r.ID, Wait: &zero})
+	if err != nil || res == nil || res.Job == nil || res.Job.ID != jobID {
+		t.Fatalf("runner did not claim babysit job %d: res=%+v err=%v", jobID, res, err)
+	}
+	var stateBefore string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&stateBefore); err != nil {
+		t.Fatal(err)
+	}
+	if stateBefore != "running" {
+		t.Fatalf("expected job %d to be running before re-hold, got %q", jobID, stateBefore)
+	}
+
+	// Remove "sam" from forge_people and re-sync the PR so it becomes outside=1.
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, be.f.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	prFP.Title = "Edited after removal"
+	be.sg.setPR(be.f, "me/app", prFP, sampleDiff)
+	be.pullHook("edited", prFP)
+	be.s.Wait()
+
+	if !be.pr(112).Outside {
+		t.Fatal("expected PR #112 to become outside=1")
+	}
+	var stateAfter string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID).Scan(&stateAfter); err != nil {
+		t.Fatal(err)
+	}
+	if stateAfter != "cancelled" {
+		t.Fatalf("running babysit job %d was not cancelled on re-hold: state=%q", jobID, stateAfter)
+	}
+	bAfter, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID)
+	if err != nil || bAfter == nil || bAfter.State != BabysitNeedsPerson || bAfter.JobID != 0 {
+		t.Fatalf("babysit after re-hold = %+v (err=%v), want NeedsPerson with JobID=0", bAfter, err)
+	}
+}
+
+type failSHAPrefixStatusForge struct {
+	*shipForge
+	failPrefix string
+}
+
+func (f *failSHAPrefixStatusForge) SetCommitStatus(ctx context.Context, fg *Forge, repo, sha string, st CommitStatusPost) error {
+	if strings.HasPrefix(sha, f.failPrefix) {
+		return errors.New("forge permanently rejected status")
+	}
+	return f.shipForge.SetCommitStatus(ctx, fg, repo, sha, st)
+}
+
+// Audit #2827.2: Permanently failing outside-PR gate revocations must back off
+// (updating gate_checked_at) and CheckGates must order by gate_checked_at so
+// 100+ failing low-ID outside PRs cannot starve newer non-outside PRs.
+func TestCheckGatesOutsideRevokeFailureBacksOffAndDoesNotStarveOtherPRs(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	flaky := &failSHAPrefixStatusForge{shipForge: se.sg, failPrefix: "bad-outside-"}
+	se.s.Forges = flaky
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	now := se.s.nowMS()
+	// Seed 105 low-ID outside PRs whose status revocation always fails.
+	for i := 1; i <= 105; i++ {
+		sha := fmt.Sprintf("bad-outside-%03d", i)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO pull_requests(
+			forge_id, repo, number, title, author, forge_author, url, base_ref, head_ref, head_sha, state,
+			labels, created_at, updated_at, outside, gate_state, gate_note, gate_sha, gate_checked_at)
+			VALUES (?, 'me/app', ?, '', 'mallory', 'mallory', '', 'main', 'b', ?, 'open', '[]', ?, ?, 1, 'failure', '1 open finding', ?, ?)`,
+			se.f.ID, 500+i, sha, now, now, sha, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Add a newer (higher-ID) non-outside PR with a pending gate due for recheck.
+	good := ForgePR{
+		Number: 900, Title: "Legit PR", Body: "body", Author: "sam",
+		HeadRef: "sam-900", HeadSHA: "good9009009", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", good, sampleDiff)
+	se.llm.answers[museModel] = `{"findings":[]}`
+	se.pullHook("opened", good)
+	se.s.Wait()
+	se.drain()
+	se.s.Wait()
+	goodPR := se.pr(900)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET gate_state = 'pending', gate_note = 'stale', gate_checked_at = 0 WHERE id = ?`, goodPR.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pass 1 processes the first 100 failing outside PRs and backs them off (gate_checked_at = now).
+	// Pass 2 processes the remaining 5 failing outside PRs AND the newer non-outside PR.
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+
+	var checkedAt int64
+	var gateState string
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT gate_checked_at, gate_state FROM pull_requests WHERE id = ?`, goodPR.ID).Scan(&checkedAt, &gateState); err != nil {
+		t.Fatal(err)
+	}
+	if checkedAt == 0 || gateState != GateSuccess {
+		t.Fatalf("newer non-outside PR was starved by failing outside PRs: gate_checked_at=%d gate_state=%q", checkedAt, gateState)
 	}
 }
 

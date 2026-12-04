@@ -295,7 +295,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared bool
-	var reholdQueued, reholdGateGreen bool
+	var reheld, reholdQueued, reholdGateGreen bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -405,6 +405,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			return err
 		}
 		if pr.Outside {
+			reheld = old != nil && !old.Outside
 			reholdQueued = wasQueued
 			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
 		}
@@ -506,8 +507,11 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
 		}
 	}
-	if err == nil && out != nil && (reholdQueued || reholdGateGreen) {
+	if err == nil && out != nil && (reheld || reholdQueued || reholdGateGreen) {
 		bg, prCopy := withoutLineLocks(context.WithoutCancel(ctx)), out
+		if reheld {
+			s.goBG(func() { s.babysitStep(bg, prCopy.ID, false) })
+		}
 		if reholdQueued {
 			s.goBG(func() { s.nudgeLine(bg, prCopy) })
 		}

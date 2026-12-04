@@ -336,7 +336,19 @@ func (s *Service) cleanupOutsidePR(ctx context.Context, prID int64) error {
 			s.goBG(func() { s.nudgeLine(withoutLineLocks(context.WithoutCancel(ctx)), pr) })
 		}
 	}
-	return s.revokeOutsideGate(ctx, prID)
+	if err := s.revokeOutsideGate(ctx, prID); err != nil {
+		// Record backoff when CheckGates fails to post the pending revoke so
+		// permanently failing outside rows don't crowd out other PRs (audit #2827.2).
+		if pr.HeadSHA != "" {
+			if _, berr := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = '', gate_open = 0, gate_checked_at = ?
+				WHERE id = ? AND outside = 1 AND head_sha = ? AND gate_sha = head_sha AND gate_note != ?`,
+				GatePending, s.nowMS(), pr.ID, pr.HeadSHA, outsideGateNote); berr != nil && readFault(berr) {
+				s.log.WarnContext(ctx, "record outside gate revoke backoff", "pull request", pr.ID, "err", berr)
+			}
+		}
+		return err
+	}
+	return nil
 }
 
 // gateOff takes down a gate that was switched off: a failing status must
@@ -438,7 +450,7 @@ func (s *Service) CheckGates(ctx context.Context) {
 					OR (gate_state != '' AND gate_sha = head_sha AND head_sha != '' AND gate_note != ? AND (gate_state != 'pending' OR gate_checked_at < ?))
 				))
 			)
-		ORDER BY id LIMIT 100`, cut, outsideGateNote, cut)
+		ORDER BY gate_checked_at ASC, id ASC LIMIT 100`, cut, outsideGateNote, cut)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list the pull requests whose gate is due", "err", err)

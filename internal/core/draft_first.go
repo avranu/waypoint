@@ -360,7 +360,7 @@ func (s *Service) markDraft(ctx context.Context, pr *PullRequest) error {
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET state = 'draft', ready_at = NULL,
 			ready_sha = CASE WHEN ready_cand != 0 OR ready_status_id = 0 THEN '' ELSE ready_sha END,
-			ready_cand = 0 WHERE id = ? AND state = 'open'`, pr.ID); err != nil {
+			ready_cand = 0 WHERE id = ? AND state = 'open' AND outside = 0`, pr.ID); err != nil {
 			return err
 		}
 		pid, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
