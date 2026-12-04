@@ -899,3 +899,109 @@ func TestWP2120DirectShipWithFailedFollowupCheckOpensUnarmedAndCarriesAudits(t *
 		t.Fatalf("human MergePR(WhenReady) = %+v, %v; want armed or merged", hmr, err)
 	}
 }
+
+// Audit 2817.2: older wp clients send an empty HeadSHA; when a finding is
+// marked fixed after a check audit, checkMarks must look up the live forge
+// branch tip instead of holding forever with "no new commit SHA was sent".
+func TestWP2120OlderClientEmptyHeadSHALooksUpForgeTipForPostCheckFix(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low", "[1.1] Typo still there")
+	var check1ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&check1ID); err != nil {
+		t.Fatal(err)
+	}
+	checkFull, err := e.s.GetAudit(e.ctx, e.admin, check1ID)
+	if err != nil || len(checkFull.Findings) != 1 {
+		t.Fatalf("check1 = %+v, %v", checkFull, err)
+	}
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{checkFull.Findings[0].ID}, State: "fixed", Note: "Fix 2"}); err != nil {
+		t.Fatal(err)
+	}
+	// Push C3 to forge, but send empty HeadSHA (older wp CLI).
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = ""
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("older client ship: %v", err)
+	}
+	if strings.Contains(res.Held, "no new commit SHA was sent") {
+		t.Fatalf("older client held forever without checking forge tip: %+v", res)
+	}
+	wantKey := fmt.Sprintf("review-round:%d:check:%s", r1, lineageSHA3[:12])
+	var check2ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, wantKey).Scan(&check2ID); err != nil {
+		t.Fatalf("expected commit-keyed check %q via forge tip lookup: %v", wantKey, err)
+	}
+}
+
+// Audit 2817.4: if CreatePR fails transiently (e.g. 502) after reviewAgain
+// recorded an open decision on C2, pushing C3 and retrying wp ship must still
+// verify C3 instead of skipping checkMarks because in.Decisions > 0.
+func TestWP2120PostDecisionPushAfterForge502TriggersCheckOnNewCommit(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	// Make CreatePR fail with 502 when check1 finishes and records the open decision.
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	if len(e.g.created) != 0 {
+		t.Fatalf("expected 0 PRs during 502, got %d", len(e.g.created))
+	}
+	// Now push a brand-new commit C3 and retry direct wp ship.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry ship at C3: %v", err)
+	}
+	if res.Pull != nil || !strings.Contains(res.Held, "checking") {
+		t.Fatalf("retry ship at C3 skipped verification after 502 decision: %+v", res)
+	}
+	wantKey := fmt.Sprintf("review-round:%d:check:%s", r1, lineageSHA3[:12])
+	var check2ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, wantKey).Scan(&check2ID); err != nil {
+		t.Fatalf("expected commit-keyed check %q on C3: %v", wantKey, err)
+	}
+}

@@ -348,6 +348,51 @@ func TestWP2122OpenLLMsParkedConservativeRepeatMatching(t *testing.T) {
 			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
 		}
 	})
+
+	t.Run("current round check dispute of rejection is never suppressed as repeat when parked", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+		r1 := e.review("Trigger round 2", "Disputed auth invariant")
+		e.mark(r1, "fixed", "rejected")
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+		// Park OpenLLMs on Round 2: Round 2 re-raises "Disputed auth invariant",
+		// agent rejects it, and Round 2's OWN mark check disputes it with the same
+		// title/path! Agent rejects the check dispute -> MUST NOT be conservatively
+		// suppressed as a repeat of Round 1's rejection!
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Disputed auth invariant")
+		e.mark(r2, "rejected")
+		res2, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+			t.Fatalf("round 2 ship = %+v, %v", res2, err)
+		}
+		e.stopWith("Waiting for round 2 check.")
+		e.endCheck(e.box, "done", "[1.1] Disputed auth invariant")
+		e.s.Wait()
+		var check2ID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r2)).Scan(&check2ID); err != nil {
+			t.Fatal(err)
+		}
+		chkFull, err := e.s.GetAudit(e.ctx, e.admin, check2ID)
+		if err != nil || len(chkFull.Findings) != 1 {
+			t.Fatalf("check2 = %+v, %v", chkFull, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "rejected", Note: "Stand by rejection"}); err != nil {
+			t.Fatal(err)
+		}
+		res2, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res2.Pull != nil || res2.Held == "" {
+			t.Fatalf("round 2 suppressed its own mark check's high dispute as a repeat: %+v", res2)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
 }
 
 // WP-2122: a healthy LLM decider must NEVER be overridden or pre-filtered by

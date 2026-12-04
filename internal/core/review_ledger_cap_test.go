@@ -295,11 +295,34 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatal(err)
 		}
 		var labelArmedAt *int64
-		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&labelArmedAt); err != nil {
+		var armedNote string
+		if err := e.s.db.R.QueryRow(`SELECT armed_at, armed_note FROM pull_requests WHERE id = ?`, prID).Scan(&labelArmedAt, &armedNote); err != nil {
 			t.Fatal(err)
 		}
 		if labelArmedAt != nil {
 			t.Fatal("automerge label armed a cap-blocked PR")
+		}
+		if !strings.Contains(armedNote, "automerge label held") {
+			t.Fatalf("expected armed_note explaining held automerge label, got %q", armedNote)
+		}
+		// Audit 2817.1: a human arm that PREDATES the cap decision must still be
+		// disarmed on a subsequent wp ship (whereas a human arm placed AFTER the
+		// cap decision is preserved below).
+		decidedAt := e.s.roundDecidedAt(e.ctx, r10)
+		e.exec(`UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_agent = '', armed_label = 0, arm_declined = 0 WHERE id = ?`,
+			decidedAt-60000, e.admin.User.ID, prID)
+		if _, err := e.ship(e.task.Key, ShipAuto, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA2
+			in.HeadTime = e.clockNow().Unix()
+		}); err != nil {
+			t.Fatalf("wp ship with pre-existing human arm: %v", err)
+		}
+		var preArmedAfter *int64
+		if err := e.s.db.R.QueryRow(`SELECT armed_at FROM pull_requests WHERE id = ?`, prID).Scan(&preArmedAfter); err != nil {
+			t.Fatal(err)
+		}
+		if preArmedAfter != nil {
+			t.Fatal("pre-existing human arm predating cap block was NOT disarmed")
 		}
 		// Audit 2814.3: closing the cap-blocked PR (unmerged) and opening a new PR on
 		// the same branch must NOT lift the cap block.

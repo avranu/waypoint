@@ -429,12 +429,17 @@ func (d *againDecision) labelOnly(findings []againFinding, earlier ...againFindi
 		f.sev, f.hold = findingLabel(f.severity), findingHold(f.state)
 		st := f.standing()
 		d.worstAll = math.Max(d.worstAll, st)
-		if rep := matchConservativeRepeat(*f, earlier); rep != 0 {
-			f.repeatOf = rep
-			if f.stands() {
-				d.repeats++
+		// Never conservatively suppress a finding raised by the current round's
+		// own mark check (f.audit != d.audit): the check literally just disputed
+		// the agent's rejection (Audit #2817.3).
+		if (d.audit == 0 || f.audit == d.audit) && len(earlier) > 0 {
+			if rep := matchConservativeRepeat(*f, earlier); rep != 0 {
+				f.repeatOf = rep
+				if f.stands() {
+					d.repeats++
+				}
+				continue
 			}
-			continue
 		}
 		d.worst = math.Max(d.worst, st)
 		if f.stands() {
@@ -657,7 +662,33 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if err != nil {
 		return "", "", err
 	}
-	if loop == nil || in.Decisions > 0 || !roundDecidable(in.State, in.Started) {
+	if loop == nil || !roundDecidable(in.State, in.Started) {
+		return "", "", nil
+	}
+	if in.Decisions > 0 {
+		// Audit #2817.4: if a previous wp ship recorded an open decision before a
+		// transient CreatePR failure (e.g. 502) and the session then pushed a new
+		// commit C3, do not skip commit verification on the retry.
+		if headSHA := strings.TrimSpace(bp.HeadSHA); shortCheckSHA(headSHA) != "" {
+			var nextRound int64
+			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound)
+			if nextRound == 0 {
+				cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)
+				if cerr == nil && cid != 0 {
+					var toSHA string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+						if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bp, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
+							return held, "", err
+						}
+					}
+				} else if in.AuditID != 0 {
+					var toSHA string
+					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+					}
+				}
+			}
+		}
 		return "", "", nil
 	}
 	index := len(loop.earlier) + 1
@@ -2505,6 +2536,13 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			}
 		}
 		if fixedPost || headMoved {
+			if shortCheckSHA(headSHA) == "" && toSHA != "" {
+				// Audit #2817.2: older wp clients omit HeadSHA; look up the live
+				// branch tip on the forge so post-check fixes still get verified.
+				if tip, terr := s.branchTip(ctx, actor, &bp); terr == nil && shortCheckSHA(tip) != "" {
+					headSHA = tip
+				}
+			}
 			if shortCheckSHA(headSHA) == "" {
 				if toSHA != "" {
 					return nil, 0, fmt.Sprintf("You marked a finding fixed after the check of your marks (audit #%d at %s), but no new commit SHA was sent. Commit and push your fix, then run `wp ship`.", cid, short(toSHA)), false, false, nil

@@ -454,10 +454,11 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	if blockRound != 0 && blockReason != "" {
 		s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+		decidedAt := s.roundDecidedAt(ctx, blockRound)
 		cur, perr := s.prByID(ctx, s.db.R, existing)
-		if perr != nil || !humanArmedPR(cur) {
+		if perr != nil || !humanArmedAfter(cur, decidedAt) {
 			res.UnarmedReason = blockReason
-			if derr := s.declineAutoArm(ctx, actor, existing); derr != nil {
+			if derr := s.declineAutoArmAfter(ctx, actor, existing, decidedAt); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold", "pr", existing, "err", derr)
 			}
 		}
@@ -475,16 +476,36 @@ func humanArmedPR(pr *PullRequest) bool {
 	return pr != nil && pr.ArmedAt != nil && pr.ArmedAgent == "" && !pr.ArmedLabel
 }
 
-// declineAutoArm marks a pull request so Merge automatically will not arm it,
-// and disarms any non-human arm. Used when a pre-PR review round opens a PR
-// unarmed (e.g., round cap with standing critical/high defects, WP-2121). A
-// person who reviewed and armed the pull request by hand keeps their arm.
-func (s *Service) declineAutoArm(ctx context.Context, actor *Actor, prID int64) error {
+// humanArmedAfter reports whether a person explicitly armed pr at or after
+// afterMS (when a pre-PR review block was recorded). A human arm predating
+// unreviewed commits or a new cap/unchecked block must still be disarmed
+// (WP-1908, WP-2021, Audit #2817.1); a human arm placed after reviewing the
+// block is preserved (Audit #2800.1).
+func humanArmedAfter(pr *PullRequest, afterMS int64) bool {
+	return afterMS > 0 && humanArmedPR(pr) && pr.ArmedAt.UnixMilli() >= afterMS
+}
+
+// roundDecidedAt returns when roundID's review_again_decisions row was written
+// (unix ms, 0 if none).
+func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
+	if roundID == 0 {
+		return 0
+	}
+	var at int64
+	_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at)
+	return at
+}
+
+// declineAutoArmAfter marks a pull request so Merge automatically will not arm
+// it, and disarms any existing arm except an explicit human arm placed at or
+// after afterMS (afterMS == 0 disarms every existing arm, including pre-existing
+// human arms on unreviewed releases, WP-1908 / Audit #2817.1).
+func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, afterMS int64) error {
 	cur, err := s.prByID(ctx, s.db.R, prID)
 	if err != nil {
 		return err
 	}
-	if humanArmedPR(cur) {
+	if humanArmedAfter(cur, afterMS) {
 		return nil
 	}
 	if cur.ArmedAt != nil {

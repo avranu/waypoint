@@ -809,6 +809,14 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
 		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr == nil && why != "" {
+			note := "automerge label held: " + why + " (review and arm via Waypoint UI or `wp pr merge --when-ready`)"
+			if pr.armedNote != note {
+				pr.armedNote = note
+				if _, uerr := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = ? WHERE id = ?`, note, pr.ID); uerr != nil {
+					return uerr
+				}
+				s.log.InfoContext(ctx, "automerge label held by pre-PR review block", "pr", pr.ID, "why", why)
+			}
 			return nil
 		}
 		now := s.now()

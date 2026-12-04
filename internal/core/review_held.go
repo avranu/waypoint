@@ -606,17 +606,21 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 				if capUnarmed {
 					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
 				}
-				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedPR(cur) {
+				keepAfter := int64(0)
+				if reviewed && capUnarmed {
+					keepAfter = s.roundDecidedAt(ctx, r.id)
+				}
+				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && humanArmedAfter(cur, keepAfter) {
 					armed = true
 				} else if perr == nil && cur.ArmedAt != nil {
-					if err := s.declineAutoArm(ctx, actor, pr.ID); err != nil {
+					if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
 						notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
 					} else {
 						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
 					if capUnarmed {
-						if err := s.declineAutoArm(ctx, actor, pr.ID); err != nil {
+						if err := s.declineAutoArmAfter(ctx, actor, pr.ID, keepAfter); err != nil {
 							s.log.WarnContext(ctx, "decline auto-merge after round cap", "pr", pr.ID, "err", err)
 						}
 					}
