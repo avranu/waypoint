@@ -203,11 +203,20 @@ func (c *cli) isSubagentPrompt(digest string) bool {
 	return ok && time.Since(at) <= time.Hour
 }
 
+// storedPromptDigest extracts the sha256 digest from a HarnessPrompts entry,
+// stripping the legacy "N|<sha256>" step prefix written by older wp versions.
+func storedPromptDigest(raw string) string {
+	if _, h, ok := strings.Cut(raw, "|"); ok {
+		return h
+	}
+	return raw
+}
+
 func (c *cli) lastHarnessPrompt(sessionID string) string {
 	if sessionID == "" {
 		return ""
 	}
-	return c.loadState().HarnessPrompts[sessionID]
+	return storedPromptDigest(c.loadState().HarnessPrompts[sessionID])
 }
 
 // rememberSessionRoot pins the initial repository/working directory of a
@@ -263,13 +272,6 @@ type harnessPromptMeta struct {
 	UpdatedAt        time.Time `json:"updated_at,omitzero"`
 }
 
-func (c *cli) isNewHarnessPrompt(sessionID, promptKey string) bool {
-	if sessionID == "" || promptKey == "" {
-		return false
-	}
-	return c.loadState().HarnessPrompts[sessionID] != promptKey
-}
-
 // isNewHarnessTurn reports whether a PreInvocation event starts a new turn
 // rather than another model call inside the active turn (WP-2166).
 func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
@@ -277,11 +279,7 @@ func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
 		return false
 	}
 	st := c.loadState()
-	prevHash := st.HarnessPrompts[sessionID]
-	if _, h, ok := strings.Cut(prevHash, "|"); ok {
-		prevHash = h
-	}
-	if prevHash != pHash {
+	if storedPromptDigest(st.HarnessPrompts[sessionID]) != pHash {
 		return true
 	}
 	meta := st.HarnessPromptMeta[sessionID]
@@ -316,27 +314,6 @@ func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
 		return true
 	}
 	return false
-}
-
-func (c *cli) rememberHarnessPrompt(sessionID, promptKey string) {
-	if sessionID == "" || promptKey == "" || c.dir == "" {
-		return
-	}
-	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
-		if s.HarnessPrompts == nil {
-			s.HarnessPrompts = map[string]string{}
-		}
-		s.HarnessPrompts[sessionID] = promptKey
-		for k := range s.HarnessPrompts {
-			if len(s.HarnessPrompts) <= 50 {
-				break
-			}
-			if k != sessionID {
-				delete(s.HarnessPrompts, k)
-				delete(s.HarnessPromptMeta, k)
-			}
-		}
-	})
 }
 
 func (c *cli) rememberHarnessTurn(sessionID, pHash string, ev harness.Event) {

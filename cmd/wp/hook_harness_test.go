@@ -371,7 +371,14 @@ func TestHarnessGuardBypassesAndContinuations(t *testing.T) {
 	// 3. Stop continuation does NOT clear unattended state or store raw prompt text in state.json.
 	cCont := newUnattended("agy-cont")
 	secretPrompt := "top-secret-prompt-text-12345"
-	cCont.rememberHarnessPrompt("agy-cont", "0|"+promptDigest(secretPrompt))
+	if err := cCont.updateState(func(s *State) {
+		if s.HarnessPrompts == nil {
+			s.HarnessPrompts = map[string]string{}
+		}
+		s.HarnessPrompts["agy-cont"] = "0|" + promptDigest(secretPrompt)
+	}); err != nil {
+		t.Fatal(err)
+	}
 	cCont.setHarnessContinuation("agy-cont", promptDigest("Please keep working"))
 	_ = runHarnessHook(t, cCont, "antigravity", harness.KindPreInvocation, map[string]any{
 		"conversationId":  "agy-cont",
@@ -1119,21 +1126,47 @@ func TestAntigravityPreInvocationSamePromptWithoutStop(t *testing.T) {
 	}
 
 	// 10. SessionStart clears both the prompt digest and any stale continuation
-	//     flag so a fresh prompt after a crash + restart is never swallowed.
-	const sidRestart = "conv-agy-restart"
+	//     flag: repeating the same prompt after a restart fires UserPromptSubmit
+	//     (fails if SessionStart does not clear both), and a different prompt
+	//     is never swallowed by a dangling continuation with an empty prevHash.
+	const sidRestartSame = "conv-agy-restart-same"
+	before = countPrompts()
 	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
-		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "PreInvocation",
-		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "build it",
+		"conversationId": sidRestartSame, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 1, "lastUserInput": "build it",
 	}, false)
-	markSessionUnattended(t, newC(), sidRestart)
+	markSessionUnattended(t, newC(), sidRestartSame)
 	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
-		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+		"conversationId": sidRestartSame, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
 	}, false)
 	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
-		"conversationId": sidRestart, "cwd": cwd,
+		"conversationId": sidRestartSame, "cwd": cwd,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidRestartSame, "cwd": cwd, "hookEventName": "PreInvocation",
+		"initialNumSteps": 3, "lastUserInput": "build it",
+	}, false)
+	if got := countPrompts() - before; got != 2 {
+		t.Fatalf("same prompt after SessionStart restart: prompts = %d, want 2", got)
+	}
+	if !newC().loadState().Unattended[sidRestartSame].IsZero() {
+		t.Fatalf("same prompt after SessionStart restart kept unattended flag")
+	}
+
+	const sidRestartDiff = "conv-agy-restart-diff"
+	runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
+		"conversationId": sidRestartDiff, "cwd": cwd, "hookEventName": "PreInvocation",
+		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "build it",
+	}, false)
+	markSessionUnattended(t, newC(), sidRestartDiff)
+	runHarnessHook(t, newC(), "antigravity", harness.KindStop, map[string]any{
+		"conversationId": sidRestartDiff, "cwd": cwd, "hookEventName": "Stop", "fullyIdle": false,
+	}, false)
+	runHarnessHook(t, newC(), "antigravity", harness.KindEvent, map[string]any{
+		"conversationId": sidRestartDiff, "cwd": cwd,
 	}, false)
 	out = runHarnessHook(t, newC(), "antigravity", harness.KindPreInvocation, map[string]any{
-		"conversationId": sidRestart, "cwd": cwd, "hookEventName": "PreInvocation",
+		"conversationId": sidRestartDiff, "cwd": cwd, "hookEventName": "PreInvocation",
 		"invocationNum": 0, "initialNumSteps": 1, "lastUserInput": "/wp btw after restart",
 	}, false)
 	if !strings.Contains(out, `"terminationBehavior":"terminate"`) || !strings.Contains(out, "noted") {

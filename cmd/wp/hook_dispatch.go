@@ -241,9 +241,6 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		isContinuation := false
 		if in.SessionID != "" && pHash != "" {
 			prevHash := c.lastHarnessPrompt(in.SessionID)
-			if _, h, ok := strings.Cut(prevHash, "|"); ok {
-				prevHash = h
-			}
 			if c.consumeMatchingContinuation(in.SessionID, pHash) ||
 				((ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && (prevHash == pHash || prevHash == "")) {
 				isContinuation = true
@@ -490,9 +487,6 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			// Background work still runs: Antigravity calls the model again
 			// when it ends, with the same last prompt, which is no new one.
 			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
-				if _, after, ok := strings.Cut(h, "|"); ok {
-					h = after
-				}
 				c.setHarnessContinuation(in.SessionID, h)
 			}
 		default:
