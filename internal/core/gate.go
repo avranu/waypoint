@@ -275,12 +275,68 @@ func (s *Service) revokeOutsideGate(ctx context.Context, prID int64) error {
 	if pr.gateSHA != pr.HeadSHA || pr.GateState == "" || pr.gateNote == outsideGateNote {
 		return nil
 	}
+	on, _, err := s.gateConfigErr(ctx, pr.ForgeID, pr.Repo)
+	if err != nil {
+		return err
+	}
+	if !on {
+		_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = '', gate_note = '', gate_sha = '', gate_open = 0 WHERE id = ? AND outside = 1`, pr.ID)
+		return err
+	}
 	if err := s.postGateStatus(ctx, pr, GatePending, outsideGateNote); err != nil {
 		return err
 	}
 	_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = 0, gate_checked_at = ?
 		WHERE id = ? AND outside = 1 AND head_sha = ?`, GatePending, outsideGateNote, pr.HeadSHA, s.nowMS(), pr.ID, pr.HeadSHA)
 	return err
+}
+
+// cleanupOutsidePR disarms any lingering arm/queue state and revokes any
+// unrevoked gate status on an outside=1 PR (including rows that predated this
+// deploy, audit #2806.3).
+func (s *Service) cleanupOutsidePR(ctx context.Context, prID int64) error {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if errors.Is(err, ErrNotFound) {
+		return nil
+	}
+	if err != nil || !pr.Outside || (pr.State != "open" && pr.State != "draft") {
+		return err
+	}
+	if pr.ArmedAt != nil || pr.QueuedAt != nil {
+		wasArmed := pr.ArmedAt != nil
+		wasQueued := pr.QueuedAt != nil
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			res, err := t.ExecContext(ctx, `UPDATE pull_requests SET
+				armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
+				armed_label = CASE WHEN armed_label = 1 THEN 0 ELSE armed_label END,
+				merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL
+				WHERE id = ? AND outside = 1 AND (armed_at IS NOT NULL OR queued_at IS NOT NULL)`, pr.ID)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n == 0 {
+				return nil
+			}
+			if err := closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed"); err != nil {
+				return err
+			}
+			if wasArmed {
+				if projectID, perr := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); perr == nil && projectID != 0 {
+					t.audit(AuditEntry{Action: "pr.disarm", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+						Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL,
+						Detail: "took merge when ready off “" + cmp(pr.Title, fmt.Sprintf("#%d", pr.Number)) + "”: pull request is from outside and waits for approval", Actor: "Waypoint"})
+					t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "disarmed", Data: map[string]any{"pr_id": pr.ID}})
+				}
+			}
+			return nil
+		}); err != nil {
+			return err
+		}
+		if wasQueued {
+			s.goBG(func() { s.nudgeLine(withoutLineLocks(context.WithoutCancel(ctx)), pr) })
+		}
+	}
+	return s.revokeOutsideGate(ctx, prID)
 }
 
 // gateOff takes down a gate that was switched off: a failing status must
@@ -373,9 +429,16 @@ func (s *Service) checkPRErr(ctx context.Context, prID int64, why string) error 
 func (s *Service) CheckGates(ctx context.Context) {
 	cut := s.nowMS() - gateRecheck.Milliseconds() + 5000
 	rows, err := s.db.R.QueryContext(ctx, `SELECT id, gate_state, outside FROM pull_requests
-		WHERE gate_state IN ('failure','pending') AND state IN ('open','draft') AND gate_checked_at < ?
-			AND (outside = 0 OR (gate_state = 'pending' AND gate_sha = head_sha AND gate_note != ?))
-		ORDER BY id LIMIT 100`, cut, outsideGateNote)
+		WHERE state IN ('open','draft')
+			AND (
+				(outside = 0 AND gate_state IN ('failure','pending') AND gate_checked_at < ?)
+				OR (outside = 1 AND (
+					armed_at IS NOT NULL
+					OR queued_at IS NOT NULL
+					OR (gate_state != '' AND gate_sha = head_sha AND head_sha != '' AND gate_note != ? AND (gate_state != 'pending' OR gate_checked_at < ?))
+				))
+			)
+		ORDER BY id LIMIT 100`, cut, outsideGateNote, cut)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list the pull requests whose gate is due", "err", err)
@@ -401,8 +464,8 @@ func (s *Service) CheckGates(ctx context.Context) {
 		}
 		switch {
 		case x.outside:
-			if err := s.revokeOutsideGate(ctx, x.id); err != nil {
-				s.log.WarnContext(ctx, "revoke stale review gate on outside pull request", "pull request", x.id, "err", err)
+			if err := s.cleanupOutsidePR(ctx, x.id); err != nil {
+				s.log.WarnContext(ctx, "clean up outside pull request gate/arm", "pull request", x.id, "err", err)
 			}
 		case x.state == GateFailure:
 			s.checkPR(ctx, x.id, "periodic")

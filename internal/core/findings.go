@@ -367,18 +367,17 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 				}
 				fnd.State, res.changed = FindingDismissed, res.changed || ch
 			}
-			last := th.Comments[len(th.Comments)-1]
 			if len(th.Comments) > fnd.repliesSeen {
-				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 && isPersonComment(last) {
-					kind, _, kerr := s.forgeAccountErr(ctx, t, f, last.Author)
-					if kerr != nil {
-						return kerr
+				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 {
+					reply, ok, rerr := s.lastUnansweredPersonReply(ctx, t, f, pr.ID, th, max(1, fnd.repliesSeen))
+					if rerr != nil {
+						return rerr
 					}
-					if kind == forgeLoginPerson {
-						res.replies = append(res.replies, threadReply{finding: fnd, comment: last, thread: th})
+					if ok {
+						res.replies = append(res.replies, threadReply{finding: fnd, comment: reply, thread: th})
 						for _, pid := range projects {
 							t.emit(&Event{Kind: EvPRComment, ProjectID: pid, New: "reply", Data: prEventData(pr, map[string]any{
-								"finding_id": fnd.ID, "comment_id": last.ID, "thread_id": th.ID, "by": last.Author})})
+								"finding_id": fnd.ID, "comment_id": reply.ID, "thread_id": th.ID, "by": reply.Author})})
 						}
 					}
 				}
@@ -391,6 +390,57 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 		return nil
 	})
 	return res, err
+}
+
+// isFindingReplyAuthor reports whether c is a finding-thread reply Waypoint
+// should answer: written by a mapped Waypoint person (user_id IS NOT NULL), or
+// an outsider comment a person explicitly approved in outside_pr_text. Listed
+// forge agent accounts (user_id NULL) return false.
+func (s *Service) isFindingReplyAuthor(ctx context.Context, q queryer, f *Forge, prID int64, c ThreadComment) (bool, error) {
+	kind, _, err := s.forgeAccountErr(ctx, q, f, c.Author)
+	if err != nil {
+		return false, err
+	}
+	switch kind {
+	case forgeLoginPerson:
+		return true, nil
+	case forgeLoginAgentAcct:
+		return false, nil
+	default:
+		if c.ID == "" {
+			return false, nil
+		}
+		var approved bool
+		err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM outside_pr_text WHERE pr_id = ? AND external_id = ? AND state = 'approved')`, prID, c.ID).Scan(&approved)
+		return approved, err
+	}
+}
+
+// lastUnansweredPersonReply scans th.Comments backwards down to minIdx,
+// stopping at any Waypoint reply, and returns the latest eligible person (or
+// person-approved outsider) comment so a trailing bot/agent comment cannot
+// swallow a person's unanswered question (audit #2806.2).
+func (s *Service) lastUnansweredPersonReply(ctx context.Context, q queryer, f *Forge, prID int64, th ReviewThread, minIdx int) (ThreadComment, bool, error) {
+	if minIdx < 1 {
+		minIdx = 1
+	}
+	for i := len(th.Comments) - 1; i >= minIdx; i-- {
+		c := th.Comments[i]
+		if isWaypointText(c.Body) {
+			return ThreadComment{}, false, nil
+		}
+		if !isPersonComment(c) {
+			continue
+		}
+		ok, err := s.isFindingReplyAuthor(ctx, q, f, prID, c)
+		if err != nil {
+			return ThreadComment{}, false, err
+		}
+		if ok {
+			return c, true, nil
+		}
+	}
+	return ThreadComment{}, false, nil
 }
 
 // resolvedOnForge says whether a finding's resolution came from the forge

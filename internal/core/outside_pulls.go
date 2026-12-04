@@ -544,23 +544,78 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 // releaseOutsidePRs lets in what waited on a forge's pull requests from a
 // login now mapped to a person: their native pull requests on this forge, with
 // their titles, and their comments (read again from the forge next time).
-// Copied GitHub PRs whose forge_author differs from author stay held until the
-// GitHub author is mapped on a GitHub forge (authorOutsideErr).
+// Copied GitHub PRs — whether author already holds the GitHub login or still
+// holds the copier's login because the copier was previously unlisted — stay
+// held until the GitHub author is mapped as a Waypoint person on a GitHub
+// forge (authorOutsideErr).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
+	f, ferr := s.forgeByID(ctx, forgeID)
 	var releasedIDs []int64
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		var err error
-		releasedIDs, err = queryIDs(ctx, t, `SELECT id FROM pull_requests
-			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login)
+		rows, err := t.QueryContext(ctx, `SELECT p.id, coalesce(o.body, '')
+			FROM pull_requests p
+			LEFT JOIN outside_pr_text o ON o.pr_id = p.id AND o.external_id = ''
+			WHERE p.forge_id = ? AND p.outside = 1 AND p.author = ? COLLATE NOCASE
+				AND (p.forge_author = '' OR p.forge_author = p.author COLLATE NOCASE)`, forgeID, login)
 		if err != nil {
 			return err
 		}
-		now := s.nowMS()
-		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
-				WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title),
-			head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
-			WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, now, now, forgeID, login); err != nil {
+		type cand struct {
+			id   int64
+			body string
+		}
+		var cands []cand
+		for rows.Next() {
+			var c cand
+			if err := rows.Scan(&c.id, &c.body); err != nil {
+				rows.Close()
+				return err
+			}
+			cands = append(cands, c)
+		}
+		if err := rows.Close(); err != nil {
 			return err
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		now := s.nowMS()
+		isMirror := ferr == nil && f != nil && f.MirrorAccount != "" && strings.EqualFold(login, f.MirrorAccount)
+		for _, c := range cands {
+			eff := effectiveAuthor(login, c.body)
+			if !strings.EqualFold(eff, login) {
+				// Copied GitHub PR whose copier was previously unlisted: record
+				// the real GitHub author now and only release if they are a
+				// Waypoint person on a GitHub forge.
+				var ghPerson bool
+				if err := t.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forge_people fp JOIN forges g ON g.id = fp.forge_id
+					WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL)`, strings.TrimSpace(eff)).Scan(&ghPerson); err != nil {
+					return err
+				}
+				if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET author = ? WHERE id = ?`, eff, c.id); err != nil {
+					return err
+				}
+				if !ghPerson {
+					if _, err := t.ExecContext(ctx, `UPDATE outside_pr_text SET author = ? WHERE pr_id = ? AND external_id = ''`, eff, c.id); err != nil {
+						return err
+					}
+					continue
+				}
+			} else if isMirror && strings.TrimSpace(c.body) == "" {
+				// Mirror PR with no stored body: leave held until the forge
+				// supplies the body so the original GitHub author can be checked.
+				continue
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
+					WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title),
+				head_at = CASE WHEN head_sha != '' THEN ? ELSE head_at END, carried_at = NULL, updated_at = ?
+				WHERE id = ? AND outside = 1`, now, now, c.id); err != nil {
+				return err
+			}
+			if _, err := t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE pr_id = ? AND external_id = '' AND state = 'held'`, c.id); err != nil {
+				return err
+			}
+			releasedIDs = append(releasedIDs, c.id)
 		}
 		_, err = t.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
 			AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID)
@@ -568,12 +623,10 @@ func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login st
 	}); err != nil {
 		return err
 	}
-	if len(releasedIDs) > 0 {
-		if f, err := s.forgeByID(ctx, forgeID); err == nil {
-			for _, id := range releasedIDs {
-				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
-					s.openReleasedPR(ctx, f, pr)
-				}
+	if len(releasedIDs) > 0 && ferr == nil && f != nil {
+		for _, id := range releasedIDs {
+			if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
+				s.openReleasedPR(ctx, f, pr)
 			}
 		}
 	}

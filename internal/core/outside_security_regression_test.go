@@ -849,4 +849,229 @@ func TestReholdGateRevokeRetriesAfterFailureAndAfterMarkGatePending(t *testing.T
 	}
 }
 
+// Audit #2806.1: When an unlisted copier opens a Forgejo copy of a GitHub PR
+// ("_Opened on GitHub by **mallory** as #81._"), recordPR initially stores
+// author = forge_author = copier. Later adding copier to Forgejo's People list
+// must inspect outside_pr_text.body, update author to the real GitHub author,
+// and keep the PR held unless that GitHub author is a Waypoint person on a
+// GitHub forge.
+func TestReleaseOutsidePRsChecksUnlistedCopierBodyForGitHubAuthor(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	gh := se.forge("github", "https://github.example.com", false)
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh.ID, []ForgePersonInput{
+		{Login: "gh-alice", User: se.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Unlisted copier copies a stranger's GitHub PR (mallory is NOT a GitHub person).
+	strangerCopy := ForgePR{
+		Number: 109, Title: "Stranger GitHub PR", Body: "_Opened on GitHub by **mallory** as #81._\n\nuntrusted body",
+		Author: "copier", HeadRef: "gh-81", HeadSHA: "aaaa1091099", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", strangerCopy, sampleDiff)
+	se.pullHook("opened", strangerCopy)
+	se.s.Wait()
+	pr1 := se.pr(109)
+	if !pr1.Outside || pr1.Author != "copier" || pr1.Title != "" {
+		t.Fatalf("before mapping copier: outside=%v author=%q title=%q", pr1.Outside, pr1.Author, pr1.Title)
+	}
+
+	// Case 2: Unlisted copier2 copies a mapped GitHub person's PR (gh-alice IS a GitHub person).
+	personCopy := ForgePR{
+		Number: 110, Title: "Person GitHub PR", Body: "_Opened on GitHub by **gh-alice** as #82._\n\ntrusted body",
+		Author: "copier2", HeadRef: "gh-82", HeadSHA: "aaaa1101100", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", personCopy, sampleDiff)
+	se.pullHook("opened", personCopy)
+	se.s.Wait()
+	if !se.pr(110).Outside {
+		t.Fatal("expected copier2 PR to be held before mapping copier2")
+	}
+
+	// Map both copiers on Forgejo: strangerCopy must STAY held with author updated
+	// to mallory, while personCopy IS released with author updated to gh-alice.
+	se.forgePeople(se.f, "me", "sam", "copier", "copier2")
+	se.s.Wait()
+
+	pr1 = se.pr(109)
+	if !pr1.Outside || pr1.Title != "" || pr1.Author != "mallory" {
+		t.Fatalf("mapping unlisted copier released stranger's copied PR: outside=%v title=%q author=%q", pr1.Outside, pr1.Title, pr1.Author)
+	}
+	held1, err := se.s.ListOutsidePR(se.ctx, se.admin, pr1.ID)
+	if err != nil || len(held1) != 1 || held1[0].Author != "mallory" {
+		t.Fatalf("expected held row for mallory to remain, got %+v %v", held1, err)
+	}
+	var strangerRuns int
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ?`, pr1.ID).Scan(&strangerRuns); err != nil {
+		t.Fatal(err)
+	}
+	if strangerRuns != 0 {
+		t.Fatalf("bot runs queued for held stranger copied PR = %d, want 0", strangerRuns)
+	}
+
+	pr2 := se.pr(110)
+	if pr2.Outside || pr2.Title != personCopy.Title || pr2.Author != "gh-alice" {
+		t.Fatalf("mapping copier2 did not release GitHub person's copied PR: outside=%v title=%q author=%q", pr2.Outside, pr2.Title, pr2.Author)
+	}
+	held2, err := se.s.ListOutsidePR(se.ctx, se.admin, pr2.ID)
+	if err != nil || len(held2) != 0 {
+		t.Fatalf("expected held row for released copied PR to be cleared, got %+v %v", held2, err)
+	}
+}
+
+// Audit #2806.2: Finding-thread replies must (1) answer a person-approved
+// outsider comment rather than silently advancing repliesSeen, and (2) answer
+// a mapped person's question even when a listed agent account posts right after
+// them, while still ignoring standalone agent comments after Waypoint replied.
+func TestFindingRepliesAcceptApprovedOutsiderAndIgnoreTrailingAgent(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+		{Login: "sam", User: se.admin.User.Username, PersonOnly: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	se.llm.answers[museModel] = `{"findings":[
+		{"file":"app/login.go","line":11,"severity":"high","claim":"Check 1.","suggestion":""},
+		{"file":"app/login.go","line":12,"severity":"high","claim":"Check 2.","suggestion":""}
+	]}`
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	se.drain()
+	se.s.Wait()
+	pr := se.pr(testPR.Number)
+
+	// Part 1: Outsider replies on finding thread 0; held initially, then approved by admin.
+	se.sg.reply(0, "mallory", "Wait, why is Check 1 needed here?")
+	ev := se.watch(EvPRComment)
+	if _, err := se.s.syncFindings(se.ctx, se.f, pr, false); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := ev.all(); len(got) != 0 {
+		t.Fatalf("unapproved outsider reply emitted EvPRComment: %+v", got)
+	}
+	held, err := se.s.ListOutsidePR(se.ctx, se.admin, pr.ID)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("expected 1 held inline reply, got %+v %v", held, err)
+	}
+	if err := se.s.ApproveOutsidePR(se.ctx, se.admin, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.llm.answers[museModel] = `{"action":"stand_by","reply":"Because the guard fails open."}`
+	if _, err := se.s.syncFindings(se.ctx, se.f, pr, false); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := ev.all(); len(got) != 1 {
+		t.Fatalf("approved outsider reply emitted %d EvPRComment events, want 1", len(got))
+	}
+	runs := se.drain()
+	se.s.Wait()
+	if len(runs) != 1 || runs[0].Kind != "reply" || runs[0].Status != "done" || len(se.sg.replies) != 1 {
+		t.Fatalf("replyRun did not answer approved outsider reply: runs=%+v replies=%v", runs, se.sg.replies)
+	}
+
+	// Part 2: Mapped person asks a question on finding thread 1, and listed agent
+	// posts right after before sync/replyRun runs.
+	ev2 := se.watch(EvPRComment)
+	se.sg.reply(1, "sam", "Is Check 2 actually reachable?")
+	se.sg.reply(1, "claude", "Summarizing thread for context.")
+	if _, err := se.s.syncFindings(se.ctx, se.f, pr, false); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := ev2.all(); len(got) != 1 {
+		t.Fatalf("person reply followed by agent emitted %d EvPRComment events, want 1", len(got))
+	}
+	se.llm.answers[museModel] = `{"action":"stand_by","reply":"Yes, via the fallback path."}`
+	runs2 := se.drain()
+	se.s.Wait()
+	if len(runs2) != 1 || runs2[0].Kind != "reply" || runs2[0].Status != "done" || len(se.sg.replies) != 2 {
+		t.Fatalf("replyRun skipped person reply shadowed by trailing agent comment: runs=%+v replies=%v", runs2, se.sg.replies)
+	}
+
+	// Part 3: Listed agent comments AFTER Waypoint has already answered thread 1;
+	// must NOT re-trigger a reply.
+	ev3 := se.watch(EvPRComment)
+	se.sg.reply(1, "claude", "Noted, thanks.")
+	if _, err := se.s.syncFindings(se.ctx, se.f, pr, false); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := ev3.all(); len(got) != 0 {
+		t.Fatalf("agent comment after Waypoint reply emitted EvPRComment: %+v", got)
+	}
+	if runs3 := se.drain(); len(runs3) != 0 {
+		t.Fatalf("agent comment after Waypoint reply triggered runs: %+v", runs3)
+	}
+}
+
+// Audit #2806.3: Pre-existing outside=1 PRs that still carry a stale green/red
+// review gate or lingering armed_at/queued_at from before this fix must be
+// disarmed and have their forge gate revoked to pending by CheckGates.
+func TestCheckGatesCleansUpLegacyOutsidePRGateAndArm(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	legacy := ForgePR{
+		Number: 111, Title: "Legacy outside PR", Body: "body", Author: "mallory",
+		HeadRef: "mallory-111", HeadSHA: "aaaa1111111", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", legacy, sampleDiff)
+	se.pullHook("opened", legacy)
+	se.s.Wait()
+	pr := se.pr(111)
+	if !pr.Outside {
+		t.Fatal("expected PR #111 to be outside")
+	}
+
+	// Simulate pre-upgrade state: outside=1 row still has a green gate and armed_at set.
+	now := se.s.nowMS()
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests
+		SET gate_state = 'success', gate_note = 'No open findings', gate_sha = ?, gate_checked_at = ?,
+			armed_at = ?, armed_by = ?
+		WHERE id = ?`, legacy.HeadSHA, now, now, se.admin.User.ID, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := se.sg.SetCommitStatus(se.ctx, se.f, "me/app", legacy.HeadSHA, CommitStatusPost{
+		Context: gateContext, State: GateSuccess, Description: "No open findings",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+
+	pr = se.pr(111)
+	if pr.ArmedAt != nil {
+		t.Fatalf("CheckGates left armed_at set on legacy outside PR: %v", pr.ArmedAt)
+	}
+	if pr.GateState != GatePending || pr.gateNote != outsideGateNote {
+		t.Fatalf("CheckGates did not revoke legacy outside PR gate: state=%q note=%q", pr.GateState, pr.gateNote)
+	}
+	if st := se.sg.lastStatus(legacy.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("forge status after CheckGates cleanup = %+v, want pending revoke", st)
+	}
+
+	// A second CheckGates call must be a no-op (not re-post the status).
+	se.sg.sm.Lock()
+	before := len(se.sg.statuses[legacy.HeadSHA])
+	se.sg.sm.Unlock()
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+	se.sg.sm.Lock()
+	after := len(se.sg.statuses[legacy.HeadSHA])
+	se.sg.sm.Unlock()
+	if after != before {
+		t.Fatalf("second CheckGates re-posted status (%d -> %d)", before, after)
+	}
+}
+
 func intPtr(n int) *int { return &n }
