@@ -545,17 +545,20 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 // uncheckedOf, or carryAudits (WP-2121).
 //
 // unverified[id] is true for rounds that did not finish cleanly (state != done)
-// or whose mark check failed. checked[id] is true ONLY with positive evidence
-// of a finished done check audit and no check error (used to guard conservative
-// repeat suppression against never-checked rejections).
-func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (l *againLoop, unverified, checked map[int64]bool, err error) {
+// or whose mark check failed. checked[id] is true when the round has at least
+// one done check audit, no check error, and no unreferenced check findings.
+// disputed["auditID.ordinal"] names each specific round finding that a done
+// check audit disputed via [auditID.ordinal] so upheld rejections in the same
+// round remain verified while disputed rejections never count as verified
+// (Audit #2800.3, Audit #2820.3).
+func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (l *againLoop, unverified, checked map[int64]bool, disputed map[string]bool, err error) {
 	var before bool
 	var curIssue sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT before_pr != '', issue_id FROM work_log WHERE id = ? AND kind = 'review'`, round).Scan(&before, &curIssue); err != nil || !before {
 		if errors.Is(err, sql.ErrNoRows) {
 			err = nil
 		}
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	var rows *sql.Rows
 	if curIssue.Valid {
@@ -585,7 +588,7 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 			ORDER BY w.id`, round, AgainReview, AgainProbe, RoundInterrupted, roundRestarted, int64(math.MinInt64))
 	}
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	type roundEntry struct {
 		id    int64
@@ -596,19 +599,20 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 		var e roundEntry
 		if err := rows.Scan(&e.id, &e.state); err != nil {
 			_ = rows.Close()
-			return nil, nil, nil, err
+			return nil, nil, nil, nil, err
 		}
 		entries = append(entries, e)
 	}
 	if err := rows.Err(); err != nil {
 		_ = rows.Close()
-		return nil, nil, nil, err
+		return nil, nil, nil, nil, err
 	}
 	_ = rows.Close()
 
 	l = &againLoop{round: round, run: run}
 	unverified = map[int64]bool{}
 	checked = map[int64]bool{}
+	disputed = map[string]bool{}
 	list := []string{"0"}
 	for _, e := range entries {
 		l.earlier = append(l.earlier, e.id)
@@ -620,23 +624,40 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 		}
 		doneChecks, derr := s.allRoundCheckIDs(ctx, s.db.R, e.id, true)
 		if derr == nil && len(doneChecks) > 0 {
-			// Only mark the round's rejections as verified when its done mark
-			// checks raised zero disagreements (disputed rejections never count
-			// as verified repeat-suppression targets, WP-2122).
-			var disputes int
 			args := make([]any, len(doneChecks))
 			for i, id := range doneChecks {
 				args[i] = id
 			}
 			ph := "(" + strings.TrimSuffix(strings.Repeat("?,", len(doneChecks)), ",") + ")"
 			// #nosec G202 -- ph is a placeholder list of "?"
-			if qerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings WHERE audit_id IN `+ph, args...).Scan(&disputes); qerr == nil && disputes == 0 {
+			crows, qerr := s.db.R.QueryContext(ctx, `SELECT title FROM code_audit_findings WHERE audit_id IN `+ph, args...)
+			if qerr != nil {
+				continue
+			}
+			unreferenced := false
+			for crows.Next() {
+				var title string
+				if crows.Scan(&title) != nil {
+					unreferenced = true
+					continue
+				}
+				if m := checkRefRE.FindStringSubmatch(title); len(m) == 2 {
+					disputed[m[1]] = true
+				} else {
+					unreferenced = true
+				}
+			}
+			if crows.Err() != nil {
+				unreferenced = true
+			}
+			_ = crows.Close()
+			if !unreferenced {
 				checked[e.id] = true
 			}
 		}
 	}
 	l.in = "(" + strings.Join(list, ", ") + ")"
-	return l, unverified, checked, nil
+	return l, unverified, checked, disputed, nil
 }
 
 // reviewAgain decides, at a wp ship that would open the pull request after
@@ -666,10 +687,10 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 		return "", "", nil
 	}
 	if in.Decisions > 0 {
-		// Audit #2817.4 & #2818.1: if a previous wp ship recorded an open decision
-		// before a transient CreatePR failure (e.g. 502) and the session then
-		// pushed a new commit C3 (even from an older wp client omitting HeadSHA),
-		// do not skip commit verification on the retry.
+		// Audit #2817.4, #2818.1, #2820.1, #2820.2: if a previous wp ship recorded
+		// an open decision before a transient CreatePR failure (e.g. 502), always
+		// run checkMarks when any check exists so in-flight, disagreed, failed, or
+		// post-decision-moved commits are never skipped on retry.
 		var nextRound int64
 		_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0) FROM review_again_decisions WHERE round_id = ?`, round).Scan(&nextRound)
 		if nextRound == 0 {
@@ -679,22 +700,22 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 					headSHA = tip
 				}
 			}
-			if shortCheckSHA(headSHA) != "" {
-				cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)
-				if cerr == nil && cid != 0 {
-					var toSHA string
-					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						bpCheck := bp
-						bpCheck.HeadSHA = headSHA
-						if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
-							return held, "", err
-						}
-					}
-				} else if in.AuditID != 0 {
-					var toSHA string
-					if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
-						return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
-					}
+			cid, cerr := s.latestRoundCheckID(ctx, s.db.R, round)
+			if cerr != nil {
+				return "", "", cerr
+			}
+			if cid != 0 {
+				bpCheck := bp
+				if shortCheckSHA(headSHA) != "" {
+					bpCheck.HeadSHA = headSHA
+				}
+				if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
+					return held, "", err
+				}
+			} else if in.AuditID != 0 && shortCheckSHA(headSHA) != "" {
+				var toSHA string
+				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+					return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
 				}
 			}
 		}
@@ -1799,8 +1820,9 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []againFinding) ([]againFinding, error) {
 	inClause := loop.in
 	var unverified, checked map[int64]bool
+	var disputed map[string]bool
 	if loop.round != 0 {
-		ledger, unv, chk, err := s.earlierFindingsRounds(ctx, loop.round, loop.run)
+		ledger, unv, chk, disp, err := s.earlierFindingsRounds(ctx, loop.round, loop.run)
 		if err != nil {
 			return nil, err
 		}
@@ -1808,10 +1830,11 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 			inClause = ledger.in
 			unverified = unv
 			checked = chk
+			disputed = disp
 		}
 	}
 	// #nosec G202 -- inClause is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, w.state, coalesce(ca.purpose, ''), f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, w.state, f.audit_id, f.ordinal, coalesce(ca.purpose, ''), f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
 		FROM work_log w
 		JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
@@ -1824,13 +1847,15 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 	var out []againFinding
 	for rows.Next() {
 		var f againFinding
-		var roundID int64
+		var roundID, auditID int64
+		var ordinal int
 		var roundState, purpose string
-		if err := rows.Scan(&f.id, &roundID, &roundState, &purpose, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
+		if err := rows.Scan(&f.id, &roundID, &roundState, &auditID, &ordinal, &purpose, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
 			return nil, err
 		}
+		f.audit, f.ordinal = auditID, ordinal
 		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
-		f.verified = checked[roundID] && purpose != AuditCheck
+		f.verified = checked[roundID] && purpose != AuditCheck && !disputed[fmt.Sprintf("%d.%d", auditID, ordinal)]
 		// Drop unverified non-filed marks from interrupted/failed rounds so they
 		// never act as repeat-suppression targets; keep completed RoundDone rounds
 		// whose mark check didn't run (with f.verified=false) so a healthy decision
@@ -2570,6 +2595,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			if err != nil {
 				s.log.WarnContext(ctx, "couldn't check a round's post-fix commit; marks stand unchecked", "round", round, "sha", short(headSHA), "err", err)
 				s.noteCheckNotAsked(ctx, round, err)
+				s.noteUncheckedPostCheck(ctx, round)
 				if bp.facts != nil {
 					bp.facts.uncheckedPostCheck = round
 				}
@@ -2604,8 +2630,11 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 	default:
 		s.log.WarnContext(ctx, "a round's check of its marks ended without an answer; they stand unchecked", "round", round, "audit", cid, "status", status)
 	}
-	if _, sha, ok := parseCheckAuditKey(reqKey); ok && sha != "" && bp.facts != nil {
-		bp.facts.uncheckedPostCheck = round
+	if _, sha, ok := parseCheckAuditKey(reqKey); ok && sha != "" {
+		s.noteUncheckedPostCheck(ctx, round)
+		if bp.facts != nil {
+			bp.facts.uncheckedPostCheck = round
+		}
 	}
 	return doneChecks, 0, "", true, own && strings.Contains(asked, checkLeftOut), nil
 }
@@ -3107,5 +3136,17 @@ func (s *Service) noteCheckNotAsked(ctx context.Context, round int64, cause erro
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "record why a round's check couldn't be asked", "round", round, "err", err)
+	}
+}
+
+// noteUncheckedPostCheck persists before_pr.unchecked_post_check on round so
+// MergePR, autoArm, and armByLabel fail closed even on post-decision retry
+// paths that never re-run record() (Audit #2820.2).
+func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.unchecked_post_check', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "record unchecked post-fix commit on round", "round", round, "err", err)
 	}
 }

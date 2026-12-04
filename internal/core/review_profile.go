@@ -280,7 +280,7 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	if !review.runID.Valid && (review.issueID != 0 || review.branch == "") {
 		return b.String()
 	}
-	ledger, unverified, checked, err := s.earlierFindingsRounds(ctx, review.id, review.runID.Int64)
+	ledger, unverified, checked, disputed, err := s.earlierFindingsRounds(ctx, review.id, review.runID.Int64)
 	if err != nil || ledger == nil {
 		if err != nil {
 			s.log.WarnContext(ctx, "review round: its earlier rounds couldn't be read, so its reviewer isn't told what they raised", "round", review.id, "err", err)
@@ -305,9 +305,11 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		}
 	}
 	// #nosec G202 -- ledger.in is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, f.path, f.line, f.title, f.severity, f.state, f.note, `+findingFiledSQL+`,
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, f.audit_id, f.ordinal, coalesce(ca.purpose, ''), f.path, f.line, f.title, f.severity, f.state, f.note, `+findingFiledSQL+`,
 		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
-		FROM work_log w JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		FROM work_log w
+		JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		JOIN code_audits ca ON ca.id = f.audit_id
 		WHERE w.id IN `+ledger.in+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, againEarlierRead)
 	if err != nil {
 		s.log.WarnContext(ctx, "review round: its earlier rounds' findings couldn't be read, so its reviewer isn't told what they raised", "round", review.id, "err", err)
@@ -321,11 +323,12 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	}
 	var entries []earlierEntry
 	for rows.Next() {
-		var roundID int64
-		var path, title, sev, state, note, issueKey string
+		var roundID, auditID int64
+		var ordinal int
+		var purpose, path, title, sev, state, note, issueKey string
 		var line int
 		var filed bool
-		if rows.Scan(&roundID, &path, &line, &title, &sev, &state, &note, &filed, &issueKey) != nil {
+		if rows.Scan(&roundID, &auditID, &ordinal, &purpose, &path, &line, &title, &sev, &state, &note, &filed, &issueKey) != nil {
 			continue
 		}
 		at := path
@@ -333,13 +336,14 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 			at = fmt.Sprintf("%s:%d", path, line)
 		}
 		unv := unverified[roundID]
+		verifiedRej := checked[roundID] && purpose != AuditCheck && !disputed[fmt.Sprintf("%d.%d", auditID, ordinal)]
 		status := cmp(state, "open")
 		group := 1
 		switch {
 		case filed && issueKey != "":
 			status = "filed as " + driftEscape(issueKey)
 			group = 0
-		case state == "rejected" && checked[roundID]:
+		case state == "rejected" && verifiedRej:
 			group = 0
 		case state == "rejected":
 			status = "rejected, unverified"

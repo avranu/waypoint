@@ -676,3 +676,70 @@ func TestWP2121LargeRound1RetainsAllLongVerifiedRejectionsBeyondBudget(t *testin
 		}
 	}
 }
+
+// Audit 2820.3: when a large round's mark check disputes ONE finding via
+// [audit.ordinal], only that disputed finding becomes unverified; all other
+// upheld rejections stay verified (group 0) and are retained even past the
+// 8000-char soft budget.
+func TestWP2121UpheldRejectionsStayVerifiedAndRetainedWhenAnotherMarkDisputed(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "critical", "fixes": "complete"})
+	const nRejects = 25
+	titles := make([]string, nRejects)
+	pad := strings.Repeat("x", 160)
+	for i := range nRejects {
+		titles[i] = fmt.Sprintf("LongUpheld-%02d %s", i+1, pad)
+	}
+	r1 := e.review(titles...)
+	_, au := e.roundAuditRow(r1)
+	full, err := e.s.GetAudit(e.ctx, e.admin, au.ID)
+	if err != nil || len(full.Findings) != nRejects {
+		t.Fatalf("audit findings = %d, want %d (err=%v)", len(full.Findings), nRejects, err)
+	}
+	longNote := "Verified invariant: " + strings.Repeat("r", 170)
+	var rejIDs []string
+	for _, f := range full.Findings {
+		rejIDs = append(rejIDs, f.ID)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: rejIDs, State: "rejected", Note: longNote}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.ship(e.task.Key, ShipPR)
+	if err != nil || !strings.Contains(res.Held, "checking your marks") {
+		t.Fatalf("round 1 ship = %+v, %v", res, err)
+	}
+	e.stopWith("Waiting for check.")
+	// Check disputes ONLY finding 1 ([au.ID.1]); findings 2..25 are upheld!
+	e.endCheck(e.box, "done", fmt.Sprintf("[%d.1] Rejection of finding 1 is wrong", au.ID))
+	e.s.Wait()
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	chkFull, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+	if err != nil || len(chkFull.Findings) != 1 {
+		t.Fatalf("check = %+v, %v", chkFull, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "rejected", Note: "Stand by"}); err != nil {
+		t.Fatal(err)
+	}
+	res, err = e.ship(e.task.Key, ShipPR)
+	if err != nil || res.Held == "" {
+		t.Fatalf("round 1 after check dispute = %+v, %v", res, err)
+	}
+	r2 := e.newestRoundID()
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	// Finding 1 (disputed) must NOT be treated as a verified rejection.
+	if strings.Contains(ctxText, "rejected): LongUpheld-01") {
+		t.Fatalf("disputed finding 1 was still treated as verified:\n%s", ctxText)
+	}
+	// Upheld findings 2..25 MUST ALL be retained (group 0) and NOT marked unverified!
+	for i := 2; i <= nRejects; i++ {
+		marker := fmt.Sprintf("LongUpheld-%02d", i)
+		if !strings.Contains(ctxText, marker) {
+			t.Errorf("upheld rejection %s was dropped past 8000-char budget because another mark was disputed", marker)
+		}
+		if strings.Contains(ctxText, "rejected, unverified): "+marker) {
+			t.Errorf("upheld rejection %s was mislabeled unverified because another mark was disputed", marker)
+		}
+	}
+}

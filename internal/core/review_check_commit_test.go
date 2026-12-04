@@ -1005,4 +1005,86 @@ func TestWP2120PostDecisionPushAfterForge502TriggersCheckOnNewCommit(t *testing.
 	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, wantKey).Scan(&check2ID); err != nil {
 		t.Fatalf("expected commit-keyed check %q on C3: %v", wantKey, err)
 	}
+	// Audit 2820.1: a second wp ship while check 2 is STILL queued/running must
+	// still hold (NOT skip checkMarks because to_sha is empty).
+	res2, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("second retry while check 2 running: %v", err)
+	}
+	if res2.Pull != nil || !strings.Contains(res2.Held, "checking") {
+		t.Fatalf("second retry bypassed running check 2: %+v", res2)
+	}
+	// Finish check 2 with a high finding left undecided: a third wp ship must
+	// STILL hold for the undecided check finding (NOT skip because to_sha == SHA3).
+	check2 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check2.Job == nil {
+		t.Fatal("expected check 2 job")
+	}
+	e.finishAuditAtSHA(check2.Job, lineageSHA3, "high", "[1.1] C3 broke the fix")
+	res3, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("third retry after check 2 disagreed: %v", err)
+	}
+	if res3.Pull != nil || res3.Held == "" {
+		t.Fatalf("third retry bypassed undecided finding on check 2: %+v", res3)
+	}
+}
+
+// Audit 2820.2: when a post-decision follow-up check on C3 fails to queue
+// (RequestAudit error), checkMarks must persist before_pr.unchecked_post_check
+// so subsequent agent MergePR and automerge label still refuse to arm.
+func TestWP2120PostDecisionFailedFollowupCheckPersistsUnarmedBlock(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor doc typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Push C3, make follow-up check insert fail, retry wp ship.
+	e.exec(`CREATE TRIGGER fail_post_dec_check BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check:%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry ship: %v", err)
+	}
+	if res.Pull == nil || res.UnarmedReason == "" {
+		t.Fatalf("expected PR opened unarmed on failed post-decision follow-up check, got %+v", res)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck {
+		t.Fatalf("before_pr.unchecked_post_check was not persisted: %+v", bp)
+	}
+	mr, err := e.s.MergePR(e.ctx, e.ag, res.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatalf("agent MergePR(WhenReady): %v", err)
+	}
+	if mr == nil || !mr.ByHand || mr.Armed {
+		t.Fatalf("agent MergePR armed PR after failed post-decision follow-up check: %+v", mr)
+	}
 }
