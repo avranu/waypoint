@@ -113,6 +113,27 @@ export interface TaskSessionStart {
   place: TaskSessionPlace
 }
 
+/** Embedded wp-chat configuration from GET /api/v1/chat/config (WP-2189). */
+export interface ChatConfig {
+  enabled: boolean
+  url: string
+  same_site: boolean
+}
+
+// Memoized per loaded document so unfiltered invalidateQueries() or qc.clear()
+// cannot drift chatConfig away from the index.html document's CSP frame-src.
+let documentChatConfig: Promise<ChatConfig> | null = null
+
+function fetchDocumentChatConfig(): Promise<ChatConfig> {
+  if (!documentChatConfig) {
+    documentChatConfig = api.get<ChatConfig>('/chat/config').catch((err) => {
+      documentChatConfig = null
+      throw err
+    })
+  }
+  return documentChatConfig
+}
+
 export const q = {
   me: () =>
     queryOptions({
@@ -120,6 +141,16 @@ export const q = {
       queryFn: () => api.get<User>('/me'),
       staleTime: 5 * MIN,
       retry: false,
+    }),
+  chatConfig: () =>
+    queryOptions({
+      queryKey: ['chatConfig'],
+      queryFn: fetchDocumentChatConfig,
+      // Once loaded, locked to the current document (CSP frame-src is fixed when
+      // index.html loads). If the initial load failed, retry on focus/reconnect.
+      staleTime: Infinity,
+      refetchOnWindowFocus: (query) => (query.state.data ? false : 'always'),
+      refetchOnReconnect: (query) => (query.state.data ? false : 'always'),
     }),
   users: () =>
     queryOptions({

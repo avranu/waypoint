@@ -105,3 +105,53 @@ func TestPreDeployBackupKeep(t *testing.T) {
 		}
 	}
 }
+
+func TestChatURL(t *testing.T) {
+	var logs strings.Builder
+	log := slog.New(slog.NewTextHandler(&logs, nil))
+
+	for in, want := range map[string]string{
+		"":                                   "",
+		"   ":                                "",
+		"https://chat.waypoint.example.com":  "https://chat.waypoint.example.com",
+		"https://chat.waypoint.example.com/": "https://chat.waypoint.example.com",
+		"http://localhost:3773":              "http://localhost:3773",
+		"http://127.0.0.1:3773":              "http://127.0.0.1:3773",
+		"http://[::1]:3773":                  "",
+		"http://chat.example.com":            "",
+		"javascript:alert(1)":                "",
+		"https://user:pass@chat.example.com": "",
+		"https://chat.example.com/subpath":   "",
+	} {
+		logs.Reset()
+		t.Setenv("WAYPOINT_CHAT_URL", in)
+		got := chatURL(log)
+		if got != want {
+			t.Errorf("chatURL(%q) = %q, want %q", in, got, want)
+		}
+		if strings.TrimSpace(in) != "" && want == "" && !strings.Contains(logs.String(), "WAYPOINT_CHAT_URL") {
+			t.Errorf("chatURL(%q): expected startup warning, got %q", in, logs.String())
+		}
+	}
+
+	// Rejected URLs may contain embedded credentials or pasted pairing tokens;
+	// startup warnings must never echo those secrets into logs (audit 2765.3).
+	for _, tc := range []struct {
+		in     string
+		secret string
+	}{
+		{"https://user:hunter2@chat.example.com", "hunter2"},
+		{"https://sekrettoken@chat.example.com", "sekrettoken"},
+		{"https://chat.example.com/pair#token=pairsecret99", "pairsecret99"},
+		{"https://user:badpass@bad host.example.com", "badpass"},
+	} {
+		logs.Reset()
+		t.Setenv("WAYPOINT_CHAT_URL", tc.in)
+		if got := chatURL(log); got != "" {
+			t.Errorf("chatURL(%q) = %q, want empty", tc.in, got)
+		}
+		if strings.Contains(logs.String(), tc.secret) {
+			t.Errorf("chatURL warning leaked secret %q in %q", tc.secret, logs.String())
+		}
+	}
+}

@@ -123,6 +123,22 @@ func preDeployBackupKeep(log *slog.Logger) int {
 	return keep
 }
 
+// chatURL reads WAYPOINT_CHAT_URL, the origin of a self-hosted wp-chat instance
+// embedded at /chat. Invalid values log a warning and leave chat disabled.
+func chatURL(log *slog.Logger) string {
+	raw := strings.TrimSpace(os.Getenv("WAYPOINT_CHAT_URL"))
+	if raw == "" {
+		return ""
+	}
+	u, err := api.ParseChatURL(raw)
+	if err != nil {
+		// Do not log the raw value: rejected values may hold embedded credentials or pairing tokens.
+		log.Warn("WAYPOINT_CHAT_URL is invalid; embedded chat disabled", "err", err)
+		return ""
+	}
+	return u
+}
+
 // maxAttachmentMB reads WAYPOINT_MAX_ATTACHMENT_MB, the size limit of one
 // attached file (25 unless set).
 func maxAttachmentMB(log *slog.Logger) int {
@@ -407,6 +423,7 @@ func serve(ctx context.Context, log *slog.Logger) error {
 		TrustedProxies: trusted,
 		MetricsToken:   env("WAYPOINT_METRICS_TOKEN", ""),
 		DevProxy:       env("WAYPOINT_DEV_PROXY", ""),
+		ChatURL:        chatURL(log),
 		Version:        version,
 	}, log)
 	httpSrv := &http.Server{

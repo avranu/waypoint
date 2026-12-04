@@ -112,6 +112,13 @@ func notModified(w http.ResponseWriter, r *http.Request, etag string) bool {
 const csp = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; " +
 	"font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 
+func (s *Server) spaCSP() string {
+	if s.cfg.ChatURL == "" {
+		return csp
+	}
+	return csp + "; frame-src 'self' " + s.cfg.ChatURL
+}
+
 func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 	if s.cfg.DevProxy != "" {
 		u, err := url.Parse(s.cfg.DevProxy)
@@ -164,7 +171,7 @@ func (s *Server) spa(w http.ResponseWriter, r *http.Request) {
 		h.Set("Cache-Control", "no-cache")
 	}
 	if name == "index.html" {
-		h.Set("Content-Security-Policy", csp)
+		h.Set("Content-Security-Policy", s.spaCSP())
 	}
 	h.Add("Vary", "Accept-Encoding")
 	if notModified(w, r, f.etag) {

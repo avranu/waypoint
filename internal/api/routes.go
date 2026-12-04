@@ -39,6 +39,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1", s.apiHelp)
 
 	mux.HandleFunc("GET /api/v1/me", a(s.me))
+	mux.HandleFunc("GET /api/v1/chat/config", a(s.chatConfig))
 	mux.HandleFunc("PATCH /api/v1/me", a(s.updateMe))
 	mux.HandleFunc("POST /api/v1/me/password", a(s.changePassword))
 	mux.HandleFunc("PUT /api/v1/me/avatar", a(s.setMyAvatar))
