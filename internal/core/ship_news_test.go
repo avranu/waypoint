@@ -995,3 +995,54 @@ func TestSettledDoneRoundCheckNewsIsNotPosted(t *testing.T) {
 		}
 	}
 }
+
+// Only non-passive review:/check: news of an ended round is cancelled: other
+// news of the same round is still posted, a passive review: row stays queued
+// for prompt delivery, and a row that left 'queued' after postToSession read
+// it is left as it is (audit 2746.8, 2746.10).
+func TestPostToSessionCancelsOnlyActiveRoundNews(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	passiveKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "passive review notice", passiveKey, messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+	otherKey := "stage:" + itoa64(round) + ":fix"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "other news of the round", otherKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundInterrupted, round); err != nil {
+		t.Fatal(err)
+	}
+	jobsBefore := len(a.jobs)
+	a.s.postToSession(a.ctx, a.session, false)
+
+	if st, _ := a.messageState(passiveKey); st != MessageQueued {
+		t.Errorf("passive %s state = %s, want %s", passiveKey, st, MessageQueued)
+	}
+	if st, _ := a.messageState(otherKey); st != MessageSending {
+		t.Errorf("%s state = %s, want %s", otherKey, st, MessageSending)
+	}
+	if len(a.jobs) != jobsBefore+1 || !strings.Contains(string(a.jobs[jobsBefore].Input), "other news of the round") {
+		t.Fatalf("postToSession enqueued %d job(s), want 1 carrying the other news", len(a.jobs)-jobsBefore)
+	}
+
+	// The row was read as queued but delivered before the cancel ran.
+	checkKey := a.queueNews(t, "check:", round, "delivered meanwhile")
+	var m SessionMessage
+	if err := a.s.db.R.QueryRow(`SELECT id FROM session_messages WHERE step_key = ?`, checkKey).Scan(&m.ID); err != nil {
+		t.Fatal(err)
+	}
+	m.stepKey = checkKey
+	if _, err := a.s.db.W.Exec(`UPDATE session_messages SET state = ? WHERE id = ?`, MessageDelivered, m.ID); err != nil {
+		t.Fatal(err)
+	}
+	if kept := a.s.cancelEndedRoundMessages(a.ctx, a.session, []*SessionMessage{&m}); len(kept) != 0 {
+		t.Errorf("ended-round check kept for posting: %+v", kept)
+	}
+	if st, _ := a.messageState(checkKey); st != MessageDelivered {
+		t.Errorf("delivered %s state = %s, want %s", checkKey, st, MessageDelivered)
+	}
+}

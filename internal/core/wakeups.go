@@ -295,27 +295,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	rows.Close()
 	msgs = slices.DeleteFunc(msgs, s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID))
-	// Drop and cancel review:/check: news whose round has ended (WP-2169);
-	// on a read error, hold the row back without cancelling it.
-	msgs = slices.DeleteFunc(msgs, func(m *SessionMessage) bool {
-		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
-			return false
-		}
-		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
-		if err != nil {
-			s.log.WarnContext(ctx, "postToSession: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
-			return true
-		}
-		if !ended {
-			return false
-		}
-		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
-			s.log.WarnContext(ctx, "postToSession: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
-		} else if n > 0 {
-			s.log.InfoContext(ctx, "session message cancelled: its review round ended", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
-		}
-		return true
-	})
+	msgs = s.cancelEndedRoundMessages(ctx, sessionID, msgs)
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
 		return
@@ -366,6 +346,36 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			restorePosted(ctx, s, sessionID, previousPostedAt, postedAt)
 		}
 	}
+}
+
+// cancelEndedRoundMessages cancels the review:/check: news in msgs whose round
+// has ended (WP-2169) and returns the rest, which postToSession may post. A
+// row whose round state can't be read is held back without being cancelled.
+// Each cancel is a state = 'queued' CAS through writeRows, logged at Info.
+func (s *Service) cancelEndedRoundMessages(ctx context.Context, sessionID int64, msgs []*SessionMessage) []*SessionMessage {
+	keep := msgs[:0]
+	for _, m := range msgs {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
+			keep = append(keep, m)
+			continue
+		}
+		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "postToSession: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			continue
+		}
+		if !ended {
+			keep = append(keep, m)
+			continue
+		}
+		if n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+			s.log.WarnContext(ctx, "postToSession: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+		} else if n > 0 {
+			s.log.InfoContext(ctx, "session message cancelled: its review round ended", "session", sessionID, "message", m.ID, "step_key", m.stepKey)
+		}
+	}
+	clear(msgs[len(keep):])
+	return keep
 }
 
 // unsendBatch puts what a batch's job didn't post back to wait for the

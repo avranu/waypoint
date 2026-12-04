@@ -913,11 +913,14 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 // so there is nothing left to re-mark or ship, and a done round that settles
 // records nothing roundNewsEnded could tell that from at delivery.
 func (s *Service) cancelSettledRoundNews(ctx context.Context, id int64) {
-	if _, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
+	n, err := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled'
 		WHERE state = 'queued'
 		AND (step_key = ? OR EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key = ? AND session_messages.step_key LIKE 'check:' || c.id || ':%'))`,
-		fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id)); err != nil {
+		fmt.Sprintf("review:%d", id), fmt.Sprintf(checkAuditKey, id))
+	if err != nil {
 		s.log.WarnContext(ctx, "drop the review and check news of a settled round", "round", id, "err", err)
+	} else if n > 0 {
+		s.log.InfoContext(ctx, "session messages cancelled: their review round settled", "round", id, "messages", n)
 	}
 }
 
