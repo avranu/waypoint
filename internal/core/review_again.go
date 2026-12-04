@@ -2563,6 +2563,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 						base, base+";", base, base+":", prevID).Scan(&newerFixed)
 					if nerr == nil && newerFixed == 0 {
 						if prevFixed, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, audit, prevID, prevCreated); ferr == nil && !prevFixed {
+							s.clearUncheckedPostCheck(ctx, round)
 							return doneChecks, prevID, "", false, false, nil
 						}
 					}
@@ -2603,6 +2604,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			}
 			if a != nil {
 				if a.Status == AuditDone {
+					s.clearUncheckedPostCheck(ctx, round)
 					return append(doneChecks, a.ID), a.ID, "", false, false, nil
 				}
 				bp.facts.idleHeld()
@@ -2612,6 +2614,7 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				return nil, 0, fmt.Sprintf("Branch %s moved to %s after audit #%d checked %s and there are no open marks to re-check; run `wp ship --review` to review the new commits.", bp.Branch, short(headSHA), cid, short(toSHA)), false, false, nil
 			}
 		}
+		s.clearUncheckedPostCheck(ctx, round)
 		return doneChecks, cid, "", false, false, nil
 	case AuditQueued, AuditRunning:
 		if s.now().Sub(time.UnixMilli(created)) < checkPatience {
@@ -2688,7 +2691,9 @@ func (s *Service) startRoundCheck(ctx context.Context, actor *Actor, g *reviewGa
 	if err != nil {
 		return nil, "", due, err
 	}
-	// Clear any prior check_err now that a check audit was successfully queued.
+	// Clear any prior check_err now that a check audit was successfully queued
+	// (leave unchecked_post_check set until the follow-up check finishes AuditDone
+	// cleanly so in-flight or failed checks stay fail-closed; Audit #2821.1).
 	if cerr := s.write(ctx, SystemActor(), func(t *tx) error {
 		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.check_err', '$.check_err_at') WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round)
 		return err
@@ -3148,5 +3153,20 @@ func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
 		return err
 	}); err != nil {
 		s.log.WarnContext(ctx, "record unchecked post-fix commit on round", "round", round, "err", err)
+	}
+}
+
+// clearUncheckedPostCheck removes before_pr.unchecked_post_check once a
+// follow-up check passes cleanly (Audit #2821.1).
+func (s *Service) clearUncheckedPostCheck(ctx context.Context, round int64) {
+	var set int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.unchecked_post_check'), 0) FROM work_log WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round).Scan(&set); err != nil || set == 0 {
+		return
+	}
+	if err := s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_remove(before_pr, '$.unchecked_post_check') WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round)
+		return err
+	}); err != nil {
+		s.log.WarnContext(ctx, "clear unchecked post-fix flag on round", "round", round, "err", err)
 	}
 }

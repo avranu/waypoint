@@ -1087,4 +1087,47 @@ func TestWP2120PostDecisionFailedFollowupCheckPersistsUnarmedBlock(t *testing.T)
 	if mr == nil || !mr.ByHand || mr.Armed {
 		t.Fatalf("agent MergePR armed PR after failed post-decision follow-up check: %+v", mr)
 	}
+	// Audit 2821.1: once the runner recovers and a follow-up check queues and
+	// passes cleanly on C3, before_pr.unchecked_post_check stays true while
+	// checking is in flight and is cleared once the check passes cleanly so
+	// agent MergePR can arm normally.
+	e.exec(`DROP TRIGGER fail_post_dec_check`)
+	e.exec(`DELETE FROM pull_requests WHERE id = ?`, res.Pull.ID)
+	e.g.created = nil
+	resRetry, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(resRetry.Held, "checking") {
+		t.Fatalf("retry after runner recovery = %+v, %v; want checking hold", resRetry, err)
+	}
+	bpWhileChecking := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bpWhileChecking == nil || !bpWhileChecking.UncheckedPostCheck {
+		t.Fatalf("before_pr.unchecked_post_check cleared before follow-up check finished: %+v", bpWhileChecking)
+	}
+	e.s.Wait()
+	check2 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check2.Job == nil {
+		t.Fatal("expected check 2 job after recovery")
+	}
+	e.finishAuditAtSHA(check2.Job, lineageSHA3, "low")
+	e.s.Wait()
+	resClean, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship after clean follow-up check: %v", err)
+	}
+	if resClean.Pull == nil || resClean.UnarmedReason != "" {
+		t.Fatalf("ship after clean follow-up check still blocked: %+v", resClean)
+	}
+	bpAfterClean := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bpAfterClean != nil && bpAfterClean.UncheckedPostCheck {
+		t.Fatalf("before_pr.unchecked_post_check was not cleared after clean follow-up check: %+v", bpAfterClean)
+	}
+	mrClean, err := e.s.MergePR(e.ctx, e.ag, resClean.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil || mrClean == nil || mrClean.ByHand || !mrClean.Armed {
+		t.Fatalf("agent MergePR after clean follow-up check = %+v, %v; want armed", mrClean, err)
+	}
 }
