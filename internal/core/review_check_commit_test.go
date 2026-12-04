@@ -656,6 +656,33 @@ func TestWP2120StopHookIgnoresShippedOrStoppedDoneRound(t *testing.T) {
 	if handled {
 		t.Fatal("reviewFirstAtStop swallowed Stop for a done round with ship_stop!=''")
 	}
+	// Audit 2808.1 (b): released round (w.reason != '', no decision row, neither ship_done nor ship_stop).
+	e.exec(`UPDATE work_log SET reason = 'timed out waiting for fix', before_pr = json_set(before_pr, '$.ship_stop', '') WHERE id = ?`, r1)
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		_, h, err := e.s.reviewFirstAtStop(e.ctx, t, x, &HookEvent{Event: "Stop"}, nil, e.s.nowMS())
+		handled = h
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if handled {
+		t.Fatal("reviewFirstAtStop swallowed Stop for a released done round (reason != '')")
+	}
+	// Audit 2808.1 (a): wp ship --skip-review opened a PR for the branch without setting ship_done, reason, or a decision row.
+	e.exec(`UPDATE work_log SET reason = '' WHERE id = ?`, r1)
+	e.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, state, head_ref, base_ref, head_sha, url, created_at, updated_at)
+		VALUES ((SELECT id FROM forges LIMIT 1), 'acme/app', 777, 'Skipped review PR', 'open', 'wp-1-first', 'main', ?, 'https://git.example/acme/app/pulls/777', ?, ?)`,
+		lineageSHA2, e.s.nowMS(), e.s.nowMS())
+	if err := e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		_, h, err := e.s.reviewFirstAtStop(e.ctx, t, x, &HookEvent{Event: "Stop"}, nil, e.s.nowMS())
+		handled = h
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if handled {
+		t.Fatal("reviewFirstAtStop swallowed Stop for a done round whose PR already opened (--skip-review)")
+	}
 }
 
 // Audit 2800.9: check-audit lookups must use code_audits_request_key (INDEX

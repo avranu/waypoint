@@ -1489,9 +1489,14 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != ''
 			AND (w.state IN ('pending', 'running')
 				OR (w.state = 'done'
+					AND w.reason = ''
 					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
 					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_stop') END, '') = ''
 					AND NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
+					AND NOT EXISTS (SELECT 1 FROM pull_requests pr
+						WHERE lower(pr.repo) = lower(coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.repo') END, ''))
+							AND pr.head_ref = coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.branch') END, '')
+							AND (pr.state IN ('open', 'draft') OR pr.created_at >= w.created_at))
 					AND EXISTS (SELECT 1 FROM code_audits ca WHERE `+roundCheckMatchSQL("ca", "w.id")+`)))
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL))
 		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &projID, &state, &key, &since)
