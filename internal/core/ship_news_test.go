@@ -894,3 +894,66 @@ func TestCLIPolledPromptDeliversUnheldReviewNews(t *testing.T) {
 		t.Errorf("stale decided check %s state = %s, want cancelled", liveDoneCheck, st)
 	}
 }
+
+// WP-2169: postToSession must cancel queued review:/check: news whose round has
+// ended instead of posting stale instructions to an idle session, while still
+// posting live messages.
+func TestPostToSessionCancelsEndedRoundReviewNews(t *testing.T) {
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	reviewKey := "review:" + itoa64(round)
+	if _, err := a.s.storeMessage(a.ctx, a.session, "stale review findings", reviewKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	checkKey := a.queueNews(t, "check:", round, "stale check findings")
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundInterrupted, round); err != nil {
+		t.Fatal(err)
+	}
+
+	jobsBefore := len(a.jobs)
+	a.s.postToSession(a.ctx, a.session, false)
+
+	for _, key := range []string{reviewKey, checkKey} {
+		if st, _ := a.messageState(key); st != "cancelled" {
+			t.Errorf("ended-round %s state = %s, want cancelled", key, st)
+		}
+	}
+	if len(a.jobs) != jobsBefore {
+		t.Fatalf("postToSession enqueued %d job(s) for ended-round news, want 0", len(a.jobs)-jobsBefore)
+	}
+
+	// A live round's review: message alongside another ended round's message:
+	// the ended one is cancelled, and only the live one is posted.
+	a2, _, liveRound := shipNewsEnv(t)
+	if _, err := a2.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity', state = 'idle' WHERE id = ?`, a2.session); err != nil {
+		t.Fatal(err)
+	}
+	missingKey := "review:999999"
+	if _, err := a2.s.storeMessage(a2.ctx, a2.session, "orphan review", missingKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	liveKey := "review:" + itoa64(liveRound)
+	if _, err := a2.s.storeMessage(a2.ctx, a2.session, "live review findings", liveKey, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	liveCheckKey := a2.queueNews(t, "check:", liveRound, "live check findings")
+	jobsBefore2 := len(a2.jobs)
+	a2.s.postToSession(a2.ctx, a2.session, false)
+
+	if st, _ := a2.messageState(missingKey); st != "cancelled" {
+		t.Errorf("missing-round %s state = %s, want cancelled", missingKey, st)
+	}
+	for _, key := range []string{liveKey, liveCheckKey} {
+		if st, _ := a2.messageState(key); st != MessageSending {
+			t.Errorf("live-round %s state = %s, want %s", key, st, MessageSending)
+		}
+	}
+	if len(a2.jobs) != jobsBefore2+1 {
+		t.Fatalf("postToSession enqueued %d job(s) for live review/check news, want 1", len(a2.jobs)-jobsBefore2)
+	}
+	if got := string(a2.jobs[jobsBefore2].Input); strings.Contains(got, "orphan review") || !strings.Contains(got, "live review findings") || !strings.Contains(got, "live check findings") {
+		t.Errorf("posted job body = %s, want live review and check findings without orphan review", got)
+	}
+}

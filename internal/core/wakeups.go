@@ -295,6 +295,25 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	rows.Close()
 	msgs = slices.DeleteFunc(msgs, s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID))
+	// Drop and cancel review:/check: news whose round has ended (WP-2169);
+	// on a read error, hold the row back without cancelling it.
+	msgs = slices.DeleteFunc(msgs, func(m *SessionMessage) bool {
+		if !strings.HasPrefix(m.stepKey, "review:") && !strings.HasPrefix(m.stepKey, "check:") {
+			return false
+		}
+		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "postToSession: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			return true
+		}
+		if !ended {
+			return false
+		}
+		if _, err := s.db.W.ExecContext(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); err != nil {
+			s.log.WarnContext(ctx, "postToSession: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+		}
+		return true
+	})
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
 		return
