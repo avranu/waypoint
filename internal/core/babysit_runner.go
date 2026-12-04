@@ -373,7 +373,7 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 		cp.HeadRepo = pr.Repo
 		checkFP = &cp
 	}
-	gateWhy := s.runnerGate(ctx, projectID, pr.Repo, checkFP)
+	gateWhy := s.runnerGateFor(ctx, pr.ForgeID, projectID, pr.Repo, checkFP)
 	if gateWhy == "" {
 		return "", false
 	}

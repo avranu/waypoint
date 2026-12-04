@@ -36,6 +36,7 @@ var runnerPollEvery = 2 * time.Second
 type runnerScope struct {
 	owner      int64
 	projectID  int64
+	forgeID    int64
 	author     string
 	repo       string
 	base       string
@@ -69,6 +70,7 @@ func withRunnerFallback(ctx context.Context, owner int64) context.Context {
 	cp := &runnerScope{
 		owner:      owner,
 		projectID:  sc.projectID,
+		forgeID:    sc.forgeID,
 		author:     sc.author,
 		repo:       sc.repo,
 		base:       sc.base,
@@ -221,7 +223,7 @@ func prRunnerBase(f *Forge, repo string, number int, fp *ForgePR) string {
 // botRunnerScope gives ctx the runner scope of a bot run, and stops jobs an
 // earlier attempt of the run left behind.
 func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *ForgePR) context.Context {
-	sc := &runnerScope{projectID: r.ProjectID, author: fp.Author, runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
+	sc := &runnerScope{projectID: r.ProjectID, forgeID: forgeLogID(f), author: fp.Author, runID: r.ID, attempt: r.Attempts, repo: (&stepRepo{Forge: f, Repo: r.PR.Repo}).cloneURL(),
 		base: prRunnerBase(f, r.PR.Repo, r.PR.Number, fp)}
 	if r.AutomationID != nil {
 		if a, err := s.automationByID(ctx, *r.AutomationID); err == nil {
@@ -229,7 +231,7 @@ func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *F
 			sc.systemRule = a.createdBy == 0 && a.savedBy == 0 && a.RuleAgent == ""
 		}
 	}
-	sc.denied = s.runnerGate(ctx, r.ProjectID, r.PR.Repo, fp)
+	sc.denied = s.runnerGateFor(ctx, sc.forgeID, r.ProjectID, r.PR.Repo, fp)
 	s.cancelBotRunJobs(ctx, r.ID)
 	return withRunnerScope(ctx, sc)
 }
@@ -244,8 +246,27 @@ func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *F
 // of GitHub pull requests are authored by its own account, so they never
 // pass. (D14: the same rule fix_ci follows.)
 func (s *Service) runnerGate(ctx context.Context, projectID int64, repo string, fp *ForgePR) string {
+	return s.runnerGateFor(ctx, 0, projectID, repo, fp)
+}
+
+// runnerGateFor is runnerGate that also rejects logins listed on forgeID as
+// agent accounts (user_id IS NULL), even when their login matches a project
+// member's Waypoint username (WP-2183).
+func (s *Service) runnerGateFor(ctx context.Context, forgeID, projectID int64, repo string, fp *ForgePR) string {
 	if fp.HeadRepo == "" || !strings.EqualFold(fp.HeadRepo, repo) {
 		return "this pull request comes from a fork (or its source repository isn't known), and a fork's text isn't handed to a coding agent on a runner; use a provider model for it"
+	}
+	if forgeID != 0 {
+		isAgent, err := s.isForgeAgentLoginErr(ctx, s.db.R, &Forge{ID: forgeID}, fp.Author)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read whether a pull request's author is a forge agent account", "forge", forgeID, "project", projectID, "repo", repo, "err", err)
+			}
+			return "whether its author is a member of this project couldn't be read, so it isn't handed to a coding agent on a runner now"
+		}
+		if isAgent {
+			return fmt.Sprintf("%s is an agent account on this forge (isn't a member of this project), and only a member's pull request is handed to a coding agent on a runner", fp.Author)
+		}
 	}
 	var n int
 	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM project_members m JOIN users u ON u.id = m.user_id
@@ -459,6 +480,21 @@ func (s *Service) gateThreads(ctx context.Context, projectID int64, threads []Re
 		for _, c := range th.Comments {
 			if !isPersonComment(c) {
 				continue
+			}
+			if sc.forgeID != 0 {
+				kind, _, ferr := s.forgeAccountErr(ctx, s.db.R, &Forge{ID: sc.forgeID}, c.Author)
+				if ferr != nil {
+					sc.denied = fmt.Sprintf("whether %s is a member of this project couldn't be read, so it isn't handed to a coding agent on a runner now", cmp(c.Author, "someone"))
+					return
+				}
+				if kind != forgeLoginPerson {
+					if kind == forgeLoginAgentAcct {
+						sc.denied = fmt.Sprintf("%s is an agent account on this forge (isn't a member of this project) and commented in a review thread, and only members' text is handed to a coding agent on a runner", c.Author)
+					} else {
+						sc.denied = fmt.Sprintf("%s isn't a member of this project and commented in a review thread, and only members' text is handed to a coding agent on a runner", cmp(c.Author, "someone"))
+					}
+					return
+				}
 			}
 			var n int
 			err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM project_members m JOIN users u ON u.id = m.user_id

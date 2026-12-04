@@ -425,6 +425,8 @@ func autoArmSkip(pr *PullRequest, pol MergePolicy) string {
 	switch {
 	case !pol.AutoMerge:
 		return "Merge automatically is off"
+	case pr.Outside:
+		return "from outside (waits for a person to approve it)"
 	case pr.State != "open":
 		return "a " + pr.State + " pull request"
 	case pr.headRepo == "":
@@ -456,6 +458,12 @@ func (s *Service) autoArm(ctx context.Context, prID int64) bool {
 	if err != nil || (pr.State != "open" && pr.State != "draft") {
 		return false
 	}
+	if pr.Outside {
+		if pr.ArmedAt != nil && pr.ArmedAgent == mergeSettingAgent {
+			s.disarmOutOfScope(ctx, pr, "from outside (waits for a person to approve it)")
+		}
+		return false
+	}
 	pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
 	if err != nil || !ok {
 		return pr.ArmedAt != nil
@@ -482,6 +490,9 @@ func (s *Service) autoArm(ctx context.Context, prID int64) bool {
 }
 
 func (s *Service) armBySetting(ctx context.Context, pr *PullRequest) bool {
+	if pr.Outside {
+		return false
+	}
 	armed := false
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
 		projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo)
@@ -489,7 +500,7 @@ func (s *Service) armBySetting(ctx context.Context, pr *PullRequest) bool {
 			return err
 		}
 		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = ?, armed_style = '', armed_note = ''
-			WHERE id = ? AND armed_at IS NULL AND arm_declined = 0 AND state = 'open'`, s.nowMS(), mergeSettingAgent, pr.ID)
+			WHERE id = ? AND armed_at IS NULL AND arm_declined = 0 AND state = 'open' AND outside = 0`, s.nowMS(), mergeSettingAgent, pr.ID)
 		if err != nil {
 			return err
 		}

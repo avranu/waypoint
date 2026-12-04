@@ -175,7 +175,7 @@ func (s *Service) evalGate(ctx context.Context, prID int64) error {
 	if err != nil {
 		return err
 	}
-	if (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
+	if (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" || pr.Outside {
 		return nil
 	}
 	enabled, sev, err := s.gateConfigErr(ctx, pr.ForgeID, pr.Repo)
@@ -198,16 +198,34 @@ func (s *Service) evalGate(ctx context.Context, prID int64) error {
 	if err != nil {
 		return fmt.Errorf("read the projects of %s: %w", pr.Repo, err)
 	}
+	// Re-check outside right before posting to close the window against a
+	// concurrent screenPull re-hold (which does not hold the gate lock).
+	var stillOutside bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT outside FROM pull_requests WHERE id = ?`, pr.ID).Scan(&stillOutside); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return err
+	}
+	if stillOutside {
+		return nil
+	}
 	if err := s.postGateStatus(ctx, pr, state, note); err != nil {
 		return err
 	}
 	changed := pr.GateState != state || pr.gateSHA != pr.HeadSHA || pr.gateOpen != open
+	stored := false
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = ?, gate_checked_at = ? WHERE id = ?`,
-			state, note, pr.HeadSHA, open, now, pr.ID); err != nil {
+		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET gate_state = ?, gate_note = ?, gate_sha = ?, gate_open = ?, gate_checked_at = ? WHERE id = ? AND outside = 0`,
+			state, note, pr.HeadSHA, open, now, pr.ID)
+		if err != nil {
 			return err
 		}
-		if !changed || pr.Outside {
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil
+		}
+		stored = true
+		if !changed {
 			return nil
 		}
 		for _, pid := range projects {
@@ -216,7 +234,7 @@ func (s *Service) evalGate(ctx context.Context, prID int64) error {
 		}
 		return nil
 	})
-	if err == nil && state == GateSuccess {
+	if err == nil && stored && state == GateSuccess {
 		s.goBG(func() { s.maybeAutoMerge(withoutLineLocks(context.WithoutCancel(ctx)), pr.ID) })
 	}
 	return err
@@ -279,7 +297,7 @@ func (s *Service) checkPRErr(ctx context.Context, prID int64, why string) error 
 	if err != nil {
 		return err
 	}
-	if pr.State != "open" && pr.State != "draft" {
+	if (pr.State != "open" && pr.State != "draft") || pr.Outside {
 		return nil
 	}
 	var findings int
@@ -311,7 +329,7 @@ func (s *Service) checkPRErr(ctx context.Context, prID int64, why string) error 
 // review may have stopped.
 func (s *Service) CheckGates(ctx context.Context) {
 	cut := s.nowMS() - gateRecheck.Milliseconds() + 5000
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, gate_state FROM pull_requests WHERE gate_state IN ('failure','pending') AND state IN ('open','draft') AND gate_checked_at < ? ORDER BY id LIMIT 100`, cut)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, gate_state FROM pull_requests WHERE gate_state IN ('failure','pending') AND state IN ('open','draft') AND outside = 0 AND gate_checked_at < ? ORDER BY id LIMIT 100`, cut)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list the pull requests whose gate is due", "err", err)
@@ -390,7 +408,7 @@ func (s *Service) SetRepoGate(ctx context.Context, actor *Actor, projectRef stri
 // regate evaluates the gate of every open pull request of a repo, after
 // its settings changed.
 func (s *Service) regate(ctx context.Context, forgeID int64, repo string) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND state IN ('open','draft')`, forgeID, repo)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND state IN ('open','draft') AND outside = 0`, forgeID, repo)
 	if err != nil {
 		return
 	}

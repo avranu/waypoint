@@ -87,6 +87,13 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	if !isPersonComment(last) {
 		return res, &errSkip{"already answered"}
 	}
+	kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, last.Author)
+	if err != nil {
+		return res, err
+	}
+	if kind != forgeLoginPerson {
+		return res, &errSkip{"already answered"}
+	}
 	chain := opts.Models
 	if len(chain) == 0 {
 		if chain, err = s.taskChain(ctx, "review"); err != nil {

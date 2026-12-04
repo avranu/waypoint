@@ -1328,6 +1328,17 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		return
 	}
+	if pr.Outside {
+		if b.JobID != 0 {
+			s.withdrawQueuedRound(ctx, b, pr, b.JobID)
+		}
+		if pr.QueuedAt != nil {
+			s.leaveQueueWhy(ctx, pr, "from outside; waiting for a person to approve it")
+			s.nudgeLine(ctx, pr)
+		}
+		s.setState(ctx, b, pr, BabysitNeedsPerson, "from outside; waiting for a person to approve it")
+		return
+	}
 	// Don't act on the comments of before a review that just arrived: the
 	// run coalescing its burst does this step once it has read them.
 	if !sync {

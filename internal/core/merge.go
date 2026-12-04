@@ -139,7 +139,12 @@ type ShippingRun struct {
 // changesRequestedBy lists the people whose latest review of the pull
 // request asked for changes.
 func (s *Service) changesRequestedBy(ctx context.Context, prID int64) ([]string, error) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT actor, kind FROM pr_events WHERE pr_id = ? AND bot = 0 AND actor != '' AND kind IN ('approved','changes_requested') ORDER BY created_at, id`, prID)
+	rows, err := s.db.R.QueryContext(ctx, `SELECT e.actor, e.kind FROM pr_events e
+		JOIN pull_requests p ON p.id = e.pr_id
+		LEFT JOIN forge_people fp ON fp.forge_id = p.forge_id AND fp.login = e.actor
+		WHERE e.pr_id = ? AND e.bot = 0 AND e.actor != '' AND e.kind IN ('approved','changes_requested')
+			AND NOT (fp.forge_id IS NOT NULL AND fp.user_id IS NULL)
+		ORDER BY e.created_at, e.id`, prID)
 	if err != nil {
 		return nil, err
 	}
@@ -783,7 +788,8 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 // armByLabel arms (or disarms) a pull request by its `automerge` label, in
 // the transaction that recorded it.
 func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live bool) error {
-	has := live && !pr.Outside && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+	labeled := live && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+	has := labeled && !pr.Outside
 	switch {
 	case !live && pr.ArmedAt != nil:
 		pr.ArmedAt = nil
@@ -797,7 +803,7 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		pr.ArmedAt, pr.ArmedLabel = &now, true
 		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = '', armed_style = '', armed_label = 1, armed_note = '' WHERE id = ?`, now.UnixMilli(), pr.ID)
 		return err
-	case !has && (pr.ArmedLabel || pr.labelOff):
+	case !has && (pr.ArmedLabel || (pr.labelOff && !labeled)):
 		wasLabel := pr.ArmedLabel
 		pr.ArmedAt, pr.ArmedLabel, pr.labelOff = nil, false, false
 		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = CASE WHEN armed_label = 1 THEN NULL ELSE armed_at END,
@@ -987,6 +993,9 @@ func (s *Service) mergeNow(ctx context.Context, actor *Actor, pr *PullRequest, i
 	}
 	if cur.State == "merged" || cur.State == "closed" {
 		return "", invalid("this pull request is %s", cur.State)
+	}
+	if cur.Outside {
+		return "", errPROutside(cur)
 	}
 	if in.Head != "" && !sameSHA(fp.HeadSHA, in.Head) {
 		return "", invalid("its head moved to %s since %s; not merged", short(fp.HeadSHA), short(in.Head))

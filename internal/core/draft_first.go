@@ -183,12 +183,26 @@ func (s *Service) markReady(ctx context.Context, pr *PullRequest) error {
 // recorded as the draft tier's, so none newer have to pass, and the run for
 // the edit skips its checks (the head has waypoint/stack).
 func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueStack) error {
+	if pr.Outside {
+		return errPROutside(pr)
+	}
+	cur, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Outside {
+		return errPROutside(cur)
+	}
 	if st != nil && pr.State == "open" {
 		return s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = coalesce(ready_at, ?), ready_sha = ?, ready_status_id = 0, ready_checks = '[]', ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'open'`,
+			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = coalesce(ready_at, ?), ready_sha = ?, ready_status_id = 0, ready_checks = '[]', ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'open' AND outside = 0`,
 				s.nowMS(), pr.HeadSHA, st.ID, pr.ID)
 			return err
 		})
+	}
+	title := stripWIP(cur.Title)
+	if title == "" {
+		return invalid("pull request #%d has no title to mark ready", pr.Number)
 	}
 	ed, ok := s.Forges.(ForgePREditor)
 	cl, ok2 := s.Forges.(ForgeChecks)
@@ -231,13 +245,19 @@ func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueSta
 		cand = st.ID
 	}
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = ?, ready_sha = ?, ready_status_id = ?, ready_checks = ?, ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'draft'`,
+		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = ?, ready_sha = ?, ready_status_id = ?, ready_checks = ?, ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'draft' AND outside = 0`,
 			now, pr.HeadSHA, maxID, string(nm), cand, pr.ID)
-		return err
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return invalid("pull request #%d is no longer an approved draft", pr.Number)
+		}
+		return nil
 	}); err != nil {
 		return err
 	}
-	if err := ed.EditPRTitle(ctx, f, pr.Repo, pr.Number, stripWIP(pr.Title)); err != nil {
+	if err := ed.EditPRTitle(ctx, f, pr.Repo, pr.Number, title); err != nil {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
 			_, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = NULL, ready_sha = '', ready_status_id = 0, ready_checks = '[]', ready_skipped = '[]', ready_cand = 0 WHERE id = ? AND state = 'draft'`, pr.ID)
 			return err
@@ -312,6 +332,20 @@ func (s *Service) ownDraftComing(forgeID int64, repo string, fp *ForgePR) bool {
 // markDraft puts a pull request Waypoint marked ready back to draft: its
 // full run failed, or it needs another round.
 func (s *Service) markDraft(ctx context.Context, pr *PullRequest) error {
+	if pr.Outside {
+		return errPROutside(pr)
+	}
+	cur, err := s.prByID(ctx, s.db.R, pr.ID)
+	if err != nil {
+		return err
+	}
+	if cur.Outside {
+		return errPROutside(cur)
+	}
+	title := stripWIP(cur.Title)
+	if title == "" {
+		return invalid("pull request #%d has no title to mark draft", pr.Number)
+	}
 	ed, ok := s.Forges.(ForgePREditor)
 	if !ok {
 		return fmt.Errorf("this forge client can't edit titles")
@@ -320,7 +354,7 @@ func (s *Service) markDraft(ctx context.Context, pr *PullRequest) error {
 	if err != nil {
 		return err
 	}
-	if err := ed.EditPRTitle(ctx, f, pr.Repo, pr.Number, wipPrefix+stripWIP(pr.Title)); err != nil {
+	if err := ed.EditPRTitle(ctx, f, pr.Repo, pr.Number, wipPrefix+title); err != nil {
 		return err
 	}
 	return s.write(ctx, SystemActor(), func(t *tx) error {

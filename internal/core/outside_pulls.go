@@ -22,6 +22,7 @@ const (
 	outsideHeld      = "held"
 	outsideApproved  = "approved"
 	outsideDiscarded = "discarded"
+	outsideGateNote  = "From outside; waiting for a person to approve it"
 )
 
 // OutsidePRText is text from outside on a pull request, waiting for a
@@ -58,17 +59,29 @@ func (s *Service) prVoice(ctx context.Context, f *Forge) *prVoice {
 	return &prVoice{s: s, f: f, bot: s.forgeBotLogin(ctx, f)}
 }
 
+// isBot reports whether login is Waypoint's own bot login on v.f.
+func (v *prVoice) isBot(login string) bool {
+	return v.bot != "" && strings.EqualFold(strings.TrimSpace(login), v.bot)
+}
+
+// isPerson reports whether login is mapped to a Waypoint person (user_id IS
+// NOT NULL) on v.f. Listed agent accounts (user_id NULL) and strangers return
+// false.
+func (v *prVoice) isPerson(ctx context.Context, q queryer, login string) bool {
+	return v.s.isForgePerson(ctx, q, v.f, login)
+}
+
 // outside: a login that isn't a Waypoint person's, nor Waypoint's own.
 // Doubt counts as outside for showing text; outsideErr is for recording.
 func (v *prVoice) outside(ctx context.Context, q queryer, login string) bool {
-	if v.bot != "" && strings.EqualFold(strings.TrimSpace(login), v.bot) {
+	if v.isBot(login) {
 		return false
 	}
 	return v.s.fromOutside(ctx, q, v.f, login)
 }
 
 func (v *prVoice) outsideErr(ctx context.Context, q queryer, login string) (bool, error) {
-	if v.bot != "" && strings.EqualFold(strings.TrimSpace(login), v.bot) {
+	if v.isBot(login) {
 		return false, nil
 	}
 	outside, _, err := v.s.forgeWriterErr(ctx, q, v.f, login)
@@ -98,9 +111,13 @@ func (v *prVoice) authorOutsideErr(ctx context.Context, q queryer, forgeAuthor, 
 	if strings.EqualFold(author, forgeAuthor) {
 		return false, nil
 	}
+	author = strings.TrimSpace(author)
+	if author == "" {
+		return true, nil
+	}
 	var ok bool
 	if err := q.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM forge_people fp JOIN forges g ON g.id = fp.forge_id
-		WHERE g.kind = 'github' AND fp.login = ?)`, strings.TrimSpace(author)).Scan(&ok); err != nil {
+		WHERE g.kind = 'github' AND fp.login = ? AND fp.user_id IS NOT NULL)`, author).Scan(&ok); err != nil {
 		return false, err
 	}
 	return !ok, nil
@@ -158,7 +175,24 @@ func (s *Service) screenThreads(ctx context.Context, f *Forge, pr *PullRequest, 
 			kept = append(kept, c)
 		}
 		if len(kept) > 0 {
+			rootAuthor := strings.TrimSpace(t.root().Author)
 			t.Comments = kept
+			if t.Resolved && !v.isBot(t.ResolvedBy) {
+				kind, _, err := s.forgeAccountErr(ctx, s.db.R, f, t.ResolvedBy)
+				switch {
+				case err != nil:
+					if readFault(err) {
+						s.log.WarnContext(ctx, "read who resolved a review thread", "forge", forgeLogID(f), "err", err)
+					}
+					t.Resolved, t.ResolvedBy, t.resolveUnchecked = false, "", true
+				case kind == forgeLoginPerson:
+				case kind == forgeLoginAgentAcct && rootAuthor != "" && strings.EqualFold(strings.TrimSpace(t.ResolvedBy), rootAuthor):
+					// A listed bot/agent reviewer may resolve its own thread,
+					// never another reviewer's or Waypoint's finding thread.
+				default:
+					t.Resolved, t.ResolvedBy = false, ""
+				}
+			}
 			out = append(out, t)
 		}
 	}
@@ -235,9 +269,35 @@ func (s *Service) screenPull(ctx context.Context, t *tx, v *prVoice, pr *PullReq
 		pr.ID, pr.Author, pr.URL, title, excerpt(body, 20000), hash, pr.HeadSHA, now, now, body != "", body != "", body != ""); err != nil {
 		return err
 	}
+	wasArmed := pr.ArmedAt != nil
+	wasQueued := pr.QueuedAt != nil
+	oldTitle := pr.Title
 	pr.Outside, pr.Title = true, shown
-	_, err = t.ExecContext(ctx, `UPDATE pull_requests SET outside = 1, title = ? WHERE id = ?`, shown, pr.ID)
-	return err
+	pr.ArmedAt, pr.ArmedLabel, pr.ArmedAgent, pr.ArmedStyle, pr.armedBy, pr.armedNote, pr.QueuedAt = nil, false, "", "", nil, "", nil
+	pr.GateState, pr.gateNote, pr.gateSHA, pr.gateOpen = "", "", "", 0
+	_, err = t.ExecContext(ctx, `UPDATE pull_requests SET outside = 1, title = ?,
+		armed_at = NULL, armed_by = NULL, armed_agent = '', armed_style = '', armed_note = '',
+		armed_label = CASE WHEN armed_label = 1 THEN 0 ELSE armed_label END,
+		merge_wake_at = NULL, merge_retry_n = 0, queued_at = NULL,
+		gate_state = '', gate_note = '', gate_sha = '', gate_open = 0
+		WHERE id = ?`, shown, pr.ID)
+	if err != nil {
+		return err
+	}
+	if wasArmed || wasQueued {
+		if err := closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed"); err != nil {
+			return err
+		}
+	}
+	if wasArmed {
+		if projectID, perr := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); perr == nil && projectID != 0 {
+			t.audit(AuditEntry{Action: "pr.disarm", Category: AuditControl, ProjectID: projectID, TargetType: "pr", TargetID: pr.ID,
+				Target: fmt.Sprintf("%s#%d", pr.Repo, pr.Number), URL: pr.URL,
+				Detail: "took merge when ready off “" + cmp(oldTitle, fmt.Sprintf("#%d", pr.Number)) + "”: pull request is from outside and waits for approval", Actor: "Waypoint"})
+			t.emit(&Event{Kind: EvPRActivity, ProjectID: projectID, New: "disarmed", Data: map[string]any{"pr_id": pr.ID}})
+		}
+	}
+	return nil
 }
 
 // approvedBody is a pull request's description as a person approved it
@@ -440,17 +500,36 @@ func (s *Service) DiscardOutsidePR(ctx context.Context, actor *Actor, id int64) 
 }
 
 // releaseOutsidePRs lets in what waited on a forge's pull requests from a
-// login now mapped to a person: their pull requests, with their titles, and
-// their comments (read again from the forge next time).
+// login now mapped to a person: their native pull requests on this forge, with
+// their titles, and their comments (read again from the forge next time).
+// Copied GitHub PRs whose forge_author differs from author stay held until the
+// GitHub author is mapped on a GitHub forge (authorOutsideErr).
 func (s *Service) releaseOutsidePRs(ctx context.Context, forgeID int64, login string) error {
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
-			WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title)
-		WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE`, forgeID, login); err != nil {
+	releasedIDs, err := queryIDs(ctx, s.db.R, `SELECT id FROM pull_requests
+		WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login)
+	if err != nil {
 		return err
 	}
-	_, err := s.db.W.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
-		AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ?)`, login, forgeID)
-	return err
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE pull_requests SET outside = 0, title = coalesce((SELECT o.title FROM outside_pr_text o
+			WHERE o.pr_id = pull_requests.id AND o.external_id = ''), title)
+		WHERE forge_id = ? AND outside = 1 AND author = ? COLLATE NOCASE AND (forge_author = '' OR forge_author = author COLLATE NOCASE)`, forgeID, login); err != nil {
+		return err
+	}
+	if _, err := s.db.W.ExecContext(ctx, `DELETE FROM outside_pr_text WHERE author = ? COLLATE NOCASE AND state = 'held'
+		AND pr_id IN (SELECT id FROM pull_requests WHERE forge_id = ? AND (outside_pr_text.external_id != '' OR outside = 0))`, login, forgeID); err != nil {
+		return err
+	}
+	if len(releasedIDs) > 0 {
+		if f, err := s.forgeByID(ctx, forgeID); err == nil {
+			bg := context.WithoutCancel(ctx)
+			for _, id := range releasedIDs {
+				if pr, perr := s.prByID(ctx, s.db.R, id); perr == nil && !pr.Outside {
+					s.afterPRRecorded(bg, f, pr)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // outsidePullsWaiting counts the pull requests with text from outside

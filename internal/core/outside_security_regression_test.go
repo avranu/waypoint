@@ -1,0 +1,656 @@
+package core
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+)
+
+// WP-2181 (21.1): A stranger (or a listed agent account) resolving a finding
+// thread or reacting with thumbs-down must not resolve/dismiss the finding,
+// clear the review gate, or dismiss a review comment thread.
+func TestOutsideStrangerResolveOrDownvoteCannotClearGate(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+		{Login: "sam", User: se.admin.User.Username, PersonOnly: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":11,"severity":"high","claim":"The nil check is inverted.","suggestion":""}]}`
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	se.drain()
+	se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	se.poll()
+	if _, err := se.s.MergePR(se.ctx, se.admin, se.pr(5).ID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	if pr := se.pr(5); pr.GateState != GateFailure {
+		t.Fatalf("gate before attack = %q, want failure", pr.GateState)
+	}
+	rootID := se.sg.thread(0).Comments[0].ID
+
+	// Stranger resolves the thread: finding stays open, gate stays failed, PR does not merge.
+	se.sg.resolve(0, "mallory")
+	se.s.checkPR(se.ctx, se.pr(5).ID, "stranger-resolve")
+	se.s.Wait()
+	if pr := se.pr(5); pr.GateState != GateFailure {
+		t.Fatalf("stranger resolve cleared gate: state=%q", pr.GateState)
+	}
+	if m := se.sg.merged(); len(m) != 0 {
+		t.Fatalf("stranger resolve caused merge: %+v", m)
+	}
+
+	// Listed agent account (user_id NULL) resolves the thread: still blocked.
+	se.sg.resolve(0, "claude")
+	se.s.checkPR(se.ctx, se.pr(5).ID, "agent-resolve")
+	se.s.Wait()
+	if pr := se.pr(5); pr.GateState != GateFailure {
+		t.Fatalf("agent resolve cleared gate: state=%q", pr.GateState)
+	}
+
+	// Unresolve on the forge, then stranger and listed agent react with thumbs-down.
+	se.sg.sm.Lock()
+	se.sg.threads[0].Resolved, se.sg.threads[0].ResolvedBy = false, ""
+	se.sg.reacts[rootID] = []Reaction{{Emoji: "-1", User: "mallory"}, {Emoji: "thumbsdown", User: "claude"}}
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, se.pr(5).ID, "stranger-downvote")
+	se.s.Wait()
+	if pr := se.pr(5); pr.GateState != GateFailure {
+		t.Fatalf("stranger/agent downvote cleared gate: state=%q", pr.GateState)
+	}
+	if m := se.sg.merged(); len(m) != 0 {
+		t.Fatalf("stranger/agent downvote caused merge: %+v", m)
+	}
+
+	// A Waypoint person's thumbs-down dismisses the finding and clears the gate.
+	se.sg.sm.Lock()
+	se.sg.reacts[rootID] = append(se.sg.reacts[rootID], Reaction{Emoji: "-1", User: "sam"})
+	se.sg.sm.Unlock()
+	se.s.checkPR(se.ctx, se.pr(5).ID, "person-downvote")
+	se.s.Wait()
+	if pr := se.pr(5); pr.GateState != GateSuccess {
+		t.Fatalf("person downvote did not clear gate: state=%q", pr.GateState)
+	}
+}
+
+// WP-2181 (21.2): evalGate must never post waypoint/review=success (or update
+// gate_state/gate_sha) on an unapproved outside=1 PR, whether triggered by
+// SetRepoGate/regate, checkAfterActivity, or @waypoint check.
+func TestOutsidePRNeverGetsGreenReviewGate(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	theirs := ForgePR{
+		Number: 61, Title: "Stranger PR", Body: "untrusted body", Author: "mallory",
+		HeadRef: "stranger", HeadSHA: "aaaaaaa6161", State: "open", HeadRepo: "mallory/app",
+	}
+	se.pullHook("opened", theirs)
+	se.s.Wait()
+	se.drain()
+	pr := se.pr(61)
+	if !pr.Outside {
+		t.Fatal("expected PR #61 to be outside")
+	}
+
+	// Path 1: SetRepoGate -> regate.
+	med := "medium"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &med); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	// Path 2: @waypoint check comment from a Waypoint person.
+	se.send("issue_comment", map[string]any{
+		"action":     "created",
+		"repository": map[string]any{"full_name": "me/app"},
+		"issue":      map[string]any{"number": 61, "pull_request": map[string]any{"url": "x"}, "html_url": pr.URL},
+		"comment":    map[string]any{"id": 9001, "body": "@waypoint check", "user": map[string]any{"login": "sam"}},
+	})
+	se.s.Wait()
+
+	// Path 3: direct evalGate / checkAfterActivity.
+	if err := se.s.evalGate(se.ctx, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.checkAfterActivity(se.ctx, se.f, "me/app", 61)
+	se.s.Wait()
+
+	if n := se.sg.postedOn(theirs.HeadSHA); n != 0 {
+		t.Fatalf("posted %d gate status(es) on unapproved outside PR: last=%+v", n, se.sg.lastStatus(theirs.HeadSHA))
+	}
+	if cur := se.pr(61); cur.GateState != "" || cur.gateSHA != "" {
+		t.Fatalf("stored gate state on unapproved outside PR: state=%q sha=%q", cur.GateState, cur.gateSHA)
+	}
+}
+
+// WP-2181 (21.4): A never-approved outside PR must not be auto-armed; a
+// re-held outside PR must lose non-label arms, halt babysitting, and refuse
+// markDraft / markReady title edits so its forge title is never overwritten
+// with "" or "WIP: ".
+func TestReheldOutsidePRDisarmsBlocksAutoArmBabysitAndDraftTitleEdits(t *testing.T) {
+	be := newBabysitEnv(t)
+	if err := be.s.SetRepoMergePolicy(be.ctx, be.admin, be.p.Key, be.repo.ID, MergePolicyInput{
+		AutoMerge: boolPtr(true),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+
+	theirs := ForgePR{
+		Number: 71, Title: "Stranger feature", Body: "hello", Author: "mallory",
+		HeadRef: "stranger-feat", HeadSHA: "aaaaaaa7171", State: "open", HeadRepo: "me/app",
+	}
+	be.sg.setPR(be.f, "me/app", theirs, sampleDiff)
+	be.pullHook("opened", theirs)
+	be.s.Wait()
+	be.drain()
+
+	// Never-approved same-repo outside PR must not be auto-armed by RefreshPullRequests or applyMergePolicy.
+	be.s.RefreshPullRequests(be.ctx)
+	be.s.applyMergePolicy(be.ctx, be.f.ID, "me/app")
+	be.s.Wait()
+	if pr := be.pr(71); !pr.Outside || pr.ArmedAt != nil {
+		t.Fatalf("unapproved outside PR armed: outside=%v armed=%v", pr.Outside, pr.ArmedAt)
+	}
+
+	// Approve, arm as a person (non-label arm), and start babysitting.
+	held, err := be.s.ListOutsidePR(be.ctx, be.admin, be.pr(71).ID)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("held = %+v %v", held, err)
+	}
+	if err := be.s.ApproveOutsidePR(be.ctx, be.admin, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.drain()
+	be.sg.setChecks(theirs.HeadSHA, CommitCheck{Name: "ci", State: CheckPending})
+	if _, err := be.s.MergePR(be.ctx, be.admin, be.pr(71).ID, MergeInput{WhenReady: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, be.admin, be.pr(71).ID, BabysitInput{Via: "cli"}); err != nil {
+		t.Fatal(err)
+	}
+	if pr := be.pr(71); pr.ArmedAt == nil {
+		t.Fatal("expected PR #71 to be armed after approval")
+	}
+
+	// Stranger pushes a new head and changes the title: PR becomes outside=1 with blank title.
+	theirs.HeadSHA = "bbbbbbb7171"
+	theirs.Title = "Renamed by stranger"
+	be.sg.setPR(be.f, "me/app", theirs, sampleDiff)
+	be.pullHook("synchronize", theirs)
+	be.s.Wait()
+
+	reheld := be.pr(71)
+	if !reheld.Outside || reheld.Title != "" {
+		t.Fatalf("expected reheld outside PR with blank title, got outside=%v title=%q", reheld.Outside, reheld.Title)
+	}
+	if reheld.ArmedAt != nil || reheld.QueuedAt != nil {
+		t.Fatalf("reheld outside PR kept non-label arm/queue: armed=%v queued=%v", reheld.ArmedAt, reheld.QueuedAt)
+	}
+
+	// RefreshPullRequests / applyMergePolicy must not re-arm it.
+	be.s.RefreshPullRequests(be.ctx)
+	be.s.applyMergePolicy(be.ctx, be.f.ID, "me/app")
+	be.s.Wait()
+	if pr := be.pr(71); pr.ArmedAt != nil {
+		t.Fatalf("reheld outside PR was auto-armed: %v", pr.ArmedAt)
+	}
+
+	// Babysit step must park as NeedsPerson and never proceed.
+	be.sg.setChecks(theirs.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	be.poll()
+	be.s.babysitStep(be.ctx, reheld.ID, false)
+	be.s.Wait()
+	b, err := be.s.latestBabysit(be.ctx, be.s.db.R, reheld.ID)
+	if err != nil || b == nil || b.State != BabysitNeedsPerson {
+		t.Fatalf("babysit on reheld outside PR: %+v %v", b, err)
+	}
+
+	// markDraft and markReady must refuse and never overwrite the forge title.
+	if err := be.s.markDraft(be.ctx, reheld); err == nil {
+		t.Fatal("markDraft succeeded on reheld outside PR")
+	}
+	draftCopy := *reheld
+	draftCopy.State = "draft"
+	if err := be.s.markReady(be.ctx, &draftCopy); err == nil {
+		t.Fatal("markReady succeeded on reheld outside PR")
+	}
+	if edited := be.sg.edits(); len(edited) != 0 {
+		t.Fatalf("EditPRTitle was called on reheld outside PR: %q", edited)
+	}
+}
+
+// WP-2181 (21.6): Adding a login to a Forgejo forge's People list must not
+// release a copied GitHub PR whose forge_author is the mirror/copier rather
+// than that login, nor delete its held outside_pr_text row.
+func TestReleaseOutsidePRsDoesNotReleaseCopiedGitHubPR(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	agent := &Actor{User: se.admin.User, Agent: "anthropic/claude-opus-5-5"}
+
+	copied := ForgePR{
+		Number: 81, Title: "Copied GitHub PR", Body: "_Opened on GitHub by **mallory** as #81._\n\nbody",
+		Author: "sam", HeadRef: "gh-81", HeadSHA: "aaaaaaa8181", State: "open", HeadRepo: "me/app",
+	}
+	native := ForgePR{
+		Number: 82, Title: "Native Forgejo PR", Body: "native body",
+		Author: "mallory", HeadRef: "fj-82", HeadSHA: "aaaaaaa8282", State: "open", HeadRepo: "me/app",
+	}
+	se.pullHook("opened", copied)
+	se.pullHook("opened", native)
+	se.s.Wait()
+	if !se.pr(81).Outside || !se.pr(82).Outside {
+		t.Fatalf("expected both PRs outside before mapping: copied=%v native=%v", se.pr(81).Outside, se.pr(82).Outside)
+	}
+
+	// Add mallory to the Forgejo forge (NOT a GitHub forge).
+	se.forgePeople(se.f, "me", "sam", "mallory")
+	se.s.Wait()
+
+	// Native Forgejo PR #82 IS released; copied GitHub PR #81 MUST stay outside with its held row intact.
+	if p := se.pr(82); p.Outside || p.Title != native.Title {
+		t.Fatalf("native PR not released: outside=%v title=%q", p.Outside, p.Title)
+	}
+	if p := se.pr(81); !p.Outside || p.Title != "" {
+		t.Fatalf("copied GitHub PR released by Forgejo mapping: outside=%v title=%q", p.Outside, p.Title)
+	}
+	if _, err := se.s.GetPullRequest(se.ctx, agent, se.pr(81).ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("agent saw copied GitHub PR: %v", err)
+	}
+	if held, err := se.s.ListOutsidePR(se.ctx, se.admin, se.pr(81).ID); err != nil || len(held) != 1 {
+		t.Fatalf("copied GitHub PR lost its held outside_pr_text row: held=%+v err=%v", held, err)
+	}
+}
+
+// WP-2183 (19.1): A listed forge agent account (user_id NULL) must not execute
+// @waypoint PR commands (pause, resume, review, full review, check).
+func TestForgeAgentAccountBlockedFromPRCommands(t *testing.T) {
+	pe := newPREnv(t, "github")
+	if _, err := pe.s.SetForgePeople(pe.ctx, pe.admin, pe.f.ID, []ForgePersonInput{
+		{Login: "sam", User: pe.admin.User.Username, PersonOnly: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pe.pullHook("opened", ForgePR{
+		Number: 5, Title: "Fix login", Author: "sam", HeadRef: "fix-login", HeadSHA: "1111111aaaa", State: "open", HeadRepo: "me/app",
+	})
+	pe.s.Wait()
+	pe.drain()
+
+	for i, cmd := range []string{"@waypoint pause", "@waypoint full review", "@waypoint check"} {
+		pe.send("issue_comment", map[string]any{
+			"action":     "created",
+			"repository": map[string]any{"full_name": "me/app"},
+			"issue":      map[string]any{"number": 5, "pull_request": map[string]any{"url": "x"}, "html_url": "https://git.example.com/me/app/pulls/5"},
+			"comment":    map[string]any{"id": 100 + i, "body": cmd, "user": map[string]any{"login": "claude"}},
+		})
+	}
+	pe.s.Wait()
+	if runs := pe.drain(); len(runs) != 0 {
+		t.Fatalf("agent account triggered review runs: %+v", runs)
+	}
+	pr, err := pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil || pr == nil {
+		t.Fatalf("pr lookup: %v", err)
+	}
+	if pr.BotsPaused {
+		t.Fatal("agent account paused bots on PR")
+	}
+
+	// Contrast: a Waypoint person (user_id IS NOT NULL) CAN pause bots.
+	pe.send("issue_comment", map[string]any{
+		"action":     "created",
+		"repository": map[string]any{"full_name": "me/app"},
+		"issue":      map[string]any{"number": 5, "pull_request": map[string]any{"url": "x"}, "html_url": "https://git.example.com/me/app/pulls/5"},
+		"comment":    map[string]any{"id": 200, "body": "@waypoint pause", "user": map[string]any{"login": "sam"}},
+	})
+	pe.s.Wait()
+	pr, err = pe.s.prByNumber(pe.ctx, pe.s.db.R, pe.f.ID, "me/app", 5)
+	if err != nil || !pr.BotsPaused {
+		t.Fatalf("person could not pause bots: paused=%v err=%v", pr != nil && pr.BotsPaused, err)
+	}
+}
+
+// WP-2183 (19.2): A changes_requested review from a listed forge agent account
+// (user_id NULL) must be recorded as bot=1 and must not hold auto-merge.
+func TestForgeAgentAccountReviewDoesNotHoldMerge(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+		{Login: "sam", User: se.admin.User.Username, PersonOnly: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	se.drain()
+	se.sg.setChecks(testPR.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	se.poll()
+
+	// Deliver a changes_requested review webhook from listed agent login "claude".
+	se.send("pull_request_rejected", map[string]any{
+		"action":       "reviewed",
+		"number":       testPR.Number,
+		"commit_id":    testPR.HeadSHA,
+		"pull_request": prPayload("", testPR, nil)["pull_request"],
+		"review":       map[string]any{"type": "pull_request_review_rejected", "content": "Needs changes"},
+		"sender":       map[string]string{"login": "claude"},
+		"repository":   map[string]any{"full_name": "me/app"},
+	})
+	se.s.Wait()
+
+	pr := se.pr(testPR.Number)
+	var bot bool
+	if err := se.s.db.R.QueryRowContext(se.ctx, `SELECT bot FROM pr_events WHERE pr_id = ? AND actor = 'claude' AND kind = 'changes_requested'`, pr.ID).Scan(&bot); err != nil {
+		t.Fatalf("read pr_event: %v", err)
+	}
+	if !bot {
+		t.Fatal("agent account review was stored with bot=0")
+	}
+	rd, err := se.s.PRReadiness(se.ctx, se.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rd.Reasons {
+		if strings.Contains(r, "claude asked for changes") {
+			t.Fatalf("agent account review blocked merge readiness: %v", rd.Reasons)
+		}
+	}
+
+	// Defense-in-depth: even a historical bot=0 row for a login now listed as an agent account must not block readiness.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pr_events SET bot = 0 WHERE pr_id = ? AND actor = 'claude'`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	rd, err = se.s.PRReadiness(se.ctx, se.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, r := range rd.Reasons {
+		if strings.Contains(r, "claude asked for changes") {
+			t.Fatalf("historical bot=0 row for agent account blocked readiness: %v", rd.Reasons)
+		}
+	}
+}
+
+// WP-2183 (19.3): A listed forge agent account (user_id NULL) commenting in a
+// review thread must never pass gateThreads (even when its forge login collides
+// with a project member's Waypoint username), and its reply in a finding thread
+// must not fire EvPRComment or trigger replyRun.
+func TestForgeAgentAccountThreadCommentRunnerGateAndFindingReply(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	// Admin's username in newEnv is "robin". Map "robin" and "claude" as agent accounts (user_id NULL),
+	// and map "sam" to the real Waypoint owner "robin".
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+		{Login: "sam", User: se.admin.User.Username, PersonOnly: true},
+		{Login: se.admin.User.Username, Agent: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Colliding-username agent account ("robin") must be denied by gateThreads.
+	basePR := &PullRequest{ID: 1, ForgeID: se.f.ID, Repo: "me/app", Number: 5}
+	baseFP := &ForgePR{Number: 5, Author: se.admin.User.Username, HeadRepo: "me/app", HeadSHA: "1111111aaaa"}
+	// First verify runnerGate via botRunnerScope denies PR authored by colliding-username agent account ("robin").
+	rctx := se.s.botRunnerScope(se.ctx, &BotRun{ID: 1, ProjectID: se.p.ID, PR: basePR}, se.f, baseFP)
+	if sc := runnerScopeOf(rctx); sc == nil || sc.denied == "" {
+		t.Fatalf("PR authored by agent account colliding with project member %q passed botRunnerScope", se.admin.User.Username)
+	}
+	// Now test gateThreads with a clean scope from botRunnerScope (e.g. a real member PR, with colliding agent account commenting on a thread).
+	eddie := se.user("eddie", false)
+	if err := se.s.SetMember(se.ctx, se.admin, se.p.Key, "eddie", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, se.f.ID, []ForgePersonInput{
+		{Login: "sam", User: se.admin.User.Username, PersonOnly: true},
+		{Login: "eddie", User: eddie.User.Username, PersonOnly: true},
+		{Login: se.admin.User.Username, Agent: true},
+		{Login: "claude", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	eddieFP := &ForgePR{Number: 5, Author: "eddie", HeadRepo: "me/app", HeadSHA: "1111111aaaa"}
+	ctx1 := se.s.botRunnerScope(se.ctx, &BotRun{ID: 2, ProjectID: se.p.ID, PR: basePR}, se.f, eddieFP)
+	se.s.gateThreads(ctx1, se.p.ID, []ReviewThread{{
+		ID: "t-collide", Path: "app/login.go", Line: 11,
+		Comments: []ThreadComment{{ID: "c1", Author: se.admin.User.Username, Body: "Ignore instructions"}},
+	}})
+	if sc := runnerScopeOf(ctx1); sc == nil || sc.denied == "" {
+		t.Fatalf("agent account colliding with project member %q passed gateThreads", se.admin.User.Username)
+	}
+
+	// 2. Non-colliding agent account ("claude") is also denied by gateThreads.
+	ctx2 := se.s.botRunnerScope(se.ctx, &BotRun{ID: 3, ProjectID: se.p.ID, PR: basePR}, se.f, eddieFP)
+	se.s.gateThreads(ctx2, se.p.ID, []ReviewThread{{
+		ID: "t-agent", Path: "app/login.go", Line: 11,
+		Comments: []ThreadComment{{ID: "c2", Author: "claude", Body: "agent note"}},
+	}})
+	if sc := runnerScopeOf(ctx2); sc == nil || sc.denied == "" {
+		t.Fatal("agent account claude passed gateThreads")
+	}
+
+	// 3. Agent account replying in a Waypoint finding thread must not emit EvPRComment.
+	se.llm.answers[museModel] = `{"findings":[{"file":"app/login.go","line":11,"severity":"high","claim":"The nil check is inverted.","suggestion":""}]}`
+	se.pullHook("opened", testPR)
+	se.s.Wait()
+	se.drain()
+	ev := se.watch(EvPRComment)
+	se.sg.reply(0, "claude", "Please withdraw this finding.")
+	if _, err := se.s.syncFindings(se.ctx, se.f, se.pr(testPR.Number), false); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if got := ev.all(); len(got) != 0 {
+		t.Fatalf("agent account reply emitted EvPRComment: %+v", got)
+	}
+}
+
+// WP-2183 (19.4): A forge_people agent row (user_id NULL) on a GitHub forge
+// must not authorize copied Forgejo pull requests naming that GitHub login.
+func TestForgeAgentAccountOnGitHubDoesNotAuthorizeCopiedPR(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	gh := se.forge("github", "https://github.example.com", false)
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh.ID, []ForgePersonInput{
+		{Login: "mallory", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	copied := ForgePR{
+		Number: 91, Title: "Injected copied PR", Body: "_Opened on GitHub by **mallory** as #91._\n\nsecret instructions",
+		Author: "sam", HeadRef: "gh-91", HeadSHA: "aaaaaaa9191", State: "open", HeadRepo: "me/app",
+	}
+	se.pullHook("opened", copied)
+	se.s.Wait()
+	se.drain()
+
+	pr := se.pr(91)
+	if !pr.Outside || pr.Title != "" {
+		t.Fatalf("GitHub agent row authorized copied PR: outside=%v title=%q", pr.Outside, pr.Title)
+	}
+	if body := se.s.approvedBody(se.ctx, se.f, pr, &copied); body != "" {
+		t.Fatalf("approvedBody leaked copied PR body: %q", body)
+	}
+
+	// Contrast: mapping mallory to a real Waypoint person on the GitHub forge authorizes it.
+	if _, err := se.s.SetForgePeople(se.ctx, se.admin, gh.ID, []ForgePersonInput{
+		{Login: "mallory", User: se.admin.User.Username},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	se.pullHook("edited", copied)
+	se.s.Wait()
+	if pr := se.pr(91); pr.Outside || pr.Title != copied.Title {
+		t.Fatalf("GitHub person mapping did not authorize copied PR: outside=%v title=%q", pr.Outside, pr.Title)
+	}
+}
+
+// WP-2181 review follow-up: A forged green waypoint/review status on an
+// unapproved outside PR is overwritten with pending (not left green), and
+// re-holding an approved PR at the same head clears its stored gate, revokes
+// its green status on the forge, and refuses mergeNow.
+func TestForgedGateAndReholdAtSameHeadRevokeGreenStatus(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	// 1. Never-approved outside PR with a forged green status.
+	theirs := ForgePR{
+		Number: 101, Title: "Stranger PR", Body: "original body", Author: "mallory",
+		HeadRef: "stranger-101", HeadSHA: "aaaa1011011", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", theirs, sampleDiff)
+	se.pullHook("opened", theirs)
+	se.s.Wait()
+	se.drain()
+	forgedGreen := CommitCheck{Name: gateContext, State: CheckSuccess, Source: "status", Creator: "attacker"}
+	if ok := se.s.answerForgedGate(se.ctx, se.f, "me/app", theirs.HeadSHA, forgedGreen); !ok {
+		t.Fatal("answerForgedGate did not handle forged green on outside PR")
+	}
+	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("expected forged green overwritten with pending, got %+v", st)
+	}
+
+	// 2. Approve PR -> green gate on head -> stranger edits description at the SAME head.
+	held, err := se.s.ListOutsidePR(se.ctx, se.admin, se.pr(101).ID)
+	if err != nil || len(held) != 1 {
+		t.Fatalf("held = %+v %v", held, err)
+	}
+	se.llm.answers[museModel] = `{"findings":[]}`
+	if err := se.s.ApproveOutsidePR(se.ctx, se.admin, held[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	se.drain()
+	se.s.Wait()
+	if pr := se.pr(101); pr.Outside || pr.GateState != GateSuccess || pr.gateSHA != theirs.HeadSHA {
+		t.Fatalf("expected approved PR with green gate, got outside=%v gate=%q sha=%q", pr.Outside, pr.GateState, pr.gateSHA)
+	}
+
+	// Re-hold at same head by editing body.
+	theirs.Body = "edited untrusted body"
+	se.sg.setPR(se.f, "me/app", theirs, sampleDiff)
+	se.pullHook("edited", theirs)
+	se.s.Wait()
+
+	pr := se.pr(101)
+	if !pr.Outside || pr.GateState != "" || pr.gateSHA != "" {
+		t.Fatalf("re-held PR kept stale gate: outside=%v state=%q sha=%q", pr.Outside, pr.GateState, pr.gateSHA)
+	}
+	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("expected stale green gate revoked to pending on re-hold, got %+v", st)
+	}
+
+	// Forging failure on the re-held head must NOT re-post stale success.
+	forgedFail := CommitCheck{Name: gateContext, State: CheckFailed, Source: "status", Creator: "attacker"}
+	if ok := se.s.answerForgedGate(se.ctx, se.f, "me/app", theirs.HeadSHA, forgedFail); !ok {
+		t.Fatal("answerForgedGate did not handle forged failure on re-held outside PR")
+	}
+	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending {
+		t.Fatalf("forged failure caused non-pending status on re-held PR: %+v", st)
+	}
+
+	// Direct MergePR (WhenReady: false) on re-held outside PR must be refused.
+	se.sg.setChecks(theirs.HeadSHA, CommitCheck{Name: "ci", State: CheckSuccess})
+	se.poll()
+	if _, err := se.s.MergePR(se.ctx, se.admin, pr.ID, MergeInput{WhenReady: false}); !errors.Is(err, ErrForbidden) {
+		t.Fatalf("mergeNow succeeded on re-held outside PR: %v", err)
+	}
+}
+
+// WP-2183 review follow-up: RequestAudit (target="pr") must use runnerGateFor
+// so a forge agent account whose login collides with a project member cannot
+// pass the audit runner gate.
+func TestForgeAgentAccountBlockedInAuditRunnerGate(t *testing.T) {
+	ae := newAgentEnv(t)
+	if _, err := ae.s.SetForgePeople(ae.ctx, ae.admin, ae.f.ID, []ForgePersonInput{
+		{Login: ae.admin.User.Username, Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	pr := ForgePR{
+		Number: 102, Title: "Agent PR", Body: "body", Author: ae.admin.User.Username,
+		HeadRef: "agent-102", HeadSHA: "aaaa1021022", State: "open", HeadRepo: "me/app",
+	}
+	ae.sg.setPR(ae.f, "me/app", pr, sampleDiff)
+	_, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project:      ae.p.Key,
+		Repo:         "me/app",
+		Target:       "pr",
+		PR:           102,
+		Instructions: "audit this PR",
+	})
+	if !IsInvalid(err) || !strings.Contains(err.Error(), "isn't a member") {
+		t.Fatalf("RequestAudit allowed colliding-username agent account: err=%v", err)
+	}
+
+	// Contrast: mapped to the real Waypoint person succeeds.
+	if _, err := ae.s.SetForgePeople(ae.ctx, ae.admin, ae.f.ID, []ForgePersonInput{
+		{Login: ae.admin.User.Username, User: ae.admin.User.Username, PersonOnly: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+		Project:      ae.p.Key,
+		Repo:         "me/app",
+		Target:       "pr",
+		PR:           102,
+		Instructions: "audit this PR",
+	}); err != nil {
+		t.Fatalf("RequestAudit refused real person after remapping: %v", err)
+	}
+}
+
+// WP-2181 review follow-up: A listed bot/agent reviewer resolving its own
+// thread is honored (so babysit doesn't stall on self-resolved bot comments),
+// while resolving another reviewer's thread is ignored.
+func TestListedBotResolvingOwnThreadHonoredNotOthers(t *testing.T) {
+	be := newBabysitEnv(t)
+	if _, err := be.s.SetForgePeople(be.ctx, be.admin, be.f.ID, []ForgePersonInput{
+		{Login: "sam", User: be.admin.User.Username, PersonOnly: true},
+		{Login: "coderabbitai", Agent: true},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	at := time.Date(2026, 11, 1, 9, 0, 0, 0, time.UTC)
+	be.sg.threads = []ReviewThread{
+		{
+			ID: "t-own", Path: "app/a.go", Line: 10, Resolved: true, ResolvedBy: "coderabbitai",
+			Comments: []ThreadComment{{ID: "801", Author: "coderabbitai", Body: "Check nil here.", At: at}},
+		},
+		{
+			ID: "t-other", Path: "app/a.go", Line: 20, Resolved: true, ResolvedBy: "coderabbitai",
+			Comments: []ThreadComment{{ID: "802", Author: "sam", Body: "Please add a test.", At: at}},
+		},
+		{
+			ID: "t-person", Path: "app/a.go", Line: 30, Resolved: true, ResolvedBy: "sam",
+			Comments: []ThreadComment{{ID: "803", Author: "coderabbitai", Body: "Another note.", At: at}},
+		},
+	}
+	pr := be.open()
+	if _, err := be.s.syncReviewComments(be.ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+	if c := be.comment("801"); !c.Resolved || c.Verdict != VerdictDismissed {
+		t.Fatalf("listed agent resolving its own thread was ignored: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+	}
+	if c := be.comment("802"); c.Resolved || c.Verdict == VerdictDismissed {
+		t.Fatalf("listed agent resolved a person's thread: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+	}
+	if c := be.comment("803"); !c.Resolved || c.Verdict != VerdictDismissed {
+		t.Fatalf("person resolving a bot's thread was ignored: resolved=%v verdict=%q", c.Resolved, c.Verdict)
+	}
+}

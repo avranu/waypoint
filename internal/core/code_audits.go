@@ -628,7 +628,7 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 		if err != nil {
 			return nil, nil, invalid("can't read %s#%d from the forge: %s", repo.Repo, in.PR, PublicError(err))
 		}
-		if why := s.runnerGate(ctx, p.ID, repo.Repo, fp); why != "" {
+		if why := s.runnerGateFor(ctx, repo.Forge.ID, p.ID, repo.Repo, fp); why != "" {
 			return nil, nil, invalid("%s", why)
 		}
 		if in.replaceAuditID != 0 && (fp.State == "merged" || fp.State == "closed") {

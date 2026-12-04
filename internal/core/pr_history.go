@@ -283,7 +283,17 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	if !a.UpdatedAt.IsZero() && a.UpdatedAt.UnixMilli() <= at {
 		at = a.UpdatedAt.UnixMilli()
 	}
-	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body)
+	isAgent, err := s.isForgeAgentLoginErr(ctx, s.db.R, f, a.Author)
+	if err != nil {
+		// Store the review anyway so a person's changes_requested hold is
+		// never lost on a transient DB error; changesRequestedBy filters
+		// listed agent accounts on read too.
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read whether pull request reviewer is a forge agent account", "repo", repo, "number", a.number, "err", err)
+		}
+		isAgent = false
+	}
+	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body) || isAgent
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
 	if s.prVoice(ctx, f).outside(ctx, s.db.R, a.Author) {
 		row.body = ""

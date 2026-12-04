@@ -305,6 +305,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			links = append(links, link{f: fnd, th: th})
 		}
 	}
+	voice := s.prVoice(ctx, f)
 	downvoted := map[int64]string{}
 	if withReactions {
 		for _, l := range links {
@@ -317,7 +318,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 				continue
 			}
 			for _, r := range rs {
-				if (r.Emoji == "-1" || r.Emoji == "thumbsdown" || r.Emoji == "👎") && !isBotLogin(r.User) {
+				if (r.Emoji == "-1" || r.Emoji == "thumbsdown" || r.Emoji == "👎") && !isBotLogin(r.User) && voice.isPerson(ctx, s.db.R, r.User) {
 					downvoted[l.f.ID] = r.User
 					break
 				}
@@ -345,7 +346,7 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 					return err
 				}
 				fnd.State, res.changed = FindingResolved, res.changed || ch
-			case !th.Resolved && fnd.State == FindingResolved:
+			case !th.Resolved && !th.resolveUnchecked && fnd.State == FindingResolved:
 				byForgeClick, err := s.resolvedOnForge(ctx, t, fnd.ID)
 				if err != nil {
 					return err
@@ -369,10 +370,16 @@ func (s *Service) syncFindings(ctx context.Context, f *Forge, pr *PullRequest, w
 			last := th.Comments[len(th.Comments)-1]
 			if len(th.Comments) > fnd.repliesSeen {
 				if fnd.State == FindingOpen && !th.Resolved && len(th.Comments) > 1 && isPersonComment(last) {
-					res.replies = append(res.replies, threadReply{finding: fnd, comment: last, thread: th})
-					for _, pid := range projects {
-						t.emit(&Event{Kind: EvPRComment, ProjectID: pid, New: "reply", Data: prEventData(pr, map[string]any{
-							"finding_id": fnd.ID, "comment_id": last.ID, "thread_id": th.ID, "by": last.Author})})
+					kind, _, kerr := s.forgeAccountErr(ctx, t, f, last.Author)
+					if kerr != nil {
+						return kerr
+					}
+					if kind == forgeLoginPerson {
+						res.replies = append(res.replies, threadReply{finding: fnd, comment: last, thread: th})
+						for _, pid := range projects {
+							t.emit(&Event{Kind: EvPRComment, ProjectID: pid, New: "reply", Data: prEventData(pr, map[string]any{
+								"finding_id": fnd.ID, "comment_id": last.ID, "thread_id": th.ID, "by": last.Author})})
+						}
 					}
 				}
 				if _, err := t.ExecContext(ctx, `UPDATE bot_findings SET replies_seen = ? WHERE id = ?`, len(th.Comments), fnd.ID); err != nil {
