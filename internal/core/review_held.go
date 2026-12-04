@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -321,24 +322,115 @@ func (s *Service) shipAuthorize(ctx context.Context, sh *shipRun) (done bool, er
 				sh.holdOnly, sh.holdHead = true, tip
 				return false, nil
 			}
-			return true, s.startOverAfterMove(ctx, r, in, bp, "")
+			return true, s.startOverAfterMove(ctx, r, in, bp, "", tip)
 		}
 	}
 	return false, nil
 }
 
 // startOverAfterMove ends the round the way a ship that pushed more ends it
-// (roundRestarted, which no release follows) and tells the person: the next
-// ship asks for a review of what is pushed now. opened is the pull request
-// that was opened at the wrong commit, if one was (it is left unarmed).
-func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRoundIn, bp *beforePR, opened string) error {
-	s.setRoundNow(ctx, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
+// (roundRestarted, which no release follows) and tells the person. When no PR
+// was opened and the round already ran an audit with an open run/session, it
+// atomically links a pending successor round for tip (preserving the round's
+// findings in the cross-round ledger instead of orphaning the branch, WP-2121).
+func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRoundIn, bp *beforePR, opened, tip string) error {
+	prevHead := hexSHA(s.reviewedHead(ctx, r, bp))
+	var linkedNext int64
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		moved, err := s.setRound(ctx, t, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
+		if err != nil || !moved {
+			return err
+		}
+		if opened != "" || tip == "" || !r.sessionID.Valid || r.sessionID.Int64 == 0 {
+			return nil
+		}
+		aid, err := s.effectiveRoundAuditID(ctx, t, r.id)
+		if err != nil || aid == 0 {
+			return err
+		}
+		open, err := roundRunOpen(ctx, t, r.id)
+		if err != nil || !open {
+			return err
+		}
+		// Skip if a newer round already exists for this task/session + branch.
+		var newer int
+		if r.issueID != 0 {
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id = ? AND w.id > ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
+				r.issueID, r.id, bp.Branch).Scan(&newer); err != nil || newer > 0 {
+				return err
+			}
+		} else {
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS ? AND w.id > ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
+				r.sessionID.Int64, r.id, bp.Branch).Scan(&newer); err != nil || newer > 0 {
+				return err
+			}
+		}
+		at := s.nowMS()
+		x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, r.sessionID.Int64), at)
+		if err != nil || x.EndedAt != nil {
+			return nil
+		}
+		var pid int64
+		var prompt string
+		if err := t.QueryRowContext(ctx, `SELECT coalesce(w.project_id, i.project_id, 0), coalesce(w.prompt, '')
+			FROM work_log w LEFT JOIN issues i ON i.id = w.issue_id WHERE w.id = ?`, r.id).Scan(&pid, &prompt); err != nil {
+			return err
+		}
+		if pid == 0 && x.projectID.Valid {
+			pid = x.projectID.Int64
+		}
+		next, err := s.newReviewRoundIn(ctx, t, x, r.runID.Int64, r.issueID, pid, prompt, at)
+		if err != nil {
+			return err
+		}
+		nextBP := *bp
+		nextBP.HeadSHA = tip
+		nextBP.HeadTime = at / 1000
+		nextBP.PrevHeadSHA = prevHead
+		nextBP.ShippedHeadSHA, nextBP.ShippedHeadTime = "", 0
+		nextBP.ShipTries, nextBP.ShipFirst, nextBP.ShipNext, nextBP.ShipTold = 0, 0, 0, false
+		nextBP.ShipErr, nextBP.ShipRefused, nextBP.ShipStop, nextBP.ShipDone = "", false, "", false
+		nextBP.CapBlocking = 0
+		raw, err := json.Marshal(nextBP)
+		if err != nil {
+			return err
+		}
+		if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = ? WHERE id = ?`, string(raw), next); err != nil {
+			return err
+		}
+		var curRun sql.NullInt64
+		var curState string
+		curErr := t.QueryRowContext(ctx, `SELECT run_id, state FROM autopilot_steps WHERE session_id = ?`, x.ID).Scan(&curRun, &curState)
+		foreignLive := curErr == nil && (curState == StepDue || curState == StepWaiting || curState == StepStarting) && curRun.Valid && curRun.Int64 != 0 && curRun.Int64 != r.runID.Int64
+		if !foreignLive {
+			if err := s.stopRoundStep(ctx, t, x.ID, r.id, "branch moved after review; starting successor round"); err != nil {
+				return err
+			}
+			if err := s.putStep(ctx, t, x, pid, r.runID.Int64, at, StepDue, "", "", at, next); err != nil {
+				return err
+			}
+		}
+		linkedNext = next
+		return nil
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "startOverAfterMove: interrupt and link successor round", "round", r.id, "err", err)
+		s.setRoundNow(ctx, r.id, []string{r.state}, RoundInterrupted, roundRestarted)
+	}
+	if linkedNext != 0 {
+		s.cancelEndedRoundNews(ctx, r.id, r)
+		s.log.InfoContext(ctx, "branch moved after review; scheduled successor round", "prev", r.id, "next", linkedNext, "tip", short(tip))
+	}
 	what := "so Waypoint opened no pull request for what the review didn't see."
+	nextMsg := " Run `wp ship` again and the review starts over on what is pushed now."
+	if linkedNext != 0 {
+		nextMsg = fmt.Sprintf(" Waypoint scheduled successor review round #%d on %s (preserving earlier findings).", linkedNext, short(tip))
+	}
 	if opened != "" {
 		what = "so " + opened + " is at a commit the review didn't see; Waypoint left it unarmed."
 	}
 	s.notifyURL(ctx, in.userID, nil, NotifyAutopilot, r.label()+": its branch moved after its review",
-		fmt.Sprintf("%s was pushed to after %s's adversarial review read it, %s Run `wp ship` again and the review starts over on what is pushed now.", bp.Branch, r.label(), what), "/agents?tab=autopilot")
+		fmt.Sprintf("%s was pushed to after %s's adversarial review read it, %s%s", bp.Branch, r.label(), what, nextMsg), "/agents?tab=autopilot")
 	return nil
 }
 
@@ -446,11 +538,11 @@ func (s *Service) shipOpen(ctx context.Context, sh *shipRun) (done bool, err err
 		return true, err
 	}
 	if sh.holdOnly && res.Held == "" {
-		return true, s.startOverAfterMove(ctx, r, in, bp, "")
+		return true, s.startOverAfterMove(ctx, r, in, bp, "", sh.holdHead)
 	}
 	sh.pin = s.reviewedHead(ctx, r, bp)
 	if reviewed && res.Pull != nil && res.Held == "" && res.Stopped == "" && (sh.pin == "" || !sameSHA(res.Pull.HeadSHA, sh.pin)) {
-		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number))
+		return true, s.startOverAfterMove(ctx, r, in, bp, fmt.Sprintf("%s#%d", res.Pull.Repo, res.Pull.Number), "")
 	}
 	if res.Stopped != "" && res.Pull != nil {
 		body := fmt.Sprintf("Waypoint opened %s#%d, then stopped: %s. It is recorded, not armed and not watched; the task was left as it is.", res.Pull.Repo, res.Pull.Number, res.Stopped)
@@ -479,23 +571,34 @@ func (s *Service) shipArm(ctx context.Context, sh *shipRun) {
 		notes = append(notes, "that branch's pull request belongs to "+strings.Join(res.OtherTasks, ", ")+", so it wasn't armed")
 	} else {
 		if !bp.Draft && (pr.State != "draft" || pr.WipAuto) {
-			if !reviewed {
-				// Fail closed on auto-merge (WP-1908, WP-2021): an unreviewed
-				// or timed-out pre-PR review opens the PR so work isn't lost,
-				// but never arms auto-merge — and disarms any existing arm on
-				// the branch's PR so it cannot auto-merge unreviewed.
+			capUnarmed := res.UnarmedReason != ""
+			if !capUnarmed {
+				if freshBP := roundBeforePR(ctx, s.db.R, r.id); freshBP != nil && freshBP.CapBlocking > 0 {
+					capUnarmed = true
+				}
+			}
+			if !reviewed || capUnarmed {
+				// Fail closed on auto-merge (WP-1908, WP-2021, WP-2121): an
+				// unreviewed/timed-out pre-PR review or a round cap with
+				// standing critical/high defects opens the PR so work isn't
+				// lost, but never arms auto-merge — and disarms any existing
+				// arm on the branch's PR.
+				whyUnarmed := "its pre-PR adversarial review didn't complete — review it and arm or merge by hand"
+				if capUnarmed {
+					whyUnarmed = cmp(res.UnarmedReason, "the pre-PR review loop hit its round cap with critical or high defects still standing — review it and arm or merge by hand")
+				}
 				if cur, perr := s.prByID(ctx, s.db.R, pr.ID); perr == nil && cur.ArmedAt != nil {
 					err := s.DisarmMerge(ctx, actor, pr.ID)
 					if errors.Is(err, ErrForbidden) {
 						err = s.DisarmMerge(ctx, SystemActor(), pr.ID)
 					}
 					if err != nil {
-						notes = append(notes, "couldn't disarm its existing auto-merge after an incomplete pre-PR review: "+err.Error())
+						notes = append(notes, "couldn't disarm its existing auto-merge: "+err.Error())
 					} else {
-						notes = append(notes, "disarmed its existing auto-merge because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+						notes = append(notes, "disarmed its existing auto-merge because "+whyUnarmed)
 					}
 				} else {
-					notes = append(notes, "wasn't armed because its pre-PR adversarial review didn't complete — review it and arm or merge by hand")
+					notes = append(notes, "wasn't armed because "+whyUnarmed)
 				}
 			} else if mr, err := s.MergePR(ctx, actor, pr.ID, MergeInput{WhenReady: true, Head: sh.pin}); err != nil {
 				notes = append(notes, "couldn't arm it: "+err.Error())

@@ -380,6 +380,8 @@ func (d *againDecision) labelOnly(findings []againFinding) {
 type againLoop struct {
 	earlier []int64
 	in      string
+	round   int64
+	run     int64
 }
 
 // roundBranchSQL is, in SQL, the branch of the round alias's change
@@ -433,7 +435,7 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 		return nil, err
 	}
 	defer rows.Close()
-	l := &againLoop{}
+	l := &againLoop{round: round, run: run}
 	list := []string{"0"}
 	for rows.Next() {
 		var id int64
@@ -445,6 +447,70 @@ func (s *Service) againLoopOf(ctx context.Context, round, run int64) (*againLoop
 	}
 	l.in = "(" + strings.Join(list, ", ") + ")"
 	return l, rows.Err()
+}
+
+// earlierFindingsRounds returns all earlier rounds on the same change whose
+// audits hold findings for the cross-round ledger (roundContext and
+// againEarlier), kept separate from againLoopOf so interrupted/restarted
+// rounds preserve memory without inflating index, needFor(k), yield,
+// uncheckedOf, or carryAudits (WP-2121). unverified[id] is true for rounds
+// that did not finish cleanly (state != done) or whose mark check failed.
+func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (*againLoop, map[int64]bool, error) {
+	var before bool
+	var curIssue sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT before_pr != '', issue_id FROM work_log WHERE id = ? AND kind = 'review'`, round).Scan(&before, &curIssue); err != nil || !before {
+		if errors.Is(err, sql.ErrNoRows) {
+			err = nil
+		}
+		return nil, nil, err
+	}
+	var rows *sql.Rows
+	var err error
+	if curIssue.Valid {
+		// #nosec G202 -- constant SQL fragments; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id, w.state FROM work_log w JOIN work_log cur ON cur.id = ?
+			WHERE w.kind = 'review' AND w.issue_id = cur.issue_id AND w.id < cur.id AND w.before_pr != ''
+				AND `+againAuditSQL+` IS NOT NULL
+				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
+				AND NOT EXISTS (SELECT 1 FROM agent_runs r WHERE r.issue_id = w.issue_id AND r.id >= w.run_id AND r.id < ?
+					AND (r.ended_at IS NULL OR r.outcome NOT IN ('paused', 'expired', 'timeout')))
+				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
+					WHERE dw.issue_id = cur.issue_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
+			ORDER BY w.id`, round, run, AgainReview, AgainProbe, int64(math.MinInt64))
+	} else {
+		// #nosec G202 -- constant SQL fragments; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT w.id, w.state FROM work_log w JOIN work_log cur ON cur.id = ?
+			WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS cur.session_id AND w.id < cur.id AND w.before_pr != ''
+				AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
+				AND `+againAuditSQL+` IS NOT NULL
+				AND `+roundBranchSQL("w")+` = `+roundBranchSQL("cur")+`
+				AND w.id > coalesce((SELECT max(d.round_id) FROM review_again_decisions d JOIN work_log dw ON dw.id = d.round_id
+					WHERE dw.issue_id IS NULL AND dw.session_id IS cur.session_id AND d.round_id < cur.id AND d.arm NOT IN (?, ?)
+						AND `+roundBranchSQL("dw")+` = `+roundBranchSQL("cur")+`), ?)
+			ORDER BY w.id`, round, AgainReview, AgainProbe, int64(math.MinInt64))
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	l := &againLoop{round: round, run: run}
+	unverified := map[int64]bool{}
+	list := []string{"0"}
+	for rows.Next() {
+		var id int64
+		var state string
+		if err := rows.Scan(&id, &state); err != nil {
+			return nil, nil, err
+		}
+		l.earlier = append(l.earlier, id)
+		list = append(list, fmt.Sprint(id))
+		if state != RoundDone || s.checkDidntRun(ctx, id) != "" {
+			unverified[id] = true
+		}
+	}
+	l.in = "(" + strings.Join(list, ", ") + ")"
+	return l, unverified, rows.Err()
 }
 
 // reviewAgain decides, at a wp ship that would open the pull request after
@@ -507,13 +573,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	if audit == 0 {
 		return "", "", nil
 	}
+	// Always verify marks before deciding — never skip checkMarks at
+	// reviewRoundsCap (WP-2121).
 	var checks []int64
 	var latestCheck int64
 	var passed, unread bool
-	// A cap lowered by the pipeline ends the loop sooner, but its last
-	// round's marks are still checked: only past reviewRoundsCap do they
-	// stand unchecked (audit 2467.6).
-	if index < max(p.cap, reviewRoundsCap) {
+	{
 		var held string
 		if checks, latestCheck, held, passed, unread, err = s.checkMarks(ctx, actor, g, bp, round, audit, own != 0); err != nil || held != "" {
 			return held, "", err
@@ -579,7 +644,30 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 	}
 	if index >= p.cap {
 		d.arm = AgainCap
-		return "", "", record()
+		if err := record(); err != nil {
+			return "", "", err
+		}
+		if blocking := capBlockingCount(findings, audit, passed); blocking > 0 {
+			if bp.facts != nil {
+				bp.facts.capUnarmed = round
+				bp.facts.capBlocking = blocking
+			}
+			s.writeLogged(ctx, "record round cap blocking count", `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != ''`, blocking, round)
+			var userID int64
+			if actor != nil && actor.User != nil {
+				userID = actor.User.ID
+			} else if g.x != nil {
+				userID = g.x.userID
+			}
+			if userID != 0 {
+				s.notifyURL(ctx, userID, nil, NotifyAutopilot, g.label()+": review loop hit cap without converging",
+					fmt.Sprintf("%s reached the %d-round pre-PR review cap with %s still standing. Waypoint opened the pull request unarmed with unresolved findings carried to its review gate.",
+						g.label(), p.cap, plural1(blocking, "critical or high finding")), "/agents?tab=autopilot")
+			}
+			return "", fmt.Sprintf("%s reached the %d-round review cap with %s still standing; opening unarmed with findings carried to the PR review gate.",
+				g.label(), p.cap, plural1(blocking, "critical or high finding")), nil
+		}
+		return "", "", nil
 	}
 	facts := againFacts{fixed: fixed, open: open, passed: passed, unread: unread}
 	if facts.tier, err = s.roundRisk(ctx, round); err != nil {
@@ -1261,16 +1349,63 @@ func (d *againDecision) why(bar againBar) string {
 // againEarlierMax from: every one a loop at its cap could hold.
 const againEarlierRead = reviewRoundsCap * reviewAgainFindings
 
-// againEarlier are the findings the loop's earlier rounds raised, for
-// repeats to be judged by: at most againEarlierMax, the newest rounds'
-// first. When there are more, those in the files this round's findings
-// point to come before the rest: a repeat is the same problem at or near
-// the same place, so those are the ones a repeat would be of, and a cut by
-// age alone let a long loop's oldest findings come back as new.
+// capBlockingCount counts standing critical/high defects (or unchecked
+// critical/high rejections / rejected critical/high check disagreements) that
+// must prevent silent auto-merge when a review loop hits reviewRoundsCap
+// (WP-2121).
+func capBlockingCount(findings []againFinding, audit int64, passed bool) int {
+	n := 0
+	for i := range findings {
+		f := &findings[i]
+		if !auditHoldsMerge(f.severity) || f.verdict == VerdictRefuted {
+			continue
+		}
+		switch f.state {
+		case "fixed", "confirmed", "open":
+			n++
+		case "rejected":
+			if (f.audit == audit && passed) || f.audit != audit {
+				n++
+			}
+		}
+	}
+	return n
+}
+
+// normalizeFindingPath cleans a finding path for cross-round matching
+// ("./internal/a.go" and "internal/a.go" match).
+func normalizeFindingPath(p string) string {
+	p = strings.TrimSpace(p)
+	p = strings.ReplaceAll(p, "\\", "/")
+	for strings.HasPrefix(p, "./") || strings.HasPrefix(p, "/") {
+		p = strings.TrimPrefix(strings.TrimPrefix(p, "./"), "/")
+	}
+	return p
+}
+
+// againEarlier are the findings earlier rounds of the change raised, for
+// repeats to be judged by: at most againEarlierMax, prioritizing same
+// normalized path, then verified rejections & filed issues, then fixed
+// findings (WP-2121). Unverified non-filed marks from interrupted or
+// unchecked rounds are excluded as repeat-suppression targets.
 func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []againFinding) ([]againFinding, error) {
-	// #nosec G202 -- loop.in is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.title, f.severity, f.problem, f.state, f.path, f.line FROM work_log w JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
-		WHERE w.id IN `+loop.in+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, againEarlierRead)
+	inClause := loop.in
+	var unverified map[int64]bool
+	if loop.round != 0 {
+		ledger, unv, err := s.earlierFindingsRounds(ctx, loop.round, loop.run)
+		if err != nil {
+			return nil, err
+		}
+		if ledger != nil {
+			inClause = ledger.in
+			unverified = unv
+		}
+	}
+	// #nosec G202 -- inClause is a list of row IDs read from the database
+	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, w.id, f.title, f.severity, f.problem, f.state, f.path, f.line, `+findingFiledSQL+`, `+filingVoidOfFinding+`,
+		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
+		FROM work_log w JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		WHERE w.id IN `+inClause+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, againEarlierRead)
 	if err != nil {
 		return nil, err
 	}
@@ -1278,8 +1413,13 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 	var out []againFinding
 	for rows.Next() {
 		var f againFinding
-		if err := rows.Scan(&f.id, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line); err != nil {
+		var roundID int64
+		if err := rows.Scan(&f.id, &roundID, &f.title, &f.severity, &f.problem, &f.state, &f.path, &f.line, &f.filed, &f.void, &f.issue); err != nil {
 			return nil, err
+		}
+		f.void = f.void && f.state == "confirmed" && f.issue != "" && !auditHoldsMerge(f.severity)
+		if unverified[roundID] && !f.filed {
+			continue
 		}
 		out = append(out, f)
 	}
@@ -1289,27 +1429,36 @@ func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []
 	return nearestEarlier(out, findings, againEarlierMax), nil
 }
 
-// nearestEarlier keeps at most n of the earlier findings, in their order,
-// those in a file one of findings points to first.
+// nearestEarlier keeps at most n of the earlier findings, preserving newest-
+// round-first order within each priority bucket: same normalized path first,
+// then verified rejections & filed issues, then fixed findings, then others.
 func nearestEarlier(earlier, findings []againFinding, n int) []againFinding {
 	if len(earlier) <= n {
 		return earlier
 	}
 	here := map[string]bool{}
 	for _, f := range findings {
-		if f.path != "" {
-			here[f.path] = true
+		if np := normalizeFindingPath(f.path); np != "" {
+			here[np] = true
 		}
+	}
+	rank := func(f againFinding) int {
+		samePath := 0
+		if !here[normalizeFindingPath(f.path)] {
+			samePath = 1
+		}
+		bucket := 2
+		switch {
+		case f.state == "rejected" || f.filed:
+			bucket = 0
+		case f.state == "fixed":
+			bucket = 1
+		}
+		return samePath*3 + bucket
 	}
 	out := slices.Clone(earlier)
 	slices.SortStableFunc(out, func(a, b againFinding) int {
-		switch {
-		case here[a.path] == here[b.path]:
-			return 0
-		case here[a.path]:
-			return -1
-		}
-		return 1
+		return rank(a) - rank(b)
 	})
 	return out[:n]
 }

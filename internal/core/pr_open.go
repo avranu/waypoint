@@ -120,6 +120,9 @@ type OpenPRResult struct {
 	// gate findings and verdicts so warnings are never silently discarded (WP-2069).
 	QualityWarnings []string                      `json:"quality_warnings,omitempty"`
 	QualityChecks   []PipelineDeterministicResult `json:"quality_checks,omitempty"`
+	// UnarmedReason is set when the PR must not be armed for auto-merge
+	// (e.g. review loop hit its cap with standing critical/high defects, WP-2121).
+	UnarmedReason string `json:"unarmed_reason,omitempty"`
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
@@ -431,6 +434,15 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	}
 	if in.facts != nil && in.facts.released != 0 {
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
+	}
+	if in.facts != nil && in.facts.capUnarmed != 0 {
+		s.carryAudits(ctx, in.facts.capUnarmed, res.Pull.ID, res.Pull.Number)
+		res.UnarmedReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
+		if cur, perr := s.prByID(ctx, s.db.R, existing); perr == nil && cur.ArmedAt != nil {
+			if derr := s.DisarmMerge(ctx, actor, existing); errors.Is(derr, ErrForbidden) {
+				_ = s.DisarmMerge(ctx, SystemActor(), existing)
+			}
+		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
 	for _, id := range shipIssueIDs {

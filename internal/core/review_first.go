@@ -109,6 +109,9 @@ type beforePR struct {
 	// file types and diff-content domains (WP-2064, WP-2068).
 	Paths   []string `json:"paths,omitempty"`
 	Domains []string `json:"domains,omitempty"`
+	// CapBlocking is >0 when the round hit reviewRoundsCap with critical/high
+	// defects still standing: the PR opens unarmed with audits carried (WP-2121).
+	CapBlocking int `json:"cap_blocking,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -122,6 +125,8 @@ type beforePR struct {
 type shipFacts struct {
 	heldIdle, noticeAsks bool
 	released             int64
+	capUnarmed           int64
+	capBlocking          int
 }
 
 func (f *shipFacts) idleHeld() {
