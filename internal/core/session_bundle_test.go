@@ -1039,12 +1039,16 @@ func TestOversizedNonWakingDecisionAndPassiveMessageAreNotStranded(t *testing.T)
 	}
 
 	// 3. Large review:<round> findings message (>9k) on a CLI-polled harness (Antigravity)
-	// still arrives intact on UserPromptSubmit (WP-2139).
+	// still arrives intact on UserPromptSubmit even when a small passive news message
+	// is queued ahead of it (WP-2139, audit #2896.1).
 	a, _, round := shipNewsEnv(t)
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a.session); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.storeMessage(a.ctx, a.session, "Small passive news ahead of review.", "babysit:89:merged", messageFrom{}, true); err != nil {
 		t.Fatal(err)
 	}
 	bigReview := strings.Repeat("r", 12000)
@@ -1057,8 +1061,11 @@ func TestOversizedNonWakingDecisionAndPassiveMessageAreNotStranded(t *testing.T)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(resRev.Text, bigReview) {
-		t.Fatalf("antigravity UserPromptSubmit dropped large review: message (len=%d)", len(resRev.Text))
+	if !strings.Contains(resRev.Text, "Small passive news ahead of review.") || !strings.Contains(resRev.Text, bigReview) {
+		t.Fatalf("antigravity UserPromptSubmit dropped passive or large review: message (len=%d)", len(resRev.Text))
+	}
+	if len(resRev.Messages) != 2 {
+		t.Fatalf("expected both passive news and large review delivered, got %d messages", len(resRev.Messages))
 	}
 }
 

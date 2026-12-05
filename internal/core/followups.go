@@ -755,7 +755,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			return nil, err
 		}
 	}
-	if room == 0 {
+	if room == 0 && (via != "prompt" || !cliPolledSession(x)) {
 		return nil, nil
 	}
 	passiveOK, activeOK := true, via != "prompt"
@@ -836,12 +836,23 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	if room >= 0 {
 		fitted := fitMessages(out, room)
 		// CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI) use
-		// injectSteps rather than Claude Code's 10k additionalContext cap, so a
-		// lone oversized review:/check: findings message still arrives on prompt
-		// (WP-2139).
-		if len(fitted) == 0 && via == "prompt" && cliPolledSession(x) && len(out) > 0 &&
-			!out[0].passive && (strings.HasPrefix(out[0].stepKey, "review:") || strings.HasPrefix(out[0].stepKey, "check:")) {
-			fitted = out[:1]
+		// injectSteps rather than Claude Code's 10k additionalContext cap, so
+		// oversized review:/check: findings messages still arrive on prompt
+		// even when other messages are queued ahead of them (WP-2139).
+		if via == "prompt" && cliPolledSession(x) {
+			byID := make(map[int64]*SessionMessage, len(fitted))
+			for _, m := range fitted {
+				byID[m.ID] = m
+			}
+			merged := make([]*SessionMessage, 0, len(fitted))
+			for _, m := range out {
+				if fm, ok := byID[m.ID]; ok {
+					merged = append(merged, fm)
+				} else if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+					merged = append(merged, m)
+				}
+			}
+			fitted = merged
 		}
 		out = fitted
 		if len(out) == 0 {
