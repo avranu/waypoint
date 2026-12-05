@@ -324,12 +324,16 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 // record a sentinel diff-hash row in reviewed_heads (auditCarryRuleID) so
 // clean base merges carry audits there too.
 func (s *Service) sameChangeHeads(ctx context.Context, pr *PullRequest) ([]string, error) {
+	return s.sameChangeHeadsQ(ctx, s.db.R, pr)
+}
+
+func (s *Service) sameChangeHeadsQ(ctx context.Context, q queryer, pr *PullRequest) ([]string, error) {
 	heads := []string{pr.HeadSHA}
 	from := pr.contentHeadSHA()
 	if from == pr.HeadSHA {
 		return heads, nil
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT head_sha FROM reviewed_heads WHERE pr_id = ? AND content_sha = ?`, pr.ID, from)
+	rows, err := q.QueryContext(ctx, `SELECT DISTINCT head_sha FROM reviewed_heads WHERE pr_id = ? AND content_sha = ?`, pr.ID, from)
 	if err != nil {
 		return nil, err
 	}
@@ -343,6 +347,19 @@ func (s *Service) sameChangeHeads(ctx context.Context, pr *PullRequest) ([]strin
 		heads = append(heads, h)
 	}
 	return heads, rows.Err()
+}
+
+// auditCoversPRHead reports whether pr's current head (or a clean base merge
+// carrying the same diff) is still at auditedSHA.
+func (s *Service) auditCoversPRHead(ctx context.Context, q queryer, pr *PullRequest, auditedSHA string) (bool, error) {
+	if auditedSHA == "" || pr == nil || pr.HeadSHA == "" {
+		return false, nil
+	}
+	heads, err := s.sameChangeHeadsQ(ctx, q, pr)
+	if err != nil {
+		return false, err
+	}
+	return slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(h, auditedSHA) }), nil
 }
 
 // cancelSupersededPRAudits stops queued or running PR-owned audits targeting
@@ -1006,6 +1023,87 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 	return out
 }
 
+// unverifiedAgentFixes returns the IDs of merge-holding findings of auditID
+// that an agent marked fixed without a person confirming or a follow-up check
+// verifying the fix (WP-2036).
+//
+// For footprint checks (which do not automatically re-run on every push), a
+// fix is held while the PR head is still at the audited commit or same diff.
+// For regular and carried PR audits, an agent's "fixed" verdict on a
+// merge-holding finding requires either a person's confirmation or a later
+// completed audit/check (so an empty commit or trivial edit cannot clear the
+// merge gate before a follow-up audit reads the new head).
+func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, auditID int64, footprint, check bool) ([]string, error) {
+	if pr == nil || pr.HeadSHA == "" {
+		return nil, nil
+	}
+	var key, ref, toSHA string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, ''), ref, to_sha FROM code_audits WHERE id = ?`, auditID).Scan(&key, &ref, &toSHA); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	a := &CodeAudit{ID: auditID}
+	if err := s.loadFindings(ctx, a); err != nil {
+		return nil, err
+	}
+	var ids []string
+	for _, f := range a.Findings {
+		if f.State == "fixed" && !f.decidedByPerson && (footprint || auditHoldsMerge(f.Severity) || check) {
+			ids = append(ids, f.ID)
+		}
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	auditedSHA := auditTargetSHA(toSHA, ref)
+	stillAtAudited := false
+	if auditedSHA != "" {
+		var err error
+		stillAtAudited, err = s.auditCoversPRHead(ctx, s.db.R, pr, auditedSHA)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if footprint {
+		if !stillAtAudited {
+			return nil, nil
+		}
+		return ids, nil
+	}
+	// If the PR hasn't moved past the audited commit at all, an agent's fix is
+	// never verified regardless of older audits.
+	if stillAtAudited {
+		return ids, nil
+	}
+	// Otherwise the PR moved to a new head; verify that a newer done audit on
+	// this PR (or, for a carried review-round audit, that round's completed
+	// mark-check audit) has actually checked the fix.
+	var verified bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+		SELECT 1 FROM code_audits
+		WHERE pr_id = ? AND id > ? AND purpose = '' AND status = ?
+	)`, pr.ID, auditID, AuditDone).Scan(&verified); err != nil {
+		return nil, err
+	}
+	if verified {
+		return nil, nil
+	}
+	if round := roundOfKey(key); round > 0 && !check {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
+			SELECT 1 FROM code_audits
+			WHERE request_key = ? AND status = ?
+		)`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&verified); err != nil {
+			return nil, err
+		}
+		if verified {
+			return nil, nil
+		}
+	}
+	return ids, nil
+}
+
 // auditHolds are the reasons the newest finished audit holds a pull request,
 // and, when that audit ended without findings, a note saying it holds
 // nothing.
@@ -1014,6 +1112,10 @@ func (s *Service) auditRoundWork(ctx context.Context, b *Babysit, prID int64) []
 func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, string, error) {
 	if going != 0 {
 		return []string{fmt.Sprintf("waiting for audit #%d%s to finish", going, s.auditKind(ctx, going))}, "", nil
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		return nil, "", err
 	}
 	var reasons []string
 	fid, fstatus, err := s.newestOf(ctx, prID, AuditFootprint)
@@ -1032,6 +1134,14 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 		if len(ids) > 0 {
 			reasons = append(reasons, fmt.Sprintf("audit #%d, a footprint check, named %d change%s beyond the task (%s): undo or split out, or close with wp audit mark ID fixed|rejected -m WHY",
 				id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
+		}
+		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, true, false)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(unverified) > 0 {
+			reasons = append(reasons, fmt.Sprintf("audit #%d, a footprint check, has %d finding%s marked fixed by an agent with no new commit on the pull request since the audit read it (%s): push the fix commit, or have a person confirm",
+				id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
 		}
 	}
 	id, status, err := s.newestAudit(ctx, prID)
@@ -1059,6 +1169,14 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			held = append(held, fmt.Sprintf("audit #%d has %d "+what+" (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
 				id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
+		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, false, check)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(unverified) > 0 {
+			held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
+				id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
 	if err != nil {
@@ -1073,14 +1191,23 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 		if err != nil {
 			return nil, "", err
 		}
+		check := s.isCheckAudit(ctx, cid)
 		for _, f := range todo {
-			if auditHoldsMerge(f.Severity) || s.isCheckAudit(ctx, cid) {
+			if auditHoldsMerge(f.Severity) || check {
 				ids = append(ids, f.ID)
 			}
 		}
 		if len(ids) > 0 {
 			held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s nobody decided (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
 				cid, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
+		}
+		unverified, err := s.unverifiedAgentFixes(ctx, pr, cid, false, check)
+		if err != nil {
+			return nil, "", err
+		}
+		if len(unverified) > 0 {
+			held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
+				cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
 		}
 	}
 	switch {

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"unicode/utf8"
@@ -61,37 +62,156 @@ func found(row *sql.Row) (bool, error) {
 	return err == nil, err
 }
 
-// findingFinder is the model that found a finding: the helper panel's for a
-// finding made of its leads (as PanelFinding reads the lead column: a value
-// naming no panel check is no panel finding), else the model that answered
-// the audit; for a review's own report, the author session's. Audits don't
-// record an effort. A model that isn't known (a round no session started)
-// is left unknown, which strength.Compare counts as the strongest family.
+// findingFinder is the model that found a finding: the strongest model that
+// ran or judged the helper panel checks for a finding made of their leads (as
+// PanelFinding reads the lead column: a value naming no panel check is no
+// panel finding), else the model that answered the audit; for a review's own
+// report, the author session's. Audits don't record an effort. A model that
+// isn't known (a round no session started) is left unknown, which
+// strength.Compare counts as the strongest family.
 func findingFinder(ctx context.Context, q queryer, audit int64, n int) (strength.Model, error) {
 	var model, key, lead string
-	err := q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model), coalesce(nullif(oa.request_key, ''), a.request_key), f.lead
+	var originAudit sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT coalesce(nullif(oa.model, ''), a.model), coalesce(nullif(oa.request_key, ''), a.request_key), f.lead, f.origin_audit_id
 		FROM code_audit_findings f
 		JOIN code_audits a ON a.id = f.audit_id
 		LEFT JOIN code_audits oa ON oa.id = f.origin_audit_id
-		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &key, &lead)
+		WHERE f.audit_id = ? AND f.ordinal = ?`, audit, n).Scan(&model, &key, &lead, &originAudit)
 	if err != nil {
 		return strength.Model{}, err
 	}
-	if PanelFinding(CodeAuditFinding{Lead: lead}) {
-		model = helperModel
+	if checks := PanelChecksOf(lead); len(checks) > 0 {
+		sourceAudit := audit
+		if originAudit.Valid && originAudit.Int64 != 0 {
+			sourceAudit = originAudit.Int64
+		}
+		return panelFindingFinder(ctx, q, sourceAudit, key, checks)
 	}
 	if model == ownReportModel {
-		var author string
 		if rest, ok := strings.CutPrefix(key, "review-round:"); ok {
 			num, _, _ := strings.Cut(rest, ":")
-			err := q.QueryRowContext(ctx, `SELECT s.model FROM work_log w JOIN agent_sessions s ON s.id = w.session_id WHERE w.id = ? AND w.kind = 'review'`, num).Scan(&author)
+			var sessID sql.NullInt64
+			err := q.QueryRowContext(ctx, `SELECT session_id FROM work_log WHERE id = ? AND kind = 'review'`, num).Scan(&sessID)
 			if err != nil && !errors.Is(err, sql.ErrNoRows) {
 				return strength.Model{}, err
 			}
+			if sessID.Valid && sessID.Int64 != 0 {
+				return strongestSessionModel(ctx, q, sessID.Int64)
+			}
 		}
-		model = author
+		model = ""
 	}
 	return currentVersion(strength.Parse(model, "")), nil
+}
+
+// strongestSessionModel returns the strongest model recorded for a session
+// across agent_sessions, session_observed and session_snapshots, used when
+// rating a session's own-report findings as a finder (WP-2036).
+func strongestSessionModel(ctx context.Context, q queryer, sessionID int64) (strength.Model, error) {
+	rows, err := q.QueryContext(ctx, `SELECT model FROM agent_sessions WHERE id = ? AND model != ''
+		UNION ALL
+		SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
+		UNION ALL
+		SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`,
+		sessionID, sessionID, sessionID)
+	if err != nil {
+		return strength.Model{}, err
+	}
+	defer rows.Close()
+	var best strength.Model
+	hasAny := false
+	for rows.Next() {
+		var m string
+		if err := rows.Scan(&m); err != nil {
+			return strength.Model{}, err
+		}
+		m = strings.TrimSpace(m)
+		if m == "" {
+			continue
+		}
+		cand := currentVersion(strength.Parse(m, ""))
+		if !hasAny || strongerFinder(cand, best) {
+			best = cand
+			hasAny = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return strength.Model{}, err
+	}
+	return best, nil
+}
+
+// panelFindingFinder returns the strongest model that ran or judged any panel
+// check contributing to a panel finding, including helper runs reused from an
+// earlier attempt of the same review round (insertHelperRuns updates those in
+// place without inserting rows on the retry audit), falling back to
+// helperModel (haiku) when no helper run records a stronger model or
+// judge_model (WP-2036).
+func panelFindingFinder(ctx context.Context, q queryer, auditID int64, key string, checks []string) (strength.Model, error) {
+	best := currentVersion(strength.Parse(helperModel, ""))
+	var rows *sql.Rows
+	var err error
+	if round := roundOfKey(key); round > 0 {
+		k1, k2, k3 := roundAuditKeys(round)
+		rows, err = q.QueryContext(ctx, `SELECT check_name, coalesce(model, ''), coalesce(judge_model, '')
+			FROM audit_helper_runs
+			WHERE audit_id = ?
+			   OR audit_id IN (SELECT id FROM code_audits WHERE request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+			auditID, k1, k2, k3, roundFamilyPrefix(round))
+	} else {
+		rows, err = q.QueryContext(ctx, `SELECT check_name, coalesce(model, ''), coalesce(judge_model, '')
+			FROM audit_helper_runs WHERE audit_id = ?`, auditID)
+	}
+	if err != nil {
+		return strength.Model{}, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var checkName, runModel, judgeModel string
+		if err := rows.Scan(&checkName, &runModel, &judgeModel); err != nil {
+			return strength.Model{}, err
+		}
+		if !slices.Contains(checks, checkName) {
+			continue
+		}
+		for _, name := range []string{runModel, judgeModel} {
+			name = strings.TrimSpace(name)
+			if name == "" {
+				continue
+			}
+			cand := currentVersion(strength.Parse(name, ""))
+			if strongerFinder(cand, best) {
+				best = cand
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return strength.Model{}, err
+	}
+	return best, nil
+}
+
+// strongerFinder reports whether cand is strictly stronger than cur as a
+// finding's finder. An unranked finder already requires the strongest family.
+func strongerFinder(cand, cur strength.Model) bool {
+	if !cur.Known() {
+		return false
+	}
+	v, _ := strength.Compare(cur, cand)
+	return v == strength.Weaker
+}
+
+// weakerRejecter reports whether a is strictly weaker than b as a rejecter.
+// An unranked rejecter is weaker than any ranked model.
+func weakerRejecter(a, b strength.Model) bool {
+	if !a.Known() {
+		return b.Known()
+	}
+	if !b.Known() {
+		return false
+	}
+	v, _ := strength.Compare(a, b)
+	return v == strength.Weaker
 }
 
 // currentVersion gives a bare haiku, sonnet or opus (the claude CLI's short
@@ -108,44 +228,195 @@ func currentVersion(m strength.Model) strength.Model {
 	return m
 }
 
-// rejecterModel is the model and effort the actor runs as, as reported: a
-// runner job's own input, else its session's (what the hook was told).
+func runnerJobModel(ctx context.Context, q queryer, jobID int64) (model, effort string, err error) {
+	var input string
+	err = q.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, jobID).Scan(&input)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if input == "" {
+		return "", "", nil
+	}
+	var in struct{ Model, Effort string }
+	if err := json.Unmarshal([]byte(input), &in); err != nil {
+		return "", "", fmt.Errorf("runner job %d's input: %w", jobID, err)
+	}
+	return strings.TrimSpace(in.Model), strings.TrimSpace(in.Effort), nil
+}
+
+// rejecterModel is the model and effort the actor runs as: a runner job's own
+// input (direct or via agent_sessions.spawned_by_job), else the weakest model
+// and effort recorded for the session across agent_sessions, session_observed
+// and session_snapshots so a session cannot spoof a stronger model via hooks
+// before rejecting findings (WP-2036).
 func rejecterModel(ctx context.Context, q queryer, actor *Actor) (strength.Model, error) {
 	var model, effort string
 	if actor.RunnerJob != 0 {
-		var input string
-		err := q.QueryRowContext(ctx, `SELECT input FROM runner_jobs WHERE id = ?`, actor.RunnerJob).Scan(&input)
-		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		var err error
+		model, effort, err = runnerJobModel(ctx, q, actor.RunnerJob)
+		if err != nil {
 			return strength.Model{}, err
-		}
-		if input != "" {
-			var in struct{ Model, Effort string }
-			if err := json.Unmarshal([]byte(input), &in); err != nil {
-				return strength.Model{}, fmt.Errorf("runner job %d's input: %w", actor.RunnerJob, err)
-			}
-			model, effort = in.Model, in.Effort
 		}
 	}
 	if actor.Session != 0 {
-		if model == "" {
-			err := q.QueryRowContext(ctx, `SELECT model FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&model)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		var sessModel string
+		var spawnedBy sql.NullInt64
+		err := q.QueryRowContext(ctx, `SELECT model, spawned_by_job FROM agent_sessions WHERE id = ?`, actor.Session).Scan(&sessModel, &spawnedBy)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return strength.Model{}, err
+		}
+		if spawnedBy.Valid && spawnedBy.Int64 != 0 && (model == "" || effort == "") {
+			jm, je, err := runnerJobModel(ctx, q, spawnedBy.Int64)
+			if err != nil {
 				return strength.Model{}, err
+			}
+			if model == "" {
+				model = jm
+			}
+			if effort == "" {
+				effort = je
+			}
+		}
+		if model == "" {
+			var candidates []string
+			if m := strings.TrimSpace(sessModel); m != "" {
+				candidates = append(candidates, m)
+			}
+			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'model' AND value != ''
+				UNION ALL
+				SELECT model FROM session_snapshots WHERE session_id = ? AND model IS NOT NULL AND model != ''`, actor.Session, actor.Session)
+			if err != nil {
+				return strength.Model{}, err
+			}
+			for rows.Next() {
+				var m string
+				if err := rows.Scan(&m); err != nil {
+					_ = rows.Close()
+					return strength.Model{}, err
+				}
+				if m = strings.TrimSpace(m); m != "" {
+					candidates = append(candidates, m)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return strength.Model{}, err
+			}
+			_ = rows.Close()
+			if len(candidates) > 0 {
+				weakest := currentVersion(strength.Parse(candidates[0], ""))
+				for _, c := range candidates[1:] {
+					parsed := currentVersion(strength.Parse(c, ""))
+					if weakerRejecter(parsed, weakest) {
+						weakest = parsed
+					}
+				}
+				model = weakest.Name
 			}
 		}
 		if effort == "" {
-			err := q.QueryRowContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'effort' ORDER BY at DESC, id DESC LIMIT 1`, actor.Session).Scan(&effort)
-			if errors.Is(err, sql.ErrNoRows) {
-				var e sql.NullString
-				err = q.QueryRowContext(ctx, `SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL ORDER BY at DESC, id DESC LIMIT 1`, actor.Session).Scan(&e)
-				effort = e.String
-			}
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			rows, err := q.QueryContext(ctx, `SELECT value FROM session_observed WHERE session_id = ? AND kind = 'effort' AND value != ''
+				UNION ALL
+				SELECT effort FROM session_snapshots WHERE session_id = ? AND effort IS NOT NULL AND effort != ''`, actor.Session, actor.Session)
+			if err != nil {
 				return strength.Model{}, err
 			}
+			bestIdx := -1
+			for rows.Next() {
+				var e string
+				if err := rows.Scan(&e); err != nil {
+					_ = rows.Close()
+					return strength.Model{}, err
+				}
+				e = strings.ToLower(strings.TrimSpace(e))
+				if idx := slices.Index(strength.Efforts, e); idx >= 0 && (bestIdx < 0 || idx < bestIdx) {
+					bestIdx = idx
+					effort = e
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return strength.Model{}, err
+			}
+			_ = rows.Close()
 		}
 	}
 	return currentVersion(strength.Parse(model, effort)), nil
+}
+
+// auditTargetSHA returns the commit SHA an audit read (to_sha when recorded,
+// else ref when it is a hex commit id).
+func auditTargetSHA(toSHA, ref string) string {
+	for _, s := range []string{strings.TrimSpace(toSHA), strings.TrimSpace(ref)} {
+		if shaRE.MatchString(s) {
+			return s
+		}
+	}
+	return ""
+}
+
+// weighFixes refuses an agent marking a pull request's audit finding as fixed
+// while the pull request is still at the audited commit (or a clean base merge
+// carrying the same diff), unless the actor is the pull request's own active
+// babysit round job or the review round's own session (WP-2036).
+func (s *Service) weighFixes(ctx context.Context, q queryer, actor *Actor, refs []findingRef) error {
+	prs := map[int64]*PullRequest{}
+	for _, r := range refs {
+		var key, ref, toSHA string
+		var prID sql.NullInt64
+		if err := q.QueryRowContext(ctx, `SELECT request_key, pr_id, ref, to_sha FROM code_audits WHERE id = ?`, r.audit).Scan(&key, &prID, &ref, &toSHA); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				continue
+			}
+			return err
+		}
+		if !prID.Valid || prID.Int64 == 0 {
+			continue
+		}
+		if ok, err := found(q.QueryRowContext(ctx, `SELECT 1 FROM code_audit_findings WHERE audit_id = ? AND ordinal = ?`, r.audit, r.n)); err != nil {
+			return err
+		} else if !ok {
+			continue // let the update report ErrNotFound
+		}
+		if own, err := rejectsOwnRound(ctx, q, actor, r.audit, key); err != nil || own {
+			if err != nil {
+				return err
+			}
+			continue
+		}
+		auditedSHA := auditTargetSHA(toSHA, ref)
+		if auditedSHA == "" {
+			continue
+		}
+		pr := prs[prID.Int64]
+		if pr == nil {
+			var err error
+			pr, err = s.prByID(ctx, q, prID.Int64)
+			if errors.Is(err, ErrNotFound) {
+				continue
+			}
+			if err != nil {
+				return err
+			}
+			prs[prID.Int64] = pr
+		}
+		if pr.State != "open" && pr.State != "draft" {
+			continue
+		}
+		stillAtAudited, err := s.auditCoversPRHead(ctx, q, pr, auditedSHA)
+		if err != nil {
+			return err
+		}
+		if stillAtAudited {
+			id := fmt.Sprintf("%d.%d", r.audit, r.n)
+			return kernel.Forbidden("finding %s can't be marked fixed while pull request #%d is still at the audited commit (%s): push the fix commit first, or if the finding is wrong, reject it with -m WHY --evidence TEXT",
+				id, pr.Number, kernel.ShortSHA(pr.HeadSHA))
+		}
+	}
+	return nil
 }
 
 // weighRejections holds an agent's rejection of findings to the rule R-569

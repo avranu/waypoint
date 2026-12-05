@@ -11,6 +11,7 @@ services:
       - "${WAYPOINT_BIND:-0.0.0.0}:${WAYPOINT_PORT:-8080}:8080"
     environment:
       WAYPOINT_BASE_URL: ${WAYPOINT_BASE_URL:-http://localhost:8080}
+      # 1 trusts loopback only; set the proxy/bridge IP or CIDR (e.g. 172.18.0.1) when proxied over Docker bridge or LAN.
       WAYPOINT_TRUST_PROXY: ${WAYPOINT_TRUST_PROXY:-1}
       WAYPOINT_METRICS_TOKEN: ${WAYPOINT_METRICS_TOKEN:-}
       WAYPOINT_LOG_LEVEL: ${WAYPOINT_LOG_LEVEL:-info}

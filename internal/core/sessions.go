@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -1258,9 +1259,17 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "worktree = ?"), append(args, boolInt(ev.Worktree))
 		x.Worktree = ev.Worktree
 	}
+	// Only a brand-new session's SessionStart, a SessionStart downgrading to a
+	// weaker model on resume, or PostModelSwitch may update agent_sessions.model
+	// (WP-2036). Non-model hook events, a SessionStart after a Stop created an
+	// empty-model row, and replayed SessionStart upgrades cannot overwrite it.
 	if ev.Model != "" && ev.Model != x.Model {
-		sets, args = append(sets, "model = ?"), append(args, ev.Model)
-		x.Model = ev.Model
+		allowModel := ev.Event == "PostModelSwitch" ||
+			(ev.Event == "SessionStart" && (created || (x.Model != "" && weakerRejecter(currentVersion(strength.Parse(ev.Model, "")), currentVersion(strength.Parse(x.Model, ""))))))
+		if allowModel {
+			sets, args = append(sets, "model = ?"), append(args, ev.Model)
+			x.Model = ev.Model
+		}
 	}
 	if a := actor.AgentName(); a != "" && a != x.Agent && created {
 		x.Agent = a

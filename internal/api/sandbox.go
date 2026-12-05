@@ -143,18 +143,20 @@ func (s *Server) reauth(w http.ResponseWriter, r *http.Request) (any, error) {
 	}
 	a := actorFrom(r)
 	ip := s.clientIP(r)
-	if s.loginAddrBlocked(ip) {
-		return nil, errTooMany
-	}
-	if blocked, err := s.loginBlocked(r.Context(), userAcct(a.User.ID), ip); err != nil {
+	done, err := s.loginBegin(r.Context(), userAcct(a.User.ID), ip)
+	if err != nil {
 		return nil, err
-	} else if blocked {
-		return nil, errTooMany
 	}
+	wrong := false
+	defer func() { done(wrong) }()
+	if err := s.acquirePasswordSlot(r.Context()); err != nil {
+		return nil, err
+	}
+	defer s.releasePasswordSlot()
 	until, err := s.svc.Reauth(r.Context(), a, in.Password)
 	var ie *core.InvalidError
 	if errors.As(err, &ie) {
-		s.loginFailed(userAcct(a.User.ID), ip)
+		wrong = true
 	}
 	if err != nil {
 		return nil, err

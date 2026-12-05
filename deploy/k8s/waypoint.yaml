@@ -37,6 +37,7 @@ spec:
             - { name: http, containerPort: 8080 }
           env:
             - { name: WAYPOINT_BASE_URL, value: "https://waypoint.example.com" }
+            # 1 trusts loopback only; set your ingress controller IP/CIDR when behind a cluster ingress.
             - { name: WAYPOINT_TRUST_PROXY, value: "1" }
             - name: WAYPOINT_METRICS_TOKEN
               valueFrom:

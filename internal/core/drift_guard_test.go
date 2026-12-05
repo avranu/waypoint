@@ -234,7 +234,10 @@ func TestDriftGuardFootprintCheck(t *testing.T) {
 	if r := be.reasons(7); !strings.Contains(r, "a footprint check, named 1 change beyond the task") {
 		t.Errorf("the finding doesn't hold: %q", r)
 	}
-	be.markFinding(itoa64(a.ID)+".1", "fixed")
+	if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{itoa64(a.ID) + ".1"}, State: "fixed", Note: "undid extra change"}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
 	if r := be.reasons(7); strings.Contains(r, "footprint") {
 		t.Errorf("still held once fixed: %q", r)
 	}

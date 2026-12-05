@@ -9,7 +9,7 @@ All configuration is environment variables.
 | `WAYPOINT_ADDR` | `:8080` | listen address |
 | `WAYPOINT_DB` | `data/waypoint.db` | SQLite file (directory is created) |
 | `WAYPOINT_BASE_URL` | `http://localhost:8080` | public URL, no trailing slash; used in links (invites, notifications, calendar, webhooks). `https://` also makes cookies Secure |
-| `WAYPOINT_TRUST_PROXY` | off | which reverse proxies to believe: `1` trusts loopback and private addresses (10/8, 172.16/12, 192.168/16, fc00::/7), or give a comma list of addresses and CIDRs (`10.0.0.1, 2001:db8::/64`). Only a request arriving *from* a trusted proxy has its `X-Forwarded-For` read, from the right, skipping trusted hops (anything further left is client-supplied), and its `X-Forwarded-Proto: https` marks cookies Secure. Anyone else's headers are ignored, so the port being reachable directly from the internet can't be used to forge an address and dodge the login rate limit. A host *inside* a trusted range is believed like a proxy: with `1`, any machine on the private network that can reach the port directly can name any address and get a fresh sign-in count for each. Where other hosts share that network, give the proxy's own address instead of `1`, or bind the port where only the proxy reaches it |
+| `WAYPOINT_TRUST_PROXY` | off | which reverse proxies to believe: `1` trusts loopback only (`127.0.0.0/8`, `::1/128`), or give a comma list of addresses and CIDRs (`10.0.0.1, 2001:db8::/64`) for a proxy on another interface, Docker bridge, or LAN/k8s network. Only a request arriving *from* a trusted proxy has its `X-Forwarded-For` read, from the right, skipping trusted hops (anything further left is client-supplied), and its `X-Forwarded-Proto: https` marks cookies Secure. Anyone else's headers are ignored, so the port being reachable directly from the internet or from LAN/VPN clients behind the proxy can't be used to forge an address and dodge the login rate limit or impersonate another session's IP. Give only the reverse proxy's own address or narrow CIDR, not broad private ranges that also hold clients |
 | `WAYPOINT_BACKUP_DIR` | `backups/` next to the database (Docker image: `/data/backups`) | a consistent copy of the DB is written there daily (mode 0600); `off` disables backups |
 | `WAYPOINT_BACKUP_KEEP` | `14` | how many daily backups to keep |
 | `WAYPOINT_DEPLOY_BACKUP_KEEP` | `3` | how many `pre-deploy-*.db` copies to keep, for `remote-deploy.sh` and the server's hourly backup job alike; set it in `deploy/.env` |
@@ -80,7 +80,8 @@ docker compose -p waypoint -f deploy/compose.yaml logs waypoint | grep -i invite
 
 Other knobs: `WAYPOINT_BIND` (default `0.0.0.0`; set `127.0.0.1` if the
 proxy runs on the same host), `WAYPOINT_TRUST_PROXY` (default `1` in compose:
-private addresses, where a LAN or same-host proxy connects from),
+loopback only; set the proxy or Docker bridge gateway IP/CIDR when the proxy
+connects over a non-loopback address),
 `WAYPOINT_LOG_LEVEL`.
 
 Compose also runs `opencode` (built from `deploy/opencode/Dockerfile`), the
@@ -806,9 +807,14 @@ stopped answering, doubling to at most an hour) and finds it answering.
 Any proxy works. Requirements:
 
 - Pass `Host`, append `X-Forwarded-For`, set `X-Forwarded-Proto`, and set
-  `WAYPOINT_TRUST_PROXY=1` (or the proxy's own address, if it isn't on a
-  private network or other machines on that network can reach Waypoint's
-  port: everything a trusted address sends in `X-Forwarded-For` is believed).
+  `WAYPOINT_TRUST_PROXY=1` for a loopback proxy, or the proxy's own address/CIDR
+  when it connects over a Docker bridge, LAN, or k8s network (never trust broad
+  private ranges that also contain LAN/VPN clients). **Upgrade note:** prior
+  releases trusted all RFC1918/ULA ranges under `WAYPOINT_TRUST_PROXY=1`; if
+  your reverse proxy connects over a Docker bridge or LAN address (e.g.
+  `172.18.0.1`), set `WAYPOINT_TRUST_PROXY` to that address or narrow CIDR in
+  `deploy/.env` (Waypoint logs a one-time warning if `X-Forwarded-For` arrives
+  from an untrusted private peer).
 - Don't buffer `/api/v1/stream` (server-sent events). Waypoint sends
   `X-Accel-Buffering: no`, which nginx honours; keep read timeouts above the
   25-second keep-alive ping the stream sends. `wp pr wait` holds a request up
