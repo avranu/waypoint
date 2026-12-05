@@ -24,6 +24,12 @@ var slotWaitNotice = 5 * time.Second
 // slotPoll is how often a waiting run retries the locks.
 var slotPoll = 100 * time.Millisecond
 
+// slotKillGrace is how long waitSlotCmd waits after SIGTERM before sending
+// SIGKILL to the command's process group (WP-2040). Kept well below the
+// runner's 3s killOnCancel delay so wp finishes reaping children before the
+// runner escalates to SIGKILL on wp itself.
+var slotKillGrace = 1500 * time.Millisecond
+
 var slotCmd = &command{
 	name: "slot", group: "Code and CI", args: "run NAME [-n N] [--all] -- CMD… | ls | send | replay",
 	summary: "run a command once a per-machine slot is free",
@@ -106,12 +112,11 @@ func acquireSlot(ctx context.Context, name string, n int, notify func()) (*slotH
 	for i := range order {
 		order[i] = i
 	}
-	return acquireSlotIn(ctx, name, order, notify, nil)
+	return acquireSlotIn(ctx, name, order, notify)
 }
 
 // acquireSlotIn is acquireSlot trying only the slots in order, in that order.
-// firstMiss, when not nil, is called once when the first pass finds none free.
-func acquireSlotIn(ctx context.Context, name string, order []int, notify, firstMiss func()) (*slotHold, error) {
+func acquireSlotIn(ctx context.Context, name string, order []int, notify func()) (*slotHold, error) {
 	ended, free := noteSlotWait(name)
 	held := false
 	defer func() { ended(held) }() // a failed acquire holds nothing
@@ -127,9 +132,30 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify, firstM
 	me := slotArrival(ctx, start)
 	// Registered before the first try, so a run that comes later can't take a
 	// slot this one may use (WP-1876).
-	remove := slotAddWaiterFor(dir, name, me, order)
-	defer remove()
-	missed := false
+	var wf *slotWaiterFile
+	if st, ok := ctx.Value(slotWaiterKeyT{}).(*slotWaiterState); ok && st != nil {
+		q := st.q
+		q.BehindOwn = false
+		q.Order = order
+		q.Session = slotSession()
+		if st.wf != nil {
+			st.wf.replace(q)
+			wf = st.wf
+		} else {
+			wf = slotOpenWaiter(dir, name, q)
+		}
+	} else {
+		wd, _ := os.Getwd()
+		wf = slotOpenWaiter(dir, name, queueRec{
+			Since:   me.Unix(),
+			SinceNS: me.UnixNano(),
+			WD:      slotField(wd),
+			Cmd:     slotField(strings.Join(slotOSArgs[1:], " ")),
+			Session: slotSession(),
+			Order:   order,
+		})
+	}
+	defer wf.close()
 	for {
 		slotTouchWaiter(dir, name)
 		blocked := slotBlockedSlots(dir, name, me.UnixNano())
@@ -154,12 +180,6 @@ func acquireSlotIn(ctx context.Context, name string, order []int, notify, firstM
 			}
 			_ = f.Close()
 		}
-		if !missed {
-			missed = true
-			if firstMiss != nil {
-				firstMiss()
-			}
-		}
 		if !notified && time.Since(start) > slotWaitNotice {
 			notified = true
 			if notify != nil {
@@ -179,7 +199,15 @@ type slotCtxKeyT struct{}
 type (
 	slotArrivalKeyT struct{}
 	slotBoundKeyT   struct{}
+	slotWaiterKeyT  struct{}
 )
+
+// slotWaiterState passes acquireQueued's waiter handle and queue metadata into
+// acquireSlotIn so both phases share one flock'd NAME.PID.queue file (WP-2040).
+type slotWaiterState struct {
+	wf *slotWaiterFile
+	q  queueRec
+}
 
 // slotArrival is when the run asking for the slot came: the time its caller
 // gave on ctx (a run that waited behind its worktree's long run came before
@@ -272,7 +300,7 @@ func slotHeld(name string) bool {
 // ("" when this process tree already held the slot). started is called once
 // the slot is held, before do.
 func (c *cli) runInSlotDo(name string, n int, run slotRun, cmd string, started func(), do func(ctx context.Context, env []string) (int, error)) (int, error) {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), slotStopSignals...)
 	defer stop()
 	bound, _ := slotBoundKind()
 	// ran is the bound the command had, told by runSlotBound as soon as it
@@ -296,23 +324,21 @@ func (c *cli) runInSlotDo(name string, n int, run slotRun, cmd string, started f
 	if started != nil {
 		started()
 	}
-	begun := time.Now()
 	code, err := do(ctx, env)
 	if ran.kind != "" {
 		taken.setBound(ran.kind)
 	}
 	if err == nil {
 		setExit(code)
-	}
-	if err == nil && code == 0 && cmd != "" && derr == nil {
-		slotRecordRun(dir, slotRunRec{Name: name, Cmd: cmd, Repo: slotRepoKey(), At: time.Now().Unix(), Secs: time.Since(begun).Seconds()})
+	} else {
+		taken.setFailed()
 	}
 	return code, err
 }
 
 // runSlotCmd runs argv with env and returns its exit code (128+N when a
-// signal ended it). A stop on ctx is passed on as SIGTERM and the command is
-// let finish, so a slot stays held exactly as long as the command runs.
+// signal ended it). A stop on ctx signals the command's process group (and
+// scope, when in one) so child processes do not outlive slot release.
 func runSlotCmd(ctx context.Context, env, argv []string, in io.Reader, out, errw io.Writer) (int, error) {
 	return runSlotCmdIn(ctx, "", env, argv, in, out, errw)
 }
@@ -324,33 +350,106 @@ func runSlotCmdIn(ctx context.Context, dir string, env, argv []string, in io.Rea
 	return code, err
 }
 
-// runSlotPlain runs argv as it is, without a scope.
+// runSlotPlain runs argv as it is, without a scope, isolating non-TTY
+// commands in their own process group so cancellation reaps child processes.
 func runSlotPlain(ctx context.Context, dir string, env, argv []string, in io.Reader, out, errw io.Writer) (int, error) {
-	cmd := exec.Command(argv[0], argv[1:]...) // #nosec G204 G702 -- running the command is the point
+	if len(argv) == 0 {
+		return 127, errors.New("no command")
+	}
+	var cmd *exec.Cmd
+	if runtime.GOOS != "windows" {
+		resolved, err := lookPathIn(argv[0], dir, env)
+		if err != nil {
+			return 127, fmt.Errorf("%s: %w", argv[0], err)
+		}
+		cmd = exec.Command(resolved, argv[1:]...) // #nosec G204 G702 -- running the command is the point
+		cmd.Args[0] = argv[0]
+	} else {
+		cmd = exec.Command(argv[0], argv[1:]...) // #nosec G204 G702 -- running the command is the point
+	}
 	cmd.Dir = dir
 	cmd.Env = env
 	cmd.Stdin = in
 	cmd.Stdout, cmd.Stderr = out, errw
+	grouped := !isTerminalReader(in)
+	defer slotLockOSThread(grouped)()
+	setSlotProcGroup(cmd, grouped)
 	if err := cmd.Start(); err != nil {
 		return 127, fmt.Errorf("%s: %w", argv[0], err)
 	}
-	return waitSlotCmd(ctx, cmd)
+	return waitSlotCmd(ctx, cmd, grouped, nil)
 }
 
-// waitSlotCmd waits for a started cmd and returns its exit code (128+N when
-// a signal ended it). A stop on ctx is passed on as SIGTERM and the command
-// is let finish, so a slot stays held exactly as long as the command runs.
-func waitSlotCmd(ctx context.Context, cmd *exec.Cmd) (int, error) {
+// waitSlotCmd waits for a started cmd and returns its exit code (128+N when a
+// signal ended it). A stop on ctx sends SIGTERM to the process group (when
+// grouped) or process (and calls onCancel when non-nil), escalating to SIGKILL
+// after slotKillGrace. After Wait returns on cancellation it kills any
+// stragglers left in the group (and calls onCancel again) so child processes
+// don't outlive slot release (WP-2040); the reaped pid itself is not signalled,
+// since it may already be another process's.
+func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func(context.Context, string)) (int, error) {
+	pid := cmd.Process.Pid
 	done := make(chan struct{})
-	go func() {
+	cancelDone := make(chan struct{})
+	go func() { // #nosec G118 -- ctx is already cancelled when cleanup runs; stopScopeUnit bounds its own context
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
-			_ = cmd.Process.Signal(syscall.SIGTERM)
+			signalSlotProc(cmd, pid, grouped, syscall.SIGTERM)
+			t := time.NewTimer(slotKillGrace)
+			defer t.Stop()
+			var termDone chan struct{}
+			var termCancel context.CancelFunc
+			if onCancel != nil {
+				var termCtx context.Context
+				termCtx, termCancel = context.WithCancel(context.Background())
+				termDone = make(chan struct{})
+				go func() {
+					defer close(termDone)
+					onCancel(termCtx, "TERM")
+				}()
+			}
+			select {
+			case <-t.C:
+				if termCancel != nil {
+					termCancel()
+				}
+				signalSlotProc(cmd, pid, grouped, syscall.SIGKILL)
+				if onCancel != nil {
+					onCancel(context.Background(), "KILL")
+				}
+			case <-done:
+				// Let an in-flight scope TERM complete (bounded by the
+				// remaining grace timer) before KILL runs after Wait.
+				if termDone != nil {
+					select {
+					case <-termDone:
+					case <-t.C:
+						termCancel()
+					}
+				}
+			}
+			if termCancel != nil {
+				termCancel()
+			}
+			if termDone != nil {
+				<-termDone
+			}
 		case <-done:
 		}
 	}()
 	err := cmd.Wait()
 	close(done)
+	<-cancelDone
+	if ctx.Err() != nil {
+		// Windows' taskkill names the pid, not a group, so it is left out too.
+		if grouped && runtime.GOOS != "windows" {
+			signalSlotProc(cmd, pid, grouped, syscall.SIGKILL)
+		}
+		if onCancel != nil {
+			onCancel(context.Background(), "KILL")
+		}
+	}
 	var ee *exec.ExitError
 	switch {
 	case err == nil:
@@ -509,16 +608,17 @@ func (c *cli) takeSlotExit(ctx context.Context, name string, n int, run slotRun,
 // the run in it tells the hold: setExit what the command exited with, setBound
 // the CPU bound it ran under (slot_cpu.go).
 type slotTaken struct {
-	env      []string
-	release  func()
-	setExit  func(int)
-	setBound func(string)
+	env       []string
+	release   func()
+	setExit   func(int)
+	setFailed func()
+	setBound  func(string)
 }
 
 func (c *cli) takeSlotRun(ctx context.Context, name string, n int, run slotRun, etaCmd string) (slotTaken, error) {
 	env := os.Environ()
 	if slotHeld(name) {
-		return slotTaken{env, func() {}, func(int) {}, func(string) {}}, nil
+		return slotTaken{env, func() {}, func(int) {}, func() {}, func(string) {}}, nil
 	}
 	hold, err := c.acquireQueued(ctx, name, n, run, etaCmd)
 	if err != nil {
@@ -538,5 +638,5 @@ func (c *cli) takeSlotRun(ctx context.Context, name string, n int, run slotRun, 
 			kept = append(kept, e)
 		}
 	}
-	return slotTaken{append(kept, slotHeldEnv+"="+held), hold.release, hold.setExit, hold.setBound}, nil
+	return slotTaken{append(kept, slotHeldEnv+"="+held), hold.release, hold.setExit, hold.setFailed, hold.setBound}, nil
 }

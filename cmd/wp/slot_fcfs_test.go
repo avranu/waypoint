@@ -2,10 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
-	"strconv"
 	"testing"
 	"time"
 )
@@ -15,9 +15,12 @@ import (
 // returned func ends the wait.
 func fcfsWaiter(t *testing.T, dir, name string, pid int, at int64, order []int) (gone func()) {
 	t.Helper()
-	p := filepath.Join(dir, fmt.Sprintf("%s.%d.wait", name, pid))
-	line := strconv.FormatInt(at, 10) + "\t\t" + slotOrderField(order)
-	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+	p := filepath.Join(dir, fmt.Sprintf("%s.%d.queue", name, pid))
+	b, err := json.Marshal(queueRec{Since: at / 1e9, SinceNS: at, Order: order, Locked: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(p, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.OpenFile(p, os.O_RDWR, 0o600) // #nosec G304 -- the test's own directory
@@ -54,7 +57,7 @@ func fcfsAcquire(t *testing.T, ctx context.Context, name string, order []int) ch
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		h, err := acquireSlotIn(ctx, name, order, nil, nil)
+		h, err := acquireSlotIn(ctx, name, order, nil)
 		ch <- fcfsGet{h, err}
 	}()
 	t.Cleanup(func() {
@@ -180,9 +183,10 @@ func TestSlotFCFSArrivalComesFromTheContext(t *testing.T) {
 
 func TestSlotFCFSDeadWaiterBlocksNobody(t *testing.T) {
 	dir := fcfsDir(t)
-	stale := filepath.Join(dir, "tests.4194002.wait")
-	line := strconv.FormatInt(time.Now().Add(-time.Hour).UnixNano(), 10) + "\t\t0,1"
-	if err := os.WriteFile(stale, []byte(line), 0o600); err != nil {
+	stale := filepath.Join(dir, "tests.4194002.queue")
+	at := time.Now().Add(-time.Hour).UnixNano()
+	b, _ := json.Marshal(queueRec{Since: at / 1e9, SinceNS: at, Order: []int{0, 1}, Locked: true})
+	if err := os.WriteFile(stale, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	start := time.Now()
@@ -259,7 +263,7 @@ func TestSlotBlockedSlotsStaleLiveWaiterBlocksNothing(t *testing.T) {
 	fcfsWaiter(t, dir, "tests", 4194001, at, []int{0})
 	fcfsWaiter(t, dir, "tests", 4194002, at, []int{1})
 	touch := func(pid int, mt time.Time) {
-		p := filepath.Join(dir, fmt.Sprintf("tests.%d.wait", pid))
+		p := filepath.Join(dir, fmt.Sprintf("tests.%d.queue", pid))
 		if err := os.Chtimes(p, mt, mt); err != nil {
 			t.Fatal(err)
 		}
@@ -309,8 +313,26 @@ func TestSlotFCFSRunBehindItsOwnLongRunIsNoWaiter(t *testing.T) {
 	ch := sqGo(c2, "tests", 4)
 	sqNotYet(t, ch, "second run of the same worktree")
 	dir, _ := slotDir()
-	if files, _ := filepath.Glob(filepath.Join(dir, "tests.*.wait")); len(files) != 0 {
-		t.Errorf("a run behind its own worktree's run registered as a waiter: %v", files)
+	// While waiting behind its own worktree's long run, its .queue entry has
+	// behind_own=true and no order, so it blocks no slot for anyone else.
+	b, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("tests.%d.queue", os.Getpid())))
+	if err != nil {
+		t.Fatalf("queue file missing: %v", err)
+	}
+	var q queueRec
+	if err := json.Unmarshal(b, &q); err != nil || !q.BehindOwn || len(q.Order) != 0 {
+		t.Errorf("behind-own waiter = %+v (%v), want BehindOwn=true and empty Order", q, err)
+	}
+	// Also verify another PID's behind_own waiter blocks no slots.
+	other := filepath.Join(dir, "tests.4194009.queue")
+	ob, _ := json.Marshal(queueRec{Since: time.Now().Add(-time.Minute).Unix(), SinceNS: time.Now().Add(-time.Minute).UnixNano(), BehindOwn: true, Order: []int{0, 1}, Locked: true})
+	_ = os.WriteFile(other, ob, 0o600)
+	f, _ := os.OpenFile(other, os.O_RDWR, 0o600)
+	_, _ = slotTryLock(f)
+	t.Cleanup(func() { _ = os.Remove(other); _ = f.Close() })
+	blocked := slotBlockedSlots(dir, "tests", time.Now().UnixNano())
+	if blocked(0) || blocked(1) {
+		t.Errorf("a behind_own waiter blocked a slot")
 	}
 	rel1()
 	sqGot(t, ch)()
