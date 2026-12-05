@@ -1,6 +1,7 @@
 package main
 
 import (
+	"strings"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -74,4 +75,98 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 		}
 	})
 	return key, key != ""
+}
+
+// postedMessage is one message Waypoint's runner posted to a session's inbox
+// socket or tmux pane (WP-1359): its normalized digest and timestamp.
+type postedMessage struct {
+	Sum string    `json:"sum"`
+	At  time.Time `json:"at"`
+}
+
+const postedMaxPerSession = 20
+
+// noteRunnerMessage records that the runner is about to deliver body to
+// session via inbox or tmux, so UserPromptSubmit does not treat it as a
+// person typing.
+func (c *cli) noteRunnerMessage(session, body string) {
+	if session == "" || strings.TrimSpace(body) == "" || core.IsKeepWarmPing(body) {
+		return
+	}
+	sum := promptSum(body)
+	_ = c.updateState(func(s *State) {
+		if s.Posted == nil {
+			s.Posted = map[string][]postedMessage{}
+		}
+		now := time.Now()
+		for id, list := range s.Posted {
+			kept := list[:0]
+			for _, m := range list {
+				if now.Sub(m.At) <= pastedKeep {
+					kept = append(kept, m)
+				}
+			}
+			if len(kept) == 0 {
+				delete(s.Posted, id)
+			} else {
+				s.Posted[id] = kept
+			}
+		}
+		list := append(s.Posted[session], postedMessage{Sum: sum, At: now})
+		if len(list) > postedMaxPerSession {
+			list = list[len(list)-postedMaxPerSession:]
+		}
+		s.Posted[session] = list
+	})
+}
+
+// takeRunnerMessage reports whether prompt matches a message the runner
+// posted to session and consumes that record.
+func (c *cli) takeRunnerMessage(session, prompt string) bool {
+	if session == "" {
+		return false
+	}
+	st := c.state
+	if c.dir != "" {
+		st = c.loadState()
+	}
+	list := st.Posted[session]
+	if len(list) == 0 {
+		return false
+	}
+	sum := promptSum(prompt)
+	now := time.Now()
+	found := false
+	for _, m := range list {
+		if now.Sub(m.At) <= pastedKeep && m.Sum == sum {
+			found = true
+			break
+		}
+	}
+	if !found {
+		return false
+	}
+	matched := false
+	_ = c.updateState(func(s *State) {
+		cur := s.Posted[session]
+		now := time.Now()
+		var kept []postedMessage
+		for _, m := range cur {
+			if now.Sub(m.At) > pastedKeep {
+				continue
+			}
+			if !matched && m.Sum == sum {
+				matched = true
+				continue
+			}
+			kept = append(kept, m)
+		}
+		if len(kept) == 0 {
+			delete(s.Posted, session)
+		} else {
+			s.Posted[session] = kept
+		}
+	})
+	// Fail closed if the unlocked read matched and the write lock timed out.
+	return matched || found
 }

@@ -727,12 +727,13 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	}
 	prices := c.loadBurnPrices(false)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		schedChanged := guardNoteScheduledTool(in, st, burnNow())
 		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false
 		if st.Tree.behind(files) {
-			return changed
+			return changed || schedChanged
 		}
 		var mutated bool
 		if !quiet {
@@ -750,7 +751,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 			guardText = strings.TrimSpace(guardText + "\n" + guardStop)
 		}
 		text = strings.TrimSpace(text + "\n" + guardText)
-		return changed || mutated || budgetChanged || guardChanged
+		return changed || schedChanged || mutated || budgetChanged || guardChanged
 	})
 	return text, stop
 }

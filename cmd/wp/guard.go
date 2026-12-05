@@ -86,12 +86,19 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 		})
 	case (p == "/compact" || p == "/exit") && (!answered || typedKind != ""):
 	case core.IsKeepWarmPing(p) || harnessPromptMark(p) != "" || core.TypedWaypointAlone(typedKind):
-	default:
-		if refusal = c.guardPrompt(id, !personCanType()); refusal != "" {
+	case c.takeRunnerMessage(id, p):
+		if refusal = c.guardStoppedRefusal(id); refusal != "" {
 			return refusal
 		}
-		if _, ok := c.state.Unattended[id]; ok {
-			_ = c.updateState(func(s *State) { delete(s.Unattended, id) })
+	default:
+		var byAuto bool
+		if refusal, byAuto = c.guardUserPrompt(id, p); refusal != "" {
+			return refusal
+		}
+		if !byAuto {
+			if _, ok := c.state.Unattended[id]; ok {
+				_ = c.updateState(func(s *State) { delete(s.Unattended, id) })
+			}
 		}
 	}
 	return ""

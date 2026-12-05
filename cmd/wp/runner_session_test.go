@@ -54,6 +54,9 @@ func TestSessionJobStartsABackgroundSession(t *testing.T) {
 	if !strings.Contains(string(env), "WAYPOINT_FOLLOWUP=7\n") {
 		t.Errorf("no WAYPOINT_FOLLOWUP in %s", env)
 	}
+	if !strings.Contains(string(env), startPromptSumEnv+"="+promptSum("--review the last agent's work")+"\n") {
+		t.Errorf("no %s in %s", startPromptSumEnv, env)
+	}
 	real, _ := filepath.EvalSymlinks(dir)
 	if pwd, _ := os.ReadFile(filepath.Join(rec, "pwd")); strings.TrimSpace(string(pwd)) != real {
 		t.Errorf("ran in %s", pwd)
@@ -95,6 +98,9 @@ func TestMessageJobPostsToTheSessionsInbox(t *testing.T) {
 	o := p.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "abc-123", Body: "Now write the tests."})
 	if o.State != "done" {
 		t.Fatalf("outcome = %+v", o)
+	}
+	if !p.c.takeRunnerMessage("abc-123", "Now write the tests.") {
+		t.Error("execMessage did not record posted message digest")
 	}
 	var msg struct {
 		Type    string `json:"type"`
@@ -169,5 +175,49 @@ func TestMessageJobAuthenticatesWithThePeerKey(t *testing.T) {
 	}
 	if out := run.out.text(); strings.Contains(out, "s3cret") || !strings.Contains(out, "authenticated") {
 		t.Errorf("job output: %s", out)
+	}
+}
+
+func TestRunnerCommandAndBackgroundEnvMarkers(t *testing.T) {
+	dir := t.TempDir()
+	p := newTestProc(t, dir)
+	run := newRun(time.Minute)
+	o := p.execCommand(context.Background(), run, commandJob{
+		Dir:     dir,
+		Command: `printf 'HEADLESS=%s RUNNER=%s\n' "$WAYPOINT_HEADLESS" "$WAYPOINT_RUNNER_JOB"`,
+		Env:     map[string]string{"WAYPOINT_HEADLESS": "0", "waypoint_headless": "0"},
+	})
+	if o.State != "done" || !strings.Contains(run.out.text(), "HEADLESS=1 RUNNER=\n") {
+		t.Fatalf("execCommand env: %+v (%s)", o, run.out.text())
+	}
+
+	rec := fakeCLI(t, "claude", fakeClaudeBG)
+	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WAYPOINT_RUNNER_JOB", "1")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "/tmp/waits")
+	t.Setenv("WAYPOINT_HEADLESS", "1")
+	claudeBin := ""
+	for _, d := range filepath.SplitList(os.Getenv("PATH")) {
+		cand := filepath.Join(d, "claude")
+		if _, err := os.Stat(cand); err == nil {
+			claudeBin = cand
+			break
+		}
+	}
+	if claudeBin == "" {
+		t.Fatal("fake claude not on PATH")
+	}
+	id, _, err := launchBackground(claudeBin, dir, taskLaunch{bg: true, tasks: []string{"WP-12"}, prompt: "Start WP-12"})
+	if err != nil || id != "b50893f0" {
+		t.Fatalf("launchBackground: id=%q err=%v", id, err)
+	}
+	env, _ := os.ReadFile(filepath.Join(rec, "env"))
+	if !strings.Contains(string(env), startPromptSumEnv+"="+promptSum("Start WP-12")+"\n") {
+		t.Errorf("launchBackground missing %s in %s", startPromptSumEnv, env)
+	}
+	for _, bad := range []string{runnerJobEnv + "=", slotWaitsEnv + "=", headlessJobEnv + "="} {
+		if strings.Contains(string(env), bad) {
+			t.Errorf("launchBackground leaked %s into attachable bg session: %s", bad, env)
+		}
 	}
 }

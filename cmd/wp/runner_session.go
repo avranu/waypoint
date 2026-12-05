@@ -85,6 +85,9 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 	cmd := procCommand(ctx, cliBinaries["claude"], args...)
 	cmd.Dir = dir
 	cmd.Env = append(env, "WAYPOINT_FOLLOWUP="+strconv.FormatInt(run.id, 10))
+	if strings.TrimSpace(l.prompt) != "" {
+		cmd.Env = append(cmd.Env, startPromptSumEnv+"="+promptSum(l.prompt))
+	}
 	tail := &tailBuffer{}
 	w := &teeWriter{a: run.out, b: tail}
 	cmd.Stdout, cmd.Stderr, cmd.Stdin = w, w, nil
@@ -255,6 +258,7 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if token == "" && inboxNeedsAuth {
 		return failed("the session published no peer key (%s), which its inbox needs here", filepath.Join(dir, "sessions", strconv.Itoa(s.PID)+".*.key"))
 	}
+	p.c.noteRunnerMessage(in.CLIID, in.Body)
 	reply, err := postInbox(ctx, s.Socket, inboxLines(token, in.Body))
 	if err != nil {
 		return failed("%v", err)
@@ -306,6 +310,7 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 	if held != nil {
 		return *held
 	}
+	p.c.noteRunnerMessage(in.CLIID, in.Body)
 	buf := fmt.Sprintf("wp-message-%d", run.id)
 	if _, err := runTmux(ctx, socket, []byte(in.Body), "load-buffer", "-b", buf, "-"); err != nil {
 		return failed("the text couldn't be loaded: %v", err)

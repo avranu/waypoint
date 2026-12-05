@@ -115,6 +115,10 @@ type State struct {
 	// Prompts autopilot pasted, by the session they went to (WP-308), so
 	// its hook tells them from the person's.
 	Pasted map[string]*pastedPrompt `json:"pasted,omitempty"`
+	// Messages Waypoint's runner posted to a session's inbox or pane, by
+	// session (WP-1359), so UserPromptSubmit doesn't mistake them for a
+	// person typing and lift a quota guard stop.
+	Posted map[string][]postedMessage `json:"posted,omitempty"`
 	// Worktrees autopilot left in place and told the person about (WP-ADR57),
 	// by path and why, so it says so once.
 	WorktreesKept map[string]time.Time `json:"worktrees_kept,omitempty"`

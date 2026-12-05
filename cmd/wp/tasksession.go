@@ -118,7 +118,7 @@ func (l taskLaunch) claudeArgs() []string {
 // session is its own, whoever launched it. WAYPOINT_UNATTENDED stays (WP-270):
 // a session an unattended one launches is unattended too.
 func (l taskLaunch) sessionEnv(base []string) []string {
-	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true}
+	drop := map[string]bool{"CLAUDE_ENV_FILE": true, "CLAUDE_PROJECT_DIR": true, "WAYPOINT_SESSION": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_TRANSCRIPT": true, "WP_TASK": true, "CLAUDECODE": true, "WP_FANOUT": true, "WP_BUDGET_USD": true, "WAYPOINT_PRESTART": true, runnerJobEnv: true, slotWaitsEnv: true, headlessJobEnv: true, startPromptSumEnv: true}
 	var out []string
 	for _, kv := range base {
 		k, _, _ := strings.Cut(kv, "=")
@@ -284,7 +284,11 @@ func cmdStart(c *cli, args []string) error {
 // (empty if claude printed none) and what claude said.
 func launchBackground(bin, dir string, l taskLaunch) (id, text string, err error) {
 	cmd := exec.CommandContext(context.Background(), bin, l.claudeArgs()...) // #nosec G204 -- claude, with a validated key and flags after which -- ends the options
-	cmd.Dir, cmd.Env = dir, l.sessionEnv(os.Environ())
+	env := l.sessionEnv(os.Environ())
+	if strings.TrimSpace(l.prompt) != "" && slices.Contains(env, "WAYPOINT_UNATTENDED=1") {
+		env = append(env, startPromptSumEnv+"="+promptSum(l.prompt))
+	}
+	cmd.Dir, cmd.Env = dir, env
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	err = cmd.Run()

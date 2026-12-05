@@ -119,6 +119,17 @@ type guardLocal struct {
 	// session they attached to, say), so it is theirs: only the idle rule
 	// applies until automation prompts it again.
 	Person bool `json:"person,omitempty"`
+	// Crons: prompts scheduled by CronCreate / ScheduleWakeup in this session,
+	// so a scheduled wake-up never counts as a person typing.
+	Crons []guardCron `json:"crons,omitempty"`
+}
+
+// guardCron is one prompt scheduled by CronCreate or ScheduleWakeup.
+type guardCron struct {
+	ID        string    `json:"id,omitempty"`
+	Sum       string    `json:"sum"`
+	At        time.Time `json:"at"`
+	Recurring bool      `json:"recurring,omitempty"`
 }
 
 // guardTrip is one tell or stop, queued for the next pulse.
@@ -345,6 +356,75 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	return known && p.Output > top
 }
 
+const (
+	maxGuardCrons = 64
+	cronMaxAge    = 7 * 24 * time.Hour
+)
+
+// guardNoteScheduledTool records CronCreate / ScheduleWakeup prompts and
+// removes CronDelete ids on st.Guard so scheduled wake-ups are recognised
+// even when the transcript read is behind its budget.
+func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bool {
+	switch in.ToolName {
+	case "CronCreate", "ScheduleWakeup":
+		var ti struct {
+			Prompt    string `json:"prompt"`
+			Recurring *bool  `json:"recurring"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) != nil || strings.TrimSpace(ti.Prompt) == "" {
+			return false
+		}
+		recurring := in.ToolName == "CronCreate"
+		if ti.Recurring != nil {
+			recurring = *ti.Recurring
+		}
+		var tr struct {
+			ID        string `json:"id"`
+			Recurring *bool  `json:"recurring"`
+		}
+		if len(in.ToolResponse) > 0 && json.Unmarshal(in.ToolResponse, &tr) == nil && tr.Recurring != nil && in.ToolName == "CronCreate" {
+			recurring = *tr.Recurring
+		}
+		if st.Guard == nil {
+			st.Guard = &guardLocal{LastCost: st.Tree.totals().Cost}
+		}
+		g := st.Guard
+		g.Crons = pruneGuardCrons(g.Crons, now)
+		g.Crons = append(g.Crons, guardCron{ID: tr.ID, Sum: promptSum(ti.Prompt), At: now, Recurring: recurring})
+		if len(g.Crons) > maxGuardCrons {
+			g.Crons = g.Crons[len(g.Crons)-maxGuardCrons:]
+		}
+		return true
+	case "CronDelete":
+		if st.Guard == nil || len(st.Guard.Crons) == 0 {
+			return false
+		}
+		var ti struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) != nil || ti.ID == "" {
+			return false
+		}
+		before := len(st.Guard.Crons)
+		st.Guard.Crons = slices.DeleteFunc(st.Guard.Crons, func(cr guardCron) bool { return cr.ID == ti.ID })
+		return len(st.Guard.Crons) != before
+	}
+	return false
+}
+
+func pruneGuardCrons(crons []guardCron, now time.Time) []guardCron {
+	if len(crons) == 0 {
+		return nil
+	}
+	var kept []guardCron
+	for _, cr := range crons {
+		if now.Sub(cr.At) <= cronMaxAge {
+			kept = append(kept, cr)
+		}
+	}
+	return kept
+}
+
 // guardBurn is the guard's part of the burn hook, under the burn state's
 // lock: text to tell, stop to stop now. It writes the session's pulse file
 // and queues the trip.
@@ -370,7 +450,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	before, _ := json.Marshal(st.Guard)
 	defer func() {
 		after, _ := json.Marshal(st.Guard)
-		changed = string(before) != string(after)
+		changed = fresh || string(before) != string(after)
 	}()
 	keys := splitKeys(os.Getenv("WP_TASK"))
 	task := ""
@@ -516,6 +596,39 @@ func spawnGuardPulse() {
 	}
 }
 
+// startPromptSumEnv carries the PromptSum of an unattended background
+// session's CLI launch prompt (claude --bg -- PROMPT), so UserPromptSubmit
+// recognises Turn 1 as automation's while still letting a person who later
+// attaches (claude attach / --rc) type and carry the session on.
+// headlessJobEnv marks headless non-agent runner jobs (command, pre-task,
+// objective) where nobody can type without altering slot_cpu / slot_narrow's
+// inRunnerJob semantics.
+const (
+	startPromptSumEnv = "WAYPOINT_START_PROMPT_SUM"
+	headlessJobEnv    = "WAYPOINT_HEADLESS"
+)
+
+// applyGuardPrompt updates g for one prompt and writes any refusal.
+func applyGuardPrompt(g *guardLocal, policy *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64, byAutomation bool, refusal *string) bool {
+	if byAutomation {
+		if g.Stopped != "" {
+			if g.stopStands(policy, hold, now, cost) {
+				*refusal = "Quota guard: this session was stopped (" + g.Stopped + "), so it takes no prompts from automation." + guardStopTail
+				return false
+			}
+			g.Stopped, g.StopModel = "", ""
+		}
+		if g.AutoAt.IsZero() || g.Person {
+			g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost, g.Told = now, cost, now, cost, 0, nil
+		}
+		g.Person = false
+		return true
+	}
+	g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Told, g.Person = now, cost, "", "", nil, true
+	g.AutoAt, g.AutoCost, g.ModelCost = time.Time{}, 0, 0
+	return true
+}
+
 // guardPrompt notes a prompt for the guard's counts: an autopilot prompt
 // gives the session new work (the counts start again), a person's prompt
 // takes it back (and lifts a stop). The refusal: a prompt automation
@@ -528,38 +641,83 @@ func (c *cli) guardPrompt(session string, byAutomation bool) (refusal string) {
 		if st.Guard == nil {
 			st.Guard = &guardLocal{LastCost: cost}
 		}
-		g := st.Guard
-		if byAutomation {
-			if g.Stopped != "" {
-				if g.stopStands(policy, hold, now, cost) {
-					refusal = "Quota guard: this session was stopped (" + g.Stopped + "), so it takes no prompts from automation." + guardStopTail
-					return false
-				}
-				g.Stopped, g.StopModel = "", ""
-			}
-			if g.AutoAt.IsZero() || g.Person {
-				g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost, g.Told = now, cost, now, cost, 0, nil
-			}
-			g.Person = false
-			return true
-		}
-		g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Told, g.Person = now, cost, "", "", nil, true
-		g.AutoAt, g.AutoCost, g.ModelCost = time.Time{}, 0, 0
-		return true
+		return applyGuardPrompt(st.Guard, policy, hold, now, cost, byAutomation, &refusal)
 	})
 	return refusal
 }
 
-// personCanType: a person can type into this session — their own (a task
-// session they started with wp start has WP_TASK, and is still theirs), or
-// an autopilot session in tmux (WAYPOINT_SESSION) they may attach to. Into
-// a runner's job (claude -p: unattended or a follow-up, no
-// WAYPOINT_SESSION) nobody types: its prompts are all automation's.
-func personCanType() bool {
-	if os.Getenv("WAYPOINT_SESSION") != "" {
-		return true
+// guardStoppedRefusal returns the quota-guard refusal text when session is
+// stopped and the stop still stands, or "".
+func (c *cli) guardStoppedRefusal(session string) string {
+	if rule := c.guardStopped(session); rule != "" {
+		return "Quota guard: this session was stopped (" + rule + "), so it takes no prompts from automation." + guardStopTail
 	}
-	return os.Getenv("WAYPOINT_FOLLOWUP") == "" && os.Getenv("WAYPOINT_UNATTENDED") != "1"
+	return ""
+}
+
+// guardUserPrompt notes a prompt that was neither an autopilot prompt nor
+// Waypoint's own housekeeping. Inside a headless runner job (inRunnerJob) no
+// person can type, so every prompt is automation's. Scheduled wake-ups
+// (CronCreate / ScheduleWakeup) and a background session's initial launch
+// prompt also stay automation's. Otherwise a person can type — including
+// into an autopilot tmux/--rc session or an attached background session —
+// taking the session back and lifting any stop.
+func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bool) {
+	if !personCanType() {
+		return c.guardPrompt(session, true), true
+	}
+	sum := promptSum(prompt)
+	startSum := os.Getenv(startPromptSumEnv)
+	now := burnNow()
+	policy, hold := c.guardNow(now)
+	ran := false
+	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
+		cost := st.Tree.totals().Cost
+		if st.Guard == nil {
+			st.Guard = &guardLocal{LastCost: cost}
+		}
+		g := st.Guard
+		pruned := pruneGuardCrons(g.Crons, now)
+		cronMutated := len(pruned) != len(g.Crons)
+		g.Crons = pruned
+		if idx := slices.IndexFunc(g.Crons, func(cr guardCron) bool { return cr.Sum == sum }); idx >= 0 {
+			byAuto = true
+			if !g.Crons[idx].Recurring {
+				g.Crons = slices.Delete(g.Crons, idx, idx+1)
+				cronMutated = true
+			}
+			if g.Stopped != "" {
+				if g.stopStands(policy, hold, now, cost) {
+					refusal = "Quota guard: this session was stopped (" + g.Stopped + "), so it takes no prompts from automation." + guardStopTail
+					return cronMutated
+				}
+				g.Stopped, g.StopModel = "", ""
+				return true
+			}
+			return cronMutated
+		}
+		switch {
+		case startSum != "" && startSum == sum:
+			byAuto = true
+		case os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1":
+			byAuto = g.AutoAt.IsZero() && !g.Person && g.Stopped == ""
+		}
+		return applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal) || cronMutated
+	})
+	if !ran && c.dir != "" {
+		return "", true
+	}
+	return refusal, byAuto
+}
+
+// personCanType: a person can type into this session — their own (including
+// a wp start task session), an autopilot session in tmux or Remote Control,
+// or a background session they attached to. Into a headless runner job
+// (WAYPOINT_RUNNER_JOB / WAYPOINT_SLOT_WAITS / WAYPOINT_HEADLESS) nobody
+// types: its prompts are all automation's.
+func personCanType() bool {
+	return !inRunnerJob() && os.Getenv(headlessJobEnv) == ""
 }
 
 // guardStopped is the rule that stopped the session, if one did and the
