@@ -1883,6 +1883,44 @@ func TestWP2120RetryAfter502OnFailedInitialCheckDoesNotSetUncheckedPostCheck(t *
 	}
 }
 
+// Audit 2864.2: after a failed initial check and a failed CreatePR, a retry
+// on a newer commit must not open the pull request over it.
+func TestWP2120RetryOnNewCommitAfterFailedInitialCheckIsHeld(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor style nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA1 })
+	e.stopWith("Waiting for initial check.")
+	e.s.Wait()
+	// Initial check (review-round:<id>:check, no SHA suffix) fails, and CreatePR 502s!
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	e.g.createErr = nil
+	// A retry carrying a commit neither the review nor the failed check read.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	created := len(e.g.created)
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry on a new commit: %v", err)
+	}
+	if res.Pull != nil || !strings.Contains(res.Held, "ended without an answer") || len(e.g.created) != created {
+		t.Fatalf("retry on an unread commit wasn't held (round %d): %+v", r1, res)
+	}
+}
+
 // Audit 2865.1: a follow-up commit-keyed check started after a recorded
 // opening decision (e.g. CreatePR 502 retry) must NOT have its disagreement
 // news discarded as "round ended" by roundNewsEnded / takeMessages.

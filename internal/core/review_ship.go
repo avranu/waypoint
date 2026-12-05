@@ -199,6 +199,9 @@ func (s *Service) continueAfterCheck(ctx context.Context, auditID int64) {
 		return
 	}
 	if latest, err := s.latestRoundCheckID(ctx, s.db.R, round); err != nil || latest != auditID {
+		if err != nil {
+			s.log.WarnContext(ctx, "read a round's latest check; the sweep carries the round on", "round", round, "check", auditID, "err", err)
+		}
 		return
 	}
 	r, err := roundByID(ctx, s.db.R, round)

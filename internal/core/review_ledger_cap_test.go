@@ -254,7 +254,7 @@ func TestWP2121RoundCapNeverSkipsCheckMarksAndFailsClosedOnBlocking(t *testing.T
 			t.Fatalf("round 10 audit not carried to PR gate (carried=%d, err=%v)", carried, err)
 		}
 		var notices int
-		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%cap%' OR body LIKE '%cap%'`).Scan(&notices); err != nil || notices == 0 {
+		if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&notices); err != nil || notices == 0 {
 			t.Fatalf("expected person notification explaining round cap without convergence, got %d (err=%v)", notices, err)
 		}
 		var armDeclined int

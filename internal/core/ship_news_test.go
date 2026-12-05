@@ -1183,6 +1183,16 @@ func TestRoundNewsEndedOutcomes(t *testing.T) {
 			}
 		}
 	}
+	// A reminder that a fix wasn't pushed outlives the decision until the
+	// pull request opens (2864.1).
+	set(RoundDone, bp, true)
+	if _, err := a.s.db.W.Exec(`UPDATE review_again_decisions SET arm = 'enough' WHERE round_id = ?`, round); err != nil {
+		t.Fatal(err)
+	}
+	unpushed := strings.TrimSuffix(checkKey, ":done") + ":unpushed"
+	if got, err := roundNewsEnded(a.ctx, a.s.db.R, unpushed); err != nil || got {
+		t.Errorf("roundNewsEnded(%s) = %v, %v; want live", unpushed, got, err)
+	}
 	for _, key := range []string{"review:x", "review:999999", "check:x:done", "check:999999:done"} {
 		if got, err := roundNewsEnded(a.ctx, a.s.db.R, key); err != nil || !got {
 			t.Errorf("roundNewsEnded(%s) = %v, %v; want ended", key, got, err)

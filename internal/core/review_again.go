@@ -662,6 +662,35 @@ func (s *Service) earlierFindingsRounds(ctx context.Context, round, run int64) (
 	return l, unverified, checked, disputed, nil
 }
 
+// movedPastFailedCheck holds a retry of a recorded decision whose round's
+// only mark check ended without an answer when the branch has moved past the
+// commit decided: neither the review nor any check read the new one
+// (Audit #2864.2). A failed commit-keyed follow-up check is not held here:
+// it opens the pull request unarmed (unchecked_post_check).
+func (s *Service) movedPastFailedCheck(ctx context.Context, round int64, branch, head string) (string, error) {
+	if shortCheckSHA(head) == "" {
+		return "", nil
+	}
+	cid, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	if err != nil || cid == 0 {
+		return "", err
+	}
+	var status, key, read string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT status, request_key, coalesce(to_sha, '') FROM code_audits WHERE id = ?`, cid).Scan(&status, &key, &read); err != nil {
+		return "", err
+	}
+	if _, sha, _ := parseCheckAuditKey(key); status == AuditDone || sha != "" {
+		return "", nil
+	}
+	if bp := roundBeforePR(ctx, s.db.R, round); bp != nil && bp.DecidedHeadSHA != "" {
+		read = bp.DecidedHeadSHA
+	}
+	if read == "" || sameSHA(head, read) {
+		return "", nil
+	}
+	return fmt.Sprintf("Branch %s moved to %s after the check of your marks (audit #%d) ended without an answer at %s; run `wp ship --review --force` to review the new commits.", branch, short(head), cid, short(read)), nil
+}
+
 // reviewAgain decides, at a wp ship that would open the pull request after
 // round, the newest review round of the change before it, whether another
 // round comes first. Every such ship comes here, however the round ended:
@@ -711,9 +740,14 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				if shortCheckSHA(headSHA) != "" {
 					bpCheck.HeadSHA = headSHA
 				}
-				checks, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
+				checks, _, held, passed, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
 				if err != nil || held != "" {
 					return held, "", err
+				}
+				if passed {
+					if held, err := s.movedPastFailedCheck(ctx, round, bp.Branch, headSHA); err != nil || held != "" {
+						return held, "", err
+					}
 				}
 				// Audit #2843.2 & #2855.2: if a post-decision follow-up check
 				// disputed a mark with a critical/high finding that the session
@@ -947,7 +981,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return "", "", ctx.Err()
 		}
 		if err != nil {
-			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, findings, earlier); fbErr == nil {
+			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier); fbErr == nil {
 				ans, model, err = fbAns, fbModel, nil
 			}
 		}
@@ -1349,7 +1383,7 @@ var againChatFallbackSchema = map[string]any{
 // never uses small title/estimate chains, never downgrades critical/high findings
 // below their reviewer label, and only accepts repeat suppression against
 // verified rejections or already-filed issues.
-func (s *Service) decideAgainChatFallback(ctx context.Context, state string, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
+func (s *Service) decideAgainChatFallback(ctx context.Context, state string, audit int64, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
 	if s.LLM == nil || len(findings) == 0 {
 		return nil, "", errNoDecider
 	}
@@ -1436,7 +1470,9 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 				// Only allow single-sample chat fallback to mark a repeat of an
 				// earlier verified rejection or already-filed issue (never an
 				// earlier fixed finding, and never a severity escalation).
-				if f.state != "fixed" && findingLabel(f.severity) <= findingLabel(target.severity) &&
+				// As in labelOnly, never one the current round's own mark
+				// check raised: it just disputed the agent's mark (2864.3).
+				if (audit == 0 || f.audit == audit) && f.state != "fixed" && findingLabel(f.severity) <= findingLabel(target.severity) &&
 					((target.state == "rejected" && target.verified) || target.filed) {
 					choice = fmt.Sprintf("e%d", item.RepeatOf)
 				}
