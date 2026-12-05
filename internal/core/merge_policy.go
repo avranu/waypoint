@@ -427,6 +427,8 @@ func autoArmSkip(pr *PullRequest, pol MergePolicy) string {
 		return "Merge automatically is off"
 	case pr.State != "open":
 		return "a " + pr.State + " pull request"
+	case pr.SupersededAt != nil:
+		return "superseded by " + pr.supersededByText()
 	case pr.headRepo == "":
 		return "its source repository isn't known (it may be a fork)"
 	case !strings.EqualFold(pr.headRepo, pr.Repo):
@@ -495,7 +497,7 @@ func (s *Service) armBySetting(ctx context.Context, pr *PullRequest) bool {
 			return err
 		}
 		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = ?, armed_style = '', armed_note = ''
-			WHERE id = ? AND armed_at IS NULL AND arm_declined = 0 AND state = 'open'`, s.nowMS(), mergeSettingAgent, pr.ID)
+			WHERE id = ? AND armed_at IS NULL AND arm_declined = 0 AND superseded_at IS NULL AND state = 'open'`, s.nowMS(), mergeSettingAgent, pr.ID)
 		if err != nil {
 			return err
 		}
@@ -680,8 +682,9 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 	expected = len(rules) + len(pol.ExternalReviewers)
 	for _, a := range rules {
 		var n int
-		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ? AND status NOT IN ('queued','running')`,
-			pr.ID, a.ID, pr.HeadSHA).Scan(&n); err != nil {
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM bot_runs WHERE pr_id = ? AND automation_id = ? AND kind = 'review' AND head_sha = ?
+			AND status NOT IN ('queued','running') AND NOT (status = 'cancelled' AND summary LIKE ?)`,
+			pr.ID, a.ID, pr.HeadSHA, supersededBotRunPrefix+"%").Scan(&n); err != nil {
 			return 0, nil, err
 		}
 		if n == 0 {
@@ -717,7 +720,20 @@ func (s *Service) reviewerReports(ctx context.Context, pr *PullRequest, pol Merg
 // reviewRulesFor are the enabled automations that review pr when it is
 // pushed to: a pull request trigger with a review step whose filter takes
 // it, in a project with bots on for its repo (or Admin → Automations).
+// Loads head-keyed PR files (WP-2185) when any candidate rule needs them,
+// failing closed if files cannot be read transiently.
 func (s *Service) reviewRulesFor(ctx context.Context, pr *PullRequest) ([]*Automation, error) {
+	return s.reviewRulesForMode(ctx, pr, false)
+}
+
+// reviewRulesForCached is reviewRulesFor for a previous head (carryDecision),
+// using only cached head-keyed files without fetching the live PR diff from
+// the forge (which already moved to the new head).
+func (s *Service) reviewRulesForCached(ctx context.Context, pr *PullRequest) ([]*Automation, error) {
+	return s.reviewRulesForMode(ctx, pr, true)
+}
+
+func (s *Service) reviewRulesForMode(ctx context.Context, pr *PullRequest, cachedOnly bool) ([]*Automation, error) {
 	projects, err := s.botProjects(ctx, pr.ForgeID, pr.Repo)
 	if err != nil || len(projects) == 0 {
 		return nil, err
@@ -736,10 +752,25 @@ func (s *Service) reviewRulesFor(ctx context.Context, pr *PullRequest) ([]*Autom
 	}
 	all = append(all, g...)
 	var out []*Automation
+	loadedFiles := false
 	for _, a := range all {
 		if d := triggerDef(a.Rule.Trigger.Event); d == nil || d.Event != EvPRUpdated ||
-			!hasStep(a.Rule.Actions, "review") || a.Rule.PR.skip(pr, EvPRUpdated) != "" ||
+			!hasStep(a.Rule.Actions, "review") ||
 			slices.ContainsFunc(out, func(x *Automation) bool { return x.ID == a.ID }) {
+			continue
+		}
+		if a.Rule.PR.skipWithoutFiles(pr, EvPRUpdated) != "" {
+			continue
+		}
+		if !loadedFiles && a.Rule.PR.needsFiles(pr) {
+			if cachedOnly {
+				s.loadCachedPRFiles(ctx, pr)
+			} else {
+				s.loadPRFiles(ctx, pr)
+			}
+			loadedFiles = true
+		}
+		if a.Rule.PR.skipExpect(pr, EvPRUpdated) != "" {
 			continue
 		}
 		out = append(out, a)

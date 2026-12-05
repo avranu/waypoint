@@ -284,8 +284,6 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doWait, For: "the review's background agents", Until: readWait}
 		case in.Check == checkQueued || in.Check == checkRunning:
 			return roundOut{Do: doWait, For: "the check of the marks", Until: checkPatience}
-		case in.Check == checkDisagreed:
-			return roundOut{Do: doWait, For: "the session to decide the marks the check disagrees with", Until: heldScreenWait}
 		case in.Check == checkResolvedFixed:
 			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: heldScreenWait}
 		case in.Check == checkResolvedNoFix, in.Check == checkAgreed:
@@ -466,8 +464,7 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('open', 'draft') AND (head_repo = '' OR head_repo = repo COLLATE NOCASE))`, bp.Repo, bp.Branch).Scan(&in.PROpen); err != nil {
 			return in, err
 		}
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE repo = ? COLLATE NOCASE AND head_ref = ? AND state IN ('merged', 'closed')
-			AND created_at <= ? AND updated_at >= ?)`, bp.Repo, bp.Branch, r.createdAt, r.createdAt).Scan(&in.PRGone); err != nil {
+		if in.PRGone, err = roundPRGone(ctx, s.db.R, bp, r.createdAt); err != nil {
 			return in, err
 		}
 		if err := s.endedFacts(ctx, r, &in); err != nil {
@@ -1020,7 +1017,7 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 				var prOpen, hasPostCheck bool
 				base := fmt.Sprintf(checkAuditKey, id)
 				if perr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr == nil && !prOpen {
-					if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key >= ? AND c.request_key < ? AND (c.request_key = ? OR c.request_key >= ?) AND c.created_at >= ?)`, base, base+";", base, base+":", decAt).Scan(&hasPostCheck); cerr == nil && hasPostCheck {
+					if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key >= ? AND c.request_key < ? AND c.created_at >= ?)`, base+":", base+";", decAt).Scan(&hasPostCheck); cerr == nil && hasPostCheck {
 						cancelCheck = false
 					}
 				}

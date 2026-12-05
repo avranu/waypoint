@@ -203,11 +203,20 @@ func (c *cli) isSubagentPrompt(digest string) bool {
 	return ok && time.Since(at) <= time.Hour
 }
 
+// storedPromptDigest extracts the sha256 digest from a HarnessPrompts entry,
+// stripping the legacy "N|<sha256>" step prefix written by older wp versions.
+func storedPromptDigest(raw string) string {
+	if _, h, ok := strings.Cut(raw, "|"); ok {
+		return h
+	}
+	return raw
+}
+
 func (c *cli) lastHarnessPrompt(sessionID string) string {
 	if sessionID == "" {
 		return ""
 	}
-	return c.loadState().HarnessPrompts[sessionID]
+	return storedPromptDigest(c.loadState().HarnessPrompts[sessionID])
 }
 
 // rememberSessionRoot pins the initial repository/working directory of a
@@ -246,30 +255,209 @@ func (c *cli) sessionRoot(sessionID string) string {
 	return c.loadState().SessionRoots[sessionID]
 }
 
-func (c *cli) isNewHarnessPrompt(sessionID, promptKey string) bool {
-	if sessionID == "" || promptKey == "" {
-		return false
-	}
-	return c.loadState().HarnessPrompts[sessionID] != promptKey
+const (
+	// harnessPromptTTL bounds how long an idle equal-invocation/unchanged-step
+	// PreInvocation digest or a pending HarnessContinuation suppresses a
+	// repeated prompt before starting a fresh turn (WP-2166).
+	harnessPromptTTL           = 30 * time.Minute
+	harnessPromptTouchInterval = time.Minute
+	// harnessBackgroundTTL bounds a Stop(fullyIdle=false) background-work
+	// continuation: long enough for long builds and test runs to resume as
+	// a continuation (2784.1), short enough that work that never resumes
+	// (killed, hung, or a server that never ends) cannot swallow the person's
+	// repeated prompt for days (2786.1).
+	harnessBackgroundTTL = 4 * time.Hour
+	// harnessStateCap bounds the per-session prompt and continuation maps.
+	harnessStateCap = 50
+)
+
+var hookNow = time.Now
+
+type harnessPromptMeta struct {
+	InvocationNum   int       `json:"invocation_num,omitempty"`
+	InitialNumSteps int       `json:"initial_num_steps,omitempty"`
+	Ended           bool      `json:"ended,omitempty"`
+	UpdatedAt       time.Time `json:"updated_at,omitzero"`
 }
 
-func (c *cli) rememberHarnessPrompt(sessionID, promptKey string) {
-	if sessionID == "" || promptKey == "" || c.dir == "" {
+// isNewHarnessTurn reports whether a PreInvocation event starts a new turn
+// rather than another model call inside the active turn (WP-2166).
+func (c *cli) isNewHarnessTurn(sessionID, pHash string, ev harness.Event) bool {
+	if sessionID == "" || pHash == "" {
+		return false
+	}
+	st := c.loadState()
+	if storedPromptDigest(st.HarnessPrompts[sessionID]) != pHash {
+		return true
+	}
+	meta := st.HarnessPromptMeta[sessionID]
+	if meta == nil {
+		// Pre-upgrade state entries lack metadata: mid-turn calls
+		// (invocationNum > 0) stay in the same turn, while call 0 starts a
+		// new turn so a pre-upgrade crashed turn never suppresses a repeat.
+		return ev.InvocationNum == 0
+	}
+	if meta.Ended {
+		return true
+	}
+	// invocationNum is the 0-based model-call counter within a turn (proto3
+	// omits 0 on call 0; mid-turn calls 1+ are always non-zero):
+	// - advancing (> stored) proves this is a later call in the same turn,
+	//   even across a gap longer than the idle TTL;
+	// - going backward (< stored) means a new turn started after a crash/kill;
+	// - equal (including 0 -> 0, explicit or omitted) means a new turn when
+	//   initialNumSteps changed or is absent, or once the idle TTL elapses;
+	//   identical invocationNum + identical non-zero initialNumSteps within
+	//   the TTL is treated as a duplicate delivery of the same call.
+	if ev.InvocationNum > meta.InvocationNum {
+		return false
+	}
+	if ev.InvocationNum < meta.InvocationNum {
+		return true
+	}
+	if ev.InitialNumSteps == 0 || ev.InitialNumSteps != meta.InitialNumSteps {
+		return true
+	}
+	if !meta.UpdatedAt.IsZero() && hookNow().Sub(meta.UpdatedAt) > harnessPromptTTL {
+		return true
+	}
+	return false
+}
+
+func (c *cli) rememberHarnessTurn(sessionID, pHash string, ev harness.Event) {
+	if sessionID == "" || pHash == "" || c.dir == "" {
 		return
 	}
+	now := hookNow()
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		if s.HarnessPrompts == nil {
 			s.HarnessPrompts = map[string]string{}
 		}
-		s.HarnessPrompts[sessionID] = promptKey
-		for k := range s.HarnessPrompts {
-			if len(s.HarnessPrompts) <= 50 {
-				break
-			}
-			if k != sessionID {
-				delete(s.HarnessPrompts, k)
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		s.HarnessPrompts[sessionID] = pHash
+		s.HarnessPromptMeta[sessionID] = &harnessPromptMeta{
+			InvocationNum:   ev.InvocationNum,
+			InitialNumSteps: ev.InitialNumSteps,
+			UpdatedAt:       now,
+		}
+		// Evict the least recently active sessions first, never at random:
+		// a live session must not lose its entry to an abandoned one (2786.3).
+		for len(s.HarnessPrompts) > harnessStateCap {
+			delete(s.HarnessPrompts, oldestPromptSession(s, sessionID))
+		}
+		for k := range s.HarnessPromptMeta {
+			if _, ok := s.HarnessPrompts[k]; !ok {
+				delete(s.HarnessPromptMeta, k)
 			}
 		}
+	})
+}
+
+// oldestPromptSession is the session other than keep whose prompt entry was
+// last active longest ago; entries without metadata (older wp) go first.
+func oldestPromptSession(s *State, keep string) string {
+	var oldest string
+	var oldestAt time.Time
+	for k := range s.HarnessPrompts {
+		if k == keep {
+			continue
+		}
+		var at time.Time
+		if m := s.HarnessPromptMeta[k]; m != nil {
+			at = m.UpdatedAt
+		}
+		if oldest == "" || at.Before(oldestAt) || (at.Equal(oldestAt) && k < oldest) {
+			oldest, oldestAt = k, at
+		}
+	}
+	return oldest
+}
+
+func (c *cli) advanceHarnessTurn(sessionID string, ev harness.Event) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	now := hookNow()
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		if ev.InvocationNum > meta.InvocationNum {
+			meta.InvocationNum = ev.InvocationNum
+		}
+		if ev.InitialNumSteps > meta.InitialNumSteps {
+			meta.InitialNumSteps = ev.InitialNumSteps
+		}
+		meta.UpdatedAt = now
+	})
+}
+
+func (c *cli) touchHarnessPrompt(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	now := hookNow()
+	if meta := st.HarnessPromptMeta[sessionID]; meta != nil && !meta.UpdatedAt.IsZero() && now.Sub(meta.UpdatedAt) < harnessPromptTouchInterval {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		meta.UpdatedAt = now
+	})
+}
+
+// markHarnessTurnEnded records that the active turn ended via StopTurn while
+// preserving the prompt digest so a subsequent Stop(fullyIdle=false) can still
+// arm a background-work continuation, yet a repeated prompt counts as new.
+func (c *cli) markHarnessTurnEnded(sessionID string) {
+	if sessionID == "" || c.dir == "" {
+		return
+	}
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" {
+		return
+	}
+	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+		if s.HarnessPrompts[sessionID] == "" {
+			return
+		}
+		if s.HarnessPromptMeta == nil {
+			s.HarnessPromptMeta = map[string]*harnessPromptMeta{}
+		}
+		meta := s.HarnessPromptMeta[sessionID]
+		if meta == nil {
+			meta = &harnessPromptMeta{}
+			s.HarnessPromptMeta[sessionID] = meta
+		}
+		meta.Ended = true
 	})
 }
 
@@ -277,50 +465,107 @@ func (c *cli) clearHarnessPrompt(sessionID string) {
 	if sessionID == "" || c.dir == "" {
 		return
 	}
-	if c.loadState().HarnessPrompts[sessionID] == "" {
+	st := c.loadState()
+	if st.HarnessPrompts[sessionID] == "" && st.HarnessPromptMeta[sessionID] == nil {
 		return
 	}
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		delete(s.HarnessPrompts, sessionID)
+		delete(s.HarnessPromptMeta, sessionID)
 	})
 }
 
-func (c *cli) setHarnessContinuation(sessionID, digest string) {
+// continuationExpired reports whether a session's continuation is past its
+// deadline. An entry without one was written by an older wp, which kept
+// continuations for ever: it counts as expired, so a crashed turn from before
+// the upgrade never swallows the person's next prompt (2786.2).
+func continuationExpired(st State, sessionID string) bool {
+	until := st.HarnessContinuationUntil[sessionID]
+	return until.IsZero() || hookNow().After(until)
+}
+
+// setHarnessContinuation arms a Stop(decision=continue) continuation, which
+// the harness resumes at once, so it lasts harnessPromptTTL (2776.1).
+func (c *cli) setHarnessContinuation(sessionID, digest string) bool {
+	return c.saveHarnessContinuation(sessionID, digest, harnessPromptTTL)
+}
+
+// setBackgroundContinuation arms a Stop(fullyIdle=false) continuation: the
+// harness resumes it when its background work ends, which may be well past
+// harnessPromptTTL (2784.1), but not never (2786.1).
+func (c *cli) setBackgroundContinuation(sessionID, digest string) bool {
+	return c.saveHarnessContinuation(sessionID, digest, harnessBackgroundTTL)
+}
+
+func (c *cli) saveHarnessContinuation(sessionID, digest string, ttl time.Duration) bool {
 	if sessionID == "" || digest == "" || c.dir == "" {
-		return
+		return false
 	}
-	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
+	until := hookNow().Add(ttl)
+	// A Stop hook has 20 s; wait longer than the usual 500 ms for the lock,
+	// since a lost continuation makes the resume count as a person's prompt.
+	err := c.updateStateWithin(2*time.Second, func(s *State) {
 		if s.HarnessContinuation == nil {
 			s.HarnessContinuation = map[string]string{}
 		}
+		if s.HarnessContinuationUntil == nil {
+			s.HarnessContinuationUntil = map[string]time.Time{}
+		}
 		s.HarnessContinuation[sessionID] = digest
+		s.HarnessContinuationUntil[sessionID] = until
 		for k := range s.HarnessContinuation {
-			if len(s.HarnessContinuation) <= 50 {
-				break
-			}
-			if k != sessionID {
+			if continuationExpired(*s, k) {
 				delete(s.HarnessContinuation, k)
 			}
 		}
+		// Evict the entries nearest their deadline first, never at random,
+		// so a live session's continuation outlasts abandoned ones (2786.3).
+		for len(s.HarnessContinuation) > harnessStateCap {
+			delete(s.HarnessContinuation, soonestContinuation(s, sessionID))
+		}
+		for k := range s.HarnessContinuationUntil {
+			if _, ok := s.HarnessContinuation[k]; !ok {
+				delete(s.HarnessContinuationUntil, k)
+			}
+		}
 	})
+	return err == nil
+}
+
+func soonestContinuation(s *State, keep string) string {
+	var soonest string
+	var soonestAt time.Time
+	for k := range s.HarnessContinuation {
+		if k == keep {
+			continue
+		}
+		at := s.HarnessContinuationUntil[k]
+		if soonest == "" || at.Before(soonestAt) || (at.Equal(soonestAt) && k < soonest) {
+			soonest, soonestAt = k, at
+		}
+	}
+	return soonest
 }
 
 func (c *cli) hasHarnessContinuation(sessionID string) bool {
 	if sessionID == "" {
 		return false
 	}
-	return c.loadState().HarnessContinuation[sessionID] != ""
+	st := c.loadState()
+	return st.HarnessContinuation[sessionID] != "" && !continuationExpired(st, sessionID)
 }
 
 func (c *cli) clearHarnessContinuation(sessionID string) {
 	if sessionID == "" || c.dir == "" {
 		return
 	}
-	if !c.hasHarnessContinuation(sessionID) {
+	st := c.loadState()
+	if st.HarnessContinuation[sessionID] == "" && st.HarnessContinuationUntil[sessionID].IsZero() {
 		return
 	}
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
 		delete(s.HarnessContinuation, sessionID)
+		delete(s.HarnessContinuationUntil, sessionID)
 	})
 }
 
@@ -328,14 +573,22 @@ func (c *cli) consumeMatchingContinuation(sessionID, digest string) bool {
 	if sessionID == "" || digest == "" || c.dir == "" {
 		return false
 	}
-	if c.loadState().HarnessContinuation[sessionID] != digest {
+	st := c.loadState()
+	if st.HarnessContinuation[sessionID] != digest {
+		return false
+	}
+	if continuationExpired(st, sessionID) {
+		c.clearHarnessContinuation(sessionID)
 		return false
 	}
 	matched := false
 	_ = c.updateStateWithin(500*time.Millisecond, func(s *State) {
-		if s.HarnessContinuation[sessionID] == digest {
+		if s.HarnessContinuation[sessionID] == digest && !continuationExpired(*s, sessionID) {
 			matched = true
+		}
+		if s.HarnessContinuation[sessionID] == digest {
 			delete(s.HarnessContinuation, sessionID)
+			delete(s.HarnessContinuationUntil, sessionID)
 		}
 	})
 	return matched

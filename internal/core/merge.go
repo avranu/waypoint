@@ -187,6 +187,9 @@ func (s *Service) readinessFor(ctx context.Context, pr *PullRequest, settle bool
 	if pr.State != "open" && pr.State != "draft" {
 		return r, nil
 	}
+	if pr.SupersededAt != nil {
+		no("superseded by %s", pr.supersededByText())
+	}
 	if pr.HeadSHA == "" {
 		no("its head isn't known yet")
 		return r, nil
@@ -625,6 +628,9 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 	if pr.State != "open" && pr.State != "draft" {
 		return nil, invalid("this pull request is %s", pr.State)
 	}
+	if pr.SupersededAt != nil {
+		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
+	}
 	if actor.IsAgent() {
 		if err := s.refuseDiagnoseMerge(ctx, pr); err != nil {
 			return nil, err
@@ -754,9 +760,20 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 		} else if agent == "" && actor.IsAgent() {
 			agent = "agent"
 		}
-		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = coalesce(armed_at, ?), armed_by = ?, armed_agent = ?, armed_style = ?, armed_note = '', arm_declined = 0 WHERE id = ?`,
-			s.nowMS(), nullUser(actor.User.ID), agent, style, pr.ID); err != nil {
+		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = coalesce(armed_at, ?), armed_by = ?, armed_agent = ?, armed_style = ?, armed_note = '', arm_declined = 0 WHERE id = ? AND superseded_at IS NULL`,
+			s.nowMS(), nullUser(actor.User.ID), agent, style, pr.ID)
+		if err != nil {
 			return err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			cur, rerr := s.prByID(ctx, t, pr.ID)
+			if rerr != nil {
+				return rerr
+			}
+			if cur.SupersededAt != nil {
+				return invalid("this pull request was superseded by %s", cur.supersededByText())
+			}
+			return notFound("pull request")
 		}
 		detail := "set “" + pr.Title + "” to merge when ready"
 		if style != "" {
@@ -798,7 +815,7 @@ func (s *Service) armMerge(ctx context.Context, actor *Actor, pr *PullRequest, s
 // armByLabel arms (or disarms) a pull request by its `automerge` label, in
 // the transaction that recorded it.
 func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live bool) error {
-	has := live && !pr.Outside && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
+	has := live && !pr.Outside && pr.SupersededAt == nil && slices.ContainsFunc(pr.Labels, func(l string) bool { return strings.EqualFold(l, automergeLabel) })
 	switch {
 	case !live && pr.ArmedAt != nil:
 		pr.ArmedAt = nil

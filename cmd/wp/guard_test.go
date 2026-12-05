@@ -1539,3 +1539,222 @@ func TestGuardEnvSplitString(t *testing.T) {
 		t.Errorf("contained env -S 'curl' ... $X = %+v, want %q", h, ruleEnvChange)
 	}
 }
+
+// WP-2182: Bash writes and redirects whose targets contain $ or command
+// substitutions must not silently bypass loosensGuard, isWaypointState,
+// isHostPath, or foreign-repo checks.
+func TestGuardBashDollarPaths(t *testing.T) {
+	_, repo := guardTestSite(t)
+	other := filepath.Join(t.TempDir(), "other")
+	writeFile(t, filepath.Join(other, ".git", "config"), "")
+	cfgDir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+	claudeDir := filepath.Join(t.TempDir(), "custom-claude")
+	codexDir := filepath.Join(t.TempDir(), "custom-codex")
+
+	c := &cli{}
+	check := func(cmd, wantRule string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := c.guardCheck(hookEventInput{ToolName: "Bash", Cwd: repo, ToolInput: b})
+		got := ""
+		if h != nil {
+			got = h.rule
+		}
+		if got != wantRule {
+			t.Errorf("Bash %q: rule = %q (%+v), want %q", cmd, got, h, wantRule)
+		}
+	}
+
+	// With CLAUDE_CONFIG_DIR / CODEX_HOME unset.
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Setenv("CODEX_HOME", "")
+	check(`echo x > $CLAUDE_CONFIG_DIR/settings.json`, ruleGuard)
+	check(`echo x > ${CLAUDE_CONFIG_DIR}/settings.json`, ruleGuard)
+	check(`echo x > "${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"`, ruleGuard)
+	check(`echo x > $CODEX_HOME/hooks.json`, ruleGuard)
+	check(`echo x > $WAYPOINT_CONFIG_DIR/state.json`, ruleGuard)
+	check(`echo x > $WAYPOINT_CONFIG_DIR/$F`, ruleGuard)
+	check(`F=settings.json; tee ~/.claude/$F`, ruleGuard)
+	check(`tee ~/.claude/$F`, ruleGuard)
+	check(`echo x > .claude/$F`, ruleGuard)
+	check(`echo x > ~/.claude/$(echo settings.json)`, ruleGuard)
+	check(`echo x > ~/.claude/hooks/$F`, ruleGuard)
+	check(`echo x > ~/.claude/settings.json$EMPTY`, ruleGuard)
+	check(`echo x > a$b/../.claude/settings.json`, ruleGuard)
+	check(`echo x > "$DIR/.claude/settings.json"`, ruleGuard)
+	check(`echo x > /etc/$F`, ruleHost)
+	check(`D=/etc; echo x > $D/hosts`, ruleHost)
+	// An overwrite the guard can't read leaves the variable possibly unknown,
+	// not only its earlier value; the earlier one may still hold.
+	for _, over := range []string{`D=$(cat f)`, `read D`, `read -r D <<< x`, `IFS= read -r D`, `read -ra D`, `for D in $(ls); do :; done`} {
+		check(`D=notes; `+over+`; echo x > ~/.claude/$D`, ruleGuard)
+		check(`D=/etc; false && `+over+`; echo x > $D/hosts`, ruleHost)
+		check(`D=/tmp/a; `+over+`; echo x > $D/etc/app.conf`, "")
+	}
+	check(`read; echo x > ~/.claude/$REPLY`, ruleGuard)
+	check(`for "" in a b; do :; done`, "")
+	// Every combination of the loop values is checked, or the write refused.
+	nums := "1 2 3 4 5 6 7 8 9"
+	check(`for a in 1 2 3; do for b in `+nums+`; do echo x > out/$a-$b; done; done`, "")
+	check(`for a in `+nums+`; do for b in `+nums+`; do echo x > out/$a-$b; done; done`, ruleGuard)
+	// A variable whose name only occurs in the path's text is not combined.
+	check(`for o in `+nums+`; do for u in `+nums+`; do echo x > out/our; done; done`, "")
+	check(`echo x > `+other+`/$F`, ruleRepo)
+	check(`D=`+other+`; tee $D/a.go`, ruleRepo)
+	check(`echo x > "$DIR/daemon.json"`, ruleHost)
+
+	// With WAYPOINT_CONFIG_DIR unset (so ~/.config/waypoint is configDir).
+	t.Setenv("WAYPOINT_CONFIG_DIR", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	check(`E=; echo x > ~/.config/waypoint$E/state.json`, ruleGuard)
+	check(`echo x > ${HOME%/}/.config/waypoint/state.json`, ruleGuard)
+	check(`echo x > ${HOME:?}/.config/waypoint/state.json`, ruleGuard)
+	t.Setenv("WAYPOINT_CONFIG_DIR", cfgDir)
+
+	// Empty vars, unset/positional expansions, parameter operators,
+	// locale quoting, subshells, conditionals, +=, for loops, and prefix env.
+	check(`E=; echo x > /etc$E/hosts`, ruleHost)
+	check(`E=; echo x > $E/etc/hosts`, ruleHost)
+	check(`echo x > /etc$EMPTY/hosts`, ruleHost)
+	check(`echo x > /etc$9/hosts`, ruleHost)
+	check(`echo x > ${X:-/etc/hosts}`, ruleHost)
+	check(`echo x > ${HOME:+/etc/hosts}`, ruleHost)
+	check(`echo x > $"/etc/hosts"`, ruleHost)
+	check(`D=/etc; (D=/tmp); echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; false && D=/tmp; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; if false; then D=/tmp; fi; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; true || D=/tmp; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; D=/tmp | cat; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; D=/tmp & echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; false && export D=/tmp; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; false && unset D; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; D=/tmp cp a $D/hosts`, ruleHost)
+	check(`D=/e; D+=tc; echo x > $D/hosts`, ruleHost)
+	check(`D=/etc; D=/tmp > $D/hosts`, ruleHost)
+	check(`D=/etc bash -c 'echo x > $D/hosts'`, ruleHost)
+	check(`for D in /tmp /var /srv /mnt /etc; do echo x > $D/hosts; done`, ruleHost)
+	check(`F=settings.json.tmp; mv a ~/.claude/${F%.*}`, ruleGuard)
+
+	// Exponential doubling and unmatched ${ must stay fast and never time out.
+	start := time.Now()
+	doubling := "if false; then A=xxxxxxxxxx; " + strings.Repeat("A=$A$A; ", 28) + "fi; echo x > ~/.claude/settings.json"
+	check(doubling, ruleGuard)
+	unmatched := "echo x > " + strings.Repeat("${", 5000) + "/etc/hosts"
+	check(unmatched, "")
+	if d := time.Since(start); d > 500*time.Millisecond {
+		t.Errorf("expansion stress took %v, want <500ms", d)
+	}
+
+	// Benign dynamic writes must remain allowed, including staged paths,
+	// basename strips, and writes under $HOME.
+	check(`d=$(mktemp -d); cp conf "$d/etc/app.conf"`, "")
+	check(`cp x "$STAGE/usr/local/bin/x"`, "")
+	check(`echo x > "$(git rev-parse --show-toplevel)/etc/x"`, "")
+	check(`for f in /etc/*.conf; do cp "$f" "${f##*/}.bak"; done`, "")
+	check(`f=/etc/hosts; cp $f ${f##*/}`, "")
+	check(`echo x > "$OUT"`, "")
+	check(`echo x > /tmp/$F`, "")
+	check(`echo x > routes/posts.$id.tsx`, "")
+	check(`echo x > .claude/commands/$F`, "")
+	check(`echo x > ~/.claude/jobs/abc/tmp/$F`, "")
+	check(`echo x > ~/.claude/projects/-p/memory/$F`, "")
+	check(`echo x > ~/backup-$(date +%F).log`, "")
+	check(`echo x > $HOME/$NAME.log`, "")
+	check(`tee ~/out.$$`, "")
+	check(`mkdir -p "$HOME/${PROJ}-cache"`, "")
+	home, _ := os.UserHomeDir()
+	b, _ := json.Marshal(map[string]any{"command": `make 2> >(grep -v warn >&2)`})
+	if h := c.guardCheck(hookEventInput{ToolName: "Bash", Cwd: home, ToolInput: b}); h != nil {
+		t.Errorf("process substitution from $HOME refused: %+v", h)
+	}
+
+	// With CLAUDE_CONFIG_DIR / CODEX_HOME set.
+	t.Setenv("CLAUDE_CONFIG_DIR", claudeDir)
+	t.Setenv("CODEX_HOME", codexDir)
+	check(`echo x > $CLAUDE_CONFIG_DIR/settings.json`, ruleGuard)
+	check(`echo x > ${CLAUDE_CONFIG_DIR}/$F`, ruleGuard)
+	check(`echo x > $CODEX_HOME/hooks.json`, ruleGuard)
+	check(`echo x > $CLAUDE_CONFIG_DIR/projects/-p/memory/m.md`, "")
+
+	// Guard rules must still fire inside a Contained sandbox.
+	yes := true
+	c.sandboxed = &yes
+	check(`echo x > $CLAUDE_CONFIG_DIR/settings.json`, ruleGuard)
+	check(`F=settings.json; tee ~/.claude/$F`, ruleGuard)
+	check(`echo x > .claude/$F`, ruleGuard)
+}
+
+// WP-2182: gitWriteVerbs must block branch, worktree, update-ref, config,
+// remote, and fetch against foreign repositories while allowing them on the
+// session's own repo.
+func TestGuardForeignGitWriteVerbs(t *testing.T) {
+	_, repo := guardTestSite(t)
+	other := filepath.Join(t.TempDir(), "other")
+	writeFile(t, filepath.Join(other, ".git", "config"), "")
+	c := &cli{}
+	check := func(cmd, wantRule string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{"command": cmd})
+		if err != nil {
+			t.Fatal(err)
+		}
+		h := c.guardCheck(hookEventInput{ToolName: "Bash", Cwd: repo, ToolInput: b})
+		got := ""
+		if h != nil {
+			got = h.rule
+		}
+		if got != wantRule {
+			t.Errorf("Bash %q: rule = %q (%+v), want %q", cmd, got, h, wantRule)
+		}
+	}
+
+	for _, sub := range []string{
+		"branch -D main",
+		"branch -l newbranch",
+		"branch newbranch",
+		"worktree add /tmp/wt",
+		"update-ref refs/heads/main HEAD~1",
+		"symbolic-ref HEAD refs/heads/evil",
+		"symbolic-ref -d HEAD",
+		"config user.name evil",
+		"config --unset user.name",
+		"remote add evil https://evil.example/x.git",
+		"fetch origin",
+	} {
+		check("git -C "+other+" "+sub, ruleRepo)
+		check("git "+sub, "")
+	}
+	check("git -C"+other+" branch -D main", ruleRepo)
+	check("git --git-dir "+other+"/.git update-ref refs/heads/main HEAD~1", ruleRepo)
+	check("git --git-dir="+other+"/.git --work-tree="+repo+" update-ref refs/heads/main HEAD", ruleRepo)
+	check("GIT_DIR="+other+"/.git git branch -D main", ruleRepo)
+	check("GIT_WORK_TREE="+other+" git checkout .", ruleRepo)
+	check("git -C "+other+"$E commit -m x", ruleRepo)
+	check("git --config-env a.b=HOME -C "+other+" branch -D main", ruleRepo)
+
+	// Read-only git queries against foreign repos remain allowed.
+	for _, ro := range []string{
+		"status",
+		"log --oneline",
+		"branch --show-current",
+		"branch -a",
+		"branch -avv",
+		"branch -vva",
+		"branch -ar",
+		"branch --list 'feat/*'",
+		"remote -v",
+		"remote get-url origin",
+		"remote show origin",
+		"config --get remote.origin.url",
+		"config -l",
+		"config user.name",
+		"worktree list",
+		"symbolic-ref --short HEAD",
+	} {
+		check("git -C "+other+" "+ro, "")
+	}
+}

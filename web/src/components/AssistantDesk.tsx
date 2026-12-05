@@ -8,6 +8,7 @@ import {
   HEALTH_COLOR,
   HEALTH_LABEL,
   iso,
+  queueAssistantAsk,
   sessionsQuery,
   sessionTitle,
   sourceLabel,
@@ -37,7 +38,8 @@ function Desk({ a }: { a: Assistant }) {
   const ask = () => {
     const t = text.trim()
     if (!t) return
-    navigate({ to: '/assistant/$id', params: { id: String(a.id) }, search: { ask: t, send: '1' } })
+    queueAssistantAsk(a.id, t)
+    navigate({ to: '/assistant/$id', params: { id: String(a.id) }, search: {} })
   }
   return (
     <section className="overflow-hidden rounded-xl border border-line bg-panel">

@@ -202,7 +202,15 @@ func (s *Service) startRun(ctx context.Context, actor *Actor, a *Automation, e *
 		if a.Rule.PR.needsFiles(pr) {
 			s.loadPRFiles(ctx, pr)
 		}
-		if why := a.Rule.PR.skip(pr, e.Kind); why != "" {
+		why := a.Rule.PR.skip(pr, e.Kind)
+		if e.Kind == EvPRUpdated && hasStep(a.Rule.Actions, "review") {
+			// Fail closed for review rules when PR files couldn't be read
+			// transiently (WP-2185): queue the review run so its retry loop
+			// re-checks the filter once the forge recovers, rather than
+			// permanently losing the review on this head.
+			why = a.Rule.PR.skipExpect(pr, e.Kind)
+		}
+		if why != "" {
 			s.log.Debug("automation skips pull request", "automation", a.Name, "repo", pr.Repo, "number", pr.Number, "why", why)
 			return nil, nil
 		}

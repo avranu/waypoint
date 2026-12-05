@@ -156,9 +156,11 @@ export function MarkdownEditor({
   latest.current = { draft, onSave, draftKey, editing }
   const base = useRef(value)
   const sent = useRef(new Set<string>())
+  const failedSave = useRef<string | null>(null)
   const queue = useRef<Promise<unknown>>(Promise.resolve())
   const wasEditing = useRef(editing)
-  if (editing && !wasEditing.current) ((base.current = value), sent.current.clear())
+  if (editing && !wasEditing.current)
+    ((base.current = value), sent.current.clear(), (failedSave.current = null))
   wasEditing.current = editing
   const conflict =
     autosave && editing && value !== base.current && !sent.current.has(value) && value !== draft
@@ -173,14 +175,17 @@ export function MarkdownEditor({
       try {
         await tracked(Promise.resolve(latest.current.onSave(text)))
         base.current = text
+        if (failedSave.current === text) failedSave.current = null
         if (latest.current.draft === text) {
-          if (latest.current.draftKey) clearDraft(latest.current.draftKey)
+          const key = latest.current.draftKey
+          if (key && readDraft<string>(key) === text) clearDraft(key)
           setKept(true)
           setRestored(false)
         }
         setState('saved')
         return true
       } catch {
+        failedSave.current = text
         setShown(base.current)
         setState('error')
         return false
@@ -206,12 +211,24 @@ export function MarkdownEditor({
     const t = setTimeout(() => void flush(), AUTOSAVE_MS)
     return () => clearTimeout(t)
     // eslint-disable-next-line react-hooks/exhaustive-deps -- flush reads refs
-  }, [draft, dirty, conflict, state])
+  }, [draft, dirty, conflict])
   useEffect(
     () => () => {
-      const { draft: d, onSave: f, editing: on } = latest.current
-      if (autosave && on && d !== base.current && !sent.current.has(d))
-        void Promise.resolve(f(d)).catch(() => {})
+      const { draft: d, onSave: f, draftKey: key, editing: on } = latest.current
+      if (
+        autosave &&
+        on &&
+        d !== base.current &&
+        (!sent.current.has(d) || failedSave.current === d)
+      ) {
+        sent.current.add(d)
+        failedSave.current = null
+        void tracked(Promise.resolve(f(d)))
+          .then(() => {
+            if (key && readDraft<string>(key) === d) clearDraft(key)
+          })
+          .catch(() => {})
+      }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps -- only on unmount
     [],

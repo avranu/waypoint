@@ -162,6 +162,26 @@ func TestAntigravityCodec(t *testing.T) {
 		t.Fatalf("Stop decode = %+v", stopIn)
 	}
 
+	// PreInvocation invocationNum decodes explicit 0, omitted, and null as 0 (proto3 default) and positive values verbatim (WP-2166).
+	for _, tc := range []struct {
+		name    string
+		payload string
+		wantNum int
+	}{
+		{"explicit zero", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":0}`, 0},
+		{"positive", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":2}`, 2},
+		{"omitted", `{"conversationId":"conv-42","hookEventName":"PreInvocation"}`, 0},
+		{"null", `{"conversationId":"conv-42","hookEventName":"PreInvocation","invocationNum":null}`, 0},
+	} {
+		got, err := a.Decode([]byte(tc.payload))
+		if err != nil {
+			t.Fatalf("%s: Decode = %v", tc.name, err)
+		}
+		if got.InvocationNum != tc.wantNum {
+			t.Errorf("%s: InvocationNum=%d, want %d", tc.name, got.InvocationNum, tc.wantNum)
+		}
+	}
+
 	// ask_question normalizes string[] options and is_multi_select to canonical AskUserQuestion
 	askIn, err := a.Decode([]byte(`{
 		"conversationId": "conv-42",

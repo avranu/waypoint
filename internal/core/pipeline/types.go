@@ -443,6 +443,7 @@ type CheckRunRecord struct {
 // unrelated rows (WP-2078).
 type ListCheckRunsFilter struct {
 	IssueID    int64
+	IssueKey   string // resolved & project-scoped by Service.ListCheckRunsFiltered
 	Repo       string
 	Phase      string
 	Category   string

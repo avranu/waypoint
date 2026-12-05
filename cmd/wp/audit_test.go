@@ -530,3 +530,55 @@ func TestCLIAuditCancelRequeue(t *testing.T) {
 		t.Fatalf("plain cancel:\n%s", plainOut)
 	}
 }
+
+func TestCLIAuditNothingOmitsBlankModel(t *testing.T) {
+	e := newEnv(t)
+	me := e.runnerUser("robin")
+	ctx := context.Background()
+	e.svc.Forges = &openForge{}
+	kind, base, token := "forgejo", "https://git.example.com", "tok"
+	f, err := e.svc.CreateForge(ctx, core.SystemActor(), core.ForgeInput{Kind: &kind, BaseURL: &base, Token: &token})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := e.svc.CreateProject(ctx, me, core.ProjectInput{Name: ptr("Waypoint")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.svc.AddProjectRepo(ctx, me, p.Key, f.ID, "robin/waypoint", false); err != nil {
+		t.Fatal(err)
+	}
+	box, err := e.svc.RegisterRunner(ctx, me, core.RunnerRegistration{Name: "box", AllowedDirs: []string{t.TempDir()},
+		CLIs: []core.RunnerCLI{{Name: "cursor"}}, Features: []string{core.FeatureAudit}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+
+	dir := gitRepo(t, "git@git.example.com:robin/waypoint.git")
+	sh(t, dir, "checkout", "-q", "-b", "empty-diff")
+	sh(t, dir, "commit", "-q", "--allow-empty", "-m", "first")
+
+	e.wp("audit", "-m", "Look for bugs.")
+	e.svc.Wait()
+	zero := 0.0
+	w, err := e.svc.RunnerPoll(ctx, me, core.RunnerPoll{Runner: box.ID, Wait: &zero})
+	if err != nil || w.Job == nil {
+		t.Fatalf("poll: %v %+v", err, w)
+	}
+	res, _ := json.Marshal(map[string]any{"nothing": "Nothing to audit: no commits from 42bfd380bc87 to d28258184f38."})
+	if _, err := e.svc.FinishRunnerJob(ctx, me, w.Job.ID, core.RunnerFinish{State: "done", Result: res}); err != nil {
+		t.Fatal(err)
+	}
+	e.svc.Wait()
+	e.svc.Wait()
+
+	showOut := e.wp("audit", "show", "1")
+	if strings.Contains(showOut, "done by :") || !strings.Contains(showOut, "done (nothing to audit)") {
+		t.Errorf("wp audit show 1 had blank model:\n%s", showOut)
+	}
+	lsOut := e.wp("audit", "ls")
+	if strings.Contains(lsOut, "done by :") || !strings.Contains(lsOut, "done (nothing to audit)") {
+		t.Errorf("wp audit ls had blank model:\n%s", lsOut)
+	}
+}

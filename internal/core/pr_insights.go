@@ -93,7 +93,11 @@ type PRSummary struct {
 	// Urgent: it carries the ci-urgent label, so its CI runs on the pool's
 	// urgent lane ahead of the queue (WP-528).
 	Urgent bool `json:"urgent,omitempty"`
-	models []string
+	// Superseded (WP-2157): replaced by other pull requests.
+	SupersededAt   *time.Time      `json:"superseded_at,omitempty"`
+	SupersededBy   []SupersededRef `json:"superseded_by,omitempty"`
+	SupersededNote string          `json:"superseded_note,omitempty"`
+	models         []string
 }
 
 // PRTotals sums up the pull requests listed.
@@ -283,7 +287,8 @@ func newPRSummary(pr *PullRequest, forgeKind string) *PRSummary {
 		State: pr.State, BaseRef: pr.BaseRef, HeadRef: pr.HeadRef, HeadSHA: pr.HeadSHA, MergeSHA: pr.MergeSHA, OpenedAt: pr.OpenedAt, MergedAt: pr.MergedAt, ClosedAt: pr.ClosedAt,
 		MergedBy: pr.MergedBy, Additions: pr.Additions, Deletions: pr.Deletions, ChangedFiles: pr.ChangedFiles, Commits: pr.Commits,
 		Agents: []string{}, Approvals: []string{}, Findings: map[string]int{}, Issues: []PRIssue{}, LastActivity: pr.UpdatedAt,
-		Gate: pr.GateState, Armed: pr.ArmedAt != nil, WipAuto: pr.WipAuto, Outside: pr.Outside, Urgent: pr.urgent()}
+		Gate: pr.GateState, Armed: pr.ArmedAt != nil, WipAuto: pr.WipAuto, Outside: pr.Outside, Urgent: pr.urgent(),
+		SupersededAt: pr.SupersededAt, SupersededBy: pr.supersededBy, SupersededNote: pr.SupersededNote}
 	if pr.ciSHA == pr.HeadSHA {
 		sm.CI = pr.CIState
 	}
@@ -416,6 +421,9 @@ func (s *Service) fillPRs(ctx context.Context, actor *Actor, prs []*PRSummary) e
 		}
 	}
 	if err := s.prMentions(ctx, actor, ids, byID); err != nil {
+		return err
+	}
+	if err := s.filterVisibleSuperseded(ctx, actor, prs); err != nil {
 		return err
 	}
 	if len(issueIDs) == 0 {

@@ -59,14 +59,24 @@ type State struct {
 	// DeferredStops holds a pending turn-stop reason (e.g. from wp ship) for
 	// harnesses whose PostToolUse hook cannot terminate a turn directly.
 	DeferredStops map[string]string `json:"deferred_stops,omitempty"`
-	// HarnessPrompts remembers the last prompt digest (step count + sha256,
-	// never raw prompt text) reported per session so PreInvocation fires
-	// UserPromptSubmit once per turn.
-	HarnessPrompts map[string]string `json:"harness_prompts,omitempty"`
+	// HarnessPrompts remembers the last prompt digest (sha256, never raw
+	// prompt text) reported per session so PreInvocation fires
+	// UserPromptSubmit once per turn. HarnessPromptMeta tracks per-turn
+	// counters, turn-ended markers, and recency so a turn that ends without a
+	// clearing Stop does not suppress the same prompt on a later turn (WP-2166).
+	HarnessPrompts    map[string]string             `json:"harness_prompts,omitempty"`
+	HarnessPromptMeta map[string]*harnessPromptMeta `json:"harness_prompt_meta,omitempty"`
 	// HarnessContinuation records the sha256 digest of a Stop continuation
-	// reason per session so the resulting continuation is not mistaken for a
-	// person typing a new prompt.
-	HarnessContinuation map[string]string `json:"harness_continuation,omitempty"`
+	// reason (or last prompt for Stop(fullyIdle=false) background work) per
+	// session so the resulting continuation is not mistaken for a person typing
+	// a new prompt. HarnessContinuationUntil is each entry's deadline: a
+	// Stop(continue) continuation lasts harnessPromptTTL and a background-work
+	// one harnessBackgroundTTL, so >30m background jobs keep Unattended on
+	// resume (2784.1) yet one that never resumes cannot swallow the person's
+	// repeated prompt for ever (2786.1). An entry without a deadline (written
+	// by an older wp) counts as expired (WP-2166).
+	HarnessContinuation      map[string]string    `json:"harness_continuation,omitempty"`
+	HarnessContinuationUntil map[string]time.Time `json:"harness_continuation_until,omitempty"`
 	// SubagentPrompts holds the sha256 digests of the prompts an Antigravity
 	// session handed its subagents, so a subagent conversation's first
 	// prompt, which its model wrote, is not taken for a person's.

@@ -324,6 +324,9 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if pr.State == "merged" || pr.State == "closed" {
 		return nil, invalid("this pull request is %s", pr.State)
 	}
+	if pr.SupersededAt != nil {
+		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
+	}
 	if pr.Outside {
 		return nil, invalid("this pull request is from outside and must be approved by a person before babysitting")
 	}
@@ -399,6 +402,9 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 	}
 	if pr.State == "merged" || pr.State == "closed" {
 		return nil, invalid("this pull request is %s", pr.State)
+	}
+	if pr.SupersededAt != nil {
+		return nil, invalid("this pull request was superseded by %s", pr.supersededByText())
 	}
 	if owner == 0 {
 		return nil, invalid("a babysit needs a person whose runner does its rounds")
@@ -1224,7 +1230,7 @@ func (s *Service) babysitArmedAs(ctx context.Context, pr *PullRequest, owner int
 }
 
 func (s *Service) babysitArmedWithActor(ctx context.Context, actor *Actor, pr *PullRequest, owner int64) bool {
-	if pr.ArmedAt == nil || (pr.State != "open" && pr.State != "draft") || (pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo)) {
+	if pr.ArmedAt == nil || pr.SupersededAt != nil || (pr.State != "open" && pr.State != "draft") || (pr.headRepo != "" && !strings.EqualFold(pr.headRepo, pr.Repo)) {
 		return false
 	}
 	if b, err := s.latestBabysit(ctx, s.db.R, pr.ID); err != nil || b != nil {
@@ -1325,6 +1331,16 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		if err := s.endBabysit(ctx, b, pr, BabysitStopped, "closed without merging"); err == nil {
 			s.nudgeLine(ctx, pr)
 			s.babysitTell(ctx, b, pr, "closed", fmt.Sprintf("%s#%d was closed without merging; Waypoint stopped babysitting it.", pr.Repo, pr.Number))
+		}
+		return
+	}
+	if pr.SupersededAt != nil {
+		if b.JobID != 0 {
+			s.cancelStepJob(context.WithoutCancel(ctx), b.JobID, fmt.Sprintf("Pull request #%d was superseded by %s.", pr.Number, pr.supersededByText()))
+		}
+		s.settleHandoffs(ctx, b, pr, handoffCleared)
+		if err := s.endBabysit(ctx, b, pr, BabysitStopped, "superseded by "+pr.supersededByText()); err == nil {
+			s.nudgeLine(ctx, pr)
 		}
 		return
 	}

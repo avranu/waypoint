@@ -174,6 +174,7 @@ type Service struct {
 	aiMu          sync.Mutex
 	cool          coolings
 	aib           aiBudget
+	auditSpent    auditSpentTracker
 	aiQueued      map[int64]bool
 	relating      int
 	titling       int
@@ -192,6 +193,8 @@ type Service struct {
 	delegPolErr   error
 	goalPol       goalCtxCache
 	screening     map[int64]bool
+	rescreen      map[int64]bool
+	rescreenAll   map[int64]bool
 	drilling      bool
 	driftChecks   map[int64]bool
 
@@ -296,6 +299,16 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		RequireEdit: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
 			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleEditor)
 		},
+		ResolveIssueInProject: func(ctx context.Context, actor *kernel.Actor, projectID int64, issueKey string) (int64, error) {
+			iss, _, err := s.getIssueFor(ctx, s.db.R, actor, issueKey, RoleViewer, false)
+			if err != nil {
+				return 0, err
+			}
+			if iss.ProjectID != projectID {
+				return 0, kernel.ErrNotFound
+			}
+			return iss.ID, nil
+		},
 	})
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)
@@ -319,6 +332,8 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 	s.aiQueued = map[int64]bool{}
 	s.storying = map[int64]bool{}
 	s.screening = map[int64]bool{}
+	s.rescreen = map[int64]bool{}
+	s.rescreenAll = map[int64]bool{}
 	s.driftChecks = map[int64]bool{}
 	s.bgCtx, s.bgCancel = context.WithCancel(context.Background())
 	s.Hub.observe = s.onGoalEvent

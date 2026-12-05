@@ -1505,7 +1505,8 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_stop') END, '') = ''
 					AND (NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
 						OR EXISTS (SELECT 1 FROM review_again_decisions d JOIN code_audits ca2 ON `+roundCheckMatchSQL("ca2", "w.id")+`
-							WHERE d.round_id = w.id AND coalesce(d.next_round_id, 0) = 0 AND ca2.created_at >= d.created_at))
+							WHERE d.round_id = w.id AND coalesce(d.next_round_id, 0) = 0 AND ca2.created_at >= d.created_at
+								AND ca2.request_key != 'review-round:' || w.id || ':check'))
 					AND NOT EXISTS (SELECT 1 FROM pull_requests pr
 						WHERE lower(pr.repo) = lower(coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.repo') END, ''))
 							AND pr.head_ref = coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.branch') END, '')

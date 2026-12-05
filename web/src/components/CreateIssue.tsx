@@ -42,16 +42,31 @@ import {
 import { useLocal } from '@/lib/hooks'
 
 type Defaults = Partial<IssueInput>
+type DraftText = { title: string; description: string }
+type Draft = DraftText & {
+  type?: IssueType
+  priority?: number
+  assignees?: string[]
+  labels?: string[]
+  points?: number | null
+  due_date?: string | null
+  agent?: string
+  category?: string
+}
+type OpenOptions = { onAbandon?: (draft: DraftText) => boolean }
 
-let state: { open: boolean; defaults: Defaults } = { open: false, defaults: {} }
+let state: { open: boolean; defaults: Defaults; onAbandon?: (draft: DraftText) => boolean } = {
+  open: false,
+  defaults: {},
+}
 const subs = new Set<() => void>()
 const set = (s: typeof state) => {
   state = s
   subs.forEach((f) => f())
 }
 
-export function openCreateIssue(defaults: Defaults = {}) {
-  set({ open: true, defaults })
+export function openCreateIssue(defaults: Defaults = {}, opts: OpenOptions = {}) {
+  set({ open: true, defaults, onAbandon: opts.onAbandon })
 }
 
 export function useCreateIssueDialog() {
@@ -67,15 +82,28 @@ export function CreateIssueDialog() {
     () => state,
   )
   if (!s.open) return null
-  return <Form defaults={s.defaults} onClose={() => set({ open: false, defaults: {} })} />
+  return (
+    <Form
+      defaults={s.defaults}
+      onAbandon={s.onAbandon}
+      onClose={() => set({ open: false, defaults: {} })}
+    />
+  )
 }
 
 // What's typed in the dialog is kept until the issue is created (WP-68):
 // closing it, a refresh or a crash brings it back next time it opens.
 const DRAFT = 'new-issue'
-type Draft = { title: string; description: string }
 
-function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }) {
+function Form({
+  defaults,
+  onAbandon,
+  onClose,
+}: {
+  defaults: Defaults
+  onAbandon?: (draft: DraftText) => boolean
+  onClose: () => void
+}) {
   const navigate = useNavigate()
   const pathname = useRouterState({ select: (r) => r.location.pathname })
   const projects = (useQuery(q.projects()).data ?? []).filter(
@@ -94,14 +122,77 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
   const create = useCreateIssue()
   const [more, setMore] = useState(false)
 
-  const [stored] = useState(() =>
-    defaults.title || defaults.description ? null : readDraft<Draft>(DRAFT),
+  const [init] = useState(() => {
+    const existing = readDraft<Draft>(DRAFT)
+    const fromDefaults = !!(defaults.title?.trim() || defaults.description?.trim())
+    if (!fromDefaults) {
+      return {
+        ownsDraft: true,
+        restored: !!existing,
+        stored: existing,
+        text: { title: existing?.title ?? '', description: existing?.description ?? '' },
+        needsPersist: false,
+      }
+    }
+    const initial: DraftText = {
+      title: defaults.title ?? '',
+      description: defaults.description ?? '',
+    }
+    return {
+      ownsDraft: !existing,
+      restored: false,
+      stored: null as Draft | null,
+      text: initial,
+      needsPersist: !existing,
+    }
+  })
+  const ownsDraft = init.ownsDraft
+  const [restored, setRestored] = useState(init.restored)
+  const [text, setText] = useState<DraftText>(init.text)
+  const [kept, setKept] = useState(ownsDraft && !init.needsPersist)
+  const [type, setType] = useState<IssueType>(
+    (defaults.type as IssueType) ?? init.stored?.type ?? 'task',
   )
-  const [restored, setRestored] = useState(!!stored)
-  const [text, setText] = useState<Draft>(
-    stored ?? { title: defaults.title ?? '', description: defaults.description ?? '' },
+  const [status, setStatus] = useState<Status | null>(null)
+  const [priority, setPriority] = useState(
+    typeof defaults.priority === 'number' ? defaults.priority : (init.stored?.priority ?? 0),
   )
-  const [kept, setKept] = useState(true)
+  const [assignees, setAssignees] = useState<string[]>(
+    defaults.assignees ?? init.stored?.assignees ?? [],
+  )
+  const [labels, setLabels] = useState<string[]>(defaults.labels ?? init.stored?.labels ?? [])
+  const [points, setPoints] = useState<number | null>(
+    defaults.points ?? init.stored?.points ?? null,
+  )
+  const [due, setDue] = useState<string | null>(defaults.due_date ?? init.stored?.due_date ?? null)
+  const [parent, setParent] = useState<string | null>(defaults.parent ?? null)
+  const [sprint, setSprint] = useState<string | null>(defaults.sprint ?? null)
+  const [template, setTemplate] = useState<IssueTemplate | null>(null)
+  const [agent, setAgent] = useState(defaults.agent ?? init.stored?.agent ?? '')
+  const [category, setCategory] = useState(defaults.category ?? init.stored?.category ?? '')
+  const [workflow, setWorkflow] = useState<string | null>(null)
+  const [draft, setDraft] = useState(!!defaults.draft)
+  const buildDraft = (t: DraftText): Draft => {
+    const cleaned = stripBlobTokens(t.description)
+    if (!t.title.trim() && !cleaned.trim()) return { title: '', description: '' }
+    return {
+      title: t.title,
+      description: cleaned,
+      ...(type !== 'task' && { type }),
+      ...(priority ? { priority } : {}),
+      ...(assignees.length ? { assignees } : {}),
+      ...(labels.length ? { labels } : {}),
+      ...(points != null ? { points } : {}),
+      ...(due ? { due_date: due } : {}),
+      ...(agent ? { agent } : {}),
+      ...(category ? { category } : {}),
+    }
+  }
+  useEffect(() => {
+    if (!init.needsPersist) return
+    setKept(writeDraft(DRAFT, buildDraft(init.text)))
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- persist initial handoff once on mount
+  }, [init])
   // Files pasted into the description wait here until the issue exists.
   const qc = useQueryClient()
   const [files] = useState(deferredFiles)
@@ -109,11 +200,13 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
   useEffect(() => () => filesRef.current.clear(), [])
   const [error, setError] = useState<string | null>(null)
   useUnsaved(!kept && !!(text.title.trim() || text.description.trim()))
-  const edit = (patch: Partial<Draft>) => {
+  const edit = (patch: Partial<DraftText>) => {
     const next = { ...text, ...patch }
     setText(next)
-    // A file's address means nothing after this page, so the draft keeps none.
-    setKept(writeDraft(DRAFT, { ...next, description: stripBlobTokens(next.description) }))
+    if (ownsDraft) {
+      // A file's address means nothing after this page, so the draft keeps none.
+      setKept(writeDraft(DRAFT, buildDraft(next)))
+    }
     setError(null)
   }
   const { title, description } = text
@@ -121,31 +214,31 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
   const setDescription = (description: string) => edit({ description })
   const discard = () => {
     setText({ title: '', description: '' })
-    clearDraft(DRAFT)
+    setType('task')
+    setPriority(0)
+    setAssignees([])
+    setLabels([])
+    setPoints(null)
+    setDue(null)
+    setAgent('')
+    setCategory('')
+    if (ownsDraft) clearDraft(DRAFT)
     setRestored(false)
-    setKept(true)
+    setKept(ownsDraft)
   }
   const close = () => {
-    if (kept && (title.trim() || description.trim()))
-      toast('Kept what you wrote: it comes back the next time you start a new issue')
+    const cleaned = stripBlobTokens(description)
+    if (title.trim() || cleaned.trim()) {
+      if (ownsDraft) {
+        const saved = writeDraft(DRAFT, buildDraft({ title, description }))
+        if (saved) toast('Kept what you wrote: it comes back the next time you start a new issue')
+        else if (!create.isPending) onAbandon?.({ title, description: cleaned })
+      } else if (!create.isPending && onAbandon?.({ title, description: cleaned })) {
+        toast('Returned to quick add — your other New issue draft is still kept')
+      }
+    }
     onClose()
   }
-  const [type, setType] = useState<IssueType>((defaults.type as IssueType) ?? 'task')
-  const [status, setStatus] = useState<Status | null>(null)
-  const [priority, setPriority] = useState(
-    typeof defaults.priority === 'number' ? defaults.priority : 0,
-  )
-  const [assignees, setAssignees] = useState<string[]>(defaults.assignees ?? [])
-  const [labels, setLabels] = useState<string[]>(defaults.labels ?? [])
-  const [points, setPoints] = useState<number | null>(defaults.points ?? null)
-  const [due, setDue] = useState<string | null>(defaults.due_date ?? null)
-  const [parent, setParent] = useState<string | null>(defaults.parent ?? null)
-  const [sprint, setSprint] = useState<string | null>(defaults.sprint ?? null)
-  const [template, setTemplate] = useState<IssueTemplate | null>(null)
-  const [agent, setAgent] = useState(defaults.agent ?? '')
-  const [category, setCategory] = useState(defaults.category ?? '')
-  const [workflow, setWorkflow] = useState<string | null>(null)
-  const [draft, setDraft] = useState(!!defaults.draft)
   const workflows = useQuery({ ...workflowsQuery(projectKey), enabled: !!projectKey }).data ?? []
   const templates = useQuery({ ...templatesQuery(projectKey), enabled: !!projectKey }).data ?? []
   const tp = usePopover()
@@ -241,7 +334,7 @@ function Form({ defaults, onClose }: { defaults: Defaults; onClose: () => void }
     setError(null)
     create.mutate(input, {
       onSuccess: (d) => {
-        clearDraft(DRAFT)
+        if (ownsDraft) clearDraft(DRAFT)
         setRestored(false)
         // Tracked, so leaving the page while the files upload asks first.
         void tracked(attachFiles(d, description))

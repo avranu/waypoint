@@ -10,6 +10,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 	"unicode/utf8"
 
@@ -1154,6 +1155,14 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 				in.GatewayQueueMax = int64(gatewayQueueMax / time.Second)
 			}
 		}
+		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 {
+			now := s.now()
+			if s.auditSpent.active(now, a.ownerID, m.CLI, m.Model) && s.hasRunnableOtherCLI(ctx, a, repo, m.CLI, now) {
+				a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: auditModelName(m) + " hit a usage limit recently; skipping to the next model", At: s.nowMS()})
+				a.Slot++
+				continue
+			}
+		}
 		raw, _ := json.Marshal(in)
 		if m.CLI != GatewayCLI && a.Slot < len(a.chain)-1 && !s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
 			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "unavailable", Error: "no runner with " + m.CLI + " is online", At: s.nowMS()})
@@ -1330,6 +1339,9 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			s.endAudit(ctx, a, AuditDone, "", &auditAnswer{Summary: a.Summary})
 			return
 		}
+		if m.CLI != "" && m.CLI != GatewayCLI {
+			s.auditSpent.clear(a.ownerID, m.CLI, m.Model)
+		}
 		found, err := doneAuditAnswer(j.Result, a.HelperRuns)
 		a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 		if err == nil {
@@ -1385,6 +1397,9 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 			if att.Outcome = gatewayOutcome(kind); att.Outcome == "unreadable" {
 				a.Answer = excerpt(anyString(j.Result["answer"]), 60000)
 			}
+		}
+		if att.Outcome == "spent" && m.CLI != "" && m.CLI != GatewayCLI && planUsageSpentError(j) {
+			s.auditSpent.note(s.now(), a.ownerID, m.CLI, m.Model)
 		}
 	}
 	a.Attempts = append(a.Attempts, att)
@@ -2067,15 +2082,16 @@ func auditComment(a *CodeAudit, base string) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "<!-- waypoint-audit id=%d -->\n", a.ID)
 	n := len(a.Findings)
+	model := cmp(a.Model, "The audit")
 	switch {
 	case a.Purpose == AuditFootprint && n == 0:
-		fmt.Fprintf(&b, "### Footprint check: in scope\n\n%s found nothing the fix-up rounds added beyond the task", a.Model)
+		fmt.Fprintf(&b, "### Footprint check: in scope\n\n%s found nothing the fix-up rounds added beyond the task", model)
 	case a.Purpose == AuditFootprint:
-		fmt.Fprintf(&b, "### Footprint check: %d change%s beyond the task\n\n%s compared what the fix-up rounds added with the task; each is to undo or split out", n, plural(n), a.Model)
+		fmt.Fprintf(&b, "### Footprint check: %d change%s beyond the task\n\n%s compared what the fix-up rounds added with the task; each is to undo or split out", n, plural(n), model)
 	case n == 0:
-		fmt.Fprintf(&b, "### Audit: no findings\n\n%s found nothing worth reporting", a.Model)
+		fmt.Fprintf(&b, "### Audit: no findings\n\n%s found nothing worth reporting", model)
 	default:
-		fmt.Fprintf(&b, "### Audit: %d finding%s\n\n%s, asked to look for: %s", n, plural(n), a.Model, forgeSafe(excerpt(a.Instructions, 300), true))
+		fmt.Fprintf(&b, "### Audit: %d finding%s\n\n%s, asked to look for: %s", n, plural(n), model, forgeSafe(excerpt(a.Instructions, 300), true))
 	}
 	if a.Summary != "" {
 		b.WriteString("\n\n> " + forgeSafe(strings.ReplaceAll(a.Summary, "\n", "\n> "), false))
@@ -3494,7 +3510,9 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 			if a, ok := audits[id]; ok {
 				projID, status = a.projectID, a.Status
 			} else {
-				_ = t.QueryRowContext(ctx, `SELECT project_id, status FROM code_audits WHERE id = ?`, id).Scan(&projID, &status)
+				if err := t.QueryRowContext(ctx, `SELECT project_id, status FROM code_audits WHERE id = ?`, id).Scan(&projID, &status); err != nil {
+					return err
+				}
 			}
 			t.emit(&Event{Kind: EvCodeAudit, ProjectID: projID, Field: "findings", Old: status, New: status, Data: map[string]any{"audit": id}})
 		}
@@ -3665,6 +3683,96 @@ func (a *CodeAudit) quietWhenClean() bool {
 // readNothing: the runner found nothing to read and ran no model.
 func (a *CodeAudit) readNothing() bool {
 	return len(a.Attempts) > 0 && a.Attempts[len(a.Attempts)-1].Outcome == "nothing"
+}
+
+// auditCLISpentCooldown bounds how long a non-gateway CLI model that failed
+// with a usage limit ("spent", e.g. Cursor ActionRequiredError: out of usage)
+// is skipped when another CLI follows in the chain, matching gatewayRefusedFor.
+const auditCLISpentCooldown = time.Hour
+
+// planUsageSpentWords are unambiguous plan-usage exhaustion phrases checked
+// only against j.Error (never j.Tail) before starting an hour-long cooldown,
+// so incidental words like "disk quota exceeded" or "billing" in job output
+// cannot suppress a CLI model across audits.
+var planUsageSpentWords = []string{"out of usage", "usage limit", "spend limit", "hit your limit", "included usage",
+	"credit balance", "upgrade your plan", "resource_exhausted"}
+
+func planUsageSpentError(j *stepJob) bool {
+	text := strings.ToLower(j.Error)
+	if text == "" || strings.Contains(text, "disk quota") {
+		return false
+	}
+	return slices.ContainsFunc(planUsageSpentWords, func(w string) bool { return strings.Contains(text, w) }) ||
+		usagePhrase.MatchString(text)
+}
+
+// hasRunnableOtherCLI reports whether a.chain after a.Slot has a model on a
+// different CLI that can run now (not refused by gatewaySkip, not itself on
+// spent cooldown, and backed by an online runner).
+func (s *Service) hasRunnableOtherCLI(ctx context.Context, a *CodeAudit, repo *stepRepo, cli string, now time.Time) bool {
+	for _, x := range a.chain[a.Slot+1:] {
+		if x.CLI == cli {
+			continue
+		}
+		if x.CLI == GatewayCLI {
+			if _, why := s.gatewaySkip(ctx, a, x); why != "" {
+				continue
+			}
+		} else if s.auditSpent.active(now, a.ownerID, x.CLI, x.Model) {
+			continue
+		}
+		raw, _ := json.Marshal(auditJob(a, repo, x))
+		if s.hasOnlineRunner(ctx, a.ownerID, JobAudit, raw) {
+			return true
+		}
+	}
+	return false
+}
+
+type auditModelSpentKey struct {
+	ownerID int64
+	cli     string
+	model   string
+}
+
+type auditSpentTracker struct {
+	mu    sync.Mutex
+	until map[auditModelSpentKey]time.Time
+}
+
+func (t *auditSpentTracker) note(now time.Time, ownerID int64, cli, model string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if t.until == nil {
+		t.until = map[auditModelSpentKey]time.Time{}
+	}
+	for k, u := range t.until {
+		if !now.Before(u) {
+			delete(t.until, k)
+		}
+	}
+	t.until[auditModelSpentKey{ownerID, cli, model}] = now.Add(auditCLISpentCooldown)
+}
+
+func (t *auditSpentTracker) clear(ownerID int64, cli, model string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	delete(t.until, auditModelSpentKey{ownerID, cli, model})
+}
+
+func (t *auditSpentTracker) active(now time.Time, ownerID int64, cli, model string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	k := auditModelSpentKey{ownerID, cli, model}
+	u, ok := t.until[k]
+	if !ok {
+		return false
+	}
+	if !now.Before(u) {
+		delete(t.until, k)
+		return false
+	}
+	return true
 }
 
 func jsonList(list []string) string {
