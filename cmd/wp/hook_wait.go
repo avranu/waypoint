@@ -22,14 +22,15 @@ const hookWaitTimeout = 5
 
 const waitHTTPTimeout = 3 * time.Second
 
-// waitToldMin is the least time left in the hook's timeout worth saying it
-// told answers in; with less they stay untold and come again.
-// waitBudget is how long the hook takes at most, inside hookWaitTimeout;
-// waitETAFor works out the ETA (variables so tests set them).
+// Variables so tests can override wait-hook timings and ETA lookup.
 var (
+	// waitToldMin is the least time left in the hook's timeout worth saying it
+	// told answers in; with less they stay untold and come again.
 	waitToldMin = 200 * time.Millisecond
-	waitBudget  = 4 * time.Second
-	waitETAFor  = waitETA
+	// waitBudget is how long the hook takes at most, inside hookWaitTimeout.
+	waitBudget = 4 * time.Second
+	// waitETAFor works out the ETA for a background command.
+	waitETAFor = waitETA
 )
 
 // waitStarts says whether a Bash call went to the background: it was asked to
@@ -219,24 +220,50 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 	var told []int64
 	var msgIDs []int64
 	var named []string
-	// Subagents share the parent's session_id; only the main thread on
-	// PostToolContext-capable harnesses fetches and marks outstanding work and
-	// bundled messages (WP-1869).
-	if allowServer && in.AgentID == "" && c.server() != "" && c.token() != "" {
-		// Claim the bundle check so a concurrent foreground tool's claude-burn
-		// and this wait hook don't both fetch the same unacked decisions and
-		// messages (WP-1869). If another hook already claimed the bundle, ask
-		// only for audit findings so the wait hook never duplicates decisions.
-		claimed, _ := c.claimBundleCheck(in.SessionID)
+	var claimBundle bool
+	// Subagents share the parent's session_id; only the main thread fetches
+	// outstanding work and bundled messages (WP-1869). Guard-stopped or paused
+	// sessions stay quiet until resumed/typed.
+	canFetch := in.AgentID == "" && c.server() != "" && c.token() != "" && c.activePause() == nil && c.guardStopped(in.SessionID) == ""
+	if !allowServer {
+		// Harnesses without PostToolContext (Antigravity) cannot emit context
+		// here without risking DeferredNotes eviction; arm WantFindings so the
+		// next PreInvocation fetches /outstanding (findings + decisions + news)
+		// and acks only after stdout write succeeds.
+		if canFetch {
+			c.markBundleWaitFindings(in.SessionID)
+		}
+	} else if canFetch {
+		var wasPending bool
+		claimBundle, wasPending = c.claimWaitBundle(in.SessionID)
 		reqBody := map[string]any{"findings_only": true}
-		if claimed {
+		if claimBundle {
 			reqBody = map[string]any{"with_messages": true}
 		}
 		b, err := c.callForSession(in.SessionID, waitHTTPTimeout, "POST", "/api/v1/sessions/outstanding", reqBody)
-		if err == nil {
+		if err != nil {
+			if claimBundle {
+				c.clearBundleInFlight(in.SessionID)
+				c.countDrop("wait_error", "PostToolUse", 1)
+				if wasPending {
+					c.rearmBundleRetry(in.SessionID, false)
+				}
+			}
+		} else {
 			var o core.SessionOutstanding
-			if json.Unmarshal(b, &o) == nil {
+			if json.Unmarshal(b, &o) != nil {
+				if claimBundle {
+					c.clearBundleInFlight(in.SessionID)
+					c.countDrop("wait_decode", "PostToolUse", 1)
+					if wasPending {
+						c.rearmBundleRetry(in.SessionID, false)
+					}
+				}
+			} else {
 				lines, told, msgIDs, named = strings.TrimSpace(o.Lines), o.RequestIDs, o.MessageIDs, o.Findings
+				if lines == "" && claimBundle {
+					c.clearBundleInFlight(in.SessionID)
+				}
 			}
 		}
 	}
@@ -258,7 +285,11 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 	if text == "" {
 		return harness.Reply{}, nil
 	}
+	sid := in.SessionID
 	ack := func() {
+		if claimBundle {
+			defer c.clearBundleInFlight(sid)
+		}
 		if lines == "" || len(told)+len(msgIDs)+len(named) == 0 {
 			return
 		}
@@ -266,7 +297,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 		if left < waitToldMin {
 			return
 		}
-		_, _ = c.callForSession(in.SessionID, min(left, waitHTTPTimeout), "POST", "/api/v1/sessions/outstanding/told", struct {
+		_, _ = c.callForSession(sid, min(left, waitHTTPTimeout), "POST", "/api/v1/sessions/outstanding/told", struct {
 			Requests []int64  `json:"requests"`
 			Findings []string `json:"findings"`
 			Messages []int64  `json:"messages,omitempty"`

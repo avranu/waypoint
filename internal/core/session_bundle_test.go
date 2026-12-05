@@ -938,3 +938,145 @@ func TestGuardStoppedStopLeavesDecisionsAndPassiveMessagesQueued(t *testing.T) {
 		}
 	}
 }
+
+func TestSessionStartRehomesOverflowDecisionsAndOrphanMessages(t *testing.T) {
+	r := newReqEnv(t)
+	body := strings.Repeat("b", 1200)
+	for i := range 8 {
+		req := r.ask(RequestInput{
+			Kind:  RequestAction,
+			Title: "Prior session action #" + itoa64(int64(i+1)),
+			Body:  body,
+		})
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "done", Note: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, "Orphaned news from session A: "+strings.Repeat("m", 1500), "stalled:77:1", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	// End session A so session B in the same worktree inherits its undelivered work.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET state = 'ended', ended_at = ? WHERE id = ?`, r.clockNow().UnixMilli(), r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	agentB := &Actor{User: r.ana.User, Agent: "anthropic/claude-code"}
+	startRes, err := r.s.SessionHook(r.ctx, agentB, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-b", Machine: "box", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentB.Session = startRes.Session
+	if len(startRes.Text) > sessionStartDecisionRoom {
+		t.Fatalf("SessionStart text = %d, exceeds %d", len(startRes.Text), sessionStartDecisionRoom)
+	}
+	if !startRes.BundlePending {
+		t.Fatalf("expected BundlePending=true for session B with re-homed overflow")
+	}
+
+	// Verify both overflow decisions and the orphaned message were re-homed to session B.
+	var strandedReqs, strandedMsgs int
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE delivered_at IS NULL AND session_id != ?`, startRes.Session).Scan(&strandedReqs); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE state = 'queued' AND session_id != ?`, startRes.Session).Scan(&strandedMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if strandedReqs != 0 || strandedMsgs != 0 {
+		t.Fatalf("items left on ended session A: reqs=%d msgs=%d", strandedReqs, strandedMsgs)
+	}
+
+	// Session B's SessionBundle receives the re-homed overflow decisions and orphaned message.
+	b, err := r.s.SessionBundle(r.ctx, agentB)
+	if err != nil || len(b.RequestIDs) == 0 || len(b.MessageIDs) != 1 || !strings.Contains(b.Text, "Orphaned news from session A") {
+		t.Fatalf("session B bundle missed re-homed work: %+v %v", b, err)
+	}
+}
+
+func TestOversizedNonWakingDecisionAndPassiveMessageAreNotStranded(t *testing.T) {
+	r := newReqEnv(t)
+
+	// 1. Oversized --followup never question (12,000-char answer) is delivered as a
+	// bounded excerpt with a `wp request show` pointer instead of being stranded.
+	never := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Long architectural notes",
+		Followup:  "never",
+		Questions: []Question{{Question: "Notes?"}},
+	})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, never.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: strings.Repeat("a", 12000)}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "next",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Text) > bundleRoom {
+		t.Fatalf("oversized non-waking decision text = %d, exceeds bundleRoom %d", len(res.Text), bundleRoom)
+	}
+	if len(res.Deliver) != 1 || !strings.Contains(res.Text, "wp request show "+never.Code) {
+		t.Fatalf("expected truncated non-waking decision with show pointer, got deliver=%d text=%q", len(res.Deliver), res.Text)
+	}
+
+	// 2. Oversized passive message (10,000 chars) is delivered truncated within bundleRoom, not stranded.
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, strings.Repeat("p", 10000), "babysit:88:merged", messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "next 2",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res2.Text) > bundleRoom || len(res2.Messages) != 1 || !strings.Contains(res2.Text, "truncated to fit hook context") {
+		t.Fatalf("oversized passive message = len:%d msgs:%d", len(res2.Text), len(res2.Messages))
+	}
+
+	// 3. Large review:<round> findings message (>9k) on a CLI-polled harness (Antigravity)
+	// still arrives intact on UserPromptSubmit (WP-2139).
+	a, _, round := shipNewsEnv(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET cli = 'antigravity' WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := a.s.db.W.Exec(`UPDATE work_log SET state = ? WHERE id = ?`, RoundRunning, round); err != nil {
+		t.Fatal(err)
+	}
+	bigReview := strings.Repeat("r", 12000)
+	if _, err := a.s.storeMessage(a.ctx, a.session, bigReview, "review:"+itoa64(round), messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	resRev, err := a.s.SessionHook(a.ctx, a.ag, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: a.cli, Machine: "box", CLI: "antigravity", Cwd: "/work/app", Prompt: "continue",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(resRev.Text, bigReview) {
+		t.Fatalf("antigravity UserPromptSubmit dropped large review: message (len=%d)", len(resRev.Text))
+	}
+}
+
+func TestStopSetsBundlePendingWhenDeliverableRemains(t *testing.T) {
+	r := newReqEnv(t)
+	act := r.ask(RequestInput{Kind: RequestAction, Title: "Pending approval"})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, act.Ref, RequestDecision{Decision: "done", Note: "approved"}); err != nil {
+		t.Fatal(err)
+	}
+	// Stop with StopHookActive=true skips takeDecisions, so the decided request remains
+	// deliverable and Stop must report BundlePending=true.
+	stopRes, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "Stop", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", StopHookActive: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stopRes.BundlePending {
+		t.Fatalf("expected Stop to set BundlePending=true when deliverable decision remains")
+	}
+}

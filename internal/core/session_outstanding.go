@@ -271,6 +271,16 @@ func fitDecisions(list []*Request, room int) []*Request {
 		c.omitDecisionContext = true
 		if len(DecisionsText(append(slices.Clone(fit), &c))) <= room {
 			fit = append(fit, &c)
+			continue
+		}
+		// A lone non-waking decision (--followup never, etc.) cannot wake a
+		// plain Stop, so dropping it would strand it indefinitely: emit a
+		// bounded excerpt with a `wp request show` pointer instead.
+		if !r.wakes() && room >= 200 {
+			c.truncateDecisionTo = room
+			if len(DecisionsText([]*Request{&c})) <= room {
+				fit = append(fit, &c)
+			}
 		}
 	}
 	return fit

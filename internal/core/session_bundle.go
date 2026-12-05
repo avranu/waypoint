@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // bundleRoom is the maximum character budget for a mid-turn hook bundle:
@@ -230,8 +231,26 @@ func isRoundAuditMessage(ctx context.Context, q queryer, stepKey string) (bool, 
 	return strings.HasPrefix(reqKey, "review-round:"), nil
 }
 
+// trimBytesUTF8 truncates s to at most maxBytes bytes without splitting a
+// multi-byte UTF-8 rune.
+func trimBytesUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	i := maxBytes
+	for i > 0 && !utf8.RuneStart(s[i]) {
+		i--
+	}
+	return s[:i]
+}
+
 // fitMessages returns as many messages of list, in order, as MessagesText can
-// render within room bytes.
+// render within room bytes. If a lone passive message exceeds room, it is
+// truncated to fit rather than stranded (passive messages never wake a Stop on
+// their own).
 func fitMessages(list []*SessionMessage, room int) []*SessionMessage {
 	if room <= 0 {
 		return nil
@@ -240,6 +259,19 @@ func fitMessages(list []*SessionMessage, room int) []*SessionMessage {
 	for _, m := range list {
 		if len(MessagesText(append(slices.Clone(fit), m))) <= room {
 			fit = append(fit, m)
+			continue
+		}
+		if len(fit) == 0 && m.passive && room >= 200 {
+			const suffix = "\n... (truncated to fit hook context)"
+			c := *m
+			c.Body = ""
+			overhead := len(MessagesText([]*SessionMessage{&c})) + len(suffix)
+			if keep := room - overhead; keep > 0 {
+				c.Body = trimBytesUTF8(m.Body, keep) + suffix
+				if len(MessagesText([]*SessionMessage{&c})) <= room {
+					fit = append(fit, &c)
+				}
+			}
 		}
 	}
 	return fit

@@ -748,13 +748,15 @@ func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (b
 // bytes so SessionStart and UserPromptSubmit never exceed Claude Code's 10k
 // additionalContext cap and silently lose messages marked delivered (WP-1869).
 func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused, continuing bool, room int) ([]*SessionMessage, error) {
-	if room == 0 {
-		return nil, nil
-	}
+	// Always re-home orphaned messages at SessionStart even when decisions
+	// filled the start budget (room == 0), so they belong to x for later hooks.
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
 		}
+	}
+	if room == 0 {
+		return nil, nil
 	}
 	passiveOK, activeOK := true, via != "prompt"
 	promptNews, promptReviewNews := false, false
@@ -832,7 +834,16 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 		}
 	}
 	if room >= 0 {
-		out = fitMessages(out, room)
+		fitted := fitMessages(out, room)
+		// CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI) use
+		// injectSteps rather than Claude Code's 10k additionalContext cap, so a
+		// lone oversized review:/check: findings message still arrives on prompt
+		// (WP-2139).
+		if len(fitted) == 0 && via == "prompt" && cliPolledSession(x) && len(out) > 0 &&
+			!out[0].passive && (strings.HasPrefix(out[0].stepKey, "review:") || strings.HasPrefix(out[0].stepKey, "check:")) {
+			fitted = out[:1]
+		}
+		out = fitted
 		if len(out) == 0 {
 			return nil, nil
 		}

@@ -275,6 +275,7 @@ type Request struct {
 	files               []storedFile
 	omitDecisionDetails bool // fitDecisions sheds Details/context before dropping a decision (WP-1869)
 	omitDecisionContext bool
+	truncateDecisionTo  int // fitDecisions bounds lone oversized non-waking decisions with a `wp request show` pointer
 }
 
 func (r *Request) snoozed(now int64) bool {
@@ -1428,22 +1429,35 @@ func terminalAnswer(raw json.RawMessage) string {
 	return excerpt(strings.Join(parts, "\n"), 1500)
 }
 
-// takeDecisions returns the decisions the agent hasn't been told yet and
 // takeDecisions returns the session's undelivered decided requests and marks
 // them delivered: those of this session at Stop; at SessionStart also those of
-// earlier sessions in the same worktree.
+// earlier sessions in the same worktree (re-homing any overflow to x so later
+// hooks on x deliver them).
 //
 // A decision that needs no follow-up (WP-176: the request said never, or only
 // for other answers) is left for bundled calls, the start of a turn (SessionStart,
 // UserPromptSubmit), and not used to continue an agent at a Stop.
 //
 // When room > 0 (hooks with Claude Code's 10k additionalContext cap, WP-1869),
-// only as many decisions as fit within room bytes of DecisionsText are marked
-// delivered; overflow decisions remain undelivered for the next tool call or
-// turn so nothing is truncated and lost. If the first decision alone exceeds
-// room, that single decision is still delivered so non-waking decisions cannot
-// stall forever.
+// fitDecisions keeps as many decisions as fit within room bytes of
+// DecisionsText; overflow decisions remain undelivered for the next tool call
+// or turn. If a lone decision still exceeds room after shedding Details and
+// Context, waking ones wait for Stop (which has no 10k cap) while non-waking
+// ones are delivered as a bounded excerpt with a `wp request show` pointer so
+// they are never stranded.
 func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool, room int) ([]*Request, error) {
+	if start && x.Cwd != "" {
+		// Re-home undelivered decided requests from earlier sessions in this
+		// worktree to x.ID before fitting the SessionStart budget so overflow
+		// stays owned by x and is delivered by x's next bundle/prompt/Stop.
+		rehomeWhere, rehomeArgs := decisionsWhere(actor, x, true)
+		rehomeArgs = append([]any{x.ID}, rehomeArgs...)
+		rehomeArgs = append(rehomeArgs, x.ID)
+		// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET session_id = ? WHERE id IN (SELECT r.id FROM requests r WHERE `+rehomeWhere+` AND r.session_id != ?)`, rehomeArgs...); err != nil {
+			return nil, err
+		}
+	}
 	where, args := decisionsWhere(actor, x, start)
 	ids, err := queryIDs(ctx, t, `SELECT r.id FROM requests r WHERE `+where+` ORDER BY r.id LIMIT 50`, args...)
 	if err != nil || len(ids) == 0 {
@@ -1707,7 +1721,15 @@ func DecisionsText(list []*Request) string {
 			}
 		}
 	}
-	return b.String()
+	out := b.String()
+	if len(list) == 1 && list[0].truncateDecisionTo > 0 && len(out) > list[0].truncateDecisionTo {
+		ref := cmp(list[0].Code, list[0].Ref)
+		suffix := fmt.Sprintf("\n... (truncated to fit hook context; run `wp request show %s` for the full decision)\n", ref)
+		if keep := list[0].truncateDecisionTo - len(suffix); keep > 0 {
+			out = trimBytesUTF8(out, keep) + suffix
+		}
+	}
+	return out
 }
 
 // decisionDetailsMax bounds the request body included in DecisionsText so the
