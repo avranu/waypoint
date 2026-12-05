@@ -36,6 +36,11 @@ const (
 	// MaxMultiModelConcurrentGateway is the maximum configurable concurrent
 	// gateway limit for council rounds (pinned to core.GatewayTasksInFlight in tests).
 	MaxMultiModelConcurrentGateway = 6
+
+	// DefaultEfficacyDays and MaxEfficacyDays bound the quality pipeline
+	// efficacy lookback window across store, API, and CLI (WP-2104).
+	DefaultEfficacyDays = 30
+	MaxEfficacyDays     = 365
 )
 
 // DefaultCouncilFamilies is the default ordered set of model families for
@@ -115,6 +120,13 @@ func (m MultiModelConfig) ShouldRunMultiModel(stakesTier string, roundIdx int) b
 // modelSlugRE rejects whitespace, shell metacharacters, and leading hyphens
 // so model strings can never be interpreted as CLI flags (audit M3).
 var modelSlugRE = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
+
+// ValidModelSlug reports whether s is a safe, non-empty model identifier
+// (starts with alphanumeric, at most 80 chars, no whitespace or shell
+// metacharacters). Shared by override validation and the runner (WP-2104).
+func ValidModelSlug(s string) bool {
+	return modelSlugRE.MatchString(s)
+}
 
 var (
 	codeAndTestsDiffs = []string{DiffCode, DiffTestsOnly, DiffMixed}
@@ -299,13 +311,13 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 		}
 		if c.Model != nil {
 			m := strings.TrimSpace(*c.Model)
-			if m != "" && !modelSlugRE.MatchString(m) {
+			if m != "" && !ValidModelSlug(m) {
 				return kernel.Invalid("invalid model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
 			}
 		}
 		if c.JudgeModel != nil {
 			m := strings.TrimSpace(*c.JudgeModel)
-			if m != "" && !modelSlugRE.MatchString(m) {
+			if m != "" && !ValidModelSlug(m) {
 				return kernel.Invalid("invalid judge_model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
 			}
 		}
@@ -383,7 +395,7 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 				t := strings.TrimSpace(*rawTarget)
 				if t != "" {
 					cli, mod, ok := strings.Cut(t, "/")
-					if !ok || cli == "" || mod == "" || !modelSlugRE.MatchString(cli) || !modelSlugRE.MatchString(mod) {
+					if !ok || cli == "" || mod == "" || !ValidModelSlug(cli) || !ValidModelSlug(mod) {
 						return kernel.Invalid("invalid target %q for family %q: expected cli/model", t, rawFam)
 					}
 					if !knownAuditCLIs[strings.ToLower(cli)] {

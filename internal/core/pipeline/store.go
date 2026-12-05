@@ -23,6 +23,9 @@ type RoleChecker struct {
 	// RequireEdit gates custom pre-task command text; unset, nobody reads it
 	// through GetPipeline.
 	RequireEdit func(ctx context.Context, actor *kernel.Actor, projectID int64) error
+	// ResolveIssueInProject resolves issueKey for actor and verifies it belongs
+	// to projectID (returning kernel.ErrNotFound otherwise).
+	ResolveIssueInProject func(ctx context.Context, actor *kernel.Actor, projectID int64, issueKey string) (int64, error)
 }
 
 // Store provides low-level persistence for quality pipeline configuration and
@@ -172,6 +175,16 @@ func (s *Service) ListCheckRunsFiltered(ctx context.Context, actor *kernel.Actor
 	}
 	if err := s.roles.RequireRead(ctx, actor, pid); err != nil {
 		return nil, err
+	}
+	if key := strings.TrimSpace(f.IssueKey); key != "" {
+		if s.roles.ResolveIssueInProject == nil {
+			return nil, kernel.ErrNotFound
+		}
+		id, err := s.roles.ResolveIssueInProject(ctx, actor, pid, key)
+		if err != nil {
+			return nil, err
+		}
+		f.IssueID = id
 	}
 	return s.st.ListCheckRunsFiltered(ctx, pid, f)
 }
@@ -732,8 +745,8 @@ func (st *Store) ListCheckRunsFiltered(ctx context.Context, projectID int64, f L
 	hasSince, sinceMS := 0, int64(0)
 	if f.Days > 0 {
 		days := f.Days
-		if days > 365 {
-			days = 365
+		if days > MaxEfficacyDays {
+			days = MaxEfficacyDays
 		}
 		hasSince = 1
 		sinceMS = st.k.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()
@@ -822,8 +835,8 @@ func (st *Store) ListCheckRunsFiltered(ctx context.Context, projectID int64, f L
 // Efficacy computes per-check confirmation rate, author-settled precision,
 // Bayesian prior weight, latency, cost, and on-read threshold alarms.
 func (st *Store) Efficacy(ctx context.Context, projectID int64, repo string, days int) (*EfficacyReport, error) {
-	if days <= 0 || days > 365 {
-		days = 30
+	if days <= 0 || days > MaxEfficacyDays {
+		days = DefaultEfficacyDays
 	}
 	normRepo := NormalizeRepo(repo)
 	since := st.k.Now().Add(-time.Duration(days) * 24 * time.Hour).UnixMilli()

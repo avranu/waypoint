@@ -611,7 +611,7 @@ func cmdPipelineRuns(c *cli, args []string) error {
 func cmdQualityPipelineReport(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	days := fs.Int("days", 30, "look back `N` days")
+	days := fs.Int("days", core.PipelineDefaultEfficacyDays, "look back `N` days")
 	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err

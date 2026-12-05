@@ -1,6 +1,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -514,5 +515,210 @@ func TestPipelineKnownChecksMatchPanelChecks(t *testing.T) {
 				t.Fatalf("check %q EveryRound=%v != panelChecks.every=%v", meta.ID, meta.EveryRound, every)
 			}
 		}
+	}
+}
+
+// TestInsertHelperRunsMirrorsVerdictMapping exercises insertHelperRuns ->
+// quality_check_runs end-to-end across every mirrored helper run outcome
+// (failed->error, stopped/skipped/unanswered->skipped, no leads->pass,
+// unconfirmed or confirmed leads->fail, and verify/combine excluded) (WP-2103 / 2382.27).
+func TestInsertHelperRunsMirrorsVerdictMapping(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "WP", "kanban")
+	now := e.s.nowMS()
+
+	fRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-v', 'github', 'https://github.com', ?)`, now)
+	if err != nil {
+		t.Fatalf("insert forge: %v", err)
+	}
+	fid, _ := fRes.LastInsertId()
+	aRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'done', 'grok', 'review-round:777', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
+	if err != nil {
+		t.Fatalf("insert audit: %v", err)
+	}
+	aid, _ := aRes.LastInsertId()
+
+	// Answered audit: failed -> error, stopped -> skipped, skipped -> skipped,
+	// clean done -> pass, unconfirmed lead -> fail, confirmed lead -> fail;
+	// verify and combine are internal meta-helpers and must not be mirrored.
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aid, []AuditHelperRun{
+			{Check: "goals", State: "failed", Error: "runner timeout"},
+			{Check: "assumptions", State: "stopped", Error: "cancelled"},
+			{Check: "claims", State: "skipped", Error: "claude unavailable"},
+			{Check: "regressions", State: "done"},
+			{Check: "complete", State: "done", Leads: []PanelLead{{ID: "complete.1", Title: "Unconfirmed lead", Severity: "medium"}}},
+			{Check: "tests", State: "done", Leads: []PanelLead{{ID: "tests.1", Title: "Confirmed lead", Severity: "high", Confirmed: true}}},
+			{Check: helperVerify, State: "done"},
+			{Check: helperCombine, State: "done"},
+		}, true, now)
+	}); err != nil {
+		t.Fatalf("insertHelperRuns answered: %v", err)
+	}
+
+	// Unanswered audit: even state=done with no leads must mirror as skipped ("reviewer unanswered"), never pass.
+	aUnRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'failed', 'grok', 'review-round:778', 'review', ?)`, p.ID, fid, e.admin.ID(), now)
+	if err != nil {
+		t.Fatalf("insert unanswered audit: %v", err)
+	}
+	aUnID, _ := aUnRes.LastInsertId()
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aUnID, []AuditHelperRun{
+			{Check: "design", State: "done"},
+		}, false, now)
+	}); err != nil {
+		t.Fatalf("insertHelperRuns unanswered: %v", err)
+	}
+
+	runs, err := e.s.ListCheckRunsFiltered(ctx, e.admin, p.Key, PipelineListCheckRunsFilter{Limit: 50})
+	if err != nil {
+		t.Fatalf("ListCheckRunsFiltered: %v", err)
+	}
+	byCheck := make(map[string]PipelineCheckRunRecord, len(runs))
+	for _, r := range runs {
+		byCheck[r.CheckName] = r
+	}
+	if _, ok := byCheck[helperVerify]; ok {
+		t.Fatalf("helperVerify must not be mirrored into quality_check_runs")
+	}
+	if _, ok := byCheck[helperCombine]; ok {
+		t.Fatalf("helperCombine must not be mirrored into quality_check_runs")
+	}
+
+	want := map[string]struct {
+		verdict   string
+		findings  int
+		confirmed int
+		summary   string
+	}{
+		"goals":       {pipeline.VerdictError, 0, 0, "runner timeout"},
+		"assumptions": {pipeline.VerdictSkipped, 0, 0, "cancelled"},
+		"claims":      {pipeline.VerdictSkipped, 0, 0, "claude unavailable"},
+		"regressions": {pipeline.VerdictPass, 0, 0, ""},
+		"complete":    {pipeline.VerdictFail, 1, 0, ""},
+		"tests":       {pipeline.VerdictFail, 1, 1, ""},
+		"design":      {pipeline.VerdictSkipped, 0, 0, "reviewer unanswered"},
+	}
+	if len(byCheck) != len(want) {
+		t.Fatalf("mirrored run count = %d, want %d (%+v)", len(byCheck), len(want), byCheck)
+	}
+	for chk, w := range want {
+		got, ok := byCheck[chk]
+		if !ok {
+			t.Fatalf("missing mirrored run for check %q", chk)
+		}
+		if got.Verdict != w.verdict || got.FindingsCount != w.findings || got.ConfirmedCount != w.confirmed || got.Summary != w.summary {
+			t.Errorf("check %q: got verdict=%q findings=%d confirmed=%d summary=%q; want verdict=%q findings=%d confirmed=%d summary=%q",
+				chk, got.Verdict, got.FindingsCount, got.ConfirmedCount, got.Summary, w.verdict, w.findings, w.confirmed, w.summary)
+		}
+	}
+}
+
+// TestMarkAuditFindingsConfirmedWithIssueSeverityAndCoreIssueScope verifies:
+// (1) high-severity finding confirmed WITH an issue attached still counts as Fixed
+// (held), while medium confirmed WITH a non-void issue is filed (excluded), and
+// confirming against a canceled issue is refused (WP-2103 / 2382.32);
+// (2) Service.ListCheckRunsFiltered itself enforces project scoping for IssueKey
+// (returning ErrNotFound for another project's issue) without relying on API code
+// (WP-2104 / 2382.44).
+func TestMarkAuditFindingsConfirmedWithIssueSeverityAndCoreIssueScope(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	pA := e.project(e.admin, "WPA", "kanban")
+	pB := e.project(e.admin, "WPB", "kanban")
+	now := e.s.nowMS()
+
+	issA, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: pA.Key, Title: "Follow-up A"})
+	if err != nil {
+		t.Fatalf("CreateIssue A: %v", err)
+	}
+	issB, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: pB.Key, Title: "Issue in B"})
+	if err != nil {
+		t.Fatalf("CreateIssue B: %v", err)
+	}
+	canceledIss, err := e.s.CreateIssue(ctx, e.admin, IssueInput{Project: pA.Key, Title: "Canceled follow-up"})
+	if err != nil {
+		t.Fatalf("CreateIssue canceled: %v", err)
+	}
+	// Move canceledIss to a canceled status.
+	var cancelStatusID int64
+	if err := e.s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1`, pA.ID).Scan(&cancelStatusID); err != nil {
+		t.Fatalf("find canceled status: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(ctx, `UPDATE issues SET status_id = ? WHERE id = ?`, cancelStatusID, canceledIss.ID); err != nil {
+		t.Fatalf("cancel issue: %v", err)
+	}
+
+	fRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO forges(name, kind, base_url, created_at) VALUES ('gh-m', 'github', 'https://github.com', ?)`, now)
+	if err != nil {
+		t.Fatalf("insert forge: %v", err)
+	}
+	fid, _ := fRes.LastInsertId()
+	aRes, err := e.s.db.W.ExecContext(ctx, `INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'done', 'grok', 'review-round:888', 'review', ?)`, pA.ID, fid, e.admin.ID(), now)
+	if err != nil {
+		t.Fatalf("insert audit: %v", err)
+	}
+	aid, _ := aRes.LastInsertId()
+
+	if err := e.s.write(ctx, e.admin, func(t *tx) error {
+		return e.s.insertHelperRuns(ctx, t, aid, []AuditHelperRun{{
+			Check: "security", State: "done", Model: "haiku",
+			Leads: []PanelLead{
+				{ID: "security.1", Title: "High issue", Severity: "high", Confirmed: true},
+				{ID: "security.2", Title: "Medium issue", Severity: "medium", Confirmed: true},
+			},
+		}}, true, now)
+	}); err != nil {
+		t.Fatalf("insertHelperRuns: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, lead) VALUES
+		 (?, 1, 'High finding', 'a.go', 10, 'high', 'p', 'open', 'security.1'),
+		 (?, 2, 'Medium finding', 'a.go', 20, 'medium', 'p', 'open', 'security.2')`,
+		aid, aid); err != nil {
+		t.Fatalf("insert findings: %v", err)
+	}
+
+	// Confirming a finding against a canceled issue must be refused (filingVoidOfArg).
+	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.2", aid)}, State: "confirmed", Issue: canceledIss.Key, Note: "canceled",
+	}); err == nil {
+		t.Fatalf("expected confirming finding with canceled issue to fail")
+	}
+
+	// High finding confirmed WITH open issue attached: high/critical cannot be
+	// handed off as filed, so syncAuditCheckRunMarks counts it as Fixed (held).
+	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.1", aid)}, State: "confirmed", Issue: issA.Key, Note: "tracked high",
+	}); err != nil {
+		t.Fatalf("MarkAuditFindings high+issue: %v", err)
+	}
+	// Medium finding confirmed WITH open issue attached: filed -> excluded from Fixed/Rejected.
+	if _, err := e.s.MarkAuditFindings(ctx, e.admin, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.2", aid)}, State: "confirmed", Issue: issA.Key, Note: "filed medium",
+	}); err != nil {
+		t.Fatalf("MarkAuditFindings medium+issue: %v", err)
+	}
+
+	rep, err := e.s.PipelineEfficacy(ctx, e.admin, pA.Key, "org/app", 30)
+	if err != nil || len(rep.ByCheck) != 1 {
+		t.Fatalf("PipelineEfficacy: %+v %v", rep, err)
+	}
+	if rep.ByCheck[0].Fixed != 1 || rep.ByCheck[0].Rejected != 0 {
+		t.Fatalf("expected Fixed=1 (high confirmed+issue counts as held; medium confirmed+issue filed), Rejected=0; got %+v", rep.ByCheck[0])
+	}
+
+	// Core-owned IssueKey project scoping in ListCheckRunsFiltered (WP-2104 / 2382.44):
+	// querying WPA with an issue key from WPB must return ErrNotFound directly from core.
+	if _, err := e.s.ListCheckRunsFiltered(ctx, e.admin, pA.Key, PipelineListCheckRunsFilter{IssueKey: issB.Key}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("ListCheckRunsFiltered cross-project IssueKey = %v, want ErrNotFound", err)
+	}
+	// Same-project IssueKey succeeds cleanly.
+	if _, err := e.s.ListCheckRunsFiltered(ctx, e.admin, pA.Key, PipelineListCheckRunsFilter{IssueKey: issA.Key}); err != nil {
+		t.Fatalf("ListCheckRunsFiltered same-project IssueKey: %v", err)
 	}
 }

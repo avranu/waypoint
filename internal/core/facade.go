@@ -331,11 +331,17 @@ func PipelineAggregateFindings(in []PipelineAggregatedFinding, maxFindings int) 
 // PipelineNormalizeRepo normalizes a repository slug ("Owner/Repo.git" -> "owner/repo").
 func PipelineNormalizeRepo(repo string) string { return pipeline.NormalizeRepo(repo) }
 
-// PipelineSimulate limits re-exported so cmd/wp and internal/api stay in sync
-// with internal/core/pipeline (WP-2078).
+// PipelineValidModelSlug reports whether s is a safe, non-empty model slug
+// (matching pipeline override validation; WP-2104).
+func PipelineValidModelSlug(s string) bool { return pipeline.ValidModelSlug(s) }
+
+// PipelineSimulate and efficacy window limits re-exported so cmd/wp and
+// internal/api stay in sync with internal/core/pipeline (WP-2078, WP-2104).
 const (
 	PipelineMaxSimulateDiffBytes = pipeline.MaxSimulateDiffBytes
 	PipelineMaxSimulateRound     = pipeline.MaxSimulateRound
+	PipelineDefaultEfficacyDays  = pipeline.DefaultEfficacyDays
+	PipelineMaxEfficacyDays      = pipeline.MaxEfficacyDays
 )
 
 // PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom

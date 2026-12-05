@@ -320,6 +320,26 @@ func (e *helperEnv) after() time.Duration {
 	return d
 }
 
+// validateHelperModel validates raw with the pipeline's single model-slug
+// validator (WP-2104). Blank input silently uses fallback; non-blank invalid
+// values return fallback alongside a warning line to log.
+func validateHelperModel(raw, fallback, role string) (model, warn string) {
+	m := strings.TrimSpace(raw)
+	if m == "" {
+		return fallback, ""
+	}
+	if !core.PipelineValidModelSlug(m) {
+		return fallback, fmt.Sprintf("Helper %s: rejected invalid model %q; falling back to %q\n", role, m, fallback)
+	}
+	return m, ""
+}
+
+func (e *helperEnv) logWarning(msg string) {
+	if msg != "" && e.run != nil && e.run.out != nil {
+		_, _ = fmt.Fprint(e.run.out, msg)
+	}
+}
+
 // panelWork is the panel's two stages (see the header).
 func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, r *auditRange, checks []panelCheck, reused []helperRun) {
 	var log, history, base string
@@ -329,14 +349,19 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 	}
 	stage, cancel := context.WithTimeout(ctx, budget(ctx, panelStageBudget(checks), e.after()))
 	runs := make([]helperRun, len(checks))
+	warns := make([][]string, len(checks))
 	e.fanN(len(checks), panelConcurrency(checks), func(i int) {
 		c := checks[i]
 		start := time.Now()
 		model := e.h.Model
 		// Another model needs execModel; without it the default runs, and the
 		// run record must name the model that ran (2382.38).
-		if m := strings.TrimSpace(c.Model); m != "" && !strings.HasPrefix(m, "-") && e.execModel != nil {
-			model = m
+		if e.execModel != nil {
+			var warn string
+			model, warn = validateHelperModel(c.Model, e.h.Model, "panel check "+c.Name)
+			if warn != "" {
+				warns[i] = append(warns[i], warn)
+			}
 		}
 		var out json.RawMessage
 		var cost float64
@@ -357,6 +382,11 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 				r.State = "done"
 				r.Leads, r.Cut, r.dropWhy = pruneLeads(e.work, got.Leads)
 				if c.JudgePrompt != "" && len(r.Leads) > 0 {
+					jm, jwarn := validateHelperModel(c.JudgeModel, "sonnet", "judge "+c.Name)
+					if jwarn != "" {
+						warns[i] = append(warns[i], jwarn)
+					}
+					c.JudgeModel = jm
 					kept, jcut, omitted, jmodel, jcost, jerr := e.runJudgeStage(stage, c, r.Leads)
 					r.CostUSD += jcost
 					r.JudgeModel = jmodel
@@ -390,6 +420,9 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 		runs[i] = r
 	})
 	cancel()
+	for _, ws := range warns {
+		pj.logs = append(pj.logs, ws...)
+	}
 	mergeLeads(runs)
 	for i := range runs {
 		r := &runs[i]
@@ -1267,9 +1300,9 @@ func (e *helperEnv) haikuRun(parent context.Context, prompt, schema string, limi
 }
 
 func (e *helperEnv) haikuRunModel(parent context.Context, model, prompt, schema string, limit time.Duration) (json.RawMessage, float64, error) {
-	if strings.TrimSpace(model) == "" || strings.HasPrefix(strings.TrimSpace(model), "-") {
-		model = e.h.Model
-	}
+	var warn string
+	model, warn = validateHelperModel(model, e.h.Model, "run")
+	e.logWarning(warn)
 	ctx, cancel := context.WithTimeout(parent, limit)
 	defer cancel()
 	drv, err := claudeDriver(agentJob{CLI: "claude", Model: model, ReadOnly: true, Permission: "read", JSONSchema: schema}, prompt, e.work)
@@ -1762,10 +1795,9 @@ func combinePrompt(findings []any, leads []panelLead) string {
 // decisions for non-empty candidates return an explicit error so failures are
 // never silently treated as a clean pass (WP-2068, audit H4).
 func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates []panelLead) (kept, cut []panelLead, omitted int, judgeModel string, cost float64, err error) {
-	judgeModel = strings.TrimSpace(c.JudgeModel)
-	if judgeModel == "" || strings.HasPrefix(judgeModel, "-") {
-		judgeModel = "sonnet"
-	}
+	var warn string
+	judgeModel, warn = validateHelperModel(c.JudgeModel, "sonnet", "judge "+c.Name)
+	e.logWarning(warn)
 	esc := strings.NewReplacer("<", "‹", ">", "›")
 	var b strings.Builder
 	b.WriteString(strings.TrimSpace(c.JudgePrompt))

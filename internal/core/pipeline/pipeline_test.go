@@ -500,3 +500,128 @@ func TestListCheckRunsFilteredFieldsWindowLimitAndLikeEscape(t *testing.T) {
 		}
 	}
 }
+
+// TestSavePipelineValidationStoresNothingAndCleanOverride covers save-time
+// validation through SavePipeline (unknown check, invalid model, >64 checks,
+// 80-char boundary) verifying rejected saves store nothing, plus CleanOverride
+// trimming/deduplication/pruning (WP-2103 / 2382.33).
+func TestSavePipelineValidationStoresNothingAndCleanOverride(t *testing.T) {
+	ctx := context.Background()
+	env := kerneltest.New(t)
+	admin := env.User("admin", true)
+	nowMS := env.K.NowMS()
+	res, err := env.K.DB.W.ExecContext(ctx,
+		`INSERT INTO projects(key, name, created_at, updated_at) VALUES ('WP', 'Waypoint', ?, ?)`, nowMS, nowMS)
+	if err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	pid, _ := res.LastInsertId()
+	_, svc := New(env.K, RoleChecker{
+		ProjectIDByKey: func(_ context.Context, key string) (int64, error) {
+			if key == "WP" {
+				return pid, nil
+			}
+			return 0, kernel.ErrNotFound
+		},
+		RequireRead:  func(_ context.Context, _ *kernel.Actor, _ int64) error { return nil },
+		RequireOwner: func(_ context.Context, _ *kernel.Actor, _ int64) error { return nil },
+	})
+
+	// Seed a known-good v1 override so we can prove rejected saves never mutate or bump version.
+	seeded, err := svc.SavePipeline(ctx, admin, "WP", "org/app", SaveOverrideInput{
+		ExpectedVersion: ptrInt(0),
+		Overrides: ConfigOverride{
+			Checks: map[string]CheckOverride{"tests": {Model: ptrStr("sonnet")}},
+		},
+	})
+	if err != nil || seeded.Version != 1 {
+		t.Fatalf("seed v1: %+v %v", seeded, err)
+	}
+
+	tooMany := make(map[string]CheckOverride, 65)
+	for i := 0; i < 65; i++ {
+		tooMany[strings.Repeat("k", 1)+string(rune('a'+i%26))+strings.Repeat("x", i/26)] = CheckOverride{Enabled: ptrBool(false)}
+	}
+	model80 := strings.Repeat("m", 80)
+	model81 := strings.Repeat("m", 81)
+
+	badCases := []struct {
+		name    string
+		ov      ConfigOverride
+		wantErr string
+	}{
+		{"unknown check", ConfigOverride{Checks: map[string]CheckOverride{"no_such_check": {Enabled: ptrBool(false)}}}, "unknown check"},
+		{"flag model", ConfigOverride{Checks: map[string]CheckOverride{"tests": {Model: ptrStr("--evil")}}}, "invalid model"},
+		{"shell metachar model", ConfigOverride{Checks: map[string]CheckOverride{"tests": {Model: ptrStr("haiku;id")}}}, "invalid model"},
+		{"judge model invalid", ConfigOverride{Checks: map[string]CheckOverride{"improve": {JudgeModel: ptrStr("-bad")}}}, "invalid judge_model"},
+		{"over 64 checks", ConfigOverride{Checks: tooMany}, "too many check overrides"},
+		{"81-char model", ConfigOverride{Checks: map[string]CheckOverride{"tests": {Model: ptrStr(model81)}}}, "invalid model"},
+		{"81-char judge_model", ConfigOverride{Checks: map[string]CheckOverride{"improve": {JudgeModel: ptrStr(model81)}}}, "invalid judge_model"},
+	}
+	for _, tc := range badCases {
+		_, err := svc.SavePipeline(ctx, admin, "WP", "org/app", SaveOverrideInput{
+			ExpectedVersion: ptrInt(1),
+			Overrides:       tc.ov,
+		})
+		if !kernel.IsInvalid(err) || !strings.Contains(err.Error(), tc.wantErr) {
+			t.Fatalf("%s: expected InvalidError containing %q, got %v", tc.name, tc.wantErr, err)
+		}
+		got, err := svc.GetPipeline(ctx, admin, "WP", "org/app")
+		if err != nil {
+			t.Fatalf("%s: GetPipeline: %v", tc.name, err)
+		}
+		if got.Version != 1 || got.RepoOverride.Checks["tests"].Model == nil || *got.RepoOverride.Checks["tests"].Model != "sonnet" || len(got.RepoOverride.Checks) != 1 {
+			t.Fatalf("%s: rejected save mutated stored state: v=%d ov=%+v", tc.name, got.Version, got.RepoOverride)
+		}
+	}
+
+	// Exact 80-char model slug is accepted at the upper boundary.
+	saved80, err := svc.SavePipeline(ctx, admin, "WP", "org/app", SaveOverrideInput{
+		ExpectedVersion: ptrInt(1),
+		Overrides:       ConfigOverride{Checks: map[string]CheckOverride{"tests": {Model: ptrStr(model80)}}},
+	})
+	if err != nil || saved80.Version != 2 || saved80.Effective.Checks["tests"].Model != model80 {
+		t.Fatalf("80-char model boundary failed: %+v %v", saved80, err)
+	}
+
+	// CleanOverride trims whitespace, drops empty/blank entries, lowercases modes,
+	// deduplicates lists, and omits empty nested structs.
+	globs := []string{"  *.tsx ", "", "*.tsx", "web/**"}
+	fams := []string{" Grok ", "grok", "", "GEMINI"}
+	stakes := []string{" High ", "high", " "}
+	cleaned := CleanOverride(ConfigOverride{
+		Checks: map[string]CheckOverride{
+			"tests":  {Model: ptrStr("  sonnet  "), JudgeModel: ptrStr("   ")},
+			"claims": {Model: ptrStr("  ")}, // becomes empty -> dropped
+		},
+		Deterministic: map[string]DeterministicOverride{
+			"secrets":        {Mode: ptrStr("  WARN ")},
+			"ui_screenshots": {UIGlobs: &globs},
+			"diff_hygiene":   {Mode: ptrStr("  ")}, // becomes empty -> dropped
+		},
+		Loop:       &LoopPolicyOverride{},
+		Aggregator: &AggregatorOverride{},
+		MultiModel: &MultiModelOverride{
+			Families:      &fams,
+			TriggerStakes: &stakes,
+		},
+	})
+	if len(cleaned.Checks) != 1 || cleaned.Checks["tests"].Model == nil || *cleaned.Checks["tests"].Model != "sonnet" || cleaned.Checks["tests"].JudgeModel != nil {
+		t.Fatalf("CleanOverride checks = %+v", cleaned.Checks)
+	}
+	if _, ok := cleaned.Checks["claims"]; ok {
+		t.Fatalf("CleanOverride should drop empty check override: %+v", cleaned.Checks)
+	}
+	if len(cleaned.Deterministic) != 2 || *cleaned.Deterministic["secrets"].Mode != "warn" {
+		t.Fatalf("CleanOverride deterministic = %+v", cleaned.Deterministic)
+	}
+	if !slices.Equal(*cleaned.Deterministic["ui_screenshots"].UIGlobs, []string{"*.tsx", "web/**"}) {
+		t.Fatalf("CleanOverride ui_globs = %v", *cleaned.Deterministic["ui_screenshots"].UIGlobs)
+	}
+	if cleaned.Loop != nil || cleaned.Aggregator != nil {
+		t.Fatalf("CleanOverride should drop empty Loop/Aggregator: loop=%+v agg=%+v", cleaned.Loop, cleaned.Aggregator)
+	}
+	if cleaned.MultiModel == nil || !slices.Equal(*cleaned.MultiModel.Families, []string{"grok", "gemini"}) || !slices.Equal(*cleaned.MultiModel.TriggerStakes, []string{"high"}) {
+		t.Fatalf("CleanOverride multi_model = %+v", cleaned.MultiModel)
+	}
+}

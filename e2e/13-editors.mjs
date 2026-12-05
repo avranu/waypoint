@@ -163,6 +163,97 @@ async function run(width, scheme) {
       },
       check: async () => (await combo("Who")) === "the watchers",
     },
+    {
+      family: "Parallel",
+      verbs: ["run these steps in parallel", "add a comment", "add the tag"],
+      build: async () => {
+        await choose("Trigger", "a linked pull request is merged");
+        // Positive control: top-level picker offers Repeat steps before we check its absence inside parallel.
+        await dialog.getByRole("button", { name: "choose an action" }).click();
+        await page.getByPlaceholder("Find an action…").fill("repeat");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Repeat steps", { exact: true }) })
+            .count()) === 1,
+          `${tag} Parallel: top-level picker offers Repeat steps`,
+        );
+        await page.getByPlaceholder("Find an action…").fill("Run in parallel");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Run in parallel", { exact: true }) })
+          .first()
+          .click();
+        // Attempting to submit an empty parallel block shows its validation error and blocks save (WP-2103 / 2382.36).
+        await dialog.getByRole("button", { name: "Create" }).click();
+        await dialog.getByText("Add the steps to run in parallel").waitFor();
+        ok(
+          await dialog.isVisible(),
+          `${tag} Parallel: empty parallel block blocks Create`,
+        );
+        // Nested action picker rejects nested parallel and repeat blocks.
+        const nestedAddFirst = dialog.getByRole("button", {
+          name: "choose an action",
+        });
+        await nestedAddFirst.click();
+        await page.getByPlaceholder("Find an action…").fill("parallel");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Run in parallel", { exact: true }) })
+            .count()) === 0,
+          `${tag} Parallel: nested Run in parallel is not offered`,
+        );
+        await page.getByPlaceholder("Find an action…").fill("repeat");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Repeat steps", { exact: true }) })
+            .count()) === 0,
+          `${tag} Parallel: nested Repeat steps is not offered`,
+        );
+        // Pick first branch inside the parallel block.
+        await page.getByPlaceholder("Find an action…").fill("Add a comment");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add a comment", { exact: true }) })
+          .first()
+          .click();
+        await dialog
+          .getByLabel("Comment", { exact: true })
+          .fill("Parallel branch comment");
+        // Pick second branch inside the parallel block (the nested "and then…" button).
+        await dialog
+          .getByRole("button", { name: "and then…" })
+          .first()
+          .click();
+        await page.getByPlaceholder("Find an action…").fill("Add tag");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add tag", { exact: true }) })
+          .first()
+          .click();
+        await dialog.getByLabel("Tag", { exact: true }).fill("parallel-ok");
+      },
+      want: {
+        trigger: { event: "pr_merged" },
+        actions: [
+          {
+            type: "parallel",
+            max_concurrency: 4,
+            steps: [
+              { type: "comment", message: "Parallel branch comment" },
+              { type: "add_label", value: "parallel-ok" },
+            ],
+          },
+        ],
+      },
+      check: async () =>
+        (await dialog.getByLabel("Comment", { exact: true }).inputValue()) ===
+          "Parallel branch comment" &&
+        (await dialog.getByLabel("Tag", { exact: true }).inputValue()) ===
+          "parallel-ok",
+    },
   ];
   for (const c of cases) {
     const name = `e2e ${c.family} ${tag}`;

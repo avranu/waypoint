@@ -297,6 +297,16 @@ func New(d *db.DB, cfg Config, log *slog.Logger) *Service {
 		RequireEdit: func(ctx context.Context, actor *kernel.Actor, projectID int64) error {
 			return s.requireProjectRole(ctx, s.db.R, actor, projectID, RoleEditor)
 		},
+		ResolveIssueInProject: func(ctx context.Context, actor *kernel.Actor, projectID int64, issueKey string) (int64, error) {
+			iss, err := s.GetIssue(ctx, actor, issueKey)
+			if err != nil {
+				return 0, err
+			}
+			if iss.ProjectID != projectID {
+				return 0, ErrNotFound
+			}
+			return iss.ID, nil
+		},
 	})
 	s.k.Persist(persistedKinds...)
 	s.k.OnEmit(noteSession)

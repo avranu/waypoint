@@ -962,3 +962,345 @@ func TestReconcileWaitingRunsRecoversStrandedWait(t *testing.T) {
 		t.Fatalf("legitimately waiting run was spuriously requeued: status = %s, want waiting", got.Status)
 	}
 }
+
+// TestAutomationParallelMultipleWaitForChildren verifies a parallel block with
+// two or more event-driven wait_for children parks all waits, wakes on the
+// first resolved wait while keeping the remaining wait parked, and completes
+// once every wait resolves (WP-2103 / 2382.29).
+func TestAutomationParallelMultipleWaitForChildren(t *testing.T) {
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "MultiWait", "")
+	i1 := e.issue(e.admin, IssueInput{Project: p.Key, Title: "First watched"})
+	i2 := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Second watched"})
+	other := e.issue(e.admin, IssueInput{Project: p.Key, Title: "Unrelated"})
+
+	a := e.addAuto(p, "ParallelTwoWaitFor", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{
+					{Type: "wait_for", ID: "w1", Extra: map[string]any{"event": EvIssueCommented, "key": "issue:" + i1.Key, "timeout": "1h"}},
+					{Type: "wait_for", ID: "w2", Extra: map[string]any{"event": EvIssueCommented, "key": "issue:" + i2.Key, "timeout": "1h"}},
+				},
+			},
+			{
+				Type:  "create_issue",
+				ID:    "joined",
+				Title: "Both resolved: {{.Steps.w1.Event.IssueKey}} & {{.Steps.w2.Event.IssueKey}} ({{.Steps.fan.Succeeded}}/{{.Steps.fan.Branches}})",
+			},
+		},
+	})
+
+	run := e.manual(a, nil)
+	e.s.DrainAutomationRuns(ctx)
+
+	openWaits := func() int {
+		t.Helper()
+		var n int
+		if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM automation_waits WHERE run_id = ? AND resolved_at IS NULL`, run.ID).Scan(&n); err != nil {
+			t.Fatalf("count open waits: %v", err)
+		}
+		return n
+	}
+
+	got := e.run(run.ID)
+	if got.Status != RunWaiting || openWaits() != 2 {
+		t.Fatalf("initial park: status=%s openWaits=%d, want waiting with 2 open waits", got.Status, openWaits())
+	}
+	if w1, w2 := stepByID(got, "w1"), stepByID(got, "w2"); w1 == nil || w1.Status != "waiting" || w2 == nil || w2.Status != "waiting" {
+		t.Fatalf("expected both w1 and w2 waiting, got w1=%+v w2=%+v", w1, w2)
+	}
+
+	// Unrelated issue comment must not wake the run.
+	if _, err := e.s.AddComment(ctx, e.admin, other.Key, "noise"); err != nil {
+		t.Fatalf("comment other: %v", err)
+	}
+	e.s.DrainAutomationRuns(ctx)
+	if got = e.run(run.ID); got.Status != RunWaiting || openWaits() != 2 {
+		t.Fatalf("unrelated event changed wait state: status=%s openWaits=%d", got.Status, openWaits())
+	}
+
+	// First watched issue resolves w1: run wakes to queued, completes w1, and stays parked on w2.
+	if _, err := e.s.AddComment(ctx, e.admin, i1.Key, "first done"); err != nil {
+		t.Fatalf("comment i1: %v", err)
+	}
+	if got = e.run(run.ID); got.Status != RunQueued {
+		t.Fatalf("after first wait_for event: status=%s, want queued", got.Status)
+	}
+	e.s.DrainAutomationRuns(ctx)
+	got = e.run(run.ID)
+	if got.Status != RunWaiting || openWaits() != 1 {
+		t.Fatalf("after draining first wait: status=%s openWaits=%d, want waiting with 1 open wait", got.Status, openWaits())
+	}
+	if w1 := stepByID(got, "w1"); w1 == nil || w1.Status != "succeeded" {
+		t.Fatalf("w1 after first event = %+v, want succeeded", w1)
+	}
+	if w2 := stepByID(got, "w2"); w2 == nil || w2.Status != "waiting" {
+		t.Fatalf("w2 after first event = %+v, want waiting", w2)
+	}
+
+	// Second watched issue resolves w2: parallel joins and downstream step sees both events.
+	if _, err := e.s.AddComment(ctx, e.admin, i2.Key, "second done"); err != nil {
+		t.Fatalf("comment i2: %v", err)
+	}
+	e.s.DrainAutomationRuns(ctx)
+	got = e.run(run.ID)
+	if got.Status != RunSucceeded || openWaits() != 0 {
+		t.Fatalf("after second wait: status=%s (%s) openWaits=%d, want succeeded with 0 open waits", got.Status, got.Error, openWaits())
+	}
+	joinedStep := stepByID(got, "joined")
+	if joinedStep == nil || joinedStep.Status != "succeeded" {
+		t.Fatalf("joined step = %+v, want succeeded", joinedStep)
+	}
+	joinedIss, err := e.s.GetIssue(ctx, e.admin, joinedStep.Outputs["Key"].(string))
+	if err != nil {
+		t.Fatalf("GetIssue joined: %v", err)
+	}
+	wantTitle := fmt.Sprintf("Both resolved: %s & %s (2/2)", i1.Key, i2.Key)
+	if joinedIss.Title != wantTitle {
+		t.Fatalf("joined title = %q, want %q", joinedIss.Title, wantTitle)
+	}
+}
+
+// TestAutomationParallelConcurrencyLimitStopDryRunAndRepeatBlock verifies:
+// (1) semaphore enforces max_concurrency strictly (peak == 2 across 5 branches);
+// (2) max_concurrency defaults to 4 when unset/non-positive, clamps to 8 in engine,
+//
+//	and >8 is rejected at save time;
+//
+// (3) on_error=stop fails the parallel block and skips downstream steps;
+// (4) dry-run marks parallel, branches, and downstream steps would_run without side effects;
+// (5) shared startBlockStep handles repeat only_if skip and on_error=continue (WP-2103 / 2382.30, WP-2104 / 2382.40).
+func TestAutomationParallelConcurrencyLimitStopDryRunAndRepeatBlock(t *testing.T) {
+	registerTestActions()
+	e := newEnv(t)
+	ctx := e.ctx
+	p := e.project(e.admin, "ConcPar", "")
+
+	// 1. Semaphore enforcement: 5 branches with max_concurrency=2 must peak at exactly 2.
+	probeKey := t.Name() + "_sem"
+	probe := &concProbe{
+		entered: make(chan struct{}, 10),
+		release: make(chan struct{}),
+	}
+	flakyMu.Lock()
+	concProbes[probeKey] = probe
+	flakyMu.Unlock()
+	defer func() {
+		flakyMu.Lock()
+		delete(concProbes, probeKey)
+		flakyMu.Unlock()
+	}()
+
+	semBranches := make([]Action, 5)
+	for i := range semBranches {
+		semBranches[i] = Action{Type: "test_conc_probe", ID: fmt.Sprintf("p%d", i+1), Extra: map[string]any{"key": probeKey}}
+	}
+	aSem := e.addAuto(p, "SemLimit", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type:  "parallel",
+			ID:    "fan",
+			Extra: map[string]any{"max_concurrency": 2},
+			Steps: semBranches,
+		}},
+	})
+	semRun := e.manual(aSem, nil)
+	done := make(chan struct{})
+	go func() {
+		e.s.DrainAutomationRuns(ctx)
+		close(done)
+	}()
+	for range 2 {
+		select {
+		case <-probe.entered:
+		case <-time.After(5 * time.Second):
+			close(probe.release)
+			<-done
+			t.Fatalf("timed out waiting for 2 concurrent branches to start")
+		}
+	}
+	select {
+	case <-probe.entered:
+		close(probe.release)
+		<-done
+		t.Fatalf("3rd branch started while 2 were held; semaphore failed to enforce max_concurrency=2")
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(probe.release)
+	<-done
+	if got := e.run(semRun.ID); got.Status != RunSucceeded {
+		t.Fatalf("semaphore run status = %s (%s), want succeeded", got.Status, got.Error)
+	}
+	probe.mu.Lock()
+	peak := probe.peak
+	probe.mu.Unlock()
+	if peak != 2 {
+		t.Fatalf("peak concurrency = %d, want exactly 2", peak)
+	}
+
+	// 2. max_concurrency default (4) when omitted, save-time rejection above cap (8),
+	// and engine-side clamp to parallelMaxConcurrencyCap (8) and default (4) for <=0.
+	badCapRule := Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{
+			Type:  "parallel",
+			Extra: map[string]any{"max_concurrency": parallelMaxConcurrencyCap + 1},
+			Steps: []Action{{Type: "create_issue", Title: "Too wide"}},
+		}},
+	}
+	if _, err := e.s.CreateAutomation(ctx, e.admin, p.Key, AutomationInput{
+		Name: parallelStrPtr("BadCap"), Rule: &badCapRule, Enabled: parallelBoolPtr(true),
+	}); err == nil {
+		t.Fatalf("expected max_concurrency=%d to fail validation", parallelMaxConcurrencyCap+1)
+	}
+	for _, tc := range []struct {
+		name  string
+		extra map[string]any
+		want  int
+	}{
+		{"unset defaults to 4", nil, parallelMaxConcurrencyDefault},
+		{"zero defaults to 4", map[string]any{"max_concurrency": 0}, parallelMaxConcurrencyDefault},
+		{"over cap clamps to 8", map[string]any{"max_concurrency": 99}, parallelMaxConcurrencyCap},
+	} {
+		n := automationBudget
+		rule := &Rule{
+			Trigger: Trigger{Event: "manual"},
+			Actions: []Action{{
+				Type:  "parallel",
+				ID:    "fan",
+				Extra: tc.extra,
+				Steps: []Action{{Type: "test_count", ID: "b1", Extra: map[string]any{"key": t.Name() + tc.name}}},
+			}},
+		}
+		x := &execution{
+			s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: tc.name, ProjectID: p.ID},
+			rule: rule, ev: &Event{Kind: EvManual, ProjectID: p.ID}, budget: &n,
+			actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+		}
+		if err := x.walk(ctx); err != nil {
+			t.Fatalf("%s: walk: %v", tc.name, err)
+		}
+		row := x.rows[rowKey("fan", 1)]
+		if row == nil || row.Inputs["max_concurrency"] != tc.want {
+			t.Fatalf("%s: recorded max_concurrency = %v, want %d", tc.name, row.Inputs["max_concurrency"], tc.want)
+		}
+	}
+
+	// 3. on_error=stop fails the parallel block and prevents downstream steps from running.
+	aStop := e.addAuto(p, "StopSkipsDownstream", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type:    "parallel",
+				ID:      "fan",
+				OnError: "stop",
+				Steps: []Action{
+					{Type: "comment", ID: "bad_branch", Body: "no issue attached"},
+					{Type: "create_issue", ID: "ok_branch", Title: "Sibling created"},
+				},
+			},
+			{Type: "create_issue", ID: "never_runs", Title: "Must not run after on_error=stop"},
+		},
+	})
+	rStop := e.manual(aStop, nil)
+	e.s.DrainAutomationRuns(ctx)
+	gotStop := e.run(rStop.ID)
+	if gotStop.Status != RunFailed {
+		t.Fatalf("on_error=stop run status = %s, want failed", gotStop.Status)
+	}
+	if fan := stepByID(gotStop, "fan"); fan == nil || fan.Status != "failed" {
+		t.Fatalf("on_error=stop parallel row = %+v, want failed", fan)
+	}
+	if nr := stepByID(gotStop, "never_runs"); nr != nil {
+		t.Fatalf("downstream step ran after on_error=stop parallel failure: %+v", nr)
+	}
+
+	// 4. Dry-run marks parallel, every branch, and downstream step as would_run and creates no issues.
+	aDry := e.addAuto(p, "DryRunAll", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{
+				Type: "parallel", ID: "fan",
+				Steps: []Action{
+					{Type: "create_issue", ID: "b1", Title: "Dry branch 1"},
+					{Type: "create_issue", ID: "b2", Title: "Dry branch 2"},
+				},
+			},
+			{Type: "create_issue", ID: "after", OnlyIf: "{{.Steps.b1.OK}}", Title: "Dry after"},
+		},
+	})
+	var beforeCount int
+	if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE project_id = ?`, p.ID).Scan(&beforeCount); err != nil {
+		t.Fatal(err)
+	}
+	dryRes, err := e.s.TestAutomation(ctx, e.admin, aDry.ID, TestInput{})
+	if err != nil {
+		t.Fatalf("TestAutomation: %v", err)
+	}
+	dryRun := &AutomationRun{Steps: dryRes.Steps}
+	for _, sid := range []string{"fan", "b1", "b2", "after"} {
+		st := stepByID(dryRun, sid)
+		if st == nil || st.Status != "would_run" {
+			t.Fatalf("dry-run step %q = %+v, want would_run", sid, st)
+		}
+	}
+	var afterCount int
+	if err := e.s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM issues WHERE project_id = ?`, p.ID).Scan(&afterCount); err != nil {
+		t.Fatal(err)
+	}
+	if afterCount != beforeCount {
+		t.Fatalf("dry-run created %d issues, want 0", afterCount-beforeCount)
+	}
+
+	// 5. Shared startBlockStep on repeat: only_if false skips; only_if error with on_error=continue continues.
+	aRep := e.addAuto(p, "RepeatOnlyIf", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{
+			{Type: "repeat", ID: "skip_r", OnlyIf: "false", Extra: map[string]any{"max": 2}, Steps: []Action{{Type: "create_issue", ID: "rs1", Title: "Never"}}},
+			{Type: "repeat", ID: "err_r", OnlyIf: "{{.NoSuchField.Boom}}", OnError: "continue", Extra: map[string]any{"max": 2}, Steps: []Action{{Type: "create_issue", ID: "rs2", Title: "Never"}}},
+			{Type: "create_issue", ID: "after_r", Title: "After repeat blocks"},
+		},
+	})
+	rRep := e.manual(aRep, nil)
+	e.s.DrainAutomationRuns(ctx)
+	gotRep := e.run(rRep.ID)
+	if gotRep.Status != RunSucceeded {
+		t.Fatalf("repeat only_if run = %s (%s), want succeeded", gotRep.Status, gotRep.Error)
+	}
+	if sr := stepByID(gotRep, "skip_r"); sr == nil || sr.Status != "skipped" {
+		t.Fatalf("skip_r = %+v, want skipped", sr)
+	}
+	if er := stepByID(gotRep, "err_r"); er == nil || er.Status != "failed" {
+		t.Fatalf("err_r = %+v, want failed", er)
+	}
+	if ar := stepByID(gotRep, "after_r"); ar == nil || ar.Status != "succeeded" {
+		t.Fatalf("after_r = %+v, want succeeded", ar)
+	}
+
+	// Shared startBlockStep on repeat: a deleted trigger issue during only_if skips cleanly.
+	goneBudget := automationBudget
+	goneRule := &Rule{
+		Trigger: Trigger{Event: "created"},
+		Actions: []Action{{
+			Type:   "repeat",
+			ID:     "gone_r",
+			OnlyIf: "{{.Issue.Title}}",
+			Extra:  map[string]any{"max": 2},
+			Steps:  []Action{{Type: "create_issue", ID: "gs1", Title: "Never"}},
+		}},
+	}
+	xGone := &execution{
+		s: e.s, run: &AutomationRun{ProjectID: p.ID}, a: &Automation{Name: "RepeatIssueGone", ProjectID: p.ID},
+		rule: goneRule, ev: &Event{Kind: EvIssueCreated, ProjectID: p.ID, IssueID: 999999}, budget: &goneBudget,
+		actor: e.admin, steps: map[string]map[string]any{}, prev: map[string]any{}, rows: map[string]*RunStep{},
+	}
+	if err := xGone.walk(ctx); err != nil {
+		t.Fatalf("repeat deleted issue walk: %v", err)
+	}
+	if gr := xGone.rows[rowKey("gone_r", 1)]; gr == nil || gr.Status != "skipped" || gr.Log != "the issue was deleted" {
+		t.Fatalf("repeat deleted issue row = %+v, want skipped (the issue was deleted)", gr)
+	}
+}
