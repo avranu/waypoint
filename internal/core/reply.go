@@ -83,8 +83,11 @@ func (s *Service) replyRun(ctx context.Context, r *BotRun) (botResult, error) {
 	case fnd.State != FindingOpen:
 		return res, &errSkip{"the finding is " + fnd.State}
 	}
-	last := th.Comments[len(th.Comments)-1]
-	if !isPersonComment(last) {
+	last, ok, err := s.lastUnansweredPersonReply(ctx, s.db.R, f, pr.ID, *th, 1)
+	if err != nil {
+		return res, err
+	}
+	if !ok {
 		return res, &errSkip{"already answered"}
 	}
 	chain := opts.Models

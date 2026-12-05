@@ -171,14 +171,18 @@ func waitETA(command, cwd, session string) string {
 	if err != nil {
 		return ""
 	}
-	recs := slotRuns(dir)
-	run, ok := slotMedianRun(recs, name, cmd, slotRepoKeyIn(cwd))
+	repo := slotRepoKeyIn(cwd)
+	waitRecs := readWaitRecs(dir)
+	recs := slotRunsFrom(waitRecs)
+	run, ok := slotMedianRun(recs, name, cmd, repo)
 	if !ok {
 		return ""
 	}
+	class := classifyRun(waitRecs, name, repo, cmd)
+	allowed := slotOrder(class, n)
 	holders := slotHolders(dir, name)
 	for i, h := range holders {
-		if h.Cmd != cmd {
+		if slotNormCmd(h.Cmd) != slotNormCmd(cmd) {
 			continue
 		}
 		if slotOwn(h.Session, h.Pid, session, h.Elapsed < 15*time.Second) {
@@ -186,10 +190,15 @@ func waitETA(command, cwd, session string) string {
 			break
 		}
 	}
-	if len(holders) < n {
+	if len(slotHoldersIn(holders, allowed)) < len(allowed) {
 		return slotETAMessage(name, false, 0, run, true)
 	}
-	return slotQueuedETA(recs, name, holders, slotQueuedAheadOf(dir, name, session), run, true)
+	ahead := slotWaitersAheadOf(dir, name, session)
+	wait, ok := slotWaitETAFor(recs, name, n, holders, ahead, allowed, run)
+	if !ok {
+		wait = -1
+	}
+	return slotETAMessage(name, true, wait, run, true)
 }
 
 // evalHookWait evaluates one PostToolUse(Bash) event for slow background

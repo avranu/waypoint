@@ -12,6 +12,7 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"git.jmann.me/claude/waypoint/internal/core/strength"
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
 
@@ -362,9 +363,11 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 	e, ok := s.sessCache.m[key]
 	s.sessCache.mu.Unlock()
 	if ok && now.Before(e.until) {
+		actor.SessionErr = ""
 		return e.id
 	}
 	var id int64
+	var capHit bool
 	at := now.UnixMilli()
 	agent := agentLabel(actor, cliName)
 	err := s.write(ctx, actor, func(t *tx) error {
@@ -378,6 +381,7 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 			return err
 		}
 		if active >= maxActiveCLISessionsPerUser {
+			capHit = true
 			return nil
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind, started_server, started_wp)
@@ -394,8 +398,23 @@ func (s *Service) EnsureCLISession(ctx context.Context, actor *Actor, cliID, mac
 		return nil
 	})
 	if err != nil || id == 0 {
-		return s.SessionForHeader(ctx, actor.User.ID, cliID, machine)
+		if existing := s.SessionForHeader(ctx, actor.User.ID, cliID, machine); existing != 0 {
+			actor.SessionErr = ""
+			return existing
+		}
+		switch {
+		case capHit:
+			s.log.WarnContext(ctx, "CLI session cap reached; session not registered",
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "limit", maxActiveCLISessionsPerUser)
+			actor.SessionErr = fmt.Sprintf("active CLI session limit reached (%d in 24h); end stale sessions so pre-PR review can run", maxActiveCLISessionsPerUser)
+		case err != nil:
+			s.log.WarnContext(ctx, "register CLI session failed",
+				"user", actor.User.ID, "cli", cliName, "machine", machine, "err", err)
+			actor.SessionErr = "couldn't register this agent session"
+		}
+		return 0
 	}
+	actor.SessionErr = ""
 	s.sessCache.mu.Lock()
 	if s.sessCache.m == nil || len(s.sessCache.m) > 1000 {
 		s.sessCache.m = map[string]sessionCacheEntry{}
@@ -1258,9 +1277,17 @@ func (s *Service) touchSession(ctx context.Context, t *tx, actor *Actor, ev *Hoo
 		sets, args = append(sets, "worktree = ?"), append(args, boolInt(ev.Worktree))
 		x.Worktree = ev.Worktree
 	}
+	// Only a brand-new session's SessionStart, a SessionStart downgrading to a
+	// weaker model on resume, or PostModelSwitch may update agent_sessions.model
+	// (WP-2036). Non-model hook events, a SessionStart after a Stop created an
+	// empty-model row, and replayed SessionStart upgrades cannot overwrite it.
 	if ev.Model != "" && ev.Model != x.Model {
-		sets, args = append(sets, "model = ?"), append(args, ev.Model)
-		x.Model = ev.Model
+		allowModel := ev.Event == "PostModelSwitch" ||
+			(ev.Event == "SessionStart" && (created || (x.Model != "" && weakerRejecter(currentVersion(strength.Parse(ev.Model, "")), currentVersion(strength.Parse(x.Model, ""))))))
+		if allowModel {
+			sets, args = append(sets, "model = ?"), append(args, ev.Model)
+			x.Model = ev.Model
+		}
 	}
 	if a := actor.AgentName(); a != "" && a != x.Agent && created {
 		x.Agent = a

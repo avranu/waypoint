@@ -109,6 +109,12 @@ func (s *Service) reassertGate(ctx context.Context, prID int64, sha string, forg
 	if err != nil || !on {
 		return false, false, err
 	}
+	if pr.Outside {
+		if forged.State == CheckPending {
+			return false, true, nil
+		}
+		return false, true, s.postGateStatus(ctx, pr, GatePending, outsideGateNote)
+	}
 	if pr.GateState == "" || pr.gateSHA != sha {
 		return true, true, nil
 	}

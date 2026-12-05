@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +181,89 @@ func TestSystemActorDeleteUserRefusesSoleOwner(t *testing.T) {
 	}
 	if err := ae.s.DeleteUser(ae.ctx, SystemActor(), u.ID); err == nil || !strings.Contains(err.Error(), "only owner") {
 		t.Fatalf("expected refusal when SystemActor deletes sole project owner, got %v", err)
+	}
+}
+
+// WP-2191: headAudited must ignore manual scoped audits (paths, exclude,
+// min_severity, focus, max_findings, or non-pr targets) so they do not suppress
+// the automatic full PR audit in auditOwed.
+func TestHeadAuditedIgnoresScopedAudits(t *testing.T) {
+	ae := newAgentEnv(t)
+	proj, err := ae.s.GetProject(ae.ctx, ae.admin, ae.p.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := proj.Settings
+	st.AuditPRs = true
+	if _, err := ae.s.UpdateProject(ae.ctx, ae.admin, ae.p.Key, ProjectInput{Settings: &st}); err != nil {
+		t.Fatal(err)
+	}
+	head := "1111111111111111111111111111111111111111"
+	ae.prHook("opened", ForgePR{Number: 61, Title: "Scoped test PR", HeadRef: "feat-scoped", HeadSHA: head, HeadRepo: "me/app", Author: ae.admin.User.Username})
+	pr := ae.pr(61)
+	// Clear any automatic audit triggered on hook so we test scoped audits cleanly.
+	ae.exec(`DELETE FROM code_audits WHERE pr_id = ?`, pr.ID)
+
+	scopedCases := []struct {
+		name        string
+		target      string
+		paths       string
+		exclude     string
+		minSeverity string
+		focus       string
+		maxFindings int
+	}{
+		{"paths", "pr", `["docs"]`, `[]`, "", `[]`, 0},
+		{"exclude", "pr", `[]`, `["web"]`, "", `[]`, 0},
+		{"min_severity", "pr", `[]`, `[]`, "high", `[]`, 0},
+		{"focus", "pr", `[]`, `[]`, "", `["security"]`, 0},
+		{"max_findings", "pr", `[]`, `[]`, "", `[]`, 5},
+		{"target_commit", "commit", `[]`, `[]`, "", `[]`, 0},
+	}
+	for i, tc := range scopedCases {
+		ae.exec(`INSERT INTO code_audits(project_id, forge_id, repo, pr_id, pr_number, target, ref, status, owner_id, purpose, paths, exclude, min_severity, focus, max_findings, attempts, created_at)
+			VALUES (?, ?, ?, ?, 61, ?, ?, 'done', ?, '', ?, ?, ?, ?, ?, '[{"outcome":"done"}]', ?)`,
+			ae.p.ID, pr.ForgeID, pr.Repo, pr.ID, tc.target, head, ae.admin.User.ID, tc.paths, tc.exclude, tc.minSeverity, tc.focus, tc.maxFindings, 100+i)
+		owner, err := ae.s.auditOwed(ae.ctx, pr)
+		if err != nil {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if owner == 0 {
+			t.Fatalf("%s: auditOwed returned 0 (suppressed) for scoped audit", tc.name)
+		}
+	}
+
+	// An unscoped full PR audit on the head satisfies headAudited and auditOwed.
+	ae.exec(`INSERT INTO code_audits(project_id, forge_id, repo, pr_id, pr_number, target, ref, status, owner_id, purpose, paths, exclude, min_severity, focus, max_findings, attempts, created_at)
+		VALUES (?, ?, ?, ?, 61, 'pr', ?, 'done', ?, '', '[]', '[]', '', '[]', 0, '[{"outcome":"done"}]', 200)`,
+		ae.p.ID, pr.ForgeID, pr.Repo, pr.ID, head, ae.admin.User.ID)
+	owner, err := ae.s.auditOwed(ae.ctx, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner != 0 {
+		t.Fatalf("auditOwed returned %d after full unscoped PR audit, want 0", owner)
+	}
+}
+
+// WP-2191: roundAuditEnded must still return the fallback reviewer's finish
+// time when the primary audit was refused (work_log.audit_id IS NULL).
+func TestRoundAuditEndedSeesFallbackReviewerWhenPrimaryAuditIsNull(t *testing.T) {
+	ae := newAgentEnv(t)
+	issue := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: "Fallback reviewer round"})
+	now := ae.s.nowMS()
+	res, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO work_log(issue_id, kind, state, audit_id, created_at, updated_at) VALUES (?, 'review', 'running', NULL, ?, ?)`,
+		issue.ID, now-60_000, now-60_000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roundID, _ := res.LastInsertId()
+	finishedAt := now - 5_000
+	ae.exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, owner_id, purpose, request_key, finished_at, created_at)
+		VALUES (?, ?, 'me/app', 'branch', 'feat', 'done', ?, 'review', ?, ?, ?)`,
+		ae.p.ID, ae.f.ID, ae.admin.User.ID, fmt.Sprintf(reviewerAuditKey, roundID), finishedAt, now-30_000)
+
+	if got := ae.s.roundAuditEnded(ae.ctx, roundID); got != finishedAt {
+		t.Fatalf("roundAuditEnded(%d) = %d, want fallback reviewer finished_at %d", roundID, got, finishedAt)
 	}
 }

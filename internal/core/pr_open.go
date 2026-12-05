@@ -120,6 +120,9 @@ type OpenPRResult struct {
 	// gate findings and verdicts so warnings are never silently discarded (WP-2069).
 	QualityWarnings []string                      `json:"quality_warnings,omitempty"`
 	QualityChecks   []PipelineDeterministicResult `json:"quality_checks,omitempty"`
+	// UnarmedReason is set when the PR must not be armed for auto-merge
+	// (e.g. review loop hit its cap with standing critical/high defects, WP-2121).
+	UnarmedReason string `json:"unarmed_reason,omitempty"`
 	// Stopped: why the pull request was recorded and nothing more was done
 	// with it (the opener's authority went while the forge call was out).
 	Stopped string `json:"-"`
@@ -137,7 +140,7 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		return nil, err
 	}
 	in.Head, in.Title = strings.TrimSpace(in.Head), strings.TrimSpace(in.Title)
-	in.facts = &shipFacts{}
+	in.facts = &shipFacts{holdOnly: in.holdOnly}
 	if in.Head == "" {
 		return nil, invalid("say which branch to open the pull request from")
 	}
@@ -305,6 +308,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			return &OpenPRResult{Held: held, Notice: joinNotes(stackNote, notice), HeldNeedsAgent: in.facts.heldAsks(held), NoticeNeedsAgent: in.facts.noticeAsksAgent(notice), QualityWarnings: res.QualityWarnings, QualityChecks: res.QualityChecks}, nil
 		}
 		if in.holdOnly {
+			if in.facts != nil && in.facts.capNoOpen {
+				return &OpenPRResult{Stopped: cmp(notice, "reached the pre-PR review cap on an unchecked commit")}, nil
+			}
 			return &OpenPRResult{}, nil
 		}
 		res.Notice = joinNotes(stackNote, notice)
@@ -432,11 +438,154 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	if in.facts != nil && in.facts.released != 0 {
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
+	var blockRound int64
+	var blockBlocking int
+	var blockReason string
+	switch {
+	case in.facts != nil && in.facts.capUnarmed != 0:
+		blockRound = in.facts.capUnarmed
+		blockBlocking = in.facts.capBlocking
+		blockReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
+	case in.facts != nil && in.facts.uncheckedPostCheck != 0:
+		blockRound = in.facts.uncheckedPostCheck
+		blockReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
+	default:
+		if rID, blk, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
+			s.log.WarnContext(ctx, "read branch unarmed hold state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
+			res.UnarmedReason = "couldn't read the branch's pre-PR review hold state; kept unarmed"
+			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
+				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
+			}
+		} else if rID != 0 && why != "" {
+			blockRound = rID
+			blockBlocking = blk
+			blockReason = why + " (carried to the PR review gate)"
+		}
+	}
+	if blockRound != 0 && blockReason != "" {
+		s.carryAudits(ctx, blockRound, res.Pull.ID, res.Pull.Number)
+		decidedAt := s.roundDecidedAt(ctx, blockRound)
+		cur, perr := s.prByID(ctx, s.db.R, existing)
+		if perr != nil || !humanArmedAfter(cur, decidedAt) {
+			res.UnarmedReason = blockReason
+			if derr := s.declineAutoArmAfter(ctx, actor, existing, decidedAt); derr != nil {
+				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold", "pr", existing, "err", derr)
+			}
+		}
+		if blockBlocking > 0 {
+			s.notifyCapOpenedOnce(ctx, actor, blockRound, blockBlocking, res.Pull)
+		}
+	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
 	for _, id := range shipIssueIDs {
 		s.recordShippedOutcome(ctx, id)
 	}
 	return res, nil
+}
+
+// humanArmedPR reports whether a person explicitly armed pr (as opposed to an
+// agent, Merge automatically, an automation, or the automerge label).
+func humanArmedPR(pr *PullRequest) bool {
+	return pr != nil && pr.ArmedAt != nil && pr.ArmedAgent == "" && !pr.ArmedLabel
+}
+
+// humanArmedAfter reports whether a person explicitly armed pr at or after
+// afterMS (when a pre-PR review block was recorded). A human arm predating
+// unreviewed commits or a new cap/unchecked block must still be disarmed
+// (WP-1908, WP-2021, Audit #2817.1); a human arm placed after reviewing the
+// block is preserved (Audit #2800.1).
+func humanArmedAfter(pr *PullRequest, afterMS int64) bool {
+	return afterMS > 0 && humanArmedPR(pr) && pr.ArmedAt.UnixMilli() >= afterMS
+}
+
+// roundDecidedAt returns when roundID's review_again_decisions row was written
+// (unix ms), falling back to work_log's ended_at/updated_at for released rounds
+// without a decision row (0 if none).
+func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
+	if roundID == 0 {
+		return 0
+	}
+	var at int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&at); err == nil && at > 0 {
+		return at
+	}
+	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
+	return at
+}
+
+// notifyCapOpenedOnce notifies a person once after a PR has actually been
+// opened unarmed at reviewRoundsCap (Audit #2855.3), gated atomically on
+// before_pr.cap_notified so failed CreatePR calls never send a false notice
+// and later retries send it once.
+func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID int64, blocking int, pr *PRDetail) {
+	if roundID == 0 || blocking <= 0 || pr == nil {
+		return
+	}
+	// Audit #2864.5: resolve the recipient BEFORE flipping cap_notified so a
+	// missing user never silently burns the one-shot flag without notifying.
+	var userID int64
+	if actor != nil && actor.User != nil {
+		userID = actor.User.ID
+	}
+	label := pr.HeadRef
+	if r, rerr := roundByID(ctx, s.db.R, roundID); rerr == nil && r != nil {
+		if l := r.label(); l != "" {
+			label = l
+		}
+		if userID == 0 && r.sessionID.Valid {
+			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(user_id, 0) FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&userID)
+		}
+	}
+	if userID == 0 {
+		s.log.WarnContext(ctx, "cap-opened notice skipped: no recipient user found", "round", roundID, "pr", pr.ID)
+		return
+	}
+	var notified bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_notified', json('true'))
+			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)
+			AND coalesce(json_extract(before_pr, '$.cap_notified'), 0) = 0`, roundID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		notified = n > 0
+		return nil
+	})
+	if err != nil || !notified {
+		return
+	}
+	s.notifyURL(ctx, userID, nil, NotifyAutopilot, label+": review loop hit cap without converging",
+		fmt.Sprintf("%s reached the pre-PR review cap with %s still standing. Waypoint opened %s#%d unarmed with unresolved findings carried to its review gate.",
+			label, plural1(blocking, "critical or high finding"), pr.Repo, pr.Number), "/agents?tab=autopilot")
+}
+
+// declineAutoArmAfter marks a pull request so Merge automatically will not arm
+// it, and disarms any existing arm except an explicit human arm placed at or
+// after afterMS (afterMS == 0 disarms every existing arm, including pre-existing
+// human arms on unreviewed releases, WP-1908 / Audit #2817.1).
+func (s *Service) declineAutoArmAfter(ctx context.Context, actor *Actor, prID, afterMS int64) error {
+	cur, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return err
+	}
+	if humanArmedAfter(cur, afterMS) {
+		return nil
+	}
+	if cur.ArmedAt != nil {
+		derr := s.DisarmMerge(ctx, actor, prID)
+		if errors.Is(derr, ErrForbidden) {
+			derr = s.DisarmMerge(ctx, SystemActor(), prID)
+		}
+		return derr
+	}
+	if cur.armDeclined == 1 {
+		return nil
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET arm_declined = 1 WHERE id = ? AND armed_at IS NULL`, prID)
+		return err
+	})
 }
 
 // disarmBlocked takes merge when ready off the open pull request of a branch
@@ -498,7 +647,7 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 	}
 	for _, fp := range prs {
 		if fp.HeadRef == head && fp.BaseRef == base && (fp.State == "open" || fp.State == "draft") &&
-			(fp.HeadRepo == "" || strings.EqualFold(fp.HeadRepo, repo)) {
+			!isForkPR(fp, repo) {
 			return fp
 		}
 	}
@@ -553,7 +702,7 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (bool, string, string, error) {
 	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
 	if errors.Is(err, ErrConflict) {
-		*in.facts = shipFacts{}
+		*in.facts = shipFacts{holdOnly: in.holdOnly}
 		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
 	}
 	return open, held, notice, err

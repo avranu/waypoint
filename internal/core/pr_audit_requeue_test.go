@@ -104,8 +104,10 @@ func TestCancelAndRequeuePRAuditHoldsArmedMergeAndPreservesCoverage(t *testing.T
 		t.Fatalf("readiness with replacement finding = ready:%v reasons:%q", rd.Ready, rd.Reasons)
 	}
 
-	// Marking the finding fixed unblocks auto-merge.
-	be.markFinding(itoa64(repl.ID)+".1", "fixed")
+	// A person confirming the finding fixed unblocks auto-merge.
+	if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{itoa64(repl.ID) + ".1"}, State: "fixed", Note: "verified"}); err != nil {
+		t.Fatal(err)
+	}
 	be.s.Wait()
 	if cur := be.pr(7); cur.State != "merged" {
 		t.Fatalf("PR state after fixing replacement audit finding = %q, want merged", cur.State)

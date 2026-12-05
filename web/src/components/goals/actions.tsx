@@ -90,7 +90,7 @@ export function GoalPicker({
       >
         {label}
       </Button>
-      <Popover open={pick.open} onClose={pick.close} anchor={pick.anchor} align="end" width={320}>
+      <Popover open={pick.open} onClose={pick.close} anchor={pick.anchor} align="end">
         <Picker
           items={goals.map((g) => ({
             value: g.id,
@@ -99,6 +99,8 @@ export function GoalPicker({
           }))}
           selected={[]}
           placeholder="Which goal does it serve?"
+          wide
+          wrap
           onPick={(id) => {
             pick.close()
             if (id !== null) onPick(id)

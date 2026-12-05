@@ -32,13 +32,14 @@ type ThreadComment struct {
 type ReviewThread struct {
 	// ID is the forge's id for the thread: GitHub's node id, GitLab's
 	// discussion id; Forgejo has none, so it is the first comment's id.
-	ID         string          `json:"id"`
-	Path       string          `json:"path"`
-	Line       int             `json:"line"` // on the new side; 0 when the forge no longer places it
-	Resolved   bool            `json:"resolved"`
-	ResolvedBy string          `json:"resolved_by,omitempty"`
-	Outdated   bool            `json:"outdated,omitempty"`
-	Comments   []ThreadComment `json:"comments"` // oldest first
+	ID               string          `json:"id"`
+	Path             string          `json:"path"`
+	Line             int             `json:"line"` // on the new side; 0 when the forge no longer places it
+	Resolved         bool            `json:"resolved"`
+	ResolvedBy       string          `json:"resolved_by,omitempty"`
+	Outdated         bool            `json:"outdated,omitempty"`
+	Comments         []ThreadComment `json:"comments"` // oldest first
+	resolveUnchecked bool            // true when checking ResolvedBy failed transiently (do not reopen findings)
 }
 
 // root is the thread's first comment.

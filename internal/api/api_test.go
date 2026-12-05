@@ -455,25 +455,35 @@ func TestStream(t *testing.T) {
 }
 
 func TestClientIPBehindProxy(t *testing.T) {
-	private, _ := ParseTrustedProxies("1")
-	s := &Server{cfg: Config{TrustedProxies: private}}
+	loopback, _ := ParseTrustedProxies("1")
+	s := &Server{cfg: Config{TrustedProxies: loopback}}
 	for _, tc := range []struct {
 		peer string
 		xff  []string
 		want string
 	}{
-		{"10.9.0.1", nil, "10.9.0.1"},
-		{"10.9.0.1", []string{"198.51.100.7"}, "198.51.100.7"},
-		{"10.9.0.1", []string{"1.2.3.4, 198.51.100.7"}, "198.51.100.7"},
-		{"10.9.0.1", []string{"1.2.3.4", "198.51.100.7"}, "198.51.100.7"},
-		{"127.0.0.1", []string{"198.51.100.7, 10.9.0.1"}, "198.51.100.7"},
-		{"10.9.0.1", []string{"10.9.0.9"}, "10.9.0.9"},
-		{"10.9.0.1", []string{"not-an-ip"}, "10.9.0.1"},
+		{"127.0.0.1", nil, "127.0.0.1"},
+		{"127.0.0.1", []string{"198.51.100.7"}, "198.51.100.7"},
+		{"127.0.0.1", []string{"1.2.3.4, 198.51.100.7"}, "198.51.100.7"},
+		{"127.0.0.1", []string{"1.2.3.4", "198.51.100.7"}, "198.51.100.7"},
+		{"::1", []string{"198.51.100.7, 127.0.0.1"}, "198.51.100.7"},
+		{"127.0.0.1", []string{"not-an-ip"}, "127.0.0.1"},
+		// LAN/VPN clients behind a loopback proxy are NOT trusted hops (WP-2036),
+		// so they cannot forge X-Forwarded-For to the left of their own address.
+		{"127.0.0.1", []string{"203.0.113.9, 10.9.0.1"}, "10.9.0.1"},
+		{"127.0.0.1", []string{"203.0.113.9, 172.16.0.5"}, "172.16.0.5"},
+		{"127.0.0.1", []string{"203.0.113.9, 192.168.1.50"}, "192.168.1.50"},
+		{"127.0.0.1", []string{"203.0.113.9, fd00::5"}, "fd00::5"},
+		// Direct RFC1918/ULA peers are NOT trusted under WAYPOINT_TRUST_PROXY=1.
+		{"10.9.0.1", []string{"198.51.100.7"}, "10.9.0.1"},
+		{"172.16.0.1", []string{"198.51.100.7"}, "172.16.0.1"},
+		{"192.168.1.50", []string{"198.51.100.7"}, "192.168.1.50"},
+		{"fd00::1", []string{"198.51.100.7"}, "fd00::1"},
 		// One address is written one way on every path, peer or hop.
-		{"::ffff:10.9.0.1", nil, "10.9.0.1"},
-		{"::ffff:10.9.0.1", []string{"not-an-ip"}, "10.9.0.1"},
+		{"::ffff:127.0.0.1", nil, "127.0.0.1"},
+		{"::ffff:127.0.0.1", []string{"not-an-ip"}, "127.0.0.1"},
 		{"::ffff:203.0.113.5", nil, "203.0.113.5"},
-		{"10.9.0.1", []string{"::FFFF:198.51.100.7"}, "198.51.100.7"},
+		{"127.0.0.1", []string{"::FFFF:198.51.100.7"}, "198.51.100.7"},
 		// Straight from the internet: its headers are its own, so ignored.
 		{"203.0.113.5", []string{"1.2.3.4"}, "203.0.113.5"},
 	} {
@@ -493,8 +503,12 @@ func TestClientIPBehindProxy(t *testing.T) {
 		t.Error("an untrusted peer marked cookies Secure")
 	}
 	r.RemoteAddr = "10.9.0.1:1234"
+	if s.secureCookies(r) {
+		t.Error("an RFC1918 peer marked cookies Secure under WAYPOINT_TRUST_PROXY=1")
+	}
+	r.RemoteAddr = "127.0.0.1:1234"
 	if !s.secureCookies(r) {
-		t.Error("the proxy's X-Forwarded-Proto was ignored")
+		t.Error("the loopback proxy's X-Forwarded-Proto was ignored")
 	}
 	untrusted := &Server{}
 	r = httptest.NewRequest("GET", "/", nil)

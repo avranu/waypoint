@@ -1067,7 +1067,7 @@ func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
 		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
 		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
-		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+		FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
 		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
@@ -1327,7 +1327,9 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		held = append(held, elevatedAuditBar, trustedAuditBar)
 		named = 1
 	}
-	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, '') FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
+	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
+		EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+		FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
 		AND (? = '' OR weakest IN (` + strings.TrimSuffix(strings.Repeat("?,", len(held)), ",") + `)
 			OR (? = 1 AND weakest = '' AND models != '' AND instr(models, '"cli":"gateway"') = 0))`
 	args := []any{pr.ID, weakest}
@@ -1345,10 +1347,32 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	}
 	defer func() { _ = rows.Close() }()
 	sessionFam := modelFamilyOf(sessionModel)
+	type cand struct {
+		id          int64
+		status      string
+		reqKey      string
+		hasFindings bool
+	}
+	type pairMeta struct {
+		status      string
+		hasFindings bool
+	}
+	var cands []cand
+	byKey := map[string]pairMeta{}
 	for rows.Next() {
 		var id int64
-		var ref, status, models, model, author, bar, targetFam string
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam) != nil || !sameSHA(ref, pr.HeadSHA) {
+		var ref, status, models, model, author, bar, targetFam, reqKey string
+		var hasFindings bool
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil {
+			continue
+		}
+		// Record pair metadata before the exact-head filter so a paired half
+		// requeued onto a clean base-merge head still sees its sibling on the
+		// earlier same-change head (Audit #2851.1).
+		if reqKey != "" {
+			byKey[reqKey] = pairMeta{status: status, hasFindings: hasFindings}
+		}
+		if !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
@@ -1356,17 +1380,48 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 			continue
 		}
 		if status == AuditDone {
-			if model != "" && !gatewayExcludes(own, model) {
-				return id, nil
+			if model == "" || gatewayExcludes(own, model) {
+				continue
 			}
-			continue
+		} else {
+			var chain []AgentModel
+			if json.Unmarshal([]byte(models), &chain) != nil || !otherFamilyChain(chain, author, own) {
+				continue
+			}
 		}
-		var chain []AgentModel
-		if json.Unmarshal([]byte(models), &chain) == nil && otherFamilyChain(chain, author, own) {
-			return id, nil
-		}
+		cands = append(cands, cand{id: id, status: status, reqKey: reqKey, hasFindings: hasFindings})
 	}
-	return 0, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	// A review round tracks a single work_log.audit_id for mark checks, scoring,
+	// reopening, and babysitter holds. cands is ordered newest-first (id DESC),
+	// so unpaired audits preserve recency-first selection (Audit #2850.5).
+	// For a paired first-head PR audit:
+	//   - never adopt either half while the other is still queued or running
+	//     (the round would finish before the second full audit answers; #2839.1);
+	//   - never adopt one half when its done sibling also has findings (the
+	//     sibling's findings would escape checkClaims/reopenUnverified/
+	//     roundHoldsAudit; #2839.2, #2839.3);
+	//   - when both halves are done and at most one has findings, adopt the half
+	//     with findings (or primary when both are clean).
+	for i, c := range cands {
+		if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" {
+			if peer, ok := byKey[peerKey]; ok {
+				if c.status != AuditDone || peer.status != AuditDone || peer.hasFindings {
+					continue
+				}
+				for _, sib := range cands[i+1:] {
+					if sib.reqKey == peerKey && (sib.hasFindings || (!c.hasFindings && !isPRAuditSecondKey(sib.reqKey))) {
+						return sib.id, nil
+					}
+				}
+				return c.id, nil
+			}
+		}
+		return c.id, nil
+	}
+	return 0, nil
 }
 
 // otherFamilyChain: no model of an audit's chain is of a family the globs
@@ -1799,28 +1854,28 @@ const reviewerOutlives = `w.state IN ('skipped', 'failed', 'interrupted') AND w.
 func (s *Service) handOverRoundAudits(ctx context.Context) {
 	since := s.nowMS() - handOverWithin.Milliseconds()
 	type orphan struct {
-		id, issueID, prID int64
-		status            string
+		id, roundID, issueID, prID int64
+		status                     string
 	}
 	var list []orphan
 	const prOf = `coalesce(a.pr_id, (SELECT p.id FROM pull_requests p
 			WHERE p.forge_id = a.forge_id AND p.repo = a.repo COLLATE NOCASE AND p.head_ref = a.ref AND a.ref != '' AND p.state != 'closed'
 			ORDER BY p.id DESC LIMIT 1), 0)`
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.audit_id = a.id AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND `+roundAuditOutlives+`
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.kind = 'review'
 			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND w.audit_id IS NOT NULL AND w.audit_id != a.id AND coalesce(w.reason, '') NOT LIKE ?
 		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND `+sameRoundSubjectSQL+` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
 		AND `+reviewerOutlives+`
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ? AND a.request_key LIKE ?
 		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
@@ -1836,13 +1891,27 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 	}
 	for rows.Next() {
 		var o orphan
-		if rows.Scan(&o.id, &o.issueID, &o.prID, &o.status) == nil && o.prID != 0 {
+		if rows.Scan(&o.id, &o.roundID, &o.issueID, &o.prID, &o.status) == nil && o.prID != 0 {
 			list = append(list, o)
 		}
 	}
 	_ = rows.Close()
 	for _, o := range list {
-		if err := s.handOverRoundAudit(ctx, o.id, o.prID); err != nil {
+		// Audit #2849.1: if the sweep hands over an audit whose round had an
+		// unchecked mark failure before carryAudits runs, reopen its unchecked
+		// critical/high rejections atomically at handover (once only). Skip and
+		// retry on the next sweep if check status couldn't be read so purpose
+		// isn't cleared without checking.
+		reopen := false
+		if o.roundID != 0 {
+			why, err := s.checkDidntRunErr(ctx, o.roundID)
+			if err != nil {
+				s.log.WarnContext(ctx, "review round: couldn't read check status before handover; will retry", "audit", o.id, "round", o.roundID, "pr", o.prID, "err", err)
+				continue
+			}
+			reopen = why != ""
+		}
+		if err := s.carryRoundAudit(ctx, o.id, o.prID, reopen); err != nil {
 			s.log.Info("review round: hand its audit to the pull request", "audit", o.id, "pr", o.prID, "err", err)
 		}
 	}

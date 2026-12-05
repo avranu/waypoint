@@ -103,7 +103,7 @@ func (s *Service) checkAfterActivity(ctx context.Context, f *Forge, repo string,
 		return
 	}
 	pr, err := s.prByNumber(ctx, s.db.R, f.ID, repo, number)
-	if err != nil || pr == nil {
+	if err != nil || pr == nil || pr.Outside {
 		return
 	}
 	bg := withoutLineLocks(context.WithoutCancel(ctx))

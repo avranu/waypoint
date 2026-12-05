@@ -2,10 +2,14 @@ package main
 
 import (
 	"maps"
+	"math"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/harness"
 )
@@ -17,7 +21,8 @@ type guardRepo struct {
 	common string
 }
 
-// findRepo is the repository dir is in, found by walking up to a .git.
+// findRepo is the repository dir is in, found by walking up to a .git or a
+// bare/standalone git directory.
 func findRepo(dir string) (guardRepo, bool) {
 	for d := filepath.Clean(dir); ; d = filepath.Dir(d) {
 		g := filepath.Join(d, ".git")
@@ -26,10 +31,38 @@ func findRepo(dir string) (guardRepo, bool) {
 				return r, true
 			}
 		}
+		if filepath.Base(d) != ".git" {
+			if r, ok := gitDirRepo(d); ok {
+				return r, true
+			}
+		}
 		if d == filepath.Dir(d) {
 			return guardRepo{}, false
 		}
 	}
+}
+
+// gitDirRepo reports whether dir is itself a git directory (a bare repository,
+// detached gitdir, or linked worktree gitdir) and returns its repository.
+func gitDirRepo(dir string) (guardRepo, bool) {
+	fi, err := os.Stat(dir)
+	if err != nil || !fi.IsDir() {
+		return guardRepo{}, false
+	}
+	head, err := os.Stat(filepath.Join(dir, "HEAD"))
+	if err != nil || !head.Mode().IsRegular() {
+		return guardRepo{}, false
+	}
+	hasCommon := false
+	if obj, err := os.Stat(filepath.Join(dir, "objects")); err == nil && obj.IsDir() {
+		hasCommon = true
+	} else if cd, err := os.Stat(filepath.Join(dir, "commondir")); err == nil && cd.Mode().IsRegular() {
+		hasCommon = true
+	}
+	if !hasCommon {
+		return guardRepo{}, false
+	}
+	return repoAt(dir, dir, true)
 }
 
 // repoAt reads the .git at g (a directory, or a file that points at a
@@ -225,6 +258,7 @@ const (
 	maxGuardVarValues   = 32
 	maxGuardExpandPaths = 64
 	maxGuardExpandSteps = 4096
+	maxGuardTotalSteps  = 65536
 )
 
 // guardUnknownVal is the tracked value of a variable overwritten with
@@ -365,6 +399,26 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 				continue
 			}
 			inner := raw[i+2 : end]
+			// Indirect expansion: ${!VAR} reads the variable named by VAR's value.
+			if strings.HasPrefix(inner, "!") && isShellVarName(inner[1:]) {
+				refName, refOK := lookup(inner[1:])
+				if refOK && isShellVarName(refName) {
+					if targetVal, targetOK := lookup(refName); targetOK {
+						if !writeStr(targetVal) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				} else if stripUnknown {
+					i = end + 1
+					continue
+				}
+			}
 			k := 0
 			if k < len(inner) && isShellVarStart(inner[k]) {
 				k++
@@ -452,13 +506,18 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 						continue
 					}
 				case strings.HasPrefix(rest, "%%") || strings.HasPrefix(rest, "%"):
-					pat := strings.TrimLeft(rest, "%")
-					if ok && !strings.ContainsAny(pat, "*?[") {
-						trimmed := val
-						if pat != "" {
-							trimmed = strings.TrimSuffix(val, pat)
+					longest := strings.HasPrefix(rest, "%%")
+					rawPat := rest[1:]
+					if longest {
+						rawPat = rest[2:]
+					}
+					if ok {
+						expPat, fit := expandShellVarsOne(rawPat, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
 						}
-						if !writeStr(trimmed) {
+						trimmed, stepOK := shellStripSuffix(val, expPat, longest, steps)
+						if !stepOK || !writeStr(trimmed) {
 							return raw, false
 						}
 						i = end + 1
@@ -469,19 +528,150 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 						continue
 					}
 				case strings.HasPrefix(rest, "##") || strings.HasPrefix(rest, "#"):
-					pat := strings.TrimLeft(rest, "#")
-					if ok && !strings.ContainsAny(pat, "*?[") {
-						trimmed := val
-						if pat != "" {
-							trimmed = strings.TrimPrefix(val, pat)
+					longest := strings.HasPrefix(rest, "##")
+					rawPat := rest[1:]
+					if longest {
+						rawPat = rest[2:]
+					}
+					if ok {
+						expPat, fit := expandShellVarsOne(rawPat, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
 						}
-						if !writeStr(trimmed) {
+						trimmed, stepOK := shellStripPrefix(val, expPat, longest, steps)
+						if !stepOK || !writeStr(trimmed) {
 							return raw, false
 						}
 						i = end + 1
 						continue
 					}
 					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, "/"):
+					if ok {
+						mode := shellReplaceFirst
+						body := rest[1:]
+						switch {
+						case strings.HasPrefix(body, "/"):
+							mode = shellReplaceAll
+							body = body[1:]
+						case strings.HasPrefix(body, "#"):
+							mode = shellReplacePrefix
+							body = body[1:]
+						case strings.HasPrefix(body, "%"):
+							mode = shellReplaceSuffix
+							body = body[1:]
+						}
+						rawPat, rawRep := splitShellReplace(body)
+						expPat, fit := expandShellVarsOne(rawPat, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
+						}
+						expRep, fit := expandShellVarsOne(rawRep, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
+						}
+						replaced, stepOK := shellReplace(val, expPat, expRep, mode, steps)
+						if !stepOK || !writeStr(replaced) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, ":") && len(rest) > 1 && strings.IndexByte("-=+?", rest[1]) < 0:
+					if ok {
+						offRaw, lenRaw, hasLen := splitShellColon(rest[1:])
+						offExp, fit := expandShellVarsOne(offRaw, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
+						}
+						off, offOK := parseShellSliceInt(offExp)
+						ln, lenOK := 0, true
+						if hasLen {
+							lenExp, fit := expandShellVarsOne(lenRaw, home, vars, stripUnknown, depth+1, steps)
+							if !fit {
+								return raw, false
+							}
+							if strings.TrimSpace(lenExp) == "" {
+								ln, lenOK = 0, true
+							} else {
+								ln, lenOK = parseShellSliceInt(lenExp)
+							}
+						}
+						if offOK && lenOK {
+							if !writeStr(shellSlice(val, off, ln, hasLen)) {
+								return raw, false
+							}
+							i = end + 1
+							continue
+						}
+						if stripUnknown {
+							if !writeStr(val) {
+								return raw, false
+							}
+							i = end + 1
+							continue
+						}
+					} else if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, "^") || strings.HasPrefix(rest, ","):
+					if ok {
+						upper := rest[0] == '^'
+						all := len(rest) > 1 && rest[1] == rest[0]
+						rawPat := rest[1:]
+						if all {
+							rawPat = rest[2:]
+						}
+						expPat, fit := expandShellVarsOne(rawPat, home, vars, stripUnknown, depth+1, steps)
+						if !fit {
+							return raw, false
+						}
+						mod, stepOK := shellCaseMod(val, expPat, upper, all, steps)
+						if !stepOK || !writeStr(mod) {
+							return raw, false
+						}
+						i = end + 1
+						continue
+					}
+					if stripUnknown {
+						i = end + 1
+						continue
+					}
+				case strings.HasPrefix(rest, "@") && len(rest) == 2:
+					if ok {
+						if out, handled := shellTransform(val, rest[1]); handled {
+							if !writeStr(out) {
+								return raw, false
+							}
+							i = end + 1
+							continue
+						}
+						if stripUnknown {
+							if !writeStr(val) {
+								return raw, false
+							}
+							i = end + 1
+							continue
+						}
+					} else if stripUnknown {
+						i = end + 1
+						continue
+					}
+				default:
+					if stripUnknown {
+						if ok {
+							if !writeStr(val) {
+								return raw, false
+							}
+						}
 						i = end + 1
 						continue
 					}
@@ -536,6 +726,962 @@ func expandShellVarsOne(raw, home string, vars map[string]string, stripUnknown b
 	return b.String(), true
 }
 
+func isShellVarName(s string) bool {
+	if s == "" || !isShellVarStart(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		if !isShellVarChar(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+type shellReplaceMode int
+
+const (
+	shellReplaceFirst shellReplaceMode = iota
+	shellReplaceAll
+	shellReplacePrefix
+	shellReplaceSuffix
+)
+
+// splitShellReplace splits the body of ${VAR/pat/rep} at the first unescaped,
+// unquoted '/' outside nested ${...}.
+func splitShellReplace(body string) (pat, rep string) {
+	nest := 0
+	var quote byte
+	for i := 0; i < len(body); i++ {
+		c := body[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(body) {
+				i++
+				continue
+			}
+			if c == quote {
+				quote = 0
+			}
+			continue
+		}
+		switch {
+		case c == '\\' && i+1 < len(body):
+			i++
+		case (c == '\'' || c == '"') && nest == 0:
+			quote = c
+		case c == '$' && i+1 < len(body) && body[i+1] == '{':
+			nest++
+			i++
+		case c == '}' && nest > 0:
+			nest--
+		case c == '/' && nest == 0:
+			return body[:i], body[i+1:]
+		}
+	}
+	return body, ""
+}
+
+// splitShellColon splits the body of ${VAR:offset[:length]} at the first ':'
+// outside nested ${...} and (...).
+func splitShellColon(body string) (off, length string, hasLen bool) {
+	brace, paren := 0, 0
+	for i := 0; i < len(body); i++ {
+		switch {
+		case body[i] == '$' && i+1 < len(body) && body[i+1] == '{':
+			brace++
+			i++
+		case body[i] == '}' && brace > 0:
+			brace--
+		case body[i] == '(':
+			paren++
+		case body[i] == ')' && paren > 0:
+			paren--
+		case body[i] == ':' && brace == 0 && paren == 0:
+			return body[:i], body[i+1:], true
+		}
+	}
+	return body, "", false
+}
+
+// parseShellSliceInt evaluates a constant bash integer arithmetic expression
+// (decimal, 0-octal, 0x-hex, base#num, parentheses, unary +/-, and +-*/%).
+func parseShellSliceInt(s string) (int, bool) {
+	p := shellArithParser{s: s}
+	v, ok := p.expr(0)
+	if !ok {
+		return 0, false
+	}
+	p.skipSpace()
+	if p.i != len(p.s) {
+		return 0, false
+	}
+	if v > math.MaxInt {
+		v = math.MaxInt
+	} else if v < math.MinInt {
+		v = math.MinInt
+	}
+	return int(v), true
+}
+
+type shellArithParser struct {
+	s string
+	i int
+}
+
+func (p *shellArithParser) skipSpace() {
+	for p.i < len(p.s) && (p.s[p.i] == ' ' || p.s[p.i] == '\t') {
+		p.i++
+	}
+}
+
+func (p *shellArithParser) expr(depth int) (int64, bool) {
+	if depth > 16 {
+		return 0, false
+	}
+	v, ok := p.term(depth)
+	if !ok {
+		return 0, false
+	}
+	for {
+		p.skipSpace()
+		if p.i >= len(p.s) || (p.s[p.i] != '+' && p.s[p.i] != '-') {
+			return v, true
+		}
+		op := p.s[p.i]
+		p.i++
+		r, ok := p.term(depth)
+		if !ok {
+			return 0, false
+		}
+		if op == '+' {
+			if (r > 0 && v > math.MaxInt64-r) || (r < 0 && v < math.MinInt64-r) {
+				return 0, false
+			}
+			v += r
+		} else {
+			if (r < 0 && v > math.MaxInt64+r) || (r > 0 && v < math.MinInt64+r) {
+				return 0, false
+			}
+			v -= r
+		}
+	}
+}
+
+func (p *shellArithParser) term(depth int) (int64, bool) {
+	v, ok := p.unary(depth)
+	if !ok {
+		return 0, false
+	}
+	for {
+		p.skipSpace()
+		if p.i >= len(p.s) || (p.s[p.i] != '*' && p.s[p.i] != '/' && p.s[p.i] != '%') {
+			return v, true
+		}
+		op := p.s[p.i]
+		p.i++
+		r, ok := p.unary(depth)
+		if !ok {
+			return 0, false
+		}
+		switch op {
+		case '*':
+			if v != 0 && r != 0 {
+				if (v == math.MinInt64 && r == -1) || (r == math.MinInt64 && v == -1) {
+					return 0, false
+				}
+				prod := v * r
+				if prod/r != v {
+					return 0, false
+				}
+				v = prod
+			} else {
+				v = 0
+			}
+		case '/':
+			if r == 0 || (v == math.MinInt64 && r == -1) {
+				return 0, false
+			}
+			v /= r
+		case '%':
+			if r == 0 || (v == math.MinInt64 && r == -1) {
+				return 0, false
+			}
+			v %= r
+		}
+	}
+}
+
+func (p *shellArithParser) unary(depth int) (int64, bool) {
+	if depth > 16 {
+		return 0, false
+	}
+	p.skipSpace()
+	if p.i >= len(p.s) {
+		return 0, false
+	}
+	if p.s[p.i] == '+' {
+		p.i++
+		return p.unary(depth + 1)
+	}
+	if p.s[p.i] == '-' {
+		p.i++
+		v, ok := p.unary(depth + 1)
+		if !ok || v == math.MinInt64 {
+			return 0, false
+		}
+		return -v, true
+	}
+	if p.s[p.i] == '(' {
+		p.i++
+		v, ok := p.expr(depth + 1)
+		if !ok {
+			return 0, false
+		}
+		p.skipSpace()
+		if p.i >= len(p.s) || p.s[p.i] != ')' {
+			return 0, false
+		}
+		p.i++
+		return v, true
+	}
+	start := p.i
+	for p.i < len(p.s) && (isShellVarChar(p.s[p.i]) || p.s[p.i] == '#') {
+		p.i++
+	}
+	tok := p.s[start:p.i]
+	if tok == "" {
+		return 0, false
+	}
+	if baseStr, digits, hasBase := strings.Cut(tok, "#"); hasBase {
+		base, err := strconv.Atoi(baseStr)
+		if err != nil || base < 2 || base > 36 || digits == "" {
+			return 0, false
+		}
+		v, err := strconv.ParseInt(digits, base, 64)
+		return v, err == nil
+	}
+	v, err := strconv.ParseInt(tok, 0, 64)
+	return v, err == nil
+}
+
+func shellSlice(val string, off, length int, hasLen bool) string {
+	runes := []rune(val)
+	n := len(runes)
+	if off < 0 {
+		off = n + off
+	}
+	if off < 0 || off >= n {
+		return ""
+	}
+	if !hasLen {
+		return string(runes[off:])
+	}
+	var end int
+	if length < 0 {
+		end = n + length
+	} else if length > n-off {
+		end = n
+	} else {
+		end = off + length
+	}
+	if end <= off {
+		return ""
+	}
+	return string(runes[off:end])
+}
+
+type shellGlobKind uint8
+
+const (
+	globLit shellGlobKind = iota
+	globAny
+	globStar
+	globClass
+)
+
+type shellGlobTok struct {
+	kind    shellGlobKind
+	lit     rune
+	neg     bool
+	ranges  [][2]rune
+	classes []string
+}
+
+func (t shellGlobTok) matches(r rune) bool {
+	switch t.kind {
+	case globAny:
+		return true
+	case globLit:
+		return r == t.lit
+	case globClass:
+		hit := false
+		for _, rg := range t.ranges {
+			if r >= rg[0] && r <= rg[1] {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			for _, cls := range t.classes {
+				if matchPOSIXClass(cls, r) {
+					hit = true
+					break
+				}
+			}
+		}
+		if t.neg {
+			return !hit
+		}
+		return hit
+	}
+	return false
+}
+
+func matchPOSIXClass(name string, r rune) bool {
+	switch name {
+	case "alnum":
+		return unicode.IsLetter(r) || unicode.IsDigit(r)
+	case "alpha":
+		return unicode.IsLetter(r)
+	case "ascii":
+		return r >= 0 && r <= 0x7f
+	case "blank":
+		return r == ' ' || r == '\t'
+	case "cntrl":
+		return unicode.IsControl(r)
+	case "digit":
+		return unicode.IsDigit(r)
+	case "graph":
+		return unicode.IsGraphic(r) && !unicode.IsSpace(r)
+	case "lower":
+		return unicode.IsLower(r)
+	case "print":
+		return unicode.IsPrint(r)
+	case "punct":
+		return unicode.IsPunct(r) || unicode.IsSymbol(r)
+	case "space":
+		return unicode.IsSpace(r)
+	case "upper":
+		return unicode.IsUpper(r)
+	case "word":
+		return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_'
+	case "xdigit":
+		return (r >= '0' && r <= '9') || (r >= 'a' && r <= 'f') || (r >= 'A' && r <= 'F')
+	}
+	return false
+}
+
+func shellUnescapeLiteral(pat string) string {
+	if !strings.ContainsAny(pat, `\'\"`) {
+		return pat
+	}
+	var b strings.Builder
+	b.Grow(len(pat))
+	var quote byte
+	for i := 0; i < len(pat); {
+		c := pat[i]
+		if quote != 0 {
+			if c == '\\' && quote == '"' && i+1 < len(pat) {
+				i++
+				r, sz := utf8.DecodeRuneInString(pat[i:])
+				b.WriteRune(r)
+				i += sz
+				continue
+			}
+			if c == quote {
+				quote = 0
+				i++
+				continue
+			}
+			r, sz := utf8.DecodeRuneInString(pat[i:])
+			b.WriteRune(r)
+			i += sz
+			continue
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+			i++
+			continue
+		}
+		if c == '\\' && i+1 < len(pat) {
+			i++
+		}
+		r, sz := utf8.DecodeRuneInString(pat[i:])
+		b.WriteRune(r)
+		i += sz
+	}
+	return b.String()
+}
+
+func parseShellGlob(pat string, steps *int) ([]shellGlobTok, bool) {
+	rs := []rune(pat)
+	*steps += len(rs)
+	if *steps > maxGuardExpandSteps {
+		return nil, false
+	}
+	var toks []shellGlobTok
+	var quote rune
+	noClose := false
+	for i := 0; i < len(rs); i++ {
+		if quote != 0 {
+			if rs[i] == '\\' && quote == '"' && i+1 < len(rs) {
+				i++
+				toks = append(toks, shellGlobTok{kind: globLit, lit: rs[i]})
+				continue
+			}
+			if rs[i] == quote {
+				quote = 0
+				continue
+			}
+			toks = append(toks, shellGlobTok{kind: globLit, lit: rs[i]})
+			continue
+		}
+		switch rs[i] {
+		case '\'', '"':
+			quote = rs[i]
+		case '\\':
+			if i+1 < len(rs) {
+				i++
+			}
+			toks = append(toks, shellGlobTok{kind: globLit, lit: rs[i]})
+		case '*':
+			if len(toks) == 0 || toks[len(toks)-1].kind != globStar {
+				toks = append(toks, shellGlobTok{kind: globStar})
+			}
+		case '?':
+			toks = append(toks, shellGlobTok{kind: globAny})
+		case '[':
+			if noClose {
+				toks = append(toks, shellGlobTok{kind: globLit, lit: '['})
+				continue
+			}
+			j := i + 1
+			neg := false
+			if j < len(rs) && (rs[j] == '!' || rs[j] == '^') {
+				neg = true
+				j++
+			}
+			start := j
+			var ranges [][2]rune
+			var classes []string
+			closed := false
+			for j < len(rs) {
+				*steps++
+				if *steps > maxGuardExpandSteps {
+					return nil, false
+				}
+				if rs[j] == ']' && j > start {
+					closed = true
+					break
+				}
+				if rs[j] == '[' && j+1 < len(rs) && rs[j+1] == ':' {
+					k := j + 2
+					for k+1 < len(rs) && (rs[k] != ':' || rs[k+1] != ']') {
+						k++
+					}
+					if k+1 < len(rs) && rs[k] == ':' && rs[k+1] == ']' {
+						classes = append(classes, string(rs[j+2:k]))
+						j = k + 2
+						continue
+					}
+				}
+				lo := rs[j]
+				if lo == '\\' && j+1 < len(rs) {
+					j++
+					lo = rs[j]
+				}
+				if j+2 < len(rs) && rs[j+1] == '-' && rs[j+2] != ']' {
+					j += 2
+					hi := rs[j]
+					if hi == '\\' && j+1 < len(rs) {
+						j++
+						hi = rs[j]
+					}
+					ranges = append(ranges, [2]rune{lo, hi})
+				} else {
+					ranges = append(ranges, [2]rune{lo, lo})
+				}
+				j++
+			}
+			if closed {
+				toks = append(toks, shellGlobTok{kind: globClass, neg: neg, ranges: ranges, classes: classes})
+				i = j
+			} else {
+				// No closing ']' exists anywhere in rs[i+1:], so no later '[' can close either.
+				noClose = true
+				toks = append(toks, shellGlobTok{kind: globLit, lit: '['})
+			}
+		default:
+			toks = append(toks, shellGlobTok{kind: globLit, lit: rs[i]})
+		}
+	}
+	return toks, true
+}
+
+func globMatchPrefix(toks []shellGlobTok, s []rune, longest bool, steps *int) (int, bool, bool) {
+	n := len(toks)
+	cur := make([]bool, n+1)
+	next := make([]bool, n+1)
+	closeStars := func(st []bool) {
+		for ti := 0; ti < n; ti++ {
+			if st[ti] && toks[ti].kind == globStar {
+				st[ti+1] = true
+			}
+		}
+	}
+	cur[0] = true
+	closeStars(cur)
+	best, matched := 0, cur[n]
+	if matched && !longest {
+		return 0, true, true
+	}
+	for k, r := range s {
+		*steps++
+		if *steps > maxGuardExpandSteps {
+			return 0, false, false
+		}
+		clear(next)
+		anyActive := false
+		for ti := 0; ti < n; ti++ {
+			if !cur[ti] {
+				continue
+			}
+			if toks[ti].kind == globStar {
+				next[ti] = true
+				anyActive = true
+			} else if toks[ti].matches(r) {
+				next[ti+1] = true
+				anyActive = true
+			}
+		}
+		if !anyActive {
+			break
+		}
+		closeStars(next)
+		cur, next = next, cur
+		if cur[n] {
+			best, matched = k+1, true
+			if !longest {
+				return best, true, true
+			}
+		}
+	}
+	return best, matched, true
+}
+
+func reverseSlice[T any](in []T) []T {
+	out := make([]T, len(in))
+	for i, v := range in {
+		out[len(in)-1-i] = v
+	}
+	return out
+}
+
+func shellGlobMatch(toks []shellGlobTok, s []rune, steps *int) (bool, bool) {
+	ti, si := 0, 0
+	starT, starS := -1, 0
+	for si < len(s) {
+		*steps++
+		if *steps > maxGuardExpandSteps {
+			return false, false
+		}
+		if ti < len(toks) && toks[ti].kind == globStar {
+			starT = ti
+			starS = si
+			ti++
+		} else if ti < len(toks) && toks[ti].matches(s[si]) {
+			ti++
+			si++
+		} else if starT >= 0 {
+			starS++
+			si = starS
+			ti = starT + 1
+		} else {
+			return false, true
+		}
+	}
+	for ti < len(toks) && toks[ti].kind == globStar {
+		ti++
+	}
+	return ti == len(toks), true
+}
+
+func shellStripPrefix(val, pat string, longest bool, steps *int) (string, bool) {
+	if pat == "" {
+		return val, true
+	}
+	if !strings.ContainsAny(pat, "*?[") {
+		return strings.TrimPrefix(val, shellUnescapeLiteral(pat)), true
+	}
+	toks, ok := parseShellGlob(pat, steps)
+	if !ok {
+		return val, false
+	}
+	s := []rune(val)
+	end, m, ok := globMatchPrefix(toks, s, longest, steps)
+	if !ok {
+		return val, false
+	}
+	if m {
+		return string(s[end:]), true
+	}
+	return val, true
+}
+
+func shellStripSuffix(val, pat string, longest bool, steps *int) (string, bool) {
+	if pat == "" {
+		return val, true
+	}
+	if !strings.ContainsAny(pat, "*?[") {
+		return strings.TrimSuffix(val, shellUnescapeLiteral(pat)), true
+	}
+	toks, ok := parseShellGlob(pat, steps)
+	if !ok {
+		return val, false
+	}
+	toks = reverseSlice(toks)
+	s := []rune(val)
+	revS := reverseSlice(s)
+	n, m, ok := globMatchPrefix(toks, revS, longest, steps)
+	if !ok {
+		return val, false
+	}
+	if m {
+		return string(s[:len(s)-n]), true
+	}
+	return val, true
+}
+
+// expandReplaceAmp expands unescaped '&' in a bash 5.2+ replacement string
+// (patsub_replacement) to the matched text, honoring '\&' as a literal '&'.
+func expandReplaceAmp(rep, matched string) (string, bool) {
+	if !strings.Contains(rep, "&") {
+		return rep, len(rep) <= maxGuardVarVal
+	}
+	var b strings.Builder
+	for i := 0; i < len(rep); i++ {
+		if rep[i] == '\\' && i+1 < len(rep) && (rep[i+1] == '&' || rep[i+1] == '\\') {
+			i++
+			if b.Len()+1 > maxGuardVarVal {
+				return rep, false
+			}
+			b.WriteByte(rep[i])
+			continue
+		}
+		if rep[i] == '&' {
+			if b.Len()+len(matched) > maxGuardVarVal {
+				return rep, false
+			}
+			b.WriteString(matched)
+			continue
+		}
+		if b.Len()+1 > maxGuardVarVal {
+			return rep, false
+		}
+		b.WriteByte(rep[i])
+	}
+	return b.String(), true
+}
+
+func shellReplace(val, pat, rep string, mode shellReplaceMode, steps *int) (string, bool) {
+	if pat == "" {
+		expRep, ok := expandReplaceAmp(rep, "")
+		if !ok {
+			return val, false
+		}
+		switch mode {
+		case shellReplacePrefix:
+			if len(expRep)+len(val) > maxGuardVarVal {
+				return val, false
+			}
+			return expRep + val, true
+		case shellReplaceSuffix:
+			if len(val)+len(expRep) > maxGuardVarVal {
+				return val, false
+			}
+			return val + expRep, true
+		default:
+			return val, true
+		}
+	}
+	if !strings.ContainsAny(pat, "*?[") {
+		lit := shellUnescapeLiteral(pat)
+		if lit == "" {
+			return val, true
+		}
+		expRep, ok := expandReplaceAmp(rep, lit)
+		if !ok {
+			return val, false
+		}
+		var out string
+		switch mode {
+		case shellReplacePrefix:
+			if rest, ok := strings.CutPrefix(val, lit); ok {
+				out = expRep + rest
+			} else {
+				return val, true
+			}
+		case shellReplaceSuffix:
+			if rest, ok := strings.CutSuffix(val, lit); ok {
+				out = rest + expRep
+			} else {
+				return val, true
+			}
+		case shellReplaceAll:
+			if len(expRep) > len(lit) {
+				cnt := strings.Count(val, lit)
+				if len(val)+cnt*(len(expRep)-len(lit)) > maxGuardVarVal {
+					return val, false
+				}
+			}
+			out = strings.ReplaceAll(val, lit, expRep)
+		default:
+			out = strings.Replace(val, lit, expRep, 1)
+		}
+		return out, len(out) <= maxGuardVarVal
+	}
+	toks, ok := parseShellGlob(pat, steps)
+	if !ok {
+		return val, false
+	}
+	s := []rune(val)
+	switch mode {
+	case shellReplacePrefix:
+		end, m, ok := globMatchPrefix(toks, s, true, steps)
+		if !ok {
+			return val, false
+		}
+		if m {
+			expRep, ok := expandReplaceAmp(rep, string(s[:end]))
+			if !ok {
+				return val, false
+			}
+			out := expRep + string(s[end:])
+			return out, len(out) <= maxGuardVarVal
+		}
+		return val, true
+	case shellReplaceSuffix:
+		revToks := reverseSlice(toks)
+		revS := reverseSlice(s)
+		n, m, ok := globMatchPrefix(revToks, revS, true, steps)
+		if !ok {
+			return val, false
+		}
+		if m {
+			expRep, ok := expandReplaceAmp(rep, string(s[len(s)-n:]))
+			if !ok {
+				return val, false
+			}
+			out := string(s[:len(s)-n]) + expRep
+			return out, len(out) <= maxGuardVarVal
+		}
+		return val, true
+	}
+	var b strings.Builder
+	for pos := 0; pos <= len(s); {
+		n, m, ok := globMatchPrefix(toks, s[pos:], true, steps)
+		if !ok {
+			return val, false
+		}
+		if m && (n > 0 || mode == shellReplaceFirst) {
+			expRep, ok := expandReplaceAmp(rep, string(s[pos:pos+n]))
+			if !ok || b.Len()+len(expRep) > maxGuardVarVal {
+				return val, false
+			}
+			b.WriteString(expRep)
+			if mode == shellReplaceFirst {
+				rem := string(s[pos+n:])
+				if b.Len()+len(rem) > maxGuardVarVal {
+					return val, false
+				}
+				b.WriteString(rem)
+				return b.String(), true
+			}
+			pos += n
+			continue
+		}
+		// If the pattern starts with '*' and did not match at pos, it cannot
+		// match any later suffix either.
+		if !m && len(toks) > 0 && toks[0].kind == globStar {
+			rem := string(s[pos:])
+			if b.Len()+len(rem) > maxGuardVarVal {
+				return val, false
+			}
+			b.WriteString(rem)
+			return b.String(), true
+		}
+		if pos == len(s) {
+			break
+		}
+		r := s[pos]
+		if b.Len()+utf8.RuneLen(r) > maxGuardVarVal {
+			return val, false
+		}
+		b.WriteRune(r)
+		pos++
+	}
+	return b.String(), true
+}
+
+func shellCaseMod(val, pat string, upper, all bool, steps *int) (string, bool) {
+	if val == "" {
+		return "", true
+	}
+	conv := unicode.ToLower
+	if upper {
+		conv = unicode.ToUpper
+	}
+	if pat == "" {
+		if all {
+			if upper {
+				return strings.ToUpper(val), true
+			}
+			return strings.ToLower(val), true
+		}
+		r, sz := utf8.DecodeRuneInString(val)
+		return string(conv(r)) + val[sz:], true
+	}
+	toks, ok := parseShellGlob(pat, steps)
+	if !ok {
+		return val, false
+	}
+	var b strings.Builder
+	b.Grow(len(val))
+	for idx, r := range val {
+		if all || idx == 0 {
+			m, ok := shellGlobMatch(toks, []rune{r}, steps)
+			if !ok {
+				return val, false
+			}
+			if m {
+				r = conv(r)
+			}
+		}
+		b.WriteRune(r)
+	}
+	return b.String(), true
+}
+
+func shellTransform(val string, op byte) (string, bool) {
+	switch op {
+	case 'L':
+		return strings.ToLower(val), true
+	case 'U':
+		return strings.ToUpper(val), true
+	case 'u':
+		if val == "" {
+			return "", true
+		}
+		r, sz := utf8.DecodeRuneInString(val)
+		return string(unicode.ToUpper(r)) + val[sz:], true
+	case 'E':
+		return decodeShellEscapes(val), true
+	}
+	return "", false
+}
+
+func decodeShellEscapes(s string) string {
+	if !strings.Contains(s, `\`) {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] != '\\' || i+1 >= len(s) {
+			b.WriteByte(s[i])
+			continue
+		}
+		i++
+		switch s[i] {
+		case 'a':
+			b.WriteByte('\a')
+		case 'b':
+			b.WriteByte('\b')
+		case 'e', 'E':
+			b.WriteByte(0x1b)
+		case 'f':
+			b.WriteByte('\f')
+		case 'n':
+			b.WriteByte('\n')
+		case 'r':
+			b.WriteByte('\r')
+		case 't':
+			b.WriteByte('\t')
+		case 'v':
+			b.WriteByte('\v')
+		case '\\', '\'', '"', '?':
+			b.WriteByte(s[i])
+		case 'c':
+			if i+1 < len(s) {
+				i++
+				ctrl := s[i] & 0x1f
+				if ctrl == 0 {
+					return b.String()
+				}
+				b.WriteByte(ctrl)
+			} else {
+				b.WriteString(`\c`)
+			}
+		case 'u', 'U':
+			maxDigits := 4
+			if s[i] == 'U' {
+				maxDigits = 8
+			}
+			j := i + 1
+			for j < len(s) && j < i+1+maxDigits && isHexDigit(s[j]) {
+				j++
+			}
+			if j > i+1 {
+				v, _ := strconv.ParseUint(s[i+1:j], 16, 32)
+				if v == 0 {
+					return b.String()
+				}
+				if v <= utf8.MaxRune {
+					b.WriteRune(rune(v))
+				}
+				i = j - 1
+			} else {
+				b.WriteByte('\\')
+				b.WriteByte(s[i])
+			}
+		case 'x':
+			j := i + 1
+			for j < len(s) && j < i+3 && isHexDigit(s[j]) {
+				j++
+			}
+			if j > i+1 {
+				v, _ := strconv.ParseUint(s[i+1:j], 16, 8)
+				if v == 0 {
+					return b.String()
+				}
+				b.WriteByte(byte(v))
+				i = j - 1
+			} else {
+				b.WriteString(`\x`)
+			}
+		case '0', '1', '2', '3', '4', '5', '6', '7':
+			j := i
+			for j < len(s) && j < i+3 && s[j] >= '0' && s[j] <= '7' {
+				j++
+			}
+			v, _ := strconv.ParseUint(s[i:j], 8, 8)
+			if v == 0 {
+				return b.String()
+			}
+			b.WriteByte(byte(v))
+			i = j - 1
+		default:
+			b.WriteByte('\\')
+			b.WriteByte(s[i])
+		}
+	}
+	return b.String()
+}
+
+func isHexDigit(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
 // refersToVar reports whether raw expands name: $name or ${name…}.
 func refersToVar(raw, name string) bool {
 	for i := 0; i < len(raw); i++ {
@@ -569,11 +1715,14 @@ func tooManyCandidates(raw string, vars map[string][]string) bool {
 
 // expandShellVars returns up to maxGuardExpandPaths candidate expansions of
 // raw across multi-valued tracked variables in vars (from conditionals or for
-// loops). It reports false when a candidate was left out or not fully
-// expanded within the limits.
-func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bool) ([]string, bool) {
+// loops), charging work against total when non-nil. It reports false when a
+// candidate was left out or not fully expanded within the limits.
+func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bool, total *int) ([]string, bool) {
 	if raw == "" || len(raw) > maxGuardVarVal {
 		return []string{raw}, len(raw) <= maxGuardVarVal
+	}
+	if total != nil && *total > maxGuardTotalSteps {
+		return []string{raw}, false
 	}
 	// An unknown value is left out of the candidate's variables, so it
 	// expands like any variable never assigned.
@@ -614,8 +1763,18 @@ func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bo
 	seen := make(map[string]bool, len(envs))
 	var out []string
 	for _, m := range envs {
+		if total != nil && *total > maxGuardTotalSteps {
+			allFit = false
+			break
+		}
 		steps := 0
 		exp, fit := expandShellVarsOne(raw, home, m, stripUnknown, 0, &steps)
+		if total != nil {
+			*total += steps
+			if *total > maxGuardTotalSteps {
+				allFit = false
+			}
+		}
 		if !fit {
 			allFit = false
 		}
@@ -623,6 +1782,9 @@ func expandShellVars(raw, home string, vars map[string][]string, stripUnknown bo
 			seen[exp] = true
 			out = append(out, exp)
 		}
+	}
+	if len(out) == 0 {
+		out = []string{raw}
 	}
 	return out, allFit
 }
@@ -662,10 +1824,12 @@ func protectedPathEnvVar(raw string) (string, string) {
 	return "", ""
 }
 
-// startsWithUnknownPrefixSlash reports whether exp begins with a plain
-// unresolved expansion ($VAR/, ${VAR}/, or $(…)/) followed directly by '/'.
-// Stripping such a prefix would falsely turn staged paths like "$STAGE/usr/bin"
-// or "$(mktemp -d)/etc/app.conf" into absolute host paths.
+// startsWithUnknownPrefixSlash reports whether exp begins with an unresolved
+// expansion ($VAR/, ${VAR}/, ${VAR<transform>}/, ${!VAR}/, or $(…)/) followed
+// directly by '/'. Stripping such a prefix would falsely turn staged paths like
+// "$STAGE/usr/bin", "${DESTDIR%/}/etc/app.conf", or "$(mktemp -d)/etc/app.conf"
+// into absolute host paths. Default/alternate operators (:-, -, :=, =, :+, +,
+// :?, ?) stay excluded so "${X:-/etc}/hosts" is still checked.
 func startsWithUnknownPrefixSlash(exp string) bool {
 	if strings.HasPrefix(exp, subPlaceholder+"/") {
 		return true
@@ -674,20 +1838,48 @@ func startsWithUnknownPrefixSlash(exp string) bool {
 		return false
 	}
 	if exp[1] == '{' {
-		closeIdx := strings.IndexByte(exp, '}')
+		closeIdx := -1
+		nest := 1
+		for j := 2; j < len(exp); j++ {
+			switch {
+			case exp[j] == '$' && j+1 < len(exp) && exp[j+1] == '{':
+				nest++
+				j++
+			case exp[j] == '}':
+				nest--
+				if nest == 0 {
+					closeIdx = j
+				}
+			}
+			if closeIdx >= 0 {
+				break
+			}
+		}
 		if closeIdx <= 2 || closeIdx+1 >= len(exp) || exp[closeIdx+1] != '/' {
 			return false
 		}
-		name := exp[2:closeIdx]
-		if !isShellVarStart(name[0]) {
+		inner := exp[2:closeIdx]
+		if strings.HasPrefix(inner, "!") {
+			return isShellVarName(inner[1:])
+		}
+		if !isShellVarStart(inner[0]) {
 			return false
 		}
-		for i := 1; i < len(name); i++ {
-			if !isShellVarChar(name[i]) {
-				return false
-			}
+		k := 1
+		for k < len(inner) && isShellVarChar(inner[k]) {
+			k++
 		}
-		return true
+		rest := inner[k:]
+		if rest == "" {
+			return true
+		}
+		switch rest[0] {
+		case '%', '#', '/', '^', ',', '@':
+			return true
+		case ':':
+			return len(rest) > 1 && strings.IndexByte("-=+?", rest[1]) < 0
+		}
+		return false
 	}
 	if isShellVarStart(exp[1]) {
 		j := 2

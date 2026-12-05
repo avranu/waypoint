@@ -1642,6 +1642,9 @@ func (s *Service) SyncRepo(ctx context.Context, repoID int64) error {
 	if err != nil {
 		return err
 	}
+	// The forge answered for this repo (ListIssues succeeded), so clear any
+	// missing-repo backoff even if individual issues fail below (WP-2191).
+	s.clearRepoMissing(repoID)
 	var failed []error
 	for _, it := range items {
 		if err := s.importForgeIssue(ctx, f, repo, it); err != nil {
@@ -1658,14 +1661,25 @@ func (s *Service) SyncRepo(ctx context.Context, repoID int64) error {
 		}
 	}
 	if len(failed) > 0 {
-		return fmt.Errorf("%d of %d issues failed to sync: %w", len(failed), len(items), errors.Join(failed...))
+		return &repoIssueSyncError{failed: len(failed), total: len(items), err: errors.Join(failed...)}
 	}
-	// The forge answered for this repo, from any caller (a webhook or a person's
-	// sync as well as the periodic one), so the periodic sync stops waiting.
-	s.clearRepoMissing(repoID)
 	_, err = s.db.W.ExecContext(ctx, `UPDATE project_repos SET last_synced_at = ? WHERE id = ?`, started, repoID)
 	return err
 }
+
+// repoIssueSyncError wraps per-issue failures during SyncRepo after ListIssues
+// succeeded, so SyncAllRepos does not confuse a single-issue 404 with a missing
+// repository (WP-2191).
+type repoIssueSyncError struct {
+	failed, total int
+	err           error
+}
+
+func (e *repoIssueSyncError) Error() string {
+	return fmt.Sprintf("%d of %d issues failed to sync: %v", e.failed, e.total, e.err)
+}
+
+func (e *repoIssueSyncError) Unwrap() error { return e.err }
 
 // SyncAllRepos syncs every repo with issue sync on, and refreshes open PR
 // links and pull request records. Run periodically as a fallback for
@@ -1712,7 +1726,8 @@ func (s *Service) SyncAllRepos(ctx context.Context) {
 		if ctx.Err() != nil {
 			continue
 		}
-		if isStatus(err, http.StatusNotFound) {
+		var issueErr *repoIssueSyncError
+		if !errors.As(err, &issueErr) && isStatus(err, http.StatusNotFound) {
 			s.noteRepoMissing(ctx, r.id, r.repo, err)
 		} else if err != nil {
 			s.log.WarnContext(ctx, "repo sync failed", "repo", r.repo, "id", r.id, "err", err)

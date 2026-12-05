@@ -783,12 +783,13 @@ func (c *StepCtx) fixCIGate(pr *PullRequest) string {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it"
 	}
 	if pr.Agent != "" {
-		if fp.HeadRepo == "" || !strings.EqualFold(fp.HeadRepo, pr.Repo) {
+		headRepo := headRepoOf(fp, pr.Repo)
+		if fp.fromFork || headRepo == "" || !strings.EqualFold(headRepo, pr.Repo) {
 			return "this pull request comes from a fork, and fixing CI pushes to a branch of the repository itself"
 		}
 		return ""
 	}
-	return c.S.runnerGate(c.Ctx, c.Automation.ProjectID, pr.Repo, fp)
+	return c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp)
 }
 
 func fixCI(c *StepCtx) error {

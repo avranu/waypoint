@@ -9,7 +9,6 @@ import (
 	"regexp"
 	"slices"
 	"strings"
-	"syscall"
 )
 
 // baseVerdicts, in the order they're listed. The first counts as already
@@ -30,7 +29,7 @@ func (c *cli) testsumBase(argv []string, format, ref string, keep []string) erro
 	if _, err := baseCommit(ref); err != nil {
 		return c.usage("%s", err)
 	}
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), slotStopSignals...)
 	defer stop()
 	rec := newTestRunRecorder(argv)
 	key := slotRunFor("wp testsum --base", argv)

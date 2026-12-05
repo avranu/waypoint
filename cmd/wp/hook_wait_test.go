@@ -336,19 +336,42 @@ func TestWaitETACommand(t *testing.T) {
 	}
 }
 
-// seedRuns writes finished runs of cmd in repo, each mins long.
+// seedRuns writes finished runs of cmd in repo, each mins long, to waits.jsonl.
 func seedRuns(t *testing.T, name, cmd, repo string, mins ...float64) {
 	t.Helper()
 	dir, _ := slotDir()
 	_ = os.MkdirAll(dir, 0o700)
-	var lines []string
+	zero := 0
 	for i, m := range mins {
-		b, _ := json.Marshal(slotRunRec{Name: name, Cmd: cmd, Repo: repo, At: int64(1000 + i), Secs: m * 60})
-		lines = append(lines, string(b))
+		class := slotClassShort
+		if m*60 >= slotLongRun.Seconds() {
+			class = slotClassLong
+		}
+		appendWaitRec(dir, waitRec{Name: name, Cmd: cmd, Repo: repo, Class: class, At: int64(1000 + i), Secs: int64(m * 60), Exit: &zero})
 	}
-	if err := os.WriteFile(filepath.Join(dir, slotRunsFile), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+}
+
+// holdSlotAt holds slot idx of name as a command that began ago before.
+func holdSlotAt(t *testing.T, name string, idx, pid int, ago time.Duration, args, session string) {
+	t.Helper()
+	dir, _ := slotDir()
+	_ = os.MkdirAll(dir, 0o700)
+	p := filepath.Join(dir, fmt.Sprintf("%s.%d.lock", name, idx))
+	f, err := os.OpenFile(p, os.O_RDWR|os.O_CREATE, 0o600) // #nosec G304 -- the test's own directory
+	if err != nil {
 		t.Fatal(err)
 	}
+	if ok, err := slotTryLock(f); !ok || err != nil {
+		_ = f.Close()
+		t.Fatalf("lock %s: %v %v", p, ok, err)
+	}
+	t.Cleanup(func() { _ = f.Close() })
+	_ = f.Truncate(0)
+	line := strconv.Itoa(pid) + "\t" + strconv.FormatInt(time.Now().Add(-ago).Unix(), 10) + "\t/r\t" + args
+	if session != "" {
+		line += "\t" + session
+	}
+	_, _ = f.WriteAt([]byte(line+"\n"), 0)
 }
 
 // holdSlot holds the slot as a command that began ago before.
@@ -483,13 +506,47 @@ func TestWaitHookSaysTheETAOfABackgroundedRun(t *testing.T) {
 			t.Errorf("context:\n%s", ctx)
 		}
 	})
-	t.Run("two slots, one held by someone else: running", func(t *testing.T) {
+	t.Run("two slots, one held by someone else: short run is running", func(t *testing.T) {
 		t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
-		seedRuns(t, "tests", "go test ./...", "/tmp", 30, 30, 30)
-		holdSlot(t, "tests", 10*time.Minute, "slot run tests -n 1 -- go test ./...")
-		out, _ := waitHook(t, 200, `{}`, bashCall("wp slot run tests -n 2 -- go test ./...", true))
+		seedRuns(t, "tests", "go test ./x", "/tmp", 2, 2, 2)
+		holdSlot(t, "tests", 10*time.Minute, "slot run tests -n 2 -- make check")
+		out, _ := waitHook(t, 200, `{}`, bashCall("wp slot run tests -n 2 -- go test ./x", true))
 		if ctx := waitContext(t, out); !strings.Contains(ctx, "The test is running") {
 			t.Errorf("context:\n%s", ctx)
+		}
+	})
+	t.Run("two slots, slot 0 held, slot 1 free: long run is queued (partitioned)", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+		seedRuns(t, "tests", "go test ./...", "/tmp", 30, 30, 30)
+		holdSlot(t, "tests", 10*time.Minute, "slot run tests -n 2 -- go test ./...")
+		out, _ := waitHook(t, 200, `{}`, bashCall("wp slot run tests -n 2 -- go test ./...", true))
+		if ctx := waitContext(t, out); !strings.Contains(ctx, "The test is queued, and is expected to complete in 60 minutes.") {
+			t.Errorf("context:\n%s", ctx)
+		}
+	})
+	t.Run("four slots, lower half held and upper half short: long run ignores short slots", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+		seedRuns(t, "tests", "make check", "/tmp", 30, 30, 30)
+		seedRuns(t, "tests", "go test ./x", "/tmp", 2, 2, 2)
+		holdSlotAt(t, "tests", 0, 1, 10*time.Minute, "slot run tests -n 4 -- make check", "")
+		holdSlotAt(t, "tests", 1, 2, 5*time.Minute, "slot run tests -n 4 -- make check", "")
+		holdSlotAt(t, "tests", 2, 3, time.Minute, "slot run tests -n 4 -- go test ./x", "")
+		holdSlotAt(t, "tests", 3, 4, time.Minute, "slot run tests -n 4 -- go test ./x", "")
+		out, _ := waitHook(t, 200, `{}`, bashCall("wp slot run tests -n 4 -- make check", true))
+		// Slot 0 frees in 20m (+30m = 50m * 1.2 = 60m); slots 2 & 3 (1m left) are upper/short-only.
+		if ctx := waitContext(t, out); !strings.Contains(ctx, "The test is queued, and is expected to complete in 60 minutes.") {
+			t.Errorf("long run ETA:\n%s", ctx)
+		}
+	})
+	t.Run("four slots, lower half held and upper half free: short run is running", func(t *testing.T) {
+		t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+		seedRuns(t, "tests", "make check", "/tmp", 30, 30, 30)
+		seedRuns(t, "tests", "go test ./x", "/tmp", 2, 2, 2)
+		holdSlotAt(t, "tests", 0, 1, 10*time.Minute, "slot run tests -n 4 -- make check", "")
+		holdSlotAt(t, "tests", 1, 2, 5*time.Minute, "slot run tests -n 4 -- make check", "")
+		out, _ := waitHook(t, 200, `{}`, bashCall("wp slot run tests -n 4 -- go test ./x", true))
+		if ctx := waitContext(t, out); !strings.Contains(ctx, "The test is running") {
+			t.Errorf("short run ETA:\n%s", ctx)
 		}
 	})
 	t.Run("no session to read (darwin): its own new waiter is not ahead of it", func(t *testing.T) {

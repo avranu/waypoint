@@ -27,7 +27,7 @@ func TestDecideRoundEveryWaitHasTimeLeft(t *testing.T) {
 	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
 	reads := []string{readPending, readDone, readFailed}
 	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
-	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
+	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt}
 
 	checkOut := func(name string, in roundIn, out roundOut) bool {
 		if (out.Do == doWait || out.Do == doTell) && out.Until <= 0 {

@@ -283,7 +283,17 @@ func (s *Service) onPRActivity(ctx context.Context, f *Forge, repo string, a *fo
 	if !a.UpdatedAt.IsZero() && a.UpdatedAt.UnixMilli() <= at {
 		at = a.UpdatedAt.UnixMilli()
 	}
-	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body)
+	isAgent, err := s.isForgeAgentLoginErr(ctx, s.db.R, f, a.Author)
+	if err != nil {
+		// Store the review anyway so a person's changes_requested hold is
+		// never lost on a transient DB error; changesRequestedBy filters
+		// listed agent accounts on read too.
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read whether pull request reviewer is a forge agent account", "repo", repo, "number", a.number, "err", err)
+		}
+		isAgent = false
+	}
+	bot := isBotLogin(a.Author) || ours.botText(a.Author, a.Body) || isAgent
 	row := prEventRow{kind: a.kind, actor: a.Author, bot: bot, own: s.ownPost(ctx, f, a, ours), sha: a.sha, url: a.URL, body: a.Body, extID: a.ID, at: at}
 	if s.prVoice(ctx, f).outside(ctx, s.db.R, a.Author) {
 		row.body = ""
@@ -508,6 +518,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 			}
 		}
 	}
+	headRepo := keptHeadRepo(old.headRepo, headRepoOf(fp, repo), repo)
 	_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET title = CASE WHEN outside = 1 THEN title ELSE ? END, opened_at = coalesce(?, opened_at), merged_at = coalesce(?, merged_at),
 		closed_at = coalesce(?, closed_at), merged_by = CASE WHEN ? != '' THEN ? ELSE merged_by END,
 		merge_sha = CASE WHEN ? != '' THEN ? ELSE merge_sha END,
@@ -516,7 +527,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 		head_repo = CASE WHEN ? != '' THEN ? ELSE head_repo END
 		WHERE id = ?`, excerpt(stripWIP(fp.Title), 300), nullTime(fp.OpenedAt), nullTime(fp.MergedAt), nullTime(fp.ClosedAt), fp.MergedBy, fp.MergedBy, fp.MergeSHA, fp.MergeSHA,
 		codingAgent(fp.Body, fp.Author), codingAgent(fp.Body, fp.Author),
-		nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepoOf(fp, repo), headRepoOf(fp, repo), old.ID)
+		nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepo, headRepo, old.ID)
 	if err == nil && !settled && old.ArmedAt == nil && s.autoArm(ctx, old.ID) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })

@@ -236,8 +236,8 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 		if err != nil {
 			return err
 		}
-		res, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL AND owner_id = ?`,
-			fb, s.nowMS(), b.ID, oldOwner)
+		res, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, owner_project_id = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL AND owner_id = ?`,
+			fb, projectID, s.nowMS(), b.ID, oldOwner)
 		if err != nil {
 			return err
 		}
@@ -266,7 +266,8 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 	if !updated {
 		return false
 	}
-	b.ownerID = fb
+	// fb is projectID's fallback owner, so is held to it (WP-2190).
+	b.ownerID, b.ownerProject = fb, projectID
 	b.Owner = newRef
 	s.log.InfoContext(ctx, "babysit recovered onto project runner owner", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "from", oldOwner, "to", fb)
 	return true
@@ -319,9 +320,43 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 // request (pr.Agent) needs only its branch in the repository, as before
 // WP-2152: whoever pushed that branch can push to the repository. Editor
 // opt-in is never honored for the forge's mirror account or a mirror copy
-// (optInAuthorAllowed).
+// (optInAuthorAllowed). With a babysit whose runner owner Waypoint picked,
+// that owner must still be allowed the work (babysitOwnerAccess), so every
+// round, recovery and held push that asks the gate asks that too.
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
+	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
+		return why, transient
+	}
 	return s.babysitGateCheck(ctx, b, pr, false)
+}
+
+// babysitOwnerAccess is whether b's rounds may still go to its owner's
+// runners when Waypoint, not the owner, put them there (WP-2190): the owner
+// is enabled and a member of the project recorded with b (ownerProject). ""
+// when allowed, or when the owner started b on their own runner (WP-2204).
+func (s *Service) babysitOwnerAccess(ctx context.Context, b *Babysit) (why string, transient bool) {
+	if b == nil || b.ownerID == 0 || b.ownerProject == 0 {
+		return "", false
+	}
+	_, why, transient = s.runnerOwnerAccess(ctx, b.ownerID, b.ownerProject)
+	return why, transient
+}
+
+// babysitOwnerProject is the project a babysit's runner owner must stay a
+// member of when Waypoint picked them rather than they started it on their
+// own runner (an automation's saver from a rule with no project, an armer,
+// a project's fallback owner, an author): of the projects pr's repository
+// is attached to, the first they are a member of, or else the first (WP-2190).
+// 0 for a repository attached to none.
+func (s *Service) babysitOwnerProject(ctx context.Context, q queryer, pr *PullRequest, owner int64) (int64, error) {
+	var id int64
+	err := q.QueryRowContext(ctx, `SELECT r.project_id FROM project_repos r WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE
+		ORDER BY EXISTS (SELECT 1 FROM project_members m WHERE m.project_id = r.project_id AND m.user_id = ?) DESC, r.project_id LIMIT 1`,
+		pr.ForgeID, pr.Repo, owner).Scan(&id)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	return id, err
 }
 
 // babysitStartGate is the up-front gate run by StartBabysit: refuses explicit
@@ -343,8 +378,9 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	if err != nil {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it", true
 	}
-	isFork := fp.HeadRepo != "" && !strings.EqualFold(fp.HeadRepo, pr.Repo)
-	unknownHead := fp.HeadRepo == "" && !allowUnknownHeadRepo
+	headRepo := headRepoOf(fp, pr.Repo)
+	isFork := isForkPR(fp, pr.Repo)
+	unknownHead := !isFork && headRepo == "" && !allowUnknownHeadRepo
 	if isFork || unknownHead {
 		if pr.Agent != "" {
 			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
@@ -364,16 +400,16 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 		}
 		return "Waypoint couldn't read which project the pull request belongs to, to check its runner", true
 	}
-	// When allowUnknownHeadRepo is true and fp.HeadRepo is empty, pass pr.Repo
+	// When allowUnknownHeadRepo is true and headRepo is empty, pass pr.Repo
 	// to runnerGate only for the author-membership check; dispatch still runs
-	// with the real fp.HeadRepo.
+	// with the real fp.
 	checkFP := fp
-	if allowUnknownHeadRepo && fp.HeadRepo == "" {
+	if allowUnknownHeadRepo && headRepo == "" {
 		cp := *fp
 		cp.HeadRepo = pr.Repo
 		checkFP = &cp
 	}
-	gateWhy := s.runnerGate(ctx, projectID, pr.Repo, checkFP)
+	gateWhy := s.runnerGateFor(ctx, pr.ForgeID, projectID, pr.Repo, checkFP)
 	if gateWhy == "" {
 		return "", false
 	}

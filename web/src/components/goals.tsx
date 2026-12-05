@@ -433,7 +433,7 @@ function GoalPick({
       >
         <Sparkles className="size-3" /> {suggest.isPending ? 'Asking…' : 'Suggest'}
       </button>
-      <Popover open={pick.open} onClose={pick.close} anchor={pick.anchor} align="start" width={320}>
+      <Popover open={pick.open} onClose={pick.close} anchor={pick.anchor} align="start">
         <Picker
           items={approved.map((g) => ({
             value: g.id,
@@ -442,6 +442,8 @@ function GoalPick({
           }))}
           selected={[]}
           placeholder={goals.isPending ? 'Loading goals…' : 'Which goal does it serve?'}
+          wide
+          wrap
           onPick={(id) => {
             pick.close()
             if (id !== null) link.mutate({ id })

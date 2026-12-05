@@ -324,7 +324,7 @@ type RequestInput struct {
 	envRead    *EnvReadAsk
 }
 
-var requestRefRE = lazyre.New(`(?i)^(?:([a-z0-9_.-]+):)?r-?(\d+)$`)
+var requestRefRE = lazyre.New(`(?i)^(?:([^:]+):)?r-?(\d+)$`)
 
 func requestRef(projectKey string, number int) string {
 	if projectKey == "" {
@@ -346,6 +346,61 @@ func requestVisible(actor *Actor, alias string) (string, []any) {
 			append(append([]any{actor.ID()}, margs...), eargs...)
 	}
 	return fmt.Sprintf(`(%[1]s.user_id = ? OR %[1]s.project_id IN %[2]s)`, alias, editor), append([]any{actor.ID()}, eargs...)
+}
+
+// projectByRefVisible resolves a project prefix for resolveRequestID without
+// leaking hidden project keys in ambiguity errors (WP-2191).
+func (s *Service) projectByRefVisible(ctx context.Context, q queryer, actor *Actor, projRef, reqRef string) (*Project, error) {
+	p, err := s.projectByRef(ctx, q, projRef)
+	if err == nil {
+		return p, nil
+	}
+	if errors.Is(err, ErrNotFound) {
+		return nil, notFound("request " + reqRef)
+	}
+	if !IsInvalid(err) {
+		return nil, err
+	}
+	rows, qerr := q.QueryContext(ctx, `SELECT id, key, name, parent_id FROM projects`)
+	if qerr != nil {
+		return nil, qerr
+	}
+	var all []*Project
+	for rows.Next() {
+		var pr Project
+		var parent sql.NullInt64
+		if serr := rows.Scan(&pr.ID, &pr.Key, &pr.Name, &parent); serr != nil {
+			rows.Close()
+			return nil, serr
+		}
+		pr.ParentID = ptrInt(parent)
+		all = append(all, &pr)
+	}
+	rows.Close()
+	if rerr := rows.Err(); rerr != nil {
+		return nil, rerr
+	}
+	var vis []*Project
+	for _, h := range matchProjectRef(all, projRef) {
+		role, rerr := s.projectRole(ctx, q, actor, h.ID)
+		if rerr != nil {
+			return nil, rerr
+		}
+		if role > RoleNone {
+			vis = append(vis, h)
+		}
+	}
+	switch len(vis) {
+	case 0:
+		return nil, notFound("request " + reqRef)
+	case 1:
+		return s.projectByID(ctx, q, vis[0].ID)
+	}
+	opts := make([]string, len(vis))
+	for i, h := range vis {
+		opts[i] = h.Key
+	}
+	return nil, invalid("%q could be %s; use the key", projRef, strings.Join(opts, " or "))
 }
 
 // resolveRequestID finds a request the actor may see from a reference: a
@@ -372,12 +427,17 @@ func (s *Service) resolveRequestID(ctx context.Context, q queryer, actor *Actor,
 	number, _ := strconv.Atoi(m[2])
 	var rows *sql.Rows
 	var err error
+	projRef := strings.TrimSpace(m[1])
 	switch {
-	case strings.EqualFold(m[1], "me"):
+	case strings.EqualFold(projRef, "me"):
 		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r WHERE r.project_id IS NULL AND r.user_id = ? AND r.number = ?`, actor.ID(), number)
-	case m[1] != "":
-		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r JOIN projects p ON p.id = r.project_id
-			WHERE p.key = ? COLLATE NOCASE AND r.number = ? AND `+vis, append([]any{m[1], number}, vargs...)...)
+	case projRef != "":
+		p, perr := s.projectByRefVisible(ctx, q, actor, projRef, ref)
+		if perr != nil {
+			return 0, perr
+		}
+		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r
+			WHERE r.project_id = ? AND r.number = ? AND `+vis, append([]any{p.ID, number}, vargs...)...)
 	default:
 		rows, err = q.QueryContext(ctx, `SELECT r.id, r.session_id, r.project_id FROM requests r WHERE r.number = ? AND `+vis+` ORDER BY r.id DESC LIMIT 20`,
 			append([]any{number}, vargs...)...)
@@ -1065,14 +1125,17 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 	if in.Blocking && follow == "never" {
 		return 0, false, invalid("blocking is for an answer that wakes you, not followup never")
 	}
-	var notifyAt any
+	var notifyAt, filerPermissions any
 	if in.Source == requestAuto {
+		if actor.Permissions != nil {
+			filerPermissions = permissionsJSON(actor.Permissions.List())
+		}
 		notifyAt = at + autoQuestionDelay.Milliseconds()
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO requests(project_id, number, user_id, session_id, issue_id, agent, kind, title, body, state, payload, tool_use_id, dedupe_key, created_at, updated_at, source, notify_at, followup, followup_on, blocking)
-		VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?,?)`,
+	res, err := t.ExecContext(ctx, `INSERT INTO requests(project_id, number, user_id, session_id, issue_id, agent, kind, title, body, state, payload, tool_use_id, dedupe_key, created_at, updated_at, source, notify_at, followup, followup_on, blocking, filer_permissions)
+		VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?,?,?)`,
 		nullInt(ptrInt(projectID)), number, actor.ID(), nullInt(ptrInt(sessionID)), nullInt(ptrInt(issueID)), cmp(actor.AgentName(), agentOf(sess)), in.Kind, in.Title, in.Body,
-		string(payload), in.ToolUseID, dedupe, at, at, in.Source, notifyAt, follow, followOn, in.Blocking)
+		string(payload), in.ToolUseID, dedupe, at, at, in.Source, notifyAt, follow, followOn, in.Blocking, filerPermissions)
 	if err != nil {
 		return 0, false, err
 	}

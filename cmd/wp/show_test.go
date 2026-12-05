@@ -89,3 +89,35 @@ func TestShowRefs(t *testing.T) {
 		t.Errorf("showRefs:\n got %s\nwant %s", got, want)
 	}
 }
+
+// WP-2191: wp show -p <project-name> R-1 (including multi-word names) and
+// wp request show -p <project-name> R-1 must resolve via projectByRef.
+func TestShowRequestByProjectName(t *testing.T) {
+	s := newSessionEnv(t)
+	ctx := context.Background()
+	name, key := "Harbor Cloud", "HBC"
+	parent, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Name: &name, Key: &key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	childName, childKey := "API", "HBA"
+	if _, err := s.svc.CreateProject(ctx, s.me, core.ProjectInput{Name: &childName, Key: &childKey, Parent: core.Opt[string]{Set: true, Value: &parent.Key}}); err != nil {
+		t.Fatal(err)
+	}
+	s.asAgent()
+	s.wp("ask", "-p", "HBC", "Deploy Harbor Cloud?")
+	s.wp("ask", "-p", "HBA", "Deploy Harbor API?")
+
+	if out := s.wp("show", "-p", "Harbor Cloud", "R-1"); !strings.Contains(out, "Deploy Harbor Cloud?") {
+		t.Fatalf("wp show -p 'Harbor Cloud' R-1:\n%s", out)
+	}
+	if out := s.wp("show", "-p", "HBC", "R-1"); !strings.Contains(out, "Deploy Harbor Cloud?") {
+		t.Fatalf("wp show -p HBC R-1:\n%s", out)
+	}
+	if out := s.wp("show", "-p", "Harbor Cloud/API", "R-1"); !strings.Contains(out, "Deploy Harbor API?") {
+		t.Fatalf("wp show -p 'Harbor Cloud/API' R-1:\n%s", out)
+	}
+	if out := s.wp("request", "show", "-p", "Harbor Cloud", "R-1"); !strings.Contains(out, "Deploy Harbor Cloud?") {
+		t.Fatalf("wp request show -p 'Harbor Cloud' R-1:\n%s", out)
+	}
+}

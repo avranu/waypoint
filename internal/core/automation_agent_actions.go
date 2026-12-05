@@ -262,6 +262,17 @@ func (c *StepCtx) RunnerJob(slot int, in RunnerJobInput) (*stepJob, error) {
 		return nil, err
 	}
 	if job == nil {
+		// Only a new job is checked: one already queued is waited for and
+		// collected as usual (WP-2190).
+		u, denied := c.S.runnerOwnerCheck(c.Ctx, owner, c.Automation.ProjectID)
+		if denied != "" {
+			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
+		}
+		// An admin rule has no project to be a member of: its saver must
+		// still be an admin.
+		if c.Automation.ProjectID == 0 && c.Automation.SessionID == 0 && !u.IsAdmin {
+			return nil, fmt.Errorf("%s isn't an admin anymore, so their runners aren't used for this admin rule: %w", u.DisplayName, ErrForbidden)
+		}
 		in.OwnerID, in.Source, in.SourceID, in.StepKey = owner, "automation_step", c.Run.ID, key
 		queued, err := c.S.EnqueueRunnerJob(c.Ctx, c.Actor, in)
 		switch {

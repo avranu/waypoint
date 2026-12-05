@@ -521,3 +521,53 @@ func TestCLIPolledSessionGetsAdversarialReviewWithoutTmux(t *testing.T) {
 		t.Fatalf("hasOnlineAuditRunner admitted gateway-only runner without FeatureAudit")
 	}
 }
+
+// WP-2191: when EnsureCLISession returns 0 because the 64-active-session/24h
+// cap is hit, gateForBranch / OpenPullRequest must not silently bypass pre-PR
+// review with an empty notice as if the caller were a human.
+func TestEnsureCLISessionCapWarnsInsteadOfSilentBypass(t *testing.T) {
+	a, _, _ := firstEnv(t)
+	now := a.s.nowMS()
+	for i := range maxActiveCLISessionsPerUser {
+		if _, err := a.s.db.W.Exec(`INSERT INTO agent_sessions(user_id, machine, cli_id, cli, agent, cwd, state, started_at, last_seen_at, kind)
+			VALUES (?, 'laptop', ?, 'antigravity', 'google/antigravity', '/work/app', 'working', ?, ?, 'yours')`,
+			a.admin.User.ID, fmt.Sprintf("ag-cap-%d", i), now, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	task := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "Cap bypass regression", Agent: "google/antigravity"})
+	ag := &Actor{User: a.admin.User, Agent: "google/antigravity"}
+	if sid := a.s.EnsureCLISession(a.ctx, ag, "ag-over-cap", "laptop", "antigravity", "/work/app"); sid != 0 {
+		t.Fatalf("expected EnsureCLISession to hit cap and return 0, got %d", sid)
+	}
+
+	res, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cap-branch", Title: task.Title, Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipAuto, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Notice == "" || !strings.Contains(strings.ToLower(res.Notice), "session limit") {
+		t.Fatalf("OpenPullRequest silently bypassed review on CLI session cap: res=%+v", res)
+	}
+	var noteCount int
+	if err := a.s.db.R.QueryRow(`SELECT count(*) FROM work_log WHERE issue_id = ? AND kind = 'note' AND body LIKE '%adversarial review%'`, task.ID).Scan(&noteCount); err != nil {
+		t.Fatal(err)
+	}
+	if noteCount == 0 {
+		t.Fatal("expected unreviewed warning note to be recorded in task work_log")
+	}
+
+	// Explicit ShipReview also reports the CLI session limit instead of "this isn't an agent session".
+	res2, err := a.s.OpenPullRequest(a.ctx, ag, OpenPRInput{
+		Project: a.p.Key, Head: "wp-cap-branch-2", Title: "Explicit review cap", Body: "Changes.",
+		Issue: task.Key, For: task.Key, Review: ShipReview, HeadSHA: shippedHead, HeadTime: shippedHeadTime,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(strings.ToLower(res2.Notice), "session limit") {
+		t.Fatalf("ShipReview on CLI session cap did not report session limit: res=%+v", res2)
+	}
+}

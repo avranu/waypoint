@@ -182,14 +182,20 @@ func TestMergeAutomaticallyArms(t *testing.T) {
 
 // GitLab names no head repo, only project ids: the same project's is its own.
 func TestHeadRepoOfGitLab(t *testing.T) {
-	own := glMR{IID: 1, State: "opened", SourceProjectID: 7, TargetProjectID: 7}.pr()
-	fork := glMR{IID: 2, State: "opened", SourceProjectID: 9, TargetProjectID: 7}.pr()
-	unknown := glMR{IID: 3, State: "opened"}.pr()
+	own := glMR{IID: 1, State: "opened", SourceProjectID: 7, TargetProjectID: 7}.pr("")
+	fork := glMR{IID: 2, State: "opened", SourceProjectID: 9, TargetProjectID: 7}.pr("g/app")
+	unknown := glMR{IID: 3, State: "opened"}.pr("g/app")
 	if got := headRepoOf(own, "g/app"); got != "g/app" {
 		t.Errorf("own project: %q", got)
 	}
-	if headRepoOf(fork, "g/app") != "" || headRepoOf(unknown, "g/app") != "" {
-		t.Error("a fork or an unknown source counted as the repo's own")
+	if got := (glMR{IID: 1, State: "opened", SourceProjectID: 7, TargetProjectID: 7}).pr("g/app").HeadRepo; got != "g/app" {
+		t.Errorf("own project HeadRepo: %q", got)
+	}
+	if got := headRepoOf(fork, "g/app"); got != "gitlab-project:9" {
+		t.Errorf("fork head repo = %q, want the source project's marker", got)
+	}
+	if got := headRepoOf(unknown, "g/app"); got != "" {
+		t.Errorf("unknown source counted as %q, want empty", got)
 	}
 }
 

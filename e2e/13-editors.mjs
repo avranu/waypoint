@@ -163,6 +163,103 @@ async function run(width, scheme) {
       },
       check: async () => (await combo("Who")) === "the watchers",
     },
+    {
+      family: "Parallel",
+      verbs: ["run these steps in parallel", "add a comment", "add the tag"],
+      build: async () => {
+        await choose("Trigger", "a linked pull request is merged");
+        // Positive control: top-level picker offers Repeat steps before we check its absence inside parallel.
+        await dialog.getByRole("button", { name: "choose an action" }).click();
+        await page.getByPlaceholder("Find an action…").fill("repeat");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Repeat steps", { exact: true }) })
+            .count()) === 1,
+          `${tag} Parallel: top-level picker offers Repeat steps`,
+        );
+        await page.getByPlaceholder("Find an action…").fill("Run in parallel");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Run in parallel", { exact: true }) })
+          .first()
+          .click();
+        // Attempting to submit an empty parallel block shows its validation error and blocks save (WP-2103 / 2382.36).
+        await dialog.getByRole("button", { name: "Create" }).click();
+        await dialog.getByText("Add the steps to run in parallel").waitFor();
+        ok(
+          await dialog.isVisible(),
+          `${tag} Parallel: empty parallel block blocks Create`,
+        );
+        // Nested action picker: verify popover is rendered with a valid leaf action
+        // before asserting nested parallel and repeat blocks are absent (2840.9).
+        const nestedAddFirst = dialog.getByRole("button", {
+          name: "choose an action",
+        });
+        await nestedAddFirst.click();
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add a comment", { exact: true }) })
+          .first()
+          .waitFor();
+        await page.getByPlaceholder("Find an action…").fill("parallel");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Run in parallel", { exact: true }) })
+            .count()) === 0,
+          `${tag} Parallel: nested Run in parallel is not offered`,
+        );
+        await page.getByPlaceholder("Find an action…").fill("repeat");
+        ok(
+          (await page
+            .locator("[data-popover] button")
+            .filter({ has: page.getByText("Repeat steps", { exact: true }) })
+            .count()) === 0,
+          `${tag} Parallel: nested Repeat steps is not offered`,
+        );
+        // Pick first branch inside the parallel block.
+        await page.getByPlaceholder("Find an action…").fill("Add a comment");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add a comment", { exact: true }) })
+          .first()
+          .click();
+        await dialog
+          .getByLabel("Comment", { exact: true })
+          .fill("Parallel branch comment");
+        // Pick second branch inside the parallel block (the nested "and then…" button).
+        await dialog
+          .getByRole("button", { name: "and then…" })
+          .first()
+          .click();
+        await page.getByPlaceholder("Find an action…").fill("Add tag");
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add tag", { exact: true }) })
+          .first()
+          .click();
+        await dialog.getByLabel("Tag", { exact: true }).fill("parallel-ok");
+      },
+      want: {
+        trigger: { event: "pr_merged" },
+        actions: [
+          {
+            type: "parallel",
+            max_concurrency: 4,
+            steps: [
+              { type: "comment", message: "Parallel branch comment" },
+              { type: "add_label", value: "parallel-ok" },
+            ],
+          },
+        ],
+      },
+      check: async () =>
+        (await dialog.getByLabel("Comment", { exact: true }).inputValue()) ===
+          "Parallel branch comment" &&
+        (await dialog.getByLabel("Tag", { exact: true }).inputValue()) ===
+          "parallel-ok",
+    },
   ];
   for (const c of cases) {
     const name = `e2e ${c.family} ${tag}`;
@@ -194,6 +291,86 @@ async function run(width, scheme) {
     await dialog.waitFor({ state: "hidden" });
     same((await find())?.rule, c.want, `${tag} ${c.family}: round-trips`);
     if (a) await api("DELETE", `/automations/${a.id}`);
+  }
+
+  // Directly exercise automation-draft.ts stepProblem's if (nested) guards for both
+  // parallel (:366) and repeat (:362) by loading a nested-block automation into the
+  // editor and verifying client-side validation displays both messages and blocks Save
+  // (WP-2103 / 2382.36, Audit #2841.1).
+  {
+    const nestedName = `e2e NestedBlock ${tag}`;
+    let nestedSaveCalls = 0;
+    const listURL = "**/api/v1/projects/WAYP/automations";
+    const patchURL = "**/api/v1/automations/999999";
+    const listHandler = async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const resp = await route.fetch();
+      const body = await resp.json();
+      body.push({
+        id: 999999,
+        project_id: 1,
+        name: nestedName,
+        enabled: true,
+        run_count: 0,
+        last_run_at: null,
+        last_error: "",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        rule: {
+          trigger: { event: "pr_merged" },
+          actions: [
+            {
+              type: "parallel",
+              max_concurrency: 4,
+              steps: [
+                {
+                  type: "parallel",
+                  max_concurrency: 4,
+                  steps: [{ type: "comment", message: "inner parallel" }],
+                },
+                {
+                  type: "repeat",
+                  max: 2,
+                  steps: [{ type: "comment", message: "inner repeat" }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      await route.fulfill({ response: resp, json: body });
+    };
+    const patchHandler = async (route) => {
+      nestedSaveCalls++;
+      await route.abort();
+    };
+    await page.route(listURL, listHandler);
+    await page.route(patchURL, patchHandler);
+    try {
+      await page.goto(base + "/p/WAYP/settings?tab=automations");
+      await page.getByRole("button", { name: nestedName, exact: true }).click();
+      await dialog.waitFor();
+      await dialog.getByRole("button", { name: "Save" }).click();
+      await dialog
+        .getByText(
+          "A parallel block can\u2019t be nested inside another repeat or parallel block",
+        )
+        .waitFor();
+      await dialog
+        .getByText(
+          "A repeat can\u2019t be nested inside another repeat or parallel block",
+        )
+        .waitFor();
+      ok(
+        (await dialog.isVisible()) && nestedSaveCalls === 0,
+        `${tag} NestedBlock: stepProblem rejects nested parallel and repeat and blocks Save`,
+      );
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "hidden" });
+    } finally {
+      await page.unroute(listURL, listHandler);
+      await page.unroute(patchURL, patchHandler);
+    }
   }
 
   await page.goto(base + "/p/WAYP/settings?tab=workflows");

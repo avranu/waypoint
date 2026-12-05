@@ -5,11 +5,9 @@ import (
 	"context"
 	"fmt"
 	"math"
-	"os"
 	"os/signal"
 	"slices"
 	"strings"
-	"syscall"
 	"time"
 )
 
@@ -23,7 +21,7 @@ type repeatTally struct {
 }
 
 func (c *cli) testsumRepeat(argv []string, format string, n int, untilFail bool, keep []string) error {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	ctx, stop := signal.NotifyContext(context.Background(), slotStopSignals...)
 	defer stop()
 	rec := newTestRunRecorder(argv)
 	key := slotRunFor("wp testsum --repeat", argv)

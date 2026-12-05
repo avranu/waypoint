@@ -29,7 +29,7 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 		"wp pipeline export --repo owner/app > override.json",
 		"wp pipeline import -f override.json --repo owner/app",
 		"wp pipeline simulate --paths internal/api/auth.go,web/src/App.tsx --stakes high",
-		"wp pipeline efficacy --days 30",
+		"wp pipeline efficacy --days " + strconv.Itoa(core.PipelineDefaultEfficacyDays),
 	},
 	subs: []*command{
 		{
@@ -69,10 +69,10 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 			examples: []string{"wp pipeline runs --issue WP-12 --check claims"},
 		},
 		{
-			name: "efficacy", args: "[--repo OWNER/NAME] [--days 30]",
+			name: "efficacy", args: fmt.Sprintf("[--repo OWNER/NAME] [--days %d]", core.PipelineDefaultEfficacyDays),
 			summary:  "show check confirmation rate, settled precision, priors, and alarms",
 			run:      cmdQualityPipelineReport,
-			examples: []string{"wp pipeline efficacy --days 30"},
+			examples: []string{fmt.Sprintf("wp pipeline efficacy --days %d", core.PipelineDefaultEfficacyDays)},
 		},
 		{
 			name: "pre-task", args: "KEY [--repo OWNER/NAME] [--json]",
@@ -94,10 +94,10 @@ per-repo overrides, plus server-derived check efficacy metrics.`,
 }
 
 var qualityPipelineCmd = &command{
-	name: "pipeline", args: "[--repo OWNER/NAME] [--days 30]",
+	name: "pipeline", args: fmt.Sprintf("[--repo OWNER/NAME] [--days %d]", core.PipelineDefaultEfficacyDays),
 	summary:  "quality pipeline efficacy scorecard by check and model",
 	run:      cmdQualityPipelineReport,
-	examples: []string{"wp report quality pipeline --days 30", "wp report quality pipeline --repo owner/app"},
+	examples: []string{fmt.Sprintf("wp report quality pipeline --days %d", core.PipelineDefaultEfficacyDays), "wp report quality pipeline --repo owner/app"},
 }
 
 func (c *cli) pipelineProject(sf scopeFlags) (string, error) {
@@ -611,7 +611,7 @@ func cmdPipelineRuns(c *cli, args []string) error {
 func cmdQualityPipelineReport(c *cli, args []string) error {
 	fs := c.flags()
 	sf := addScopeFlags(fs)
-	days := fs.Int("days", 30, "look back `N` days")
+	days := fs.Int("days", core.PipelineDefaultEfficacyDays, "look back `N` days")
 	repo := fs.String("repo", "", "repository `OWNER/NAME`")
 	if _, err := c.parse(fs, args); err != nil {
 		return err

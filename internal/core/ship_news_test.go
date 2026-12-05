@@ -1045,14 +1045,17 @@ func TestSettledDoneRoundCheckNewsIsNotPosted(t *testing.T) {
 // key exactly: any other key leaves no round, so its news has ended (2801.3).
 func TestCheckAuditRound(t *testing.T) {
 	for key, want := range map[string]int64{
-		"review-round:12:check":  12,
-		"review-round:12:sonnet": 0,
-		"review-round:12":        0,
-		"review-round:012:check": 0,
-		"review-round:x:check":   0,
-		"review-round:+12:check": 0,
-		"xreview-round:12:check": 0,
-		"review-round:12:checkx": 0,
+		"review-round:12:check":          12,
+		"review-round:12:sonnet":         0,
+		"review-round:12":                0,
+		"review-round:012:check":         0,
+		"review-round:x:check":           0,
+		"review-round:+12:check":         0,
+		"xreview-round:12:check":         0,
+		"review-round:12:checkx":         0,
+		"review-round:12:check:abc1234":  12,
+		"review-round:012:check:abc1234": 0,
+		"review-round:12:check:":         0,
 	} {
 		got, ok := checkAuditRound(key)
 		if want == 0 && ok || want != 0 && (!ok || got != want) {
@@ -1179,6 +1182,16 @@ func TestRoundNewsEndedOutcomes(t *testing.T) {
 				t.Errorf("%s: roundNewsEnded(%s) = %v, %v; want %v", c.name, k.key, got, err, k.want)
 			}
 		}
+	}
+	// A reminder that a fix wasn't pushed outlives the decision until the
+	// pull request opens (2864.1).
+	set(RoundDone, bp, true)
+	if _, err := a.s.db.W.Exec(`UPDATE review_again_decisions SET arm = 'enough' WHERE round_id = ?`, round); err != nil {
+		t.Fatal(err)
+	}
+	unpushed := strings.TrimSuffix(checkKey, ":done") + ":unpushed"
+	if got, err := roundNewsEnded(a.ctx, a.s.db.R, unpushed); err != nil || got {
+		t.Errorf("roundNewsEnded(%s) = %v, %v; want live", unpushed, got, err)
 	}
 	for _, key := range []string{"review:x", "review:999999", "check:x:done", "check:999999:done"} {
 		if got, err := roundNewsEnded(a.ctx, a.s.db.R, key); err != nil || !got {

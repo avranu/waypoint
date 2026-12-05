@@ -131,7 +131,7 @@ func (c *cli) showCode(ref, project string) error {
 	var found []string
 	var hit showTarget
 	for _, t := range ts {
-		if cmd := c.showExists(t); cmd != "" {
+		if cmd := c.showExists(t, project); cmd != "" {
 			found = append(found, cmd)
 			hit = t
 		}
@@ -147,7 +147,7 @@ func (c *cli) showCode(ref, project string) error {
 
 // showExists is the command that shows t without ambiguity if t exists,
 // else "".
-func (c *cli) showExists(t showTarget) string {
+func (c *cli) showExists(t showTarget, project string) string {
 	switch t.kind {
 	case "issue":
 		var i struct {
@@ -157,8 +157,12 @@ func (c *cli) showExists(t showTarget) string {
 			return "wp show " + i.Key
 		}
 	case "request":
+		ref := t.ref
+		if project != "" && !strings.Contains(ref, ":") {
+			ref = project + ":" + ref
+		}
 		var r reqView
-		if c.do("GET", "/api/v1/requests/"+esc(t.ref)+"?peek=1", nil, &r) == nil && r.Code != "" {
+		if c.do("GET", "/api/v1/requests/"+esc(ref)+"?peek=1", nil, &r) == nil && r.Code != "" {
 			return "wp request show " + r.Code
 		}
 	case "design":
@@ -194,11 +198,10 @@ func (c *cli) showOne(t showTarget, project string) error {
 			}
 		}
 	case "request":
-		ref := t.ref
-		if project != "" && !strings.Contains(ref, ":") {
-			ref = project + ":" + ref
+		args = []string{t.ref}
+		if project != "" && !strings.Contains(t.ref, ":") {
+			args = append(args, "-p", project)
 		}
-		args = []string{ref}
 	case "design", "page":
 		args = []string{t.ref}
 		if project != "" {

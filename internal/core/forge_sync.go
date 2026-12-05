@@ -255,6 +255,10 @@ func (s *Service) syncComments(ctx context.Context, f *Forge, repo string, numbe
 	}
 	list, err := cm.ListComments(ctx, f, repo, number)
 	if err != nil {
+		if isStatus(err, http.StatusNotFound) || errors.Is(err, ErrNotFound) {
+			s.log.WarnContext(ctx, "forge issue comments not found; skipping", "repo", repo, "number", number, "err", err)
+			return nil
+		}
 		return err
 	}
 	for _, c := range list {

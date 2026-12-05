@@ -29,8 +29,8 @@ func TestPRAuditCarriesEarlierFindingsWithStatesAndReasons(t *testing.T) {
 	be.endAudit(box, "done", [2]string{"high", "Open point"}, [2]string{"medium", "Rejected point"}, [2]string{"low", "Fixed point"})
 	first := be.auditID()
 	be.markFinding(fmt.Sprintf("%d.2", first), "rejected")
-	be.markFinding(fmt.Sprintf("%d.3", first), "fixed")
 	be.pushMine("8888888bbbb")
+	be.markFinding(fmt.Sprintf("%d.3", first), "fixed")
 	be.ready(be.pr(7))
 	p := be.newestPrompt()
 	for _, want := range []string{

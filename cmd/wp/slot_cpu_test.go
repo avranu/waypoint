@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -43,8 +46,8 @@ func TestSlotCPUQuota(t *testing.T) {
 }
 
 func TestChooseCPUBound(t *testing.T) {
-	p := func(goos string, cgroup, runner, bus bool) slotCPUProbes {
-		return slotCPUProbes{goos: goos, cgroup: func() bool { return cgroup }, runnerJob: func() bool { return runner }, userBus: func() bool { return bus }}
+	p := func(goos string, cgroup, bus bool) slotCPUProbes {
+		return slotCPUProbes{goos: goos, cgroup: func() bool { return cgroup }, userBus: func() bool { return bus }}
 	}
 	for _, c := range []struct {
 		name string
@@ -52,15 +55,13 @@ func TestChooseCPUBound(t *testing.T) {
 		on   bool
 		want string
 	}{
-		{"off beats everything", p("linux", true, true, true), false, slotBoundNone},
-		{"cgroup quota beats a runner job and the bus", p("linux", true, true, true), true, slotBoundCgroup},
-		{"runner job beats the bus", p("linux", false, true, true), true, slotBoundRunner},
-		{"bus on linux", p("linux", false, false, true), true, slotBoundScope},
-		{"no bus on linux", p("linux", false, false, false), true, slotBoundEnv},
-		{"macOS has no scope", p("darwin", false, false, true), true, slotBoundEnv},
-		{"macOS has no cgroup", p("darwin", true, false, false), true, slotBoundEnv},
-		{"windows", p("windows", false, false, true), true, slotBoundEnv},
-		{"runner job off linux", p("darwin", false, true, false), true, slotBoundRunner},
+		{"off beats everything", p("linux", true, true), false, slotBoundNone},
+		{"cgroup quota beats the bus", p("linux", true, true), true, slotBoundCgroup},
+		{"bus on linux", p("linux", false, true), true, slotBoundScope},
+		{"no bus on linux", p("linux", false, false), true, slotBoundEnv},
+		{"macOS has no scope", p("darwin", false, true), true, slotBoundEnv},
+		{"macOS has no cgroup", p("darwin", true, false), true, slotBoundEnv},
+		{"windows", p("windows", false, true), true, slotBoundEnv},
 	} {
 		if got := chooseCPUBound(c.p, c.on); got != c.want {
 			t.Errorf("%s: %q, want %q", c.name, got, c.want)
@@ -133,13 +134,13 @@ func TestCgroupBounded(t *testing.T) {
 }
 
 func TestScopeArgv(t *testing.T) {
-	got := scopeArgv("/usr/bin/systemd-run", 200, []string{"go", "test", "./x"})
+	got := scopeArgv("/usr/bin/systemd-run", "waypoint-slot-1-1.scope", 200, []string{"go", "test", "./x"})
 	want := []string{"/usr/bin/systemd-run", "--user", "--scope", "--quiet", "--collect", "--slice=waypoint-tests.slice",
-		"-p", "CPUQuota=200%", "--", "/bin/sh", "-c", slotScopeMarker, "sh", "go", "test", "./x"}
+		"--unit=waypoint-slot-1-1.scope", "-p", "CPUQuota=200%", "--", "/bin/sh", "-c", slotScopeMarker, "sh", "go", "test", "./x"}
 	if !slices.Equal(got, want) {
 		t.Errorf("argv\n got %q\nwant %q", got, want)
 	}
-	if got := scopeArgv("s", 350, []string{"x"}); !slices.Contains(got, "CPUQuota=350%") {
+	if got := scopeArgv("s", "", 350, []string{"x"}); !slices.Contains(got, "CPUQuota=350%") || slices.Contains(got, "--unit=") {
 		t.Errorf("quota not used: %q", got)
 	}
 }
@@ -225,12 +226,12 @@ func fakeSystemdScope(t *testing.T, ok bool, cpuMax string) (log string) {
 	return log
 }
 
-func probesAre(t *testing.T, cgroup, runner, bus bool) {
+func probesAre(t *testing.T, cgroup, _ bool, bus bool) {
 	t.Helper()
 	stubSavedGoFlags(t, "")
 	old := slotCPUProbeFn
 	slotCPUProbeFn = func() slotCPUProbes {
-		return slotCPUProbes{goos: "linux", cgroup: func() bool { return cgroup }, runnerJob: func() bool { return runner }, userBus: func() bool { return bus }}
+		return slotCPUProbes{goos: "linux", cgroup: func() bool { return cgroup }, userBus: func() bool { return bus }}
 	}
 	t.Cleanup(func() { slotCPUProbeFn = old })
 }
@@ -394,16 +395,16 @@ func TestRunSlotBoundKinds(t *testing.T) {
 		}
 	}
 	for _, c := range []struct {
-		name                string
-		cgroup, runner, bus bool
-		quota, kind, seen   string
+		name        string
+		cgroup, bus bool
+		quota, kind string
+		seen        string
 	}{
-		{"cgroup adds nothing", true, false, true, "200", slotBoundCgroup, "[][]"},
-		{"runner holds Go", false, true, true, "300", slotBoundRunner, "[3][-p=3]"},
-		{"no bus holds Go", false, false, false, "200", slotBoundEnv, "[2][-p=2]"},
-		{"off adds nothing", false, false, true, "off", slotBoundNone, "[][]"},
+		{"cgroup adds nothing", true, true, "200", slotBoundCgroup, "[][]"},
+		{"no bus holds Go", false, false, "200", slotBoundEnv, "[2][-p=2]"},
+		{"off adds nothing", false, true, "off", slotBoundNone, "[][]"},
 	} {
-		probesAre(t, c.cgroup, c.runner, c.bus)
+		probesAre(t, c.cgroup, false, c.bus)
 		t.Setenv(slotCPUEnv, c.quota)
 		_, kind, out := runBound(t, context.Background(), "", env, "sh", "-c", `echo "[$GOMAXPROCS][$GOFLAGS]"`)
 		if kind != c.kind || strings.TrimSpace(out) != c.seen {
@@ -587,5 +588,242 @@ func TestTakeSlotBoundRecordsTheBound(t *testing.T) {
 	recs := readWaitRecs(dir)
 	if len(recs) == 0 || recs[len(recs)-1].Bound != slotBoundEnv {
 		t.Errorf("wait record: %+v", recs)
+	}
+}
+
+// WP-2040 item 1: runner agent jobs are not paced on CPU/load by the runner
+// governor (WP-1915), so slot runs inside a runner job must use a systemd user
+// scope (CPUQuota) when available, even after jobEnv stripped XDG_RUNTIME_DIR,
+// without leaking XDG_RUNTIME_DIR into the child command.
+func TestRunSlotBoundRunnerJobUsesScopeAndHidesInjectedXDG(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("linux user bus fallback")
+	}
+	log := fakeSystemdRun(t, true)
+	stubSavedGoFlags(t, "")
+	base, err := os.MkdirTemp("/tmp", "wp-bus-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(base) })
+	oldBase := runtimeDirBase
+	runtimeDirBase = base
+	t.Cleanup(func() { runtimeDirBase = oldBase })
+	rtDir := filepath.Join(base, strconv.Itoa(os.Getuid()))
+	if err := os.MkdirAll(rtDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	ln, err := net.Listen("unix", filepath.Join(rtDir, "bus"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+
+	t.Setenv(runnerJobEnv, "1")
+	t.Setenv(slotWaitsEnv, filepath.Join(t.TempDir(), "waits"))
+	t.Setenv("XDG_RUNTIME_DIR", "")
+	t.Setenv(slotCPUEnv, "200")
+	oldProbe := slotCPUProbeFn
+	slotCPUProbeFn = func() slotCPUProbes {
+		return slotCPUProbes{goos: "linux", cgroup: func() bool { return false }, userBus: userBusReachable}
+	}
+	t.Cleanup(func() { slotCPUProbeFn = oldProbe })
+
+	env := slices.DeleteFunc(os.Environ(), func(e string) bool {
+		return strings.HasPrefix(e, "XDG_RUNTIME_DIR=") || strings.HasPrefix(e, "GOMAXPROCS=") || strings.HasPrefix(e, "GOFLAGS=")
+	})
+	code, kind, out := runBound(t, context.Background(), "", env, "sh", "-c", `echo "xdg=${XDG_RUNTIME_DIR:-UNSET} marker=${WP_SLOT_UNSET_XDG_RUNTIME_DIR:-UNSET}"`)
+	if code != 0 || kind != slotBoundScope {
+		t.Fatalf("runner job bound: code %d kind %q out %q, want 0 and %q", code, kind, out, slotBoundScope)
+	}
+	if strings.TrimSpace(out) != "xdg=UNSET marker=UNSET" {
+		t.Errorf("injected XDG_RUNTIME_DIR leaked into command: %q", out)
+	}
+	b, _ := os.ReadFile(log)
+	if !strings.Contains(string(b), "CPUQuota=200%") {
+		t.Errorf("systemd-run args lacked CPUQuota=200%%: %q", b)
+	}
+
+	// When the caller's env already has XDG_RUNTIME_DIR, the command keeps it.
+	keptEnv := append(slices.Clone(env), "XDG_RUNTIME_DIR="+rtDir)
+	_, kind, out = runBound(t, context.Background(), "", keptEnv, "sh", "-c", `echo "${XDG_RUNTIME_DIR:-UNSET}"`)
+	if kind != slotBoundScope || strings.TrimSpace(out) != rtDir {
+		t.Errorf("caller XDG_RUNTIME_DIR not preserved: kind %q out %q", kind, out)
+	}
+}
+
+// WP-2040 item 2: runInScope resolves relative commands against dir and bare
+// commands against env's PATH instead of falling back to slotBoundEnv.
+func TestRunSlotBoundScopeResolvesRelativeAndCustomPathCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	fakeSystemdRun(t, true)
+	probesAre(t, false, false, true)
+	t.Setenv(slotCPUEnv, "200")
+
+	work := t.TempDir()
+	sub := filepath.Join(work, "scripts")
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	script := filepath.Join(sub, "run-tests.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ok-rel\n"), 0o755); err != nil { // #nosec G306 -- executable test fixture
+		t.Fatal(err)
+	}
+	code, kind, out := runBound(t, context.Background(), work, os.Environ(), "./scripts/run-tests.sh")
+	if code != 0 || kind != slotBoundScope || strings.TrimSpace(out) != "ok-rel" {
+		t.Errorf("relative command in dir: code %d kind %q out %q, want 0 %q ok-rel", code, kind, out, slotBoundScope)
+	}
+
+	customBin := t.TempDir()
+	tool := filepath.Join(customBin, "wp-custom-path-tool")
+	if err := os.WriteFile(tool, []byte("#!/bin/sh\necho ok-path\n"), 0o755); err != nil { // #nosec G306 -- executable test fixture
+		t.Fatal(err)
+	}
+	env := slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "PATH=") })
+	env = append(env, "PATH="+customBin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	code, kind, out = runBound(t, context.Background(), "", env, "wp-custom-path-tool")
+	if code != 0 || kind != slotBoundScope || strings.TrimSpace(out) != "ok-path" {
+		t.Errorf("custom PATH command in scope: code %d kind %q out %q, want 0 %q ok-path", code, kind, out, slotBoundScope)
+	}
+
+	// Plain runs (e.g. WAYPOINT_SLOT_CPU=off or without a bus) must resolve
+	// relative commands in dir and custom PATH tools the same way.
+	t.Setenv(slotCPUEnv, "off")
+	code, kind, out = runBound(t, context.Background(), work, os.Environ(), "./scripts/run-tests.sh")
+	if code != 0 || kind != slotBoundNone || strings.TrimSpace(out) != "ok-rel" {
+		t.Errorf("relative command in plain run: code %d kind %q out %q", code, kind, out)
+	}
+	code, kind, out = runBound(t, context.Background(), "", env, "wp-custom-path-tool")
+	if code != 0 || kind != slotBoundNone || strings.TrimSpace(out) != "ok-path" {
+		t.Errorf("custom PATH command in plain run: code %d kind %q out %q", code, kind, out)
+	}
+
+	// Relative PATH entries (like "." or "") are rejected, matching exec.LookPath.
+	relPathEnv := append(slices.DeleteFunc(os.Environ(), func(e string) bool { return strings.HasPrefix(e, "PATH=") }), "PATH=.:scripts")
+	if _, err := lookPathIn("run-tests.sh", work, relPathEnv); err == nil {
+		t.Errorf("lookPathIn accepted relative PATH entry")
+	}
+}
+
+// WP-2040 item 3: cancelling a scoped slot command kills child processes in
+// its process group and stops its named systemd scope unit.
+func TestRunSlotBoundScopeCancelKillsChildrenAndStopsUnit(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	log := fakeSystemdRun(t, true)
+	probesAre(t, false, false, true)
+	t.Setenv(slotCPUEnv, "200")
+
+	var mu sync.Mutex
+	var stoppedUnits []string
+	var stoppedSigs []string
+	oldStop := stopScopeUnitFn
+	stopScopeUnitFn = func(_ context.Context, unit, _ string, sig string) {
+		mu.Lock()
+		stoppedUnits = append(stoppedUnits, unit)
+		stoppedSigs = append(stoppedSigs, sig)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { stopScopeUnitFn = oldStop })
+
+	pidFile := filepath.Join(t.TempDir(), "child.pid")
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	var code int
+	var kind string
+	go func() {
+		defer close(done)
+		code, kind, _ = runBound(t, ctx, "", os.Environ(), "sh", "-c", "sleep 60 & echo $! > "+pidFile+"; wait")
+	}()
+	var childPID int
+	deadline := time.After(5 * time.Second)
+	for childPID == 0 {
+		if b, err := os.ReadFile(pidFile); err == nil {
+			childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+		}
+		if childPID == 0 {
+			select {
+			case <-deadline:
+				t.Fatal("child pid file never written")
+			case <-time.After(20 * time.Millisecond):
+			}
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("scoped run did not exit on cancel")
+	}
+	if kind != slotBoundScope || (code != 128+15 && code != 128+9) {
+		t.Errorf("code %d kind %q", code, kind)
+	}
+	for i := 0; i < 20 && slotPidRunning(childPID); i++ {
+		time.Sleep(25 * time.Millisecond)
+	}
+	if slotPidRunning(childPID) {
+		t.Errorf("child pid %d survived scoped slot cancellation", childPID)
+	}
+	b, _ := os.ReadFile(log)
+	mu.Lock()
+	defer mu.Unlock()
+	if len(stoppedUnits) == 0 || !strings.Contains(string(b), "--unit="+stoppedUnits[0]) {
+		t.Errorf("stopScopeUnitFn called with %v (sigs %v), systemd-run args: %q", stoppedUnits, stoppedSigs, b)
+	}
+}
+
+// c8233: when the leader exits quickly on group SIGTERM, waitSlotCmd must let
+// an in-flight scope TERM call complete (within slotKillGrace) instead of
+// cancelling it immediately before sending KILL.
+func TestRunSlotBoundScopeCancelDeliversTermBeforeKill(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	fakeSystemdRun(t, true)
+	probesAre(t, false, false, true)
+	t.Setenv(slotCPUEnv, "200")
+
+	var mu sync.Mutex
+	var events []string
+	var termErr error
+	oldStop := stopScopeUnitFn
+	stopScopeUnitFn = func(stopCtx context.Context, _, _ string, sig string) {
+		if sig == "TERM" {
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-stopCtx.Done():
+			}
+			mu.Lock()
+			termErr = stopCtx.Err()
+			events = append(events, "TERM-done")
+			mu.Unlock()
+			return
+		}
+		mu.Lock()
+		events = append(events, sig)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { stopScopeUnitFn = oldStop })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	code, kind, _ := runBound(t, ctx, "", os.Environ(), "sleep", "30")
+	if kind != slotBoundScope || code != 128+15 {
+		t.Fatalf("code %d kind %q, want 143 %q", code, kind, slotBoundScope)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if termErr != nil {
+		t.Errorf("in-flight TERM scope stop was cancelled early: %v", termErr)
+	}
+	if len(events) < 2 || events[0] != "TERM-done" || events[1] != "KILL" {
+		t.Errorf("scope stop order = %v, want [TERM-done KILL]", events)
 	}
 }
