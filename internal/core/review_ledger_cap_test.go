@@ -987,3 +987,25 @@ func TestWP2121RestartCapCountsConsecutiveSinceLastCompletedRound(t *testing.T) 
 		t.Fatal("startOverAfterMove refused to create successor because historical restarts before a completed round counted toward the consecutive cap")
 	}
 }
+
+// Audit 2865.2: undecided open findings from an interrupted/restarted round
+// must NOT appear in the successor's roundContext under "the agent marked them
+// as shown", so the next reviewer evaluates the code fresh instead of assuming
+// the defect was already marked.
+func TestWP2121RestartedRoundUndecidedOpenFindingsOmittedFromRoundContext(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, _ := e.sonnetWinsRound(lineageSHA1, "critical", "Undecided critical SQL injection")
+	// Do NOT mark the finding — leave it state='open', then restart r1 into r2.
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("expected successor round r2")
+	}
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	if strings.Contains(ctxText, "Undecided critical SQL injection") || strings.Contains(ctxText, "(critical, open)") {
+		t.Fatalf("roundContext included undecided open finding from interrupted round:\n%s", ctxText)
+	}
+}

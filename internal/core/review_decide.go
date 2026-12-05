@@ -933,23 +933,35 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.settleRound(ctx, id, r, out)
 		return out, err
 	case doReleaseAfterRunEnded:
-		if in.Check == checkResolvedFixed {
-			// Audit #2837.1: ended-run release of a round whose post-check fix was
-			// never pushed must persist unchecked_post_check so MergePR/autoArm/
-			// armByLabel refuse to arm the stale commit until verified.
-			s.noteUncheckedPostCheck(ctx, id)
+		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
+		if uerr != nil {
+			err = uerr
+		} else {
+			if unverifiedPost {
+				// Audit #2837.1, #2865.3: ended-run release of a round with an
+				// unpushed/unverified post-check fix or unfinished follow-up commit
+				// check must persist unchecked_post_check so MergePR/autoArm/
+				// armByLabel refuse to arm the stale commit until verified.
+				s.noteUncheckedPostCheck(ctx, id)
+			}
+			err = s.releaseEnded(ctx, id, out)
 		}
-		err = s.releaseEnded(ctx, id, out)
 	case doShip, doShipCarried, doFinish:
 		err = s.shipReviewed(ctx, id)
 	case doRelease:
-		if in.Check == checkResolvedFixed {
-			// Audit #2825.1: releasing a round whose post-check fix was never
-			// pushed must persist unchecked_post_check so MergePR/autoArm/
-			// armByLabel refuse to arm the stale commit until verified.
-			s.noteUncheckedPostCheck(ctx, id)
+		unverifiedPost, uerr := s.hasUnverifiedPostCheckFix(ctx, id, in.AuditID, in.Check)
+		if uerr != nil {
+			err = uerr
+		} else {
+			if unverifiedPost {
+				// Audit #2825.1, #2865.3: releasing a round with an unpushed/unverified
+				// post-check fix or unfinished follow-up commit check must persist
+				// unchecked_post_check so MergePR/autoArm/armByLabel refuse to arm
+				// the stale commit until verified.
+				s.noteUncheckedPostCheck(ctx, id)
+			}
+			err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		}
-		err = s.shipRound(ctx, shipRoundIn{round: id, why: out.Why})
 		if err == nil {
 			if r != nil && r.state == RoundRunning {
 				s.setRoundNow(ctx, id, []string{RoundRunning}, RoundFailed, out.Why)
@@ -995,12 +1007,23 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 	if state == RoundDone {
 		var bp beforePR
 		if rawBP == "" || json.Unmarshal([]byte(rawBP), &bp) != nil || (bp.ShipStop == "" && !bp.ShipDone) {
-			var decided bool
-			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, id).Scan(&decided); err != nil {
-				s.log.WarnContext(ctx, "read round decision before cancelling check news", "round", id, "err", err)
+			var nextRound, decAt int64
+			derr := s.db.R.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), created_at FROM review_again_decisions WHERE round_id = ?`, id).Scan(&nextRound, &decAt)
+			if errors.Is(derr, sql.ErrNoRows) {
 				cancelCheck = false
-			} else {
-				cancelCheck = decided
+			} else if derr != nil {
+				s.log.WarnContext(ctx, "read round decision before cancelling check news", "round", id, "err", derr)
+				cancelCheck = false
+			} else if nextRound == 0 && bp.Repo != "" && bp.Branch != "" {
+				// Audit #2865.1: keep post-decision follow-up check news live
+				// while no PR has opened for the branch yet.
+				var prOpen, hasPostCheck bool
+				base := fmt.Sprintf(checkAuditKey, id)
+				if perr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr == nil && !prOpen {
+					if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key >= ? AND c.request_key < ? AND (c.request_key = ? OR c.request_key >= ?) AND c.created_at >= ?)`, base, base+";", base, base+":", decAt).Scan(&hasPostCheck); cerr == nil && hasPostCheck {
+						cancelCheck = false
+					}
+				}
 			}
 		}
 	}

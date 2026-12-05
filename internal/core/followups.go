@@ -672,11 +672,37 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			}
 			// A RoundDone round that already has a review_again_decisions row was
 			// either superseded by a next round or approved for client-side OpenPR.
-			var decided bool
-			if derr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, roundID).Scan(&decided); derr != nil {
+			// Exception (Audit #2865.1): a follow-up check started AFTER an opening
+			// decision (e.g. after a transient CreatePR 502) stays live until the
+			// PR opens.
+			var nextRound, decAt int64
+			derr := q.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&nextRound, &decAt)
+			if errors.Is(derr, sql.ErrNoRows) {
+				return false, nil
+			}
+			if derr != nil {
 				return false, derr
 			}
-			return decided, nil
+			if nextRound != 0 {
+				return true, nil
+			}
+			var checkCreated int64
+			if cerr := q.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&checkCreated); cerr != nil {
+				if errors.Is(cerr, sql.ErrNoRows) {
+					return true, nil
+				}
+				return false, cerr
+			}
+			if checkCreated >= decAt && bp.Repo != "" && bp.Branch != "" {
+				var prOpen bool
+				if perr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr != nil {
+					return false, perr
+				}
+				if !prOpen {
+					return false, nil
+				}
+			}
+			return true, nil
 		}
 		return true, nil
 	default:

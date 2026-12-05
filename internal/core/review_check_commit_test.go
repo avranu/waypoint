@@ -1882,3 +1882,204 @@ func TestWP2120RetryAfter502OnFailedInitialCheckDoesNotSetUncheckedPostCheck(t *
 		t.Fatalf("retry on failed initial check falsely persisted unchecked_post_check: %+v", bp)
 	}
 }
+
+// Audit 2865.1: a follow-up commit-keyed check started after a recorded
+// opening decision (e.g. CreatePR 502 retry) must NOT have its disagreement
+// news discarded as "round ended" by roundNewsEnded / takeMessages.
+func TestWP2120PostDecisionFollowupCheckNewsNotCancelledAsEnded(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	_, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	// Check 1 passes so review_again_decisions row is recorded, then CreatePR 502s.
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Push C3 and retry wp ship -> queues post-decision follow-up check 2 on C3.
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res2, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(res2.Held, "checking") {
+		t.Fatalf("retry on C3 = %+v, %v; want checking hold", res2, err)
+	}
+	e.s.Wait()
+	check2 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check2.Job == nil {
+		t.Fatal("expected check 2")
+	}
+	// Put the session in SessionWorking so tellCheck queues check:<id>:done for
+	// hook delivery (takeMessages on Stop) rather than posting immediately.
+	e.exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionWorking, e.session)
+	// Check 2 disagrees -> queues check:<id>:done news for the session!
+	e.finishAuditAtSHA(check2.Job, lineageSHA3, "high", fmt.Sprintf("[%d.1] C3 broke validation", sonnetID))
+	e.s.Wait()
+	var check2ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&check2ID); err != nil {
+		t.Fatal(err)
+	}
+	stepKey := fmt.Sprintf("check:%d:done", check2ID)
+	ended, err := roundNewsEnded(e.ctx, e.s.db.R, stepKey)
+	if err != nil {
+		t.Fatalf("roundNewsEnded: %v", err)
+	}
+	if ended {
+		t.Fatalf("roundNewsEnded(%q) = true; post-decision follow-up check news was discarded as round ended", stepKey)
+	}
+	// Verify queued session_messages row stays queued (not cancelled) and delivers on takeMessages.
+	var queued int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM session_messages WHERE step_key = ? AND state = 'queued'`, stepKey).Scan(&queued)
+	if queued == 0 {
+		t.Fatalf("expected queued session_messages row for %q", stepKey)
+	}
+	// Deliver via real Stop hook: takeMessages must deliver (NOT cancel) the news!
+	e.stopWith("Waiting for follow-up check 2.")
+	var msgState string
+	if err := e.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ? ORDER BY id DESC LIMIT 1`, stepKey).Scan(&msgState); err != nil {
+		t.Fatalf("read session_messages state: %v", err)
+	}
+	if msgState != "delivered" {
+		t.Fatalf("Stop hook did not deliver post-decision follow-up check news %q: state=%q", stepKey, msgState)
+	}
+}
+
+// Audit 2865.3: releasing a round that has an unpushed post-check fix while
+// another check finding is still undecided (in.Check == checkDisagreed), or an
+// unfinished commit-keyed follow-up check on ended run (doReleaseAfterRunEnded),
+// must still persist before_pr.unchecked_post_check so MergePR refuses to arm.
+func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testing.T) {
+	t.Run("checkDisagreed with one unpushed fix and one open finding", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+		r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Bug A", "Bug B")
+		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+		if err != nil || len(full.Findings) != 2 {
+			t.Fatalf("sonnet audit = %+v, %v", full, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID, full.Findings[1].ID}, State: "fixed", Note: "Fix both"}); err != nil {
+			t.Fatal(err)
+		}
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+		e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+		e.stopWith("Waiting for check.")
+		e.s.Wait()
+		chk := e.poll(e.admin, e.box, RunnerPoll{})
+		if chk.Job == nil {
+			t.Fatal("expected check job")
+		}
+		e.finishAuditAtSHA(chk.Job, lineageSHA2, "critical",
+			fmt.Sprintf("[%d.1] Bug A still open", sonnetID),
+			fmt.Sprintf("[%d.2] Bug B still open", sonnetID))
+		e.s.Wait()
+		var checkID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+			t.Fatal(err)
+		}
+		cf, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+		if err != nil || len(cf.Findings) != 2 {
+			t.Fatalf("check findings = %+v, %v", cf, err)
+		}
+		// Mark ONLY finding 1 fixed (never push), leave finding 2 open -> in.Check == checkDisagreed!
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: "Fixed A locally"}); err != nil {
+			t.Fatal(err)
+		}
+		e.setClock(e.clockNow().Add(heldScreenWait + time.Minute))
+		if _, err := e.s.advanceRound(e.ctx, r1); err != nil {
+			t.Fatalf("advanceRound release: %v", err)
+		}
+		e.s.Wait()
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if bp == nil || !bp.UncheckedPostCheck {
+			t.Fatalf("unchecked_post_check not persisted on checkDisagreed release with unpushed fix: %+v", bp)
+		}
+		var prID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+			t.Fatal(err)
+		}
+		mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+		if err != nil || mr == nil || !mr.ByHand || mr.Armed {
+			t.Fatalf("agent MergePR armed released PR with unpushed fix: %+v, %v", mr, err)
+		}
+	})
+
+	t.Run("ended run while commit-keyed follow-up check is still queued", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+		r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "SQL injection")
+		full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+		if err != nil || len(full.Findings) != 1 {
+			t.Fatalf("sonnet audit = %+v, %v", full, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+			t.Fatal(err)
+		}
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+		e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+		e.stopWith("Waiting for check 1.")
+		e.s.Wait()
+		chk1 := e.poll(e.admin, e.box, RunnerPoll{})
+		if chk1.Job == nil {
+			t.Fatal("expected check 1")
+		}
+		e.finishAuditAtSHA(chk1.Job, lineageSHA2, "critical", fmt.Sprintf("[%d.1] Fix incomplete", sonnetID))
+		e.s.Wait()
+		var check1ID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&check1ID); err != nil {
+			t.Fatal(err)
+		}
+		cf, err := e.s.GetAudit(e.ctx, e.admin, check1ID)
+		if err != nil || len(cf.Findings) != 1 {
+			t.Fatalf("check 1 = %+v, %v", cf, err)
+		}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: "Fix 2"}); err != nil {
+			t.Fatal(err)
+		}
+		// Push C3 -> queues commit-keyed follow-up check 2 (stays AuditQueued).
+		e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+		e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = lineageSHA3
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || !strings.Contains(res.Held, "checking") {
+			t.Fatalf("ship C3 = %+v, %v; want checking hold", res, err)
+		}
+		// Mark round done and end session/run while commit-keyed check 2 is still queued.
+		e.exec(`UPDATE work_log SET state = ?, ended_at = ? WHERE id = ?`, RoundDone, e.s.nowMS(), r1)
+		e.endSession()
+		e.expireRun(r1)
+		e.setClock(e.clockNow().Add(2 * time.Hour))
+		out, err := e.s.advanceRound(e.ctx, r1)
+		if err != nil {
+			t.Fatalf("advanceRound: %v", err)
+		}
+		if out.Do != doReleaseAfterRunEnded {
+			t.Fatalf("advanceRound = %+v; want doReleaseAfterRunEnded", out)
+		}
+		e.s.Wait()
+		bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+		if bp == nil || !bp.UncheckedPostCheck {
+			t.Fatalf("unchecked_post_check not persisted when run ended during queued commit-keyed check: %+v", bp)
+		}
+	})
+}

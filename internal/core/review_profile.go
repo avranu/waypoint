@@ -338,6 +338,11 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		unv := unverified[roundID]
 		verifiedRej := checked[roundID] && purpose != AuditCheck && !disputed[fmt.Sprintf("%d.%d", auditID, ordinal)]
 		status := cmp(state, "open")
+		if unv && status == "open" && !filed {
+			// Audit #2865.2: never list undecided open findings from
+			// interrupted/unverified rounds under "the agent marked them as shown".
+			continue
+		}
 		group := 1
 		switch {
 		case filed && issueKey != "":
@@ -353,6 +358,10 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 				status = "fixed, unverified"
 			}
 			group = 2
+		default:
+			if unv {
+				status += ", unverified"
+			}
 		}
 		trimmedTitle := strings.TrimSpace(title)
 		item := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(trimmedTitle, 200)))
