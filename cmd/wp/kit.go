@@ -721,7 +721,12 @@ func kitAdd(c *cli, args []string) error {
 		if err != nil {
 			return "", err
 		}
-		if core.KitSensitivePath(filepath.ToSlash(abs)) {
+		// A symlinked parent directory must not hide where the file lives.
+		real, err := filepath.EvalSymlinks(abs)
+		if err != nil {
+			return "", err
+		}
+		if core.KitSensitivePath(filepath.ToSlash(abs)) || core.KitSensitivePath(filepath.ToSlash(real)) {
 			return "", fmt.Errorf("refusing to upload sensitive file %s", p)
 		}
 		if st.Size() > maxKitAddFileBytes {
@@ -732,6 +737,12 @@ func kitAdd(c *cli, args []string) error {
 			return "", err
 		}
 		defer func() { _ = f.Close() }()
+		// The open follows symlinks: refuse a path swapped since the checks.
+		if opened, err := f.Stat(); err != nil {
+			return "", err
+		} else if !os.SameFile(st, opened) {
+			return "", fmt.Errorf("refusing to upload %s: it changed while being read", p)
+		}
 		b, err := readBounded(p, f)
 		if err != nil {
 			return "", err

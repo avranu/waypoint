@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -126,7 +127,7 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 		s.log.WarnContext(ctx, "clear auto question notices", "err", err)
 		return
 	}
-	rows, err := s.db.W.QueryContext(ctx, `SELECT r.id, r.user_id, r.number, r.title, r.agent, r.kind, r.project_id, r.session_id, coalesce(p.key, '')
+	rows, err := s.db.W.QueryContext(ctx, `SELECT r.id, r.user_id, r.number, r.title, r.agent, r.kind, r.project_id, r.session_id, coalesce(p.key, ''), r.filer_permissions
 		FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE r.notify_at IS NOT NULL AND r.notify_at <= ? AND r.state = 'open'`, now)
 	if err != nil {
 		s.log.WarnContext(ctx, "auto question notices", "err", err)
@@ -138,11 +139,12 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 		title, agent     string
 		kind, pkey       string
 		project, session sql.NullInt64
+		permissions      sql.NullString
 	}
 	var list []due
 	for rows.Next() {
 		var d due
-		if err := rows.Scan(&d.id, &d.user, &d.number, &d.title, &d.agent, &d.kind, &d.project, &d.session, &d.pkey); err != nil {
+		if err := rows.Scan(&d.id, &d.user, &d.number, &d.title, &d.agent, &d.kind, &d.project, &d.session, &d.pkey, &d.permissions); err != nil {
 			rows.Close()
 			return
 		}
@@ -150,7 +152,15 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 	}
 	rows.Close()
 	for _, d := range list {
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
+		// Automations on this request run as the session that filed it, with
+		// its token's permissions, not as the system (WP-2190).
+		filer, err := s.userByID(ctx, s.db.R, d.user)
+		if err != nil {
+			s.log.WarnContext(ctx, "read who an auto question was filed by", "request", d.id, "err", err)
+			continue
+		}
+		as := automationAs{&Actor{User: filer, Agent: d.agent, Permissions: permissionSet(parsePermissions(d.permissions))}}
+		err = s.write(ctx, SystemActor(), func(t *tx) error {
 			res, err := t.ExecContext(ctx, `UPDATE requests SET notify_at = NULL WHERE id = ? AND notify_at IS NOT NULL AND state = 'open'`, d.id)
 			if err != nil {
 				return err
@@ -158,6 +168,7 @@ func (s *Service) NotifyAutoQuestions(ctx context.Context) {
 			if n, _ := res.RowsAffected(); n > 0 {
 				e := requestEvent(EvRequestCreated, d.id, requestRef(d.pkey, d.number), d.number, d.kind, RequestOpen, d.user, d.project, d.session, d.title, d.agent)
 				e.Data["auto"] = true
+				kernel.Attach(e, as)
 				t.emit(e)
 			}
 			return nil

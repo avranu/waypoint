@@ -330,6 +330,18 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if pr.Outside {
 		return nil, invalid("this pull request is from outside and must be approved by a person before babysitting")
 	}
+	// The rule's saver may have been disabled or removed since (WP-2190).
+	if actor.Automation != nil {
+		var denied string
+		if pid := actor.Automation.ProjectID; pid != 0 {
+			_, denied = s.runnerOwnerCheck(ctx, owner, pid)
+		} else {
+			denied = s.runnerOwnerRepoCheck(ctx, owner, pr.ForgeID, pr.Repo)
+		}
+		if denied != "" {
+			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
+		}
+	}
 	if actor.Automation == nil {
 		projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)
 		if err != nil {
@@ -2476,6 +2488,11 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			s.log.WarnContext(ctx, "read the project to start a round", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
 		return dispatched{why: "its project couldn't be read"}
+	}
+	if b.Via == "automation" {
+		if denied := s.runnerOwnerRepoCheck(ctx, b.ownerID, pr.ForgeID, pr.Repo); denied != "" {
+			return dispatched{why: denied, recoverable: true}
+		}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
 		Timeout: roundWallTimeout(timeout), ProjectID: projectID})

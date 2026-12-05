@@ -568,6 +568,33 @@ func TestGetKitReachRespectsProjectMembershipAndScope(t *testing.T) {
 		t.Fatalf("harbor member Reach[waypoint] = %v, want Harbor repos only", got)
 	}
 
+	// A repo shared with a project they can't see is matched by all its
+	// projects, as ResolveKit matches it.
+	if _, err := k.s.db.W.ExecContext(k.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at)
+		SELECT ?, forge_id, repo, created_at FROM project_repos WHERE repo = 'Harbor/Harbor-docs'`, k.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	member := k.user("member", false)
+	if err := k.s.SetMember(k.ctx, k.admin, k.p.Key, "member", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := k.s.GetKit(k.ctx, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, err := k.s.GetKit(k.ctx, k.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for plugin, repos := range shared.Reach {
+		if got, want := slices.Contains(repos, "Harbor/Harbor-docs"), slices.Contains(whole.Reach[plugin], "Harbor/Harbor-docs"); got != want {
+			t.Fatalf("%s reaches the shared repo: member %v, admin %v", plugin, got, want)
+		}
+	}
+	if _, err := k.s.db.W.ExecContext(k.ctx, `DELETE FROM project_repos WHERE project_id = ? AND repo = 'Harbor/Harbor-docs'`, k.p.ID); err != nil {
+		t.Fatal(err)
+	}
+
 	// Admin with Scope limited to k.p (Waypoint) sees only Waypoint's repos.
 	scoped := &Actor{User: k.admin.User, Scope: map[int64]int{k.p.ID: RoleViewer}}
 	info, err = k.s.GetKit(k.ctx, scoped)

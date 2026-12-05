@@ -13,3 +13,7 @@ UPDATE automation_waits
    SET resolved_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000,
        outcome = 'cancelled'
  WHERE run_id IS NULL AND resolved_at IS NULL;
+
+-- An auto-filed question is announced after a delay: keep the filing token's
+-- permissions so its automations run with them.
+ALTER TABLE requests ADD COLUMN filer_permissions TEXT;

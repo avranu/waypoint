@@ -565,6 +565,24 @@ func TestKitAddRejectsSecretsAndSymlinks(t *testing.T) {
 		})
 	}
 
+	t.Run("rejects_file_under_a_symlinked_sensitive_dir", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, ".aws"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".aws", "config"), []byte("[default]\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, ".aws"), filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		before := len(uploads)
+		err := kitAdd(newCLI(), []string{"--plugin", "demo", "agent", filepath.Join(dir, "link", "config")})
+		if err == nil || !strings.Contains(err.Error(), "sensitive") || len(uploads) != before {
+			t.Fatalf("kitAdd through a symlinked parent: %v", err)
+		}
+	})
+
 	t.Run("rejects_symlink_outside_dir", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "outside-secret.txt")
 		if err := os.WriteFile(outside, []byte("TOP_SECRET_DATA\n"), 0o600); err != nil {

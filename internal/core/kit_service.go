@@ -255,38 +255,49 @@ type attachedRepo struct {
 	projects []string
 }
 
-// attachedRepos are the repos attached to projects the actor may see, each
-// with its visible projects' keys (WP-2190).
+// attachedRepos are the repos attached to a project the actor may see. Each
+// has all its projects' keys, so targets match it as ResolveKit does; the
+// keys aren't shown to the caller (WP-2190).
 func (s *Service) attachedRepos(ctx context.Context, actor *Actor) ([]attachedRepo, error) {
 	if actor == nil || actor.User == nil {
 		return nil, nil
 	}
-	admin := actor.IsAdmin() || actor.Scope != nil
-	rows, err := s.db.R.QueryContext(ctx, `SELECT r.repo, p.key, p.id
+	admin := actor.IsAdmin() && actor.Scope == nil
+	rows, err := s.db.R.QueryContext(ctx, `SELECT r.repo, p.key, p.id, m.user_id IS NOT NULL
 		FROM project_repos r
 		JOIN projects p ON p.id = r.project_id
 		LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
-		WHERE (? OR m.user_id IS NOT NULL)
-		ORDER BY lower(r.repo), p.key`, actor.ID(), admin)
+		ORDER BY lower(r.repo), p.key`, actor.ID())
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []attachedRepo
+	var all []attachedRepo
+	var seen []bool
 	for rows.Next() {
 		var repo, key string
 		var pid int64
-		if err := rows.Scan(&repo, &key, &pid); err != nil {
+		var member bool
+		if err := rows.Scan(&repo, &key, &pid, &member); err != nil {
 			return nil, err
 		}
-		if actor.Scope != nil && actor.Scope[pid] == RoleNone {
+		visible := admin || member
+		if actor.Scope != nil {
+			visible = actor.Scope[pid] != RoleNone
+		}
+		if n := len(all); n > 0 && strings.EqualFold(all[n-1].repo, repo) {
+			all[n-1].projects = append(all[n-1].projects, key)
+			seen[n-1] = seen[n-1] || visible
 			continue
 		}
-		if n := len(out); n > 0 && strings.EqualFold(out[n-1].repo, repo) {
-			out[n-1].projects = append(out[n-1].projects, key)
-			continue
+		all = append(all, attachedRepo{repo: repo, projects: []string{key}})
+		seen = append(seen, visible)
+	}
+	var out []attachedRepo
+	for i, r := range all {
+		if seen[i] {
+			out = append(out, r)
 		}
-		out = append(out, attachedRepo{repo: repo, projects: []string{key}})
 	}
 	return out, rows.Err()
 }

@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // Event kinds only automations see: a button, an incoming webhook, a count
@@ -61,12 +63,21 @@ func (s *Service) automate(ctx context.Context, actor *Actor, e *Event) {
 	s.runAutomations(context.WithoutCancel(ctx), actor, e)
 }
 
+// automationAs is attached to an event whose automations run as another
+// actor than the one that emitted it.
+type automationAs struct{ actor *Actor }
+
 // runAutomations runs every enabled automation that the event triggers: the
 // event's project's, and the admin automations, which see every project's
 // events and the system's.
 func (s *Service) runAutomations(ctx context.Context, actor *Actor, e *Event) {
 	if e.Kind == EvProjectUpdated {
 		return
+	}
+	// An event announced later than the change it is about runs automations
+	// as whoever made that change (WP-2190).
+	if f, ok := kernel.Attached[automationAs](e); ok {
+		actor = f.actor
 	}
 	limited := actor != nil && actor.Depth >= maxAutomationDepth
 	if !limited {
@@ -472,6 +483,10 @@ func (s *Service) claimAutomationRun(ctx context.Context) (*AutomationRun, error
 
 const autoRunTimeout = 2 * time.Hour
 
+// automationUserRetry is how long a run waits after its triggering user
+// couldn't be read.
+const automationUserRetry = 30 * time.Second
+
 // executeRun walks a durable run's steps and records where it got to.
 func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	s.autoRuns.init()
@@ -509,6 +524,15 @@ func (s *Service) executeRun(ctx context.Context, run *AutomationRun) {
 	user := SystemActor().User
 	if run.actorID != 0 {
 		u, err := s.userByID(ctx, s.db.R, run.actorID)
+		if err != nil && !errors.Is(err, ErrNotFound) && ctx.Err() == nil {
+			// Unknown, not gone: try the run again shortly.
+			s.log.WarnContext(ctx, "read the user who triggered an automation; the run is requeued", "run", run.ID, "err", err)
+			if _, err := s.db.W.ExecContext(done, `UPDATE automation_runs SET status = 'queued', not_before = ? WHERE id = ? AND status = 'running'`,
+				s.nowMS()+automationUserRetry.Milliseconds(), run.ID); err != nil {
+				s.log.ErrorContext(ctx, "requeue an automation run", "run", run.ID, "err", err)
+			}
+			return
+		}
 		if err != nil || u.Disabled {
 			fail(errors.New("the user who triggered this automation is disabled or gone"))
 			return
@@ -782,6 +806,21 @@ func containsStr(l []string, s string) bool {
 // resolveWait ends a wait with an outcome (event or timeout). A run waiting
 // on it is queued to carry on; a watch that timed out starts its automation.
 func (s *Service) resolveWait(ctx context.Context, w pendingWait, outcome string, e *Event) {
+	// A timed-out watch acts as whoever triggered it. Read them before the
+	// wait is marked resolved, so a failed read is retried (WP-2190).
+	user, gone := SystemActor().User, false
+	if outcome == "timeout" && !w.runID.Valid && w.actorID.Valid && w.actorID.Int64 != 0 {
+		u, err := s.userByID(ctx, s.db.R, w.actorID.Int64)
+		switch {
+		case errors.Is(err, ErrNotFound):
+			gone = true
+		case err != nil:
+			s.log.WarnContext(ctx, "read the user who triggered an automation watch", "wait", w.id, "actor_id", w.actorID.Int64, "err", err)
+			return
+		default:
+			user, gone = u, u.Disabled
+		}
+	}
 	now := s.nowMS()
 	evText := "{}"
 	if outcome == "event" && e != nil {
@@ -823,15 +862,10 @@ func (s *Service) resolveWait(ctx context.Context, w pendingWait, outcome string
 		s.log.WarnContext(ctx, "automation watch skipped: depth limit reached", "automation", a.Name, "depth", w.depth)
 		return
 	}
-	user := SystemActor().User
-	if w.actorID.Valid && w.actorID.Int64 != 0 {
-		u, err := s.userByID(ctx, s.db.R, w.actorID.Int64)
-		if err != nil || u.Disabled {
-			s.log.WarnContext(ctx, "automation watch skipped: triggering user disabled or gone",
-				"automation", a.Name, "actor_id", w.actorID.Int64, "err", err)
-			return
-		}
-		user = u
+	if gone {
+		s.log.WarnContext(ctx, "automation watch skipped: triggering user disabled or gone",
+			"automation", a.Name, "actor_id", w.actorID.Int64)
+		return
 	}
 	waitActor := &Actor{
 		User:        user,

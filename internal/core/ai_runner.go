@@ -316,6 +316,27 @@ func (s *Service) runnerOwnerCheck(ctx context.Context, ownerID, projectID int64
 	return u, ""
 }
 
+// runnerOwnerRepoCheck is runnerOwnerCheck for work on a repository: the
+// owner must have access to one of the projects it is attached to. It
+// returns the denial reason, "" when allowed.
+func (s *Service) runnerOwnerRepoCheck(ctx context.Context, ownerID, forgeID int64, repo string) string {
+	u, denied := s.runnerOwnerCheck(ctx, ownerID, 0)
+	if denied != "" || u.IsAdmin {
+		return denied
+	}
+	var attached, member int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), count(m.user_id) FROM project_repos r
+		LEFT JOIN project_members m ON m.project_id = r.project_id AND m.user_id = ?
+		WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE`, ownerID, forgeID, repo).Scan(&attached, &member); err != nil {
+		s.log.WarnContext(ctx, "read runner owner's access to a repository", "owner", ownerID, "repo", repo, "err", err)
+		return "whether this rule's runner owner is a member of this repository's projects couldn't be read, so it isn't handed to a coding agent on a runner"
+	}
+	if attached > 0 && member == 0 {
+		return fmt.Sprintf("%s isn't a member of this repository's projects anymore, so their runners aren't used for this rule", u.DisplayName)
+	}
+	return ""
+}
+
 // runnerAttempt asks one runner entry. It returns the attempt for the run's
 // log and, when it answered, the entry that did.
 func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prompt string, schema map[string]any, out any, perCall time.Duration) (ChainModel, ModelAttempt, error) {

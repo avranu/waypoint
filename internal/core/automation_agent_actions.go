@@ -256,15 +256,17 @@ func (c *StepCtx) RunnerJob(slot int, in RunnerJobInput) (*stepJob, error) {
 	if owner == 0 {
 		return nil, invalid("this automation has no owner for its runners: an agent saved it, or it was never saved. Save it yourself to use your runners")
 	}
-	if _, denied := c.S.runnerOwnerCheck(c.Ctx, owner, c.Automation.ProjectID); denied != "" {
-		return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
-	}
 	key := fmt.Sprintf("%s#%d#%d#%d", c.ID, c.Iteration, c.Attempt, slot)
 	job, err := c.S.stepJobByKey(c.Ctx, c.Run.ID, key)
 	if err != nil {
 		return nil, err
 	}
 	if job == nil {
+		// Only a new job is checked: one already queued is waited for and
+		// collected as usual (WP-2190).
+		if _, denied := c.S.runnerOwnerCheck(c.Ctx, owner, c.Automation.ProjectID); denied != "" {
+			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
+		}
 		in.OwnerID, in.Source, in.SourceID, in.StepKey = owner, "automation_step", c.Run.ID, key
 		queued, err := c.S.EnqueueRunnerJob(c.Ctx, c.Actor, in)
 		switch {
