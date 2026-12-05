@@ -744,7 +744,13 @@ func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (b
 // alone via /wp stop, and unheld review:/check: findings bundle on prompt for
 // CLI-polled harnesses (WP-2139). Explicit "tell it what's next" work still
 // waits for start or stop, not a prompt the agent is already answering.
-func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused, continuing bool) ([]*SessionMessage, error) {
+// room < 0 means unlimited (Stop); room >= 0 caps MessagesText(out) to room
+// bytes so SessionStart and UserPromptSubmit never exceed Claude Code's 10k
+// additionalContext cap and silently lose messages marked delivered (WP-1869).
+func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused, continuing bool, room int) ([]*SessionMessage, error) {
+	if room == 0 {
+		return nil, nil
+	}
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
@@ -825,6 +831,12 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 			out[len(out)-1] = m
 		}
 	}
+	if room >= 0 {
+		out = fitMessages(out, room)
+		if len(out) == 0 {
+			return nil, nil
+		}
+	}
 	now := s.nowMS()
 	for _, m := range out {
 		if _, err := t.ExecContext(ctx, `UPDATE session_messages SET state = 'delivered', via = ?, delivered_at = ?, batch_until = NULL WHERE id = ?`, via, now, m.ID); err != nil {
@@ -837,7 +849,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	}
 	// Tasks the session filed after its ship ride along with work it is being
 	// handed anyway (WP-1858); they never make a turn by themselves.
-	if via != "prompt" && slices.ContainsFunc(out, func(m *SessionMessage) bool { return !m.passive }) {
+	if via != "prompt" && (room < 0 || room-len(MessagesText(out)) >= 1500) && slices.ContainsFunc(out, func(m *SessionMessage) bool { return !m.passive }) {
 		if m, err := s.deferredBundle(ctx, t, x); err != nil {
 			s.log.WarnContext(ctx, "deferred offer: bundle it with a message", "session", x.ID, "err", err)
 		} else if m != nil {
@@ -1066,7 +1078,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 			if err != nil {
 				return err
 			}
-			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false, false)
+			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false, false, -1)
 			return err
 		})
 		if err != nil {

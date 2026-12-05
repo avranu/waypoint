@@ -135,6 +135,7 @@ type sessionEvent struct {
 	Message          string           `json:"message,omitempty"`
 	LastMessage      string           `json:"last_message,omitempty"`
 	StopHookActive   bool             `json:"stop_hook_active,omitempty"`
+	GuardStopped     bool             `json:"guard_stopped,omitempty"`
 	InputTokens      int64            `json:"input_tokens,omitempty"`
 	OutputTokens     int64            `json:"output_tokens,omitempty"`
 	Tool             string           `json:"tool,omitempty"`
@@ -685,6 +686,7 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 		}
 	case "Stop":
 		ev.LastMessage, ev.StopHookActive = in.LastMessage, in.StopHookActive
+		ev.GuardStopped = c.guardStopped(in.SessionID) != ""
 		ev.InputTokens, ev.OutputTokens, ev.ContextTokens, ev.CacheTTL = sessionTotals(c, in)
 		ev.Pending = stopPending(in, []string{c.token()}, noPrompts)
 		ev.Checkouts = hookCheckouts(in.Cwd, c.state.sessionClaims(in.SessionID))

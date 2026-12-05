@@ -148,7 +148,8 @@ type HookEvent struct {
 
 	LastMessage    string `json:"last_message,omitempty"` // Stop: the agent's final message
 	StopHookActive bool   `json:"stop_hook_active,omitempty"`
-	InputTokens    int64  `json:"input_tokens,omitempty"` // running totals for the session
+	GuardStopped   bool   `json:"guard_stopped,omitempty"` // Stop: client quota-guard holds the session stopped until a person types
+	InputTokens    int64  `json:"input_tokens,omitempty"`  // running totals for the session
 	OutputTokens   int64  `json:"output_tokens,omitempty"`
 
 	Tool         string          `json:"tool,omitempty"` // PermissionDenied, PreToolUse, PostToolUse
@@ -1018,16 +1019,16 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			if last && ev.Event == "Stop" {
 				leftStop = sessionLeftAlone(ctx, t, x.ID)
 			}
-			held := pausedStop || leftStop
+			held := pausedStop || leftStop || ev.GuardStopped
+			hookRoom := 0
+			switch ev.Event {
+			case "SessionStart":
+				hookRoom = sessionStartDecisionRoom
+			case "UserPromptSubmit":
+				hookRoom = bundleRoom
+			}
 			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
-				room := 0
-				switch ev.Event {
-				case "SessionStart":
-					room = sessionStartDecisionRoom
-				case "UserPromptSubmit":
-					room = bundleRoom
-				}
-				res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", room)
+				res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", hookRoom)
 				if err != nil {
 					return err
 				}
@@ -1040,7 +1041,17 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				case "UserPromptSubmit":
 					via = "prompt"
 				}
-				if res.Messages, err = s.takeMessages(ctx, t, x, via, res.Pause != nil, len(res.Deliver) > 0); err != nil {
+				msgRoom := -1
+				if hookRoom > 0 {
+					msgRoom = hookRoom - len(DecisionsText(res.Deliver))
+					if len(res.Deliver) > 0 {
+						msgRoom -= 2
+					}
+					if msgRoom < 0 {
+						msgRoom = 0
+					}
+				}
+				if res.Messages, err = s.takeMessages(ctx, t, x, via, res.Pause != nil, len(res.Deliver) > 0, msgRoom); err != nil {
 					return err
 				}
 			}
@@ -1081,7 +1092,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					if err := s.stopStep(ctx, t, x.ID, "left", "you stopped Waypoint in the session"); err != nil {
 						s.log.WarnContext(ctx, "stop step", "session", x.ID, "err", err)
 					}
-				case !ev.StopHookActive && !ev.quiet && len(res.Deliver) == 0 && len(res.Messages) == 0:
+				case !ev.StopHookActive && !ev.quiet && !ev.GuardStopped && len(res.Deliver) == 0 && len(res.Messages) == 0:
 					//wplint:ignore writeclosure agentWork can queue a background safety screen of a candidate task; it screens the task, not this Stop, and records only its own result
 					if note, err := s.autopilotAtStop(ctx, t, x, &ev); err != nil {
 						s.log.WarnContext(ctx, "autopilot at stop", "session", x.ID, "err", err)
@@ -1113,7 +1124,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	if evs[len(evs)-1].Event == "SessionStart" && !lastQuiet {
 		res.Text = joinText(res.Text, s.autopilotSessionNote(ctx, res.Session, 0))
 	}
-	if last := evs[len(evs)-1]; last.Event == "Stop" && !last.StopHookActive && !lastQuiet && !pausedStop && !leftStop && res.Text == "" && res.Session != 0 {
+	if last := evs[len(evs)-1]; last.Event == "Stop" && !last.StopHookActive && !lastQuiet && !pausedStop && !leftStop && !last.GuardStopped && res.Text == "" && res.Session != 0 {
 		// A running subagent wakes the session when it reports, and the findings
 		// usually wait on its work: asking costs a turn that answers "not yet".
 		if running := allRunningTasks(last.Pending); len(running) > 0 && !pendingSubagent(last.Pending) && !s.followUpTalks(ctx, res.Session) {
@@ -1129,7 +1140,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	if last := evs[len(evs)-1]; (last.Event == "SessionStart" || last.Event == "UserPromptSubmit") && last.Repo != "" {
 		res.EnvHosts = s.EnvGuardHosts(ctx, actor, last.Repo)
 	}
-	if last := evs[len(evs)-1]; last.Event == "Stop" && !lastQuiet && !pausedStop && !leftStop && res.Text == "" && s.followUpTalks(ctx, res.Session) {
+	if last := evs[len(evs)-1]; last.Event == "Stop" && !lastQuiet && !pausedStop && !leftStop && !last.GuardStopped && res.Text == "" && s.followUpTalks(ctx, res.Session) {
 		res.Await = int(stopAwait / time.Second)
 		s.expectAwait(res.Session)
 	}

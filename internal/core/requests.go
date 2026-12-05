@@ -268,11 +268,13 @@ type Request struct {
 	UpdatedAt    time.Time      `json:"updated_at"`
 	URL          string         `json:"url"`
 
-	userID    int64
-	projectID sql.NullInt64
-	sessionID sql.NullInt64
-	issueID   sql.NullInt64
-	files     []storedFile
+	userID              int64
+	projectID           sql.NullInt64
+	sessionID           sql.NullInt64
+	issueID             sql.NullInt64
+	files               []storedFile
+	omitDecisionDetails bool // fitDecisions sheds Details/context before dropping a decision (WP-1869)
+	omitDecisionContext bool
 }
 
 func (r *Request) snoozed(now int64) bool {
@@ -1470,11 +1472,7 @@ func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *Age
 		list = slices.DeleteFunc(list, func(r *Request) bool { return r.quiet() })
 	}
 	if room > 0 && len(list) > 0 {
-		fit := fitDecisions(list, room)
-		if len(fit) == 0 {
-			fit = list[:1]
-		}
-		list = fit
+		list = fitDecisions(list, room)
 	}
 	ids = ids[:0]
 	for _, r := range list {
@@ -1722,6 +1720,9 @@ const decisionDetailsMax = 1200
 // branch/worktree, request body details, and changed file paths) so the agent
 // can act on a decision without spending a turn calling `wp request show`.
 func writeDecisionContext(b *strings.Builder, r *Request) {
+	if r.omitDecisionContext {
+		return
+	}
 	var meta []string
 	if r.Issue != nil && r.Issue.Key != "" {
 		meta = append(meta, "task "+r.Issue.Key)
@@ -1737,7 +1738,7 @@ func writeDecisionContext(b *strings.Builder, r *Request) {
 	if len(meta) > 0 {
 		fmt.Fprintf(b, "Context: %s\n", strings.Join(meta, " · "))
 	}
-	if !r.Auto {
+	if !r.Auto && !r.omitDecisionDetails {
 		if body := strings.TrimSpace(r.Body); body != "" {
 			fmt.Fprintf(b, "Details: %s\n", excerpt(body, decisionDetailsMax))
 		}

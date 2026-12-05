@@ -244,13 +244,33 @@ const outstandingRoom = 9000
 const outstandingFindingsRoom = 6000
 
 // fitDecisions is as many of list, in order, as DecisionsText says in room
-// characters; one too long for it waits for a Stop or a turn's start, which
-// have no such limit.
+// characters; one too long for it waits for a Stop, which has no such limit.
+// When the extra WP-1869 context (Details / Context / Files) alone pushes a
+// decision over room, it is shed on a shallow copy so decisions that used to
+// fit the hook budget never regress to a Stop re-prompt.
 func fitDecisions(list []*Request, room int) []*Request {
 	var fit []*Request
 	for _, r := range list {
 		if len(DecisionsText(append(slices.Clone(fit), r))) <= room {
 			fit = append(fit, r)
+			continue
+		}
+		if len(fit) > 0 {
+			continue
+		}
+		// Only when a lone decision exceeds room because of the extra WP-1869
+		// context, shed Details (then Context/Files) on a shallow copy so
+		// decisions that fit the hook budget before never regress to Stop,
+		// while overflow decisions keep their full Details for the next bundle.
+		c := *r
+		c.omitDecisionDetails = true
+		if len(DecisionsText(append(slices.Clone(fit), &c))) <= room {
+			fit = append(fit, &c)
+			continue
+		}
+		c.omitDecisionContext = true
+		if len(DecisionsText(append(slices.Clone(fit), &c))) <= room {
+			fit = append(fit, &c)
 		}
 	}
 	return fit

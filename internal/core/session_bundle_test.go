@@ -757,3 +757,184 @@ func TestSessionPulsePendingIsolationAndFallbackOrder(t *testing.T) {
 		t.Fatalf("pulse pending = %v, want [cli-2 cli-1]", pr.Pending)
 	}
 }
+
+func TestUserPromptSubmitCapsCombinedDecisionsAndMessages(t *testing.T) {
+	r := newReqEnv(t)
+
+	// Queue one decision (~1,600 bytes) plus 3 active ci: messages of 4,000 bytes each (~12,000 bytes total).
+	act := r.ask(RequestInput{Kind: RequestAction, Title: "Deploy check", Body: strings.Repeat("d", 400)})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, act.Ref, RequestDecision{Decision: "done", Note: strings.Repeat("n", 1000)}); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 3 {
+		if _, err := r.s.storeMessage(r.ctx, r.agent.Session, strings.Repeat("m", 4000), "ci:"+itoa64(int64(i+1))+":fail", messageFrom{}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	res, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "check status",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Text) > bundleRoom {
+		t.Fatalf("UserPromptSubmit combined text = %d bytes, exceeds bundleRoom %d", len(res.Text), bundleRoom)
+	}
+	if !res.BundlePending {
+		t.Fatalf("expected BundlePending=true when messages overflowed UserPromptSubmit")
+	}
+
+	var queuedMsgs int
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE session_id = ? AND state = 'queued'`, r.agent.Session).Scan(&queuedMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if queuedMsgs == 0 {
+		t.Fatalf("all 3 oversized-combined messages were marked delivered instead of leaving overflow queued")
+	}
+	// Overflow messages remain deliverable via SessionBundle.
+	b, err := r.s.SessionBundle(r.ctx, r.agent)
+	if err != nil || len(b.MessageIDs) == 0 {
+		t.Fatalf("overflow messages missing from SessionBundle: %+v %v", b, err)
+	}
+	if err := r.s.SessionBundleAck(r.ctx, r.agent, b.RequestIDs, b.MessageIDs); err != nil {
+		t.Fatal(err)
+	}
+	// Drain any remaining queued messages before testing a single oversized decision.
+	if _, err := r.s.db.W.Exec(`UPDATE session_messages SET state = 'delivered' WHERE session_id = ?`, r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+
+	// A single decision whose answer alone exceeds bundleRoom must NOT be delivered
+	// into UserPromptSubmit (where Claude Code would truncate past 10k); it waits for Stop.
+	huge := r.ask(RequestInput{Kind: RequestQuestion, Title: "Full spec?", Questions: []Question{{Question: "Details?"}}})
+	hugeAns := strings.Repeat("a", bundleRoom+600)
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, huge.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: hugeAns}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res2, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "continue",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res2.Text, huge.Ref) || len(res2.Deliver) != 0 {
+		t.Fatalf("oversized single decision was delivered on UserPromptSubmit (len=%d)", len(res2.Text))
+	}
+	if stopRes := r.stop(); !strings.Contains(stopRes.Text, hugeAns) {
+		t.Fatalf("oversized single decision was not delivered intact at Stop (len=%d)", len(stopRes.Text))
+	}
+}
+
+func TestFitDecisionsShedsAddedContextBeforeDroppingLargeDecision(t *testing.T) {
+	r := newReqEnv(t)
+
+	// A decision whose answer is 7,900 bytes + 1,200-byte body exceeds bundleRoom (9000)
+	// with Details:, but fits easily once fitDecisions sheds Details: on a shallow copy.
+	q := r.ask(RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Migration plan",
+		Body:      strings.Repeat("b", 1200),
+		Questions: []Question{{Question: "How?"}},
+	})
+	ans := strings.Repeat("x", 7900)
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, q.Ref, RequestDecision{
+		Decision: "answer",
+		Answers:  []Answer{{Text: ans}},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	b, err := r.s.SessionBundle(r.ctx, r.agent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.RequestIDs) != 1 || b.RequestIDs[0] != q.ID {
+		t.Fatalf("large decision with 1200B body was dropped from SessionBundle: %+v", b)
+	}
+	if len(b.Text) > bundleRoom {
+		t.Fatalf("SessionBundle text = %d bytes, exceeds bundleRoom %d", len(b.Text), bundleRoom)
+	}
+	if !strings.Contains(b.Text, ans) {
+		t.Fatalf("SessionBundle lost the decision answer")
+	}
+	if strings.Contains(b.Text, "Details:") {
+		t.Fatalf("expected fitDecisions to shed Details: so the decision fits")
+	}
+
+	// Pulse must also recognize this session as having a deliverable bundle.
+	pr, err := r.s.SessionPulse(r.ctx, r.agent, PulseInput{Machine: "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pr.Pending, []string{"cli-1"}) {
+		t.Fatalf("pulse pending = %v, want [cli-1]", pr.Pending)
+	}
+
+	// Also verify a 5-cell command request (5 x 1500B run output + 1200B body) fits via fitDecisions.
+	exitZero := 0
+	cmdReq := &Request{
+		ID:    99,
+		Ref:   "WP:R-99",
+		Kind:  RequestCommand,
+		Title: "Run checks",
+		Body:  strings.Repeat("b", 1200),
+		Note:  strings.Repeat("n", 300),
+		State: RequestApplied,
+		Cells: make([]*RequestCell, 5),
+	}
+	for i := range cmdReq.Cells {
+		cmdReq.Cells[i] = &RequestCell{
+			Command: "cmd-" + itoa64(int64(i+1)),
+			Runs:    []*CellRun{{Command: "cmd", State: "done", ExitCode: &exitZero, Output: strings.Repeat("o", 1500)}},
+		}
+	}
+	if len(DecisionsText([]*Request{cmdReq})) <= bundleRoom {
+		t.Fatalf("test setup error: expected full 5-cell DecisionsText > %d, got %d", bundleRoom, len(DecisionsText([]*Request{cmdReq})))
+	}
+	fit := fitDecisions([]*Request{cmdReq}, bundleRoom)
+	if len(fit) != 1 || len(DecisionsText(fit)) > bundleRoom {
+		t.Fatalf("5-cell command decision did not fit after shedding Details: len(fit)=%d text=%d", len(fit), len(DecisionsText(fit)))
+	}
+}
+
+func TestGuardStoppedStopLeavesDecisionsAndPassiveMessagesQueued(t *testing.T) {
+	r := newReqEnv(t)
+	wake := r.ask(RequestInput{Kind: RequestAction, Title: "Waking deploy"})
+	never := r.ask(RequestInput{Kind: RequestAction, Title: "Non-waking note", Followup: "never"})
+	for _, ref := range []string{wake.Ref, never.Ref} {
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, ref, RequestDecision{Decision: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, "PR #21 merged.", "babysit:21:merged", messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	// Guard-stopped Stop must not deliver waking decisions, non-waking decisions, or passive news.
+	stopRes, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "Stop", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", GuardStopped: true,
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stopRes.Text != "" || len(stopRes.Deliver) != 0 || len(stopRes.Messages) != 0 {
+		t.Fatalf("guard-stopped Stop consumed items: text=%q deliver=%d msgs=%d", stopRes.Text, len(stopRes.Deliver), len(stopRes.Messages))
+	}
+
+	// Next UserPromptSubmit delivers all three intact.
+	promptRes, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "resume",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Waking deploy", "Non-waking note", "PR #21 merged."} {
+		if !strings.Contains(promptRes.Text, want) {
+			t.Errorf("UserPromptSubmit after guard-stopped Stop missed %q:\n%s", want, promptRes.Text)
+		}
+	}
+}

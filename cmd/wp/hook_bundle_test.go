@@ -886,3 +886,65 @@ func TestHookBundleAntigravityPreInvocationSkipsSubagent(t *testing.T) {
 		t.Fatalf("subagent PreInvocation fetched parent bundle %d times, want 0", bundleCalls.Load())
 	}
 }
+
+func TestGuardStoppedStopPreservesDecisionsAndPassiveNews(t *testing.T) {
+	s := newSessionEnv(t)
+	s.hook(in("sess-1", "SessionStart", s.repo, map[string]any{"source": "startup"}))
+	s.hook(in("sess-1", "UserPromptSubmit", s.repo, map[string]any{"prompt": "start work"}))
+
+	s.asAgent()
+	if out := s.wp("request", "todo", "Waking approval"); !strings.Contains(out, "R-1") {
+		t.Fatalf("create waking request: %s", out)
+	}
+	if out := s.wp("request", "todo", "Non-waking FYI", "--followup", "never"); !strings.Contains(out, "R-2") {
+		t.Fatalf("create non-waking request: %s", out)
+	}
+	page, err := s.svc.ListRequests(context.Background(), s.me, core.RequestQuery{})
+	if err != nil || len(page.Requests) != 2 {
+		t.Fatalf("list requests: %+v %v", page, err)
+	}
+	for _, req := range page.Requests {
+		if _, err := s.svc.DecideRequest(context.Background(), s.me, req.Ref, core.RequestDecision{Decision: "done", Note: "done"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Arm a local quota-guard stop on sess-1 so Stop holds the session stopped.
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	c.withBurnState("sess-1", func(st *burnState) bool {
+		st.Guard = &guardLocal{Stopped: "hours", AutoAt: now.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+		return true
+	})
+	if c.guardStopped("sess-1") != "hours" {
+		t.Fatalf("guard stop was not armed")
+	}
+
+	// Stop hook sees guardStopped: emits only the quota-guard SystemMessage, does NOT continue,
+	// and sends guard_stopped:true so the server leaves BOTH waking and non-waking decisions undelivered.
+	stopRep, _ := evalHookEvent(c, hookEventInput{
+		SessionID:     "sess-1",
+		HookEventName: harness.EventStop,
+		Cwd:           s.repo,
+		LastMessage:   "done",
+	}, false)
+	if stopRep.Decision != "" || !strings.Contains(stopRep.SystemMessage, "Quota guard:") {
+		t.Fatalf("unexpected guard-stopped Stop reply: %+v", stopRep)
+	}
+
+	// Next typed UserPromptSubmit lifts the guard stop and receives BOTH decisions intact.
+	promptRep, _ := evalHookEvent(c, hookEventInput{
+		SessionID:     "sess-1",
+		HookEventName: harness.EventUserPromptSubmit,
+		Cwd:           s.repo,
+		Prompt:        "carrying on",
+	}, false)
+	for _, want := range []string{"Waking approval", "Non-waking FYI"} {
+		if !strings.Contains(promptRep.Context, want) {
+			t.Errorf("UserPromptSubmit after guard-stopped Stop missed %q:\n%s", want, promptRep.Context)
+		}
+	}
+}
