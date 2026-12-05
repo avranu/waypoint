@@ -11,7 +11,7 @@ import (
 // drift-intent items untouched (WP-1361).
 func TestTaskSafetyReleaseMigration(t *testing.T) {
 	ctx := context.Background()
-	w, body := migrateBefore(ctx, t, "0240_task_safety_release.sql")
+	w, body := migrateBefore(ctx, t, "0242_task_safety_release.sql")
 	for _, q := range []string{
 		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'jess', 'j@example.com', 0, 0)`,
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'WP', 'Waypoint', 0, 0)`,
@@ -43,7 +43,7 @@ func TestTaskSafetyReleaseMigration(t *testing.T) {
 			t.Fatalf("%s: %v", q, err)
 		}
 	}
-	if err := apply(ctx, w, "0240_task_safety_release.sql", body); err != nil {
+	if err := apply(ctx, w, "0242_task_safety_release.sql", body); err != nil {
 		t.Fatal(err)
 	}
 
