@@ -285,9 +285,9 @@ func registerActions() {
 			return fmt.Errorf("a repeat is run by the engine")
 		}})
 	registerAction(ActionDef{Name: "parallel", Label: "Run in parallel", Group: "Flow", Phrase: "run these steps in parallel",
-		Doc: "Run the child steps concurrently up to `max_concurrency` (1–8) and join before moving to the next step",
+		Doc: fmt.Sprintf("Run the child steps concurrently up to `max_concurrency` (1–%d) and join before moving to the next step", parallelMaxConcurrencyCap),
 		Params: []ParamDef{
-			{Name: "max_concurrency", Label: "Max concurrent", Type: PNumber, Default: 4, Min: f64(1), Max: f64(8),
+			{Name: "max_concurrency", Label: "Max concurrent", Type: PNumber, Default: parallelMaxConcurrencyDefault, Min: f64(1), Max: f64(parallelMaxConcurrencyCap),
 				Help: "Limits branches running at the same time; parked waits (like delay or wait_for) release their slot while waiting."},
 		},
 		Outputs: []OutputDef{

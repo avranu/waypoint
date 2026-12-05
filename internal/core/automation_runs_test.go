@@ -10,11 +10,20 @@ import (
 	"time"
 )
 
+type concProbe struct {
+	mu      sync.Mutex
+	cur     int
+	peak    int
+	entered chan struct{}
+	release chan struct{}
+}
+
 var (
 	testActionsOnce sync.Once
 	flakyMu         sync.Mutex
 	flakyCalls      = map[string]int{}
 	ctxBlockStart   = map[string]chan struct{}{}
+	concProbes      = map[string]*concProbe{}
 )
 
 // registerTestActions adds a long action that fails its first `fail` calls
@@ -80,6 +89,38 @@ func registerTestActions() {
 					<-c.Ctx.Done()
 					return c.Ctx.Err()
 				}
+				return nil
+			}})
+		// test_conc_probe records peak concurrent executions for key and waits
+		// on release so tests can assert max_concurrency semaphore enforcement
+		// deterministically.
+		registerAction(ActionDef{Name: "test_conc_probe", Label: "Concurrency probe", Group: "Flow", Long: true, Phrase: "probe concurrency",
+			Params: []ParamDef{{Name: "key", Label: "Key", Type: PText}},
+			Run: func(c *StepCtx) error {
+				flakyMu.Lock()
+				p := concProbes[c.Str("key")]
+				flakyMu.Unlock()
+				if p == nil {
+					return nil
+				}
+				p.mu.Lock()
+				p.cur++
+				if p.cur > p.peak {
+					p.peak = p.cur
+				}
+				p.mu.Unlock()
+				p.entered <- struct{}{}
+				select {
+				case <-p.release:
+				case <-c.Ctx.Done():
+					p.mu.Lock()
+					p.cur--
+					p.mu.Unlock()
+					return c.Ctx.Err()
+				}
+				p.mu.Lock()
+				p.cur--
+				p.mu.Unlock()
 				return nil
 			}})
 	})

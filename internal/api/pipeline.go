@@ -82,24 +82,13 @@ func (s *Server) resetPipeline(_ http.ResponseWriter, r *http.Request) (any, err
 func (s *Server) listPipelineRuns(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q := r.URL.Query()
 	projKey := r.PathValue("key")
-	actor := actorFrom(r)
-	var issueID int64
-	if key := strings.TrimSpace(q.Get("issue")); key != "" {
-		iss, err := s.svc.GetIssue(r.Context(), actor, key)
-		if err != nil {
-			return nil, err
-		}
-		if !strings.EqualFold(iss.ProjectKey, projKey) {
-			return nil, core.ErrNotFound
-		}
-		issueID = iss.ID
-	}
+	issueKey := strings.TrimSpace(q.Get("issue"))
 	maxLimit := 200
-	if issueID > 0 {
+	if issueKey != "" {
 		maxLimit = 500
 	}
 	f := core.PipelineListCheckRunsFilter{
-		IssueID:   issueID,
+		IssueKey:  issueKey,
 		Repo:      q.Get("repo"),
 		Phase:     q.Get("phase"),
 		Category:  q.Get("category"),
@@ -120,15 +109,15 @@ func (s *Server) listPipelineRuns(_ http.ResponseWriter, r *http.Request) (any, 
 		v := q.Get("diff_type")
 		f.DiffType = &v
 	}
-	if strings.TrimSpace(q.Get("days")) != "" {
-		f.Days = queryIntIn(r, "days", 0, 1, 365)
+	if v := queryInt(r, "days", 0); v > 0 {
+		f.Days = min(v, core.PipelineMaxEfficacyDays)
 	}
-	return s.svc.ListCheckRunsFiltered(r.Context(), actor, projKey, f)
+	return s.svc.ListCheckRunsFiltered(r.Context(), actorFrom(r), projKey, f)
 }
 
 func (s *Server) pipelineEfficacy(_ http.ResponseWriter, r *http.Request) (any, error) {
 	q := r.URL.Query()
-	return s.svc.PipelineEfficacy(r.Context(), actorFrom(r), r.PathValue("key"), q.Get("repo"), queryIntIn(r, "days", 30, 1, 365))
+	return s.svc.PipelineEfficacy(r.Context(), actorFrom(r), r.PathValue("key"), q.Get("repo"), queryIntIn(r, "days", core.PipelineDefaultEfficacyDays, 1, core.PipelineMaxEfficacyDays))
 }
 
 func (s *Server) simulatePipeline(_ http.ResponseWriter, r *http.Request) (any, error) {

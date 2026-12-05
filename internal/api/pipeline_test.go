@@ -379,8 +379,8 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	}); sc != 200 {
 		t.Fatalf("accept outsider invite: %d %s", sc, body)
 	}
-	if code, _ := outsider.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 403 && code != 404 {
-		t.Fatalf("expected 403/404 for outsider simulate on WPA, got %d", code)
+	if code, body := outsider.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 404 {
+		t.Fatalf("expected 404 for outsider simulate on WPA, got %d (%s)", code, body)
 	}
 
 	// 12. Server-side filtered GET /pipeline/runs (repo, verdict, query, phase, days) never starves behind newer runs (2576.5 / 2576.6).
@@ -392,5 +392,295 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	var repoBRuns []core.PipelineCheckRunRecord
 	if code := web.json("GET", "/api/v1/projects/WPA/pipeline/runs?repo=org/repo-b&verdict=warn&q=unique_needle&days=7", nil, &repoBRuns); code != 200 || len(repoBRuns) != 1 || repoBRuns[0].Repo != "org/repo-b" {
 		t.Fatalf("expected 1 filtered repo-b run, got %d %+v", code, repoBRuns)
+	}
+}
+
+// TestPipelineEndpointsRBACValidationAndRuns covers:
+// (1) API RBAC refusals for unauthenticated, non-member, viewer, and editor callers
+//
+//	on GET/PUT/DELETE /pipeline, /runs, and /efficacy (WP-2103 / 2382.28);
+//
+// (2) PUT /pipeline save-time validation rejects invalid overrides (unknown check,
+//
+//	invalid model, >64 checks, 81-char model) with 400 and stores nothing (WP-2103 / 2382.33);
+//
+// (3) GET /pipeline/runs success path: rows, issue/phase/check filters, and limit clamp
+//
+//	(WP-2103 / 2382.34).
+func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
+	ts, svc, d := setupServerDB(t, nil)
+	ctx := context.Background()
+	link, err := svc.BootstrapInvite(ctx)
+	if err != nil || link == nil {
+		t.Fatalf("BootstrapInvite: %v", err)
+	}
+	tok := link.URL[strings.LastIndex(link.URL, "/")+1:]
+	newClient := func() *client {
+		jar, _ := cookiejar.New(nil)
+		return &client{t: t, base: ts.URL, http: &http.Client{Jar: jar}, web: true}
+	}
+	owner := newClient()
+	if code, b := owner.do("POST", "/api/v1/auth/invite/"+tok, map[string]any{
+		"username": "owner", "email": "owner@example.com", "password": "correct horse battery",
+	}); code != 200 {
+		t.Fatalf("accept owner invite: %d %s", code, b)
+	}
+	if code, b := owner.do("POST", "/api/v1/projects", map[string]any{"name": "Alpha", "key": "WPA"}); code != 200 {
+		t.Fatalf("create WPA: %d %s", code, b)
+	}
+	if code, b := owner.do("POST", "/api/v1/projects", map[string]any{"name": "Beta", "key": "WPB"}); code != 200 {
+		t.Fatalf("create WPB: %d %s", code, b)
+	}
+
+	makeUser := func(username, email string) *client {
+		t.Helper()
+		var inv map[string]any
+		if code := owner.json("POST", "/api/v1/admin/invites", map[string]any{"email": email}, &inv); code != 200 {
+			t.Fatalf("invite %s: %d %v", username, code, inv)
+		}
+		u := inv["url"].(string)
+		c := newClient()
+		if code, b := c.do("POST", "/api/v1/auth/invite/"+u[strings.LastIndex(u, "/")+1:], map[string]any{
+			"username": username, "email": email, "password": "correct horse battery",
+		}); code != 200 {
+			t.Fatalf("accept %s: %d %s", username, code, b)
+		}
+		return c
+	}
+
+	anon := newClient()
+	outsider := makeUser("outsider", "outsider@example.com")
+	viewer := makeUser("viewer", "viewer@example.com")
+	editor := makeUser("editor", "editor@example.com")
+	if code, b := owner.do("PUT", "/api/v1/projects/WPA/members/viewer", map[string]any{"role": "viewer"}); code != 200 && code != 204 {
+		t.Fatalf("add viewer: %d %s", code, b)
+	}
+	if code, b := owner.do("PUT", "/api/v1/projects/WPA/members/editor", map[string]any{"role": "editor"}); code != 200 && code != 204 {
+		t.Fatalf("add editor: %d %s", code, b)
+	}
+
+	// Owner seeds a v1 override (including a custom pre-task command to check viewer redaction).
+	var seeded core.ResolvedPipeline
+	if code := owner.json("PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", core.SavePipelineOverrideInput{
+		ExpectedVersion: intPtr(0),
+		Overrides: core.PipelineConfigOverride{
+			Checks: map[string]core.PipelineCheckOverride{"tests": {Model: strPtr("sonnet")}},
+			CustomPreTask: []core.PipelineCustomPreTaskCommand{
+				{ID: "secret_cmd", Label: "Secret", Phase: "post_worktree", Command: "echo internal-secret-host"},
+			},
+		},
+	}, &seeded); code != 200 || seeded.Version != 1 {
+		t.Fatalf("seed v1: %d %+v", code, seeded)
+	}
+
+	putBody := core.SavePipelineOverrideInput{
+		ExpectedVersion: intPtr(1),
+		Overrides:       core.PipelineConfigOverride{ExpandedChecks: boolPtr(true)},
+	}
+
+	// 1. Unauthenticated caller gets 401 on all 5 pipeline endpoints.
+	for _, ep := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/v1/projects/WPA/pipeline", nil},
+		{"PUT", "/api/v1/projects/WPA/pipeline", putBody},
+		{"DELETE", "/api/v1/projects/WPA/pipeline", nil},
+		{"GET", "/api/v1/projects/WPA/pipeline/runs", nil},
+		{"GET", "/api/v1/projects/WPA/pipeline/efficacy", nil},
+	} {
+		if code, _ := anon.do(ep.method, ep.path, ep.body); code != 401 {
+			t.Fatalf("anon %s %s = %d, want 401", ep.method, ep.path, code)
+		}
+	}
+
+	// 2. Non-member (outsider) receives 404 (not 403, so project existence is not leaked)
+	// with no pipeline/run/efficacy payload on all 5 endpoints (2840.10).
+	for _, ep := range []struct {
+		method, path string
+		body         any
+	}{
+		{"GET", "/api/v1/projects/WPA/pipeline?repo=org/app", nil},
+		{"PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", putBody},
+		{"DELETE", "/api/v1/projects/WPA/pipeline?repo=org/app", nil},
+		{"GET", "/api/v1/projects/WPA/pipeline/runs", nil},
+		{"GET", "/api/v1/projects/WPA/pipeline/efficacy", nil},
+	} {
+		code, respBody := outsider.do(ep.method, ep.path, ep.body)
+		if code != 404 {
+			t.Fatalf("outsider %s %s = %d (%s), want 404", ep.method, ep.path, code, respBody)
+		}
+		if strings.Contains(string(respBody), "org/app") || strings.Contains(string(respBody), "effective") {
+			t.Fatalf("outsider %s %s leaked data in 404 body: %s", ep.method, ep.path, respBody)
+		}
+	}
+
+	// 3. Viewer can GET pipeline/runs/efficacy (with custom pre-task commands redacted),
+	// and is refused (403) on PUT and DELETE.
+	var viewerRes core.ResolvedPipeline
+	if code := viewer.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/app", nil, &viewerRes); code != 200 || viewerRes.Version != 1 {
+		t.Fatalf("viewer GET pipeline = %d %+v", code, viewerRes)
+	}
+	if len(viewerRes.RepoOverride.CustomPreTask) != 1 || viewerRes.RepoOverride.CustomPreTask[0].Command != "" {
+		t.Fatalf("viewer must have custom pre-task command redacted: %+v", viewerRes.RepoOverride.CustomPreTask)
+	}
+	if code, _ := viewer.do("GET", "/api/v1/projects/WPA/pipeline/runs", nil); code != 200 {
+		t.Fatalf("viewer GET runs = %d, want 200", code)
+	}
+	if code, _ := viewer.do("GET", "/api/v1/projects/WPA/pipeline/efficacy", nil); code != 200 {
+		t.Fatalf("viewer GET efficacy = %d, want 200", code)
+	}
+	if code, _ := viewer.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", putBody); code != 403 {
+		t.Fatalf("viewer PUT pipeline = %d, want 403", code)
+	}
+	if code, _ := viewer.do("DELETE", "/api/v1/projects/WPA/pipeline?repo=org/app", nil); code != 403 {
+		t.Fatalf("viewer DELETE pipeline = %d, want 403", code)
+	}
+
+	// 4. Editor (non-owner) is also refused (403) on PUT and DELETE.
+	if code, _ := editor.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", putBody); code != 403 {
+		t.Fatalf("editor PUT pipeline = %d, want 403", code)
+	}
+	if code, _ := editor.do("DELETE", "/api/v1/projects/WPA/pipeline?repo=org/app", nil); code != 403 {
+		t.Fatalf("editor DELETE pipeline = %d, want 403", code)
+	}
+
+	// 5. Save-time validation through PUT /pipeline rejects bad inputs (400) and stores nothing.
+	tooManyChecks := make(map[string]core.PipelineCheckOverride, 65)
+	for i := 0; i < 65; i++ {
+		tooManyChecks[fmt.Sprintf("chk_%02d", i)] = core.PipelineCheckOverride{Enabled: boolPtr(false)}
+	}
+	model80 := strings.Repeat("a", 80)
+	model81 := strings.Repeat("a", 81)
+	for _, tc := range []struct {
+		name    string
+		ov      core.PipelineConfigOverride
+		wantErr string
+	}{
+		{"unknown check", core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"bogus_check": {Enabled: boolPtr(false)}}}, "unknown check"},
+		{"invalid model flag", core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Model: strPtr("--flag")}}}, "invalid model"},
+		{"invalid model shell", core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Model: strPtr("haiku;id")}}}, "invalid model"},
+		{">64 checks", core.PipelineConfigOverride{Checks: tooManyChecks}, "too many check overrides"},
+		{"81-char model", core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Model: strPtr(model81)}}}, "invalid model"},
+	} {
+		if code, b := owner.do("PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", core.SavePipelineOverrideInput{
+			ExpectedVersion: intPtr(1),
+			Overrides:       tc.ov,
+		}); code != 400 || !strings.Contains(string(b), tc.wantErr) {
+			t.Fatalf("PUT %s = %d (%s), want 400 containing %q", tc.name, code, b, tc.wantErr)
+		}
+		var unchanged core.ResolvedPipeline
+		if code := owner.json("GET", "/api/v1/projects/WPA/pipeline?repo=org/app", nil, &unchanged); code != 200 || unchanged.Version != 1 || unchanged.Effective.Checks["tests"].Model != "sonnet" {
+			t.Fatalf("PUT %s mutated stored state: %d v=%d model=%q", tc.name, code, unchanged.Version, unchanged.Effective.Checks["tests"].Model)
+		}
+	}
+	// Exact 80-char model succeeds.
+	var saved80 core.ResolvedPipeline
+	if code := owner.json("PUT", "/api/v1/projects/WPA/pipeline?repo=org/app", core.SavePipelineOverrideInput{
+		ExpectedVersion: intPtr(1),
+		Overrides:       core.PipelineConfigOverride{Checks: map[string]core.PipelineCheckOverride{"tests": {Model: strPtr(model80)}}},
+	}, &saved80); code != 200 || saved80.Version != 2 || saved80.Effective.Checks["tests"].Model != model80 {
+		t.Fatalf("PUT 80-char model = %d v=%d model=%q", code, saved80.Version, saved80.Effective.Checks["tests"].Model)
+	}
+
+	// 6. GET /pipeline/runs success path: rows, issue/phase/check filters, and limit clamp.
+	var iss1, iss2, issB map[string]any
+	if code := owner.json("POST", "/api/v1/issues", map[string]any{"project": "WPA", "title": "Runs issue 1"}, &iss1); code != 200 {
+		t.Fatalf("create iss1: %d", code)
+	}
+	if code := owner.json("POST", "/api/v1/issues", map[string]any{"project": "WPA", "title": "Runs issue 2"}, &iss2); code != 200 {
+		t.Fatalf("create iss2: %d", code)
+	}
+	if code := owner.json("POST", "/api/v1/issues", map[string]any{"project": "WPB", "title": "Other project"}, &issB); code != 200 {
+		t.Fatalf("create issB: %d", code)
+	}
+	key1, key2, keyB := iss1["key"].(string), iss2["key"].(string), issB["key"].(string)
+
+	recPreTask := func(issueKey, block, summary string) {
+		t.Helper()
+		if code, b := owner.do("POST", "/api/v1/projects/WPA/pipeline/pre-task/"+issueKey+"/record", core.RecordPreTaskRunInput{
+			Repo: "org/app", BlockID: block, Phase: "pre_launch", Verdict: "pass", DurationMS: 10, Summary: summary,
+		}); code != 200 {
+			t.Fatalf("record %s/%s: %d %s", issueKey, block, code, b)
+		}
+	}
+	recPreTask(key1, "git_sync", "first-sync")
+	recPreTask(key1, "prep_refresh", "first-prep")
+	recPreTask(key2, "git_sync", "second-sync")
+	// Seed one pre_ship check run directly so GET /pipeline/runs phase=pre_ship vs phase=pre_task both return distinct rows.
+	var wpaID int64
+	if err := d.R.QueryRowContext(ctx, `SELECT id FROM projects WHERE key = 'WPA'`).Scan(&wpaID); err != nil {
+		t.Fatalf("lookup WPA id: %v", err)
+	}
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO quality_check_runs(project_id, repo, phase, category, check_name, model, verdict, findings_count, confirmed_count, fixed_count, rejected_count, cost_usd, duration_ms, summary, created_at)
+		VALUES (?, 'org/app', 'pre_ship', 'llm_check', 'tests', 'haiku', 'pass', 0, 0, 0, 0, 0.001, 250, 'clean', strftime('%s','now')*1000)`, wpaID); err != nil {
+		t.Fatalf("seed pre_ship run: %v", err)
+	}
+
+	var byIssue []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?issue="+key1, nil, &byIssue); code != 200 || len(byIssue) != 2 {
+		t.Fatalf("runs?issue=%s: %d len=%d (%+v)", key1, code, len(byIssue), byIssue)
+	}
+	for _, r := range byIssue {
+		if r.IssueKey != key1 {
+			t.Fatalf("runs?issue=%s returned wrong issue %q", key1, r.IssueKey)
+		}
+	}
+	var byCheck []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?check=prep_refresh", nil, &byCheck); code != 200 || len(byCheck) != 1 || byCheck[0].CheckName != "prep_refresh" {
+		t.Fatalf("runs?check=prep_refresh: %d %+v", code, byCheck)
+	}
+	var byPhasePreTask []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task", nil, &byPhasePreTask); code != 200 || len(byPhasePreTask) != 3 {
+		t.Fatalf("runs?phase=pre_task: %d len=%d", code, len(byPhasePreTask))
+	}
+	var byPhasePreShip []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_ship", nil, &byPhasePreShip); code != 200 || len(byPhasePreShip) != 1 || byPhasePreShip[0].CheckName != "tests" || byPhasePreShip[0].Phase != "pre_ship" {
+		t.Fatalf("runs?phase=pre_ship: %d %+v", code, byPhasePreShip)
+	}
+	// Cross-project issue filter returns 404 (enforced in core).
+	if code, _ := owner.do("GET", "/api/v1/projects/WPA/pipeline/runs?issue="+keyB, nil); code != 404 {
+		t.Fatalf("cross-project runs?issue=%s = %d, want 404", keyB, code)
+	}
+
+	// Limit fallback/bounds: seed 55 total pre_task rows (53 on key2) so limit=2 returns 2,
+	// out-of-range limit=300/999/0 without issue fall back to default 50 (cap 200),
+	// and ?issue=<key2>&limit=300 uses the higher 500 cap to return all 53 rows.
+	for i := 0; i < 52; i++ {
+		recPreTask(key2, "git_sync", fmt.Sprintf("fill-%d", i))
+	}
+	var lim2, lim300NoIssue, lim300Issue, lim999, lim0 []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task&limit=2", nil, &lim2); code != 200 || len(lim2) != 2 {
+		t.Fatalf("limit=2: %d len=%d", code, len(lim2))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task&limit=300", nil, &lim300NoIssue); code != 200 || len(lim300NoIssue) != 50 {
+		t.Fatalf("limit=300 without issue should exceed 200 cap and fall back to default 50: %d len=%d", code, len(lim300NoIssue))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?issue="+key2+"&limit=300", nil, &lim300Issue); code != 200 || len(lim300Issue) != 53 {
+		t.Fatalf("limit=300 with issue should honor 500 cap and return all 53 rows: %d len=%d", code, len(lim300Issue))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task&limit=999", nil, &lim999); code != 200 || len(lim999) != 50 {
+		t.Fatalf("limit=999 should fall back to default 50: %d len=%d", code, len(lim999))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task&limit=0", nil, &lim0); code != 200 || len(lim0) != 50 {
+		t.Fatalf("limit=0 should fall back to default 50: %d len=%d", code, len(lim0))
+	}
+
+	// ?days above the 365 cap clamps to 365 on /runs (never dropping to Days=0 unbounded history; 2840.2)
+	// and falls back to DefaultEfficacyDays (30) on /efficacy.
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO quality_check_runs(project_id, repo, phase, category, check_name, model, verdict, findings_count, confirmed_count, fixed_count, rejected_count, cost_usd, duration_ms, summary, created_at)
+		VALUES (?, 'org/app', 'pre_ship', 'llm_check', 'design', 'haiku', 'pass', 0, 0, 0, 0, 0.001, 100, 'ancient-run', (strftime('%s','now') - 400*86400)*1000)`, wpaID); err != nil {
+		t.Fatalf("seed 400-day-old run: %v", err)
+	}
+	var allDesign, clampedDesign []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?check=design", nil, &allDesign); code != 200 || len(allDesign) != 1 {
+		t.Fatalf("unbounded runs?check=design should include 400d row: %d len=%d", code, len(allDesign))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?check=design&days=400", nil, &clampedDesign); code != 200 || len(clampedDesign) != 0 {
+		t.Fatalf("runs?check=design&days=400 must clamp to 365d and exclude 400d row: %d %+v", code, clampedDesign)
+	}
+	var effOver core.PipelineEfficacyReport
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/efficacy?days=400", nil, &effOver); code != 200 || effOver.Days != core.PipelineDefaultEfficacyDays {
+		t.Fatalf("efficacy?days=400 = %d days=%d, want %d", code, effOver.Days, core.PipelineDefaultEfficacyDays)
 	}
 }

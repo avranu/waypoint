@@ -12,8 +12,9 @@ import (
 
 // Default helper models for mechanical vs judgment tiers.
 const (
-	defaultHelperModel   = "haiku"
-	defaultJudgmentModel = "sonnet"
+	defaultHelperModel = "haiku"
+	// DefaultJudgmentModel is the default model for judgment and judge-stage checks.
+	DefaultJudgmentModel = "sonnet"
 
 	// DefaultLoopMaxRounds matches core's reviewRoundsCap.
 	DefaultLoopMaxRounds = 10
@@ -36,6 +37,11 @@ const (
 	// MaxMultiModelConcurrentGateway is the maximum configurable concurrent
 	// gateway limit for council rounds (pinned to core.GatewayTasksInFlight in tests).
 	MaxMultiModelConcurrentGateway = 6
+
+	// DefaultEfficacyDays and MaxEfficacyDays bound the quality pipeline
+	// efficacy lookback window across store, API, and CLI (WP-2104).
+	DefaultEfficacyDays = 30
+	MaxEfficacyDays     = 365
 )
 
 // DefaultCouncilFamilies is the default ordered set of model families for
@@ -116,6 +122,13 @@ func (m MultiModelConfig) ShouldRunMultiModel(stakesTier string, roundIdx int) b
 // so model strings can never be interpreted as CLI flags (audit M3).
 var modelSlugRE = lazyre.New(`^[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,79}$`)
 
+// ValidModelSlug reports whether s is a safe, non-empty model identifier
+// (starts with alphanumeric, at most 80 chars, no whitespace or shell
+// metacharacters). Shared by override validation and the runner (WP-2104).
+func ValidModelSlug(s string) bool {
+	return modelSlugRE.MatchString(s)
+}
+
 var (
 	codeAndTestsDiffs = []string{DiffCode, DiffTestsOnly, DiffMixed}
 	codeOnlyDiffs     = []string{DiffCode, DiffMixed}
@@ -154,9 +167,9 @@ func KnownChecks() []CheckMeta {
 			DiffTypes: codeOnlyDiffs, Description: "Expanded: races, lock ordering, shared mutable state, cancellation, retries, and resource cleanup."},
 		{ID: "error_handling", Label: "Failure Modes & Recovery", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			DiffTypes: codeOnlyDiffs, Description: "Expanded: bad input, timeouts, empty states, partial writes, transaction boundaries, and swallowed errors."},
-		{ID: "unstated_expectations", Label: "Unstated Human Expectations", EveryRound: false, Expanded: true, Tier: TierJudgment, DefaultModel: defaultJudgmentModel,
+		{ID: "unstated_expectations", Label: "Unstated Human Expectations", EveryRound: false, Expanded: true, Tier: TierJudgment, DefaultModel: DefaultJudgmentModel,
 			HumanOnly: true, Description: "Expanded (human tasks): what the human author would expect or complain about on seeing the result."},
-		{ID: "correct_by_construction", Label: "Correct by Construction", EveryRound: false, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+		{ID: "correct_by_construction", Label: "Correct by Construction", EveryRound: false, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: DefaultJudgmentModel,
 			DiffTypes: codeOnlyDiffs, Description: "Expanded (two-stage): spots APIs/invariants that rely on caller discipline instead of being safe by construction."},
 		{ID: "shortcuts", Label: "Shortcuts & Test Tampering", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			DiffTypes: codeAndTestsDiffs, Description: "Expanded: stubs, TODOs, hardcoded values, skipped/weakened tests, deleted assertions, or vacuous mocks."},
@@ -164,11 +177,11 @@ func KnownChecks() []CheckMeta {
 			Description: "Expanded: drive-by refactors, unrequested config changes, or unrelated dependency bumps outside the task."},
 		{ID: "duplication", Label: "Duplication & Convention Drift", EveryRound: false, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			DiffTypes: codeOnlyDiffs, Description: "Expanded: reinvented helpers when one already exists, or drift from established repo conventions/AGENTS.md."},
-		{ID: "blast_radius", Label: "Blast Radius & Reversibility", EveryRound: true, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+		{ID: "blast_radius", Label: "Blast Radius & Reversibility", EveryRound: true, Expanded: true, Tier: TierTwoStage, DefaultModel: defaultHelperModel, DefaultJudgeModel: DefaultJudgmentModel,
 			DiffTypes: nonDocsDiffs, Description: "Expanded (two-stage): checks all callers of changed signatures, schemas, migrations, and rollback safety."},
 		{ID: "leftovers", Label: "Leftovers & Stale Docs", EveryRound: true, Expanded: true, Tier: TierMechanical, DefaultModel: defaultHelperModel,
 			Description: "Expanded: debug logging, dead code, commented-out blocks, and docs/comments that no longer match code."},
-		{ID: "improve", Label: "Propose & Judge Improvements", EveryRound: false, Expanded: true, Tier: TierProposeJudge, DefaultModel: defaultHelperModel, DefaultJudgeModel: defaultJudgmentModel,
+		{ID: "improve", Label: "Propose & Judge Improvements", EveryRound: false, Expanded: true, Tier: TierProposeJudge, DefaultModel: defaultHelperModel, DefaultJudgeModel: DefaultJudgmentModel,
 			DiffTypes: codeOnlyDiffs, Description: "Expanded (propose→judge): proposes design/code improvements and filters them with a senior-reviewer merge bar."},
 	}
 }
@@ -299,13 +312,13 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 		}
 		if c.Model != nil {
 			m := strings.TrimSpace(*c.Model)
-			if m != "" && !modelSlugRE.MatchString(m) {
+			if m != "" && !ValidModelSlug(m) {
 				return kernel.Invalid("invalid model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
 			}
 		}
 		if c.JudgeModel != nil {
 			m := strings.TrimSpace(*c.JudgeModel)
-			if m != "" && !modelSlugRE.MatchString(m) {
+			if m != "" && !ValidModelSlug(m) {
 				return kernel.Invalid("invalid judge_model %q for check %q: must start with alphanumeric and contain only letters, digits, '.', '_', ':', '/', '-'", m, id)
 			}
 		}
@@ -383,7 +396,7 @@ func validateOverrideScope(ov ConfigOverride, allowCustomPreTask bool) error {
 				t := strings.TrimSpace(*rawTarget)
 				if t != "" {
 					cli, mod, ok := strings.Cut(t, "/")
-					if !ok || cli == "" || mod == "" || !modelSlugRE.MatchString(cli) || !modelSlugRE.MatchString(mod) {
+					if !ok || cli == "" || mod == "" || !ValidModelSlug(cli) || !ValidModelSlug(mod) {
 						return kernel.Invalid("invalid target %q for family %q: expected cli/model", t, rawFam)
 					}
 					if !knownAuditCLIs[strings.ToLower(cli)] {
