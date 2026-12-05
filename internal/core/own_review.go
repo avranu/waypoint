@@ -303,6 +303,9 @@ type ownReview struct {
 // the newest review round: a round asked for after it (wp ship --review)
 // is what the session waits for. id 0: none.
 func (s *Service) ownReviewFor(ctx context.Context, g *reviewGate) (ownReview, error) {
+	if g.x == nil {
+		return ownReview{}, nil
+	}
 	var o ownReview
 	var reason string
 	err := s.db.R.QueryRowContext(ctx, `SELECT o.id, coalesce(o.ended_at, o.created_at), o.found, o.reason FROM work_log o

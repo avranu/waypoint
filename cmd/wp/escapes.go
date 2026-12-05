@@ -179,6 +179,7 @@ func traceDue(ctx context.Context, c *cli, due []escapeDue, machine string, dirO
 func cmdEscapesTrace(c *cli, args []string) error {
 	fs := c.flags()
 	limit := fs.Int("limit", 0, "trace at most `N` fixes")
+	short(fs, "n", "limit")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}
@@ -354,6 +355,7 @@ func pickProofs(due []proofDue, held map[int64]time.Time, now time.Time, n int) 
 func cmdEscapesProve(c *cli, args []string) error {
 	fs := c.flags()
 	limit := fs.Int("limit", 1, "prove at most `N` fixes")
+	short(fs, "n", "limit")
 	if _, err := c.parse(fs, args); err != nil {
 		return err
 	}

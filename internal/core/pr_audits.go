@@ -297,6 +297,8 @@ func (s *Service) headAudited(ctx context.Context, pr *PullRequest) (bool, error
 		return false, err
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT a.ref FROM code_audits a WHERE a.pr_id = ? AND a.purpose = ''
+		AND a.target = 'pr' AND a.paths = '[]' AND a.exclude = '[]'
+		AND a.min_severity = '' AND a.focus = '[]' AND a.max_findings = 0
 		AND NOT `+cancelledRequeuedSQL+`
 		AND NOT (a.status = ? AND a.error LIKE ?)
 		AND NOT (a.status IN (?, ?) AND a.request_key NOT LIKE 'pr-audit:%'

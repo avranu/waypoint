@@ -1063,6 +1063,8 @@ func requestLs(c *cli, args []string) error {
 func requestShow(c *cli, args []string) error {
 	fs := c.flags()
 	diff := fs.Bool("diff", false, "include the diff of a change")
+	project := fs.String("project", "", "project `PROJECT` for bare codes (R-12)")
+	short(fs, "p", "project")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -1072,7 +1074,11 @@ func requestShow(c *cli, args []string) error {
 		return c.usage("%v", err)
 	}
 	return c.each(codes, true, func(code string) error {
-		raw, err := c.call("GET", "/api/v1/requests/"+esc(code), nil)
+		ref := code
+		if *project != "" && !strings.Contains(ref, ":") {
+			ref = *project + ":" + ref
+		}
+		raw, err := c.call("GET", "/api/v1/requests/"+esc(ref), nil)
 		if err != nil {
 			return err
 		}
