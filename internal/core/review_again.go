@@ -869,12 +869,12 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				}
 			}
 			if capBlocking > 0 {
-				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != ''`, capBlocking, round); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_blocking', ?) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, capBlocking, round); err != nil {
 					return err
 				}
 			}
 			if bp.facts != nil && bp.facts.uncheckedPostCheck == round {
-				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.unchecked_post_check', json('true')) WHERE id = ? AND before_pr != ''`, round); err != nil {
+				if _, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.unchecked_post_check', json('true')) WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round); err != nil {
 					return err
 				}
 			}

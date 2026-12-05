@@ -778,12 +778,16 @@ func TestWP2121HoldOnlyCapDoesNotClaimOpenedOrSchedulePastCap(t *testing.T) {
 	}
 	// Notification must NOT falsely claim a PR was opened!
 	var badNotice int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%opened the pull request unarmed%'`).Scan(&badNotice)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%opened the pull request unarmed%'`).Scan(&badNotice); err != nil {
+		t.Fatal(err)
+	}
 	if badNotice != 0 {
 		t.Fatal("holdOnly cap notification falsely claimed Waypoint opened the pull request unarmed")
 	}
 	var goodNotice int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%did not open a pull request or start another review round%'`).Scan(&goodNotice)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE body LIKE '%did not open a pull request or start another review round%'`).Scan(&goodNotice); err != nil {
+		t.Fatal(err)
+	}
 	if goodNotice == 0 {
 		t.Fatal("expected accurate cap-without-PR notification")
 	}
@@ -930,7 +934,9 @@ func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
 	e.s.Wait()
 	// CreatePR failed: ZERO cap-opened notification must exist yet!
 	var before int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&before)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&before); err != nil {
+		t.Fatal(err)
+	}
 	if before != 0 {
 		t.Fatalf("sent %d cap-opened notifications even though CreatePR failed", before)
 	}
@@ -944,7 +950,9 @@ func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
 		t.Fatalf("retry at cap = %+v, %v; want unarmed PR", res, err)
 	}
 	var after int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&after)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&after); err != nil {
+		t.Fatal(err)
+	}
 	if after != 1 {
 		t.Fatalf("expected exactly 1 cap-opened notification after retry succeeded, got %d", after)
 	}
@@ -956,7 +964,9 @@ func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
 		t.Fatal(err)
 	}
 	var afterSecond int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&afterSecond)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&afterSecond); err != nil {
+		t.Fatal(err)
+	}
 	if afterSecond != 1 {
 		t.Fatalf("expected still 1 cap-opened notification after second ship, got %d", afterSecond)
 	}
@@ -1030,7 +1040,9 @@ func TestWP2121NotifyCapOpenedOnceDoesNotBurnFlagWithoutRecipient(t *testing.T) 
 		t.Fatalf("notifyCapOpenedOnce did not set cap_notified=true with valid recipient: %+v", bp)
 	}
 	var count int
-	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&count)
+	if err := e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&count); err != nil {
+		t.Fatal(err)
+	}
 	if count != 1 {
 		t.Fatalf("expected 1 cap notification, got %d", count)
 	}

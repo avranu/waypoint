@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
@@ -1556,7 +1557,11 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 			}
 			return "", false, nil
 		}
-		in := roundIn{State: state, Stopped: true, Subagents: subagents, Check: chk.state}
+		var sinceChange time.Duration
+		if chk.since > 0 && at > chk.since {
+			sinceChange = time.Duration(at-chk.since) * time.Millisecond
+		}
+		in := roundIn{State: state, Stopped: true, Subagents: subagents, Check: chk.state, SinceChange: sinceChange}
 		if decideRound(in).Do != doReport {
 			if !subagents && (chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed) {
 				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",

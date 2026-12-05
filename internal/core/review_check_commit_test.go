@@ -2129,3 +2129,93 @@ func TestWP2120CheckDisagreedWithUnpushedFixReleasePersistsUnarmedBlock(t *testi
 		}
 	})
 }
+
+// c8216: OpenPullRequest's default branch must fail closed when
+// branchUnarmedBlock returns a DB read error: set UnarmedReason and decline
+// auto-arm, matching autoArm and armByLabel.
+func TestWP2120OpenPullRequestFailsClosedOnBlockReadError(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	// Open a clean PR first so the subsequent ship hits the existing-PR default
+	// path that calls branchUnarmedBlock.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	res1, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
+		in.Reason = "test skip"
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res1.Pull == nil {
+		t.Fatalf("initial ship = %+v, %v", res1, err)
+	}
+	// Make branchUnarmedBlock fail while OpenPullRequest's existing-PR path runs.
+	e.exec(`DROP TABLE review_again_decisions`)
+	res2, err := e.ship(e.task.Key, ShipSkip, func(in *OpenPRInput) {
+		in.Reason = "test skip"
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res2.Pull == nil {
+		t.Fatalf("second ship = %+v, %v", res2, err)
+	}
+	if res2.UnarmedReason == "" {
+		t.Fatalf("OpenPullRequest failed open (empty UnarmedReason) on branchUnarmedBlock read error: %+v", res2)
+	}
+	var declined int
+	if err := e.s.db.R.QueryRow(`SELECT arm_declined FROM pull_requests WHERE id = ?`, res2.Pull.ID).Scan(&declined); err != nil {
+		t.Fatal(err)
+	}
+	if declined == 0 {
+		t.Fatalf("OpenPullRequest did not decline auto-arm on branchUnarmedBlock read error (arm_declined=%d)", declined)
+	}
+}
+
+// c8218 + c8221: checkDidntRun must fail closed on DB read errors (never claim
+// the check ran), and handOverRoundAudits must skip clearing purpose when
+// checkDidntRunErr fails so the sweep retries instead of permanently skipping
+// rejection reopen.
+func TestWP2120CheckDidntRunAndHandOverFailClosedOnDBReadError(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Standing race")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+		IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Claimed not reachable",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Create an open PR for this branch so handOverRoundAudits selects sonnetID.
+	var forgeID int64
+	if err := e.s.db.R.QueryRow(`SELECT forge_id FROM code_audits WHERE id = ?`, sonnetID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	e.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, created_at, updated_at)
+		VALUES (?, 'acme/app', 701, 'Test PR', 'https://git.example/acme/app/pull/701', 'open', 'wp-1-first', 'main', ?, ?, ?)`,
+		forgeID, lineageSHA1, now, now)
+
+	// 1. Cancelled ctx causes latestRoundCheckID to fail: checkDidntRun must
+	// fail closed with a non-empty reason (c8218), and checkDidntRunErr returns error.
+	canceled, cancel := context.WithCancel(e.ctx)
+	cancel()
+	if why := e.s.checkDidntRun(canceled, r1); why == "" {
+		t.Fatal("checkDidntRun returned empty string (fail-open) on DB read error")
+	}
+	if _, err := e.s.checkDidntRunErr(canceled, r1); err == nil {
+		t.Fatal("checkDidntRunErr swallowed DB read error")
+	}
+
+	// 2. When checkDidntRunErr encounters a read error during handOverRoundAudits
+	// (e.g. cancelled ctx), it must NOT clear purpose on the audit so a later
+	// sweep retries cleanly (c8221).
+	e.s.handOverRoundAudits(canceled)
+	var purpose string
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT purpose, coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, sonnetID).Scan(&purpose, &prID); err != nil {
+		t.Fatal(err)
+	}
+	if purpose != AuditReview || prID != 0 {
+		t.Fatalf("handOverRoundAudits cleared purpose/handed over despite checkDidntRunErr failure: purpose=%q pr_id=%d", purpose, prID)
+	}
+}

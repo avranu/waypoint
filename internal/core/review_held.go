@@ -1530,30 +1530,61 @@ func (s *Service) reopenUnverifiedTx(ctx context.Context, t *tx, auditID int64) 
 // checkDidntRun says why a round's check of the session's marks gave no
 // answer ("": it ran, or none was asked for): it failed, stopped at a limit,
 // or was cancelled, by a person too, who is named when the audit says so.
+// On a DB read error it fails closed rather than claiming the check ran.
 func (s *Service) checkDidntRun(ctx context.Context, round int64) string {
-	id, err := s.latestRoundCheckID(ctx, s.db.R, round)
+	why, err := s.checkDidntRunErr(ctx, round)
+	if err != nil {
+		s.log.WarnContext(ctx, "read round's check status", "round", round, "err", err)
+		if why != "" {
+			return why
+		}
+		return "the check of the marks couldn't be read"
+	}
+	return why
+}
+
+// checkDidntRunErr is checkDidntRun with explicit error propagation so callers
+// such as handOverRoundAudits can skip irreversible state transitions and retry
+// on transient DB read errors.
+func (s *Service) checkDidntRunErr(ctx context.Context, round int64) (string, error) {
+	id, idErr := s.latestRoundCheckID(ctx, s.db.R, round)
 	var why string
 	var errAt int64
-	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.check_err'), ''), coalesce(json_extract(before_pr, '$.check_err_at'), 0)
-		FROM work_log WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round).Scan(&why, &errAt)
-	if err != nil || id == 0 {
-		if why == "" {
-			return ""
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(json_extract(before_pr, '$.check_err'), ''), coalesce(json_extract(before_pr, '$.check_err_at'), 0)
+		FROM work_log WHERE id = ? AND before_pr != '' AND json_valid(before_pr)`, round).Scan(&why, &errAt); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", err
+	}
+	if idErr != nil {
+		if why != "" {
+			return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, "."), idErr
 		}
-		return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, ".")
+		return "", idErr
+	}
+	if id == 0 {
+		if why == "" {
+			return "", nil
+		}
+		return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, "."), nil
 	}
 	if why != "" {
 		var created int64
-		if s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, id).Scan(&created) == nil && (errAt == 0 || errAt >= created) {
-			return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, ".")
+		if err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, id).Scan(&created); err != nil {
+			if !errors.Is(err, sql.ErrNoRows) {
+				return "", err
+			}
+		} else if errAt == 0 || errAt >= created {
+			return "the check of the marks didn't run: couldn't be asked: " + strings.TrimSuffix(why, "."), nil
 		}
 	}
 	a, err := s.auditRow(ctx, id)
-	if err != nil || a.Status == AuditQueued || a.Status == AuditRunning || a.Status == AuditDone {
-		return ""
+	if err != nil {
+		return "", err
+	}
+	if a.Status == AuditQueued || a.Status == AuditRunning || a.Status == AuditDone {
+		return "", nil
 	}
 	aWhy := strings.TrimSuffix(strings.TrimSpace(a.Error), ".")
-	return "the check of the marks didn't run: " + cmp(aWhy, a.Status)
+	return "the check of the marks didn't run: " + cmp(aWhy, a.Status), nil
 }
 
 // openPROfBranch is the open pull request from a round's branch (0: none).

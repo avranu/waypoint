@@ -1844,8 +1844,18 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 	for _, o := range list {
 		// Audit #2849.1: if the sweep hands over an audit whose round had an
 		// unchecked mark failure before carryAudits runs, reopen its unchecked
-		// critical/high rejections atomically at handover (once only).
-		reopen := o.roundID != 0 && s.checkDidntRun(ctx, o.roundID) != ""
+		// critical/high rejections atomically at handover (once only). Skip and
+		// retry on the next sweep if check status couldn't be read so purpose
+		// isn't cleared without checking.
+		reopen := false
+		if o.roundID != 0 {
+			why, err := s.checkDidntRunErr(ctx, o.roundID)
+			if err != nil {
+				s.log.WarnContext(ctx, "review round: couldn't read check status before handover; will retry", "audit", o.id, "round", o.roundID, "pr", o.prID, "err", err)
+				continue
+			}
+			reopen = why != ""
+		}
 		if err := s.carryRoundAudit(ctx, o.id, o.prID, reopen); err != nil {
 			s.log.Info("review round: hand its audit to the pull request", "audit", o.id, "pr", o.prID, "err", err)
 		}

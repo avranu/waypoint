@@ -278,6 +278,7 @@ func decideRound(in roundIn) roundOut {
 		}
 		return roundOut{Do: doReport}
 	}
+	left := func(limit time.Duration, since time.Duration) time.Duration { return max(limit-since, 0) }
 	if in.Stopped && in.State == RoundRunning {
 		switch {
 		case in.Subagents:
@@ -285,9 +286,13 @@ func decideRound(in roundIn) roundOut {
 		case in.Check == checkQueued || in.Check == checkRunning:
 			return roundOut{Do: doWait, For: "the check of the marks", Until: checkPatience}
 		case in.Check == checkResolvedFixed:
-			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: heldScreenWait}
+			if in.SinceChange < heldScreenWait {
+				return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: left(heldScreenWait, in.SinceChange)}
+			}
 		case in.Check == checkResolvedNoFix, in.Check == checkAgreed:
-			return roundOut{Do: doWait, For: "Waypoint to carry the round on after its check", Until: heldScreenWait}
+			if in.SinceChange < heldScreenWait {
+				return roundOut{Do: doWait, For: "Waypoint to carry the round on after its check", Until: left(heldScreenWait, in.SinceChange)}
+			}
 		}
 		return roundOut{Do: doReport}
 	}
@@ -306,7 +311,6 @@ func decideRound(in roundIn) roundOut {
 	if out, ok := endOf(in); ok {
 		return out
 	}
-	left := func(limit time.Duration, since time.Duration) time.Duration { return max(limit-since, 0) }
 	if in.Superseded {
 		if in.SuccessorLive {
 			return roundOut{Do: doWait, For: "the review round its decision scheduled", Until: heldScreenWait}

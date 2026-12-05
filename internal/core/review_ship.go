@@ -149,6 +149,10 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 		}
 		doneChecks, err := s.allRoundCheckIDs(ctx, s.db.R, roundID, true)
 		if err != nil {
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't read prior checks; advancing with marks unchecked", "round", roundID, "sha", short(tip), "err", err)
+			s.noteCheckNotAsked(ctx, roundID, err)
+			s.noteUncheckedPostCheck(ctx, roundID)
+			advanceAfter = true
 			return
 		}
 		// Audit #2843.4: enforce the same maxRoundChecks cap on the post-Stop

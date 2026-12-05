@@ -181,10 +181,25 @@ func TestDecideRoundCells(t *testing.T) {
 		{"superseded, successor still live past the wait: waits", roundIn{State: RoundDone, Superseded: true, SuccessorLive: true, RunOpen: true, Unshipped: true, SinceChange: 48 * time.Hour}, doWait},
 		{"superseded and the wait is over with no live successor: released unarmed, never shipped as reviewed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doRelease},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
+		// c8217: Stopped branch bounds checkResolvedFixed/checkResolvedNoFix/checkAgreed by heldScreenWait.
+		{"stopped while checkResolvedFixed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedFixed, SinceChange: time.Minute}, doWait},
+		{"stopped while checkResolvedFixed past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedFixed, SinceChange: heldScreenWait}, doReport},
+		{"stopped while checkResolvedNoFix within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedNoFix, SinceChange: time.Minute}, doWait},
+		{"stopped while checkResolvedNoFix past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedNoFix, SinceChange: heldScreenWait}, doReport},
+		{"stopped while checkAgreed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: time.Minute}, doWait},
+		{"stopped while checkAgreed past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: heldScreenWait}, doReport},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {
 			t.Errorf("%s: %+v", c.name, out)
+		}
+	}
+	// Verify Until uses remaining time left(heldScreenWait, SinceChange), not fixed heldScreenWait.
+	for _, chk := range []string{checkResolvedFixed, checkResolvedNoFix, checkAgreed} {
+		out := decideRound(roundIn{State: RoundRunning, Stopped: true, Check: chk, SinceChange: 2 * time.Minute})
+		wantUntil := heldScreenWait - 2*time.Minute
+		if out.Do != doWait || out.Until != wantUntil {
+			t.Errorf("stopped %s with 2m elapsed = %+v, want doWait Until=%v", chk, out, wantUntil)
 		}
 	}
 }

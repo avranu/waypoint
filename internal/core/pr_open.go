@@ -452,6 +452,10 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 	default:
 		if rID, blk, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
 			s.log.WarnContext(ctx, "read branch unarmed hold state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
+			res.UnarmedReason = "couldn't read the branch's pre-PR review hold state; kept unarmed"
+			if derr := s.declineAutoArmAfter(ctx, actor, existing, 0); derr != nil {
+				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold read error", "pr", existing, "err", derr)
+			}
 		} else if rID != 0 && why != "" {
 			blockRound = rID
 			blockBlocking = blk
