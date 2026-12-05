@@ -2,8 +2,11 @@ package core
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -575,6 +578,11 @@ func TestFirstHeadDualAuditsNonGatewayFallbackSkipsPeerFamily(t *testing.T) {
 		}) {
 			t.Fatalf("expected claude/sonnet slot to be skipped as covered by peer: %+v", cur1.Attempts)
 		}
+		// Audit #2832.2: earlier busy Cursor attempts must still reach
+		// endAuditChain (scheduling a busy retry) rather than failing permanently.
+		if cur1.Status != AuditQueued || cur1.RetryAt == nil || cur1.Retries != 1 {
+			t.Fatalf("expected busy retry preserved after skipping peer-covered slot: status=%s retries=%d retry_at=%v err=%q", cur1.Status, cur1.Retries, cur1.RetryAt, cur1.Error)
+		}
 	})
 
 	t.Run("ClaudeSonnetFirst sonnet fallback skips cursor/grok already covered by Audit 2", func(t *testing.T) {
@@ -765,80 +773,191 @@ func TestFirstHeadDualAuditsRequeueOldHeadSecondAfterPushPlansPrimary(t *testing
 	}
 }
 
-// If Audit 2 on shaA finishes with a high finding AFTER a follow-up audit on
-// shaB was already created (so Audit 2's finding missed the follow-up's ledger),
-// the follow-up finishing clean must NOT hide Audit 2's high finding (WP-2037).
+// Late first-head audits and follow-up audits must never hide each other's
+// findings regardless of finish order (WP-2037, Audit #2832.1).
 func TestFirstHeadDualAuditsLatePeerFindingsSurviveFollowUp(t *testing.T) {
-	be := newBabysitEnv(t)
-	taskGateway(t, be.s)
-	box := be.dualAuditBox("cursor")
-	be.auditOn()
-	pr := be.openMine()
+	t.Run("late Audit 2 high finding survives clean follow-up", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor")
+		be.auditOn()
+		pr := be.openMine()
 
-	audits := be.prAuditRows(pr.ID)
-	if len(audits) != 2 {
-		t.Fatalf("expected 2 audits, got %d", len(audits))
-	}
-	a2 := audits[1]
-	c1 := be.takeAudit(box)
-	c2 := be.takeAudit(box)
-	claim1, claim2 := c1, c2
-	if agentJobOf(t, c1).CLI == GatewayCLI {
-		claim1, claim2 = c2, c1
-	}
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		a2 := audits[1]
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim1, claim2 := c1, c2
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim1, claim2 = c2, c1
+		}
 
-	// Finish Audit 1 clean on shaA while Audit 2 is still running.
-	be.finishAudit(claim1, "done")
-	// Push shaB (no supersession cancel) and start follow-up Audit 3 over shaA.
-	be.setClock(be.clockNow().Add(time.Minute))
-	be.pushMine("8888888bbbb")
-	be.ready(be.pr(7))
-	c3 := be.takeAudit(box)
+		be.finishAudit(claim1, "done")
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.pushMine("8888888bbbb")
+		be.ready(be.pr(7))
+		c3 := be.takeAudit(box)
 
-	// Audit 2 finishes AFTER Audit 3 was created with a high finding.
-	be.setClock(be.clockNow().Add(time.Minute))
-	be.finishAudit(claim2, "done", [2]string{"high", "Late finding from second first-head audit"})
-	// Follow-up Audit 3 finishes clean later.
-	be.setClock(be.clockNow().Add(time.Minute))
-	be.finishAudit(c3, "done")
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.finishAudit(claim2, "done", [2]string{"high", "Late finding from second first-head audit"})
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.finishAudit(c3, "done")
 
-	rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a2.ID)+" has 1 critical or high") {
-		t.Fatalf("late Audit 2 high finding was hidden by clean follow-up: ready=%v reasons=%q", rd.Ready, rd.Reasons)
-	}
+		rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a2.ID)+" has 1 critical or high") {
+			t.Fatalf("late Audit 2 high finding was hidden by clean follow-up: ready=%v reasons=%q", rd.Ready, rd.Reasons)
+		}
+	})
+
+	t.Run("late clean Audit 2 finishing after follow-up preserves follow-up high finding", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor")
+		be.auditOn()
+		pr := be.openMine()
+
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim1, claim2 := c1, c2
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim1, claim2 = c2, c1
+		}
+
+		// Audit 1 finishes clean; push shaB and create follow-up Audit 3 over shaA.
+		be.finishAudit(claim1, "done")
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.pushMine("8888888bbbb")
+		be.ready(be.pr(7))
+		afterPush := be.prAuditRows(pr.ID)
+		if len(afterPush) != 3 {
+			t.Fatalf("expected 3 audits, got %d", len(afterPush))
+		}
+		a3 := afterPush[2]
+		c3 := be.takeAudit(box)
+
+		// Follow-up Audit 3 finishes FIRST with a high finding, then slow Audit 2 finishes clean.
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.finishAudit(c3, "done", [2]string{"high", "Regression in shaB"})
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.finishAudit(claim2, "done")
+
+		rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a3.ID)+" has 1 critical or high") {
+			t.Fatalf("late clean Audit 2 hid follow-up #%d high finding: ready=%v reasons=%q", a3.ID, rd.Ready, rd.Reasons)
+		}
+		todo, err := be.s.auditTodoErr(be.ctx, pr.ID)
+		if err != nil || !slices.ContainsFunc(todo, func(f TodoFinding) bool { return f.Audit == a3.ID }) {
+			t.Fatalf("auditTodoErr missing follow-up #%d finding: %+v (%v)", a3.ID, todo, err)
+		}
+	})
 }
 
 // prAuditAtHead must prefer a finished audit with findings over a clean sibling
-// so a review round doesn't adopt clean Audit 2 and miss Audit 1's findings.
+// and must NOT adopt a clean sibling while its paired first-head audit is still
+// running (WP-2037, Audit #2832.3).
 func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
+	t.Run("prefers finished audit with findings over clean sibling", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor")
+		be.auditOn()
+		pr := be.openMine()
+
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		a1 := audits[0]
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim1, claim2 := c1, c2
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim1, claim2 = c2, c1
+		}
+		be.finishAudit(claim1, "done", [2]string{"high", "Real defect"})
+		be.finishAudit(claim2, "done")
+
+		got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != a1.ID {
+			t.Fatalf("prAuditAtHead = %d, want audit #%d (with findings) rather than clean sibling #%d", got, a1.ID, audits[1].ID)
+		}
+	})
+
+	t.Run("clean finished audit waits for still-running paired sibling", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor")
+		be.auditOn()
+		pr := be.openMine()
+
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		a2 := audits[1]
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim1 := c1
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim1 = c2
+		}
+		be.finishAudit(claim1, "done")
+
+		got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got != a2.ID {
+			t.Fatalf("prAuditAtHead = %d, want running sibling #%d instead of premature clean #%d", got, a2.ID, audits[0].ID)
+		}
+	})
+}
+
+type oneGetPRForge struct {
+	*shipForge
+	calls atomic.Int32
+}
+
+func (g *oneGetPRForge) GetPR(ctx context.Context, f *Forge, repo string, number int) (*ForgePR, error) {
+	if g.calls.Add(1) > 1 {
+		return nil, errors.New("transient 502 on second GetPR")
+	}
+	return g.shipForge.GetPR(ctx, f, repo, number)
+}
+
+// Creating both first-head audits makes only ONE forge GetPR call so a
+// transient error on a second call can never silently drop Audit 2 (Audit #2832.4).
+func TestFirstHeadDualAuditsSingleForgeGetPR(t *testing.T) {
 	be := newBabysitEnv(t)
 	taskGateway(t, be.s)
-	box := be.dualAuditBox("cursor")
+	be.dualAuditBox("cursor")
+	pr := be.openMine() // setting off -> no GetPR yet
 	be.auditOn()
-	pr := be.openMine()
 
-	audits := be.prAuditRows(pr.ID)
-	if len(audits) != 2 {
-		t.Fatalf("expected 2 audits, got %d", len(audits))
-	}
-	a1 := audits[0]
-	c1 := be.takeAudit(box)
-	c2 := be.takeAudit(box)
-	claim1, claim2 := c1, c2
-	if agentJobOf(t, c1).CLI == GatewayCLI {
-		claim1, claim2 = c2, c1
-	}
-	be.finishAudit(claim1, "done", [2]string{"high", "Real defect"})
-	be.finishAudit(claim2, "done")
+	wrapped := &oneGetPRForge{shipForge: be.sg}
+	be.s.Forges = wrapped
 
-	got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
-	if err != nil {
-		t.Fatal(err)
+	be.ready(pr)
+	if got := be.prAuditRows(pr.ID); len(got) != 2 {
+		t.Fatalf("expected 2 first-head audits from a single GetPR, got %d (GetPR calls=%d)", len(got), wrapped.calls.Load())
 	}
-	if got != a1.ID {
-		t.Fatalf("prAuditAtHead = %d, want audit #%d (with findings) rather than clean sibling #%d", got, a1.ID, audits[1].ID)
+	if n := wrapped.calls.Load(); n != 1 {
+		t.Fatalf("expected exactly 1 GetPR call for dual first-head creation, got %d", n)
 	}
 }

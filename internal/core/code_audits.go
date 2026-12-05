@@ -1249,6 +1249,21 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		return
 	}
 	last := a.Attempts[len(a.Attempts)-1].Error
+	// Earlier slots in this pass (settled before a trailing slot was skipped
+	// as unavailable or covered by a paired audit) still count as having run
+	// so busy retries, passing-fault reruns, and limited endings aren't lost
+	// (Audit #2832.2).
+	if !ran {
+		for _, x := range slices.Backward(a.Attempts) {
+			if x.Round == a.Retries && x.Outcome != "unavailable" && x.Outcome != "skipped" {
+				ran = true
+				if x.Error != "" {
+					last = x.Error
+				}
+				break
+			}
+		}
+	}
 	if ran {
 		s.endAuditChain(ctx, a, last)
 		return

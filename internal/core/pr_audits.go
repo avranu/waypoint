@@ -330,10 +330,10 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 	}
 	var prep2 *preparedAudit
 	if secondIn != nil {
-		p2, ex2, serr := s.prepareAudit(ctx, SystemActor(), *secondIn)
+		p2, serr := s.preparePairedSecondAudit(ctx, prep1, *secondIn)
 		if serr != nil {
 			s.log.Info("second first-head audit skipped", "repo", pr.Repo, "number", pr.Number, "err", serr)
-		} else if ex2 == nil {
+		} else {
 			prep2 = p2
 		}
 	}
@@ -374,6 +374,40 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		return true, nil
 	}
 	return false, nil
+}
+
+// preparePairedSecondAudit builds the second first-head audit directly from
+// prep1's already-validated PR snapshot, repo, and prompt ("Same prompt, one
+// ledger", WP-1938) so no second forge GetPR call can fail transiently and
+// silently leave the first head with only one audit (Audit #2832.4).
+func (s *Service) preparePairedSecondAudit(ctx context.Context, prep1 *preparedAudit, in AuditInput) (*preparedAudit, error) {
+	if prep1 == nil || len(in.chain) == 0 {
+		return nil, nil
+	}
+	if len(in.chain) > auditMaxModels {
+		return nil, invalid("an audit can try at most %d models", auditMaxModels)
+	}
+	if why := s.auditRunnersWhy(ctx, prep1.owner, in.chain); why != "" {
+		return nil, invalid("%s", why)
+	}
+	aCopy := *prep1.audit
+	aCopy.chain = slices.Clone(in.chain)
+	aCopy.Weakest = in.weakest
+	if slices.Contains(aCopy.chain, AgentModel{CLI: GatewayCLI, Model: gatewayAuditModel}) {
+		if aCopy.Weakest == "" {
+			aCopy.Weakest = reviewFloorBar
+		}
+	} else if aCopy.Weakest == reviewFloorBar {
+		aCopy.Weakest = ""
+	}
+	models, _ := json.Marshal(aCopy.chain)
+	p2 := *prep1
+	p2.audit = &aCopy
+	p2.requestKey = in.requestKey
+	p2.modelsJSON = string(models)
+	p2.targetFamily = strings.ToLower(strings.TrimSpace(in.targetFamily))
+	p2.noOpenLLMsFeedback = in.noOpenLLMsFeedback
+	return &p2, nil
 }
 
 // planFirstHeadPRAudits selects the side-by-side second full audit for a pull
@@ -1390,10 +1424,13 @@ type finishedAudit struct {
 
 // newestAudits returns the pull request's newest finished audit together with:
 //   - its paired first-head audit (pr-audit:<pr>:<sha> <-> pr-audit:<pr>:<sha>:2)
-//     when both have finished, so neither shadows the other; and
-//   - when the newest finished audit is a follow-up (over_ref != ""), any
-//     finished done PR audit on over_ref that completed AFTER the follow-up was
-//     created (so findings that missed the follow-up's ledger still hold).
+//     when both have finished, so neither shadows the other;
+//   - when a slow earlier-head audit finishes after a newer-head follow-up audit
+//     has already finished done, the newer follow-up becomes the anchor while the
+//     late earlier-head audit (whose findings missed the follow-up's ledger) is
+//     retained alongside it (Audit #2832.1); and
+//   - when the anchor is a follow-up (over_ref != ""), any finished done PR
+//     audit on over_ref that completed AFTER the follow-up was created.
 //
 // Ordered by audit ID ascending (WP-2037).
 func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit, error) {
@@ -1401,17 +1438,51 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 	if err != nil || id == 0 {
 		return nil, err
 	}
-	out := []finishedAudit{{id: id, status: status}}
-	var reqKey, overRef string
-	var createdAt int64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, ''), coalesce(over_ref, ''), created_at FROM code_audits WHERE id = ?`, id).
-		Scan(&reqKey, &overRef, &createdAt); err != nil {
+	var reqKey, ref, overRef string
+	var createdAt, finishedAt int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT coalesce(request_key, ''), ref, coalesce(over_ref, ''), created_at, coalesce(finished_at, created_at) FROM code_audits WHERE id = ?`, id).
+		Scan(&reqKey, &ref, &overRef, &createdAt, &finishedAt); err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return out, nil
+			return []finishedAudit{{id: id, status: status}}, nil
 		}
 		return nil, err
 	}
-	seen := map[int64]bool{id: true}
+
+	var out []finishedAudit
+	seen := map[int64]bool{}
+	add := func(fa finishedAudit) {
+		if !seen[fa.id] {
+			seen[fa.id] = true
+			out = append(out, fa)
+		}
+	}
+
+	// If an older-head full PR audit finished AFTER a later-head follow-up
+	// audit already completed done, promote the newer follow-up as the anchor
+	// so the late older-head audit never hides the follow-up's findings
+	// (Audit #2832.1), while keeping the late audit's own done findings if it
+	// finished after the follow-up's ledger was built.
+	if overRef == "" && prAuditPeerKey(reqKey) != "" {
+		var fuID, fuCreated int64
+		var fuStatus, fuKey, fuRef, fuOver string
+		qerr := s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status, coalesce(a.request_key, ''), a.ref, coalesce(a.over_ref, ''), a.created_at
+			FROM code_audits a
+			WHERE a.pr_id = ? AND a.purpose = '' AND a.request_key LIKE 'pr-audit:%' AND a.over_ref != ''
+			AND a.status = ? AND a.id > ? AND lower(a.ref) != lower(?)
+			ORDER BY coalesce(a.finished_at, a.created_at) DESC, a.id DESC LIMIT 1`,
+			prID, AuditDone, id, ref).Scan(&fuID, &fuStatus, &fuKey, &fuRef, &fuOver, &fuCreated)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return nil, qerr
+		}
+		if qerr == nil {
+			if status == AuditDone && finishedAt > fuCreated {
+				add(finishedAudit{id: id, status: status})
+			}
+			id, status, reqKey, ref, overRef, createdAt = fuID, fuStatus, fuKey, fuRef, fuOver, fuCreated
+		}
+	}
+
+	add(finishedAudit{id: id, status: status})
 	if peerKey := prAuditPeerKey(reqKey); peerKey != "" {
 		var peer finishedAudit
 		err = s.db.R.QueryRowContext(ctx, `SELECT a.id, a.status FROM code_audits a
@@ -1422,9 +1493,8 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 		if err != nil && !errors.Is(err, sql.ErrNoRows) {
 			return nil, err
 		}
-		if err == nil && !seen[peer.id] {
-			seen[peer.id] = true
-			out = append(out, peer)
+		if err == nil {
+			add(peer)
 		}
 	}
 	if overRef != "" {
@@ -1443,10 +1513,7 @@ func (s *Service) newestAudits(ctx context.Context, prID int64) ([]finishedAudit
 			if serr := rows.Scan(&late.id, &late.status); serr != nil {
 				return nil, serr
 			}
-			if !seen[late.id] {
-				seen[late.id] = true
-				out = append(out, late)
-			}
+			add(late)
 		}
 		if rerr := rows.Err(); rerr != nil {
 			return nil, rerr

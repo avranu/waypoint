@@ -1347,11 +1347,14 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	}
 	defer func() { _ = rows.Close() }()
 	sessionFam := modelFamilyOf(sessionModel)
-	// Rank eligible candidates so a finished audit with findings beats a clean
-	// sibling, done beats running/queued, and the primary audit beats :2.
-	var bestID int64
-	bestRank := -1
-	bestPrimary := false
+	type cand struct {
+		id          int64
+		status      string
+		reqKey      string
+		hasFindings bool
+	}
+	var cands []cand
+	activeKeys := map[string]bool{}
 	for rows.Next() {
 		var id int64
 		var ref, status, models, model, author, bar, targetFam, reqKey string
@@ -1359,32 +1362,55 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil || !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
+		if status != AuditDone && reqKey != "" {
+			activeKeys[reqKey] = true
+		}
 		own := auditFamilyExclude(bar, sessionModel)
 		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {
 			continue
 		}
-		var rank int
 		if status == AuditDone {
 			if model == "" || gatewayExcludes(own, model) {
 				continue
-			}
-			rank = 2
-			if hasFindings {
-				rank = 3
 			}
 		} else {
 			var chain []AgentModel
 			if json.Unmarshal([]byte(models), &chain) != nil || !otherFamilyChain(chain, author, own) {
 				continue
 			}
+		}
+		cands = append(cands, cand{id: id, status: status, reqKey: reqKey, hasFindings: hasFindings})
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	// Rank eligible candidates: done with findings > done clean (when no paired
+	// sibling is still running) > running/queued > done clean while a paired
+	// sibling is still running (so a round waits for the second first-head audit
+	// rather than passing on the fast clean sibling alone; Audit #2832.3).
+	var bestID int64
+	bestRank := -1
+	bestPrimary := false
+	for _, c := range cands {
+		var rank int
+		switch {
+		case c.status == AuditDone && c.hasFindings:
+			rank = 3
+		case c.status == AuditDone:
+			if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" && activeKeys[peerKey] {
+				rank = 0
+			} else {
+				rank = 2
+			}
+		default:
 			rank = 1
 		}
-		primary := !isPRAuditSecondKey(reqKey)
+		primary := !isPRAuditSecondKey(c.reqKey)
 		if rank > bestRank || (rank == bestRank && primary && !bestPrimary) {
-			bestID, bestRank, bestPrimary = id, rank, primary
+			bestID, bestRank, bestPrimary = c.id, rank, primary
 		}
 	}
-	return bestID, rows.Err()
+	return bestID, nil
 }
 
 // otherFamilyChain: no model of an audit's chain is of a family the globs
