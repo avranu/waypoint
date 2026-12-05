@@ -2070,13 +2070,13 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			held = append(held, fmt.Sprintf("audit #%d has %d "+what+" (%s): fix, or close with wp audit mark ID fixed|rejected -m WHY",
 				a.id, len(ids), plural(len(ids)), strings.Join(ids, ", ")))
 		}
-		unverified, err := s.unverifiedAgentFixes(ctx, pr, id, false, check)
+		unverified, err := s.unverifiedAgentFixes(ctx, pr, a.id, false, check)
 		if err != nil {
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
 			held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
-				id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+				a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
