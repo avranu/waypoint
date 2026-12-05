@@ -492,7 +492,7 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 			// this person's to give.
 			// The project the owner is held to becomes this request's: none
 			// when the person takes it on their own runner (WP-2190).
-			if personDirect && !automationPinned && b.ownerID == owner && (b.StartedBy == "" || b.Agent != "" || b.ownerProject != ownerProject) {
+			if personDirect && !automationPinned && b.ownerID == owner && (b.StartedBy == "" || b.Agent != "") {
 				if _, err := t.ExecContext(ctx, `UPDATE babysits SET started_by = ?, started_agent = '', started_via = ?, owner_project_id = ?, updated_at = ? WHERE id = ?`, actor.User.ID, via, ownerProject, now, b.ID); err != nil {
 					return err
 				}
