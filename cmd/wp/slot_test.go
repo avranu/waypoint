@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -206,10 +208,10 @@ func TestRunSlotPlainCancelKillsChildProcessGroup(t *testing.T) {
 			case <-time.After(10 * time.Second):
 				t.Fatal("runSlotPlain hung after cancel")
 			}
-			for i := 0; i < 20 && slotPidAlive(childPID); i++ {
+			for i := 0; i < 20 && slotPidRunning(childPID); i++ {
 				time.Sleep(25 * time.Millisecond)
 			}
-			if slotPidAlive(childPID) {
+			if slotPidRunning(childPID) {
 				t.Errorf("child pid %d survived slot cancellation", childPID)
 			}
 		})
@@ -219,6 +221,31 @@ func TestRunSlotPlainCancelKillsChildProcessGroup(t *testing.T) {
 	if slotKillGrace >= 3*time.Second {
 		t.Errorf("slotKillGrace = %v, must be < 3s (runner killOnCancel delay)", slotKillGrace)
 	}
+}
+
+// slotPidRunning reports whether pid is alive and not a zombie/dead process
+// (in containers without a reaping PID 1, kill(pid, 0) still succeeds on a
+// zombie child; c8234).
+func slotPidRunning(pid int) bool {
+	if !slotPidAlive(pid) {
+		return false
+	}
+	if runtime.GOOS == "linux" {
+		b, err := os.ReadFile("/proc/" + strconv.Itoa(pid) + "/stat") // #nosec G304 -- test pid check
+		if err != nil {
+			if os.IsNotExist(err) || errors.Is(err, syscall.ESRCH) {
+				return false
+			}
+			return slotPidAlive(pid)
+		}
+		s := string(b)
+		if i := strings.LastIndexByte(s, ')'); i >= 0 {
+			if f := strings.Fields(s[i+1:]); len(f) > 0 && (f[0] == "Z" || f[0] == "X") {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // WP-2040 review finding 1: a command whose stdin is /dev/null is NOT treated

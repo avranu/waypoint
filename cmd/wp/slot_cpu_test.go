@@ -762,10 +762,10 @@ func TestRunSlotBoundScopeCancelKillsChildrenAndStopsUnit(t *testing.T) {
 	if kind != slotBoundScope || (code != 128+15 && code != 128+9) {
 		t.Errorf("code %d kind %q", code, kind)
 	}
-	for i := 0; i < 20 && slotPidAlive(childPID); i++ {
+	for i := 0; i < 20 && slotPidRunning(childPID); i++ {
 		time.Sleep(25 * time.Millisecond)
 	}
-	if slotPidAlive(childPID) {
+	if slotPidRunning(childPID) {
 		t.Errorf("child pid %d survived scoped slot cancellation", childPID)
 	}
 	b, _ := os.ReadFile(log)
@@ -773,5 +773,57 @@ func TestRunSlotBoundScopeCancelKillsChildrenAndStopsUnit(t *testing.T) {
 	defer mu.Unlock()
 	if len(stoppedUnits) == 0 || !strings.Contains(string(b), "--unit="+stoppedUnits[0]) {
 		t.Errorf("stopScopeUnitFn called with %v (sigs %v), systemd-run args: %q", stoppedUnits, stoppedSigs, b)
+	}
+}
+
+// c8233: when the leader exits quickly on group SIGTERM, waitSlotCmd must let
+// an in-flight scope TERM call complete (within slotKillGrace) instead of
+// cancelling it immediately before sending KILL.
+func TestRunSlotBoundScopeCancelDeliversTermBeforeKill(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	fakeSystemdRun(t, true)
+	probesAre(t, false, false, true)
+	t.Setenv(slotCPUEnv, "200")
+
+	var mu sync.Mutex
+	var events []string
+	var termErr error
+	oldStop := stopScopeUnitFn
+	stopScopeUnitFn = func(stopCtx context.Context, _, _ string, sig string) {
+		if sig == "TERM" {
+			select {
+			case <-time.After(80 * time.Millisecond):
+			case <-stopCtx.Done():
+			}
+			mu.Lock()
+			termErr = stopCtx.Err()
+			events = append(events, "TERM-done")
+			mu.Unlock()
+			return
+		}
+		mu.Lock()
+		events = append(events, sig)
+		mu.Unlock()
+	}
+	t.Cleanup(func() { stopScopeUnitFn = oldStop })
+
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		cancel()
+	}()
+	code, kind, _ := runBound(t, ctx, "", os.Environ(), "sleep", "30")
+	if kind != slotBoundScope || code != 128+15 {
+		t.Fatalf("code %d kind %q, want 143 %q", code, kind, slotBoundScope)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if termErr != nil {
+		t.Errorf("in-flight TERM scope stop was cancelled early: %v", termErr)
+	}
+	if len(events) < 2 || events[0] != "TERM-done" || events[1] != "KILL" {
+		t.Errorf("scope stop order = %v, want [TERM-done KILL]", events)
 	}
 }

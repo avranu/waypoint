@@ -666,3 +666,30 @@ func TestSlotLiveWaitersDoesNotUnlinkReplacedWaiter(t *testing.T) {
 		t.Errorf("live waiters after replace stress = %+v", ws)
 	}
 }
+
+// c8235: upgrading from pre-WP-2040 preserves legacy runs.jsonl history
+// read-only without duplicating runs already recorded in waits.jsonl.
+func TestSlotRunsFallsBackToLegacyRunsJSONL(t *testing.T) {
+	dir := t.TempDir()
+	legacy := strings.Join([]string{
+		`{"name":"tests","cmd":"old cmd","repo":"/r","at":100,"secs":600}`,
+		`{"name":"tests","cmd":"shared cmd","repo":"/r","at":200,"secs":300}`,
+		`{"name":"tests","cmd":"shared cmd","repo":"/r","at":250,"secs":300}`,
+	}, "\n") + "\n"
+	if err := os.WriteFile(filepath.Join(dir, "runs.jsonl"), []byte(legacy), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Before any waits.jsonl exists, all legacy runs are visible.
+	got := slotRuns(dir)
+	if len(got) != 3 || got[0].Cmd != "old cmd" {
+		t.Fatalf("legacy-only slotRuns = %+v", got)
+	}
+	// Once waits.jsonl starts at At=200, only legacy runs strictly older than
+	// 200 are prepended so overlapping runs are not double-counted.
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Cmd: "shared cmd", Repo: "/r", Class: slotClassLong, At: 200, Secs: 360, Exit: &zero})
+	got = slotRuns(dir)
+	if len(got) != 2 || got[0].Cmd != "old cmd" || got[0].At != 100 || got[1].Cmd != "shared cmd" || got[1].Secs != 360 {
+		t.Errorf("merged slotRuns = %+v, want [old cmd@100, shared cmd@200(360s)]", got)
+	}
+}

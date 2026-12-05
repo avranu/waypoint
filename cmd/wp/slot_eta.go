@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -274,9 +275,50 @@ func slotRunsFrom(recs []waitRec) []slotRunRec {
 }
 
 // slotRuns reads the record of finished successful runs from waits.jsonl
-// (none when it can't be read).
+// (none when it can't be read), including older records from a legacy
+// runs.jsonl predating waits.jsonl so upgrades keep existing ETA history.
 func slotRuns(dir string) []slotRunRec {
-	return slotRunsFrom(readWaitRecs(dir))
+	out := slotRunsFrom(readWaitRecs(dir))
+	legacy := readLegacyRuns(dir)
+	if len(legacy) == 0 {
+		return out
+	}
+	if len(out) == 0 {
+		return legacy
+	}
+	earliest := out[0].At
+	for _, r := range out[1:] {
+		if r.At < earliest {
+			earliest = r.At
+		}
+	}
+	var merged []slotRunRec
+	for _, r := range legacy {
+		if r.At < earliest {
+			merged = append(merged, r)
+		}
+	}
+	return append(merged, out...)
+}
+
+// readLegacyRuns reads a pre-WP-2040 runs.jsonl file read-only for upgrade
+// continuity.
+func readLegacyRuns(dir string) []slotRunRec {
+	f, err := os.Open(filepath.Join(dir, "runs.jsonl")) // #nosec G304 -- our own directory
+	if err != nil {
+		return nil
+	}
+	defer func() { _ = f.Close() }()
+	var out []slotRunRec
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		var r slotRunRec
+		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Secs >= 0 {
+			r.Cmd = slotHistoryKey(r.Cmd)
+			out = append(out, r)
+		}
+	}
+	return out
 }
 
 // slotHolders are the commands holding slots called name.

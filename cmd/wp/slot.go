@@ -419,9 +419,18 @@ func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func
 					onCancel(context.Background(), "KILL")
 				}
 			case <-done:
-				if termCancel != nil {
-					termCancel()
+				// Let an in-flight scope TERM complete (bounded by the
+				// remaining grace timer) before KILL runs after Wait.
+				if termDone != nil {
+					select {
+					case <-termDone:
+					case <-t.C:
+						termCancel()
+					}
 				}
+			}
+			if termCancel != nil {
+				termCancel()
 			}
 			if termDone != nil {
 				<-termDone
