@@ -5,22 +5,23 @@ import (
 	"testing"
 )
 
-// 0240 adds released_by/released_at to task_safety and reclassifies standalone
+// 0242 adds released_by/released_at to task_safety, reclassifies standalone
 // agent-filed issues and pages in goal_traces from person_request to
 // person_reviewed, leaving person-filed items, subtasks, linked items, and
-// drift-intent items untouched (WP-1361).
+// drift-intent items untouched, and marks the finished snapshots of
+// agent-filed tasks stale so the next recompute takes them again (WP-1361).
 func TestTaskSafetyReleaseMigration(t *testing.T) {
 	ctx := context.Background()
 	w, body := migrateBefore(ctx, t, "0242_task_safety_release.sql")
 	for _, q := range []string{
-		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'jess', 'j@example.com', 0, 0)`,
+		`INSERT INTO users(id, username, email, created_at, updated_at) VALUES (1, 'robin', 'r@example.com', 0, 0)`,
 		`INSERT INTO projects(id, key, name, created_at, updated_at) VALUES (1, 'WP', 'Waypoint', 0, 0)`,
-		`INSERT INTO statuses(id, project_id, name, category) VALUES (1, 1, 'To Do', 'todo')`,
-		`INSERT INTO issues(id, project_id, number, title, status_id, reporter_id, reporter_agent, text_agent, reviewed_by, reviewed_at, parent_id, created_at, updated_at) VALUES
-			(1, 1, 1, 'person filed', 1, 1, '', '', NULL, NULL, NULL, 0, 100),
-			(2, 1, 2, 'agent filed reviewed', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, NULL, 0, 100),
-			(3, 1, 3, 'agent subtask of person', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, 1, 0, 100),
-			(4, 1, 4, 'agent filed drift intent', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, NULL, 0, 100)`,
+		`INSERT INTO statuses(id, project_id, name, category) VALUES (1, 1, 'Done', 'done')`,
+		`INSERT INTO issues(id, project_id, number, title, status_id, reporter_id, reporter_agent, text_agent, reviewed_by, reviewed_at, parent_id, created_at, updated_at, resolved_at) VALUES
+			(1, 1, 1, 'person filed', 1, 1, '', '', NULL, NULL, NULL, 0, 100, 100),
+			(2, 1, 2, 'agent filed reviewed', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, NULL, 0, 100, 100),
+			(3, 1, 3, 'agent subtask of person', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, 1, 0, 100, 100),
+			(4, 1, 4, 'agent filed drift intent', 1, 1, 'anthropic/claude-opus-5-5', 'anthropic/claude-opus-5-5', 1, 50, NULL, 0, 100, 100)`,
 		`INSERT INTO goal_drift_flags(id, project_id, kind, reason, answer, created_at) VALUES (1, 1, 'untraced', 'r', 'intent', 1)`,
 		`INSERT INTO goal_drift_flag_issues(flag_id, issue_id) VALUES (1, 4)`,
 		`INSERT INTO pages(id, project_id, title, body, created_agent, text_agent, reviewed_by, reviewed_at, created_at, updated_at) VALUES
@@ -55,7 +56,7 @@ func TestTaskSafetyReleaseMigration(t *testing.T) {
 	for q, want := range map[string]string{
 		`SELECT group_concat(item_id || ':' || grounding) FROM (SELECT item_id, grounding FROM goal_traces WHERE item_type = 'issue' ORDER BY item_id)`: "1:person_request,2:person_reviewed,3:person_request,4:person_request",
 		`SELECT group_concat(item_id || ':' || grounding) FROM (SELECT item_id, grounding FROM goal_traces WHERE item_type = 'page' ORDER BY item_id)`:  "1:person_request,2:person_reviewed",
-		`SELECT group_concat(issue_id || ':' || grounding) FROM (SELECT issue_id, grounding FROM goal_finished ORDER BY issue_id)`:                      "1:person_request,2:person_reviewed,3:person_request,4:person_request",
+		`SELECT group_concat(issue_id || ':' || resolved_at) FROM (SELECT issue_id, resolved_at FROM goal_finished ORDER BY issue_id)`:                  "1:100,2:0,3:0,4:0",
 	} {
 		var got string
 		if err := w.QueryRowContext(ctx, q).Scan(&got); err != nil || got != want {

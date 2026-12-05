@@ -296,7 +296,7 @@ export const GROUNDING_LABEL: Record<Grounding, string> = {
   inferred_goal: 'Agent',
   proposed_goal: 'Agent',
   person_request: 'Filed by a person',
-  person_reviewed: 'Reviewed by a person',
+  person_reviewed: 'From reviewed work',
   none: 'No goal',
 }
 
@@ -340,8 +340,8 @@ export const GROUND_GROUPS: GroundGroup[] = [
   },
   {
     id: 'reviewed',
-    label: 'Reviewed by a person',
-    hint: 'Reviewed by a person (or hangs from a reviewed item), not linked to a goal',
+    label: 'From reviewed work',
+    hint: 'A person reviewed it or work it hangs from; not linked to a goal',
     members: ['person_reviewed'],
   },
   {

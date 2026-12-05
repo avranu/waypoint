@@ -646,9 +646,10 @@ func (s *Service) safetyOf(ctx context.Context, q queryer, issueID int64) (*Task
 
 // ReleaseSafetyScreen releases an issue's safety screen for its current
 // unreviewed agent text so agents may take it, without marking the task or its
-// comments as reviewed by a person (WP-1361). When expectedHash is non-empty
-// and the issue's current unreviewed text hash differs, it fails with
-// ErrConflict so unseen edits or comments are not released accidentally. Later
+// comments as reviewed by a person (WP-1361). expectedHash names the text the
+// person read (TaskSafety.Hash) and is required: when the issue's current
+// unreviewed text hash differs, it fails with ErrConflict so unseen edits or
+// comments are not released. Later
 // agent edits or comments change the text hash and are screened again. Returns
 // whether a hold or pending screen was released.
 func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, expectedHash string) (bool, error) {
@@ -672,7 +673,10 @@ func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, ex
 		if in.hash == "" {
 			return nil
 		}
-		if expectedHash != "" && in.hash != expectedHash {
+		if expectedHash == "" {
+			return invalid("expected_hash is required: send the safety hash of the text you read")
+		}
+		if in.hash != expectedHash {
 			return fmt.Errorf("the task's unreviewed text changed since you loaded it; reload and check it before releasing the safety screen: %w", ErrConflict)
 		}
 		var curHash, curVerdict, curReason string
@@ -775,7 +779,7 @@ func safetyDetail(key string, ts *TaskSafety) (string, bool) {
 	case ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased:
 		return "", false
 	case ts.Verdict == SafetyHold:
-		return fmt.Sprintf("Held for a person: %s. A person can release the safety screen (wp safety release %s, or Release safety screen on the issue) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), key, key), true
+		return fmt.Sprintf("Held for a person: %s. A person can release the safety screen (the command wp show %s prints, or Release safety screen on the issue) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), key, key), true
 	}
 	return "An agent wrote it and no person has reviewed it: waiting for the safety screen.", false
 }

@@ -42,21 +42,19 @@ WHERE item_type = 'page'
       WHERE kl.src_type = 'page' AND kl.src_id = goal_traces.item_id AND kl.rel IN ('serves', 'implements')
   );
 
+-- A finished task's snapshot may hang from person-written work through any
+-- edge of the graph, which only RecomputeGoalTraces walks. Mark the snapshots
+-- of agent-filed done tasks stale: reads fall back to goal_traces, and the next
+-- recompute takes them again.
 UPDATE goal_finished
-SET grounding = 'person_reviewed'
+SET resolved_at = 0
 WHERE grounding = 'person_request'
   AND EXISTS (
       SELECT 1 FROM issues i
+      JOIN statuses st ON st.id = i.status_id
+      JOIN goal_traces gt ON gt.item_type = 'issue' AND gt.item_id = i.id
       WHERE i.id = goal_finished.issue_id
         AND i.reporter_agent != ''
-        AND i.parent_id IS NULL
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM knowledge_links kl
-      WHERE kl.src_type = 'issue' AND kl.src_id = goal_finished.issue_id AND kl.rel IN ('serves', 'implements')
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM goal_drift_flag_issues fi
-      JOIN goal_drift_flags f ON f.id = fi.flag_id
-      WHERE fi.issue_id = goal_finished.issue_id AND f.answer = 'intent'
+        AND st.category = 'done'
+        AND i.resolved_at = goal_finished.resolved_at
   );

@@ -23,7 +23,7 @@ arguments mark them reviewed (people only):
   term:45        a glossary entry
 
 To release a safety screen without marking the task reviewed, use
-wp safety release KEY. For a model's adversarial review of code, use wp audit.`,
+wp safety release KEY@HASH (wp show KEY prints it). For a model's adversarial review of code, use wp audit.`,
 	examples: []string{"wp review", "wp review APP-12 PL13", "wp review close:APP-12"},
 	run:      cmdReview,
 }
@@ -32,13 +32,13 @@ var safetyCmd = &command{
 	name: "safety", group: "Knowledge",
 	summary:  "manage safety screen holds on agent-written tasks",
 	about:    `Commands for the safety screen on agent-written tasks (WP-ADR10, WP-1361).`,
-	examples: []string{"wp safety release APP-12"},
+	examples: []string{"wp safety release APP-12@3f9c0a1b2d4e5f6a7b8c9d0e"},
 	subs: []*command{
 		{
-			name: "release", args: "KEY...",
+			name: "release", args: "KEY@HASH...",
 			summary:  "release an issue's safety screen without marking it reviewed (people only)",
-			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. Later agent edits or comments are screened again.`,
-			examples: []string{"wp safety release APP-12", "wp safety release APP-12 APP-13"},
+			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. HASH names the text you read: wp show KEY prints the whole command. If the text changed since, nothing is released. Later agent edits or comments are screened again.`,
+			examples: []string{"wp safety release APP-12@3f9c0a1b2d4e5f6a7b8c9d0e"},
 			run:      cmdSafetyRelease,
 		},
 	},
@@ -51,19 +51,33 @@ func cmdSafetyRelease(c *cli, args []string) error {
 		return err
 	}
 	if len(pos) == 0 {
-		return c.usage("name one or more issue keys to release")
+		return c.usage("name one or more KEY@HASH to release")
 	}
-	var lines []string
-	var results []map[string]any
+	// Every argument is checked before the first release, so that a bad one
+	// releases nothing.
+	targets := make([][2]string, 0, len(pos))
 	for _, raw := range pos {
-		key := strings.ToUpper(strings.TrimSpace(raw))
+		key, hash, _ := strings.Cut(strings.TrimSpace(raw), "@")
+		key = strings.ToUpper(key)
 		if !keyRE.MatchString(key) {
 			return c.usage("%q isn't an issue key", raw)
 		}
+		if hash == "" {
+			return c.usage("%s needs the hash of the text you read: wp show %s prints the command", key, key)
+		}
+		targets = append(targets, [2]string{key, hash})
+	}
+	var lines []string
+	var results []map[string]any
+	for _, t := range targets {
+		key := t[0]
 		var res struct {
 			Released bool `json:"released"`
 		}
-		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", nil, &res); err != nil {
+		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", map[string]any{"expected_hash": t[1]}, &res); err != nil {
+			if len(lines) > 0 {
+				return fmt.Errorf("%s: %w (before it failed: %s)", key, err, strings.Join(lines, " "))
+			}
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		results = append(results, map[string]any{"key": key, "released": res.Released})

@@ -15,13 +15,13 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	ts, svc := setup(t)
 	ctx := context.Background()
 	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
-		Username: "jess", Email: "jess@example.com", Password: "correct-horse-battery", IsAdmin: true,
+		Username: "robin", Email: "robin@example.com", Password: "correct-horse-battery", IsAdmin: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	me := &core.Actor{User: u}
-	tok, _, _ := svc.CreateAPIToken(ctx, me, "jess", false, 0)
+	tok, _, _ := svc.CreateAPIToken(ctx, me, "robin", false, 0)
 	human := &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
 	agentTok, _, _ := svc.CreateToken(ctx, me, core.TokenSpec{Name: "opus", Agent: "anthropic/claude-opus-5-5"})
 	agent := &client{t: t, base: ts.URL, http: http.DefaultClient, token: agentTok}
@@ -45,6 +45,11 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 		t.Fatalf("agent safety release = %d, want 403", code)
 	}
 
+	// A release that doesn't say which text was read is refused.
+	if code, _ := human.do("POST", "/api/v1/issues/"+key+"/safety/release", nil); code != 400 {
+		t.Fatalf("release without expected_hash = %d, want 400", code)
+	}
+
 	// Stale expected_hash returns 409 Conflict.
 	if code, _ := human.do("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": "wrong"}); code != 409 {
 		t.Fatalf("stale expected_hash = %d, want 409", code)
@@ -54,12 +59,15 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	var detail map[string]any
 	human.json("GET", "/api/v1/issues/"+key, nil, &detail)
 	safetyHash := detail["safety"].(map[string]any)["hash"].(string)
+	if _, b := human.do("GET", "/api/v1/issues/"+key+"?format=text", nil); !strings.Contains(string(b), "wp safety release "+key+"@"+safetyHash) {
+		t.Errorf("held task text doesn't print the release command:\n%s", b)
+	}
 	var rel map[string]bool
 	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": safetyHash}, &rel); code != 200 || !rel["released"] {
 		t.Fatalf("human safety release = %d %+v", code, rel)
 	}
-	// Idempotent second call (no body also accepted).
-	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", nil, &rel); code != 200 || rel["released"] {
+	// Idempotent second call.
+	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": safetyHash}, &rel); code != 200 || rel["released"] {
 		t.Fatalf("second safety release = %d %+v, want released=false", code, rel)
 	}
 

@@ -520,6 +520,9 @@ func safetyLine(d *core.IssueDetail) string {
 	if d.Safety.Verdict == core.SafetyHold {
 		detail = "held for a person: " + strings.TrimSuffix(d.Safety.Reason, ".") + ". A person decides"
 	}
+	if d.Safety.Hash != "" {
+		detail += ". Once you have read it, a person can release it unreviewed: wp safety release " + d.Key + "@" + d.Safety.Hash
+	}
 	return "Safety screen: " + detail + "\n"
 }
 

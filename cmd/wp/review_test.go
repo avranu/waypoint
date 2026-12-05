@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -10,10 +11,16 @@ import (
 )
 
 func TestSafetyReleaseCLI(t *testing.T) {
-	var paths []string
+	var paths, bodies []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		paths = append(paths, r.Method+" "+r.URL.Path)
+		body, _ := io.ReadAll(r.Body)
+		bodies = append(bodies, strings.TrimSpace(string(body)))
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/issues/WP-99/safety/release" {
+			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
+			return
+		}
 		if r.URL.Path == "/api/v1/issues/WP-12/safety/release" {
 			_, _ = w.Write([]byte(`{"released":true}`))
 			return
@@ -29,7 +36,7 @@ func TestSafetyReleaseCLI(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := cmdSafetyRelease(c, []string{"wp-12", "WP-13"}); err != nil {
+	if err := cmdSafetyRelease(c, []string{"wp-12@aaa", "WP-13@bbb"}); err != nil {
 		t.Fatalf("cmdSafetyRelease: %v", err)
 	}
 	wantPaths := []string{
@@ -43,8 +50,23 @@ func TestSafetyReleaseCLI(t *testing.T) {
 		!strings.Contains(got, "WP-13: no safety screen hold was waiting.") {
 		t.Errorf("output = %q", got)
 	}
-	if err := cmdSafetyRelease(c, []string{"not-a-key"}); err == nil {
-		t.Error("invalid key accepted")
+	if want := []string{`{"expected_hash":"aaa"}`, `{"expected_hash":"bbb"}`}; !reflect.DeepEqual(bodies, want) {
+		t.Errorf("bodies = %v, want %v", bodies, want)
+	}
+	// A bad argument anywhere releases nothing.
+	paths = nil
+	for _, bad := range []string{"not-a-key", "WP-14"} {
+		if err := cmdSafetyRelease(c, []string{"WP-12@aaa", bad}); err == nil {
+			t.Errorf("%q accepted", bad)
+		}
+	}
+	if len(paths) != 0 {
+		t.Errorf("released before refusing a bad argument: %v", paths)
+	}
+	// A later failure still says what was released.
+	err = cmdSafetyRelease(c, []string{"WP-12@aaa", "WP-99@ccc"})
+	if err == nil || !strings.Contains(err.Error(), "WP-99") || !strings.Contains(err.Error(), "WP-12: safety screen released") {
+		t.Errorf("partial failure = %v", err)
 	}
 }
 

@@ -5,6 +5,8 @@ import (
 	"errors"
 	"slices"
 	"testing"
+
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // WP-1361: marking an agent-filed task reviewed must not classify its
@@ -140,6 +142,11 @@ func TestReleaseSafetyScreenDistinctFromReview(t *testing.T) {
 	// Stale expected_hash is rejected with ErrConflict.
 	if _, err := e.s.ReleaseSafetyScreen(e.ctx, e.admin, risky.Key, "stale-hash"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale expected_hash = %v, want ErrConflict", err)
+	}
+
+	// So is a release that names no text.
+	if _, err := e.s.ReleaseSafetyScreen(e.ctx, e.admin, risky.Key, ""); !kernel.IsInvalid(err) {
+		t.Fatalf("empty expected_hash = %v, want a validation error", err)
 	}
 
 	// Person releases the safety screen with the current hash, WITHOUT reviewing.

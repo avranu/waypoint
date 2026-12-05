@@ -183,7 +183,7 @@ var groundingShort = map[string]string{
 	core.GroundInferredGoal:   "only by Waypoint's guess",
 	core.GroundProposedGoal:   "to an unapproved goal",
 	core.GroundPersonRequest:  "a person asked, no goal",
-	core.GroundPersonReviewed: "reviewed by a person, no goal",
+	core.GroundPersonReviewed: "from reviewed work, no goal",
 	core.GroundNone:           "no goal, no person",
 }
 
