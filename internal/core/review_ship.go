@@ -385,7 +385,7 @@ func (s *Service) shipSettledRounds(ctx context.Context) {
 		if out.Do == doNothing && out.Settled == takenWhy {
 			s.noteTaken(ctx, id)
 		}
-		if out.Do == doWait && in.Check == checkResolvedFixed && !in.SessionWorking && in.Session {
+		if out.Do == doWait && in.Check == checkResolvedFixed && !in.SessionWorking && !in.Subagents && in.Session {
 			if cid, cerr := s.latestRoundCheckID(ctx, s.db.R, id); cerr == nil && cid != 0 {
 				var reminded int
 				if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE step_key = ?`, fmt.Sprintf("check:%d:unpushed", cid)).Scan(&reminded) == nil && reminded == 0 {

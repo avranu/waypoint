@@ -476,10 +476,16 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 	}
 	if r.sessionID.Valid && r.sessionID.Int64 != 0 {
 		var live bool
-		var sessState string
-		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live, &sessState) == nil {
+		var sessState, bgRaw string
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state, coalesce(bg_seen, '') FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&live, &sessState, &bgRaw) == nil {
 			in.Session, in.SessionEnded = live, !live
-			in.SessionWorking = live && sessState == SessionWorking
+			if live && bgRaw != "" {
+				seen := map[string]int64{}
+				if json.Unmarshal([]byte(bgRaw), &seen) == nil {
+					in.Subagents = subagentsSince(seen, started, now)
+				}
+			}
+			in.SessionWorking = live && (sessState == SessionWorking || in.Subagents)
 		}
 	}
 	if in.State == RoundSkipped || in.State == RoundFailed || in.State == RoundInterrupted {
@@ -518,15 +524,22 @@ func (s *Service) roundInOf(ctx context.Context, id int64) (roundIn, error) {
 		}
 	}
 	if cid != 0 && checkSession == 0 {
-		in.Session, in.SessionWorking = false, false
+		in.Session, in.SessionWorking, in.Subagents = false, false, false
 	} else if cid != 0 && checkSession != r.sessionID.Int64 {
 		var live bool
-		var sessState string
-		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live, &sessState) == nil {
+		var sessState, bgRaw string
+		if s.db.R.QueryRowContext(ctx, `SELECT ended_at IS NULL, state, coalesce(bg_seen, '') FROM agent_sessions WHERE id = ?`, checkSession).Scan(&live, &sessState, &bgRaw) == nil {
 			in.Session = live
-			in.SessionWorking = live && sessState == SessionWorking
+			in.Subagents = false
+			if live && bgRaw != "" {
+				seen := map[string]int64{}
+				if json.Unmarshal([]byte(bgRaw), &seen) == nil {
+					in.Subagents = subagentsSince(seen, started, now)
+				}
+			}
+			in.SessionWorking = live && (sessState == SessionWorking || in.Subagents)
 		} else {
-			in.Session, in.SessionWorking = false, false
+			in.Session, in.SessionWorking, in.Subagents = false, false, false
 		}
 	}
 	return in, nil
@@ -920,6 +933,12 @@ func (s *Service) advanceRound(ctx context.Context, id int64) (roundOut, error) 
 		err = s.settleRound(ctx, id, r, out)
 		return out, err
 	case doReleaseAfterRunEnded:
+		if in.Check == checkResolvedFixed {
+			// Audit #2837.1: ended-run release of a round whose post-check fix was
+			// never pushed must persist unchecked_post_check so MergePR/autoArm/
+			// armByLabel refuse to arm the stale commit until verified.
+			s.noteUncheckedPostCheck(ctx, id)
+		}
 		err = s.releaseEnded(ctx, id, out)
 	case doShip, doShipCarried, doFinish:
 		err = s.shipReviewed(ctx, id)

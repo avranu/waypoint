@@ -1366,4 +1366,79 @@ func TestWP2120StopWithRunningSubagentDoesNotShipCheckResolved(t *testing.T) {
 	if len(e.g.created) != 0 {
 		t.Fatalf("Stop with running background subagent opened %d PRs early", len(e.g.created))
 	}
+	// Audit 2837.2: minute sweep (shipSettledRounds) must also see in.Subagents
+	// and wait instead of opening the PR while the background agent runs.
+	e.setClock(e.clockNow().Add(2 * time.Minute))
+	e.s.shipSettledRounds(e.ctx)
+	e.s.Wait()
+	if len(e.g.created) != 0 {
+		t.Fatalf("minute sweep opened %d PRs while background subagent still running", len(e.g.created))
+	}
+}
+
+// Audit 2837.1: when a checkResolvedFixed round's run/session ends before the
+// fix is pushed (doReleaseAfterRunEnded), advanceRound must still persist
+// before_pr.unchecked_post_check so MergePR/autoArm refuse to arm the stale commit.
+func TestWP2120CheckResolvedFixedEndedRunReleasePersistsUnarmedBlock(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Unchecked auth bypass")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "critical", fmt.Sprintf("[%d.1] Fix incomplete", sonnetID))
+	e.s.Wait()
+	var checkID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r1)).Scan(&checkID); err != nil {
+		t.Fatal(err)
+	}
+	chkFull, err := e.s.GetAudit(e.ctx, e.admin, checkID)
+	if err != nil || len(chkFull.Findings) != 1 {
+		t.Fatalf("check 1 = %+v, %v", chkFull, err)
+	}
+	e.setClock(e.clockNow().Add(2 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{chkFull.Findings[0].ID}, State: "fixed", Note: "Fixed locally"}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark the round done (as shipAudited/roundAtStop does) then end the session
+	// and run so decideEnded produces doReleaseAfterRunEnded.
+	e.exec(`UPDATE work_log SET state = ?, ended_at = ? WHERE id = ?`, RoundDone, e.s.nowMS(), r1)
+	e.endSession()
+	e.expireRun(r1)
+	e.setClock(e.clockNow().Add(2 * time.Hour))
+	out, err := e.s.advanceRound(e.ctx, r1)
+	if err != nil {
+		t.Fatalf("advanceRound ended-run release: %v", err)
+	}
+	if out.Do != doReleaseAfterRunEnded {
+		t.Fatalf("advanceRound decision = %+v; want doReleaseAfterRunEnded", out)
+	}
+	e.s.Wait()
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck {
+		t.Fatalf("before_pr.unchecked_post_check was not persisted on doReleaseAfterRunEnded: %+v", bp)
+	}
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests ORDER BY id DESC LIMIT 1`).Scan(&prID); err != nil {
+		t.Fatalf("expected released PR: %v", err)
+	}
+	mr, err := e.s.MergePR(e.ctx, e.ag, prID, MergeInput{WhenReady: true})
+	if err != nil {
+		t.Fatalf("agent MergePR: %v", err)
+	}
+	if mr == nil || !mr.ByHand || mr.Armed {
+		t.Fatalf("agent MergePR armed stale PR released via doReleaseAfterRunEnded: %+v", mr)
+	}
 }
