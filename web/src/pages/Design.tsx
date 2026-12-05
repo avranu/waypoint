@@ -1014,6 +1014,8 @@ function ParentPicker({
           items={items}
           selected={[parent?.id ?? 0]}
           placeholder="Put it under…"
+          wide
+          wrap
           onClose={pop.close}
           onPick={(v) => v !== (parent?.id ?? 0) && onChange(v || null)}
         />

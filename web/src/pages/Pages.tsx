@@ -672,6 +672,8 @@ function MovePicker({
           items={items}
           selected={[]}
           placeholder="Move to…"
+          wide
+          wrap
           onClose={pop.close}
           onPick={(v) => {
             if (v === 'personal') onMove({ project: null })

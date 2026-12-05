@@ -26,6 +26,8 @@ import {
   ArrowDown,
   ArrowUp,
   Clock3,
+  Eye,
+  EyeOff,
   ListOrdered,
   FileText,
   Clock,
@@ -41,6 +43,7 @@ import {
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
+  RotateCcw,
   Search,
   Rocket,
   Server,
@@ -48,6 +51,7 @@ import {
   Settings,
   Shield,
   Sun,
+  SunDim,
   SunMoon,
   Bookmark,
   Square,
@@ -62,6 +66,7 @@ import { clock } from '@/lib/format'
 import { designReviewQuery } from '@/lib/knowledge'
 import { envSummaryQuery } from '@/lib/environments'
 import { useHotkey, useLocal, useMediaQuery, useScrollingDown, useTick } from '@/lib/hooks'
+import { useSidebarProjects } from '@/lib/sidebarProjects'
 import { setTheme, storedTheme, type Theme } from '@/lib/theme'
 import { waitingQuery } from '@/lib/requests'
 import { assistantsQuery, health, HEALTH_COLOR, type Assistant } from '@/lib/assistant'
@@ -204,6 +209,9 @@ function NavLink({
   )
 }
 
+const isProjectRoute = (pathname: string, key: string) =>
+  pathname.startsWith(`/p/${key}/`) || pathname === `/p/${key}`
+
 function Sidebar({
   collapsed,
   onToggle,
@@ -222,6 +230,7 @@ function Sidebar({
   const me = useQuery(q.me()).data
   const projects = useQuery(q.projects()).data ?? []
   const [folded, setFolded] = useLocal<number[]>('projects-folded', [])
+  const [showTucked, setShowTucked] = useState(false)
   const views = (useQuery(q.views()).data ?? []).filter((v) => v.pinned)
   const waiting = useQuery(waitingQuery()).data
   const unread = (useQuery(q.inboxCounts()).data?.live_unread ?? 0) + (waiting?.total ?? 0)
@@ -233,7 +242,10 @@ function Sidebar({
   const owns = projects.some((p) => p.role === 'owner')
   const menu = usePopover()
   const order = useProjectOrder()
-  const visible = order.tree.filter((n) => !n.ancestors.some((a) => folded.includes(a)))
+  const sidebar = useSidebarProjects(order.tree)
+  const visible = sidebar.main.filter((n) => !n.ancestors.some((a) => folded.includes(a)))
+  const visibleTucked = sidebar.tucked.filter((n) => !n.ancestors.some((a) => folded.includes(a)))
+  const activeTucked = sidebar.tucked.find((n) => isProjectRoute(pathname, n.project.key))
   const sensors = useSensors(
     useSensor(PointerSensor, { activationConstraint: { distance: 6 } }),
     useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 6 } }),
@@ -241,8 +253,8 @@ function Sidebar({
   const [dragging, setDragging] = useState<number | null>(null)
   const [over, setOver] = useState<number | null>(null)
   const parentOf = useMemo(
-    () => new Map(order.tree.map((n) => [n.project.id, n.ancestors.at(-1) ?? null])),
-    [order.tree],
+    () => new Map(sidebar.main.map((n) => [n.project.id, n.ancestors.at(-1) ?? null])),
+    [sidebar.main],
   )
   const siblingsOnly: CollisionDetection = (args) =>
     closestCenter({
@@ -252,9 +264,11 @@ function Sidebar({
       ),
     })
   const siblings = (id: number) =>
-    order.tree
+    sidebar.main
       .filter((n) => parentOf.get(n.project.id) === parentOf.get(id))
       .map((n) => n.project.id)
+  const toggleFold = (id: number) =>
+    setFolded(folded.includes(id) ? folded.filter((x) => x !== id) : [...folded, id])
   const reset = () => (setDragging(null), setOver(null))
   const onDragEnd = (e: DragEndEvent) => {
     reset()
@@ -433,6 +447,34 @@ function Sidebar({
                       checked: order.sort === 'recent',
                       onSelect: () => order.setSort('recent'),
                     },
+                    { separator: true, label: '' },
+                    {
+                      label: 'Collapse quiet (30d+)',
+                      icon: <EyeOff />,
+                      checked: sidebar.quietMode === 'collapse',
+                      onSelect: () => sidebar.setQuietMode('collapse'),
+                    },
+                    {
+                      label: 'Dim quiet (30d+)',
+                      icon: <SunDim />,
+                      checked: sidebar.quietMode === 'dim',
+                      onSelect: () => sidebar.setQuietMode('dim'),
+                    },
+                    {
+                      label: 'Show quiet normally',
+                      icon: <Eye />,
+                      checked: sidebar.quietMode === 'off',
+                      onSelect: () => sidebar.setQuietMode('off'),
+                    },
+                    ...(sidebar.hiddenCount > 0
+                      ? [
+                          {
+                            label: `Unhide all (${sidebar.hiddenCount})`,
+                            icon: <RotateCcw />,
+                            onSelect: () => sidebar.unhideAll(),
+                          },
+                        ]
+                      : []),
                     ...(owns
                       ? [
                           { separator: true, label: '' },
@@ -466,33 +508,32 @@ function Sidebar({
           onDragCancel={reset}
         >
           <SortableContext items={visible.map((n) => n.project.id)} strategy={() => null}>
-            {visible.map(({ project: p, depth, hasChildren }) => {
+            {visible.map(({ project: p, depth, hasChildren, ancestors, quiet, dimmed }) => {
               const group = siblings(p.id)
               const at = group.indexOf(p.id)
               return (
-                <ProjectRow
+                <SortableProjectRow
                   key={p.id}
                   project={p}
                   depth={depth}
                   hasChildren={hasChildren}
                   collapsed={collapsed}
-                  active={pathname.startsWith(`/p/${p.key}/`) || pathname === `/p/${p.key}`}
+                  active={isProjectRoute(pathname, p.key)}
+                  dimmed={dimmed}
                   isFolded={folded.includes(p.id)}
-                  onFold={() =>
-                    setFolded(
-                      folded.includes(p.id) ? folded.filter((x) => x !== p.id) : [...folded, p.id],
-                    )
-                  }
+                  onFold={() => toggleFold(p.id)}
                   drop={
                     dragging !== null && over === p.id && dragging !== p.id
-                      ? order.tree.findIndex((n) => n.project.id === dragging) <
-                        order.tree.findIndex((n) => n.project.id === p.id)
+                      ? sidebar.main.findIndex((n) => n.project.id === dragging) <
+                        sidebar.main.findIndex((n) => n.project.id === p.id)
                         ? 'below'
                         : 'above'
                       : undefined
                   }
                   onMove={(by) => order.move(p.id, group[at + by])}
                   canMove={{ up: at > 0, down: at < group.length - 1 }}
+                  onHide={() => sidebar.hideProject(p.id)}
+                  onShow={dimmed ? () => sidebar.showProject(p.id, ancestors, quiet) : undefined}
                   onDelete={() => onDeleteProjects(p)}
                   onDeleteSeveral={() => onDeleteProjects()}
                 />
@@ -515,6 +556,103 @@ function Sidebar({
             )}
           </DragOverlay>
         </DndContext>
+        {sidebar.tucked.length > 0 && (
+          <>
+            {activeTucked &&
+              (!showTucked ||
+                !visibleTucked.some((n) => n.project.id === activeTucked.project.id)) && (
+                <ProjectRow
+                  project={activeTucked.project}
+                  depth={0}
+                  hasChildren={false}
+                  collapsed={collapsed}
+                  active
+                  dimmed={false}
+                  isFolded={false}
+                  onFold={() => {}}
+                  onShow={() =>
+                    sidebar.showProject(
+                      activeTucked.project.id,
+                      activeTucked.ancestors,
+                      activeTucked.quiet,
+                    )
+                  }
+                  onHide={
+                    !activeTucked.hidden
+                      ? () => sidebar.hideProject(activeTucked.project.id)
+                      : undefined
+                  }
+                  onDelete={() => onDeleteProjects(activeTucked.project)}
+                  onDeleteSeveral={() => onDeleteProjects()}
+                />
+              )}
+            {collapsed ? (
+              <button
+                type="button"
+                onClick={() => setShowTucked((v) => !v)}
+                aria-expanded={showTucked}
+                aria-label={
+                  showTucked
+                    ? `Collapse ${sidebar.tuckedAriaLabel}`
+                    : `Show ${sidebar.tuckedAriaLabel}`
+                }
+                title={
+                  showTucked
+                    ? `Collapse ${sidebar.tuckedAriaLabel}`
+                    : `Show ${sidebar.tuckedAriaLabel}`
+                }
+                data-testid="sidebar-tucked-toggle"
+                className="flex h-7 w-full items-center justify-center rounded-lg text-[11px] font-medium tabular-nums text-subtle hover:bg-hover hover:text-fg"
+              >
+                {showTucked ? <ChevronDown className="size-3.5" /> : `+${sidebar.tucked.length}`}
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setShowTucked((v) => !v)}
+                aria-expanded={showTucked}
+                aria-label={
+                  showTucked
+                    ? `Collapse ${sidebar.tuckedAriaLabel}`
+                    : `Show ${sidebar.tuckedAriaLabel}`
+                }
+                data-testid="sidebar-tucked-toggle"
+                title="Projects hidden from the sidebar or quiet for 30+ days"
+                className="mt-1 flex h-7 w-full items-center gap-1.5 rounded-lg px-2 text-xs text-subtle hover:bg-hover hover:text-muted"
+              >
+                {showTucked ? (
+                  <ChevronDown className="size-3.5 shrink-0" />
+                ) : (
+                  <ChevronRight className="size-3.5 shrink-0" />
+                )}
+                <span className="truncate">{sidebar.tuckedLabel}</span>
+              </button>
+            )}
+            {showTucked && (
+              <div data-testid="sidebar-tucked-list" className="space-y-0.5">
+                {visibleTucked.map(
+                  ({ project: p, depth, hasChildren, ancestors, quiet, hidden }) => (
+                    <ProjectRow
+                      key={p.id}
+                      project={p}
+                      depth={depth}
+                      hasChildren={hasChildren}
+                      collapsed={collapsed}
+                      active={isProjectRoute(pathname, p.key)}
+                      dimmed
+                      isFolded={folded.includes(p.id)}
+                      onFold={() => toggleFold(p.id)}
+                      onShow={() => sidebar.showProject(p.id, ancestors, quiet)}
+                      onHide={!hidden ? () => sidebar.hideProject(p.id) : undefined}
+                      onDelete={() => onDeleteProjects(p)}
+                      onDeleteSeveral={() => onDeleteProjects()}
+                    />
+                  ),
+                )}
+              </div>
+            )}
+          </>
+        )}
         {collapsed && (
           <IconButton
             label="New project"
@@ -682,45 +820,75 @@ function TimerSidebar({ collapsed }: { collapsed: boolean }) {
  * One sidebar project. The whole row drags by pointer or touch (not while the
  * sidebar is collapsed); the keyboard moves it from the row's menu.
  */
+interface ProjectRowProps {
+  project: Project
+  depth: number
+  hasChildren: boolean
+  collapsed: boolean
+  active: boolean
+  dimmed?: boolean
+  isFolded: boolean
+  onFold: () => void
+  /** where a dragged project would land relative to this row */
+  drop?: 'above' | 'below'
+  onMove?: (by: -1 | 1) => void
+  canMove?: { up: boolean; down: boolean }
+  onHide?: () => void
+  onShow?: () => void
+  onDelete: () => void
+  onDeleteSeveral: () => void
+}
+
+function SortableProjectRow(props: ProjectRowProps) {
+  const { setNodeRef, listeners, isDragging } = useSortable({
+    id: props.project.id,
+    disabled: props.collapsed,
+  })
+  return (
+    <ProjectRow
+      {...props}
+      rowRef={setNodeRef}
+      dragListeners={props.collapsed ? undefined : listeners}
+      isDragging={isDragging}
+    />
+  )
+}
+
 function ProjectRow({
   project: p,
   depth,
   hasChildren,
   collapsed,
   active,
+  dimmed,
   isFolded,
   onFold,
   drop,
   onMove,
   canMove,
+  onHide,
+  onShow,
   onDelete,
   onDeleteSeveral,
-}: {
-  project: Project
-  depth: number
-  hasChildren: boolean
-  collapsed: boolean
-  active: boolean
-  isFolded: boolean
-  onFold: () => void
-  /** where a dragged project would land relative to this row */
-  drop?: 'above' | 'below'
-  onMove: (by: -1 | 1) => void
-  canMove: { up: boolean; down: boolean }
-  onDelete: () => void
-  onDeleteSeveral: () => void
+  rowRef,
+  dragListeners,
+  isDragging,
+}: ProjectRowProps & {
+  rowRef?: (el: HTMLElement | null) => void
+  dragListeners?: Record<string, unknown>
+  isDragging?: boolean
 }) {
-  const { setNodeRef, listeners, isDragging } = useSortable({ id: p.id, disabled: collapsed })
   return (
     <div
-      ref={setNodeRef}
+      ref={rowRef}
       className={clsx(
         'group relative rounded-lg hover:bg-hover',
         active && 'bg-hover',
         isDragging && 'opacity-30',
       )}
       data-project={p.key}
-      {...(collapsed ? {} : listeners)}
+      data-dimmed={dimmed && !active ? 'true' : undefined}
+      {...(dragListeners ?? {})}
     >
       {drop && (
         <span
@@ -739,17 +907,30 @@ function ProjectRow({
         className={clsx(
           'flex h-8 items-center gap-2.5 rounded-lg px-2 text-[13px]',
           !collapsed && (hasChildren ? 'mr-12' : 'mr-6'),
-          active ? 'font-medium text-fg' : 'text-muted hover:text-fg',
+          active
+            ? 'font-medium text-fg'
+            : dimmed
+              ? 'text-subtle hover:text-fg'
+              : 'text-muted hover:text-fg',
         )}
         style={collapsed ? undefined : { paddingLeft: 8 + depth * 16 }}
         title={collapsed ? p.name : undefined}
       >
-        <ProjectIcon
-          icon={p.icon}
-          color={p.color}
-          name={p.name}
-          size={depth && !collapsed ? 16 : 18}
-        />
+        <span
+          className={clsx(
+            'flex shrink-0 transition-[opacity,filter]',
+            dimmed &&
+              !active &&
+              'opacity-60 saturate-50 group-hover:opacity-100 group-hover:saturate-100 group-focus-within:opacity-100 group-focus-within:saturate-100',
+          )}
+        >
+          <ProjectIcon
+            icon={p.icon}
+            color={p.color}
+            name={p.name}
+            size={depth && !collapsed ? 16 : 18}
+          />
+        </span>
         {!collapsed && (
           <>
             <span className="flex-1 truncate">{p.name}</span>
@@ -765,6 +946,8 @@ function ProjectRow({
           className={hasChildren ? 'right-6' : 'right-1'}
           onMove={onMove}
           canMove={canMove}
+          onHide={onHide}
+          onShow={onShow}
           onDelete={onDelete}
           onDeleteSeveral={onDeleteSeveral}
         />
@@ -789,13 +972,17 @@ function ProjectRowMenu({
   className,
   onMove,
   canMove,
+  onHide,
+  onShow,
   onDelete,
   onDeleteSeveral,
 }: {
   project: Project
   className: string
-  onMove: (by: -1 | 1) => void
-  canMove: { up: boolean; down: boolean }
+  onMove?: (by: -1 | 1) => void
+  canMove?: { up: boolean; down: boolean }
+  onHide?: () => void
+  onShow?: () => void
   onDelete: () => void
   onDeleteSeveral: () => void
 }) {
@@ -827,19 +1014,25 @@ function ProjectRowMenu({
               icon: <Settings />,
               onSelect: () => navigate({ to: '/p/$key/settings', params: { key: p.key } }),
             },
-            { separator: true, label: '' },
-            {
-              label: 'Move up',
-              icon: <ArrowUp />,
-              disabled: !canMove.up,
-              onSelect: () => onMove(-1),
-            },
-            {
-              label: 'Move down',
-              icon: <ArrowDown />,
-              disabled: !canMove.down,
-              onSelect: () => onMove(1),
-            },
+            ...(onShow ? [{ label: 'Show in sidebar', icon: <Eye />, onSelect: onShow }] : []),
+            ...(onHide ? [{ label: 'Hide from sidebar', icon: <EyeOff />, onSelect: onHide }] : []),
+            ...(onMove && canMove
+              ? [
+                  { separator: true, label: '' },
+                  {
+                    label: 'Move up',
+                    icon: <ArrowUp />,
+                    disabled: !canMove.up,
+                    onSelect: () => onMove(-1),
+                  },
+                  {
+                    label: 'Move down',
+                    icon: <ArrowDown />,
+                    disabled: !canMove.down,
+                    onSelect: () => onMove(1),
+                  },
+                ]
+              : []),
             ...(owner
               ? [
                   { separator: true, label: '' },
@@ -869,13 +1062,17 @@ function MobileNav({
   const { stop } = useTimer()
   useTick(1000, !!timer)
   const [projectsOpen, setProjectsOpen] = useState(false)
+  const [showTucked, setShowTucked] = useState(false)
   const { tree } = useProjectOrder()
+  const sidebar = useSidebarProjects(tree)
   const reviews = useQuery({ ...designReviewQuery(), enabled: projectsOpen }).data?.length ?? 0
   const envsDown = useQuery({ ...envSummaryQuery(), enabled: projectsOpen }).data?.down ?? 0
   const chatEnabled = useQuery(q.chatConfig()).data?.enabled ?? false
   const assistants = useMyAssistants()
   const anchor = usePopover()
+  const mobileMenu = usePopover()
   const pathname = useRouterState({ select: (s) => s.location.pathname })
+  const activeTucked = sidebar.tucked.find((n) => isProjectRoute(pathname, n.project.key))
   const showFab = !/^\/(issue|settings|admin|device|assistant|chat)/.test(pathname)
   const scrollingDown = useScrollingDown(pathname)
   const item =
@@ -949,23 +1146,207 @@ function MobileNav({
         </Link>
       </nav>
       <Popover open={projectsOpen} onClose={close} anchor={anchor.anchor}>
-        <div className="px-2 pb-1 text-xs font-semibold uppercase tracking-wide text-subtle">
-          Projects
-        </div>
-        {tree.map(({ project: p, depth }) => (
-          <Link
-            key={p.id}
-            to="/p/$key/overview"
-            params={{ key: p.key }}
-            onClick={close}
-            className="flex h-11 items-center gap-3 rounded-lg px-2 text-sm hover:bg-hover"
-            style={{ paddingLeft: 8 + depth * 20 }}
+        <div className="flex items-center justify-between px-2 pb-1">
+          <span className="text-xs font-semibold uppercase tracking-wide text-subtle">
+            Projects
+          </span>
+          <button
+            ref={mobileMenu.anchor}
+            type="button"
+            onClick={mobileMenu.toggle}
+            aria-label="Project display options"
+            aria-haspopup="menu"
+            aria-expanded={mobileMenu.open}
+            className="flex size-8 items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-fg"
           >
-            <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={24} />
-            <span className="flex-1 truncate">{p.name}</span>
-            <span className="text-xs text-subtle">{p.open_issues}</span>
-          </Link>
-        ))}
+            <MoreHorizontal className="size-4" />
+          </button>
+          <Popover
+            open={mobileMenu.open}
+            onClose={mobileMenu.close}
+            anchor={mobileMenu.anchor}
+            align="end"
+          >
+            <MenuList
+              onClose={mobileMenu.close}
+              items={[
+                {
+                  label: 'Collapse quiet (30d+)',
+                  icon: <EyeOff />,
+                  checked: sidebar.quietMode === 'collapse',
+                  onSelect: () => sidebar.setQuietMode('collapse'),
+                },
+                {
+                  label: 'Dim quiet (30d+)',
+                  icon: <SunDim />,
+                  checked: sidebar.quietMode === 'dim',
+                  onSelect: () => sidebar.setQuietMode('dim'),
+                },
+                {
+                  label: 'Show quiet normally',
+                  icon: <Eye />,
+                  checked: sidebar.quietMode === 'off',
+                  onSelect: () => sidebar.setQuietMode('off'),
+                },
+                ...(sidebar.hiddenCount > 0
+                  ? [
+                      { separator: true, label: '' },
+                      {
+                        label: `Unhide all (${sidebar.hiddenCount})`,
+                        icon: <RotateCcw />,
+                        onSelect: () => sidebar.unhideAll(),
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+          </Popover>
+        </div>
+        {sidebar.main.map(({ project: p, depth, ancestors, quiet, dimmed }) => {
+          const active = isProjectRoute(pathname, p.key)
+          return (
+            <div
+              key={p.id}
+              data-dimmed={dimmed && !active ? 'true' : undefined}
+              className="flex h-11 items-center gap-1 rounded-lg hover:bg-hover"
+            >
+              <Link
+                to="/p/$key/overview"
+                params={{ key: p.key }}
+                onClick={close}
+                className={clsx(
+                  'flex h-11 min-w-0 flex-1 items-center gap-3 px-2 text-sm',
+                  dimmed && !active && 'text-subtle',
+                )}
+                style={{ paddingLeft: 8 + depth * 20 }}
+              >
+                <span
+                  className={clsx('flex shrink-0', dimmed && !active && 'opacity-60 saturate-50')}
+                >
+                  <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={24} />
+                </span>
+                <span className="flex-1 truncate">{p.name}</span>
+                <span className="text-xs text-subtle">{p.open_issues}</span>
+              </Link>
+              {dimmed && !active ? (
+                <button
+                  type="button"
+                  onClick={() => sidebar.showProject(p.id, ancestors, quiet)}
+                  aria-label={`Show ${p.name} in sidebar`}
+                  className="flex size-10 shrink-0 items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-fg"
+                >
+                  <Eye className="size-4" />
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => sidebar.hideProject(p.id)}
+                  aria-label={`Hide ${p.name} from sidebar`}
+                  className="flex size-10 shrink-0 items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-fg"
+                >
+                  <EyeOff className="size-4" />
+                </button>
+              )}
+            </div>
+          )
+        })}
+        {sidebar.tucked.length > 0 && (
+          <>
+            {!showTucked && activeTucked && (
+              <div className="flex h-11 items-center gap-1 rounded-lg bg-hover">
+                <Link
+                  to="/p/$key/overview"
+                  params={{ key: activeTucked.project.key }}
+                  onClick={close}
+                  className="flex h-11 min-w-0 flex-1 items-center gap-3 px-2 text-sm font-medium"
+                >
+                  <ProjectIcon
+                    icon={activeTucked.project.icon}
+                    color={activeTucked.project.color}
+                    name={activeTucked.project.name}
+                    size={24}
+                  />
+                  <span className="flex-1 truncate">{activeTucked.project.name}</span>
+                  <span className="text-xs text-subtle">{activeTucked.project.open_issues}</span>
+                </Link>
+                <button
+                  type="button"
+                  onClick={() =>
+                    sidebar.showProject(
+                      activeTucked.project.id,
+                      activeTucked.ancestors,
+                      activeTucked.quiet,
+                    )
+                  }
+                  aria-label={`Show ${activeTucked.project.name} in sidebar`}
+                  className="flex size-10 shrink-0 items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-fg"
+                >
+                  <Eye className="size-4" />
+                </button>
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => setShowTucked((v) => !v)}
+              aria-expanded={showTucked}
+              aria-label={
+                showTucked
+                  ? `Collapse ${sidebar.tuckedAriaLabel}`
+                  : `Show ${sidebar.tuckedAriaLabel}`
+              }
+              data-testid="mobile-tucked-toggle"
+              className="flex h-10 w-full items-center gap-2 rounded-lg px-2 text-xs text-subtle hover:bg-hover hover:text-muted"
+            >
+              {showTucked ? (
+                <ChevronDown className="size-4 shrink-0" />
+              ) : (
+                <ChevronRight className="size-4 shrink-0" />
+              )}
+              <span className="truncate">{sidebar.tuckedLabel}</span>
+            </button>
+            {showTucked && (
+              <div data-testid="mobile-tucked-list">
+                {sidebar.tucked.map(({ project: p, depth, ancestors, quiet }) => {
+                  const active = isProjectRoute(pathname, p.key)
+                  return (
+                    <div
+                      key={p.id}
+                      data-dimmed={!active ? 'true' : undefined}
+                      className="flex h-11 items-center gap-1 rounded-lg hover:bg-hover"
+                    >
+                      <Link
+                        to="/p/$key/overview"
+                        params={{ key: p.key }}
+                        onClick={close}
+                        className={clsx(
+                          'flex h-11 min-w-0 flex-1 items-center gap-3 px-2 text-sm',
+                          !active && 'text-subtle',
+                        )}
+                        style={{ paddingLeft: 8 + depth * 20 }}
+                      >
+                        <span
+                          className={clsx('flex shrink-0', !active && 'opacity-60 saturate-50')}
+                        >
+                          <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={24} />
+                        </span>
+                        <span className="flex-1 truncate">{p.name}</span>
+                        <span className="text-xs text-subtle">{p.open_issues}</span>
+                      </Link>
+                      <button
+                        type="button"
+                        onClick={() => sidebar.showProject(p.id, ancestors, quiet)}
+                        aria-label={`Show ${p.name} in sidebar`}
+                        className="flex size-10 shrink-0 items-center justify-center rounded-lg text-subtle hover:bg-hover hover:text-fg"
+                      >
+                        <Eye className="size-4" />
+                      </button>
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+          </>
+        )}
         <Link
           to="/time"
           onClick={close}
