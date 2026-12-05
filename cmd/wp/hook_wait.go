@@ -210,14 +210,23 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 	go func() { eta <- etaFor(call.Command, in.Cwd, in.SessionID) }()
 	var lines string
 	var told []int64
+	var msgIDs []int64
 	var named []string
-	if c.server() != "" && c.token() != "" {
+	// Subagents share the parent's session_id; only the main thread fetches
+	// and marks the session's outstanding work and bundled messages (WP-1869).
+	if in.AgentID == "" && c.server() != "" && c.token() != "" {
+		// Claim checked before fetching so a concurrent foreground tool's
+		// claude-burn doesn't race and double-fetch the same items.
+		c.markBundleChecked(in.SessionID)
+		prevS, prevT := c.session, c.hookTimeout
 		c.session = in.SessionID
 		c.hookTimeout = waitHTTPTimeout
-		if b, err := c.call("POST", "/api/v1/sessions/outstanding", struct{}{}); err == nil {
+		b, err := c.call("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true})
+		c.session, c.hookTimeout = prevS, prevT
+		if err == nil {
 			var o core.SessionOutstanding
 			if json.Unmarshal(b, &o) == nil {
-				lines, told, named = strings.TrimSpace(o.Lines), o.RequestIDs, o.Findings
+				lines, told, msgIDs, named = strings.TrimSpace(o.Lines), o.RequestIDs, o.MessageIDs, o.Findings
 			}
 		}
 	}
@@ -230,24 +239,32 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 		if text != "" {
 			text += "\n\n"
 		}
-		text += "Work of yours to do while it runs (leave anything that needs its result):\n" + lines
+		head := "Work of yours to do while it runs (leave anything that needs its result):\n"
+		if len(named) == 0 && len(told) == 0 && len(msgIDs) > 0 {
+			head = "Updates from Waypoint while it runs:\n"
+		}
+		text += head + lines
 	}
 	if text == "" {
 		return harness.Reply{}, nil
 	}
 	ack := func() {
-		if lines == "" || len(told)+len(named) == 0 {
+		if lines == "" || len(told)+len(msgIDs)+len(named) == 0 {
 			return
 		}
 		left := time.Duration(hookWaitTimeout)*time.Second - 500*time.Millisecond - time.Since(start)
 		if left < waitToldMin {
 			return
 		}
+		prevS, prevT := c.session, c.hookTimeout
+		c.session = in.SessionID
 		c.hookTimeout = min(left, waitHTTPTimeout)
+		defer func() { c.session, c.hookTimeout = prevS, prevT }()
 		_, _ = c.call("POST", "/api/v1/sessions/outstanding/told", struct {
 			Requests []int64  `json:"requests"`
 			Findings []string `json:"findings"`
-		}{told, named})
+			Messages []int64  `json:"messages,omitempty"`
+		}{told, named, msgIDs})
 	}
 	return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, ack
 }

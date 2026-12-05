@@ -1667,6 +1667,8 @@ func DecisionsText(list []*Request) string {
 		if r.Note != "" {
 			fmt.Fprintf(&b, "Their note: %s\n", r.Note)
 		}
+		writeDecisionContext(&b, r)
+		ranCells := false
 		if r.Kind == RequestCommand || r.Kind == RequestAction {
 			for _, c := range r.Cells {
 				if len(c.Runs) == 0 {
@@ -1676,6 +1678,7 @@ func DecisionsText(list []*Request) string {
 				if run.State == "queued" || run.State == "running" {
 					continue
 				}
+				ranCells = true
 				code := "?"
 				if run.ExitCode != nil {
 					code = strconv.Itoa(*run.ExitCode)
@@ -1683,8 +1686,68 @@ func DecisionsText(list []*Request) string {
 				fmt.Fprintf(&b, "$ %s  (exit %s)\n%s\n", excerpt(run.Command, 200), code, tail(run.Output, 1500))
 			}
 		}
+		if !ranCells && (r.Kind == RequestCommand || r.Kind == RequestAction) && len(r.Cells) > 0 {
+			for _, c := range r.Cells[:min(len(r.Cells), 5)] {
+				if cmd := strings.TrimSpace(c.Command); cmd != "" {
+					fmt.Fprintf(&b, "Command: %s\n", excerpt(cmd, 200))
+				}
+			}
+		}
 	}
 	return b.String()
+}
+
+// decisionDetailsMax bounds the request body included in DecisionsText so the
+// agent has the context it filed (saving a follow-up `wp request show` turn,
+// WP-1869) while multiple decisions still fit comfortably within hook context
+// limits.
+const decisionDetailsMax = 1200
+
+// writeDecisionContext appends concise request context (linked task, session
+// branch/worktree, request body details, and changed file paths) so the agent
+// can act on a decision without spending a turn calling `wp request show`.
+func writeDecisionContext(b *strings.Builder, r *Request) {
+	var meta []string
+	if r.Issue != nil && r.Issue.Key != "" {
+		meta = append(meta, "task "+r.Issue.Key)
+	}
+	if r.Session != nil {
+		if r.Session.Branch != "" {
+			meta = append(meta, "branch "+r.Session.Branch)
+		}
+		if r.Session.Cwd != "" {
+			meta = append(meta, r.Session.Cwd)
+		}
+	}
+	if len(meta) > 0 {
+		fmt.Fprintf(b, "Context: %s\n", strings.Join(meta, " · "))
+	}
+	if !r.Auto {
+		if body := strings.TrimSpace(r.Body); body != "" {
+			fmt.Fprintf(b, "Details: %s\n", excerpt(body, decisionDetailsMax))
+		}
+	}
+	if r.Kind == RequestChange && len(r.Files) > 0 {
+		shown := min(len(r.Files), 10)
+		paths := make([]string, 0, shown)
+		for _, f := range r.Files[:shown] {
+			tag := ""
+			switch {
+			case f.Delete:
+				tag = " (delete)"
+			case f.New:
+				tag = " (new)"
+			case f.Additions > 0 || f.Deletions > 0:
+				tag = fmt.Sprintf(" (+%d/-%d)", f.Additions, f.Deletions)
+			}
+			paths = append(paths, f.Path+tag)
+		}
+		line := strings.Join(paths, ", ")
+		if len(r.Files) > shown {
+			line += fmt.Sprintf(" and %d more", len(r.Files)-shown)
+		}
+		fmt.Fprintf(b, "Files: %s\n", line)
+	}
 }
 
 // tail is the last n bytes of s, on a line boundary where possible.

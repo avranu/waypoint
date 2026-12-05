@@ -775,6 +775,10 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	c.savePause(res.Pause)
 	c.saveGuard(res.Guard)
 	switch in.HookEventName {
+	case "SessionStart", "UserPromptSubmit", "Stop":
+		c.markBundleChecked(in.SessionID)
+	}
+	switch in.HookEventName {
 	case "SessionStart":
 		c.saveEnvHosts(ev.Repo, res.EnvHosts)
 		text := c.withTidyHint(res.Text, in)

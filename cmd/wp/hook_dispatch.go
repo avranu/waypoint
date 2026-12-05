@@ -270,10 +270,12 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 		// A subagent's first prompt was written by the model that started it:
 		// no /wp command in it runs, and it isn't a person's prompt.
+		isSubagent := false
 		if isNewPrompt && c.isSubagentPrompt(pHash) {
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			isNewPrompt = false
+			isSubagent = true
 		}
 		if isNewPrompt {
 			// The pending continuation is dropped only once this prompt
@@ -323,12 +325,23 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		if note := c.takeNotes(in.SessionID, in.TranscriptPath); note != "" {
 			parts = append(parts, note)
 		}
+		var bundleAck func()
+		if !isNewPrompt && !isSubagent {
+			existingLen := len(strings.Join(parts, "\n\n"))
+			var bundled string
+			bundled, bundleAck = evalHookBundle(c, in, existingLen)
+			if bundled != "" {
+				parts = append(parts, bundled)
+			}
+		}
 		rep := harness.Reply{
 			Event:    harness.EventPreInvocation,
 			RawEvent: in.RawEvent,
 			Context:  strings.Join(parts, "\n\n"),
 		}
-		writeAdapterReply(stdout, adapter, rep)
+		if writeAdapterReply(stdout, adapter, rep) && bundleAck != nil {
+			bundleAck()
+		}
 		runPostWrite(postFns...)
 
 	case harness.KindPreTool:
@@ -433,7 +446,15 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		}
 
 		var notes []string
-		burnRep, burnPost := evalHookBurn(c, in)
+		extraLen := 0
+		if caps.PostToolContext {
+			extraLen = c.deferredNotesLen(in.SessionID)
+		}
+		// Only fetch mid-turn bundles on PostToolUse when this harness emits
+		// PostToolContext directly; DeferredContextHook harnesses (Antigravity)
+		// fetch and ack directly on PreInvocation right before the model call,
+		// avoiding DeferredNotes eviction or DeferredStop drops.
+		burnRep, burnPost, burnAck := evalHookBurnOpts(c, in, caps.PostToolContext, extraLen)
 		if burnPost != nil {
 			postFns = append(postFns, burnPost)
 		}
@@ -479,7 +500,11 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			}
 		}
 		written := writeAdapterReply(stdout, adapter, rep)
-		if waitAck != nil && ((caps.PostToolContext && written) || deferredSaved) {
+		delivered := (caps.PostToolContext && written) || deferredSaved
+		if burnAck != nil && delivered {
+			burnAck()
+		}
+		if waitAck != nil && delivered {
 			waitAck()
 		}
 		runPostWrite(postFns...)

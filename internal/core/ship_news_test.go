@@ -291,7 +291,7 @@ func TestShipNewsHeldWhileAWaiterIsOpen(t *testing.T) {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false, false)
 		return err
 	})
 	if err != nil {
@@ -409,7 +409,7 @@ func (a *apEnv) takeStop(t *testing.T) []*SessionMessage {
 		if err != nil {
 			return err
 		}
-		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false)
+		taken, err = a.s.takeMessages(a.ctx, tx, x, "stop", false, false)
 		return err
 	})
 	if err != nil {

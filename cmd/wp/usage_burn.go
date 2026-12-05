@@ -658,9 +658,15 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 }
 
 // evalHookBurn evaluates one PostToolUse event for burn-rate alerts, CI lint
-// feedback, /wp btw/exe notes, and wp ship turn-end checks, returning a
-// canonical Reply plus an optional postWrite callback for background cleanup.
-func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
+// feedback, /wp btw/exe notes, wp ship turn-end checks, and active-session
+// bundled messages/decisions (WP-1869), returning a canonical Reply, an
+// optional postWrite callback for background cleanup, and an optional ack
+// callback that MUST run only after the reply is emitted.
+func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func(), func()) {
+	return evalHookBurnOpts(c, in, true, 0)
+}
+
+func evalHookBurnOpts(c *cli, in hookEventInput, allowBundle bool, extraLen int) (harness.Reply, func(), func()) {
 	burn, stop := c.burnText(&in)
 	if stop != "" {
 		post := func() {
@@ -671,12 +677,13 @@ func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 			}
 			fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
 		}
-		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post, nil
 	}
 	text := strings.TrimSpace(c.hookCILint(&in) + "\n" + burn)
 	if in.AgentID == "" {
 		text = strings.TrimSpace(text + "\n\n" + c.takeNotes(in.SessionID, in.TranscriptPath))
 	}
+	shipHandled := false
 	if in.AgentID == "" && in.ToolName == "Bash" && isShipCall(bashCommand(in.ToolInput)) {
 		if id := bashBackground(in.ToolResponse); id != "" {
 			c.noteShipBackground(in.SessionID, id)
@@ -687,27 +694,48 @@ func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 					StopReason string `json:"stopReason"`
 				}
 				_ = json.Unmarshal(stopBytes, &sr)
-				return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil
+				return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil, nil
 			}
-			text = more
+			if more != "" {
+				text = more
+				shipHandled = true
+			}
 		}
 	} else if in.AgentID == "" {
 		c.dropUnusedShipEnd(in.SessionID)
 	}
-	if text != "" {
-		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, nil
+	var ack func()
+	if allowBundle && in.AgentID == "" && !shipHandled {
+		if in.HookEventName == "" {
+			in.HookEventName = harness.EventPostToolUse
+		}
+		existingLen := extraLen + len(text)
+		if extraLen > 0 && len(text) > 0 {
+			existingLen += 2
+		}
+		var bundled string
+		bundled, ack = evalHookBundle(c, in, existingLen)
+		if bundled != "" {
+			text = joinParts(text, bundled)
+		}
 	}
-	return harness.Reply{}, nil
+	if text != "" {
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, nil, ack
+	}
+	return harness.Reply{}, nil, nil
 }
 
-// hookClaudeBurn is the PostToolUse hook: local only, never blocks.
+// hookClaudeBurn is the PostToolUse hook: never blocks, emits burn/lint/notes/
+// bundled messages and acks bundled delivery only after stdout write succeeds.
 func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 	var in hookEventInput
 	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil {
 		return
 	}
-	rep, post := evalHookBurn(c, in)
-	writeClaudeReply(stdout, rep)
+	rep, post, ack := evalHookBurn(c, in)
+	if writeClaudeReply(stdout, rep) && ack != nil {
+		ack()
+	}
 	if post != nil {
 		post()
 	}

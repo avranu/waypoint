@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -28,11 +29,15 @@ type SessionOutstanding struct {
 	// told them, can give an answer twice.
 	Requests   []string `json:"requests,omitempty"`
 	RequestIDs []int64  `json:"request_ids,omitempty"`
-	// Lines: the findings and the answers, to put before the agent.
+	// MessageIDs: queued session_messages bundled into Lines at the wait,
+	// marked delivered once the hook confirms it gave them (WP-1869).
+	MessageIDs []int64 `json:"message_ids,omitempty"`
+	// Lines: the findings, answers, and bundled news, to put before the agent.
 	Lines string `json:"lines,omitempty"`
 
 	todo      []CodeAuditFinding
 	decisions []*Request
+	messages  []*SessionMessage
 }
 
 // outstandingKind is the session_events kind that records what was named to a
@@ -48,13 +53,14 @@ const outstandingKind = "outstanding"
 // the whole list. Claude Code can drop the hook's answer after it is written,
 // and then the Stop stays quiet too: the cost WP-1861 accepts.
 const (
-	OutstandingAtWait = "wait"
-	OutstandingAtStop = "stop"
+	OutstandingAtWait        = "wait"
+	OutstandingAtWaitBundled = "wait_bundle"
+	OutstandingAtStop        = "stop"
 )
 
 // Empty says there is nothing to name.
 func (o *SessionOutstanding) Empty() bool {
-	return o == nil || (len(o.Findings) == 0 && len(o.Requests) == 0)
+	return o == nil || (len(o.Findings) == 0 && len(o.Requests) == 0 && len(o.MessageIDs) == 0)
 }
 
 // SessionOutstanding is what the actor's session can do while it waits, to
@@ -120,9 +126,10 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 	}
 	fresh := 0
-	if via == OutstandingAtWait {
+	isWait := via == OutstandingAtWait || via == OutstandingAtWaitBundled
+	if isWait {
 		for _, it := range out.Findings {
-			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, via, it)
+			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, OutstandingAtWait, it)
 			if err != nil {
 				return nil, err
 			}
@@ -168,7 +175,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 	if fresh == 0 {
 		out.Audit, out.Findings, out.todo = 0, nil, nil
 	}
-	if via == OutstandingAtWait {
+	if isWait {
 		where, args := decisionsWhere(actor, &AgentSession{ID: actor.Session}, false)
 		list, err := s.loadRequests(ctx, actor, true, where+` ORDER BY r.id LIMIT 50`, args...)
 		if err != nil {
@@ -187,6 +194,34 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		out.decisions = fitDecisions(list, outstandingRoom-len(outstandingLines(out)))
 		for _, r := range out.decisions {
 			out.RequestIDs = append(out.RequestIDs, r.ID)
+		}
+		// Only include bundled session_messages when the client declared it can
+		// ack them (OutstandingAtWaitBundled), so older wp binaries that don't
+		// send messages to /told never receive repeated messages (WP-1869).
+		if via == OutstandingAtWaitBundled {
+			rem := outstandingRoom - len(outstandingLines(out))
+			if len(out.todo) > 0 || len(out.decisions) > 0 {
+				rem -= 2
+			}
+			p, perr := s.sessionPause(ctx, actor.ID(), pausedAgent(actor))
+			if perr != nil {
+				s.log.WarnContext(ctx, "outstanding bundle: check pause", "session", actor.Session, "err", perr)
+			} else if p == nil {
+				var left sql.NullInt64
+				lerr := s.db.R.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&left)
+				if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
+					s.log.WarnContext(ctx, "outstanding bundle: check left_alone", "session", actor.Session, "err", lerr)
+				} else if lerr == nil && !left.Valid {
+					msgs, err := s.sessionBundleMessages(ctx, actor.Session, rem)
+					if err != nil {
+						return nil, err
+					}
+					out.messages = msgs
+					for _, m := range msgs {
+						out.MessageIDs = append(out.MessageIDs, m.ID)
+					}
+				}
+			}
 		}
 	}
 	for _, r := range out.decisions {
@@ -279,6 +314,12 @@ func outstandingLines(o *SessionOutstanding) string {
 		}
 		b.WriteString(text)
 	}
+	if text := MessagesText(o.messages); text != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(text)
+	}
 	return strings.TrimRight(b.String(), "\n")
 }
 
@@ -329,7 +370,7 @@ func (s *Service) SessionDecisionsTold(ctx context.Context, actor *Actor, ids []
 	}
 	return s.write(ctx, actor, func(t *tx) error {
 		// #nosec G202 -- only ? placeholders are joined in
-		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`,
+		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`,
 			append([]any{s.nowMS(), actor.Session, actor.ID()}, int64Args(ids)...)...)
 		return err
 	})

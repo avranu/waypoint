@@ -1027,9 +1027,19 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 				case "UserPromptSubmit":
 					via = "prompt"
 				}
-				if res.Messages, err = s.takeMessages(ctx, t, x, via, res.Pause != nil); err != nil {
+				if res.Messages, err = s.takeMessages(ctx, t, x, via, res.Pause != nil, len(res.Deliver) > 0); err != nil {
 					return err
 				}
+			}
+			// If a Stop is already continuing the agent (for a waking decision
+			// or message), bundle any remaining non-waking decided requests
+			// into this same turn so they don't linger (WP-1869).
+			if last && ev.Event == "Stop" && !ev.StopHookActive && !held && (len(res.Deliver) > 0 || len(res.Messages) > 0) {
+				extra, err := s.takeDecisions(ctx, t, actor, x, false, true)
+				if err != nil {
+					return err
+				}
+				res.Deliver = append(res.Deliver, extra...)
 			}
 			if last && ev.Event == "Stop" {
 				if delivered := len(res.Deliver) > 0 || len(res.Messages) > 0; delivered || !ev.quiet {
