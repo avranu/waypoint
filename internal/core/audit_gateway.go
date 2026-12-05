@@ -965,6 +965,9 @@ func (s *Service) StartGatewayTask(ctx context.Context, actor *Actor, jobID int6
 		_ = tl.CancelTask(bg, p, t.ID)
 		return nil, err
 	}
+	if j.auditID != 0 && gatewayModelName(t.ServedBy) != "" {
+		s.wakePRAuditPeerForAudit(context.WithoutCancel(ctx), j.auditID)
+	}
 	return s.gatewayView(ctx, j, t), nil
 }
 
@@ -1075,8 +1078,24 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 		v.ErrorKind, v.Error = gatewayWord(t.Error.Kind), excerpt(t.Error.Message, 600)
 	}
 	s.noteGatewayProgress(ctx, v)
+	recordServedBy := func() {
+		if v.Model == "" {
+			return
+		}
+		var cur string
+		if s.db.R.QueryRowContext(ctx, `SELECT served_by FROM gateway_tasks WHERE task_id = ?`, v.ID).Scan(&cur) == nil && cur == v.Model {
+			return
+		}
+		res, err := s.db.W.ExecContext(ctx, `UPDATE gateway_tasks SET served_by = ? WHERE task_id = ? AND served_by != ?`, v.Model, v.ID, v.Model)
+		if err != nil {
+			s.log.WarnContext(ctx, "gateway audit: record the task's model", "task", v.ID, "err", err)
+		} else if n, _ := res.RowsAffected(); n > 0 && j.auditID != 0 {
+			s.wakePRAuditPeerForAudit(context.WithoutCancel(ctx), j.auditID)
+		}
+	}
 	switch v.Status {
 	case "queued", "running":
+		recordServedBy()
 		v.Text, v.JSON = "", nil
 		return v
 	case GatewayTaskSucceeded:
@@ -1109,11 +1128,7 @@ func (s *Service) gatewayView(ctx context.Context, j *gatewayJob, t *gatewayTask
 		v.Status, v.RetryAfter = GatewayTaskUnknown, int(gatewayBusyRetry.Seconds())
 		return v
 	}
-	if v.Model != "" {
-		if _, err := s.db.W.ExecContext(ctx, `UPDATE gateway_tasks SET served_by = ? WHERE task_id = ? AND served_by != ?`, v.Model, v.ID, v.Model); err != nil {
-			s.log.WarnContext(ctx, "gateway audit: record the task's model", "task", v.ID, "err", err)
-		}
-	}
+	recordServedBy()
 	return v
 }
 
