@@ -293,3 +293,226 @@ func TestQueuedAuditRechecksOwner(t *testing.T) {
 		t.Fatalf("audit = %s %q", got.Status, got.Error)
 	}
 }
+
+// WP-2190, audit #2882.1: a babysit arming started on the armer's runner
+// stops sending them rounds once they leave the project.
+func TestArmedBabysitRechecksArmer(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM babysits WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	bob := be.user("bob", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "bob", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	be.runner(bob, "bobs", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}} })
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = ?, armed_agent = '' WHERE id = ?`, be.s.nowMS(), bob.User.ID, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.maybeAutoMerge(be.ctx, pr.ID)
+	be.s.Wait()
+	b := be.babysit()
+	if b == nil || b.ownerID != bob.User.ID || b.ownerProject != be.p.ID {
+		t.Fatalf("armed babysit = %+v", b)
+	}
+	if err := be.s.RemoveMember(be.ctx, be.admin, be.p.Key, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	be.ci("7777777aaaa", CheckFailed)
+	be.step()
+	if n := len(be.jobs()); n != 0 {
+		t.Fatalf("removed armer's runner was given %d rounds", n)
+	}
+	if b := be.babysit(); b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "member") {
+		t.Fatalf("babysit = %s %q", b.State, b.Wait)
+	}
+}
+
+// WP-2190, audit #2882.1: a rule with no project (an admin's) holds its
+// saver to the pull request's project.
+func TestAdminRuleBabysitRechecksSaver(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	bob := be.user("bob", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "bob", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	a := &Automation{ID: 1, Name: "Babysit everything", savedBy: bob.User.ID}
+	b, err := be.s.StartBabysit(be.ctx, &Actor{User: be.admin.User, Automation: a.ref()}, pr.ID, BabysitInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ownerID != bob.User.ID || b.ownerProject != be.p.ID {
+		t.Fatalf("babysit owner = %d in project %d", b.ownerID, b.ownerProject)
+	}
+	be.s.Wait()
+	if err := be.s.RemoveMember(be.ctx, be.admin, be.p.Key, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	if why, _ := be.s.babysitGateFor(be.ctx, be.babysit(), be.pr(7)); !strings.Contains(why, "member") {
+		t.Fatalf("round gate = %q", why)
+	}
+}
+
+// WP-2190, audit #2882.1: a babysit recovered onto the project's fallback
+// owner holds that owner to the project.
+func TestRecoveredBabysitHoldsFallbackOwner(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	bob := be.user("bob", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "bob", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, bob, pr.ID, BabysitInput{}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	b := be.babysit()
+	if b.ownerProject != 0 {
+		t.Fatalf("a person's own babysit is held to project %d", b.ownerProject)
+	}
+	be.runnerOnline()
+	if !be.s.maybeRecoverBabysitOwner(be.ctx, b, be.pr(7)) {
+		t.Fatal("not recovered onto the project's owner")
+	}
+	if b := be.babysit(); b.ownerID != be.admin.User.ID || b.ownerProject != be.p.ID {
+		t.Fatalf("recovered babysit = owner %d project %d", b.ownerID, b.ownerProject)
+	}
+}
+
+// WP-2190, audit #2882.5: the saver taking a rule's babysit on as their own
+// (they can still edit through another project) drops the rule's project.
+func TestTakingOverARulesBabysitDropsItsProject(t *testing.T) {
+	be := newBabysitEnv(t)
+	bob, pr := automationBabysit(t, be)
+	other := be.project(be.admin, "Third", "kanban")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, other.ID, be.f.ID, pr.Repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, other.Key, "bob", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	// It was resumed since, so the rule no longer pins it.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET started_via = ?, started_by = NULL, state = ? WHERE pr_id = ?`, viaResume, BabysitNeedsPerson, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if why, _ := be.s.babysitGateFor(be.ctx, be.babysit(), be.pr(7)); !strings.Contains(why, "member") {
+		t.Fatalf("before: round gate = %q", why)
+	}
+	if _, err := be.s.StartBabysit(be.ctx, bob, pr.ID, BabysitInput{}); err != nil {
+		t.Fatal(err)
+	}
+	b := be.babysit()
+	if b.ownerID != bob.User.ID || b.ownerProject != 0 || b.StartedBy != "bob" {
+		t.Fatalf("taken over: owner %d project %d by %q", b.ownerID, b.ownerProject, b.StartedBy)
+	}
+	if why, _ := be.s.babysitOwnerAccess(be.ctx, b); why != "" {
+		t.Fatalf("after: owner access = %q", why)
+	}
+}
+
+// heldRound adds a held change to b's rounds and returns it.
+func heldRound(b *Babysit, state string) *BabysitRound {
+	b.Rounds = append(b.Rounds, BabysitRound{N: 1, SHA: "7777777aaaa", Held: &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "x", State: state}})
+	return &b.Rounds[len(b.Rounds)-1]
+}
+
+// WP-2190, audit #2882.3: a held change judged safe for a removed saver
+// isn't asked of them (they couldn't file it, nor have it pushed): it fails,
+// once.
+func TestHeldChangeOfRemovedSaverIsntAsked(t *testing.T) {
+	be := newBabysitEnv(t)
+	automationBabysit(t, be)
+	b := be.babysit()
+	r := heldRound(b, heldJudging)
+	be.s.applyHeld(be.ctx, b, be.pr(7), r, false)
+	var reqs, jobs int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT (SELECT count(*) FROM requests WHERE tool_use_id LIKE ?), (SELECT count(*) FROM runner_jobs WHERE source = ?)`, heldRequestKey+"%", babysitHeldSource).Scan(&reqs, &jobs); err != nil {
+		t.Fatal(err)
+	}
+	if reqs != 0 || jobs != 0 || r.Held.State != heldFailed || !strings.Contains(r.Held.Why, "member") {
+		t.Fatalf("held: %d requests, %d jobs, %s %q", reqs, jobs, r.Held.State, r.Held.Why)
+	}
+	if be.s.heldWait(be.ctx, b, be.pr(7), r) {
+		t.Fatal("a failed held change still holds the babysit")
+	}
+}
+
+// WP-2190, audit #2882.6: an approved held change whose owner can't be read
+// for a moment stays approved, and the next step pushes it.
+func TestApprovedHeldPushSurvivesUnreadableOwner(t *testing.T) {
+	be := newBabysitEnv(t)
+	pr := be.open()
+	bob := be.user("bob", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "bob", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	be.runner(bob, "bobs", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}} })
+	a := &Automation{ID: 1, ProjectID: be.p.ID, Name: "Babysit", savedBy: bob.User.ID}
+	if _, err := be.s.StartBabysit(be.ctx, &Actor{User: be.admin.User, Automation: a.ref()}, pr.ID, BabysitInput{}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	b := be.babysit()
+	r := heldRound(b, heldJudging)
+	if err := be.s.askHeld(be.ctx, b, be.pr(7), r); err != nil || r.Held.State != heldAsked {
+		t.Fatalf("asked: %s %v", r.Held.State, err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE requests SET state = ?, answer = ? WHERE id = ?`, RequestAnswered, heldPush, r.Held.Request); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := func(v any) {
+		t.Helper()
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE users SET disabled = ? WHERE id = ?`, v, bob.User.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	unreadable("unreadable")
+	be.s.applyHeld(be.ctx, b, be.pr(7), r, true)
+	unreadable(0)
+	if r.Held.State != heldAsked {
+		t.Fatalf("held after a failed read = %s %q", r.Held.State, r.Held.Why)
+	}
+	b = be.babysit()
+	r = &b.Rounds[len(b.Rounds)-1]
+	if !be.s.heldWait(be.ctx, b, be.pr(7), r) || r.Held.State != heldApplying || r.Held.Job == 0 {
+		t.Fatalf("held on the next step = %s %q", r.Held.State, r.Held.Why)
+	}
+}
+
+// WP-2190: an admin's rule runs on its saver's runners only while they are
+// an admin.
+func TestAdminRuleRunnerStepRechecksAdmin(t *testing.T) {
+	ae := newAgentEnv(t)
+	carol := ae.user("carol", true)
+	box := ae.runner(carol, "carols", func(r *RunnerRegistration) {
+		r.AllowedDirs = []string{"/work"}
+		r.CLIs = []RunnerCLI{{Name: "claude"}}
+	})
+	name := "Carol's rule"
+	a, err := ae.s.CreateAdminAutomation(ae.ctx, carol, AutomationInput{Name: &name, Rule: &Rule{Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{Type: "run_command", Extra: map[string]any{"command": "echo hi", "dir": "/work"}}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE users SET is_admin = 0 WHERE id = ?`, carol.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.RunAutomationNow(ae.ctx, ae.admin, a.ID, nil, ""); err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	if w := ae.rpoll(carol, box); w.Job != nil {
+		t.Fatalf("a former admin's runner was handed the admin rule's job: %+v", w.Job)
+	}
+	runs := ae.env.runs(a)
+	if len(runs) != 1 {
+		t.Fatalf("runs = %+v", runs)
+	}
+	if r := ae.runStatus(runs[0]); r.Status != RunFailed || !strings.Contains(r.Error, "admin") {
+		t.Fatalf("run = %s %q", r.Status, r.Error)
+	}
+}

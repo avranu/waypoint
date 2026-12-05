@@ -92,8 +92,9 @@ type Babysit struct {
 	// early is set while earlyRound sends a round before the head's CI
 	// finished, for the round it records.
 	early *earlyCI
-	// ownerProject is the project whose membership ownerID must keep (the
-	// starting automation's), 0 when no project rule started it.
+	// ownerProject is the project whose membership ownerID must keep when
+	// Waypoint put the rounds on their runners (an automation's saver, an
+	// armer, a project's fallback owner), 0 when they started it themselves.
 	ownerProject int64
 }
 
@@ -334,10 +335,15 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 		return nil, invalid("this pull request is from outside and must be approved by a person before babysitting")
 	}
 	// The rule's saver may have been disabled or removed since (WP-2190);
-	// the babysit keeps the rule's project, which each round checks again.
+	// the babysit keeps the rule's project, which each round checks again. A
+	// rule with no project (an admin's) holds them to the pull request's.
 	var ownerProject int64
 	if actor.Automation != nil {
-		ownerProject = actor.Automation.ProjectID
+		if ownerProject = actor.Automation.ProjectID; ownerProject == 0 {
+			if ownerProject, err = s.babysitOwnerProject(ctx, s.db.R, pr, owner); err != nil {
+				return nil, err
+			}
+		}
 		if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject); denied != "" {
 			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
 		}
@@ -354,6 +360,13 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 			}
 		} else if resolved != 0 {
 			owner = resolved
+		}
+		// The project's fallback owner, not the person asking, does the
+		// rounds: they are held to that project as an automation's are.
+		if owner != actor.ID() {
+			if ownerProject, err = s.babysitOwnerProject(ctx, s.db.R, pr, owner); err != nil {
+				return nil, err
+			}
 		}
 	}
 	existing, err := s.activeBabysit(ctx, s.db.R, pr.ID)
@@ -402,8 +415,9 @@ func planningModel(model string) bool {
 }
 
 // startBabysit starts a babysit with owner's runners doing its rounds.
-// ownerProject is the project owner must stay a member of (an automation's),
-// 0 when no project rule starts it; it is recorded only on a new babysit.
+// ownerProject is the project owner must stay a member of when Waypoint
+// picked them (an automation's, babysitOwnerProject), 0 when they start it on
+// their own runner; it is recorded only on a new babysit or a takeover.
 func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullRequest, owner, ownerProject int64, model, via string, notify, blocking bool) (*Babysit, error) {
 	return s.startBabysitOpts(ctx, actor, pr, owner, ownerProject, model, via, notify, blocking, false)
 }
@@ -476,11 +490,13 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 			// the project fallback they would get on a new babysit): a refused
 			// takeover leaves another person's runner, and their consent isn't
 			// this person's to give.
-			if personDirect && !automationPinned && b.ownerID == owner && (b.StartedBy == "" || b.Agent != "") {
-				if _, err := t.ExecContext(ctx, `UPDATE babysits SET started_by = ?, started_agent = '', started_via = ?, updated_at = ? WHERE id = ?`, actor.User.ID, via, now, b.ID); err != nil {
+			// The project the owner is held to becomes this request's: none
+			// when the person takes it on their own runner (WP-2190).
+			if personDirect && !automationPinned && b.ownerID == owner && (b.StartedBy == "" || b.Agent != "" || b.ownerProject != ownerProject) {
+				if _, err := t.ExecContext(ctx, `UPDATE babysits SET started_by = ?, started_agent = '', started_via = ?, owner_project_id = ?, updated_at = ? WHERE id = ?`, actor.User.ID, via, ownerProject, now, b.ID); err != nil {
 					return err
 				}
-				b.StartedBy, b.Agent, b.Via = actor.User.Username, "", via
+				b.StartedBy, b.Agent, b.Via, b.ownerProject = actor.User.Username, "", via, ownerProject
 			}
 			// A babysit that arming a merge started has no session (the system
 			// started it), and one whose session ended has nobody to tell: the
@@ -1258,7 +1274,14 @@ func (s *Service) babysitArmedWithActor(ctx context.Context, actor *Actor, pr *P
 	if actor != nil && actor.Session != 0 {
 		sys.Session = actor.Session
 	}
-	if _, err := s.startBabysit(ctx, &sys, pr, owner, 0, "", "automation", false, false); err != nil {
+	// Waypoint picks the armer's (or another's) runner: they are held to the
+	// project as an automation's saver is (WP-2190).
+	ownerProject, err := s.babysitOwnerProject(ctx, s.db.R, pr, owner)
+	if err != nil {
+		s.log.WarnContext(ctx, "read the project of an armed pull request's babysit owner", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return false
+	}
+	if _, err := s.startBabysit(ctx, &sys, pr, owner, ownerProject, "", "automation", false, false); err != nil {
 		s.log.WarnContext(ctx, "babysit an armed pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false
 	}

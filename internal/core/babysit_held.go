@@ -98,6 +98,17 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			return false
 		}
 	case heldAsked:
+		// Approved, but not pushed yet: its push couldn't be started when the
+		// answer came (a failed read), or the answer's event was missed.
+		if s.heldPushApproved(ctx, h) {
+			h.Why = "a person approved it"
+			s.applyHeld(ctx, b, pr, r, true)
+			if h.State != heldAsked {
+				return s.heldWait(ctx, b, pr, r)
+			}
+			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
+			return true
+		}
 		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
 		if pr.QueuedAt != nil {
 			s.leaveQueueWhy(ctx, pr, b.Wait)
@@ -107,6 +118,21 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 		return false
 	}
 	return true
+}
+
+// heldPushApproved: the request h filed was answered "Push it".
+func (s *Service) heldPushApproved(ctx context.Context, h *HeldEdit) bool {
+	if h.Request == 0 {
+		return false
+	}
+	var state, answer string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT state, answer FROM requests WHERE id = ?`, h.Request).Scan(&state, &answer); err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read a held change's request", "request", h.Request, "err", err)
+		}
+		return false
+	}
+	return state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
 }
 
 // heldKey is the key of a round's request.
@@ -271,6 +297,16 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 		h.State, h.Why = heldFailed, "no one could be asked to approve it: the babysit's owner can't sign in ("+h.Why+")"
 		return nil
 	}
+	// An owner who may no longer have the babysit's work (WP-2190) would be
+	// asked to approve a push applyHeld refuses them, in a project they may
+	// not file in: nobody is asked. A failed read is tried again.
+	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
+		if transient {
+			return errors.New(why)
+		}
+		h.State, h.Why = heldFailed, "no one could be asked to approve it: "+why+" ("+h.Why+")"
+		return nil
+	}
 	title := fmt.Sprintf("%s#%d: push a round's change to %s?", pr.Repo, pr.Number, excerpt(strings.Join(h.Files, ", "), 80))
 	var head, tail strings.Builder
 	fmt.Fprintf(&head, "Babysitting round %d on %s#%d (%q) changed protected files (%s), which can only be pushed once someone has judged that they can't weaken what CI checks or reach secrets. Why it's yours: %s.\n\n",
@@ -310,7 +346,17 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 	tail.WriteString(" If nobody answers, it stays unpushed and the pull request stays out of the merge line. If the answer is no, it stays unpushed, and " + unfixed + " until another round or a person fixes it.\n\n" + pr.URL)
 	in := RequestInput{Kind: RequestQuestion, Title: title, Body: head.String() + tail.String(),
 		Questions: []Question{{Question: "Push this change to the pull request?", Choices: []Choice{{Label: heldPush}, {Label: heldLeave}}}}, ToolUseID: key, Followup: "never"}
-	projectKey, err := s.attachedProjectKey(ctx, pr.ForgeID, pr.Repo)
+	// The owner is asked in the project they are held to, which they are a
+	// member of; else in the repository's first.
+	var projectKey string
+	if b.ownerProject != 0 {
+		var p *Project
+		if p, err = s.projectByID(ctx, s.db.R, b.ownerProject); err == nil {
+			projectKey = p.Key
+		}
+	} else {
+		projectKey, err = s.attachedProjectKey(ctx, pr.ForgeID, pr.Repo)
+	}
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read the project to ask about a held change", "repo", pr.Repo, "number", pr.Number, "err", err)
@@ -396,9 +442,15 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 	if why, _ := s.babysitGateFor(ctx, b, pr); why == "" {
 		s.maybeRecoverBabysitOwner(ctx, b, pr)
 	}
-	// The push goes to the owner's runner as a round does: a rule's saver who
-	// left the project since gets none (WP-2190).
-	if why, _ := s.babysitOwnerAccess(ctx, b); why != "" {
+	// The push goes to the owner's runner as a round does: an owner Waypoint
+	// picked who left the project since gets none (WP-2190). A failed read
+	// leaves an approved change approved, for heldWait to push on the next
+	// step; one not yet approved goes to askHeld, which tries again too.
+	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
+		if transient && approved {
+			h.State = heldAsked
+			return
+		}
 		cant(why)
 		return
 	}
