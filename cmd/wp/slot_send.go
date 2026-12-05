@@ -91,18 +91,11 @@ func slotSnapshot(dir, name string) ([]core.SlotHolder, []core.SlotWaiter) {
 		since, _ := strconv.ParseInt(line[1], 10, 64)
 		holders = append(holders, core.SlotHolder{Slot: idx, PID: pid, Since: since})
 	}
-	queues, _ := filepath.Glob(filepath.Join(dir, name+".*.queue"))
-	for _, p := range queues {
-		pid, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), name+"."), ".queue"))
-		if err != nil || pid == os.Getpid() || !slotPidAlive(pid) {
+	for _, w := range slotLiveWaiters(dir, name) {
+		if w.pid == os.Getpid() {
 			continue
 		}
-		b, err := os.ReadFile(p) // #nosec G304 -- our own directory
-		var q queueRec
-		if err != nil || json.Unmarshal(b, &q) != nil {
-			continue
-		}
-		waiters = append(waiters, core.SlotWaiter{PID: pid, Since: q.Since, Class: q.Class, BehindOwn: q.BehindOwn})
+		waiters = append(waiters, core.SlotWaiter{PID: w.pid, Since: w.q.Since, Class: w.q.Class, BehindOwn: w.q.BehindOwn})
 	}
 	return holders, waiters
 }

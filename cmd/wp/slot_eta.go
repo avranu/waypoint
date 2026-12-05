@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bufio"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -15,10 +14,11 @@ import (
 	"time"
 )
 
-// slotRunRec is one finished run, a line of runs.jsonl.
+// slotRunRec is one finished successful run, projected from waits.jsonl
+// (WP-2040 consolidated runs.jsonl into waits.jsonl).
 type slotRunRec struct {
 	Name string  `json:"name"` // the slot
-	Cmd  string  `json:"cmd"`  // slotCmdKey
+	Cmd  string  `json:"cmd"`  // normalized command key
 	Repo string  `json:"repo"` // slotRepoKey
 	At   int64   `json:"at"`   // unix seconds, when it ended
 	Secs float64 `json:"secs"`
@@ -26,6 +26,7 @@ type slotRunRec struct {
 
 // slotHolder is a command holding a slot.
 type slotHolder struct {
+	Slot    int // slot index from NAME.IDX.lock
 	Pid     int // the wp holding it; 0 when the lock file doesn't say
 	Cmd     string
 	Session string // the Claude Code session it runs in; "" when the lock file doesn't say
@@ -33,10 +34,7 @@ type slotHolder struct {
 }
 
 const (
-	slotRunsFile   = "runs.jsonl"
-	slotRunsLock   = "runs.jsonl.flock"
 	slotRunsRecent = 10
-	slotRunsKeep   = 200
 	slotETAPad     = 1.2
 )
 
@@ -49,22 +47,25 @@ func slotCmdKey(args string) string {
 	return strings.TrimSpace(args)
 }
 
-// slotRunKey is the command as a run records it: the words after the "--"
-// that is one of wp's own arguments, else the command run (without the -json
-// that goTestJSON adds to a go test, so a ship check and wp testsum of the
-// same command share a history).
+// slotRunKey is the command as a run records it: the command argv itself when
+// provided (without the -json that goTestJSON adds, so ship check, testsum,
+// and slot run share one history even when the command contains "--"), else
+// what follows "--" in wp's arguments.
 func slotRunKey(osArgs, argv []string) string {
+	if len(argv) > 0 {
+		if len(argv) > 2 && argv[0] == "go" && argv[1] == "test" && argv[2] == "-json" {
+			argv = append([]string{"go", "test"}, argv[3:]...)
+		}
+		return slotHistoryKey(strings.Join(argv, " "))
+	}
 	if len(osArgs) > 1 {
 		for i, a := range osArgs[1:] {
 			if a == "--" {
-				return strings.TrimSpace(slotField(strings.Join(osArgs[1:][i+1:], " ")))
+				return slotHistoryKey(strings.Join(osArgs[1:][i+1:], " "))
 			}
 		}
 	}
-	if len(argv) > 2 && argv[0] == "go" && argv[1] == "test" && argv[2] == "-json" {
-		argv = append([]string{"go", "test"}, argv[3:]...)
-	}
-	return strings.TrimSpace(slotField(strings.Join(argv, " ")))
+	return ""
 }
 
 // slotRepoKey names the repository the command runs in, the same for all its
@@ -92,9 +93,10 @@ func slotRepoKeyIn(dir string) string {
 // slotMedianRun is the median duration of the latest runs of the command in
 // the repo (repo "": anywhere); ok says there are any.
 func slotMedianRun(recs []slotRunRec, name, cmd, repo string) (time.Duration, bool) {
+	want := slotHistoryKey(cmd)
 	var secs []float64
 	for _, r := range recs {
-		if r.Name == name && r.Cmd == cmd && (repo == "" || r.Repo == repo) {
+		if r.Name == name && slotHistoryKey(r.Cmd) == want && (repo == "" || r.Repo == repo) {
 			secs = append(secs, r.Secs)
 		}
 	}
@@ -133,6 +135,84 @@ func slotWaitETA(recs []slotRunRec, name string, holders []slotHolder, queued in
 	}
 	sort.Slice(free, func(i, j int) bool { return free[i] < free[j] })
 	return free[0], true
+}
+
+// slotHoldersIn returns the holders currently occupying a slot index in allowed.
+func slotHoldersIn(holders []slotHolder, allowed []int) []slotHolder {
+	var out []slotHolder
+	for _, h := range holders {
+		if slices.Contains(allowed, h.Slot) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// slotWaitETAFor estimates how long a new arrival that may use any slot in
+// allowed (out of n slots) will wait, accounting for short/long slot
+// partitioning and each earlier waiter's allowed slots (WP-2040).
+func slotWaitETAFor(recs []slotRunRec, name string, n int, holders []slotHolder, waiters []slotWaiter, allowed []int, run time.Duration) (time.Duration, bool) {
+	if len(allowed) == 0 || n <= 0 || len(slotHoldersIn(holders, allowed)) == 0 {
+		return 0, false
+	}
+	held := make(map[int]slotHolder, len(holders))
+	for _, h := range holders {
+		held[h.Slot] = h
+	}
+	freeAt := make([]time.Duration, n)
+	known := make([]bool, n)
+	for s := range n {
+		h, ok := held[s]
+		if !ok {
+			known[s] = true
+			continue
+		}
+		if usual, ok := slotMedianRun(recs, name, h.Cmd, ""); ok {
+			freeAt[s] = max(0, usual-h.Elapsed)
+			known[s] = true
+		}
+	}
+	for _, s := range allowed {
+		if s < 0 || s >= n || !known[s] {
+			return 0, false
+		}
+	}
+	allSlots := make([]int, n)
+	for i := range n {
+		allSlots[i] = i
+	}
+	for _, w := range waiters {
+		wSlots := w.q.Order
+		if len(wSlots) == 0 {
+			wSlots = allSlots
+		}
+		best := -1
+		for _, s := range wSlots {
+			if s < 0 || s >= n || !known[s] {
+				continue
+			}
+			if best < 0 || freeAt[s] < freeAt[best] {
+				best = s
+			}
+		}
+		if best < 0 {
+			continue
+		}
+		dur := run
+		if w.q.Cmd != "" {
+			if m, ok := slotMedianRun(recs, name, w.q.Cmd, ""); ok {
+				dur = m
+			}
+		}
+		freeAt[best] += dur
+	}
+	wait := freeAt[allowed[0]]
+	for _, s := range allowed[1:] {
+		if freeAt[s] < wait {
+			wait = freeAt[s]
+		}
+	}
+	return wait, true
 }
 
 // slotETAMessage is what the command tells the agent: "" when there is no
@@ -174,63 +254,29 @@ func slotETAMessage(name string, queued bool, wait, run time.Duration, advice bo
 	return fmt.Sprintf("%s If you have other work to do in the meantime, handle it while you wait. Otherwise, end your turn and you'll be notified when the %s concludes.", head, what)
 }
 
-// slotRuns reads the record of finished runs (none when it can't be read).
-func slotRuns(dir string) []slotRunRec {
-	f, err := os.Open(filepath.Join(dir, slotRunsFile)) // #nosec G304 -- our own directory
-	if err != nil {
-		return nil
-	}
-	defer func() { _ = f.Close() }()
+// slotRunsFrom projects completed, non-failed waitRec entries into slotRunRecs
+// for ETA estimation.
+func slotRunsFrom(recs []waitRec) []slotRunRec {
 	var out []slotRunRec
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		var r slotRunRec
-		if json.Unmarshal(sc.Bytes(), &r) == nil && r.Secs >= 0 {
-			out = append(out, r)
+	for _, r := range recs {
+		if r.GaveUp || r.Failed || r.Secs < 0 || (r.Exit != nil && *r.Exit != 0) {
+			continue
 		}
+		out = append(out, slotRunRec{
+			Name: r.Name,
+			Cmd:  slotHistoryKey(r.Cmd),
+			Repo: r.Repo,
+			At:   r.At,
+			Secs: float64(r.Secs),
+		})
 	}
 	return out
 }
 
-// slotRecordRun appends a finished run to the record, trimming it to the
-// latest lines now and then, under the record's lock. Best effort.
-func slotRecordRun(dir string, r slotRunRec) {
-	b, err := json.Marshal(r)
-	if err != nil {
-		return
-	}
-	locked := false
-	if lf, err := os.OpenFile(filepath.Join(dir, slotRunsLock), os.O_CREATE|os.O_RDWR, 0o600); err == nil { // #nosec G304 -- our own directory
-		defer func() { _ = lf.Close() }()
-		if unlock, err := fileLock(lf); err == nil {
-			defer unlock()
-			locked = true
-		}
-	}
-	p := filepath.Join(dir, slotRunsFile)
-	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- our own directory
-	if err != nil {
-		return
-	}
-	_, _ = f.Write(append(b, '\n'))
-	_ = f.Close()
-	if st, err := os.Stat(p); err == nil && locked && st.Size() > 256<<10 {
-		if all := slotRuns(dir); len(all) > slotRunsKeep {
-			var sb strings.Builder
-			for _, x := range all[len(all)-slotRunsKeep:] {
-				line, _ := json.Marshal(x)
-				sb.Write(line)
-				sb.WriteByte('\n')
-			}
-			if tmp, err := os.CreateTemp(dir, slotRunsFile+".*.tmp"); err == nil {
-				_, werr := tmp.WriteString(sb.String())
-				cerr := tmp.Close()
-				if werr != nil || cerr != nil || os.Rename(tmp.Name(), p) != nil {
-					_ = os.Remove(tmp.Name())
-				}
-			}
-		}
-	}
+// slotRuns reads the record of finished successful runs from waits.jsonl
+// (none when it can't be read).
+func slotRuns(dir string) []slotRunRec {
+	return slotRunsFrom(readWaitRecs(dir))
 }
 
 // slotHolders are the commands holding slots called name.
@@ -238,6 +284,10 @@ func slotHolders(dir, name string) []slotHolder {
 	files, _ := filepath.Glob(filepath.Join(dir, name+".*.lock"))
 	var out []slotHolder
 	for _, p := range files {
+		idx, err := strconv.Atoi(strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), name+"."), ".lock"))
+		if err != nil {
+			continue
+		}
 		f, err := os.OpenFile(p, os.O_RDWR, 0o600) // #nosec G304 -- from our own directory
 		if err != nil {
 			continue
@@ -267,13 +317,13 @@ func slotHolders(dir, name string) []slotHolder {
 			continue
 		}
 		pid, _ := strconv.Atoi(parts[0])
-		out = append(out, slotHolder{Pid: pid, Cmd: cmd, Session: session, Elapsed: time.Since(time.Unix(ts, 0))})
+		out = append(out, slotHolder{Slot: idx, Pid: pid, Cmd: cmd, Session: session, Elapsed: time.Since(time.Unix(ts, 0))})
 	}
 	return out
 }
 
 func slotWaiterPath(dir, name string) string {
-	return filepath.Join(dir, fmt.Sprintf("%s.%d.wait", name, os.Getpid()))
+	return filepath.Join(dir, fmt.Sprintf("%s.%d.queue", name, os.Getpid()))
 }
 
 // slotSession is the Claude Code session this process runs in ("" outside
@@ -294,119 +344,192 @@ func slotOwn(recorded string, pid int, session string, young bool) bool {
 	return young
 }
 
+// slotWaiterFile holds this process's locked NAME.PID.queue file.
+type slotWaiterFile struct {
+	path string
+	f    *os.File
+}
+
+// slotOpenWaiter atomically writes and locks NAME.PID.queue under a temp name
+// before renaming it into place, so no reader ever sees an unlocked or half-
+// written file (WP-1876, WP-2040).
+func slotOpenWaiter(dir, name string, q queueRec) *slotWaiterFile {
+	p := slotWaiterPath(dir, name)
+	f := writeLockedWaiter(p, q)
+	if f == nil {
+		return nil
+	}
+	return &slotWaiterFile{path: p, f: f}
+}
+
+func writeLockedWaiter(p string, q queueRec) *os.File {
+	q.Locked = true
+	b, err := json.Marshal(q)
+	if err != nil {
+		return nil
+	}
+	tmp := p + ".new"
+	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304 -- our own directory
+	if err != nil {
+		return nil
+	}
+	if _, err := f.Write(b); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil
+	}
+	if ok, err := slotTryLock(f); !ok || err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return nil
+	}
+	return f
+}
+
+// replace atomically swaps the waiter file's content for q while keeping the
+// path locked continuously (no torn read or unlocked window).
+func (w *slotWaiterFile) replace(q queueRec) {
+	if w == nil || w.path == "" {
+		return
+	}
+	nf := writeLockedWaiter(w.path, q)
+	if nf == nil {
+		return
+	}
+	old := w.f
+	w.f = nf
+	if old != nil {
+		_ = old.Close()
+	}
+}
+
+// close removes the waiter file and releases its lock. Safe to call twice.
+func (w *slotWaiterFile) close() {
+	if w == nil {
+		return
+	}
+	if w.path != "" {
+		_ = os.Remove(w.path)
+		w.path = ""
+	}
+	if w.f != nil {
+		_ = w.f.Close()
+		w.f = nil
+	}
+}
+
 // slotAddWaiter registers this process as waiting from now, for any slot.
 func slotAddWaiter(dir, name string) (remove func()) {
 	return slotAddWaiterFor(dir, name, time.Now(), nil)
 }
 
 // slotAddWaiterFor registers this process as waiting since arrival for the
-// slots in order (nil, which only slotAddWaiter passes: none is recorded);
-// the result removes it. The file is written and
-// locked under another name first, so nobody finds it unlocked and takes it
-// for a dead waiter's. Waiters are served by arrival (slotBlockedSlots).
+// slots in order (nil: none is recorded); the result removes it.
 func slotAddWaiterFor(dir, name string, arrival time.Time, order []int) (remove func()) {
-	p := slotWaiterPath(dir, name)
-	tmp := p + ".new"
-	line := strconv.FormatInt(arrival.UnixNano(), 10) + "\t" + slotField(slotSession()) + "\t" + slotOrderField(order)
-	f, err := os.OpenFile(tmp, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0o600) // #nosec G304 -- our own directory
-	if err != nil {
+	wf := slotOpenWaiter(dir, name, queueRec{
+		Since:   arrival.Unix(),
+		SinceNS: arrival.UnixNano(),
+		Session: slotSession(),
+		Order:   order,
+	})
+	if wf == nil {
 		return func() {}
 	}
-	if _, err := f.WriteString(line); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return func() {}
-	}
-	if ok, err := slotTryLock(f); !ok || err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return func() {}
-	}
-	if err := os.Rename(tmp, p); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmp)
-		return func() {}
-	}
-	return func() {
-		_ = os.Remove(p)
-		_ = f.Close()
-	}
-}
-
-// slotOrderField is the slots as comma-separated numbers.
-func slotOrderField(order []int) string {
-	s := make([]string, len(order))
-	for i, v := range order {
-		s[i] = strconv.Itoa(v)
-	}
-	return strings.Join(s, ",")
-}
-
-// slotWaiterLine parses a waiter file: when it began (unix ns), its session
-// ("": not recorded, by a wp from before it was) and the slots it may take
-// (nil: any, as a wp from before they were recorded).
-func slotWaiterLine(b []byte) (at int64, session string, order []int, ok bool) {
-	f := strings.SplitN(strings.TrimSpace(string(b)), "\t", 3)
-	at, err := strconv.ParseInt(f[0], 10, 64)
-	if len(f) > 1 {
-		session = f[1]
-	}
-	if len(f) > 2 {
-		for _, v := range strings.Split(f[2], ",") {
-			if n, err := strconv.Atoi(v); err == nil {
-				order = append(order, n)
-			}
-		}
-	}
-	return at, session, order, err == nil
+	return wf.close
 }
 
 // slotWaiter is a live waiter of a slot name.
 type slotWaiter struct {
-	pid     int
-	at      int64 // unix ns
-	session string
-	order   []int     // nil: an older wp's waiter, which recorded none
-	seen    time.Time // when its file was last refreshed (its last poll)
+	name string
+	pid  int
+	at   int64 // unix ns
+	q    queueRec
+	seen time.Time // when its file was last refreshed (its last poll)
 }
 
-// slotLiveWaiters are the waiters of name whose process still holds its file
-// (the lock goes with the process, however it died); the file of one that
-// doesn't is removed. This process's own is among them.
+// slotLiveWaiters are the live waiters of name.
 func slotLiveWaiters(dir, name string) []slotWaiter {
+	return slotLiveWaitersAll(dir, name)
+}
+
+// slotLiveWaitersAll reads live NAME.PID.queue files (for one name, or all
+// names when name == ""). Files written with Locked:true are verified via
+// flock (the lock goes with the process, however it died); legacy unlocked
+// .queue files fall back to slotPidAlive. Dead files are removed.
+func slotLiveWaitersAll(dir, name string) []slotWaiter {
 	var ws []slotWaiter
-	files, _ := filepath.Glob(filepath.Join(dir, name+".*.wait"))
+	pat := "*.queue"
+	if name != "" {
+		pat = name + ".*.queue"
+	}
+	files, _ := filepath.Glob(filepath.Join(dir, pat))
 	for _, p := range files {
-		pidStr := strings.TrimSuffix(strings.TrimPrefix(filepath.Base(p), name+"."), ".wait")
-		pid, err := strconv.Atoi(pidStr)
+		base := strings.TrimSuffix(filepath.Base(p), ".queue")
+		i := strings.LastIndex(base, ".")
+		if i <= 0 {
+			continue
+		}
+		wName := base[:i]
+		if name != "" && wName != name {
+			continue
+		}
+		pid, err := strconv.Atoi(base[i+1:])
 		if err != nil {
 			continue
 		}
-		f, err := os.Open(p) // #nosec G304 -- our own directory
-		if err != nil {
-			continue
+		if w, ok := readLiveWaiterFile(p, wName, pid, true); ok {
+			ws = append(ws, w)
 		}
-		if ok, err := slotTryLock(f); err == nil && ok {
-			_ = os.Remove(p)
-			_ = f.Close()
-			continue
-		}
-		b, err := io.ReadAll(io.LimitReader(f, 4096))
-		var seen time.Time
-		if st, serr := f.Stat(); serr == nil {
-			seen = st.ModTime()
-		}
-		_ = f.Close()
-		if err != nil {
-			continue
-		}
-		at, session, order, ok := slotWaiterLine(b)
-		if !ok {
-			continue
-		}
-		ws = append(ws, slotWaiter{pid, at, session, order, seen})
 	}
 	return ws
+}
+
+// readLiveWaiterFile reads one NAME.PID.queue file and checks liveness. Before
+// removing an unlocked file, it verifies with os.SameFile that path p still
+// refers to the same inode so a concurrent replace() cannot have its newly
+// renamed waiter file unlinked by a reader holding the old fd (WP-2040).
+func readLiveWaiterFile(p, wName string, pid int, retry bool) (slotWaiter, bool) {
+	f, err := os.Open(p) // #nosec G304 -- our own directory
+	if err != nil {
+		return slotWaiter{}, false
+	}
+	unlocked, lerr := slotTryLock(f)
+	b, rerr := io.ReadAll(io.LimitReader(f, 8192))
+	st, serr := f.Stat()
+	var seen time.Time
+	if serr == nil {
+		seen = st.ModTime()
+	}
+	var q queueRec
+	parsed := rerr == nil && json.Unmarshal(b, &q) == nil
+	if lerr == nil && unlocked {
+		if !parsed || q.Locked || !slotPidAlive(pid) {
+			cur, cerr := os.Stat(p)
+			replaced := cerr == nil && serr == nil && !os.SameFile(st, cur)
+			if cerr == nil && serr == nil && os.SameFile(st, cur) {
+				_ = os.Remove(p)
+			}
+			_ = f.Close()
+			if replaced && retry {
+				return readLiveWaiterFile(p, wName, pid, false)
+			}
+			return slotWaiter{}, false
+		}
+	}
+	_ = f.Close()
+	if !parsed {
+		return slotWaiter{}, false
+	}
+	at := q.SinceNS
+	if at == 0 {
+		at = q.Since * int64(time.Second)
+	}
+	return slotWaiter{name: wName, pid: pid, at: at, q: q, seen: seen}, true
 }
 
 // slotWaiterStale is how long another process's waiter file may go without a
@@ -427,13 +550,12 @@ func slotTouchWaiter(dir, name string) {
 
 // slotBlockedSlots are the slots a waiter that came at arrival (unix ns) may
 // not try yet: those an earlier live waiter may take. Ties go to the lower
-// pid. A waiter held back behind its worktree's long run has no waiter file
-// yet, so it blocks nobody, and one that can't use a slot doesn't block it:
-// a long waiter at the head leaves the upper slots to the short ones
+// pid. A waiter held back behind its worktree's long run has BehindOwn set
+// (and no Order), so it blocks nobody, and one that can't use a slot doesn't
+// block it: a long waiter at the head leaves the upper slots to the short ones
 // (WP-1876, WP-ADR150). A waiter of an older wp that recorded no slots blocks
-// none (it doesn't honour the order either, and a stall behind a long run is
-// worse than one start out of turn), and neither does another process's
-// waiter whose file was not refreshed within slotWaiterStale.
+// none, and neither does another process's waiter whose file was not refreshed
+// within slotWaiterStale.
 func slotBlockedSlots(dir, name string, arrival int64) (blocked func(slot int) bool) {
 	return slotBlockedSlotsAt(dir, name, arrival, time.Now())
 }
@@ -442,14 +564,14 @@ func slotBlockedSlots(dir, name string, arrival int64) (blocked func(slot int) b
 func slotBlockedSlotsAt(dir, name string, arrival int64, now time.Time) (blocked func(slot int) bool) {
 	var ahead []slotWaiter
 	for _, w := range slotLiveWaiters(dir, name) {
-		if w.pid != os.Getpid() && w.order != nil && now.Sub(w.seen) <= slotWaiterStale &&
+		if w.pid != os.Getpid() && !w.q.BehindOwn && len(w.q.Order) > 0 && now.Sub(w.seen) <= slotWaiterStale &&
 			(w.at < arrival || (w.at == arrival && w.pid < os.Getpid())) {
 			ahead = append(ahead, w)
 		}
 	}
 	return func(slot int) bool {
 		for _, w := range ahead {
-			if slices.Contains(w.order, slot) {
+			if slices.Contains(w.q.Order, slot) {
 				return true
 			}
 		}
@@ -457,78 +579,86 @@ func slotBlockedSlotsAt(dir, name string, arrival int64, now time.Time) (blocked
 	}
 }
 
-// slotQueuedAhead counts the live waiters that began before this process.
-func slotQueuedAhead(dir, name string) int { return slotQueuedAheadOf(dir, name, "") }
-
-// slotQueuedAheadOf is slotQueuedAhead for a command that isn't this process
-// but one of session's (the wait hook asks about the command it is told of):
-// the waiters of that session are the command's own, not counted, and those
-// that began before the latest of them are ahead; with none, all are. With
-// session "": the waiters that began before this process.
-func slotQueuedAheadOf(dir, name, session string) int {
+// slotWaitersAheadOf returns the live slot waiters (excluding runs still
+// behind their own worktree) that began before this process (session == "") or
+// before session's latest waiter, ordered earliest first.
+func slotWaitersAheadOf(dir, name, session string) []slotWaiter {
 	mine, minePid := time.Now().UnixNano(), os.Getpid()
 	if session == "" {
 		if b, err := os.ReadFile(slotWaiterPath(dir, name)); err == nil { // #nosec G304 -- our own directory
-			if v, _, _, ok := slotWaiterLine(b); ok {
-				mine = v
+			var q queueRec
+			if json.Unmarshal(b, &q) == nil {
+				if q.SinceNS != 0 {
+					mine = q.SinceNS
+				} else if q.Since != 0 {
+					mine = q.Since * int64(time.Second)
+				}
 			}
 		}
 	}
-	type waiter struct {
-		pid int
-		at  int64
+	type entry struct {
+		w   slotWaiter
 		own bool
 	}
-	var ws []waiter
+	var ws []entry
 	for _, w := range slotLiveWaiters(dir, name) {
+		if w.q.BehindOwn {
+			continue
+		}
 		if session == "" && w.pid == os.Getpid() {
 			continue
 		}
 		own := false
 		if session != "" {
-			own = slotOwn(w.session, w.pid, session, time.Since(time.Unix(0, w.at)) < 15*time.Second)
+			own = slotOwn(w.q.Session, w.pid, session, time.Since(time.Unix(0, w.at)) < 15*time.Second)
 		}
-		ws = append(ws, waiter{w.pid, w.at, own})
+		ws = append(ws, entry{w, own})
 	}
 	if session != "" {
 		first := true
-		for _, w := range ws {
-			if w.own && (first || w.at > mine) {
-				mine, minePid, first = w.at, w.pid, false
+		for _, e := range ws {
+			if e.own && (first || e.w.at > mine) {
+				mine, minePid, first = e.w.at, e.w.pid, false
 			}
 		}
 	}
-	ahead := 0
-	for _, w := range ws {
-		if !w.own && (w.at < mine || (w.at == mine && w.pid < minePid)) {
-			ahead++
+	var ahead []slotWaiter
+	for _, e := range ws {
+		if !e.own && (e.w.at < mine || (e.w.at == mine && e.w.pid < minePid)) {
+			ahead = append(ahead, e.w)
 		}
 	}
+	sort.Slice(ahead, func(i, j int) bool {
+		if ahead[i].at != ahead[j].at {
+			return ahead[i].at < ahead[j].at
+		}
+		return ahead[i].pid < ahead[j].pid
+	})
 	return ahead
 }
 
-// slotQueuedETA is the message for a command that has to wait, given the
-// history, the slot's holders, how many are queued ahead and the command's
-// own run time: the wait is unknown (-1) when a holder's command has no
-// history.
-func slotQueuedETA(recs []slotRunRec, name string, holders []slotHolder, ahead int, run time.Duration, advice bool) string {
-	wait, ok := slotWaitETA(recs, name, holders, ahead, run)
-	if !ok {
-		wait = -1
-	}
-	return slotETAMessage(name, true, wait, run, advice)
+// slotQueuedAhead counts the live waiters that began before this process.
+func slotQueuedAhead(dir, name string) int { return slotQueuedAheadOf(dir, name, "") }
+
+// slotQueuedAheadOf is slotQueuedAhead for a command that isn't this process
+// but one of session's (the wait hook asks about the command it is told of).
+func slotQueuedAheadOf(dir, name, session string) int {
+	return len(slotWaitersAheadOf(dir, name, session))
 }
 
-// slotQueuedNote is the ETA line for a command that has to wait: "" when
-// there is no history of how long it runs. It is what a foreground run says on
-// stderr, so it has no advice on what to do meanwhile.
-func slotQueuedNote(dir, name, cmd string) string {
+// slotQueuedNoteFor is the ETA line for a command that has to wait, using the
+// known slot count and allowed slot order (short/long partitioning, WP-2040).
+func slotQueuedNoteFor(dir, name, cmd string, n int, allowed []int) string {
 	recs := slotRuns(dir)
 	run, ok := slotMedianRun(recs, name, cmd, slotRepoKey())
 	if !ok {
 		return ""
 	}
-	return slotQueuedETA(recs, name, slotHolders(dir, name), slotQueuedAhead(dir, name), run, false)
+	wait, ok := slotWaitETAFor(recs, name, n, slotHolders(dir, name), slotWaitersAheadOf(dir, name, ""), allowed, run)
+	if !ok {
+		wait = -1
+	}
+	return slotETAMessage(name, true, wait, run, false)
 }
 
 // slotRunningNote is the ETA line for a command that has started.

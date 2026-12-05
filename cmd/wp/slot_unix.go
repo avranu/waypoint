@@ -5,10 +5,18 @@ package main
 import (
 	"errors"
 	"fmt"
+	"io"
 	"os"
+	"os/exec"
 	"strings"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
+
+// slotStopSignals are the signals that cancel a slot run so its child process
+// group (and scope) are cleaned up before the slot lock is released.
+var slotStopSignals = []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP}
 
 // slotTryLock takes an exclusive flock without waiting; false means another
 // process holds it. The kernel drops the lock when the file closes, however
@@ -55,4 +63,29 @@ var slotPidSession = func(pid int) string {
 		}
 	}
 	return ""
+}
+
+// isTerminalReader reports whether r is an interactive controlling terminal
+// (not /dev/null or a pipe), so interactive commands stay in the foreground
+// process group and don't stop with SIGTTIN (WP-2040).
+func isTerminalReader(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok || f == nil {
+		return false
+	}
+	_, err := unix.IoctlGetInt(int(f.Fd()), unix.TIOCGPGRP) // #nosec G115 -- fds fit an int
+	return err == nil
+}
+
+// signalSlotProc delivers sig to the child's process group (when started with
+// Setpgid) or directly to pid (when sharing the foreground TTY group).
+func signalSlotProc(_ *exec.Cmd, pid int, grouped bool, sig syscall.Signal) {
+	if pid <= 0 {
+		return
+	}
+	if grouped {
+		_ = syscall.Kill(-pid, sig)
+		return
+	}
+	_ = syscall.Kill(pid, sig)
 }

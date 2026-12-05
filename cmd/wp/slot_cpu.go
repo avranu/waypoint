@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -32,7 +33,6 @@ const (
 // The kinds of bound a run had (waitRec.Bound).
 const (
 	slotBoundCgroup = "cgroup" // its own cgroup already has a cpu.max quota
-	slotBoundRunner = "runner" // a runner job: the load governor paces it
 	slotBoundScope  = "scope"  // a systemd user scope with CPUQuota
 	slotBoundEnv    = "env"    // GOMAXPROCS and GOFLAGS -p: Go only
 	slotBoundNone   = "none"   // WAYPOINT_SLOT_CPU=off
@@ -74,32 +74,28 @@ func slotCPUQuota() (quota int, on bool) {
 // slotCPUProbes are the facts the choice of bound depends on, so tests can
 // give them.
 type slotCPUProbes struct {
-	goos      string
-	cgroup    func() bool // the process's cgroup is limited by cpu.max
-	runnerJob func() bool
-	userBus   func() bool // systemd-run is there and a user bus is reachable
+	goos    string
+	cgroup  func() bool // the process's cgroup is limited by cpu.max
+	userBus func() bool // systemd-run is there and a user bus is reachable
 }
 
 // slotCPUProbeFn is where the probes come from; a variable for the tests.
 var slotCPUProbeFn = realSlotCPUProbes
 
 func realSlotCPUProbes() slotCPUProbes {
-	return slotCPUProbes{goos: runtime.GOOS, cgroup: ownCgroupBounded, runnerJob: inRunnerJob, userBus: userBusReachable}
+	return slotCPUProbes{goos: runtime.GOOS, cgroup: ownCgroupBounded, userBus: userBusReachable}
 }
 
 // chooseCPUBound is the kind of bound a run gets, in order: off, a quota the
-// process already sits under, a runner job (the runner's governor already
-// paces its jobs, so a scope would only add a second limit), a systemd user
-// scope, the environment. The runner branch comes before the user-bus probe
-// for that reason, whether or not the runner has a bus.
+// process already sits under, a systemd user scope, the environment. Runner
+// jobs follow the same order (WP-2040): the runner governor no longer paces
+// agent jobs on CPU or load (WP-1915), relying on test slots to bound them.
 func chooseCPUBound(p slotCPUProbes, on bool) string {
 	switch {
 	case !on:
 		return slotBoundNone
 	case p.goos == "linux" && p.cgroup():
 		return slotBoundCgroup
-	case p.runnerJob():
-		return slotBoundRunner
 	case p.goos == "linux" && p.userBus():
 		return slotBoundScope
 	}
@@ -119,18 +115,38 @@ func inRunnerJob() bool {
 	return os.Getenv(runnerJobEnv) != "" || os.Getenv(slotWaitsEnv) != ""
 }
 
+// userBusDir returns the directory containing the systemd user bus socket:
+// XDG_RUNTIME_DIR when set, else /run/user/<uid> on Linux when a runner job
+// stripped XDG_RUNTIME_DIR (WP-418, WP-2040).
+func userBusDir() string {
+	hasBus := func(dir string) bool {
+		st, err := os.Stat(filepath.Join(dir, "bus")) // #nosec G703 -- the user's own runtime folder, only whether the socket is there
+		return err == nil && st.Mode()&os.ModeSocket != 0
+	}
+	if rt := os.Getenv("XDG_RUNTIME_DIR"); rt != "" {
+		if hasBus(rt) {
+			return rt
+		}
+		return ""
+	}
+	if runtime.GOOS != "linux" {
+		return ""
+	}
+	rt := filepath.Join(runtimeDirBase, strconv.Itoa(os.Getuid()))
+	if hasBus(rt) {
+		return rt
+	}
+	return ""
+}
+
 // userBusReachable says whether systemd-run can reach a user bus: it is on
-// PATH and XDG_RUNTIME_DIR has the bus socket.
+// PATH and the user's bus socket is present.
 func userBusReachable() bool {
-	rt := os.Getenv("XDG_RUNTIME_DIR")
-	if rt == "" {
+	if userBusDir() == "" {
 		return false
 	}
-	if _, err := exec.LookPath("systemd-run"); err != nil {
-		return false
-	}
-	st, err := os.Stat(filepath.Join(rt, "bus")) // #nosec G703 -- the user's own runtime folder, only whether the socket is there
-	return err == nil && st.Mode()&os.ModeSocket != 0
+	_, err := exec.LookPath("systemd-run")
+	return err == nil
 }
 
 // ownCgroupBounded says whether the process's cgroup, or one above it, has a
@@ -174,11 +190,16 @@ func cgroupBounded(procCgroup, root string) bool {
 // there it first sets the Go limits runInScope handed it (slotNoQuota…), and
 // in either case drops them. systemd-run exits 1 when it can't start the
 // scope, as a command may, so without the marker the two can't be told apart.
-const slotScopeMarker = `q=; { read q _ < /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max; } 2>/dev/null; m=n; [ -n "$q" ] && [ "$q" != max ] && m=x; if [ $m = n ]; then [ -n "${WP_SLOT_NOQUOTA_GOMAXPROCS:-}" ] && export GOMAXPROCS="$WP_SLOT_NOQUOTA_GOMAXPROCS"; [ -n "${WP_SLOT_NOQUOTA_GOFLAGS:-}" ] && export GOFLAGS="$WP_SLOT_NOQUOTA_GOFLAGS"; fi; unset WP_SLOT_NOQUOTA_GOMAXPROCS WP_SLOT_NOQUOTA_GOFLAGS; printf %s "$m" >&3; exec 3>&-; exec "$@"`
+const slotScopeMarker = `q=; { read q _ < /sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)/cpu.max; } 2>/dev/null; m=n; [ -n "$q" ] && [ "$q" != max ] && m=x; if [ $m = n ]; then [ -n "${WP_SLOT_NOQUOTA_GOMAXPROCS:-}" ] && export GOMAXPROCS="$WP_SLOT_NOQUOTA_GOMAXPROCS"; [ -n "${WP_SLOT_NOQUOTA_GOFLAGS:-}" ] && export GOFLAGS="$WP_SLOT_NOQUOTA_GOFLAGS"; fi; [ -n "${WP_SLOT_UNSET_XDG_RUNTIME_DIR:-}" ] && unset XDG_RUNTIME_DIR; unset WP_SLOT_NOQUOTA_GOMAXPROCS WP_SLOT_NOQUOTA_GOFLAGS WP_SLOT_UNSET_XDG_RUNTIME_DIR; printf %s "$m" >&3; exec 3>&-; exec "$@"`
 
 // slotNoQuotaPrefix names the variables that carry the Go limits into a
 // scope, for slotScopeMarker to apply should the scope have no quota.
 const slotNoQuotaPrefix = "WP_SLOT_NOQUOTA_"
+
+// slotUnsetXDGEnv tells slotScopeMarker to unset XDG_RUNTIME_DIR before
+// execing the command, when wp added it only so systemd-run could reach the
+// user bus inside a runner job whose environment stripped it.
+const slotUnsetXDGEnv = "WP_SLOT_UNSET_XDG_RUNTIME_DIR"
 
 // noQuotaEnv is env (nil: this process's) with what goBoundEnv would add to
 // it carried beside, under slotNoQuotaPrefix.
@@ -195,12 +216,53 @@ func noQuotaEnv(env []string, quota int) []string {
 	return out
 }
 
+// envLookup returns the last value of key in env (nil: os.Getenv).
+func envLookup(env []string, key string) (string, bool) {
+	if env == nil {
+		return os.LookupEnv(key)
+	}
+	prefix := key + "="
+	val, found := "", false
+	for _, e := range env {
+		if v, ok := strings.CutPrefix(e, prefix); ok {
+			val, found = v, true
+		}
+	}
+	return val, found
+}
+
+// scopeEnv builds the environment passed to systemd-run: noQuotaEnv plus
+// XDG_RUNTIME_DIR=busDir (marked for slotScopeMarker to unset before exec)
+// when the caller's environment has no XDG_RUNTIME_DIR.
+func scopeEnv(env []string, quota int, busDir string) []string {
+	out := noQuotaEnv(env, quota)
+	if busDir == "" {
+		return out
+	}
+	if v, ok := envLookup(env, "XDG_RUNTIME_DIR"); ok && v != "" {
+		return out
+	}
+	out = slices.DeleteFunc(out, func(e string) bool { return strings.HasPrefix(e, "XDG_RUNTIME_DIR=") })
+	return append(out, "XDG_RUNTIME_DIR="+busDir, slotUnsetXDGEnv+"=1")
+}
+
+// scopeUnitSeq distinguishes scopes started by the same wp process.
+var scopeUnitSeq atomic.Uint64
+
+func nextScopeUnit() string {
+	return fmt.Sprintf("waypoint-slot-%d-%d.scope", os.Getpid(), scopeUnitSeq.Add(1))
+}
+
 // scopeArgv is the command line that runs argv in a systemd user scope with
-// the quota (percent); bin is systemd-run.
-func scopeArgv(bin string, quota int, argv []string) []string {
-	out := []string{bin, "--user", "--scope", "--quiet", "--collect", "--slice=" + slotCPUSlice,
-		"-p", "CPUQuota=" + strconv.Itoa(quota) + "%",
-		"--", "/bin/sh", "-c", slotScopeMarker, "sh"}
+// the quota (percent); bin is systemd-run and unit (when non-empty) names the
+// scope so cancellation can stop every process inside it.
+func scopeArgv(bin, unit string, quota int, argv []string) []string {
+	out := []string{bin, "--user", "--scope", "--quiet", "--collect", "--slice=" + slotCPUSlice}
+	if unit != "" {
+		out = append(out, "--unit="+unit)
+	}
+	out = append(out, "-p", "CPUQuota="+strconv.Itoa(quota)+"%",
+		"--", "/bin/sh", "-c", slotScopeMarker, "sh")
 	return append(out, argv...)
 }
 
@@ -295,7 +357,7 @@ func runSlotBound(ctx context.Context, dir string, env, argv []string, in io.Rea
 		}
 		kind = slotBoundEnv
 	}
-	if kind == slotBoundEnv || kind == slotBoundRunner {
+	if kind == slotBoundEnv {
 		env = goBoundEnv(env, quota, slotSavedGoFlagsFn)
 	}
 	tell()
@@ -315,16 +377,84 @@ type slotRan struct {
 	set  func(string)
 }
 
+// stopScopeUnitFn signals every process in a systemd user scope on cancel; a
+// variable for the tests.
+var stopScopeUnitFn = stopScopeUnit
+
+func stopScopeUnit(ctx context.Context, unit, busDir, sig string) {
+	if unit == "" || runtime.GOOS != "linux" {
+		return
+	}
+	sc, err := exec.LookPath("systemctl")
+	if err != nil {
+		return
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	c := exec.CommandContext(cctx, sc, "--user", "kill", "--kill-who=all", "--signal="+sig, unit) // #nosec G204 -- fixed arguments and our own scope unit
+	if busDir != "" && os.Getenv("XDG_RUNTIME_DIR") == "" {
+		c.Env = append(os.Environ(), "XDG_RUNTIME_DIR="+busDir)
+	}
+	_ = c.Run()
+}
+
+// lookPathIn checks whether file resolves to an executable in dir (for paths
+// containing a separator) or along absolute entries of env's PATH (nil: parent
+// PATH), matching exec.LookPath's refusal of relative PATH entries while
+// honoring dir and custom env PATH for both scoped and plain runs (WP-2040).
+func lookPathIn(file, dir string, env []string) (string, error) {
+	if file == "" {
+		return "", exec.ErrNotFound
+	}
+	isExec := func(p string) bool {
+		st, err := os.Stat(p) // #nosec G703 -- checking whether the command to run exists
+		return err == nil && !st.IsDir() && st.Mode()&0o111 != 0
+	}
+	absOr := func(p string) string {
+		if a, err := filepath.Abs(p); err == nil {
+			return a
+		}
+		return p
+	}
+	if strings.ContainsRune(file, os.PathSeparator) || strings.ContainsRune(file, '/') {
+		p := file
+		if !filepath.IsAbs(p) && dir != "" {
+			p = filepath.Join(dir, p)
+		}
+		if isExec(p) {
+			return absOr(p), nil
+		}
+		return "", exec.ErrNotFound
+	}
+	pathVal, _ := envLookup(env, "PATH")
+	if pathVal == "" {
+		return "", exec.ErrNotFound
+	}
+	for _, entry := range filepath.SplitList(pathVal) {
+		if entry == "" || !filepath.IsAbs(entry) {
+			continue
+		}
+		p := filepath.Join(entry, file)
+		if isExec(p) {
+			return p, nil
+		}
+	}
+	return "", exec.ErrNotFound
+}
+
 // runInScope runs argv in a systemd user scope. started false says the scope
 // did not start and argv did not run; bounded says the scope has a quota.
 // onStart (when not nil) is called with bounded as soon as the marker says the
 // scope started, while the command runs.
 func runInScope(ctx context.Context, dir string, env, argv []string, quota int, in io.Reader, out, errw io.Writer, onStart func(bounded bool)) (code int, started, bounded bool, err error) {
+	if len(argv) == 0 {
+		return 0, false, false, nil
+	}
 	bin, lerr := exec.LookPath("systemd-run")
 	if lerr != nil {
 		return 0, false, false, nil
 	}
-	if _, lerr := exec.LookPath(argv[0]); lerr != nil {
+	if _, lerr := lookPathIn(argv[0], dir, env); lerr != nil {
 		return 0, false, false, nil // the plain run says what is missing
 	}
 	r, w, perr := os.Pipe()
@@ -332,10 +462,15 @@ func runInScope(ctx context.Context, dir string, env, argv []string, quota int, 
 		return 0, false, false, nil
 	}
 	defer func() { _ = r.Close() }()
-	full := scopeArgv(bin, quota, argv)
+	busDir := userBusDir()
+	unit := nextScopeUnit()
+	full := scopeArgv(bin, unit, quota, argv)
 	cmd := exec.Command(full[0], full[1:]...) // #nosec G204 G702 -- running the command is the point
-	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, noQuotaEnv(env, quota), in, out, errw
+	cmd.Dir, cmd.Env, cmd.Stdin, cmd.Stdout, cmd.Stderr = dir, scopeEnv(env, quota, busDir), in, out, errw
 	cmd.ExtraFiles = []*os.File{w}
+	grouped := !isTerminalReader(in)
+	defer slotLockOSThread(grouped)()
+	setSlotProcGroup(cmd, grouped)
 	serr := cmd.Start()
 	_ = w.Close()
 	if serr != nil {
@@ -352,7 +487,10 @@ func runInScope(ctx context.Context, dir string, env, argv []string, quota int, 
 			onStart(b[0] == 'x')
 		}
 	}()
-	code, err = waitSlotCmd(ctx, cmd)
+	onCancel := func(stopCtx context.Context, sig string) {
+		stopScopeUnitFn(stopCtx, unit, busDir, sig)
+	}
+	code, err = waitSlotCmd(ctx, cmd, grouped, onCancel)
 	_ = r.SetReadDeadline(time.Now().Add(time.Second))
 	<-read
 	return code, len(b) > 0, len(b) > 0 && b[0] == 'x', err

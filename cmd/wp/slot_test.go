@@ -6,6 +6,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -124,9 +125,12 @@ func TestSlotNestedRunReusesTheSlot(t *testing.T) {
 		t.Fatal("nested run waited on its own slot")
 	}
 	dir, _ := slotDir()
-	b, _ := os.ReadFile(filepath.Join(dir, slotRunsFile))
-	if lines := strings.Split(strings.TrimSpace(string(b)), "\n"); len(lines) != 1 || !strings.HasPrefix(lines[0], `{"name":"tests","cmd":"`+bin+" slot run") {
-		t.Errorf("runs.jsonl after a nested run:\n%s", b)
+	if _, err := os.Stat(filepath.Join(dir, "runs.jsonl")); !os.IsNotExist(err) {
+		t.Errorf("runs.jsonl must not be created (consolidated into waits.jsonl): %v", err)
+	}
+	recs := readWaitRecs(dir)
+	if len(recs) != 1 || recs[0].Name != "tests" || !strings.HasPrefix(recs[0].Cmd, bin+" slot run") {
+		t.Errorf("waits.jsonl after a nested run: %+v", recs)
 	}
 	t.Setenv(slotHeldEnv, "other="+url.PathEscape(dir)+"@"+strconv.Itoa(os.Getpid()))
 	if !slotHeld("other") || slotHeld("tests") {
@@ -147,5 +151,97 @@ func TestSlotFieldStaysOneField(t *testing.T) {
 	got := slotField("go test\t-run\nX\r" + strings.Repeat("a", 300))
 	if strings.ContainsAny(got, "\t\n\r") || len(got) > 210 || !strings.HasPrefix(got, "go test -run X ") {
 		t.Fatalf("slotField = %q", got)
+	}
+}
+
+// WP-2040 item 3: cancelling a plain slot command terminates its entire
+// process group (including grandchildren), escalating to SIGKILL after
+// slotKillGrace when SIGTERM is ignored.
+func TestRunSlotPlainCancelKillsChildProcessGroup(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("needs sh")
+	}
+	for _, tc := range []struct {
+		name   string
+		script string
+		grace  time.Duration
+	}{
+		{"sigterm reaches child", "sleep 60 & echo $! > %s; wait", 3 * time.Second},
+		{"sigterm ignored escalates to sigkill", "trap '' TERM; sleep 60 & echo $! > %s; wait", 150 * time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldGrace := slotKillGrace
+			slotKillGrace = tc.grace
+			t.Cleanup(func() { slotKillGrace = oldGrace })
+
+			pidFile := filepath.Join(t.TempDir(), "child.pid")
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			done := make(chan int, 1)
+			var out bytes.Buffer
+			go func() {
+				code, _ := runSlotPlain(ctx, "", os.Environ(), []string{"sh", "-c", strings.Replace(tc.script, "%s", pidFile, 1)}, nil, &out, &out)
+				done <- code
+			}()
+			var childPID int
+			deadline := time.After(5 * time.Second)
+			for childPID == 0 {
+				if b, err := os.ReadFile(pidFile); err == nil {
+					childPID, _ = strconv.Atoi(strings.TrimSpace(string(b)))
+				}
+				if childPID == 0 {
+					select {
+					case <-deadline:
+						t.Fatal("child pid file never written")
+					case <-time.After(20 * time.Millisecond):
+					}
+				}
+			}
+			cancel()
+			select {
+			case code := <-done:
+				if code != 128+15 && code != 128+9 {
+					t.Errorf("code %d, want 143 or 137", code)
+				}
+			case <-time.After(10 * time.Second):
+				t.Fatal("runSlotPlain hung after cancel")
+			}
+			for i := 0; i < 20 && slotPidAlive(childPID); i++ {
+				time.Sleep(25 * time.Millisecond)
+			}
+			if slotPidAlive(childPID) {
+				t.Errorf("child pid %d survived slot cancellation", childPID)
+			}
+		})
+	}
+	// slotKillGrace must be strictly shorter than runner_proc_unix.go's 3s
+	// killOnCancel delay so wp escalates before the runner SIGKILLs wp.
+	if slotKillGrace >= 3*time.Second {
+		t.Errorf("slotKillGrace = %v, must be < 3s (runner killOnCancel delay)", slotKillGrace)
+	}
+}
+
+// WP-2040 review finding 1: a command whose stdin is /dev/null is NOT treated
+// as a controlling terminal (still isolated in a process group), whereas a
+// real TTY is detected so interactive commands aren't stopped by SIGTTIN.
+func TestIsTerminalReaderDistinguishesDevNullAndPipes(t *testing.T) {
+	if isTerminalReader(nil) {
+		t.Error("nil is not a terminal")
+	}
+	if isTerminalReader(strings.NewReader("hi")) {
+		t.Error("strings.Reader is not a terminal")
+	}
+	if devNull, err := os.Open(os.DevNull); err == nil {
+		defer func() { _ = devNull.Close() }()
+		if isTerminalReader(devNull) {
+			t.Error("/dev/null is not a controlling terminal")
+		}
+	}
+	r, w, err := os.Pipe()
+	if err == nil {
+		defer func() { _ = r.Close(); _ = w.Close() }()
+		if isTerminalReader(r) {
+			t.Error("pipe is not a controlling terminal")
+		}
 	}
 }

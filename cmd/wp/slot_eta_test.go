@@ -108,22 +108,23 @@ func TestSlotRunSaysItsETAFromTheRecordedRuns(t *testing.T) {
 	if code := run(args, &out, &errb); code != 0 || strings.Contains(errb.String(), "expected to complete") {
 		t.Fatalf("first run: %d %q", code, errb.String())
 	}
-	b, err := os.ReadFile(filepath.Join(dir, "runs.jsonl"))
-	if err != nil || strings.Count(string(b), "\n") != 1 {
-		t.Fatalf("the run wasn't recorded once: %q %v", b, err)
+	if _, err := os.Stat(filepath.Join(dir, "runs.jsonl")); !os.IsNotExist(err) {
+		t.Fatalf("runs.jsonl must not be created: %v", err)
 	}
-	var rec slotRunRec
-	if err := json.Unmarshal(b, &rec); err != nil || rec.Name != "tests" || rec.Cmd != "sh -c true" || rec.Secs < 0 || rec.Secs > 30 {
-		t.Fatalf("record = %+v %v", rec, err)
+	wrecs := readWaitRecs(dir)
+	if len(wrecs) != 1 || wrecs[0].Name != "tests" || wrecs[0].Cmd != "sh -c true" || wrecs[0].Secs < 0 || wrecs[0].Secs > 30 || wrecs[0].Exit == nil || *wrecs[0].Exit != 0 {
+		t.Fatalf("waits.jsonl record = %+v", wrecs)
 	}
 
-	seeded := ""
+	var seeded strings.Builder
 	for range 3 {
+		rec := wrecs[0]
 		rec.Secs = 600
 		line, _ := json.Marshal(rec)
-		seeded += string(line) + "\n"
+		seeded.Write(line)
+		seeded.WriteByte('\n')
 	}
-	if err := os.WriteFile(filepath.Join(dir, "runs.jsonl"), []byte(seeded), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, slotWaitsFile), []byte(seeded.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	errb.Reset()
@@ -136,9 +137,10 @@ func TestSlotRunSaysItsETAFromTheRecordedRuns(t *testing.T) {
 	if code := run([]string{"slot", "run", "tests", "-n", "1", "--", "sh", "-c", "exit 3"}, &out, &errb); code != 3 {
 		t.Fatal(code)
 	}
-	b, _ = os.ReadFile(filepath.Join(dir, "runs.jsonl"))
-	if strings.Contains(string(b), "exit 3") {
-		t.Errorf("a failed run was recorded:\n%s", b)
+	for _, r := range slotRuns(dir) {
+		if strings.Contains(r.Cmd, "exit 3") {
+			t.Errorf("a failed run entered ETA history: %+v", r)
+		}
 	}
 }
 
@@ -160,14 +162,9 @@ func TestSlotRunQueuedSaysItsETA(t *testing.T) {
 	_ = f.Truncate(0)
 	_, _ = f.WriteAt([]byte("1\t"+strconv.FormatInt(time.Now().Add(-10*time.Minute).Unix(), 10)+"\t/r\tslot run tests -- sh -c true\n"), 0)
 	_ = f.Close()
-	hist := recs("tests", "sh -c true", slotRepoKey(), 30, 30, 30)
-	var lines []string
-	for _, r := range hist {
-		b, _ := json.Marshal(r)
-		lines = append(lines, string(b))
-	}
-	if err := os.WriteFile(filepath.Join(dir, "runs.jsonl"), []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
-		t.Fatal(err)
+	repo := slotRepoKey()
+	for i := range 3 {
+		appendWaitRec(dir, waitRec{Name: "tests", Cmd: "sh -c true", Repo: repo, Class: slotClassLong, At: int64(1000 + i), Secs: 30 * 60})
 	}
 
 	var out bytes.Buffer
@@ -216,15 +213,17 @@ func TestSlotQueuedAheadCountsLiveEarlierWaiters(t *testing.T) {
 	now := time.Now().UnixNano()
 	writeWaiter(t, dir, os.Getppid(), now-1e9)
 	writeWaiter(t, dir, os.Getpid()+1, now+1e12)
-	_ = os.WriteFile(filepath.Join(dir, "tests.4194999.wait"), []byte(strconv.FormatInt(now-2e9, 10)), 0o600)
-	_ = os.WriteFile(filepath.Join(dir, "tests.1.wait"), []byte(strconv.FormatInt(now-3e9, 10)), 0o600)
+	dead1, _ := json.Marshal(queueRec{Since: (now - 2e9) / 1e9, SinceNS: now - 2e9, Locked: true})
+	dead2, _ := json.Marshal(queueRec{Since: (now - 3e9) / 1e9, SinceNS: now - 3e9, Locked: true})
+	_ = os.WriteFile(filepath.Join(dir, "tests.4194999.queue"), dead1, 0o600)
+	_ = os.WriteFile(filepath.Join(dir, "tests.1.queue"), dead2, 0o600)
 	remove := slotAddWaiter(dir, "tests")
 	defer remove()
 	if got := slotQueuedAhead(dir, "tests"); got != 1 {
 		t.Errorf("ahead = %d, want 1", got)
 	}
 	for _, pid := range []string{"1", "4194999"} {
-		if _, err := os.Stat(filepath.Join(dir, "tests."+pid+".wait")); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(dir, "tests."+pid+".queue")); !os.IsNotExist(err) {
 			t.Errorf("the left-over waiter file of %s is still there: %v", pid, err)
 		}
 	}
@@ -247,12 +246,12 @@ func writeWaiter(t *testing.T, dir string, pid int, ts int64) {
 // writeWaiterAs is writeWaiter recording the waiter's session.
 func writeWaiterAs(t *testing.T, dir string, pid int, ts int64, session string) {
 	t.Helper()
-	p := filepath.Join(dir, "tests."+strconv.Itoa(pid)+".wait")
-	line := strconv.FormatInt(ts, 10)
-	if session != "" {
-		line += "\t" + session
+	p := filepath.Join(dir, "tests."+strconv.Itoa(pid)+".queue")
+	b, err := json.Marshal(queueRec{Since: ts / 1e9, SinceNS: ts, Session: session, Locked: true})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if err := os.WriteFile(p, []byte(line), 0o600); err != nil {
+	if err := os.WriteFile(p, b, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	f, err := os.OpenFile(p, os.O_RDWR, 0o600) // #nosec G304 -- the test's own directory
@@ -337,8 +336,11 @@ func TestSlotWaiterIsRegisteredWhenTheWaitBegins(t *testing.T) {
 	first.release()
 	h := <-got
 	h.release()
-	if files, _ := filepath.Glob(filepath.Join(dir, "*.wait")); len(files) != 0 {
+	if files, _ := filepath.Glob(filepath.Join(dir, "*.queue")); len(files) != 0 {
 		t.Errorf("waiter files left: %v", files)
+	}
+	if files, _ := filepath.Glob(filepath.Join(dir, "*.wait")); len(files) != 0 {
+		t.Errorf("legacy .wait files created: %v", files)
 	}
 }
 
@@ -361,8 +363,9 @@ func TestSlotWaiterAndHolderRecordTheirSession(t *testing.T) {
 	remove := slotAddWaiter(dir, "tests")
 	defer remove()
 	b, _ := os.ReadFile(slotWaiterPath(dir, "tests"))
-	if !strings.HasSuffix(strings.TrimSpace(string(b)), "\tsess-x") {
-		t.Errorf("waiter file = %q", b)
+	var q queueRec
+	if err := json.Unmarshal(b, &q); err != nil || q.Session != "sess-x" {
+		t.Errorf("waiter file = %q (%v)", b, err)
 	}
 	stubPidSessions(t, map[int]string{})
 	if got := slotQueuedAheadOf(dir, "tests", "sess-x"); got != 0 {
@@ -392,7 +395,7 @@ func TestSlotWaiterCancelledLeavesNoFile(t *testing.T) {
 		done <- err
 	}()
 	deadline := time.After(5 * time.Second)
-	for files, _ := filepath.Glob(filepath.Join(dir, "*.wait")); len(files) == 0; files, _ = filepath.Glob(filepath.Join(dir, "*.wait")) {
+	for files, _ := filepath.Glob(filepath.Join(dir, "*.queue")); len(files) == 0; files, _ = filepath.Glob(filepath.Join(dir, "*.queue")) {
 		select {
 		case <-deadline:
 			t.Fatal("no waiter file")
@@ -403,40 +406,40 @@ func TestSlotWaiterCancelledLeavesNoFile(t *testing.T) {
 	if err := <-done; !errors.Is(err, context.Canceled) {
 		t.Fatalf("err = %v", err)
 	}
-	if files, _ := filepath.Glob(filepath.Join(dir, "*.wait")); len(files) != 0 {
+	if files, _ := filepath.Glob(filepath.Join(dir, "*.queue")); len(files) != 0 {
 		t.Errorf("waiter files left: %v", files)
 	}
 }
 
-// Without the record's lock a run is still appended, but the record isn't
-// trimmed: a trim then could drop a line another process appends
+// Without the record's lock a wait record is still appended, but waits.jsonl
+// isn't trimmed: a trim then could drop a line another process appends
 // (audit #1372.10).
 func TestSlotRecordRunWithoutTheLockDoesntTrim(t *testing.T) {
 	dir := t.TempDir()
 	old := fileLock
 	fileLock = func(*os.File) (func(), error) { return nil, errors.New("no lock") }
 	t.Cleanup(func() { fileLock = old })
-	pad := strings.Repeat("x", 2000)
+	pad := strings.Repeat("x", 300)
 	var sb strings.Builder
-	for i := range slotRunsKeep + 50 {
-		b, _ := json.Marshal(slotRunRec{Name: "tests", Cmd: pad, At: int64(i), Secs: 1})
+	for i := range slotWaitsKeep + 50 {
+		b, _ := json.Marshal(waitRec{Name: "tests", Cmd: pad, At: int64(i), Secs: 1})
 		sb.Write(b)
 		sb.WriteByte('\n')
 	}
-	if err := os.WriteFile(filepath.Join(dir, slotRunsFile), []byte(sb.String()), 0o600); err != nil {
+	if err := os.WriteFile(filepath.Join(dir, slotWaitsFile), []byte(sb.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	slotRecordRun(dir, slotRunRec{Name: "tests", Cmd: "new", At: 9999, Secs: 1})
-	if got := len(slotRuns(dir)); got != slotRunsKeep+51 {
-		t.Errorf("runs = %d, want %d", got, slotRunsKeep+51)
+	appendWaitRec(dir, waitRec{Name: "tests", Cmd: "new", At: 9999, Secs: 1})
+	if got := len(slotRuns(dir)); got != slotWaitsKeep+51 {
+		t.Errorf("runs = %d, want %d", got, slotWaitsKeep+51)
 	}
 }
 
 func TestSlotRunsSkipsBadLines(t *testing.T) {
 	dir := t.TempDir()
 	good := `{"name":"tests","cmd":"a","repo":"/r","at":1,"secs":3}`
-	body := good + "\nnot json\n" + `{"name":"tests","cmd":"b","repo":"/r","at":2,"secs":-4}` + "\n" + good + "\n"
-	if err := os.WriteFile(filepath.Join(dir, slotRunsFile), []byte(body), 0o600); err != nil {
+	body := good + "\nnot json\n" + `{"name":"tests","cmd":"b","repo":"/r","at":2,"secs":-4}` + "\n" + `{"name":"tests","cmd":"c","repo":"/r","at":3,"secs":5,"exit":2}` + "\n" + `{"name":"tests","cmd":"d","repo":"/r","at":4,"secs":0,"gave_up":true}` + "\n" + good + "\n"
+	if err := os.WriteFile(filepath.Join(dir, slotWaitsFile), []byte(body), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if got := slotRuns(dir); len(got) != 2 || got[0].Cmd != "a" || got[1].Cmd != "a" {
@@ -446,10 +449,10 @@ func TestSlotRunsSkipsBadLines(t *testing.T) {
 
 func TestSlotRecordRunTrimsByRename(t *testing.T) {
 	dir := t.TempDir()
-	p := filepath.Join(dir, slotRunsFile)
+	p := filepath.Join(dir, slotWaitsFile)
 	var sb strings.Builder
-	for i := range 3000 {
-		b, _ := json.Marshal(slotRunRec{Name: "tests", Cmd: "c" + strconv.Itoa(i) + strings.Repeat("x", 100), Repo: "/r", At: int64(i), Secs: 1})
+	for i := range 3500 {
+		b, _ := json.Marshal(waitRec{Name: "tests", Cmd: "c" + strconv.Itoa(i) + strings.Repeat("x", 150), Repo: "/r", At: int64(i), Secs: 1})
 		sb.Write(b)
 		sb.WriteByte('\n')
 	}
@@ -457,9 +460,9 @@ func TestSlotRecordRunTrimsByRename(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := os.Stat(p)
-	slotRecordRun(dir, slotRunRec{Name: "tests", Cmd: "last", Repo: "/r", At: 9999, Secs: 1})
+	appendWaitRec(dir, waitRec{Name: "tests", Cmd: "last", Repo: "/r", At: 9999, Secs: 1})
 	got := slotRuns(dir)
-	if len(got) != slotRunsKeep || got[len(got)-1].Cmd != "last" {
+	if len(got) != slotWaitsKeep || got[len(got)-1].Cmd != "last" {
 		t.Fatalf("kept %d lines, last %+v", len(got), got[len(got)-1])
 	}
 	if after, _ := os.Stat(p); os.SameFile(before, after) {
@@ -470,12 +473,12 @@ func TestSlotRecordRunTrimsByRename(t *testing.T) {
 	}
 }
 
-// A run is recorded under the record's lock, so a trim (read, then rename)
+// A run is recorded under waits.jsonl's lock, so a trim (read, then rename)
 // by one process can't drop a line another appends meanwhile (audit #1357.2):
 // with the lock held elsewhere, the append waits for it.
 func TestSlotRecordRunWaitsForTheRecordLock(t *testing.T) {
 	dir := t.TempDir()
-	lf, err := os.OpenFile(filepath.Join(dir, slotRunsLock), os.O_CREATE|os.O_RDWR, 0o600)
+	lf, err := os.OpenFile(filepath.Join(dir, slotWaitsFile+".flock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -486,7 +489,7 @@ func TestSlotRecordRunWaitsForTheRecordLock(t *testing.T) {
 	}
 	done := make(chan struct{})
 	go func() {
-		slotRecordRun(dir, slotRunRec{Name: "tests", Cmd: "c", Repo: "/r", At: 1, Secs: 1})
+		appendWaitRec(dir, waitRec{Name: "tests", Cmd: "c", Repo: "/r", At: 1, Secs: 1})
 		close(done)
 	}()
 	select {
@@ -542,7 +545,124 @@ func TestSlotHolderRecordsItsRunKey(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer h.release()
-	if hs := slotHolders(dir, "tests"); len(hs) != 1 || hs[0].Cmd != "go test ./..." {
+	if hs := slotHolders(dir, "tests"); len(hs) != 1 || hs[0].Cmd != "go test ./..." || hs[0].Slot != 0 {
 		t.Errorf("holders = %+v", hs)
+	}
+}
+
+// WP-2040 item 4: slotWaitETAFor respects short/long slot partitioning and
+// per-waiter allowed slots.
+func TestSlotWaitETAForRespectsShortLongPartitioning(t *testing.T) {
+	h := append(recs("tests", "make check", "/r", 30, 30, 30), recs("tests", "go test -run X", "/r", 2, 2, 2)...)
+	holders := []slotHolder{
+		{Slot: 0, Cmd: "make check", Elapsed: min2(10)},
+		{Slot: 1, Cmd: "make check", Elapsed: min2(5)},
+		{Slot: 2, Cmd: "go test -run X", Elapsed: min2(1)},
+		{Slot: 3, Cmd: "go test -run X", Elapsed: min2(1)},
+	}
+	// Long run can only take slots 0 or 1: ignores the 1m short runs in 2 and 3.
+	if w, ok := slotWaitETAFor(h, "tests", 4, holders, nil, slotOrder(slotClassLong, 4), min2(30)); !ok || w != min2(20) {
+		t.Errorf("long run behind all 4 holders: %v %v, want 20m true", w, ok)
+	}
+	// Short run behind an earlier long waiter still takes slot 2/3 in 1m.
+	longWaiter := []slotWaiter{{pid: 1, q: queueRec{Cmd: "make check", Order: slotOrder(slotClassLong, 4)}}}
+	if w, ok := slotWaitETAFor(h, "tests", 4, holders, longWaiter, slotOrder(slotClassShort, 4), min2(2)); !ok || w != min2(1) {
+		t.Errorf("short run behind long waiter: %v %v, want 1m true", w, ok)
+	}
+	// Long run behind an earlier long waiter waits for slot 1 (25m), since
+	// the earlier long waiter takes slot 0 (20m -> 50m).
+	if w, ok := slotWaitETAFor(h, "tests", 4, holders, longWaiter, slotOrder(slotClassLong, 4), min2(30)); !ok || w != min2(25) {
+		t.Errorf("long run behind long waiter: %v %v, want 25m true", w, ok)
+	}
+}
+
+// WP-2040 review findings 3 & 6: long go test commands (>200 bytes), long
+// narrowed commands, and commands containing "--" (like `wp testsum npm test
+// -- --run`) match between waits.jsonl storage and ETA lookups; failed starts
+// (command could not exec) do not enter ETA history.
+func TestSlotHistoryKeysAndFailedStartFiltering(t *testing.T) {
+	slotEnv(t)
+	dir, _ := slotDir()
+	_ = os.MkdirAll(dir, 0o700)
+
+	longPkg := "./pkg/" + strings.Repeat("a", 220)
+	longArgv := []string{"go", "test", longPkg}
+	stored := slotStoreKey(slotRunOf(longArgv).key)
+	lookup := slotRunKey([]string{"wp", "testsum", "--", "go", "test", longPkg}, goTestJSON(longArgv))
+	if slotHistoryKey(stored) != slotHistoryKey(lookup) {
+		t.Errorf("long go test mismatch:\n stored=%q\n lookup=%q", slotHistoryKey(stored), slotHistoryKey(lookup))
+	}
+
+	storedNarrow := slotStoreKey(slotRunOf(longArgv).key + narrowedMark)
+	lookupNarrow := lookup + narrowedMark
+	if !strings.HasSuffix(storedNarrow, narrowedMark) || slotHistoryKey(storedNarrow) != slotHistoryKey(lookupNarrow) {
+		t.Errorf("long narrowed mismatch:\n stored=%q\n lookup=%q", storedNarrow, lookupNarrow)
+	}
+
+	npmArgv := []string{"npm", "test", "--", "--run"}
+	npmStored := slotStoreKey(slotRunOf(npmArgv).key)
+	npmLookup := slotRunKey([]string{"wp", "testsum", "npm", "test", "--", "--run"}, npmArgv)
+	if npmLookup != "npm test -- --run" || slotHistoryKey(npmStored) != slotHistoryKey(npmLookup) {
+		t.Errorf("command with -- mismatch: stored=%q lookup=%q", npmStored, npmLookup)
+	}
+
+	// Failed starts (do returns an error) must not pollute ETA history.
+	c, _, _ := sqCLI()
+	var out, errb bytes.Buffer
+	if _, err := c.runInSlotThen("tests", 2, []string{"/nonexistent/wp-no-such-command"}, &out, &errb, nil, nil); err == nil {
+		t.Fatal("missing command succeeded")
+	}
+	if runs := slotRuns(dir); len(runs) != 0 {
+		t.Errorf("failed start entered ETA history: %+v", runs)
+	}
+}
+
+// WP-2040 review finding 7: concurrent readers during slotWaiterFile.replace()
+// must never unlink the newly renamed live waiter file.
+func TestSlotLiveWaitersDoesNotUnlinkReplacedWaiter(t *testing.T) {
+	slotEnv(t)
+	dir, _ := slotDir()
+	_ = os.MkdirAll(dir, 0o700)
+
+	q := queueRec{Since: time.Now().Unix(), SinceNS: time.Now().UnixNano(), Class: slotClassLong, BehindOwn: true}
+	wf := slotOpenWaiter(dir, "tests", q)
+	if wf == nil {
+		t.Fatal("slotOpenWaiter failed")
+	}
+	defer wf.close()
+
+	stop := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for {
+				select {
+				case <-stop:
+					return
+				default:
+					_ = slotLiveWaiters(dir, "tests")
+				}
+			}
+		}()
+	}
+	for i := range 200 {
+		q.BehindOwn = i%2 == 0
+		if !q.BehindOwn {
+			q.Order = []int{0, 1}
+		} else {
+			q.Order = nil
+		}
+		wf.replace(q)
+	}
+	close(stop)
+	wg.Wait()
+
+	if _, err := os.Stat(slotWaiterPath(dir, "tests")); err != nil {
+		t.Fatalf("live waiter file was deleted during concurrent reads: %v", err)
+	}
+	if ws := slotLiveWaiters(dir, "tests"); len(ws) != 1 || ws[0].pid != os.Getpid() {
+		t.Errorf("live waiters after replace stress = %+v", ws)
 	}
 }

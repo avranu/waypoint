@@ -44,6 +44,11 @@ type waitRec struct {
 	At    int64  `json:"at"`
 	Wait  int64  `json:"wait"`
 	Secs  int64  `json:"secs"`
+	// Exit is the command's exit code (nil when unknown or when it never ran).
+	Exit *int `json:"exit,omitempty"`
+	// Failed marks a hold whose command could not start (error returned by do),
+	// so it never enters ETA history (WP-2040).
+	Failed bool `json:"failed,omitempty"`
 	// GaveUp marks a wait that ended without a slot (stopped or failed).
 	GaveUp bool `json:"gave_up,omitempty"`
 	// Bound is the CPU bound the run had (slotBound*); "" for a hold that
@@ -62,10 +67,13 @@ type waitRec struct {
 type queueRec struct {
 	Since     int64  `json:"since"`
 	SinceNS   int64  `json:"since_ns,omitempty"` // Since to the nanosecond, to order waiters that came in the same second
-	WD        string `json:"wd"`
-	Cmd       string `json:"cmd"`
-	Class     string `json:"class"`
-	BehindOwn bool   `json:"behind_own"`
+	WD        string `json:"wd,omitempty"`
+	Cmd       string `json:"cmd,omitempty"`
+	Class     string `json:"class,omitempty"`
+	BehindOwn bool   `json:"behind_own,omitempty"`
+	Session   string `json:"session,omitempty"`
+	Order     []int  `json:"order,omitempty"`  // slots this waiter may take (empty while behind_own or from legacy wp)
+	Locked    bool   `json:"locked,omitempty"` // true when written under an exclusive flock
 }
 
 // queuedHold is a slot taken through the per-worktree queue.
@@ -83,6 +91,10 @@ type queuedHold struct {
 // records it.
 func (h *queuedHold) setExit(code int) { h.exit = &code }
 
+// setFailed marks that the command failed to start (no exit code), so it does
+// not enter ETA history.
+func (h *queuedHold) setFailed() { h.rec.Failed = true }
+
 // setBound says which CPU bound the command ran under, in the record and in
 // the lock file wp slot ls reads.
 func (h *queuedHold) setBound(kind string) {
@@ -97,6 +109,7 @@ func (h *queuedHold) release() {
 	now := time.Now()
 	h.rec.At = now.Unix()
 	h.rec.Secs = int64(now.Sub(h.acquired).Round(time.Second) / time.Second)
+	h.rec.Exit = h.exit
 	if h.full != nil {
 		h.full.HoldMS = now.Sub(h.acquired).Milliseconds()
 		h.full.Exit = h.exit
@@ -221,12 +234,64 @@ func classifyRun(recs []waitRec, name, repo, cmd string) string {
 	return class
 }
 
+// slotNormCmd strips the -json that goTestJSON adds to a plain go test so
+// waitRec keys ("go test -json ./x") and typed keys ("go test ./x") share
+// history for classification and ETA (WP-2040).
+func slotNormCmd(cmd string) string {
+	if rest, ok := strings.CutPrefix(cmd, "go test -json "); ok {
+		return "go test " + rest
+	}
+	if cmd == "go test -json" {
+		return "go test"
+	}
+	return cmd
+}
+
+// slotHistoryKey normalizes a command key for history comparison: it preserves
+// any trailing narrowedMark past slotField's 200-byte cap and strips -json
+// before truncating so long go test commands and narrowed commands always
+// match between waits.jsonl and lookups (WP-2040).
+func slotHistoryKey(key string) string {
+	narrowed := false
+	if base, ok := strings.CutSuffix(strings.TrimSpace(key), narrowedMark); ok {
+		key, narrowed = base, true
+	}
+	key = slotField(slotNormCmd(strings.TrimSpace(key)))
+	if narrowed {
+		return key + narrowedMark
+	}
+	return key
+}
+
+// slotStoreKey truncates run.key for waits.jsonl while keeping narrowedMark
+// intact and aligning the 200-byte cut point for "go test -json ..." with its
+// normalized "go test ..." form so slotHistoryKey(stored) == slotHistoryKey(raw).
+func slotStoreKey(key string) string {
+	narrowed := false
+	if base, ok := strings.CutSuffix(strings.TrimSpace(key), narrowedMark); ok {
+		key, narrowed = base, true
+	}
+	key = strings.TrimSpace(key)
+	var out string
+	if rest, ok := strings.CutPrefix(key, "go test -json "); ok {
+		norm := slotField("go test " + rest)
+		out = "go test -json " + strings.TrimPrefix(norm, "go test ")
+	} else {
+		out = slotField(key)
+	}
+	if narrowed {
+		return out + narrowedMark
+	}
+	return out
+}
+
 // classifyRunStats is classifyRun with what the class was decided from: the
 // median of those runs and how many there were (0: no history, so short).
 func classifyRunStats(recs []waitRec, name, repo, cmd string) (class string, median float64, runs int) {
+	want := slotHistoryKey(cmd)
 	var secs []int64
 	for i := len(recs) - 1; i >= 0 && len(secs) < slotClassRuns; i-- {
-		if r := recs[i]; !r.GaveUp && r.Name == name && r.Repo == repo && r.Cmd == cmd {
+		if r := recs[i]; !r.GaveUp && r.Name == name && r.Repo == repo && slotHistoryKey(r.Cmd) == want {
 			secs = append(secs, r.Secs)
 		}
 	}
@@ -296,10 +361,12 @@ func appendWaitRecFull(dir string, r waitRec, hold *core.SlotHold) {
 		return
 	}
 	p := filepath.Join(dir, slotWaitsFile)
+	locked := false
 	if lf, err := os.OpenFile(p+".flock", os.O_CREATE|os.O_RDWR, 0o600); err == nil { // #nosec G304 -- our own directory
 		defer func() { _ = lf.Close() }()
 		if unlock, err := fileLock(lf); err == nil {
 			defer unlock()
+			locked = true
 		}
 	}
 	f, err := os.OpenFile(p, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600) // #nosec G304 -- our own directory
@@ -308,7 +375,7 @@ func appendWaitRecFull(dir string, r waitRec, hold *core.SlotHold) {
 	}
 	_, _ = f.Write(append(b, '\n'))
 	_ = f.Close()
-	if st, err := os.Stat(p); err == nil && st.Size() > slotWaitsMaxSize {
+	if st, err := os.Stat(p); err == nil && locked && st.Size() > slotWaitsMaxSize {
 		trimWaits(p, slotWaitsKeep)
 	}
 	if hold != nil {
@@ -363,7 +430,7 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 	if repo == "" {
 		repo = wd
 	}
-	cmdKey := slotField(run.key)
+	cmdKey := slotStoreKey(run.key)
 	class, median, runs := slotClassFor(readWaitRecs(dir), name, repo, cmdKey, run)
 	waited := func() int64 { return int64(time.Since(start).Round(time.Second) / time.Second) }
 	var full *core.SlotHold
@@ -393,19 +460,9 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 	}()
 
 	long := class == slotClassLong
-	q := queueRec{Since: start.Unix(), SinceNS: start.UnixNano(), WD: slotField(wd), Cmd: cmdKey, Class: class, BehindOwn: long}
-	qpath := filepath.Join(dir, fmt.Sprintf("%s.%d.queue", name, os.Getpid()))
-	written := false
-	writeQueue := func() {
-		if b, err := json.Marshal(q); err == nil {
-			written = os.WriteFile(qpath, b, 0o600) == nil || written
-		}
-	}
-	defer func() {
-		if written {
-			_ = os.Remove(qpath)
-		}
-	}()
+	q := queueRec{Since: start.Unix(), SinceNS: start.UnixNano(), WD: slotField(wd), Cmd: cmdKey, Class: class, BehindOwn: long, Session: slotSession()}
+	var wf *slotWaiterFile
+	defer func() { wf.close() }()
 
 	var tf *os.File
 	if long {
@@ -438,8 +495,8 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 				tf = nil
 				break
 			}
-			if !written {
-				writeQueue()
+			if wf == nil {
+				wf = slotOpenWaiter(dir, name, q)
 			}
 			if !notified && time.Since(start) > slotWaitNotice {
 				notified = true
@@ -454,25 +511,21 @@ func (c *cli) acquireQueued(ctx context.Context, name string, n int, run slotRun
 		}
 		treeEnd = time.Now()
 		q.BehindOwn = false
-		if written {
-			writeQueue()
-		}
 	}
 
 	// A run held behind its worktree's long run came before that wait, so it
 	// queues from start (WP-1876).
-	actx := context.WithValue(context.WithValue(ctx, slotCtxKeyT{}, etaCmd), slotArrivalKeyT{}, start)
-	hold, err := acquireSlotIn(actx, name, slotOrder(class, n), func() {
+	order := slotOrder(class, n)
+	actx := context.WithValue(ctx, slotCtxKeyT{}, etaCmd)
+	actx = context.WithValue(actx, slotArrivalKeyT{}, start)
+	actx = context.WithValue(actx, slotWaiterKeyT{}, &slotWaiterState{wf: wf, q: q})
+	hold, err := acquireSlotIn(actx, name, order, func() {
 		_, _ = fmt.Fprintf(c.err, "wp slot: waiting for a free %q slot (%d on this host; wp slot ls shows who has them)\n", name, n)
 		if etaCmd == "" {
 			return
 		}
-		if note := slotQueuedNote(dir, name, etaCmd); note != "" {
+		if note := slotQueuedNoteFor(dir, name, etaCmd, n, order); note != "" {
 			_, _ = fmt.Fprintln(c.err, note)
-		}
-	}, func() {
-		if !written {
-			writeQueue()
 		}
 	})
 	if err != nil {
@@ -551,34 +604,7 @@ func slotDur(secs int64) string { return (time.Duration(secs) * time.Second).Str
 // whether it printed anything.
 func (c *cli) slotQueueLs(dir string) bool {
 	printed := false
-	type waiter struct {
-		name string
-		pid  int
-		q    queueRec
-	}
-	var ws []waiter
-	files, _ := filepath.Glob(filepath.Join(dir, "*.queue"))
-	for _, p := range files {
-		base := strings.TrimSuffix(filepath.Base(p), ".queue")
-		i := strings.LastIndex(base, ".")
-		if i < 0 {
-			continue
-		}
-		pid, err := strconv.Atoi(base[i+1:])
-		if err != nil {
-			continue
-		}
-		if !slotPidAlive(pid) {
-			_ = os.Remove(p)
-			continue
-		}
-		b, err := os.ReadFile(p) // #nosec G304 -- our own directory
-		var q queueRec
-		if err != nil || json.Unmarshal(b, &q) != nil {
-			continue
-		}
-		ws = append(ws, waiter{base[:i], pid, q})
-	}
+	ws := slotLiveWaitersAll(dir, "")
 	sort.SliceStable(ws, func(i, j int) bool {
 		a, b := ws[i], ws[j]
 		if a.q.Since != b.q.Since {
@@ -587,11 +613,13 @@ func (c *cli) slotQueueLs(dir string) bool {
 		return a.q.SinceNS < b.q.SinceNS || (a.q.SinceNS == b.q.SinceNS && a.pid < b.pid)
 	})
 	for _, w := range ws {
-		what := "(" + w.q.Class + ")"
+		what := ""
 		if w.q.BehindOwn {
-			what = "(behind its worktree's own run)"
+			what = " (behind its worktree's own run)"
+		} else if w.q.Class != "" {
+			what = " (" + w.q.Class + ")"
 		}
-		_, _ = fmt.Fprintf(c.out, "%-12s waiting %s %s pid %d in %s: %s\n", w.name, time.Since(time.Unix(w.q.Since, 0)).Round(time.Second), what, w.pid, w.q.WD, w.q.Cmd)
+		_, _ = fmt.Fprintf(c.out, "%-12s waiting %s%s pid %d in %s: %s\n", w.name, time.Since(time.Unix(w.q.Since, 0)).Round(time.Second), what, w.pid, w.q.WD, w.q.Cmd)
 		printed = true
 	}
 	type key struct{ label, class string }
