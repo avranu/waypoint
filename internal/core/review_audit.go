@@ -1395,40 +1395,33 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		return 0, err
 	}
 	// A review round tracks a single work_log.audit_id for mark checks, scoring,
-	// reopening, and babysitter holds. For a paired first-head PR audit:
+	// reopening, and babysitter holds. cands is ordered newest-first (id DESC),
+	// so unpaired audits preserve recency-first selection (Audit #2850.5).
+	// For a paired first-head PR audit:
 	//   - never adopt either half while the other is still queued or running
 	//     (the round would finish before the second full audit answers; #2839.1);
 	//   - never adopt one half when its done sibling also has findings (the
 	//     sibling's findings would escape checkClaims/reopenUnverified/
 	//     roundHoldsAudit; #2839.2, #2839.3);
-	//   - when both halves are done and at most one has findings, that single
-	//     audit holds 100% of the pair's findings and is safe to adopt.
-	var bestID int64
-	bestRank := -1
-	bestPrimary := false
-	for _, c := range cands {
+	//   - when both halves are done and at most one has findings, adopt the half
+	//     with findings (or primary when both are clean).
+	for i, c := range cands {
 		if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" {
 			if peer, ok := byKey[peerKey]; ok {
 				if c.status != AuditDone || peer.status != AuditDone || peer.hasFindings {
 					continue
 				}
+				for _, sib := range cands[i+1:] {
+					if sib.reqKey == peerKey && (sib.hasFindings || (!c.hasFindings && !isPRAuditSecondKey(sib.reqKey))) {
+						return sib.id, nil
+					}
+				}
+				return c.id, nil
 			}
 		}
-		var rank int
-		switch {
-		case c.status == AuditDone && c.hasFindings:
-			rank = 3
-		case c.status == AuditDone:
-			rank = 2
-		default:
-			rank = 1
-		}
-		primary := !isPRAuditSecondKey(c.reqKey)
-		if rank > bestRank || (rank == bestRank && primary && !bestPrimary) {
-			bestID, bestRank, bestPrimary = c.id, rank, primary
-		}
+		return c.id, nil
 	}
-	return bestID, nil
+	return 0, nil
 }
 
 // otherFamilyChain: no model of an audit's chain is of a family the globs

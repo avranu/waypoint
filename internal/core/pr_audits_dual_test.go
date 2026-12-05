@@ -324,12 +324,17 @@ func TestFirstHeadDualAuditsPeerFailurePreservesHold(t *testing.T) {
 	be.setClock(be.clockNow().Add(5 * time.Second))
 	be.failJob(claim2, "gateway error")
 	// Audit 2 is a PR audit with a passing fault -> queued for 1 rerun; exhaust it.
-	if cur, err := be.s.auditRow(be.ctx, a2.ID); err == nil && cur.Status == AuditQueued {
-		be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
-		be.s.CheckAudits(be.ctx)
-		be.s.Wait()
-		be.failJob(be.takeAudit(box), "gateway error")
+	cur, err := be.s.auditRow(be.ctx, a2.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
+	if cur.Status != AuditQueued {
+		t.Fatalf("expected audit #%d to be queued for passing-fault rerun, got %s", a2.ID, cur.Status)
+	}
+	be.setClock(be.clockNow().Add(auditRetryStep + time.Minute))
+	be.s.CheckAudits(be.ctx)
+	be.s.Wait()
+	be.failJob(be.takeAudit(box), "gateway error")
 
 	rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
 	if err != nil {
@@ -363,8 +368,15 @@ func TestFirstHeadDualAuditsGatewayOnlyCouncilIntegration(t *testing.T) {
 		be.dualAuditBox("claude")
 		be.auditOn()
 		pr := be.openMine()
-		if got := be.prAuditRows(pr.ID); len(got) != 1 {
+		got := be.prAuditRows(pr.ID)
+		if len(got) != 1 {
 			t.Fatalf("gateway-only without council should create 1 audit, got %d", len(got))
+		}
+		if got[0].targetFamily != "" {
+			t.Fatalf("council-off gateway audit targetFamily = %q, want empty", got[0].targetFamily)
+		}
+		if j := be.auditJob(got[0].ID); j.CLI != GatewayCLI || j.GatewayTargetFamily != "" {
+			t.Fatalf("council-off gateway job = (CLI=%s target=%q), want (gateway, \"\")", j.CLI, j.GatewayTargetFamily)
 		}
 	})
 
@@ -666,13 +678,12 @@ func TestFirstHeadDualAuditsHoldPastQueueWaitAfterPeerFinishes(t *testing.T) {
 		}
 		a1, a2 := audits[0], audits[1]
 
-		// Runner takes ONLY Audit 1; Audit 2 waits queued for runner capacity.
+		// Runner takes ONLY one audit; its peer waits queued for runner capacity.
 		c1 := be.takeAudit(box)
-		firstID, waitingID := a1.ID, a2.ID
+		waitingID := a2.ID
 		if agentJobOf(t, c1).CLI == GatewayCLI {
-			firstID, waitingID = a2.ID, a1.ID
+			waitingID = a1.ID
 		}
-		_ = firstID
 
 		// Arm the PR for auto-merge while Audit 1 runs for 20 minutes (> auditQueueWait).
 		res, err := be.s.MergePR(be.ctx, be.admin, pr.ID, MergeInput{WhenReady: true})
@@ -1289,5 +1300,361 @@ func TestFirstHeadDualAuditsConcretePrimaryConsultsCouncilForSecondFamily(t *tes
 	}
 	if len(audits[1].Models) != 1 || audits[1].Models[0] != "claude/sonnet" {
 		t.Fatalf("Audit 2 models = %v, want [claude/sonnet]", audits[1].Models)
+	}
+}
+
+// Rerunning one ended half of a first-head pair (failed, limited, or done)
+// must keep the rerun linked to the pair's canonical key so the other half's
+// unresolved findings keep holding merge (Audit #2850.1).
+func TestFirstHeadDualAuditsRerunSecondHalfPreservesFirstHalfHold(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	pr := be.openMine()
+
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audits, got %d", len(audits))
+	}
+	a1, a2 := audits[0], audits[1]
+	c1 := be.takeAudit(box)
+	c2 := be.takeAudit(box)
+	claim1, claim2 := c1, c2
+	if agentJobOf(t, c1).CLI == GatewayCLI {
+		claim1, claim2 = c2, c1
+	}
+
+	// Audit 1 ends done with a high finding; Audit 2 ends done clean.
+	be.finishAudit(claim1, "done", [2]string{"high", "Unfixed high in Audit 1"})
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.finishAudit(claim2, "done")
+
+	// Rerun Audit 2 and finish the rerun clean.
+	rerun, err := be.s.RerunAudit(be.ctx, be.admin, a2.ID, "cli")
+	if err != nil {
+		t.Fatalf("RerunAudit(audit2): %v", err)
+	}
+	rerunRow, err := be.s.auditRow(be.ctx, rerun.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA) + ":2"
+	if rerunRow.requestKey != wantKey {
+		t.Fatalf("rerun of Audit 2 key = %q, want %q", rerunRow.requestKey, wantKey)
+	}
+	c3 := be.takeAudit(box)
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.finishAudit(c3, "done")
+
+	// Audit 1's unresolved high finding MUST still hold merge and appear in auditTodoErr.
+	rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a1.ID)+" has 1 critical or high") {
+		t.Fatalf("Audit 1 high finding disappeared after rerunning Audit 2: ready=%v reasons=%q", rd.Ready, rd.Reasons)
+	}
+	todo, err := be.s.auditTodoErr(be.ctx, pr.ID)
+	if err != nil || !slices.ContainsFunc(todo, func(f TodoFinding) bool { return f.Audit == a1.ID }) {
+		t.Fatalf("auditTodoErr missing Audit 1 finding after rerunning Audit 2: %+v (%v)", todo, err)
+	}
+}
+
+// A non-targeted paired :2 gateway audit carved out of the default chain must
+// get WP-2101 local claude/sonnet fallback and GatewayQueueMax on non-Claude
+// PRs (Audit #2850.3), while a council-targeted family audit must NOT fall
+// back to unpinned claude/sonnet (Audit #2838.5).
+func TestFirstHeadDualAuditsLocalFallbackSecondGatewayAndNotCouncilTargeted(t *testing.T) {
+	t.Run("paired :2 gateway audit falls back to local claude/sonnet on non-Claude PR", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor", "claude")
+		be.auditOn()
+		p := bsPR
+		p.Author = be.admin.User.Username
+		p.Body = "Human change."
+		be.pullHook("opened", p)
+		be.s.Wait()
+		be.drain()
+
+		pr := be.pr(7)
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		a2 := audits[1]
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim2 := c2
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim2 = c1
+		}
+		if j := agentJobOf(t, claim2); j.GatewayQueueMax == 0 {
+			t.Fatalf("paired :2 gateway job missing GatewayQueueMax: %+v", j)
+		}
+
+		// Fail Audit 2's gateway job with a gateway_error -> must append claude/sonnet.
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, claim2.ID, RunnerFinish{State: "failed", Result: []byte(`{"gateway_error":"server"}`), Error: "upstream 502"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		fallbackJob := be.takeAudit(box)
+		fj := agentJobOf(t, fallbackJob)
+		if fj.CLI != "claude" || fj.Model != "sonnet" {
+			t.Fatalf("paired :2 fallback job = %s/%s, want claude/sonnet (audit #%d)", fj.CLI, fj.Model, a2.ID)
+		}
+	})
+
+	t.Run("council-targeted primary does not fall back to unpinned claude/sonnet", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("claude")
+		be.auditOn()
+		on := true
+		fams := []string{"gemini", "deepseek"}
+		if _, err := be.s.SavePipeline(be.ctx, be.admin, be.p.Key, "", pipeline.SaveOverrideInput{
+			Overrides: pipeline.ConfigOverride{
+				MultiModel: &pipeline.MultiModelOverride{
+					Enabled:  &on,
+					Families: &fams,
+				},
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		p := bsPR
+		p.Author = be.admin.User.Username
+		p.Body = "Human change."
+		be.pullHook("opened", p)
+		be.s.Wait()
+		be.drain()
+
+		pr := be.pr(7)
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 council audits, got %d", len(audits))
+		}
+		if audits[0].targetFamily == "" {
+			t.Fatalf("expected council-targeted primary, got targetFamily=%q", audits[0].targetFamily)
+		}
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		if agentJobOf(t, c1).GatewayQueueMax != 0 || agentJobOf(t, c2).GatewayQueueMax != 0 {
+			t.Fatalf("council-targeted gateway audits should not advertise local claude fallback via GatewayQueueMax")
+		}
+		// Failing with gateway_error must NOT append unpinned claude/sonnet.
+		if _, err := be.s.FinishRunnerJob(be.ctx, be.admin, c1.ID, RunnerFinish{State: "failed", Result: []byte(`{"gateway_error":"server"}`), Error: "upstream 502"}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		if w := be.env.poll(be.admin, box, RunnerPoll{}); w.Job != nil {
+			t.Fatalf("council-targeted audit unexpectedly fell back to %+v", agentJobOf(t, w.Job))
+		}
+	})
+}
+
+// For unpaired audits at the same head, prAuditAtHead must preserve recency-first
+// selection so a newer clean audit is not shadowed by an older audit with findings
+// (Audit #2850.5).
+func TestFirstHeadDualAuditsPrAuditAtHeadUnpairedPrefersNewest(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	pr := be.openMine()
+
+	// Single unpaired PR audit finishes with a high finding.
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 1 {
+		t.Fatalf("expected 1 unpaired audit, got %d", len(audits))
+	}
+	be.finishAudit(be.takeAudit(box), "done", [2]string{"high", "Old finding"})
+
+	// Manual rerun at the same head finishes clean -> prAuditAtHead must return the newer audit.
+	rerun, err := be.s.RerunAudit(be.ctx, be.admin, audits[0].ID, "cli")
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.finishAudit(be.takeAudit(box), "done")
+
+	got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != rerun.ID {
+		t.Fatalf("prAuditAtHead = %d, want newer clean audit #%d over older #%d", got, rerun.ID, audits[0].ID)
+	}
+}
+
+// If a peer's gateway task reports a served_by model outside gatewayFamilies
+// (e.g. qwen/qwen3-max), the deferred peer must wake immediately and exclude
+// that vendor's glob rather than stalling until completion (Audit #2850.6).
+func TestFirstHeadDualAuditsUnknownGatewayFamilyWakesAndExcludes(t *testing.T) {
+	be := newBabysitEnv(t)
+	gw := taskGateway(t, be.s)
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	pr := be.openMine()
+
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audits, got %d", len(audits))
+	}
+	c1 := be.takeAudit(box)
+	c2 := be.takeAudit(box)
+	claim1, claim2 := c1, c2
+	if agentJobOf(t, c1).CLI == GatewayCLI {
+		claim1, claim2 = c2, c1
+	}
+
+	// Exhaust Audit 1's Cursor slots so it defers at slot 2 (gateway/audit).
+	be.failJob(claim1, "cursor rate limit")
+	be.failJob(be.takeAudit(box), "cursor rate limit")
+
+	// Peer's gateway task reports served_by = "qwen/qwen3-max" (not in gatewayFamilies).
+	archive := bytes.NewReader([]byte("tar-archive-bytes"))
+	v, err := be.s.StartGatewayTask(be.ctx, be.admin, claim2.ID, "Audit the PR.", archive, int64(archive.Len()))
+	if err != nil {
+		t.Fatalf("StartGatewayTask: %v", err)
+	}
+	gw.mu.Lock()
+	gw.tasks[v.ID].Status = "running"
+	gw.tasks[v.ID].ServedBy = "qwen/qwen3-max"
+	gw.mu.Unlock()
+	if _, err := be.s.GatewayTask(be.ctx, be.admin, claim2.ID); err != nil {
+		t.Fatalf("GatewayTask: %v", err)
+	}
+	be.s.Wait()
+
+	woke := be.takeAudit(box)
+	in := agentJobOf(t, woke)
+	if in.CLI != GatewayCLI || !slices.Contains(in.GatewayExclude, "*qwen*") {
+		t.Fatalf("woken audit job = CLI=%s Exclude=%v, want gateway/audit excluding *qwen*", in.CLI, in.GatewayExclude)
+	}
+}
+
+// Rerunning a superseded :2 audit after resetting back to its head when its
+// primary was also superseded must restore the full first-head pair rather
+// than creating a solitary primary (Audit #2838.6).
+func TestFirstHeadDualAuditsRerunSupersededSecondPlansPair(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	be.dualAuditBox("cursor")
+	be.auditOn()
+	be.sg.parents = map[string][]string{
+		shaB: {shaA},
+	}
+	be.sg.setContainsFn(dagContains(be.sg.parents))
+	be.diffs = map[string]string{
+		shaA: sampleDiff,
+		shaB: diffPlus("extra.go"),
+	}
+
+	pr := be.openMine()
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 initial audits, got %d", len(audits))
+	}
+	a2 := audits[1]
+
+	// Fast-forward push to shaB supersedes both shaA audits; then reset head back to shaA.
+	be.pushMine(shaB)
+	be.s.Wait()
+	be.pushMine(shaA)
+	be.s.Wait()
+
+	// Rerun superseded a2 on shaA -> must create BOTH pr-audit:<pr>:shaA and :2.
+	repl, err := be.s.RerunAudit(be.ctx, be.admin, a2.ID, "cli")
+	if err != nil {
+		t.Fatalf("RerunAudit(superseded a2): %v", err)
+	}
+	want1 := "pr-audit:" + itoa64(pr.ID) + ":" + shaA
+	want2 := want1 + ":2"
+	r1, err := be.s.auditRow(be.ctx, repl.ID)
+	if err != nil || r1.requestKey != want1 {
+		t.Fatalf("replacement key = %q (%v), want %q", r1.requestKey, err, want1)
+	}
+	var id2 int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM code_audits WHERE request_key = ?`, want2).Scan(&id2); err != nil || id2 == 0 {
+		t.Fatalf("expected paired :2 key %q to be created alongside rerun, got id=%d err=%v", want2, id2, err)
+	}
+}
+
+// When a primary row already exists for pr.HeadSHA without its paired :2 row
+// and requestHeadAudit reaches the existing1 path, it must backfill :2 (c8197).
+func TestFirstHeadDualAuditsBackfillsMissingSecondWhenPrimaryExists(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	be.dualAuditBox("cursor")
+	be.auditOn()
+	pr := be.openMine()
+
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 initial audits, got %d", len(audits))
+	}
+	// Simulate a half-built first head reaching requestHeadAudit's existing1
+	// branch: primary still owns pr-audit:<pr>:<sha> (cancelled/superseded so
+	// headAudited allows retry) while :2 is missing.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM code_audits WHERE id = ?`, audits[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE code_audits SET status = ?, error = ? WHERE id = ?`, AuditCancelled, supersededAuditPrefix+"simulated race", audits[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := be.s.requestHeadAudit(be.ctx, be.pr(7))
+	if err != nil || !ok {
+		t.Fatalf("requestHeadAudit = (%v, %v), want (true, nil)", ok, err)
+	}
+	want2 := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA) + ":2"
+	var id2 int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM code_audits WHERE request_key = ?`, want2).Scan(&id2); err != nil || id2 == 0 {
+		t.Fatalf("expected :2 audit %q to be backfilled on existing1 path, got id=%d err=%v", want2, id2, err)
+	}
+}
+
+// Direct unit tests for PR audit pair key helpers including malformed inputs
+// and suffixed keys (:requeued:, :superseded:, :rerun:) (Audits #2850.8, #2838.12).
+func TestPRAuditKeyHelpers(t *testing.T) {
+	if id, sha, sec, ok := parsePRAuditKey("pr-audit:42:abc123"); !ok || id != 42 || sha != "abc123" || sec {
+		t.Fatalf("parse primary = (%d, %q, %v, %v)", id, sha, sec, ok)
+	}
+	if id, sha, sec, ok := parsePRAuditKey("pr-audit:42:abc123:2"); !ok || id != 42 || sha != "abc123" || !sec {
+		t.Fatalf("parse second = (%d, %q, %v, %v)", id, sha, sec, ok)
+	}
+	for _, bad := range []string{"", "pr-audit:", "pr-audit:0:abc", "pr-audit::abc", "pr-audit:42:", "pr-audit:42:abc:3", "pr-audit:42:abc:2:extra", "review-round:1"} {
+		if _, _, _, ok := parsePRAuditKey(bad); ok {
+			t.Errorf("parsePRAuditKey(%q) = ok, want false", bad)
+		}
+		if got := prAuditPeerKey(bad); got != "" {
+			t.Errorf("prAuditPeerKey(%q) = %q, want empty", bad, got)
+		}
+		if isPRAuditSecondKey(bad) {
+			t.Errorf("isPRAuditSecondKey(%q) = true, want false", bad)
+		}
+	}
+	if got := prAuditPeerKey("pr-audit:42:abc123"); got != "pr-audit:42:abc123:2" {
+		t.Errorf("peer of primary = %q", got)
+	}
+	if got := prAuditPeerKey("pr-audit:42:abc123:2"); got != "pr-audit:42:abc123" {
+		t.Errorf("peer of second = %q", got)
+	}
+	for _, tc := range [][2]string{
+		{"pr-audit:42:abc123:requeued:9", "pr-audit:42:abc123:2"},
+		{"pr-audit:42:abc123:2:requeued:10", "pr-audit:42:abc123"},
+		{"pr-audit:42:abc123:superseded:11", "pr-audit:42:abc123:2"},
+		{"pr-audit:42:abc123:2:superseded:12", "pr-audit:42:abc123"},
+		{"pr-audit:42:abc123:2:rerun:13", "pr-audit:42:abc123"},
+	} {
+		if got := prAuditPeerKeyForWake(tc[0]); got != tc[1] {
+			t.Errorf("prAuditPeerKeyForWake(%q) = %q, want %q", tc[0], got, tc[1])
+		}
 	}
 }

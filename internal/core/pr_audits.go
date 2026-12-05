@@ -244,13 +244,14 @@ func prAuditPeerKey(key string) string {
 }
 
 // prAuditPeerKeyForWake returns the peer key for waking a deferred paired
-// audit, stripping any trailing ":requeued:<id>" or ":superseded:<id>" suffix
-// stamped when the finished/cancelled audit released its canonical key.
+// audit, stripping any trailing ":requeued:<id>", ":superseded:<id>", or
+// ":rerun:<id>" suffix stamped when the finished/cancelled audit released its
+// canonical key.
 func prAuditPeerKeyForWake(key string) string {
 	if peer := prAuditPeerKey(key); peer != "" {
 		return peer
 	}
-	for _, marker := range []string{":requeued:", ":superseded:"} {
+	for _, marker := range []string{":requeued:", ":superseded:", ":rerun:"} {
 		if base, _, ok := strings.Cut(key, marker); ok {
 			if peer := prAuditPeerKey(base); peer != "" {
 				return peer
@@ -304,8 +305,10 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		requestKey: fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA)),
 	}
 	var projectID int64
-	if pid, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); err == nil {
+	if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil {
 		projectID = pid
+	} else {
+		s.log.WarnContext(ctx, "read pull request project for audit council config", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", perr)
 	}
 	mm, _, hasMM := s.councilConfigFor(ctx, owner, projectID, pr.Repo)
 	if hasMM && !mm.ReportOpenLLMs {
@@ -322,6 +325,28 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 	}
 	if existing1 != nil {
 		if sameSHA(existing1.Ref, pr.HeadSHA) {
+			if secondIn != nil {
+				// If the primary row already existed without its paired :2 row
+				// (e.g. half-built pair on retry), backfill :2 without doing an
+				// extra forge call when :2 already exists (c8197).
+				var dup int64
+				if qerr := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, secondIn.requestKey).Scan(&dup); errors.Is(qerr, sql.ErrNoRows) {
+					if prep2, existing2, perr := s.prepareAudit(ctx, SystemActor(), *secondIn); perr == nil && existing2 == nil && prep2 != nil {
+						if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+							var d int64
+							if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, prep2.requestKey).Scan(&d); errors.Is(qerr, sql.ErrNoRows) {
+								_, ierr := s.insertAuditTx(ctx, t, prep2)
+								return ierr
+							} else if qerr != nil {
+								return qerr
+							}
+							return nil
+						}); werr != nil {
+							s.log.WarnContext(ctx, "backfill paired pull request audit", "repo", pr.Repo, "number", pr.Number, "err", werr)
+						}
+					}
+				}
+			}
 			s.clearPRAuditDeferred(ctx, pr.ID)
 			s.noteAuditHeadDiff(ctx, pr)
 			return true, nil
@@ -338,6 +363,16 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 		qerr := t.QueryRowContext(ctx, `SELECT ref FROM code_audits WHERE request_key = ?`, prep1.requestKey).Scan(&existingRef)
 		if qerr == nil {
 			ref = existingRef
+			if prep2 != nil && sameSHA(existingRef, pr.HeadSHA) {
+				var dup int64
+				if serr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, prep2.requestKey).Scan(&dup); errors.Is(serr, sql.ErrNoRows) {
+					if _, ierr := s.insertAuditTx(ctx, t, prep2); ierr != nil {
+						return ierr
+					}
+				} else if serr != nil {
+					return serr
+				}
+			}
 			return nil
 		}
 		if !errors.Is(qerr, sql.ErrNoRows) {
@@ -713,20 +748,41 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	return firstIn, nil
 }
 
+type prAuditPeerInfo struct {
+	fam            string   // known model family of peer (e.g. "grok", "claude")
+	deferWait      bool     // peer is active on untargeted gateway with unknown served_by
+	peerJobExclude []string // peer's active gateway job's GatewayExclude globs (when deferWait)
+	extraExclude   []string // exclude glob when peer served_by isn't in gatewayFamilies (Audit #2850.6)
+}
+
+// unknownModelExcludeGlob returns a gateway exclude glob for a model name whose
+// family is outside gatewayFamilies (e.g. "qwen/qwen3-max" -> "*qwen*").
+func unknownModelExcludeGlob(name string) string {
+	s := strings.ToLower(strings.TrimSpace(name))
+	if s == "" {
+		return ""
+	}
+	if prefix, _, ok := strings.Cut(s, "/"); ok && prefix != "" {
+		return "*" + prefix + "*"
+	}
+	return "*" + s + "*"
+}
+
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so
 // advanceAuditNow can exclude the peer's model family on untargeted gateway
 // slots and avoid launching two concurrent audits of the same family (WP-2037).
 // When deferWait is true because the peer has an active untargeted gateway job
-// without served_by yet, peerExclude holds that job's GatewayExclude globs so a
-// concrete-family slot already excluded by the peer (such as cursor/grok-4.7-medium
-// after cursor/grok-4.7-high) can still run in parallel without deferring.
-func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam string, deferWait bool, peerExclude []string) {
+// without served_by yet, peerJobExclude holds that job's GatewayExclude globs
+// so a concrete-family slot already excluded by the peer (such as
+// cursor/grok-4.7-medium after cursor/grok-4.7-high) can still run in parallel
+// without deferring.
+func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) prAuditPeerInfo {
 	if a == nil || a.Purpose != "" {
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
 	peerKey := prAuditPeerKey(a.requestKey)
 	if peerKey == "" {
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
 	var peerID, peerOwner int64
 	var status, targetFam, model, modelsJSON string
@@ -736,24 +792,34 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 		FROM code_audits WHERE request_key = ? AND purpose = ''`, peerKey).
 		Scan(&peerID, &peerOwner, &status, &targetFam, &model, &modelsJSON, &slot, &jobID, &retryAt)
 	if err != nil {
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
 	if status != AuditQueued && status != AuditRunning && status != AuditDone {
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
-	if fam := cmp(targetFam, modelFamilyOf(model)); fam != "" {
-		return fam, false, nil
+	if fam := kernel.FirstNonEmpty(targetFam, modelFamilyOf(model)); fam != "" {
+		return prAuditPeerInfo{fam: fam}
 	}
 	if jobID.Valid {
 		var served string
 		if s.db.R.QueryRowContext(ctx, `SELECT served_by FROM gateway_tasks WHERE job_id = ? AND served_by != '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID.Int64).Scan(&served) == nil {
 			if fam := modelFamilyOf(served); fam != "" {
-				return fam, false, nil
+				return prAuditPeerInfo{fam: fam}
 			}
+			// Peer was served by a model outside gatewayFamilies (e.g. qwen,
+			// kimi, glm, llama): stop deferring and exclude its vendor/model
+			// glob on untargeted gateway retries (Audit #2850.6).
+			if g := unknownModelExcludeGlob(served); g != "" {
+				return prAuditPeerInfo{extraExclude: []string{g}}
+			}
+			return prAuditPeerInfo{}
 		}
 	}
 	if status == AuditDone {
-		return "", false, nil
+		if g := unknownModelExcludeGlob(model); g != "" && model != "" && model != gatewayAuditModel && !strings.HasPrefix(model, GatewayCLI+"/") {
+			return prAuditPeerInfo{extraExclude: []string{g}}
+		}
+		return prAuditPeerInfo{}
 	}
 	var chain []AgentModel
 	if modelsJSON != "" && json.Unmarshal([]byte(modelsJSON), &chain) == nil && len(chain) > 0 {
@@ -786,7 +852,7 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 		m := chain[idx]
 		if m.CLI != GatewayCLI || m.Model != gatewayAuditModel {
 			if fam := modelFamilyOf(auditModelName(m)); fam != "" {
-				return fam, false, nil
+				return prAuditPeerInfo{fam: fam}
 			}
 		}
 	}
@@ -803,18 +869,18 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 			if jState == "running" || jState == "queued" {
 				var aj AgentJob
 				_ = json.Unmarshal(jInput, &aj)
-				return "", true, aj.GatewayExclude
+				return prAuditPeerInfo{deferWait: true, peerJobExclude: aj.GatewayExclude}
 			}
 		}
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
 	if retryAt.Valid && retryAt.Int64 > s.nowMS() {
-		return "", false, nil
+		return prAuditPeerInfo{}
 	}
 	if peerID < a.ID {
-		return "", true, nil
+		return prAuditPeerInfo{deferWait: true}
 	}
-	return "", false, nil
+	return prAuditPeerInfo{}
 }
 
 func (s *Service) wakePRAuditPeerForAudit(ctx context.Context, auditID int64) {
