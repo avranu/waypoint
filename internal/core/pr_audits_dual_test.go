@@ -1126,3 +1126,168 @@ func TestFirstHeadDualAuditsSingleForgeGetPR(t *testing.T) {
 		t.Fatalf("expected exactly 1 GetPR call for dual first-head creation, got %d", n)
 	}
 }
+
+// Requeuing one half of a paired first-head audit after a clean base-merge
+// carry must preserve the pair's original head key so the other half's findings
+// continue to hold merge and prAuditAtHead does not adopt the clean replacement
+// alone (Audit #2851.1).
+func TestFirstHeadDualAuditsRequeueAfterCleanBaseMergePreservesPairAndHold(t *testing.T) {
+	const (
+		shaA     = "7777777aaaa"
+		shaMain  = "1111111main"
+		shaMerge = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	be.sg.parents = map[string][]string{
+		shaMerge: {shaA, shaMain},
+	}
+	be.sg.setContainsFn(dagContains(be.sg.parents))
+	be.diffs = map[string]string{
+		shaA:     sampleDiff,
+		shaMerge: sampleDiff,
+	}
+
+	pr := be.openMine()
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audits, got %d", len(audits))
+	}
+	a1, a2 := audits[0], audits[1]
+	c1 := be.takeAudit(box)
+	c2 := be.takeAudit(box)
+	claim1 := c1
+	if agentJobOf(t, c1).CLI == GatewayCLI {
+		claim1 = c2
+	}
+	// Finish primary with an open high finding; leave :2 running.
+	be.finishAudit(claim1, "done", [2]string{"high", "Primary finding on H1"})
+
+	// Clean base merge carries H1 -> H2 (same diff).
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine(shaMerge)
+	be.s.Wait()
+
+	// Requeue :2 on H2 and finish the replacement clean.
+	repl, err := be.s.CancelAndRequeueAudit(be.ctx, be.admin, a2.ID, "cli")
+	if err != nil {
+		t.Fatalf("CancelAndRequeueAudit: %v", err)
+	}
+	replRow, err := be.s.auditRow(be.ctx, repl.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantKey := "pr-audit:" + itoa64(pr.ID) + ":" + shaA + ":2"
+	if replRow.requestKey != wantKey {
+		t.Fatalf("requeued :2 key = %q, want original pair key %q", replRow.requestKey, wantKey)
+	}
+	cRepl := be.takeAudit(box)
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.finishAudit(cRepl, "done")
+
+	// Primary's open high finding on H1 MUST still hold merge readiness.
+	rd, err := be.s.PRReadiness(be.ctx, be.admin, pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a1.ID)+" has 1 critical or high") {
+		t.Fatalf("primary H1 high finding lost after clean base-merge requeue of :2: ready=%v reasons=%q", rd.Ready, rd.Reasons)
+	}
+	// And prAuditAtHead on H2 must NOT adopt the clean :2 replacement while its
+	// paired primary on H1 still has findings.
+	if gotID, err := be.s.prAuditAtHead(be.ctx, be.pr(7), "claude-opus-4-6", reviewFloorBar, nil); err != nil || gotID != 0 {
+		t.Fatalf("prAuditAtHead on H2 = (%d, %v), want (0, nil) because paired H1 primary has findings", gotID, err)
+	}
+}
+
+// A fast-forward push while one first-head audit is already done and the other
+// is still running must NOT cancel the unfinished second full audit as
+// superseded, because the new head only receives a narrow follow-up diff audit
+// over the first head (Audit #2851.2).
+func TestFirstHeadDualAuditsPushWhileOneHalfDoneKeepsOtherHalfRunning(t *testing.T) {
+	const (
+		shaA = "7777777aaaa"
+		shaB = "8888888bbbb"
+	)
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	be.sg.parents = map[string][]string{
+		shaB: {shaA},
+	}
+	be.sg.setContainsFn(dagContains(be.sg.parents))
+	be.diffs = map[string]string{
+		shaA: sampleDiff,
+		shaB: diffPlus("ci_fix.go"),
+	}
+
+	pr := be.openMine()
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audits, got %d", len(audits))
+	}
+	a2 := audits[1]
+	c1 := be.takeAudit(box)
+	c2 := be.takeAudit(box)
+	claim1 := c1
+	if agentJobOf(t, c1).CLI == GatewayCLI {
+		claim1 = c2
+	}
+
+	// Audit 1 finishes clean; Audit 2 is still running when a strict descendant push lands.
+	be.finishAudit(claim1, "done")
+	be.pushMine(shaB)
+	be.ready(be.pr(7))
+
+	got2, err := be.s.auditRow(be.ctx, a2.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got2.Status != AuditRunning {
+		t.Fatalf("Audit 2 status = %s after descendant push with Audit 1 done, want running (not cancelled)", got2.Status)
+	}
+	after := be.prAuditRows(pr.ID)
+	if len(after) != 3 {
+		t.Fatalf("expected 3 audits (2 first-head + 1 follow-up), got %d", len(after))
+	}
+	if after[2].overRef != shaA {
+		t.Fatalf("follow-up audit overRef = %q, want %q", after[2].overRef, shaA)
+	}
+}
+
+// When Audit 1 starts on a concrete family (e.g. Cursor Grok with no gateway)
+// and baseChain contains no other family, an enabled multi-model council must
+// still supply the second distinct family for Audit 2 (Audit #2851.4).
+func TestFirstHeadDualAuditsConcretePrimaryConsultsCouncilForSecondFamily(t *testing.T) {
+	be := newBabysitEnv(t)
+	// No gateway configured, AllowClaudeSonnet stays off, runner has cursor + claude.
+	be.dualAuditBox("cursor", "claude")
+	be.auditOn()
+	on := true
+	fams := []string{"grok", "claude"}
+	if _, err := be.s.SavePipeline(be.ctx, be.admin, be.p.Key, "", pipeline.SaveOverrideInput{
+		Overrides: pipeline.ConfigOverride{
+			MultiModel: &pipeline.MultiModelOverride{
+				Enabled:  &on,
+				Families: &fams,
+			},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	pr := be.openMine()
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 first-head audits using council second family, got %d", len(audits))
+	}
+	if audits[0].Models[0] != "cursor/grok-4.7-high" {
+		t.Fatalf("Audit 1 first model = %q, want cursor/grok-4.7-high", audits[0].Models[0])
+	}
+	if len(audits[1].Models) != 1 || audits[1].Models[0] != "claude/sonnet" {
+		t.Fatalf("Audit 2 models = %v, want [claude/sonnet]", audits[1].Models)
+	}
+}

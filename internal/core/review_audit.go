@@ -1363,11 +1363,17 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		var id int64
 		var ref, status, models, model, author, bar, targetFam, reqKey string
 		var hasFindings bool
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil || !sameSHA(ref, pr.HeadSHA) {
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil {
 			continue
 		}
+		// Record pair metadata before the exact-head filter so a paired half
+		// requeued onto a clean base-merge head still sees its sibling on the
+		// earlier same-change head (Audit #2851.1).
 		if reqKey != "" {
 			byKey[reqKey] = pairMeta{status: status, hasFindings: hasFindings}
+		}
+		if !sameSHA(ref, pr.HeadSHA) {
+			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
 		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {

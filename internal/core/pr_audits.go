@@ -523,6 +523,57 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		return &sec
 	}
 
+	type councilFamPlan struct {
+		fam    string
+		chain  []AgentModel
+		usesGW bool
+	}
+	councilCandidates := func(skipFam string) []councilFamPlan {
+		if !hasMM || !mm.Enabled || len(mm.Families) < 2 {
+			return nil
+		}
+		var pref, fallback []councilFamPlan
+		seenFam := map[string]bool{}
+		if skipFam != "" {
+			seenFam[skipFam] = true
+		}
+		for _, raw := range mm.Families {
+			fam := strings.ToLower(strings.TrimSpace(raw))
+			if fam == "" || seenFam[fam] {
+				continue
+			}
+			seenFam[fam] = true
+			fChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
+			if len(fChain) == 0 {
+				continue
+			}
+			if usesGW {
+				if !gwRunnable(fChain[0].Model, fam) {
+					continue
+				}
+			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" {
+				continue
+			}
+			p := councilFamPlan{fam: fam, chain: fChain, usesGW: usesGW}
+			if authorFam != "" && fam == authorFam {
+				fallback = append(fallback, p)
+			} else {
+				pref = append(pref, p)
+			}
+		}
+		return append(pref, fallback...)
+	}
+	councilMaxGW := func() int {
+		maxGW := mm.MaxConcurrentGateway
+		if maxGW <= 0 {
+			maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
+		}
+		if maxGW > GatewayTasksInFlight {
+			maxGW = GatewayTasksInFlight
+		}
+		return maxGW
+	}
+
 	if firstFam != "" {
 		// Audit 1 starts on a concrete known family (e.g. cursor/grok-4.7-high
 		// -> "grok", claude/sonnet -> "claude"). Build Audit 2 from remaining
@@ -568,10 +619,37 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		secondChain = append(secondChain, nonAuthorOffline...)
 		secondChain = append(secondChain, authorOnline...)
 		secondChain = append(secondChain, authorOffline...)
-		if len(secondChain) == 0 {
-			return firstIn, nil
+		if len(secondChain) > 0 {
+			return firstIn, makeSecond(secondChain, "")
 		}
-		return firstIn, makeSecond(secondChain, "")
+		// If baseChain has only one family (e.g. Cursor Grok with no gateway),
+		// consult an enabled multi-model council for a second distinct family
+		// (Audit #2851.4).
+		maxGW := councilMaxGW()
+		inFlight := -1
+		for _, c := range councilCandidates(firstFam) {
+			gwNeed := 0
+			if firstModel.CLI == GatewayCLI {
+				gwNeed++
+			}
+			if c.usesGW {
+				gwNeed++
+			}
+			if gwNeed > 0 {
+				if inFlight < 0 {
+					inFlight = s.gatewayInFlightCount(ctx, owner)
+				}
+				if inFlight+gwNeed > maxGW {
+					continue
+				}
+			}
+			target := ""
+			if c.usesGW {
+				target = c.fam
+			}
+			return firstIn, makeSecond(c.chain, target)
+		}
+		return firstIn, nil
 	}
 
 	// Audit 1 starts on untargeted gateway/audit. First check whether baseChain
@@ -616,59 +694,19 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	// Gateway-only with multi-model council explicitly enabled on the project:
 	// pick two distinct runnable families from mm.Families (preferring
 	// non-author families) within MaxConcurrentGateway.
-	if hasMM && mm.Enabled && len(mm.Families) >= 2 {
-		type famPlan struct {
-			fam    string
-			chain  []AgentModel
-			usesGW bool
+	if candidates := councilCandidates(""); len(candidates) >= 2 {
+		maxGW := councilMaxGW()
+		gwNeed := 0
+		if candidates[0].usesGW {
+			gwNeed++
 		}
-		var pref, fallback []famPlan
-		seenFam := map[string]bool{}
-		for _, raw := range mm.Families {
-			fam := strings.ToLower(strings.TrimSpace(raw))
-			if fam == "" || seenFam[fam] {
-				continue
-			}
-			seenFam[fam] = true
-			fChain, usesGW := s.councilChainForFamily(ctx, fam, mm.FamilyTargets[fam], mm.ReportOpenLLMs)
-			if len(fChain) == 0 {
-				continue
-			}
-			if usesGW {
-				if !gwRunnable(fChain[0].Model, fam) {
-					continue
-				}
-			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" {
-				continue
-			}
-			p := famPlan{fam: fam, chain: fChain, usesGW: usesGW}
-			if authorFam != "" && fam == authorFam {
-				fallback = append(fallback, p)
-			} else {
-				pref = append(pref, p)
-			}
+		if candidates[1].usesGW {
+			gwNeed++
 		}
-		candidates := append(pref, fallback...)
-		if len(candidates) >= 2 {
-			maxGW := mm.MaxConcurrentGateway
-			if maxGW <= 0 {
-				maxGW = pipeline.DefaultMultiModelMaxConcurrentGateway
-			}
-			if maxGW > GatewayTasksInFlight {
-				maxGW = GatewayTasksInFlight
-			}
-			gwNeed := 0
-			if candidates[0].usesGW {
-				gwNeed++
-			}
-			if candidates[1].usesGW {
-				gwNeed++
-			}
-			if gwNeed == 0 || s.gatewayInFlightCount(ctx, owner)+gwNeed <= maxGW {
-				firstIn.chain = candidates[0].chain
-				firstIn.targetFamily = candidates[0].fam
-				return firstIn, makeSecond(candidates[1].chain, candidates[1].fam)
-			}
+		if gwNeed == 0 || s.gatewayInFlightCount(ctx, owner)+gwNeed <= maxGW {
+			firstIn.chain = candidates[0].chain
+			firstIn.targetFamily = candidates[0].fam
+			return firstIn, makeSecond(candidates[1].chain, candidates[1].fam)
 		}
 	}
 
@@ -963,32 +1001,49 @@ func (s *Service) cancelSupersededPRAudits(ctx context.Context, prID int64) {
 	if err != nil {
 		return
 	}
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, ref FROM code_audits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, ref, coalesce(request_key, '') FROM code_audits
 		WHERE pr_id = ? AND purpose = '' AND request_key LIKE 'pr-audit:%' AND status IN (?, ?) AND `+notRoundAudit+`
 		ORDER BY id`, pr.ID, AuditQueued, AuditRunning)
 	if err != nil {
 		return
 	}
 	type candidate struct {
-		id  int64
-		ref string
+		id     int64
+		ref    string
+		reqKey string
 	}
-	var cands []candidate
+	var rawCands []candidate
 	for rows.Next() {
 		var c candidate
-		if rows.Scan(&c.id, &c.ref) != nil {
+		if rows.Scan(&c.id, &c.ref, &c.reqKey) != nil {
 			continue
 		}
 		if !shaRE.MatchString(c.ref) || slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(c.ref, h) }) {
 			continue
 		}
-		cands = append(cands, c)
+		rawCands = append(rawCands, c)
 	}
 	if rerr := rows.Err(); rerr != nil {
 		_ = rows.Close()
 		return
 	}
 	_ = rows.Close()
+	var cands []candidate
+	for _, c := range rawCands {
+		// If this is one half of a paired first-head audit whose sibling on
+		// that head already finished, the new head will only receive a single
+		// follow-up diff audit over that head rather than another full pair;
+		// let the second full audit finish so its model family still audits
+		// the first head in full (Audit #2851.2).
+		if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" {
+			var peerDone int
+			if s.db.R.QueryRowContext(ctx, `SELECT 1 FROM code_audits WHERE pr_id = ? AND purpose = '' AND request_key = ? AND status = ?`,
+				pr.ID, peerKey, AuditDone).Scan(&peerDone) == nil {
+				continue
+			}
+		}
+		cands = append(cands, c)
+	}
 	if len(cands) == 0 {
 		return
 	}

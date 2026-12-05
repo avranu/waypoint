@@ -3180,9 +3180,18 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 		}
 		sameHead := slices.ContainsFunc(heads, func(h string) bool { return sameSHA(a.Ref, h) })
 		second := isPRAuditSecondKey(a.requestKey) && over == "" && sameHead
-		reqKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+		keySHA := strings.ToLower(pr.HeadSHA)
+		if sameHead && over == "" {
+			// Preserve the pair's original head SHA in request_key across clean
+			// base-merge carries so prAuditPeerKey keeps the requeued half linked
+			// with its sibling on the earlier same-change head (Audit #2851.1).
+			if _, origSHA, _, ok := parsePRAuditKey(a.requestKey); ok && origSHA != "" {
+				keySHA = origSHA
+			}
+		}
+		reqKey := fmt.Sprintf(prAuditKey, pr.ID, keySHA)
 		if second {
-			reqKey = fmt.Sprintf(prAuditSecondKey, pr.ID, strings.ToLower(pr.HeadSHA))
+			reqKey = fmt.Sprintf(prAuditSecondKey, pr.ID, keySHA)
 		}
 		var models []string
 		var ownerChain []AgentModel
