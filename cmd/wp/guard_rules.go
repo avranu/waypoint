@@ -42,18 +42,20 @@ func hit(rule, reason string, words ...string) *guardHit {
 // guard is one call's check. dir follows `cd` through the command; lost is
 // set once a `cd` goes where the guard can't tell ($DIR, -).
 type guard struct {
-	site      guardSite
-	dir       string
-	server    string
-	origin    func() string
-	orig      *string
-	lost      bool
-	installs  bool
-	inherit   bool
-	contained bool
-	envHosts  func() []string
-	open      []bool
-	vars      map[string][]string
+	site        guardSite
+	dir         string
+	server      string
+	origin      func() string
+	orig        *string
+	lost        bool
+	installs    bool
+	inherit     bool
+	contained   bool
+	pipeFetch   bool
+	envHosts    func() []string
+	open        []bool
+	vars        map[string][]string
+	expandSteps int
 }
 
 // walled are the rules a Contained sandbox enforces itself (PL7 §3): it has
@@ -210,7 +212,8 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 			}
 			continue
 		}
-		rest, restOpen, assigns, h := g.unwrap(c.Words, c.Open)
+		dirBefore, lostBefore := g.dir, g.lost
+		rest, restOpen, assigns, extraScripts, inChild, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
 			return h
 		}
@@ -250,17 +253,33 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		} else {
 			g.open = nil
 		}
-		h = g.simple(c, name, args, depth)
+		prevPipeFetch := g.pipeFetch
+		g.pipeFetch = fetch && c.PipeIn
+		for _, sh := range extraScripts {
+			if h = g.wpShellHit(c, "wp", sh, depth); h != nil {
+				break
+			}
+		}
+		if h == nil {
+			h = g.simple(c, name, args, depth)
+		}
+		g.pipeFetch = prevPipeFetch
 		g.open = prev
+		if inChild {
+			g.dir, g.lost = dirBefore, lostBefore
+		}
 		if scopedAssigns {
 			g.vars = savedVars
 		}
 		// After the restore: IFS= read -r D still overwrites D.
-		if name == "read" {
+		if name == "read" && !inChild {
 			g.recordRead(args)
 		}
 		if h != nil {
 			return h
+		}
+		if g.expandSteps > maxGuardTotalSteps {
+			return hit(ruleGuard, "too much shell expansion for the guard to read", name)
 		}
 		switch {
 		case isFetcher(name):
@@ -291,18 +310,19 @@ func cloneVars(src map[string][]string) map[string][]string {
 // script, find -exec): its cd, variables and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	dir, lost, installs := g.dir, g.lost, g.installs
-	inherit := g.inherit
+	inherit, pipeFetch := g.inherit, g.pipeFetch
 	savedVars := cloneVars(g.vars)
 	g.inherit = true
+	g.pipeFetch = false
 	defer func() {
-		g.dir, g.lost, g.installs, g.inherit = dir, lost, installs, inherit
+		g.dir, g.lost, g.installs, g.inherit, g.pipeFetch = dir, lost, installs, inherit, pipeFetch
 		g.vars = savedVars
 	}()
 	return g.script(cmds, depth)
 }
 
 func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
-	exps, _ := expandShellVars(raw, g.site.home, g.vars, stripUnknown)
+	exps, _ := expandShellVars(raw, g.site.home, g.vars, stripUnknown, &g.expandSteps)
 	return exps
 }
 
@@ -390,7 +410,7 @@ func (g *guard) recordAssigns(assigns []string, merge bool) {
 		if name == "" {
 			continue
 		}
-		exps, fit := expandShellVars(val, g.site.home, g.vars, false)
+		exps, fit := expandShellVars(val, g.site.home, g.vars, false, &g.expandSteps)
 		unknown := !fit
 		var resolved []string
 		for _, exp := range exps {
@@ -439,7 +459,7 @@ func isFetcher(name string) bool { return fetchers[name] }
 // hasFetcher: a command of cmds, or of the substitutions in them, downloads.
 func (g *guard) hasFetcher(cmds []*guardCmd) bool {
 	for _, c := range cmds {
-		rest, _, _, _ := g.unwrap(c.Words, c.Open)
+		rest, _, _, _, _, _ := g.unwrap(c.Words, c.Open)
 		if len(rest) > 0 && isFetcher(path.Base(rest[0])) {
 			return true
 		}
@@ -579,65 +599,225 @@ func openAt(open []bool, i int) bool {
 }
 
 // unwrap strips assignments and wrappers off a command's words and returns
-// the command proper, aligned shell-expansion marks, and stripped assignments.
-func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string, *guardHit) {
+// the command proper, aligned shell-expansion marks, stripped assignments,
+// any side shell scripts a wrapper runs before the wrapped command (such as
+// wp bench --setup), and whether an external child-process wrapper was stripped.
+func (g *guard) unwrap(words []string, open []bool) ([]string, []bool, []string, []string, bool, *guardHit) {
 	if len(open) != len(words) {
 		open = nil
 	}
 	var assigns []string
+	var scripts []string
+	inChild := false
 	for range 16 {
 		for len(words) > 0 && isAssignment(words[0]) {
 			if h := g.keep(g.assignHit(words[0])); h != nil {
-				return nil, nil, nil, h
+				return nil, nil, nil, nil, false, h
 			}
 			assigns = append(assigns, words[0])
 			words = words[1:]
 			open = sliceOpen(open, 1)
 		}
 		if len(words) == 0 {
-			return nil, nil, assigns, nil
+			return nil, nil, assigns, scripts, inChild, nil
 		}
 		args := words[1:]
 		argsOpen := sliceOpen(open, 1)
 		switch path.Base(words[0]) {
-		case "nohup", "builtin", "setsid", "time":
+		case "builtin", "time":
+			words, open = dropFlagsOpen(args, argsOpen)
+		case "nohup", "setsid":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen)
 		case "exec":
 			words, open = dropFlagsOpen(args, argsOpen, "-a")
 		case "command":
 			if sc := scanArgs(args, ""); sc.flags["-v"] || sc.flags["-V"] {
-				return nil, nil, assigns, nil
+				return nil, nil, assigns, scripts, inChild, nil
 			}
 			words, open = dropFlagsOpen(args, argsOpen)
 		case "nice":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-n")
 		case "ionice":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-c", "-n", "-p")
 		case "stdbuf":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-i", "-o", "-e")
 		case "timeout":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-s", "-k", "--signal", "--kill-after")
 			if len(words) > 0 {
 				words = words[1:]
 				open = sliceOpen(open, 1)
 			}
 		case "xargs":
+			inChild = true
 			words, open = dropFlagsOpen(args, argsOpen, "-n", "-I", "-L", "-P", "-s", "-d", "-E", "-a", "--max-args", "--max-procs", "--delimiter", "--arg-file")
 		case "env":
+			inChild = true
 			rest, restOpen, envAssigns, h := g.unwrapEnv(args, argsOpen)
 			if h != nil {
-				return nil, nil, nil, h
+				return nil, nil, nil, nil, false, h
 			}
 			assigns = append(assigns, envAssigns...)
 			words, open = rest, restOpen
+		case "wp":
+			rest, restOpen, extra, ok := unwrapWP(args, argsOpen)
+			if !ok {
+				return words, open, assigns, scripts, inChild, nil
+			}
+			inChild = true
+			scripts = append(scripts, extra...)
+			words, open = rest, restOpen
 		default:
-			return words, open, assigns, nil
+			return words, open, assigns, scripts, inChild, nil
 		}
 	}
 	if len(words) == 0 {
-		return nil, nil, assigns, nil
+		return nil, nil, assigns, scripts, inChild, nil
 	}
-	return nil, nil, nil, hit(ruleGuard, "too many command wrappers for the guard to read", words[0])
+	return nil, nil, nil, nil, false, hit(ruleGuard, "too many command wrappers for the guard to read", words[0])
+}
+
+var (
+	benchValuedFlags = map[string]bool{
+		"n": true, "base": true, "setup": true, "target": true, "by": true, "agent": true,
+	}
+	shipValuedFlags = map[string]bool{
+		"agent": true, "p": true, "project": true,
+		"skip-review": true, "title": true, "body": true, "file": true, "f": true,
+		"issue": true, "repo": true, "base": true, "checks": true,
+		"wait-timeout": true, "summary": true,
+		"message": true, "m": true, "check": true, "shot": true,
+		"size": true, "wait-for": true, "delay": true, "timeout": true, "caption": true, "out": true,
+		"tokens-in": true, "tokens-out": true, "cost": true, "model": true,
+	}
+)
+
+// unwrapWP extracts the trailing command executed by wp subcommands that wrap
+// user-supplied argv (wp slot run, wp testsum, wp statusline, wp bench), plus
+// any side shell scripts (wp bench --setup) so every guard rule applies to them
+// (WP-2142).
+func unwrapWP(args []string, open []bool) (wrapped []string, wrappedOpen []bool, scripts []string, ok bool) {
+	if len(args) == 0 {
+		return nil, nil, nil, false
+	}
+	wpWords, route := commandWords(args)
+	if len(wpWords) == 0 {
+		return nil, nil, nil, false
+	}
+	var wpOpen []bool
+	if route == nil && len(open) == len(args) {
+		wpOpen = sliceOpen(open, len(args)-len(wpWords))
+	}
+	switch findCommand(wpWords[0]) {
+	case slotCmd:
+		if len(wpWords) > 1 {
+			if sub := slotCmd.sub(wpWords[1]); sub != nil && sub.name == "run" {
+				if dash := slices.Index(wpWords[2:], "--"); dash >= 0 && dash+1 < len(wpWords[2:]) {
+					off := 2 + dash + 1
+					return wpWords[off:], sliceOpen(wpOpen, off), nil, true
+				}
+			}
+		}
+	case testsumCmd:
+		if off, found := wpTestsumCmdOffset(wpWords[1:]); found {
+			return wpWords[1+off:], sliceOpen(wpOpen, 1+off), nil, true
+		}
+	case statuslineCmd:
+		if dash := slices.Index(wpWords[1:], "--"); dash >= 0 && dash+1 < len(wpWords[1:]) {
+			off := 1 + dash + 1
+			rest := wpWords[off:]
+			restOpen := sliceOpen(wpOpen, off)
+			// A single argument after -- is run by the shell (sh -c / cmd /C);
+			// unwrap a plain command name directly so pipe-to-shell checks still
+			// see it reading stdin.
+			if len(rest) == 1 && strings.ContainsAny(rest[0], " \t\n|&;<>()$`\\\"'*?[]{}~#=") {
+				return []string{"sh", "-c", rest[0]}, []bool{false, false, openAt(restOpen, 0)}, nil, true
+			}
+			return rest, restOpen, nil, true
+		}
+	case benchCmd:
+		before, argv, found := splitDashes(wpWords[1:])
+		if found && len(argv) > 0 {
+			setups := wpFlagValues(before, benchValuedFlags, "setup")
+			off := 1 + len(before) + 1
+			return argv, sliceOpen(wpOpen, off), setups, true
+		}
+	}
+	return nil, nil, nil, false
+}
+
+// wpTestsumCmdOffset returns the starting index of CMD in `wp testsum ARGS`,
+// following cmdTestsum's parseBeforeCommand Go-flag semantics (flags until --
+// or the first non-flag word; "-" reads stdin and runs no command).
+func wpTestsumCmdOffset(args []string) (int, bool) {
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			return i + 1, i+1 < len(args)
+		}
+		if a == "-" {
+			return 0, false
+		}
+		if !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "---") {
+			return i, true
+		}
+		raw := strings.TrimPrefix(a[1:], "-")
+		name, _, hasVal := strings.Cut(raw, "=")
+		switch name {
+		case "format", "repeat", "base", "keep-env", "agent":
+			if !hasVal {
+				i++
+			}
+		case "until-fail", "all", "json", "h", "help":
+		default:
+			if dash := slices.Index(args[i+1:], "--"); dash >= 0 && i+1+dash+1 < len(args) {
+				return i + 1 + dash + 1, true
+			}
+			return 0, false
+		}
+	}
+	return 0, false
+}
+
+// wpFlagValues returns every value passed to -target / --target in Go-style
+// flags parsed via cli.parse, skipping values of other valued flags so a flag
+// value like `-m --check` is never mistaken for the target flag. Mirrors
+// cli.parse's `--` handling: `-- --` ends flags, while a single `--` only
+// consumes the next token as a positional and resumes parsing flags.
+func wpFlagValues(args []string, valued map[string]bool, target string) []string {
+	var out []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			if i+1 < len(args) && args[i+1] == "--" {
+				break
+			}
+			i++
+			continue
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" || strings.HasPrefix(a, "---") {
+			continue
+		}
+		raw := strings.TrimPrefix(a[1:], "-")
+		name, val, hasVal := strings.Cut(raw, "=")
+		if name == target {
+			if hasVal {
+				out = append(out, val)
+			} else if i+1 < len(args) {
+				i++
+				out = append(out, args[i])
+			}
+			continue
+		}
+		if valued[name] && !hasVal && i+1 < len(args) {
+			i++
+		}
+	}
+	return out
 }
 
 // dropFlags removes leading flags (and the values of those named in valued).
@@ -1114,7 +1294,10 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		}
 	}
 	if name == "wp" {
-		return g.keep(wpHit(args))
+		if h := g.keep(wpHit(args)); h != nil {
+			return h
+		}
+		return g.wpCheckHit(c, args, depth)
 	}
 	for _, rule := range []func(string, []string) *guardHit{rootHit, g.installHit, remoteHit, hostHit, g.looseHit, g.downloadHit} {
 		if h := g.keep(rule(name, args)); h != nil {
@@ -1145,7 +1328,7 @@ func (g *guard) recordFor(args []string) {
 	var vals []string
 	unknown := false
 	for _, raw := range args[2:] {
-		exps, fit := expandShellVars(raw, g.site.home, g.vars, false)
+		exps, fit := expandShellVars(raw, g.site.home, g.vars, false, &g.expandSteps)
 		unknown = unknown || !fit
 		for _, e := range exps {
 			if !strings.Contains(e, "$") && !strings.Contains(e, subPlaceholder) && len(e) <= maxGuardVarVal {
@@ -1195,11 +1378,36 @@ func (g *guard) recordRead(args []string) {
 	}
 }
 
+// pipedScriptHit reports a ruleWebCode hit when a command receiving piped
+// fetcher output executes a script whose non-piped command reads stdin as code
+// (for example `curl ... | sh -c 'sh -s'` or `curl ... | wp ship --check sh`).
+func (g *guard) pipedScriptHit(cmds []*guardCmd, what string) *guardHit {
+	if !g.pipeFetch {
+		return nil
+	}
+	for _, ic := range cmds {
+		if ic.PipeIn {
+			continue
+		}
+		rest, _, _, _, _, _ := g.unwrap(ic.Words, ic.Open)
+		if len(rest) > 0 && readsStdinAsCode(path.Base(rest[0]), rest[1:]) {
+			if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", "… |", what)); h != nil {
+				return h
+			}
+		}
+	}
+	return nil
+}
+
 // shellBody checks the script given to `bash -c`.
 func (g *guard) shellBody(args []string, depth int) *guardHit {
 	for i, a := range args {
 		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.Contains(a, "c") && i+1 < len(args) {
-			return g.child(parseShell(args[i+1]), depth+1)
+			cmds := parseShell(args[i+1])
+			if h := g.pipedScriptHit(cmds, "sh -c"); h != nil {
+				return h
+			}
+			return g.child(cmds, depth+1)
 		}
 	}
 	return nil
@@ -1277,6 +1485,38 @@ func wpHit(args []string) *guardHit {
 			if setsBoolFlag(a, "uninstall") {
 				return hit(ruleGuard, "removing Waypoint's hooks, which include the guard", "wp hook", a)
 			}
+		}
+	}
+	return nil
+}
+
+// wpShellHit judges a shell script executed by a wp flag (--setup, --check).
+func (g *guard) wpShellHit(c *guardCmd, what, script string, depth int) *guardHit {
+	if strings.Contains(script, subPlaceholder) {
+		for _, sub := range c.Subs {
+			if g.hasFetcher(sub) {
+				if h := g.keep(hit(ruleWebCode, "running code downloaded from the web", what, "$(curl …)")); h != nil {
+					return h
+				}
+			}
+		}
+	}
+	cmds := parseShell(script)
+	if h := g.pipedScriptHit(cmds, what); h != nil {
+		return h
+	}
+	return g.child(cmds, depth+1)
+}
+
+// wpCheckHit checks commands run by `wp ship --check CMD` (and its aliases).
+func (g *guard) wpCheckHit(c *guardCmd, args []string, depth int) *guardHit {
+	wpWords, _ := commandWords(args)
+	if len(wpWords) == 0 || findCommand(wpWords[0]) != shipCmd {
+		return nil
+	}
+	for _, cmd := range wpFlagValues(wpWords[1:], shipValuedFlags, "check") {
+		if h := g.wpShellHit(c, "wp ship --check", cmd, depth); h != nil {
+			return h
 		}
 	}
 	return nil
@@ -2354,13 +2594,10 @@ func gitSymbolicRefMutates(args []string) bool {
 func (g *guard) gitHit(args []string) *guardHit {
 	workDir := g.dir
 	var dirs []string
-	resolveGitArg := func(base, raw string, isGitDir bool) []string {
+	resolveGitArg := func(base, raw string) []string {
 		var out []string
 		add := func(exp string) {
 			if p := g.site.resolve(base, exp); p != "" {
-				if isGitDir {
-					p = filepath.Dir(p)
-				}
 				out = append(out, p)
 			}
 		}
@@ -2381,12 +2618,12 @@ func (g *guard) gitHit(args []string) *guardHit {
 	}
 	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
 		for _, v := range gd {
-			dirs = append(dirs, resolveGitArg(workDir, v, true)...)
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
 	}
 	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
 		for _, v := range wt {
-			dirs = append(dirs, resolveGitArg(workDir, v, false)...)
+			dirs = append(dirs, resolveGitArg(workDir, v)...)
 		}
 	}
 	verb := ""
@@ -2396,12 +2633,12 @@ func (g *guard) gitHit(args []string) *guardHit {
 		switch {
 		case a == "-C" && i+1 < len(args):
 			i++
-			if ps := resolveGitArg(workDir, args[i], false); len(ps) > 0 {
+			if ps := resolveGitArg(workDir, args[i]); len(ps) > 0 {
 				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
 		case strings.HasPrefix(a, "-C") && len(a) > 2:
-			if ps := resolveGitArg(workDir, a[2:], false); len(ps) > 0 {
+			if ps := resolveGitArg(workDir, a[2:]); len(ps) > 0 {
 				workDir = ps[0]
 				dirs = append(dirs, ps...)
 			}
@@ -2410,7 +2647,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 		case (a == "--git-dir" || a == "--work-tree") && i+1 < len(args):
 			i++
 			isGitDir := a == "--git-dir"
-			if ps := resolveGitArg(workDir, args[i], isGitDir); len(ps) > 0 {
+			if ps := resolveGitArg(workDir, args[i]); len(ps) > 0 {
 				if !isGitDir {
 					workDir = ps[0]
 				}
@@ -2419,7 +2656,7 @@ func (g *guard) gitHit(args []string) *guardHit {
 		case strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree="):
 			_, v, _ := strings.Cut(a, "=")
 			isGitDir := strings.HasPrefix(a, "--git-dir=")
-			if ps := resolveGitArg(workDir, v, isGitDir); len(ps) > 0 {
+			if ps := resolveGitArg(workDir, v); len(ps) > 0 {
 				if !isGitDir {
 					workDir = ps[0]
 				}
@@ -2463,6 +2700,9 @@ func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 			}
 		}
 		exps := g.expandPaths(t, false)
+		if g.expandSteps > maxGuardTotalSteps {
+			return hit(ruleGuard, "too much shell expansion for the guard to read", "write", t)
+		}
 		// One candidate with an unknown leading directory is enough: stripping
 		// it would turn a staged path into an absolute one.
 		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
