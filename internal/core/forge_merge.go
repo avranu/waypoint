@@ -45,7 +45,7 @@ func (c *httpForgeClient) MergePR(ctx context.Context, f *Forge, repo string, pr
 		if o.Style == MergeRebase {
 			return fmt.Errorf("%w: GitLab rebases through the project's merge method (fast-forward); merge or squash instead", ErrUnsupported)
 		}
-		body := map[string]any{"sha": o.HeadSHA, "squash": o.Style == MergeSquash, "should_remove_source_branch": o.DeleteBranch}
+		body := map[string]any{"sha": o.HeadSHA, "squash": o.Style == MergeSquash, "should_remove_source_branch": o.DeleteBranch && !isForkPR(pr, repo)}
 		if o.Message != "" {
 			if o.Style == MergeSquash {
 				body["squash_commit_message"] = o.Message
@@ -86,7 +86,7 @@ func (c *httpForgeClient) MergePR(ctx context.Context, f *Forge, repo string, pr
 		if err := c.do(ctx, f, http.MethodPut, fmt.Sprintf("/repos/%s/pulls/%d/merge", repo, pr.Number), body, nil); err != nil {
 			return err
 		}
-		if o.DeleteBranch && pr.HeadRef != "" && strings.EqualFold(pr.HeadRepo, repo) {
+		if o.DeleteBranch && pr.HeadRef != "" && !pr.fromFork && strings.EqualFold(headRepoOf(pr, repo), repo) {
 			if err := c.do(ctx, f, http.MethodDelete, fmt.Sprintf("/repos/%s/git/refs/heads/%s", repo, escapePath(pr.HeadRef)), nil, nil); err != nil && !isStatus(err, 404) && !isStatus(err, 422) {
 				return &branchNotDeleted{err}
 			}

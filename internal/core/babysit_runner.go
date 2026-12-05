@@ -343,8 +343,9 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 	if err != nil {
 		return "Waypoint couldn't read the pull request from its forge to check who wrote it", true
 	}
-	isFork := fp.HeadRepo != "" && !strings.EqualFold(fp.HeadRepo, pr.Repo)
-	unknownHead := fp.HeadRepo == "" && !allowUnknownHeadRepo
+	headRepo := headRepoOf(fp, pr.Repo)
+	isFork := isForkPR(fp, pr.Repo)
+	unknownHead := !isFork && headRepo == "" && !allowUnknownHeadRepo
 	if isFork || unknownHead {
 		if pr.Agent != "" {
 			return "it comes from a fork, and a round pushes to a branch of the repository itself", false
@@ -364,11 +365,11 @@ func (s *Service) babysitGateCheck(ctx context.Context, b *Babysit, pr *PullRequ
 		}
 		return "Waypoint couldn't read which project the pull request belongs to, to check its runner", true
 	}
-	// When allowUnknownHeadRepo is true and fp.HeadRepo is empty, pass pr.Repo
+	// When allowUnknownHeadRepo is true and headRepo is empty, pass pr.Repo
 	// to runnerGate only for the author-membership check; dispatch still runs
-	// with the real fp.HeadRepo.
+	// with the real fp.
 	checkFP := fp
-	if allowUnknownHeadRepo && fp.HeadRepo == "" {
+	if allowUnknownHeadRepo && headRepo == "" {
 		cp := *fp
 		cp.HeadRepo = pr.Repo
 		checkFP = &cp

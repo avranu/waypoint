@@ -42,6 +42,7 @@ type ForgePR struct {
 	MergeSHA          string `json:"merge_sha,omitempty"`
 	baseSHA, startSHA string
 	sameRepo          bool
+	fromFork          bool
 	actor             string
 	requested         []string
 	wipAuto           bool
@@ -108,7 +109,7 @@ func (c *httpForgeClient) OpenPRsFromHead(ctx context.Context, f *Forge, repo, h
 			return nil, err
 		}
 		for _, m := range list {
-			out = append(out, m.pr())
+			out = append(out, m.pr(repo))
 		}
 		return out, nil
 	case "github":
@@ -260,12 +261,63 @@ func (a apiPR) pr() *ForgePR {
 	return p
 }
 
-// headRepoOf is the repo fp's head lives in, ” when the forge didn't say.
+// gitlabForkRepoPrefix marks a GitLab fork MR whose source project's path
+// isn't known: the REST API names only its id. The stored head_repo must not
+// be empty for one, since the SQL same-repo checks let an empty value pass (the
+// rows recorded before Waypoint stored it).
+const gitlabForkRepoPrefix = "gitlab-project:"
+
+// glHead says where a GitLab merge request's head lives, from its project ids
+// (which decide) and the source project's path, "" when not given. A fork
+// whose path isn't given, or contradicts the ids, gets the id marker.
+func glHead(source, target int64, path, repo string) (headRepo string, sameRepo, fromFork bool) {
+	switch {
+	case source == 0 || target == 0:
+		return path, false, false
+	case source == target:
+		return repo, true, false
+	case path == "" || strings.EqualFold(path, repo):
+		return gitlabForkRepoPrefix + strconv.FormatInt(source, 10), false, true
+	}
+	return path, false, true
+}
+
+// keptHeadRepo is the head repo to write over a pull request's stored one, ""
+// to keep that: the id marker doesn't replace a fork's path a webhook gave.
+func keptHeadRepo(stored, next, repo string) string {
+	if strings.HasPrefix(next, gitlabForkRepoPrefix) && stored != "" &&
+		!strings.HasPrefix(stored, gitlabForkRepoPrefix) && !strings.EqualFold(stored, repo) {
+		return ""
+	}
+	return next
+}
+
+// forkName names a fork's head repo for a person.
+func forkName(headRepo string) string {
+	if id, ok := strings.CutPrefix(headRepo, gitlabForkRepoPrefix); ok {
+		return "GitLab project " + id
+	}
+	return headRepo
+}
+
+// headRepoOf is the repo fp's head lives in, "" when the forge didn't say.
 func headRepoOf(fp *ForgePR, repo string) string {
-	if fp.HeadRepo == "" && fp.sameRepo {
+	if fp.fromFork && strings.EqualFold(fp.HeadRepo, repo) {
+		return ""
+	}
+	if fp.HeadRepo == "" && fp.sameRepo && !fp.fromFork {
 		return repo
 	}
 	return fp.HeadRepo
+}
+
+// isForkPR reports whether fp is known to come from a repository other than repo.
+func isForkPR(fp *ForgePR, repo string) bool {
+	if fp.fromFork {
+		return true
+	}
+	hr := headRepoOf(fp, repo)
+	return hr != "" && !strings.EqualFold(hr, repo)
 }
 
 func (c *httpForgeClient) GetPR(ctx context.Context, f *Forge, repo string, number int) (*ForgePR, error) {
@@ -482,20 +534,21 @@ func (c *httpForgeClient) glGetPR(ctx context.Context, f *Forge, repo string, nu
 	if err := c.do(ctx, f, http.MethodGet, fmt.Sprintf("%s/merge_requests/%d", glProject(repo), number), nil, &m); err != nil {
 		return nil, err
 	}
-	return m.pr(), nil
+	return m.pr(repo), nil
 }
 
-func (m glMR) pr() *ForgePR {
+func (m glMR) pr(repo string) *ForgePR {
 	state := glState(m.State)
 	if state == "open" && m.Draft {
 		state = "draft"
 	}
 	head := cmp(m.DiffRefs.HeadSHA, m.SHA)
+	headRepo, sameRepo, fromFork := glHead(m.SourceProjectID, m.TargetProjectID, "", repo)
 	p := &ForgePR{Number: m.IID, Title: m.Title, Body: m.Description, URL: m.WebURL, State: state,
 		Author: m.Author.Username, BaseRef: m.TargetBranch, HeadRef: m.SourceBranch, HeadSHA: head, Labels: m.Labels,
 		OpenedAt: m.CreatedAt, MergedAt: m.MergedAt, ClosedAt: m.ClosedAt,
 		baseSHA: m.DiffRefs.BaseSHA, startSHA: m.DiffRefs.StartSHA,
-		sameRepo: m.SourceProjectID != 0 && m.SourceProjectID == m.TargetProjectID}
+		HeadRepo: headRepo, sameRepo: sameRepo, fromFork: fromFork}
 	switch {
 	case m.MergeUser != nil:
 		p.MergedBy = m.MergeUser.Username
@@ -528,7 +581,7 @@ func (c *httpForgeClient) ListPRs(ctx context.Context, f *Forge, repo string) ([
 			return nil, err
 		}
 		for _, m := range list {
-			out = append(out, m.pr())
+			out = append(out, m.pr(repo))
 		}
 		return out, nil
 	case "github":
