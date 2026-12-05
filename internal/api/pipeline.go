@@ -109,8 +109,8 @@ func (s *Server) listPipelineRuns(_ http.ResponseWriter, r *http.Request) (any, 
 		v := q.Get("diff_type")
 		f.DiffType = &v
 	}
-	if strings.TrimSpace(q.Get("days")) != "" {
-		f.Days = queryIntIn(r, "days", 0, 1, core.PipelineMaxEfficacyDays)
+	if v := queryInt(r, "days", 0); v > 0 {
+		f.Days = min(v, core.PipelineMaxEfficacyDays)
 	}
 	return s.svc.ListCheckRunsFiltered(r.Context(), actorFrom(r), projKey, f)
 }

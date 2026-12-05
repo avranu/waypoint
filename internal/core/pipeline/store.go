@@ -178,7 +178,7 @@ func (s *Service) ListCheckRunsFiltered(ctx context.Context, actor *kernel.Actor
 	}
 	if key := strings.TrimSpace(f.IssueKey); key != "" {
 		if s.roles.ResolveIssueInProject == nil {
-			return nil, kernel.ErrNotFound
+			return nil, errors.New("pipeline service: ResolveIssueInProject not configured")
 		}
 		id, err := s.roles.ResolveIssueInProject(ctx, actor, pid, key)
 		if err != nil {

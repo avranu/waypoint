@@ -1141,6 +1141,62 @@ func TestAutomationParallelConcurrencyLimitStopDryRunAndRepeatBlock(t *testing.T
 		t.Fatalf("peak concurrency = %d, want exactly 2", peak)
 	}
 
+	// 1b. Unset max_concurrency also enforces real semaphore parallelism at parallelMaxConcurrencyDefault (4) (2840.26).
+	defProbeKey := t.Name() + "_default_sem"
+	defProbe := &concProbe{
+		entered: make(chan struct{}, 10),
+		release: make(chan struct{}),
+	}
+	flakyMu.Lock()
+	concProbes[defProbeKey] = defProbe
+	flakyMu.Unlock()
+	defer func() {
+		flakyMu.Lock()
+		delete(concProbes, defProbeKey)
+		flakyMu.Unlock()
+	}()
+	defBranches := make([]Action, 6)
+	for i := range defBranches {
+		defBranches[i] = Action{Type: "test_conc_probe", ID: fmt.Sprintf("d%d", i+1), Extra: map[string]any{"key": defProbeKey}}
+	}
+	aDefSem := e.addAuto(p, "DefaultSemLimit", Rule{
+		Trigger: Trigger{Event: "manual"},
+		Actions: []Action{{Type: "parallel", ID: "fan", Steps: defBranches}},
+	})
+	defSemRun := e.manual(aDefSem, nil)
+	defDone := make(chan struct{})
+	go func() {
+		e.s.DrainAutomationRuns(ctx)
+		close(defDone)
+	}()
+	for range parallelMaxConcurrencyDefault {
+		select {
+		case <-defProbe.entered:
+		case <-time.After(5 * time.Second):
+			close(defProbe.release)
+			<-defDone
+			t.Fatalf("timed out waiting for %d default-concurrency branches to start", parallelMaxConcurrencyDefault)
+		}
+	}
+	select {
+	case <-defProbe.entered:
+		close(defProbe.release)
+		<-defDone
+		t.Fatalf("5th branch started while %d were held; default semaphore failed", parallelMaxConcurrencyDefault)
+	case <-time.After(40 * time.Millisecond):
+	}
+	close(defProbe.release)
+	<-defDone
+	if got := e.run(defSemRun.ID); got.Status != RunSucceeded {
+		t.Fatalf("default semaphore run status = %s (%s), want succeeded", got.Status, got.Error)
+	}
+	defProbe.mu.Lock()
+	defPeak := defProbe.peak
+	defProbe.mu.Unlock()
+	if defPeak != parallelMaxConcurrencyDefault {
+		t.Fatalf("default peak concurrency = %d, want %d", defPeak, parallelMaxConcurrencyDefault)
+	}
+
 	// 2. max_concurrency default (4) when omitted, save-time rejection above cap (8),
 	// and engine-side clamp to parallelMaxConcurrencyCap (8) and default (4) for <=0.
 	badCapRule := Rule{
@@ -1213,6 +1269,12 @@ func TestAutomationParallelConcurrencyLimitStopDryRunAndRepeatBlock(t *testing.T
 	}
 	if fan := stepByID(gotStop, "fan"); fan == nil || fan.Status != "failed" {
 		t.Fatalf("on_error=stop parallel row = %+v, want failed", fan)
+	}
+	if okb := stepByID(gotStop, "ok_branch"); okb == nil || okb.Status != "succeeded" {
+		t.Fatalf("on_error=stop sibling ok_branch = %+v, want succeeded", okb)
+	}
+	if badb := stepByID(gotStop, "bad_branch"); badb == nil || badb.Status != "failed" || !strings.Contains(badb.Error, "no issue") {
+		t.Fatalf("on_error=stop failing bad_branch = %+v, want failed with 'no issue'", badb)
 	}
 	if nr := stepByID(gotStop, "never_runs"); nr != nil {
 		t.Fatalf("downstream step ran after on_error=stop parallel failure: %+v", nr)

@@ -624,4 +624,9 @@ func TestSavePipelineValidationStoresNothingAndCleanOverride(t *testing.T) {
 	if cleaned.MultiModel == nil || !slices.Equal(*cleaned.MultiModel.Families, []string{"grok", "gemini"}) || !slices.Equal(*cleaned.MultiModel.TriggerStakes, []string{"high"}) {
 		t.Fatalf("CleanOverride multi_model = %+v", cleaned.MultiModel)
 	}
+
+	// Unwired ResolveIssueInProject fails loudly with an internal error, not ErrNotFound (2840.6).
+	if _, err := svc.ListCheckRunsFiltered(ctx, admin, "WP", ListCheckRunsFilter{IssueKey: "WP-1"}); err == nil || errors.Is(err, kernel.ErrNotFound) {
+		t.Fatalf("nil ResolveIssueInProject should return a non-ErrNotFound error, got %v", err)
+	}
 }

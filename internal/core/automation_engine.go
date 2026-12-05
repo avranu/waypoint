@@ -627,10 +627,14 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 }
 
 // startBlockStep initializes or resumes the RunStep row for a container block
-// (repeat or parallel), evaluating OnlyIf under x.mu protection (WP-2104).
-// It returns (row, true, nil) when the block should proceed, (row, false, nil)
-// when it was skipped (or failed under on_error=continue), or (row, false, err)
-// on error or cancellation.
+// (repeat or parallel), holding x.mu when mutating x.rows, x.order, and resumed
+// row fields (WP-2104). On a fresh row with OnlyIf, it evaluates x.data and
+// renderOnlyIf (matching stepExec: a deleted trigger issue skips cleanly, false
+// OnlyIf skips, and an OnlyIf error fails the row while honoring
+// on_error=continue). On resume, a waiting row flips back to running.
+// Returns (row, true, nil) when the block should proceed, (row, false, nil)
+// when skipped or absorbed by on_error=continue, or (row, false, err) on error
+// or cancellation.
 func (x *execution) startBlockStep(ctx context.Context, st Action, id string, pos int, row *RunStep, typ, label string, inputs map[string]any) (*RunStep, bool, error) {
 	if row != nil {
 		x.mu.Lock()

@@ -191,11 +191,17 @@ async function run(width, scheme) {
           await dialog.isVisible(),
           `${tag} Parallel: empty parallel block blocks Create`,
         );
-        // Nested action picker rejects nested parallel and repeat blocks.
+        // Nested action picker: verify popover is rendered with a valid leaf action
+        // before asserting nested parallel and repeat blocks are absent (2840.9).
         const nestedAddFirst = dialog.getByRole("button", {
           name: "choose an action",
         });
         await nestedAddFirst.click();
+        await page
+          .locator("[data-popover] button")
+          .filter({ has: page.getByText("Add a comment", { exact: true }) })
+          .first()
+          .waitFor();
         await page.getByPlaceholder("Find an action…").fill("parallel");
         ok(
           (await page

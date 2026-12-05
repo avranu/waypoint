@@ -382,7 +382,7 @@ func (e *helperEnv) panelWork(ctx context.Context, pj *panelJob, change string, 
 				r.State = "done"
 				r.Leads, r.Cut, r.dropWhy = pruneLeads(e.work, got.Leads)
 				if c.JudgePrompt != "" && len(r.Leads) > 0 {
-					jm, jwarn := validateHelperModel(c.JudgeModel, "sonnet", "judge "+c.Name)
+					jm, jwarn := validateHelperModel(c.JudgeModel, core.PipelineDefaultJudgmentModel, "judge "+c.Name)
 					if jwarn != "" {
 						warns[i] = append(warns[i], jwarn)
 					}
@@ -1796,7 +1796,7 @@ func combinePrompt(findings []any, leads []panelLead) string {
 // never silently treated as a clean pass (WP-2068, audit H4).
 func (e *helperEnv) runJudgeStage(ctx context.Context, c panelCheck, candidates []panelLead) (kept, cut []panelLead, omitted int, judgeModel string, cost float64, err error) {
 	var warn string
-	judgeModel, warn = validateHelperModel(c.JudgeModel, "sonnet", "judge "+c.Name)
+	judgeModel, warn = validateHelperModel(c.JudgeModel, core.PipelineDefaultJudgmentModel, "judge "+c.Name)
 	e.logWarning(warn)
 	esc := strings.NewReplacer("<", "‹", ">", "›")
 	var b strings.Builder

@@ -721,4 +721,40 @@ func TestMarkAuditFindingsConfirmedWithIssueSeverityAndCoreIssueScope(t *testing
 	if _, err := e.s.ListCheckRunsFiltered(ctx, e.admin, pA.Key, PipelineListCheckRunsFilter{IssueKey: issA.Key}); err != nil {
 		t.Fatalf("ListCheckRunsFiltered same-project IssueKey: %v", err)
 	}
+
+	// refuseMarkAfterCheck hasIssue branch (code_audits.go:3644, WP-2103 / 2382.32, 2840.24):
+	// once a review round's check audit exists, an agent moving a previously rejected
+	// finding to confirmed is allowed ONLY when hasIssue=true AND severity is medium/low.
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, status, model, request_key, purpose, created_at)
+		 VALUES (?, ?, ?, 'org/app', 'branch', 'feat', 'done', 'haiku', ?, 'check', ?)`,
+		pA.ID, fid, e.admin.ID(), fmt.Sprintf(checkAuditKey, 888), now); err != nil {
+		t.Fatalf("insert review-check audit: %v", err)
+	}
+	if _, err := e.s.db.W.ExecContext(ctx,
+		`INSERT INTO code_audit_findings(audit_id, ordinal, title, path, line, severity, problem, state, lead) VALUES
+		 (?, 3, 'Rejected medium', 'a.go', 30, 'medium', 'p', 'rejected', 'security.3'),
+		 (?, 4, 'Rejected high', 'a.go', 40, 'high', 'p', 'rejected', 'security.4')`,
+		aid, aid); err != nil {
+		t.Fatalf("insert post-check findings: %v", err)
+	}
+	agentActor := &Actor{User: e.admin.User, AgentEnv: "claude"}
+	// Medium rejected -> confirmed WITHOUT issue must be refused after check.
+	if _, err := e.s.MarkAuditFindings(ctx, agentActor, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.3", aid)}, State: "confirmed", Note: "no issue",
+	}); !IsInvalid(err) {
+		t.Fatalf("post-check medium rejected->confirmed without issue: got %v, want InvalidError", err)
+	}
+	// High rejected -> confirmed WITH issue must still be refused after check.
+	if _, err := e.s.MarkAuditFindings(ctx, agentActor, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.4", aid)}, State: "confirmed", Issue: issA.Key, Note: "high cannot file",
+	}); !IsInvalid(err) {
+		t.Fatalf("post-check high rejected->confirmed with issue: got %v, want InvalidError", err)
+	}
+	// Medium rejected -> confirmed WITH issue hits the hasIssue allow branch and succeeds.
+	if _, err := e.s.MarkAuditFindings(ctx, agentActor, MarkFindings{
+		IDs: []string{fmt.Sprintf("%d.3", aid)}, State: "confirmed", Issue: issA.Key, Note: "filed after check",
+	}); err != nil {
+		t.Fatalf("post-check medium rejected->confirmed with issue should succeed: %v", err)
+	}
 }

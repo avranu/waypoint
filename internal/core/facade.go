@@ -342,6 +342,7 @@ const (
 	PipelineMaxSimulateRound     = pipeline.MaxSimulateRound
 	PipelineDefaultEfficacyDays  = pipeline.DefaultEfficacyDays
 	PipelineMaxEfficacyDays      = pipeline.MaxEfficacyDays
+	PipelineDefaultJudgmentModel = pipeline.DefaultJudgmentModel
 )
 
 // PipelineCommandDigest returns the canonical SHA-256 hex digest of a custom

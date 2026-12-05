@@ -379,8 +379,8 @@ func TestPipelineEndpointsSecurityCASAndInheritance(t *testing.T) {
 	}); sc != 200 {
 		t.Fatalf("accept outsider invite: %d %s", sc, body)
 	}
-	if code, _ := outsider.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 403 && code != 404 {
-		t.Fatalf("expected 403/404 for outsider simulate on WPA, got %d", code)
+	if code, body := outsider.do("POST", "/api/v1/projects/WPA/pipeline/simulate", core.PipelineSimulateInput{}); code != 404 {
+		t.Fatalf("expected 404 for outsider simulate on WPA, got %d (%s)", code, body)
 	}
 
 	// 12. Server-side filtered GET /pipeline/runs (repo, verdict, query, phase, days) never starves behind newer runs (2576.5 / 2576.6).
@@ -494,7 +494,8 @@ func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
 		}
 	}
 
-	// 2. Non-member (outsider) is refused (403/404) on all 5 endpoints.
+	// 2. Non-member (outsider) receives 404 (not 403, so project existence is not leaked)
+	// with no pipeline/run/efficacy payload on all 5 endpoints (2840.10).
 	for _, ep := range []struct {
 		method, path string
 		body         any
@@ -505,8 +506,12 @@ func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
 		{"GET", "/api/v1/projects/WPA/pipeline/runs", nil},
 		{"GET", "/api/v1/projects/WPA/pipeline/efficacy", nil},
 	} {
-		if code, _ := outsider.do(ep.method, ep.path, ep.body); code != 403 && code != 404 {
-			t.Fatalf("outsider %s %s = %d, want 403 or 404", ep.method, ep.path, code)
+		code, respBody := outsider.do(ep.method, ep.path, ep.body)
+		if code != 404 {
+			t.Fatalf("outsider %s %s = %d (%s), want 404", ep.method, ep.path, code, respBody)
+		}
+		if strings.Contains(string(respBody), "org/app") || strings.Contains(string(respBody), "effective") {
+			t.Fatalf("outsider %s %s leaked data in 404 body: %s", ep.method, ep.path, respBody)
 		}
 	}
 
@@ -638,7 +643,7 @@ func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
 		t.Fatalf("cross-project runs?issue=%s = %d, want 404", keyB, code)
 	}
 
-	// Limit clamping: seed 55 total pre_task rows (53 on key2) so limit=2 returns 2,
+	// Limit fallback/bounds: seed 55 total pre_task rows (53 on key2) so limit=2 returns 2,
 	// out-of-range limit=300/999/0 without issue fall back to default 50 (cap 200),
 	// and ?issue=<key2>&limit=300 uses the higher 500 cap to return all 53 rows.
 	for i := 0; i < 52; i++ {
@@ -659,5 +664,23 @@ func TestPipelineEndpointsRBACValidationAndRuns(t *testing.T) {
 	}
 	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?phase=pre_task&limit=0", nil, &lim0); code != 200 || len(lim0) != 50 {
 		t.Fatalf("limit=0 should fall back to default 50: %d len=%d", code, len(lim0))
+	}
+
+	// ?days above the 365 cap clamps to 365 on /runs (never dropping to Days=0 unbounded history; 2840.2)
+	// and falls back to DefaultEfficacyDays (30) on /efficacy.
+	if _, err := d.W.ExecContext(ctx, `INSERT INTO quality_check_runs(project_id, repo, phase, category, check_name, model, verdict, findings_count, confirmed_count, fixed_count, rejected_count, cost_usd, duration_ms, summary, created_at)
+		VALUES (?, 'org/app', 'pre_ship', 'llm_check', 'design', 'haiku', 'pass', 0, 0, 0, 0, 0.001, 100, 'ancient-run', (strftime('%s','now') - 400*86400)*1000)`, wpaID); err != nil {
+		t.Fatalf("seed 400-day-old run: %v", err)
+	}
+	var allDesign, clampedDesign []core.PipelineCheckRunRecord
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?check=design", nil, &allDesign); code != 200 || len(allDesign) != 1 {
+		t.Fatalf("unbounded runs?check=design should include 400d row: %d len=%d", code, len(allDesign))
+	}
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/runs?check=design&days=400", nil, &clampedDesign); code != 200 || len(clampedDesign) != 0 {
+		t.Fatalf("runs?check=design&days=400 must clamp to 365d and exclude 400d row: %d %+v", code, clampedDesign)
+	}
+	var effOver core.PipelineEfficacyReport
+	if code := owner.json("GET", "/api/v1/projects/WPA/pipeline/efficacy?days=400", nil, &effOver); code != 200 || effOver.Days != core.PipelineDefaultEfficacyDays {
+		t.Fatalf("efficacy?days=400 = %d days=%d, want %d", code, effOver.Days, core.PipelineDefaultEfficacyDays)
 	}
 }
