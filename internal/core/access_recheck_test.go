@@ -263,12 +263,13 @@ func TestHeldPushRechecksSaver(t *testing.T) {
 	}
 }
 
-// WP-2190, audit #2858.4: an audit queued before its owner left the project
-// isn't handed to their runner afterwards.
+// WP-2190, audit #2858.4: an automation's audit queued before its saver left
+// the project isn't handed to their runner afterwards.
 func TestQueuedAuditRechecksOwner(t *testing.T) {
 	ae := newAgentEnv(t)
-	bob, box, _ := removedSaver(t, ae, Action{Type: "audit", ID: "audit", Extra: map[string]any{"target": "recent", "since": "3d"}})
-	a, err := ae.s.RequestAudit(ae.ctx, bob, AuditInput{Project: ae.p.Key, Target: "recent", Since: "3d", Models: []string{"claude/sonnet"}})
+	bob, box, rule := removedSaver(t, ae, Action{Type: "audit", ID: "audit", Extra: map[string]any{"target": "recent", "since": "3d"}})
+	saved := &Automation{ID: rule.ID, ProjectID: ae.p.ID, Name: rule.Name, savedBy: bob.User.ID}
+	a, err := ae.s.RequestAudit(ae.ctx, &Actor{User: ae.admin.User, Automation: saved.ref()}, AuditInput{Project: ae.p.Key, Target: "recent", Since: "3d", Models: []string{"claude/sonnet"}})
 	if err != nil {
 		t.Fatal(err)
 	}

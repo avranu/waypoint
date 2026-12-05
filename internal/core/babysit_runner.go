@@ -319,27 +319,25 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 // request (pr.Agent) needs only its branch in the repository, as before
 // WP-2152: whoever pushed that branch can push to the repository. Editor
 // opt-in is never honored for the forge's mirror account or a mirror copy
-// (optInAuthorAllowed). With a babysit, its owner must still be allowed the
-// work (babysitOwnerAccess), so every round, recovery and held push that asks
-// the gate asks that too.
+// (optInAuthorAllowed). With a babysit an automation started, the rule's
+// saver must still be allowed the work (babysitOwnerAccess), so every round,
+// recovery and held push that asks the gate asks that too.
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
-	if why, transient := s.babysitOwnerAccess(ctx, b, pr); why != "" {
+	if why, transient := s.babysitOwnerAccess(ctx, b); why != "" {
 		return why, transient
 	}
 	return s.babysitGateCheck(ctx, b, pr, false)
 }
 
-// babysitOwnerAccess is whether b's rounds may still go to its owner's
-// runners: the owner is enabled and a member of the project the babysit was
-// started for (an automation's), or else of a project the pull request's
-// repository is attached to (WP-2190). Any babysit, whoever started it: a
-// person who left the project gets no more of its work packets or push
-// jobs. "" when allowed, or when b has no owner yet.
-func (s *Service) babysitOwnerAccess(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
-	if b == nil || b.ownerID == 0 {
+// babysitOwnerAccess is whether the rounds of a babysit an automation
+// started may still go to its owner's runners: the owner is enabled and a
+// member of the rule's project (WP-2190). "" when allowed, or when no project
+// rule started b.
+func (s *Service) babysitOwnerAccess(ctx context.Context, b *Babysit) (why string, transient bool) {
+	if b == nil || b.ownerID == 0 || b.ownerProject == 0 {
 		return "", false
 	}
-	_, why, transient = s.runnerOwnerAccess(ctx, b.ownerID, b.ownerProject, pr.ForgeID, pr.Repo)
+	_, why, transient = s.runnerOwnerAccess(ctx, b.ownerID, b.ownerProject)
 	return why, transient
 }
 

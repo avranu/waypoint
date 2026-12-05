@@ -1084,14 +1084,16 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		}
 		return
 	}
-	// Every job of the audit goes to its owner's runners, so the owner is
-	// checked again before each: whoever saved an automation, or asked, may
-	// have been disabled or left the project since it was queued (WP-2190).
-	if _, why, transient := s.runnerOwnerAccess(ctx, a.ownerID, a.projectID, a.forgeID, a.Repo); why != "" {
-		if !transient {
-			s.failAudit(ctx, a, why)
+	// Every job of an automation's audit goes to the rule's saver's runners,
+	// so they are checked again before each: they may have been disabled or
+	// left the project since it was queued (WP-2190).
+	if a.automationID != 0 || a.Via == "automation" {
+		if _, why, transient := s.runnerOwnerAccess(ctx, a.ownerID, a.projectID); why != "" {
+			if !transient {
+				s.failAudit(ctx, a, why)
+			}
+			return
 		}
-		return
 	}
 	repo := &stepRepo{Forge: f, Repo: a.Repo}
 	ran := false

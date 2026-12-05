@@ -396,9 +396,9 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 	if why, _ := s.babysitGateFor(ctx, b, pr); why == "" {
 		s.maybeRecoverBabysitOwner(ctx, b, pr)
 	}
-	// The push goes to the owner's runner as a round does: one who left the
-	// project since gets none (WP-2190).
-	if why, _ := s.babysitOwnerAccess(ctx, b, pr); why != "" {
+	// The push goes to the owner's runner as a round does: a rule's saver who
+	// left the project since gets none (WP-2190).
+	if why, _ := s.babysitOwnerAccess(ctx, b); why != "" {
 		cant(why)
 		return
 	}

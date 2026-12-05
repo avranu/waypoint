@@ -93,7 +93,7 @@ type Babysit struct {
 	// finished, for the round it records.
 	early *earlyCI
 	// ownerProject is the project whose membership ownerID must keep (the
-	// starting automation's), 0 for any its repository is attached to.
+	// starting automation's), 0 when no project rule started it.
 	ownerProject int64
 }
 
@@ -338,7 +338,7 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	var ownerProject int64
 	if actor.Automation != nil {
 		ownerProject = actor.Automation.ProjectID
-		if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject, pr.ForgeID, pr.Repo); denied != "" {
+		if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject); denied != "" {
 			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
 		}
 	}
@@ -403,8 +403,7 @@ func planningModel(model string) bool {
 
 // startBabysit starts a babysit with owner's runners doing its rounds.
 // ownerProject is the project owner must stay a member of (an automation's),
-// 0 for any project the repository is attached to; it is recorded only on a
-// new babysit.
+// 0 when no project rule starts it; it is recorded only on a new babysit.
 func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullRequest, owner, ownerProject int64, model, via string, notify, blocking bool) (*Babysit, error) {
 	return s.startBabysitOpts(ctx, actor, pr, owner, ownerProject, model, via, notify, blocking, false)
 }
