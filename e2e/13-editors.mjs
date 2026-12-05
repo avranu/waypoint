@@ -287,6 +287,86 @@ async function run(width, scheme) {
     if (a) await api("DELETE", `/automations/${a.id}`);
   }
 
+  // Directly exercise automation-draft.ts stepProblem's if (nested) guards for both
+  // parallel (:366) and repeat (:362) by loading a nested-block automation into the
+  // editor and verifying client-side validation displays both messages and blocks Save
+  // (WP-2103 / 2382.36, Audit #2841.1).
+  {
+    const nestedName = `e2e NestedBlock ${tag}`;
+    let nestedSaveCalls = 0;
+    const listURL = "**/api/v1/projects/WAYP/automations";
+    const patchURL = "**/api/v1/automations/999999";
+    const listHandler = async (route) => {
+      if (route.request().method() !== "GET") return route.continue();
+      const resp = await route.fetch();
+      const body = await resp.json();
+      body.push({
+        id: 999999,
+        project_id: 1,
+        name: nestedName,
+        enabled: true,
+        run_count: 0,
+        last_run_at: null,
+        last_error: "",
+        created_at: "2026-01-01T00:00:00Z",
+        updated_at: "2026-01-01T00:00:00Z",
+        rule: {
+          trigger: { event: "pr_merged" },
+          actions: [
+            {
+              type: "parallel",
+              max_concurrency: 4,
+              steps: [
+                {
+                  type: "parallel",
+                  max_concurrency: 4,
+                  steps: [{ type: "comment", message: "inner parallel" }],
+                },
+                {
+                  type: "repeat",
+                  max: 2,
+                  steps: [{ type: "comment", message: "inner repeat" }],
+                },
+              ],
+            },
+          ],
+        },
+      });
+      await route.fulfill({ response: resp, json: body });
+    };
+    const patchHandler = async (route) => {
+      nestedSaveCalls++;
+      await route.abort();
+    };
+    await page.route(listURL, listHandler);
+    await page.route(patchURL, patchHandler);
+    try {
+      await page.goto(base + "/p/WAYP/settings?tab=automations");
+      await page.getByRole("button", { name: nestedName, exact: true }).click();
+      await dialog.waitFor();
+      await dialog.getByRole("button", { name: "Save" }).click();
+      await dialog
+        .getByText(
+          "A parallel block can\u2019t be nested inside another repeat or parallel block",
+        )
+        .waitFor();
+      await dialog
+        .getByText(
+          "A repeat can\u2019t be nested inside another repeat or parallel block",
+        )
+        .waitFor();
+      ok(
+        (await dialog.isVisible()) && nestedSaveCalls === 0,
+        `${tag} NestedBlock: stepProblem rejects nested parallel and repeat and blocks Save`,
+      );
+      await dialog.getByRole("button", { name: "Cancel" }).click();
+      await dialog.waitFor({ state: "hidden" });
+    } finally {
+      await page.unroute(listURL, listHandler);
+      await page.unroute(patchURL, patchHandler);
+    }
+  }
+
   await page.goto(base + "/p/WAYP/settings?tab=workflows");
   await page.getByRole("button", { name: "New workflow" }).click();
   const wfName = `Agents ${tag}`;
