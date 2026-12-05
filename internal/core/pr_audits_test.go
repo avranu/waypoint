@@ -122,6 +122,17 @@ func (be *bsEnv) markFinding(id, state string) {
 	be.s.Wait()
 }
 
+// confirmFixed marks a finding fixed as a person: an agent's fixed mark on a
+// head the audit read is refused, and one on a later head holds the merge
+// until a follow-up audit verifies it (WP-1825).
+func (be *bsEnv) confirmFixed(id string) {
+	be.t.Helper()
+	if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{IDs: []string{id}, State: "fixed", Note: "verified"}); err != nil {
+		be.t.Fatal(err)
+	}
+	be.s.Wait()
+}
+
 // openMine opens the agent's pull request under the admin's own forge login,
 // as a member's pull request is.
 func (be *bsEnv) openMine() *PullRequest {

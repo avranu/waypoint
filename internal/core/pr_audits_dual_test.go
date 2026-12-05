@@ -205,7 +205,7 @@ func TestFirstHeadDualAuditsWaitForBothAndBatchFindings(t *testing.T) {
 		!slicesHas(rd.Reasons, "audit #"+itoa64(a2.ID)+" has 1 critical or high") {
 		t.Fatalf("expected merge holds from both audits, got %q", rd.Reasons)
 	}
-	be.markFinding(itoa64(a1.ID)+".1", "fixed")
+	be.confirmFixed(itoa64(a1.ID) + ".1")
 	rd, err = be.s.PRReadiness(be.ctx, be.admin, pr.ID)
 	if err != nil {
 		t.Fatal(err)
@@ -213,7 +213,7 @@ func TestFirstHeadDualAuditsWaitForBothAndBatchFindings(t *testing.T) {
 	if rd.Ready || !slicesHas(rd.Reasons, "audit #"+itoa64(a2.ID)+" has 1 critical or high") {
 		t.Fatalf("expected audit #%d to keep holding after audit #%d fixed: ready=%v reasons=%q", a2.ID, a1.ID, rd.Ready, rd.Reasons)
 	}
-	be.markFinding(itoa64(a2.ID)+".1", "fixed")
+	be.confirmFixed(itoa64(a2.ID) + ".1")
 	if r := be.reasons(7); strings.Contains(r, "audit #") {
 		t.Fatalf("expected audit holds cleared after both high findings fixed, got %q", r)
 	}
@@ -344,7 +344,7 @@ func TestFirstHeadDualAuditsPeerFailurePreservesHold(t *testing.T) {
 		t.Fatalf("peer failure cleared audit 1's high hold: ready=%v reasons=%q notes=%q", rd.Ready, rd.Reasons, rd.Notes)
 	}
 
-	be.markFinding(itoa64(a1.ID)+".1", "fixed")
+	be.confirmFixed(itoa64(a1.ID) + ".1")
 	rd, err = be.s.PRReadiness(be.ctx, be.admin, pr.ID)
 	if err != nil {
 		t.Fatal(err)
