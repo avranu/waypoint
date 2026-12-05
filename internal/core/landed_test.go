@@ -582,3 +582,91 @@ func TestHeadAheadOnlyByEmptyMergesHasLanded(t *testing.T) {
 		})
 	}
 }
+
+// WP-2191: branch_sweep prioritizes commit-time lookups for merged branches
+// so unmerged ones cannot starve them, fails closed (BranchKeep) when a merged
+// branch's commit time is unknown (over cap or CommitTime error, even with an
+// old push record), and preserves stale detection on unmerged branches.
+func TestBranchSweepKeepsMergedBranchWhenCommitTimeUnknown(t *testing.T) {
+	t.Run("over_200_merged_and_commit_time_error_fail_closed", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		lf := newLandForge(se)
+		now := se.clockNow()
+		mainSHA := strings.Repeat("a", 40)
+		bs := []ForgeBranch{{Name: "main", SHA: mainSHA}}
+		// 200 merged branches exhaust maxBranchLookups; the 201st merged branch must fail closed.
+		for i := range maxBranchLookups {
+			sha := fmt.Sprintf("%040x", i+10)
+			bs = append(bs, ForgeBranch{Name: fmt.Sprintf("m-%03d", i), SHA: sha})
+			lf.times[sha] = now.Add(-72 * time.Hour)
+			lf.landed(mainSHA, sha)
+		}
+		overCapSHA := strings.Repeat("b", 40)
+		bs = append(bs, ForgeBranch{Name: "zzz-overcap-merged", SHA: overCapSHA})
+		lf.landed(mainSHA, overCapSHA)
+		// Merged branch whose CommitTime errors even with an old (>2h) push record.
+		errSHA := strings.Repeat("c", 40)
+		bs = append(bs, ForgeBranch{Name: "000-err-merged", SHA: errSHA})
+		lf.landed(mainSHA, errSHA)
+		// Unmerged branch past lookup cap with a 40d old push record must still be BranchStale.
+		staleSHA := strings.Repeat("e", 40)
+		bs = append(bs, ForgeBranch{Name: "zzz-stale-unmerged", SHA: staleSHA})
+
+		se.setClock(now.Add(-40 * 24 * time.Hour))
+		se.pushBranch("000-err-merged")
+		se.pushBranch("zzz-stale-unmerged")
+		se.setClock(now)
+
+		lf.setBranches(bs...)
+		plan, err := se.s.RemoteTidy(se.ctx, se.admin, "", "me/app")
+		if err != nil || len(plan) != 1 {
+			t.Fatalf("plan %v %v", plan, err)
+		}
+		got := map[string]string{}
+		for _, r := range plan[0].Rows {
+			got[r.Branch] = r.Verdict
+		}
+		if got["zzz-overcap-merged"] != BranchKeep {
+			t.Fatalf("over-cap merged branch verdict = %q, want %q", got["zzz-overcap-merged"], BranchKeep)
+		}
+		if got["000-err-merged"] != BranchKeep {
+			t.Fatalf("CommitTime-error merged branch verdict = %q, want %q", got["000-err-merged"], BranchKeep)
+		}
+		if got["m-000"] != BranchRemovable {
+			t.Fatalf("within-cap merged branch verdict = %q, want %q", got["m-000"], BranchRemovable)
+		}
+		if got["zzz-stale-unmerged"] != BranchStale {
+			t.Fatalf("unmerged branch with 40d push record verdict = %q, want %q", got["zzz-stale-unmerged"], BranchStale)
+		}
+	})
+
+	t.Run("unmerged_branches_do_not_starve_merged_branch_lookups", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		lf := newLandForge(se)
+		now := se.clockNow()
+		mainSHA := strings.Repeat("a", 40)
+		bs := []ForgeBranch{{Name: "main", SHA: mainSHA}}
+		for i := range maxBranchLookups + 5 {
+			sha := fmt.Sprintf("%040x", i+10)
+			bs = append(bs, ForgeBranch{Name: fmt.Sprintf("a-unmerged-%03d", i), SHA: sha})
+			lf.times[sha] = now.Add(-72 * time.Hour)
+		}
+		mergedSHA := strings.Repeat("d", 40)
+		bs = append(bs, ForgeBranch{Name: "zzz-merged", SHA: mergedSHA})
+		lf.times[mergedSHA] = now.Add(-72 * time.Hour)
+		lf.landed(mainSHA, mergedSHA)
+
+		lf.setBranches(bs...)
+		plan, err := se.s.RemoteTidy(se.ctx, se.admin, "", "me/app")
+		if err != nil || len(plan) != 1 {
+			t.Fatalf("plan %v %v", plan, err)
+		}
+		got := map[string]string{}
+		for _, r := range plan[0].Rows {
+			got[r.Branch] = r.Verdict
+		}
+		if got["zzz-merged"] != BranchRemovable {
+			t.Fatalf("merged branch sorted after 205 unmerged branches = %q, want %q", got["zzz-merged"], BranchRemovable)
+		}
+	})
+}

@@ -626,48 +626,72 @@ func (x *execution) stepExec(ctx context.Context, st Action, id string, iter, po
 	return nil
 }
 
-// repeat runs a group of steps until its condition holds or it has run max
-// times.
-func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, row *RunStep) error {
-	if row == nil {
-		row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: "repeat", Label: "Repeat", Status: "running"}
-		now := x.s.now().UTC()
-		row.StartedAt = &now
-		if st.OnlyIf != "" {
-			data, err := x.data(ctx)
-			if err == nil {
-				var ok bool
-				if ok, err = renderOnlyIf(st.OnlyIf, data); err == nil && !ok {
-					row.Status, row.Log, row.FinishedAt = "skipped", "only if was false", &now
-					x.mu.Lock()
-					x.rows[rowKey(id, 1)] = row
-					x.order = append(x.order, row)
-					x.mu.Unlock()
-					x.save(row)
-					x.adopt(id, row, true)
-					return nil
-				}
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return x.handleStepCancel(ctx, row)
-				}
-				row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
-				x.mu.Lock()
-				x.rows[rowKey(id, 1)] = row
-				x.order = append(x.order, row)
-				x.mu.Unlock()
-				x.save(row)
-				x.adopt(id, row, true)
-				return fmt.Errorf("repeat: only if: %w", err)
-			}
+// startBlockStep initializes or resumes the RunStep row for a container block
+// (repeat or parallel), holding x.mu when mutating x.rows, x.order, and resumed
+// row fields (WP-2104). On a fresh row with OnlyIf, it evaluates x.data and
+// renderOnlyIf (matching stepExec: a deleted trigger issue skips cleanly, false
+// OnlyIf skips, and an OnlyIf error fails the row while honoring
+// on_error=continue). On resume, a waiting row flips back to running.
+// Returns (row, true, nil) when the block should proceed, (row, false, nil)
+// when skipped or absorbed by on_error=continue, or (row, false, err) on error
+// or cancellation.
+func (x *execution) startBlockStep(ctx context.Context, st Action, id string, pos int, row *RunStep, typ, label string, inputs map[string]any) (*RunStep, bool, error) {
+	if row != nil {
+		x.mu.Lock()
+		row.Inputs = inputs
+		if row.Status == "waiting" {
+			row.Status = "running"
 		}
+		x.mu.Unlock()
+		x.save(row)
+		return row, true, nil
+	}
+	now := x.s.now().UTC()
+	row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: typ, Label: label, Status: "running", Inputs: inputs, StartedAt: &now}
+	record := func() {
 		x.mu.Lock()
 		x.rows[rowKey(id, 1)] = row
 		x.order = append(x.order, row)
 		x.mu.Unlock()
 		x.save(row)
 	}
+	if st.OnlyIf != "" {
+		data, err := x.data(ctx)
+		if errors.Is(err, errIssueGone) {
+			row.Status, row.Log, row.FinishedAt = "skipped", "the issue was deleted", &now
+			record()
+			x.adopt(id, row, true)
+			return row, false, nil
+		}
+		if err == nil {
+			var ok bool
+			if ok, err = renderOnlyIf(st.OnlyIf, data); err == nil && !ok {
+				row.Status, row.Log, row.FinishedAt = "skipped", "only if was false", &now
+				record()
+				x.adopt(id, row, true)
+				return row, false, nil
+			}
+		}
+		if err != nil {
+			if ctx.Err() != nil {
+				return row, false, x.handleStepCancel(ctx, row)
+			}
+			row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
+			record()
+			x.adopt(id, row, true)
+			if st.OnError == "continue" {
+				return row, false, nil
+			}
+			return row, false, fmt.Errorf("%s: only if: %w", typ, err)
+		}
+	}
+	record()
+	return row, true, nil
+}
+
+// repeat runs a group of steps until its condition holds or it has run max
+// times.
+func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, row *RunStep) error {
 	params := paramMap(&st, nil)
 	maxN := 3
 	if f, ok := anyFloat(params["max"]); ok && f >= 1 {
@@ -677,7 +701,13 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 		maxN = 1
 	}
 	until := anyString(params["until"])
-	row.Inputs = map[string]any{"max": maxN, "until": until}
+	inputs := map[string]any{"max": maxN, "until": until}
+	var proceed bool
+	var err error
+	row, proceed, err = x.startBlockStep(ctx, st, id, pos, row, "repeat", "Repeat", inputs)
+	if !proceed || err != nil {
+		return err
+	}
 	iterations, met := 0, false
 	for iter := 1; iter <= maxN; iter++ {
 		for ci, child := range st.Steps {
@@ -716,7 +746,7 @@ func (x *execution) repeat(ctx context.Context, st Action, id string, pos int, r
 	return nil
 }
 
-// parallel runs leaf child steps concurrently up to max_concurrency (1..10) over
+// parallel runs leaf child steps concurrently up to max_concurrency (1..8) over
 // an immutable pre-parallel snapshot, merges finished branch outputs in
 // declaration order on join, and aggregates all parked waits before settling
 // failures so waiting branches are never abandoned.
@@ -727,65 +757,11 @@ func (x *execution) parallel(ctx context.Context, st Action, id string, pos int,
 		maxConc = min(int(f), parallelMaxConcurrencyCap)
 	}
 	inputs := map[string]any{"max_concurrency": maxConc, "branches": len(st.Steps)}
-	if row == nil {
-		row = &RunStep{StepID: id, Iteration: 1, Position: pos, Type: "parallel", Label: "Run in parallel", Status: "running", Inputs: inputs}
-		now := x.s.now().UTC()
-		row.StartedAt = &now
-		if st.OnlyIf != "" {
-			data, err := x.data(ctx)
-			if errors.Is(err, errIssueGone) {
-				row.Status, row.Log, row.FinishedAt = "skipped", "the issue was deleted", &now
-				x.mu.Lock()
-				x.rows[rowKey(id, 1)] = row
-				x.order = append(x.order, row)
-				x.mu.Unlock()
-				x.save(row)
-				x.adopt(id, row, true)
-				return nil
-			}
-			if err == nil {
-				var ok bool
-				if ok, err = renderOnlyIf(st.OnlyIf, data); err == nil && !ok {
-					row.Status, row.Log, row.FinishedAt = "skipped", "only if was false", &now
-					x.mu.Lock()
-					x.rows[rowKey(id, 1)] = row
-					x.order = append(x.order, row)
-					x.mu.Unlock()
-					x.save(row)
-					x.adopt(id, row, true)
-					return nil
-				}
-			}
-			if err != nil {
-				if ctx.Err() != nil {
-					return x.handleStepCancel(ctx, row)
-				}
-				row.Status, row.Error, row.FinishedAt = "failed", excerpt("only if: "+err.Error(), 500), &now
-				x.mu.Lock()
-				x.rows[rowKey(id, 1)] = row
-				x.order = append(x.order, row)
-				x.mu.Unlock()
-				x.save(row)
-				x.adopt(id, row, true)
-				if st.OnError == "continue" {
-					return nil
-				}
-				return fmt.Errorf("parallel: only if: %w", err)
-			}
-		}
-		x.mu.Lock()
-		x.rows[rowKey(id, 1)] = row
-		x.order = append(x.order, row)
-		x.mu.Unlock()
-		x.save(row)
-	} else {
-		x.mu.Lock()
-		row.Inputs = inputs
-		if row.Status == "waiting" {
-			row.Status = "running"
-		}
-		x.mu.Unlock()
-		x.save(row)
+	var proceed bool
+	var err error
+	row, proceed, err = x.startBlockStep(ctx, st, id, pos, row, "parallel", "Run in parallel", inputs)
+	if !proceed || err != nil {
+		return err
 	}
 
 	// Capture one immutable pre-parallel snapshot before spawning any branch.

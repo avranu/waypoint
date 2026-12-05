@@ -1,12 +1,14 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 func (e *env) syncedRepo(f *Forge, project, repo string) int64 {
@@ -428,5 +430,85 @@ func TestGitLabIssueMadeConfidential(t *testing.T) {
 	send(issue(false))
 	if got := e.get(e.admin, key); got.Title != "Public bug" {
 		t.Errorf("not restored when public again: %q", got.Title)
+	}
+}
+
+type comment404Forge struct {
+	*memForge
+	missingIssue int
+	missingRepo  bool
+}
+
+func (c *comment404Forge) ListIssues(ctx context.Context, f *Forge, repo string, since time.Time) ([]ForgeItem, error) {
+	if c.missingRepo {
+		return nil, &forgeAPIError{status: http.StatusNotFound, body: "repo not found"}
+	}
+	return c.memForge.ListIssues(ctx, f, repo, since)
+}
+
+func (c *comment404Forge) ListComments(ctx context.Context, f *Forge, repo string, n int) ([]ForgeComment, error) {
+	if n == c.missingIssue {
+		return nil, &forgeAPIError{status: http.StatusNotFound, body: "issue comments not found"}
+	}
+	return c.memForge.ListComments(ctx, f, repo, n)
+}
+
+// WP-2191: a single issue's comments returning HTTP 404 must not trigger
+// whole-repo noteRepoMissing backoff or freeze last_synced_at.
+func TestSingleIssueComment404DoesNotBackOffWholeRepo(t *testing.T) {
+	e := newEnv(t)
+	mem := newMemForge()
+	cf := &comment404Forge{memForge: mem, missingIssue: 1}
+	e.s.Forges = cf
+	f := e.forge("github", "", false)
+	p := e.project(e.admin, "Sync", "")
+	repoID := e.syncedRepo(f, p.Key, "me/sync")
+
+	mem.mu.Lock()
+	mem.issues[mk(f, "me/sync")] = []ForgeItem{
+		{Number: 1, Title: "Deleted comments", State: "open", URL: "https://github.com/me/sync/issues/1"},
+		{Number: 2, Title: "Healthy issue", State: "open", URL: "https://github.com/me/sync/issues/2"},
+	}
+	mem.comments[mk(f, "me/sync", 2)] = []ForgeComment{{ID: "99", Author: "bob", Body: "Works fine"}}
+	mem.mu.Unlock()
+
+	e.s.SyncAllRepos(e.ctx)
+	if e.s.syncWaiting(repoID) {
+		t.Fatal("single-issue comment 404 put the entire repo into missing-repo backoff")
+	}
+	var lastSynced int64
+	if err := e.s.db.R.QueryRow(`SELECT last_synced_at FROM project_repos WHERE id = ?`, repoID).Scan(&lastSynced); err != nil {
+		t.Fatal(err)
+	}
+	if lastSynced == 0 {
+		t.Fatal("single-issue comment 404 froze last_synced_at at 0")
+	}
+	keys := e.search(e.admin, "project:"+p.Key)
+	if len(keys) != 2 {
+		t.Fatalf("expected 2 synced issues, got %v", keys)
+	}
+	var foundComment bool
+	for _, k := range keys {
+		if len(e.comments(k)) == 1 {
+			foundComment = true
+		}
+	}
+	if !foundComment {
+		t.Fatal("healthy issue's comment was not synced")
+	}
+
+	// repoIssueSyncError wrapping a 404 still satisfies errors.As(*repoIssueSyncError)
+	// and must not be mistaken for a repo-level 404 by SyncAllRepos.
+	wrapped := &repoIssueSyncError{failed: 1, total: 2, err: errors.Join(&forgeAPIError{status: http.StatusNotFound, body: "issue gone"})}
+	var ise *repoIssueSyncError
+	if !errors.As(wrapped, &ise) || !isStatus(wrapped, http.StatusNotFound) {
+		t.Fatalf("repoIssueSyncError did not preserve both wrapper and inner status: %v", wrapped)
+	}
+
+	// Whole-repo 404 on ListIssues still enters missing-repo backoff.
+	cf.missingRepo = true
+	e.s.SyncAllRepos(e.ctx)
+	if !e.s.syncWaiting(repoID) {
+		t.Fatal("repo-level ListIssues 404 should trigger missing-repo backoff")
 	}
 }

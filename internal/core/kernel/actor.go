@@ -139,6 +139,10 @@ type Actor struct {
 	// Session is the agent session (WP-D16) the request came from, set from
 	// the X-Waypoint-Session header: what the actor does is recorded on it.
 	Session int64
+	// SessionErr records why EnsureCLISession couldn't register a non-Claude
+	// CLI session (e.g. active-session cap or DB write error), so pre-PR review
+	// gating doesn't silently treat the call as a non-agent session (WP-2191).
+	SessionErr string
 	// ClientVersion is the wp that made the request, from its User-Agent
 	// (WP-256); "" for anything else.
 	ClientVersion string

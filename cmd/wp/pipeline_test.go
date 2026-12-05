@@ -77,6 +77,9 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	puts := 0
 	serverVer := 0 // the stored override's version, checked as the server does
 	var sentVer *int
+	var sentPut core.SavePipelineOverrideInput
+	exportExpanded := false
+	exportDesignModel := "sonnet"
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch {
@@ -111,6 +114,10 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 				Repo:      r.URL.Query().Get("repo"),
 				Source:    "user",
 				Version:   serverVer,
+				RepoOverride: core.PipelineConfigOverride{
+					ExpandedChecks: &exportExpanded,
+					Checks:         map[string]core.PipelineCheckOverride{"design": {Model: &exportDesignModel}},
+				},
 				Effective: core.PipelineConfig{
 					ExpandedChecks: true,
 					Checks:         map[string]core.PipelineCheckConfig{"tests": {Enabled: true, Model: "haiku"}},
@@ -128,6 +135,7 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 			var in core.SavePipelineOverrideInput
 			_ = json.NewDecoder(r.Body).Decode(&in)
 			sentVer = in.ExpectedVersion
+			sentPut = in
 			if in.ExpectedVersion != nil && *in.ExpectedVersion != serverVer {
 				w.WriteHeader(http.StatusConflict)
 				_, _ = w.Write([]byte(`{"error":"pipeline override changed concurrently","code":"conflict"}`))
@@ -232,6 +240,9 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", exportFile}, &out, &errb); code != 0 || puts != 1 || sentVer == nil || *sentVer != 0 {
 		t.Fatalf("import exported file: code=%d puts=%d sentVer=%v out=%s err=%s", code, puts, sentVer, out.String(), errb.String())
 	}
+	if sentPut.Overrides.ExpandedChecks == nil || *sentPut.Overrides.ExpandedChecks != false || sentPut.Overrides.Checks["design"].Model == nil || *sentPut.Overrides.Checks["design"].Model != "sonnet" {
+		t.Fatalf("wrapper import did not send expected overrides in PUT body: %+v", sentPut.Overrides)
+	}
 	// Re-importing the now-stale export file must conflict (serverVer is now 1).
 	before := serverVer
 	errb.Reset()
@@ -260,11 +271,48 @@ func TestPipelineCLICommandsEndToEnd(t *testing.T) {
 		t.Fatalf("import show --json must be refused without PUT: code=%d puts=%d err=%s", code, puts, errb.String())
 	}
 
+	// Invalid JSON passed to `wp pipeline import` fails cleanly without issuing a PUT (WP-2103 / 2382.31).
+	badJSONFile := filepath.Join(cfgDir, "invalid.json")
+	_ = os.WriteFile(badJSONFile, []byte(`{not valid json`), 0o600)
+	puts = 0
+	errb.Reset()
+	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", badJSONFile}, &out, &errb); code == 0 || puts != 0 {
+		t.Fatalf("import invalid JSON must fail without PUT: code=%d puts=%d err=%s", code, puts, errb.String())
+	}
+
 	ovFile := filepath.Join(cfgDir, "ov.json")
 	_ = os.WriteFile(ovFile, []byte(`{"expanded_checks":false,"checks":{"tests":{"model":"sonnet"}}}`), 0o600)
+	sentPut = core.SavePipelineOverrideInput{}
 	out.Reset()
 	if code := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", ovFile}, &out, &errb); code != 0 || !strings.Contains(out.String(), "Saved quality pipeline override") {
 		t.Fatalf("pipeline import: code=%d out=%s err=%s", code, out.String(), errb.String())
+	}
+	if sentPut.ExpectedVersion != nil || sentPut.Overrides.ExpandedChecks == nil || *sentPut.Overrides.ExpandedChecks != false || sentPut.Overrides.Checks["tests"].Model == nil || *sentPut.Overrides.Checks["tests"].Model != "sonnet" {
+		t.Fatalf("raw sparse import did not send expected PUT payload: %+v", sentPut)
+	}
+
+	// Stdin import (`-f -`) reads wrapper JSON and sends both expected_version and overrides (WP-2103 / 2382.31).
+	oldStdin := os.Stdin
+	rPipe, wPipe, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = fmt.Fprintf(wPipe, `{"expected_version":%d,"overrides":{"expanded_checks":true,"checks":{"claims":{"enabled":false}}}}`, serverVer)
+	_ = wPipe.Close()
+	os.Stdin = rPipe
+	sentPut = core.SavePipelineOverrideInput{}
+	out.Reset()
+	errb.Reset()
+	stdinCode := run([]string{"pipeline", "import", "-p", "WP", "--repo", "org/app", "-f", "-"}, &out, &errb)
+	os.Stdin = oldStdin
+	_ = rPipe.Close()
+	if stdinCode != 0 {
+		t.Fatalf("pipeline import -f -: code=%d out=%s err=%s", stdinCode, out.String(), errb.String())
+	}
+	if sentPut.ExpectedVersion == nil || *sentPut.ExpectedVersion != serverVer-1 ||
+		sentPut.Overrides.ExpandedChecks == nil || !*sentPut.Overrides.ExpandedChecks ||
+		sentPut.Overrides.Checks["claims"].Enabled == nil || *sentPut.Overrides.Checks["claims"].Enabled {
+		t.Fatalf("stdin import did not send expected PUT payload: %+v", sentPut)
 	}
 
 	out.Reset()
@@ -316,39 +364,154 @@ func TestHelperPanelHonorsModelOverrideAndRejectsFlagInjection(t *testing.T) {
 	checks := []panelCheck{
 		{Name: "design", Ask: "check design", Model: "sonnet"},
 		{Name: "tests", Ask: "check tests", Model: "--bad-flag"},
+		{Name: "claims", Ask: "check claims", Model: "haiku; rm -rf /"},
+		{Name: "quality", Ask: "check quality", Model: strings.Repeat("m", 81)},
+		{Name: "improve", Ask: "check improve", JudgePrompt: "Judge.", JudgeModel: "sonnet; id"},
 	}
 	var mu sync.Mutex
 	var seenModels []string
+	work := t.TempDir()
+	_ = os.WriteFile(filepath.Join(work, "a.go"), []byte("package a\n"), 0o600)
 	env := &helperEnv{
-		h: &auditHelpers{Model: "haiku", Panel: checks},
-		exec: func(_ context.Context, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+		h:    &auditHelpers{Model: "haiku", Panel: checks},
+		work: work,
+		exec: func(_ context.Context, prompt, schema string, _ time.Duration) (json.RawMessage, float64, error) {
 			mu.Lock()
 			seenModels = append(seenModels, "default:haiku")
 			mu.Unlock()
+			if strings.Contains(prompt, "check improve") && schema == panelLeadSchema {
+				return json.RawMessage(`{"leads":[{"title":"T","path":"a.go","line":1,"severity":"high","problem":"P"}]}`), 0.001, nil
+			}
+			if schema == readSchema {
+				return json.RawMessage(`{"verdict":"confirmed","evidence":"a.go:1","severity":"high","title":"T","path":"a.go","line":1,"problem":"P"}`), 0.001, nil
+			}
 			return json.RawMessage(`{"leads":[]}`), 0.001, nil
 		},
-		execModel: func(_ context.Context, model, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+		execModel: func(_ context.Context, model, _, schema string, _ time.Duration) (json.RawMessage, float64, error) {
 			mu.Lock()
 			seenModels = append(seenModels, "override:"+model)
 			mu.Unlock()
+			if schema == judgeSchema {
+				return json.RawMessage(`{"decisions":[{"id":"c1","keep":true,"severity":"high","reason":"real","followup":false}]}`), 0.002, nil
+			}
 			return json.RawMessage(`{"leads":[]}`), 0.005, nil
 		},
 		run: &jobRun{out: newLogSink()},
 	}
 	pj := &panelJob{}
 	env.panelWork(context.Background(), pj, "diff", nil, checks, nil)
-	if len(pj.runs) != 2 {
-		t.Fatalf("expected 2 runs, got %d", len(pj.runs))
+	if len(pj.runs) != 5 {
+		t.Fatalf("expected 5 runs, got %d", len(pj.runs))
 	}
 	if pj.runs[0].Model != "sonnet" {
 		t.Fatalf("expected design run to use overridden model sonnet, got %q", pj.runs[0].Model)
 	}
-	if pj.runs[1].Model != "haiku" {
-		t.Fatalf("expected flag-like model override to fall back to default haiku, got %q", pj.runs[1].Model)
+	for _, idx := range []int{1, 2, 3} {
+		if pj.runs[idx].Model != "haiku" {
+			t.Fatalf("expected invalid model on check %q to fall back to default haiku, got %q", pj.runs[idx].Check, pj.runs[idx].Model)
+		}
+	}
+	if pj.runs[4].JudgeModel != "sonnet" {
+		t.Fatalf("expected invalid judge model on improve to fall back to sonnet, got %q", pj.runs[4].JudgeModel)
 	}
 	joined := strings.Join(seenModels, ",")
-	if !strings.Contains(joined, "override:sonnet") || !strings.Contains(joined, "default:haiku") {
+	if strings.Count(joined, "override:sonnet") != 2 || strings.Count(joined, "default:haiku") < 4 {
 		t.Fatalf("unexpected model execution routing: %v", seenModels)
+	}
+	logs := strings.Join(pj.logs, "")
+	for _, want := range []string{
+		`rejected invalid model "--bad-flag"`,
+		`rejected invalid model "haiku; rm -rf /"`,
+		`panel check quality: rejected invalid model`,
+		`Helper judge improve: rejected invalid model "sonnet; id"`,
+	} {
+		if !strings.Contains(logs, want) {
+			t.Fatalf("expected panel logs to record rejected model %q, got:\n%s", want, logs)
+		}
+	}
+}
+
+// TestHaikuRunModelBlankWhitespaceAndInvalidModelFallback exercises haikuRunModel
+// and runJudgeStage end-to-end with blank, whitespace, flag-like, shell-metachar,
+// over-80-char, and valid models using the single pipeline model-slug validator
+// (WP-2103 / 2382.35, WP-2104 / 2382.41).
+func TestHaikuRunModelBlankWhitespaceAndInvalidModelFallback(t *testing.T) {
+	fakeCLI(t, "claude", `#!/bin/sh
+model=""
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--model" ]; then
+    model="$2"
+    shift 2
+    continue
+  fi
+  shift
+done
+printf '{"type":"result","subtype":"success","is_error":false,"result":"","structured_output":{"model":"%s"},"usage":{"input_tokens":1,"output_tokens":1},"total_cost_usd":0.001}\n' "$model"
+`)
+	cases := []struct {
+		name       string
+		input      string
+		wantModel  string
+		wantLogged bool
+	}{
+		{"blank falls back silently", "", "haiku", false},
+		{"whitespace falls back silently", "  \t\n ", "haiku", false},
+		{"leading hyphen rejected and logged", "--evil", "haiku", true},
+		{"shell metachar rejected and logged", "haiku; id", "haiku", true},
+		{"81-char slug rejected and logged", strings.Repeat("x", 81), "haiku", true},
+		{"valid override passed through", "claude-sonnet-5-5", "claude-sonnet-5-5", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			sink := newLogSink()
+			env := &helperEnv{
+				h:    &auditHelpers{Model: "haiku"},
+				bin:  "claude",
+				work: t.TempDir(),
+				run:  &jobRun{out: sink},
+			}
+			raw, _, err := env.haikuRunModel(context.Background(), tc.input, "hello", `{"type":"object"}`, 10*time.Second)
+			if err != nil {
+				t.Fatalf("haikuRunModel(%q): %v", tc.input, err)
+			}
+			var got struct {
+				Model string `json:"model"`
+			}
+			if err := json.Unmarshal(raw, &got); err != nil {
+				t.Fatalf("unmarshal %s: %v", raw, err)
+			}
+			if got.Model != tc.wantModel {
+				t.Fatalf("executed model = %q, want %q", got.Model, tc.wantModel)
+			}
+			logged := strings.Contains(string(sink.raw), "rejected invalid model")
+			if logged != tc.wantLogged {
+				t.Fatalf("logged warning = %v (want %v); log=%q", logged, tc.wantLogged, string(sink.raw))
+			}
+		})
+	}
+
+	// runJudgeStage uses the same validator and logs rejected judge models.
+	sink := newLogSink()
+	var judgeCalled string
+	env := &helperEnv{
+		h:   &auditHelpers{Model: "haiku"},
+		run: &jobRun{out: sink},
+		execModel: func(_ context.Context, model, _, _ string, _ time.Duration) (json.RawMessage, float64, error) {
+			judgeCalled = model
+			return json.RawMessage(`{"decisions":[{"id":"c1","keep":true,"severity":"high","reason":"real","followup":false}]}`), 0.002, nil
+		},
+	}
+	_, _, _, jm, _, err := env.runJudgeStage(context.Background(), panelCheck{
+		Name: "improve", JudgeModel: "sonnet; id", JudgePrompt: "Judge.",
+	}, []panelLead{{Title: "T", Path: "a.go", Line: 1, Severity: "high", Problem: "P"}})
+	if err != nil {
+		t.Fatalf("runJudgeStage: %v", err)
+	}
+	if judgeCalled != "sonnet" || jm != "sonnet" {
+		t.Fatalf("invalid judge model must fall back to sonnet, got called=%q jm=%q", judgeCalled, jm)
+	}
+	if !strings.Contains(string(sink.raw), `Helper judge improve: rejected invalid model "sonnet; id"`) {
+		t.Fatalf("expected judge rejection warning in log, got %q", string(sink.raw))
 	}
 }
 

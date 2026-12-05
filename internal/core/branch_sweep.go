@@ -161,37 +161,52 @@ func (s *Service) planBranches(ctx context.Context, f *Forge, repo string) (*Rem
 	defTip := s.defaultTip(ctx, f, repo, def, branches)
 	sort.Slice(branches, func(i, j int) bool { return branches[i].Name < branches[j].Name })
 	lookups := 0
-	idle := func(b ForgeBranch) (time.Duration, bool) {
+	idle := func(b ForgeBranch, requireCommit bool) (time.Duration, bool) {
 		newest := time.Time{}
 		if at, ok := pushed[b.Name]; ok {
 			newest = at
 		}
+		var commitOK bool
 		if lookups < maxBranchLookups {
 			lookups++
-			if t, err := cl.CommitTime(ctx, f, repo, b.SHA); err == nil && t.After(newest) {
-				newest = t
+			if t, err := cl.CommitTime(ctx, f, repo, b.SHA); err == nil && !t.IsZero() {
+				commitOK = true
+				if t.After(newest) {
+					newest = t
+				}
 			}
 		}
 		if newest.IsZero() {
 			return 0, false
 		}
+		// For merged branches, an older push record without a verified commit
+		// timestamp cannot prove the branch has stayed quiet for branchQuiet (WP-2191).
+		if requireCommit && !commitOK && now.Sub(newest) >= branchQuiet {
+			return 0, false
+		}
 		return now.Sub(newest), true
 	}
-	for _, b := range branches {
-		row := RemoteBranch{Branch: b.Name, SHA: b.SHA}
+	type branchCheck struct {
+		b       ForgeBranch
+		row     RemoteBranch
+		by      string
+		decided bool
+	}
+	checks := make([]branchCheck, len(branches))
+	for i, b := range branches {
+		c := branchCheck{b: b, row: RemoteBranch{Branch: b.Name, SHA: b.SHA}}
 		switch {
 		case b.Name == def:
-			row.Verdict, row.Reason = BranchProtected, "the default branch"
+			c.row.Verdict, c.row.Reason, c.decided = BranchProtected, "the default branch", true
 		case b.Protected:
-			row.Verdict, row.Reason = BranchProtected, "protected on the forge"
+			c.row.Verdict, c.row.Reason, c.decided = BranchProtected, "protected on the forge", true
 		case strings.HasPrefix(b.Name, "release/"):
-			row.Verdict, row.Reason = BranchProtected, "a release branch"
+			c.row.Verdict, c.row.Reason, c.decided = BranchProtected, "a release branch", true
 		case holds[b.Name] != "":
-			row.Verdict, row.Reason = BranchKeep, holds[b.Name]
+			c.row.Verdict, c.row.Reason, c.decided = BranchKeep, holds[b.Name], true
 		default:
-			by := ""
 			if n, ok := mergedHeads[b.Name+"@"+strings.ToLower(b.SHA)]; ok {
-				by = fmt.Sprintf("pull request #%d merged this very commit", n)
+				c.by = fmt.Sprintf("pull request #%d merged this very commit", n)
 			} else if defTip != "" && (b.SHA == defTip || func() bool {
 				// by commit, not by name: a branch named like a commit id
 				// would be taken for one and its comparison remembered
@@ -204,24 +219,44 @@ func (s *Service) planBranches(ctx context.Context, f *Forge, repo string) (*Rem
 				}
 				return n == 0
 			}()) {
-				by = "its tip is in " + def
-			}
-			age, known := idle(b)
-			switch {
-			case by != "" && !known && b.SHA == defTip:
-				row.Verdict, row.Reason = BranchKeep, "same commit as "+def+" and no push seen: it may be new"
-			case by != "" && known && age < branchQuiet:
-				row.Verdict, row.Reason = BranchKeep, fmt.Sprintf("active: moved %d min ago", int(age.Minutes()))
-			case by != "":
-				row.Verdict, row.Reason = BranchRemovable, "merged ("+by+"), no open pull request"
-			case known && age > branchStaleAfter:
-				row.Verdict, row.Reason = BranchStale, fmt.Sprintf("unmerged, no pull request, no commit for %d days", int(age.Hours()/24))
-			default:
-				row.Verdict, row.Reason = BranchKeep, "unmerged"
+				c.by = "its tip is in " + def
 			}
 		}
-		plan.Counts[row.Verdict]++
-		plan.Rows = append(plan.Rows, row)
+		checks[i] = c
+	}
+	// Spend commit-time lookups on merged branches first so unmerged branches
+	// never starve merged ones of the quiet-guard check (WP-2191).
+	for i := range checks {
+		c := &checks[i]
+		if c.decided || c.by == "" {
+			continue
+		}
+		age, known := idle(c.b, true)
+		_, hadPush := pushed[c.b.Name]
+		switch {
+		case !known && c.b.SHA == defTip && !hadPush:
+			c.row.Verdict, c.row.Reason = BranchKeep, "same commit as "+def+" and no push seen: it may be new"
+		case !known:
+			c.row.Verdict, c.row.Reason = BranchKeep, "last commit time unknown: keeping for the quiet window"
+		case age < branchQuiet:
+			c.row.Verdict, c.row.Reason = BranchKeep, fmt.Sprintf("active: moved %d min ago", int(age.Minutes()))
+		default:
+			c.row.Verdict, c.row.Reason = BranchRemovable, "merged ("+c.by+"), no open pull request"
+		}
+		c.decided = true
+	}
+	for i := range checks {
+		c := &checks[i]
+		if !c.decided {
+			age, known := idle(c.b, false)
+			if known && age > branchStaleAfter {
+				c.row.Verdict, c.row.Reason = BranchStale, fmt.Sprintf("unmerged, no pull request, no commit for %d days", int(age.Hours()/24))
+			} else {
+				c.row.Verdict, c.row.Reason = BranchKeep, "unmerged"
+			}
+		}
+		plan.Counts[c.row.Verdict]++
+		plan.Rows = append(plan.Rows, c.row)
 	}
 	if !plan.Enabled {
 		plan.Notes = append(plan.Notes, "deleting merged branches is off for this repo: nothing is deleted")

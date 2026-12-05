@@ -1,8 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"slices"
 	"testing"
 	"time"
@@ -34,5 +37,40 @@ func TestProofRoundsPassOverFailingFixes(t *testing.T) {
 	}
 	if !slices.Equal(prs, []int64{3, 2}) {
 		t.Fatalf("after the hold: %v", prs)
+	}
+}
+
+// WP-2191: wp escapes trace and wp escapes prove document -n N and must accept
+// it as the short alias for --limit.
+func TestEscapesTraceAndProveAcceptShortLimitFlag(t *testing.T) {
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	var seen []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.URL.Path+"?"+r.URL.RawQuery)
+		_, _ = w.Write([]byte("[]"))
+	}))
+	t.Cleanup(srv.Close)
+
+	dir := gitRepo(t, "https://git.example/acme/app.git")
+	t.Chdir(dir)
+
+	runCmd := func(fn func(*cli, []string) error, args ...string) error {
+		var out bytes.Buffer
+		c, err := newCLI(&out, &out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c.cfg = Config{Server: srv.URL, Token: "wpt_x"}
+		return fn(c, args)
+	}
+
+	if err := runCmd(cmdEscapesTrace, "-n", "7"); err != nil {
+		t.Fatalf("escapes trace -n 7 failed: %v", err)
+	}
+	if err := runCmd(cmdEscapesProve, "-n", "3"); err != nil {
+		t.Fatalf("escapes prove -n 3 failed: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != "/api/v1/escapes/due?limit=7&repo=acme%2Fapp" || seen[1] != "/api/v1/escapes/proofs/due?limit=3&repo=acme%2Fapp" {
+		t.Fatalf("requests = %v", seen)
 	}
 }

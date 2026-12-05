@@ -209,7 +209,7 @@ func runnerEntryName(cm ChainModel) string {
 // the run was told about unless a push has just moved it, and the run
 // already checked the head hasn't changed).
 func prRunnerBase(f *Forge, repo string, number int, fp *ForgePR) string {
-	if fp.HeadRepo != "" && !strings.EqualFold(fp.HeadRepo, repo) {
+	if isForkPR(fp, repo) {
 		if f.Kind == "gitlab" {
 			return fmt.Sprintf("refs/merge-requests/%d/head", number)
 		}
@@ -244,7 +244,8 @@ func (s *Service) botRunnerScope(ctx context.Context, r *BotRun, f *Forge, fp *F
 // of GitHub pull requests are authored by its own account, so they never
 // pass. (D14: the same rule fix_ci follows.)
 func (s *Service) runnerGate(ctx context.Context, projectID int64, repo string, fp *ForgePR) string {
-	if fp.HeadRepo == "" || !strings.EqualFold(fp.HeadRepo, repo) {
+	headRepo := headRepoOf(fp, repo)
+	if fp.fromFork || headRepo == "" || !strings.EqualFold(headRepo, repo) {
 		return "this pull request comes from a fork (or its source repository isn't known), and a fork's text isn't handed to a coding agent on a runner; use a provider model for it"
 	}
 	var n int

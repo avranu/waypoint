@@ -1067,7 +1067,7 @@ func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
 		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
 		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
-		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+		FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
 		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
@@ -1327,7 +1327,9 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		held = append(held, elevatedAuditBar, trustedAuditBar)
 		named = 1
 	}
-	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, '') FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
+	q := `SELECT id, ref, status, models, model, author_model, weakest, coalesce(target_family, ''), coalesce(request_key, ''),
+		EXISTS (SELECT 1 FROM code_audit_findings f WHERE f.audit_id = code_audits.id)
+		FROM code_audits WHERE pr_id = ? AND purpose = '' AND status IN ('queued','running','done')
 		AND (? = '' OR weakest IN (` + strings.TrimSuffix(strings.Repeat("?,", len(held)), ",") + `)
 			OR (? = 1 AND weakest = '' AND models != '' AND instr(models, '"cli":"gateway"') = 0))`
 	args := []any{pr.ID, weakest}
@@ -1345,10 +1347,32 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	}
 	defer func() { _ = rows.Close() }()
 	sessionFam := modelFamilyOf(sessionModel)
+	type cand struct {
+		id          int64
+		status      string
+		reqKey      string
+		hasFindings bool
+	}
+	type pairMeta struct {
+		status      string
+		hasFindings bool
+	}
+	var cands []cand
+	byKey := map[string]pairMeta{}
 	for rows.Next() {
 		var id int64
-		var ref, status, models, model, author, bar, targetFam string
-		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam) != nil || !sameSHA(ref, pr.HeadSHA) {
+		var ref, status, models, model, author, bar, targetFam, reqKey string
+		var hasFindings bool
+		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil {
+			continue
+		}
+		// Record pair metadata before the exact-head filter so a paired half
+		// requeued onto a clean base-merge head still sees its sibling on the
+		// earlier same-change head (Audit #2851.1).
+		if reqKey != "" {
+			byKey[reqKey] = pairMeta{status: status, hasFindings: hasFindings}
+		}
+		if !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
 		own := auditFamilyExclude(bar, sessionModel)
@@ -1356,17 +1380,48 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 			continue
 		}
 		if status == AuditDone {
-			if model != "" && !gatewayExcludes(own, model) {
-				return id, nil
+			if model == "" || gatewayExcludes(own, model) {
+				continue
 			}
-			continue
+		} else {
+			var chain []AgentModel
+			if json.Unmarshal([]byte(models), &chain) != nil || !otherFamilyChain(chain, author, own) {
+				continue
+			}
 		}
-		var chain []AgentModel
-		if json.Unmarshal([]byte(models), &chain) == nil && otherFamilyChain(chain, author, own) {
-			return id, nil
-		}
+		cands = append(cands, cand{id: id, status: status, reqKey: reqKey, hasFindings: hasFindings})
 	}
-	return 0, rows.Err()
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	// A review round tracks a single work_log.audit_id for mark checks, scoring,
+	// reopening, and babysitter holds. cands is ordered newest-first (id DESC),
+	// so unpaired audits preserve recency-first selection (Audit #2850.5).
+	// For a paired first-head PR audit:
+	//   - never adopt either half while the other is still queued or running
+	//     (the round would finish before the second full audit answers; #2839.1);
+	//   - never adopt one half when its done sibling also has findings (the
+	//     sibling's findings would escape checkClaims/reopenUnverified/
+	//     roundHoldsAudit; #2839.2, #2839.3);
+	//   - when both halves are done and at most one has findings, adopt the half
+	//     with findings (or primary when both are clean).
+	for i, c := range cands {
+		if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" {
+			if peer, ok := byKey[peerKey]; ok {
+				if c.status != AuditDone || peer.status != AuditDone || peer.hasFindings {
+					continue
+				}
+				for _, sib := range cands[i+1:] {
+					if sib.reqKey == peerKey && (sib.hasFindings || (!c.hasFindings && !isPRAuditSecondKey(sib.reqKey))) {
+						return sib.id, nil
+					}
+				}
+				return c.id, nil
+			}
+		}
+		return c.id, nil
+	}
+	return 0, nil
 }
 
 // otherFamilyChain: no model of an audit's chain is of a family the globs

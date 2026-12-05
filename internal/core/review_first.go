@@ -332,8 +332,46 @@ func (s *Service) gateFor(ctx context.Context, actor *Actor, task string, take, 
 func (s *Service) gateForBranch(ctx context.Context, actor *Actor, projectID int64, task, branch string, take, asked bool) (*reviewGate, error) {
 	g := &reviewGate{branch: strings.TrimSpace(branch)}
 	task = strings.TrimSpace(task)
-	if actor == nil || actor.User == nil || actor.Session == 0 {
+	if actor == nil || actor.User == nil {
 		g.no = "this isn't an agent session"
+		return g, nil
+	}
+	if actor.Session == 0 {
+		if actor.SessionErr == "" {
+			g.no = "this isn't an agent session"
+			return g, nil
+		}
+		if task == "" && (projectID == 0 || g.branch == "") {
+			g.no = "no task is named or held"
+			return g, nil
+		}
+		if task != "" {
+			id, err := s.resolveIssueID(ctx, s.db.R, task)
+			if err != nil {
+				g.no = task + " isn't a task here"
+				return g, nil //nolint:nilerr // a task it can't name has no round
+			}
+			g.issueID = id
+			if err := s.db.R.QueryRowContext(ctx, `SELECT i.project_id, pj.key || '-' || i.number FROM issues i JOIN projects pj ON pj.id = i.project_id WHERE i.id = ?`,
+				g.issueID).Scan(&g.taskPID, &g.key); err != nil {
+				return nil, err
+			}
+			g.pid = g.taskPID
+		} else {
+			g.taskPID = projectID
+			g.pid = projectID
+		}
+		_, lim, err := s.autopilotFor(ctx, s.db.R, actor.User.ID, g.pid)
+		if err != nil {
+			return nil, err
+		}
+		g.lim = lim
+		if !asked && !valueOf(lim.Review) {
+			g.no = "your reviews before pull requests are off here"
+			return g, nil
+		}
+		g.wanted = true
+		g.no = actor.SessionErr
 		return g, nil
 	}
 	if task == "" && (projectID == 0 || g.branch == "") {
@@ -1062,9 +1100,18 @@ func (s *Service) noteUnscored(ctx context.Context, actor *Actor, g *reviewGate,
 func (s *Service) gateNote(ctx context.Context, actor *Actor, g *reviewGate, body string) error {
 	return s.write(ctx, actor, func(t *tx) error {
 		var seen bool
-		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE issue_id = ? AND kind = 'note' AND session_id = ? AND body = ?)`,
-			g.issueID, g.x.ID, body).Scan(&seen); err != nil || seen {
-			return err
+		var sid any
+		if g.x != nil {
+			sid = g.x.ID
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE issue_id = ? AND kind = 'note' AND session_id = ? AND body = ?)`,
+				g.issueID, g.x.ID, body).Scan(&seen); err != nil || seen {
+				return err
+			}
+		} else {
+			if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE issue_id = ? AND kind = 'note' AND session_id IS NULL AND body = ?)`,
+				g.issueID, body).Scan(&seen); err != nil || seen {
+				return err
+			}
 		}
 		now := s.nowMS()
 		var uid any
@@ -1072,7 +1119,7 @@ func (s *Service) gateNote(ctx context.Context, actor *Actor, g *reviewGate, bod
 			uid = actor.ID()
 		}
 		res, err := t.ExecContext(ctx, `INSERT INTO work_log(issue_id, kind, session_id, user_id, agent, body, created_at, updated_at) VALUES (?, 'note', ?, ?, ?, ?, ?, ?)`,
-			g.issueID, g.x.ID, uid, actor.AgentName(), body, now, now)
+			g.issueID, sid, uid, actor.AgentName(), body, now, now)
 		if err != nil {
 			return err
 		}

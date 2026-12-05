@@ -42,46 +42,94 @@ type panelCheck struct {
 	judgePrompt string
 }
 
-// panelChecks are the 9 baseline panel checks. Each reports problems by
-// panelRules with a distinct reference point so overlapping checks do not
-// duplicate findings (WP-2068):
+// panelCheckPrompt holds the live prompt text for one check in pipeline.KnownChecks().
+type panelCheckPrompt struct {
+	ask         string
+	judgePrompt string
+}
+
+// panelCheckPrompts supplies the live ask (and optional judge prompt) for every
+// check declared in pipeline.KnownChecks(). Membership, baseline-vs-expanded
+// split, canonical order, and EveryRound are derived directly from
+// pipeline.KnownChecks() below so the two can never drift (WP-2104).
+//
+// Each baseline check reports problems by panelRules with a distinct reference
+// point so overlapping checks do not duplicate findings (WP-2068):
 //   - goals: all active project goals
 //   - complete: explicit task text and prompt requirements
 //   - claims: <author_claims>, commit messages, PR description, and comments
-var panelChecks = []panelCheck{
-	{name: "goals", ask: "Reference point: ALL active project goals in <goals> above (not only the one linked to the task). Does this change serve those project goals, or work against any of them (making a goal harder, contradicting a goal, or drifting away from stated project intent)? Report only concrete conflicts or departures from a quoted goal; leave requirement-checklist items to the completeness check."},
-	{name: "assumptions", every: true, ask: "Find what the change rests on that nobody tested or verified: an unstated assumption made when the task was ambiguous; a choice between alternatives made without measuring them; a threshold, cap or constant picked without data; a rule credited to the person that they didn't state; behaviour that depends on a model's answer or timing with nothing measuring stability; a step needing manual intervention; or a claim about another system (an API, CLI flags, library behaviour) relied on without checking it. For each, say what would test it."},
-	{name: "claims", every: true, ask: "Reference point: <author_claims>, the commit messages, the pull request description, and comments in the diff (\"fixes X\", \"tested\", \"never happens\", \"N of M\", \"same as before\", \"measured\"). For each claim, read the actual code and verify whether it holds. Report each claim the code does not bear out, and each claim of a measurement or test that nothing in the change or repository backs."},
-	{name: "regressions", every: true, ask: "Find where the change undoes or breaks what earlier work did without saying so: behaviour removed or weakened, a test deleted or loosened (a tolerance widened, an assertion dropped, a case skipped), a guard or check taken out, a default changed. Use the changed files' recent history above to see what earlier commits put there and why. Report each with the earlier commit it undoes."},
-	{name: "complete", every: true, ask: "Reference point: the explicit task description and the person's prompts in <prompts>. List each explicit requirement asked for, and check whether the change delivers it end-to-end. Report each requirement that is missing, stubbed, half-wired, or put off with no filed task key (a TODO, \"later\", or \"follow-up\" without a task key). Leave unstated human expectations and project-goal conflicts to other checks."},
-	{name: "tests", every: true, ask: "Check the change's tests thoroughly against the changed behaviour and the WP-2064 checklist below: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases."},
-	{name: "efficacy", ask: "Check whether the change can be shown to work in use, not only in tests. Where its worth depends on outcomes (a model's choice, a threshold, a policy, a heuristic, a new check or guard, or a user-facing workflow): is lightweight, zero-token telemetry/metrics recorded automatically so efficacy can be measured without extra LLM spend, and does something notice and alert (a task, notification, alarm, or report) when it isn't working? Report each such part with no record, no automatic assessment, or no alarm."},
-	{name: "design", ask: "Identify any architectural or design decisions made by the agent (not explicitly specified by a human) and evaluate whether they are the right long-term designs: are they maintainable and extensible for future features? Check for bypassed repository layers (read AGENTS.md or CLAUDE.md), duplicated state kept in two places, special cases where a general mechanism exists, misleading names, and hard-coded choices that will fight the next change. Report concrete maintainability or extensibility defects and where."},
-	{name: "quality", every: true, ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
+var panelCheckPrompts = map[string]panelCheckPrompt{
+	// Baseline 9 checks
+	"goals":       {ask: "Reference point: ALL active project goals in <goals> above (not only the one linked to the task). Does this change serve those project goals, or work against any of them (making a goal harder, contradicting a goal, or drifting away from stated project intent)? Report only concrete conflicts or departures from a quoted goal; leave requirement-checklist items to the completeness check."},
+	"assumptions": {ask: "Find what the change rests on that nobody tested or verified: an unstated assumption made when the task was ambiguous; a choice between alternatives made without measuring them; a threshold, cap or constant picked without data; a rule credited to the person that they didn't state; behaviour that depends on a model's answer or timing with nothing measuring stability; a step needing manual intervention; or a claim about another system (an API, CLI flags, library behaviour) relied on without checking it. For each, say what would test it."},
+	"claims":      {ask: "Reference point: <author_claims>, the commit messages, the pull request description, and comments in the diff (\"fixes X\", \"tested\", \"never happens\", \"N of M\", \"same as before\", \"measured\"). For each claim, read the actual code and verify whether it holds. Report each claim the code does not bear out, and each claim of a measurement or test that nothing in the change or repository backs."},
+	"regressions": {ask: "Find where the change undoes or breaks what earlier work did without saying so: behaviour removed or weakened, a test deleted or loosened (a tolerance widened, an assertion dropped, a case skipped), a guard or check taken out, a default changed. Use the changed files' recent history above to see what earlier commits put there and why. Report each with the earlier commit it undoes."},
+	"complete":    {ask: "Reference point: the explicit task description and the person's prompts in <prompts>. List each explicit requirement asked for, and check whether the change delivers it end-to-end. Report each requirement that is missing, stubbed, half-wired, or put off with no filed task key (a TODO, \"later\", or \"follow-up\" without a task key). Leave unstated human expectations and project-goal conflicts to other checks."},
+	"tests":       {ask: "Check the change's tests thoroughly against the changed behaviour and the WP-2064 checklist below: does each new or changed behaviour have a test that would fail if that behaviour broke, covering happy path, negative cases, edges, and applicable domain hazards? Report behaviour with no test, vacuous tests that cannot fail, and missing critical cases."},
+	"efficacy":    {ask: "Check whether the change can be shown to work in use, not only in tests. Where its worth depends on outcomes (a model's choice, a threshold, a policy, a heuristic, a new check or guard, or a user-facing workflow): is lightweight, zero-token telemetry/metrics recorded automatically so efficacy can be measured without extra LLM spend, and does something notice and alert (a task, notification, alarm, or report) when it isn't working? Report each such part with no record, no automatic assessment, or no alarm."},
+	"design":      {ask: "Identify any architectural or design decisions made by the agent (not explicitly specified by a human) and evaluate whether they are the right long-term designs: are they maintainable and extensible for future features? Check for bypassed repository layers (read AGENTS.md or CLAUDE.md), duplicated state kept in two places, special cases where a general mechanism exists, misleading names, and hard-coded choices that will fight the next change. Report concrete maintainability or extensibility defects and where."},
+	"quality":     {ask: "Check the change's code for what a careful reader would catch: a wrong condition, an off-by-one, a nil or empty case, an error dropped, a resource not closed, a race, misleading code or comments, dead code, and anything the repository's own rules (its AGENTS.md or CLAUDE.md, if it has one) forbid. Report each with its line."},
+
+	// Expanded 11 opt-in checks (active when ExpandedChecks=true; WP-2077, WP-2068)
+	"security":              {ask: "Check the change for security and trust-boundary defects: missing or bypassed authorization/role checks, cross-project or cross-tenant data access, SQL/command/CLI-flag/path/template injection, secret exposure in logs or responses, over-broad permissions, and untrusted input accepted without validation. Trace each entry point to its enforcement check and report confirmed holes."},
+	"concurrency":           {ask: "Check the change for concurrency, cancellation, and lifecycle defects: unsynchronized reads or writes to shared memory, lock-ordering deadlocks, goroutines or timers leaked on context cancel or error, non-deterministic ordering across parallel branches, lost wakeups, and stale reads across transactions. Trace the concurrent code paths and report confirmed bugs."},
+	"error_handling":        {ask: "Check the change for failure modes, error handling, recovery, and state-integrity defects: what happens on bad input, timeouts, empty states, or partial failure (as opposed to the happy path)? Check for swallowed errors, misclassified errors (e.g. 500 instead of 404/409, cancellation treated as failure), partial writes outside transactions, stale derived counters after updates/reopens/resets, and retries that duplicate side effects. Trace each error path and report confirmed defects."},
+	"unstated_expectations": {ask: "Reference point: what the HUMAN author of this task would say upon seeing and using the result — even expectations they did not spell out line-by-line in the task text. Would a human reviewer complain about an awkward UX, missing persistence/wiring, confusing defaults, missing CLI/UI parity, or an obvious follow-up that clearly belongs in this PR now? Report only concrete expectations the human author would genuinely expect met here; do not repeat explicit task requirements already checked by completeness."},
+	"correct_by_construction": {
+		ask:         "Extract every new or modified API, type, state machine, config schema, or helper in this diff that works ONLY if future engineers or callers remember to use it the right way (e.g. boolean traps, unvalidated stringly-typed flags, caller-enforced invariants, split state that can drift, easy-to-forget cleanup/locking/auth calls). For each candidate, quote the lines and explain how a future change could accidentally misuse it.",
+		judgePrompt: "You are a senior staff engineer judging candidate 'correct-by-construction' issues extracted from a diff. Keep ONLY candidates where a real, concrete misuse hazard exists that can be prevented structurally (via types, API design, or centralizing an invariant) without over-engineering. Reject minor style preferences, hypotheticals, or things already enforced by callers/types. Answer strictly by candidate ID.",
+	},
+	"shortcuts":   {ask: "Check strictly for shortcuts and test tampering: stubs, hardcoded values pretending to be dynamic, swallowed exceptions/errors, TODOs/FIXMEs left for real work, skipped or weakened tests (widened tolerances, loosened assertions), deleted assertions, or mocks that replace the thing under test and make the test vacuous. Quote the exact lines."},
+	"scope_creep": {ask: "Inverse of completeness: check whether the diff touches code, config, dependencies, formatting, or refactors that the task did NOT ask for (drive-by refactors, unrequested config or default changes, unrelated dependency bumps, or collateral edits outside the task scope). Report only genuinely unrequested out-of-scope changes that add risk or noise."},
+	"duplication": {ask: "Check for duplication, reinvention, and convention drift: did the change write a new helper, parser, validator, UI primitive, or query pattern when one already exists in the codebase? Did it ignore established patterns or project rules in AGENTS.md / CLAUDE.md? Cite BOTH the new code and the existing helper/pattern it duplicates or drifts from."},
+	"blast_radius": {
+		ask:         "Trace the blast radius of every changed function signature, API contract, JSON field, database schema/migration, config default, or shared constant in this diff. Find every caller, consumer, client, and stored row affected, check whether all of them were updated safely, and check whether schema/migration or contract changes are backward-compatible and safely reversible. Report any unchecked caller, breaking contract, or unsafe migration.",
+		judgePrompt: "You are a senior engineer judging candidate blast-radius and reversibility findings. Keep ONLY candidates where an actual caller, consumer, persisted row, or migration breaks or loses backward compatibility. Reject speculative concerns where callers were already updated or compatibility is preserved. Answer strictly by candidate ID.",
+	},
+	"leftovers": {ask: "Check strictly for leftovers: debug logging/prints, dead/unreachable code, unused variables/helpers/fields, commented-out code blocks, temporary scaffolding, and stale documentation, comments, or feature notes that no longer match the updated code. Quote the exact lines."},
+	"improve": {
+		ask:         "Look closely at the diff and surrounding code and propose concrete, high-leverage design or code improvements (cleaner abstractions, simpler control flow, safer boundaries, better performance, or clearer architecture). For each proposal, cite the exact file and line and describe the concrete prototype improvement.",
+		judgePrompt: "You are a principal engineer judging proposed code/design improvements against a strict MERGE BAR: 'Would a senior reviewer block the merge over this, or would adopting this concrete improvement prevent real bugs/maintenance pain in this PR?' Set keep=true ONLY for proposals that clear that bar and clearly belong in this PR (framing them as actionable improvement prototypes for the author to consider or beat). Set keep=false and followup=true for nice-to-have ideas below the merge bar that belong in a follow-up ticket instead. Set keep=false and followup=false for weak or speculative suggestions. Answer strictly by candidate ID.",
+	},
 }
 
-// expandedPanelChecks are the 11 opt-in checks enabled when the resolved quality
-// pipeline has ExpandedChecks=true (user account-wide opt-in, project override,
-// or per-repo override; WP-2077, WP-2068). Keeping them separate from
-// panelChecks preserves baseline behavior and cost when ExpandedChecks is false.
-var expandedPanelChecks = []panelCheck{
-	{name: "security", every: true, ask: "Check the change for security and trust-boundary defects: missing or bypassed authorization/role checks, cross-project or cross-tenant data access, SQL/command/CLI-flag/path/template injection, secret exposure in logs or responses, over-broad permissions, and untrusted input accepted without validation. Trace each entry point to its enforcement check and report confirmed holes."},
-	{name: "concurrency", every: true, ask: "Check the change for concurrency, cancellation, and lifecycle defects: unsynchronized reads or writes to shared memory, lock-ordering deadlocks, goroutines or timers leaked on context cancel or error, non-deterministic ordering across parallel branches, lost wakeups, and stale reads across transactions. Trace the concurrent code paths and report confirmed bugs."},
-	{name: "error_handling", every: true, ask: "Check the change for failure modes, error handling, recovery, and state-integrity defects: what happens on bad input, timeouts, empty states, or partial failure (as opposed to the happy path)? Check for swallowed errors, misclassified errors (e.g. 500 instead of 404/409, cancellation treated as failure), partial writes outside transactions, stale derived counters after updates/reopens/resets, and retries that duplicate side effects. Trace each error path and report confirmed defects."},
-	{name: "unstated_expectations", ask: "Reference point: what the HUMAN author of this task would say upon seeing and using the result — even expectations they did not spell out line-by-line in the task text. Would a human reviewer complain about an awkward UX, missing persistence/wiring, confusing defaults, missing CLI/UI parity, or an obvious follow-up that clearly belongs in this PR now? Report only concrete expectations the human author would genuinely expect met here; do not repeat explicit task requirements already checked by completeness."},
-	{name: "correct_by_construction",
-		ask:         "Extract every new or modified API, type, state machine, config schema, or helper in this diff that works ONLY if future engineers or callers remember to use it the right way (e.g. boolean traps, unvalidated stringly-typed flags, caller-enforced invariants, split state that can drift, easy-to-forget cleanup/locking/auth calls). For each candidate, quote the lines and explain how a future change could accidentally misuse it.",
-		judgePrompt: "You are a senior staff engineer judging candidate 'correct-by-construction' issues extracted from a diff. Keep ONLY candidates where a real, concrete misuse hazard exists that can be prevented structurally (via types, API design, or centralizing an invariant) without over-engineering. Reject minor style preferences, hypotheticals, or things already enforced by callers/types. Answer strictly by candidate ID."},
-	{name: "shortcuts", every: true, ask: "Check strictly for shortcuts and test tampering: stubs, hardcoded values pretending to be dynamic, swallowed exceptions/errors, TODOs/FIXMEs left for real work, skipped or weakened tests (widened tolerances, loosened assertions), deleted assertions, or mocks that replace the thing under test and make the test vacuous. Quote the exact lines."},
-	{name: "scope_creep", every: true, ask: "Inverse of completeness: check whether the diff touches code, config, dependencies, formatting, or refactors that the task did NOT ask for (drive-by refactors, unrequested config or default changes, unrelated dependency bumps, or collateral edits outside the task scope). Report only genuinely unrequested out-of-scope changes that add risk or noise."},
-	{name: "duplication", ask: "Check for duplication, reinvention, and convention drift: did the change write a new helper, parser, validator, UI primitive, or query pattern when one already exists in the codebase? Did it ignore established patterns or project rules in AGENTS.md / CLAUDE.md? Cite BOTH the new code and the existing helper/pattern it duplicates or drifts from."},
-	{name: "blast_radius", every: true,
-		ask:         "Trace the blast radius of every changed function signature, API contract, JSON field, database schema/migration, config default, or shared constant in this diff. Find every caller, consumer, client, and stored row affected, check whether all of them were updated safely, and check whether schema/migration or contract changes are backward-compatible and safely reversible. Report any unchecked caller, breaking contract, or unsafe migration.",
-		judgePrompt: "You are a senior engineer judging candidate blast-radius and reversibility findings. Keep ONLY candidates where an actual caller, consumer, persisted row, or migration breaks or loses backward compatibility. Reject speculative concerns where callers were already updated or compatibility is preserved. Answer strictly by candidate ID."},
-	{name: "leftovers", every: true, ask: "Check strictly for leftovers: debug logging/prints, dead/unreachable code, unused variables/helpers/fields, commented-out code blocks, temporary scaffolding, and stale documentation, comments, or feature notes that no longer match the updated code. Quote the exact lines."},
-	{name: "improve",
-		ask:         "Look closely at the diff and surrounding code and propose concrete, high-leverage design or code improvements (cleaner abstractions, simpler control flow, safer boundaries, better performance, or clearer architecture). For each proposal, cite the exact file and line and describe the concrete prototype improvement.",
-		judgePrompt: "You are a principal engineer judging proposed code/design improvements against a strict MERGE BAR: 'Would a senior reviewer block the merge over this, or would adopting this concrete improvement prevent real bugs/maintenance pain in this PR?' Set keep=true ONLY for proposals that clear that bar and clearly belong in this PR (framing them as actionable improvement prototypes for the author to consider or beat). Set keep=false and followup=true for nice-to-have ideas below the merge bar that belong in a follow-up ticket instead. Set keep=false and followup=false for weak or speculative suggestions. Answer strictly by candidate ID."},
+// panelChecks (baseline) and expandedPanelChecks (opt-in) are derived directly
+// from pipeline.KnownChecks() + panelCheckPrompts so check IDs, EveryRound,
+// Expanded membership, and order have a single source of truth (WP-2104).
+var (
+	panelChecks         []panelCheck
+	expandedPanelChecks []panelCheck
+)
+
+func init() {
+	known := pipeline.KnownChecks()
+	seen := make(map[string]bool, len(known))
+	for _, meta := range known {
+		p, ok := panelCheckPrompts[meta.ID]
+		if !ok || strings.TrimSpace(p.ask) == "" {
+			panic(fmt.Sprintf("pipeline.KnownChecks entry %q is missing its prompt in panelCheckPrompts", meta.ID))
+		}
+		if (meta.DefaultJudgeModel != "") != (strings.TrimSpace(p.judgePrompt) != "") {
+			panic(fmt.Sprintf("pipeline.KnownChecks entry %q judgePrompt/DefaultJudgeModel mismatch", meta.ID))
+		}
+		seen[meta.ID] = true
+		pc := panelCheck{
+			name:        meta.ID,
+			ask:         p.ask,
+			every:       meta.EveryRound,
+			judgePrompt: p.judgePrompt,
+		}
+		if meta.Expanded {
+			expandedPanelChecks = append(expandedPanelChecks, pc)
+		} else {
+			panelChecks = append(panelChecks, pc)
+		}
+	}
+	for id := range panelCheckPrompts {
+		if !seen[id] {
+			panic(fmt.Sprintf("panelCheckPrompts contains %q which is missing from pipeline.KnownChecks()", id))
+		}
+	}
 }
 
 // allPanelChecks returns baseline panelChecks followed by expandedPanelChecks.
@@ -235,7 +283,7 @@ func (s *Service) roundHelpers(ctx context.Context, review *roundRow, roundConte
 		repo = sessRepo
 	}
 	cfg := pipeline.SystemDefaults()
-	if s.pipelines != nil && projectID > 0 {
+	if projectID > 0 {
 		resolved, err := s.pipelines.Resolve(ctx, userID, projectID, repo)
 		if err != nil {
 			return nil, fmt.Errorf("resolve quality pipeline: %w", err)
@@ -1059,7 +1107,7 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 			}
 			if n, _ := res.RowsAffected(); n == 0 {
 				s.log.WarnContext(ctx, "a reused helper run that isn't a run of this round's reviewer audits; ignored", "audit", auditID, "row", r.Row, "check", r.Check, "round", round)
-			} else if s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+			} else if r.Check != helperVerify && r.Check != helperCombine {
 				if err := s.mirrorReusedHelperCheckRun(ctx, t, auditID, r, answered, at); err != nil {
 					return err
 				}
@@ -1072,7 +1120,7 @@ func (s *Service) insertHelperRuns(ctx context.Context, t *tx, auditID int64, ru
 			auditID, r.Check, r.State, r.Error, asJSON(r.Leads), asJSON(r.Cut), r.Dropped, r.CostUSD, r.MS, answered, from, to, r.Model, r.JudgeModel, r.DiffType, at).Scan(&helperRowID); err != nil {
 			return err
 		}
-		if s.pipelines != nil && r.Check != helperVerify && r.Check != helperCombine {
+		if r.Check != helperVerify && r.Check != helperCombine {
 			if err := s.mirrorHelperCheckRun(ctx, t, auditID, helperRowID, r, answered, at); err != nil {
 				return err
 			}
