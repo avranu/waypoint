@@ -62,6 +62,26 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	var detail map[string]any
 	human.json("GET", "/api/v1/issues/"+key, nil, &detail)
 	safetyHash := detail["safety"].(map[string]any)["hash"].(string)
+
+	// Agents queue payload also carries safety_hash matching issue.safety.hash for the held row.
+	var queue map[string]any
+	if code := human.json("GET", "/api/v1/agents/queue?project=SAF", nil, &queue); code != 200 {
+		t.Fatalf("agents queue = %d", code)
+	}
+	var queueHash string
+	for _, raw := range queue["waiting"].([]any) {
+		it := raw.(map[string]any)
+		if it["issue"].(map[string]any)["key"] == key {
+			if it["reason"] != core.WaitSafety {
+				t.Fatalf("queue wait reason = %v, want %s", it["reason"], core.WaitSafety)
+			}
+			queueHash, _ = it["safety_hash"].(string)
+		}
+	}
+	if queueHash != safetyHash || queueHash == "" {
+		t.Fatalf("queue safety_hash = %q, want %q", queueHash, safetyHash)
+	}
+
 	var rel map[string]bool
 	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": safetyHash}, &rel); code != 200 || !rel["released"] {
 		t.Fatalf("human safety release = %d %+v", code, rel)

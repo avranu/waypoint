@@ -79,13 +79,21 @@ func cmdSafetyRelease(c *cli, args []string) error {
 	}
 	var lines []string
 	var results []map[string]any
+	emitResults := func() error {
+		out := map[string]any{"results": results}
+		if len(keys) == 1 && len(results) == 1 {
+			out = results[0]
+		}
+		raw, _ := json.Marshal(out)
+		return c.emit(raw, func() string { return strings.Join(lines, "\n") })
+	}
 	for _, key := range keys {
 		var res struct {
 			Released bool `json:"released"`
 		}
 		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", body, &res); err != nil {
-			if len(lines) > 0 && !c.asJSON {
-				_, _ = fmt.Fprintln(c.out, strings.Join(lines, "\n"))
+			if len(results) > 0 {
+				_ = emitResults()
 			}
 			return fmt.Errorf("%s: %w", key, err)
 		}
@@ -96,12 +104,7 @@ func cmdSafetyRelease(c *cli, args []string) error {
 			lines = append(lines, key+": no safety screen hold was waiting.")
 		}
 	}
-	out := map[string]any{"results": results}
-	if len(results) == 1 {
-		out = results[0]
-	}
-	raw, _ := json.Marshal(out)
-	return c.emit(raw, func() string { return strings.Join(lines, "\n") })
+	return emitResults()
 }
 
 func cmdReview(c *cli, args []string) error {

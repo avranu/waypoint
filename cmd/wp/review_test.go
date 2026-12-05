@@ -79,7 +79,7 @@ func TestSafetyReleaseCLI(t *testing.T) {
 		t.Errorf("--force output = %q", out)
 	}
 
-	// If a later key fails on the server, already-released keys are still printed.
+	// If a later key fails on the server, already-released keys are still printed (text and JSON).
 	gotReqs = nil
 	out, err = run("--force", "WP-12", "WP-999")
 	if err == nil {
@@ -87,6 +87,23 @@ func TestSafetyReleaseCLI(t *testing.T) {
 	}
 	if !strings.Contains(out, "WP-12: safety screen released (task remains unreviewed).") {
 		t.Errorf("partial failure hid earlier release: %q", out)
+	}
+	gotReqs = nil
+	out, err = run("--json", "--force", "WP-12", "WP-999")
+	if err == nil {
+		t.Fatal("expected JSON error for WP-999")
+	}
+	var partial struct {
+		Results []struct {
+			Key      string `json:"key"`
+			Released bool   `json:"released"`
+		} `json:"results"`
+	}
+	if jerr := json.Unmarshal([]byte(out), &partial); jerr != nil {
+		t.Fatalf("partial failure JSON invalid (%v): %q", jerr, out)
+	}
+	if len(partial.Results) != 1 || partial.Results[0].Key != "WP-12" || !partial.Results[0].Released {
+		t.Errorf("partial failure JSON results = %+v, want WP-12 released", partial.Results)
 	}
 }
 
