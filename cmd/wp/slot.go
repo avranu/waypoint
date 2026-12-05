@@ -383,8 +383,10 @@ func runSlotPlain(ctx context.Context, dir string, env, argv []string, in io.Rea
 // waitSlotCmd waits for a started cmd and returns its exit code (128+N when a
 // signal ended it). A stop on ctx sends SIGTERM to the process group (when
 // grouped) or process (and calls onCancel when non-nil), escalating to SIGKILL
-// after slotKillGrace, and kills any stragglers after Wait returns on
-// cancellation so child processes never outlive slot release (WP-2040).
+// after slotKillGrace. After Wait returns on cancellation it kills any
+// stragglers left in the group (and calls onCancel again) so child processes
+// don't outlive slot release (WP-2040); the reaped pid itself is not signalled,
+// since it may already be another process's.
 func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func(context.Context, string)) (int, error) {
 	pid := cmd.Process.Pid
 	done := make(chan struct{})
@@ -431,7 +433,10 @@ func waitSlotCmd(ctx context.Context, cmd *exec.Cmd, grouped bool, onCancel func
 	close(done)
 	<-cancelDone
 	if ctx.Err() != nil {
-		signalSlotProc(cmd, pid, grouped, syscall.SIGKILL)
+		// Windows' taskkill names the pid, not a group, so it is left out too.
+		if grouped && runtime.GOOS != "windows" {
+			signalSlotProc(cmd, pid, grouped, syscall.SIGKILL)
+		}
 		if onCancel != nil {
 			onCancel(context.Background(), "KILL")
 		}

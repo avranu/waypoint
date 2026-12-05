@@ -78,8 +78,10 @@ func isTerminalReader(r io.Reader) bool {
 }
 
 // signalSlotProc delivers sig to the child's process group (when started with
-// Setpgid) or directly to pid (when sharing the foreground TTY group).
-func signalSlotProc(_ *exec.Cmd, pid int, grouped bool, sig syscall.Signal) {
+// Setpgid) or to the child alone (when sharing the foreground TTY group). The
+// latter goes through cmd.Process, which sends nothing once Wait has reaped the
+// child, so a recycled pid is never signalled.
+func signalSlotProc(cmd *exec.Cmd, pid int, grouped bool, sig syscall.Signal) {
 	if pid <= 0 {
 		return
 	}
@@ -87,5 +89,5 @@ func signalSlotProc(_ *exec.Cmd, pid int, grouped bool, sig syscall.Signal) {
 		_ = syscall.Kill(-pid, sig)
 		return
 	}
-	_ = syscall.Kill(pid, sig)
+	_ = cmd.Process.Signal(sig)
 }
