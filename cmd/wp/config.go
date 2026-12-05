@@ -537,13 +537,15 @@ func setBadStateAside(path string) error {
 }
 
 // lockFile takes an exclusive lock by creating path (works on every OS).
-// A lock older than staleLock is assumed abandoned by a crashed process.
+// A lock older than staleLockAge is assumed abandoned by a crashed process.
 func lockFile(path string) (func(), error) { return lockFileWithin(path, 5*time.Second) }
+
+// staleLockAge: a lock file older than this is taken over.
+const staleLockAge = 30 * time.Second
 
 // lockFileWithin is lockFile waiting at most wait; wait <= 0 tries once and
 // fails at once if the lock is held (a stale one is still taken over).
 func lockFileWithin(path string, wait time.Duration) (func(), error) {
-	const staleLock = 30 * time.Second
 	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return nil, err
 	}
@@ -567,7 +569,7 @@ func lockFileWithin(path string, wait time.Duration) (func(), error) {
 		if !errors.Is(err, os.ErrExist) {
 			return nil, err
 		}
-		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > staleLock {
+		if fi, err := os.Stat(path); err == nil && time.Since(fi.ModTime()) > staleLockAge {
 			_ = os.Remove(path)
 			continue
 		}

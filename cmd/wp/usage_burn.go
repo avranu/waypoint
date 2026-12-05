@@ -648,15 +648,24 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	if st.Tree == nil {
 		st.Tree = newBurnTree()
 	}
-	if change(st) {
+	// Prompt outcomes a prompt hook left while this lock was held go in
+	// first, so change sees the state those prompts made.
+	drained, deferred := pendingGuardPrompts(path)
+	if len(drained) > 0 {
+		policy, hold := c.guardNow(burnNow())
+		applyGuardDeferred(st, deferred, policy, hold)
+	}
+	if change(st) || len(drained) > 0 {
 		b, err := json.Marshal(st)
 		if err != nil {
 			return
 		}
 		_ = os.MkdirAll(filepath.Dir(path), 0o700)
 		tmp := path + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			_ = os.Rename(tmp, path)
+		if os.WriteFile(tmp, b, 0o600) == nil && os.Rename(tmp, path) == nil {
+			for _, f := range drained {
+				_ = os.Remove(f)
+			}
 		}
 	}
 }

@@ -92,6 +92,11 @@ const (
 	postedKeep          = 24 * time.Hour
 )
 
+// takeRunnerRetry is how long takeRunnerMessage waits again for a busy
+// state lock: past staleLockAge, so an abandoned lock is taken over (a test
+// shortens it).
+var takeRunnerRetry = staleLockAge + time.Second
+
 // noteRunnerMessage records that the runner is about to deliver body to
 // session via inbox or tmux, so UserPromptSubmit does not treat it as a
 // person typing.
@@ -176,7 +181,7 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if !found {
 		return false
 	}
-	_ = c.updateState(func(s *State) {
+	take := func(s *State) {
 		cur := s.Posted[session]
 		now := time.Now()
 		removed := false
@@ -196,7 +201,13 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 		} else {
 			s.Posted[session] = kept
 		}
-	})
-	// Fail closed if the unlocked read matched and the write lock timed out.
+	}
+	// The unlocked read matched, so this is the runner's message whether or
+	// not the record can be used up. Wait out a busy state lock (a holder
+	// past staleLockAge is taken over) rather than leave the record for a
+	// person typing the same text later to match (c8273).
+	if c.updateState(take) != nil {
+		_ = c.updateStateWithin(takeRunnerRetry, take)
+	}
 	return true
 }

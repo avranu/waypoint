@@ -873,8 +873,18 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if err := os.MkdirAll(stateLock, 0o700); err != nil {
 			t.Fatal(err)
 		}
+		oldRetry := takeRunnerRetry
+		takeRunnerRetry = 0
+		t.Cleanup(func() { takeRunnerRetry = oldRetry })
 		if !c.takeRunnerMessage("s-lock", news) {
 			t.Fatal("takeRunnerMessage failed open when state.json.lock could not be acquired")
+		}
+		// Once the lock frees, the retry uses the record up (c8273).
+		_ = os.Remove(stateLock)
+		takeRunnerRetry = time.Second
+		c.noteRunnerMessage("s-lock2", news)
+		if !c.takeRunnerMessage("s-lock2", news) || len(c.loadState().Posted["s-lock2"]) != 0 {
+			t.Fatalf("takeRunnerMessage left its record: %+v", c.loadState().Posted["s-lock2"])
 		}
 
 		c2 := &cli{dir: t.TempDir()}
@@ -890,13 +900,18 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if _, ok := c2.loadState().Unattended["s-burnlock"]; ok {
 			t.Fatal("plain person prompt did not clear Unattended on burn lock error")
 		}
-		// Unattended session preserves Unattended when burn lock fails.
+		// A fresh unattended session preserves Unattended when burn lock fails
+		// (a session a person already typed in would not: their prompt,
+		// deferred past the lock, counts).
 		t.Setenv("WAYPOINT_UNATTENDED", "1")
-		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock": guardT0} })
-		if out := submit(c2, "s-burnlock", "prompt while locked"); out != "" {
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock2": guardT0} })
+		if err := os.MkdirAll(c2.burnPath("s-burnlock2")+".lock", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c2, "s-burnlock2", "prompt while locked"); out != "" {
 			t.Fatalf("unattended prompt refused on burn lock error: %q", out)
 		}
-		if _, ok := c2.loadState().Unattended["s-burnlock"]; !ok {
+		if _, ok := c2.loadState().Unattended["s-burnlock2"]; !ok {
 			t.Fatal("unattended prompt cleared Unattended when burn lock failed")
 		}
 
@@ -920,8 +935,66 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if out := submit(c3, "s-stop-lock", "scheduled ping"); !strings.Contains(out, "takes no prompts from automation") {
 			t.Fatalf("scheduled cron not refused on stopped session with held burn lock: %q", out)
 		}
+		if out := c3.guardPrompt("s-stop-lock", true); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("autopilot prompt not refused on stopped session with held burn lock: %q", out)
+		}
 		if out := submit(c3, "s-stop-lock", "person asking what happened"); out != "" {
 			t.Fatalf("person prompt refused on stopped session with held burn lock: %q", out)
+		}
+		// The person's prompt, deferred past the lock, has lifted the stop for
+		// the Stop hook and the next automation prompt (c8273).
+		if rule := c3.guardStopped("s-stop-lock"); rule != "" {
+			t.Fatalf("person prompt behind a held burn lock left the stop standing: %q", rule)
+		}
+		if out := submit(c3, "s-stop-lock", "launch prompt"); out != "" {
+			t.Fatalf("start prompt refused after a person's deferred prompt lifted the stop: %q", out)
+		}
+		// The next lock holder writes the deferred outcomes and clears them.
+		_ = os.Remove(stopLock)
+		c3.withBurnState("s-stop-lock", func(*burnState) bool { return false })
+		var st burnState
+		if err := readJSON(c3.burnPath("s-stop-lock"), &st); err != nil || st.Guard == nil || st.Guard.Stopped != "" || st.Guard.Person {
+			t.Fatalf("deferred prompts not applied in order (person, then automation): %+v (%v)", st.Guard, err)
+		}
+		if files, _ := pendingGuardPrompts(c3.burnPath("s-stop-lock")); len(files) != 0 {
+			t.Fatalf("deferred prompt files left after the lock holder applied them: %v", files)
+		}
+	})
+
+	t.Run("lock timeout uses up a delivered one-shot cron (c8273)", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		wake := "wake up and check CI"
+		c.withBurnState("s-oneshot", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour)}
+			st.Crons = []guardCron{{ID: "c1", Sum: promptSum(wake), At: guardT0.Add(-time.Minute)}}
+			return true
+		})
+		_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-oneshot": guardT0} })
+		lock := c.burnPath("s-oneshot") + ".lock"
+		if err := os.MkdirAll(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c, "s-oneshot", wake); out != "" {
+			t.Fatalf("due one-shot refused behind a held burn lock: %q", out)
+		}
+		if _, ok := c.loadState().Unattended["s-oneshot"]; !ok {
+			t.Fatal("due one-shot behind a held burn lock was taken for a person's prompt")
+		}
+		if st, _ := c.readBurnSnapshot("s-oneshot", nil, nil); len(st.Crons) != 0 {
+			t.Fatalf("delivered one-shot still pending in the snapshot: %+v", st.Crons)
+		}
+		// The same text again is a person typing: the one-shot was used up.
+		if out := submit(c, "s-oneshot", wake); out != "" {
+			t.Fatalf("person retyping a delivered one-shot's text refused: %q", out)
+		}
+		if _, ok := c.loadState().Unattended["s-oneshot"]; ok {
+			t.Fatal("person retyping a delivered one-shot's text was taken for automation")
+		}
+		_ = os.Remove(lock)
+		c.withBurnState("s-oneshot", func(*burnState) bool { return false })
+		var st burnState
+		if err := readJSON(c.burnPath("s-oneshot"), &st); err != nil || len(st.Crons) != 0 || st.Guard == nil || !st.Guard.Person {
+			t.Fatalf("deferred one-shot use and person prompt not written: crons=%+v guard=%+v (%v)", st.Crons, st.Guard, err)
 		}
 	})
 

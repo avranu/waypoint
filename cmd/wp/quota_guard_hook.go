@@ -627,7 +627,7 @@ func applyGuardPrompt(g *guardLocal, policy *guardPolicyCopy, hold *guardHoldCop
 	if byAutomation {
 		if g.Stopped != "" {
 			if g.stopStands(policy, hold, now, cost) {
-				*refusal = "Quota guard: this session was stopped (" + g.Stopped + "), so it takes no prompts from automation." + guardStopTail
+				*refusal = guardStopRefusal(g.Stopped)
 				return false
 			}
 			g.Stopped, g.StopModel = "", ""
@@ -650,14 +650,142 @@ func applyGuardPrompt(g *guardLocal, policy *guardPolicyCopy, hold *guardHoldCop
 func (c *cli) guardPrompt(session string, byAutomation bool) (refusal string) {
 	now := burnNow()
 	policy, hold := c.guardNow(now)
+	ran := false
 	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
 		cost := st.Tree.totals().Cost
 		if st.Guard == nil {
 			st.Guard = &guardLocal{LastCost: cost}
 		}
 		return applyGuardPrompt(st.Guard, policy, hold, now, cost, byAutomation, &refusal)
 	})
+	if !ran && c.burnPath(session) != "" {
+		// Burn lock timed out: refuse from an unlocked snapshot and leave the
+		// prompt's outcome for the next lock holder (see guardDeferred).
+		st, _ := c.readBurnSnapshot(session, policy, hold)
+		if byAutomation {
+			if rule := burnStopRule(&st, policy, hold, now); rule != "" {
+				return guardStopRefusal(rule)
+			}
+		}
+		c.deferGuardPrompt(session, guardDeferred{At: now, ByAuto: byAutomation, Apply: true})
+	}
 	return refusal
+}
+
+// guardStopRefusal is what a prompt from automation is told when the guard
+// stopped the session under rule.
+func guardStopRefusal(rule string) string {
+	return "Quota guard: this session was stopped (" + rule + "), so it takes no prompts from automation." + guardStopTail
+}
+
+// guardDeferred is one prompt's outcome that the prompt hook decided while
+// another hook held the session's burn lock (the burn hook holds it while it
+// reads the transcript). It is left beside the burn state as
+// <id>.json.deferred.<nanos>-<nonce> and applied by the next lock holder
+// (withBurnState) and by unlocked readers (readBurnSnapshot), so a delivered
+// one-shot cron is still used up and the guard's counts still move: a
+// person's prompt lifts a stop, automation's starts the counts again
+// (2888.5 / c8273).
+type guardDeferred struct {
+	At     time.Time `json:"at"`
+	ByAuto bool      `json:"by_auto,omitempty"`
+	// Apply: run applyGuardPrompt for this prompt, as the locked path would.
+	Apply bool `json:"apply,omitempty"`
+	// CronSum / CronAt: the one-shot cron this prompt delivered, to use up.
+	CronSum string    `json:"cron_sum,omitempty"`
+	CronAt  time.Time `json:"cron_at,omitzero"`
+}
+
+const guardDeferredMark = ".deferred."
+
+// deferGuardPrompt leaves d for the next holder of the session's burn lock.
+func (c *cli) deferGuardPrompt(session string, d guardDeferred) {
+	path := c.burnPath(session)
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return
+	}
+	name := fmt.Sprintf("%s%s%020d-%s", path, guardDeferredMark, d.At.UnixNano(), newNonce())
+	// The temporary name sits outside the glob pendingGuardPrompts reads, so
+	// a reader never sees a half-written outcome.
+	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, name)
+	}
+}
+
+// pendingGuardPrompts lists the deferred prompt outcomes beside the burn
+// state at path, oldest first: files are every one found (an unreadable one
+// too, so it is cleared), ds the readable outcomes.
+func pendingGuardPrompts(path string) (files []string, ds []guardDeferred) {
+	files, _ = filepath.Glob(path + guardDeferredMark + "*")
+	slices.Sort(files)
+	for _, f := range files {
+		var d guardDeferred
+		if readJSON(f, &d) == nil {
+			ds = append(ds, d)
+		}
+	}
+	return files, ds
+}
+
+// applyGuardDeferred applies deferred prompt outcomes to st, in order.
+func applyGuardDeferred(st *burnState, ds []guardDeferred, policy *guardPolicyCopy, hold *guardHoldCopy) {
+	for _, d := range ds {
+		if d.CronSum != "" {
+			if i := slices.IndexFunc(st.Crons, func(cr guardCron) bool {
+				return !cr.Recurring && cr.Sum == d.CronSum && cr.At.Equal(d.CronAt)
+			}); i >= 0 {
+				st.Crons = slices.Delete(st.Crons, i, i+1)
+			}
+		}
+		if d.Apply {
+			cost := st.Tree.totals().Cost
+			if st.Guard == nil {
+				st.Guard = &guardLocal{LastCost: cost}
+			}
+			var refusal string
+			applyGuardPrompt(st.Guard, policy, hold, d.At, cost, d.ByAuto, &refusal)
+		}
+	}
+}
+
+// readBurnSnapshot reads the session's burn state without its lock, with
+// any deferred prompt outcomes applied; ok is false when the state file
+// can't be read.
+func (c *cli) readBurnSnapshot(session string, policy *guardPolicyCopy, hold *guardHoldCopy) (st burnState, ok bool) {
+	path := c.burnPath(session)
+	if path == "" {
+		return st, false
+	}
+	ok = readJSON(path, &st) == nil
+	if st.Tree == nil {
+		st.Tree = newBurnTree()
+	}
+	if _, ds := pendingGuardPrompts(path); len(ds) > 0 {
+		applyGuardDeferred(&st, ds, policy, hold)
+	}
+	return st, ok
+}
+
+// burnStopRule is the rule that stopped st's session, if one did and the
+// guard as it is now still calls for it.
+func burnStopRule(st *burnState, policy *guardPolicyCopy, hold *guardHoldCopy, now time.Time) string {
+	if st.Guard == nil || st.Guard.Stopped == "" || !st.Guard.stopStands(policy, hold, now, st.Tree.totals().Cost) {
+		return ""
+	}
+	return st.Guard.Stopped
+}
+
+// guardCronDue: cr is a scheduled prompt with digest sum that may be firing
+// at now. A one-shot with a known FireAt cannot fire early, so an earlier
+// prompt with the same text is a person typing and must not consume it.
+func guardCronDue(cr guardCron, sum string, now time.Time) bool {
+	return cr.Sum == sum && (cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew)))
 }
 
 // guardUserPrompt notes a prompt that was neither an autopilot prompt nor
@@ -692,14 +820,7 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		pruned := pruneGuardCrons(st.Crons, now)
 		cronMutated := len(pruned) != len(st.Crons)
 		st.Crons = pruned
-		if idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool {
-			if cr.Sum != sum {
-				return false
-			}
-			// A one-shot with a known FireAt cannot fire early, so an earlier
-			// prompt with the same text is a person typing and must not consume it.
-			return cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew))
-		}); idx >= 0 {
+		if idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) }); idx >= 0 {
 			byAuto = true
 			cr := st.Crons[idx]
 			changed := false
@@ -725,24 +846,35 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		return applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal) || cronMutated
 	})
 	if !ran && c.burnPath(session) != "" {
-		// Burn lock timed out: fall back to an unlocked snapshot so definite
-		// automation (resubmitted launch prompt or due scheduled cron) is still
-		// refused on a stopped session, and a fresh unattended session keeps
-		// its Unattended mark (2902.4).
-		var st burnState
-		readOK := readJSON(c.burnPath(session), &st) == nil
-		cronMatch := readOK && slices.ContainsFunc(pruneGuardCrons(st.Crons, now), func(cr guardCron) bool {
-			return cr.Sum == sum && (cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew)))
-		})
-		if (startSum != "" && startSum == sum) || cronMatch {
-			if rule := c.guardStopped(session); rule != "" {
-				return fmt.Sprintf("Quota guard: this session was stopped (%s), so it takes no prompts from automation. A prompt you type carries the session on.", rule), true
+		// Burn lock timed out: decide from an unlocked snapshot, as the locked
+		// path above would, so definite automation (resubmitted launch prompt
+		// or due scheduled cron) is still refused on a stopped session and a
+		// fresh unattended session keeps its Unattended mark (2902.4). What
+		// the locked path would have written (the delivered one-shot used up,
+		// the guard's counts moved, a person's prompt lifting a stop) is left
+		// for the next lock holder (guardDeferred, c8273).
+		st, readOK := c.readBurnSnapshot(session, policy, hold)
+		d := guardDeferred{At: now, Apply: true}
+		crons := pruneGuardCrons(st.Crons, now)
+		idx := slices.IndexFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+		switch {
+		case idx >= 0 || (startSum != "" && startSum == sum):
+			if rule := burnStopRule(&st, policy, hold, now); rule != "" {
+				return guardStopRefusal(rule), true
 			}
-			return "", true
+			d.ByAuto = true
+			if idx >= 0 {
+				cr := crons[idx]
+				d.Apply = c.guardActive(session) || (st.Guard != nil && st.Guard.Stopped != "")
+				if !cr.Recurring {
+					d.CronSum, d.CronAt = cr.Sum, cr.At
+				}
+			}
+		case unattendedEnv:
+			d.ByAuto = !readOK || st.Guard == nil || (st.Guard.AutoAt.IsZero() && !st.Guard.Person && st.Guard.Stopped == "")
 		}
-		if unattendedEnv && (!readOK || st.Guard == nil || (st.Guard.AutoAt.IsZero() && !st.Guard.Person && st.Guard.Stopped == "")) {
-			return "", true
-		}
+		c.deferGuardPrompt(session, d)
+		return "", d.ByAuto
 	}
 	return refusal, byAuto
 }
@@ -758,16 +890,17 @@ func personCanType() bool {
 
 // guardStopped is the rule that stopped the session, if one did and the
 // guard as it is now still calls for it.
+// Prompt outcomes still waiting for the burn lock count: a person's prompt
+// the lock held up has already lifted the stop.
 func (c *cli) guardStopped(session string) string {
-	path := c.burnPath(session)
-	var st burnState
-	if path == "" || readJSON(path, &st) != nil || st.Guard == nil || st.Guard.Stopped == "" {
+	if c.burnPath(session) == "" {
 		return ""
 	}
 	now := burnNow()
 	policy, hold := c.guardNow(now)
-	if !st.Guard.stopStands(policy, hold, now, st.Tree.totals().Cost) {
+	st, ok := c.readBurnSnapshot(session, policy, hold)
+	if !ok {
 		return ""
 	}
-	return st.Guard.Stopped
+	return burnStopRule(&st, policy, hold, now)
 }
