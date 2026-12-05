@@ -448,7 +448,7 @@ function LinkPicker({
     pick(choices[active])
   })
   return (
-    <div className="flex w-full flex-col sm:w-80">
+    <div className="flex w-full flex-col sm:w-[30rem]">
       <div className="flex items-center gap-2 border-b border-line px-2 pb-1.5 pt-0.5">
         <Search className="size-3.5 shrink-0 text-subtle" />
         <input
@@ -515,7 +515,7 @@ function LinkPicker({
               )}
             >
               <ItemIcon item={c.item} />
-              <span className="min-w-0 flex-1 truncate">
+              <span className="min-w-0 flex-1 truncate" title={c.item.title || undefined}>
                 {c.id === 'key' ? `Link ${c.item.key}` : null}
                 {c.id === 'file' ? `Link file ${t}` : null}
                 {c.id === 'url' ? `Link ${t}` : null}

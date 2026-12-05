@@ -710,6 +710,7 @@ function MoveDialog({
               icon: <ProjectIcon icon={p.icon} color={p.color} name={p.name} size={18} />,
             }))}
           selected={[]}
+          fullWidth
           onPick={(k) => move.mutate(k)}
           placeholder="Choose a project…"
         />

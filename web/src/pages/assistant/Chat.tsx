@@ -526,6 +526,7 @@ function LinkDialog({
           keywords: i.project_key,
         }))}
         selected={[]}
+        fullWidth
         onPick={(k) => link(String(k))}
         onCreate={(t) => link(t.toUpperCase())}
         createLabel={(t) => `Link ${t.toUpperCase()}`}

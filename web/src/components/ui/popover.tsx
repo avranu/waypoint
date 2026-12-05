@@ -29,6 +29,7 @@ interface PopoverProps {
 }
 
 const PopoverDepth = createContext(0)
+const PopoverSized = createContext(false)
 
 export function Popover({
   open,
@@ -107,35 +108,39 @@ export function Popover({
   if (mobile) {
     return createPortal(
       <PopoverDepth.Provider value={depth + 1}>
-        <div className="fixed inset-0 z-[60] bg-black/40" onClick={onClose} />
-        <div
-          ref={ref}
-          data-popover={depth + 1}
-          className={clsx(
-            'animate-up pb-safe fixed inset-x-0 bottom-0 z-[61] max-h-[75vh] overflow-auto rounded-t-2xl border-t border-line bg-raised p-2 shadow-pop',
-            className,
-          )}
-        >
-          <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-line-strong" />
-          {children}
-        </div>
+        <PopoverSized.Provider value={false}>
+          <div className="fixed inset-0 z-[60] bg-black/40" onClick={onClose} />
+          <div
+            ref={ref}
+            data-popover={depth + 1}
+            className={clsx(
+              'animate-up pb-safe fixed inset-x-0 bottom-0 z-[61] max-h-[75vh] overflow-auto rounded-t-2xl border-t border-line bg-raised p-2 shadow-pop',
+              className,
+            )}
+          >
+            <div className="mx-auto mb-2 h-1 w-10 rounded-full bg-line-strong" />
+            {children}
+          </div>
+        </PopoverSized.Provider>
       </PopoverDepth.Provider>,
       document.body,
     )
   }
   return createPortal(
     <PopoverDepth.Provider value={depth + 1}>
-      <div
-        ref={ref}
-        data-popover={depth + 1}
-        style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, maxHeight: pos?.maxH, width }}
-        className={clsx(
-          'animate-pop fixed z-[61] min-w-[180px] overflow-auto rounded-xl border border-line bg-raised p-1 shadow-pop',
-          className,
-        )}
-      >
-        {children}
-      </div>
+      <PopoverSized.Provider value={width !== undefined}>
+        <div
+          ref={ref}
+          data-popover={depth + 1}
+          style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, maxHeight: pos?.maxH, width }}
+          className={clsx(
+            'animate-pop fixed z-[61] min-w-[180px] max-w-[calc(100vw-16px)] overflow-auto rounded-xl border border-line bg-raised p-1 shadow-pop',
+            className,
+          )}
+        >
+          {children}
+        </div>
+      </PopoverSized.Provider>
     </PopoverDepth.Provider>,
     document.body,
   )
@@ -193,7 +198,7 @@ export function MenuList({ items, onClose }: { items: MenuItem[]; onClose: () =>
     <div ref={ref} role="menu" className="flex flex-col" onKeyDown={onKeyDown}>
       {items.map((it, i) =>
         it.separator ? (
-          <div key={i} className="my-1 h-px bg-line" />
+          <div key={i} role="separator" className="my-1 h-px bg-line" />
         ) : (
           <button
             key={i}
@@ -248,8 +253,12 @@ interface PickerProps<V> {
   autoFocus?: boolean
   /** The items come from a search on the server: report the text instead of filtering by it. */
   onSearch?: (text: string) => void
-  /** Room for long labels, such as issue titles. */
+  /** Room for long labels, such as issue or goal titles. */
   wide?: boolean
+  /** Wrap long labels across lines instead of truncating with an ellipsis. */
+  wrap?: boolean
+  /** Fill the parent container's width instead of picking a fixed desktop width. */
+  fullWidth?: boolean
   /** The items are still for earlier text: Enter waits for the answer, so it never picks a stale row. */
   searching?: boolean
 }
@@ -267,6 +276,8 @@ export function Picker<V extends string | number | null>({
   autoFocus = true,
   onSearch,
   wide,
+  wrap,
+  fullWidth,
   searching,
 }: PickerProps<V>) {
   const [text, setText] = useState('')
@@ -274,6 +285,7 @@ export function Picker<V extends string | number | null>({
   const [active, setActive] = useState(0)
   const listRef = useRef<HTMLDivElement>(null)
   const mobile = useMediaQuery('(max-width: 639px)')
+  const parentSized = useContext(PopoverSized)
   const filtered = useMemo(() => {
     const t = text.trim().toLowerCase()
     if (!t) return items
@@ -315,7 +327,12 @@ export function Picker<V extends string | number | null>({
     choose(active)
   })
   return (
-    <div className={clsx('flex w-full flex-col', wide ? 'sm:w-[30rem]' : 'sm:w-64')}>
+    <div
+      className={clsx(
+        'flex w-full flex-col',
+        !fullWidth && !parentSized && (wide ? 'sm:w-[30rem]' : 'sm:w-64'),
+      )}
+    >
       <div className="flex items-center gap-2 border-b border-line px-2 pb-1.5 pt-0.5">
         <Search className="size-3.5 text-subtle" />
         <input
@@ -373,16 +390,42 @@ export function Picker<V extends string | number | null>({
               onMouseLeave={it.peek ? hover.trigger(it).onMouseLeave : undefined}
               onClick={() => choose(idx)}
               className={clsx(
-                'flex h-9 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] sm:h-8',
+                'flex w-full gap-2.5 rounded-lg px-2.5 text-left text-[13px]',
+                wrap ? 'min-h-9 items-start py-1.5 sm:min-h-8' : 'h-9 items-center sm:h-8',
                 idx === active && 'bg-hover',
               )}
             >
               {it.icon && (
-                <span className="flex size-5 shrink-0 items-center justify-center">{it.icon}</span>
+                <span
+                  className={clsx(
+                    'flex size-5 shrink-0 items-center justify-center',
+                    wrap && 'mt-0.5',
+                  )}
+                >
+                  {it.icon}
+                </span>
               )}
-              <span className="flex-1 truncate">{it.label}</span>
-              {it.hint && <span className="text-xs text-subtle">{it.hint}</span>}
-              <Check className={clsx('size-3.5 text-accent', on ? 'opacity-100' : 'opacity-0')} />
+              <span
+                title={!wrap && !it.peek ? it.label : undefined}
+                className={clsx(
+                  'min-w-0 flex-1',
+                  wrap ? 'whitespace-normal break-words leading-snug' : 'truncate',
+                )}
+              >
+                {it.label}
+              </span>
+              {it.hint && (
+                <span className={clsx('shrink-0 text-xs text-subtle', wrap && 'mt-0.5')}>
+                  {it.hint}
+                </span>
+              )}
+              <Check
+                className={clsx(
+                  'size-3.5 shrink-0 text-accent',
+                  wrap && 'mt-0.5',
+                  on ? 'opacity-100' : 'opacity-0',
+                )}
+              />
             </button>
           )
         })}
@@ -395,12 +438,14 @@ export function Picker<V extends string | number | null>({
             onMouseEnter={() => setActive(filtered.length)}
             onClick={() => choose(filtered.length)}
             className={clsx(
-              'flex h-8 w-full items-center gap-2.5 rounded-lg px-2.5 text-left text-[13px] text-accent',
+              'flex min-h-8 w-full items-start gap-2.5 rounded-lg px-2.5 py-1.5 text-left text-[13px] text-accent',
               active === filtered.length && 'bg-hover',
             )}
           >
-            <Plus className="size-4" />{' '}
-            {createLabel ? createLabel(text.trim()) : `Create “${text.trim()}”`}
+            <Plus className="mt-0.5 size-4 shrink-0" />{' '}
+            <span className="min-w-0 flex-1 break-words leading-snug">
+              {createLabel ? createLabel(text.trim()) : `Create “${text.trim()}”`}
+            </span>
           </button>
         )}
         {total === 0 && (
