@@ -275,14 +275,8 @@ func (s *Service) revokeOutsideGate(ctx context.Context, prID int64) error {
 	if pr.gateSHA != pr.HeadSHA || pr.GateState == "" || pr.gateNote == outsideGateNote {
 		return nil
 	}
-	on, _, err := s.gateConfigErr(ctx, pr.ForgeID, pr.Repo)
-	if err != nil {
-		return err
-	}
-	if !on {
-		_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET gate_state = '', gate_note = '', gate_sha = '', gate_open = 0 WHERE id = ? AND outside = 1`, pr.ID)
-		return err
-	}
+	// Also with the gate since switched off: the earlier status is still on the
+	// head commit. Once the pull request is released, gateOff takes pending down.
 	if err := s.postGateStatus(ctx, pr, GatePending, outsideGateNote); err != nil {
 		return err
 	}

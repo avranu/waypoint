@@ -1242,3 +1242,48 @@ func TestCheckGatesOutsideRevokeFailureBacksOffAndDoesNotStarveOtherPRs(t *testi
 }
 
 func intPtr(n int) *int { return &n }
+
+// A status posted before the re-hold stays on the head commit when the gate
+// is then switched off, so it must still be revoked on the forge.
+func TestCheckGatesRevokesOutsidePRStatusWithGateOff(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	on, sev := true, "high"
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &on, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	theirs := ForgePR{
+		Number: 112, Title: "Outside PR", Body: "body", Author: "mallory",
+		HeadRef: "mallory-112", HeadSHA: "bbbb1111111", State: "open", HeadRepo: "me/app",
+	}
+	se.sg.setPR(se.f, "me/app", theirs, sampleDiff)
+	se.pullHook("opened", theirs)
+	se.s.Wait()
+	pr := se.pr(112)
+	if !pr.Outside {
+		t.Fatal("expected PR #112 to be outside")
+	}
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests
+		SET gate_state = 'success', gate_note = 'No open findings', gate_sha = ?, gate_checked_at = 0
+		WHERE id = ?`, theirs.HeadSHA, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := se.sg.SetCommitStatus(se.ctx, se.f, "me/app", theirs.HeadSHA, CommitStatusPost{
+		Context: gateContext, State: GateSuccess, Description: "No open findings",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	off := false
+	if err := se.s.SetRepoGate(se.ctx, se.admin, se.p.Key, se.repo.ID, &off, &sev); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+
+	se.s.CheckGates(se.ctx)
+	se.s.Wait()
+
+	if st := se.sg.lastStatus(theirs.HeadSHA); st.State != GatePending || st.Description != outsideGateNote {
+		t.Fatalf("forge status with the gate off = %+v, want pending revoke", st)
+	}
+}
