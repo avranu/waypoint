@@ -178,12 +178,13 @@ func basisWords(basis, agent string, by *core.UserRef, score *float64) string {
 }
 
 var groundingShort = map[string]string{
-	core.GroundPersonGoal:    "by people",
-	core.GroundAgentGoal:     "through an agent's link",
-	core.GroundInferredGoal:  "only by Waypoint's guess",
-	core.GroundProposedGoal:  "to an unapproved goal",
-	core.GroundPersonRequest: "a person asked, no goal",
-	core.GroundNone:          "no goal, no person",
+	core.GroundPersonGoal:     "by people",
+	core.GroundAgentGoal:      "through an agent's link",
+	core.GroundInferredGoal:   "only by Waypoint's guess",
+	core.GroundProposedGoal:   "to an unapproved goal",
+	core.GroundPersonRequest:  "a person asked, no goal",
+	core.GroundPersonReviewed: "reviewed by a person, no goal",
+	core.GroundNone:           "no goal, no person",
 }
 
 func groundingCounts(m map[string]int) string {
@@ -352,6 +353,8 @@ func traceBody(b *strings.Builder, tr *core.ItemTrace, pad string) {
 	}
 	if len(tr.Through) == 0 && tr.Item.Type != core.KURL {
 		switch {
+		case tr.Person && tr.Grounding == core.GroundPersonReviewed:
+			b.WriteString(pad + "  a person reviewed it")
 		case tr.Person:
 			b.WriteString(pad + "  a person wrote or approved it")
 		case tr.PersonHops != nil:

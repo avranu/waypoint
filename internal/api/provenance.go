@@ -26,6 +26,22 @@ func (s *Server) review(w http.ResponseWriter, r *http.Request) (any, error) {
 	return map[string]int{"reviewed": n}, nil
 }
 
+// releaseSafetyScreen releases an issue's safety screen without marking it
+// reviewed (WP-1361): POST /issues/{key}/safety/release.
+func (s *Server) releaseSafetyScreen(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		ExpectedHash string `json:"expected_hash"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	released, err := s.svc.ReleaseSafetyScreen(r.Context(), actorFrom(r), r.PathValue("key"), in.ExpectedHash)
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{"released": released}, nil
+}
+
 // risk is an object's provenance risk (WP-554): GET
 // /risk/{issue|comment|page|design|glossary|pull}/{ref}.
 func (s *Server) risk(w http.ResponseWriter, r *http.Request) (any, error) {

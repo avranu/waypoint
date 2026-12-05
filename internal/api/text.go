@@ -503,10 +503,18 @@ func age(d time.Duration) string {
 }
 
 // safetyLine says, on its own line, why agents wait on an agent-written task
-// the safety screen hasn't cleared (WP-ADR10); "" once it has.
+// the safety screen hasn't cleared (WP-ADR10), or that a person released the
+// screen while leaving the task unreviewed (WP-1361); "" once cleared.
 func safetyLine(d *core.IssueDetail) string {
 	if d.Safety == nil || d.Safety.Verdict == core.SafetyClear {
 		return ""
+	}
+	if d.Safety.Verdict == core.SafetyReleased {
+		who := "a person"
+		if d.Safety.ReleasedBy != nil {
+			who = d.Safety.ReleasedBy.DisplayName
+		}
+		return "Safety screen: released by " + who + " (task not reviewed)\n"
 	}
 	detail := "an agent wrote it, no person has reviewed it, and the screen hasn't read it yet"
 	if d.Safety.Verdict == core.SafetyHold {

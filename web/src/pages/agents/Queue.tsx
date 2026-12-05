@@ -43,6 +43,7 @@ import {
   PinOff,
   Plus,
   Search,
+  ShieldCheck,
   UserX,
   Workflow as WorkflowIcon,
 } from 'lucide-react'
@@ -55,7 +56,7 @@ import {
 } from '@/lib/queries'
 import { agentLabel } from '@/lib/agents'
 import { useMediaQuery } from '@/lib/hooks'
-import { useReview } from '@/components/Provenance'
+import { useReleaseSafetyScreen, useReview } from '@/components/Provenance'
 import {
   queueQuery,
   usePauseAgents,
@@ -834,7 +835,7 @@ const WAITS: { reason: WaitReason; title: string; about: string }[] = [
     reason: 'safety',
     title: 'Agent-written, not cleared',
     about:
-      'An agent wrote it and no person has reviewed it. The safety screen clears it, or holds it for a person: reviewing it releases it (WP-ADR10).',
+      'An agent wrote it and no person has reviewed it. The safety screen clears it, or holds it for a person: releasing the safety screen lets agents take it while keeping it unreviewed; reviewing it also releases it (WP-ADR10, WP-1361).',
   },
   {
     reason: 'step',
@@ -920,6 +921,7 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
   const update = useUpdateIssue()
   const release = useReleaseClaim()
   const review = useReview()
+  const releaseSafety = useReleaseSafetyScreen()
   const hold = useHoldIssue()
   const qc = useQueryClient()
   const i = it.issue
@@ -946,25 +948,50 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
     )
   else if (editable && it.reason === 'safety')
     fix = (
-      <Button
-        size="xs"
-        variant="ghost"
-        icon={<Check className="size-3" />}
-        loading={review.isPending}
-        onClick={() =>
-          review.mutate(
-            { type: 'issue', ref: i.key },
-            {
-              onSuccess: () => {
-                qc.invalidateQueries({ queryKey: ['agents'] })
-                toast(`${i.key} is reviewed: agents can take it`)
+      <span className="inline-flex flex-wrap items-center gap-1">
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={<ShieldCheck className="size-3" />}
+          loading={releaseSafety.isPending}
+          title="Allow agents to take this task without marking it reviewed by a person"
+          onClick={() =>
+            releaseSafety.mutate(
+              { key: i.key, expectedHash: it.safety_hash },
+              {
+                onSuccess: () => {
+                  qc.invalidateQueries({ queryKey: ['agents'] })
+                  toast(
+                    `${i.key} safety screen released: agents can take it (task remains unreviewed)`,
+                  )
+                },
               },
-            },
-          )
-        }
-      >
-        Mark reviewed
-      </Button>
+            )
+          }
+        >
+          Release safety screen
+        </Button>
+        <Button
+          size="xs"
+          variant="ghost"
+          icon={<Check className="size-3" />}
+          loading={review.isPending}
+          title="Mark this task reviewed by a person (also releases its safety screen)"
+          onClick={() =>
+            review.mutate(
+              { type: 'issue', ref: i.key },
+              {
+                onSuccess: () => {
+                  qc.invalidateQueries({ queryKey: ['agents'] })
+                  toast(`${i.key} is reviewed: agents can take it`)
+                },
+              },
+            )
+          }
+        >
+          Mark reviewed
+        </Button>
+      </span>
     )
   else if (editable && it.reason === 'hold')
     fix = (
@@ -1015,7 +1042,7 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
       </Button>
     )
   return (
-    <li className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2 sm:px-4">
+    <li className="flex flex-col gap-x-3 gap-y-1.5 px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:px-4">
       <div className="min-w-0 flex-1">
         <IssueTitle issue={i} />
         <div className="mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-subtle">

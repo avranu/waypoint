@@ -1,9 +1,52 @@
 package main
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"strings"
 	"testing"
 )
+
+func TestSafetyReleaseCLI(t *testing.T) {
+	var paths []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.Method+" "+r.URL.Path)
+		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/issues/WP-12/safety/release" {
+			_, _ = w.Write([]byte(`{"released":true}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{"released":false}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wpt_x")
+	var out, errBuf bytes.Buffer
+	c, err := newCLI(&out, &errBuf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmdSafetyRelease(c, []string{"wp-12", "WP-13"}); err != nil {
+		t.Fatalf("cmdSafetyRelease: %v", err)
+	}
+	wantPaths := []string{
+		"POST /api/v1/issues/WP-12/safety/release",
+		"POST /api/v1/issues/WP-13/safety/release",
+	}
+	if !reflect.DeepEqual(paths, wantPaths) {
+		t.Fatalf("requests = %v, want %v", paths, wantPaths)
+	}
+	if got := out.String(); !strings.Contains(got, "WP-12: safety screen released (task remains unreviewed).") ||
+		!strings.Contains(got, "WP-13: no safety screen hold was waiting.") {
+		t.Errorf("output = %q", got)
+	}
+	if err := cmdSafetyRelease(c, []string{"not-a-key"}); err == nil {
+		t.Error("invalid key accepted")
+	}
+}
 
 func TestReviewTargets(t *testing.T) {
 	for ref, want := range map[string][][2]string{

@@ -25,6 +25,7 @@ import {
   Play,
   Share2,
   ShieldAlert,
+  ShieldCheck,
   Square,
   Target,
   Trash2,
@@ -82,7 +83,7 @@ import {
   activeClaim,
   claimWorked,
 } from './agentPickers'
-import { LineageNote, RiskNote, WrittenBy } from '@/components/Provenance'
+import { LineageNote, RiskNote, WrittenBy, useReleaseSafetyScreen } from '@/components/Provenance'
 import { GoalTrace } from '@/components/goals'
 import { DraftBanner } from '@/components/Drafts'
 import { HoldBanner, HoldDialog } from '@/components/Hold'
@@ -157,6 +158,7 @@ function Loaded({
   const editable = issue.role === 'owner' || issue.role === 'editor'
   const closed = issue.status.category === 'done' || issue.status.category === 'canceled'
   const publish = usePublishIssue()
+  const releaseSafety = useReleaseSafetyScreen()
   const [opened, setOpened] = useState<string[]>([])
   const [starting, setStarting] = useState('')
   const [objectiveOpen, setObjectiveOpen] = useState(false)
@@ -240,9 +242,50 @@ function Loaded({
               />
             )}
             {issue.safety?.verdict === 'hold' && (
-              <p className="mt-1 flex items-start gap-1 text-xs text-warn">
+              <p
+                className="mt-1 flex items-start gap-1 text-xs text-warn"
+                data-testid="safety-hold"
+              >
                 <ShieldAlert className="mt-0.5 size-3 shrink-0" />
-                <span>Held from agents: {issue.safety.reason}. Reviewing it releases it.</span>
+                <span>
+                  Held from agents: {issue.safety.reason}. Releasing the safety screen lets agents
+                  take it without marking it reviewed; marking it reviewed also releases it.{' '}
+                  {editable && (
+                    <button
+                      type="button"
+                      disabled={releaseSafety.isPending}
+                      onClick={() =>
+                        releaseSafety.mutate(
+                          { key: issue.key, expectedHash: issue.safety?.hash },
+                          {
+                            onSuccess: () =>
+                              toast(
+                                `Released safety screen on ${issue.key}: agents can take it (task remains unreviewed)`,
+                              ),
+                          },
+                        )
+                      }
+                      title="Allow agents to take this task without marking it reviewed by a person"
+                      className="inline-flex items-center gap-0.5 rounded px-1 align-baseline font-medium text-accent hover:bg-hover disabled:opacity-60"
+                    >
+                      <ShieldCheck className="size-3 self-center" />
+                      Release safety screen
+                    </button>
+                  )}
+                </span>
+              </p>
+            )}
+            {issue.safety?.verdict === 'released' && (
+              <p
+                className="mt-1 flex items-center gap-1 text-xs text-subtle"
+                data-testid="safety-released"
+              >
+                <ShieldCheck className="size-3 shrink-0" />
+                <span>
+                  Safety screen released
+                  {issue.safety.released_by ? ` by ${issue.safety.released_by.display_name}` : ''} ·
+                  task not reviewed
+                </span>
               </p>
             )}
             <LineageNote lineage={issue.lineage} className="mt-1" />

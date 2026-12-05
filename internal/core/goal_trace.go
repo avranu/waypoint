@@ -13,25 +13,27 @@ import (
 
 // Groundings, best first.
 const (
-	GroundPersonGoal    = "person_goal"
-	GroundAgentGoal     = "agent_goal"
-	GroundInferredGoal  = "inferred_goal"
-	GroundProposedGoal  = "proposed_goal"
-	GroundPersonRequest = "person_request"
-	GroundNone          = "none"
+	GroundPersonGoal     = "person_goal"
+	GroundAgentGoal      = "agent_goal"
+	GroundInferredGoal   = "inferred_goal"
+	GroundProposedGoal   = "proposed_goal"
+	GroundPersonRequest  = "person_request"
+	GroundPersonReviewed = "person_reviewed"
+	GroundNone           = "none"
 )
 
 // Groundings lists them best first.
-var Groundings = []string{GroundPersonGoal, GroundAgentGoal, GroundInferredGoal, GroundProposedGoal, GroundPersonRequest, GroundNone}
+var Groundings = []string{GroundPersonGoal, GroundAgentGoal, GroundInferredGoal, GroundProposedGoal, GroundPersonRequest, GroundPersonReviewed, GroundNone}
 
 // groundingWords says a grounding in a sentence.
 var groundingWords = map[string]string{
-	GroundPersonGoal:    "traces to a goal a person approved, through links people made",
-	GroundAgentGoal:     "traces to a goal a person approved, through a link an agent made",
-	GroundInferredGoal:  "traces to a goal only through a link Waypoint guessed",
-	GroundProposedGoal:  "traces only to a goal no person has approved yet",
-	GroundPersonRequest: "traces to no goal, but a person asked for it",
-	GroundNone:          "traces to no goal, and no person wrote or approved anything it hangs from",
+	GroundPersonGoal:     "traces to a goal a person approved, through links people made",
+	GroundAgentGoal:      "traces to a goal a person approved, through a link an agent made",
+	GroundInferredGoal:   "traces to a goal only through a link Waypoint guessed",
+	GroundProposedGoal:   "traces only to a goal no person has approved yet",
+	GroundPersonRequest:  "traces to no goal, but a person asked for it",
+	GroundPersonReviewed: "traces to no goal, but a person reviewed it",
+	GroundNone:           "traces to no goal, and no person wrote or approved anything it hangs from",
 }
 
 // GroundingWords is a grounding in a sentence ("traces to a goal …").
@@ -94,6 +96,7 @@ type gnode struct {
 type gitem struct {
 	project  int64
 	person   bool
+	authored bool
 	goal     bool
 	approved bool
 }
@@ -141,6 +144,7 @@ func loadGoalGraph(ctx context.Context, q queryer) (*goalGraph, error) {
 	}
 	var parents []parentRow
 	rows, err := q.QueryContext(ctx, `SELECT id, project_id, coalesce(parent_id, 0), outside = 0 AND (text_agent = '' OR reviewed_at IS NOT NULL),
+		outside = 0 AND reporter_agent = '' AND (text_agent = '' OR reviewed_at IS NOT NULL),
 		parent_by IS NOT NULL
 		FROM issues WHERE draft = 0`)
 	if err != nil {
@@ -148,12 +152,12 @@ func loadGoalGraph(ctx context.Context, q queryer) (*goalGraph, error) {
 	}
 	for rows.Next() {
 		var id, pid, parent int64
-		var person, parentByPerson bool
-		if err := rows.Scan(&id, &pid, &parent, &person, &parentByPerson); err != nil {
+		var person, authored, parentByPerson bool
+		if err := rows.Scan(&id, &pid, &parent, &person, &authored, &parentByPerson); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		g.items[gnode{KIssue, id}] = &gitem{project: pid, person: person}
+		g.items[gnode{KIssue, id}] = &gitem{project: pid, person: person, authored: authored}
 		if parent != 0 {
 			parents = append(parents, parentRow{gnode{KIssue, id}, gnode{KIssue, parent}, parentByPerson})
 		}
@@ -171,24 +175,27 @@ func loadGoalGraph(ctx context.Context, q queryer) (*goalGraph, error) {
 		}
 		if it := g.items[gnode{KIssue, id}]; it != nil {
 			it.person = true
+			it.authored = true
 		}
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	rows, err = q.QueryContext(ctx, `SELECT id, project_id, text_agent = '' OR reviewed_at IS NOT NULL FROM pages WHERE draft = 0 AND project_id IS NOT NULL`)
+	rows, err = q.QueryContext(ctx, `SELECT id, project_id, text_agent = '' OR reviewed_at IS NOT NULL,
+		created_agent = '' AND (text_agent = '' OR reviewed_at IS NOT NULL)
+		FROM pages WHERE draft = 0 AND project_id IS NOT NULL`)
 	if err != nil {
 		return nil, err
 	}
 	for rows.Next() {
 		var id, pid int64
-		var person bool
-		if err := rows.Scan(&id, &pid, &person); err != nil {
+		var person, authored bool
+		if err := rows.Scan(&id, &pid, &person, &authored); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		g.items[gnode{KPage, id}] = &gitem{project: pid, person: person}
+		g.items[gnode{KPage, id}] = &gitem{project: pid, person: person, authored: authored}
 	}
 	rows.Close()
 	type requestRow struct {
@@ -196,7 +203,9 @@ func loadGoalGraph(ctx context.Context, q queryer) (*goalGraph, error) {
 	}
 	var requests []requestRow
 	rows, err = q.QueryContext(ctx, `SELECT id, coalesce(project_id, 0), coalesce(parent_id, 0), kind = 'goal' AND status = 'active',
-		approved_at IS NOT NULL OR requested_by IS NOT NULL, CASE WHEN requested_by IS NOT NULL THEN coalesce(requested_issue_id, 0) ELSE 0 END,
+		approved_at IS NOT NULL OR requested_by IS NOT NULL,
+		(approved_at IS NOT NULL AND created_agent = '') OR requested_by IS NOT NULL,
+		CASE WHEN requested_by IS NOT NULL THEN coalesce(requested_issue_id, 0) ELSE 0 END,
 		CASE WHEN parent_at IS NULL THEN approved_at IS NOT NULL OR requested_by IS NOT NULL ELSE parent_by IS NOT NULL END
 		FROM design_notes WHERE status != 'retired'`)
 	if err != nil {
@@ -204,12 +213,12 @@ func loadGoalGraph(ctx context.Context, q queryer) (*goalGraph, error) {
 	}
 	for rows.Next() {
 		var id, pid, parent, reqIssue int64
-		var goal, approved, parentByPerson bool
-		if err := rows.Scan(&id, &pid, &parent, &goal, &approved, &reqIssue, &parentByPerson); err != nil {
+		var goal, approved, authored, parentByPerson bool
+		if err := rows.Scan(&id, &pid, &parent, &goal, &approved, &authored, &reqIssue, &parentByPerson); err != nil {
 			rows.Close()
 			return nil, err
 		}
-		g.items[gnode{KDesign, id}] = &gitem{project: pid, person: approved, goal: goal, approved: approved}
+		g.items[gnode{KDesign, id}] = &gitem{project: pid, person: approved, authored: authored, goal: goal, approved: approved}
 		if goal && approved {
 			g.goalScopes[pid] = true
 		}
@@ -449,41 +458,53 @@ func (g *goalGraph) groundings() map[gnode]*gtrace {
 	g.reach(g.goalSources(false), basisInferred, GroundProposedGoal, out)
 
 	type st struct{ dist, touches int }
-	seen := map[gnode]*st{}
-	var frontier []gnode
-	for n, it := range g.items {
-		if it.person {
-			seen[n] = &st{touches: 1}
-			frontier = append(frontier, n)
-		}
-	}
-	for len(frontier) > 0 {
-		next := map[gnode]*st{}
-		for _, f := range frontier {
-			fs := seen[f]
-			for _, e := range g.in[f] {
-				if _, ok := seen[e.from]; ok {
-					continue
-				}
-				c := &st{dist: fs.dist + 1, touches: fs.touches + b2i(e.basis == basisPerson)}
-				if o := next[e.from]; o == nil || c.touches > o.touches {
-					next[e.from] = c
-				}
+	bfs := func(seed func(*gitem) bool) map[gnode]*st {
+		seen := map[gnode]*st{}
+		var frontier []gnode
+		for n, it := range g.items {
+			if seed(it) {
+				seen[n] = &st{touches: 1}
+				frontier = append(frontier, n)
 			}
 		}
-		frontier = frontier[:0]
-		for n, c := range next {
-			seen[n] = c
-			frontier = append(frontier, n)
+		for len(frontier) > 0 {
+			next := map[gnode]*st{}
+			for _, f := range frontier {
+				fs := seen[f]
+				for _, e := range g.in[f] {
+					if _, ok := seen[e.from]; ok {
+						continue
+					}
+					c := &st{dist: fs.dist + 1, touches: fs.touches + b2i(e.basis == basisPerson)}
+					if o := next[e.from]; o == nil || c.touches > o.touches {
+						next[e.from] = c
+					}
+				}
+			}
+			frontier = frontier[:0]
+			for n, c := range next {
+				seen[n] = c
+				frontier = append(frontier, n)
+			}
 		}
+		return seen
 	}
+	seenAuthored := bfs(func(it *gitem) bool { return it.authored })
+	seen := bfs(func(it *gitem) bool { return it.person })
 	for n, it := range g.items {
 		t := out[n]
 		p := seen[n]
 		if t == nil {
 			t = &gtrace{grounding: GroundNone}
-			if p != nil {
-				t.grounding, t.touches = GroundPersonRequest, p.touches
+			switch {
+			case seenAuthored[n] != nil:
+				touches := seenAuthored[n].touches
+				if p != nil && p.touches > touches {
+					touches = p.touches
+				}
+				t.grounding, t.touches = GroundPersonRequest, touches
+			case p != nil:
+				t.grounding, t.touches = GroundPersonReviewed, p.touches
 			}
 			out[n] = t
 		}
@@ -795,8 +816,10 @@ func goalCond(vals []string) (string, []any, error) {
 			g = GroundProposedGoal
 		case "request", "requested", "asked":
 			g = GroundPersonRequest
+		case "reviewed":
+			g = GroundPersonReviewed
 		default:
-			return "", nil, invalid("goal:%s: use none, any, people, agent, guess, proposed, request or a goal's number", v)
+			return "", nil, invalid("goal:%s: use none, any, people, agent, guess, proposed, request, reviewed or a goal's number", v)
 		}
 		parts = append(parts, traced+"gt.grounding = ?)")
 		args = append(args, g)

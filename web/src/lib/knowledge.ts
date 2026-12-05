@@ -296,6 +296,7 @@ export const GROUNDING_LABEL: Record<Grounding, string> = {
   inferred_goal: 'Agent',
   proposed_goal: 'Agent',
   person_request: 'Filed by a person',
+  person_reviewed: 'Reviewed by a person',
   none: 'No goal',
 }
 
@@ -308,12 +309,12 @@ export const GROUNDING_DETAIL: Record<Grounding, string> = {
 }
 
 /**
- * The groundings as the Goals page shows them: four groups in the order of
+ * The groundings as the Goals page shows them: five groups in the order of
  * the legend and of every bar. The three agent-made kinds (an agent's link,
  * Waypoint's guess, a goal nobody approved yet) are one group there; a
  * person rarely needs the difference at that level.
  */
-export type GroundGroupId = 'approved' | 'asked' | 'agent' | 'none'
+export type GroundGroupId = 'approved' | 'asked' | 'reviewed' | 'agent' | 'none'
 
 export interface GroundGroup {
   id: GroundGroupId
@@ -338,6 +339,12 @@ export const GROUND_GROUPS: GroundGroup[] = [
     members: ['person_request'],
   },
   {
+    id: 'reviewed',
+    label: 'Reviewed by a person',
+    hint: 'Reviewed by a person (or hangs from a reviewed item), not linked to a goal',
+    members: ['person_reviewed'],
+  },
+  {
     id: 'agent',
     label: 'Agent',
     hint: 'Traces to a goal only through an agent’s link, Waypoint’s guess, or a goal no person approved yet',
@@ -352,7 +359,7 @@ export const GROUND_GROUPS: GroundGroup[] = [
 ]
 
 export const groundGroupOf = (g: Grounding): GroundGroup =>
-  GROUND_GROUPS.find((x) => x.members.includes(g)) ?? GROUND_GROUPS[3]
+  GROUND_GROUPS.find((x) => x.members.includes(g)) ?? GROUND_GROUPS[GROUND_GROUPS.length - 1]
 
 /** Counts by grounding, summed into the groups (only groups with work). */
 export function groupCounts(
@@ -368,6 +375,7 @@ export function groupCounts(
 export const GROUNDING_TONE: Record<Grounding, 'ok' | 'soft' | 'warn' | 'bad'> = {
   person_goal: 'ok',
   person_request: 'ok',
+  person_reviewed: 'ok',
   agent_goal: 'soft',
   inferred_goal: 'soft',
   proposed_goal: 'warn',
