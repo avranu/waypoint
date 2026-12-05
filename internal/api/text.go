@@ -135,7 +135,9 @@ func issueTextHint(d *core.IssueDetail, comments []core.Comment, withHint bool) 
 	issueAttrs(&b, d.Issue, d.ReporterAgent)
 	b.WriteString(" " + provenance(d, true) + "\n")
 	b.WriteString(writtenLine(d, false, time.Now()))
-	b.WriteString(safetyLine(d))
+	// The release hash says a person read the text it covers, so it goes
+	// only beside all of it: comments nil means they didn't load (WP-1361).
+	b.WriteString(safetyLine(d, comments != nil))
 	if d.Tested != nil {
 		b.WriteString(d.Tested.Line + " (" + d.Tested.SHA[:min(7, len(d.Tested.SHA))] + ").\n")
 		for _, l := range d.Tested.BenchLines {
@@ -505,7 +507,10 @@ func age(d time.Duration) string {
 // safetyLine says, on its own line, why agents wait on an agent-written task
 // the safety screen hasn't cleared (WP-ADR10), or that a person released the
 // screen while leaving the task unreviewed (WP-1361); "" once cleared.
-func safetyLine(d *core.IssueDetail) string {
+// withHash adds the wp safety release command with the text's hash: only for
+// a view that shows the whole description and every comment, since running
+// it says a person read them (WP-1361). Others point at wp show KEY.
+func safetyLine(d *core.IssueDetail, withHash bool) string {
 	if d.Safety == nil || d.Safety.Verdict == core.SafetyClear {
 		return ""
 	}
@@ -520,8 +525,11 @@ func safetyLine(d *core.IssueDetail) string {
 	if d.Safety.Verdict == core.SafetyHold {
 		detail = "held for a person: " + strings.TrimSuffix(d.Safety.Reason, ".") + ". A person decides"
 	}
-	if d.Safety.Hash != "" {
+	switch {
+	case d.Safety.Hash != "" && withHash:
 		detail += " (wp safety release " + d.Key + " --hash " + d.Safety.Hash + ")"
+	case d.Safety.Hash != "":
+		detail += " (wp show " + d.Key + " shows all of it and how to release the safety screen)"
 	}
 	return "Safety screen: " + detail + "\n"
 }

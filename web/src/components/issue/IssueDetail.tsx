@@ -241,15 +241,22 @@ function Loaded({
                 className="mt-1 flex"
               />
             )}
-            {issue.safety?.verdict === 'hold' && (
+            {(issue.safety?.verdict === 'hold' || issue.safety?.verdict === 'pending') && (
               <p
-                className="mt-1 flex items-start gap-1 text-xs text-warn"
-                data-testid="safety-hold"
+                className={clsx(
+                  'mt-1 flex items-start gap-1 text-xs',
+                  issue.safety.verdict === 'hold' ? 'text-warn' : 'text-subtle',
+                )}
+                data-testid={issue.safety.verdict === 'hold' ? 'safety-hold' : 'safety-pending'}
               >
                 <ShieldAlert className="mt-0.5 size-3 shrink-0" />
                 <span>
-                  Held from agents: {issue.safety.reason}. Releasing the safety screen lets agents
-                  take it without marking it reviewed; marking it reviewed also releases it.{' '}
+                  {issue.safety.verdict === 'hold'
+                    ? `Held from agents: ${issue.safety.reason}.`
+                    : 'Agents wait on it: an agent wrote it, no person has reviewed it, and the safety screen has not read it yet.'}{' '}
+                  Releasing the safety screen lets agents take it without marking it reviewed;
+                  marking it reviewed also releases it.{' '}
+                  {/* Pending screens are released here too: the Queue's "Read to release" lands here for both (WP-1361). */}
                   {editable && issue.safety.hash && (
                     <button
                       type="button"
