@@ -23,7 +23,7 @@ arguments mark them reviewed (people only):
   term:45        a glossary entry
 
 To release a safety screen without marking the task reviewed, use
-wp safety release KEY@HASH (wp show KEY prints it). For a model's adversarial review of code, use wp audit.`,
+wp safety release KEY. For a model's adversarial review of code, use wp audit.`,
 	examples: []string{"wp review", "wp review APP-12 PL13", "wp review close:APP-12"},
 	run:      cmdReview,
 }
@@ -32,13 +32,13 @@ var safetyCmd = &command{
 	name: "safety", group: "Knowledge",
 	summary:  "manage safety screen holds on agent-written tasks",
 	about:    `Commands for the safety screen on agent-written tasks (WP-ADR10, WP-1361).`,
-	examples: []string{"wp safety release APP-12@3f9c0a1b2d4e5f6a7b8c9d0e"},
+	examples: []string{"wp safety release APP-12 --hash abc123"},
 	subs: []*command{
 		{
-			name: "release", args: "KEY@HASH...",
+			name: "release", args: "KEY... --hash HASH | --force",
 			summary:  "release an issue's safety screen without marking it reviewed (people only)",
-			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. HASH names the text you read: wp show KEY prints the whole command. If the text changed since, nothing is released. Later agent edits or comments are screened again.`,
-			examples: []string{"wp safety release APP-12@3f9c0a1b2d4e5f6a7b8c9d0e"},
+			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. Pass --hash HASH (from wp show KEY) to verify the unreviewed text has not changed since you read it, or --force to release without a hash check. Later agent edits or comments are screened again.`,
+			examples: []string{"wp safety release APP-12 --hash abc123", "wp safety release --force APP-12 APP-13"},
 			run:      cmdSafetyRelease,
 		},
 	},
@@ -46,37 +46,46 @@ var safetyCmd = &command{
 
 func cmdSafetyRelease(c *cli, args []string) error {
 	fs := c.flags()
+	hash := fs.String("hash", "", "expected safety text `HASH` (from wp show KEY)")
+	force := fs.Bool("force", false, "release without verifying the text hash")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
 	}
 	if len(pos) == 0 {
-		return c.usage("name one or more KEY@HASH to release")
+		return c.usage("name one or more issue keys to release")
 	}
-	// Every argument is checked before the first release, so that a bad one
-	// releases nothing.
-	targets := make([][2]string, 0, len(pos))
-	for _, raw := range pos {
-		key, hash, _ := strings.Cut(strings.TrimSpace(raw), "@")
-		key = strings.ToUpper(key)
+	h := strings.TrimSpace(*hash)
+	if h == "" && !*force {
+		return c.usage("pass --hash HASH (from wp show %s) to confirm the exact text you read, or --force to release without a hash check", strings.ToUpper(strings.TrimSpace(pos[0])))
+	}
+	if h != "" && *force {
+		return c.usage("use either --hash or --force, not both")
+	}
+	if h != "" && len(pos) > 1 {
+		return c.usage("--hash applies to a single issue key; pass one key or use --force")
+	}
+	keys := make([]string, len(pos))
+	for i, raw := range pos {
+		key := strings.ToUpper(strings.TrimSpace(raw))
 		if !keyRE.MatchString(key) {
 			return c.usage("%q isn't an issue key", raw)
 		}
-		if hash == "" {
-			return c.usage("%s needs the hash of the text you read: wp show %s prints the command", key, key)
-		}
-		targets = append(targets, [2]string{key, hash})
+		keys[i] = key
+	}
+	body := map[string]any{"expected_hash": h}
+	if *force {
+		body = map[string]any{"force": true}
 	}
 	var lines []string
 	var results []map[string]any
-	for _, t := range targets {
-		key := t[0]
+	for _, key := range keys {
 		var res struct {
 			Released bool `json:"released"`
 		}
-		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", map[string]any{"expected_hash": t[1]}, &res); err != nil {
-			if len(lines) > 0 {
-				return fmt.Errorf("%s: %w (before it failed: %s)", key, err, strings.Join(lines, " "))
+		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", body, &res); err != nil {
+			if len(lines) > 0 && !c.asJSON {
+				_, _ = fmt.Fprintln(c.out, strings.Join(lines, "\n"))
 			}
 			return fmt.Errorf("%s: %w", key, err)
 		}

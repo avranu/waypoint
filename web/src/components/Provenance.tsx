@@ -37,11 +37,10 @@ export function useReview() {
 export function useReleaseSafetyScreen() {
   const qc = useQueryClient()
   return useMutation({
-    mutationFn: ({ key, expectedHash }: { key: string; expectedHash?: string }) =>
-      api.post<{ released: boolean }>(
-        `/issues/${enc(key)}/safety/release`,
-        expectedHash ? { expected_hash: expectedHash } : undefined,
-      ),
+    mutationFn: ({ key, expectedHash }: { key: string; expectedHash: string }) =>
+      api.post<{ released: boolean }>(`/issues/${enc(key)}/safety/release`, {
+        expected_hash: expectedHash,
+      }),
     onSuccess: () => {
       for (const key of ['issue', 'agents', 'waiting']) {
         qc.invalidateQueries({ queryKey: [key] })

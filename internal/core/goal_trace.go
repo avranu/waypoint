@@ -32,7 +32,7 @@ var groundingWords = map[string]string{
 	GroundInferredGoal:   "traces to a goal only through a link Waypoint guessed",
 	GroundProposedGoal:   "traces only to a goal no person has approved yet",
 	GroundPersonRequest:  "traces to no goal, but a person asked for it",
-	GroundPersonReviewed: "traces to no goal, but a person reviewed it or work it hangs from",
+	GroundPersonReviewed: "traces to no goal, but a person reviewed it",
 	GroundNone:           "traces to no goal, and no person wrote or approved anything it hangs from",
 }
 

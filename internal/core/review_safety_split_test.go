@@ -4,9 +4,8 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
-
-	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
 
 // WP-1361: marking an agent-filed task reviewed must not classify its
@@ -56,11 +55,16 @@ func TestReviewDoesNotMakeAgentTaskPersonRequest(t *testing.T) {
 	}
 
 	// An unreviewed agent subtask under a reviewed agent task also gets
-	// person_reviewed, not person_request.
+	// person_reviewed, not person_request, and distinguishes hanging from
+	// reviewed work rather than claiming the subtask itself was reviewed.
 	sub := e.issue(agent, IssueInput{Project: p.Key, Title: "Measure cache hit rate", Parent: agentTask.Key})
 	e.goals(e.admin, p.Key)
-	if got := e.grounding(sub.Key); got != GroundPersonReviewed {
-		t.Errorf("subtask of reviewed agent task = %q, want %q", got, GroundPersonReviewed)
+	subTrace, err := e.s.Trace(e.ctx, e.admin, TraceQuery{Ref: sub.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subTrace.Grounding != GroundPersonReviewed || subTrace.Person || !strings.Contains(subTrace.Words, "hangs from work a person reviewed") {
+		t.Errorf("subtask trace = %+v, want person_reviewed with Person=false and hanging wording", subTrace)
 	}
 
 	// An agent-written design note approved by a person is person_reviewed,
@@ -142,11 +146,6 @@ func TestReleaseSafetyScreenDistinctFromReview(t *testing.T) {
 	// Stale expected_hash is rejected with ErrConflict.
 	if _, err := e.s.ReleaseSafetyScreen(e.ctx, e.admin, risky.Key, "stale-hash"); !errors.Is(err, ErrConflict) {
 		t.Fatalf("stale expected_hash = %v, want ErrConflict", err)
-	}
-
-	// So is a release that names no text.
-	if _, err := e.s.ReleaseSafetyScreen(e.ctx, e.admin, risky.Key, ""); !kernel.IsInvalid(err) {
-		t.Fatalf("empty expected_hash = %v, want a validation error", err)
 	}
 
 	// Person releases the safety screen with the current hash, WITHOUT reviewing.

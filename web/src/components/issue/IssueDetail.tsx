@@ -250,13 +250,13 @@ function Loaded({
                 <span>
                   Held from agents: {issue.safety.reason}. Releasing the safety screen lets agents
                   take it without marking it reviewed; marking it reviewed also releases it.{' '}
-                  {editable && (
+                  {editable && issue.safety.hash && (
                     <button
                       type="button"
                       disabled={releaseSafety.isPending}
                       onClick={() =>
                         releaseSafety.mutate(
-                          { key: issue.key, expectedHash: issue.safety?.hash },
+                          { key: issue.key, expectedHash: issue.safety!.hash! },
                           {
                             onSuccess: () =>
                               toast(

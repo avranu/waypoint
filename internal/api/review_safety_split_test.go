@@ -40,14 +40,17 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	}, &iss)
 	key := iss["key"].(string)
 
-	// Agent cannot release the safety screen.
+	// Agent cannot release the safety screen (with or without force).
 	if code, _ := agent.do("POST", "/api/v1/issues/"+key+"/safety/release", nil); code != 403 {
 		t.Fatalf("agent safety release = %d, want 403", code)
 	}
+	if code, _ := agent.do("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"force": true}); code != 403 {
+		t.Fatalf("agent forced safety release = %d, want 403", code)
+	}
 
-	// A release that doesn't say which text was read is refused.
+	// Missing both expected_hash and force returns 400 Bad Request.
 	if code, _ := human.do("POST", "/api/v1/issues/"+key+"/safety/release", nil); code != 400 {
-		t.Fatalf("release without expected_hash = %d, want 400", code)
+		t.Fatalf("empty safety release = %d, want 400", code)
 	}
 
 	// Stale expected_hash returns 409 Conflict.
@@ -59,16 +62,16 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	var detail map[string]any
 	human.json("GET", "/api/v1/issues/"+key, nil, &detail)
 	safetyHash := detail["safety"].(map[string]any)["hash"].(string)
-	if _, b := human.do("GET", "/api/v1/issues/"+key+"?format=text", nil); !strings.Contains(string(b), "wp safety release "+key+"@"+safetyHash) {
-		t.Errorf("held task text doesn't print the release command:\n%s", b)
-	}
 	var rel map[string]bool
 	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": safetyHash}, &rel); code != 200 || !rel["released"] {
 		t.Fatalf("human safety release = %d %+v", code, rel)
 	}
-	// Idempotent second call.
+	// Idempotent second call (with expected_hash or explicit force:true).
 	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"expected_hash": safetyHash}, &rel); code != 200 || rel["released"] {
 		t.Fatalf("second safety release = %d %+v, want released=false", code, rel)
+	}
+	if code := human.json("POST", "/api/v1/issues/"+key+"/safety/release", map[string]any{"force": true}, &rel); code != 200 || rel["released"] {
+		t.Fatalf("forced second safety release = %d %+v, want released=false", code, rel)
 	}
 
 	// Text view still says unreviewed, and notes safety screen was released.

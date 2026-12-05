@@ -235,7 +235,7 @@ func goalRisk(what, grounding string) []RiskReason {
 	case GroundPersonRequest:
 		return []RiskReason{riskReason(riskLooseGoal, what+" traces to no goal, only to a person's request")}
 	case GroundPersonReviewed:
-		return []RiskReason{riskReason(riskLooseGoal, what+" traces to no goal, only to work a person reviewed")}
+		return []RiskReason{riskReason(riskLooseGoal, what+" traces to no goal, hanging from work a person reviewed")}
 	case GroundAgentGoal:
 		return []RiskReason{riskReason(riskLooseGoal, what+" traces to a person's goal only through links agents made")}
 	case groundNotTraced:

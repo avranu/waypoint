@@ -2,7 +2,7 @@ package main
 
 import (
 	"bytes"
-	"io"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"reflect"
@@ -11,62 +11,82 @@ import (
 )
 
 func TestSafetyReleaseCLI(t *testing.T) {
-	var paths, bodies []string
+	type req struct {
+		path string
+		body map[string]any
+	}
+	var gotReqs []req
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		paths = append(paths, r.Method+" "+r.URL.Path)
-		body, _ := io.ReadAll(r.Body)
-		bodies = append(bodies, strings.TrimSpace(string(body)))
+		var body map[string]any
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		gotReqs = append(gotReqs, req{r.Method + " " + r.URL.Path, body})
 		w.Header().Set("Content-Type", "application/json")
-		if r.URL.Path == "/api/v1/issues/WP-99/safety/release" {
-			http.Error(w, `{"error":"not found"}`, http.StatusNotFound)
-			return
-		}
-		if r.URL.Path == "/api/v1/issues/WP-12/safety/release" {
+		switch r.URL.Path {
+		case "/api/v1/issues/WP-12/safety/release":
 			_, _ = w.Write([]byte(`{"released":true}`))
-			return
+		case "/api/v1/issues/WP-13/safety/release":
+			_, _ = w.Write([]byte(`{"released":false}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			_, _ = w.Write([]byte(`{"error":"not found"}`))
 		}
-		_, _ = w.Write([]byte(`{"released":false}`))
 	}))
 	defer srv.Close()
 
 	t.Setenv("WAYPOINT_SERVER", srv.URL)
 	t.Setenv("WAYPOINT_TOKEN", "wpt_x")
-	var out, errBuf bytes.Buffer
-	c, err := newCLI(&out, &errBuf)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := cmdSafetyRelease(c, []string{"wp-12@aaa", "WP-13@bbb"}); err != nil {
-		t.Fatalf("cmdSafetyRelease: %v", err)
-	}
-	wantPaths := []string{
-		"POST /api/v1/issues/WP-12/safety/release",
-		"POST /api/v1/issues/WP-13/safety/release",
-	}
-	if !reflect.DeepEqual(paths, wantPaths) {
-		t.Fatalf("requests = %v, want %v", paths, wantPaths)
-	}
-	if got := out.String(); !strings.Contains(got, "WP-12: safety screen released (task remains unreviewed).") ||
-		!strings.Contains(got, "WP-13: no safety screen hold was waiting.") {
-		t.Errorf("output = %q", got)
-	}
-	if want := []string{`{"expected_hash":"aaa"}`, `{"expected_hash":"bbb"}`}; !reflect.DeepEqual(bodies, want) {
-		t.Errorf("bodies = %v, want %v", bodies, want)
-	}
-	// A bad argument anywhere releases nothing.
-	paths = nil
-	for _, bad := range []string{"not-a-key", "WP-14"} {
-		if err := cmdSafetyRelease(c, []string{"WP-12@aaa", bad}); err == nil {
-			t.Errorf("%q accepted", bad)
+	run := func(args ...string) (string, error) {
+		var out, errBuf bytes.Buffer
+		c, err := newCLI(&out, &errBuf)
+		if err != nil {
+			t.Fatal(err)
 		}
+		err = cmdSafetyRelease(c, args)
+		return out.String(), err
 	}
-	if len(paths) != 0 {
-		t.Errorf("released before refusing a bad argument: %v", paths)
+
+	// Missing --hash and --force must fail without sending any request.
+	if _, err := run("WP-12"); err == nil || len(gotReqs) != 0 {
+		t.Fatalf("missing hash/force: err=%v reqs=%v", err, gotReqs)
 	}
-	// A later failure still says what was released.
-	err = cmdSafetyRelease(c, []string{"WP-12@aaa", "WP-99@ccc"})
-	if err == nil || !strings.Contains(err.Error(), "WP-99") || !strings.Contains(err.Error(), "WP-12: safety screen released") {
-		t.Errorf("partial failure = %v", err)
+	// Bad later key must fail validation BEFORE any POST is sent.
+	if _, err := run("--force", "WP-12", "not-a-key"); err == nil || len(gotReqs) != 0 {
+		t.Fatalf("bad second key sent requests: err=%v reqs=%v", err, gotReqs)
+	}
+	// Single key with --hash sends expected_hash.
+	out, err := run("wp-12", "--hash", "abc123")
+	if err != nil {
+		t.Fatalf("--hash release: %v", err)
+	}
+	if len(gotReqs) != 1 || gotReqs[0].path != "POST /api/v1/issues/WP-12/safety/release" || gotReqs[0].body["expected_hash"] != "abc123" {
+		t.Fatalf("--hash request = %+v", gotReqs)
+	}
+	if !strings.Contains(out, "WP-12: safety screen released (task remains unreviewed).") {
+		t.Errorf("--hash output = %q", out)
+	}
+
+	// Multiple keys with --force sends force:true for each key.
+	gotReqs = nil
+	out, err = run("--force", "wp-12", "WP-13")
+	if err != nil {
+		t.Fatalf("--force release: %v", err)
+	}
+	if len(gotReqs) != 2 || gotReqs[0].body["force"] != true || gotReqs[1].body["force"] != true {
+		t.Fatalf("--force requests = %+v", gotReqs)
+	}
+	if !strings.Contains(out, "WP-12: safety screen released (task remains unreviewed).") ||
+		!strings.Contains(out, "WP-13: no safety screen hold was waiting.") {
+		t.Errorf("--force output = %q", out)
+	}
+
+	// If a later key fails on the server, already-released keys are still printed.
+	gotReqs = nil
+	out, err = run("--force", "WP-12", "WP-999")
+	if err == nil {
+		t.Fatal("expected error for WP-999")
+	}
+	if !strings.Contains(out, "WP-12: safety screen released (task remains unreviewed).") {
+		t.Errorf("partial failure hid earlier release: %q", out)
 	}
 }
 
