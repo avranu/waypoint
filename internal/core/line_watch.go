@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -176,6 +177,82 @@ type lineRef struct {
 
 func (l lineRef) key() string {
 	return fmt.Sprintf("%s%d:%s:%s", lineStalledKey, l.forge, strings.ToLower(l.repo), l.base)
+}
+
+func parseLineStalledKey(key string) (lineRef, bool) {
+	rest, ok := strings.CutPrefix(key, lineStalledKey)
+	if !ok {
+		return lineRef{}, false
+	}
+	fs, afterForge, ok := strings.Cut(rest, ":")
+	if !ok {
+		return lineRef{}, false
+	}
+	forge, err := strconv.ParseInt(fs, 10, 64)
+	if err != nil || forge <= 0 {
+		return lineRef{}, false
+	}
+	repo, base, ok := strings.Cut(afterForge, ":")
+	if !ok || repo == "" || base == "" {
+		return lineRef{}, false
+	}
+	return lineRef{forge: forge, repo: repo, base: base}, true
+}
+
+// expireClearedLines expires open "Nothing is merging" requests whose merge
+// line no longer has any armed open/draft pull requests or has merged a pull
+// request since the alert was filed (WP-2209).
+func (s *Service) expireClearedLines(ctx context.Context) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, tool_use_id, created_at FROM requests WHERE state = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND tool_use_id LIKE ? ORDER BY id`, RequestOpen, lineStalledKey+"%")
+	if err != nil {
+		s.log.WarnContext(ctx, "find stalled line requests", "err", err)
+		return
+	}
+	type item struct {
+		id        int64
+		key       string
+		createdAt int64
+	}
+	var list []item
+	for rows.Next() {
+		var x item
+		if rows.Scan(&x.id, &x.key, &x.createdAt) == nil {
+			list = append(list, x)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		s.log.WarnContext(ctx, "read stalled line requests", "err", err)
+		return
+	}
+	rows.Close()
+	for _, x := range list {
+		ref, ok := parseLineStalledKey(x.key)
+		if !ok {
+			continue
+		}
+		var hasArmed bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND armed_at IS NOT NULL AND state IN ('open','draft'))`,
+			ref.forge, ref.repo, ref.base).Scan(&hasArmed); err != nil {
+			continue
+		}
+		var mergedSince bool
+		if hasArmed {
+			if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged' AND merged_at IS NOT NULL AND merged_at > ?)`,
+				ref.forge, ref.repo, ref.base, x.createdAt).Scan(&mergedSince); err != nil {
+				continue
+			}
+		}
+		if hasArmed && !mergedSince {
+			continue
+		}
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			_, err := s.expireRequests(ctx, t, `r.id = ?`, []any{x.id}, lineMovingAgain, false, s.nowMS())
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "expire a cleared line's request", "request", x.id, "line", x.key, "err", err)
+		}
+	}
 }
 
 // watchLines frees the merge lines that have armed pull requests and none of

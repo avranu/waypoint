@@ -77,6 +77,9 @@ type (
 	stackParentHint int64
 	// retitleHint marks an issue whose long title text a model should shorten.
 	retitleHint struct{}
+	// babysitRequestHint marks a newly created auto:babysit-* request so
+	// dispatch can close any older superseded request on the same PR.
+	babysitRequestHint bool
 )
 
 // withHint attaches v to e and returns e, for building an Event in a call.

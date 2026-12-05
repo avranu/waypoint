@@ -1725,10 +1725,11 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 // requests (WP-D16): runner jobs that finish update the requests they ran
 // for, and what an actor does in a session is recorded on it.
 func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Event) {
+	nudgeWatches := false
 	for _, e := range events {
 		switch e.Kind {
-		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvIssueStatus:
-			s.nudgeRequestWatches()
+		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvBabysit, EvPRComment:
+			nudgeWatches = true
 		case EvRunnerJobFinished:
 			s.watchJobFinished(ctx, e)
 			s.requestJobFinished(ctx, e)
@@ -1743,13 +1744,21 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 			s.codeAuditEvent(ctx, e)
 		case EvRunnerJobUpdated:
 			s.requestJobStarted(ctx, e)
-		case EvRequestCreated, EvRequestUpdated:
+		case EvRequestCreated:
+			if hint[babysitRequestHint](e) {
+				nudgeWatches = true
+			}
+			s.notifyRequestEvent(ctx, e)
+		case EvRequestUpdated:
 			s.notifyRequestEvent(ctx, e)
 		}
 		switch e.Kind {
 		case EvSessionFinished, EvRequestUpdated:
 			s.followUpEvents(ctx, e)
 		}
+	}
+	if nudgeWatches {
+		s.nudgeRequestWatches()
 	}
 	if actor != nil && actor.Session != 0 {
 		s.recordSessionEvents(ctx, actor, events)

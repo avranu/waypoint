@@ -305,6 +305,57 @@ func (s *Service) closeRequestTx(ctx context.Context, t *tx, id int64, how, note
 	return true, nil
 }
 
+// closeStaleRequestTx dismisses an open request that is no longer relevant
+// (PR merged/closed, issue done/cancelled, or superseded by a newer request,
+// WP-2209). It always sets state = dismissed and delivered_at = now so agents
+// are never woken or re-prompted and session follow-ups are not triggered.
+func (s *Service) closeStaleRequestTx(ctx context.Context, t *tx, id int64, note string) (bool, error) {
+	var number int
+	var kind, title, agent, key string
+	var user int64
+	var project, session sql.NullInt64
+	err := t.QueryRowContext(ctx, `SELECT r.number, r.kind, r.title, r.agent, r.user_id, r.project_id, r.session_id, coalesce(p.key, '') FROM requests r LEFT JOIN projects p ON p.id = r.project_id
+		WHERE r.id = ? AND r.state = 'open'`, id).Scan(&number, &kind, &title, &agent, &user, &project, &session, &key)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	now := s.nowMS()
+	res, err := t.ExecContext(ctx, `UPDATE requests SET state = ?, decision = ?, note = ?, decided_at = ?, delivered_at = ?, snoozed_until = NULL, updated_at = ? WHERE id = ? AND state = 'open'`,
+		RequestDismissed, closedByWatch, note, now, now, now, id)
+	if err != nil {
+		return false, err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return false, nil
+	}
+	ref := requestRef(key, number)
+	e := requestEvent(EvRequestUpdated, id, ref, number, kind, RequestDismissed, user, project, session, title, agent)
+	e.Data["decision"] = closedByWatch
+	e.Data["note"] = note
+	e.Data["stale"] = true
+	t.emit(e)
+	t.audit(AuditEntry{Action: "request." + closedByWatch, Category: AuditApproval, ProjectID: derefInt(ptrInt(project)), TargetType: "request", TargetID: id,
+		Target: ref + " " + title, URL: "/requests/" + ref, Detail: excerpt(note, 200), About: agent})
+	return true, nil
+}
+
+func (s *Service) closeStaleRequest(ctx context.Context, id int64, note string) bool {
+	var closed bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		var err error
+		closed, err = s.closeStaleRequestTx(ctx, t, id, note)
+		return err
+	})
+	if err != nil {
+		s.log.WarnContext(ctx, "close a stale request", "request", id, "err", err)
+		return false
+	}
+	return closed
+}
+
 // toolDedupe identifies a tool call: a refused call's request and a later run
 // of the same call have the same key.
 func toolDedupe(tool string, input json.RawMessage) string {
@@ -375,9 +426,14 @@ func (s *Service) closeRanInSession(ctx context.Context, t *tx, x *AgentSession,
 }
 
 // nudgeRequestWatches checks the conditions that need no network (a pull
-// request merged, an issue done) soon, after something changed.
+// request merged or closed, an issue done or cancelled, a babysit or line
+// request superseded) soon, after something changed.
 func (s *Service) nudgeRequestWatches() {
-	s.goBG(func() { s.checkRequestWatches(context.Background(), false) })
+	s.goBG(func() {
+		ctx := context.Background()
+		s.checkRequestWatches(ctx, false)
+		s.closeStaleRequests(ctx)
+	})
 }
 
 // CheckRequestWatches is the minute sweep: every condition of an open
@@ -560,35 +616,112 @@ const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
 		  AND x.branch != pr.base_ref
 	) ORDER BY id LIMIT 200`
 
+const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
+	FROM requests r
+	JOIN agent_sessions x ON x.id = r.session_id
+	JOIN pull_requests pr ON pr.repo = x.repo COLLATE NOCASE AND pr.head_ref = x.branch
+	WHERE r.state = 'open' AND r.kind IN ('question', 'permission', 'change') AND r.session_id IS NOT NULL
+	  AND x.branch != '' AND pr.state = 'closed' AND pr.closed_at IS NOT NULL AND pr.closed_at >= r.created_at
+	  AND x.branch != pr.base_ref
+	  AND NOT EXISTS (
+	    SELECT 1 FROM pull_requests op
+	    WHERE op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
+	  )
+	ORDER BY r.id LIMIT 200`
+
+const closeStaleIssuesSQL = `SELECT r.id, p.key || '-' || i.number, st.name
+	FROM requests r
+	JOIN issues i ON i.id = r.issue_id
+	JOIN projects p ON p.id = i.project_id
+	JOIN statuses st ON st.id = i.status_id
+	WHERE r.state = 'open' AND r.issue_id IS NOT NULL
+	  AND st.category IN ('done', 'canceled')
+	  AND i.resolved_at IS NOT NULL AND i.resolved_at >= r.created_at
+	  AND (st.category = 'canceled' OR r.kind IN ('question', 'permission', 'change'))
+	ORDER BY r.id LIMIT 200`
+
 func (s *Service) closeStaleRequests(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, closeStaleRequestsSQL)
-	if err != nil {
-		s.log.WarnContext(ctx, "find stale requests", "err", err)
-		return
-	}
-	type stale struct {
-		id     int64
-		repo   string
-		number int
-	}
-	var list []stale
-	for rows.Next() {
-		var x stale
-		if err := rows.Scan(&x.id, &x.repo, &x.number); err != nil {
-			rows.Close()
+	s.closeStalePRRequests(ctx, closeStaleRequestsSQL, "Closed automatically: pull request %s#%d merged since this was asked, so it is moot.")
+	s.closeStalePRRequests(ctx, closeStaleClosedBranchPRsSQL, "Closed automatically: pull request %s#%d was closed without merging, so it is moot.")
+	s.closeStaleIssueRequests(ctx)
+	s.closeStaleBabysitRequests(ctx)
+	s.expireClearedLines(ctx)
+}
+
+func (s *Service) closeStalePRRequests(ctx context.Context, query, noteFmt string) {
+	for {
+		rows, err := s.db.R.QueryContext(ctx, query)
+		if err != nil {
+			s.log.WarnContext(ctx, "find stale requests", "err", err)
 			return
 		}
-		list = append(list, x)
+		type stale struct {
+			id     int64
+			repo   string
+			number int
+		}
+		var list []stale
+		for rows.Next() {
+			var x stale
+			if err := rows.Scan(&x.id, &x.repo, &x.number); err != nil {
+				rows.Close()
+				return
+			}
+			list = append(list, x)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			s.log.WarnContext(ctx, "read stale requests", "err", err)
+			return
+		}
+		rows.Close()
+		closed := 0
+		for _, x := range list {
+			if s.closeStaleRequest(ctx, x.id, fmt.Sprintf(noteFmt, x.repo, x.number)) {
+				closed++
+			}
+		}
+		if len(list) < 200 || closed == 0 {
+			return
+		}
 	}
-	rows.Close()
-	for _, x := range list {
-		note := fmt.Sprintf("Closed automatically: pull request %s#%d merged since this was asked, so it is moot.", x.repo, x.number)
-		err := s.write(ctx, SystemActor(), func(t *tx) error {
-			_, err := s.closeRequestTx(ctx, t, x.id, closedByWatch, note, false)
-			return err
-		})
+}
+
+func (s *Service) closeStaleIssueRequests(ctx context.Context) {
+	for {
+		rows, err := s.db.R.QueryContext(ctx, closeStaleIssuesSQL)
 		if err != nil {
-			s.log.WarnContext(ctx, "close a stale request", "request", x.id, "err", err)
+			s.log.WarnContext(ctx, "find stale issue requests", "err", err)
+			return
+		}
+		type stale struct {
+			id          int64
+			key, status string
+		}
+		var list []stale
+		for rows.Next() {
+			var x stale
+			if err := rows.Scan(&x.id, &x.key, &x.status); err != nil {
+				rows.Close()
+				return
+			}
+			list = append(list, x)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			s.log.WarnContext(ctx, "read stale issue requests", "err", err)
+			return
+		}
+		rows.Close()
+		closed := 0
+		for _, x := range list {
+			note := fmt.Sprintf("Closed automatically: %s is %s, so this request is no longer relevant.", x.key, x.status)
+			if s.closeStaleRequest(ctx, x.id, note) {
+				closed++
+			}
+		}
+		if len(list) < 200 || closed == 0 {
+			return
 		}
 	}
 }

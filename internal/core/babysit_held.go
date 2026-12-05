@@ -544,6 +544,9 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 	if state != RequestAnswered && state != RequestDismissed {
 		return
 	}
+	if dec, _ := e.Data["decision"].(string); dec == closedByWatch {
+		return
+	}
 	id, _ := e.Data["request"].(int64)
 	var key, answer string
 	if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT tool_use_id, answer FROM requests WHERE id = ?`, id).Scan(&key, &answer) != nil {

@@ -179,7 +179,7 @@ func TestTaskSummaryWithMoreAsksThanARequestHolds(t *testing.T) {
 	if err := file(asks); err != nil {
 		t.Fatalf("filing more asks than a request holds: %v, want the refusal logged", err)
 	}
-	if !strings.Contains(logs.String(), "summary asks refused") || !strings.Contains(logs.String(), "full=false") {
+	if !strings.Contains(logs.String(), "summary asks refused") {
 		t.Fatalf("the refusal isn't logged: %q", logs.String())
 	}
 	if err := file(asks[:maxRequestQuestions]); err != nil {
@@ -194,13 +194,14 @@ func TestTaskSummaryWithMoreAsksThanARequestHolds(t *testing.T) {
 	}
 }
 
-// A person with the most requests open gets no auto request from a summary,
-// and the Stop still succeeds.
-func TestTaskSummaryAsksAtTheOpenRequestCap(t *testing.T) {
+// Open requests have no 200-request cap: creating more than 200 open requests
+// and filing summary asks past 200 both succeed (WP-2209).
+func TestTaskSummaryAsksPast200OpenRequests(t *testing.T) {
 	te := newTaskEnv(t, "")
 	logs := &bytes.Buffer{}
 	te.s.log = slog.New(slog.NewTextHandler(logs, nil))
-	for i := range maxRequestsOpenIn {
+	const existing = 205
+	for i := range existing {
 		title := fmt.Sprintf("Open question number %d zq%dx", i, i*7919)
 		if _, _, err := te.s.CreateRequest(te.ctx, te.ag, RequestInput{Kind: RequestQuestion, Title: title, Questions: []Question{{Question: title}}}); err != nil {
 			t.Fatalf("request %d: %v", i, err)
@@ -211,17 +212,17 @@ func TestTaskSummaryAsksAtTheOpenRequestCap(t *testing.T) {
 	if err := te.s.db.R.QueryRow(`SELECT count(*) FROM requests WHERE source = ?`, requestAuto).Scan(&n); err != nil {
 		t.Fatal(err)
 	}
-	if n != 0 {
-		t.Errorf("auto requests = %d at the cap, want 0", n)
+	if n != 1 {
+		t.Errorf("auto requests = %d past 200 open requests, want 1", n)
 	}
 	var summaries, linked int
 	if err := te.s.db.R.QueryRow(`SELECT count(*), count(request_id) FROM task_summaries`).Scan(&summaries, &linked); err != nil {
 		t.Fatal(err)
 	}
-	if summaries != 1 || linked != 0 {
-		t.Errorf("summaries = %d with %d linked to a request, want 1 with none", summaries, linked)
+	if summaries != 1 || linked != 1 {
+		t.Errorf("summaries = %d with %d linked to a request, want 1 with 1", summaries, linked)
 	}
-	if !strings.Contains(logs.String(), "summary asks refused") || !strings.Contains(logs.String(), "full=true") {
-		t.Errorf("the open-cap refusal isn't logged: %q", logs.String())
+	if strings.Contains(logs.String(), "summary asks refused") {
+		t.Errorf("unexpected refusal log: %q", logs.String())
 	}
 }

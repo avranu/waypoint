@@ -57,18 +57,8 @@ const (
 	maxRequestTotal     = 1 << 20
 	maxCellOutput       = 256 << 10
 	permissionDedupe    = 10 * time.Minute
-	maxRequestsOpenIn   = 200
 	maxRequestQuestions = 8
 )
-
-// errRequestsFull is what a request refused for the open cap matches (errors.Is),
-// so a caller that must not fail on that can tell it from any other invalid input.
-var errRequestsFull = errors.New("too many open requests")
-
-type requestsFullError struct{ invalid error }
-
-func (e *requestsFullError) Error() string   { return e.invalid.Error() }
-func (e *requestsFullError) Unwrap() []error { return []error{errRequestsFull, e.invalid} }
 
 // Question is one thing asked: free text, or one or several choices.
 type Question struct {
@@ -1101,13 +1091,6 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 			return 0, false, err
 		}
 	}
-	var open int
-	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE user_id = ? AND state = 'open'`, actor.ID()).Scan(&open); err != nil {
-		return 0, false, err
-	}
-	if open >= maxRequestsOpenIn {
-		return 0, false, &requestsFullError{invalid("%d requests are already waiting; decide or dismiss some first", open)}
-	}
 	var number int
 	scope := actor.ID()
 	scopeExpr := "-?"
@@ -1175,7 +1158,11 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		t.emit(requestEvent(EvRequestUpdated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName()))
 		return id, true, nil
 	}
-	t.emit(requestEvent(EvRequestCreated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName()))
+	e := requestEvent(EvRequestCreated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName())
+	if !sessionID.Valid && actor.AgentName() == "waypoint/babysit" && strings.HasPrefix(in.ToolUseID, "auto:babysit-") {
+		withHint(e, babysitRequestHint(true))
+	}
+	t.emit(e)
 	return id, true, nil
 }
 
