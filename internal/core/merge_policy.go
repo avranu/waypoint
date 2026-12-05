@@ -425,8 +425,6 @@ func autoArmSkip(pr *PullRequest, pol MergePolicy) string {
 	switch {
 	case !pol.AutoMerge:
 		return "Merge automatically is off"
-	case pr.Outside:
-		return "from outside (waits for a person to approve it)"
 	case pr.State != "open":
 		return "a " + pr.State + " pull request"
 	case pr.SupersededAt != nil:
@@ -435,6 +433,8 @@ func autoArmSkip(pr *PullRequest, pol MergePolicy) string {
 		return "its source repository isn't known (it may be a fork)"
 	case !strings.EqualFold(pr.headRepo, pr.Repo):
 		return "from a fork (" + forkName(pr.headRepo) + ")"
+	case pr.Outside:
+		return "from outside (waits for a person to approve it)"
 	case releaseTitleRE.MatchString(strings.TrimSpace(pr.Title)),
 		strings.HasPrefix(strings.ToLower(pr.HeadRef), "release-please--"):
 		return "a release pull request"
