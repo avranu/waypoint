@@ -272,6 +272,7 @@ func TestQueuedAuditRechecksOwner(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	ae.s.Wait()
 	// It waits for a retry, its first job gone.
 	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runner_jobs WHERE source = ?`, auditSource); err != nil {
 		t.Fatal(err)
