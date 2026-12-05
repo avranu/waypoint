@@ -236,7 +236,7 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 		if err != nil {
 			return err
 		}
-		res, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ? AND ended_at IS NULL AND owner_id = ?`,
+		res, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, owner_project_id = 0, updated_at = ? WHERE id = ? AND ended_at IS NULL AND owner_id = ?`,
 			fb, s.nowMS(), b.ID, oldOwner)
 		if err != nil {
 			return err
@@ -266,7 +266,7 @@ func (s *Service) maybeRecoverBabysitOwner(ctx context.Context, b *Babysit, pr *
 	if !updated {
 		return false
 	}
-	b.ownerID = fb
+	b.ownerID, b.ownerProject = fb, 0
 	b.Owner = newRef
 	s.log.InfoContext(ctx, "babysit recovered onto project runner owner", "repo", pr.Repo, "number", pr.Number, "babysit", b.ID, "from", oldOwner, "to", fb)
 	return true
@@ -319,9 +319,28 @@ func (s *Service) isForgeAgentAccount(ctx context.Context, f *Forge, pr *PullReq
 // request (pr.Agent) needs only its branch in the repository, as before
 // WP-2152: whoever pushed that branch can push to the repository. Editor
 // opt-in is never honored for the forge's mirror account or a mirror copy
-// (optInAuthorAllowed).
+// (optInAuthorAllowed). With a babysit, its owner must still be allowed the
+// work (babysitOwnerAccess), so every round, recovery and held push that asks
+// the gate asks that too.
 func (s *Service) babysitGateFor(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
+	if why, transient := s.babysitOwnerAccess(ctx, b, pr); why != "" {
+		return why, transient
+	}
 	return s.babysitGateCheck(ctx, b, pr, false)
+}
+
+// babysitOwnerAccess is whether b's rounds may still go to its owner's
+// runners: the owner is enabled and a member of the project the babysit was
+// started for (an automation's), or else of a project the pull request's
+// repository is attached to (WP-2190). Any babysit, whoever started it: a
+// person who left the project gets no more of its work packets or push
+// jobs. "" when allowed, or when b has no owner yet.
+func (s *Service) babysitOwnerAccess(ctx context.Context, b *Babysit, pr *PullRequest) (why string, transient bool) {
+	if b == nil || b.ownerID == 0 {
+		return "", false
+	}
+	_, why, transient = s.runnerOwnerAccess(ctx, b.ownerID, b.ownerProject, pr.ForgeID, pr.Repo)
+	return why, transient
 }
 
 // babysitStartGate is the up-front gate run by StartBabysit: refuses explicit

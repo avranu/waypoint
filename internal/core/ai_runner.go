@@ -291,50 +291,56 @@ func (s *Service) cancelBotRunJobs(ctx context.Context, runID int64) {
 // still has access to projectID (when projectID != 0). Returns the user on
 // success or a human-readable denial reason otherwise (WP-2190).
 func (s *Service) runnerOwnerCheck(ctx context.Context, ownerID, projectID int64) (*User, string) {
+	u, denied, _ := s.runnerOwnerAccess(ctx, ownerID, projectID, 0, "")
+	return u, denied
+}
+
+// runnerOwnerAccess is whether work may still go to ownerID's runners: the
+// owner is enabled and, with projectID, has a role in that project, or else,
+// with repo, is a member of a project repo is attached to (an admin always
+// is). Every place that queues work on a runner whose owner was fixed
+// earlier (an automation's saver, a babysit's or an audit's owner) asks it
+// again before each job, as people leave projects in between (WP-2190). It
+// returns the user, or why not and whether that is only a failed read
+// (transient), worth trying again.
+func (s *Service) runnerOwnerAccess(ctx context.Context, ownerID, projectID, forgeID int64, repo string) (*User, string, bool) {
 	u, err := s.userByID(ctx, s.db.R, ownerID)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read runner owner", "owner", ownerID, "project", projectID, "err", err)
+			return nil, "its runner owner couldn't be read, so it isn't handed to a coding agent on a runner", true
 		}
-		return nil, "this rule's runner owner couldn't be verified, so it isn't handed to a coding agent on a runner"
+		return nil, "its runner owner is gone, so it isn't handed to a coding agent on a runner", false
 	}
 	if u.Disabled {
-		return nil, fmt.Sprintf("%s's account is disabled, so their runners aren't used for this rule", u.DisplayName)
+		return nil, fmt.Sprintf("%s's account is disabled, so their runners aren't used for it", u.DisplayName), false
 	}
-	if projectID != 0 {
+	switch {
+	case projectID != 0:
 		role, err := s.projectRole(ctx, s.db.R, &Actor{User: u}, projectID)
 		if err != nil {
 			if readFault(err) {
 				s.log.WarnContext(ctx, "read runner owner project role", "owner", ownerID, "project", projectID, "err", err)
+				return nil, "whether its runner owner is a member of this project couldn't be read, so it isn't handed to a coding agent on a runner", true
 			}
-			return nil, "whether this rule's runner owner is a member of this project couldn't be read, so it isn't handed to a coding agent on a runner"
+			return nil, "its project is gone, so it isn't handed to a coding agent on a runner", false
 		}
 		if role == RoleNone {
-			return nil, fmt.Sprintf("%s isn't a member of this project anymore, so their runners aren't used for this rule", u.DisplayName)
+			return nil, fmt.Sprintf("%s isn't a member of this project anymore, so their runners aren't used for it", u.DisplayName), false
+		}
+	case repo != "" && !u.IsAdmin:
+		var attached, member int
+		if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), count(m.user_id) FROM project_repos r
+			LEFT JOIN project_members m ON m.project_id = r.project_id AND m.user_id = ?
+			WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE`, ownerID, forgeID, repo).Scan(&attached, &member); err != nil {
+			s.log.WarnContext(ctx, "read runner owner's access to a repository", "owner", ownerID, "repo", repo, "err", err)
+			return nil, "whether its runner owner is a member of this repository's projects couldn't be read, so it isn't handed to a coding agent on a runner", true
+		}
+		if attached > 0 && member == 0 {
+			return nil, fmt.Sprintf("%s isn't a member of this repository's projects anymore, so their runners aren't used for it", u.DisplayName), false
 		}
 	}
-	return u, ""
-}
-
-// runnerOwnerRepoCheck is runnerOwnerCheck for work on a repository: the
-// owner must have access to one of the projects it is attached to. It
-// returns the denial reason, "" when allowed.
-func (s *Service) runnerOwnerRepoCheck(ctx context.Context, ownerID, forgeID int64, repo string) string {
-	u, denied := s.runnerOwnerCheck(ctx, ownerID, 0)
-	if denied != "" || u.IsAdmin {
-		return denied
-	}
-	var attached, member int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*), count(m.user_id) FROM project_repos r
-		LEFT JOIN project_members m ON m.project_id = r.project_id AND m.user_id = ?
-		WHERE r.forge_id = ? AND r.repo = ? COLLATE NOCASE`, ownerID, forgeID, repo).Scan(&attached, &member); err != nil {
-		s.log.WarnContext(ctx, "read runner owner's access to a repository", "owner", ownerID, "repo", repo, "err", err)
-		return "whether this rule's runner owner is a member of this repository's projects couldn't be read, so it isn't handed to a coding agent on a runner"
-	}
-	if attached > 0 && member == 0 {
-		return fmt.Sprintf("%s isn't a member of this repository's projects anymore, so their runners aren't used for this rule", u.DisplayName)
-	}
-	return ""
+	return u, "", false
 }
 
 // runnerAttempt asks one runner entry. It returns the attempt for the run's

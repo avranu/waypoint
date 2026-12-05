@@ -160,3 +160,134 @@ func TestAutomationSurvivesUnreadableTriggeringUser(t *testing.T) {
 		t.Fatalf("run = %s %q", r.Status, r.Error)
 	}
 }
+
+// automationBabysit starts a babysit of #7 from a rule of be's project
+// that bob, an owner of it with a Claude runner, saved, and then removes
+// bob from the project. Bob is a viewer of another project the repository
+// is attached to as well (audit #2858.5).
+func automationBabysit(t *testing.T, be *bsEnv) (*Actor, *PullRequest) {
+	t.Helper()
+	pr := be.open()
+	bob := be.user("bob", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, "bob", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	other := be.project(be.admin, "Other", "kanban")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at) VALUES (?, ?, ?, 0)`, other.ID, be.f.ID, pr.Repo); err != nil {
+		t.Fatal(err)
+	}
+	// Only be's project reviews the pull request.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE automations SET enabled = 0 WHERE project_id = ?`, other.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := be.s.SetMember(be.ctx, be.admin, other.Key, "bob", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	yes := true
+	be.runner(bob, "bobs", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude", Version: "2.1", SignedIn: &yes}} })
+	a := &Automation{ID: 1, ProjectID: be.p.ID, Name: "Babysit", savedBy: bob.User.ID}
+	b, err := be.s.StartBabysit(be.ctx, &Actor{User: be.admin.User, Automation: a.ref()}, pr.ID, BabysitInput{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.ownerID != bob.User.ID || b.ownerProject != be.p.ID {
+		t.Fatalf("babysit owner = %d in project %d", b.ownerID, b.ownerProject)
+	}
+	be.s.Wait()
+	if err := be.s.RemoveMember(be.ctx, be.admin, be.p.Key, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	return bob, pr
+}
+
+// WP-2190, audit #2858.3 and .5: an automation's babysit stops sending
+// rounds to a saver removed from the rule's project, though they can still
+// see another project of the repository, and the refusal is handed to a
+// person once rather than repeated round after round.
+func TestAutomationBabysitRoundsRecheckSaver(t *testing.T) {
+	be := newBabysitEnv(t)
+	automationBabysit(t, be)
+	be.ci("7777777aaaa", CheckFailed)
+	for range 3 {
+		be.setClock(be.clockNow().Add(10 * time.Minute))
+		be.step()
+	}
+	b := be.babysit()
+	if n := len(be.jobs()); n != 0 {
+		t.Fatalf("removed saver's runner was given %d rounds", n)
+	}
+	if len(b.Rounds) != 1 || b.Rounds[0].Recoverable || b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "member") {
+		t.Fatalf("babysit = %s %q, rounds %+v", b.State, b.Wait, b.Rounds)
+	}
+}
+
+// WP-2190, audit #2858.1: a resumed babysit keeps the rule's project, so its
+// rounds still check the saver's membership.
+func TestResumedAutomationBabysitRechecksSaver(t *testing.T) {
+	be := newBabysitEnv(t)
+	bob, pr := automationBabysit(t, be)
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ? WHERE id = ?`, now, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE babysits SET state = ?, ended_at = ? WHERE pr_id = ?`, BabysitGaveUp, now, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if !be.s.resumeBabysit(be.ctx, pr.ID) {
+		t.Fatal("not resumed")
+	}
+	b := be.babysit()
+	if b.Via != viaResume || b.ownerID != bob.User.ID || b.ownerProject != be.p.ID {
+		t.Fatalf("resumed babysit = via %q owner %d project %d", b.Via, b.ownerID, b.ownerProject)
+	}
+	if why, _ := be.s.babysitGateFor(be.ctx, b, be.pr(7)); !strings.Contains(why, "member") {
+		t.Fatalf("resumed babysit's round gate = %q", why)
+	}
+}
+
+// WP-2190, audit #2858.2: a held change isn't pushed from a removed saver's
+// runner, even once a person approved it.
+func TestHeldPushRechecksSaver(t *testing.T) {
+	be := newBabysitEnv(t)
+	automationBabysit(t, be)
+	b := be.babysit()
+	r := &BabysitRound{N: 1, SHA: "7777777aaaa", Held: &HeldEdit{Files: []string{".github/workflows/ci.yml"}, Patch: "x", State: heldAsked}}
+	b.Rounds = append(b.Rounds, *r)
+	be.s.applyHeld(be.ctx, b, be.pr(7), &b.Rounds[len(b.Rounds)-1], true)
+	var n int
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT count(*) FROM runner_jobs WHERE source = ?`, babysitHeldSource).Scan(&n); err != nil {
+		t.Fatal(err)
+	}
+	if h := b.Rounds[len(b.Rounds)-1].Held; n != 0 || h.State != heldFailed || !strings.Contains(h.Why, "member") {
+		t.Fatalf("held push: %d jobs, %s %q", n, h.State, h.Why)
+	}
+}
+
+// WP-2190, audit #2858.4: an audit queued before its owner left the project
+// isn't handed to their runner afterwards.
+func TestQueuedAuditRechecksOwner(t *testing.T) {
+	ae := newAgentEnv(t)
+	bob, box, _ := removedSaver(t, ae, Action{Type: "audit", ID: "audit", Extra: map[string]any{"target": "recent", "since": "3d"}})
+	a, err := ae.s.RequestAudit(ae.ctx, bob, AuditInput{Project: ae.p.Key, Target: "recent", Since: "3d", Models: []string{"claude/sonnet"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// It waits for a retry, its first job gone.
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `DELETE FROM runner_jobs WHERE source = ?`, auditSource); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ae.s.db.W.ExecContext(ae.ctx, `UPDATE code_audits SET status = ?, job_id = NULL WHERE id = ?`, AuditQueued, a.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := ae.s.RemoveMember(ae.ctx, ae.admin, ae.p.Key, "bob"); err != nil {
+		t.Fatal(err)
+	}
+	ae.s.advanceAuditNow(ae.ctx, a.ID)
+	ae.work()
+	if w := ae.rpoll(bob, box); w.Job != nil {
+		t.Fatalf("removed owner's runner was handed the audit: %+v", w.Job)
+	}
+	if got := ae.audit(a.ID); got.Status != AuditFailed || !strings.Contains(got.Error, "member") {
+		t.Fatalf("audit = %s %q", got.Status, got.Error)
+	}
+}

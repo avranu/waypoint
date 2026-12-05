@@ -396,6 +396,12 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 	if why, _ := s.babysitGateFor(ctx, b, pr); why == "" {
 		s.maybeRecoverBabysitOwner(ctx, b, pr)
 	}
+	// The push goes to the owner's runner as a round does: one who left the
+	// project since gets none (WP-2190).
+	if why, _ := s.babysitOwnerAccess(ctx, b, pr); why != "" {
+		cant(why)
+		return
+	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitHeldSource, SourceID: b.ID,
 		Timeout: 10 * 60, ProjectID: projectID})
 	if err != nil {

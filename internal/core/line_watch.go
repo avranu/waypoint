@@ -100,7 +100,13 @@ func (s *Service) resumeBabysit(ctx context.Context, prID int64) bool {
 	if planningModel(model) {
 		model = ""
 	}
-	if _, err := s.startBabysit(ctx, SystemActor(), pr, owner, model, viaResume, b.Notify, false); err != nil {
+	// The new babysit keeps the project the old one's owner was held to (an
+	// automation's), so its rounds check the same membership (WP-2190).
+	ownerProject := b.ownerProject
+	if owner != b.ownerID {
+		ownerProject = 0
+	}
+	if _, err := s.startBabysit(ctx, SystemActor(), pr, owner, ownerProject, model, viaResume, b.Notify, false); err != nil {
 		s.log.WarnContext(ctx, "resume a babysit", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false
 	}

@@ -92,6 +92,9 @@ type Babysit struct {
 	// early is set while earlyRound sends a round before the head's CI
 	// finished, for the round it records.
 	early *earlyCI
+	// ownerProject is the project whose membership ownerID must keep (the
+	// starting automation's), 0 for any its repository is attached to.
+	ownerProject int64
 }
 
 // dependencyAgeRule is told to every round, the assessor's too: a version
@@ -215,7 +218,7 @@ type BabysitInput struct {
 
 const babysitCols = `b.id, b.pr_id, b.state, b.round, b.max_rounds, b.max_repeats, b.model, b.owner_id, coalesce(o.username, ''), coalesce(nullif(o.display_name, ''), o.username, ''),
 	coalesce(s.username, ''), b.started_agent, b.started_via, coalesce(b.session_id, 0), b.head_sha, b.round_sha, coalesce(b.job_id, 0), b.wait, b.streaks, b.rounds,
-	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs`
+	b.told, coalesce(b.synced_at, 0), b.end_reason, b.created_at, b.updated_at, b.ended_at, b.notify_end, b.blocking, b.fault_reruns, b.flake_rerun, coalesce(b.wait_at, b.updated_at), b.limited_until, b.limited_tries, coalesce(b.prev_streaks, ''), b.limited_at, b.author_handoffs, b.owner_project_id`
 
 const babysitFrom = ` FROM babysits b LEFT JOIN users o ON o.id = b.owner_id LEFT JOIN users s ON s.id = b.started_by`
 
@@ -226,7 +229,7 @@ func scanBabysit(sc interface{ Scan(...any) error }) (*Babysit, error) {
 	var ended sql.NullInt64
 	if err := sc.Scan(&b.ID, &b.PRID, &b.State, &b.Round, &b.MaxRounds, &b.MaxRepeats, &b.Model, &b.ownerID, &b.Owner.Username, &b.Owner.DisplayName,
 		&b.StartedBy, &b.Agent, &b.Via, &b.sessionID, &b.HeadSHA, &b.RoundSHA, &b.JobID, &b.Wait, &streaks, &rounds,
-		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs); err != nil {
+		&b.told, &b.syncedAt, &b.EndReason, &created, &updated, &ended, &b.Notify, &b.Blocking, &b.faultReruns, &b.flakeRerun, &waitAt, &b.limitedUntil, &b.limitTries, &b.prevStreaks, &b.limitedAt, &b.handoffs, &b.ownerProject); err != nil {
 		return nil, err
 	}
 	b.Owner.ID = b.ownerID
@@ -330,15 +333,12 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if pr.Outside {
 		return nil, invalid("this pull request is from outside and must be approved by a person before babysitting")
 	}
-	// The rule's saver may have been disabled or removed since (WP-2190).
+	// The rule's saver may have been disabled or removed since (WP-2190);
+	// the babysit keeps the rule's project, which each round checks again.
+	var ownerProject int64
 	if actor.Automation != nil {
-		var denied string
-		if pid := actor.Automation.ProjectID; pid != 0 {
-			_, denied = s.runnerOwnerCheck(ctx, owner, pid)
-		} else {
-			denied = s.runnerOwnerRepoCheck(ctx, owner, pr.ForgeID, pr.Repo)
-		}
-		if denied != "" {
+		ownerProject = actor.Automation.ProjectID
+		if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject, pr.ForgeID, pr.Repo); denied != "" {
 			return nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
 		}
 	}
@@ -392,7 +392,7 @@ func (s *Service) StartBabysit(ctx context.Context, actor *Actor, prID int64, in
 	if why, transient := s.babysitStartGate(ctx, gateTarget, pr); why != "" && !transient {
 		return nil, invalid("%s", why)
 	}
-	return s.startBabysitOpts(ctx, actor, pr, owner, strings.TrimSpace(in.Model), via, in.Notify || in.Blocking, in.Blocking, actor.Automation == nil)
+	return s.startBabysitOpts(ctx, actor, pr, owner, ownerProject, strings.TrimSpace(in.Model), via, in.Notify || in.Blocking, in.Blocking, actor.Automation == nil)
 }
 
 // planningModel: the model is Fable or Mythos, which a babysit never runs on.
@@ -401,11 +401,15 @@ func planningModel(model string) bool {
 	return strings.Contains(m, "fable") || strings.Contains(m, "mythos")
 }
 
-func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullRequest, owner int64, model, via string, notify, blocking bool) (*Babysit, error) {
-	return s.startBabysitOpts(ctx, actor, pr, owner, model, via, notify, blocking, false)
+// startBabysit starts a babysit with owner's runners doing its rounds.
+// ownerProject is the project owner must stay a member of (an automation's),
+// 0 for any project the repository is attached to; it is recorded only on a
+// new babysit.
+func (s *Service) startBabysit(ctx context.Context, actor *Actor, pr *PullRequest, owner, ownerProject int64, model, via string, notify, blocking bool) (*Babysit, error) {
+	return s.startBabysitOpts(ctx, actor, pr, owner, ownerProject, model, via, notify, blocking, false)
 }
 
-func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRequest, owner int64, model, via string, notify, blocking, resume bool) (*Babysit, error) {
+func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRequest, owner, ownerProject int64, model, via string, notify, blocking, resume bool) (*Babysit, error) {
 	if model != "" && !modelRE.MatchString(model) {
 		return nil, invalid("model %q isn't a model name", model)
 	}
@@ -450,11 +454,11 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 					if err != nil {
 						return err
 					}
-					if _, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, updated_at = ? WHERE id = ?`, owner, now, b.ID); err != nil {
+					if _, err := t.ExecContext(ctx, `UPDATE babysits SET owner_id = ?, owner_project_id = ?, updated_at = ? WHERE id = ?`, owner, ownerProject, now, b.ID); err != nil {
 						return err
 					}
 					oldName := cmp(b.Owner.Username, fmt.Sprintf("#%d", b.ownerID))
-					b.ownerID = owner
+					b.ownerID, b.ownerProject = owner, ownerProject
 					b.Owner = u.Ref()
 					if projectID, err := s.attachedProject(ctx, t, pr.ForgeID, pr.Repo); err == nil {
 						t.audit(AuditEntry{
@@ -553,9 +557,9 @@ func (s *Service) startBabysitOpts(ctx context.Context, actor *Actor, pr *PullRe
 		now := s.nowMS()
 		startedAgent := babysitStartedAgent(actor)
 		var id int64
-		if err := t.QueryRowContext(ctx, `INSERT INTO babysits(pr_id, state, max_rounds, max_repeats, model, owner_id, started_by, started_agent, started_via, session_id,
-			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
-			pr.ID, BabysitWatching, babysitMaxRounds, babysitMaxRepeats, model, owner, by, startedAgent, via, session, pr.HeadSHA,
+		if err := t.QueryRowContext(ctx, `INSERT INTO babysits(pr_id, state, max_rounds, max_repeats, model, owner_id, owner_project_id, started_by, started_agent, started_via, session_id,
+			head_sha, wait, created_at, updated_at, wait_at, notify_end, blocking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?) RETURNING id`,
+			pr.ID, BabysitWatching, babysitMaxRounds, babysitMaxRepeats, model, owner, ownerProject, by, startedAgent, via, session, pr.HeadSHA,
 			"starting", now, now, now, notify, blocking).Scan(&id); err != nil {
 			return err
 		}
@@ -1255,7 +1259,7 @@ func (s *Service) babysitArmedWithActor(ctx context.Context, actor *Actor, pr *P
 	if actor != nil && actor.Session != 0 {
 		sys.Session = actor.Session
 	}
-	if _, err := s.startBabysit(ctx, &sys, pr, owner, "", "automation", false, false); err != nil {
+	if _, err := s.startBabysit(ctx, &sys, pr, owner, 0, "", "automation", false, false); err != nil {
 		s.log.WarnContext(ctx, "babysit an armed pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false
 	}
@@ -2488,11 +2492,6 @@ func (s *Service) dispatchRound(ctx context.Context, b *Babysit, pr *PullRequest
 			s.log.WarnContext(ctx, "read the project to start a round", "repo", pr.Repo, "number", pr.Number, "err", err)
 		}
 		return dispatched{why: "its project couldn't be read"}
-	}
-	if b.Via == "automation" {
-		if denied := s.runnerOwnerRepoCheck(ctx, b.ownerID, pr.ForgeID, pr.Repo); denied != "" {
-			return dispatched{why: denied, recoverable: true}
-		}
 	}
 	job, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobAgent, OwnerID: b.ownerID, Input: raw, Source: babysitSource, SourceID: b.ID,
 		Timeout: roundWallTimeout(timeout), ProjectID: projectID})
