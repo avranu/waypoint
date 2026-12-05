@@ -1241,7 +1241,7 @@ func TestAutomationParallelConcurrencyLimitStopDryRunAndRepeatBlock(t *testing.T
 		}
 		row := x.rows[rowKey("fan", 1)]
 		if row == nil || row.Inputs["max_concurrency"] != tc.want {
-			t.Fatalf("%s: recorded max_concurrency = %v, want %d", tc.name, row.Inputs["max_concurrency"], tc.want)
+			t.Fatalf("%s: recorded row = %+v, want max_concurrency %d", tc.name, row, tc.want)
 		}
 	}
 
