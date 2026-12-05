@@ -254,16 +254,25 @@ func SetPasswordCostForTesting(timeCost, memoryKB uint32) (prevTime, prevMemory 
 }
 
 const (
-	argonThreads = 1
-	argonKeyLen  = 32
+	argonThreads    = 1
+	argonKeyLen     = 32
+	maxArgonWorkers = 4 // cap concurrent ~19 MiB Argon2id allocations (~76 MiB peak, WP-2036)
 )
+
+var argonSem = make(chan struct{}, maxArgonWorkers)
+
+func argonIDKey(password, salt []byte, timeCost, memory uint32, threads uint8, keyLen uint32) []byte {
+	argonSem <- struct{}{}
+	defer func() { <-argonSem }()
+	return argon2.IDKey(password, salt, timeCost, memory, threads, keyLen)
+}
 
 // HashPassword returns an argon2id PHC string.
 func HashPassword(pw string) string {
 	salt := make([]byte, 16)
 	rand.Read(salt)
 	t, m := argonTime.Load(), argonMemory.Load()
-	key := argon2.IDKey([]byte(pw), salt, t, m, argonThreads, argonKeyLen)
+	key := argonIDKey([]byte(pw), salt, t, m, argonThreads, argonKeyLen)
 	b64 := base64.RawStdEncoding
 	return fmt.Sprintf("$argon2id$v=19$m=%d,t=%d,p=%d$%s$%s", m, t, argonThreads, b64.EncodeToString(salt), b64.EncodeToString(key))
 }
@@ -285,7 +294,7 @@ func CheckPassword(hash, pw string) bool {
 	if err1 != nil || err2 != nil || len(want) == 0 || len(want) > 1024 {
 		return false
 	}
-	got := argon2.IDKey([]byte(pw), salt, t, m, p, uint32(len(want))) // #nosec G115 -- bounded above
+	got := argonIDKey([]byte(pw), salt, t, m, p, uint32(len(want))) // #nosec G115 -- bounded above
 	return subtle.ConstantTimeCompare(got, want) == 1
 }
 
@@ -892,6 +901,15 @@ func (s *Store) AcceptInvite(ctx context.Context, tok string, in AcceptInviteInp
 	if err := validatePassword(in.Password); err != nil {
 		return "", nil, err
 	}
+	// Check the link before Argon2id so invalid tokens don't consume password
+	// hashing work, and hash outside the write transaction so SQLite's single
+	// writer lock is never held across Argon2id (WP-2036).
+	if kind, _, _, _, err := s.loadLink(ctx, s.k.DB.R, tok); err != nil {
+		return "", nil, err
+	} else if kind != "invite" {
+		return "", nil, kernel.Invalid("not an invite link")
+	}
+	hash := HashPassword(in.Password)
 	var uid int64
 	err := s.k.Write(ctx, nil, func(t *kernel.Tx) error {
 		kind, _, email, isAdmin, err := s.loadLink(ctx, t, tok)
@@ -909,7 +927,7 @@ func (s *Store) AcceptInvite(ctx context.Context, tok string, in AcceptInviteInp
 		}
 		now := s.k.NowMS()
 		res, err := t.ExecContext(ctx, `INSERT INTO users(username, email, display_name, password_hash, is_admin, calendar_token, created_at, updated_at)
-			VALUES (?,?,?,?,?,?,?,?)`, in.Username, in.Email, in.DisplayName, HashPassword(in.Password), kernel.BoolInt(isAdmin), NewToken(""), now, now)
+			VALUES (?,?,?,?,?,?,?,?)`, in.Username, in.Email, in.DisplayName, hash, kernel.BoolInt(isAdmin), NewToken(""), now, now)
 		if err != nil {
 			if strings.Contains(err.Error(), "UNIQUE") {
 				return kernel.Invalid("that username or email is already taken")
@@ -936,6 +954,12 @@ func (s *Store) ResetPassword(ctx context.Context, tok, password string) error {
 	if err := validatePassword(password); err != nil {
 		return err
 	}
+	if kind, uid, _, _, err := s.loadLink(ctx, s.k.DB.R, tok); err != nil {
+		return err
+	} else if kind != "reset" || !uid.Valid {
+		return kernel.Invalid("not a password reset link")
+	}
+	hash := HashPassword(password)
 	return s.k.Write(ctx, nil, func(t *kernel.Tx) error {
 		kind, uid, _, _, err := s.loadLink(ctx, t, tok)
 		if err != nil {
@@ -945,7 +969,7 @@ func (s *Store) ResetPassword(ctx context.Context, tok, password string) error {
 			return kernel.Invalid("not a password reset link")
 		}
 		now := s.k.NowMS()
-		if _, err := t.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, HashPassword(password), now, uid.Int64); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, now, uid.Int64); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ?`, uid.Int64); err != nil {
@@ -978,9 +1002,10 @@ func (s *Service) ChangePassword(ctx context.Context, actor *kernel.Actor, oldPW
 	if err := validatePassword(newPW); err != nil {
 		return err
 	}
+	hash := HashPassword(newPW)
 	now := s.st.k.NowMS()
 	return s.st.k.Write(ctx, actor, func(t *kernel.Tx) error {
-		if _, err := t.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, HashPassword(newPW), now, u.ID); err != nil {
+		if _, err := t.ExecContext(ctx, `UPDATE users SET password_hash = ?, updated_at = ? WHERE id = ?`, hash, now, u.ID); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `DELETE FROM sessions WHERE user_id = ? AND token_hash != ?`, u.ID, actor.SessionHash); err != nil {

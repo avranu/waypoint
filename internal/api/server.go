@@ -61,9 +61,13 @@ type Server struct {
 	unknownUserLimiter     *rateLimiter // failed logins for unknown usernames (LRU-evicting; no enum oracle)
 	unknownUserAddrLimiter *rateLimiter // failed logins for unknown username + address
 	jobLimiter             *rateLimiter
+	passwordSem            chan struct{} // caps concurrent Argon2id checks on login/reauth/password-change (WP-2036)
+	untrustedProxyWarnOnce sync.Once
 	static                 *staticFiles
 	abandonedAfter         time.Duration
 }
+
+const maxConcurrentPasswordChecks = 4
 
 // defaultAbandonedAfter is Server.abandonedAfter unless a test shortens it.
 const defaultAbandonedAfter = 10 * time.Second
@@ -90,7 +94,9 @@ func New(svc *core.Service, cfg Config, log *slog.Logger) *Server {
 		userAddrLimiter:        newRateLimiter(30, 10*time.Minute),
 		unknownUserLimiter:     newEvictingRateLimiter(300, 10*time.Minute),
 		unknownUserAddrLimiter: newEvictingRateLimiter(30, 10*time.Minute),
-		jobLimiter:             newRateLimiter(core.JobTokenRateLimit, time.Minute), static: newStaticFiles(), abandonedAfter: defaultAbandonedAfter}
+		jobLimiter:             newRateLimiter(core.JobTokenRateLimit, time.Minute),
+		passwordSem:            make(chan struct{}, maxConcurrentPasswordChecks),
+		static:                 newStaticFiles(), abandonedAfter: defaultAbandonedAfter}
 }
 
 var (
@@ -283,22 +289,23 @@ func logPath(r *http.Request) string {
 	return r.URL.Path
 }
 
-// privateNets is what WAYPOINT_TRUST_PROXY=1 trusts: loopback and private
-// ranges, where a reverse proxy in front of Waypoint normally sits.
-var privateNets = []netip.Prefix{
+// loopbackNets is what WAYPOINT_TRUST_PROXY=1 trusts: loopback only. RFC1918
+// and ULA private ranges are intentionally excluded so LAN/VPN clients behind
+// a proxy cannot forge X-Forwarded-For to bypass per-IP lockout or impersonate
+// another session's SignedInFrom address; non-loopback proxies must be listed
+// explicitly by IP or CIDR (WP-2036).
+var loopbackNets = []netip.Prefix{
 	netip.MustParsePrefix("127.0.0.0/8"), netip.MustParsePrefix("::1/128"),
-	netip.MustParsePrefix("10.0.0.0/8"), netip.MustParsePrefix("172.16.0.0/12"),
-	netip.MustParsePrefix("192.168.0.0/16"), netip.MustParsePrefix("fc00::/7"),
 }
 
 // ParseTrustedProxies reads WAYPOINT_TRUST_PROXY: off ("" or 0), on (1:
-// loopback and private ranges), or a comma list of addresses and CIDRs.
+// loopback only), or a comma list of addresses and CIDRs.
 func ParseTrustedProxies(v string) ([]netip.Prefix, error) {
 	switch strings.ToLower(strings.TrimSpace(v)) {
 	case "", "0", "false", "no", "off":
 		return nil, nil
 	case "1", "true", "yes", "on":
-		return privateNets, nil
+		return loopbackNets, nil
 	}
 	var out []netip.Prefix
 	for _, f := range strings.Split(v, ",") {
@@ -351,6 +358,14 @@ func (s *Server) clientIP(r *http.Request) string {
 	// whichever path names it.
 	peer := canonicalIP(peerIP(r))
 	if !s.trusted(peer) {
+		if len(s.cfg.TrustedProxies) > 0 && r.Header.Get("X-Forwarded-For") != "" && s.log != nil {
+			if a, err := netip.ParseAddr(peer); err == nil && a.Unmap().IsPrivate() {
+				s.untrustedProxyWarnOnce.Do(func() {
+					s.log.Warn("ignoring X-Forwarded-For from untrusted private peer; WAYPOINT_TRUST_PROXY=1 trusts loopback only — set WAYPOINT_TRUST_PROXY to your reverse proxy IP or CIDR",
+						"peer", peer)
+				})
+			}
+		}
 		return peer
 	}
 	var hops []string
@@ -729,15 +744,10 @@ func (s *Server) loginAccount(ctx context.Context, login string) (loginAcct, err
 	return loginAcct{key: "name:" + strings.ToLower(strings.TrimSpace(login))}, nil
 }
 
-// loginBlocked reports whether a password attempt for acct from ip is
-// refused. The account-wide limit guards against a guesser rotating
-// addresses; it spares an address the account already signed in from.
-// An error looking for that session is returned, not taken as a yes or no.
-// The caller checks loginAddrBlocked first, before looking acct up.
-//
-// A refusal here counts against ip's own limit, so an address that keeps
-// sending attempts its account count refuses soon hits that limit, which
-// refuses before any database lookup.
+// loginUserLimiters returns the per-account and per-account-and-address
+// limiters for acct: known accounts use non-evicting tables (failing closed at
+// cap), while unknown usernames use LRU-evicting tables to avoid an account
+// enumeration oracle.
 func (s *Server) loginUserLimiters(acct loginAcct) (perUser, perUserAddr *rateLimiter) {
 	if acct.id == 0 {
 		return s.unknownUserLimiter, s.unknownUserAddrLimiter
@@ -745,31 +755,92 @@ func (s *Server) loginUserLimiters(acct loginAcct) (perUser, perUserAddr *rateLi
 	return s.userLimiter, s.userAddrLimiter
 }
 
-func (s *Server) loginBlocked(ctx context.Context, acct loginAcct, ip string) (bool, error) {
+// loginBeginIP atomically reserves an attempt slot against ip before any
+// database lookup, so a locked-out address is refused from memory and a burst
+// of concurrent requests cannot all slip past the per-IP limit (WP-2036).
+func (s *Server) loginBeginIP(ip string) (uint64, bool) {
+	return s.loginAddrLimiter.allowToken("login:" + ip)
+}
+
+func (s *Server) loginRefundIP(ip string, token uint64) {
+	s.loginAddrLimiter.refundToken("login:"+ip, token)
+}
+
+// loginBeginAccount atomically reserves per-account-and-address and per-account
+// slots after ipToken was reserved via loginBeginIP. The returned func keeps
+// the reservations when wrong is true and refunds them otherwise. Refusals by
+// the account limits intentionally keep ipToken counted against ip so hammering
+// hits the memory-only IP limit.
+func (s *Server) loginBeginAccount(ctx context.Context, acct loginAcct, ip string, ipToken uint64) (func(wrong bool), error) {
+	ipKey, pairKey, acctKey := "login:"+ip, "login-user:"+acct.key+"|"+ip, "login-user:"+acct.key
 	uLim, uaLim := s.loginUserLimiters(acct)
-	blocked := uaLim.blocked("login-user:" + acct.key + "|" + ip)
-	if !blocked && uLim.blocked("login-user:"+acct.key) {
+	uaToken, ok := uaLim.allowToken(pairKey)
+	if !ok {
+		return nil, errTooMany
+	}
+	uToken, uCounted := uLim.allowToken(acctKey)
+	if !uCounted {
 		spared, err := s.svc.SignedInFrom(ctx, acct.id, ip)
 		if err != nil {
-			return false, fmt.Errorf("checking for a session from this address: %w", err)
+			s.loginAddrLimiter.refundToken(ipKey, ipToken)
+			uaLim.refundToken(pairKey, uaToken)
+			return nil, fmt.Errorf("checking for a session from this address: %w", err)
 		}
-		blocked = !spared
+		if !spared {
+			uaLim.refundToken(pairKey, uaToken)
+			return nil, errTooMany
+		}
 	}
-	if blocked {
-		s.loginAddrLimiter.hit("login:" + ip)
+	return func(wrong bool) {
+		if wrong {
+			return
+		}
+		s.loginAddrLimiter.refundToken(ipKey, ipToken)
+		uaLim.refundToken(pairKey, uaToken)
+		if uCounted {
+			uLim.refundToken(acctKey, uToken)
+		}
+	}, nil
+}
+
+// loginBegin reserves per-IP, per-account-and-IP, and per-account lockout slots
+// in one flow for callers that already know the account (reauth).
+func (s *Server) loginBegin(ctx context.Context, acct loginAcct, ip string) (func(wrong bool), error) {
+	ipToken, ok := s.loginBeginIP(ip)
+	if !ok {
+		return nil, errTooMany
 	}
-	return blocked, nil
+	return s.loginBeginAccount(ctx, acct, ip, ipToken)
+}
+
+// acquirePasswordSlot bounds concurrent Argon2id checks on login/reauth so a
+// burst of parallel requests cannot spike memory (WP-2036). Cancelled requests
+// abort before entering Argon2id.
+func (s *Server) acquirePasswordSlot(ctx context.Context) error {
+	if s.passwordSem == nil {
+		return nil
+	}
+	select {
+	case s.passwordSem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (s *Server) releasePasswordSlot() {
+	if s.passwordSem != nil {
+		<-s.passwordSem
+	}
 }
 
 // loginAddrBlocked reports whether ip has used up its password attempts,
 // from memory alone, so a locked-out address costs no database lookup.
 func (s *Server) loginAddrBlocked(ip string) bool { return s.loginAddrLimiter.blocked("login:" + ip) }
 
-func (s *Server) loginFailed(acct loginAcct, ip string) {
-	s.loginAddrLimiter.hit("login:" + ip)
-	uLim, uaLim := s.loginUserLimiters(acct)
-	uLim.hit("login-user:" + acct.key)
-	uaLim.hit("login-user:" + acct.key + "|" + ip)
+type limiterHit struct {
+	at time.Time
+	id uint64
 }
 
 type rateLimiter struct {
@@ -777,26 +848,57 @@ type rateLimiter struct {
 	limit       int
 	window      time.Duration
 	evictOldest bool
-	hits        map[string][]time.Time
+	nextID      uint64
+	hits        map[string][]limiterHit
 }
 
 func newRateLimiter(limit int, window time.Duration) *rateLimiter {
-	return &rateLimiter{limit: limit, window: window, hits: map[string][]time.Time{}}
+	return &rateLimiter{limit: limit, window: window, hits: map[string][]limiterHit{}}
 }
 
 func newEvictingRateLimiter(limit int, window time.Duration) *rateLimiter {
-	return &rateLimiter{limit: limit, window: window, evictOldest: true, hits: map[string][]time.Time{}}
+	return &rateLimiter{limit: limit, window: window, evictOldest: true, hits: map[string][]limiterHit{}}
 }
 
 // allow records an attempt and reports whether it is within the limit,
 // as one step, so a burst of concurrent requests can't all slip through.
 func (l *rateLimiter) allow(key string) bool {
+	_, ok := l.allowToken(key)
+	return ok
+}
+
+// allowToken atomically checks the limit and records an attempt, returning a
+// unique token that refundToken can remove if the attempt should not stay
+// counted (e.g., right password or server error).
+func (l *rateLimiter) allowToken(key string) (uint64, bool) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	if len(l.recent(key, time.Now())) >= l.limit {
-		return false
+		return 0, false
 	}
 	return l.hitLocked(key)
+}
+
+// refundToken removes the specific attempt recorded by allowToken, deleting
+// the key if no attempts remain.
+func (l *rateLimiter) refundToken(key string, id uint64) {
+	if id == 0 {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	h := l.recent(key, time.Now())
+	for i := len(h) - 1; i >= 0; i-- {
+		if h[i].id == id {
+			h = append(h[:i], h[i+1:]...)
+			if len(h) == 0 {
+				delete(l.hits, key)
+			} else {
+				l.hits[key] = h
+			}
+			return
+		}
+	}
 }
 
 // blocked reports whether key has used up its attempts, without counting one.
@@ -824,23 +926,26 @@ func (l *rateLimiter) blocked(key string) bool {
 func (l *rateLimiter) hit(key string) bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.hitLocked(key)
+	_, ok := l.hitLocked(key)
+	return ok
 }
 
-func (l *rateLimiter) hitLocked(key string) bool {
+func (l *rateLimiter) hitLocked(key string) (uint64, bool) {
 	now := time.Now()
 	h := l.recent(key, now)
 	if len(h) == 0 && len(l.hits) >= maxLimiterKeys {
 		l.pruneExpiredLocked(now)
 		if len(l.hits) >= maxLimiterKeys {
 			if !l.evictOldest {
-				return false
+				return 0, false
 			}
 			l.dropOldestLocked()
 		}
 	}
-	l.hits[key] = append(h, now)
-	return true
+	l.nextID++
+	id := l.nextID
+	l.hits[key] = append(h, limiterHit{at: now, id: id})
+	return id, true
 }
 
 func (l *rateLimiter) pruneExpiredLocked(now time.Time) {
@@ -859,7 +964,7 @@ func (l *rateLimiter) dropOldestLocked() {
 			delete(l.hits, k)
 			return
 		}
-		last := ts[len(ts)-1]
+		last := ts[len(ts)-1].at
 		if oldestKey == "" || last.Before(oldestTime) {
 			oldestKey, oldestTime = k, last
 		}
@@ -870,7 +975,7 @@ func (l *rateLimiter) dropOldestLocked() {
 }
 
 // recent drops expired attempts for key and returns the rest.
-func (l *rateLimiter) recent(key string, now time.Time) []time.Time {
+func (l *rateLimiter) recent(key string, now time.Time) []limiterHit {
 	h, ok := l.hits[key]
 	if !ok {
 		return nil
@@ -878,7 +983,7 @@ func (l *rateLimiter) recent(key string, now time.Time) []time.Time {
 	cut := now.Add(-l.window)
 	n := 0
 	for _, t := range h {
-		if t.After(cut) {
+		if t.at.After(cut) {
 			h[n] = t
 			n++
 		}

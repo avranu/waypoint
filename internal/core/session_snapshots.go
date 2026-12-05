@@ -119,16 +119,22 @@ func (s *Service) recordObserved(ctx context.Context, t *tx, actor *Actor, x *Ag
 		src += ":" + ev.Source
 	}
 	switch ev.Event {
-	case "SessionStart", "PostModelSwitch":
+	case "SessionStart":
+		// Record only when touchSession accepted the initial model (WP-2036),
+		// not a replayed SessionStart trying to overwrite an existing one.
+		if ev.Model != "" && ev.Model == x.Model {
+			if err := s.observeValue(ctx, t, x.ID, at, "model", ev.Model, src, map[string]string{}); err != nil {
+				return err
+			}
+		}
+	case "PostModelSwitch":
 		if ev.Model != "" {
 			detail := map[string]string{}
-			if ev.Event == "PostModelSwitch" {
-				if ev.FromModel != "" {
-					detail["from_model"] = clipRunes(ev.FromModel, 1000)
-				}
-				if ev.RequestedModel != "" {
-					detail["requested_model"] = clipRunes(ev.RequestedModel, 1000)
-				}
+			if ev.FromModel != "" {
+				detail["from_model"] = clipRunes(ev.FromModel, 1000)
+			}
+			if ev.RequestedModel != "" {
+				detail["requested_model"] = clipRunes(ev.RequestedModel, 1000)
 			}
 			if err := s.observeValue(ctx, t, x.ID, at, "model", ev.Model, src, detail); err != nil {
 				return err

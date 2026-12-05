@@ -272,7 +272,8 @@ type CodeAuditFinding struct {
 	DecidedStrength string `json:"decided_strength,omitempty"`
 	// RefersTo is the id (c12 or 12.3) of the earlier point of the change's
 	// ledger this finding is about, as its reviewer named it (WP-1912).
-	RefersTo string `json:"refers_to,omitempty"`
+	RefersTo        string `json:"refers_to,omitempty"`
+	decidedByPerson bool
 }
 
 // AuditAttempt is one model's go at an audit.
@@ -2716,7 +2717,7 @@ func (s *Service) auditCounts(ctx context.Context, id int64) AuditCounts {
 
 func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT f.id, f.ordinal, f.title, f.path, f.line, f.severity, f.problem, f.confirm, f.state, f.note,
-		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
+		coalesce(ip.key || '-' || i.number, ''), i.id IS NOT NULL AND `+filingVoidOfIssue+`, coalesce(nullif(u.display_name, ''), u.username, f.decided_agent, ''), f.decided_by IS NOT NULL, f.decided_at, f.verdict, f.verdict_note, f.lead, f.evidence, f.decided_model, f.decided_effort, f.decided_strength, f.refers_to
 		FROM code_audit_findings f LEFT JOIN issues i ON i.id = f.issue_id LEFT JOIN projects ip ON ip.id = i.project_id
 		LEFT JOIN users u ON u.id = f.decided_by WHERE f.audit_id = ? ORDER BY f.ordinal`, a.ID)
 	if err != nil {
@@ -2727,7 +2728,7 @@ func (s *Service) loadFindings(ctx context.Context, a *CodeAudit) error {
 	for rows.Next() {
 		var f CodeAuditFinding
 		var at sql.NullInt64
-		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
+		if err := rows.Scan(&f.rowID, &f.Ordinal, &f.Title, &f.Path, &f.Line, &f.Severity, &f.Problem, &f.Confirm, &f.State, &f.Note, &f.Issue, &f.FilingVoid, &f.By, &f.decidedByPerson, &at, &f.Verdict, &f.VerdictNote, &f.Lead, &f.Evidence, &f.DecidedModel, &f.DecidedEffort, &f.DecidedStrength, &f.RefersTo); err != nil {
 			return err
 		}
 		f.ID = fmt.Sprintf("%d.%d", a.ID, f.Ordinal)
@@ -3785,6 +3786,11 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 		if state == "rejected" && asAgent {
 			var err error
 			if records, err = weighRejections(ctx, t, actor, evidence, allRefs); err != nil {
+				return err
+			}
+		}
+		if state == "fixed" && asAgent {
+			if err := s.weighFixes(ctx, t, actor, allRefs); err != nil {
 				return err
 			}
 		}

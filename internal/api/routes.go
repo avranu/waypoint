@@ -413,26 +413,34 @@ func (s *Server) login(w http.ResponseWriter, r *http.Request) (any, error) {
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	// Only wrong passwords count: per address, per account and address, and
-	// per account. Someone else's guessing can't lock the owner's address
-	// out. The address's own limit is checked first, from memory, so a
-	// locked-out address doesn't get to look the account up.
+	// Only wrong passwords stay counted: per address, per account and address,
+	// and per account. Attempts are reserved up front and refunded unless the
+	// password is wrong, so concurrent bursts cannot bypass limits (WP-2036).
+	// The address's own limit is reserved first, from memory, so a locked-out
+	// address doesn't get to look the account up.
 	ip := s.clientIP(r)
-	if s.loginAddrBlocked(ip) {
+	ipToken, ok := s.loginBeginIP(ip)
+	if !ok {
 		return nil, errTooMany
 	}
 	acct, err := s.loginAccount(r.Context(), in.Login)
 	if err != nil {
+		s.loginRefundIP(ip, ipToken)
 		return nil, err
 	}
-	if blocked, err := s.loginBlocked(r.Context(), acct, ip); err != nil {
+	done, err := s.loginBeginAccount(r.Context(), acct, ip, ipToken)
+	if err != nil {
 		return nil, err
-	} else if blocked {
-		return nil, errTooMany
 	}
+	wrong := false
+	defer func() { done(wrong) }()
+	if err := s.acquirePasswordSlot(r.Context()); err != nil {
+		return nil, err
+	}
+	defer s.releasePasswordSlot()
 	tok, u, err := s.svc.Login(r.Context(), in.Login, in.Password, r.UserAgent(), ip)
 	if errors.Is(err, core.ErrUnauthorized) {
-		s.loginFailed(acct, ip)
+		wrong = true
 		return nil, fmt.Errorf("%w: wrong username or password", errBadRequest)
 	}
 	if err != nil {
@@ -521,7 +529,24 @@ func (s *Server) changePassword(w http.ResponseWriter, r *http.Request) (any, er
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
-	return nil, s.svc.ChangePassword(r.Context(), actorFrom(r), in.Current, in.New)
+	a := actorFrom(r)
+	ip := s.clientIP(r)
+	done, err := s.loginBegin(r.Context(), userAcct(a.User.ID), ip)
+	if err != nil {
+		return nil, err
+	}
+	wrong := false
+	defer func() { done(wrong) }()
+	if err := s.acquirePasswordSlot(r.Context()); err != nil {
+		return nil, err
+	}
+	defer s.releasePasswordSlot()
+	err = s.svc.ChangePassword(r.Context(), a, in.Current, in.New)
+	var ie *core.InvalidError
+	if errors.As(err, &ie) && strings.Contains(err.Error(), "current password is incorrect") {
+		wrong = true
+	}
+	return nil, err
 }
 
 func (s *Server) pushInfo(w http.ResponseWriter, r *http.Request) (any, error) {
