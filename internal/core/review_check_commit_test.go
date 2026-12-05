@@ -1,6 +1,7 @@
 package core
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -1440,5 +1441,309 @@ func TestWP2120CheckResolvedFixedEndedRunReleasePersistsUnarmedBlock(t *testing.
 	}
 	if mr == nil || !mr.ByHand || mr.Armed {
 		t.Fatalf("agent MergePR armed stale PR released via doReleaseAfterRunEnded: %+v", mr)
+	}
+}
+
+// Audit 2843.1: after a held PR opens and carryAudits reopens an unchecked
+// critical/high rejection once, a person rejecting that finding on the PR gate
+// must NOT have their decision wiped and reopened by a subsequent wp ship.
+func TestWP2120SecondShipDoesNotReopenPRGateRejections(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Critical auth check")
+	// Seed reviewRoundsCap-1 earlier rounds so r1 opens the PR unarmed at cap
+	// with check_err set rather than scheduling round 2.
+	for i := 1; i < reviewRoundsCap; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r1)
+	}
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Guarded upstream"}); err != nil {
+		t.Fatal(err)
+	}
+	// Make check fail to queue so check_err + unchecked_post_check are set on r1.
+	e.exec(`CREATE TRIGGER fail_check_2843_1 BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	res1, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res1.Pull == nil {
+		t.Fatalf("first ship = %+v, %v", res1, err)
+	}
+	// Persist unchecked_post_check so branchUnarmedBlock stays active on subsequent ships.
+	e.s.noteUncheckedPostCheck(e.ctx, r1)
+	// First carry must have handed over the audit and reopened the critical rejection.
+	e.s.carryAudits(e.ctx, r1, res1.Pull.ID, res1.Pull.Number)
+	var state string
+	if err := e.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&state); err != nil || state != "open" {
+		t.Fatalf("first carry did not reopen unchecked critical rejection: state=%q, err=%v", state, err)
+	}
+	// Human reviews the carried finding on the PR gate and rejects it.
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.admin, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Human verified safe"}); err != nil {
+		t.Fatalf("human reject on PR gate: %v", err)
+	}
+	// Second wp ship on the already-open PR must NOT wipe or reopen the human decision!
+	res2, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res2.Pull == nil {
+		t.Fatalf("second ship = %+v, %v", res2, err)
+	}
+	var afterState, afterNote string
+	var decidedAt int64
+	if err := e.s.db.R.QueryRow(`SELECT state, note, coalesce(decided_at, 0) FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&afterState, &afterNote, &decidedAt); err != nil {
+		t.Fatal(err)
+	}
+	if afterState != "rejected" || decidedAt == 0 || !strings.Contains(afterNote, "Human verified safe") {
+		t.Fatalf("second wp ship wiped human PR-gate rejection: state=%q decided_at=%d note=%q", afterState, decidedAt, afterNote)
+	}
+}
+
+// Audit 2843.2: on a retry after a recorded decision (CreatePR 502), if a
+// post-decision follow-up check disputes a mark with a critical/high finding
+// and the session rejects that check finding, the PR must open unarmed and
+// agent MergePR must refuse to arm over the disputed critical defect.
+func TestWP2120PostDecisionRejectedCheckDisputeStaysUnarmed(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check 1.")
+	e.s.Wait()
+	check1 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check1.Job == nil {
+		t.Fatal("expected check 1")
+	}
+	// Check 1 passes cleanly so reviewAgain records a decision, then CreatePR 502s.
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(check1.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Push C3 and retry: queues follow-up check 2 on C3.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res2, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(res2.Held, "checking") {
+		t.Fatalf("retry on C3 = %+v, %v; want checking hold", res2, err)
+	}
+	e.s.Wait()
+	check2 := e.poll(e.admin, e.box, RunnerPoll{})
+	if check2.Job == nil {
+		t.Fatal("expected check 2")
+	}
+	// Check 2 disputes with a CRITICAL finding!
+	e.finishAuditAtSHA(check2.Job, lineageSHA3, "critical", fmt.Sprintf("[%d.1] C3 introduced SQL injection", sonnetID))
+	e.s.Wait()
+	var check2ID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&check2ID); err != nil {
+		t.Fatal(err)
+	}
+	c2Full, err := e.s.GetAudit(e.ctx, e.admin, check2ID)
+	if err != nil || len(c2Full.Findings) != 1 {
+		t.Fatalf("check 2 = %+v, %v", c2Full, err)
+	}
+	// Agent rejects the critical check finding and ships again on C3.
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{c2Full.Findings[0].ID}, State: "rejected", Note: "Disagree"}); err != nil {
+		t.Fatal(err)
+	}
+	res3, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship after rejecting critical check 2 finding: %v", err)
+	}
+	if res3.Pull == nil || res3.UnarmedReason == "" {
+		t.Fatalf("PR opened armed over rejected critical follow-up check dispute: %+v", res3)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck {
+		t.Fatalf("expected unchecked_post_check persisted for disputed critical check finding: %+v", bp)
+	}
+	mr, err := e.s.MergePR(e.ctx, e.ag, res3.Pull.ID, MergeInput{WhenReady: true})
+	if err != nil || mr == nil || !mr.ByHand || mr.Armed {
+		t.Fatalf("agent MergePR armed PR over rejected critical check dispute: %+v, %v", mr, err)
+	}
+}
+
+// Audit 2843.4: recheckFixedAfterStop must enforce maxRoundChecks (5) just like
+// checkMarks so a fix -> git push -> Stop loop without wp ship cannot launch
+// unbounded check audits.
+func TestWP2120PostStopRecheckRespectsMaxRoundChecksCap(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Auth bypass")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 0"}); err != nil {
+		t.Fatal(err)
+	}
+	// Run 5 commit-keyed checks via wp ship, each disputing and being marked fixed.
+	var lastCheckID int64
+	for i := 1; i <= maxRoundChecks; i++ {
+		sha := fmt.Sprintf("%07d%033d", i+1, i)
+		e.g.tips = map[string]string{"wp-1-first": sha}
+		e.g.heads = map[string]string{"wp-1-first": sha}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+			in.HeadSHA = sha
+			in.HeadTime = e.clockNow().Unix()
+		})
+		if err != nil || !strings.Contains(res.Held, "checking") {
+			t.Fatalf("check %d ship = %+v, %v", i, res, err)
+		}
+		e.s.Wait()
+		chk := e.poll(e.admin, e.box, RunnerPoll{})
+		if chk.Job == nil {
+			t.Fatalf("expected check %d job", i)
+		}
+		e.finishAuditAtSHA(chk.Job, sha, "high", fmt.Sprintf("[%d.1] Still broken %d", sonnetID, i))
+		e.s.Wait()
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE purpose = ? ORDER BY id DESC LIMIT 1`, AuditCheck).Scan(&lastCheckID); err != nil {
+			t.Fatal(err)
+		}
+		cf, err := e.s.GetAudit(e.ctx, e.admin, lastCheckID)
+		if err != nil || len(cf.Findings) != 1 {
+			t.Fatalf("check %d findings = %+v, %v", i, cf, err)
+		}
+		e.setClock(e.clockNow().Add(2 * time.Second))
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{cf.Findings[0].ID}, State: "fixed", Note: fmt.Sprintf("Fix %d", i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 6th cycle via git push + Stop (recheckFixedAfterStop) must NOT launch check #6!
+	sha6 := "8888888000000000000000000000000000000006"
+	e.g.tips = map[string]string{"wp-1-first": sha6}
+	e.g.heads = map[string]string{"wp-1-first": sha6}
+	e.s.recheckFixedAfterStop(e.ctx, r1, lastCheckID)
+	e.s.Wait()
+	var checkCount int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM code_audits WHERE request_key LIKE ?`, fmt.Sprintf("review-round:%d:check%%", r1)).Scan(&checkCount)
+	if checkCount > maxRoundChecks {
+		t.Fatalf("recheckFixedAfterStop exceeded maxRoundChecks (%d): got %d checks", maxRoundChecks, checkCount)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.UncheckedPostCheck || bp.CheckErr == "" {
+		t.Fatalf("expected check_err and unchecked_post_check after hitting post-Stop cap: %+v", bp)
+	}
+}
+
+// Audit 2843.5: armByLabel must fail closed (never arm) when branchUnarmedBlock
+// cannot read the pre-PR hold state (e.g. cancelled context / DB error).
+func TestWP2120ArmByLabelFailsClosedOnBlockReadError(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.exec(`CREATE TRIGGER fail_check_2843_5 BEFORE INSERT ON code_audits WHEN NEW.request_key LIKE 'review-round:%:check%' BEGIN SELECT RAISE(ABORT, 'runner offline'); END`)
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res.Pull == nil {
+		t.Fatalf("ship = %+v, %v", res, err)
+	}
+	e.s.noteUncheckedPostCheck(e.ctx, r1)
+	// Cancelled context causes branchUnarmedBlock to error inside armByLabel:
+	// must return the error and NOT arm the PR.
+	canceled, cancel := context.WithCancel(e.ctx)
+	cancel()
+	pr, err := e.s.prByID(e.ctx, e.s.db.R, res.Pull.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pr.ArmedAt, pr.labelOff, pr.Labels = nil, false, []string{automergeLabel}
+	e.exec(`UPDATE pull_requests SET armed_at = NULL, armed_label = 0 WHERE id = ?`, pr.ID)
+	err = e.s.write(e.ctx, SystemActor(), func(t *tx) error {
+		return e.s.armByLabel(canceled, t, pr, true)
+	})
+	if err == nil {
+		t.Fatal("armByLabel succeeded despite branchUnarmedBlock error; expected fail-closed error")
+	}
+	prAfter, err := e.s.prByID(e.ctx, e.s.db.R, res.Pull.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prAfter.ArmedAt != nil {
+		t.Fatalf("armByLabel armed PR despite branchUnarmedBlock error: %+v", prAfter)
+	}
+}
+
+// Audit 2843.6: when a branch resets A -> B -> A after clean checks on A and B,
+// reviewedHead must honor A's reused clean check so server-side shipRound
+// recognizes A as reviewed instead of treating the branch as moved.
+func TestWP2120ReviewedHeadHonorsReusedCleanCheckAfterResetABA(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor wording fix")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed on A"}); err != nil {
+		t.Fatal(err)
+	}
+	// Clean check 1 at A (lineageSHA2), CreatePR 502s so PR doesn't open yet.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check A.")
+	e.s.Wait()
+	chkA := e.poll(e.admin, e.box, RunnerPoll{})
+	if chkA.Job == nil {
+		t.Fatal("expected check A")
+	}
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(chkA.Job, lineageSHA2, "low")
+	e.s.Wait()
+	// Move to B (lineageSHA3) and finish clean check 2 at B (still 502).
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	resB, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || !strings.Contains(resB.Held, "checking") {
+		t.Fatalf("ship on B = %+v, %v; want checking hold", resB, err)
+	}
+	e.s.Wait()
+	chkB := e.poll(e.admin, e.box, RunnerPoll{})
+	if chkB.Job == nil {
+		t.Fatal("expected check B")
+	}
+	e.finishAuditAtSHA(chkB.Job, lineageSHA3, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Reset branch back to A (lineageSHA2): ShippedHeadSHA = A, forge tip = A.
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.exec(`UPDATE work_log SET before_pr = json_set(before_pr, '$.shipped_head_sha', ?) WHERE id = ?`, lineageSHA2, r1)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	got := e.s.reviewedHead(e.ctx, e.round(r1), bp)
+	if !sameSHA(got, lineageSHA2) {
+		t.Fatalf("reviewedHead after A->B->A reset = %q; want reused clean check SHA %q", got, lineageSHA2)
 	}
 }

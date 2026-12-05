@@ -711,8 +711,19 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				if shortCheckSHA(headSHA) != "" {
 					bpCheck.HeadSHA = headSHA
 				}
-				if _, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0); err != nil || held != "" {
+				checks, _, held, passed, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
+				if err != nil || held != "" {
 					return held, "", err
+				}
+				// Audit #2843.2: if a post-decision follow-up check disputed a
+				// mark with a critical/high finding that the session rejected
+				// instead of fixing (or the follow-up check couldn't run), fail
+				// closed so the PR opens unarmed with audits carried.
+				if passed || s.hasDisputedCriticalHigh(ctx, in.AuditID, checks) {
+					s.noteUncheckedPostCheck(ctx, round)
+					if bp.facts != nil {
+						bp.facts.uncheckedPostCheck = round
+					}
 				}
 			} else if in.AuditID != 0 && shortCheckSHA(headSHA) != "" {
 				// Audit #2825.6: if the initial mark check could not be asked
@@ -1854,8 +1865,11 @@ func (s *Service) branchCapBlockingRound(ctx context.Context, repo, branch strin
 // againEarlier are the findings earlier rounds of the change raised, for
 // repeats to be judged by: at most againEarlierMax, prioritizing same
 // normalized path, then verified rejections & filed issues, then fixed
-// findings (WP-2121). Unverified non-filed marks from interrupted or
-// unchecked rounds are excluded as repeat-suppression targets.
+// findings (WP-2121). Unverified non-filed marks from interrupted/failed rounds
+// are excluded as repeat-suppression targets; completed RoundDone rounds whose
+// check didn't run stay visible with verified=false so a healthy decision model
+// can still detect repeats while parked/chat fallback refuses to suppress on
+// them (WP-2122, Audit #2814.1).
 func (s *Service) againEarlier(ctx context.Context, loop *againLoop, findings []againFinding) ([]againFinding, error) {
 	inClause := loop.in
 	var unverified, checked map[int64]bool
@@ -2602,7 +2616,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 						base, base+";", base, base+":", prevID).Scan(&newerFixed)
 					if nerr == nil && newerFixed == 0 {
 						if prevFixed, _, ferr := s.fixedAfterCheck(ctx, s.db.R, round, audit, prevID, prevCreated); ferr == nil && !prevFixed {
-							s.clearUncheckedPostCheck(ctx, round)
+							if !s.hasDisputedCriticalHigh(ctx, audit, doneChecks) {
+								s.clearUncheckedPostCheck(ctx, round)
+							}
 							return doneChecks, prevID, "", false, false, nil
 						}
 					}
@@ -2612,7 +2628,6 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 		if fixedPost || headMoved {
 			// Audit #2825.2: bound per-round commit-keyed follow-up checks so a
 			// check-dispute/fix/push loop cannot spin forever past reviewRoundsCap.
-			const maxRoundChecks = 5
 			if len(doneChecks) >= maxRoundChecks {
 				capErr := fmt.Errorf("reached the %d-check cap for round #%d", maxRoundChecks, round)
 				s.log.WarnContext(ctx, "round reached its follow-up mark-check cap; marks stand unchecked", "round", round, "checks", len(doneChecks), "sha", short(headSHA))
@@ -2656,8 +2671,11 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 			}
 			if a != nil {
 				if a.Status == AuditDone {
-					s.clearUncheckedPostCheck(ctx, round)
-					return append(doneChecks, a.ID), a.ID, "", false, false, nil
+					allChecks := append(doneChecks, a.ID)
+					if !s.hasDisputedCriticalHigh(ctx, audit, allChecks) {
+						s.clearUncheckedPostCheck(ctx, round)
+					}
+					return allChecks, a.ID, "", false, false, nil
 				}
 				bp.facts.idleHeld()
 				return nil, 0, heldMsg, false, false, nil
@@ -2666,7 +2684,9 @@ func (s *Service) checkMarks(ctx context.Context, actor *Actor, g *reviewGate, b
 				return nil, 0, fmt.Sprintf("Branch %s moved to %s after audit #%d checked %s and there are no open marks to re-check; run `wp ship --review` to review the new commits.", bp.Branch, short(headSHA), cid, short(toSHA)), false, false, nil
 			}
 		}
-		s.clearUncheckedPostCheck(ctx, round)
+		if !s.hasDisputedCriticalHigh(ctx, audit, doneChecks) {
+			s.clearUncheckedPostCheck(ctx, round)
+		}
 		return doneChecks, cid, "", false, false, nil
 	case AuditQueued, AuditRunning:
 		if s.now().Sub(time.UnixMilli(created)) < checkPatience {
@@ -3207,6 +3227,33 @@ func (s *Service) noteUncheckedPostCheck(ctx context.Context, round int64) {
 	}); err != nil {
 		s.log.WarnContext(ctx, "record unchecked post-fix commit on round", "round", round, "err", err)
 	}
+}
+
+// maxRoundChecks bounds per-round commit-keyed follow-up mark checks across
+// both checkMarks and recheckFixedAfterStop so a dispute/fix/push loop cannot
+// spin forever (Audit #2825.2, #2843.4).
+const maxRoundChecks = 5
+
+// hasDisputedCriticalHigh reports whether any done check audit in checks
+// contains a critical or high finding that the session rejected (rather than
+// fixed), so post-decision retries cannot silently arm over a disputed defect
+// (Audit #2843.2).
+func (s *Service) hasDisputedCriticalHigh(ctx context.Context, roundAuditID int64, checks []int64) bool {
+	if len(checks) == 0 {
+		return false
+	}
+	findings, err := s.againFindings(ctx, roundAuditID, checks...)
+	if err != nil {
+		// Fail closed on read error.
+		return true
+	}
+	for i := range findings {
+		f := &findings[i]
+		if f.audit != roundAuditID && auditHoldsMerge(f.severity) && f.verdict != VerdictRefuted && f.state == "rejected" {
+			return true
+		}
+	}
+	return false
 }
 
 // clearUncheckedPostCheck removes before_pr.unchecked_post_check once a

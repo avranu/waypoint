@@ -459,17 +459,57 @@ func (s *Service) reviewedHead(ctx context.Context, r *roundRow, bp *beforePR) s
 	if aidErr != nil {
 		s.log.WarnContext(ctx, "review: read effective round audit for reviewedHead", "round", r.id, "err", aidErr)
 	}
-	if s.checkDidntRun(ctx, r.id) == "" {
+	if s.checkDidntRun(ctx, r.id) == "" && bp.ShippedHeadSHA != "" {
 		if cid, err := s.latestRoundCheckID(ctx, s.db.R, r.id); err == nil && cid != 0 {
-			if ca, err := s.auditRow(ctx, cid); err == nil && ca != nil && ca.Status == AuditDone && !ca.readNothing() && ca.ToSHA != "" &&
-				bp.ShippedHeadSHA != "" && sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
-				if todo, err := s.checkTodo(ctx, ca); err == nil && len(todo) == 0 {
-					var created int64
-					_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, cid).Scan(&created)
-					if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, r.id, aid, cid, created); ferr == nil && !fixedPost {
-						s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", ca.ToSHA, "from", "mark check", "audit", cid)
-						return ca.ToSHA
+			checkOK := func(checkID int64, verifyNewer bool) string {
+				ca, cerr := s.auditRow(ctx, checkID)
+				if cerr != nil || ca == nil || ca.Status != AuditDone || ca.readNothing() || ca.ToSHA == "" || !sameSHA(ca.ToSHA, bp.ShippedHeadSHA) {
+					return ""
+				}
+				if todo, terr := s.checkTodo(ctx, ca); terr != nil || len(todo) != 0 {
+					return ""
+				}
+				var created int64
+				_ = s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, checkID).Scan(&created)
+				if fixedPost, _, ferr := s.fixedAfterCheck(ctx, s.db.R, r.id, aid, checkID, created); ferr != nil || fixedPost {
+					return ""
+				}
+				if verifyNewer {
+					// Audit #2843.6: mirror checkMarks's A->B->A reuse guard so
+					// no newer check may have undecided or fixed findings.
+					doneChecks, derr := s.allRoundCheckIDs(ctx, s.db.R, r.id, true)
+					if derr != nil {
+						return ""
 					}
+					for _, id := range doneChecks {
+						other, oerr := s.auditRow(ctx, id)
+						if oerr != nil || other == nil {
+							return ""
+						}
+						if todo, terr := s.checkTodo(ctx, other); terr != nil || len(todo) != 0 {
+							return ""
+						}
+					}
+					base := fmt.Sprintf(checkAuditKey, r.id)
+					var newerFixed int
+					if nerr := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audit_findings f
+						JOIN code_audits ca ON ca.id = f.audit_id
+						WHERE ca.request_key >= ? AND ca.request_key < ? AND (ca.request_key = ? OR ca.request_key >= ?)
+							AND ca.id > ? AND f.state = 'fixed'`,
+						base, base+";", base, base+":", checkID).Scan(&newerFixed); nerr != nil || newerFixed != 0 {
+						return ""
+					}
+				}
+				return ca.ToSHA
+			}
+			if sha := checkOK(cid, false); sha != "" {
+				s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", sha, "from", "mark check", "audit", cid)
+				return sha
+			}
+			if prevID, perr := s.roundCheckForHead(ctx, r.id, bp.ShippedHeadSHA); perr == nil && prevID != 0 && prevID != cid {
+				if sha := checkOK(prevID, true); sha != "" {
+					s.log.DebugContext(ctx, "review: reviewed head", "round", r.id, "sha", sha, "from", "reused mark check", "audit", prevID)
+					return sha
 				}
 			}
 		}
@@ -1315,18 +1355,15 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 				continue
 			}
 			if aid := auditFor(e); aid != 0 {
-				s.reopenUnverified(ctx, aid)
-				if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+				if err := s.carryRoundAudit(ctx, aid, prID, true); err != nil {
 					s.log.WarnContext(ctx, "carry an earlier round's audit to its pull request", "round", e, "audit", aid, "err", err)
 				}
 			}
 		}
 	}
 	if aid := auditFor(round); aid != 0 {
-		if s.checkDidntRun(ctx, round) != "" {
-			s.reopenUnverified(ctx, aid)
-		}
-		if err := s.handOverRoundAudit(ctx, aid, prID); err != nil {
+		reopen := s.checkDidntRun(ctx, round) != ""
+		if err := s.carryRoundAudit(ctx, aid, prID, reopen); err != nil {
 			s.log.WarnContext(ctx, "carry a round's audit to its pull request", "round", round, "audit", aid, "err", err)
 		}
 	}
@@ -1361,83 +1398,120 @@ func (s *Service) carryAudits(ctx context.Context, round, prID int64, number int
 // uncheckedNote starts the note of a rejection nobody checked.
 const uncheckedNote = "Rejected by the session, unchecked: "
 
+// carryRoundAudit atomically hands a pre-PR review audit over to prID once
+// (gated on purpose == AuditReview) and, when reopen is true, reopens its
+// unchecked critical/high rejections in the same transaction so repeated
+// wp ship calls on an already-open PR never wipe decisions made on the PR gate
+// (Audit #2843.1).
+func (s *Service) carryRoundAudit(ctx context.Context, id, prID int64, reopen bool) error {
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return err
+	}
+	var projectID int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, id).Scan(&projectID); err != nil {
+		return err
+	}
+	return s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE code_audits SET purpose = '', pr_id = ?, pr_number = ? WHERE id = ? AND purpose = ?`, pr.ID, pr.Number, id, AuditReview)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return nil
+		}
+		if reopen {
+			if err := s.reopenUnverifiedTx(ctx, t, id); err != nil {
+				return err
+			}
+		}
+		t.emit(&Event{Kind: EvCodeAudit, ProjectID: projectID, Field: "pr", Data: map[string]any{"audit": id, "pr_id": pr.ID}})
+		return nil
+	})
+}
+
 // reopenUnverified opens again the critical and high findings of an audit
 // the session rejected and nothing checked, so they hold the pull request's
 // merge until a person or its session decides them, and marks the medium and
 // low ones as unchecked, to be listed (WP-1370).
 func (s *Service) reopenUnverified(ctx context.Context, auditID int64) {
 	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		// Find linked council sibling findings before reopening so sibling
-		// audits (and OpenLLMs /feedback) stay consistent with canonical state.
-		var linkedSibs []struct{ findingID, auditID int64 }
-		srows, serr := t.QueryContext(ctx, `SELECT l.sibling_finding_id, l.sibling_audit_id
-			FROM code_audit_findings cf
-			JOIN code_audit_finding_links l ON l.canonical_finding_id = cf.id
-			WHERE cf.audit_id = ? AND cf.state = 'rejected' AND cf.severity IN ('critical', 'high')`, auditID)
-		if serr != nil {
-			return serr
-		}
-		defer srows.Close()
-		for srows.Next() {
-			var x struct{ findingID, auditID int64 }
-			if serr := srows.Scan(&x.findingID, &x.auditID); serr != nil {
-				return serr
-			}
-			linkedSibs = append(linkedSibs, x)
-		}
-		if serr := srows.Err(); serr != nil {
-			return serr
-		}
-		if serr := srows.Close(); serr != nil {
-			return serr
-		}
-		res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
-			note = trim(? || note), decided_at = NULL,
-			evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
-			WHERE audit_id = ? AND state = 'rejected' AND severity IN ('critical', 'high')`, uncheckedNote, auditID)
-		if err != nil {
-			return err
-		}
-		reopened, _ := res.RowsAffected()
-		sibAudits := map[int64]bool{}
-		for _, ls := range linkedSibs {
-			if _, serr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
-				note = trim(? || note), decided_at = NULL,
-				evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
-				WHERE id = ? AND state = 'rejected'`, uncheckedNote, ls.findingID); serr != nil {
-				return serr
-			}
-			sibAudits[ls.auditID] = true
-		}
-		res, err = t.ExecContext(ctx, `UPDATE code_audit_findings SET note = trim(? || note)
-			WHERE audit_id = ? AND state = 'rejected' AND severity IN ('medium', 'low') AND note NOT LIKE ?`, uncheckedNote, auditID, uncheckedNote+"%")
-		if err != nil {
-			return err
-		}
-		marked, _ := res.RowsAffected()
-		if reopened+marked == 0 {
-			return nil
-		}
-		if reopened > 0 && s.pipelines != nil {
-			if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
-				return err
-			}
-			for sibID := range sibAudits {
-				if err := s.syncAuditCheckRunMarks(ctx, t, sibID); err != nil {
-					return err
-				}
-			}
-		}
-		var projectID int64
-		if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, auditID).Scan(&projectID); err != nil {
-			return err
-		}
-		t.emit(&Event{Kind: EvCodeAudit, ProjectID: projectID, Field: "marks", Data: map[string]any{"audit": auditID, "reopened": reopened}})
-		return nil
+		return s.reopenUnverifiedTx(ctx, t, auditID)
 	})
 	if err != nil {
 		s.log.WarnContext(ctx, "reopen unchecked rejections", "audit", auditID, "err", err)
 	}
+}
+
+func (s *Service) reopenUnverifiedTx(ctx context.Context, t *tx, auditID int64) error {
+	// Find linked council sibling findings before reopening so sibling
+	// audits (and OpenLLMs /feedback) stay consistent with canonical state.
+	var linkedSibs []struct{ findingID, auditID int64 }
+	srows, serr := t.QueryContext(ctx, `SELECT l.sibling_finding_id, l.sibling_audit_id
+		FROM code_audit_findings cf
+		JOIN code_audit_finding_links l ON l.canonical_finding_id = cf.id
+		WHERE cf.audit_id = ? AND cf.state = 'rejected' AND cf.severity IN ('critical', 'high')`, auditID)
+	if serr != nil {
+		return serr
+	}
+	defer srows.Close()
+	for srows.Next() {
+		var x struct{ findingID, auditID int64 }
+		if serr := srows.Scan(&x.findingID, &x.auditID); serr != nil {
+			return serr
+		}
+		linkedSibs = append(linkedSibs, x)
+	}
+	if serr := srows.Err(); serr != nil {
+		return serr
+	}
+	if serr := srows.Close(); serr != nil {
+		return serr
+	}
+	res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
+		note = trim(? || note), decided_at = NULL,
+		evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
+		WHERE audit_id = ? AND state = 'rejected' AND severity IN ('critical', 'high')`, uncheckedNote, auditID)
+	if err != nil {
+		return err
+	}
+	reopened, _ := res.RowsAffected()
+	sibAudits := map[int64]bool{}
+	for _, ls := range linkedSibs {
+		if _, serr := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = 'open',
+			note = trim(? || note), decided_at = NULL,
+			evidence = '', decided_model = '', decided_effort = '', decided_strength = ''
+			WHERE id = ? AND state = 'rejected'`, uncheckedNote, ls.findingID); serr != nil {
+			return serr
+		}
+		sibAudits[ls.auditID] = true
+	}
+	res, err = t.ExecContext(ctx, `UPDATE code_audit_findings SET note = trim(? || note)
+		WHERE audit_id = ? AND state = 'rejected' AND severity IN ('medium', 'low') AND note NOT LIKE ?`, uncheckedNote, auditID, uncheckedNote+"%")
+	if err != nil {
+		return err
+	}
+	marked, _ := res.RowsAffected()
+	if reopened+marked == 0 {
+		return nil
+	}
+	if reopened > 0 && s.pipelines != nil {
+		if err := s.syncAuditCheckRunMarks(ctx, t, auditID); err != nil {
+			return err
+		}
+		for sibID := range sibAudits {
+			if err := s.syncAuditCheckRunMarks(ctx, t, sibID); err != nil {
+				return err
+			}
+		}
+	}
+	var projectID int64
+	if err := t.QueryRowContext(ctx, `SELECT project_id FROM code_audits WHERE id = ?`, auditID).Scan(&projectID); err != nil {
+		return err
+	}
+	t.emit(&Event{Kind: EvCodeAudit, ProjectID: projectID, Field: "marks", Data: map[string]any{"audit": auditID, "reopened": reopened}})
+	return nil
 }
 
 // checkDidntRun says why a round's check of the session's marks gave no

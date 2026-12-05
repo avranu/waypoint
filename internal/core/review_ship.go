@@ -151,6 +151,16 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 		if err != nil {
 			return
 		}
+		// Audit #2843.4: enforce the same maxRoundChecks cap on the post-Stop
+		// re-check path as checkMarks so git push + Stop cannot loop unboundedly.
+		if len(doneChecks) >= maxRoundChecks {
+			capErr := fmt.Errorf("reached the %d-check cap for round #%d", maxRoundChecks, roundID)
+			s.log.WarnContext(ctx, "post-Stop fixed-after-check: reached follow-up mark-check cap; advancing with marks unchecked", "round", roundID, "checks", len(doneChecks), "sha", short(tip))
+			s.noteCheckNotAsked(ctx, roundID, capErr)
+			s.noteUncheckedPostCheck(ctx, roundID)
+			advanceAfter = true
+			return
+		}
 		var sess *AgentSession
 		if ca.sessionID != 0 {
 			sess, _ = scanSession(s.db.R.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ?`, ca.sessionID), now)
@@ -160,6 +170,7 @@ func (s *Service) recheckFixedAfterStop(ctx context.Context, roundID, expectedCh
 		if err != nil {
 			s.log.WarnContext(ctx, "post-Stop fixed-after-check: couldn't launch commit-keyed check; advancing with marks unchecked", "round", roundID, "sha", short(tip), "err", err)
 			s.noteCheckNotAsked(ctx, roundID, err)
+			s.noteUncheckedPostCheck(ctx, roundID)
 			advanceAfter = true
 			return
 		}
