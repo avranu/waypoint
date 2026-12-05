@@ -498,7 +498,7 @@ func (s *Service) openOnForge(ctx context.Context, f *Forge, repo, head, base st
 	}
 	for _, fp := range prs {
 		if fp.HeadRef == head && fp.BaseRef == base && (fp.State == "open" || fp.State == "draft") &&
-			(fp.HeadRepo == "" || strings.EqualFold(fp.HeadRepo, repo)) {
+			!isForkPR(fp, repo) {
 			return fp
 		}
 	}

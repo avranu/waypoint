@@ -420,7 +420,7 @@ func renumberSkip(pr *PullRequest) string {
 	case pr.HeadRef == "" || pr.headRepo == "":
 		return "its source repository isn't known (it may be a fork)"
 	case !strings.EqualFold(pr.headRepo, pr.Repo):
-		return "from a fork (" + pr.headRepo + ")"
+		return "from a fork (" + forkName(pr.headRepo) + ")"
 	case pr.Outside:
 		return "from outside: kept from automation until a person approves it"
 	case pr.tooLarge:

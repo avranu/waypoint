@@ -39,14 +39,19 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 			DefaultBranch     string `json:"default_branch"`
 		} `json:"project"`
 		ObjectAttributes struct {
-			ID             int64  `json:"id"`
-			IID            int    `json:"iid"`
-			Title          string `json:"title"`
-			Description    string `json:"description"`
-			State          string `json:"state"`
-			URL            string `json:"url"`
-			Action         string `json:"action"`
-			SourceBranch   string `json:"source_branch"`
+			ID              int64  `json:"id"`
+			IID             int    `json:"iid"`
+			Title           string `json:"title"`
+			Description     string `json:"description"`
+			State           string `json:"state"`
+			URL             string `json:"url"`
+			Action          string `json:"action"`
+			SourceBranch    string `json:"source_branch"`
+			SourceProjectID int64  `json:"source_project_id"`
+			TargetProjectID int64  `json:"target_project_id"`
+			Source          *struct {
+				PathWithNamespace string `json:"path_with_namespace"`
+			} `json:"source"`
 			Draft          bool   `json:"draft"`
 			WorkInProgress bool   `json:"work_in_progress"`
 			Confidential   bool   `json:"confidential"`
@@ -129,6 +134,11 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 		ev.item = &ForgeItem{Number: a.IID, Title: a.Title, Body: a.Description, State: state, URL: a.URL, IsPR: true}
 		ev.pr = &ForgePR{Number: a.IID, Title: a.Title, Body: a.Description, URL: a.URL, State: state,
 			BaseRef: a.TargetBranch, HeadRef: a.SourceBranch, HeadSHA: a.LastCommit.ID, OpenedAt: a.CreatedAt.ptr(), actor: p.User.Username}
+		var path string
+		if a.Source != nil {
+			path = a.Source.PathWithNamespace
+		}
+		ev.pr.HeadRepo, ev.pr.sameRepo, ev.pr.fromFork = glHead(a.SourceProjectID, a.TargetProjectID, path, ev.repo)
 		for _, l := range p.Labels {
 			ev.pr.Labels = append(ev.pr.Labels, l.Title)
 		}

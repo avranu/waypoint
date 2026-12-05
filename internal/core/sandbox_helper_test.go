@@ -250,3 +250,89 @@ func TestSandboxOps(t *testing.T) {
 		t.Errorf("expired op = %+v", o)
 	}
 }
+
+// An expired sandbox op (no runner finished it within sandboxOpExpiry) must not
+// block later retries of the same reconcile or remove_user action (WP-2184).
+func TestSandboxOpRetryAfterExpiry(t *testing.T) {
+	e := newEnv(t)
+	web := e.browser(e.admin)
+	p := e.project(e.admin, "Alpha", "")
+	res, err := e.s.db.W.Exec(`INSERT INTO forges(kind, name, base_url, created_at) VALUES ('forgejo','Forge','https://git.example.com', 0)`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	forge, _ := res.LastInsertId()
+	f := itoa64(forge)
+	if _, err := e.s.db.W.Exec(`INSERT INTO project_repos(project_id, forge_id, repo, forge_repo_id, created_at) VALUES (?,?, 'Acme/App', 77, 0)`, p.ID, forge); err != nil {
+		t.Fatal(err)
+	}
+	r := e.runner(e.admin, "box", func(r *RunnerRegistration) { r.CLIs = []RunnerCLI{{Name: "claude"}} })
+	key, err := e.s.SandboxKey(e.ctx, e.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub, err := sandbox.ParseKey(key.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := &sandbox.Report{Installed: true, Status: &sandbox.Status{
+		Version: "v1",
+		Key:     key.Fingerprint,
+		Store:   sandbox.StoreStatus{Path: sandbox.StoreDir, OK: true},
+		Users:   []sandbox.User{{Name: "wp-gone", UID: 61003, Kind: sandbox.KindRepo, Key: f + "/99", Slug: "Acme/Gone"}},
+	}}
+	e.poll(e.admin, r, RunnerPoll{Sandbox: report})
+
+	rec1, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxReconcile})
+	if err != nil || rec1.State != "waiting" {
+		t.Fatalf("initial reconcile = %+v %v", rec1, err)
+	}
+	rem1, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxRemoveUser, User: "wp-gone"})
+	if err != nil || rem1.State != "waiting" {
+		t.Fatalf("initial remove = %+v %v", rem1, err)
+	}
+
+	// Still within the 1h expiry window: retries deduplicate to the active rows.
+	e.setClock(e.clockNow().Add(sandboxOpExpiry - time.Second))
+	if dup, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxReconcile}); err != nil || dup.ID != rec1.ID {
+		t.Fatalf("reconcile before expiry = %+v %v, want dedupe to %d", dup, err, rec1.ID)
+	}
+	if dup, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxRemoveUser, User: "wp-gone"}); err != nil || dup.ID != rem1.ID {
+		t.Fatalf("remove before expiry = %+v %v, want dedupe to %d", dup, err, rem1.ID)
+	}
+
+	// Past the 1h expiry window: runner poll sees nothing, UI marks them failed,
+	// and retrying queues fresh ops that the runner picks up and completes.
+	e.setClock(e.clockNow().Add(2 * time.Second))
+	if w := e.poll(e.admin, r, RunnerPoll{}); len(w.Sandbox) != 0 {
+		t.Fatalf("expired ops still handed to runner: %+v", w.Sandbox)
+	}
+	rec2, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxReconcile})
+	if err != nil || rec2.ID == rec1.ID || rec2.State != "waiting" {
+		t.Fatalf("reconcile retry after expiry = %+v %v (old id %d)", rec2, err, rec1.ID)
+	}
+	rem2, err := e.s.RequestSandboxOp(e.ctx, web, r.ID, SandboxOpInput{Op: SandboxRemoveUser, User: "wp-gone"})
+	if err != nil || rem2.ID == rem1.ID || rem2.State != "waiting" {
+		t.Fatalf("remove retry after expiry = %+v %v (old id %d)", rem2, err, rem1.ID)
+	}
+
+	w := e.poll(e.admin, r, RunnerPoll{})
+	if len(w.Sandbox) != 2 || w.Sandbox[0].ID != rec2.ID || w.Sandbox[1].ID != rem2.ID {
+		t.Fatalf("retried poll ops = %+v, want [%d %d]", w.Sandbox, rec2.ID, rem2.ID)
+	}
+	if spec, err := sandbox.Verify(pub, w.Sandbox[0].Spec, e.clockNow()); err != nil || spec.Op != sandbox.OpReconcile {
+		t.Errorf("retried reconcile spec = %+v %v", spec, err)
+	}
+	if spec, err := sandbox.Verify(pub, w.Sandbox[1].Spec, e.clockNow()); err != nil || spec.Op != sandbox.OpRemoveUser {
+		t.Errorf("retried remove spec = %+v %v", spec, err)
+	}
+	e.poll(e.admin, r, RunnerPoll{SandboxDone: []RunnerSandboxResult{{ID: rec2.ID}, {ID: rem2.ID}}})
+	ms, err := e.s.SandboxMachines(e.ctx, web)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o := ms[0].Ops; len(o) != 4 || o[0].ID != rem2.ID || o[0].State != "done" || o[1].ID != rec2.ID || o[1].State != "done" ||
+		o[2].ID != rem1.ID || o[2].State != "failed" || o[3].ID != rec1.ID || o[3].State != "failed" {
+		t.Errorf("ops after completion = %+v", o)
+	}
+}

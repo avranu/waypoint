@@ -280,7 +280,7 @@ func (c *httpForgeClient) CreatePR(ctx context.Context, f *Forge, repo string, i
 		if err := c.do(ctx, f, http.MethodPost, glProject(repo)+"/merge_requests", body, &m); err != nil {
 			return nil, err
 		}
-		return m.pr(), nil
+		return m.pr(repo), nil
 	}
 	var a apiPR
 	body := map[string]any{"title": title, "body": in.Body, "head": in.Head, "base": in.Base}
