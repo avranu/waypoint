@@ -1067,7 +1067,7 @@ func (s *Service) roundAuditEnded(ctx context.Context, roundID int64) int64 {
 	if err := s.db.R.QueryRowContext(ctx, `SELECT a.finished_at, w.audit_note, w.created_at,
 		(SELECT r.finished_at FROM code_audits r WHERE r.request_key = ?),
 		(SELECT max(f.finished_at) FROM code_audits f WHERE f.request_key LIKE ?)
-		FROM work_log w JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
+		FROM work_log w LEFT JOIN code_audits a ON a.id = w.audit_id WHERE w.id = ?`, fmt.Sprintf(reviewerAuditKey, roundID), roundFamilyPrefix(roundID), roundID).
 		Scan(&at, &note, &created, &rv, &fam); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		s.log.Info("review round: when its audit ended", "round", roundID, "err", err)
 	}
