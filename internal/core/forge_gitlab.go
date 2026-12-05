@@ -133,19 +133,12 @@ func parseGitLabHook(body []byte) (*forgeEvent, error) {
 		ev.kind, ev.branch = "pull", a.SourceBranch
 		ev.item = &ForgeItem{Number: a.IID, Title: a.Title, Body: a.Description, State: state, URL: a.URL, IsPR: true}
 		ev.pr = &ForgePR{Number: a.IID, Title: a.Title, Body: a.Description, URL: a.URL, State: state,
-			BaseRef: a.TargetBranch, HeadRef: a.SourceBranch, HeadSHA: a.LastCommit.ID, OpenedAt: a.CreatedAt.ptr(), actor: p.User.Username,
-			sameRepo: a.SourceProjectID != 0 && a.SourceProjectID == a.TargetProjectID,
-			fromFork: a.SourceProjectID != 0 && a.TargetProjectID != 0 && a.SourceProjectID != a.TargetProjectID}
+			BaseRef: a.TargetBranch, HeadRef: a.SourceBranch, HeadSHA: a.LastCommit.ID, OpenedAt: a.CreatedAt.ptr(), actor: p.User.Username}
+		var path string
 		if a.Source != nil {
-			ev.pr.HeadRepo = a.Source.PathWithNamespace
+			path = a.Source.PathWithNamespace
 		}
-		if ev.pr.fromFork {
-			if ev.pr.HeadRepo == "" || strings.EqualFold(ev.pr.HeadRepo, ev.repo) {
-				ev.pr.HeadRepo = glForkHeadRepo(a.SourceProjectID)
-			}
-		} else if ev.pr.HeadRepo == "" && ev.pr.sameRepo {
-			ev.pr.HeadRepo = ev.repo
-		}
+		ev.pr.HeadRepo, ev.pr.sameRepo, ev.pr.fromFork = glHead(a.SourceProjectID, a.TargetProjectID, path, ev.repo)
 		for _, l := range p.Labels {
 			ev.pr.Labels = append(ev.pr.Labels, l.Title)
 		}

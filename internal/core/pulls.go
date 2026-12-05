@@ -238,8 +238,6 @@ func (s *Service) onForgePull(ctx context.Context, f *Forge, repo string, fp *Fo
 					(full.HeadRepo == "" || strings.HasPrefix(full.HeadRepo, gitlabForkRepoPrefix)) {
 					full.HeadRepo = fp.HeadRepo
 					full.fromFork = full.fromFork || fp.fromFork
-				} else if fp.fromFork && !full.sameRepo && full.HeadRepo == "" {
-					full.fromFork = true
 				}
 				fp = full
 			} else {
@@ -341,6 +339,10 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		if fp.HeadSHA != "" {
 			headAt = now
 		}
+		headRepo := headRepoOf(fp, repo)
+		if old != nil {
+			headRepo = keptHeadRepo(old.headRepo, headRepo, repo)
+		}
 		_, err = t.ExecContext(ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, labels, created_at, updated_at,
 				opened_at, merged_at, closed_at, merged_by, agent, additions, deletions, changed_files, commits, head_repo, head_at, forge_author, merge_sha)
 			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?, coalesce(?, ?),?,?,?,?,?,?,?,?,?,?,?,?)
@@ -370,7 +372,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				changed_files = coalesce(excluded.changed_files, changed_files), commits = coalesce(excluded.commits, commits)`,
 			f.ID, repo, fp.Number, excerpt(stripWIP(fp.Title), 300), author, fp.URL, fp.BaseRef, fp.HeadRef, fp.HeadSHA, fp.State, string(lb), now, now,
 			nullTime(fp.OpenedAt), now, merged, closed, fp.MergedBy, agent,
-			nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepoOf(fp, repo), headAt, fp.Author, fp.MergeSHA,
+			nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepo, headAt, fp.Author, fp.MergeSHA,
 			nullTime(fp.OpenedAt), live, live, live)
 		if err != nil {
 			return err

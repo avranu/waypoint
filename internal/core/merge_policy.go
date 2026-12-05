@@ -430,7 +430,7 @@ func autoArmSkip(pr *PullRequest, pol MergePolicy) string {
 	case pr.headRepo == "":
 		return "its source repository isn't known (it may be a fork)"
 	case !strings.EqualFold(pr.headRepo, pr.Repo):
-		return "from a fork (" + pr.headRepo + ")"
+		return "from a fork (" + forkName(pr.headRepo) + ")"
 	case releaseTitleRE.MatchString(strings.TrimSpace(pr.Title)),
 		strings.HasPrefix(strings.ToLower(pr.HeadRef), "release-please--"):
 		return "a release pull request"

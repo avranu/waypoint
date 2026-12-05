@@ -251,6 +251,35 @@ func TestGitLabMRHeadRepoAndGates(t *testing.T) {
 	if err != nil || storedFork == nil || storedFork.headRepo != "stranger/app" {
 		t.Fatalf("stored fork after onForgePull = %+v (err=%v), want headRepo=stranger/app", storedFork, err)
 	}
+	// A later read through the API, which names no source path, keeps the
+	// webhook's, both when recorded and when refreshed from the list.
+	apiFork, err := client.GetPR(e.ctx, f, "me/app", 22)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, write := range map[string]func() error{
+		"recordPR":  func() error { _, err := e.s.recordPR(e.ctx, f, "me/app", apiFork, false); return err },
+		"refreshPR": func() error { return e.s.refreshPR(e.ctx, f, "me/app", apiFork) },
+	} {
+		if err := write(); err != nil {
+			t.Fatal(err)
+		}
+		got, err := e.s.prByNumber(e.ctx, e.s.db.R, f.ID, "me/app", 22)
+		if err != nil || got == nil || got.headRepo != "stranger/app" {
+			t.Errorf("stored fork after %s = %+v (err=%v), want headRepo=stranger/app", name, got, err)
+		}
+	}
+	// A person is told of the fork, not of the internal marker.
+	if why := autoArmSkip(prContradict, MergePolicy{AutoMerge: true}); !strings.Contains(why, "GitLab project 9") || strings.Contains(why, gitlabForkRepoPrefix) {
+		t.Errorf("autoArmSkip(marker) = %q, want the project named in words", why)
+	}
+	// The project ids decide: a same-project webhook naming another source path
+	// is not a fork.
+	evMoved, err := parseGitLabHook([]byte(`{"object_kind":"merge_request","user":{"username":"robin"},"project":{"path_with_namespace":"me/app"},
+		"object_attributes":{"iid":25,"title":"Moved","state":"opened","source_branch":"feat","target_branch":"main","source_project_id":7,"target_project_id":7,"source":{"path_with_namespace":"me/old-app"},"last_commit":{"id":"eee"}}}`))
+	if err != nil || evMoved.pr.HeadRepo != "me/app" || isForkPR(evMoved.pr, "me/app") {
+		t.Errorf("parseGitLabHook(same ids, other path) = %+v %v, want same repo", evMoved, err)
+	}
 	if stacked, err := e.s.prsStackedOn(e.ctx, storedFork); err != nil || len(stacked) != 0 {
 		t.Errorf("prsStackedOn(webhook fork MR) = %+v, %v; want empty", stacked, err)
 	}

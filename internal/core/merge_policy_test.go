@@ -191,8 +191,8 @@ func TestHeadRepoOfGitLab(t *testing.T) {
 	if got := (glMR{IID: 1, State: "opened", SourceProjectID: 7, TargetProjectID: 7}).pr("g/app").HeadRepo; got != "g/app" {
 		t.Errorf("own project HeadRepo: %q", got)
 	}
-	if got := headRepoOf(fork, "g/app"); got == "" || strings.EqualFold(got, "g/app") {
-		t.Errorf("fork head repo = %q, want non-empty foreign marker", got)
+	if got := headRepoOf(fork, "g/app"); got != "gitlab-project:9" {
+		t.Errorf("fork head repo = %q, want the source project's marker", got)
 	}
 	if got := headRepoOf(unknown, "g/app"); got != "" {
 		t.Errorf("unknown source counted as %q, want empty", got)

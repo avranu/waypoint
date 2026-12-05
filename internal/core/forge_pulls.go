@@ -261,14 +261,43 @@ func (a apiPR) pr() *ForgePR {
 	return p
 }
 
-// gitlabForkRepoPrefix marks a GitLab fork MR whose source project path wasn't
-// supplied by the API (which only returns source_project_id). Storing a
-// non-empty foreign value ensures DB-backed fork checks never treat it as
-// same-repo when head_repo=” is allowed for legacy rows.
+// gitlabForkRepoPrefix marks a GitLab fork MR whose source project's path
+// isn't known: the REST API names only its id. The stored head_repo must not
+// be empty for one, since the SQL same-repo checks let an empty value pass (the
+// rows recorded before Waypoint stored it).
 const gitlabForkRepoPrefix = "gitlab-project:"
 
-func glForkHeadRepo(projectID int64) string {
-	return gitlabForkRepoPrefix + strconv.FormatInt(projectID, 10)
+// glHead says where a GitLab merge request's head lives, from its project ids
+// (which decide) and the source project's path, "" when not given. A fork
+// whose path isn't given, or contradicts the ids, gets the id marker.
+func glHead(source, target int64, path, repo string) (headRepo string, sameRepo, fromFork bool) {
+	switch {
+	case source == 0 || target == 0:
+		return path, false, false
+	case source == target:
+		return repo, true, false
+	case path == "" || strings.EqualFold(path, repo):
+		return gitlabForkRepoPrefix + strconv.FormatInt(source, 10), false, true
+	}
+	return path, false, true
+}
+
+// keptHeadRepo is the head repo to write over a pull request's stored one, ""
+// to keep that: the id marker doesn't replace a fork's path a webhook gave.
+func keptHeadRepo(stored, next, repo string) string {
+	if strings.HasPrefix(next, gitlabForkRepoPrefix) && stored != "" &&
+		!strings.HasPrefix(stored, gitlabForkRepoPrefix) && !strings.EqualFold(stored, repo) {
+		return ""
+	}
+	return next
+}
+
+// forkName names a fork's head repo for a person.
+func forkName(headRepo string) string {
+	if id, ok := strings.CutPrefix(headRepo, gitlabForkRepoPrefix); ok {
+		return "GitLab project " + id
+	}
+	return headRepo
 }
 
 // headRepoOf is the repo fp's head lives in, "" when the forge didn't say.
@@ -514,18 +543,12 @@ func (m glMR) pr(repo string) *ForgePR {
 		state = "draft"
 	}
 	head := cmp(m.DiffRefs.HeadSHA, m.SHA)
-	sameRepo := m.SourceProjectID != 0 && m.SourceProjectID == m.TargetProjectID
-	fromFork := m.SourceProjectID != 0 && m.TargetProjectID != 0 && m.SourceProjectID != m.TargetProjectID
+	headRepo, sameRepo, fromFork := glHead(m.SourceProjectID, m.TargetProjectID, "", repo)
 	p := &ForgePR{Number: m.IID, Title: m.Title, Body: m.Description, URL: m.WebURL, State: state,
 		Author: m.Author.Username, BaseRef: m.TargetBranch, HeadRef: m.SourceBranch, HeadSHA: head, Labels: m.Labels,
 		OpenedAt: m.CreatedAt, MergedAt: m.MergedAt, ClosedAt: m.ClosedAt,
 		baseSHA: m.DiffRefs.BaseSHA, startSHA: m.DiffRefs.StartSHA,
-		sameRepo: sameRepo, fromFork: fromFork}
-	if sameRepo && repo != "" {
-		p.HeadRepo = repo
-	} else if fromFork {
-		p.HeadRepo = glForkHeadRepo(m.SourceProjectID)
-	}
+		HeadRepo: headRepo, sameRepo: sameRepo, fromFork: fromFork}
 	switch {
 	case m.MergeUser != nil:
 		p.MergedBy = m.MergeUser.Username

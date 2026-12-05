@@ -508,6 +508,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 			}
 		}
 	}
+	headRepo := keptHeadRepo(old.headRepo, headRepoOf(fp, repo), repo)
 	_, err = s.db.W.ExecContext(ctx, `UPDATE pull_requests SET title = CASE WHEN outside = 1 THEN title ELSE ? END, opened_at = coalesce(?, opened_at), merged_at = coalesce(?, merged_at),
 		closed_at = coalesce(?, closed_at), merged_by = CASE WHEN ? != '' THEN ? ELSE merged_by END,
 		merge_sha = CASE WHEN ? != '' THEN ? ELSE merge_sha END,
@@ -516,7 +517,7 @@ func (s *Service) refreshPR(ctx context.Context, f *Forge, repo string, fp *Forg
 		head_repo = CASE WHEN ? != '' THEN ? ELSE head_repo END
 		WHERE id = ?`, excerpt(stripWIP(fp.Title), 300), nullTime(fp.OpenedAt), nullTime(fp.MergedAt), nullTime(fp.ClosedAt), fp.MergedBy, fp.MergedBy, fp.MergeSHA, fp.MergeSHA,
 		codingAgent(fp.Body, fp.Author), codingAgent(fp.Body, fp.Author),
-		nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepoOf(fp, repo), headRepoOf(fp, repo), old.ID)
+		nullIntP(fp.Additions), nullIntP(fp.Deletions), nullIntP(fp.ChangedFiles), nullIntP(fp.Commits), headRepo, headRepo, old.ID)
 	if err == nil && !settled && old.ArmedAt == nil && s.autoArm(ctx, old.ID) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() { s.maybeAutoMerge(bg, old.ID) })
