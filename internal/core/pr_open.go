@@ -439,19 +439,22 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 		s.carryAudits(ctx, in.facts.released, res.Pull.ID, res.Pull.Number)
 	}
 	var blockRound int64
+	var blockBlocking int
 	var blockReason string
 	switch {
 	case in.facts != nil && in.facts.capUnarmed != 0:
 		blockRound = in.facts.capUnarmed
+		blockBlocking = in.facts.capBlocking
 		blockReason = fmt.Sprintf("the pre-PR review loop hit its round cap with %s still standing (carried to the PR review gate)", plural1(in.facts.capBlocking, "critical or high finding"))
 	case in.facts != nil && in.facts.uncheckedPostCheck != 0:
 		blockRound = in.facts.uncheckedPostCheck
 		blockReason = "the follow-up mark check on the post-fix commit could not run (carried to the PR review gate)"
 	default:
-		if rID, _, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
+		if rID, blk, why, cerr := s.branchUnarmedBlock(ctx, pick.Repo, in.Head, existing); cerr != nil {
 			s.log.WarnContext(ctx, "read branch unarmed hold state", "repo", pick.Repo, "branch", in.Head, "err", cerr)
 		} else if rID != 0 && why != "" {
 			blockRound = rID
+			blockBlocking = blk
 			blockReason = why + " (carried to the PR review gate)"
 		}
 	}
@@ -464,6 +467,9 @@ func (s *Service) OpenPullRequest(ctx context.Context, actor *Actor, in OpenPRIn
 			if derr := s.declineAutoArmAfter(ctx, actor, existing, decidedAt); derr != nil {
 				s.log.WarnContext(ctx, "decline auto-merge after unarmed pre-PR review hold", "pr", existing, "err", derr)
 			}
+		}
+		if blockBlocking > 0 {
+			s.notifyCapOpenedOnce(ctx, actor, blockRound, blockBlocking, res.Pull)
 		}
 	}
 	res.ClaimWarning = s.claimPR(ctx, actor, existing)
@@ -501,6 +507,50 @@ func (s *Service) roundDecidedAt(ctx context.Context, roundID int64) int64 {
 	}
 	_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(ended_at, updated_at, 0) FROM work_log WHERE id = ?`, roundID).Scan(&at)
 	return at
+}
+
+// notifyCapOpenedOnce notifies a person once after a PR has actually been
+// opened unarmed at reviewRoundsCap (Audit #2855.3), gated atomically on
+// before_pr.cap_notified so failed CreatePR calls never send a false notice
+// and later retries send it once.
+func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID int64, blocking int, pr *PRDetail) {
+	if roundID == 0 || blocking <= 0 || pr == nil {
+		return
+	}
+	var notified bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_notified', json('true'))
+			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)
+			AND coalesce(json_extract(before_pr, '$.cap_notified'), 0) = 0`, roundID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		notified = n > 0
+		return nil
+	})
+	if err != nil || !notified {
+		return
+	}
+	var userID int64
+	if actor != nil && actor.User != nil {
+		userID = actor.User.ID
+	}
+	label := pr.HeadRef
+	if r, rerr := roundByID(ctx, s.db.R, roundID); rerr == nil && r != nil {
+		if l := r.label(); l != "" {
+			label = l
+		}
+		if userID == 0 && r.sessionID.Valid {
+			_ = s.db.R.QueryRowContext(ctx, `SELECT coalesce(user_id, 0) FROM agent_sessions WHERE id = ?`, r.sessionID.Int64).Scan(&userID)
+		}
+	}
+	if userID == 0 {
+		return
+	}
+	s.notifyURL(ctx, userID, nil, NotifyAutopilot, label+": review loop hit cap without converging",
+		fmt.Sprintf("%s reached the pre-PR review cap with %s still standing. Waypoint opened %s#%d unarmed with unresolved findings carried to its review gate.",
+			label, plural1(blocking, "critical or high finding"), pr.Repo, pr.Number), "/agents?tab=autopilot")
 }
 
 // declineAutoArmAfter marks a pull request so Merge automatically will not arm

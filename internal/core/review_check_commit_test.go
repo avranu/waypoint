@@ -1798,3 +1798,87 @@ func TestWP2120HandOverSweepReopensUncheckedRejectionOnce(t *testing.T) {
 		t.Fatalf("carryAudits wiped human rejection after sweep handover: state=%q, err=%v", state, err)
 	}
 }
+
+// Audit 2855.1: re-marking an already-fixed round finding (fixed -> fixed)
+// after the mark check agrees must NOT refresh decided_at or make
+// fixedAfterCheck hold wp ship at the already-checked SHA.
+func TestWP2120RemarkingAlreadyFixedRoundFindingDoesNotHoldSameSHA(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	_, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor log typo")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for check.")
+	e.s.Wait()
+	chk := e.poll(e.admin, e.box, RunnerPoll{})
+	if chk.Job == nil {
+		t.Fatal("expected check job")
+	}
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(chk.Job, lineageSHA2, "low")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Re-mark the ALREADY-fixed round finding with a clearer note after the check finished.
+	e.setClock(e.clockNow().Add(5 * time.Second))
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fix 1 with clearer explanation"}); err != nil {
+		t.Fatalf("re-mark fixed->fixed: %v", err)
+	}
+	// Shipping at the SAME already-checked SHA must open cleanly (NOT hold with "still at that same commit").
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("ship at checked SHA after re-mark: %v", err)
+	}
+	if res.Pull == nil || res.Held != "" {
+		t.Fatalf("re-marking fixed->fixed held wp ship at already-checked SHA: %+v", res)
+	}
+}
+
+// Audit 2855.2: retrying wp ship after a transient 502 on a round whose INITIAL
+// mark check (no SHA suffix) failed must NOT set unchecked_post_check or open
+// the PR unarmed with a false "post-fix commit" hold.
+func TestWP2120RetryAfter502OnFailedInitialCheckDoesNotSetUncheckedPostCheck(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor style nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA1 })
+	e.stopWith("Waiting for initial check.")
+	e.s.Wait()
+	// Initial check (review-round:<id>:check, no SHA suffix) fails, and CreatePR 502s!
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	e.g.createErr = nil
+	// Retry wp ship on the same head: must NOT persist unchecked_post_check or set UnarmedReason.
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry ship after 502 on failed initial check: %v", err)
+	}
+	if res.Pull == nil || res.UnarmedReason != "" {
+		t.Fatalf("retry on failed initial check falsely held PR unarmed: %+v", res)
+	}
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp != nil && bp.UncheckedPostCheck {
+		t.Fatalf("retry on failed initial check falsely persisted unchecked_post_check: %+v", bp)
+	}
+}

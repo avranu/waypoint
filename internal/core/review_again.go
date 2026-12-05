@@ -711,15 +711,17 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				if shortCheckSHA(headSHA) != "" {
 					bpCheck.HeadSHA = headSHA
 				}
-				checks, _, held, passed, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
+				checks, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
 				if err != nil || held != "" {
 					return held, "", err
 				}
-				// Audit #2843.2: if a post-decision follow-up check disputed a
-				// mark with a critical/high finding that the session rejected
-				// instead of fixing (or the follow-up check couldn't run), fail
-				// closed so the PR opens unarmed with audits carried.
-				if passed || s.hasDisputedCriticalHigh(ctx, in.AuditID, checks) {
+				// Audit #2843.2 & #2855.2: if a post-decision follow-up check
+				// disputed a mark with a critical/high finding that the session
+				// rejected instead of fixing, fail closed so the PR opens unarmed
+				// with audits carried (checkMarks itself already persists
+				// unchecked_post_check when a follow-up commit check fails, while
+				// leaving failed initial checks without a post-fix flag).
+				if s.hasDisputedCriticalHigh(ctx, in.AuditID, checks) {
 					s.noteUncheckedPostCheck(ctx, round)
 					if bp.facts != nil {
 						bp.facts.uncheckedPostCheck = round
@@ -896,17 +898,8 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				bp.facts.capUnarmed = round
 				bp.facts.capBlocking = capBlocking
 			}
-			var userID int64
-			if actor != nil && actor.User != nil {
-				userID = actor.User.ID
-			} else if g.x != nil {
-				userID = g.x.userID
-			}
-			if userID != 0 {
-				s.notifyURL(ctx, userID, nil, NotifyAutopilot, g.label()+": review loop hit cap without converging",
-					fmt.Sprintf("%s reached the %d-round pre-PR review cap with %s still standing. Waypoint opened the pull request unarmed with unresolved findings carried to its review gate.",
-						g.label(), p.cap, plural1(capBlocking, "critical or high finding")), "/agents?tab=autopilot")
-			}
+			// Notification is sent in OpenPullRequest once CreatePR and
+			// carryAudits actually succeed (Audit #2855.3).
 			return "", fmt.Sprintf("%s reached the %d-round review cap with %s still standing; opening unarmed with findings carried to the PR review gate.",
 				g.label(), p.cap, plural1(capBlocking, "critical or high finding")), nil
 		}
@@ -3179,6 +3172,7 @@ func (bp *beforePR) clearShip() {
 	bp.ShipErr, bp.ShipDone, bp.ShipRefused, bp.ShipStop = "", false, false, ""
 	bp.TakenBy, bp.TakenAt, bp.CheckErr, bp.CheckErrAt = 0, 0, "", 0
 	bp.CapBlocking = 0
+	bp.CapNotified = false
 	bp.UncheckedPostCheck = false
 	bp.DecidedHeadSHA = ""
 	bp.facts = nil

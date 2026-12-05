@@ -898,3 +898,92 @@ func TestWP2121ExternalPushPreservesCheckVerifiedRejections(t *testing.T) {
 		t.Fatalf("againEarlier dropped or unverified check-verified rejection after external push: %+v", earlier)
 	}
 }
+
+// Audit 2855.3: at reviewRoundsCap with standing critical/high findings, if
+// CreatePR fails transiently, Waypoint must NOT send a false "opened the pull
+// request unarmed" notification; when the retry succeeds, it sends the notice once.
+func TestWP2121CapNotificationSentOnlyAfterPRCreated(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Standing race")
+	for i := 1; i < reviewRoundsCap; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', 'done', '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`, -i, r1)
+	}
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "fixed", Note: "Fixed"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA2}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA2}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA2 })
+	e.stopWith("Waiting for cap check.")
+	e.s.Wait()
+	chk := e.poll(e.admin, e.box, RunnerPoll{})
+	if chk.Job == nil {
+		t.Fatal("expected check job")
+	}
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.finishAuditAtSHA(chk.Job, lineageSHA2, "low")
+	e.s.Wait()
+	// CreatePR failed: ZERO cap-opened notification must exist yet!
+	var before int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&before)
+	if before != 0 {
+		t.Fatalf("sent %d cap-opened notifications even though CreatePR failed", before)
+	}
+	// Retry succeeds: exactly ONE cap-opened notification sent!
+	e.g.createErr = nil
+	res, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil || res.Pull == nil || res.UnarmedReason == "" {
+		t.Fatalf("retry at cap = %+v, %v; want unarmed PR", res, err)
+	}
+	var after int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&after)
+	if after != 1 {
+		t.Fatalf("expected exactly 1 cap-opened notification after retry succeeded, got %d", after)
+	}
+	// Subsequent ship on already-open PR must not send a duplicate notification.
+	if _, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA2
+		in.HeadTime = e.clockNow().Unix()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	var afterSecond int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&afterSecond)
+	if afterSecond != 1 {
+		t.Fatalf("expected still 1 cap-opened notification after second ship, got %d", afterSecond)
+	}
+}
+
+// Audit 2855.4: the branch-move restart cap counts only CONSECUTIVE restarts
+// since the last completed RoundDone round on the branch, not lifetime restarts
+// across completed rounds.
+func TestWP2121RestartCapCountsConsecutiveSinceLastCompletedRound(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, _ := e.sonnetWinsRound(lineageSHA1, "low", "Minor note")
+	// Seed reviewRoundsCap historical restarts BEFORE a completed RoundDone round!
+	for i := 1; i <= reviewRoundsCap; i++ {
+		e.exec(`INSERT INTO work_log(id, issue_id, kind, state, reason, body, created_at, updated_at, run_id, before_pr)
+			SELECT ?, issue_id, 'review', ?, ?, '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`,
+			-100-i, RoundInterrupted, roundRestarted, r1)
+	}
+	// Seed a completed RoundDone round AFTER those historical restarts and BEFORE r1.
+	e.exec(`INSERT INTO work_log(id, issue_id, kind, state, body, created_at, updated_at, run_id, before_pr)
+		SELECT ?, issue_id, 'review', ?, '', created_at, updated_at, run_id, before_pr FROM work_log WHERE id = ?`,
+		-1, RoundDone, r1)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	if r2 == r1 {
+		t.Fatal("startOverAfterMove refused to create successor because historical restarts before a completed round counted toward the consecutive cap")
+	}
+}

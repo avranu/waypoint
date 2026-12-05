@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -365,17 +366,29 @@ func (s *Service) startOverAfterMove(ctx context.Context, r *roundRow, in shipRo
 				return err
 			}
 		}
-		// Cap consecutive branch-move restarts so a perpetually moving branch
-		// cannot spawn unbounded successor rounds (WP-2121).
+		// Cap consecutive branch-move restarts (since the last completed round on
+		// this branch) so a perpetually moving branch cannot spawn unbounded
+		// successor rounds without penalizing long-lived branches across completed
+		// rounds (WP-2121, Audit #2855.4).
 		var restarts int
 		if r.issueID != 0 {
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id = ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
-				r.issueID, RoundInterrupted, roundRestarted, bp.Branch).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+			// #nosec G202 -- roundBranchSQL is a fixed SQL expression over an alias named here; values are bound
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w
+				WHERE w.kind = 'review' AND w.issue_id = ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?
+				AND w.id > coalesce((SELECT max(c.id) FROM work_log c
+					WHERE c.kind = 'review' AND c.issue_id = ? AND c.state = ? AND c.before_pr != '' AND `+roundBranchSQL("c")+` = ?), ?)`,
+				r.issueID, RoundInterrupted, roundRestarted, bp.Branch,
+				r.issueID, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
 				return err
 			}
 		} else {
-			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?`,
-				r.sessionID.Int64, RoundInterrupted, roundRestarted, bp.Branch).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
+			// #nosec G202 -- roundBranchSQL is a fixed SQL expression over an alias named here; values are bound
+			if err := t.QueryRowContext(ctx, `SELECT count(*) FROM work_log w
+				WHERE w.kind = 'review' AND w.issue_id IS NULL AND w.session_id IS ? AND w.state = ? AND w.reason = ? AND w.before_pr != '' AND `+roundBranchSQL("w")+` = ?
+				AND w.id > coalesce((SELECT max(c.id) FROM work_log c
+					WHERE c.kind = 'review' AND c.issue_id IS NULL AND c.session_id IS ? AND c.state = ? AND c.before_pr != '' AND `+roundBranchSQL("c")+` = ?), ?)`,
+				r.sessionID.Int64, RoundInterrupted, roundRestarted, bp.Branch,
+				r.sessionID.Int64, RoundDone, bp.Branch, int64(math.MinInt64)).Scan(&restarts); err != nil || restarts >= reviewRoundsCap {
 				return err
 			}
 		}

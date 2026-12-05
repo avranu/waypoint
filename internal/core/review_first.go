@@ -121,6 +121,7 @@ type beforePR struct {
 	// retry after a transient CreatePR error when check_err != "" (cid == 0)
 	// isn't wrongly rejected as a moved branch (Audit #2825.6).
 	CapBlocking        int    `json:"cap_blocking,omitempty"`
+	CapNotified        bool   `json:"cap_notified,omitempty"`
 	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
 	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
 }
