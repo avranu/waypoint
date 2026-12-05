@@ -129,6 +129,7 @@ func (s *Service) schedule() []scheduled {
 		{name: "quota guard baselines", every: hour, run: s.refreshGuardBaselines, lane: "quota guard", atStart: true},
 		hourly("CI pruning", s.pruneCI),
 		bg(hourly("merged branches", s.SweepBranches)),
+		bg(scheduled{name: "stranded branches", every: tenMin, run: s.RescueStrandedBranches}),
 		bg(hourly("CI history backfill", s.BackfillCIHistory)),
 		bg(hourly("CI history re-tier", s.RetierCIHistory)),
 		bg(hourly("instruction history backfill", s.BackfillUsageMarks)),

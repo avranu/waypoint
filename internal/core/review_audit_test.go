@@ -1519,3 +1519,47 @@ func TestReviewAuditWaitAutopilotOffStopMovesTheStop(t *testing.T) {
 		t.Fatalf("after a tick, step = %+v", st)
 	}
 }
+
+// When a round's primary audit is already running the same model that the
+// parallel beside-it reviewer would run (e.g. after falling back to
+// claude/sonnet), planReview must wait for it instead of launching a second
+// simultaneous claude/sonnet audit in parallel.
+func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
+	a, _ := auditAPEnv(t)
+	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+	a.finish(first.Key)
+	a.grokPR(first.ID, 7, "aaa")
+	a.stopWith("Shipped as #7.")
+	a.tick(61 * time.Second)
+	st := a.step()
+	if st.state != StepWaiting || st.reason != WaitAudit {
+		t.Fatalf("step = %+v", st)
+	}
+	round := a.round(st.reviewID.Int64)
+	ra, err := a.s.roundAuditOf(a.ctx, round.id)
+	if err != nil || ra.id == 0 {
+		t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+	}
+	// Simulate the primary audit having fallen back to claude/sonnet on its current slot.
+	modelsJSON, _ := json.Marshal([]AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "claude", Model: "sonnet"}})
+	if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET models = ?, slot = 1, status = ? WHERE id = ?`,
+		string(modelsJSON), AuditRunning, ra.id); err != nil {
+		t.Fatal(err)
+	}
+	// Even past the patience window, planReview must NOT spawn a duplicate review-round:N:sonnet audit.
+	pastPatience := round.createdAt + reviewAuditPatience.Milliseconds() + 60_000
+	plan, err := a.s.planReview(a.ctx, st, round, pastPatience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan.wait == "" {
+		t.Fatalf("expected wait on active claude/sonnet primary audit, got plan=%+v", plan)
+	}
+	rv, err := a.s.roundReviewer(a.ctx, round.id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rv != nil {
+		t.Fatalf("planReview launched a duplicate parallel %s reviewer #%d while primary audit #%d already runs claude/sonnet", rv.Models, rv.ID, ra.id)
+	}
+}

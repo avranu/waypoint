@@ -217,13 +217,22 @@ func TestMergeOfKeptBranchLeavesPullRequestsWhereTheyAre(t *testing.T) {
 	}
 }
 
-// A branch a pull request was merged into is kept (develop): a pull request
-// into it isn't stacked, and merging develop into main doesn't move it
-// (the kept rule, finding 12).
+// A conventional long-lived branch (develop) that a pull request was merged
+// into is kept: a pull request into it isn't stacked, and merging develop into
+// main doesn't move it.
 func TestBranchMergedIntoIsKept(t *testing.T) {
-	se, _, _ := stackedPair(t)
-	old := ForgePR{Number: 4, Title: "Earlier", Author: "sam", HeadRef: "old-work", HeadSHA: "4444444ddd", BaseRef: "fix-login", State: "open"}
+	se := newShipEnv(t, "forgejo")
+	se.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
+	se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+	parent := ForgePR{Number: 5, Title: "Release develop", Author: "sam", HeadRef: "develop", HeadSHA: "1111111aaaa", BaseRef: "main", State: "open"}
+	child := ForgePR{Number: 6, Title: "Feature on develop", Author: "sam", HeadRef: "feat-dev", HeadSHA: "2222222bbbb", BaseRef: "develop", State: "open"}
+	old := ForgePR{Number: 4, Title: "Earlier", Author: "sam", HeadRef: "old-work", HeadSHA: "4444444ddd", BaseRef: "develop", State: "open"}
 	se.prHook("opened", old)
+	se.prHook("opened", parent)
+	se.prHook("opened", child)
+	se.sg.setChecks(parent.HeadSHA, CommitCheck{Name: "ci / web", State: CheckSuccess})
+	se.sg.setChecks(child.HeadSHA, CommitCheck{Name: "ci / web", State: CheckSuccess})
+	se.poll()
 	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE number = 4`); err != nil {
 		t.Fatal(err)
 	}
@@ -234,8 +243,97 @@ func TestBranchMergedIntoIsKept(t *testing.T) {
 		t.Fatal(err)
 	}
 	se.s.Wait()
-	if c := se.pr(6); c.BaseRef != "fix-login" || len(se.sg.baseEdits) != 0 {
+	if c := se.pr(6); c.BaseRef != "develop" || len(se.sg.baseEdits) != 0 {
 		t.Errorf("moved: base %q edits %v", c.BaseRef, se.sg.baseEdits)
+	}
+}
+
+// An unprotected feature/stack branch (e.g. wp-2077-pipeline-foundation) that
+// had a sub-PR merged into it before its parent PR merged into main is NOT a
+// permanent kept branch: open children wait for the parent and are retargeted
+// onto main when the parent merges instead of stranding commits on the dead
+// feature branch.
+func TestFeatureBranchWithMergedSubPRStillRetargetsChildrenOnMerge(t *testing.T) {
+	se, _, _ := stackedPair(t)
+	sub := ForgePR{Number: 4, Title: "Sub PR folded into feature branch", Author: "sam", HeadRef: "sub-work", HeadSHA: "4444444ddd", BaseRef: "fix-login", State: "open"}
+	se.prHook("opened", sub)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE number = 4`); err != nil {
+		t.Fatal(err)
+	}
+	// Child #6 MUST still wait on parent #5 while #5 is open.
+	if r := se.reasonsOf(6, true); !slices.ContainsFunc(r, isStackWait) {
+		t.Fatalf("expected stack wait on unprotected feature branch, got %q", r)
+	}
+	// Merging #5 into main MUST retarget #6 onto main.
+	if _, err := se.s.MergePR(se.ctx, se.admin, se.pr(5).ID, MergeInput{}); err != nil {
+		t.Fatal(err)
+	}
+	se.s.Wait()
+	if c := se.pr(6); c.BaseRef != "main" || !slices.Equal(se.sg.baseEdits, []string{"6:main"}) {
+		t.Errorf("child not retargeted to main: base=%q edits=%v", c.BaseRef, se.sg.baseEdits)
+	}
+}
+
+type strandedForge struct {
+	*shipForge
+	branches []ForgeBranch
+	ahead    map[string]int
+}
+
+func (f *strandedForge) Branches(context.Context, *Forge, string) ([]ForgeBranch, error) {
+	return f.branches, nil
+}
+func (f *strandedForge) Ahead(_ context.Context, _ *Forge, _, _, head string) (int, error) {
+	return f.ahead[head], nil
+}
+func (f *strandedForge) CommitTime(context.Context, *Forge, string, string) (time.Time, error) {
+	return time.Now(), nil
+}
+func (f *strandedForge) MarkMerged(context.Context, *Forge, string, int, string) error { return nil }
+func (f *strandedForge) ClosePR(context.Context, *Forge, string, int) error            { return nil }
+
+// When PRs merge into an unprotected non-default branch AFTER its own PR into
+// main has already merged, RescueStrandedBranches detects the stranded commits
+// and automatically opens a rescue PR into main (idempotently per branch SHA).
+func TestRescueStrandedBranchOpensPRAutomatically(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	sf := &strandedForge{
+		shipForge: se.sg,
+		branches:  []ForgeBranch{{Name: "wp-2077-pipeline-foundation", SHA: "deadbeef1234", Protected: false}},
+		ahead:     map[string]int{"deadbeef1234": 55},
+	}
+	se.s.Forges = sf
+	baseTime := se.s.nowMS() - int64(2*time.Hour/time.Millisecond)
+	parent := ForgePR{Number: 674, Title: "Pipeline foundation", Author: "sam", HeadRef: "wp-2077-pipeline-foundation", HeadSHA: "1111111aaaa", BaseRef: "main", State: "open"}
+	child1 := ForgePR{Number: 680, Title: "Implement multi-model adversarial reviews", Author: "sam", HeadRef: "wp-2067-council", HeadSHA: "2222222bbbb", BaseRef: "wp-2077-pipeline-foundation", State: "open"}
+	child2 := ForgePR{Number: 694, Title: "Build pipeline UI", Author: "sam", HeadRef: "wp-2078-ui", HeadSHA: "3333333cccc", BaseRef: "wp-2077-pipeline-foundation", State: "open"}
+	se.prHook("opened", parent)
+	se.prHook("opened", child1)
+	se.prHook("opened", child2)
+	// #674 merged first; #680 and #694 merged into its branch afterwards.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE number = 674`, baseTime, baseTime); err != nil {
+		t.Fatal(err)
+	}
+	later := baseTime + int64(time.Hour/time.Millisecond)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE number IN (680, 694)`, later, later); err != nil {
+		t.Fatal(err)
+	}
+
+	se.s.RescueStrandedBranches(se.ctx)
+	if len(sf.created) != 1 {
+		t.Fatalf("created rescue PRs = %d (%+v), want 1", len(sf.created), sf.created)
+	}
+	got := sf.created[0]
+	if got.Head != "wp-2077-pipeline-foundation" || got.Base != "main" {
+		t.Fatalf("rescue PR head=%q base=%q, want wp-2077-pipeline-foundation -> main", got.Head, got.Base)
+	}
+	if !strings.Contains(got.Body, "#680") || !strings.Contains(got.Body, "#694") {
+		t.Errorf("rescue PR body missing stranded PR numbers: %q", got.Body)
+	}
+	// Second run at same SHA must be idempotent.
+	se.s.RescueStrandedBranches(se.ctx)
+	if len(sf.created) != 1 {
+		t.Fatalf("second sweep created duplicate rescue PR: %d", len(sf.created))
 	}
 }
 

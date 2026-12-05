@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestPRFilterConditions(t *testing.T) {
@@ -102,11 +103,15 @@ func (pe *prEnv) prHook(action string, pr ForgePR, diff string, extra map[string
 	for _, l := range pr.Labels {
 		labels = append(labels, map[string]string{"name": l})
 	}
+	state := "open"
+	if pr.State == "closed" || pr.State == "merged" {
+		state = "closed"
+	}
 	payload := map[string]any{
 		"action": action,
 		"pull_request": map[string]any{
 			"number": pr.Number, "title": pr.Title, "html_url": fmt.Sprintf("https://git.example.com/me/app/pulls/%d", pr.Number),
-			"state": "open", "draft": pr.State == "draft", "labels": labels, "additions": pr.Additions, "deletions": pr.Deletions,
+			"state": state, "draft": pr.State == "draft", "labels": labels, "additions": pr.Additions, "deletions": pr.Deletions,
 			"user": map[string]string{"login": pr.Author}, "head": map[string]string{"ref": pr.HeadRef, "sha": pr.HeadSHA}, "base": map[string]string{"ref": "main"},
 		},
 		"repository": map[string]any{"full_name": "me/app"},
@@ -340,8 +345,9 @@ func TestReviewRequestedHooks(t *testing.T) {
 	}
 }
 
-// WP-1599: CodeRabbit is asked once per pull request (opened, marked ready
-// or reopened), never per push, and the migration adds the template's rule.
+// WP-1599: CodeRabbit is asked once when a pull request opens (including
+// drafts), never per push; a draft marked ready after substantial fixes gets at
+// most one follow-up review only when CodeRabbit quota has headroom.
 func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 	pe := newPREnv(t, "github")
 	var tpl *AutomationTemplate
@@ -363,6 +369,7 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 		}
 		return n
 	}
+	// Ready PR: asked once on open, never on push.
 	pe.prHook("opened", ForgePR{Number: 7, Title: "Fix login", Author: "sam", HeadRef: "fix", HeadSHA: "aaaa1111", State: "open"}, sampleDiff, nil)
 	pe.settle()
 	if n := asks(); n != 1 {
@@ -373,23 +380,201 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 	if n := asks(); n != 1 {
 		t.Fatalf("a push asked again: %d asks", n)
 	}
+	// Draft PR: asked immediately when posted, not on push, and not again when
+	// marked ready without substantial fixes.
 	pe.prHook("opened", ForgePR{Number: 8, Title: "WIP", Author: "sam", HeadRef: "wip", HeadSHA: "cccc3333", State: "draft"}, sampleDiff, nil)
 	pe.settle()
-	if n := asks(); n != 1 {
-		t.Fatalf("a draft was asked about: %d asks", n)
+	if n := asks(); n != 2 {
+		t.Fatalf("a draft was not asked when opened: %d asks, posted %q", n, pe.posted())
 	}
-	pe.prHook("ready_for_review", ForgePR{Number: 8, Title: "WIP", Author: "sam", HeadRef: "wip", HeadSHA: "cccc3333", State: "open"}, sampleDiff, nil)
+	pe.prHook("synchronize", ForgePR{Number: 8, Title: "WIP", Author: "sam", HeadRef: "wip", HeadSHA: "dddd4444", State: "draft"}, sampleDiff, nil)
 	pe.settle()
 	if n := asks(); n != 2 {
-		t.Fatalf("marked ready: %d asks", n)
+		t.Fatalf("push to draft asked again: %d asks", n)
+	}
+	pe.prHook("ready_for_review", ForgePR{Number: 8, Title: "WIP", Author: "sam", HeadRef: "wip", HeadSHA: "dddd4444", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if n := asks(); n != 2 {
+		t.Fatalf("marked ready without substantial fixes asked again: %d asks", n)
 	}
 
-	sqlText, err := os.ReadFile("../db/migrations/0185_coderabbit_requests.sql")
+	sqlText, err := os.ReadFile("../db/migrations/0242_coderabbit_drafts.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
 	want, _ := json.Marshal(tpl.Rule)
 	if !strings.Contains(string(sqlText), "'"+string(want)+"'") {
-		t.Errorf("migration's rule differs from the template's %s", want)
+		t.Errorf("migration 0242's rule differs from the template's %s", want)
+	}
+}
+
+func TestCodeRabbitFollowupRequiresSubstantialFixesAndQuotaHeadroom(t *testing.T) {
+	pe := newPREnv(t, "github")
+	var tpl *AutomationTemplate
+	for i := range AutomationTemplates {
+		if AutomationTemplates[i].Name == "Ask CodeRabbit to review" {
+			tpl = &AutomationTemplates[i]
+		}
+	}
+	pe.onlyRule(tpl.Name, tpl.Rule)
+	asks := func() int {
+		n := 0
+		for _, p := range pe.posted() {
+			if strings.HasSuffix(p, "|@coderabbitai review") {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Open PR #10 as draft -> gets its initial CodeRabbit ask.
+	pe.prHook("opened", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "1111aaaa", State: "draft"}, sampleDiff, nil)
+	pe.settle()
+	if got := asks(); got != 1 {
+		t.Fatalf("initial draft ask = %d (posted=%q), want 1", got, pe.posted())
+	}
+
+	// Record 2 fixed review comment events after the initial ask (even if the
+	// comment itself was created earlier — recordVerdict writes review_comment_events).
+	var prID int64
+	if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 10`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	beforeAsk := pe.s.nowMS() - 60_000
+	afterAsk := pe.s.nowMS() + 10_000
+	for i := 1; i <= 2; i++ {
+		res, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, body, verdict, created_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			prID, "inline", fmt.Sprintf("c%d", i), "reviewer", "fix bug", "fixed", beforeAsk, beforeAsk, beforeAsk)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cid, _ := res.LastInsertId()
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, by_kind, by_name, round, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			cid, prID, "new", "fixed", "agent", "claude", i, afterAsk); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pe.prHook("synchronize", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "2222bbbb", State: "draft"}, sampleDiff, nil)
+	pe.settle()
+
+	// While CodeRabbit is rate-limited, ready_for_review must NOT spend quota on a follow-up.
+	pe.s.noteCodeRabbitRateLimit(pe.ctx, pe.f.ID, pe.s.now(), 30*time.Minute)
+	pe.prHook("ready_for_review", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "2222bbbb", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asks(); got != 1 {
+		t.Fatalf("asked follow-up while rate-limited: %d asks, want 1", got)
+	}
+
+	// Clear rate limit and reopen on a new head -> now quota has headroom so 1 follow-up is allowed.
+	pe.s.dropSetting(pe.ctx, codeRabbitLimitedKey(pe.f.ID))
+	pe.prHook("closed", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "2222bbbb", State: "closed"}, sampleDiff, nil)
+	pe.prHook("reopened", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "3333cccc", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asks(); got != 2 {
+		t.Fatalf("follow-up with substantial fixes + quota headroom = %d asks (posted=%q), want 2", got, pe.posted())
+	}
+
+	// Never ask a 3rd time on the same PR even on another push.
+	pe.prHook("synchronize", ForgePR{Number: 10, Title: "Big feature", Author: "sam", HeadRef: "feat", HeadSHA: "4444dddd", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asks(); got != 2 {
+		t.Fatalf("3rd ask should not happen: %d asks", got)
+	}
+}
+
+func TestCodeRabbitFollowupOnOpenPRPushAndQuotaStarvation(t *testing.T) {
+	pe := newPREnv(t, "github")
+	var tpl *AutomationTemplate
+	for i := range AutomationTemplates {
+		if AutomationTemplates[i].Name == "Ask CodeRabbit to review" {
+			tpl = &AutomationTemplates[i]
+		}
+	}
+	pe.onlyRule(tpl.Name, tpl.Rule)
+	asksFor := func(num int) int {
+		prefix := fmt.Sprintf("|%d|@coderabbitai review", num)
+		n := 0
+		for _, p := range pe.posted() {
+			if strings.HasSuffix(p, prefix) {
+				n++
+			}
+		}
+		return n
+	}
+
+	// Open non-draft PR #20 -> initial CodeRabbit ask.
+	pe.prHook("opened", ForgePR{Number: 20, Title: "Refactor auth", Author: "sam", HeadRef: "auth", HeadSHA: "aaaa1111", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asksFor(20); got != 1 {
+		t.Fatalf("initial ask = %d, want 1", got)
+	}
+
+	// Ordinary push without substantial fixes -> no follow-up.
+	pe.prHook("synchronize", ForgePR{Number: 20, Title: "Refactor auth", Author: "sam", HeadRef: "auth", HeadSHA: "bbbb2222", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asksFor(20); got != 1 {
+		t.Fatalf("ordinary push asked again: %d", got)
+	}
+
+	// Record 2 fixed review comment events on PR #20.
+	var pr20ID int64
+	if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 20`).Scan(&pr20ID); err != nil {
+		t.Fatal(err)
+	}
+	now := pe.s.nowMS() + 10_000
+	for i := 1; i <= 2; i++ {
+		res, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, body, verdict, created_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+			pr20ID, "inline", fmt.Sprintf("f%d", i), "reviewer", "fix edge case", "fixed", now, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		cid, _ := res.LastInsertId()
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, by_kind, by_name, round, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			cid, pr20ID, "new", "fixed", "agent", "claude", i, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Insert another recent open human PR #21 that hasn't gotten its first ask yet:
+	// (a) pushing to #21 must NOT trigger an initial ask on push, and
+	// (b) PR #20's optional follow-up must defer so it doesn't starve PR #21.
+	if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, author, base_ref, head_ref, head_sha, created_at, updated_at)
+		VALUES (?, 'me/app', 21, 'Other PR', 'open', 'alex', 'main', 'other', '9999eeee', ?, ?)`, pe.f.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	pe.prHook("synchronize", ForgePR{Number: 21, Title: "Other PR", Author: "alex", HeadRef: "other", HeadSHA: "8888ffff", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asksFor(21); got != 0 {
+		t.Fatalf("push to unasked PR triggered initial ask: %d", got)
+	}
+	pe.prHook("synchronize", ForgePR{Number: 20, Title: "Refactor auth", Author: "sam", HeadRef: "auth", HeadSHA: "cccc3333", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asksFor(20); got != 1 {
+		t.Fatalf("follow-up fired while another eligible PR was unasked: %d", got)
+	}
+
+	// Replace #21 with a bot PR (which codeRabbitFilter skips): bot PRs must NOT block follow-ups.
+	if _, err := pe.s.db.W.ExecContext(pe.ctx, `UPDATE pull_requests SET author = 'dependabot[bot]' WHERE number = 21`); err != nil {
+		t.Fatal(err)
+	}
+	pe.prHook("synchronize", ForgePR{Number: 20, Title: "Refactor auth", Author: "sam", HeadRef: "auth", HeadSHA: "dddd4444", State: "open"}, sampleDiff, nil)
+	pe.settle()
+	if got := asksFor(20); got != 2 {
+		t.Fatalf("open PR follow-up after substantial fixes + quota headroom = %d, want 2 (posted=%q)", got, pe.posted())
+	}
+
+	// Verify CodeRabbit rate-limit comment parsing handles "in this repo" prefix and missing conjunctions.
+	const rlBody = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nReview limit reached in this repo. Please wait **14 minutes and 32 seconds** before requesting another review."
+	if d, ok := codeRabbitRateLimitWait(rlBody); !ok || d != 14*time.Minute+32*time.Second {
+		t.Fatalf("codeRabbitRateLimitWait = (%v, %v), want (14m32s, true)", d, ok)
+	}
+	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour 30 minutes."); !ok || d != time.Hour+30*time.Minute {
+		t.Fatalf("codeRabbitRateLimitWait(1h30m) = (%v, %v), want (1h30m, true)", d, ok)
+	}
+	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour and 5 minutes."); !ok || d != time.Hour+5*time.Minute {
+		t.Fatalf("codeRabbitRateLimitWait(1h5m) = (%v, %v), want (1h5m, true)", d, ok)
+	}
+	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait 45 seconds."); !ok || d != 45*time.Second {
+		t.Fatalf("codeRabbitRateLimitWait(45s) = (%v, %v), want (45s, true)", d, ok)
 	}
 }

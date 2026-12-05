@@ -29,6 +29,11 @@ type AutomationTemplate struct {
 // own are reviewed, WP-158), bots, dependency updates and release PRs.
 var reviewFilter = &PRFilter{SkipLabels: []string{"dependencies", "autorelease: pending"}, SkipHeads: []string{"release-please--*"}}
 
+// codeRabbitFilter is the filter for "Ask CodeRabbit to review": unlike local
+// CI/review bots, CodeRabbit uses no local runner resources so drafts are
+// asked once when opened rather than waiting for ready_for_review.
+var codeRabbitFilter = &PRFilter{Drafts: true, SkipLabels: reviewFilter.SkipLabels, SkipHeads: reviewFilter.SkipHeads}
+
 // AutomationTemplates are the built-in rules.
 var AutomationTemplates = []AutomationTemplate{
 	{
@@ -101,8 +106,8 @@ var AutomationTemplates = []AutomationTemplate{
 	},
 	{
 		Name:        "Ask CodeRabbit to review",
-		Description: "Each new pull request, or draft marked ready, gets \"@coderabbitai review\" from the bot account, once, not on pushes. For repos a mirror copies to GitHub, where CodeRabbit reviews the twin: forge-sync passes the command on when the bot account is one of its command_authors. Added on, by migration, to projects with a repo on a forge that has a mirror account.",
-		Rule: Rule{Trigger: Trigger{Event: "pr_updated", Extra: map[string]any{"on": "new"}}, PR: reviewFilter,
+		Description: "Each new pull request (including drafts) gets \"@coderabbitai review\" from the bot account once when opened, not on pushes by default. After substantial fixes or review rounds, an open PR or a draft marked ready gets at most one follow-up review when CodeRabbit quota has headroom and no other pull requests are waiting for a first review. For repos a mirror copies to GitHub, where CodeRabbit reviews the twin: forge-sync passes the command on when the bot account is one of its command_authors. Added on, by migration, to projects with a repo on a forge that has a mirror account.",
+		Rule: Rule{Trigger: Trigger{Event: "pr_updated", Extra: map[string]any{"on": "new"}}, PR: codeRabbitFilter,
 			Actions: []Action{{Type: "pr_comment", Message: askCodeRabbit}}},
 	},
 	{
@@ -230,17 +235,18 @@ func (s *Service) runAction(c *StepCtx) error {
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return cmpErr(err, invalid("pr_comment needs a message"))
 		}
-		// "Ask CodeRabbit to review" is not repeated on a head it was asked on
-		// (WP-1808, WP-1732): "once" holds across a draft marked ready twice.
-		// Other comments post as they always did.
+		// "Ask CodeRabbit to review" asks once when a pull request opens
+		// (including drafts) and allows at most one quota-gated follow-up on
+		// ready_for_review/reopened after substantial fixes. Other comments
+		// post as they always did.
 		if msg == askCodeRabbit {
-			asked, err := s.askedOnHead(ctx, data.PR.ID, a.ID, data.PR.HeadSHA, msg)
+			allow, why, err := s.codeRabbitAskAllowed(ctx, data.PR, a.ID, e.New)
 			if err != nil {
 				return err
 			}
-			if asked {
-				c.note("skipped", "already asked on "+short(data.PR.HeadSHA))
-				s.log.InfoContext(ctx, "not asking again on this head", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID)
+			if !allow {
+				c.note("skipped", why)
+				s.log.InfoContext(ctx, "not asking CodeRabbit again", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID, "why", why)
 				return nil
 			}
 		}

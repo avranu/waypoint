@@ -2016,6 +2016,54 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatalf("rerun asks %v, want %v", again.Models, asked)
 		}
 	})
+
+	t.Run("no_model_at_bar falls back to local claude/sonnet instead of skipping review", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: trustedAuditBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "HTTP 503: no model at the quality bar")
+		local := ae.takeOn(box)
+		if job := agentJobOf(t, local); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected claude/sonnet fallback after no_model_at_bar, got %+v", job)
+		}
+		ae.finish(local.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		if got := ae.audit(a.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q, want done claude/sonnet", got.Status, got.Model)
+		}
+	})
+
+	t.Run("does not duplicate claude/sonnet when sibling review-round reviewer already runs it", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		// Sibling beside-it Sonnet reviewer already running for round 77.
+		sib, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77:sonnet", purpose: AuditReview,
+			Models: []string{"claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		if job := agentJobOf(t, sibClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected sibling claude/sonnet job, got %+v", job)
+		}
+		// Primary audit for the same round 77 fails at Cursor + gateway.
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77", purpose: AuditReview,
+			weakest: trustedAuditBar,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "HTTP 503: no model at the quality bar")
+		// Must NOT queue a second claude/sonnet job while sibling #sib already runs it.
+		noMoreJobs(ae, box)
+		if got := ae.audit(prim.ID); slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("primary audit duplicated claude/sonnet while sibling #%d is running: models=%v", sib.ID, got.Models)
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
 }
 
 // When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a

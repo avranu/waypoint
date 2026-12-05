@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -29,7 +30,45 @@ var (
 	// coderabbitOwnRE: findings a CodeRabbit review body holds itself, not
 	// posted inline ("Nitpick comments (1)", lately "Nitpick comments: 1").
 	coderabbitOwnRE = lazyre.New(`(?i)(outside diff range|nitpick|duplicate) comments(?: \(\d+\)|:\s*\d+)`)
+	// coderabbitRateLimitRE matches CodeRabbit's rate-limit status comments
+	// ("Review limit reached", "Review rate limited", "rate limit exceeded",
+	// or the auto-generated rate limited marker).
+	coderabbitRateLimitRE     = lazyre.New(`(?i)(?:rate limited by coderabbit\.ai|\b(?:review (?:limit reached|rate limited)|rate limit exceeded)\b)`)
+	coderabbitRateLimitWaitRE = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
+
+// codeRabbitRateLimitWait reports whether text is a CodeRabbit rate-limit
+// status comment and, if so, how long CodeRabbit asked to wait (defaulting to
+// 60 minutes when no explicit duration is stated).
+func codeRabbitRateLimitWait(text string) (time.Duration, bool) {
+	if (!coderabbitStatusRE.MatchString(text) && !coderabbitRE.MatchString(text)) || !coderabbitRateLimitRE.MatchString(text) {
+		return 0, false
+	}
+	const defaultWait = time.Hour
+	const maxWait = 6 * time.Hour
+	if m := coderabbitRateLimitWaitRE.FindStringSubmatch(text); m != nil {
+		var h, min, sec int
+		switch {
+		case m[1] != "":
+			h, _ = strconv.Atoi(m[1])
+			min, _ = strconv.Atoi(m[2])
+			sec, _ = strconv.Atoi(m[3])
+		case m[4] != "":
+			min, _ = strconv.Atoi(m[4])
+			sec, _ = strconv.Atoi(m[5])
+		case m[6] != "":
+			sec, _ = strconv.Atoi(m[6])
+		}
+		d := time.Duration(h)*time.Hour + time.Duration(min)*time.Minute + time.Duration(sec)*time.Second
+		if d > 0 {
+			if d > maxWait {
+				return maxWait, true
+			}
+			return d, true
+		}
+	}
+	return defaultWait, true
+}
 
 // relayed is a mirror's copy of a comment made on the other forge.
 type relayed struct {
