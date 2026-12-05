@@ -650,18 +650,50 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			"hook_event_name": "PostToolUse",
 			"tool_name":       "CronCreate",
 			"tool_input":      map[string]any{"cron": "3 6 5 12 *", "prompt": "continue", "recurring": false},
-			"tool_response":   map[string]any{"id": "oneshot1", "recurring": false},
+			"tool_response":   map[string]any{"id": "oneshot1", "recurring": false, "nextFireAt": guardT0.Add(time.Minute).UnixMilli()},
 			"transcript_path": tr,
 		})
 		var burnOut bytes.Buffer
 		hookClaudeBurn(c, bytes.NewReader(oneShotIn), &burnOut)
-		// One-shot wakeup is refused and consumed.
-		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
-			t.Fatalf("one-shot cron on partial transcript lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		// Before nextFireAt, a person typing "continue" is not matched and does not consume the pending wake-up (2895.1).
+		if out := submit(c, "s-partial", "continue"); out != "" || c.guardStopped("s-partial") != "" {
+			t.Fatalf("person typing before nextFireAt was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
 		}
-		// Person typing "continue" afterwards lifts the stop because the one-shot was consumed.
+		// Re-stop the session and advance clock to nextFireAt: the scheduled wake-up is refused and consumed.
+		c.withBurnState("s-partial", func(st *burnState) bool {
+			st.Guard.Stopped = "hours"
+			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
+			return true
+		})
+		burnNow = func() time.Time { return guardT0.Add(time.Minute) }
+		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
+			t.Fatalf("one-shot cron at nextFireAt lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		// Person typing "continue" after the one-shot was due and consumed lifts the stop.
 		if out := submit(c, "s-partial", "continue"); out != "" || c.guardStopped("s-partial") != "" {
 			t.Fatalf("person typing after consumed one-shot was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		burnNow = func() time.Time { return guardT0 }
+
+		// Without nextFireAt (2895.1 exact repro), a refused match on a stopped session does not delete the record so a subsequent wake-up cannot lift the stop.
+		c.withBurnState("s-nofire", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		noFireIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-nofire",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "3 6 5 12 *", "prompt": "continue", "recurring": false},
+			"tool_response":   map[string]any{"id": "oneshot2", "recurring": false},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(noFireIn), &burnOut)
+		if out := submit(c, "s-nofire", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-nofire") != "hours" {
+			t.Fatalf("first submit on no-FireAt stopped session: %q, stopped %q", out, c.guardStopped("s-nofire"))
+		}
+		if out := submit(c, "s-nofire", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-nofire") != "hours" {
+			t.Fatalf("second submit (real wake-up) on no-FireAt stopped session lifted stop: %q, stopped %q", out, c.guardStopped("s-nofire"))
 		}
 
 		// Recurring cron removed by CronDelete no longer blocks a person typing the same text.
@@ -727,9 +759,11 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			"transcript_path": "",
 		})
 		hookClaudeBurn(c, bytes.NewReader(wakeIn), &burnOut)
+		burnNow = func() time.Time { return guardT0.Add(time.Minute) }
 		if out := submit(c, "s-rearm", "check CI again"); out != "" {
 			t.Fatalf("wakeup on running session refused: %q", out)
 		}
+		burnNow = func() time.Time { return guardT0 }
 		if err := readJSON(c.burnPath("s-rearm"), &st); err != nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
 			t.Fatalf("wakeup did not clear Person and re-arm AutoAt: %+v (%v)", st.Guard, err)
 		}

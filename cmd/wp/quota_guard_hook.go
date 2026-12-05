@@ -126,6 +126,7 @@ type guardCron struct {
 	ID        string    `json:"id,omitempty"`
 	Sum       string    `json:"sum"`
 	At        time.Time `json:"at"`
+	FireAt    time.Time `json:"fire_at,omitzero"`
 	Recurring bool      `json:"recurring,omitempty"`
 }
 
@@ -355,10 +356,12 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 
 // maxGuardCrons bounds the per-session scheduled-prompt list in burn state
 // (same bounded-list pattern as guardTrips); cronMaxAge gives 1 day of slack
-// past Claude Code's 7-day cron expiry.
+// past Claude Code's 7-day cron expiry; cronFireSkew allows small clock/timer
+// skew when matching a one-shot's scheduled FireAt.
 const (
 	maxGuardCrons = 64
 	cronMaxAge    = 8 * 24 * time.Hour
+	cronFireSkew  = 5 * time.Second
 )
 
 // guardNoteScheduledTool records CronCreate / ScheduleWakeup prompts and
@@ -369,8 +372,9 @@ func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bo
 	switch in.ToolName {
 	case "CronCreate", "ScheduleWakeup":
 		var ti struct {
-			Prompt    string `json:"prompt"`
-			Recurring *bool  `json:"recurring"`
+			Prompt       string  `json:"prompt"`
+			Recurring    *bool   `json:"recurring"`
+			DelaySeconds float64 `json:"delaySeconds"`
 		}
 		if json.Unmarshal(in.ToolInput, &ti) != nil || strings.TrimSpace(ti.Prompt) == "" {
 			return false
@@ -380,14 +384,23 @@ func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bo
 			recurring = *ti.Recurring
 		}
 		var tr struct {
-			ID        string `json:"id"`
-			Recurring *bool  `json:"recurring"`
+			ID         string `json:"id"`
+			Recurring  *bool  `json:"recurring"`
+			NextFireAt int64  `json:"nextFireAt"`
 		}
 		if len(in.ToolResponse) > 0 && json.Unmarshal(in.ToolResponse, &tr) == nil && tr.Recurring != nil && in.ToolName == "CronCreate" {
 			recurring = *tr.Recurring
 		}
+		var fireAt time.Time
+		if !recurring {
+			if tr.NextFireAt > 0 {
+				fireAt = time.UnixMilli(tr.NextFireAt)
+			} else if in.ToolName == "ScheduleWakeup" && ti.DelaySeconds > 0 {
+				fireAt = now.Add(time.Duration(ti.DelaySeconds * float64(time.Second)))
+			}
+		}
 		st.Crons = pruneGuardCrons(st.Crons, now)
-		st.Crons = append(st.Crons, guardCron{ID: tr.ID, Sum: promptSum(ti.Prompt), At: now, Recurring: recurring})
+		st.Crons = append(st.Crons, guardCron{ID: tr.ID, Sum: promptSum(ti.Prompt), At: now, FireAt: fireAt, Recurring: recurring})
 		if len(st.Crons) > maxGuardCrons {
 			st.Crons = st.Crons[len(st.Crons)-maxGuardCrons:]
 		}
@@ -672,16 +685,29 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		pruned := pruneGuardCrons(st.Crons, now)
 		cronMutated := len(pruned) != len(st.Crons)
 		st.Crons = pruned
-		if idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool { return cr.Sum == sum }); idx >= 0 {
+		if idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool {
+			if cr.Sum != sum {
+				return false
+			}
+			// A one-shot with a known FireAt cannot fire early, so an earlier
+			// prompt with the same text is a person typing and must not consume it.
+			return cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew))
+		}); idx >= 0 {
 			byAuto = true
-			if !st.Crons[idx].Recurring {
+			cr := st.Crons[idx]
+			changed := false
+			if c.guardActive(session) || g.Stopped != "" {
+				changed = applyGuardPrompt(g, policy, hold, now, cost, true, &refusal)
+			}
+			// Consume a one-shot once it is due (FireAt known) or delivered;
+			// without a FireAt, keep it while a stop refuses the prompt so a
+			// person typing the same text cannot consume a pending wake-up's
+			// record and let the real wake-up later lift the stop.
+			if !cr.Recurring && (!cr.FireAt.IsZero() || refusal == "") {
 				st.Crons = slices.Delete(st.Crons, idx, idx+1)
 				cronMutated = true
 			}
-			if c.guardActive(session) || g.Stopped != "" {
-				return applyGuardPrompt(g, policy, hold, now, cost, true, &refusal) || cronMutated
-			}
-			return cronMutated
+			return changed || cronMutated
 		}
 		switch {
 		case startSum != "" && startSum == sum:
