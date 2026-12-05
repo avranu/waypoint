@@ -284,8 +284,6 @@ func decideRound(in roundIn) roundOut {
 			return roundOut{Do: doWait, For: "the review's background agents", Until: readWait}
 		case in.Check == checkQueued || in.Check == checkRunning:
 			return roundOut{Do: doWait, For: "the check of the marks", Until: checkPatience}
-		case in.Check == checkDisagreed:
-			return roundOut{Do: doWait, For: "the session to decide the marks the check disagrees with", Until: heldScreenWait}
 		case in.Check == checkResolvedFixed:
 			return roundOut{Do: doWait, For: "the session to push its fix after the check", Until: heldScreenWait}
 		case in.Check == checkResolvedNoFix, in.Check == checkAgreed:
@@ -1015,12 +1013,12 @@ func (s *Service) cancelEndedRoundNews(ctx context.Context, id int64, r *roundRo
 				s.log.WarnContext(ctx, "read round decision before cancelling check news", "round", id, "err", derr)
 				cancelCheck = false
 			} else if nextRound == 0 && bp.Repo != "" && bp.Branch != "" {
-				// Audit #2865.1: keep post-decision follow-up check news live
-				// while no PR has opened for the branch yet.
+				// Audit #2865.1, #2864.1: keep post-decision commit-keyed follow-up
+				// check news live while no PR has opened for the branch yet.
 				var prOpen, hasPostCheck bool
 				base := fmt.Sprintf(checkAuditKey, id)
 				if perr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr == nil && !prOpen {
-					if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key >= ? AND c.request_key < ? AND (c.request_key = ? OR c.request_key >= ?) AND c.created_at >= ?)`, base, base+";", base, base+":", decAt).Scan(&hasPostCheck); cerr == nil && hasPostCheck {
+					if cerr := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM code_audits c WHERE c.request_key > ? AND c.request_key < ? AND c.created_at >= ?)`, base+":", base+";", decAt).Scan(&hasPostCheck); cerr == nil && hasPostCheck {
 						cancelCheck = false
 					}
 				}

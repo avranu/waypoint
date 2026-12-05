@@ -1883,6 +1883,52 @@ func TestWP2120RetryAfter502OnFailedInitialCheckDoesNotSetUncheckedPostCheck(t *
 	}
 }
 
+// Audit 2864.2: when the initial mark check fails/expires, a decision is
+// recorded for C1 while CreatePR 502s, and the agent then pushes a NEW commit
+// C3, retrying wp ship must hold as a moved branch instead of opening/arming
+// unreviewed C3.
+func TestWP2120RetryAfter502OnFailedInitialCheckRefusesMovedCommit(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	_, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "low", "Minor style nit")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Intentional style"}); err != nil {
+		t.Fatal(err)
+	}
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA1}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA1}
+	e.shipHeld(func(in *OpenPRInput) { in.HeadSHA = lineageSHA1 })
+	e.stopWith("Waiting for initial check.")
+	e.s.Wait()
+	// Fail initial check while CreatePR 502s so shipAfterCheck records the
+	// decision for C1 without opening a PR.
+	e.g.createErr = &forgeAPIError{status: 502, body: "bad gateway"}
+	e.endCheck(e.box, "failed")
+	e.s.Wait()
+	if _, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA1
+		in.HeadTime = e.clockNow().Unix()
+	}); err == nil {
+		t.Fatal("expected 502 on C1 retry ship")
+	}
+	e.g.createErr = nil
+	// Push NEW commit C3 and retry wp ship: must HOLD as moved (NOT open/arm C3)!
+	e.g.tips = map[string]string{"wp-1-first": lineageSHA3}
+	e.g.heads = map[string]string{"wp-1-first": lineageSHA3}
+	res3, err := e.ship(e.task.Key, ShipPR, func(in *OpenPRInput) {
+		in.HeadSHA = lineageSHA3
+		in.HeadTime = e.clockNow().Unix()
+	})
+	if err != nil {
+		t.Fatalf("retry on moved C3: %v", err)
+	}
+	if res3.Pull != nil || !strings.Contains(res3.Held, "moved") {
+		t.Fatalf("retry after failed initial check opened unreviewed C3 instead of holding: %+v", res3)
+	}
+}
+
 // Audit 2865.1: a follow-up commit-keyed check started after a recorded
 // opening decision (e.g. CreatePR 502 retry) must NOT have its disagreement
 // news discarded as "round ended" by roundNewsEnded / takeMessages.

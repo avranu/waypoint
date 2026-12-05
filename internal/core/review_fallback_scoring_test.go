@@ -456,14 +456,23 @@ func TestWP2122HealthyDeciderDetectsRepeatsEvenWhenMarkChecksFail(t *testing.T) 
 // fallback scoring calls on a non-gateway provider when Jev is parked.
 type chatFallbackLLM struct {
 	*gatewayScoringLLM
-	reply map[string]any
-	calls int
+	reply   map[string]any
+	replies []map[string]any
+	calls   int
 }
 
 func (c *chatFallbackLLM) Complete(ctx context.Context, p *AIProvider, model, system, prompt string, schema map[string]any) (json.RawMessage, string, error) {
-	if p != nil && p.Kind == "openai" && c.reply != nil {
+	if p != nil && p.Kind == "openai" && (c.reply != nil || len(c.replies) > 0) {
 		c.calls++
-		raw, _ := json.Marshal(c.reply)
+		rep := c.reply
+		if len(c.replies) > 0 {
+			idx := c.calls - 1
+			if idx >= len(c.replies) {
+				idx = len(c.replies) - 1
+			}
+			rep = c.replies[idx]
+		}
+		raw, _ := json.Marshal(rep)
 		return raw, model, nil
 	}
 	return c.gatewayScoringLLM.Complete(ctx, p, model, system, prompt, schema)
@@ -580,6 +589,180 @@ func TestWP2122NonOpenLLMsChatFallbackProviderScoresSynchronously(t *testing.T) 
 		}
 		if res.Pull != nil || res.Held == "" {
 			t.Fatalf("chat fallback bypassed high fixed regression: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+
+	t.Run("cannot suppress current check dispute as repeat", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
+			Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
+			t.Fatal(err)
+		}
+		// Round 1: one rejected high finding (becomes verified E1) and one fixed
+		// high finding so Round 2 is scheduled.
+		r1 := e.review("Earlier false positive", "Real bug fixed in round 1")
+		_, au1 := e.roundAuditRow(r1)
+		full1, err := e.s.GetAudit(e.ctx, e.admin, au1.ID)
+		if err != nil || len(full1.Findings) != 2 {
+			t.Fatalf("round 1 audit = %+v, %v", full1, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{full1.Findings[0].ID}, State: "rejected", Note: "Not reachable in this flow",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{full1.Findings[1].ID}, State: "fixed", Note: "Fixed in commit",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		// Round 2: round audit has one minor rejected finding, and its mark check
+		// disagrees with a high finding on the check audit itself (f.audit != roundAuditID).
+		// Author marks the check dispute confirmed (state != "fixed"), and OpenLLMs is parked.
+		// Chat fallback tries to suppress the check dispute as repeat_of E1; must be refused (Audit #2864.3).
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Tiny naming nit")
+		_, au2 := e.roundAuditRow(r2)
+		e.exec(`UPDATE code_audit_findings SET severity = 'low' WHERE audit_id = ?`, au2.ID)
+		e.mark(r2, "rejected")
+
+		// Queue check on round 2 and have it disagree with a high finding.
+		res2, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res2.Held, "checking your marks") {
+			t.Fatalf("round 2 initial ship = %+v, %v", res2, err)
+		}
+		e.stopWith("Waiting for round 2 check.")
+		e.endCheck(e.box, "done", "[1.1] Check found regression still broken")
+		e.s.Wait()
+		var chkID int64
+		if err := e.s.db.R.QueryRow(`SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, r2)).Scan(&chkID); err != nil {
+			t.Fatalf("read round 2 check audit: %v", err)
+		}
+		chkFull, err := e.s.GetAudit(e.ctx, e.admin, chkID)
+		if err != nil || len(chkFull.Findings) != 1 {
+			t.Fatalf("check audit = %+v, %v", chkFull, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{chkFull.Findings[0].ID}, State: "rejected", Note: "Stand by rejection",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		fb := &chatFallbackLLM{
+			gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
+			reply: map[string]any{
+				"fixes": "complete",
+				"findings": []map[string]any{
+					{"finding": 1, "severity": "minor", "repeat_of": 1},
+					{"finding": 2, "severity": "serious", "repeat_of": 1},
+				},
+			},
+		}
+		e.s.LLM = fb
+
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fb.calls != chatFallbackSamples {
+			t.Fatalf("chat fallback calls = %d, want %d", fb.calls, chatFallbackSamples)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("chat fallback suppressed current check dispute as repeat: %+v", res)
+		}
+		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
+			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)
+		}
+	})
+
+	t.Run("disagreeing samples fail closed on repeat suppression", func(t *testing.T) {
+		e := newLoopEnv(t, map[string]string{"": "serious", "fixes": "complete"})
+		p, err := e.s.CreateAIProvider(e.ctx, e.admin, AIProviderInput{
+			Name: ptrOf("Fallback Direct"), Kind: ptrOf("openai"), BaseURL: ptrOf("https://api.example.invalid/v1"), APIKey: ptrOf("sk-test"),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := e.s.SetAITask(e.ctx, e.admin, "review", p.ID, "fallback-model-1", nil); err != nil {
+			t.Fatal(err)
+		}
+		// Round 1: one rejected high finding (verified E1) + one fixed high finding -> Round 2.
+		r1 := e.review("Earlier false positive", "Real bug fixed in round 1")
+		_, au1 := e.roundAuditRow(r1)
+		full1, err := e.s.GetAudit(e.ctx, e.admin, au1.ID)
+		if err != nil || len(full1.Findings) != 2 {
+			t.Fatalf("round 1 audit = %+v, %v", full1, err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{full1.Findings[0].ID}, State: "rejected", Note: "Not reachable",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{
+			IDs: []string{full1.Findings[1].ID}, State: "fixed", Note: "Fixed in commit",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := e.shipChecked(e.box, e.task.Key); err != nil || res.Held == "" {
+			t.Fatalf("round 1 ship = %+v, %v", res, err)
+		}
+
+		// Round 2: high rejected finding on the round audit whose check fails.
+		// Sample 1 says repeat_of E1, sample 2 says new (repeat_of 0). Empirical
+		// probability is 0.5 < againRepeatSure (0.6), so repeat suppression must
+		// fail closed and trigger another round instead of opening the PR (Audit #2864.7).
+		e.j.err = &aiWaitError{}
+		e.setClock(e.clockNow().Add(time.Minute))
+		r2 := e.review("Disputed high finding")
+		e.mark(r2, "rejected")
+		fb := &chatFallbackLLM{
+			gatewayScoringLLM: e.s.LLM.(*gatewayScoringLLM),
+			replies: []map[string]any{
+				{
+					"fixes": "complete",
+					"findings": []map[string]any{
+						{"finding": 1, "severity": "serious", "repeat_of": 1},
+					},
+				},
+				{
+					"fixes": "complete",
+					"findings": []map[string]any{
+						{"finding": 1, "severity": "serious", "repeat_of": 0},
+					},
+				},
+			},
+		}
+		e.s.LLM = fb
+
+		res, err := e.ship(e.task.Key, ShipPR)
+		if err != nil || !strings.Contains(res.Held, "checking your marks") {
+			t.Fatalf("round 2 initial ship = %+v, %v", res, err)
+		}
+		e.stopWith("Waiting for check.")
+		e.endCheck(e.box, "failed")
+		e.s.Wait()
+		res, err = e.ship(e.task.Key, ShipPR)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if fb.calls != chatFallbackSamples {
+			t.Fatalf("chat fallback calls = %d, want %d", fb.calls, chatFallbackSamples)
+		}
+		if res.Pull != nil || res.Held == "" {
+			t.Fatalf("disagreeing fallback samples suppressed finding: %+v", res)
 		}
 		if arm, _, _, _, next := e.decision(r2); arm != AgainReview || next == 0 {
 			t.Fatalf("round 2 decision arm=%q next=%d, want %q >0", arm, next, AgainReview)

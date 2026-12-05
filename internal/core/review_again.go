@@ -711,9 +711,30 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 				if shortCheckSHA(headSHA) != "" {
 					bpCheck.HeadSHA = headSHA
 				}
-				checks, _, held, _, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
+				checks, _, held, passed, _, err := s.checkMarks(ctx, actor, g, bpCheck, round, in.AuditID, in.OwnID != 0)
 				if err != nil || held != "" {
 					return held, "", err
+				}
+				// Audit #2864.2: when the initial check failed/expired (passed=true
+				// without a post-check failure flag) and the session later pushed a
+				// new commit past the decided SHA before retrying CreatePR, refuse
+				// the unreviewed commit rather than silently opening and arming it.
+				if passed && shortCheckSHA(headSHA) != "" && (bp.facts == nil || bp.facts.uncheckedPostCheck != round) {
+					storedBP := roundBeforePR(ctx, s.db.R, round)
+					decidedSHA := ""
+					if storedBP != nil {
+						decidedSHA = strings.TrimSpace(storedBP.DecidedHeadSHA)
+					}
+					if decidedSHA != "" {
+						if !sameSHA(headSHA, decidedSHA) {
+							return fmt.Sprintf("Branch %s moved to %s after round #%d's decision at %s (whose mark check didn't run); run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), round, short(decidedSHA)), "", nil
+						}
+					} else if in.AuditID != 0 {
+						var toSHA string
+						if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, in.AuditID).Scan(&toSHA) == nil && toSHA != "" && !sameSHA(headSHA, toSHA) {
+							return fmt.Sprintf("Branch %s moved to %s after audit #%d reviewed %s; run `wp ship --review --force` to review the new commits.", bp.Branch, short(headSHA), in.AuditID, short(toSHA)), "", nil
+						}
+					}
 				}
 				// Audit #2843.2 & #2855.2: if a post-decision follow-up check
 				// disputed a mark with a critical/high finding that the session
@@ -947,7 +968,7 @@ func (s *Service) reviewAgain(ctx context.Context, actor *Actor, g *reviewGate, 
 			return "", "", ctx.Err()
 		}
 		if err != nil {
-			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, findings, earlier); fbErr == nil {
+			if fbAns, fbModel, fbErr := s.decideAgainChatFallback(ctx, stateText, d.audit, findings, earlier); fbErr == nil {
 				ans, model, err = fbAns, fbModel, nil
 			}
 		}
@@ -1343,13 +1364,18 @@ var againChatFallbackSchema = map[string]any{
 	"additionalProperties": false,
 }
 
-// decideAgainChatFallback attempts synchronous scoring on a configured
-// non-parked, non-OpenLLMs chat provider when the gateway decision model
-// cannot answer (WP-2122). Never starts async runner jobs inside OpenPullRequest,
-// never uses small title/estimate chains, never downgrades critical/high findings
-// below their reviewer label, and only accepts repeat suppression against
-// verified rejections or already-filed issues.
-func (s *Service) decideAgainChatFallback(ctx context.Context, state string, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
+// chatFallbackSamples is the number of independent chat samples required by
+// decideAgainChatFallback so empirical probabilities measure agreement rather
+// than trusting a single unsampled chat reply (Audit #2864.7).
+const chatFallbackSamples = 2
+
+// decideAgainChatFallback runs synchronous multi-sample scoring against a
+// non-OpenLLMs chat provider when OpenLLMs is parked/unavailable (WP-2122).
+// It never downgrades critical/high findings below their reviewer label,
+// never suppresses current-round mark-check disputes (f.audit != roundAuditID,
+// Audit #2864.3), and only accepts repeat suppression against verified
+// rejections or already-filed issues when samples agree (Audit #2864.7).
+func (s *Service) decideAgainChatFallback(ctx context.Context, state string, roundAuditID int64, findings, earlier []againFinding) (map[string]jevAnswer, string, error) {
 	if s.LLM == nil || len(findings) == 0 {
 		return nil, "", errNoDecider
 	}
@@ -1375,7 +1401,7 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 	if len(chain) == 0 {
 		return nil, "", errNoDecider
 	}
-	var out struct {
+	type fbReply struct {
 		Fixes    string `json:"fixes"`
 		Findings []struct {
 			Finding  int    `json:"finding"`
@@ -1383,65 +1409,116 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 			RepeatOf int    `json:"repeat_of"`
 		} `json:"findings"`
 	}
-	cctx, cancel := context.WithTimeout(aiContext(ctx, "review_again_fallback"), jevTimeout)
-	defer cancel()
-	used, _, err := s.runChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, jevTimeout)
-	if err != nil {
-		return nil, "", err
+	fixCounts := map[string]int{}
+	sevCounts := make([]map[string]int, len(findings))
+	repCounts := make([]map[string]int, len(findings))
+	for i := range findings {
+		sevCounts[i] = map[string]int{}
+		repCounts[i] = map[string]int{}
 	}
-	validFix := false
-	for _, fs := range fixScale {
-		if fs.name == out.Fixes {
-			validFix = true
-			break
+	var used ChainModel
+	for sample := 0; sample < chatFallbackSamples; sample++ {
+		var out fbReply
+		cctx, cancel := context.WithTimeout(aiContext(ctx, "review_again_fallback"), jevTimeout)
+		u, _, err := s.runChain(cctx, chain, againChatFallbackSystem, state, againChatFallbackSchema, &out, jevTimeout)
+		cancel()
+		if err != nil {
+			return nil, "", err
 		}
-	}
-	if !validFix {
-		return nil, "", fmt.Errorf("chat fallback gave unknown fixes value %q", out.Fixes)
-	}
-	ans := map[string]jevAnswer{
-		"fixes": {Type: "choice", Choice: out.Fixes, Confidence: 0.85},
-	}
-	scored := 0
-	for _, item := range out.Findings {
-		if item.Finding < 1 || item.Finding > len(findings) {
-			continue
-		}
-		validSev := false
-		var sevScore float64
-		for _, ss := range severityScale {
-			if ss.name == item.Severity {
-				validSev, sevScore = true, ss.score
+		used = u
+		validFix := false
+		for _, fs := range fixScale {
+			if fs.name == out.Fixes {
+				validFix = true
 				break
 			}
 		}
-		if !validSev {
-			continue
+		if !validFix {
+			return nil, "", fmt.Errorf("chat fallback gave unknown fixes value %q", out.Fixes)
 		}
-		// Never let single-sample chat fallback downgrade critical/high findings
-		// below their reviewer label.
-		f := findings[item.Finding-1]
-		sevChoice := item.Severity
-		if f.severity == "critical" && sevScore < labelScore["critical"] {
-			sevChoice = "critical"
-		} else if f.severity == "high" && sevScore < labelScore["high"] {
-			sevChoice = "serious"
-		}
-		ans[fmt.Sprintf("f%d", item.Finding)] = jevAnswer{Type: "choice", Choice: sevChoice, Confidence: 0.85}
-		scored++
-		if len(earlier) > 0 {
-			choice := "new"
-			if item.RepeatOf >= 1 && item.RepeatOf <= len(earlier) {
-				target := earlier[item.RepeatOf-1]
-				// Only allow single-sample chat fallback to mark a repeat of an
-				// earlier verified rejection or already-filed issue (never an
-				// earlier fixed finding, and never a severity escalation).
-				if f.state != "fixed" && findingLabel(f.severity) <= findingLabel(target.severity) &&
-					((target.state == "rejected" && target.verified) || target.filed) {
-					choice = fmt.Sprintf("e%d", item.RepeatOf)
+		fixCounts[out.Fixes]++
+		sampleScored := 0
+		sampleSeen := map[int]bool{}
+		for _, item := range out.Findings {
+			if item.Finding < 1 || item.Finding > len(findings) || sampleSeen[item.Finding] {
+				continue
+			}
+			validSev := false
+			var sevScore float64
+			for _, ss := range severityScale {
+				if ss.name == item.Severity {
+					validSev, sevScore = true, ss.score
+					break
 				}
 			}
-			ans[fmt.Sprintf("r%d", item.Finding)] = jevAnswer{Type: "choice", Choice: choice, Confidence: 0.85}
+			if !validSev {
+				continue
+			}
+			sampleSeen[item.Finding] = true
+			idx := item.Finding - 1
+			f := findings[idx]
+			sevChoice := item.Severity
+			if f.severity == "critical" && sevScore < labelScore["critical"] {
+				sevChoice = "critical"
+			} else if f.severity == "high" && sevScore < labelScore["high"] {
+				sevChoice = "serious"
+			}
+			sevCounts[idx][sevChoice]++
+			sampleScored++
+			if len(earlier) > 0 {
+				choice := "new"
+				if f.audit == roundAuditID && item.RepeatOf >= 1 && item.RepeatOf <= len(earlier) {
+					target := earlier[item.RepeatOf-1]
+					// Only allow chat fallback to mark a repeat of an earlier
+					// verified rejection or already-filed issue on the round's own
+					// audit (never current-round check disputes, never earlier
+					// fixed findings, and never severity escalations).
+					if f.state != "fixed" && findingLabel(f.severity) <= findingLabel(target.severity) &&
+						((target.state == "rejected" && target.verified) || target.filed) {
+						choice = fmt.Sprintf("e%d", item.RepeatOf)
+					}
+				}
+				repCounts[idx][choice]++
+			}
+		}
+		if sampleScored == 0 {
+			return nil, "", errors.New("chat fallback scored no findings")
+		}
+	}
+	empirical := func(counts map[string]int, total int) jevAnswer {
+		probs := make(map[string]float64, len(counts))
+		var bestChoice string
+		var bestCount int
+		for k, c := range counts {
+			probs[k] = float64(c) / float64(total)
+			if c > bestCount || (c == bestCount && k < bestChoice) {
+				bestChoice, bestCount = k, c
+			}
+		}
+		return jevAnswer{Type: "choice", Choice: bestChoice, Confidence: probs[bestChoice], Probabilities: probs}
+	}
+	ans := map[string]jevAnswer{
+		"fixes": empirical(fixCounts, chatFallbackSamples),
+	}
+	scored := 0
+	for i := range findings {
+		sevTotal := 0
+		for _, c := range sevCounts[i] {
+			sevTotal += c
+		}
+		if sevTotal == 0 {
+			continue
+		}
+		ans[fmt.Sprintf("f%d", i+1)] = empirical(sevCounts[i], sevTotal)
+		scored++
+		if len(earlier) > 0 {
+			repTotal := 0
+			for _, c := range repCounts[i] {
+				repTotal += c
+			}
+			if repTotal > 0 {
+				ans[fmt.Sprintf("r%d", i+1)] = empirical(repCounts[i], repTotal)
+			}
 		}
 	}
 	if scored == 0 {
@@ -1451,7 +1528,7 @@ func (s *Service) decideAgainChatFallback(ctx context.Context, state string, fin
 	if p, perr := s.aiProvider(ctx, used.ProviderID); perr == nil && p != nil {
 		name = p.Name + " · " + used.Model
 	}
-	s.log.Info("AI decision (chat fallback)", "model", name, "findings", scored)
+	s.log.Info("AI decision (chat fallback)", "model", name, "findings", scored, "samples", chatFallbackSamples)
 	return ans, name, nil
 }
 

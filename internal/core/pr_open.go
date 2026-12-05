@@ -517,21 +517,8 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 	if roundID == 0 || blocking <= 0 || pr == nil {
 		return
 	}
-	var notified bool
-	err := s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_notified', json('true'))
-			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)
-			AND coalesce(json_extract(before_pr, '$.cap_notified'), 0) = 0`, roundID)
-		if err != nil {
-			return err
-		}
-		n, _ := res.RowsAffected()
-		notified = n > 0
-		return nil
-	})
-	if err != nil || !notified {
-		return
-	}
+	// Audit #2864.5: resolve the recipient BEFORE flipping cap_notified so a
+	// missing user never silently burns the one-shot flag without notifying.
 	var userID int64
 	if actor != nil && actor.User != nil {
 		userID = actor.User.ID
@@ -546,6 +533,22 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 		}
 	}
 	if userID == 0 {
+		s.log.WarnContext(ctx, "cap-opened notice skipped: no recipient user found", "round", roundID, "pr", pr.ID)
+		return
+	}
+	var notified bool
+	err := s.write(ctx, SystemActor(), func(t *tx) error {
+		res, err := t.ExecContext(ctx, `UPDATE work_log SET before_pr = json_set(before_pr, '$.cap_notified', json('true'))
+			WHERE id = ? AND before_pr != '' AND json_valid(before_pr)
+			AND coalesce(json_extract(before_pr, '$.cap_notified'), 0) = 0`, roundID)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		notified = n > 0
+		return nil
+	})
+	if err != nil || !notified {
 		return
 	}
 	s.notifyURL(ctx, userID, nil, NotifyAutopilot, label+": review loop hit cap without converging",
@@ -695,7 +698,7 @@ func (s *Service) recordOpened(ctx context.Context, actor *Actor, projectID int6
 func (s *Service) reviewFirstOnce(ctx context.Context, actor *Actor, p *Project, in OpenPRInput, repo, head, base string, existing bool) (bool, string, string, error) {
 	open, held, notice, err := s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
 	if errors.Is(err, ErrConflict) {
-		*in.facts = shipFacts{}
+		*in.facts = shipFacts{holdOnly: in.holdOnly}
 		open, held, notice, err = s.reviewFirst(ctx, actor, p, in, repo, head, base, existing)
 	}
 	return open, held, notice, err

@@ -374,15 +374,19 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 		entries = append(entries, earlierEntry{group: group, line: item, compact: compact})
 	}
 	slices.SortStableFunc(entries, func(a, b earlierEntry) int { return a.group - b.group })
+	// Audit #2864.6: keep verified rejections and filed issues in compact form
+	// past the 8000-char soft budget (WP-2121), but bound total size by a hard
+	// ceiling so pathological multi-hundred-finding branches cannot bloat prompts.
+	const roundEarlierHardChars = 32000
 	var lines []string
 	chars := 0
 	omitted := 0
 	for _, e := range entries {
 		add := len(e.line) + 1
 		if chars > 0 && chars+add > roundEarlierChars {
-			if e.group == 0 {
-				// Never drop verified rejections or filed issues: keep a compact line
-				// even past the soft budget so the next reviewer always sees them (WP-2121).
+			if e.group == 0 && chars+len(e.compact)+1 <= roundEarlierHardChars {
+				// Never drop verified rejections or filed issues within the hard cap:
+				// keep a compact line past the soft budget so the next reviewer sees them (WP-2121).
 				lines = append(lines, e.compact)
 				chars += len(e.compact) + 1
 				continue

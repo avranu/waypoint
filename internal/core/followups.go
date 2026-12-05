@@ -687,13 +687,15 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 				return true, nil
 			}
 			var checkCreated int64
-			if cerr := q.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&checkCreated); cerr != nil {
+			var reqKey string
+			if cerr := q.QueryRowContext(ctx, `SELECT created_at, request_key FROM code_audits WHERE id = ?`, auditID).Scan(&checkCreated, &reqKey); cerr != nil {
 				if errors.Is(cerr, sql.ErrNoRows) {
 					return true, nil
 				}
 				return false, cerr
 			}
-			if checkCreated >= decAt && bp.Repo != "" && bp.Branch != "" {
+			_, sha, ok := parseCheckAuditKey(reqKey)
+			if ok && sha != "" && checkCreated >= decAt && bp.Repo != "" && bp.Branch != "" {
 				var prOpen bool
 				if perr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr != nil {
 					return false, perr
