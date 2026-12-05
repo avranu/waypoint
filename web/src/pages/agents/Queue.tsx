@@ -56,7 +56,7 @@ import {
 } from '@/lib/queries'
 import { agentLabel } from '@/lib/agents'
 import { useMediaQuery } from '@/lib/hooks'
-import { useReleaseSafetyScreen, useReview } from '@/components/Provenance'
+import { useReview } from '@/components/Provenance'
 import {
   queueQuery,
   usePauseAgents,
@@ -921,7 +921,6 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
   const update = useUpdateIssue()
   const release = useReleaseClaim()
   const review = useReview()
-  const releaseSafety = useReleaseSafetyScreen()
   const hold = useHoldIssue()
   const qc = useQueryClient()
   const i = it.issue
@@ -949,30 +948,15 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
   else if (editable && it.reason === 'safety')
     fix = (
       <span className="inline-flex flex-wrap items-center gap-1">
-        {it.safety_hash && (
-          <Button
-            size="xs"
-            variant="ghost"
-            icon={<ShieldCheck className="size-3" />}
-            loading={releaseSafety.isPending}
-            title="Allow agents to take this task without marking it reviewed by a person"
-            onClick={() =>
-              releaseSafety.mutate(
-                { key: i.key, expectedHash: it.safety_hash! },
-                {
-                  onSuccess: () => {
-                    qc.invalidateQueries({ queryKey: ['agents'] })
-                    toast(
-                      `${i.key} safety screen released: agents can take it (task remains unreviewed)`,
-                    )
-                  },
-                },
-              )
-            }
-          >
-            Release safety screen
-          </Button>
-        )}
+        {/* Releasing needs the text read: the issue page shows it with its hash (WP-1361). */}
+        <Link
+          to="/issue/$key"
+          params={{ key: i.key }}
+          className="inline-flex items-center gap-1 px-1.5 text-xs text-muted hover:text-fg hover:underline"
+          title="Read the task to release its safety screen without marking it reviewed"
+        >
+          <ShieldCheck className="size-3" /> Read to release
+        </Link>
         <Button
           size="xs"
           variant="ghost"

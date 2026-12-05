@@ -769,17 +769,15 @@ func (s *Service) safetyWait(ctx context.Context, q queryer, i *Issue) (detail s
 }
 
 // safetyDetail says a screen's wait in words; "" when it doesn't hold the
-// task.
+// task. It never carries the text's hash: these messages (the Queue, waits,
+// notices) don't show the text, and the hash is what says a person read it,
+// so it is only shown beside the text (wp show, the issue page).
 func safetyDetail(key string, ts *TaskSafety) (string, bool) {
 	switch {
 	case ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased:
 		return "", false
 	case ts.Verdict == SafetyHold:
-		cmd := "wp safety release " + key
-		if ts.Hash != "" {
-			cmd += " --hash " + ts.Hash
-		}
-		return fmt.Sprintf("Held for a person: %s. A person can release the safety screen (%s, or Release safety screen on the issue) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), cmd, key), true
+		return fmt.Sprintf("Held for a person: %s. A person who reads it (wp show %s, or the issue page) can release the safety screen (the wp safety release command it shows, or Release safety screen) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), key, key), true
 	}
 	return "An agent wrote it and no person has reviewed it: waiting for the safety screen.", false
 }

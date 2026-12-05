@@ -1292,8 +1292,12 @@ func (tr *tracer) item(ctx context.Context, n gnode) (*ItemTrace, error) {
 	}
 	t := tr.ground[n]
 	words := GroundingWords(t.grounding)
-	if t.grounding == GroundPersonReviewed && !it.person {
+	if t.grounding == GroundPersonReviewed {
+		// The shared wording covers both; one item knows which it is.
 		words = "traces to no goal, but hangs from work a person reviewed"
+		if it.person {
+			words = "traces to no goal, but a person reviewed it"
+		}
 	}
 	out.Grounding, out.Words, out.Scoped, out.Person, out.PersonTouches = t.grounding, words, t.scoped, it.person, t.touches
 	if t.personHops >= 0 {

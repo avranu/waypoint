@@ -29,7 +29,6 @@ export interface QueueItem {
   why?: string
   reason?: WaitReason
   detail?: string
-  safety_hash?: string
   blockers?: string[]
   /** the agents the filter covers that may take it */
   takers?: string[]

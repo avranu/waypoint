@@ -41,10 +41,9 @@ type QueueItem struct {
 	// Why says what puts it where it is: "Pinned at #2 by Robin", "Urgent · due Oct 14".
 	Why string `json:"why,omitempty"`
 	// Reason (waiting only) is one of the Wait* codes; Detail says it in words.
-	Reason     string   `json:"reason,omitempty"`
-	Detail     string   `json:"detail,omitempty"`
-	SafetyHash string   `json:"safety_hash,omitempty"`
-	Blockers   []string `json:"blockers,omitempty"`
+	Reason   string   `json:"reason,omitempty"`
+	Detail   string   `json:"detail,omitempty"`
+	Blockers []string `json:"blockers,omitempty"`
 	// Takers are the agents the filter covers that may take it now.
 	Takers      []string   `json:"takers,omitempty"`
 	DelegatedBy *UserRef   `json:"delegated_by,omitempty"`
@@ -79,7 +78,6 @@ type queuedIssue struct {
 	takers         []string
 	reason         string
 	detail         string
-	safetyHash     string
 	blockers       []string
 	held           bool
 	planned        bool
@@ -228,9 +226,6 @@ func (s *Service) agentWorkAuto(ctx context.Context, actor *Actor, ids []string,
 			}
 			if d != "" {
 				qi.reason, qi.detail, qi.held = WaitSafety, d, held
-				if ts != nil {
-					qi.safetyHash = ts.Hash
-				}
 				if !held {
 					s.queueScreen(i.ID)
 				}
@@ -919,7 +914,7 @@ func (s *Service) AgentQueueFor(ctx context.Context, actor *Actor, spec, project
 	item := func(qi *queuedIssue) *QueueItem {
 		i := qi.issue
 		it := &QueueItem{Issue: i, ProjectName: names[i.ProjectID], Pinned: i.AgentOrder != nil, Takers: qi.takers,
-			Reason: qi.reason, Detail: qi.detail, SafetyHash: qi.safetyHash, Blockers: qi.blockers}
+			Reason: qi.reason, Detail: qi.detail, Blockers: qi.blockers}
 		if d, ok := delegated[i.ID]; ok {
 			it.DelegatedBy, it.DelegatedAt = d.by, &d.at
 		} else if i.reporterID != nil {

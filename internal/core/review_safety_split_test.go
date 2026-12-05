@@ -66,6 +66,18 @@ func TestReviewDoesNotMakeAgentTaskPersonRequest(t *testing.T) {
 	if subTrace.Grounding != GroundPersonReviewed || subTrace.Person || !strings.Contains(subTrace.Words, "hangs from work a person reviewed") {
 		t.Errorf("subtask trace = %+v, want person_reviewed with Person=false and hanging wording", subTrace)
 	}
+	if own, err := e.s.Trace(e.ctx, e.admin, TraceQuery{Ref: agentTask.Key}); err != nil || !strings.HasSuffix(own.Words, "but a person reviewed it") {
+		t.Errorf("reviewed task trace words = %+v (%v), want it reviewed itself", own, err)
+	}
+	// Callers without the item (review and drift prompts, pr traces, the
+	// Goals overview, risk reasons) must not claim the item itself was
+	// reviewed: a subtask under reviewed work shares the grounding (2883.1, 2883.4).
+	if w := GroundingWords(GroundPersonReviewed); !strings.Contains(w, "or work it hangs from") {
+		t.Errorf("shared person_reviewed words = %q, want both cases covered", w)
+	}
+	if r := goalRisk("this task", GroundPersonReviewed); len(r) != 1 || !strings.Contains(r[0].Text, "or work it hangs from") {
+		t.Errorf("person_reviewed risk = %+v, want both cases covered", r)
+	}
 
 	// An agent-written design note approved by a person is person_reviewed,
 	// not person_request.

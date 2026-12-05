@@ -63,23 +63,30 @@ func TestSafetyReleaseAndReviewedProvenanceAPI(t *testing.T) {
 	human.json("GET", "/api/v1/issues/"+key, nil, &detail)
 	safetyHash := detail["safety"].(map[string]any)["hash"].(string)
 
-	// Agents queue payload also carries safety_hash matching issue.safety.hash for the held row.
+	// The agents queue shows only the screen's reason, not the text, so it
+	// must not hand out the hash that says a person read the text (2883.2).
 	var queue map[string]any
 	if code := human.json("GET", "/api/v1/agents/queue?project=SAF", nil, &queue); code != 200 {
 		t.Fatalf("agents queue = %d", code)
 	}
-	var queueHash string
+	found := false
 	for _, raw := range queue["waiting"].([]any) {
 		it := raw.(map[string]any)
 		if it["issue"].(map[string]any)["key"] == key {
+			found = true
 			if it["reason"] != core.WaitSafety {
 				t.Fatalf("queue wait reason = %v, want %s", it["reason"], core.WaitSafety)
 			}
-			queueHash, _ = it["safety_hash"].(string)
+			if _, ok := it["safety_hash"]; ok {
+				t.Errorf("queue row carries safety_hash: %+v", it)
+			}
+			if d, _ := it["detail"].(string); strings.Contains(d, safetyHash) || !strings.Contains(d, "wp show "+key) {
+				t.Errorf("queue detail = %q, want it to point at wp show without the hash", d)
+			}
 		}
 	}
-	if queueHash != safetyHash || queueHash == "" {
-		t.Fatalf("queue safety_hash = %q, want %q", queueHash, safetyHash)
+	if !found || safetyHash == "" {
+		t.Fatalf("held row found=%v, hash=%q", found, safetyHash)
 	}
 
 	var rel map[string]bool

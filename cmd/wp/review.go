@@ -22,8 +22,8 @@ arguments mark them reviewed (people only):
   comment:123    a comment
   term:45        a glossary entry
 
-To release a safety screen without marking the task reviewed, use
-wp safety release KEY. For a model's adversarial review of code, use wp audit.`,
+To release a safety screen without marking the task reviewed, read it with
+wp show KEY and run the wp safety release KEY --hash HASH it prints. For a model's adversarial review of code, use wp audit.`,
 	examples: []string{"wp review", "wp review APP-12 PL13", "wp review close:APP-12"},
 	run:      cmdReview,
 }
