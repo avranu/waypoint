@@ -4,6 +4,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Regression tests for WP-2036 items 1, 2, and 3:
@@ -271,6 +272,61 @@ func TestReusedHelperRunPreservesPanelJudgeModelOnRetryAudit(t *testing.T) {
 		IDs: []string{itoa64(retryID) + ".1"}, State: "rejected", Note: "wrong", Evidence: "a.go:1",
 	}); err != nil {
 		t.Fatalf("sonnet rejected retry audit's sonnet-judged panel finding: err = %v", err)
+	}
+}
+
+func TestOlderFollowUpAuditDoesNotVerifyLaterAgentFixedMark(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+	be.auditOn()
+	pr := be.openMine()
+	be.endAudit(box, "done", [2]string{"high", "Carried high bug"})
+	carriedID := be.auditID()
+	// Make audit #1 a carried review-round audit so auditHolds checks it even
+	// after a newer PR audit finishes on the PR.
+	if _, err := be.s.db.W.Exec(`UPDATE code_audits SET request_key = 'review-round:77' WHERE id = ?`, carriedID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Move PR to a new head and complete audit #2 BEFORE the agent marks 1.1 fixed.
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine("8888888bbbb")
+	be.ready(be.pr(7))
+	be.endAudit(box, "done")
+
+	// Advance clock so the agent's fixed mark is recorded AFTER audit #2 ran.
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.markFinding(itoa64(carriedID)+".1", "fixed")
+
+	// Audit #2 predates decided_at, so it must NOT clear the merge hold on 1.1.
+	if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent") {
+		t.Fatalf("older audit #2 verified a later agent fixed mark: reasons = %q", r)
+	}
+
+	// A paired audit that only audited the same old head (7777777aaaa), even
+	// with a later created_at, must also NOT verify the fix.
+	be.setClock(be.clockNow().Add(time.Minute))
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '7777777aaaa', ?, 7, 'done', ?, '', ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, be.admin.User.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if r := be.reasons(7); !strings.Contains(r, "marked fixed by an agent") {
+		t.Fatalf("same-head audit verified agent fixed mark: reasons = %q", r)
+	}
+
+	// A follow-up audit created AFTER decided_at on the new head (8888888bbbb)
+	// DOES verify the fix and clears the hold.
+	be.setClock(be.clockNow().Add(time.Minute))
+	now = be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO code_audits(project_id, forge_id, repo, target, ref, pr_id, pr_number, status, owner_id, purpose, created_at, finished_at)
+		VALUES (?, ?, ?, 'pr', '8888888bbbb', ?, 7, 'done', ?, '', ?, ?)`,
+		be.p.ID, pr.ForgeID, pr.Repo, pr.ID, be.admin.User.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	if r := be.reasons(7); strings.Contains(r, "audit #") {
+		t.Fatalf("follow-up audit created after decided_at on new head did not clear hold: reasons = %q", r)
 	}
 }
 

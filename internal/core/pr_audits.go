@@ -1048,14 +1048,18 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 	if err := s.loadFindings(ctx, a); err != nil {
 		return nil, err
 	}
-	var ids []string
+	var agentFixed []CodeAuditFinding
 	for _, f := range a.Findings {
 		if f.State == "fixed" && !f.decidedByPerson && (footprint || auditHoldsMerge(f.Severity) || check) {
-			ids = append(ids, f.ID)
+			agentFixed = append(agentFixed, f)
 		}
 	}
-	if len(ids) == 0 {
+	if len(agentFixed) == 0 {
 		return nil, nil
+	}
+	allIDs := make([]string, len(agentFixed))
+	for i, f := range agentFixed {
+		allIDs[i] = f.ID
 	}
 	auditedSHA := auditTargetSHA(toSHA, ref)
 	stillAtAudited := false
@@ -1070,35 +1074,64 @@ func (s *Service) unverifiedAgentFixes(ctx context.Context, pr *PullRequest, aud
 		if !stillAtAudited {
 			return nil, nil
 		}
-		return ids, nil
+		return allIDs, nil
 	}
 	// If the PR hasn't moved past the audited commit at all, an agent's fix is
 	// never verified regardless of older audits.
 	if stillAtAudited {
-		return ids, nil
+		return allIDs, nil
 	}
-	// Otherwise the PR moved to a new head; verify that a newer done audit on
-	// this PR (or, for a carried review-round audit, that round's completed
-	// mark-check audit) has actually checked the fix.
-	var verified bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-		SELECT 1 FROM code_audits
-		WHERE pr_id = ? AND id > ? AND purpose = '' AND status = ?
-	)`, pr.ID, auditID, AuditDone).Scan(&verified); err != nil {
+	// Otherwise the PR moved to a new head; collect completed follow-up audits
+	// on this PR (excluding any that only audited the same old head) and, for a
+	// carried review-round audit, that round's completed mark-check audit. Each
+	// agent-marked finding is verified only by an audit created strictly after
+	// that finding's decided_at (WP-2036).
+	var verifiers []int64
+	rows, err := s.db.R.QueryContext(ctx, `SELECT created_at, ref, to_sha, attempts FROM code_audits
+		WHERE pr_id = ? AND id > ? AND purpose = '' AND status = ? AND paths = '[]' AND exclude = '[]'`, pr.ID, auditID, AuditDone)
+	if err != nil {
 		return nil, err
 	}
-	if verified {
-		return nil, nil
-	}
-	if round := roundOfKey(key); round > 0 && !check {
-		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (
-			SELECT 1 FROM code_audits
-			WHERE request_key = ? AND status = ?
-		)`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&verified); err != nil {
+	defer rows.Close()
+	for rows.Next() {
+		var createdAt int64
+		var vRef, vToSHA, attemptsJSON string
+		if err := rows.Scan(&createdAt, &vRef, &vToSHA, &attemptsJSON); err != nil {
 			return nil, err
 		}
-		if verified {
-			return nil, nil
+		if attemptsJSON != "" {
+			var va CodeAudit
+			if json.Unmarshal([]byte(attemptsJSON), &va.Attempts) == nil && va.readNothing() {
+				continue
+			}
+		}
+		if vSHA := auditTargetSHA(vToSHA, vRef); auditedSHA != "" && vSHA != "" && kernel.SameSHA(vSHA, auditedSHA) {
+			continue
+		}
+		verifiers = append(verifiers, createdAt)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if round := roundOfKey(key); round > 0 && !check {
+		var checkCreated int64
+		err := s.db.R.QueryRowContext(ctx, `SELECT created_at FROM code_audits
+			WHERE request_key = ? AND status = ?`, fmt.Sprintf(checkAuditKey, round), AuditDone).Scan(&checkCreated)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return nil, err
+		}
+		if err == nil {
+			verifiers = append(verifiers, checkCreated)
+		}
+	}
+	var ids []string
+	for _, f := range agentFixed {
+		var decidedAt int64
+		if f.At != nil {
+			decidedAt = f.At.UnixMilli()
+		}
+		if !slices.ContainsFunc(verifiers, func(createdAt int64) bool { return createdAt > decidedAt }) {
+			ids = append(ids, f.ID)
 		}
 	}
 	return ids, nil
