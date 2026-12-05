@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
@@ -13,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 const fakeClaudeBG = `#!/bin/sh
@@ -75,15 +78,17 @@ func TestMessageJobPostsToTheSessionsInbox(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer ln.Close()
-	got := make(chan string, 1)
+	got := make(chan string, 4)
 	go func() {
-		c, err := ln.Accept()
-		if err != nil {
-			return
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			_ = c.Close()
+			got <- line
 		}
-		defer c.Close()
-		line, _ := bufio.NewReader(c).ReadString('\n')
-		got <- line
 	}()
 	_ = os.MkdirAll(filepath.Join(cfg, "sessions"), 0o700)
 	write := func(name string, v map[string]any) {
@@ -102,10 +107,13 @@ func TestMessageJobPostsToTheSessionsInbox(t *testing.T) {
 	if !p.c.takeRunnerMessage("abc-123", "Now write the tests.") {
 		t.Error("execMessage did not record posted message digest")
 	}
-	// FromPerson messages are not recorded in Posted (2888.2 / 2889.1).
+	// FromPerson messages are not recorded in Posted (2888.2 / 2889.1 / 2902.20).
 	p2 := newTestProc(t)
 	o2 := p2.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "abc-123", Body: "Person answer", FromPerson: true})
-	if o2.State == "done" && p2.c.takeRunnerMessage("abc-123", "Person answer") {
+	if o2.State != "done" {
+		t.Fatalf("o2 = %+v", o2)
+	}
+	if p2.c.takeRunnerMessage("abc-123", "Person answer") {
 		t.Error("execMessage recorded FromPerson message as automated")
 	}
 	// Failed delivery removes its recorded Posted digest (2888.4).
@@ -244,5 +252,180 @@ func TestRunnerCommandAndBackgroundEnvMarkers(t *testing.T) {
 	env2, _ := os.ReadFile(filepath.Join(rec, "env"))
 	if strings.Contains(string(env2), startPromptSumEnv+"=") {
 		t.Errorf("non-unattended launchBackground set %s: %s", startPromptSumEnv, env2)
+	}
+}
+
+func TestExecMessageHoldsAutomatedNewsOnQuotaStoppedSession(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	sock := filepath.Join(t.TempDir(), "s.sock")
+	ln, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	got := make(chan string, 4)
+	go func() {
+		for {
+			c, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			line, _ := bufio.NewReader(c).ReadString('\n')
+			_ = c.Close()
+			got <- line
+		}
+	}()
+	_ = os.MkdirAll(filepath.Join(cfg, "sessions"), 0o700)
+	b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "stopped-sess", "messagingSocketPath": sock, "status": "idle"})
+	if err := os.WriteFile(filepath.Join(cfg, "sessions", strconv.Itoa(os.Getpid())+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	p := newTestProc(t)
+	p.c.dir = t.TempDir()
+	now := time.Now()
+	p.c.withBurnState("stopped-sess", func(st *burnState) bool {
+		// Idle stop stands when cost - PersonCost >= 1.5 * SessionUSD ($90 with defaults).
+		st.Guard = &guardLocal{Stopped: "idle", Person: true, PersonAt: now.Add(-10 * time.Hour), PersonCost: -100}
+		return true
+	})
+
+	// Automated news fails instead of being reported delivered and lost (2902.2 / 2903.1).
+	o := p.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "stopped-sess", Body: "CI failed on o/r#7"})
+	if o.State != "failed" || !strings.Contains(o.Error, "quota guard stopped") {
+		t.Fatalf("automated news on stopped session = %+v, want failed with quota guard stopped", o)
+	}
+	if p.c.takeRunnerMessage("stopped-sess", "CI failed on o/r#7") {
+		t.Error("held automated news recorded a Posted digest")
+	}
+	select {
+	case line := <-got:
+		t.Fatalf("held automated news still posted to socket: %q", line)
+	default:
+	}
+
+	// Person-authored messages still go through to lift the stop.
+	oPerson := p.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "stopped-sess", Body: "please continue", FromPerson: true})
+	if oPerson.State != "done" {
+		t.Fatalf("FromPerson message on stopped session = %+v, want done", oPerson)
+	}
+	// Keep-warm pings are exempt and still go through.
+	oWarm := p.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "stopped-sess", Body: core.KeepWarmPing()})
+	if oWarm.State != "done" {
+		t.Fatalf("keep-warm ping on stopped session = %+v, want done", oWarm)
+	}
+}
+
+func TestExecTypeBodyFailureUndoAndKeepOnEnter(t *testing.T) {
+	cfg := t.TempDir()
+	t.Setenv("CLAUDE_CONFIG_DIR", cfg)
+	_ = os.MkdirAll(filepath.Join(cfg, "sessions"), 0o700)
+	b, _ := json.Marshal(map[string]any{"pid": os.Getpid(), "sessionId": "tmux-sess", "tmux": "main:0.%1", "status": "idle"})
+	if err := os.WriteFile(filepath.Join(cfg, "sessions", strconv.Itoa(os.Getpid())+".json"), b, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failStep := filepath.Join(t.TempDir(), "fail-step")
+	screenFile := filepath.Join(t.TempDir(), "screen.txt")
+	if err := os.WriteFile(screenFile, []byte(screenEmpty), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fakeCLI(t, "tmux", fmt.Sprintf(`#!/bin/sh
+fail=$(cat %q 2>/dev/null || true)
+for a in "$@"; do
+  case "$a" in
+    capture-pane) cat %q; exit 0 ;;
+    load-buffer)  [ "$fail" = "load" ] && exit 1; cat >/dev/null; exit 0 ;;
+    paste-buffer) [ "$fail" = "paste" ] && exit 1; exit 0 ;;
+    send-keys)    [ "$fail" = "enter" ] && exit 1; exit 0 ;;
+  esac
+done
+exit 0
+`, failStep, screenFile))
+
+	p := newTestProc(t)
+	s := &ccSession{PID: os.Getpid(), SessionID: "tmux-sess", Tmux: "main:0.%1", Status: "idle"}
+
+	// load-buffer failure removes the Posted digest.
+	_ = os.WriteFile(failStep, []byte("load"), 0o600)
+	if o := p.execTypeBody(context.Background(), newRun(time.Minute), messageJob{CLIID: "tmux-sess", Body: "load fail body"}, s); o.State != "failed" {
+		t.Fatalf("load failure = %+v", o)
+	}
+	if p.c.takeRunnerMessage("tmux-sess", "load fail body") {
+		t.Error("load-buffer failure left Posted digest recorded")
+	}
+
+	// paste-buffer failure removes the Posted digest.
+	_ = os.WriteFile(failStep, []byte("paste"), 0o600)
+	if o := p.execTypeBody(context.Background(), newRun(time.Minute), messageJob{CLIID: "tmux-sess", Body: "paste fail body"}, s); o.State != "failed" {
+		t.Fatalf("paste failure = %+v", o)
+	}
+	if p.c.takeRunnerMessage("tmux-sess", "paste fail body") {
+		t.Error("paste-buffer failure left Posted digest recorded")
+	}
+
+	// send-keys Enter failure keeps the Posted digest because the text is already in the pane (2902.6).
+	_ = os.WriteFile(failStep, []byte("enter"), 0o600)
+	if o := p.execTypeBody(context.Background(), newRun(time.Minute), messageJob{CLIID: "tmux-sess", Body: "enter fail body"}, s); o.State != "failed" {
+		t.Fatalf("enter failure = %+v", o)
+	}
+	if !p.c.takeRunnerMessage("tmux-sess", "enter fail body") {
+		t.Error("send-keys Enter failure removed Posted digest even though text was already pasted")
+	}
+
+	// Success with FromPerson=false records digest; FromPerson=true does not.
+	_ = os.WriteFile(failStep, []byte(""), 0o600)
+	if o := p.execTypeBody(context.Background(), newRun(time.Minute), messageJob{CLIID: "tmux-sess", Body: "typed auto"}, s); o.State != "done" {
+		t.Fatalf("typed auto = %+v", o)
+	}
+	if !p.c.takeRunnerMessage("tmux-sess", "typed auto") {
+		t.Error("typed auto message did not record Posted digest")
+	}
+	if o := p.execTypeBody(context.Background(), newRun(time.Minute), messageJob{CLIID: "tmux-sess", Body: "typed person", FromPerson: true}, s); o.State != "done" {
+		t.Fatalf("typed person = %+v", o)
+	}
+	if p.c.takeRunnerMessage("tmux-sess", "typed person") {
+		t.Error("typed FromPerson message recorded Posted digest")
+	}
+}
+
+func TestNoteRunnerMessageExpiryCapAndKeepWarmSkip(t *testing.T) {
+	c := &cli{dir: t.TempDir()}
+
+	// Keep-warm pings are skipped (2902.19).
+	ping := core.KeepWarmPing()
+	c.noteRunnerMessage("s-warm", ping)
+	if c.takeRunnerMessage("s-warm", ping) {
+		t.Error("keep-warm ping was recorded in Posted")
+	}
+
+	// Expiry: entries within postedKeep match (even past 1h pastedKeep), entries past postedKeep expire (2902.10 / 2902.19).
+	now := time.Now()
+	_ = c.updateState(func(s *State) {
+		s.Posted = map[string][]postedMessage{
+			"s-exp": {
+				{Sum: promptSum("stale"), At: now.Add(-postedKeep - time.Minute)},
+				{Sum: promptSum("still fresh after 2h"), At: now.Add(-2 * time.Hour)},
+			},
+		}
+	})
+	if c.takeRunnerMessage("s-exp", "stale") {
+		t.Error("expired Posted message still matched")
+	}
+	if !c.takeRunnerMessage("s-exp", "still fresh after 2h") {
+		t.Error("Posted message within postedKeep (2h old) did not match")
+	}
+
+	// Cap at postedMaxPerSession (64): recording 70 keeps the newest 64 and drops the oldest 6 (2902.10 / 2902.19).
+	for i := 0; i < postedMaxPerSession+6; i++ {
+		c.noteRunnerMessage("s-cap", fmt.Sprintf("msg-%d", i))
+	}
+	if got := len(c.loadState().Posted["s-cap"]); got != postedMaxPerSession {
+		t.Fatalf("len(Posted) = %d, want %d", got, postedMaxPerSession)
+	}
+	if c.takeRunnerMessage("s-cap", "msg-0") {
+		t.Error("oldest message past postedMaxPerSession was not trimmed")
+	}
+	if !c.takeRunnerMessage("s-cap", fmt.Sprintf("msg-%d", postedMaxPerSession+5)) {
+		t.Error("newest message was not kept")
 	}
 }

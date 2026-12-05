@@ -304,6 +304,26 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	if len(msgs) == 0 && len(reqs) == 0 {
 		return
 	}
+	var personMsgs, autoMsgs []*SessionMessage
+	for _, m := range msgs {
+		if s.messageFromPerson(ctx, m) {
+			personMsgs = append(personMsgs, m)
+		} else {
+			autoMsgs = append(autoMsgs, m)
+		}
+	}
+	// Keep person words/decisions and automated news in separate batches so
+	// automated news never piggybacks on FromPerson=true and cannot lift a
+	// quota-guard stop or disarm the command guard (2902.1 / 2903.2).
+	if len(reqs) > 0 || len(personMsgs) > 0 {
+		s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, personMsgs, reqs, true)
+	}
+	if len(autoMsgs) > 0 {
+		s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, autoMsgs, nil, false)
+	}
+}
+
+func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64, cli, machine string, msgs []*SessionMessage, reqs []*Request, fromPerson bool) {
 	res, err := s.db.W.ExecContext(ctx, `INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, sessionID, s.nowMS())
 	if err != nil {
 		return
@@ -336,9 +356,6 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		return
 	}
 	s.log.InfoContext(ctx, "session messages posted", "session", sessionID, "batch", batch, "messages", len(sentMsgs), "requests", len(sentReqs))
-	fromPerson := len(sentReqs) > 0 || slices.ContainsFunc(sentMsgs, func(m *SessionMessage) bool {
-		return messageCarriesPerson(m) && (m.AutomationID == 0 || s.isSessionFollowUp(ctx, m.AutomationID))
-	})
 	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs)), FromPerson: fromPerson})
 	previousPostedAt, postedAt, marked := markPosted(ctx, s, sessionID)
 	if _, err := enqueueRunnerJob(ctx, s, &Actor{User: &User{ID: user}}, RunnerJobInput{Kind: JobMessage, OwnerID: user, Label: machine, Input: raw,
@@ -349,6 +366,13 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			restorePosted(ctx, s, sessionID, previousPostedAt, postedAt)
 		}
 	}
+}
+
+// messageFromPerson reports whether m carries a person's own words (a direct
+// message or a per-session follow-up written by a person, not Waypoint system
+// news or a project-level background automation).
+func (s *Service) messageFromPerson(ctx context.Context, m *SessionMessage) bool {
+	return messageCarriesPerson(m) && (m.AutomationID == 0 || s.isSessionFollowUp(ctx, m.AutomationID))
 }
 
 // messageCarriesPerson reports whether m holds text written by a person

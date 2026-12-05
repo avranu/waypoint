@@ -769,6 +769,7 @@ echo '{"type":"step_finish","part":{"tokens":{"input":7,"output":3,"cache":{"rea
 	fakeCLI(t, "codex", `#!/bin/sh
 cat > "$FAKE_OUT/stdin"
 echo "$@" > "$FAKE_OUT/args"
+env > "$FAKE_OUT/env"
 echo '{"type":"item.completed","item":{"type":"command_execution","command":"ls"}}'
 echo '{"type":"item.completed","item":{"type":"agent_message","text":"{\"n\":1}"}}'
 echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":40,"output_tokens":9}}'
@@ -785,6 +786,9 @@ echo '{"type":"turn.completed","usage":{"input_tokens":50,"cached_input_tokens":
 	rec = os.Getenv("FAKE_OUT")
 	if a, _ := os.ReadFile(filepath.Join(rec, "args")); !strings.Contains(string(a), "exec --json") || !strings.Contains(string(a), "--sandbox read-only") || !strings.Contains(string(a), "--output-schema") {
 		t.Errorf("codex args = %s", a)
+	}
+	if e, _ := os.ReadFile(filepath.Join(rec, "env")); !strings.Contains(string(e), runnerJobEnv+"=1\n") {
+		t.Errorf("codex child missing %s=1 in env:\n%s", runnerJobEnv, e)
 	}
 }
 

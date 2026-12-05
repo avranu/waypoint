@@ -243,6 +243,15 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if strings.TrimSpace(in.Body) == "" {
 		return failed("no text")
 	}
+	// Do not deliver automated news to a session stopped by the quota guard:
+	// UserPromptSubmit would refuse it after the runner already reported
+	// delivered:true, losing the message (2902.2 / 2903.1). Failing the job
+	// puts the batch back in the queue until a person resumes the session.
+	if !in.FromPerson && !core.IsKeepWarmPing(in.Body) {
+		if rule := p.c.guardStopped(in.CLIID); rule != "" {
+			return failed("quota guard stopped this session (%s); holding automated message until a person resumes it", rule)
+		}
+	}
 	dir := claudeConfigDir()
 	s, err := findCCSession(dir, in.CLIID)
 	if err != nil {
@@ -337,7 +346,8 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 	}
 	sleepCtx(ctx, 400*time.Millisecond)
 	if _, err := runTmux(ctx, socket, nil, "send-keys", "-t", pane, "Enter"); err != nil {
-		undo()
+		// Keep the Posted digest: the text is already pasted into the pane, so if
+		// Enter is pressed later it must still be recognised as automation (2902.6).
 		return failed("the text was pasted and not sent (press Enter there): %v", err)
 	}
 	fmt.Fprintf(run.out, "typed %d bytes into session %s (tmux pane %s)\n", len(in.Body), in.CLIID, pane)

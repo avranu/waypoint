@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -655,27 +656,42 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		})
 		var burnOut bytes.Buffer
 		hookClaudeBurn(c, bytes.NewReader(oneShotIn), &burnOut)
-		// Before nextFireAt, a person typing "continue" is not matched and does not consume the pending wake-up (2895.1).
+		// Before nextFireAt - cronFireSkew, a person typing "continue" is not matched and does not consume the pending wake-up (2895.1 / 2902.12).
+		burnNow = func() time.Time { return guardT0.Add(time.Minute - cronFireSkew - time.Millisecond) }
 		if out := submit(c, "s-partial", "continue"); out != "" || c.guardStopped("s-partial") != "" {
-			t.Fatalf("person typing before nextFireAt was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
+			t.Fatalf("person typing just before nextFireAt-skew was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
 		}
-		// Re-stop the session and advance clock to nextFireAt: the scheduled wake-up is refused and consumed.
+		// Re-stop the session and advance clock to nextFireAt - cronFireSkew: the one-shot matches, is refused,
+		// and stays retained while stopped so a typed match in the skew window cannot consume it before the real wake-up (2902.8 / 2902.12).
 		c.withBurnState("s-partial", func(st *burnState) bool {
 			st.Guard.Stopped = "hours"
 			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
 			return true
 		})
+		burnNow = func() time.Time { return guardT0.Add(time.Minute - cronFireSkew) }
+		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
+			t.Fatalf("one-shot cron at nextFireAt-skew lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		// Real wake-up at nextFireAt is still refused (not lifted by earlier typed match in skew window: 2902.8).
 		burnNow = func() time.Time { return guardT0.Add(time.Minute) }
 		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
-			t.Fatalf("one-shot cron at nextFireAt lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+			t.Fatalf("real wake-up at nextFireAt lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
 		}
-		// Person typing "continue" after the one-shot was due and consumed lifts the stop.
-		if out := submit(c, "s-partial", "continue"); out != "" || c.guardStopped("s-partial") != "" {
-			t.Fatalf("person typing after consumed one-shot was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
+		// Person lifts the stop with another prompt; once running, matching "continue" consumes the one-shot (2902.12).
+		if out := submit(c, "s-partial", "different person prompt"); out != "" || c.guardStopped("s-partial") != "" {
+			t.Fatalf("person prompt did not lift stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		if out := submit(c, "s-partial", "continue"); out != "" {
+			t.Fatalf("one-shot on running session refused: %q", out)
+		}
+		var partialSt burnState
+		if err := readJSON(c.burnPath("s-partial"), &partialSt); err != nil || len(partialSt.Crons) != 0 {
+			t.Fatalf("one-shot was not consumed after running delivery: crons=%+v err=%v", partialSt.Crons, err)
 		}
 		burnNow = func() time.Time { return guardT0 }
 
-		// Without nextFireAt (2895.1 exact repro), a refused match on a stopped session does not delete the record so a subsequent wake-up cannot lift the stop.
+		// Without nextFireAt (2895.1 exact repro), a refused match on a stopped session does not delete the record so a subsequent wake-up cannot lift the stop;
+		// after the stop is lifted by a person, delivering the prompt on the running session consumes it (2902.12).
 		c.withBurnState("s-nofire", func(st *burnState) bool {
 			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
 			return true
@@ -695,6 +711,35 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if out := submit(c, "s-nofire", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-nofire") != "hours" {
 			t.Fatalf("second submit (real wake-up) on no-FireAt stopped session lifted stop: %q, stopped %q", out, c.guardStopped("s-nofire"))
 		}
+		if out := submit(c, "s-nofire", "let's resume"); out != "" || c.guardStopped("s-nofire") != "" {
+			t.Fatalf("person prompt did not lift stop on s-nofire: %q", out)
+		}
+		if out := submit(c, "s-nofire", "continue"); out != "" {
+			t.Fatalf("no-FireAt one-shot on running session refused: %q", out)
+		}
+		var noFireSt burnState
+		if err := readJSON(c.burnPath("s-nofire"), &noFireSt); err != nil || len(noFireSt.Crons) != 0 {
+			t.Fatalf("retained no-FireAt one-shot was not consumed once running: crons=%+v err=%v", noFireSt.Crons, err)
+		}
+
+		// ScheduleWakeup with delaySeconds=7200 (clamped by Claude Code to 3600s) firing at 3600s must still be refused (2902.3 / 2903.3).
+		c.withBurnState("s-clamp", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		clampIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-clamp",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "ScheduleWakeup",
+			"tool_input":      map[string]any{"delaySeconds": 7200, "prompt": "check long job"},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(clampIn), &burnOut)
+		burnNow = func() time.Time { return guardT0.Add(3600 * time.Second) }
+		if out := submit(c, "s-clamp", "check long job"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-clamp") != "hours" {
+			t.Fatalf("clamped ScheduleWakeup firing at 3600s lifted stop: %q, stopped %q", out, c.guardStopped("s-clamp"))
+		}
+		burnNow = func() time.Time { return guardT0 }
 
 		// Recurring cron removed by CronDelete no longer blocks a person typing the same text.
 		c.withBurnState("s-del", func(st *burnState) bool {
@@ -747,10 +792,14 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if out := submit(c, "s-rearm", "what's the status?"); out != "" {
 			t.Fatalf("person prompt refused: %q", out)
 		}
-		// ScheduleWakeup with empty transcript_path is still recorded (2888.9) and malformed input is ignored (2888.14).
+		// ScheduleWakeup with empty transcript_path is still recorded (2888.9) and malformed tool_input is ignored (2888.14 / 2902.15).
 		var burnOut bytes.Buffer
-		badIn, _ := json.Marshal(map[string]any{"session_id": "s-rearm", "hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup", "tool_input": json.RawMessage(`{bad`), "transcript_path": ""})
+		badIn := []byte(`{"session_id":"s-rearm","hook_event_name":"PostToolUse","tool_name":"ScheduleWakeup","tool_input":"not-an-object","transcript_path":""}`)
 		hookClaudeBurn(c, bytes.NewReader(badIn), &burnOut)
+		var badSt burnState
+		if err := readJSON(c.burnPath("s-rearm"), &badSt); err != nil || len(badSt.Crons) != 0 {
+			t.Fatalf("malformed tool_input recorded cron: crons=%+v err=%v", badSt.Crons, err)
+		}
 		wakeIn, _ := json.Marshal(map[string]any{
 			"session_id":      "s-rearm",
 			"hook_event_name": "PostToolUse",
@@ -764,8 +813,9 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			t.Fatalf("wakeup on running session refused: %q", out)
 		}
 		burnNow = func() time.Time { return guardT0 }
-		if err := readJSON(c.burnPath("s-rearm"), &st); err != nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
-			t.Fatalf("wakeup did not clear Person and re-arm AutoAt: %+v (%v)", st.Guard, err)
+		var afterWake burnState
+		if err := readJSON(c.burnPath("s-rearm"), &afterWake); err != nil || afterWake.Guard.Person || afterWake.Guard.AutoAt.IsZero() {
+			t.Fatalf("wakeup did not clear Person and re-arm AutoAt: %+v (%v)", afterWake.Guard, err)
 		}
 	})
 
@@ -848,6 +898,61 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		}
 		if _, ok := c2.loadState().Unattended["s-burnlock"]; !ok {
 			t.Fatal("unattended prompt cleared Unattended when burn lock failed")
+		}
+
+		// Stopped session with held burn lock still refuses definite automation (startSum & due cron)
+		// while still allowing a person typing a different prompt (2902.4).
+		c3 := &cli{dir: t.TempDir()}
+		c3.withBurnState("s-stop-lock", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			st.Crons = []guardCron{{ID: "c-lock", Sum: promptSum("scheduled ping"), At: guardT0, Recurring: true}}
+			return true
+		})
+		stopLock := c3.burnPath("s-stop-lock") + ".lock"
+		_ = os.Remove(stopLock)
+		if err := os.MkdirAll(stopLock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(startPromptSumEnv, promptSum("launch prompt"))
+		if out := submit(c3, "s-stop-lock", "launch prompt"); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("resubmitted start prompt not refused on stopped session with held burn lock: %q", out)
+		}
+		if out := submit(c3, "s-stop-lock", "scheduled ping"); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("scheduled cron not refused on stopped session with held burn lock: %q", out)
+		}
+		if out := submit(c3, "s-stop-lock", "person asking what happened"); out != "" {
+			t.Fatalf("person prompt refused on stopped session with held burn lock: %q", out)
+		}
+	})
+
+	t.Run("cron pruning age boundary, far-future one-shot retention, and 64-entry cap", func(t *testing.T) {
+		// pruneGuardCrons keeps at exact cronMaxAge, drops past cronMaxAge, and retains far-future FireAt (2902.9 / 2902.12).
+		crons := []guardCron{
+			{ID: "exact", Sum: "a", At: guardT0.Add(-cronMaxAge), Recurring: true},
+			{ID: "expired", Sum: "b", At: guardT0.Add(-cronMaxAge - time.Second), Recurring: true},
+			{ID: "future", Sum: "c", At: guardT0.Add(-cronMaxAge - 2*24*time.Hour), FireAt: guardT0.Add(4 * 24 * time.Hour)},
+		}
+		got := pruneGuardCrons(crons, guardT0)
+		if len(got) != 2 || got[0].ID != "exact" || got[1].ID != "future" {
+			t.Fatalf("pruneGuardCrons = %+v, want [exact future]", got)
+		}
+		// Far-future one-shot is finally pruned once now > FireAt + cronMaxAge.
+		if got2 := pruneGuardCrons(got[1:], guardT0.Add(4*24*time.Hour+cronMaxAge+time.Second)); len(got2) != 0 {
+			t.Fatalf("far-future one-shot not pruned after FireAt+cronMaxAge: %+v", got2)
+		}
+
+		// guardNoteScheduledTool caps st.Crons at maxGuardCrons (64), keeping the newest (2902.12).
+		st := &burnState{}
+		for i := 0; i < maxGuardCrons+6; i++ {
+			ti, _ := json.Marshal(map[string]any{"prompt": "p-" + strconv.Itoa(i), "recurring": true})
+			tr, _ := json.Marshal(map[string]any{"id": "id-" + strconv.Itoa(i), "recurring": true})
+			guardNoteScheduledTool(&hookEventInput{ToolName: "CronCreate", ToolInput: ti, ToolResponse: tr}, st, guardT0)
+		}
+		if len(st.Crons) != maxGuardCrons {
+			t.Fatalf("len(st.Crons) = %d, want %d", len(st.Crons), maxGuardCrons)
+		}
+		if st.Crons[0].ID != "id-6" || st.Crons[maxGuardCrons-1].ID != "id-"+strconv.Itoa(maxGuardCrons+5) {
+			t.Fatalf("st.Crons kept [%s .. %s], want [id-6 .. id-%d]", st.Crons[0].ID, st.Crons[maxGuardCrons-1].ID, maxGuardCrons+5)
 		}
 	})
 }

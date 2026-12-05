@@ -85,8 +85,12 @@ type postedMessage struct {
 }
 
 // postedMaxPerSession bounds the per-session list of in-flight automated
-// runner messages in state.json (same bounded-queue pattern as guardTrips).
-const postedMaxPerSession = 20
+// runner messages in state.json (same bounded-queue pattern as guardTrips);
+// postedKeep keeps them long enough for a busy session to drain its inbox.
+const (
+	postedMaxPerSession = 64
+	postedKeep          = 24 * time.Hour
+)
 
 // noteRunnerMessage records that the runner is about to deliver body to
 // session via inbox or tmux, so UserPromptSubmit does not treat it as a
@@ -104,7 +108,7 @@ func (c *cli) noteRunnerMessage(session, body string) {
 		for id, list := range s.Posted {
 			kept := list[:0]
 			for _, m := range list {
-				if now.Sub(m.At) <= pastedKeep {
+				if now.Sub(m.At) <= postedKeep {
 					kept = append(kept, m)
 				}
 			}
@@ -164,7 +168,7 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	now := time.Now()
 	found := false
 	for _, m := range list {
-		if now.Sub(m.At) <= pastedKeep && m.Sum == sum {
+		if now.Sub(m.At) <= postedKeep && m.Sum == sum {
 			found = true
 			break
 		}
@@ -178,7 +182,7 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 		removed := false
 		var kept []postedMessage
 		for _, m := range cur {
-			if now.Sub(m.At) > pastedKeep {
+			if now.Sub(m.At) > postedKeep {
 				continue
 			}
 			if !removed && m.Sum == sum {

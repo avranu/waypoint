@@ -372,9 +372,8 @@ func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bo
 	switch in.ToolName {
 	case "CronCreate", "ScheduleWakeup":
 		var ti struct {
-			Prompt       string  `json:"prompt"`
-			Recurring    *bool   `json:"recurring"`
-			DelaySeconds float64 `json:"delaySeconds"`
+			Prompt    string `json:"prompt"`
+			Recurring *bool  `json:"recurring"`
 		}
 		if json.Unmarshal(in.ToolInput, &ti) != nil || strings.TrimSpace(ti.Prompt) == "" {
 			return false
@@ -392,12 +391,12 @@ func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bo
 			recurring = *tr.Recurring
 		}
 		var fireAt time.Time
-		if !recurring {
-			if tr.NextFireAt > 0 {
-				fireAt = time.UnixMilli(tr.NextFireAt)
-			} else if in.ToolName == "ScheduleWakeup" && ti.DelaySeconds > 0 {
-				fireAt = now.Add(time.Duration(ti.DelaySeconds * float64(time.Second)))
-			}
+		// Only record FireAt when the tool reports nextFireAt directly:
+		// ScheduleWakeup clamps delaySeconds (e.g. [60, 3600]s) and can align
+		// or jitter wake-ups, so computing FireAt from requested delaySeconds
+		// would miss an earlier fire and treat it as a person typing (2902.3 / 2903.3).
+		if !recurring && tr.NextFireAt > 0 {
+			fireAt = time.UnixMilli(tr.NextFireAt)
 		}
 		st.Crons = pruneGuardCrons(st.Crons, now)
 		st.Crons = append(st.Crons, guardCron{ID: tr.ID, Sum: promptSum(ti.Prompt), At: now, FireAt: fireAt, Recurring: recurring})
@@ -428,7 +427,11 @@ func pruneGuardCrons(crons []guardCron, now time.Time) []guardCron {
 	}
 	var kept []guardCron
 	for _, cr := range crons {
-		if now.Sub(cr.At) <= cronMaxAge {
+		ref := cr.At
+		if !cr.FireAt.IsZero() && cr.FireAt.After(ref) {
+			ref = cr.FireAt
+		}
+		if now.Sub(ref) <= cronMaxAge {
 			kept = append(kept, cr)
 		}
 	}
@@ -662,16 +665,20 @@ func (c *cli) guardPrompt(session string, byAutomation bool) (refusal string) {
 // inRunnerJob or WAYPOINT_HEADLESS) no person can type, so every prompt is
 // automation's. Scheduled wake-ups (CronCreate / ScheduleWakeup) and any
 // prompt matching startPromptSumEnv (including a resubmitted launch prompt)
-// also stay automation's. Otherwise a person can type — including into an
-// autopilot tmux/--rc session or an attached background session — taking
-// the session back and lifting any stop.
+// also stay automation's. In a fresh WAYPOINT_UNATTENDED / WAYPOINT_FOLLOWUP
+// session with no prior guard state, the first non-matching prompt is treated
+// as automation so a headless child (`claude -p`) started inside an autopilot
+// pane cannot slip past the guard; once active or stopped, any non-matching
+// prompt is treated as a person typing — including into an autopilot
+// tmux/--rc session or an attached background session — taking the session
+// back and lifting any stop.
 func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bool) {
 	if !personCanType() {
 		return c.guardPrompt(session, true), true
 	}
 	sum := promptSum(prompt)
 	startSum := os.Getenv(startPromptSumEnv)
-	envAuto := (startSum != "" && startSum == sum) || os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1"
+	unattendedEnv := os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1"
 	now := burnNow()
 	policy, hold := c.guardNow(now)
 	ran := false
@@ -699,11 +706,11 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 			if c.guardActive(session) || g.Stopped != "" {
 				changed = applyGuardPrompt(g, policy, hold, now, cost, true, &refusal)
 			}
-			// Consume a one-shot once it is due (FireAt known) or delivered;
-			// without a FireAt, keep it while a stop refuses the prompt so a
-			// person typing the same text cannot consume a pending wake-up's
-			// record and let the real wake-up later lift the stop.
-			if !cr.Recurring && (!cr.FireAt.IsZero() || refusal == "") {
+			// Only consume a one-shot once it is actually delivered (refusal == "");
+			// while a stop refuses it, keep the record so a person typing the same
+			// text cannot delete it and let the real wake-up later lift the stop
+			// (2895.1 / 2902.8).
+			if !cr.Recurring && refusal == "" {
 				st.Crons = slices.Delete(st.Crons, idx, idx+1)
 				cronMutated = true
 			}
@@ -712,13 +719,30 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		switch {
 		case startSum != "" && startSum == sum:
 			byAuto = true
-		case os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1":
+		case unattendedEnv:
 			byAuto = g.AutoAt.IsZero() && !g.Person && g.Stopped == ""
 		}
 		return applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal) || cronMutated
 	})
-	if !ran && c.burnPath(session) != "" && envAuto {
-		return "", true
+	if !ran && c.burnPath(session) != "" {
+		// Burn lock timed out: fall back to an unlocked snapshot so definite
+		// automation (resubmitted launch prompt or due scheduled cron) is still
+		// refused on a stopped session, and a fresh unattended session keeps
+		// its Unattended mark (2902.4).
+		var st burnState
+		readOK := readJSON(c.burnPath(session), &st) == nil
+		cronMatch := readOK && slices.ContainsFunc(pruneGuardCrons(st.Crons, now), func(cr guardCron) bool {
+			return cr.Sum == sum && (cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew)))
+		})
+		if (startSum != "" && startSum == sum) || cronMatch {
+			if rule := c.guardStopped(session); rule != "" {
+				return fmt.Sprintf("Quota guard: this session was stopped (%s), so it takes no prompts from automation. A prompt you type carries the session on.", rule), true
+			}
+			return "", true
+		}
+		if unattendedEnv && (!readOK || st.Guard == nil || (st.Guard.AutoAt.IsZero() && !st.Guard.Person && st.Guard.Stopped == "")) {
+			return "", true
+		}
 	}
 	return refusal, byAuto
 }
