@@ -5,10 +5,14 @@ import (
 	"testing"
 )
 
-// 0240 adds released_by/released_at to task_safety and reclassifies standalone
+// 0242 adds released_by/released_at to task_safety and reclassifies reviewed
 // agent-filed issues and pages in goal_traces from person_request to
-// person_reviewed, leaving person-filed items, subtasks, linked items, and
-// drift-intent items untouched (WP-1361).
+// person_reviewed, leaving person-filed items, subtasks of person-filed work,
+// linked items, drift-intent items and unreviewed agent work untouched
+// (WP-1361). Like the live tracer (TestReviewDoesNotMakeAgentTaskPersonRequest),
+// an unreviewed agent subtask under reviewed agent work (7) is person_reviewed:
+// the grounding means "a person reviewed it or work it hangs from", and the
+// trace words say which.
 func TestTaskSafetyReleaseMigration(t *testing.T) {
 	ctx := context.Background()
 	w, body := migrateBefore(ctx, t, "0242_task_safety_release.sql")
