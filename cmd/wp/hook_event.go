@@ -776,7 +776,11 @@ func evalHookEvent(c *cli, in hookEventInput, noPrompts bool) (harness.Reply, fu
 	c.saveGuard(res.Guard)
 	switch in.HookEventName {
 	case "SessionStart", "UserPromptSubmit", "Stop":
-		c.markBundleChecked(in.SessionID)
+		if res.BundlePending {
+			c.markBundlePending(in.SessionID)
+		} else {
+			c.markBundleChecked(in.SessionID)
+		}
 	}
 	switch in.HookEventName {
 	case "SessionStart":
@@ -1087,6 +1091,9 @@ type hookReply struct {
 	// environments a person set, for the guard (WP-749, WP-1087); null
 	// leaves the copy alone.
 	EnvHosts *[]string `json:"env_hosts"`
+	// BundlePending: server still has bundleable items for this session after
+	// this hook ran, so the next tool call should fetch immediately (WP-1869).
+	BundlePending bool `json:"bundle_pending"`
 }
 
 // sendSessionEvent sends the queued events and this one in a single call.

@@ -7,7 +7,10 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -330,6 +333,8 @@ func TestHookWaitSubagentDoesNotStealParentBundleAndSendsWithMessages(t *testing
 	var outstandingCalls atomic.Int32
 	var toldCalls atomic.Int32
 	var sawWithMessages atomic.Bool
+	var toldMu sync.Mutex
+	var toldMessages []int64
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v1/sessions/outstanding":
@@ -342,6 +347,15 @@ func TestHookWaitSubagentDoesNotStealParentBundleAndSendsWithMessages(t *testing
 			}
 			_, _ = w.Write([]byte(`{"message_ids":[42],"lines":"Waypoint's babysitter (for your information): PR #42 merged."}`))
 		case "/api/v1/sessions/outstanding/told":
+			var in struct {
+				Messages []int64 `json:"messages"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+				t.Errorf("decode /told: %v", err)
+			}
+			toldMu.Lock()
+			toldMessages = in.Messages
+			toldMu.Unlock()
 			toldCalls.Add(1)
 			w.WriteHeader(http.StatusNoContent)
 		}
@@ -369,12 +383,19 @@ func TestHookWaitSubagentDoesNotStealParentBundleAndSendsWithMessages(t *testing
 		t.Fatalf("subagent wait stole parent items: calls=%d told=%d out=%q", outstandingCalls.Load(), toldCalls.Load(), subOut.String())
 	}
 
-	// Main thread background Bash sends with_messages:true and uses the Updates heading for message-only bundles.
+	// Main thread background Bash sends with_messages:true, uses the Updates heading,
+	// and sends messages:[42] to /outstanding/told.
 	mainBytes, _ := json.Marshal(bashCall("make check", true))
 	var mainOut bytes.Buffer
 	hookClaudeWait(c, bytes.NewReader(mainBytes), &mainOut)
 	if !sawWithMessages.Load() || toldCalls.Load() != 1 {
 		t.Fatalf("main wait with_messages=%v told=%d", sawWithMessages.Load(), toldCalls.Load())
+	}
+	toldMu.Lock()
+	gotToldMsgs := slices.Clone(toldMessages)
+	toldMu.Unlock()
+	if !slices.Equal(gotToldMsgs, []int64{42}) {
+		t.Fatalf("/outstanding/told messages = %v, want [42]", gotToldMsgs)
 	}
 	if !strings.Contains(mainOut.String(), "Updates from Waypoint while it runs:") {
 		t.Fatalf("expected neutral Updates heading for message-only wait, got %q", mainOut.String())
@@ -432,5 +453,436 @@ func TestHookBundleRespectsCombinedContextBudget(t *testing.T) {
 	txt2, ack2 := evalHookBundle(c, in, 8900)
 	if gotRoom.Load() != 0 || txt2 != "" || ack2 != nil {
 		t.Fatalf("expected skip when remaining room < bundleMinRoom, got room=%d len=%d", gotRoom.Load(), len(txt2))
+	}
+}
+
+func TestHookWaitAntigravitySkipsServerOutstanding(t *testing.T) {
+	var serverHits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		serverHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := harness.ByName("antigravity")
+	postIn, _ := json.Marshal(map[string]any{
+		"conversationId": "conv-bg",
+		"hookEventName":  "PostToolUse",
+		"cwd":            "/tmp",
+		"toolCall": map[string]any{
+			"id":   "t1",
+			"name": "run_command",
+			"args": map[string]any{"CommandLine": "make check", "WaitMsBeforeAsync": 500},
+		},
+		"toolResponse": map[string]any{"backgroundTaskId": "bg-1"},
+	})
+	var out bytes.Buffer
+	hookRun(c, adapter, harness.KindPostTool, bytes.NewReader(postIn), &out, false)
+	if serverHits.Load() != 0 {
+		t.Fatalf("antigravity PostToolUse hit server %d times, want 0 (must wait for PreInvocation)", serverHits.Load())
+	}
+	if notes := c.loadState().DeferredNotes["conv-bg"]; len(notes) != 0 {
+		t.Fatalf("antigravity wait hook queued server notes into DeferredNotes: %v", notes)
+	}
+}
+
+func TestHookEventBundlePendingArmsImmediateNextToolFetch(t *testing.T) {
+	now := time.Date(2026, 12, 5, 15, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	var hookPending atomic.Bool
+	var bundleCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/hook":
+			if hookPending.Load() {
+				_, _ = w.Write([]byte(`{"session":1,"bundle_pending":true}`))
+			} else {
+				_, _ = w.Write([]byte(`{"session":1}`))
+			}
+		case "/api/v1/sessions/bundle":
+			bundleCalls.Add(1)
+			_, _ = w.Write([]byte(`{"message_ids":[8],"text":"Standalone audit #8 finished."}`))
+		case "/api/v1/sessions/bundle/ack":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-opus-5-5")
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. UserPromptSubmit with bundle_pending:false marks checked, so an immediate tool call skips fetch.
+	hookPending.Store(false)
+	evalHookEvent(c, hookEventInput{SessionID: "sess-1", HookEventName: harness.EventUserPromptSubmit, Cwd: "/tmp", Prompt: "go"}, false)
+	var out1 bytes.Buffer
+	toolIn, _ := json.Marshal(map[string]any{"session_id": "sess-1", "hook_event_name": "PostToolUse", "tool_name": "Read", "cwd": "/tmp"})
+	hookClaudeBurn(c, bytes.NewReader(toolIn), &out1)
+	if bundleCalls.Load() != 0 {
+		t.Fatalf("clean prompt did not suppress immediate bundle fetch: calls=%d", bundleCalls.Load())
+	}
+
+	// 2. UserPromptSubmit with bundle_pending:true arms Pending so the immediate tool call fetches right away.
+	hookPending.Store(true)
+	evalHookEvent(c, hookEventInput{SessionID: "sess-1", HookEventName: harness.EventUserPromptSubmit, Cwd: "/tmp", Prompt: "go 2"}, false)
+	var out2 bytes.Buffer
+	hookClaudeBurn(c, bytes.NewReader(toolIn), &out2)
+	if bundleCalls.Load() != 1 || !strings.Contains(out2.String(), "Standalone audit #8 finished.") {
+		t.Fatalf("bundle_pending=true did not trigger immediate fetch: calls=%d out=%q", bundleCalls.Load(), out2.String())
+	}
+}
+
+func TestHookBundleTransientErrorRearmsShortRetryAndCountsDrops(t *testing.T) {
+	now := time.Date(2026, 12, 5, 16, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	var bundleStatus atomic.Int32
+	var bundleBody atomic.Value
+	var ackStatus atomic.Int32
+	var bundleCalls atomic.Int32
+	var toldCalls atomic.Int32
+	bundleStatus.Store(http.StatusInternalServerError)
+	bundleBody.Store(`{"message_ids":[5],"text":"Recovered bundle"}`)
+	ackStatus.Store(http.StatusInternalServerError)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/bundle":
+			bundleCalls.Add(1)
+			st := int(bundleStatus.Load())
+			w.WriteHeader(st)
+			if st == http.StatusOK {
+				_, _ = w.Write([]byte(bundleBody.Load().(string)))
+			}
+		case "/api/v1/sessions/bundle/ack":
+			w.WriteHeader(int(ackStatus.Load()))
+		case "/api/v1/sessions/outstanding":
+			_, _ = w.Write([]byte(`{"request_ids":[7],"lines":"Decision ready"}`))
+		case "/api/v1/sessions/outstanding/told":
+			toldCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-opus-5-5")
+	t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := hookEventInput{SessionID: "sess-1", HookEventName: harness.EventPostToolUse, ToolName: harness.ToolRead}
+
+	// Arm Pending, then hit transient 500: records bundle_error and schedules short retry (bundleRetryAfter).
+	c.markBundlePending("sess-1")
+	if txt, _ := evalHookBundle(c, in, 0); txt != "" {
+		t.Fatalf("500 returned text: %q", txt)
+	}
+	if bundleCalls.Load() != 1 {
+		t.Fatalf("calls after 500 = %d, want 1", bundleCalls.Load())
+	}
+
+	// Still inside bundleRetryAfter: does not hammer server.
+	now = now.Add(bundleRetryAfter - time.Second)
+	if txt, _ := evalHookBundle(c, in, 0); txt != "" || bundleCalls.Load() != 1 {
+		t.Fatalf("retried before bundleRetryAfter: calls=%d", bundleCalls.Load())
+	}
+
+	// Past bundleRetryAfter (still well under bundlePollEvery): retries and succeeds; ack 500 counts bundle_ack_error.
+	bundleStatus.Store(http.StatusOK)
+	now = now.Add(time.Second + time.Millisecond)
+	txt, ack := evalHookBundle(c, in, 0)
+	if txt != "Recovered bundle" || ack == nil {
+		t.Fatalf("expected recovery after bundleRetryAfter, got txt=%q ack=%v", txt, ack != nil)
+	}
+	ack()
+
+	// Invalid JSON counts bundle_decode.
+	bundleBody.Store(`{bad-json`)
+	now = now.Add(bundlePollEvery + time.Second)
+	_, _ = evalHookBundle(c, in, 0)
+
+	// Oversized reply counts bundle_oversize.
+	bundleBody.Store(`{"request_ids":[1],"text":"` + strings.Repeat("x", maxSessionContext+50) + `"}`)
+	now = now.Add(bundlePollEvery + time.Second)
+	_, _ = evalHookBundle(c, in, 0)
+
+	drops := c.loadState().Drops
+	for _, reason := range []string{"bundle_error", "bundle_ack_error", "bundle_decode", "bundle_oversize"} {
+		key := reason + "/PostToolUse"
+		if drops[key] < 1 {
+			t.Errorf("expected hook drop %q >= 1, got drops=%+v", key, drops)
+		}
+	}
+
+	// Wait hook with remaining budget below waitToldMin emits lines but skips /told.
+	prevMin := waitToldMin
+	waitToldMin = time.Duration(hookWaitTimeout) * time.Second
+	t.Cleanup(func() { waitToldMin = prevMin })
+	now = now.Add(bundlePollEvery + time.Second)
+	bgBytes, _ := json.Marshal(bashCall("make check", true))
+	var waitOut bytes.Buffer
+	hookClaudeWait(c, bytes.NewReader(bgBytes), &waitOut)
+	if !strings.Contains(waitOut.String(), "Decision ready") {
+		t.Fatalf("wait hook missed lines: %q", waitOut.String())
+	}
+	if toldCalls.Load() != 0 {
+		t.Fatalf("wait hook called /told with elapsed budget: calls=%d", toldCalls.Load())
+	}
+}
+
+func TestHookWaitParallelWithBurnSendsFindingsOnly(t *testing.T) {
+	now := time.Date(2026, 12, 5, 17, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	ackEntered := make(chan struct{})
+	releaseAck := make(chan struct{})
+	var sawFindingsOnly atomic.Bool
+	var sawWithMessages atomic.Bool
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/bundle":
+			_, _ = w.Write([]byte(`{"request_ids":[7],"text":"Decision for R-7"}`))
+		case "/api/v1/sessions/bundle/ack":
+			close(ackEntered)
+			<-releaseAck
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/sessions/outstanding":
+			var in struct {
+				WithMessages bool `json:"with_messages"`
+				FindingsOnly bool `json:"findings_only"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			if in.FindingsOnly {
+				sawFindingsOnly.Store(true)
+				_, _ = w.Write([]byte(`{}`))
+			} else {
+				sawWithMessages.Store(in.WithMessages)
+				_, _ = w.Write([]byte(`{"request_ids":[7],"lines":"Decision for R-7"}`))
+			}
+		case "/api/v1/sessions/outstanding/told":
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "anthropic/claude-opus-5-5")
+	t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+
+	cBurn, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cWait, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	var burnOut bytes.Buffer
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		readIn, _ := json.Marshal(map[string]any{
+			"session_id":      "sess-1",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "Read",
+			"cwd":             "/tmp",
+		})
+		hookClaudeBurn(cBurn, bytes.NewReader(readIn), &burnOut)
+	}()
+
+	// Wait until claude-burn has claimed and printed, while /bundle/ack is still in flight.
+	<-ackEntered
+	var waitOut bytes.Buffer
+	bgIn, _ := json.Marshal(bashCall("make check", true))
+	hookClaudeWait(cWait, bytes.NewReader(bgIn), &waitOut)
+	close(releaseAck)
+	wg.Wait()
+
+	if !strings.Contains(burnOut.String(), "Decision for R-7") {
+		t.Fatalf("burn hook missed decision: %q", burnOut.String())
+	}
+	if !sawFindingsOnly.Load() || sawWithMessages.Load() {
+		t.Fatalf("parallel wait hook findings_only=%v with_messages=%v, want true/false", sawFindingsOnly.Load(), sawWithMessages.Load())
+	}
+	if strings.Contains(waitOut.String(), "Decision for R-7") {
+		t.Fatalf("parallel wait hook duplicated decision already claimed by burn hook: %q", waitOut.String())
+	}
+}
+
+func TestHookBundleCacheConcurrentClaimAndPulse(t *testing.T) {
+	now := time.Date(2026, 12, 5, 18, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_CONFIG_DIR", dir)
+
+	// 16 concurrent hooks racing to claim an unclaimed session: exactly 1 must win.
+	const workers = 16
+	var claimed atomic.Int32
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c := &cli{dir: dir}
+			<-start
+			if ok, _ := c.claimBundleCheck("sess-race"); ok {
+				claimed.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if got := claimed.Load(); got != 1 {
+		t.Fatalf("concurrent initial claims = %d, want 1", got)
+	}
+
+	// Interleave noteBundlePulse and claimBundleCheck concurrently under -race.
+	var wg2 sync.WaitGroup
+	for i := range workers {
+		wg2.Add(1)
+		go func(i int) {
+			defer wg2.Done()
+			c := &cli{dir: dir}
+			if i%2 == 0 {
+				c.noteBundlePulse([]string{"sess-race"}, []string{"sess-race"})
+			} else {
+				_, _ = c.claimBundleCheck("sess-race")
+			}
+		}(i)
+	}
+	wg2.Wait()
+
+	// Cache file must still decode cleanly as valid JSON.
+	var cache bundleCache
+	if err := readJSON((&cli{dir: dir}).bundlePath(), &cache); err != nil {
+		t.Fatalf("corrupted bundle cache after concurrent access: %v", err)
+	}
+}
+
+func TestHookBundleCachePruningAndExactBoundary(t *testing.T) {
+	now := time.Date(2026, 12, 5, 19, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	c := &cli{dir: t.TempDir()}
+	staleTime := now.Add(-(bundleEntryMaxAge + time.Minute))
+	raw, _ := json.Marshal(map[string]any{
+		"sessions": map[string]any{
+			"nil-entry":     nil,
+			"stale-pending": map[string]any{"updated": staleTime, "pending": true},
+			"fresh-sess":    map[string]any{"checked": now, "updated": now, "pending": false},
+		},
+	})
+	if err := os.WriteFile(c.bundlePath(), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// Exact boundary: bundlePollEvery - 1ns must NOT claim; exact bundlePollEvery MUST claim.
+	now = now.Add(bundlePollEvery - time.Nanosecond)
+	if ok, _ := c.claimBundleCheck("fresh-sess"); ok {
+		t.Fatalf("claimed 1ns before bundlePollEvery")
+	}
+	var cache bundleCache
+	if err := readJSON(c.bundlePath(), &cache); err != nil {
+		t.Fatal(err)
+	}
+	if _, exists := cache.Sessions["nil-entry"]; exists {
+		t.Errorf("nil entry was not pruned")
+	}
+	if _, exists := cache.Sessions["stale-pending"]; exists {
+		t.Errorf("expired pending entry was not pruned")
+	}
+
+	now = now.Add(time.Nanosecond)
+	if ok, _ := c.claimBundleCheck("fresh-sess"); !ok {
+		t.Fatalf("did not claim at exact bundlePollEvery boundary")
+	}
+}
+
+func TestHookBundleAntigravityPreInvocationSkipsSubagent(t *testing.T) {
+	now := time.Date(2026, 12, 5, 20, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	var bundleCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api/v1/sessions/bundle" {
+			bundleCalls.Add(1)
+			_, _ = w.Write([]byte(`{"request_ids":[1],"text":"Parent secret"}`))
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	adapter := harness.ByName("antigravity")
+	subPrompt := "Research internal/core/requests.go for WP-1869"
+	c.noteSubagentPrompts([]string{subPrompt})
+
+	for _, inv := range []int{1, 2} {
+		pre, _ := json.Marshal(map[string]any{
+			"conversationId":  "sub-conv",
+			"hookEventName":   "PreInvocation",
+			"cwd":             "/tmp",
+			"lastUserInput":   subPrompt,
+			"invocationNum":   inv,
+			"initialNumSteps": 1,
+		})
+		var out bytes.Buffer
+		hookRun(c, adapter, harness.KindPreInvocation, bytes.NewReader(pre), &out, false)
+		if strings.Contains(out.String(), "Parent secret") {
+			t.Fatalf("subagent PreInvocation #%d leaked parent bundle: %q", inv, out.String())
+		}
+	}
+	if bundleCalls.Load() != 0 {
+		t.Fatalf("subagent PreInvocation fetched parent bundle %d times, want 0", bundleCalls.Load())
 	}
 }

@@ -1427,13 +1427,21 @@ func terminalAnswer(raw json.RawMessage) string {
 }
 
 // takeDecisions returns the decisions the agent hasn't been told yet and
-// marks them delivered: those of this session at Stop; at SessionStart also
-// those of earlier sessions in the same worktree.
+// takeDecisions returns the session's undelivered decided requests and marks
+// them delivered: those of this session at Stop; at SessionStart also those of
+// earlier sessions in the same worktree.
 //
 // A decision that needs no follow-up (WP-176: the request said never, or only
 // for other answers) is left for bundled calls, the start of a turn (SessionStart,
 // UserPromptSubmit), and not used to continue an agent at a Stop.
-func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool) ([]*Request, error) {
+//
+// When room > 0 (hooks with Claude Code's 10k additionalContext cap, WP-1869),
+// only as many decisions as fit within room bytes of DecisionsText are marked
+// delivered; overflow decisions remain undelivered for the next tool call or
+// turn so nothing is truncated and lost. If the first decision alone exceeds
+// room, that single decision is still delivered so non-waking decisions cannot
+// stall forever.
+func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool, room int) ([]*Request, error) {
 	where, args := decisionsWhere(actor, x, start)
 	ids, err := queryIDs(ctx, t, `SELECT r.id FROM requests r WHERE `+where+` ORDER BY r.id LIMIT 50`, args...)
 	if err != nil || len(ids) == 0 {
@@ -1444,32 +1452,39 @@ func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *Age
 	if err != nil {
 		return nil, err
 	}
+	var quiet []int64
+	for _, r := range list {
+		if r.quiet() {
+			quiet = append(quiet, r.ID)
+		}
+	}
+	if len(quiet) > 0 {
+		// #nosec G202 -- only ? placeholders are joined in
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id IN (`+placeholders(len(quiet))+`)`, append([]any{s.nowMS()}, int64Args(quiet)...)...); err != nil {
+			return nil, err
+		}
+	}
 	if !bundled {
-		var quiet []int64
-		for _, r := range list {
-			if r.quiet() {
-				quiet = append(quiet, r.ID)
-			}
-		}
-		if len(quiet) > 0 {
-			// #nosec G202 -- only ? placeholders are joined in
-			if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE id IN (`+placeholders(len(quiet))+`)`, append([]any{s.nowMS()}, int64Args(quiet)...)...); err != nil {
-				return nil, err
-			}
-		}
 		list = slices.DeleteFunc(list, func(r *Request) bool { return !r.wakes() })
-		ids = ids[:0]
-		for _, r := range list {
-			ids = append(ids, r.ID)
-		}
-		if len(ids) == 0 {
-			return nil, nil
-		}
 	} else {
 		list = slices.DeleteFunc(list, func(r *Request) bool { return r.quiet() })
 	}
+	if room > 0 && len(list) > 0 {
+		fit := fitDecisions(list, room)
+		if len(fit) == 0 {
+			fit = list[:1]
+		}
+		list = fit
+	}
+	ids = ids[:0]
+	for _, r := range list {
+		ids = append(ids, r.ID)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	// #nosec G202 -- only ? placeholders are joined in
-	if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE id IN (`+placeholders(len(ids))+`)`, append([]any{s.nowMS()}, int64Args(ids)...)...); err != nil {
+	if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id IN (`+placeholders(len(ids))+`)`, append([]any{s.nowMS()}, int64Args(ids)...)...); err != nil {
 		return nil, err
 	}
 	return list, nil

@@ -478,3 +478,282 @@ func TestDecisionsTextIncludesRichContext(t *testing.T) {
 		t.Errorf("auto question should omit Details body:\n%s", got)
 	}
 }
+
+func TestSessionHookDecisionBudgetLeavesOverflowForNextBundle(t *testing.T) {
+	r := newReqEnv(t)
+	body := strings.Repeat("b", 1200)
+	for i := range 10 {
+		req := r.ask(RequestInput{
+			Kind:  RequestAction,
+			Title: "Action #" + itoa64(int64(i+1)),
+			Body:  body,
+		})
+		if _, err := r.s.DecideRequest(r.ctx, r.ana, req.Ref, RequestDecision{Decision: "done", Note: "ok"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// UserPromptSubmit caps delivered decisions to bundleRoom (9000) and sets
+	// BundlePending=true so the overflow stays undelivered for the next tool call.
+	res, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "go",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(res.Text) > bundleRoom {
+		t.Fatalf("UserPromptSubmit text = %d bytes, exceeds bundleRoom %d", len(res.Text), bundleRoom)
+	}
+	if !res.BundlePending {
+		t.Fatalf("expected BundlePending=true when decisions overflowed UserPromptSubmit")
+	}
+
+	var deliveredCount int
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE delivered_at IS NOT NULL`).Scan(&deliveredCount); err != nil {
+		t.Fatal(err)
+	}
+	if deliveredCount == 0 || deliveredCount >= 10 {
+		t.Fatalf("deliveredCount after UserPromptSubmit = %d, want partial (1..9)", deliveredCount)
+	}
+
+	// Remaining decisions are still available via SessionBundle.
+	b, err := r.s.SessionBundle(r.ctx, r.agent)
+	if err != nil || b.Empty() {
+		t.Fatalf("overflow decisions missing from SessionBundle: %+v %v", b, err)
+	}
+
+	// SessionStart caps decisions to sessionStartDecisionRoom (7500).
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET delivered_at = NULL`); err != nil {
+		t.Fatal(err)
+	}
+	startRes, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-1", Machine: "box", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(startRes.Text) > sessionStartDecisionRoom {
+		t.Fatalf("SessionStart text = %d bytes, exceeds sessionStartDecisionRoom %d", len(startRes.Text), sessionStartDecisionRoom)
+	}
+	if !startRes.BundlePending {
+		t.Fatalf("expected BundlePending=true when decisions overflowed SessionStart")
+	}
+}
+
+func TestUserPromptSubmitSetsBundlePendingForStandaloneAudit(t *testing.T) {
+	a, _, _ := shipNewsEnv(t)
+	ag := *a.ag
+	ag.Session = a.session
+
+	resAudit, err := a.s.db.W.Exec(
+		`INSERT INTO code_audits(project_id, forge_id, repo, target, owner_id, created_at, request_key) VALUES (?, (SELECT id FROM forges LIMIT 1), 'acme/app', 'branch', ?, ?, 'standalone:9')`,
+		a.p.ID, a.admin.User.ID, a.clockNow().UnixMilli(),
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	auditID, _ := resAudit.LastInsertId()
+	key := "audit:" + itoa64(auditID) + ":done"
+	if _, err := a.s.storeMessage(a.ctx, a.session, "Standalone audit #"+itoa64(auditID)+" finished.", key, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := a.s.SessionHook(a.ctx, &ag, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "continue",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Text, "Standalone audit") {
+		t.Fatalf("standalone audit should stay queued on UserPromptSubmit, got: %q", res.Text)
+	}
+	if !res.BundlePending {
+		t.Fatalf("UserPromptSubmit must set BundlePending=true when standalone audit remains deliverable")
+	}
+	b, err := a.s.SessionBundle(a.ctx, &ag)
+	if err != nil || !strings.Contains(b.Text, "Standalone audit") {
+		t.Fatalf("SessionBundle missed standalone audit: %+v %v", b, err)
+	}
+}
+
+func TestUserPromptSubmitSuppressesActiveNewsWhenPausedOrLeftAlone(t *testing.T) {
+	r := newReqEnv(t)
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, "Babysit needs help.", "babysit:9:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Paused: UserPromptSubmit neither delivers active news nor sets BundlePending.
+	if _, err := r.s.PauseAgents(r.ctx, r.ana, "any", "hold", true); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "hi",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Text, "Babysit needs help.") || res.BundlePending {
+		t.Fatalf("paused UserPromptSubmit leaked news or pending: text=%q pending=%v", res.Text, res.BundlePending)
+	}
+	if _, err := r.s.ResumeAgents(r.ctx, r.ana, "any"); err != nil {
+		t.Fatal(err)
+	}
+
+	// /wp stop (left_alone_at): UserPromptSubmit neither delivers active news nor sets BundlePending.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, r.clockNow().UnixMilli(), r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "hi again",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(res.Text, "Babysit needs help.") || res.BundlePending {
+		t.Fatalf("left-alone UserPromptSubmit leaked news or pending: text=%q pending=%v", res.Text, res.BundlePending)
+	}
+
+	// Once left_alone_at is cleared, UserPromptSubmit delivers the news.
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = NULL WHERE id = ?`, r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.s.SessionHook(r.ctx, r.agent, []HookEvent{{
+		Event: "UserPromptSubmit", SessionID: "cli-1", Machine: "box", Cwd: "/work/app", Prompt: "resumed",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(res.Text, "Babysit needs help.") {
+		t.Fatalf("expected active news on resumed UserPromptSubmit, got %q", res.Text)
+	}
+}
+
+func TestSessionOutstandingWaitBundledRespectsPauseAndLeftAlone(t *testing.T) {
+	r := newReqEnv(t)
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, "PR #44 needs attention.", "babysit:44:needs_person", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.s.PauseAgents(r.ctx, r.ana, "any", "hold", true); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := r.s.SessionOutstanding(r.ctx, r.agent, OutstandingAtWaitBundled); err != nil || len(o.MessageIDs) != 0 {
+		t.Fatalf("paused wait bundled leaked messages: %+v %v", o, err)
+	}
+	if _, err := r.s.ResumeAgents(r.ctx, r.ana, "any"); err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = ? WHERE id = ?`, r.clockNow().UnixMilli(), r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := r.s.SessionOutstanding(r.ctx, r.agent, OutstandingAtWaitBundled); err != nil || len(o.MessageIDs) != 0 {
+		t.Fatalf("left-alone wait bundled leaked messages: %+v %v", o, err)
+	}
+	if _, err := r.s.db.W.Exec(`UPDATE agent_sessions SET left_alone_at = NULL WHERE id = ?`, r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	if o, err := r.s.SessionOutstanding(r.ctx, r.agent, OutstandingAtWaitBundled); err != nil || len(o.MessageIDs) != 1 {
+		t.Fatalf("unpaused wait bundled missed message: %+v %v", o, err)
+	}
+}
+
+func TestSessionBundleCrossUserIsolationAndRoomClamp(t *testing.T) {
+	r := newReqEnv(t)
+	act := r.ask(RequestInput{Kind: RequestAction, Title: "Ana secret action"})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, act.Ref, RequestDecision{Decision: "done", Note: "secret"}); err != nil {
+		t.Fatal(err)
+	}
+	msg, err := r.s.storeMessage(r.ctx, r.agent.Session, "Ana secret news.", "babysit:10:gave_up", messageFrom{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Second user bob presenting ana's session ID gets empty bundle and cannot ack ana's items.
+	bob := &Actor{User: r.bob.User, Agent: "anthropic/claude-code", Session: r.agent.Session}
+	if b, err := r.s.SessionBundle(r.ctx, bob); err != nil || !b.Empty() {
+		t.Fatalf("cross-user SessionBundle leaked: %+v %v", b, err)
+	}
+	if err := r.s.SessionBundleAck(r.ctx, bob, []int64{act.ID}, []int64{msg.ID}); err != nil {
+		t.Fatal(err)
+	}
+	if still, err := r.s.SessionBundle(r.ctx, r.agent); err != nil || len(still.RequestIDs) != 1 || len(still.MessageIDs) != 1 {
+		t.Fatalf("cross-user SessionBundleAck mutated ana's items: %+v %v", still, err)
+	}
+
+	// Room clamping: <= 0 defaults to bundleRoom, > bundleRoom clamps down to bundleRoom.
+	if err := r.s.SessionBundleAck(r.ctx, r.agent, []int64{act.ID}, []int64{msg.ID}); err != nil {
+		t.Fatal(err)
+	}
+	small, err := r.s.storeMessage(r.ctx, r.agent.Session, "fits default room", "babysit:11:gave_up", messageFrom{}, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, room := range []int{0, -50} {
+		b, err := r.s.SessionBundleWithRoom(r.ctx, r.agent, room)
+		if err != nil || len(b.MessageIDs) != 1 || b.MessageIDs[0] != small.ID {
+			t.Fatalf("SessionBundleWithRoom(%d) = %+v %v, want default bundleRoom", room, b, err)
+		}
+	}
+	if err := r.s.SessionBundleAck(r.ctx, r.agent, nil, []int64{small.ID}); err != nil {
+		t.Fatal(err)
+	}
+	oversized := strings.Repeat("q", bundleRoom+1000)
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, oversized, "babysit:12:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if b, err := r.s.SessionBundleWithRoom(r.ctx, r.agent, bundleRoom+5000); err != nil || !b.Empty() {
+		t.Fatalf("SessionBundleWithRoom(>bundleRoom) did not clamp: %+v %v", b, err)
+	}
+}
+
+func TestSessionPulsePendingIsolationAndFallbackOrder(t *testing.T) {
+	r := newReqEnv(t)
+
+	// Add a second session for ana on another machine ("laptop") with pending work.
+	laptopRes, err := r.s.SessionHook(r.ctx, &Actor{User: r.ana.User, Agent: "anthropic/claude-code"}, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-laptop", Machine: "laptop", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.storeMessage(r.ctx, laptopRes.Session, "laptop news", "babysit:1:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add another user's session on the same machine ("box") with pending work.
+	bobRes, err := r.s.SessionHook(r.ctx, &Actor{User: r.bob.User, Agent: "anthropic/claude-code"}, []HookEvent{{
+		Event: "SessionStart", SessionID: "bob-box", Machine: "box", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.storeMessage(r.ctx, bobRes.Session, "bob news", "babysit:2:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Add a second newer session for ana on "box" so we also verify newest-first fallback ordering.
+	r.setClock(r.clockNow().Add(time.Minute))
+	box2Res, err := r.s.SessionHook(r.ctx, &Actor{User: r.ana.User, Agent: "anthropic/claude-code"}, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-2", Machine: "box", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, "cli-1 news", "babysit:3:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.storeMessage(r.ctx, box2Res.Session, "cli-2 news", "babysit:4:gave_up", messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// Empty Sessions exercises the fallback query (LIMIT 200, ordered by last_seen_at DESC):
+	// must include ana's two "box" sessions newest-first and exclude laptop + bob.
+	pr, err := r.s.SessionPulse(r.ctx, r.agent, PulseInput{Machine: "box"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pr.Pending, []string{"cli-2", "cli-1"}) {
+		t.Fatalf("pulse pending = %v, want [cli-2 cli-1]", pr.Pending)
+	}
+}

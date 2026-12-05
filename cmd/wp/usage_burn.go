@@ -657,16 +657,22 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	}
 }
 
+// burnHookOpts configures evalHookBurnOpts for a harness's PostToolUse path.
+type burnHookOpts struct {
+	bundle          bool
+	extraContextLen int
+}
+
 // evalHookBurn evaluates one PostToolUse event for burn-rate alerts, CI lint
 // feedback, /wp btw/exe notes, wp ship turn-end checks, and active-session
 // bundled messages/decisions (WP-1869), returning a canonical Reply, an
 // optional postWrite callback for background cleanup, and an optional ack
 // callback that MUST run only after the reply is emitted.
 func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func(), func()) {
-	return evalHookBurnOpts(c, in, true, 0)
+	return evalHookBurnOpts(c, in, burnHookOpts{bundle: true})
 }
 
-func evalHookBurnOpts(c *cli, in hookEventInput, allowBundle bool, extraLen int) (harness.Reply, func(), func()) {
+func evalHookBurnOpts(c *cli, in hookEventInput, opts burnHookOpts) (harness.Reply, func(), func()) {
 	burn, stop := c.burnText(&in)
 	if stop != "" {
 		post := func() {
@@ -705,12 +711,12 @@ func evalHookBurnOpts(c *cli, in hookEventInput, allowBundle bool, extraLen int)
 		c.dropUnusedShipEnd(in.SessionID)
 	}
 	var ack func()
-	if allowBundle && in.AgentID == "" && !shipHandled {
+	if opts.bundle && in.AgentID == "" && !shipHandled {
 		if in.HookEventName == "" {
 			in.HookEventName = harness.EventPostToolUse
 		}
-		existingLen := extraLen + len(text)
-		if extraLen > 0 && len(text) > 0 {
+		existingLen := opts.extraContextLen + len(text)
+		if opts.extraContextLen > 0 && len(text) > 0 {
 			existingLen += 2
 		}
 		var bundled string

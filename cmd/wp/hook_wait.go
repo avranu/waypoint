@@ -24,13 +24,12 @@ const waitHTTPTimeout = 3 * time.Second
 
 // waitToldMin is the least time left in the hook's timeout worth saying it
 // told answers in; with less they stay untold and come again.
-const waitToldMin = 200 * time.Millisecond
-
 // waitBudget is how long the hook takes at most, inside hookWaitTimeout;
 // waitETAFor works out the ETA (variables so tests set them).
 var (
-	waitBudget = 4 * time.Second
-	waitETAFor = waitETA
+	waitToldMin = 200 * time.Millisecond
+	waitBudget  = 4 * time.Second
+	waitETAFor  = waitETA
 )
 
 // waitStarts says whether a Bash call went to the background: it was asked to
@@ -196,6 +195,14 @@ func waitETA(command, cwd, session string) string {
 // command ETAs and outstanding work, returning a canonical harness.Reply and
 // an optional callback to mark items told after the output is emitted.
 func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
+	return evalHookWaitOpts(c, in, true)
+}
+
+// evalHookWaitOpts is evalHookWait; allowServer is false on harnesses that
+// cannot emit PostToolUse context directly (Antigravity), so wait hooks never
+// fetch or ack server items into DeferredNotes where eviction or turn-end
+// could drop them (WP-1869); PreInvocation delivers them instead.
+func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Reply, func()) {
 	if in.HookEventName != "PostToolUse" || in.ToolName != "Bash" || in.SessionID == "" || !waitStarts(in.ToolInput, in.ToolResponse) {
 		return harness.Reply{}, nil
 	}
@@ -212,17 +219,20 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 	var told []int64
 	var msgIDs []int64
 	var named []string
-	// Subagents share the parent's session_id; only the main thread fetches
-	// and marks the session's outstanding work and bundled messages (WP-1869).
-	if in.AgentID == "" && c.server() != "" && c.token() != "" {
-		// Claim checked before fetching so a concurrent foreground tool's
-		// claude-burn doesn't race and double-fetch the same items.
-		c.markBundleChecked(in.SessionID)
-		prevS, prevT := c.session, c.hookTimeout
-		c.session = in.SessionID
-		c.hookTimeout = waitHTTPTimeout
-		b, err := c.call("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true})
-		c.session, c.hookTimeout = prevS, prevT
+	// Subagents share the parent's session_id; only the main thread on
+	// PostToolContext-capable harnesses fetches and marks outstanding work and
+	// bundled messages (WP-1869).
+	if allowServer && in.AgentID == "" && c.server() != "" && c.token() != "" {
+		// Claim the bundle check so a concurrent foreground tool's claude-burn
+		// and this wait hook don't both fetch the same unacked decisions and
+		// messages (WP-1869). If another hook already claimed the bundle, ask
+		// only for audit findings so the wait hook never duplicates decisions.
+		claimed, _ := c.claimBundleCheck(in.SessionID)
+		reqBody := map[string]any{"findings_only": true}
+		if claimed {
+			reqBody = map[string]any{"with_messages": true}
+		}
+		b, err := c.callForSession(in.SessionID, waitHTTPTimeout, "POST", "/api/v1/sessions/outstanding", reqBody)
 		if err == nil {
 			var o core.SessionOutstanding
 			if json.Unmarshal(b, &o) == nil {
@@ -256,11 +266,7 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 		if left < waitToldMin {
 			return
 		}
-		prevS, prevT := c.session, c.hookTimeout
-		c.session = in.SessionID
-		c.hookTimeout = min(left, waitHTTPTimeout)
-		defer func() { c.session, c.hookTimeout = prevS, prevT }()
-		_, _ = c.call("POST", "/api/v1/sessions/outstanding/told", struct {
+		_, _ = c.callForSession(in.SessionID, min(left, waitHTTPTimeout), "POST", "/api/v1/sessions/outstanding/told", struct {
 			Requests []int64  `json:"requests"`
 			Findings []string `json:"findings"`
 			Messages []int64  `json:"messages,omitempty"`

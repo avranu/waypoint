@@ -11,8 +11,12 @@ import (
 
 // bundleRoom is the maximum character budget for a mid-turn hook bundle:
 // Claude Code keeps a hook's additionalContext whole up to 10,000 characters,
-// leaving headroom for other hook notes.
-const bundleRoom = outstandingRoom
+// leaving headroom for other hook notes. sessionStartDecisionRoom reserves
+// space for sessionHint at SessionStart so decisions don't push it past 10k.
+const (
+	bundleRoom               = outstandingRoom
+	sessionStartDecisionRoom = 7500
+)
 
 // promptNewsSQL matches active (passive = 0) Waypoint news and notifications
 // that can ride along with a prompt (UserPromptSubmit) or tool call instead of
@@ -51,6 +55,26 @@ func (s *Service) SessionBundle(ctx context.Context, actor *Actor) (*SessionBund
 	return s.SessionBundleWithRoom(ctx, actor, bundleRoom)
 }
 
+// sessionBundleAllowed reports whether the actor's session is owned by actor,
+// not paused, and not left alone via /wp stop. Shared by SessionBundleWithRoom
+// and SessionOutstanding(OutstandingAtWaitBundled) so both enforce the exact
+// same gate.
+func (s *Service) sessionBundleAllowed(ctx context.Context, actor *Actor) (bool, error) {
+	if p, err := s.sessionPause(ctx, actor.ID(), pausedAgent(actor)); err != nil {
+		return false, err
+	} else if p != nil {
+		return false, nil
+	}
+	var left sql.NullInt64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&left); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, err
+	}
+	return !left.Valid, nil
+}
+
 // SessionBundleWithRoom is SessionBundle bounded to at most room bytes
 // (clamped to [0, bundleRoom]; room <= 0 defaults to bundleRoom).
 func (s *Service) SessionBundleWithRoom(ctx context.Context, actor *Actor, room int) (*SessionBundle, error) {
@@ -64,19 +88,11 @@ func (s *Service) SessionBundleWithRoom(ctx context.Context, actor *Actor, room 
 	if room <= 0 || room > bundleRoom {
 		room = bundleRoom
 	}
-	if p, err := s.sessionPause(ctx, actor.ID(), pausedAgent(actor)); err != nil {
-		return nil, err
-	} else if p != nil {
-		return out, nil
-	}
-	var left sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&left); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return out, nil
-		}
+	allowed, err := s.sessionBundleAllowed(ctx, actor)
+	if err != nil {
 		return nil, err
 	}
-	if left.Valid {
+	if !allowed {
 		return out, nil
 	}
 	where, args := decisionsWhere(actor, &AgentSession{ID: actor.Session}, false)
@@ -149,37 +165,50 @@ func (s *Service) sessionBundleMessages(ctx context.Context, sessionID int64, ro
 		}
 		for _, m := range page {
 			after = m.ID
-			if len(cands) >= hookTakeMax || held(m) {
+			if len(cands) >= hookTakeMax || !s.bundleMessageEligible(ctx, sessionID, m, held, true) {
 				continue
-			}
-			if !m.passive && strings.HasPrefix(m.stepKey, "audit:") {
-				roundAudit, err := isRoundAuditMessage(ctx, s.db.R, m.stepKey)
-				if err != nil {
-					s.log.WarnContext(ctx, "session bundle: check audit origin", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
-					continue
-				}
-				if roundAudit {
-					continue
-				}
-			}
-			if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
-				ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
-				if err != nil {
-					s.log.WarnContext(ctx, "session bundle: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
-					continue
-				}
-				if ended {
-					if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); cerr != nil {
-						s.log.WarnContext(ctx, "session bundle: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", cerr)
-					}
-					continue
-				}
 			}
 			cands = append(cands, m)
 		}
 		more = len(page) == hookTakePage
 	}
 	return fitMessages(cands, room), nil
+}
+
+// bundleMessageEligible checks whether queued message m may be bundled right
+// now: not held by an active wp ship wait, not a round-bound active audit, and
+// not stale review:/check: news for an ended round. When cancelEnded is true,
+// ended-round review:/check: rows are cancelled in the database.
+func (s *Service) bundleMessageEligible(ctx context.Context, sessionID int64, m *SessionMessage, held func(*SessionMessage) bool, cancelEnded bool) bool {
+	if held(m) {
+		return false
+	}
+	if !m.passive && strings.HasPrefix(m.stepKey, "audit:") {
+		roundAudit, err := isRoundAuditMessage(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "session bundle: check audit origin", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			return false
+		}
+		if roundAudit {
+			return false
+		}
+	}
+	if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+		ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
+		if err != nil {
+			s.log.WarnContext(ctx, "session bundle: check round state", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", err)
+			return false
+		}
+		if ended {
+			if cancelEnded {
+				if _, cerr := s.writeRows(ctx, `UPDATE session_messages SET state = 'cancelled' WHERE id = ? AND state = 'queued'`, m.ID); cerr != nil {
+					s.log.WarnContext(ctx, "session bundle: cancel ended round news", "session", sessionID, "message", m.ID, "step_key", m.stepKey, "err", cerr)
+				}
+			}
+			return false
+		}
+	}
+	return true
 }
 
 // isRoundAuditMessage reports whether an audit:<id>:... message belongs to a
@@ -233,12 +262,15 @@ func (s *Service) SessionBundleAck(ctx context.Context, actor *Actor, reqIDs, ms
 	}
 	return s.write(ctx, actor, func(t *tx) error {
 		now := s.nowMS()
+		var reqDelivered, msgDelivered int64
 		if len(reqIDs) > 0 {
 			// #nosec G202 -- only ? placeholders are joined in
-			if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(reqIDs))+`)`,
-				append([]any{now, actor.Session, actor.ID()}, int64Args(reqIDs)...)...); err != nil {
+			res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(reqIDs))+`)`,
+				append([]any{now, actor.Session, actor.ID()}, int64Args(reqIDs)...)...)
+			if err != nil {
 				return err
 			}
+			reqDelivered, _ = res.RowsAffected()
 		}
 		if len(msgIDs) > 0 {
 			x, err := scanSession(t.QueryRowContext(ctx, `SELECT `+sessionCols+` FROM agent_sessions s WHERE s.id = ? AND s.user_id = ?`, actor.Session, actor.ID()), now)
@@ -292,10 +324,14 @@ func (s *Service) SessionBundleAck(ctx context.Context, actor *Actor, reqIDs, ms
 					return err
 				}
 				if n, _ := res.RowsAffected(); n > 0 {
+					msgDelivered += n
 					s.log.InfoContext(ctx, "session message delivered by the hook", "message", row.id, "session", x.ID, "cli", x.CLI, "via", "tool", "step_key", row.stepKey)
 					t.emit(sessionEvent(EvSessionMessage, x, map[string]any{"message": row.id, "via": "tool"}))
 				}
 			}
+		}
+		if reqDelivered > 0 || msgDelivered > 0 {
+			s.log.InfoContext(ctx, "session bundle delivered by the hook", "session", actor.Session, "requests", reqDelivered, "messages", msgDelivered, "via", "tool")
 		}
 		return nil
 	})
@@ -406,28 +442,8 @@ func (s *Service) sessionHasDeliverableBundle(ctx context.Context, actor *Actor,
 			s.log.WarnContext(ctx, "pulse deliverable check: scan message", "session", sessionID, "err", err)
 			return false
 		}
-		if held(m) {
+		if !s.bundleMessageEligible(ctx, sessionID, m, held, false) {
 			continue
-		}
-		if !m.passive && strings.HasPrefix(m.stepKey, "audit:") {
-			roundAudit, err := isRoundAuditMessage(ctx, s.db.R, m.stepKey)
-			if err != nil {
-				s.log.WarnContext(ctx, "pulse deliverable check: audit origin", "session", sessionID, "message", m.ID, "err", err)
-				continue
-			}
-			if roundAudit {
-				continue
-			}
-		}
-		if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
-			ended, err := roundNewsEnded(ctx, s.db.R, m.stepKey)
-			if err != nil {
-				s.log.WarnContext(ctx, "pulse deliverable check: round state", "session", sessionID, "message", m.ID, "err", err)
-				continue
-			}
-			if ended {
-				continue
-			}
 		}
 		if len(MessagesText([]*SessionMessage{m})) <= bundleRoom {
 			return true

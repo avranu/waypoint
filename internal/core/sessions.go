@@ -282,6 +282,12 @@ type HookResult struct {
 	// local copy (WP-749, WP-1087); null otherwise, which leaves the copy as
 	// it is.
 	EnvHosts []string `json:"env_hosts"`
+	// BundlePending is true when the session still has bundleable decisions or
+	// Waypoint news after this hook ran (e.g. overflow decisions past the
+	// prompt budget or active audit/check news not taken on UserPromptSubmit),
+	// so the CLI keeps its Pending hint armed instead of throttling for 15s
+	// (WP-1869).
+	BundlePending bool `json:"bundle_pending,omitempty"`
 }
 
 // SessionForHeader finds the actor's session from the X-Waypoint-Session
@@ -1014,7 +1020,14 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			}
 			held := pausedStop || leftStop
 			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
-				res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop")
+				room := 0
+				switch ev.Event {
+				case "SessionStart":
+					room = sessionStartDecisionRoom
+				case "UserPromptSubmit":
+					room = bundleRoom
+				}
+				res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", room)
 				if err != nil {
 					return err
 				}
@@ -1035,7 +1048,7 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			// or message), bundle any remaining non-waking decided requests
 			// into this same turn so they don't linger (WP-1869).
 			if last && ev.Event == "Stop" && !ev.StopHookActive && !held && (len(res.Deliver) > 0 || len(res.Messages) > 0) {
-				extra, err := s.takeDecisions(ctx, t, actor, x, false, true)
+				extra, err := s.takeDecisions(ctx, t, actor, x, false, true, 0)
 				if err != nil {
 					return err
 				}
@@ -1119,6 +1132,11 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 	if last := evs[len(evs)-1]; last.Event == "Stop" && !lastQuiet && !pausedStop && !leftStop && res.Text == "" && s.followUpTalks(ctx, res.Session) {
 		res.Await = int(stopAwait / time.Second)
 		s.expectAwait(res.Session)
+	}
+	if last := evs[len(evs)-1]; (last.Event == "SessionStart" || last.Event == "UserPromptSubmit" || last.Event == "Stop") && res.Session != 0 && res.Pause == nil && !leftStop {
+		if left, err := sessionLeftAloneErr(ctx, s.db.R, res.Session); err == nil && !left {
+			res.BundlePending = s.sessionHasDeliverableBundle(ctx, actor, res.Session)
+		}
 	}
 	if res.Text != "" || res.Await > 0 {
 		res.End = false

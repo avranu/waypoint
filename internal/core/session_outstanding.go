@@ -3,7 +3,6 @@ package core
 import (
 	"context"
 	"database/sql"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -53,9 +52,10 @@ const outstandingKind = "outstanding"
 // the whole list. Claude Code can drop the hook's answer after it is written,
 // and then the Stop stays quiet too: the cost WP-1861 accepts.
 const (
-	OutstandingAtWait        = "wait"
-	OutstandingAtWaitBundled = "wait_bundle"
-	OutstandingAtStop        = "stop"
+	OutstandingAtWait         = "wait"
+	OutstandingAtWaitBundled  = "wait_bundle"
+	OutstandingAtWaitFindings = "wait_findings"
+	OutstandingAtStop         = "stop"
 )
 
 // Empty says there is nothing to name.
@@ -126,7 +126,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 	}
 	fresh := 0
-	isWait := via == OutstandingAtWait || via == OutstandingAtWaitBundled
+	isWait := via == OutstandingAtWait || via == OutstandingAtWaitBundled || via == OutstandingAtWaitFindings
 	if isWait {
 		for _, it := range out.Findings {
 			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, OutstandingAtWait, it)
@@ -163,7 +163,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 			}
 			if via == OutstandingAtStop {
 				var err error
-				out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true)
+				out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true, 0)
 				return err
 			}
 			return nil
@@ -175,7 +175,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 	if fresh == 0 {
 		out.Audit, out.Findings, out.todo = 0, nil, nil
 	}
-	if isWait {
+	if via == OutstandingAtWait || via == OutstandingAtWaitBundled {
 		where, args := decisionsWhere(actor, &AgentSession{ID: actor.Session}, false)
 		list, err := s.loadRequests(ctx, actor, true, where+` ORDER BY r.id LIMIT 50`, args...)
 		if err != nil {
@@ -203,23 +203,17 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 			if len(out.todo) > 0 || len(out.decisions) > 0 {
 				rem -= 2
 			}
-			p, perr := s.sessionPause(ctx, actor.ID(), pausedAgent(actor))
-			if perr != nil {
-				s.log.WarnContext(ctx, "outstanding bundle: check pause", "session", actor.Session, "err", perr)
-			} else if p == nil {
-				var left sql.NullInt64
-				lerr := s.db.R.QueryRowContext(ctx, `SELECT left_alone_at FROM agent_sessions WHERE id = ? AND user_id = ?`, actor.Session, actor.ID()).Scan(&left)
-				if lerr != nil && !errors.Is(lerr, sql.ErrNoRows) {
-					s.log.WarnContext(ctx, "outstanding bundle: check left_alone", "session", actor.Session, "err", lerr)
-				} else if lerr == nil && !left.Valid {
-					msgs, err := s.sessionBundleMessages(ctx, actor.Session, rem)
-					if err != nil {
-						return nil, err
-					}
-					out.messages = msgs
-					for _, m := range msgs {
-						out.MessageIDs = append(out.MessageIDs, m.ID)
-					}
+			allowed, aerr := s.sessionBundleAllowed(ctx, actor)
+			if aerr != nil {
+				s.log.WarnContext(ctx, "outstanding bundle: check allowed", "session", actor.Session, "err", aerr)
+			} else if allowed {
+				msgs, err := s.sessionBundleMessages(ctx, actor.Session, rem)
+				if err != nil {
+					return nil, err
+				}
+				out.messages = msgs
+				for _, m := range msgs {
+					out.MessageIDs = append(out.MessageIDs, m.ID)
 				}
 			}
 		}

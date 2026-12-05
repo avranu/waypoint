@@ -269,13 +269,14 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			return
 		}
 		// A subagent's first prompt was written by the model that started it:
-		// no /wp command in it runs, and it isn't a person's prompt.
-		isSubagent := false
-		if isNewPrompt && c.isSubagentPrompt(pHash) {
+		// no /wp command in it runs, it isn't a person's prompt, and later
+		// invocations in the same subagent turn must not fetch the parent's
+		// bundle either.
+		isSubagent := pHash != "" && c.isSubagentPrompt(pHash)
+		if isNewPrompt && isSubagent {
 			c.clearHarnessContinuation(in.SessionID)
 			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			isNewPrompt = false
-			isSubagent = true
 		}
 		if isNewPrompt {
 			// The pending continuation is dropped only once this prompt
@@ -454,7 +455,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// PostToolContext directly; DeferredContextHook harnesses (Antigravity)
 		// fetch and ack directly on PreInvocation right before the model call,
 		// avoiding DeferredNotes eviction or DeferredStop drops.
-		burnRep, burnPost, burnAck := evalHookBurnOpts(c, in, caps.PostToolContext, extraLen)
+		burnRep, burnPost, burnAck := evalHookBurnOpts(c, in, burnHookOpts{bundle: caps.PostToolContext, extraContextLen: extraLen})
 		if burnPost != nil {
 			postFns = append(postFns, burnPost)
 		}
@@ -473,7 +474,7 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 			notes = append(notes, burnRep.Context)
 		}
 
-		waitRep, waitAck := evalHookWait(c, in)
+		waitRep, waitAck := evalHookWaitOpts(c, in, caps.PostToolContext)
 		if waitRep.Context != "" {
 			notes = append(notes, waitRep.Context)
 		}
@@ -490,22 +491,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				notes = append([]string{deferred}, notes...)
 			}
 		}
-		deferredSaved := false
 		if len(notes) > 0 {
 			combined := strings.Join(notes, "\n\n")
 			if caps.PostToolContext {
 				rep.Context = combined
 			} else if caps.DeferredContextHook {
-				deferredSaved = c.addDeferredHookNote(in.SessionID, combined)
+				_ = c.addDeferredHookNote(in.SessionID, combined)
 			}
 		}
 		written := writeAdapterReply(stdout, adapter, rep)
-		delivered := (caps.PostToolContext && written) || deferredSaved
-		if burnAck != nil && delivered {
-			burnAck()
-		}
-		if waitAck != nil && delivered {
-			waitAck()
+		if caps.PostToolContext && written {
+			if burnAck != nil {
+				burnAck()
+			}
+			if waitAck != nil {
+				waitAck()
+			}
 		}
 		runPostWrite(postFns...)
 

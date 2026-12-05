@@ -56,16 +56,22 @@ func (s *Server) currentAgentSession(w http.ResponseWriter, r *http.Request) (an
 
 // sessionOutstanding is the work the calling session can do while it waits on
 // something slow (WP-1571): the PostToolUse hook asks for it. Clients that send
-// {"with_messages":true} also receive bundled session_messages (WP-1869).
+// {"with_messages":true} also receive bundled session_messages (WP-1869);
+// {"findings_only":true} omits decisions and messages when a parallel hook
+// already claimed the session's bundle.
 func (s *Server) sessionOutstanding(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
 		WithMessages bool `json:"with_messages"`
+		FindingsOnly bool `json:"findings_only"`
 	}
 	if err := decodeOptional(r, &in); err != nil {
 		return nil, err
 	}
 	via := core.OutstandingAtWait
-	if in.WithMessages {
+	switch {
+	case in.FindingsOnly:
+		via = core.OutstandingAtWaitFindings
+	case in.WithMessages:
 		via = core.OutstandingAtWaitBundled
 	}
 	return s.svc.SessionOutstanding(r.Context(), actorFrom(r), via)
@@ -85,6 +91,8 @@ func (s *Server) sessionOutstandingTold(w http.ResponseWriter, r *http.Request) 
 	if err := s.svc.SessionFindingsNamed(r.Context(), actorFrom(r), in.Findings); err != nil {
 		return nil, err
 	}
+	// SessionBundleAck marks both decided requests and bundled session_messages
+	// delivered under one ownership-checked transaction (shared with /bundle/ack).
 	return nil, s.svc.SessionBundleAck(r.Context(), actorFrom(r), in.Requests, in.Messages)
 }
 

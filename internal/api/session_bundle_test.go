@@ -1,0 +1,218 @@
+package api
+
+import (
+	"context"
+	"net/http"
+	"strings"
+	"testing"
+	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
+	"git.jmann.me/claude/waypoint/internal/db"
+)
+
+func newBundleAPIEnv(t *testing.T) (*reqEnv, *db.DB, int64) {
+	t.Helper()
+	ts, svc, d := setupServerDB(t, nil)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "robin", Email: "j@example.com", Password: "correct horse battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robin := &core.Actor{User: u}
+	name := "Acme"
+	p, err := svc.CreateProject(ctx, robin, core.ProjectInput{Name: &name})
+	if err != nil {
+		t.Fatal(err)
+	}
+	human, _, _ := svc.CreateAPIToken(ctx, robin, "person", false, 0)
+	agentTok, _, err := svc.CreateToken(ctx, robin, core.TokenSpec{Name: "agent", Agent: "anthropic/claude-code"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	e := &reqEnv{
+		t:       t,
+		ts:      ts.URL,
+		svc:     svc,
+		robin:   robin,
+		project: p,
+		person:  &reqClient{t: t, base: ts.URL, token: human},
+		agent:   &reqClient{t: t, base: ts.URL, token: agentTok, headers: map[string]string{"X-Waypoint-Machine": "box"}},
+	}
+	var res core.HookResult
+	if code := e.agent.json("POST", "/api/v1/sessions/hook", map[string]any{"events": []map[string]any{
+		{"event": "SessionStart", "session_id": "cli-1", "machine": "box", "cwd": "/work/app", "repo": "acme/app", "branch": "main", "model": "claude-opus-5"},
+		{"event": "UserPromptSubmit", "session_id": "cli-1", "machine": "box", "cwd": "/work/app", "prompt": "do it", "title": "Doing it"},
+	}}, &res); code != 200 || res.Session == 0 {
+		t.Fatalf("hook: %d %+v", code, res)
+	}
+	e.agent.headers["X-Waypoint-Session"] = "cli-1"
+	return e, d, res.Session
+}
+
+func seedSessionMessage(t *testing.T, d *db.DB, sessionID int64, stepKey, body string, passive bool) int64 {
+	t.Helper()
+	p := 0
+	if passive {
+		p = 1
+	}
+	res, err := d.W.Exec(
+		`INSERT INTO session_messages(session_id, body, step_key, state, created_at, passive) VALUES (?, ?, ?, 'queued', ?, ?)`,
+		sessionID, body, stepKey, time.Now().UnixMilli(), p,
+	)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, _ := res.LastInsertId()
+	return id
+}
+
+func TestSessionBundleRoutesAndAck(t *testing.T) {
+	e, d, sessID := newBundleAPIEnv(t)
+	ctx := context.Background()
+
+	var created core.Request
+	if code := e.agent.json("POST", "/api/v1/requests", map[string]any{
+		"project": e.project.Key,
+		"kind":    "action",
+		"title":   "Approve staging cutover",
+		"body":    "Flip DNS to staging-2.",
+	}, &created); code != 200 {
+		t.Fatalf("create request: %d", code)
+	}
+	if _, err := e.svc.DecideRequest(ctx, e.robin, created.Ref, core.RequestDecision{Decision: "done", Note: "approved"}); err != nil {
+		t.Fatal(err)
+	}
+	msgID := seedSessionMessage(t, d, sessID, "babysit:1:gave_up", "Waypoint gave up babysitting acme/app#7.", false)
+
+	var b core.SessionBundle
+	if code := e.agent.json("POST", "/api/v1/sessions/bundle", map[string]any{"room": 4000}, &b); code != 200 {
+		t.Fatalf("bundle: %d", code)
+	}
+	if len(b.RequestIDs) != 1 || b.RequestIDs[0] != created.ID || len(b.MessageIDs) != 1 || b.MessageIDs[0] != msgID {
+		t.Fatalf("bundle IDs = reqs:%v msgs:%v, want [%d] [%d]", b.RequestIDs, b.MessageIDs, created.ID, msgID)
+	}
+	if !strings.Contains(b.Text, "Approve staging cutover") || !strings.Contains(b.Text, "Waypoint gave up babysitting") {
+		t.Fatalf("bundle text missing items:\n%s", b.Text)
+	}
+
+	// Ack enforces the 50-item cap on both requests and messages.
+	many := make([]int64, 51)
+	if code, _ := e.agent.do("POST", "/api/v1/sessions/bundle/ack", map[string]any{"requests": many}); code != 400 {
+		t.Errorf("bundle/ack 51 requests = %d, want 400", code)
+	}
+	if code, _ := e.agent.do("POST", "/api/v1/sessions/bundle/ack", map[string]any{"messages": many}); code != 400 {
+		t.Errorf("bundle/ack 51 messages = %d, want 400", code)
+	}
+
+	// Ack delivers both and leaves the next bundle empty.
+	if code, body := e.agent.do("POST", "/api/v1/sessions/bundle/ack", map[string]any{
+		"requests": b.RequestIDs,
+		"messages": b.MessageIDs,
+	}); code != 204 {
+		t.Fatalf("bundle/ack: %d %s", code, body)
+	}
+	var after core.SessionBundle
+	if code := e.agent.json("POST", "/api/v1/sessions/bundle", map[string]any{}, &after); code != 200 {
+		t.Fatalf("bundle after ack: %d", code)
+	}
+	if !after.Empty() {
+		t.Fatalf("expected empty bundle after ack, got %+v", after)
+	}
+}
+
+func TestSessionOutstandingWithMessagesFindingsOnlyAndTold(t *testing.T) {
+	e, d, sessID := newBundleAPIEnv(t)
+	ctx := context.Background()
+
+	var created core.Request
+	if code := e.agent.json("POST", "/api/v1/requests", map[string]any{
+		"project": e.project.Key,
+		"kind":    "action",
+		"title":   "Run smoke check",
+	}, &created); code != 200 {
+		t.Fatalf("create request: %d", code)
+	}
+	if _, err := e.svc.DecideRequest(ctx, e.robin, created.Ref, core.RequestDecision{Decision: "done"}); err != nil {
+		t.Fatal(err)
+	}
+	msgID := seedSessionMessage(t, d, sessID, "babysit:2:gave_up", "CI failed on acme/app#9.", false)
+
+	// Old client ({}) gets decisions only, never messages.
+	var oldOut core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{}, &oldOut); code != 200 {
+		t.Fatalf("outstanding {}: %d", code)
+	}
+	if len(oldOut.RequestIDs) != 1 || len(oldOut.MessageIDs) != 0 {
+		t.Fatalf("old client outstanding = reqs:%v msgs:%v, want 1 req 0 msgs", oldOut.RequestIDs, oldOut.MessageIDs)
+	}
+
+	// Parallel hook that already claimed the bundle sends findings_only:true and gets neither decisions nor messages.
+	var findOnly core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"findings_only": true}, &findOnly); code != 200 {
+		t.Fatalf("outstanding findings_only: %d", code)
+	}
+	if len(findOnly.RequestIDs) != 0 || len(findOnly.MessageIDs) != 0 {
+		t.Fatalf("findings_only leaked decisions/messages: %+v", findOnly)
+	}
+
+	// New wait hook (with_messages:true) gets both decisions and messages.
+	var bundled core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true}, &bundled); code != 200 {
+		t.Fatalf("outstanding with_messages: %d", code)
+	}
+	if len(bundled.RequestIDs) != 1 || bundled.RequestIDs[0] != created.ID || len(bundled.MessageIDs) != 1 || bundled.MessageIDs[0] != msgID {
+		t.Fatalf("with_messages outstanding = reqs:%v msgs:%v", bundled.RequestIDs, bundled.MessageIDs)
+	}
+
+	// /outstanding/told marks both requests and messages delivered.
+	if code, body := e.agent.do("POST", "/api/v1/sessions/outstanding/told", map[string]any{
+		"requests": bundled.RequestIDs,
+		"messages": bundled.MessageIDs,
+	}); code != 204 {
+		t.Fatalf("outstanding/told: %d %s", code, body)
+	}
+	var after core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true}, &after); code != 200 {
+		t.Fatalf("outstanding after told: %d", code)
+	}
+	if !after.Empty() {
+		t.Fatalf("expected empty outstanding after told, got %+v", after)
+	}
+}
+
+func TestUnregisteredSessionBundleRoutesNotCountedAsDrop(t *testing.T) {
+	ts, svc := setup(t)
+	ctx := context.Background()
+	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
+		Username: "robin", Email: "robin@example.com", Password: "correct-horse-battery", IsAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	robin := &core.Actor{User: u}
+	tok, _, _ := svc.CreateAPIToken(ctx, robin, "robin", false, 0)
+	c := &client{
+		t:     t,
+		base:  ts.URL,
+		http:  &http.Client{Transport: headerTransport{"X-Waypoint-Machine": "box", "X-Waypoint-Session": "ghost-bundle"}},
+		token: tok,
+	}
+	if code, body := c.do("POST", "/api/v1/sessions/bundle", map[string]any{"room": 4000}); code != 200 {
+		t.Fatalf("bundle unknown session: %d %s", code, body)
+	}
+	if code, body := c.do("POST", "/api/v1/sessions/bundle/ack", map[string]any{"requests": []int64{1}, "messages": []int64{1}}); code != 204 {
+		t.Fatalf("bundle/ack unknown session: %d %s", code, body)
+	}
+	ds, err := svc.HookDrops(ctx, robin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, d := range ds {
+		if d.Reason == core.DropUnregisteredWrite && d.Dropped > 0 {
+			t.Fatalf("bundle routes from unknown session counted as unregistered write: %+v", d)
+		}
+	}
+}
