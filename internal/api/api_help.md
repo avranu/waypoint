@@ -449,7 +449,7 @@ issues "text_agent", "unreviewed", "resolved_agent", "close_unreviewed" (+ "text
                                       screen hold on it); for close, an issue key (the close only); for comment,
                                       a comment id; for page, a page id or code; for glossary, an entry id
     POST /review/closes {"issues":[keys]}   mark agents' closes of these issues reviewed (people only)
-    POST /issues/{key}/safety/release [{"expected_hash"}]   release an issue's safety screen without marking it reviewed (people only)
+    POST /issues/{key}/safety/release {"expected_hash"}   release an issue's safety screen without marking it reviewed (people only; pass expected_hash from the issue's safety screen, or {"force":true})
     GET  /catch-up?project=KEY        Catch up (WP-245): agents' unreviewed closes, oldest first, each with its
                                       summary (the agent's last comment), pull request, live stage, screenshots
                                       (review ones first) and try links (a path gets the production, else staging,

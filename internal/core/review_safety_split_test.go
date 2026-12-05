@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"errors"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -54,11 +55,16 @@ func TestReviewDoesNotMakeAgentTaskPersonRequest(t *testing.T) {
 	}
 
 	// An unreviewed agent subtask under a reviewed agent task also gets
-	// person_reviewed, not person_request.
+	// person_reviewed, not person_request, and distinguishes hanging from
+	// reviewed work rather than claiming the subtask itself was reviewed.
 	sub := e.issue(agent, IssueInput{Project: p.Key, Title: "Measure cache hit rate", Parent: agentTask.Key})
 	e.goals(e.admin, p.Key)
-	if got := e.grounding(sub.Key); got != GroundPersonReviewed {
-		t.Errorf("subtask of reviewed agent task = %q, want %q", got, GroundPersonReviewed)
+	subTrace, err := e.s.Trace(e.ctx, e.admin, TraceQuery{Ref: sub.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if subTrace.Grounding != GroundPersonReviewed || subTrace.Person || !strings.Contains(subTrace.Words, "hangs from work a person reviewed") {
+		t.Errorf("subtask trace = %+v, want person_reviewed with Person=false and hanging wording", subTrace)
 	}
 
 	// An agent-written design note approved by a person is person_reviewed,

@@ -32,13 +32,13 @@ var safetyCmd = &command{
 	name: "safety", group: "Knowledge",
 	summary:  "manage safety screen holds on agent-written tasks",
 	about:    `Commands for the safety screen on agent-written tasks (WP-ADR10, WP-1361).`,
-	examples: []string{"wp safety release APP-12"},
+	examples: []string{"wp safety release APP-12 --hash abc123"},
 	subs: []*command{
 		{
-			name: "release", args: "KEY...",
+			name: "release", args: "KEY... --hash HASH | --force",
 			summary:  "release an issue's safety screen without marking it reviewed (people only)",
-			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. Later agent edits or comments are screened again.`,
-			examples: []string{"wp safety release APP-12", "wp safety release APP-12 APP-13"},
+			about:    `Lets agents take a held or pending task without marking its text or comments as reviewed by a person. Pass --hash HASH (from wp show KEY) to verify the unreviewed text has not changed since you read it, or --force to release without a hash check. Later agent edits or comments are screened again.`,
+			examples: []string{"wp safety release APP-12 --hash abc123", "wp safety release --force APP-12 APP-13"},
 			run:      cmdSafetyRelease,
 		},
 	},
@@ -46,6 +46,8 @@ var safetyCmd = &command{
 
 func cmdSafetyRelease(c *cli, args []string) error {
 	fs := c.flags()
+	hash := fs.String("hash", "", "expected safety text `HASH` (from wp show KEY)")
+	force := fs.Bool("force", false, "release without verifying the text hash")
 	pos, err := c.parse(fs, args)
 	if err != nil {
 		return err
@@ -53,17 +55,38 @@ func cmdSafetyRelease(c *cli, args []string) error {
 	if len(pos) == 0 {
 		return c.usage("name one or more issue keys to release")
 	}
-	var lines []string
-	var results []map[string]any
-	for _, raw := range pos {
+	h := strings.TrimSpace(*hash)
+	if h == "" && !*force {
+		return c.usage("pass --hash HASH (from wp show %s) to confirm the exact text you read, or --force to release without a hash check", strings.ToUpper(strings.TrimSpace(pos[0])))
+	}
+	if h != "" && *force {
+		return c.usage("use either --hash or --force, not both")
+	}
+	if h != "" && len(pos) > 1 {
+		return c.usage("--hash applies to a single issue key; pass one key or use --force")
+	}
+	keys := make([]string, len(pos))
+	for i, raw := range pos {
 		key := strings.ToUpper(strings.TrimSpace(raw))
 		if !keyRE.MatchString(key) {
 			return c.usage("%q isn't an issue key", raw)
 		}
+		keys[i] = key
+	}
+	body := map[string]any{"expected_hash": h}
+	if *force {
+		body = map[string]any{"force": true}
+	}
+	var lines []string
+	var results []map[string]any
+	for _, key := range keys {
 		var res struct {
 			Released bool `json:"released"`
 		}
-		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", nil, &res); err != nil {
+		if err := c.do("POST", "/api/v1/issues/"+esc(key)+"/safety/release", body, &res); err != nil {
+			if len(lines) > 0 && !c.asJSON {
+				_, _ = fmt.Fprintln(c.out, strings.Join(lines, "\n"))
+			}
 			return fmt.Errorf("%s: %w", key, err)
 		}
 		results = append(results, map[string]any{"key": key, "released": res.Released})

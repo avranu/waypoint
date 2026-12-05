@@ -775,7 +775,11 @@ func safetyDetail(key string, ts *TaskSafety) (string, bool) {
 	case ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased:
 		return "", false
 	case ts.Verdict == SafetyHold:
-		return fmt.Sprintf("Held for a person: %s. A person can release the safety screen (wp safety release %s, or Release safety screen on the issue) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), key, key), true
+		cmd := "wp safety release " + key
+		if ts.Hash != "" {
+			cmd += " --hash " + ts.Hash
+		}
+		return fmt.Sprintf("Held for a person: %s. A person can release the safety screen (%s, or Release safety screen on the issue) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), cmd, key), true
 	}
 	return "An agent wrote it and no person has reviewed it: waiting for the safety screen.", false
 }

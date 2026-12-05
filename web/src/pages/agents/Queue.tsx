@@ -949,28 +949,30 @@ function WaitRow({ item: it, editable }: { item: QueueItem; editable: boolean })
   else if (editable && it.reason === 'safety')
     fix = (
       <span className="inline-flex flex-wrap items-center gap-1">
-        <Button
-          size="xs"
-          variant="ghost"
-          icon={<ShieldCheck className="size-3" />}
-          loading={releaseSafety.isPending}
-          title="Allow agents to take this task without marking it reviewed by a person"
-          onClick={() =>
-            releaseSafety.mutate(
-              { key: i.key, expectedHash: it.safety_hash },
-              {
-                onSuccess: () => {
-                  qc.invalidateQueries({ queryKey: ['agents'] })
-                  toast(
-                    `${i.key} safety screen released: agents can take it (task remains unreviewed)`,
-                  )
+        {it.safety_hash && (
+          <Button
+            size="xs"
+            variant="ghost"
+            icon={<ShieldCheck className="size-3" />}
+            loading={releaseSafety.isPending}
+            title="Allow agents to take this task without marking it reviewed by a person"
+            onClick={() =>
+              releaseSafety.mutate(
+                { key: i.key, expectedHash: it.safety_hash! },
+                {
+                  onSuccess: () => {
+                    qc.invalidateQueries({ queryKey: ['agents'] })
+                    toast(
+                      `${i.key} safety screen released: agents can take it (task remains unreviewed)`,
+                    )
+                  },
                 },
-              },
-            )
-          }
-        >
-          Release safety screen
-        </Button>
+              )
+            }
+          >
+            Release safety screen
+          </Button>
+        )}
         <Button
           size="xs"
           variant="ghost"

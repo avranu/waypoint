@@ -1291,7 +1291,11 @@ func (tr *tracer) item(ctx context.Context, n gnode) (*ItemTrace, error) {
 		return out, nil
 	}
 	t := tr.ground[n]
-	out.Grounding, out.Words, out.Scoped, out.Person, out.PersonTouches = t.grounding, GroundingWords(t.grounding), t.scoped, it.person, t.touches
+	words := GroundingWords(t.grounding)
+	if t.grounding == GroundPersonReviewed && !it.person {
+		words = "traces to no goal, but hangs from work a person reviewed"
+	}
+	out.Grounding, out.Words, out.Scoped, out.Person, out.PersonTouches = t.grounding, words, t.scoped, it.person, t.touches
 	if t.personHops >= 0 {
 		ph := t.personHops
 		out.PersonHops = &ph
