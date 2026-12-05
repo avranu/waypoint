@@ -690,4 +690,130 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			t.Fatalf("person typing after CronDelete was refused: %q, stopped %q", out, c.guardStopped("s-del"))
 		}
 	})
+
+	t.Run("cron and automated runner message re-arm limits after person typed once", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		c := &cli{dir: t.TempDir()}
+
+		// Autopilot session without TMUX, wrapped prompt matches too.
+		c.withBurnState("s-rearm", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour), Person: true, PersonAt: guardT0.Add(-5 * time.Minute)}
+			return true
+		})
+		// Automated runner message restores Person=false and re-arms AutoAt.
+		news := "Waypoint's babysitter: checks failed on o/r#7."
+		c.noteRunnerMessage("s-rearm", news)
+		if out := submit(c, "s-rearm", wrapPaste(news)); out != "" {
+			t.Fatalf("automated runner message refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-rearm"), &st); err != nil || st.Guard.Person || !st.Guard.AutoAt.Equal(guardT0) {
+			t.Fatalf("automated runner message did not re-arm guard: %+v (%v)", st.Guard, err)
+		}
+
+		// Person types again (Person=true), then ScheduleWakeup fires -> clears Person and re-arms AutoAt.
+		if out := submit(c, "s-rearm", "what's the status?"); out != "" {
+			t.Fatalf("person prompt refused: %q", out)
+		}
+		// ScheduleWakeup with empty transcript_path is still recorded (2888.9) and malformed input is ignored (2888.14).
+		var burnOut bytes.Buffer
+		badIn, _ := json.Marshal(map[string]any{"session_id": "s-rearm", "hook_event_name": "PostToolUse", "tool_name": "ScheduleWakeup", "tool_input": json.RawMessage(`{bad`), "transcript_path": ""})
+		hookClaudeBurn(c, bytes.NewReader(badIn), &burnOut)
+		wakeIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-rearm",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "ScheduleWakeup",
+			"tool_input":      map[string]any{"delaySeconds": 60, "prompt": "check CI again"},
+			"transcript_path": "",
+		})
+		hookClaudeBurn(c, bytes.NewReader(wakeIn), &burnOut)
+		if out := submit(c, "s-rearm", "check CI again"); out != "" {
+			t.Fatalf("wakeup on running session refused: %q", out)
+		}
+		if err := readJSON(c.burnPath("s-rearm"), &st); err != nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
+			t.Fatalf("wakeup did not clear Person and re-arm AutoAt: %+v (%v)", st.Guard, err)
+		}
+	})
+
+	t.Run("first burn hook CronCreate does not count pre-existing spend as ModelCost delta", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		c := &cli{dir: t.TempDir()}
+		c.saveGuard(json.RawMessage(`{"policy":{"churn_usd":20,"session_usd":60,"hours":12,"idle_hours":8,"model_usd":3,"models":["claude-sonnet-5-5"],"burst_usd":60,"pace":true}}`))
+		tr := filepath.Join(t.TempDir(), "preexisting.jsonl")
+		// Pre-existing expensive opus spend (~$15 output at $25/MTok).
+		if err := os.WriteFile(tr, []byte(`{"type":"assistant","timestamp":"2026-11-15T09:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":600000}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cronIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-model",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "*/5 * * * *", "prompt": "poll"},
+			"tool_response":   map[string]any{"id": "c1", "recurring": false},
+			"transcript_path": tr,
+		})
+		var burnOut bytes.Buffer
+		hookClaudeBurn(c, bytes.NewReader(cronIn), &burnOut)
+		if strings.Contains(burnOut.String(), "Quota guard") || c.guardStopped("s-model") != "" {
+			t.Fatalf("first burn hook CronCreate falsely stopped on pre-existing spend: %q, stopped %q", burnOut.String(), c.guardStopped("s-model"))
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-model"), &st); err != nil || st.Guard == nil || st.Guard.ModelCost != 0 || len(st.Crons) != 1 || st.Crons[0].Recurring {
+			t.Fatalf("unexpected state after first CronCreate: guard=%+v crons=%+v err=%v", st.Guard, st.Crons, err)
+		}
+	})
+
+	t.Run("person message relayed via Waypoint lifts idle stop and resets PersonAt", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		c.withBurnState("s-idle", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "idle", Person: true, PersonAt: guardT0.Add(-10 * time.Hour), PersonCost: 0}
+			return true
+		})
+		// FromPerson messages are not recorded in State.Posted by execMessage.
+		if out := submit(c, "s-idle", "Waypoint: your request was answered: yes, go ahead"); out != "" || c.guardStopped("s-idle") != "" {
+			t.Fatalf("relayed person decision refused or stop stayed: %q, stopped %q", out, c.guardStopped("s-idle"))
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-idle"), &st); err != nil || !st.Guard.PersonAt.Equal(guardT0) {
+			t.Fatalf("relayed person decision did not reset PersonAt: %+v (%v)", st.Guard, err)
+		}
+	})
+
+	t.Run("lock failure paths in guardUserPrompt and takeRunnerMessage", func(t *testing.T) {
+		// Unopenable lock path (a directory) forces lockFile to fail immediately.
+		c := &cli{dir: t.TempDir()}
+		news := "automated notice"
+		c.noteRunnerMessage("s-lock", news)
+		stateLock := filepath.Join(c.dir, "state.json.lock")
+		_ = os.Remove(stateLock)
+		if err := os.MkdirAll(stateLock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if !c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("takeRunnerMessage failed open when state.json.lock could not be acquired")
+		}
+
+		c2 := &cli{dir: t.TempDir()}
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock": guardT0} })
+		burnLock := c2.burnPath("s-burnlock") + ".lock"
+		if err := os.MkdirAll(burnLock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Plain person session clears Unattended even if burn lock fails.
+		if out := submit(c2, "s-burnlock", "my prompt"); out != "" {
+			t.Fatalf("person prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock"]; ok {
+			t.Fatal("plain person prompt did not clear Unattended on burn lock error")
+		}
+		// Unattended session preserves Unattended when burn lock fails.
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock": guardT0} })
+		if out := submit(c2, "s-burnlock", "prompt while locked"); out != "" {
+			t.Fatalf("unattended prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock"]; !ok {
+			t.Fatal("unattended prompt cleared Unattended when burn lock failed")
+		}
+	})
 }

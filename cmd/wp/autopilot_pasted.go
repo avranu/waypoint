@@ -84,6 +84,8 @@ type postedMessage struct {
 	At  time.Time `json:"at"`
 }
 
+// postedMaxPerSession bounds the per-session list of in-flight automated
+// runner messages in state.json (same bounded-queue pattern as guardTrips).
 const postedMaxPerSession = 20
 
 // noteRunnerMessage records that the runner is about to deliver body to
@@ -120,6 +122,30 @@ func (c *cli) noteRunnerMessage(session, body string) {
 	})
 }
 
+// unnoteRunnerMessage removes the newest matching recorded message for session
+// after a failed delivery, so a person later typing the same text is not
+// misclassified as automation.
+func (c *cli) unnoteRunnerMessage(session, body string) {
+	if session == "" || strings.TrimSpace(body) == "" || core.IsKeepWarmPing(body) {
+		return
+	}
+	sum := promptSum(body)
+	_ = c.updateState(func(s *State) {
+		list := s.Posted[session]
+		for i := len(list) - 1; i >= 0; i-- {
+			if list[i].Sum == sum {
+				list = append(list[:i], list[i+1:]...)
+				break
+			}
+		}
+		if len(list) == 0 {
+			delete(s.Posted, session)
+		} else {
+			s.Posted[session] = list
+		}
+	})
+}
+
 // takeRunnerMessage reports whether prompt matches a message the runner
 // posted to session and consumes that record.
 func (c *cli) takeRunnerMessage(session, prompt string) bool {
@@ -146,17 +172,17 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if !found {
 		return false
 	}
-	matched := false
 	_ = c.updateState(func(s *State) {
 		cur := s.Posted[session]
 		now := time.Now()
+		removed := false
 		var kept []postedMessage
 		for _, m := range cur {
 			if now.Sub(m.At) > pastedKeep {
 				continue
 			}
-			if !matched && m.Sum == sum {
-				matched = true
+			if !removed && m.Sum == sum {
+				removed = true
 				continue
 			}
 			kept = append(kept, m)
@@ -168,5 +194,5 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 		}
 	})
 	// Fail closed if the unlocked read matched and the write lock timed out.
-	return matched || found
+	return true
 }

@@ -25,10 +25,13 @@ func guardMode() string {
 	return "deny"
 }
 
-// guardActive: no person is driving this session. A task session
-// (WP_TASK), a follow-up session (WAYPOINT_FOLLOWUP), a runner job and
-// whatever it launches (WAYPOINT_UNATTENDED=1), or a person's own session
-// that autopilot is driving (WP-277).
+// guardActive: the session was launched for unattended/automated work or
+// autopilot pasted its last prompt — a task session (WP_TASK), a follow-up
+// session (WAYPOINT_FOLLOWUP), a runner job and whatever it launches
+// (WAYPOINT_UNATTENDED=1), or a person's own session that autopilot is
+// driving (WP-277). Gates the PreToolUse command guard and tells the quota
+// guard whether automation limits apply when Guard.Person is false (see
+// personCanType for whether a person can type to take the session back).
 func (c *cli) guardActive(session string) bool {
 	return os.Getenv("WP_TASK") != "" || os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1" ||
 		c.state.autopilotDriven(session)
@@ -87,8 +90,10 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 	case (p == "/compact" || p == "/exit") && (!answered || typedKind != ""):
 	case core.IsKeepWarmPing(p) || harnessPromptMark(p) != "" || core.TypedWaypointAlone(typedKind):
 	case c.takeRunnerMessage(id, p):
-		if refusal = c.guardStoppedRefusal(id); refusal != "" {
-			return refusal
+		if c.guardActive(id) || c.guardStopped(id) != "" {
+			if refusal = c.guardPrompt(id, true); refusal != "" {
+				return refusal
+			}
 		}
 	default:
 		var byAuto bool

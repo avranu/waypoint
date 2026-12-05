@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 	"time"
@@ -202,5 +203,58 @@ func TestBlockingBabysitWakesAtOnce(t *testing.T) {
 	be.s.babysitTell(be.ctx, b, pr, "merged", "o/r#7 merged.")
 	if jobs := be.messageJobs(); len(jobs) != 1 || !strings.Contains(jobs[0], "o/r#7 merged") {
 		t.Fatalf("a blocking merge: %v", jobs)
+	}
+}
+
+func TestPostToSessionSetsFromPersonOnlyForPersonWords(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runner(be.admin, "m1", nil)
+	pr := be.open()
+	b, err := be.s.StartBabysit(be.ctx, be.agent, pr.ID, BabysitInput{Blocking: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.hookAs("Stop")
+	be.s.Wait()
+	be.setClock(be.clockNow().Add(2 * time.Hour))
+	be.runner(be.admin, "m1", nil)
+	be.s.babysitTell(be.ctx, b, pr, "merged", "o/r#7 merged.")
+
+	var jobs []MessageJob
+	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id`, JobMessage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for rows.Next() {
+		var raw string
+		if err := rows.Scan(&raw); err != nil {
+			t.Fatal(err)
+		}
+		var m MessageJob
+		if err := json.Unmarshal([]byte(raw), &m); err != nil {
+			t.Fatal(err)
+		}
+		jobs = append(jobs, m)
+	}
+	rows.Close()
+	if len(jobs) != 1 || jobs[0].FromPerson {
+		t.Fatalf("automated babysit message had FromPerson=%v: %+v", len(jobs) > 0 && jobs[0].FromPerson, jobs)
+	}
+
+	// A person-queued message sets FromPerson=true.
+	if _, err := be.s.queueMessage(be.ctx, be.agent.Session, "please deploy now", "person:1", messageFrom{by: be.admin.User.ID}, false); err != nil {
+		t.Fatal(err)
+	}
+	be.s.postToSession(be.ctx, be.agent.Session, false)
+	var lastRaw string
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT input FROM runner_jobs WHERE kind = ? ORDER BY id DESC LIMIT 1`, JobMessage).Scan(&lastRaw); err != nil {
+		t.Fatal(err)
+	}
+	var last MessageJob
+	if err := json.Unmarshal([]byte(lastRaw), &last); err != nil {
+		t.Fatal(err)
+	}
+	if !last.FromPerson {
+		t.Fatalf("person-authored message had FromPerson=false: %+v", last)
 	}
 }

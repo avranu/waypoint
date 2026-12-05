@@ -616,6 +616,10 @@ type burnState struct {
 	BudgetStopped bool `json:"budget_stopped,omitempty"`
 	// Guard: the live quota guard's counts (WP-932).
 	Guard *guardLocal `json:"guard,omitempty"`
+	// Crons: prompts scheduled by CronCreate / ScheduleWakeup in this session
+	// (stored outside Guard so recording a cron before the first transcript
+	// read never initializes Guard.LastCost prematurely).
+	Crons []guardCron `json:"crons,omitempty"`
 }
 
 var reSafeID = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
@@ -722,7 +726,15 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // rules and the .live file for its pulse need no prices.
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
-	if in.SessionID == "" || !filepath.IsAbs(in.TranscriptPath) {
+	if in.SessionID == "" {
+		return "", ""
+	}
+	if !filepath.IsAbs(in.TranscriptPath) {
+		if in.ToolName == "CronCreate" || in.ToolName == "ScheduleWakeup" || in.ToolName == "CronDelete" {
+			c.withBurnState(in.SessionID, func(st *burnState) bool {
+				return guardNoteScheduledTool(in, st, burnNow())
+			})
+		}
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)

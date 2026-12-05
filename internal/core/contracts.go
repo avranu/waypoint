@@ -170,6 +170,10 @@ type MessageJob struct {
 	// with Compact's checks; the inbox otherwise (WP-534). What comes
 	// through the inbox gets Claude Code's long note about peers.
 	Type bool `json:"type,omitempty"`
+	// FromPerson: Body carries a person's own words (request decisions or a
+	// person-authored session follow-up message), so the quota guard treats
+	// it as the person rather than automation (WP-1359).
+	FromPerson bool `json:"from_person,omitempty"`
 }
 
 // Session permission modes a session job may start with.

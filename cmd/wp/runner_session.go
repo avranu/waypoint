@@ -45,6 +45,9 @@ type messageJob struct {
 	// in one; the inbox otherwise (WP-534). Claude Code adds a long note
 	// about peers to what comes through the inbox.
 	Type bool `json:"type"`
+	// FromPerson: Body carries a person's own words (request decisions or a
+	// person-authored session follow-up), not automated news (WP-1359).
+	FromPerson bool `json:"from_person,omitempty"`
 }
 
 // bgIDRE finds the id `claude --bg` prints: "backgrounded · b50893f0".
@@ -258,9 +261,14 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 	if token == "" && inboxNeedsAuth {
 		return failed("the session published no peer key (%s), which its inbox needs here", filepath.Join(dir, "sessions", strconv.Itoa(s.PID)+".*.key"))
 	}
-	p.c.noteRunnerMessage(in.CLIID, in.Body)
+	if !in.FromPerson {
+		p.c.noteRunnerMessage(in.CLIID, in.Body)
+	}
 	reply, err := postInbox(ctx, s.Socket, inboxLines(token, in.Body))
 	if err != nil {
+		if !in.FromPerson {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
 		return failed("%v", err)
 	}
 	auth := ""
@@ -310,16 +318,26 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 	if held != nil {
 		return *held
 	}
-	p.c.noteRunnerMessage(in.CLIID, in.Body)
+	if !in.FromPerson {
+		p.c.noteRunnerMessage(in.CLIID, in.Body)
+	}
+	undo := func() {
+		if !in.FromPerson {
+			p.c.unnoteRunnerMessage(in.CLIID, in.Body)
+		}
+	}
 	buf := fmt.Sprintf("wp-message-%d", run.id)
 	if _, err := runTmux(ctx, socket, []byte(in.Body), "load-buffer", "-b", buf, "-"); err != nil {
+		undo()
 		return failed("the text couldn't be loaded: %v", err)
 	}
 	if _, err := runTmux(ctx, socket, nil, "paste-buffer", "-p", "-d", "-b", buf, "-t", pane); err != nil {
+		undo()
 		return failed("the text couldn't be pasted: %v", err)
 	}
 	sleepCtx(ctx, 400*time.Millisecond)
 	if _, err := runTmux(ctx, socket, nil, "send-keys", "-t", pane, "Enter"); err != nil {
+		undo()
 		return failed("the text was pasted and not sent (press Enter there): %v", err)
 	}
 	fmt.Fprintf(run.out, "typed %d bytes into session %s (tmux pane %s)\n", len(in.Body), in.CLIID, pane)

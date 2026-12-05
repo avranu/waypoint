@@ -336,7 +336,10 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		return
 	}
 	s.log.InfoContext(ctx, "session messages posted", "session", sessionID, "batch", batch, "messages", len(sentMsgs), "requests", len(sentReqs))
-	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs))})
+	fromPerson := len(sentReqs) > 0 || slices.ContainsFunc(sentMsgs, func(m *SessionMessage) bool {
+		return messageCarriesPerson(m) && (m.AutomationID == 0 || s.isSessionFollowUp(ctx, m.AutomationID))
+	})
+	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs)), FromPerson: fromPerson})
 	previousPostedAt, postedAt, marked := markPosted(ctx, s, sessionID)
 	if _, err := enqueueRunnerJob(ctx, s, &Actor{User: &User{ID: user}}, RunnerJobInput{Kind: JobMessage, OwnerID: user, Label: machine, Input: raw,
 		Source: sessionBatchSource, SourceID: batch}); err != nil {
@@ -346,6 +349,19 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 			restorePosted(ctx, s, sessionID, previousPostedAt, postedAt)
 		}
 	}
+}
+
+// messageCarriesPerson reports whether m holds text written by a person
+// (not Waypoint system news and not an agent-authored rule).
+func messageCarriesPerson(m *SessionMessage) bool {
+	return m != nil && m.From != "" && m.Agent == ""
+}
+
+// isSessionFollowUp reports whether automation id is a per-session follow-up
+// (as opposed to a project-level background automation).
+func (s *Service) isSessionFollowUp(ctx context.Context, id int64) bool {
+	var sid sql.NullInt64
+	return s.db.R.QueryRowContext(ctx, `SELECT session_id FROM automations WHERE id = ?`, id).Scan(&sid) == nil && sid.Valid
 }
 
 // cancelEndedBatchedNews cancels a session's batched review:/check: news

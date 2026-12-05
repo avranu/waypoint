@@ -102,6 +102,21 @@ func TestMessageJobPostsToTheSessionsInbox(t *testing.T) {
 	if !p.c.takeRunnerMessage("abc-123", "Now write the tests.") {
 		t.Error("execMessage did not record posted message digest")
 	}
+	// FromPerson messages are not recorded in Posted (2888.2 / 2889.1).
+	p2 := newTestProc(t)
+	o2 := p2.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "abc-123", Body: "Person answer", FromPerson: true})
+	if o2.State == "done" && p2.c.takeRunnerMessage("abc-123", "Person answer") {
+		t.Error("execMessage recorded FromPerson message as automated")
+	}
+	// Failed delivery removes its recorded Posted digest (2888.4).
+	write(strconv.Itoa(os.Getpid())+".json", map[string]any{"pid": os.Getpid(), "sessionId": "abc-fail", "messagingSocketPath": filepath.Join(t.TempDir(), "missing.sock"), "status": "idle"})
+	o3 := p.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "abc-fail", Body: "undelivered news"})
+	if o3.State != "failed" {
+		t.Fatalf("expected failed delivery, got %+v", o3)
+	}
+	if p.c.takeRunnerMessage("abc-fail", "undelivered news") {
+		t.Error("failed execMessage left Posted digest recorded")
+	}
 	var msg struct {
 		Type    string `json:"type"`
 		Message struct {
@@ -219,5 +234,15 @@ func TestRunnerCommandAndBackgroundEnvMarkers(t *testing.T) {
 		if strings.Contains(string(env), bad) {
 			t.Errorf("launchBackground leaked %s into attachable bg session: %s", bad, env)
 		}
+	}
+
+	// Non-unattended launchBackground must omit WAYPOINT_START_PROMPT_SUM (2888.17).
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	if _, _, err := launchBackground(claudeBin, dir, taskLaunch{bg: true, tasks: []string{"WP-12"}, prompt: "Person launch"}); err != nil {
+		t.Fatalf("non-unattended launchBackground: %v", err)
+	}
+	env2, _ := os.ReadFile(filepath.Join(rec, "env"))
+	if strings.Contains(string(env2), startPromptSumEnv+"=") {
+		t.Errorf("non-unattended launchBackground set %s: %s", startPromptSumEnv, env2)
 	}
 }
