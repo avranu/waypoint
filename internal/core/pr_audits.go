@@ -424,11 +424,13 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		})
 		return s.hasOnlineRunner(ctx, owner, JobAudit, raw)
 	}
-	// If all of owner's runners are momentarily offline/restarting at PR open,
-	// fall back to checking registered runner capability (auditRunnersWhy) so a
-	// brief restart doesn't permanently reduce the first head to a single audit
-	// (Audit #2839.4). When at least one runner is online, still require online
-	// runners so an offline secondary CLI doesn't stall the pair.
+	// Use online runners when predicting Audit 1's starting slot (matching
+	// advanceAuditNow, falling back to registered capability when all runners are
+	// momentarily offline). For Audit 2's chain, allow any registered-capable
+	// runner (preferring online ones first) so a briefly offline/restarting
+	// secondary runner never permanently drops the second first-head audit
+	// (Audits #2839.4, #2847.1); auditQueueWait bounds how long a queued audit
+	// can hold auto-merge if a runner never returns.
 	anyOnline := false
 	for _, m := range baseChain {
 		if m.CLI == GatewayCLI {
@@ -443,26 +445,31 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			break
 		}
 	}
-	cliCapable := func(m AgentModel) bool {
+	cliRegistered := func(m AgentModel) bool {
+		return s.auditRunnersWhy(ctx, owner, []AgentModel{m}) == ""
+	}
+	cliFirst := func(m AgentModel) bool {
 		if anyOnline {
 			return probeOnline(m)
 		}
-		return s.auditRunnersWhy(ctx, owner, []AgentModel{m}) == ""
+		return cliRegistered(m)
 	}
 	gwRunnable := func(model, targetFam string) bool {
 		if s.gatewayAuditWhyFor(ctx, model, targetFam) != "" {
 			return false
 		}
-		m := AgentModel{CLI: GatewayCLI, Model: model}
-		if s.auditRunnersWhy(ctx, owner, []AgentModel{m}) != "" {
+		return s.auditRunnersWhy(ctx, owner, []AgentModel{{CLI: GatewayCLI, Model: model}}) == ""
+	}
+	gwFirst := func(model, targetFam string) bool {
+		if !gwRunnable(model, targetFam) {
 			return false
 		}
-		return !anyOnline || probeOnline(m)
+		return !anyOnline || probeOnline(AgentModel{CLI: GatewayCLI, Model: model})
 	}
 	hasOtherRunnable := func(skipCLI string) bool {
 		for _, m := range baseChain {
 			if m.CLI == GatewayCLI {
-				if gwRunnable(m.Model, "") {
+				if gwFirst(m.Model, "") {
 					return true
 				}
 				continue
@@ -470,7 +477,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if m.CLI == skipCLI {
 				continue
 			}
-			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && cliCapable(m) {
+			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && cliFirst(m) {
 				return true
 			}
 		}
@@ -481,7 +488,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	firstIdx := -1
 	for i, m := range baseChain {
 		if m.CLI == GatewayCLI {
-			if !gwRunnable(m.Model, "") {
+			if !gwFirst(m.Model, "") {
 				continue
 			}
 			firstIdx = i
@@ -491,7 +498,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if s.auditSpent.active(now, owner, m.CLI, m.Model) && hasOtherRunnable(m.CLI) {
 				continue
 			}
-			if !cliCapable(m) {
+			if !cliFirst(m) {
 				continue
 			}
 		}
@@ -519,13 +526,17 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	if firstFam != "" {
 		// Audit 1 starts on a concrete known family (e.g. cursor/grok-4.7-high
 		// -> "grok", claude/sonnet -> "claude"). Build Audit 2 from remaining
-		// runnable entries of different families (including untargeted
-		// gateway/audit, which dynamically excludes Audit 1's family).
-		var nonAuthor, authorFallback []AgentModel
+		// registered-capable entries of different families (preferring online
+		// and non-author entries first, including untargeted gateway/audit).
+		var nonAuthorOnline, nonAuthorOffline, authorOnline, authorOffline []AgentModel
 		for _, m := range baseChain {
 			if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
 				if gwRunnable(m.Model, "") {
-					nonAuthor = append(nonAuthor, m)
+					if probeOnline(m) {
+						nonAuthorOnline = append(nonAuthorOnline, m)
+					} else {
+						nonAuthorOffline = append(nonAuthorOffline, m)
+					}
 				}
 				continue
 			}
@@ -537,16 +548,26 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(m.Model, "") {
 					continue
 				}
-			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliCapable(m) {
+			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliRegistered(m) {
 				continue
 			}
-			if authorFam != "" && fam == authorFam {
-				authorFallback = append(authorFallback, m)
-			} else {
-				nonAuthor = append(nonAuthor, m)
+			online := probeOnline(m)
+			switch {
+			case authorFam != "" && fam == authorFam && online:
+				authorOnline = append(authorOnline, m)
+			case authorFam != "" && fam == authorFam:
+				authorOffline = append(authorOffline, m)
+			case online:
+				nonAuthorOnline = append(nonAuthorOnline, m)
+			default:
+				nonAuthorOffline = append(nonAuthorOffline, m)
 			}
 		}
-		secondChain := append(nonAuthor, authorFallback...)
+		var secondChain []AgentModel
+		secondChain = append(secondChain, nonAuthorOnline...)
+		secondChain = append(secondChain, nonAuthorOffline...)
+		secondChain = append(secondChain, authorOnline...)
+		secondChain = append(secondChain, authorOffline...)
 		if len(secondChain) == 0 {
 			return firstIn, nil
 		}
@@ -554,8 +575,8 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 	}
 
 	// Audit 1 starts on untargeted gateway/audit. First check whether baseChain
-	// also has a runnable concrete-family entry (e.g. [gateway/audit, cursor/grok-*]).
-	var nonAuthor, authorFallback []AgentModel
+	// also has a registered-capable concrete-family entry (e.g. [gateway/audit, cursor/grok-*]).
+	var nonAuthorOnline, nonAuthorOffline, authorOnline, authorOffline []AgentModel
 	for _, m := range baseChain {
 		if m.CLI == GatewayCLI && m.Model == gatewayAuditModel {
 			continue
@@ -568,16 +589,27 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if !gwRunnable(m.Model, "") {
 				continue
 			}
-		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliCapable(m) {
+		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliRegistered(m) {
 			continue
 		}
-		if authorFam != "" && fam == authorFam {
-			authorFallback = append(authorFallback, m)
-		} else {
-			nonAuthor = append(nonAuthor, m)
+		online := probeOnline(m)
+		switch {
+		case authorFam != "" && fam == authorFam && online:
+			authorOnline = append(authorOnline, m)
+		case authorFam != "" && fam == authorFam:
+			authorOffline = append(authorOffline, m)
+		case online:
+			nonAuthorOnline = append(nonAuthorOnline, m)
+		default:
+			nonAuthorOffline = append(nonAuthorOffline, m)
 		}
 	}
-	if secondChain := append(nonAuthor, authorFallback...); len(secondChain) > 0 {
+	var secondChain []AgentModel
+	secondChain = append(secondChain, nonAuthorOnline...)
+	secondChain = append(secondChain, nonAuthorOffline...)
+	secondChain = append(secondChain, authorOnline...)
+	secondChain = append(secondChain, authorOffline...)
+	if len(secondChain) > 0 {
 		return firstIn, makeSecond(secondChain, "")
 	}
 
@@ -606,7 +638,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(fChain[0].Model, fam) {
 					continue
 				}
-			} else if !s.chainHasOnlineRunner(ctx, owner, fChain) || s.auditRunnersWhy(ctx, owner, fChain) != "" {
+			} else if s.auditRunnersWhy(ctx, owner, fChain) != "" {
 				continue
 			}
 			p := famPlan{fam: fam, chain: fChain, usesGW: usesGW}

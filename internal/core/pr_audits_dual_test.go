@@ -961,27 +961,56 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 	})
 }
 
-// When all of the PR owner's runners are momentarily offline/restarting at PR
-// open, planning first-head audits must fall back to registered runner
-// capability so both first-head audits are still queued (Audit #2839.4).
+// When all runners OR a secondary CLI runner are momentarily offline/restarting
+// at PR open, planning first-head audits must still use registered runner
+// capability so both first-head audits are queued (Audits #2839.4, #2847.1).
 func TestFirstHeadDualAuditsOfflineRunnerAtPROpenStillPlansPair(t *testing.T) {
-	be := newBabysitEnv(t)
-	taskGateway(t, be.s)
-	be.dualAuditBox("cursor")
-	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
-		t.Fatal(err)
-	}
-	be.auditOn()
-	pr := be.openMine()
+	t.Run("all runners offline at PR open", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		be.dualAuditBox("cursor")
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+			t.Fatal(err)
+		}
+		be.auditOn()
+		pr := be.openMine()
 
-	audits := be.prAuditRows(pr.ID)
-	if len(audits) != 2 {
-		t.Fatalf("expected 2 first-head audits even while runner is momentarily offline, got %d", len(audits))
-	}
-	wantPrimary := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA)
-	if audits[0].requestKey != wantPrimary || audits[1].requestKey != wantPrimary+":2" {
-		t.Fatalf("keys = [%q, %q], want [%q, %q]", audits[0].requestKey, audits[1].requestKey, wantPrimary, wantPrimary+":2")
-	}
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 first-head audits even while runner is momentarily offline, got %d", len(audits))
+		}
+		wantPrimary := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA)
+		if audits[0].requestKey != wantPrimary || audits[1].requestKey != wantPrimary+":2" {
+			t.Fatalf("keys = [%q, %q], want [%q, %q]", audits[0].requestKey, audits[1].requestKey, wantPrimary, wantPrimary+":2")
+		}
+	})
+
+	t.Run("primary CLI online and secondary CLI briefly offline at PR open", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		allow := true
+		if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{AllowClaudeSonnet: &allow}); err != nil {
+			t.Fatal(err)
+		}
+		// Register cursor runner (online) and separate claude runner (momentarily offline).
+		be.dualAuditBox("cursor")
+		claudeBox := be.runner(be.admin, "claudebox", func(r *RunnerRegistration) {
+			r.CLIs = []RunnerCLI{{Name: "claude"}}
+			r.Features = []string{FeatureConfine, FeatureAudit}
+		})
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0 WHERE id = ?`, claudeBox.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.auditOn()
+		pr := be.openMine()
+
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 first-head audits when secondary CLI runner is briefly offline, got %d", len(audits))
+		}
+		if strings.Join(audits[1].Models, " ") != "claude/sonnet" {
+			t.Fatalf("Audit 2 models = %v, want [claude/sonnet]", audits[1].Models)
+		}
+	})
 }
 
 // Falling back onto a concrete-family slot not excluded by the paired audit's
@@ -1016,8 +1045,11 @@ func TestFirstHeadDualAuditsConcreteFallbackDefersWhilePeerGatewayUnknown(t *tes
 		t.Fatalf("initial jobs = (%s, %s), want (cursor, gateway)", agentJobOf(t, claim1).CLI, agentJobOf(t, claim2).CLI)
 	}
 
-	// Bring a codex runner online before Audit 1 fails cursor/grok-4.7-high.
-	codexBox := be.dualAuditBox("codex")
+	// Bring a separate codex runner online before Audit 1 fails cursor/grok-4.7-high.
+	codexBox := be.runner(be.admin, "codexbox", func(r *RunnerRegistration) {
+		r.CLIs = []RunnerCLI{{Name: "codex"}}
+		r.Features = []string{FeatureConfine, FeatureAudit}
+	})
 
 	// Fail Audit 1's cursor/grok-4.7-high while Audit 2's gateway/audit has no
 	// served_by yet and did not exclude *gpt*. Audit 1 reaches slot 1
