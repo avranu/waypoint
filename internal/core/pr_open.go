@@ -517,6 +517,8 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 	if roundID == 0 || blocking <= 0 || pr == nil {
 		return
 	}
+	// Audit #2864.5: resolve the recipient BEFORE flipping cap_notified so a
+	// missing user never silently burns the one-shot flag without notifying.
 	var userID int64
 	if actor != nil && actor.User != nil {
 		userID = actor.User.ID
@@ -531,8 +533,7 @@ func (s *Service) notifyCapOpenedOnce(ctx context.Context, actor *Actor, roundID
 		}
 	}
 	if userID == 0 {
-		// Left unmarked, so a later call with someone to tell still sends it.
-		s.log.WarnContext(ctx, "review cap: nobody to tell that the pull request opened unarmed", "round", roundID, "pr", pr.ID)
+		s.log.WarnContext(ctx, "cap-opened notice skipped: no recipient user found", "round", roundID, "pr", pr.ID)
 		return
 	}
 	var notified bool

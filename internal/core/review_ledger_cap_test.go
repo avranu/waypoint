@@ -1009,3 +1009,90 @@ func TestWP2121RestartedRoundUndecidedOpenFindingsOmittedFromRoundContext(t *tes
 		t.Fatalf("roundContext included undecided open finding from interrupted round:\n%s", ctxText)
 	}
 }
+
+// Audit 2864.5: notifyCapOpenedOnce must resolve a recipient BEFORE setting
+// cap_notified=true so a call with no recipient doesn't silently burn the flag.
+func TestWP2121NotifyCapOpenedOnceDoesNotBurnFlagWithoutRecipient(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, _ := e.sonnetWinsRound(lineageSHA1, "high", "Standing race")
+	e.exec(`UPDATE work_log SET session_id = NULL WHERE id = ?`, r1)
+	pr := &PRDetail{PRSummary: &PRSummary{ID: 77, Repo: "acme/app", Number: 77, HeadRef: "wp-1-first"}}
+	// Nil actor + NULL session_id -> no recipient user: must NOT set cap_notified!
+	e.s.notifyCapOpenedOnce(e.ctx, nil, r1, 1, pr)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp != nil && bp.CapNotified {
+		t.Fatalf("notifyCapOpenedOnce burned cap_notified=true when no recipient existed: %+v", bp)
+	}
+	// Later call with valid actor must succeed and notify once.
+	e.s.notifyCapOpenedOnce(e.ctx, e.admin, r1, 1, pr)
+	bp = roundBeforePR(e.ctx, e.s.db.R, r1)
+	if bp == nil || !bp.CapNotified {
+		t.Fatalf("notifyCapOpenedOnce did not set cap_notified=true with valid recipient: %+v", bp)
+	}
+	var count int
+	_ = e.s.db.R.QueryRow(`SELECT count(*) FROM notifications WHERE title LIKE '%hit cap%'`).Scan(&count)
+	if count != 1 {
+		t.Fatalf("expected 1 cap notification, got %d", count)
+	}
+}
+
+// Audit 2864.6: group-0 entries in roundContext are bounded by the hard ceiling
+// (roundEarlierHardChars) so pathological hundreds-of-findings branches cannot
+// produce unbounded prompts.
+func TestWP2121RoundContextGroup0BoundedByHardCap(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "high", "Seed finding")
+	// Seed 450 verified rejections on r1's audit.
+	for i := 2; i <= 450; i++ {
+		e.exec(`INSERT INTO code_audit_findings(audit_id, ordinal, path, line, severity, title, problem, state, note)
+			VALUES (?, ?, 'internal/pkg/very_long_module_name_handler.go', ?, 'high', ?, 'problem', 'rejected', 'reason')`,
+			sonnetID, i, i, fmt.Sprintf("Verified-Rejection-%03d with descriptive text for compact budget check", i))
+	}
+	// Mark r1 done with a clean check audit so all 450 rejections are group 0!
+	e.exec(`UPDATE code_audit_findings SET state = 'rejected', note = 'reason' WHERE audit_id = ?`, sonnetID)
+	e.exec(`UPDATE work_log SET state = 'done' WHERE id = ?`, r1)
+	var forgeID, ownerID int64
+	if err := e.s.db.R.QueryRow(`SELECT forge_id, owner_id FROM code_audits WHERE id = ?`, sonnetID).Scan(&forgeID, &ownerID); err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	e.exec(`INSERT INTO code_audits(project_id, forge_id, owner_id, repo, target, ref, base, title, instructions, models, status, request_key, purpose, created_at)
+		VALUES (?, ?, ?, 'acme/app', 'branch', 'wp-1-first', 'main', 'check', 'check', '[]', 'done', ?, ?, ?)`,
+		e.p.ID, forgeID, ownerID, fmt.Sprintf(checkAuditKey, r1), AuditCheck, now)
+	bp := roundBeforePR(e.ctx, e.s.db.R, r1)
+	if err := e.s.startOverAfterMove(e.ctx, e.round(r1), e.s.endingShip(e.ctx, e.round(r1)), bp, "", lineageSHA2); err != nil {
+		t.Fatal(err)
+	}
+	r2 := e.newestRoundID()
+	ctxText := e.s.roundContext(e.ctx, e.round(r2))
+	if len(ctxText) > 36000 {
+		t.Fatalf("roundContext exceeded hard cap: len=%d", len(ctxText))
+	}
+	if !strings.Contains(ctxText, "additional earlier findings omitted for length") {
+		t.Fatalf("expected omitted-count footer when 450 group-0 entries hit hard cap")
+	}
+}
+
+// Audit 2864.4: reviewFirstOnce must preserve in.facts.holdOnly across an
+// ErrConflict retry so a server-side holdOnly ship at reviewRoundsCap still
+// sets capNoOpen instead of losing holdOnly.
+func TestWP2121ReviewFirstOnceConflictPreservesHoldOnly(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	e.s.beforeRoundWrite = e.anotherShipWent
+	in := OpenPRInput{
+		Project: e.p.Key, Repo: "acme/app", Head: "wp-1-first", Base: "main",
+		HeadSHA: lineageSHA1, HeadTime: e.clockNow().Unix(), Issue: e.task.Key, For: e.task.Key,
+		Review: ShipAuto, byWaypoint: true, holdOnly: true,
+		facts: &shipFacts{holdOnly: true},
+	}
+	_, _, _, err := e.s.reviewFirstOnce(e.ctx, e.ag, e.p, in, "acme/app", "wp-1-first", "main", false)
+	if err != nil {
+		t.Fatalf("reviewFirstOnce: %v", err)
+	}
+	if e.s.beforeRoundWrite != nil {
+		t.Fatal("expected beforeRoundWrite race seam to fire")
+	}
+	if !in.facts.holdOnly {
+		t.Fatal("reviewFirstOnce cleared in.facts.holdOnly on ErrConflict retry")
+	}
+}
