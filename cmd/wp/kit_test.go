@@ -583,6 +583,34 @@ func TestKitAddRejectsSecretsAndSymlinks(t *testing.T) {
 		}
 	})
 
+	// Audit #2882.4: a walked file swapped for a symlink to a skipped one
+	// before it is opened isn't read under the walked name.
+	t.Run("rejects_file_swapped_after_the_walk_checked_it", func(t *testing.T) {
+		dir := makeSkill(t)
+		if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte("[remote]\nurl = https://user:token@git.example/r\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		notes := filepath.Join(dir, "notes.md")
+		if err := os.WriteFile(notes, []byte("notes\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		kitBeforeOpen = func(rel string) {
+			if rel == "notes.md" {
+				_ = os.Remove(notes)
+				_ = os.Symlink(filepath.Join(".git", "config"), notes)
+			}
+		}
+		t.Cleanup(func() { kitBeforeOpen = func(string) {} })
+		before := len(uploads)
+		err := kitAdd(newCLI(), []string{"--plugin", "demo", "skill", dir})
+		if err == nil || !strings.Contains(err.Error(), "changed") || len(uploads) != before {
+			t.Fatalf("kitAdd with a file swapped mid-walk: %v, %d uploads", err, len(uploads)-before)
+		}
+	})
+
 	t.Run("rejects_symlink_outside_dir", func(t *testing.T) {
 		outside := filepath.Join(t.TempDir(), "outside-secret.txt")
 		if err := os.WriteFile(outside, []byte("TOP_SECRET_DATA\n"), 0o600); err != nil {

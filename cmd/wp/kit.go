@@ -660,6 +660,10 @@ until kit.toml targets it. Text files only.`,
 	run: kitAdd,
 }
 
+// kitBeforeOpen runs as kit add is about to open a skill file it walked
+// (tests swap the file there).
+var kitBeforeOpen = func(rel string) {}
+
 func kitAdd(c *cli, args []string) error {
 	flags := c.flags()
 	plugin := flags.String("plugin", "", "`NAME`: kit plugin to add it to (required)")
@@ -806,12 +810,28 @@ func kitAdd(c *cli, args []string) error {
 			if core.KitSensitivePath(relSlash) {
 				return fmt.Errorf("refusing to upload sensitive file %s: remove it from %s before running wp kit add", relSlash, dir)
 			}
-			if info, ierr := d.Info(); ierr == nil && info.Size() > maxKitAddFileBytes {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if info.Size() > maxKitAddFileBytes {
 				return fmt.Errorf("%s is too large (at most 1 MB)", relSlash)
 			}
+			kitBeforeOpen(rel)
 			f, err := root.Open(rel)
 			if err != nil {
 				return err
+			}
+			// The open follows a symlink inside the directory: refuse an entry
+			// swapped since the walk checked it, or a refused file's text
+			// could go up under this name.
+			opened, serr := f.Stat()
+			if serr == nil && !os.SameFile(info, opened) {
+				serr = fmt.Errorf("refusing to upload %s: it changed while being read", relSlash)
+			}
+			if serr != nil {
+				_ = f.Close()
+				return serr
 			}
 			b, rerr := readBounded(relSlash, f)
 			_ = f.Close()
