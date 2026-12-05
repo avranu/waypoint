@@ -100,7 +100,18 @@ func (s *Service) resumeBabysit(ctx context.Context, prID int64) bool {
 	if planningModel(model) {
 		model = ""
 	}
-	if _, err := s.startBabysit(ctx, SystemActor(), pr, owner, model, viaResume, b.Notify, false); err != nil {
+	// The new babysit keeps the project the old one's owner was held to, so
+	// its rounds check the same membership; an owner Waypoint picks now (the
+	// project's fallback, an armer) is held to the pull request's (WP-2190).
+	ownerProject := b.ownerProject
+	if owner != b.ownerID {
+		var err error
+		if ownerProject, err = s.babysitOwnerProject(ctx, s.db.R, pr, owner); err != nil {
+			s.log.WarnContext(ctx, "read the project of a resumed babysit's owner", "repo", pr.Repo, "number", pr.Number, "err", err)
+			return false
+		}
+	}
+	if _, err := s.startBabysit(ctx, SystemActor(), pr, owner, ownerProject, model, viaResume, b.Notify, false); err != nil {
 		s.log.WarnContext(ctx, "resume a babysit", "repo", pr.Repo, "number", pr.Number, "err", err)
 		return false
 	}

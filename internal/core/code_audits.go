@@ -595,6 +595,13 @@ func (s *Service) prepareAudit(ctx context.Context, actor *Actor, in AuditInput)
 	if owner == 0 {
 		return nil, nil, invalid("an audit runs on your own runner: sign in as a person")
 	}
+	// An automation's audit goes to whoever saved the rule, who may have
+	// been disabled or removed since (WP-2190).
+	if actor.Automation != nil {
+		if _, denied := s.runnerOwnerCheck(ctx, owner, p.ID); denied != "" {
+			return nil, nil, fmt.Errorf("%s: %w", denied, ErrForbidden)
+		}
+	}
 	if why := s.auditRunnersWhy(ctx, owner, chain); why != "" {
 		return nil, nil, invalid("%s", why)
 	}
@@ -1085,6 +1092,17 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			s.log.WarnContext(ctx, "read an audit's forge", "audit", a.ID, "repo", a.Repo, "err", err)
 		}
 		return
+	}
+	// Every job of an automation's audit goes to the rule's saver's runners,
+	// so they are checked again before each: they may have been disabled or
+	// left the project since it was queued (WP-2190).
+	if a.automationID != 0 || a.Via == "automation" {
+		if _, why, transient := s.runnerOwnerAccess(ctx, a.ownerID, a.projectID); why != "" {
+			if !transient {
+				s.failAudit(ctx, a, why)
+			}
+			return
+		}
 	}
 	repo := &stepRepo{Forge: f, Repo: a.Repo}
 	ran := false

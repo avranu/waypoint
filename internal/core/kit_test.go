@@ -335,11 +335,18 @@ func TestKitReadFromTheForge(t *testing.T) {
 	if rw := info.Kit.Plugins[2]; len(rw.MCP) != 1 || rw.MCP[0].Name != "indexed" {
 		t.Fatalf("indexed's .mcp.json without mcpServers: %+v", rw.MCP)
 	}
-	if got := info.Reach["harbor"]; !slices.Equal(got, []string{"Harbor/Harbor"}) {
+	if len(info.Reach["harbor"]) != 0 || len(info.Reach["waypoint"]) != 0 {
+		t.Fatalf("non-member saw reach: %+v", info.Reach)
+	}
+	adminInfo, err := k.s.GetKit(k.ctx, k.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := adminInfo.Reach["harbor"]; !slices.Equal(got, []string{"Harbor/Harbor"}) {
 		t.Fatalf("harbor reaches %v", got)
 	}
-	if got := info.Reach["waypoint"]; len(got) != 4 || len(info.Reach["demo"]) != 0 {
-		t.Fatalf("reach: %+v", info.Reach)
+	if got := adminInfo.Reach["waypoint"]; len(got) != 4 || len(adminInfo.Reach["demo"]) != 0 {
+		t.Fatalf("reach: %+v", adminInfo.Reach)
 	}
 
 	reads := k.fake.reads
@@ -512,5 +519,139 @@ func TestKitAddOpensAPullRequest(t *testing.T) {
 	}
 	if !strings.Contains(k.fake.prs[1]["body"].(string), "[plugins.python]") {
 		t.Fatalf("new plugin PR body: %v", k.fake.prs[1]["body"])
+	}
+}
+
+// WP-2190: GetKit must only populate Reach with repos from projects the actor
+// is a member of (and allowed by actor.Scope), never leaking private repos.
+func TestGetKitReachRespectsProjectMembershipAndScope(t *testing.T) {
+	k := newKitEnv(t)
+	k.setSource()
+	outsider := k.user("outsider", false)
+
+	info, err := k.s.GetKit(k.ctx, outsider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Reach["waypoint"]) != 0 || len(info.Reach["harbor"]) != 0 {
+		t.Fatalf("outsider saw private project repos in Reach: %+v", info.Reach)
+	}
+
+	// Adding outsider to Harbor reveals Harbor's repos only, not Waypoint's.
+	if err := k.s.SetMember(k.ctx, k.admin, "HA", "outsider", "viewer"); err != nil {
+		// Look up Harbor's actual key.
+		projs, perr := k.s.ListProjects(k.ctx, k.admin, false)
+		if perr != nil {
+			t.Fatal(perr)
+		}
+		var harborKey string
+		for _, p := range projs {
+			if p.Name == "Harbor" {
+				harborKey = p.Key
+			}
+		}
+		if harborKey == "" {
+			t.Fatal("Harbor project not found")
+		}
+		if err := k.s.SetMember(k.ctx, k.admin, harborKey, "outsider", "viewer"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	info, err = k.s.GetKit(k.ctx, outsider)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := info.Reach["harbor"]; !slices.Equal(got, []string{"Harbor/Harbor"}) {
+		t.Fatalf("harbor member Reach[harbor] = %v, want [Harbor/Harbor]", got)
+	}
+	if got := info.Reach["waypoint"]; !slices.Equal(got, []string{"Harbor/Harbor", "Harbor/Harbor-docs"}) {
+		t.Fatalf("harbor member Reach[waypoint] = %v, want Harbor repos only", got)
+	}
+
+	// A repo shared with a project they can't see is matched by all its
+	// projects, as ResolveKit matches it.
+	if _, err := k.s.db.W.ExecContext(k.ctx, `INSERT INTO project_repos(project_id, forge_id, repo, created_at)
+		SELECT ?, forge_id, repo, created_at FROM project_repos WHERE repo = 'Harbor/Harbor-docs'`, k.p.ID); err != nil {
+		t.Fatal(err)
+	}
+	member := k.user("member", false)
+	if err := k.s.SetMember(k.ctx, k.admin, k.p.Key, "member", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	shared, err := k.s.GetKit(k.ctx, member)
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole, err := k.s.GetKit(k.ctx, k.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for plugin, repos := range shared.Reach {
+		if got, want := slices.Contains(repos, "Harbor/Harbor-docs"), slices.Contains(whole.Reach[plugin], "Harbor/Harbor-docs"); got != want {
+			t.Fatalf("%s reaches the shared repo: member %v, admin %v", plugin, got, want)
+		}
+	}
+	if _, err := k.s.db.W.ExecContext(k.ctx, `DELETE FROM project_repos WHERE project_id = ? AND repo = 'Harbor/Harbor-docs'`, k.p.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Admin with Scope limited to k.p (Waypoint) sees only Waypoint's repos.
+	scoped := &Actor{User: k.admin.User, Scope: map[int64]int{k.p.ID: RoleViewer}}
+	info, err = k.s.GetKit(k.ctx, scoped)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Reach["harbor"]) != 0 {
+		t.Fatalf("scoped actor saw Harbor repos: %+v", info.Reach["harbor"])
+	}
+	if got := info.Reach["waypoint"]; !slices.Equal(got, []string{"claude/waypoint", "Robin/agent-kit"}) {
+		t.Fatalf("scoped actor Reach[waypoint] = %v, want Waypoint repos only", got)
+	}
+
+	// Unrestricted admin sees all 4 repos.
+	info, err = k.s.GetKit(k.ctx, k.admin)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(info.Reach["waypoint"]) != 4 || !slices.Equal(info.Reach["harbor"], []string{"Harbor/Harbor"}) {
+		t.Fatalf("admin Reach = %+v", info.Reach)
+	}
+}
+
+// WP-2190: AddToKit refuses secret/credential files and private key material.
+func TestAddToKitRejectsSensitiveFiles(t *testing.T) {
+	k := newKitEnv(t)
+	k.setSource()
+	sam := k.user("sam", false)
+	for _, bad := range []KitAddFile{
+		{Path: ".env", Content: "SECRET=1\n"},
+		{Path: "sub/.env.local", Content: "SECRET=1\n"},
+		{Path: "prod.env", Content: "SECRET=1\n"},
+		{Path: ".git-credentials", Content: "https://u:p@example.com\n"},
+		{Path: ".docker/config.json", Content: `{"auths":{}}`},
+		{Path: "credentials.json", Content: `{"token":"abc"}`},
+		{Path: "keys/server.pem", Content: "cert"},
+		{Path: "keys/id_rsa", Content: "key"},
+		{Path: "keys/id_rsa_work", Content: "key"},
+		{Path: "notes.txt", Content: "-----BEGIN " + "OPENSSH PRIVATE KEY-----\nabc\n-----END " + "OPENSSH PRIVATE KEY-----\n"},
+		{Path: "pgp.txt", Content: "-----BEGIN " + "PGP PRIVATE KEY BLOCK-----\nabc\n-----END " + "PGP PRIVATE KEY BLOCK-----\n"},
+	} {
+		_, err := k.s.AddToKit(k.ctx, sam, KitAddInput{
+			Kind: "skill", Plugin: "waypoint", Name: "tidy",
+			Files: []KitAddFile{{Path: "SKILL.md", Content: "# tidy\n"}, bad},
+		})
+		if !IsInvalid(err) {
+			t.Errorf("AddToKit accepted sensitive file %q: err=%v", bad.Path, err)
+		}
+	}
+	if _, err := k.s.AddToKit(k.ctx, sam, KitAddInput{
+		Kind: "agent", Plugin: "waypoint", Name: "tidy",
+		Message: "-----BEGIN " + "PRIVATE KEY-----\nabc\n-----END " + "PRIVATE KEY-----",
+		Files:   []KitAddFile{{Path: "tidy.md", Content: "# tidy\n"}},
+	}); !IsInvalid(err) {
+		t.Errorf("AddToKit accepted private key in Message: err=%v", err)
+	}
+	if len(k.fake.commit) != 0 {
+		t.Fatalf("AddToKit committed %d times for sensitive inputs", len(k.fake.commit))
 	}
 }

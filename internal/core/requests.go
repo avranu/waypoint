@@ -1125,14 +1125,17 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 	if in.Blocking && follow == "never" {
 		return 0, false, invalid("blocking is for an answer that wakes you, not followup never")
 	}
-	var notifyAt any
+	var notifyAt, filerPermissions any
 	if in.Source == requestAuto {
+		if actor.Permissions != nil {
+			filerPermissions = permissionsJSON(actor.Permissions.List())
+		}
 		notifyAt = at + autoQuestionDelay.Milliseconds()
 	}
-	res, err := t.ExecContext(ctx, `INSERT INTO requests(project_id, number, user_id, session_id, issue_id, agent, kind, title, body, state, payload, tool_use_id, dedupe_key, created_at, updated_at, source, notify_at, followup, followup_on, blocking)
-		VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?,?)`,
+	res, err := t.ExecContext(ctx, `INSERT INTO requests(project_id, number, user_id, session_id, issue_id, agent, kind, title, body, state, payload, tool_use_id, dedupe_key, created_at, updated_at, source, notify_at, followup, followup_on, blocking, filer_permissions)
+		VALUES (?,?,?,?,?,?,?,?,?,'open',?,?,?,?,?,?,?,?,?,?,?)`,
 		nullInt(ptrInt(projectID)), number, actor.ID(), nullInt(ptrInt(sessionID)), nullInt(ptrInt(issueID)), cmp(actor.AgentName(), agentOf(sess)), in.Kind, in.Title, in.Body,
-		string(payload), in.ToolUseID, dedupe, at, at, in.Source, notifyAt, follow, followOn, in.Blocking)
+		string(payload), in.ToolUseID, dedupe, at, at, in.Source, notifyAt, follow, followOn, in.Blocking, filerPermissions)
 	if err != nil {
 		return 0, false, err
 	}

@@ -345,7 +345,7 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		pr := be.open()
 		// Start auto-babysit owned by `claude` (0 runners, no session) while
 		// admin also has 0 runners yet.
-		if _, err := be.s.startBabysit(be.ctx, SystemActor(), pr, svc.User.ID, "", "automation", false, false); err != nil {
+		if _, err := be.s.startBabysit(be.ctx, SystemActor(), pr, svc.User.ID, 0, "", "automation", false, false); err != nil {
 			t.Fatal(err)
 		}
 		be.s.Wait()
@@ -439,7 +439,7 @@ func TestBabysitDeadSessionRecoveryAndTakeover(t *testing.T) {
 		roundsJSON, _ := json.Marshal([]BabysitRound{{
 			N: 1, SHA: pr.HeadSHA, To: "session", Why: "no runner of Claude is online with Claude Code signed in",
 		}})
-		if _, err := be.s.startBabysit(be.ctx, SystemActor(), pr, svc.User.ID, "", "automation", false, false); err != nil {
+		if _, err := be.s.startBabysit(be.ctx, SystemActor(), pr, svc.User.ID, 0, "", "automation", false, false); err != nil {
 			t.Fatal(err)
 		}
 		be.s.Wait()
@@ -590,7 +590,7 @@ func TestBabysitOptInNotStampedOnOthersRunner(t *testing.T) {
 	}
 
 	// Straight to startBabysitOpts (past StartBabysit's gate): still no stamp.
-	if _, err := be.s.startBabysitOpts(be.ctx, eve, pr, eve.User.ID, "", "cli", false, false, true); err != nil {
+	if _, err := be.s.startBabysitOpts(be.ctx, eve, pr, eve.User.ID, 0, "", "cli", false, false, true); err != nil {
 		t.Fatal(err)
 	}
 	if b, err = be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID); err != nil {

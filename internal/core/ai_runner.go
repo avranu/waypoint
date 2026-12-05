@@ -158,7 +158,11 @@ func (s *Service) localReviewFallback(ctx context.Context, pr *PullRequest, chai
 		return nil, 0, false
 	}
 	owner = sc.owner
-	if owner == 0 {
+	if owner != 0 {
+		if _, denied := s.runnerOwnerCheck(ctx, owner, sc.projectID); denied != "" {
+			return nil, 0, false
+		}
+	} else {
 		if !sc.systemRule {
 			return nil, 0, false
 		}
@@ -305,6 +309,47 @@ func (s *Service) cancelBotRunJobs(ctx context.Context, runID int64) {
 	}
 }
 
+// runnerOwnerCheck verifies that ownerID is an active (non-disabled) user who
+// still has access to projectID (when projectID != 0). Returns the user on
+// success or a human-readable denial reason otherwise (WP-2190).
+func (s *Service) runnerOwnerCheck(ctx context.Context, ownerID, projectID int64) (*User, string) {
+	u, denied, _ := s.runnerOwnerAccess(ctx, ownerID, projectID)
+	return u, denied
+}
+
+// runnerOwnerAccess is runnerOwnerCheck that also says whether a denial is
+// only a failed read (transient), worth trying again. Work queued for an
+// automation's saver after the rule ran (its babysit's rounds, its audit's
+// jobs) asks it again before each job, as people leave projects in between
+// (WP-2190).
+func (s *Service) runnerOwnerAccess(ctx context.Context, ownerID, projectID int64) (*User, string, bool) {
+	u, err := s.userByID(ctx, s.db.R, ownerID)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read runner owner", "owner", ownerID, "project", projectID, "err", err)
+			return nil, "its runner owner couldn't be read, so it isn't handed to a coding agent on a runner", true
+		}
+		return nil, "its runner owner is gone, so it isn't handed to a coding agent on a runner", false
+	}
+	if u.Disabled {
+		return nil, fmt.Sprintf("%s's account is disabled, so their runners aren't used for it", u.DisplayName), false
+	}
+	if projectID != 0 {
+		role, err := s.projectRole(ctx, s.db.R, &Actor{User: u}, projectID)
+		if err != nil {
+			if readFault(err) {
+				s.log.WarnContext(ctx, "read runner owner project role", "owner", ownerID, "project", projectID, "err", err)
+				return nil, "whether its runner owner is a member of this project couldn't be read, so it isn't handed to a coding agent on a runner", true
+			}
+			return nil, "its project is gone, so it isn't handed to a coding agent on a runner", false
+		}
+		if role == RoleNone {
+			return nil, fmt.Sprintf("%s isn't a member of this project anymore, so their runners aren't used for it", u.DisplayName), false
+		}
+	}
+	return u, "", false
+}
+
 // runnerAttempt asks one runner entry. It returns the attempt for the run's
 // log and, when it answered, the entry that did.
 func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prompt string, schema map[string]any, out any, perCall time.Duration) (ChainModel, ModelAttempt, error) {
@@ -327,10 +372,11 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	case sc.owner == 0:
 		return fail("unavailable", "this rule has no owner for runners: save it yourself to use your runners", nil)
 	}
-	owner := "its owner"
-	if u, err := s.userByID(ctx, s.db.R, sc.owner); err == nil {
-		owner = u.DisplayName
+	ownerUser, denied := s.runnerOwnerCheck(ctx, sc.owner, sc.projectID)
+	if denied != "" {
+		return fail("unavailable", denied, nil)
 	}
+	owner := ownerUser.DisplayName
 	runners, err := s.ownerRunners(ctx, sc.owner)
 	if err != nil {
 		s.log.WarnContext(ctx, "list runners for a bot run", "err", err)
@@ -361,7 +407,7 @@ func (s *Service) runnerAttempt(ctx context.Context, cm ChainModel, system, prom
 	if sc.fallback {
 		key = fmt.Sprintf("botrun#%d#%d#fb#%d", sc.runID, sc.attempt, sc.seq.Add(1))
 	}
-	queued, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: sc.owner, Input: raw,
+	queued, err := s.EnqueueRunnerJob(ctx, SystemActor(), RunnerJobInput{Kind: JobReview, OwnerID: sc.owner, ProjectID: sc.projectID, Input: raw,
 		Source: "bot_run", SourceID: sc.runID, StepKey: key, Timeout: int(call.Seconds())})
 	switch {
 	case errors.Is(err, ErrNoRunner):
