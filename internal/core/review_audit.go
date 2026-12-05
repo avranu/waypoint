@@ -1799,28 +1799,28 @@ const reviewerOutlives = `w.state IN ('skipped', 'failed', 'interrupted') AND w.
 func (s *Service) handOverRoundAudits(ctx context.Context) {
 	since := s.nowMS() - handOverWithin.Milliseconds()
 	type orphan struct {
-		id, issueID, prID int64
-		status            string
+		id, roundID, issueID, prID int64
+		status                     string
 	}
 	var list []orphan
 	const prOf = `coalesce(a.pr_id, (SELECT p.id FROM pull_requests p
 			WHERE p.forge_id = a.forge_id AND p.repo = a.repo COLLATE NOCASE AND p.head_ref = a.ref AND a.ref != '' AND p.state != 'closed'
 			ORDER BY p.id DESC LIMIT 1), 0)`
-	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+	rows, err := s.db.R.QueryContext(ctx, `SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.audit_id = a.id AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND `+roundAuditOutlives+`
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.kind = 'review'
 			AND (a.request_key = printf('review-round:%d', w.id) OR a.request_key = printf('review-round:%d:other', w.id))
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ?
 		AND w.audit_id IS NOT NULL AND w.audit_id != a.id AND coalesce(w.reason, '') NOT LIKE ?
 		AND NOT EXISTS (SELECT 1 FROM work_log l WHERE l.kind = 'review' AND `+sameRoundSubjectSQL+` AND l.id > w.id AND l.state IN ('pending', 'running', 'done'))
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+reviewerRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status = 'done' AND a.created_at > ? AND a.request_key LIKE ?
 		AND `+reviewerOutlives+`
-		UNION ALL SELECT a.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
+		UNION ALL SELECT a.id, w.id, coalesce(w.issue_id, 0), `+prOf+`, a.status
 		FROM code_audits a JOIN work_log w ON w.id = `+familyRoundSQL+` AND w.kind = 'review'
 		WHERE a.purpose = ? AND a.status IN ('queued', 'running', 'done') AND a.created_at > ? AND a.request_key LIKE ?
 		AND w.state != 'pending' AND w.council_settled_at IS NULL AND coalesce(w.audit_id, 0) != a.id
@@ -1836,13 +1836,17 @@ func (s *Service) handOverRoundAudits(ctx context.Context) {
 	}
 	for rows.Next() {
 		var o orphan
-		if rows.Scan(&o.id, &o.issueID, &o.prID, &o.status) == nil && o.prID != 0 {
+		if rows.Scan(&o.id, &o.roundID, &o.issueID, &o.prID, &o.status) == nil && o.prID != 0 {
 			list = append(list, o)
 		}
 	}
 	_ = rows.Close()
 	for _, o := range list {
-		if err := s.handOverRoundAudit(ctx, o.id, o.prID); err != nil {
+		// Audit #2849.1: if the sweep hands over an audit whose round had an
+		// unchecked mark failure before carryAudits runs, reopen its unchecked
+		// critical/high rejections atomically at handover (once only).
+		reopen := o.roundID != 0 && s.checkDidntRun(ctx, o.roundID) != ""
+		if err := s.carryRoundAudit(ctx, o.id, o.prID, reopen); err != nil {
 			s.log.Info("review round: hand its audit to the pull request", "audit", o.id, "pr", o.prID, "err", err)
 		}
 	}

@@ -1747,3 +1747,54 @@ func TestWP2120ReviewedHeadHonorsReusedCleanCheckAfterResetABA(t *testing.T) {
 		t.Fatalf("reviewedHead after A->B->A reset = %q; want reused clean check SHA %q", got, lineageSHA2)
 	}
 }
+
+// Audit 2849.1: when the background sweep handOverRoundAudits hands an
+// interrupted round's audit over to an open PR before carryAudits runs, and
+// that round had an unchecked mark failure (checkDidntRun != ""), the sweep
+// must atomically reopen its unchecked critical/high rejections once, while
+// later carryAudits calls must not wipe subsequent PR-gate rejections.
+func TestWP2120HandOverSweepReopensUncheckedRejectionOnce(t *testing.T) {
+	e := newLoopEnv(t, map[string]string{"": "minor", "fixes": "complete"})
+	r1, _, sonnetID := e.sonnetWinsRound(lineageSHA1, "critical", "Unchecked critical auth bug")
+	full, err := e.s.GetAudit(e.ctx, e.admin, sonnetID)
+	if err != nil || len(full.Findings) != 1 {
+		t.Fatalf("sonnet audit = %+v, %v", full, err)
+	}
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.ag, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Session claims safe"}); err != nil {
+		t.Fatal(err)
+	}
+	// Mark r1 interrupted (with audit_id = sonnetID, audit_note = '', check_err set)
+	// so handOverRoundAudits selects sonnetID via roundAuditOutlives.
+	e.exec(`UPDATE work_log SET audit_id = ?, audit_note = '', state = ?, reason = ?, before_pr = json_set(before_pr, '$.check_err', 'runner down', '$.check_err_at', ?) WHERE id = ?`,
+		sonnetID, RoundInterrupted, roundRestarted, e.s.nowMS(), r1)
+	var forgeID int64
+	if err := e.s.db.R.QueryRow(`SELECT forge_id FROM code_audits WHERE id = ?`, sonnetID).Scan(&forgeID); err != nil {
+		t.Fatal(err)
+	}
+	now := e.s.nowMS()
+	e.exec(`INSERT INTO pull_requests(forge_id, repo, number, title, url, state, head_ref, base_ref, head_sha, created_at, updated_at)
+		VALUES (?, 'acme/app', 405, 'Sweep PR', 'https://git.example/acme/app/pull/405', 'open', 'wp-1-first', 'main', ?, ?, ?)`,
+		forgeID, lineageSHA1, now, now)
+	var prID int64
+	if err := e.s.db.R.QueryRow(`SELECT id FROM pull_requests WHERE number = 405`).Scan(&prID); err != nil {
+		t.Fatal(err)
+	}
+	// Background sweep hands over sonnetID before carryAudits ever runs!
+	e.s.handOverRoundAudits(e.ctx)
+	var attachedPR int64
+	if err := e.s.db.R.QueryRow(`SELECT coalesce(pr_id, 0) FROM code_audits WHERE id = ?`, sonnetID).Scan(&attachedPR); err != nil || attachedPR != prID {
+		t.Fatalf("handOverRoundAudits did not attach audit to PR: pr_id=%d, err=%v", attachedPR, err)
+	}
+	var state string
+	if err := e.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&state); err != nil || state != "open" {
+		t.Fatalf("handOverRoundAudits did not reopen unchecked critical rejection: state=%q, err=%v", state, err)
+	}
+	// Human rejects the reopened finding on the PR gate; a later carryAudits must NOT reopen it again!
+	if _, err := e.s.MarkAuditFindings(e.ctx, e.admin, MarkFindings{IDs: []string{full.Findings[0].ID}, State: "rejected", Note: "Human approved"}); err != nil {
+		t.Fatal(err)
+	}
+	e.s.carryAudits(e.ctx, r1, prID, 405)
+	if err := e.s.db.R.QueryRow(`SELECT state FROM code_audit_findings WHERE audit_id = ?`, sonnetID).Scan(&state); err != nil || state != "rejected" {
+		t.Fatalf("carryAudits wiped human rejection after sweep handover: state=%q, err=%v", state, err)
+	}
+}
