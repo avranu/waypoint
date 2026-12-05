@@ -423,6 +423,10 @@ func (p *shellParser) word(cur *ShellCmd) (string, bool) {
 			quoted = true
 			p.i += 2
 			p.ansiQuote(&b)
+		case c == '$' && p.peek(1) == '"':
+			quoted = true
+			p.i += 2
+			p.dquote(&b, cur)
 		case c == '$' && p.peek(1) == '$':
 			// The shell's own number: the second $ opens no expansion ($${).
 			open = true

@@ -1067,10 +1067,11 @@ func requestShow(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) == 0 {
-		return c.usage("expected a request code, like R-12")
+	codes, err := requestCodes(pos)
+	if err != nil {
+		return c.usage("%v", err)
 	}
-	return c.each(requestCodes(pos), true, func(code string) error {
+	return c.each(codes, true, func(code string) error {
 		raw, err := c.call("GET", "/api/v1/requests/"+esc(code), nil)
 		if err != nil {
 			return err
@@ -1085,15 +1086,24 @@ func requestShow(c *cli, args []string) error {
 
 // requestCodes reads a list of request codes (R-5 R-6, R-5,6,7, or 5 6 7):
 // a bare number is R-N, the code people and agents see, not the request's
-// id.
-func requestCodes(pos []string) []string {
+// id. Every token must be a request code or bare number so stray words and
+// numbers (like `wp request deny R-3 option 2`) fail before mutating
+// anything (WP-2180).
+func requestCodes(pos []string) ([]string, error) {
 	codes := listArgs(pos)
+	if len(codes) == 0 {
+		return nil, errors.New("expected a request code, like R-12")
+	}
 	for i, code := range codes {
-		if isDigits(code) {
+		switch {
+		case isDigits(code):
 			codes[i] = "R-" + code
+		case requestShapeRE.MatchString(code):
+		default:
+			return nil, fmt.Errorf("expected a request code like R-12, not %q", code)
 		}
 	}
-	return codes
+	return codes, nil
 }
 
 func requestWait(c *cli, args []string) error {
@@ -1106,7 +1116,14 @@ func requestWait(c *cli, args []string) error {
 	if len(pos) != 1 {
 		return c.usage("expected one request code, like R-12")
 	}
-	code := requestCodes(pos)[0]
+	codes, err := requestCodes(pos)
+	if err != nil {
+		return c.usage("%v", err)
+	}
+	if len(codes) != 1 {
+		return c.usage("expected one request code, like R-12")
+	}
+	code := codes[0]
 	deadline := time.Now().Add(*timeout)
 	for {
 		secs := int(time.Until(deadline).Seconds())
@@ -1143,6 +1160,13 @@ func requestWatch(c *cli, args []string) error {
 	if len(pos) < 2 {
 		return c.usage("expected a request code and KIND=TARGET, like: wp request watch R-12 pr-merged=#15")
 	}
+	codes, err := requestCodes(pos[:1])
+	if err != nil {
+		return c.usage("%v", err)
+	}
+	if len(codes) != 1 {
+		return c.usage("expected one request code, like R-12")
+	}
 	var specs []any
 	for _, w := range pos[1:] {
 		kind, target, ok := strings.Cut(w, "=")
@@ -1156,7 +1180,7 @@ func requestWatch(c *cli, args []string) error {
 		specs = append(specs, cond)
 	}
 	var raw []byte
-	code := requestCodes(pos[:1])[0]
+	code := codes[0]
 	for _, cond := range specs {
 		if raw, err = c.call("POST", "/api/v1/requests/"+esc(code)+"/watch", cond); err != nil {
 			return err
@@ -1195,14 +1219,15 @@ func requestWithdraw(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) == 0 {
-		return c.usage("expected a request code, like R-12")
+	codes, err := requestCodes(pos)
+	if err != nil {
+		return c.usage("%v", err)
 	}
 	var body any
 	if *note != "" {
 		body = map[string]any{"note": *note}
 	}
-	return c.each(requestCodes(pos), false, func(code string) error {
+	return c.each(codes, false, func(code string) error {
 		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/withdraw", body)
 		if err != nil {
 			return err
@@ -1237,15 +1262,22 @@ func requestDecide(verb string) func(c *cli, args []string) error {
 			return c.usage("expected a request code, like R-12")
 		}
 		body := map[string]any{"decision": verb, "note": *note}
-		codes := requestCodes(pos[:1])
+		var codes []string
 		if verb == "answer" {
+			codes, err = requestCodes(pos[:1])
+			if err != nil {
+				return c.usage("%v", err)
+			}
 			text := joinArgs(pos[1:])
 			body["answers"] = []map[string]any{{"choices": []string(choices), "text": text}}
 			if len(choices) == 0 && text == "" {
 				return c.usage("answer with text or --choice")
 			}
 		} else {
-			codes = requestCodes(pos)
+			codes, err = requestCodes(pos)
+			if err != nil {
+				return c.usage("%v", err)
+			}
 		}
 		if apply != nil && *apply != "" {
 			body["apply_path"] = *apply
@@ -1277,14 +1309,15 @@ func requestSnooze(c *cli, args []string) error {
 	if err != nil {
 		return err
 	}
-	if len(pos) == 0 {
-		return c.usage("expected a request code, like R-12")
+	codes, err := requestCodes(pos)
+	if err != nil {
+		return c.usage("%v", err)
 	}
 	body := map[string]any{}
 	if *d > 0 {
 		body["minutes"] = int(math.Ceil(d.Minutes()))
 	}
-	return c.each(requestCodes(pos), false, func(code string) error {
+	return c.each(codes, false, func(code string) error {
 		raw, err := c.call("POST", "/api/v1/requests/"+esc(code)+"/snooze", body)
 		if err != nil {
 			return err

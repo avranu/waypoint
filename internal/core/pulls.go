@@ -99,33 +99,84 @@ type PullRequest struct {
 	// MergeSHA is the commit it became when merged: a squash or merge commit
 	// is what deployments of its base run (WP-23, WP-D19).
 	MergeSHA string `json:"merge_sha,omitempty"`
+	// Superseded (WP-2157): replaced by other pull requests; disarmed,
+	// babysit-stopped, bots skipped, and blocked from merging. supersededBy
+	// stays unexported on PullRequest so raw PR structs (e.g. BotRun.PR) never
+	// leak hidden cross-project refs; PRSummary.SupersededBy is actor-filtered.
+	SupersededAt   *time.Time `json:"superseded_at,omitempty"`
+	supersededBy   []SupersededRef
+	SupersededNote string `json:"superseded_note,omitempty"`
+}
+
+// SupersededRef names a pull request that replaces another (WP-2157).
+type SupersededRef struct {
+	PRID   int64  `json:"pr_id,omitempty"`
+	Repo   string `json:"repo"`
+	Number int    `json:"number"`
+	Apart  bool   `json:"apart,omitempty"`
+}
+
+// supersededByText formats pr's replacements relative to pr.Repo ("#682, #683",
+// or "owner/repo#12" for another repo), redacting replacements from unrelated
+// projects (Apart) so shared messages never leak hidden cross-project PRs.
+func (pr *PullRequest) supersededByText() string {
+	return formatSupersededBy(pr.Repo, pr.supersededBy)
+}
+
+func formatSupersededBy(ownRepo string, refs []SupersededRef) string {
+	if len(refs) == 0 {
+		return "another pull request"
+	}
+	parts := make([]string, 0, len(refs))
+	apartAdded := false
+	for _, r := range refs {
+		if r.Apart {
+			if !apartAdded {
+				parts = append(parts, "another pull request")
+				apartAdded = true
+			}
+			continue
+		}
+		if strings.EqualFold(r.Repo, ownRepo) || r.Repo == "" {
+			parts = append(parts, fmt.Sprintf("#%d", r.Number))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s#%d", r.Repo, r.Number))
+		}
+	}
+	return strings.Join(parts, ", ")
 }
 
 const prCols = `id, forge_id, repo, number, title, author, url, base_ref, head_ref, head_sha, state, labels, bots_paused, updated_at,
 	opened_at, merged_at, closed_at, merged_by, agent, additions, deletions, changed_files, commits,
 	mergeable, gate_state, gate_note, gate_sha, gate_open, ci_state, ci_sha, ci_announced_sha, armed_at, armed_by, armed_agent, armed_style, armed_label, armed_note,
 	head_repo, head_at, arm_declined, mergeable_read_at, mergeable_since, merge_retry_n, merge_retry_sha,
-	wip_auto, ready_at, ready_sha, ready_status_id, ready_checks, queued_at, outside, forge_author, merge_sha, ready_skipped, carried_sha, carried_from_sha, carried_at`
+	wip_auto, ready_at, ready_sha, ready_status_id, ready_checks, queued_at, outside, forge_author, merge_sha, ready_skipped, carried_sha, carried_from_sha, carried_at,
+	superseded_at, superseded_by, superseded_note`
 
 func scanPR(sc interface{ Scan(...any) error }) (*PullRequest, error) {
 	var p PullRequest
 	var labels string
 	var up int64
-	var opened, merged, closed, adds, dels, files, commits, mergeable, armedAt, armedBy, headAt, readAt, since, carriedAt sql.NullInt64
+	var opened, merged, closed, adds, dels, files, commits, mergeable, armedAt, armedBy, headAt, readAt, since, carriedAt, supersededAt sql.NullInt64
 	var armedLabel, wipAuto int
 	var readyAt, queuedAt sql.NullInt64
-	var readyChecks, readySkipped string
+	var readyChecks, readySkipped, supersededBy string
 	if err := sc.Scan(&p.ID, &p.ForgeID, &p.Repo, &p.Number, &p.Title, &p.Author, &p.URL, &p.BaseRef, &p.HeadRef,
 		&p.HeadSHA, &p.State, &labels, &p.BotsPaused, &up,
 		&opened, &merged, &closed, &p.MergedBy, &p.Agent, &adds, &dels, &files, &commits,
 		&mergeable, &p.GateState, &p.gateNote, &p.gateSHA, &p.gateOpen, &p.CIState, &p.ciSHA, &p.ciAnnouncedSHA,
 		&armedAt, &armedBy, &p.ArmedAgent, &p.ArmedStyle, &armedLabel, &p.armedNote,
 		&p.headRepo, &headAt, &p.armDeclined, &readAt, &since, &p.mergeRetryN, &p.mergeRetrySHA,
-		&wipAuto, &readyAt, &p.readySHA, &p.readyStatusID, &readyChecks, &queuedAt, &p.Outside, &p.forgeAuthor, &p.MergeSHA, &readySkipped, &p.carriedSHA, &p.carriedFromSHA, &carriedAt); err != nil {
+		&wipAuto, &readyAt, &p.readySHA, &p.readyStatusID, &readyChecks, &queuedAt, &p.Outside, &p.forgeAuthor, &p.MergeSHA, &readySkipped, &p.carriedSHA, &p.carriedFromSHA, &carriedAt,
+		&supersededAt, &supersededBy, &p.SupersededNote); err != nil {
 		return nil, err
 	}
 	p.ArmedLabel, p.labelOff = armedLabel == 1, armedLabel == 2
 	p.WipAuto, p.ReadyAt, p.QueuedAt = wipAuto == 1, ptrTime(readyAt), ptrTime(queuedAt)
+	p.SupersededAt = ptrTime(supersededAt)
+	if supersededBy != "" {
+		_ = json.Unmarshal([]byte(supersededBy), &p.supersededBy)
+	}
 	_ = json.Unmarshal([]byte(readyChecks), &p.readyChecks)
 	_ = json.Unmarshal([]byte(readySkipped), &p.readySkipped)
 	if mergeable.Valid {
@@ -1422,6 +1473,9 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	if err != nil || cur.Outside {
 		return res, cmpErr(err, &errSkip{"it is from outside and waits for a person to approve it"})
 	}
+	if cur.SupersededAt != nil {
+		return res, &errSkip{"superseded by " + cur.supersededByText()}
+	}
 	f, err := s.forgeByID(ctx, pr.ForgeID)
 	if err != nil {
 		return res, err
@@ -1443,6 +1497,21 @@ func (s *Service) reviewPR(ctx context.Context, r *BotRun) (botResult, error) {
 	}
 	if fp.HeadSHA != r.HeadSHA {
 		return res, &errSkip{"a newer push (" + short(fp.HeadSHA) + ") replaced " + short(r.HeadSHA)}
+	}
+	if !opts.Force && r.Reason == "pushed" && r.AutomationID != nil {
+		var rawRule string
+		if qerr := s.db.R.QueryRowContext(ctx, `SELECT rule FROM automations WHERE id = ?`, *r.AutomationID).Scan(&rawRule); qerr == nil {
+			var rule Rule
+			if json.Unmarshal([]byte(rawRule), &rule) == nil && rule.PR.needsFiles(cur) {
+				s.loadPRFiles(ctx, cur)
+				if !cur.filesKnown && !cur.tooLarge {
+					return res, errors.New("pull request files couldn't be read")
+				}
+				if why := rule.PR.skip(cur, EvPRUpdated); why != "" {
+					return res, &errSkip{why}
+				}
+			}
+		}
 	}
 	ctx = s.botRunnerScope(ctx, r, f, fp)
 	chain := opts.Models

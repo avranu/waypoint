@@ -15,13 +15,15 @@ var readMethods = map[string]bool{"GET": true, "HEAD": true, "OPTIONS": true}
 
 // readSpec lists the options of a fetch tool that leave a request a read.
 type readSpec struct {
-	short    string
-	shortVal string
-	long     []string
-	longVal  []string
-	method   []string
-	header   []string
-	format   []string
+	short     string
+	shortVal  string
+	long      []string
+	longVal   []string
+	method    []string
+	header    []string
+	format    []string
+	dataFile  []string
+	queryFile []string
 }
 
 var (
@@ -33,17 +35,22 @@ var (
 		longVal: []string{"--output", "--header", "--max-time", "--connect-timeout", "--write-out", "--user-agent", "--retry", "--retry-delay",
 			"--retry-max-time", "--request", "--url", "--oauth2-bearer", "--dump-header", "--referer", "--user", "--range", "--max-filesize",
 			"--cacert", "--max-redirs", "--url-query"},
-		method: []string{"-X", "--request"},
-		header: []string{"-H", "--header"},
-		format: []string{"-w", "--write-out"},
+		method:    []string{"-X", "--request"},
+		header:    []string{"-H", "--header"},
+		format:    []string{"-w", "--write-out"},
+		queryFile: []string{"--url-query"},
 	}
 	// curl -G: data goes into the query (curl 8 keeps -G for the whole
 	// call, and --next, which would end it, isn't a read option).
 	curlGetRead = readSpec{
 		short: curlRead.short, shortVal: curlRead.shortVal + "d",
-		long:    curlRead.long,
-		longVal: append(slices.Clip(curlRead.longVal), "--data", "--data-urlencode", "--data-raw", "--data-ascii"),
-		method:  curlRead.method, header: curlRead.header, format: curlRead.format,
+		long:      curlRead.long,
+		longVal:   append(slices.Clip(curlRead.longVal), "--data", "--data-urlencode", "--data-raw", "--data-ascii"),
+		method:    curlRead.method,
+		header:    curlRead.header,
+		format:    curlRead.format,
+		dataFile:  []string{"-d", "--data", "--data-ascii"},
+		queryFile: append(slices.Clip(curlRead.queryFile), "--data-urlencode"),
 	}
 	wgetRead = readSpec{
 		short:    "qSvNnc",
@@ -79,6 +86,21 @@ func writeOutFormat(v string) bool {
 	return strings.HasPrefix(v, "@") || strings.Contains(strings.ToLower(v), "%output")
 }
 
+// dataFileArg: a curl -d/--data/--data-ascii value that reads from a file or
+// stdin (@file, @-), or starts with a shell expansion that could produce one
+// (WP-2182).
+func dataFileArg(v string) bool {
+	return strings.HasPrefix(v, "@") || strings.HasPrefix(v, "$") || strings.HasPrefix(v, subPlaceholder)
+}
+
+// queryFileArg: a curl --data-urlencode or --url-query value that reads from a
+// file or stdin (@file or name@file; a '=' before '@' is name=value, not a
+// file), or expands a variable before any '=' (WP-2182).
+func queryFileArg(v string) bool {
+	before, _, _ := strings.Cut(v, "=")
+	return strings.Contains(before, "@") || strings.Contains(before, "$") || strings.Contains(before, subPlaceholder)
+}
+
 // scanRead checks args against spec: the positionals, and the first
 // argument that makes the call more than a read ("" when none does).
 func scanRead(args []string, spec readSpec) (pos []string, seen map[string]bool, bad string) {
@@ -91,6 +113,10 @@ func scanRead(args []string, spec readSpec) (pos []string, seen map[string]bool,
 			return arg
 		case slices.Contains(spec.format, flag) && writeOutFormat(v):
 			return arg
+		case slices.Contains(spec.dataFile, flag) && dataFileArg(v):
+			return flag + " " + v
+		case slices.Contains(spec.queryFile, flag) && queryFileArg(v):
+			return flag + " " + v
 		}
 		return ""
 	}
@@ -159,8 +185,12 @@ func envChange(name string, args []string) string {
 	case "curl":
 		_, seen, bad := scanRead(args, curlRead)
 		if bad != "" && (seen["-G"] || seen["--get"]) {
-			if _, seen, b := scanRead(args, curlGetRead); b == "" && (seen["-G"] || seen["--get"]) {
+			_, getSeen, b := scanRead(args, curlGetRead)
+			if b == "" && (getSeen["-G"] || getSeen["--get"]) {
 				return ""
+			}
+			if b != "" {
+				return b
 			}
 		}
 		return bad
@@ -195,8 +225,8 @@ func envChange(name string, args []string) string {
 				next = item[i+1]
 			}
 			switch {
-			case item[i] == '=' && next == '=':
-			case item[i] == ':' && next != '=' && !methodHeader(item):
+			case item[i] == '=' && next == '=' && (i+2 >= len(item) || (item[i+2] != '@' && item[i+2] != '$' && !strings.HasPrefix(item[i+2:], subPlaceholder))):
+			case item[i] == ':' && next != '=' && next != '@' && !methodHeader(item):
 			default:
 				return item
 			}

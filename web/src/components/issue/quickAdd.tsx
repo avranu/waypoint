@@ -1,8 +1,8 @@
-import { useRef, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { q, useCreateIssue, type IssueInput } from '@/lib/queries'
 import { parseQuickAdd, splitLongTitle, titleTooLong, type Parsed } from '@/lib/quickadd'
-import { useDraft } from '@/lib/drafts'
+import { useDraft, writeDraft } from '@/lib/drafts'
 import { PRIORITIES, type IssueDetail } from '@/lib/types'
 
 export function useQuickAdd(draftKey: string | null) {
@@ -13,6 +13,13 @@ export function useQuickAdd(draftKey: string | null) {
   const sending = useRef(false)
   const latest = useRef(text)
   latest.current = text
+  const mounted = useRef(true)
+  useEffect(() => {
+    mounted.current = true
+    return () => {
+      mounted.current = false
+    }
+  }, [])
   const parse = (t: string) =>
     parseQuickAdd(
       t,
@@ -66,9 +73,20 @@ export function useQuickAdd(draftKey: string | null) {
       description,
     }
   }
+  const restore = (t: string): boolean => {
+    const kept = draftKey ? writeDraft(draftKey, t) : mounted.current
+    if (mounted.current) {
+      latest.current = t
+      setDraft(t)
+      setError(null)
+    }
+    return kept
+  }
   return {
     text,
+    latestText: () => latest.current,
     details,
+    restore,
     setText: (t: string) => ((latest.current = t), setDraft(t), setError(null)),
     submit,
     error,

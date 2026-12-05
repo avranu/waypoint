@@ -53,6 +53,7 @@ type guard struct {
 	contained bool
 	envHosts  func() []string
 	open      []bool
+	vars      map[string][]string
 }
 
 // walled are the rules a Contained sandbox enforces itself (PL7 §3): it has
@@ -115,9 +116,55 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	if depth > guardMaxDepth {
 		return nil
 	}
+	type groupFrame struct {
+		group    *guardGroup
+		dir      string
+		lost     bool
+		installs bool
+		vars     map[string][]string
+	}
+	var stack []groupFrame
+	inGroup := func(cur, anc *guardGroup) bool {
+		for p := cur; p != nil; p = p.Parent {
+			if p == anc {
+				return true
+			}
+		}
+		return false
+	}
+	syncGroup := func(target *guardGroup) {
+		for len(stack) > 0 && !inGroup(target, stack[len(stack)-1].group) {
+			f := stack[len(stack)-1]
+			stack = stack[:len(stack)-1]
+			g.dir, g.lost, g.installs, g.vars = f.dir, f.lost, f.installs, f.vars
+		}
+		var top *guardGroup
+		if len(stack) > 0 {
+			top = stack[len(stack)-1].group
+		}
+		if target == top {
+			return
+		}
+		var push []*guardGroup
+		for p := target; p != nil && p != top; p = p.Parent {
+			push = append(push, p)
+		}
+		for j := len(push) - 1; j >= 0; j-- {
+			stack = append(stack, groupFrame{
+				group:    push[j],
+				dir:      g.dir,
+				lost:     g.lost,
+				installs: g.installs,
+				vars:     cloneVars(g.vars),
+			})
+		}
+	}
+	defer syncGroup(nil)
+
 	fetch := false
 	pipeInstalled := false
 	for i, c := range cmds {
+		syncGroup(c.Group)
 		first := i == 0
 		if !c.PipeIn {
 			fetch = false
@@ -138,6 +185,31 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				return h
 			}
 		}
+		// Subshell commands (pipelines or background &) cannot mutate the
+		// outer shell's variables.
+		inSubshell := c.Detached || c.PipeIn || (i+1 < len(cmds) && cmds[i+1].PipeIn)
+		// Pure shell assignments (including NAME+=val) apply after evaluating
+		// redirects on the same command, and union with prior values so
+		// conditional/branch overwrites never hide an earlier target (WP-2182).
+		if len(c.Words) > 0 && allShellAssigns(c.Words) {
+			if h := g.writes(c, "", nil); h != nil {
+				return h
+			}
+			for _, w := range c.Words {
+				if isAssignment(w) {
+					if h := g.keep(g.assignHit(w)); h != nil {
+						return h
+					}
+				}
+			}
+			if !inSubshell {
+				g.recordAssigns(c.Words, true)
+			}
+			if h := g.writes(c, "", nil); h != nil {
+				return h
+			}
+			continue
+		}
 		rest, restOpen, assigns, h := g.unwrap(c.Words, c.Open)
 		if h != nil {
 			return h
@@ -154,6 +226,24 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 				}
 			}
 		}
+		// In bash, a command's own redirects and arguments expand with the
+		// outer shell's variables before per-command prefix assignments take
+		// effect in the child environment (e.g. D=/etc; D=/tmp cp a $D/hosts
+		// expands $D to /etc, while D=/etc bash -c 'echo x > $D/hosts' sees
+		// D=/etc inside the child shell).
+		if len(assigns) > 0 {
+			if h := g.writes(c, name, args); h != nil {
+				return h
+			}
+		}
+		var savedVars map[string][]string
+		scopedAssigns := len(rest) > 0 && len(assigns) > 0
+		if scopedAssigns {
+			savedVars = cloneVars(g.vars)
+			g.recordAssigns(assigns, false)
+		} else if len(rest) == 0 && len(assigns) > 0 && !inSubshell {
+			g.recordAssigns(assigns, true)
+		}
 		prev := g.open
 		if len(args) > 0 && len(restOpen) == len(rest) {
 			g.open = restOpen[1:]
@@ -162,6 +252,13 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 		}
 		h = g.simple(c, name, args, depth)
 		g.open = prev
+		if scopedAssigns {
+			g.vars = savedVars
+		}
+		// After the restore: IFS= read -r D still overwrites D.
+		if name == "read" {
+			g.recordRead(args)
+		}
 		if h != nil {
 			return h
 		}
@@ -177,26 +274,164 @@ func (g *guard) script(cmds []*guardCmd, depth int) *guardHit {
 	return nil
 }
 
+func cloneVars(src map[string][]string) map[string][]string {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string][]string, len(src))
+	for k, vs := range src {
+		cp := make([]string, len(vs))
+		copy(cp, vs)
+		dst[k] = cp
+	}
+	return dst
+}
+
 // child checks commands a child shell runs ($( ), bash -c, a heredoc
-// script, find -exec): its cd and installs don't carry back to this one.
+// script, find -exec): its cd, variables and installs don't carry back to this one.
 func (g *guard) child(cmds []*guardCmd, depth int) *guardHit {
 	dir, lost, installs := g.dir, g.lost, g.installs
 	inherit := g.inherit
+	savedVars := cloneVars(g.vars)
 	g.inherit = true
-	defer func() { g.dir, g.lost, g.installs, g.inherit = dir, lost, installs, inherit }()
+	defer func() {
+		g.dir, g.lost, g.installs, g.inherit = dir, lost, installs, inherit
+		g.vars = savedVars
+	}()
 	return g.script(cmds, depth)
 }
 
+func (g *guard) expandPaths(raw string, stripUnknown bool) []string {
+	exps, _ := expandShellVars(raw, g.site.home, g.vars, stripUnknown)
+	return exps
+}
+
+func (g *guard) resolve(dir, raw string) string {
+	for _, exp := range g.expandPaths(raw, false) {
+		if p := g.site.resolve(dir, exp); p != "" {
+			return p
+		}
+	}
+	return ""
+}
+
+func allShellAssigns(words []string) bool {
+	for _, w := range words {
+		if !reShellAssign.MatchString(w) {
+			return false
+		}
+	}
+	return len(words) > 0
+}
+
+func (g *guard) setVarValues(name string, vals []string, merge bool) {
+	if name == "" {
+		return
+	}
+	if len(vals) == 0 {
+		if !merge {
+			delete(g.vars, name)
+		}
+		return
+	}
+	if g.vars == nil {
+		g.vars = map[string][]string{}
+	}
+	if _, exists := g.vars[name]; !exists && len(g.vars) >= maxGuardVars {
+		return
+	}
+	var next []string
+	if merge {
+		next = append(next, g.vars[name]...)
+	}
+	for _, v := range vals {
+		if len(v) > maxGuardVarVal {
+			continue
+		}
+		if !slices.Contains(next, v) {
+			if len(next) >= maxGuardVarValues {
+				break
+			}
+			next = append(next, v)
+		}
+	}
+	if len(next) == 0 {
+		delete(g.vars, name)
+		return
+	}
+	g.vars[name] = next
+}
+
+// markUnknown records that name may now hold a value the guard can't read.
+// Earlier values stay, since the overwrite may be conditional (WP-2182).
+func (g *guard) markUnknown(name string) {
+	vs, ok := g.vars[name]
+	if !ok {
+		g.setVarValues(name, []string{guardUnknownVal}, true)
+		return
+	}
+	// Added even to a full list, so it is never the value left out.
+	if !slices.Contains(vs, guardUnknownVal) {
+		g.vars[name] = append(slices.Clip(vs), guardUnknownVal)
+	}
+}
+
+func (g *guard) recordAssigns(assigns []string, merge bool) {
+	for _, w := range assigns {
+		name, val, ok := strings.Cut(w, "=")
+		if !ok || name == "" {
+			continue
+		}
+		appendOp := false
+		if strings.HasSuffix(name, "+") {
+			appendOp = true
+			name = strings.TrimSuffix(name, "+")
+		}
+		if name == "" {
+			continue
+		}
+		exps, fit := expandShellVars(val, g.site.home, g.vars, false)
+		unknown := !fit
+		var resolved []string
+		for _, exp := range exps {
+			if strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder) || len(exp) > maxGuardVarVal {
+				unknown = true
+				continue
+			}
+			if appendOp {
+				prev := g.vars[name]
+				if len(prev) == 0 {
+					prev = []string{""}
+				}
+				for _, p := range prev {
+					if p != guardUnknownVal && len(p)+len(exp) <= maxGuardVarVal {
+						resolved = append(resolved, p+exp)
+					} else {
+						unknown = true
+					}
+				}
+			} else {
+				resolved = append(resolved, exp)
+			}
+		}
+		g.setVarValues(name, resolved, merge)
+		if unknown && merge {
+			g.markUnknown(name)
+		}
+	}
+}
+
 var (
-	fetchers     = map[string]bool{"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "https": true, "xh": true, "lwp-request": true, "lwp-download": true}
-	codeRunners  = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true, "eval": true, "source": true, ".": true, "node": true, "perl": true, "ruby": true, "php": true}
-	shellNames   = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true}
-	rePython     = lazyre.New(`^python[0-9.]*$`)
-	rePip        = lazyre.New(`^pip[0-9.]*$`)
-	reAssign     = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
-	reVersioned  = lazyre.New(`^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+@[A-Za-z0-9._^~<>=*+-]+$`)
-	reDaemonJSON = lazyre.New(`(^|/)daemon\.json$`)
-	guardMarkers = map[string]bool{"WP_TASK": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_UNATTENDED": true, "WP_GUARD": true}
+	fetchers      = map[string]bool{"curl": true, "wget": true, "fetch": true, "aria2c": true, "http": true, "https": true, "xh": true, "lwp-request": true, "lwp-download": true}
+	codeRunners   = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true, "eval": true, "source": true, ".": true, "node": true, "perl": true, "ruby": true, "php": true}
+	shellNames    = map[string]bool{"sh": true, "bash": true, "zsh": true, "dash": true, "ksh": true, "ash": true}
+	rePython      = lazyre.New(`^python[0-9.]*$`)
+	rePip         = lazyre.New(`^pip[0-9.]*$`)
+	reAssign      = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*=`)
+	reShellAssign = lazyre.New(`^[A-Za-z_][A-Za-z0-9_]*\+?=`)
+	reVersioned   = lazyre.New(`^(@[A-Za-z0-9._-]+/)?[A-Za-z0-9._-]+@[A-Za-z0-9._^~<>=*+-]+$`)
+	reDaemonJSON  = lazyre.New(`(^|/)daemon\.json$`)
+	guardMarkers  = map[string]bool{"WP_TASK": true, "WAYPOINT_FOLLOWUP": true, "WAYPOINT_UNATTENDED": true, "WP_GUARD": true}
 )
 
 func isFetcher(name string) bool { return fetchers[name] }
@@ -895,10 +1130,69 @@ func (g *guard) simple(c *guardCmd, name string, args []string, depth int) *guar
 		return g.findExec(args, depth)
 	case name == "cd" || name == "pushd":
 		g.chdir(args)
+	case name == "for":
+		g.recordFor(args)
 	case name == "git":
 		return g.keep(g.gitHit(args))
 	}
 	return nil
+}
+
+func (g *guard) recordFor(args []string) {
+	if len(args) < 3 || args[1] != "in" || args[0] == "" || !isShellVarStart(args[0][0]) {
+		return
+	}
+	var vals []string
+	unknown := false
+	for _, raw := range args[2:] {
+		exps, fit := expandShellVars(raw, g.site.home, g.vars, false)
+		unknown = unknown || !fit
+		for _, e := range exps {
+			if !strings.Contains(e, "$") && !strings.Contains(e, subPlaceholder) && len(e) <= maxGuardVarVal {
+				vals = append(vals, e)
+			} else {
+				unknown = true
+			}
+		}
+	}
+	g.setVarValues(args[0], vals, true)
+	if unknown {
+		g.markUnknown(args[0])
+	}
+}
+
+// recordRead marks the variables read fills from input as unknown.
+func (g *guard) recordRead(args []string) {
+	named := false
+	mark := func(name string) {
+		if name != "" && isShellVarStart(name[0]) {
+			named = true
+			g.markUnknown(name)
+		}
+	}
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if len(a) < 2 || a[0] != '-' {
+			mark(a)
+			continue
+		}
+		// The first letter taking a value ends the cluster: -ra NAME, -rp TEXT.
+		j := strings.IndexAny(a[1:], "adinNptu")
+		if j < 0 {
+			continue
+		}
+		letter, val := a[1+j], a[2+j:]
+		if val == "" && i+1 < len(args) {
+			i++
+			val = args[i]
+		}
+		if letter == 'a' {
+			mark(val)
+		}
+	}
+	if !named {
+		g.markUnknown("REPLY")
+	}
 }
 
 // shellBody checks the script given to `bash -c`.
@@ -944,7 +1238,7 @@ func (g *guard) chdir(args []string) {
 		g.lost = true
 		return
 	}
-	if p := g.site.resolve(g.dir, target); p != "" {
+	if p := g.resolve(g.dir, target); p != "" {
 		g.dir = p
 	} else {
 		g.lost = true
@@ -1689,13 +1983,16 @@ func (g *guard) looseHit(name string, args []string) *guardHit {
 		}
 	case "export", "declare", "typeset", "readonly", "local":
 		for _, a := range args {
-			if isAssignment(a) {
-				if h := g.assignHit(a); h != nil {
-					return h
+			if reShellAssign.MatchString(a) {
+				if isAssignment(a) {
+					if h := g.assignHit(a); h != nil {
+						return h
+					}
+					if h := fetchHomeHit(a); h != nil && name == "export" {
+						return h
+					}
 				}
-				if h := fetchHomeHit(a); h != nil && name == "export" {
-					return h
-				}
+				g.recordAssigns([]string{a}, true)
 			}
 		}
 		for _, a := range args {
@@ -1883,60 +2180,352 @@ func cut(s string, n int) string {
 	return s[:n] + "…"
 }
 
-// gitWriteVerbs change a repository.
+// gitWriteVerbs always change a repository.
 var gitWriteVerbs = map[string]bool{"commit": true, "push": true, "add": true, "reset": true, "checkout": true, "switch": true, "merge": true, "rebase": true,
-	"tag": true, "cherry-pick": true, "revert": true, "stash": true, "rm": true, "mv": true, "restore": true, "clean": true, "am": true, "apply": true, "pull": true}
+	"tag": true, "cherry-pick": true, "revert": true, "stash": true, "rm": true, "mv": true, "restore": true, "clean": true, "am": true, "apply": true, "pull": true,
+	"update-ref": true, "fetch": true}
+
+// gitVerbMutates reports whether verb with subArgs mutates the repository.
+// Conditional verbs (branch, worktree, remote, config, symbolic-ref) fail
+// closed: only explicitly recognized read-only queries are allowed (WP-2182).
+func gitVerbMutates(verb string, subArgs []string) bool {
+	if gitWriteVerbs[verb] {
+		return true
+	}
+	switch verb {
+	case "branch":
+		return gitBranchMutates(subArgs)
+	case "worktree":
+		return len(subArgs) == 0 || subArgs[0] != "list"
+	case "remote":
+		i := 0
+		for i < len(subArgs) && (subArgs[i] == "-v" || subArgs[i] == "--verbose") {
+			i++
+		}
+		if i == len(subArgs) {
+			return false
+		}
+		return subArgs[i] != "show" && subArgs[i] != "get-url"
+	case "config":
+		return gitConfigMutates(subArgs)
+	case "symbolic-ref":
+		return gitSymbolicRefMutates(subArgs)
+	}
+	return false
+}
+
+func gitBranchMutates(args []string) bool {
+	if len(args) == 0 {
+		return false
+	}
+	listMode := false
+	showCurrent := false
+	pos := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos += len(args) - i - 1
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			pos++
+			continue
+		}
+		name, _, hasVal := strings.Cut(a, "=")
+		switch name {
+		case "--show-current":
+			if hasVal {
+				return true
+			}
+			showCurrent = true
+		case "--list":
+			if hasVal {
+				return true
+			}
+			listMode = true
+		case "-a", "--all", "-r", "--remotes", "-v", "-vv", "--verbose", "-i", "--ignore-case",
+			"--no-color", "--no-abbrev", "--no-column", "--omit-empty":
+			if hasVal {
+				return true
+			}
+		case "--color", "--abbrev", "--column":
+		case "--merged", "--no-merged", "--contains", "--no-contains", "--points-at":
+			if !hasVal && i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
+				i++
+			}
+		case "--sort", "--format":
+			if !hasVal {
+				if i+1 >= len(args) {
+					return true
+				}
+				i++
+			}
+		default:
+			if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 && onlyChars(a[1:], "arvi") {
+				continue
+			}
+			return true
+		}
+	}
+	if showCurrent {
+		return pos > 0
+	}
+	return pos > 0 && !listMode
+}
+
+func onlyChars(s, allowed string) bool {
+	for i := 0; i < len(s); i++ {
+		if strings.IndexByte(allowed, s[i]) < 0 {
+			return false
+		}
+	}
+	return len(s) > 0
+}
+
+func gitConfigMutates(args []string) bool {
+	if len(args) == 0 {
+		return true
+	}
+	if args[0] == "list" || args[0] == "get" {
+		return false
+	}
+	readAction := false
+	pos := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos += len(args) - i - 1
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			pos++
+			continue
+		}
+		name, _, hasVal := strings.Cut(a, "=")
+		switch name {
+		case "-l", "--list", "--get", "--get-all", "--get-regexp", "--get-urlmatch", "--get-color", "--get-colorbool":
+			readAction = true
+		case "--local", "--global", "--system", "--worktree", "--bool", "--int", "--bool-or-int", "--path",
+			"--expiry-date", "-z", "--null", "--name-only", "--show-origin", "--show-scope",
+			"--includes", "--no-includes", "--fixed-value":
+			if hasVal {
+				return true
+			}
+		case "-f", "--file", "--blob", "--type", "--default":
+			if !hasVal {
+				if i+1 >= len(args) {
+					return true
+				}
+				i++
+			}
+		default:
+			return true
+		}
+	}
+	if readAction {
+		return false
+	}
+	return pos != 1
+}
+
+func gitSymbolicRefMutates(args []string) bool {
+	pos := 0
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+		if a == "--" {
+			pos += len(args) - i - 1
+			break
+		}
+		if !strings.HasPrefix(a, "-") || a == "-" {
+			pos++
+			continue
+		}
+		switch a {
+		case "-q", "--quiet", "--short", "--no-recurse", "--recurse":
+		default:
+			return true
+		}
+	}
+	return pos != 1
+}
 
 // gitHit: a git command that changes a repository other than the session's,
-// by cd, -C, --git-dir or --work-tree.
+// by cd, -C, --git-dir, GIT_DIR, GIT_WORK_TREE, or --work-tree.
 func (g *guard) gitHit(args []string) *guardHit {
-	dir := g.dir
+	workDir := g.dir
+	var dirs []string
+	resolveGitArg := func(base, raw string, isGitDir bool) []string {
+		var out []string
+		add := func(exp string) {
+			if p := g.site.resolve(base, exp); p != "" {
+				if isGitDir {
+					p = filepath.Dir(p)
+				}
+				out = append(out, p)
+			}
+		}
+		exps := g.expandPaths(raw, false)
+		for _, exp := range exps {
+			add(exp)
+		}
+		if strings.Contains(raw, "$") || strings.Contains(raw, subPlaceholder) {
+			skipAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
+			for _, stripped := range g.expandPaths(raw, true) {
+				if stripped == "" || (skipAbs && strings.HasPrefix(stripped, "/")) {
+					continue
+				}
+				add(stripped)
+			}
+		}
+		return out
+	}
+	if gd, ok := lookupPathVars("GIT_DIR", g.site.home, g.vars); ok {
+		for _, v := range gd {
+			dirs = append(dirs, resolveGitArg(workDir, v, true)...)
+		}
+	}
+	if wt, ok := lookupPathVars("GIT_WORK_TREE", g.site.home, g.vars); ok {
+		for _, v := range wt {
+			dirs = append(dirs, resolveGitArg(workDir, v, false)...)
+		}
+	}
 	verb := ""
+	subIdx := len(args)
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
 		case a == "-C" && i+1 < len(args):
 			i++
-			if p := g.site.resolve(dir, args[i]); p != "" {
-				dir = p
+			if ps := resolveGitArg(workDir, args[i], false); len(ps) > 0 {
+				workDir = ps[0]
+				dirs = append(dirs, ps...)
 			}
-		case a == "-c" || a == "--namespace" || a == "--exec-path":
+		case strings.HasPrefix(a, "-C") && len(a) > 2:
+			if ps := resolveGitArg(workDir, a[2:], false); len(ps) > 0 {
+				workDir = ps[0]
+				dirs = append(dirs, ps...)
+			}
+		case a == "-c" || a == "--config-env" || a == "--namespace" || a == "--exec-path":
 			i++
+		case (a == "--git-dir" || a == "--work-tree") && i+1 < len(args):
+			i++
+			isGitDir := a == "--git-dir"
+			if ps := resolveGitArg(workDir, args[i], isGitDir); len(ps) > 0 {
+				if !isGitDir {
+					workDir = ps[0]
+				}
+				dirs = append(dirs, ps...)
+			}
 		case strings.HasPrefix(a, "--git-dir=") || strings.HasPrefix(a, "--work-tree="):
 			_, v, _ := strings.Cut(a, "=")
-			if p := g.site.resolve(dir, v); p != "" {
-				dir = p
-				if strings.HasPrefix(a, "--git-dir=") {
-					dir = filepath.Dir(p)
+			isGitDir := strings.HasPrefix(a, "--git-dir=")
+			if ps := resolveGitArg(workDir, v, isGitDir); len(ps) > 0 {
+				if !isGitDir {
+					workDir = ps[0]
 				}
+				dirs = append(dirs, ps...)
 			}
 		case strings.HasPrefix(a, "-"):
 		default:
 			verb = a
+			subIdx = i + 1
 		}
 		if verb != "" {
 			break
 		}
 	}
-	if !gitWriteVerbs[verb] || !g.site.foreign(dir) {
+	if verb == "" || !gitVerbMutates(verb, args[subIdx:]) {
 		return nil
 	}
-	h := hit(ruleRepo, "changing a repository other than this session's", "git", dir, verb)
-	h.ask = true
-	return h
+	dirs = append(dirs, workDir)
+	for _, d := range dirs {
+		if g.site.foreign(d) {
+			h := hit(ruleRepo, "changing a repository other than this session's", "git", d, verb)
+			h.ask = true
+			return h
+		}
+	}
+	return nil
 }
 
 // writes checks where a command writes: redirects and the files the usual
-// writers name.
+// writers name. Targets that still hold shell variables or substitutions after
+// expanding known paths are checked literally, with empty/default reductions,
+// and by their concrete parent directory so $ paths never silently skip guard
+// checks (WP-2182).
 func (g *guard) writes(c *guardCmd, name string, args []string) *guardHit {
 	targets := append([]string(nil), c.Redirs...)
 	targets = append(targets, writeTargets(name, args)...)
 	for _, t := range targets {
-		p := g.site.resolve(g.dir, t)
-		if p == "" || strings.HasPrefix(p, "/dev/") {
-			continue
+		if tooManyCandidates(t, g.vars) {
+			if h := g.keep(hit(ruleGuard, "a write target with more combinations of variable values than the guard checks", "write", t)); h != nil {
+				return h
+			}
 		}
-		if h := g.keep(g.writeHit(p)); h != nil {
+		exps := g.expandPaths(t, false)
+		// One candidate with an unknown leading directory is enough: stripping
+		// it would turn a staged path into an absolute one.
+		skipStripAbs := slices.ContainsFunc(exps, startsWithUnknownPrefixSlash)
+		for _, exp := range exps {
+			dynamic := strings.Contains(exp, "$") || strings.Contains(exp, subPlaceholder)
+			if dynamic {
+				if rule, reason := protectedPathEnvVar(exp); rule != "" {
+					if h := g.keep(hit(rule, reason, "write", t)); h != nil {
+						return h
+					}
+				}
+			}
+			if p := g.site.resolveLiteral(g.dir, exp); p != "" && !strings.HasPrefix(p, "/dev/") {
+				if h := g.keep(g.writeHit(p)); h != nil {
+					return h
+				}
+			}
+			if dynamic {
+				if dir := concreteDirPrefix(g.dir, exp); dir != "" && !strings.HasPrefix(dir, "/dev/") {
+					if h := g.dynamicWriteHit(dir, t); h != nil {
+						return h
+					}
+				}
+			}
+		}
+		if strings.Contains(t, "$") || strings.Contains(t, subPlaceholder) {
+			for _, stripped := range g.expandPaths(t, true) {
+				if stripped == "" || (skipStripAbs && strings.HasPrefix(stripped, "/")) {
+					continue
+				}
+				if p := g.site.resolveLiteral(g.dir, stripped); p != "" && !strings.HasPrefix(p, "/dev/") {
+					if h := g.keep(g.writeHit(p)); h != nil {
+						return h
+					}
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// dynamicWriteHit checks a write target with unresolved shell expansions
+// against its concrete parent directory.
+func (g *guard) dynamicWriteHit(dir, raw string) *guardHit {
+	if isProtectedGuardDir(dir) {
+		if h := g.keep(hit(ruleGuard, "changing agent settings, hooks or skills", "write", raw)); h != nil {
+			return h
+		}
+	}
+	if isWaypointStateDir(dir) {
+		if h := g.keep(hit(ruleGuard, stateWhy, "write", raw)); h != nil {
+			return h
+		}
+	}
+	if isHostPath(dir) {
+		if h := g.keep(hit(ruleHost, "writing into the host's system directories", "write", raw)); h != nil {
+			return h
+		}
+	}
+	if g.site.foreign(dir) {
+		h := hit(ruleRepo, "writing into a repository other than this session's", "write", raw)
+		h.ask = true
+		if h = g.keep(h); h != nil {
 			return h
 		}
 	}

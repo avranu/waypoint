@@ -542,3 +542,53 @@ func TestPrepAgentBacktest(t *testing.T) {
 		t.Errorf("a backtest was queued with the comparison settled")
 	}
 }
+
+func TestResettlePrepAgentsUsesIndexes(t *testing.T) {
+	ae := newAgentEnv(t)
+	now := ae.clockNow().UnixMilli()
+	// Populate non-empty tables and run ANALYZE so the planner uses realistic
+	// row statistics rather than empty-table heuristics.
+	for n := range 20 {
+		iss := ae.issue(ae.admin, IssueInput{Project: ae.p.Key, Title: fmt.Sprintf("Task %d", n)})
+		res, err := ae.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, input, timeout, state, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			JobAudit, ae.admin.User.ID, `{}`, 60, "done", prepAgentSource, iss.ID, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jid, _ := res.LastInsertId()
+		if _, err := ae.s.db.W.Exec(`INSERT INTO prep_trials(issue_id, kind, text_hash, job_id, model, notes, created_at) VALUES (?,?,?,?,?,?,?)`,
+			iss.ID, prepAgentKind, "h", jid, "agent/m", `{}`, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for n := range 100 {
+		if _, err := ae.s.db.W.Exec(`INSERT INTO runner_jobs(kind, owner_id, input, timeout, state, source, source_id, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+			JobAudit, ae.admin.User.ID, `{}`, 60, "done", "audit", n+1, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := ae.s.db.W.Exec(`ANALYZE`); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ae.s.db.R.QueryContext(ae.ctx, "EXPLAIN QUERY PLAN "+resettlePrepAgentsSQL, prepAgentSource, prepAgentKind)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var plan strings.Builder
+	for rows.Next() {
+		var id, parent, notused int
+		var detail string
+		if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+			t.Fatal(err)
+		}
+		plan.WriteString(detail + "\n")
+	}
+	got := plan.String()
+	if !strings.Contains(got, "prep_trials_kind_job") || strings.Contains(got, "SCAN t") {
+		t.Errorf("expected query plan to use prep_trials_kind_job index without scanning prep_trials:\n%s", got)
+	}
+	if !strings.Contains(got, "runner_jobs_source_id_state") || strings.Contains(got, "TEMP B-TREE") {
+		t.Errorf("expected query plan to use runner_jobs_source_id_state index without temp B-tree sort:\n%s", got)
+	}
+}

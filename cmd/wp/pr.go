@@ -55,6 +55,7 @@ func init() {
 			examples: []string{"wp pr merge 12 --when-ready", "wp pr merge 12 --style squash --keep-branch"}, run: cmdPRMerge},
 		prUrgentCmd,
 		prAfterCmd,
+		prSupersedeCmd,
 		{name: "dismiss", args: "FINDING|ID... -m NOTE [--evidence TEXT]", summary: "dismiss a finding or comment so it stops blocking (281, AUDIT.N like 12.1, or c14)",
 			examples: []string{`wp pr dismiss 281 282 c14 -m "the caller validates it"`, `wp pr dismiss 12.1 -m "the caller holds the lock" --evidence "internal/x.go:40 takes the lock before the call"`}, run: cmdPRDismiss},
 		{name: "reopen", args: "FINDING|ID...", summary: "reopen a dismissed or resolved finding or comment (280, AUDIT.N like 12.1, or c12)",
@@ -74,18 +75,21 @@ type prDetail struct {
 	// FixProof: whether a bug fix's tests fail without it (WP-709).
 	FixProof string `json:"fix_proof"`
 	// MergeAfter: the pull requests it merges after (WP-912).
-	MergeAfter []prMergeWait `json:"merge_after"`
-	WipAuto    bool          `json:"wip_auto"`
-	Urgent     bool          `json:"urgent"`
-	Repo       string        `json:"repo"`
-	Number     int           `json:"number"`
-	Title      string        `json:"title"`
-	URL        string        `json:"url"`
-	State      string        `json:"state"`
-	Author     string        `json:"author"`
-	BaseRef    string        `json:"base_ref"`
-	HeadRef    string        `json:"head_ref"`
-	Issues     []struct {
+	MergeAfter     []prMergeWait    `json:"merge_after"`
+	WipAuto        bool             `json:"wip_auto"`
+	Urgent         bool             `json:"urgent"`
+	SupersededAt   string           `json:"superseded_at"`
+	SupersededBy   []prSupersedeRef `json:"superseded_by"`
+	SupersededNote string           `json:"superseded_note"`
+	Repo           string           `json:"repo"`
+	Number         int              `json:"number"`
+	Title          string           `json:"title"`
+	URL            string           `json:"url"`
+	State          string           `json:"state"`
+	Author         string           `json:"author"`
+	BaseRef        string           `json:"base_ref"`
+	HeadRef        string           `json:"head_ref"`
+	Issues         []struct {
 		LinkID int64  `json:"link_id"`
 		Key    string `json:"key"`
 		Title  string `json:"title"`
@@ -179,6 +183,7 @@ func (d *prDetail) text() string {
 	if d.FixProof != "" {
 		b.WriteString("Fix proof: " + d.FixProof + "\n")
 	}
+	b.WriteString(d.supersededText())
 	b.WriteString(d.mergeAfterText())
 	if len(d.Issues) == 0 {
 		b.WriteString("Linked issues: none\n")

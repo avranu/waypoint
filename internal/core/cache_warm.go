@@ -340,6 +340,7 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 		rec.Rule = rule
 	}
 	if c.Warm {
+		s.cancelEndedBatchedNews(ctx, id)
 		held := s.hasHeldNews(ctx, id)
 		early := s.tellEarly(ctx, id, user)
 		if held || early != "" {

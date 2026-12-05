@@ -2017,3 +2017,174 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 	})
 }
+
+// When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a
+// usage limit ("spent"), subsequent audits with another CLI in the chain skip
+// those spent models for auditCLISpentCooldown instead of cloning and failing
+// on every audit; after the cooldown (or on an explicit single-CLI audit) the
+// model is probed again and recovers if it succeeds.
+func TestSpentCLIModelCooldownSkipsWastedRetries(t *testing.T) {
+	ae := newAgentEnv(t)
+	taskGateway(t, ae.s)
+	gw := ae.gatewayBox()
+
+	// Audit 1: both cursor models fail with ActionRequiredError: out of usage;
+	// gateway answers.
+	a1, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"grok-4.7-high", "grok-4.7-medium"} {
+		claim := ae.takeOn(ae.box)
+		if job := agentJobOf(t, claim); job.CLI != "cursor" || job.Model != want {
+			t.Fatalf("audit 1 job = %+v, want cursor/%s", job, want)
+		}
+		ae.finish(claim.ID, "failed", map[string]any{}, "cursor-agent ended without an answer (ActionRequiredError: You're out of usage.)")
+	}
+	gwClaim := ae.takeOn(gw)
+	if job := agentJobOf(t, gwClaim); job.CLI != GatewayCLI {
+		t.Fatalf("audit 1 fallback = %+v, want gateway", job)
+	}
+	ae.finish(gwClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(a1.ID); got.Status != AuditDone {
+		t.Fatalf("audit 1 status = %s", got.Status)
+	}
+
+	// Audit 2 (within cooldown): cursor models are skipped immediately without
+	// enqueueing any cursor jobs; gateway takes it directly.
+	a2, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.work()
+	if w := ae.rpoll(ae.admin, ae.box); w.Job != nil {
+		t.Fatalf("audit 2 wasted a cursor job during spent cooldown: %+v", agentJobOf(t, w.Job))
+	}
+	gwClaim2 := ae.takeOn(gw)
+	if job := agentJobOf(t, gwClaim2); job.CLI != GatewayCLI {
+		t.Fatalf("audit 2 job = %+v, want gateway", job)
+	}
+	ae.finish(gwClaim2.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	got2 := ae.audit(a2.ID)
+	if got2.Status != AuditDone || len(got2.Attempts) != 3 || got2.Attempts[0].Outcome != "skipped" || got2.Attempts[1].Outcome != "skipped" {
+		t.Fatalf("audit 2 = %s attempts=%+v", got2.Status, got2.Attempts)
+	}
+	if cursorSpent(got2) {
+		t.Fatal("synthetic cooldown skips must not report cursorSpent")
+	}
+
+	// If the gateway runner goes offline during cooldown, the spent cursor
+	// model is NOT skipped (there is no runnable alternative).
+	ae.runnerSeen(gw, false)
+	aOffline, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cOffline := ae.takeOn(ae.box)
+	if job := agentJobOf(t, cOffline); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+		t.Fatalf("offline gateway fallback should still try cursor, got %+v", job)
+	}
+	// Answering (even unreadable) clears cooldown for that model; finish clean here.
+	ae.finish(cOffline.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(aOffline.ID); got.Status != AuditDone {
+		t.Fatalf("offline-gateway audit status = %s", got.Status)
+	}
+	ae.runnerSeen(gw, true)
+
+	// Re-spend cursor/grok-4.7-high, then verify a synthetic skip followed by
+	// a gateway failure does NOT turn the audit into AuditLimited.
+	aSpend, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.finish(ae.takeOn(ae.box).ID, "failed", map[string]any{}, "ActionRequiredError: You're out of usage.")
+	gwSpend := ae.takeOn(gw)
+	ae.finish(gwSpend.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(aSpend.ID); got.Status != AuditDone {
+		t.Fatalf("re-spend audit = %s", got.Status)
+	}
+	aFail, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gwFail := ae.takeOn(gw)
+	ae.finish(gwFail.ID, "failed", map[string]any{"gateway_error": "model"}, "gateway model crashed")
+	// Default chain falls back to local claude/sonnet on gateway failure; fail
+	// that too and verify the synthetic skips do NOT turn the audit into limited.
+	fbFail := ae.takeOn(ae.box)
+	if job := agentJobOf(t, fbFail); job.CLI != "claude" || job.Model != "sonnet" {
+		t.Fatalf("expected local claude/sonnet fallback, got %+v", job)
+	}
+	ae.finish(fbFail.ID, "failed", map[string]any{}, "claude crashed")
+	if got := ae.audit(aFail.ID); got.Status != AuditFailed {
+		t.Fatalf("synthetic skip + gateway/fallback error should end failed (not limited), got %s attempts=%+v", got.Status, got.Attempts)
+	}
+
+	// Manual single-CLI audit during cooldown still runs (no other CLI in chain)
+	// and clears the cooldown for that model when it succeeds.
+	manual, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, Models: []string{"cursor/grok-4.7-high"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mClaim := ae.takeOn(ae.box)
+	if job := agentJobOf(t, mClaim); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+		t.Fatalf("manual cursor audit = %+v", job)
+	}
+	ae.finish(mClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(manual.ID); got.Status != AuditDone {
+		t.Fatalf("manual audit status = %s", got.Status)
+	}
+
+	// Loose "disk quota exceeded" error must NOT trigger the 1h CLI spent cooldown.
+	aDisk, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ae.finish(ae.takeOn(ae.box).ID, "failed", map[string]any{}, "can't get the repository: write /tmp/x: disk quota exceeded")
+	ae.finish(ae.takeOn(gw).ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(aDisk.ID); got.Status != AuditDone {
+		t.Fatalf("disk quota audit = %s", got.Status)
+	}
+
+	// Audit 3: cursor/grok-4.7-high was NOT cooled down by disk quota and is tried again immediately.
+	a3, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c3 := ae.takeOn(ae.box)
+	if job := agentJobOf(t, c3); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+		t.Fatalf("audit 3 after disk quota = %+v, want cursor/grok-4.7-high", job)
+	}
+	ae.finish(c3.ID, "failed", map[string]any{}, "out of usage")
+	// cursor/grok-4.7-medium is still in cooldown so audit 3 skips it straight to gateway.
+	gwClaim3 := ae.takeOn(gw)
+	if job := agentJobOf(t, gwClaim3); job.CLI != GatewayCLI {
+		t.Fatalf("audit 3 should skip still-spent medium to gateway, got %+v", job)
+	}
+	ae.finish(gwClaim3.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(a3.ID); got.Status != AuditDone {
+		t.Fatalf("audit 3 status = %s", got.Status)
+	}
+
+	// After advancing clock past auditCLISpentCooldown, cursor/grok-4.7-high is probed again.
+	ae.setClock(ae.clockNow().Add(time.Hour + time.Minute))
+	ae.runnerSeen(ae.box, true)
+	ae.runnerSeen(gw, true)
+	a4, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c4 := ae.takeOn(ae.box)
+	if job := agentJobOf(t, c4); job.CLI != "cursor" || job.Model != "grok-4.7-high" {
+		t.Fatalf("audit 4 after cooldown expiry = %+v, want cursor/grok-4.7-high", job)
+	}
+	ae.finish(c4.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	if got := ae.audit(a4.ID); got.Status != AuditDone || got.Model != "cursor/grok-4.7-high" {
+		t.Fatalf("audit 4 = %s model=%q", got.Status, got.Model)
+	}
+
+	// auditComment with blank Model never starts with a leading space.
+	if c := auditComment(&CodeAudit{ID: 99}, "https://wp.example"); !strings.Contains(c, "The audit found nothing worth reporting") {
+		t.Errorf("auditComment with blank model = %q", c)
+	}
+}

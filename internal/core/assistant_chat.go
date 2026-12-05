@@ -19,7 +19,7 @@ import (
 var assistantMethods = []string{
 	"session.", "prompt.", "image.attach", "image.attach_bytes", "image.detach", "file.attach", "pdf.attach",
 	"approval.", "clarify.lock", "request.answer", "slash.exec", "command.dispatch", "command.resolve",
-	"commands.catalog", "complete.", "model.options", "config.get", "config.set", "config.show",
+	"commands.catalog", "complete.", "model.options", "config.get", "config.show",
 	"message.react", "insights.get", "usage.bars", "subagent.", "process.list", "process.stop", "process.kill",
 	"tools.list", "tools.show", "toolsets.list", "agents.list", "cron.manage", "skills.reload", "reload.mcp",
 	"rollback.", "learning.", "ping", "delegation.status", "delegation.pause",
@@ -32,42 +32,65 @@ func assistantMethodAllowed(m string) bool {
 	})
 }
 
-// assistantPaths are the parts of Hermes's REST API the owner's browser
-// may reach (under /api/), as path prefixes; assistantPathsRefused are
-// carved out of them. Logins, updates, plugin installs, revealing secrets,
-// and anything acting on the Hermes host's own desktop stay out.
-var assistantPaths = []string{
-	"sessions", "profiles", "chat/workspaces", "files", "fs/", "media", "git/", "cron/", "skills", "memory",
-	"mcp/", "tools/", "config", "env", "providers/custom-endpoints", "analytics/", "status", "health",
-	"system/stats", "curator", "learning/", "logs", "model/", "pairing", "webhooks", "gateway/", "credentials/pool",
-	"ops/", "actions/", "messaging/platforms", "dashboard/themes", "dashboard/plugins", "plugins/",
+// assistantPathsExact and assistantPathsPrefix are the parts of Hermes's REST
+// API the owner's browser may reach (under /api/). Logins, updates, plugin
+// installs, revealing secrets, ops endpoints, and anything acting on the
+// Hermes host's own desktop stay out (WP-2187).
+// Note: config/raw is intentionally allowed because the Settings YAML editor
+// (web/src/pages/assistant/settings/Config.tsx) reads and writes it; deploy-pinned
+// settings are re-applied by the Hermes deploy.
+var assistantPathsExact = []string{
+	"env", "config", "config/schema", "config/raw",
+	"status", "system/stats", "curator", "curator/paused", "logs",
+	"memory", "memory/reset",
+	"skills", "skills/content", "skills/toggle",
+	"fs/read-text", "fs/write-text",
+	"files", "files/mkdir", "files/read", "files/download", "files/stream", "files/upload-stream",
+	"analytics/usage", "analytics/models",
+	"learning/graph", "learning/node",
+	"model/info", "model/auxiliary", "model/options", "model/set",
+	"gateway/restart", "actions/gateway-restart/status",
+	"profiles/active",
+	"cron/delivery-targets", "cron/blueprints", "cron/blueprints/instantiate",
+}
+
+var assistantPathsPrefix = []string{
+	"sessions", "cron/jobs", "mcp/servers", "tools/toolsets", "messaging/platforms",
 }
 
 var assistantPathsRefused = []string{
-	"env/reveal", "hermes/", "health/retirement", "health/idle", "host/", "ssh/", "ops/debug-share",
-	"dashboard/agent-plugins", "dashboard/plugins/catalog", "mcp/oauth", "providers/oauth", "portal",
-	"skills/hub/install", "skills/hub/update", "memory/providers/", "tools/computer-use", "cron/fire",
-	"messaging/whatsapp", "messaging/telegram", "local-models", "ops/import", "gateway/migrate",
+	"env/reveal", "hermes/", "health/retirement", "health/idle", "host/", "ssh/", "ops/",
+	"dashboard/", "mcp/oauth", "providers/oauth", "portal",
+	"skills/hub/", "memory/providers/", "tools/computer-use", "cron/fire",
+	"messaging/whatsapp", "messaging/telegram", "local-models", "gateway/migrate",
 }
 
 func assistantPathAllowed(p string) bool {
-	for _, seg := range strings.Split(p, "/") {
+	segs := strings.Split(p, "/")
+	for _, seg := range segs {
 		if seg == "" || seg == "." || seg == ".." {
 			return false
 		}
 	}
 	for _, r := range assistantPathsRefused {
-		if strings.HasPrefix(p, r) {
+		if strings.HasSuffix(r, "/") {
+			if strings.HasPrefix(p, r) {
+				return false
+			}
+		} else if p == r || strings.HasPrefix(p, r+"/") {
 			return false
 		}
 	}
 	if strings.HasSuffix(p, "/open-terminal") {
 		return false
 	}
-	return slices.ContainsFunc(assistantPaths, func(a string) bool {
-		if strings.HasSuffix(a, "/") {
-			return strings.HasPrefix(p, a)
-		}
+	if slices.Contains(assistantPathsExact, p) {
+		return true
+	}
+	if len(segs) == 3 && segs[0] == "profiles" && segs[2] == "soul" {
+		return true
+	}
+	return slices.ContainsFunc(assistantPathsPrefix, func(a string) bool {
 		return p == a || strings.HasPrefix(p, a+"/")
 	})
 }
@@ -133,7 +156,7 @@ func (s *Service) AssistantAPI(ctx context.Context, actor *Actor, id int64, meth
 	}
 	do := c.Do
 	if strings.HasPrefix(path, "files") || strings.HasPrefix(path, "fs/") || strings.HasSuffix(path, "/export") ||
-		strings.HasSuffix(path, "/trigger") || strings.HasPrefix(path, "ops/backup/download") {
+		strings.HasSuffix(path, "/trigger") {
 		do = c.DoLong
 	}
 	resp, err := do(ctx, method, "/api/"+path, q, body, ctype, extra)

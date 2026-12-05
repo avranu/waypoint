@@ -540,3 +540,33 @@ func TestKeepWarmCompactsInsteadWhenItsPersonAsks(t *testing.T) {
 		t.Fatalf("cache = %+v", x.Cache)
 	}
 }
+
+// Batched check: news of an ended round is cancelled, not counted as batched
+// news that went: the warm pass pings instead (audit 2746.2).
+func TestKeepWarmDoesNotCountEndedRoundNews(t *testing.T) {
+	be := warmEnv(t)
+	if _, err := be.s.db.W.Exec(`UPDATE agent_sessions SET state = ? WHERE id = ?`, SessionIdle, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	key := "check:999999:x"
+	if _, err := be.s.storeMessage(be.ctx, be.agent.Session, "re-mark the findings", key, messageFrom{}, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`UPDATE session_messages SET batch_until = ? WHERE step_key = ?`, be.clockNow().Add(2*time.Hour).UnixMilli(), key); err != nil {
+		t.Fatal(err)
+	}
+	be.warmSweep(55 * time.Minute)
+	var st string
+	if err := be.s.db.R.QueryRow(`SELECT state FROM session_messages WHERE step_key = ?`, key).Scan(&st); err != nil {
+		t.Fatal(err)
+	}
+	if st != "cancelled" {
+		t.Errorf("ended-round batched news state = %s, want cancelled", st)
+	}
+	if x := be.session(); x.Cache == nil || strings.HasPrefix(x.Cache.Note, "its batched news") {
+		t.Errorf("warm note = %+v, want a ping, not batched news", x.Cache)
+	}
+	if jobs := be.warmJobs(); len(jobs) != 1 || jobs[0].Body != keepWarmBody {
+		t.Errorf("warm jobs = %+v, want one keep-warm ping", jobs)
+	}
+}

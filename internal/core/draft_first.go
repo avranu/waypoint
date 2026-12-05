@@ -244,18 +244,30 @@ func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueSta
 	if st != nil {
 		cand = st.ID
 	}
+	var marked bool
 	if err := s.write(ctx, SystemActor(), func(t *tx) error {
-		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = ?, ready_sha = ?, ready_status_id = ?, ready_checks = ?, ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'draft' AND outside = 0`,
+		res, err := t.ExecContext(ctx, `UPDATE pull_requests SET ready_at = ?, ready_sha = ?, ready_status_id = ?, ready_checks = ?, ready_skipped = '[]', ready_cand = ? WHERE id = ? AND state = 'draft' AND outside = 0 AND superseded_at IS NULL`,
 			now, pr.HeadSHA, maxID, string(nm), cand, pr.ID)
 		if err != nil {
 			return err
 		}
-		if n, _ := res.RowsAffected(); n == 0 {
-			return invalid("pull request #%d is no longer an approved draft", pr.Number)
+		if n, _ := res.RowsAffected(); n > 0 {
+			marked = true
+			return nil
 		}
-		return nil
+		latest, err := s.prByID(ctx, t, pr.ID)
+		if err != nil {
+			return err
+		}
+		if latest.SupersededAt != nil {
+			return nil
+		}
+		return invalid("pull request #%d is no longer an approved draft", pr.Number)
 	}); err != nil {
 		return err
+	}
+	if !marked {
+		return nil
 	}
 	if err := ed.EditPRTitle(ctx, f, pr.Repo, pr.Number, title); err != nil {
 		if err := s.write(ctx, SystemActor(), func(t *tx) error {
@@ -271,7 +283,7 @@ func (s *Service) markReadyOn(ctx context.Context, pr *PullRequest, st *queueSta
 	return s.write(ctx, SystemActor(), func(t *tx) error {
 		if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET state = 'open',
 			ci_state = CASE WHEN ? THEN 'pending' ELSE ci_state END, ci_announced_sha = CASE WHEN ? THEN '' ELSE ci_announced_sha END
-			WHERE id = ? AND state IN ('draft', 'open') AND ready_sha = ?`, onEdit, onEdit, pr.ID, pr.HeadSHA); err != nil {
+			WHERE id = ? AND state IN ('draft', 'open') AND ready_sha = ? AND superseded_at IS NULL`, onEdit, onEdit, pr.ID, pr.HeadSHA); err != nil {
 			return err
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE ci_heads SET state = 'pending', settled_at = NULL, seen_at = ?, checked_at = 0 WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND sha = ? AND ?`,

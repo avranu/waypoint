@@ -159,16 +159,48 @@ func TestAntigravityHookPayloadAndReplyTranslation(t *testing.T) {
 	}
 
 	// Verify PreInvocation prompt deduplication resets on Stop so identical prompts across turns still fire.
-	pKey := "0|" + promptDigest("first prompt")
-	if !c.isNewHarnessPrompt("conv-42", pKey) {
+	pHash := promptDigest("first prompt")
+	call0 := harness.Event{InvocationNum: 0, InitialNumSteps: 1}
+	call1 := harness.Event{InvocationNum: 1, InitialNumSteps: 2}
+	if !c.isNewHarnessTurn("conv-42", pHash, call0) {
 		t.Error("first prompt should be new")
 	}
-	c.rememberHarnessPrompt("conv-42", pKey)
-	if c.isNewHarnessPrompt("conv-42", pKey) {
+	c.rememberHarnessTurn("conv-42", pHash, call0)
+	if c.isNewHarnessTurn("conv-42", pHash, call1) {
 		t.Error("same prompt repeated within turn should not be new")
 	}
 	c.clearHarnessPrompt("conv-42")
-	if !c.isNewHarnessPrompt("conv-42", pKey) {
+	if !c.isNewHarnessTurn("conv-42", pHash, call0) {
 		t.Error("same prompt after Stop should be new")
+	}
+
+	// Pre-upgrade state entries with no HarnessPromptMeta (bare or legacy "N|sha"
+	// prefix): mid-turn calls (invocationNum > 0) stay in the same turn, while
+	// call 0 starts a new turn so a pre-upgrade crashed turn never suppresses a repeat.
+	for _, tc := range []struct {
+		sid    string
+		stored string
+	}{
+		{"conv-legacy-bare", pHash},
+		{"conv-legacy-prefixed", "0|" + pHash},
+	} {
+		if err := c.updateState(func(s *State) {
+			if s.HarnessPrompts == nil {
+				s.HarnessPrompts = map[string]string{}
+			}
+			s.HarnessPrompts[tc.sid] = tc.stored
+			delete(s.HarnessPromptMeta, tc.sid)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if c.isNewHarnessTurn(tc.sid, pHash, call1) {
+			t.Errorf("%s: mid-turn call1 against matching no-meta digest should not be new", tc.sid)
+		}
+		if !c.isNewHarnessTurn(tc.sid, pHash, call0) {
+			t.Errorf("%s: call0 against matching no-meta digest should start a new turn", tc.sid)
+		}
+		if !c.isNewHarnessTurn(tc.sid, promptDigest("other prompt"), call1) {
+			t.Errorf("%s: different prompt against no-meta digest should be new", tc.sid)
+		}
 	}
 }

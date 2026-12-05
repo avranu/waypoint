@@ -28,7 +28,7 @@ import {
   Trash2,
   Sparkles,
 } from 'lucide-react'
-import { assistantsQuery } from '@/lib/assistant'
+import { assistantsQuery, queueAssistantAsk } from '@/lib/assistant'
 import { q, useSavePrefs, useTimer } from '@/lib/queries'
 import { useDebounced } from '@/lib/hooks'
 import { pagesQuery } from '@/lib/pages'
@@ -343,9 +343,12 @@ function Palette({
           run: go('/p/$key/board', { key: p.key }),
         })
     }
+    let pageCount = 0
     for (const pg of (pageText && pages) || []) {
       if (named.has('page:' + pg.id)) continue
-      if (out.filter((o) => o.group === 'Pages').length >= 8) break
+      if (pageCount >= 8) break
+      named.add('page:' + pg.id)
+      pageCount++
       out.push({
         id: 'pg:' + pg.id,
         group: 'Pages',
@@ -356,19 +359,71 @@ function Palette({
         run: go('/pages/$id', { id: String(pg.id) }),
       })
     }
-    for (const g of (pageText && knowledge?.groups) || [])
+    for (const g of (pageText && knowledge?.groups) || []) {
+      if (g.kind !== 'page') continue
       for (const h of g.hits) {
-        if (named.has(`${g.kind}:${h.id}`)) continue
+        if (named.has('page:' + h.id)) continue
+        if (pageCount >= 8) break
+        named.add('page:' + h.id)
+        pageCount++
         out.push({
-          id: `${g.kind}:${h.id}`,
-          group: g.kind === 'design' ? 'Design notes' : 'Glossary',
+          id: 'pg:' + h.id,
+          group: 'Pages',
           label: h.title,
           text: h.title,
-          icon: g.kind === 'design' ? <KindIcon kind={h.sub ?? 'note'} /> : <BookA />,
-          hint: <span className="text-xs text-subtle">{h.project_key ?? 'global'}</span>,
-          run: go(g.kind === 'design' ? '/design/$id' : '/glossary/$id', { id: String(h.id) }),
+          icon: <FileText />,
+          hint: <span className="text-xs text-subtle">{h.project_key ?? 'personal'}</span>,
+          run: go('/pages/$id', { id: String(h.id) }),
         })
       }
+    }
+    for (const g of (pageText && knowledge?.groups) || []) {
+      if (g.kind === 'page') continue
+      const group =
+        g.kind === 'request'
+          ? 'Requests'
+          : g.kind === 'design'
+            ? 'Design notes'
+            : g.kind === 'glossary'
+              ? 'Glossary'
+              : null
+      if (!group) continue
+      for (const h of g.hits) {
+        const key = `${g.kind}:${h.id}`
+        if (named.has(key)) continue
+        named.add(key)
+        const id = String(h.id)
+        out.push({
+          id: key,
+          group,
+          label:
+            g.kind === 'request' && h.key ? (
+              <span className="flex min-w-0 items-center gap-2">
+                <span className="shrink-0 text-xs tabular-nums text-subtle">{h.key}</span>
+                <span className="truncate">{h.title}</span>
+              </span>
+            ) : (
+              h.title
+            ),
+          text: h.key ? `${h.key} ${h.title}` : h.title,
+          icon:
+            g.kind === 'request' ? (
+              <Inbox />
+            ) : g.kind === 'design' ? (
+              <KindIcon kind={h.sub ?? 'note'} />
+            ) : (
+              <BookA />
+            ),
+          hint: <span className="text-xs text-subtle">{h.project_key ?? 'global'}</span>,
+          run:
+            g.kind === 'request'
+              ? go('/requests/$code', { code: h.key ?? id })
+              : g.kind === 'design'
+                ? go('/design/$id', { id })
+                : go('/glossary/$id', { id }),
+        })
+      }
+    }
     for (const v of views)
       if (match(v.name))
         out.push({
@@ -395,12 +450,14 @@ function Palette({
           ),
           text: ask,
           icon: <Sparkles />,
-          run: () =>
+          run: () => {
+            queueAssistantAsk(a.id, ask)
             navigate({
               to: '/assistant/$id',
               params: { id: String(a.id) },
-              search: { ask, send: '1' },
-            }),
+              search: {},
+            })
+          },
         })
       else if (match(`chat ${a.name} assistant`))
         out.push({

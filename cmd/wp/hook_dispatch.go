@@ -180,8 +180,17 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	switch kind {
 	case harness.KindEvent:
 		var slashRep harness.Reply
-		if in.HookEventName == harness.EventSessionStart && filepath.IsAbs(in.Cwd) {
-			c.rememberSessionRoot(in.SessionID, in.Cwd)
+		if in.HookEventName == harness.EventSessionStart {
+			if filepath.IsAbs(in.Cwd) {
+				c.rememberSessionRoot(in.SessionID, in.Cwd)
+			}
+			// Only PreInvocation harnesses (Antigravity) track per-turn prompt
+			// digests here; clear the continuation flag alongside it so an
+			// empty prevHash cannot match a fresh prompt as a continuation.
+			if caps.DeferredContextHook {
+				c.clearHarnessPrompt(in.SessionID)
+				c.clearHarnessContinuation(in.SessionID)
+			}
 		}
 		if in.HookEventName == harness.EventUserPromptSubmit {
 			// Codex fires UserPromptSubmit for spawned subagents with agent_id
@@ -222,31 +231,35 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	case harness.KindPreInvocation:
 		// Antigravity fires PreInvocation before every model call in a turn.
 		// initialNumSteps grows with trajectory steps inside one turn, so key
-		// turn deduplication on sha256(lastUserInput) alone (never storing raw
-		// prompt text) and clear it on Stop; suppress Stop-hook continuations
-		// so they never clear unattended state or rerun /wp commands.
+		// turn deduplication on sha256(lastUserInput) (never storing raw prompt
+		// text) plus per-turn invocationNum/step/ended metadata (WP-2166);
+		// suppress Stop-hook continuations so they never clear unattended state
+		// or rerun /wp commands.
 		var parts []string
 		var postFns []func()
 		pHash := promptDigest(in.Prompt)
 		isContinuation := false
 		if in.SessionID != "" && pHash != "" {
 			prevHash := c.lastHarnessPrompt(in.SessionID)
-			if _, h, ok := strings.Cut(prevHash, "|"); ok {
-				prevHash = h
-			}
+			// Only the harness's own continuation flag lets a prompt with no
+			// recorded predecessor count as a continuation: a stored
+			// continuation whose prompt entry is gone (evicted, or written by
+			// an older wp) must not swallow whatever the person types next
+			// (2786.2, 2786.3). A background continuation stores the prompt
+			// itself, so consumeMatchingContinuation still matches its resume.
 			if c.consumeMatchingContinuation(in.SessionID, pHash) ||
-				((ev.StopHookActive || c.hasHarnessContinuation(in.SessionID)) && (prevHash == pHash || prevHash == "")) {
+				(ev.StopHookActive && (prevHash == pHash || prevHash == "")) ||
+				(prevHash == pHash && c.hasHarnessContinuation(in.SessionID)) {
 				isContinuation = true
 				c.clearHarnessContinuation(in.SessionID)
-				if prevHash != pHash {
-					c.rememberHarnessPrompt(in.SessionID, pHash)
-				}
+				c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			}
 		}
-		isNewPrompt := !isContinuation && in.SessionID != "" && pHash != "" && c.isNewHarnessPrompt(in.SessionID, pHash)
+		isNewPrompt := !isContinuation && in.SessionID != "" && pHash != "" && c.isNewHarnessTurn(in.SessionID, pHash, ev)
 		// A pending turn stop (wp ship's, from PostToolUse) ends the turn it
 		// was set in; a person's new prompt starts another, which it doesn't.
 		if stopReason := c.takeDeferredStop(in.SessionID); stopReason != "" && !isNewPrompt {
+			c.markHarnessTurnEnded(in.SessionID)
 			writeAdapterReply(stdout, adapter, harness.Reply{
 				Event:      harness.EventPreInvocation,
 				RawEvent:   in.RawEvent,
@@ -259,15 +272,19 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// no /wp command in it runs, and it isn't a person's prompt.
 		if isNewPrompt && c.isSubagentPrompt(pHash) {
 			c.clearHarnessContinuation(in.SessionID)
-			c.rememberHarnessPrompt(in.SessionID, pHash)
+			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			isNewPrompt = false
 		}
 		if isNewPrompt {
-			c.clearHarnessContinuation(in.SessionID)
+			// The pending continuation is dropped only once this prompt
+			// starts a turn: a /wp command or a prompt the server stops
+			// starts none, and background work still resumes the old turn
+			// (2786.4).
 			promptIn := in
 			promptIn.HookEventName = harness.EventUserPromptSubmit
 			slashRep := evalHookSlash(c, promptIn)
 			if slashRep.StopTurn {
+				c.markHarnessTurnEnded(in.SessionID)
 				slashRep.Event = harness.EventPreInvocation
 				writeAdapterReply(stdout, adapter, slashRep)
 				return
@@ -283,18 +300,22 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 				if slashRep.Context != "" {
 					c.addDeferredHookNote(in.SessionID, slashRep.Context)
 				}
+				c.markHarnessTurnEnded(in.SessionID)
 				evRep.Event = harness.EventPreInvocation
 				writeAdapterReply(stdout, adapter, evRep)
 				runPostWrite(postFns...)
 				return
 			}
-			c.rememberHarnessPrompt(in.SessionID, pHash)
+			c.clearHarnessContinuation(in.SessionID)
+			c.rememberHarnessTurn(in.SessionID, pHash, ev)
 			if slashRep.Context != "" {
 				parts = append(parts, slashRep.Context)
 			}
 			if evRep.Context != "" {
 				parts = append(parts, evRep.Context)
 			}
+		} else if !isContinuation && in.SessionID != "" && pHash != "" {
+			c.advanceHarnessTurn(in.SessionID, ev)
 		}
 		if deferred := c.takeDeferredHookNotes(in.SessionID); deferred != "" {
 			parts = append(parts, deferred)
@@ -397,6 +418,9 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		runPostWrite(postFns...)
 
 	case harness.KindPostTool:
+		if caps.DeferredContextHook {
+			c.touchHarnessPrompt(in.SessionID)
+		}
 		var postFns []func()
 		if in.ToolName == harness.ToolRead {
 			c.keepScreenshot(in)
@@ -464,23 +488,39 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 		// The event and the reply come first, the usage report after: it
 		// makes requests of its own, and a slow server must not cost the
 		// turn's end or its continuation (Audit 2460.13, 2501.6).
+		// Background work still runs: Antigravity calls the model again when
+		// it ends, with the same last prompt, which is no new one. Arm that
+		// before the event's server requests, so a slow server or a Stop hook
+		// cut off at its timeout cannot lose it (2786.5). It lasts
+		// harnessBackgroundTTL, past the 30m prompt TTL (2784.1), but not
+		// for ever (2786.1).
+		bgRunning := ev.FullyIdle != nil && !*ev.FullyIdle
+		bgArmed := false
+		if bgRunning {
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
+				bgArmed = c.setBackgroundContinuation(in.SessionID, h)
+			}
+		}
 		rep, post := evalHookEvent(c, in, noPrompts)
 		// The turn is over: a stop wp ship left for it has nothing to end.
 		_ = c.takeDeferredStop(in.SessionID)
 		switch {
 		case rep.Decision == "continue" && rep.Reason != "":
-			c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
-		case ev.FullyIdle != nil && !*ev.FullyIdle:
-			// Background work still runs: Antigravity calls the model again
-			// when it ends, with the same last prompt, which is no new one.
-			if h := c.lastHarnessPrompt(in.SessionID); h != "" {
-				if _, after, ok := strings.Cut(h, "|"); ok {
-					h = after
-				}
-				c.setHarnessContinuation(in.SessionID, h)
+			if bgRunning {
+				// Even with a Stop continue reply, Antigravity may resume
+				// with the last prompt only when the background work ends
+				// (2785.1).
+				c.setBackgroundContinuation(in.SessionID, promptDigest(rep.Reason))
+			} else {
+				c.setHarnessContinuation(in.SessionID, promptDigest(rep.Reason))
+			}
+		case bgRunning:
+			if h := c.lastHarnessPrompt(in.SessionID); h != "" && !bgArmed {
+				c.setBackgroundContinuation(in.SessionID, h)
 			}
 		default:
 			c.clearHarnessPrompt(in.SessionID)
+			c.clearHarnessContinuation(in.SessionID)
 		}
 		if rep.Event == "" {
 			rep.Event = harness.EventStop
@@ -499,6 +539,8 @@ func hookRun(c *cli, adapter harness.Adapter, kind string, stdin io.Reader, stdo
 	case harness.KindSessionEnd:
 		// As at Stop: SessionEnd has 2 s, so it is sent before the usage
 		// report's requests, which run on in a process of their own.
+		c.clearHarnessPrompt(in.SessionID)
+		c.clearHarnessContinuation(in.SessionID)
 		rep, post := evalHookEvent(c, in, noPrompts)
 		writeAdapterReply(stdout, adapter, rep)
 		c.reportTaskUsageAfter(in, caps)
