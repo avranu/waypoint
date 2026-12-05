@@ -82,24 +82,76 @@ func forgeLogID(f *Forge) int64 {
 	return f.ID
 }
 
+// forgeLoginKind classifies a login on a forge's People list: unlisted
+// (outside), an admin-listed agent account (user_id NULL), or a Waypoint
+// person (user_id set).
+type forgeLoginKind int
+
+const (
+	forgeLoginOutside forgeLoginKind = iota
+	forgeLoginAgentAcct
+	forgeLoginPerson
+)
+
+// forgeAccountErr looks up login in forge_people on f. Only sql.ErrNoRows (or
+// a nil forge / empty login) is forgeLoginOutside; a failed read is an error.
+func (s *Service) forgeAccountErr(ctx context.Context, q queryer, f *Forge, login string) (kind forgeLoginKind, personOnly bool, err error) {
+	login = strings.TrimSpace(login)
+	if f == nil || login == "" {
+		return forgeLoginOutside, false, nil
+	}
+	var uid sql.NullInt64
+	var only bool
+	if err := q.QueryRowContext(ctx, `SELECT user_id, person_only FROM forge_people WHERE forge_id = ? AND login = ?`, f.ID, login).Scan(&uid, &only); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return forgeLoginOutside, false, nil
+		}
+		return forgeLoginOutside, false, err
+	}
+	if !uid.Valid {
+		return forgeLoginAgentAcct, false, nil
+	}
+	return forgeLoginPerson, only, nil
+}
+
+// isForgePerson reports whether login is mapped to a Waypoint person (user_id
+// IS NOT NULL) on f. Doubt (empty login, nil forge, or failed read) returns
+// false (fail closed).
+func (s *Service) isForgePerson(ctx context.Context, q queryer, f *Forge, login string) bool {
+	kind, _, err := s.forgeAccountErr(ctx, q, f, login)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read whether a forge login is a person", "forge", forgeLogID(f), "err", err)
+		}
+		return false
+	}
+	return kind == forgeLoginPerson
+}
+
+// isForgeAgentLoginErr reports whether login is listed on f as an agent's own
+// account (user_id IS NULL). A failed read is returned as an error.
+func (s *Service) isForgeAgentLoginErr(ctx context.Context, q queryer, f *Forge, login string) (bool, error) {
+	kind, _, err := s.forgeAccountErr(ctx, q, f, login)
+	if err != nil {
+		return false, err
+	}
+	return kind == forgeLoginAgentAcct, nil
+}
+
 // forgeWriterErr is forgeWriter with a failed read as an error: only a login
 // that is no person's (sql.ErrNoRows) is outside.
 func (s *Service) forgeWriterErr(ctx context.Context, q queryer, f *Forge, login string) (outside bool, agent string, err error) {
-	login = strings.TrimSpace(login)
-	if f == nil || login == "" {
-		return true, "", nil
-	}
-	var only bool
-	if err := q.QueryRowContext(ctx, `SELECT person_only FROM forge_people WHERE forge_id = ? AND login = ?`, f.ID, login).Scan(&only); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return true, "", nil
-		}
+	kind, only, err := s.forgeAccountErr(ctx, q, f, login)
+	if err != nil {
 		return false, "", err
 	}
-	if only {
+	if kind == forgeLoginOutside {
+		return true, "", nil
+	}
+	if kind == forgeLoginPerson && only {
 		return false, "", nil
 	}
-	return false, forgeLoginAgent(login), nil
+	return false, forgeLoginAgent(strings.TrimSpace(login)), nil
 }
 
 // forgeLoginAgent is who text from a forge login agents may write as counts

@@ -789,7 +789,7 @@ func (c *StepCtx) fixCIGate(pr *PullRequest) string {
 		}
 		return ""
 	}
-	return c.S.runnerGate(c.Ctx, c.Automation.ProjectID, pr.Repo, fp)
+	return c.S.runnerGateFor(c.Ctx, pr.ForgeID, c.Automation.ProjectID, pr.Repo, fp)
 }
 
 func fixCI(c *StepCtx) error {

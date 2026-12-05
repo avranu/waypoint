@@ -1344,6 +1344,23 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 		}
 		return
 	}
+	if pr.Outside {
+		if b.JobID != 0 {
+			if !s.withdrawQueuedRound(ctx, b, pr, b.JobID) {
+				s.cancelStepJob(context.WithoutCancel(ctx), b.JobID, "The pull request is from outside and waits for a person to approve it.")
+				if err := s.setBabysit(ctx, b, map[string]any{"job_id": nil}); err != nil && readFault(err) {
+					s.log.WarnContext(ctx, "clear cancelled babysit job on outside pull request", "pr", pr.ID, "job", b.JobID, "err", err)
+				}
+				b.JobID = 0
+			}
+		}
+		if pr.QueuedAt != nil {
+			s.leaveQueueWhy(ctx, pr, "from outside; waiting for a person to approve it")
+			s.nudgeLine(ctx, pr)
+		}
+		s.setState(ctx, b, pr, BabysitNeedsPerson, "from outside; waiting for a person to approve it")
+		return
+	}
 	// Don't act on the comments of before a review that just arrived: the
 	// run coalescing its burst does this step once it has read them.
 	if !sync {

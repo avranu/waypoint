@@ -351,6 +351,7 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 		}
 	}
 	var mergeableCleared bool
+	var reheld, reholdQueued, reholdGateGreen bool
 	var renumberRetroOld *PullRequest
 	var renumberRetroSHA string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -459,8 +460,14 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 				renumberRetroOld, renumberRetroSHA = old, pr.HeadSHA
 			}
 		}
+		wasQueued := pr.QueuedAt != nil
 		if err := s.screenPull(ctx, t, voice, pr, fp); err != nil {
 			return err
+		}
+		if pr.Outside {
+			reheld = old != nil && !old.Outside
+			reholdQueued = wasQueued
+			reholdGateGreen = pr.HeadSHA != "" && pr.gateSHA == pr.HeadSHA && pr.GateState == GatePending && pr.gateNote != outsideGateNote
 		}
 		if fp.wipAuto || s.ownDraftComing(f.ID, repo, fp) {
 			if _, err := t.ExecContext(ctx, `UPDATE pull_requests SET wip_auto = 1 WHERE id = ?`, pr.ID); err != nil {
@@ -560,6 +567,22 @@ func (s *Service) recordPR(ctx context.Context, f *Forge, repo string, fp *Forge
 			s.goBG(func() { s.requestPRAudit(bg, prID) })
 		}
 	}
+	if err == nil && out != nil && (reheld || reholdQueued || reholdGateGreen) {
+		bg, prCopy := withoutLineLocks(context.WithoutCancel(ctx)), out
+		if reheld {
+			s.goBG(func() { s.babysitStep(bg, prCopy.ID, false) })
+		}
+		if reholdQueued {
+			s.goBG(func() { s.nudgeLine(bg, prCopy) })
+		}
+		if reholdGateGreen {
+			s.goBG(func() {
+				if perr := s.revokeOutsideGate(bg, prCopy.ID); perr != nil && readFault(perr) {
+					s.log.WarnContext(bg, "revoke stale review gate on re-held outside pull request", "repo", prCopy.Repo, "number", prCopy.Number, "err", perr)
+				}
+			})
+		}
+	}
 	return out, err
 }
 
@@ -617,7 +640,7 @@ func (s *Service) onPRComment(ctx context.Context, f *Forge, repo string, number
 	if m == nil || strings.Contains(c.Body, "<!-- waypoint") {
 		return
 	}
-	if s.prVoice(ctx, f).outside(ctx, s.db.R, c.Author) {
+	if !s.prVoice(ctx, f).isPerson(ctx, s.db.R, c.Author) {
 		return
 	}
 	projects, err := s.botProjects(ctx, f.ID, repo)
@@ -651,11 +674,17 @@ func (s *Service) onPRComment(ctx context.Context, f *Forge, repo string, number
 	case "help":
 		_, _ = cl.PostPRComment(ctx, bf, repo, number, botHelp+"\n<!-- waypoint help -->")
 	case "check":
+		if pr.Outside {
+			return
+		}
 		_, _ = cl.React(ctx, bf, repo, number, c.ID, "eyes")
 		s.checkPR(ctx, pr.ID, "command")
 		s.refreshPRChecks(ctx, pr.ID)
 		_, _ = cl.React(ctx, bf, repo, number, c.ID, "+1")
 	default:
+		if pr.Outside {
+			return
+		}
 		err := s.write(ctx, SystemActor(), func(t *tx) error {
 			for _, pid := range projects {
 				t.emit(&Event{Kind: EvPRCommand, ProjectID: pid, New: cmd,
