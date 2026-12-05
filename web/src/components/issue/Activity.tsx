@@ -21,10 +21,23 @@ import { MarkdownEditor } from './Description'
 import { MarkdownField } from '@/components/editor/MarkdownField'
 import type { Comment, IssueDetail, TextRef, WEvent } from '@/lib/types'
 
-type Tab = 'comments' | 'history' | 'time'
+export type ActivityTab = 'comments' | 'history' | 'time'
+type Tab = ActivityTab
 
-export function IssueActivity({ issue }: { issue: IssueDetail }) {
-  const [tab, setTab] = useState<Tab>('comments')
+/** The comments, history and time of a task. tab/onTab let the page know
+ * whether the comments are on screen (the safety release needs them read). */
+export function IssueActivity({
+  issue,
+  tab: shown,
+  onTab,
+}: {
+  issue: IssueDetail
+  tab?: ActivityTab
+  onTab?: (t: ActivityTab) => void
+}) {
+  const [own, setOwn] = useState<Tab>('comments')
+  const tab = shown ?? own
+  const setTab = onTab ?? setOwn
   const comments = useQuery(q.comments(issue.key))
   return (
     <div>

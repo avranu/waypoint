@@ -63,7 +63,7 @@ import {
 } from './pickers'
 import { useIssueEdit } from './edit'
 import { MarkdownEditor } from './Description'
-import { IssueActivity } from './Activity'
+import { IssueActivity, type ActivityTab } from './Activity'
 import { LinksBlock, RelationsBlock, SharePanel } from './Connections'
 import { DeliveryBanner } from '@/components/delivery'
 import { IssuePipelineStrip } from './IssuePipelineStrip'
@@ -174,6 +174,17 @@ function Loaded({
   const hidden = ['sub-issue', 'file', 'link', 'relation', 'knowledge'].filter((k) => !visible(k))
   const [tab, setTab] = useIssueTab()
   const details = tab === 'details'
+  const [activityTab, setActivityTab] = useState<ActivityTab>('comments')
+  const comments = useQuery(q.comments(issue.key))
+  // The safety hash covers the title, the unreviewed description and every
+  // unreviewed comment; it is offered only while all of them are on screen,
+  // as wp show does (WP-1361): Summary shows a clamp of the description.
+  const textShown = details && activityTab === 'comments' && comments.isSuccess
+  // A pending screen is read only for open, published tasks (runScreen); on
+  // a closed task or a draft nothing waits on it, so it says nothing.
+  const safetyShown =
+    issue.safety?.verdict === 'hold' ||
+    (issue.safety?.verdict === 'pending' && !closed && !issue.draft)
   useEffect(() => {
     if (!details) setStarting('')
   }, [details])
@@ -241,7 +252,7 @@ function Loaded({
                 className="mt-1 flex"
               />
             )}
-            {(issue.safety?.verdict === 'hold' || issue.safety?.verdict === 'pending') && (
+            {safetyShown && issue.safety && (
               <p
                 className={clsx(
                   'mt-1 flex items-start gap-1 text-xs',
@@ -257,7 +268,20 @@ function Loaded({
                   Releasing the safety screen lets agents take it without marking it reviewed;
                   marking it reviewed also releases it.{' '}
                   {/* Pending screens are released here too: the Queue's "Read to release" lands here for both (WP-1361). */}
-                  {editable && issue.safety.hash && (
+                  {editable && issue.safety.hash && !textShown && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setTab('details')
+                        setActivityTab('comments')
+                      }}
+                      title="Releasing says you read what the agent wrote: show the whole description and the comments first"
+                      className="inline-flex items-center gap-0.5 rounded px-1 align-baseline font-medium text-accent hover:bg-hover"
+                    >
+                      Read it all to release
+                    </button>
+                  )}
+                  {editable && issue.safety.hash && textShown && (
                     <button
                       type="button"
                       disabled={releaseSafety.isPending}
@@ -470,7 +494,7 @@ function Loaded({
               <WorkLogBlock issueKey={issue.key} editable={editable} />
             </>
           )}
-          <IssueActivity issue={issue} />
+          <IssueActivity issue={issue} tab={activityTab} onTab={setActivityTab} />
         </div>
         <aside className="hidden w-72 shrink-0 @4xl:block">
           <div className="sticky top-2">
