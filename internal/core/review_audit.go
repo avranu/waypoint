@@ -1023,6 +1023,25 @@ func (s *Service) roundTodo(ctx context.Context, a *CodeAudit) []CodeAuditFindin
 			todo = append(todo, f)
 		}
 	}
+	// When a review round reuses one half of a paired first-head PR audit
+	// (prAuditAtHead), include the paired finished sibling's undecided findings
+	// too so the round's prompt and verdict cover both audits (Audit #2836.1).
+	if a.Purpose == "" && a.PRID != nil {
+		if peerKey := prAuditPeerKey(a.requestKey); peerKey != "" {
+			var peerID int64
+			if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND request_key = ? AND status = ?`,
+				*a.PRID, peerKey, AuditDone).Scan(&peerID) == nil && peerID != 0 && peerID != a.ID {
+				peer := &CodeAudit{ID: peerID}
+				if s.loadFindings(ctx, peer) == nil {
+					for _, f := range peer.Findings {
+						if findingToDo(f) && !given[f.ID] {
+							todo = append(todo, f)
+						}
+					}
+				}
+			}
+		}
+	}
 	return todo
 }
 

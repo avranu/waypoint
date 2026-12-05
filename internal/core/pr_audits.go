@@ -330,12 +330,7 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 	}
 	var prep2 *preparedAudit
 	if secondIn != nil {
-		p2, serr := s.preparePairedSecondAudit(ctx, prep1, *secondIn)
-		if serr != nil {
-			s.log.Info("second first-head audit skipped", "repo", pr.Repo, "number", pr.Number, "err", serr)
-		} else {
-			prep2 = p2
-		}
+		prep2 = preparePairedSecondAudit(prep1, *secondIn)
 	}
 	var ref string
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
@@ -376,19 +371,14 @@ func (s *Service) requestHeadAudit(ctx context.Context, pr *PullRequest) (bool, 
 	return false, nil
 }
 
-// preparePairedSecondAudit builds the second first-head audit directly from
-// prep1's already-validated PR snapshot, repo, and prompt ("Same prompt, one
-// ledger", WP-1938) so no second forge GetPR call can fail transiently and
-// silently leave the first head with only one audit (Audit #2832.4).
-func (s *Service) preparePairedSecondAudit(ctx context.Context, prep1 *preparedAudit, in AuditInput) (*preparedAudit, error) {
-	if prep1 == nil || len(in.chain) == 0 {
-		return nil, nil
-	}
-	if len(in.chain) > auditMaxModels {
-		return nil, invalid("an audit can try at most %d models", auditMaxModels)
-	}
-	if why := s.auditRunnersWhy(ctx, prep1.owner, in.chain); why != "" {
-		return nil, invalid("%s", why)
+// preparePairedSecondAudit builds the second first-head audit purely in memory
+// from prep1's already-validated PR snapshot, repo, and prompt ("Same prompt,
+// one ledger", WP-1938) and planFirstHeadPRAudits's already-validated chain.
+// Making zero additional forge or database reads guarantees a transient error
+// cannot silently leave the first head with only one audit (Audits #2832.4, #2836.2).
+func preparePairedSecondAudit(prep1 *preparedAudit, in AuditInput) *preparedAudit {
+	if prep1 == nil || len(in.chain) == 0 || len(in.chain) > auditMaxModels {
+		return nil
 	}
 	aCopy := *prep1.audit
 	aCopy.chain = slices.Clone(in.chain)
@@ -407,7 +397,7 @@ func (s *Service) preparePairedSecondAudit(ctx context.Context, prep1 *preparedA
 	p2.modelsJSON = string(models)
 	p2.targetFamily = strings.ToLower(strings.TrimSpace(in.targetFamily))
 	p2.noOpenLLMsFeedback = in.noOpenLLMsFeedback
-	return &p2, nil
+	return &p2
 }
 
 // planFirstHeadPRAudits selects the side-by-side second full audit for a pull

@@ -927,6 +927,48 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 			t.Fatalf("prAuditAtHead = %d, want running sibling #%d instead of premature clean #%d", got, a2.ID, audits[0].ID)
 		}
 	})
+
+	t.Run("roundTodo includes findings from both paired first-head audits", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		taskGateway(t, be.s)
+		box := be.dualAuditBox("cursor")
+		be.auditOn()
+		pr := be.openMine()
+
+		audits := be.prAuditRows(pr.ID)
+		if len(audits) != 2 {
+			t.Fatalf("expected 2 audits, got %d", len(audits))
+		}
+		a1, a2 := audits[0], audits[1]
+		c1 := be.takeAudit(box)
+		c2 := be.takeAudit(box)
+		claim1, claim2 := c1, c2
+		if agentJobOf(t, c1).CLI == GatewayCLI {
+			claim1, claim2 = c2, c1
+		}
+		be.finishAudit(claim1, "done", [2]string{"high", "Defect from first audit"})
+		be.finishAudit(claim2, "done", [2]string{"medium", "Defect from second audit"})
+
+		gotID, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
+		if err != nil || gotID != a1.ID {
+			t.Fatalf("prAuditAtHead = (%d, %v), want primary #%d", gotID, err, a1.ID)
+		}
+		adopted, err := be.s.auditRow(be.ctx, gotID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := be.s.loadFindings(be.ctx, adopted); err != nil {
+			t.Fatal(err)
+		}
+		todo := be.s.roundTodo(be.ctx, adopted)
+		wantID1 := itoa64(a1.ID) + ".1"
+		wantID2 := itoa64(a2.ID) + ".1"
+		if len(todo) != 2 ||
+			!slices.ContainsFunc(todo, func(f CodeAuditFinding) bool { return f.ID == wantID1 }) ||
+			!slices.ContainsFunc(todo, func(f CodeAuditFinding) bool { return f.ID == wantID2 }) {
+			t.Fatalf("roundTodo on adopted paired audit = %+v, want both %s and %s", todo, wantID1, wantID2)
+		}
+	})
 }
 
 type oneGetPRForge struct {
