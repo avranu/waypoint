@@ -740,7 +740,7 @@ func TestFirstHeadDualAuditsHoldPastQueueWaitAfterPeerFinishes(t *testing.T) {
 }
 
 // Requeuing an old-head :2 audit after a push (when nothing finished on the old
-// head) must create a primary audit for the new head, not a solitary :2 audit.
+// head) must plan the full first-head pair for the new head (Audit #2839.6).
 func TestFirstHeadDualAuditsRequeueOldHeadSecondAfterPushPlansPrimary(t *testing.T) {
 	be := newBabysitEnv(t)
 	taskGateway(t, be.s)
@@ -765,11 +765,16 @@ func TestFirstHeadDualAuditsRequeueOldHeadSecondAfterPushPlansPrimary(t *testing
 		t.Fatal(err)
 	}
 	wantKey := "pr-audit:" + itoa64(pr.ID) + ":8888888bbbb"
+	wantSecondKey := wantKey + ":2"
 	if replRow.requestKey != wantKey {
 		t.Fatalf("new-head requeue key = %q, want primary %q", replRow.requestKey, wantKey)
 	}
 	if strings.Join(replRow.Models, " ") != "cursor/grok-4.7-high cursor/grok-4.7-medium gateway/audit" {
 		t.Fatalf("new-head requeue models = %v, want full default chain", replRow.Models)
+	}
+	var secondID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM code_audits WHERE request_key = ?`, wantSecondKey).Scan(&secondID); err != nil || secondID == 0 {
+		t.Fatalf("expected paired second audit %q to be created alongside new-head requeue, got id=%d err=%v", wantSecondKey, secondID, err)
 	}
 }
 
@@ -865,9 +870,9 @@ func TestFirstHeadDualAuditsLatePeerFindingsSurviveFollowUp(t *testing.T) {
 	})
 }
 
-// prAuditAtHead must prefer a finished audit with findings over a clean sibling
-// and must NOT adopt a clean sibling while its paired first-head audit is still
-// running (WP-2037, Audit #2832.3).
+// prAuditAtHead may only adopt a paired first-head PR audit when BOTH halves
+// are done and at most ONE half has findings; it must skip incomplete pairs and
+// pairs where both halves reported findings (WP-2037, Audits #2832.3, #2839.1-3).
 func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 	t.Run("prefers finished audit with findings over clean sibling", func(t *testing.T) {
 		be := newBabysitEnv(t)
@@ -899,7 +904,7 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 		}
 	})
 
-	t.Run("clean finished audit waits for still-running paired sibling", func(t *testing.T) {
+	t.Run("skips paired audits while a sibling is still running", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		taskGateway(t, be.s)
 		box := be.dualAuditBox("cursor")
@@ -910,25 +915,26 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 		if len(audits) != 2 {
 			t.Fatalf("expected 2 audits, got %d", len(audits))
 		}
-		a2 := audits[1]
 		c1 := be.takeAudit(box)
 		c2 := be.takeAudit(box)
 		claim1 := c1
 		if agentJobOf(t, c1).CLI == GatewayCLI {
 			claim1 = c2
 		}
-		be.finishAudit(claim1, "done")
 
-		got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
-		if err != nil {
-			t.Fatal(err)
+		// Both running: must not adopt either half.
+		if got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil); err != nil || got != 0 {
+			t.Fatalf("prAuditAtHead while both running = (%d, %v), want (0, nil)", got, err)
 		}
-		if got != a2.ID {
-			t.Fatalf("prAuditAtHead = %d, want running sibling #%d instead of premature clean #%d", got, a2.ID, audits[0].ID)
+
+		// First finishes clean while second is still running: must not adopt either half.
+		be.finishAudit(claim1, "done")
+		if got, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil); err != nil || got != 0 {
+			t.Fatalf("prAuditAtHead while sibling running = (%d, %v), want (0, nil)", got, err)
 		}
 	})
 
-	t.Run("roundTodo includes findings from both paired first-head audits", func(t *testing.T) {
+	t.Run("skips paired audits when both finished halves have findings", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		taskGateway(t, be.s)
 		box := be.dualAuditBox("cursor")
@@ -939,7 +945,6 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 		if len(audits) != 2 {
 			t.Fatalf("expected 2 audits, got %d", len(audits))
 		}
-		a1, a2 := audits[0], audits[1]
 		c1 := be.takeAudit(box)
 		c2 := be.takeAudit(box)
 		claim1, claim2 := c1, c2
@@ -950,25 +955,111 @@ func TestFirstHeadDualAuditsPrAuditAtHeadPrefersFindings(t *testing.T) {
 		be.finishAudit(claim2, "done", [2]string{"medium", "Defect from second audit"})
 
 		gotID, err := be.s.prAuditAtHead(be.ctx, pr, "claude-opus-4-6", reviewFloorBar, nil)
-		if err != nil || gotID != a1.ID {
-			t.Fatalf("prAuditAtHead = (%d, %v), want primary #%d", gotID, err, a1.ID)
-		}
-		adopted, err := be.s.auditRow(be.ctx, gotID)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := be.s.loadFindings(be.ctx, adopted); err != nil {
-			t.Fatal(err)
-		}
-		todo := be.s.roundTodo(be.ctx, adopted)
-		wantID1 := itoa64(a1.ID) + ".1"
-		wantID2 := itoa64(a2.ID) + ".1"
-		if len(todo) != 2 ||
-			!slices.ContainsFunc(todo, func(f CodeAuditFinding) bool { return f.ID == wantID1 }) ||
-			!slices.ContainsFunc(todo, func(f CodeAuditFinding) bool { return f.ID == wantID2 }) {
-			t.Fatalf("roundTodo on adopted paired audit = %+v, want both %s and %s", todo, wantID1, wantID2)
+		if err != nil || gotID != 0 {
+			t.Fatalf("prAuditAtHead when both halves have findings = (%d, %v), want (0, nil)", gotID, err)
 		}
 	})
+}
+
+// When all of the PR owner's runners are momentarily offline/restarting at PR
+// open, planning first-head audits must fall back to registered runner
+// capability so both first-head audits are still queued (Audit #2839.4).
+func TestFirstHeadDualAuditsOfflineRunnerAtPROpenStillPlansPair(t *testing.T) {
+	be := newBabysitEnv(t)
+	taskGateway(t, be.s)
+	be.dualAuditBox("cursor")
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE runners SET last_seen_at = 0`); err != nil {
+		t.Fatal(err)
+	}
+	be.auditOn()
+	pr := be.openMine()
+
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 first-head audits even while runner is momentarily offline, got %d", len(audits))
+	}
+	wantPrimary := "pr-audit:" + itoa64(pr.ID) + ":" + strings.ToLower(pr.HeadSHA)
+	if audits[0].requestKey != wantPrimary || audits[1].requestKey != wantPrimary+":2" {
+		t.Fatalf("keys = [%q, %q], want [%q, %q]", audits[0].requestKey, audits[1].requestKey, wantPrimary, wantPrimary+":2")
+	}
+}
+
+// Falling back onto a concrete-family slot not excluded by the paired audit's
+// untargeted gateway/audit (with unknown served_by) must defer until the peer
+// records served_by, then skip the slot if it matches the peer's family (Audit #2839.5).
+func TestFirstHeadDualAuditsConcreteFallbackDefersWhilePeerGatewayUnknown(t *testing.T) {
+	be := newBabysitEnv(t)
+	gw := taskGateway(t, be.s)
+	models := []string{"cursor/grok-4.7-high", "codex/gpt-5.3-codex", "gateway/audit"}
+	if _, err := be.s.SetAuditModelSettings(be.ctx, be.admin, AuditModelSettingsInput{Models: &models}); err != nil {
+		t.Fatal(err)
+	}
+	// At PR open only cursor + gateway are online, so Audit 1 has
+	// [cursor/grok-4.7-high, codex/gpt-5.3-codex, gateway/audit] and Audit 2
+	// starts on [gateway/audit] excluding only *claude* and *grok* (not *gpt*).
+	box := be.dualAuditBox("cursor")
+	be.auditOn()
+	pr := be.openMine()
+
+	audits := be.prAuditRows(pr.ID)
+	if len(audits) != 2 {
+		t.Fatalf("expected 2 audits, got %d", len(audits))
+	}
+	a1, a2 := audits[0], audits[1]
+	c1 := be.takeAudit(box)
+	c2 := be.takeAudit(box)
+	claim1, claim2 := c1, c2
+	if agentJobOf(t, c1).CLI == GatewayCLI {
+		claim1, claim2 = c2, c1
+	}
+	if agentJobOf(t, claim1).CLI != "cursor" || agentJobOf(t, claim2).CLI != GatewayCLI {
+		t.Fatalf("initial jobs = (%s, %s), want (cursor, gateway)", agentJobOf(t, claim1).CLI, agentJobOf(t, claim2).CLI)
+	}
+
+	// Bring a codex runner online before Audit 1 fails cursor/grok-4.7-high.
+	codexBox := be.dualAuditBox("codex")
+
+	// Fail Audit 1's cursor/grok-4.7-high while Audit 2's gateway/audit has no
+	// served_by yet and did not exclude *gpt*. Audit 1 reaches slot 1
+	// (codex/gpt-5.3-codex) and MUST defer instead of launching codex alongside
+	// an unknown-family gateway peer.
+	be.failJob(claim1, "cursor rate limit")
+	if w := be.env.poll(be.admin, codexBox, RunnerPoll{}); w.Job != nil {
+		t.Fatalf("Audit 1 launched concrete fallback %+v while peer gateway served_by was unknown", agentJobOf(t, w.Job))
+	}
+	cur1, err := be.s.auditRow(be.ctx, a1.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cur1.Status != AuditQueued || cur1.JobID != nil || cur1.Slot != 1 {
+		t.Fatalf("Audit 1 state = (status=%s job=%v slot=%d), want deferred at slot 1", cur1.Status, cur1.JobID, cur1.Slot)
+	}
+
+	// Now Audit 2's gateway task reports served_by = openai/gpt-5.4. Audit 1 must
+	// wake, skip codex/gpt-5.3-codex (same family), and enqueue gateway/audit
+	// excluding *gpt*.
+	archive := bytes.NewReader([]byte("tar-archive-bytes"))
+	v, err := be.s.StartGatewayTask(be.ctx, be.admin, claim2.ID, "Audit the PR.", archive, int64(archive.Len()))
+	if err != nil {
+		t.Fatalf("StartGatewayTask: %v", err)
+	}
+	gw.mu.Lock()
+	gw.tasks[v.ID].Status = "running"
+	gw.tasks[v.ID].ServedBy = "openai/gpt-5.4"
+	gw.mu.Unlock()
+	if _, err := be.s.GatewayTask(be.ctx, be.admin, claim2.ID); err != nil {
+		t.Fatalf("GatewayTask: %v", err)
+	}
+	be.s.Wait()
+
+	w := be.env.poll(be.admin, box, RunnerPoll{})
+	if w.Job == nil {
+		t.Fatalf("Audit 1 did not wake after Audit 2 (#%d) recorded served_by", a2.ID)
+	}
+	j := agentJobOf(t, w.Job)
+	if j.CLI != GatewayCLI || !slices.Contains(j.GatewayExclude, "*gpt*") {
+		t.Fatalf("Audit 1 woke with job CLI=%s Model=%s Exclude=%v, want gateway/audit excluding *gpt*", j.CLI, j.Model, j.GatewayExclude)
+	}
 }
 
 type oneGetPRForge struct {

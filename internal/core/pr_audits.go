@@ -424,12 +424,40 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 		})
 		return s.hasOnlineRunner(ctx, owner, JobAudit, raw)
 	}
+	// If all of owner's runners are momentarily offline/restarting at PR open,
+	// fall back to checking registered runner capability (auditRunnersWhy) so a
+	// brief restart doesn't permanently reduce the first head to a single audit
+	// (Audit #2839.4). When at least one runner is online, still require online
+	// runners so an offline secondary CLI doesn't stall the pair.
+	anyOnline := false
+	for _, m := range baseChain {
+		if m.CLI == GatewayCLI {
+			if s.gatewayAuditWhyFor(ctx, m.Model, "") == "" && probeOnline(m) {
+				anyOnline = true
+				break
+			}
+			continue
+		}
+		if probeOnline(m) {
+			anyOnline = true
+			break
+		}
+	}
+	cliCapable := func(m AgentModel) bool {
+		if anyOnline {
+			return probeOnline(m)
+		}
+		return s.auditRunnersWhy(ctx, owner, []AgentModel{m}) == ""
+	}
 	gwRunnable := func(model, targetFam string) bool {
 		if s.gatewayAuditWhyFor(ctx, model, targetFam) != "" {
 			return false
 		}
 		m := AgentModel{CLI: GatewayCLI, Model: model}
-		return s.auditRunnersWhy(ctx, owner, []AgentModel{m}) == "" && probeOnline(m)
+		if s.auditRunnersWhy(ctx, owner, []AgentModel{m}) != "" {
+			return false
+		}
+		return !anyOnline || probeOnline(m)
 	}
 	hasOtherRunnable := func(skipCLI string) bool {
 		for _, m := range baseChain {
@@ -442,7 +470,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if m.CLI == skipCLI {
 				continue
 			}
-			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && probeOnline(m) {
+			if !s.auditSpent.active(now, owner, m.CLI, m.Model) && cliCapable(m) {
 				return true
 			}
 		}
@@ -463,7 +491,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if s.auditSpent.active(now, owner, m.CLI, m.Model) && hasOtherRunnable(m.CLI) {
 				continue
 			}
-			if !probeOnline(m) {
+			if !cliCapable(m) {
 				continue
 			}
 		}
@@ -509,7 +537,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 				if !gwRunnable(m.Model, "") {
 					continue
 				}
-			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !probeOnline(m) {
+			} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliCapable(m) {
 				continue
 			}
 			if authorFam != "" && fam == authorFam {
@@ -540,7 +568,7 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 			if !gwRunnable(m.Model, "") {
 				continue
 			}
-		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !probeOnline(m) {
+		} else if s.auditSpent.active(now, owner, m.CLI, m.Model) || !cliCapable(m) {
 			continue
 		}
 		if authorFam != "" && fam == authorFam {
@@ -617,15 +645,18 @@ func (s *Service) planFirstHeadPRAudits(ctx context.Context, pr *PullRequest, ow
 
 // prAuditPeerState inspects the paired first-head PR audit (if any) of a so
 // advanceAuditNow can exclude the peer's model family on untargeted gateway
-// slots and avoid launching two concurrent untargeted gateway audits of the
-// same family (WP-2037).
-func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam string, deferWait bool) {
+// slots and avoid launching two concurrent audits of the same family (WP-2037).
+// When deferWait is true because the peer has an active untargeted gateway job
+// without served_by yet, peerExclude holds that job's GatewayExclude globs so a
+// concrete-family slot already excluded by the peer (such as cursor/grok-4.7-medium
+// after cursor/grok-4.7-high) can still run in parallel without deferring.
+func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam string, deferWait bool, peerExclude []string) {
 	if a == nil || a.Purpose != "" {
-		return "", false
+		return "", false, nil
 	}
 	peerKey := prAuditPeerKey(a.requestKey)
 	if peerKey == "" {
-		return "", false
+		return "", false, nil
 	}
 	var peerID, peerOwner int64
 	var status, targetFam, model, modelsJSON string
@@ -635,24 +666,24 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 		FROM code_audits WHERE request_key = ? AND purpose = ''`, peerKey).
 		Scan(&peerID, &peerOwner, &status, &targetFam, &model, &modelsJSON, &slot, &jobID, &retryAt)
 	if err != nil {
-		return "", false
+		return "", false, nil
 	}
 	if status != AuditQueued && status != AuditRunning && status != AuditDone {
-		return "", false
+		return "", false, nil
 	}
 	if fam := cmp(targetFam, modelFamilyOf(model)); fam != "" {
-		return fam, false
+		return fam, false, nil
 	}
 	if jobID.Valid {
 		var served string
 		if s.db.R.QueryRowContext(ctx, `SELECT served_by FROM gateway_tasks WHERE job_id = ? AND served_by != '' ORDER BY created_at DESC, rowid DESC LIMIT 1`, jobID.Int64).Scan(&served) == nil {
 			if fam := modelFamilyOf(served); fam != "" {
-				return fam, false
+				return fam, false, nil
 			}
 		}
 	}
 	if status == AuditDone {
-		return "", false
+		return "", false, nil
 	}
 	var chain []AgentModel
 	if modelsJSON != "" && json.Unmarshal([]byte(modelsJSON), &chain) == nil && len(chain) > 0 {
@@ -685,7 +716,7 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 		m := chain[idx]
 		if m.CLI != GatewayCLI || m.Model != gatewayAuditModel {
 			if fam := modelFamilyOf(auditModelName(m)); fam != "" {
-				return fam, false
+				return fam, false, nil
 			}
 		}
 	}
@@ -697,20 +728,23 @@ func (s *Service) prAuditPeerState(ctx context.Context, a *CodeAudit) (peerFam s
 	// active yet and will see our served_by/model when its retry wakes.
 	if jobID.Valid {
 		var jState string
-		if s.db.R.QueryRowContext(ctx, `SELECT state FROM runner_jobs WHERE id = ?`, jobID.Int64).Scan(&jState) == nil {
+		var jInput []byte
+		if s.db.R.QueryRowContext(ctx, `SELECT state, input FROM runner_jobs WHERE id = ?`, jobID.Int64).Scan(&jState, &jInput) == nil {
 			if jState == "running" || jState == "queued" {
-				return "", true
+				var aj AgentJob
+				_ = json.Unmarshal(jInput, &aj)
+				return "", true, aj.GatewayExclude
 			}
 		}
-		return "", false
+		return "", false, nil
 	}
 	if retryAt.Valid && retryAt.Int64 > s.nowMS() {
-		return "", false
+		return "", false, nil
 	}
 	if peerID < a.ID {
-		return "", true
+		return "", true, nil
 	}
-	return "", false
+	return "", false, nil
 }
 
 func (s *Service) wakePRAuditPeerForAudit(ctx context.Context, auditID int64) {

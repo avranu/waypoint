@@ -1092,10 +1092,25 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 		m := a.chain[a.Slot]
 		if a.Purpose == "" && prAuditPeerKey(a.requestKey) != "" && (m.CLI != GatewayCLI || m.Model != gatewayAuditModel) {
 			if slotFam := modelFamilyOf(auditModelName(m)); slotFam != "" {
-				if peerFam, _ := s.prAuditPeerState(ctx, a); peerFam != "" && slotFam == peerFam {
+				peerFam, deferWait, peerExclude := s.prAuditPeerState(ctx, a)
+				if peerFam != "" && slotFam == peerFam {
 					a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "paired first-head audit already covers family " + peerFam, At: s.nowMS()})
 					a.Slot++
 					continue
+				}
+				if deferWait && a.Slot > 0 && !gatewayExcludes(peerExclude, auditModelName(m)) {
+					// Peer is active on untargeted gateway/audit with unknown served_by
+					// and did not exclude m's family; defer fallback onto this concrete
+					// family until peer's family is known so both cannot land on the
+					// same family (Audit #2839.5).
+					if werr := s.write(ctx, SystemActor(), func(t *tx) error {
+						_, err := t.ExecContext(ctx, `UPDATE code_audits SET slot = ?, attempts = ? WHERE id = ? AND status = ? AND job_id IS NULL`,
+							a.Slot, attemptsJSON(a.Attempts), a.ID, AuditQueued)
+						return err
+					}); werr != nil {
+						s.log.WarnContext(ctx, "defer paired pull request audit fallback", "audit", a.ID, "err", werr)
+					}
+					return
 				}
 			}
 		}
@@ -1132,7 +1147,7 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 			} else {
 				exclude = slices.Clone(auditFamilyExclude(a.Weakest, a.authorModel))
 				if a.Purpose == "" && a.Weakest != trustedAuditBar && m.Model == gatewayAuditModel {
-					peerFam, deferWait := s.prAuditPeerState(ctx, a)
+					peerFam, deferWait, _ := s.prAuditPeerState(ctx, a)
 					if deferWait {
 						// Persist any slots skipped before reaching gateway/audit so the
 						// peer wake resumes directly at this slot instead of retrying them.
@@ -1525,7 +1540,8 @@ func (s *Service) localAuditFallback(ctx context.Context, a *CodeAudit, repo *st
 		return false
 	}
 	if a.Purpose == "" {
-		if peerFam, _ := s.prAuditPeerState(ctx, a); peerFam == modelFamilyOf(auditModelName(claudeSonnetAuditModel)) {
+		if peerFam, deferWait, peerExclude := s.prAuditPeerState(ctx, a); peerFam == modelFamilyOf(auditModelName(claudeSonnetAuditModel)) ||
+			(deferWait && !gatewayExcludes(peerExclude, auditModelName(claudeSonnetAuditModel))) {
 			return false
 		}
 	}
@@ -3014,13 +3030,17 @@ func (s *Service) CancelAndRequeueAudit(ctx context.Context, actor *Actor, id in
 	if seen.Status != AuditQueued && seen.Status != AuditRunning {
 		return nil, invalid("audit #%d has ended (%s); run a new audit with rerun instead", id, seen.Status)
 	}
-	in, err := s.requeueAuditInput(ctx, actor, seen, via)
+	in, secondIn, err := s.requeueAuditInput(ctx, actor, seen, via)
 	if err != nil {
 		return nil, err
 	}
 	prep, _, err := s.prepareAudit(ctx, actor, in)
 	if err != nil {
 		return nil, err
+	}
+	var prep2 *preparedAudit
+	if secondIn != nil {
+		prep2 = preparePairedSecondAudit(prep, *secondIn)
 	}
 	unlock := s.auditLocks.lock(id)
 	cur, err := s.auditRow(ctx, id)
@@ -3081,6 +3101,16 @@ func (s *Service) CancelAndRequeueAudit(ctx context.Context, actor *Actor, id in
 		if err != nil {
 			return err
 		}
+		if prep2 != nil {
+			var dup int64
+			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, prep2.requestKey).Scan(&dup); errors.Is(qerr, sql.ErrNoRows) {
+				if _, err := s.insertAuditTx(ctx, t, prep2); err != nil {
+					return err
+				}
+			} else if qerr != nil {
+				return qerr
+			}
+		}
 		if _, err := t.ExecContext(ctx, `UPDATE code_audits SET requeued_as = ?, error = ? WHERE id = ?`,
 			newID, fmt.Sprintf("Cancelled and requeued as audit #%d by %s.", newID, who), id); err != nil {
 			return err
@@ -3124,29 +3154,29 @@ func checkRequeueableAudit(a *CodeAudit) error {
 	return nil
 }
 
-func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAudit, via string) (AuditInput, error) {
+func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAudit, via string) (AuditInput, *AuditInput, error) {
 	if a.PRID != nil && *a.PRID != 0 && strings.HasPrefix(a.requestKey, "pr-audit:") {
 		pr, err := s.prByID(ctx, s.db.R, *a.PRID)
 		if err != nil {
-			return AuditInput{}, err
+			return AuditInput{}, nil, err
 		}
 		if pr.State != "open" && pr.State != "draft" {
-			return AuditInput{}, invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, pr.State, a.ID)
+			return AuditInput{}, nil, invalid("pull request %s#%d is %s: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, pr.State, a.ID)
 		}
 		if pr.HeadSHA == "" {
-			return AuditInput{}, invalid("pull request %s#%d has no head commit yet: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, a.ID)
+			return AuditInput{}, nil, invalid("pull request %s#%d has no head commit yet: cancel audit #%d without requeuing instead", pr.Repo, pr.Number, a.ID)
 		}
 		ledger, err := s.auditLedger(ctx, pr)
 		if err != nil {
-			return AuditInput{}, err
+			return AuditInput{}, nil, err
 		}
 		over, err := s.auditedBefore(ctx, pr)
 		if err != nil {
-			return AuditInput{}, err
+			return AuditInput{}, nil, err
 		}
 		heads, err := s.sameChangeHeads(ctx, pr)
 		if err != nil {
-			return AuditInput{}, err
+			return AuditInput{}, nil, err
 		}
 		sameHead := slices.ContainsFunc(heads, func(h string) bool { return sameSHA(a.Ref, h) })
 		second := isPRAuditSecondKey(a.requestKey) && over == "" && sameHead
@@ -3172,10 +3202,10 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 		}
 		owner, err := s.requeuePRAuditOwner(ctx, actor, a.projectID, pr, a.ownerID, ownerChain)
 		if err != nil {
-			return AuditInput{}, err
+			return AuditInput{}, nil, err
 		}
 		comment := true
-		return AuditInput{
+		firstIn := AuditInput{
 			PRID:               pr.ID,
 			Via:                via,
 			Models:             models,
@@ -3195,7 +3225,23 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 			targetFamily:       targetFam,
 			noOpenLLMsFeedback: noFB,
 			Comment:            &comment,
-		}, nil
+		}
+		// When requeuing an old-head audit onto a new unaudited first head
+		// (over == "" and !sameHead), plan its side-by-side pair just as
+		// requestHeadAudit would (Audit #2839.6).
+		var secondIn *AuditInput
+		if !sameHead && over == "" {
+			var projectID int64
+			if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil {
+				projectID = pid
+			}
+			mm, _, hasMM := s.councilConfigFor(ctx, owner, projectID, pr.Repo)
+			if hasMM && !mm.ReportOpenLLMs {
+				firstIn.noOpenLLMsFeedback = true
+			}
+			firstIn, secondIn = s.planFirstHeadPRAudits(ctx, pr, owner, firstIn, mm, hasMM)
+		}
+		return firstIn, secondIn, nil
 	}
 	in := s.rerunAuditInput(ctx, a, via)
 	in.Blocking = a.blocking
@@ -3206,7 +3252,7 @@ func (s *Service) requeueAuditInput(ctx context.Context, actor *Actor, a *CodeAu
 		in.requestedAgent = a.Agent
 	}
 	in.replaceAuditID = a.ID
-	return in, nil
+	return in, nil, nil
 }
 
 // requeuePRAuditOwner picks the runner owner for a requeued PR audit: the PR's
@@ -3301,7 +3347,7 @@ func (s *Service) rerunCancelledPRAudit(ctx context.Context, actor *Actor, a *Co
 	if err != nil || (pr.State != "open" && pr.State != "draft") || pr.HeadSHA == "" {
 		return nil, false, nil
 	}
-	in, err := s.requeueAuditInput(ctx, actor, a, via)
+	in, secondIn, err := s.requeueAuditInput(ctx, actor, a, via)
 	if err != nil {
 		return nil, true, err
 	}
@@ -3312,6 +3358,10 @@ func (s *Service) rerunCancelledPRAudit(ctx context.Context, actor *Actor, a *Co
 	prep, _, err := s.prepareAudit(ctx, actor, in)
 	if err != nil {
 		return nil, true, err
+	}
+	var prep2 *preparedAudit
+	if secondIn != nil {
+		prep2 = preparePairedSecondAudit(prep, *secondIn)
 	}
 	unlock := s.auditLocks.lock(a.ID)
 	cur, err := s.auditRow(ctx, a.ID)
@@ -3358,6 +3408,16 @@ func (s *Service) rerunCancelledPRAudit(ctx context.Context, actor *Actor, a *Co
 		newID, err = s.insertAuditTx(ctx, t, prep)
 		if err != nil {
 			return err
+		}
+		if prep2 != nil {
+			var dup int64
+			if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, prep2.requestKey).Scan(&dup); errors.Is(qerr, sql.ErrNoRows) {
+				if _, err := s.insertAuditTx(ctx, t, prep2); err != nil {
+					return err
+				}
+			} else if qerr != nil {
+				return qerr
+			}
 		}
 		if _, err := t.ExecContext(ctx, `UPDATE code_audits SET requeued_as = ? WHERE id = ?`, newID, a.ID); err != nil {
 			return err

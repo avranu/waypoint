@@ -1023,25 +1023,6 @@ func (s *Service) roundTodo(ctx context.Context, a *CodeAudit) []CodeAuditFindin
 			todo = append(todo, f)
 		}
 	}
-	// When a review round reuses one half of a paired first-head PR audit
-	// (prAuditAtHead), include the paired finished sibling's undecided findings
-	// too so the round's prompt and verdict cover both audits (Audit #2836.1).
-	if a.Purpose == "" && a.PRID != nil {
-		if peerKey := prAuditPeerKey(a.requestKey); peerKey != "" {
-			var peerID int64
-			if s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE pr_id = ? AND purpose = '' AND request_key = ? AND status = ?`,
-				*a.PRID, peerKey, AuditDone).Scan(&peerID) == nil && peerID != 0 && peerID != a.ID {
-				peer := &CodeAudit{ID: peerID}
-				if s.loadFindings(ctx, peer) == nil {
-					for _, f := range peer.Findings {
-						if findingToDo(f) && !given[f.ID] {
-							todo = append(todo, f)
-						}
-					}
-				}
-			}
-		}
-	}
 	return todo
 }
 
@@ -1372,8 +1353,12 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		reqKey      string
 		hasFindings bool
 	}
+	type pairMeta struct {
+		status      string
+		hasFindings bool
+	}
 	var cands []cand
-	activeKeys := map[string]bool{}
+	byKey := map[string]pairMeta{}
 	for rows.Next() {
 		var id int64
 		var ref, status, models, model, author, bar, targetFam, reqKey string
@@ -1381,8 +1366,8 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 		if rows.Scan(&id, &ref, &status, &models, &model, &author, &bar, &targetFam, &reqKey, &hasFindings) != nil || !sameSHA(ref, pr.HeadSHA) {
 			continue
 		}
-		if status != AuditDone && reqKey != "" {
-			activeKeys[reqKey] = true
+		if reqKey != "" {
+			byKey[reqKey] = pairMeta{status: status, hasFindings: hasFindings}
 		}
 		own := auditFamilyExclude(bar, sessionModel)
 		if len(own) > 0 && targetFam != "" && sessionFam != "" && targetFam == sessionFam {
@@ -1403,24 +1388,32 @@ func (s *Service) prAuditAtHead(ctx context.Context, pr *PullRequest, sessionMod
 	if err := rows.Err(); err != nil {
 		return 0, err
 	}
-	// Rank eligible candidates: done with findings > done clean (when no paired
-	// sibling is still running) > running/queued > done clean while a paired
-	// sibling is still running (so a round waits for the second first-head audit
-	// rather than passing on the fast clean sibling alone; Audit #2832.3).
+	// A review round tracks a single work_log.audit_id for mark checks, scoring,
+	// reopening, and babysitter holds. For a paired first-head PR audit:
+	//   - never adopt either half while the other is still queued or running
+	//     (the round would finish before the second full audit answers; #2839.1);
+	//   - never adopt one half when its done sibling also has findings (the
+	//     sibling's findings would escape checkClaims/reopenUnverified/
+	//     roundHoldsAudit; #2839.2, #2839.3);
+	//   - when both halves are done and at most one has findings, that single
+	//     audit holds 100% of the pair's findings and is safe to adopt.
 	var bestID int64
 	bestRank := -1
 	bestPrimary := false
 	for _, c := range cands {
+		if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" {
+			if peer, ok := byKey[peerKey]; ok {
+				if c.status != AuditDone || peer.status != AuditDone || peer.hasFindings {
+					continue
+				}
+			}
+		}
 		var rank int
 		switch {
 		case c.status == AuditDone && c.hasFindings:
 			rank = 3
 		case c.status == AuditDone:
-			if peerKey := prAuditPeerKey(c.reqKey); peerKey != "" && activeKeys[peerKey] {
-				rank = 0
-			} else {
-				rank = 2
-			}
+			rank = 2
 		default:
 			rank = 1
 		}
