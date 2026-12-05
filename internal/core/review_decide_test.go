@@ -21,75 +21,80 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 		for _, read := range []string{readPending, readDone, readFailed} {
 			for _, audit := range []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed} {
 				for _, undecided := range []int{0, 2} {
-					for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
+					for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt} {
 						for _, session := range []bool{false, true} {
-							for _, runOpen := range []bool{false, true} {
-								for _, prOpen := range []bool{false, true} {
-									for _, since := range ages {
-										for _, change := range ages {
-											for _, unshipped := range []bool{false, true} {
-												for _, carried := range []bool{false, true} {
-													for _, ended := range []bool{false, true} {
-														in := roundIn{Carried: carried, SessionEnded: ended, State: state, Read: read, Audit: audit, Undecided: undecided, Check: check, CheckMarks: 1,
-															Session: session, RunOpen: runOpen, PROpen: prOpen, Unshipped: unshipped, SinceStart: since, SinceChange: change}
-														if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
-															in.Release = "the review " + state
-														}
-														out := decideRound(in)
-														n++
-														name := func() string { return fmt.Sprintf("%+v -> %+v", in, out) }
-														over := state == RoundFailed || state == RoundSkipped || state == RoundInterrupted
-														waypoints := runOpen && !prOpen
-														if out.Do == doEnd && (out.To == "" || out.Why == "" || (state != RoundPending && state != RoundRunning && out.Told == "")) {
-															t.Fatalf("an end says nothing or ends a round that isn't going: %s", name())
-														}
-														if out.Do == doEnd && state == RoundRunning && runOpen && check != checkAbsent {
-															t.Fatalf("ended a round Waypoint's check is on: %s", name())
-														}
-														if state == RoundRunning && ended && (!runOpen || (check == checkAbsent && !prOpen)) && out.Do != doEnd {
-															t.Fatalf("a running round of an ended session isn't ended: %s", name())
-														}
-														if state == RoundPending && !carried && (!runOpen || !prOpen) && out.Do != doEnd {
-															t.Fatalf("a pending round nobody carries isn't ended: %s", name())
-														}
-														if waypoints && (out.Do == doNothing || out.Do == doFinish) {
-															t.Fatalf("an open run with no pull request is left alone or finished: %s", name())
-														}
-														if unshipped && !runOpen && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
-															t.Fatalf("a round of a held ship whose run ended stays %s: %s", state, name())
-														}
-														if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen && out.Do != doReleaseAfterRunEnded {
-															t.Fatalf("a round the ended run left unshipped isn't named for release: %s", name())
-														}
-														if out.Do == doReleaseAfterRunEnded && (runOpen || prOpen || !unshipped || (!over && state != RoundDone)) {
-															t.Fatalf("released after the run ended when it hadn't, or shipped: %s", name())
-														}
-														if runOpen && out.Do == doNothing {
-															t.Fatalf("an open run is left alone: %s", name())
-														}
-														if runOpen && prOpen && out.Do != doFinish {
-															t.Fatalf("an open pull request with an open run isn't finished: %s", name())
-														}
-														if runOpen && !prOpen && out.Do == doFinish {
-															t.Fatalf("finished with no pull request: %s", name())
-														}
-														if out.Do == doTell && !session {
-															t.Fatalf("told a session that isn't there: %s", name())
-														}
-														if (out.Do == doTell || out.Do == doWait) && out.Until <= 0 {
-															t.Fatalf("a wait or a tell with no time left that doesn't end: %s", name())
-														}
-														if (out.Do == doRelease || out.Do == doShipCarried) && out.Why == "" {
-															t.Fatalf("a release says nothing: %s", name())
-														}
-														if check == checkDisagreed && (out.Do == doShip) {
-															t.Fatalf("shipped clean around a disagreeing check: %s", name())
-														}
-														if (check == checkQueued || check == checkRunning) && (out.Do == doShip || out.Do == doRelease) && since < 48*time.Hour {
-															t.Fatalf("ended a round whose check is going: %s", name())
-														}
-														if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed) && out.Do == doShip {
-															t.Fatalf("shipped clean with findings undecided: %s", name())
+							for _, working := range []bool{false, true} {
+								if working && !session {
+									continue
+								}
+								for _, runOpen := range []bool{false, true} {
+									for _, prOpen := range []bool{false, true} {
+										for _, since := range ages {
+											for _, change := range ages {
+												for _, unshipped := range []bool{false, true} {
+													for _, carried := range []bool{false, true} {
+														for _, ended := range []bool{false, true} {
+															in := roundIn{Carried: carried, SessionEnded: ended, State: state, Read: read, Audit: audit, Undecided: undecided, Check: check, CheckMarks: 1,
+																Session: session, SessionWorking: working, RunOpen: runOpen, PROpen: prOpen, Unshipped: unshipped, SinceStart: since, SinceChange: change}
+															if state == RoundFailed || state == RoundSkipped || state == RoundInterrupted {
+																in.Release = "the review " + state
+															}
+															out := decideRound(in)
+															n++
+															name := func() string { return fmt.Sprintf("%+v -> %+v", in, out) }
+															over := state == RoundFailed || state == RoundSkipped || state == RoundInterrupted
+															waypoints := runOpen && !prOpen
+															if out.Do == doEnd && (out.To == "" || out.Why == "" || (state != RoundPending && state != RoundRunning && out.Told == "")) {
+																t.Fatalf("an end says nothing or ends a round that isn't going: %s", name())
+															}
+															if out.Do == doEnd && state == RoundRunning && runOpen && check != checkAbsent {
+																t.Fatalf("ended a round Waypoint's check is on: %s", name())
+															}
+															if state == RoundRunning && ended && (!runOpen || (check == checkAbsent && !prOpen)) && out.Do != doEnd {
+																t.Fatalf("a running round of an ended session isn't ended: %s", name())
+															}
+															if state == RoundPending && !carried && (!runOpen || !prOpen) && out.Do != doEnd {
+																t.Fatalf("a pending round nobody carries isn't ended: %s", name())
+															}
+															if waypoints && (out.Do == doNothing || out.Do == doFinish) {
+																t.Fatalf("an open run with no pull request is left alone or finished: %s", name())
+															}
+															if unshipped && !runOpen && (state == RoundPending || state == RoundRunning) && out.Do != doEnd {
+																t.Fatalf("a round of a held ship whose run ended stays %s: %s", state, name())
+															}
+															if !runOpen && (over || (state == RoundDone && in.reviewed())) && unshipped && !prOpen && out.Do != doReleaseAfterRunEnded {
+																t.Fatalf("a round the ended run left unshipped isn't named for release: %s", name())
+															}
+															if out.Do == doReleaseAfterRunEnded && (runOpen || prOpen || !unshipped || (!over && state != RoundDone)) {
+																t.Fatalf("released after the run ended when it hadn't, or shipped: %s", name())
+															}
+															if runOpen && out.Do == doNothing {
+																t.Fatalf("an open run is left alone: %s", name())
+															}
+															if runOpen && prOpen && out.Do != doFinish {
+																t.Fatalf("an open pull request with an open run isn't finished: %s", name())
+															}
+															if runOpen && !prOpen && out.Do == doFinish {
+																t.Fatalf("finished with no pull request: %s", name())
+															}
+															if out.Do == doTell && !session {
+																t.Fatalf("told a session that isn't there: %s", name())
+															}
+															if (out.Do == doTell || out.Do == doWait) && out.Until <= 0 {
+																t.Fatalf("a wait or a tell with no time left that doesn't end: %s", name())
+															}
+															if (out.Do == doRelease || out.Do == doShipCarried) && out.Why == "" {
+																t.Fatalf("a release says nothing: %s", name())
+															}
+															if (check == checkDisagreed || check == checkResolvedFixed) && (out.Do == doShip) {
+																t.Fatalf("shipped clean around a disagreeing or fixed-after-check check: %s", name())
+															}
+															if (check == checkQueued || check == checkRunning) && (out.Do == doShip || out.Do == doRelease) && since < 48*time.Hour {
+																t.Fatalf("ended a round whose check is going: %s", name())
+															}
+															if state == RoundDone && undecided > 0 && audit == AuditDone && read == readDone && (check == checkAbsent || check == checkAgreed || check == checkResolvedNoFix) && out.Do == doShip {
+																t.Fatalf("shipped clean with findings undecided: %s", name())
+															}
 														}
 													}
 												}
@@ -105,7 +110,7 @@ func TestDecideRoundNeverStrands(t *testing.T) {
 		}
 	}
 	for _, state := range []string{RoundPending, RoundRunning, RoundDone} {
-		for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt} {
+		for _, check := range []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt} {
 			in := roundIn{State: state, Read: readDone, Audit: AuditDone, Undecided: 1, Check: check, RunOpen: true,
 				SinceStart: 48 * time.Hour, SinceChange: 48 * time.Hour}
 			if out := decideRound(in); out.Do == doWait || out.Do == doTell {
@@ -176,10 +181,25 @@ func TestDecideRoundCells(t *testing.T) {
 		{"superseded, successor still live past the wait: waits", roundIn{State: RoundDone, Superseded: true, SuccessorLive: true, RunOpen: true, Unshipped: true, SinceChange: 48 * time.Hour}, doWait},
 		{"superseded and the wait is over with no live successor: released unarmed, never shipped as reviewed", roundIn{State: RoundDone, Superseded: true, RunOpen: true, Unshipped: true, SinceChange: heldScreenWait + time.Minute}, doRelease},
 		{"a ship that has failed for the give-up window, run ended: ended, not left alone", roundIn{State: RoundDone, Unshipped: true, ShipSpent: true, SinceEnd: shipGiveUp + time.Minute}, doEnd},
+		// c8217: Stopped branch bounds checkResolvedFixed/checkResolvedNoFix/checkAgreed by heldScreenWait.
+		{"stopped while checkResolvedFixed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedFixed, SinceChange: time.Minute}, doWait},
+		{"stopped while checkResolvedFixed past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedFixed, SinceChange: heldScreenWait}, doReport},
+		{"stopped while checkResolvedNoFix within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedNoFix, SinceChange: time.Minute}, doWait},
+		{"stopped while checkResolvedNoFix past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkResolvedNoFix, SinceChange: heldScreenWait}, doReport},
+		{"stopped while checkAgreed within wait: waits remaining", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: time.Minute}, doWait},
+		{"stopped while checkAgreed past wait: reports instead of stranding", roundIn{State: RoundRunning, Stopped: true, Check: checkAgreed, SinceChange: heldScreenWait}, doReport},
 	}
 	for _, c := range cases {
 		if out := decideRound(c.in); out.Do != c.do {
 			t.Errorf("%s: %+v", c.name, out)
+		}
+	}
+	// Verify Until uses remaining time left(heldScreenWait, SinceChange), not fixed heldScreenWait.
+	for _, chk := range []string{checkResolvedFixed, checkResolvedNoFix, checkAgreed} {
+		out := decideRound(roundIn{State: RoundRunning, Stopped: true, Check: chk, SinceChange: 2 * time.Minute})
+		wantUntil := heldScreenWait - 2*time.Minute
+		if out.Do != doWait || out.Until != wantUntil {
+			t.Errorf("stopped %s with 2m elapsed = %+v, want doWait Until=%v", chk, out, wantUntil)
 		}
 	}
 }
@@ -236,7 +256,7 @@ func TestDecideEndedRoundNeverStrands(t *testing.T) {
 	states := []string{RoundPending, RoundRunning, RoundDone, RoundSkipped, RoundInterrupted, RoundFailed}
 	reads := []string{"", "rules", readPending, readDone, readFailed}
 	audits := []string{"", AuditQueued, AuditRunning, AuditDone, AuditFailed}
-	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkDidnt}
+	checks := []string{checkAbsent, checkQueued, checkRunning, checkAgreed, checkDisagreed, checkResolvedNoFix, checkResolvedFixed, checkDidnt}
 	n := 0
 	// With RunOpen=false, decideRound delegates to endOf and decideEnded, which
 	// do not inspect Read or Check. Sweep the full 11-bit flag space once and

@@ -666,6 +666,14 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, errPROutside(pr)
 		}
 		if actor.IsAgent() {
+			if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+				return nil, cerr
+			} else if why != "" {
+				return &MergeResult{
+					ByHand:  true,
+					Reasons: []string{why + ": a person reviews and arms or merges it"},
+				}, nil
+			}
 			pol, ok, err := s.repoMergePolicy(ctx, pr.ForgeID, pr.Repo)
 			if err != nil {
 				return nil, err
@@ -695,6 +703,13 @@ func (s *Service) MergePR(ctx context.Context, actor *Actor, prID int64, in Merg
 			return nil, invalid("its head is %s, not %s; not armed", short(pr.HeadSHA), short(in.Head))
 		}
 		return s.armMerge(ctx, actor, pr, in.Style)
+	}
+	if actor.IsAgent() {
+		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			return nil, cerr
+		} else if why != "" {
+			return nil, invalid("%s; a person must review and merge this pull request", why)
+		}
 	}
 	s.settleStack(ctx, pr, false)
 	pr = s.afterSettle(ctx, pr)
@@ -816,6 +831,20 @@ func (s *Service) armByLabel(ctx context.Context, t *tx, pr *PullRequest, live b
 		}
 		return closeLineSpan(ctx, t, pr.ID, s.now(), "disarmed")
 	case has && pr.ArmedAt == nil && !pr.labelOff:
+		if _, _, why, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			s.log.WarnContext(ctx, "armByLabel: read pre-PR review hold; failing closed", "pr", pr.ID, "err", cerr)
+			return cerr
+		} else if why != "" {
+			note := "automerge label held: " + why + " (review and arm via Waypoint UI or `wp pr merge --when-ready`)"
+			if pr.armedNote != note {
+				pr.armedNote = note
+				if _, uerr := t.ExecContext(ctx, `UPDATE pull_requests SET armed_note = ? WHERE id = ?`, note, pr.ID); uerr != nil {
+					return uerr
+				}
+				s.log.InfoContext(ctx, "automerge label held by pre-PR review block", "pr", pr.ID, "why", why)
+			}
+			return nil
+		}
 		now := s.now()
 		pr.ArmedAt, pr.ArmedLabel = &now, true
 		_, err := t.ExecContext(ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = '', armed_style = '', armed_label = 1, armed_note = '' WHERE id = ?`, now.UnixMilli(), pr.ID)

@@ -111,6 +111,7 @@ type openedPR struct {
 	// results so warnings are never silently discarded (WP-2069).
 	QualityWarnings []string                           `json:"quality_warnings"`
 	QualityChecks   []core.PipelineDeterministicResult `json:"quality_checks"`
+	UnarmedReason   string                             `json:"unarmed_reason"`
 	key             string
 	branch          string
 	why             string
@@ -399,6 +400,8 @@ func (c *cli) shipWork(f prOpenFlags, so shipOpts, msg string, msgGiven bool, ke
 	switch {
 	case theirs:
 	case *so.noArm:
+	case o.UnarmedReason != "":
+		note("not armed: " + o.UnarmedReason)
 	case (d.State == "draft" && !d.WipAuto) || *f.draft:
 		note("draft, not armed")
 	default:

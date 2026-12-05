@@ -486,6 +486,12 @@ func (s *Service) autoArm(ctx context.Context, prID int64) bool {
 	case !known:
 		return pr.ArmedAt != nil
 	case pr.ArmedAt == nil && why == "" && baseWhy == "" && pr.armDeclined == 0:
+		if _, _, whyBlock, cerr := s.branchUnarmedBlock(ctx, pr.Repo, pr.HeadRef, pr.ID); cerr != nil {
+			s.log.WarnContext(ctx, "auto-arm: read pre-PR review hold; failing closed", "pr", pr.ID, "err", cerr)
+			return false
+		} else if whyBlock != "" {
+			return false
+		}
 		return s.armBySetting(ctx, pr)
 	}
 	return pr.ArmedAt != nil

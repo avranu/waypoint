@@ -3805,8 +3805,8 @@ func (s *Service) MarkAuditFindings(ctx context.Context, actor *Actor, in MarkFi
 				}
 			}
 			res, err := t.ExecContext(ctx, `UPDATE code_audit_findings SET state = ?, note = CASE WHEN ? = '' THEN note ELSE ? END, issue_id = CASE WHEN ? IS NOT NULL THEN ? WHEN ? = 'confirmed' THEN NULL ELSE issue_id END,
-				decided_by = ?, decided_agent = ?, decided_at = ?, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,
-				state, note, note, issueID, issueID, state, by, decidedAgent, s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
+				decided_by = ?, decided_agent = ?, decided_at = CASE WHEN state = 'fixed' AND ? = 'fixed' AND decided_at IS NOT NULL THEN decided_at ELSE ? END, evidence = ?, decided_model = ?, decided_effort = ?, decided_strength = ? WHERE audit_id = ? AND ordinal = ?`,
+				state, note, note, issueID, issueID, state, by, decidedAgent, state, s.nowMS(), evidence, records[r].model, records[r].effort, records[r].strength, r.audit, r.n)
 			if err != nil {
 				return err
 			}
@@ -3965,11 +3965,12 @@ func (s *Service) refuseMarkAfterCheck(ctx context.Context, t *tx, audit int64, 
 	if state == "confirmed" && hasIssue && sev != "critical" && sev != "high" {
 		return nil
 	}
-	var check int64
-	if err := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ?`, fmt.Sprintf(checkAuditKey, round)).Scan(&check); errors.Is(err, sql.ErrNoRows) {
-		return nil
-	} else if err != nil {
+	check, err := s.latestRoundCheckID(ctx, t, round)
+	if err != nil {
 		return err
+	}
+	if check == 0 {
+		return nil
 	}
 	return invalid("finding %d.%d is part of a review round whose marks were checked as they stood (audit #%d): it can only be marked fixed (or, a medium or low one, confirmed --issue KEY) now. What the check disputes is the check's own finding to mark", audit, n, check)
 }

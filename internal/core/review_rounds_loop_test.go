@@ -884,6 +884,10 @@ func TestReviewRoundsUnscoredLater(t *testing.T) {
 
 			e.setClock(e.clockNow().Add(time.Minute))
 			r3 := e.review("A retry drops the second save")
+			// Below-high findings spend the one unscored later round (WP-2122:
+			// high/critical findings fail closed instead of opening unscored).
+			_, au3 := e.roundAuditRow(r3)
+			e.exec(`UPDATE code_audit_findings SET severity = 'medium' WHERE audit_id = ?`, au3.ID)
 			e.mark(r3, "fixed")
 			if res, err = e.shipChecked(e.box, e.task.Key); err != nil || res.Pull == nil {
 				t.Fatalf("round 3's ship = %+v, %v", res, err)

@@ -9,6 +9,7 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
 )
@@ -74,8 +75,11 @@ type beforePR struct {
 	TakenBy int64 `json:"taken_by,omitempty"`
 	TakenAt int64 `json:"taken_at,omitempty"`
 	// CheckErr is why the check of the session's marks couldn't be asked
-	// (RequestAudit failed): the check didn't run (checkDidntRun).
-	CheckErr string `json:"check_err,omitempty"`
+	// (RequestAudit failed): the check didn't run (checkDidntRun). CheckErrAt
+	// records when it happened (unix ms) so a newer failed check request
+	// overrides an older finished check.
+	CheckErr   string `json:"check_err,omitempty"`
+	CheckErrAt int64  `json:"check_err_at,omitempty"`
 	// BodyInputs are what a model rewords the body from (WP-55): a pull
 	// request Waypoint opens keeps them as the direct open would. They go
 	// and come with Body.
@@ -109,6 +113,18 @@ type beforePR struct {
 	// file types and diff-content domains (WP-2064, WP-2068).
 	Paths   []string `json:"paths,omitempty"`
 	Domains []string `json:"domains,omitempty"`
+	// CapBlocking is >0 when the round hit reviewRoundsCap with critical/high
+	// defects still standing: the PR opens unarmed with audits carried (WP-2121).
+	// UncheckedPostCheck is true when a follow-up mark check on a post-fix
+	// commit failed to run or expired (WP-2120, Audit #2815.1): MergePR,
+	// autoArm, and armByLabel also refuse to arm it until reviewed.
+	// DecidedHeadSHA records the exact commit SHA decided by reviewAgain so a
+	// retry after a transient CreatePR error when check_err != "" (cid == 0)
+	// isn't wrongly rejected as a moved branch (Audit #2825.6).
+	CapBlocking        int    `json:"cap_blocking,omitempty"`
+	CapNotified        bool   `json:"cap_notified,omitempty"`
+	UncheckedPostCheck bool   `json:"unchecked_post_check,omitempty"`
+	DecidedHeadSHA     string `json:"decided_head_sha,omitempty"`
 }
 
 // shipFacts says what a ship's two texts need of the agent, set by the code
@@ -121,7 +137,11 @@ type beforePR struct {
 // Notice, which the table test over every producer pins. Nil-safe.
 type shipFacts struct {
 	heldIdle, noticeAsks bool
+	holdOnly, capNoOpen  bool
 	released             int64
+	capUnarmed           int64
+	capBlocking          int
+	uncheckedPostCheck   int64
 }
 
 func (f *shipFacts) idleHeld() {
@@ -803,11 +823,13 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 		if (state == RoundPending || state == RoundRunning || state == RoundDone) && id != 0 && !in.byWaypoint {
 			s.refreshBeforePR(ctx, actor, id, bp, in.Message, in.Summary)
 		}
+		var againNotice string
 		if roundDecidable(state, started) {
-			held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+			held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 			if err != nil || held != "" {
-				return false, held, notice, err
+				return false, held, n, err
 			}
+			againNotice = n
 		}
 		if state == RoundInterrupted {
 			again, err := askAgainAfterInterruptFor(ctx, s.db.R, g.x.ID, g.issueID, head)
@@ -820,7 +842,7 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			state, reasked = "", true
 		}
 		if state != "" && state != RoundPending {
-			return true, "", "", nil
+			return true, "", againNotice, nil
 		}
 		var own ownReview
 		if g.issueID != 0 {
@@ -844,11 +866,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				if err != nil {
 					return false, "", "", err
 				}
-				held, notice, err := s.reviewAgain(ctx, actor, g, bp, round, round, head)
+				held, n, err := s.reviewAgain(ctx, actor, g, bp, round, round, head)
 				if err != nil || held != "" {
-					return false, held, notice, err
+					return false, held, n, err
 				}
-				return true, "", "", nil
+				return true, "", n, nil
 			}
 		}
 		var auditNotice string
@@ -869,11 +891,11 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 				return false, "", "", err
 			}
 			if done {
-				held, notice, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
+				held, againNote, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head)
 				if err != nil || held != "" {
-					return false, held, notice, err
+					return false, held, againNote, err
 				}
-				return true, "", n, nil
+				return true, "", joinNotes(n, againNote), nil
 			}
 			auditNotice = n
 			if err := s.noteRoundHead(ctx, id, in.HeadTime, in.HeadSHA); err != nil {
@@ -925,6 +947,8 @@ func (s *Service) reviewFirst(ctx context.Context, actor *Actor, p *Project, in 
 			notice = "A review already finished on this change and nothing was committed since; its pull request is open. To review it again anyway: `wp ship --review --force`."
 		} else if held, n, err := s.reviewAgain(ctx, actor, g, bp, id, seen, head); err != nil || held != "" {
 			return false, held, n, err
+		} else if n != "" {
+			notice = joinNotes(notice, n)
 		}
 		return true, "", notice, nil
 	case state == RoundDone && in.Force:
@@ -1514,13 +1538,28 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 	}
 	var id, run, issueID, projID, since int64
 	var state, key string
+	// #nosec G202 -- constant SQL fragments
 	err := t.QueryRowContext(ctx, `SELECT w.id, coalesce(w.run_id, 0), coalesce(w.issue_id, 0), coalesce(w.project_id, i.project_id, 0), w.state,
 			CASE WHEN i.id IS NOT NULL THEN pj.key || '-' || i.number ELSE coalesce(`+roundBranchSQL("w")+`, '') END, coalesce(w.started_at, w.created_at)
 		FROM work_log w
 		LEFT JOIN agent_runs r ON r.id = w.run_id
 		LEFT JOIN issues i ON i.id = w.issue_id
 		LEFT JOIN projects pj ON pj.id = coalesce(i.project_id, w.project_id)
-		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != '' AND w.state IN ('pending', 'running')
+		WHERE w.kind = 'review' AND w.session_id = ? AND w.before_pr != ''
+			AND (w.state IN ('pending', 'running')
+				OR (w.state = 'done'
+					AND w.reason = ''
+					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_done') END, 0) = 0
+					AND coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.ship_stop') END, '') = ''
+					AND (NOT EXISTS (SELECT 1 FROM review_again_decisions d WHERE d.round_id = w.id)
+						OR EXISTS (SELECT 1 FROM review_again_decisions d JOIN code_audits ca2
+							ON ca2.request_key > printf('review-round:%d:check:', w.id) AND ca2.request_key < printf('review-round:%d:check;', w.id)
+							WHERE d.round_id = w.id AND coalesce(d.next_round_id, 0) = 0 AND ca2.created_at >= d.created_at))
+					AND NOT EXISTS (SELECT 1 FROM pull_requests pr
+						WHERE lower(pr.repo) = lower(coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.repo') END, ''))
+							AND pr.head_ref = coalesce(CASE WHEN json_valid(w.before_pr) THEN json_extract(w.before_pr, '$.branch') END, '')
+							AND (pr.state IN ('open', 'draft') OR pr.created_at >= w.created_at))
+					AND EXISTS (SELECT 1 FROM code_audits ca WHERE `+roundCheckMatchSQL("ca", "w.id")+`)))
 			AND ((w.run_id IS NOT NULL AND r.ended_at IS NULL) OR (w.run_id IS NULL AND w.issue_id IS NULL))
 		ORDER BY w.id DESC LIMIT 1`, x.ID).Scan(&id, &run, &issueID, &projID, &state, &key, &since)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -1535,16 +1574,46 @@ func (s *Service) reviewFirstAtStop(ctx context.Context, t *tx, x *AgentSession,
 	} else if pid == 0 && x.projectID.Valid {
 		pid = x.projectID.Int64
 	}
-	if state == RoundRunning {
-		going, err := s.checkGoing(ctx, t, id, at)
+	if state == RoundRunning || state == RoundDone {
+		aid, err := s.effectiveRoundAuditID(ctx, t, id)
 		if err != nil {
 			return "", true, err
 		}
-		in := roundIn{State: state, Stopped: true, Subagents: subagentsSince(seen, since, at)}
-		if going {
-			in.Check = checkRunning
+		cid, err := s.latestRoundCheckID(ctx, t, id)
+		if err != nil {
+			return "", true, err
 		}
+		var chk roundCheckInfo
+		if cid != 0 {
+			chk, err = s.roundCheckState(ctx, t, id, aid, cid)
+			if err != nil {
+				return "", true, err
+			}
+			if (chk.state == checkQueued || chk.state == checkRunning) && at-chk.since >= checkPatience.Milliseconds() {
+				chk.state = checkAbsent
+			}
+		}
+		subagents := subagentsSince(seen, since, at)
+		if state == RoundDone {
+			if chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed {
+				if !subagents {
+					t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
+						Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+				}
+				return "", true, nil
+			}
+			return "", false, nil
+		}
+		var sinceChange time.Duration
+		if chk.since > 0 && at > chk.since {
+			sinceChange = time.Duration(at-chk.since) * time.Millisecond
+		}
+		in := roundIn{State: state, Stopped: true, Subagents: subagents, Check: chk.state, SinceChange: sinceChange}
 		if decideRound(in).Do != doReport {
+			if !subagents && (chk.state == checkResolvedNoFix || chk.state == checkResolvedFixed) {
+				t.emit(&Event{Kind: EvCodeAudit, ProjectID: pid, IssueID: issueID, Field: "check_stop",
+					Data: map[string]any{"round": id, "check": chk.state, "check_id": cid}})
+			}
 			return "", true, nil
 		}
 		if _, err := s.roundAtStopByID(ctx, t, x, id, ev.LastMessage, at); err != nil {

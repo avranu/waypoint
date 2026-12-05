@@ -692,11 +692,40 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 			}
 			// A RoundDone round that already has a review_again_decisions row was
 			// either superseded by a next round or approved for client-side OpenPR.
-			var decided bool
-			if derr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM review_again_decisions WHERE round_id = ?)`, roundID).Scan(&decided); derr != nil {
+			// Exception (Audit #2865.1): a commit-keyed follow-up check started
+			// after an opening decision (e.g. after a transient CreatePR 502),
+			// and a reminder that a fix wasn't pushed (2864.1), stay live until
+			// the PR opens.
+			var nextRound, decAt int64
+			derr := q.QueryRowContext(ctx, `SELECT coalesce(next_round_id, 0), created_at FROM review_again_decisions WHERE round_id = ?`, roundID).Scan(&nextRound, &decAt)
+			if errors.Is(derr, sql.ErrNoRows) {
+				return false, nil
+			}
+			if derr != nil {
 				return false, derr
 			}
-			return decided, nil
+			if nextRound != 0 {
+				return true, nil
+			}
+			var checkCreated int64
+			if cerr := q.QueryRowContext(ctx, `SELECT created_at FROM code_audits WHERE id = ?`, auditID).Scan(&checkCreated); cerr != nil {
+				if errors.Is(cerr, sql.ErrNoRows) {
+					return true, nil
+				}
+				return false, cerr
+			}
+			_, sha, _ := parseCheckAuditKey(key)
+			unpushed := strings.HasSuffix(stepKey, ":unpushed")
+			if (unpushed || sha != "" && checkCreated >= decAt) && bp.Repo != "" && bp.Branch != "" {
+				var prOpen bool
+				if perr := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE lower(repo) = lower(?) AND head_ref = ? AND state IN ('open', 'draft'))`, bp.Repo, bp.Branch).Scan(&prOpen); perr != nil {
+					return false, perr
+				}
+				if !prOpen {
+					return false, nil
+				}
+			}
+			return true, nil
 		}
 		return true, nil
 	default:
@@ -704,22 +733,19 @@ func roundNewsEnded(ctx context.Context, q queryer, stepKey string) (bool, error
 	}
 }
 
-// checkAuditRound is the round a mark check's request key (checkAuditKey)
-// names; false for any other key.
+// checkAuditRound is the round a mark check's request key names, its first
+// check's (checkAuditKey) or a commit-keyed follow-up's (checkAuditKeySHA);
+// false for any other key.
 func checkAuditRound(key string) (int64, bool) {
-	rest, ok := strings.CutPrefix(key, "review-round:")
+	round, sha, ok := parseCheckAuditKey(key)
 	if !ok {
 		return 0, false
 	}
-	rest, ok = strings.CutSuffix(rest, ":check")
-	if !ok {
-		return 0, false
+	want := fmt.Sprintf(checkAuditKey, round)
+	if sha != "" {
+		want = fmt.Sprintf(checkAuditKeySHA, round, sha)
 	}
-	id, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil || fmt.Sprintf(checkAuditKey, id) != key {
-		return 0, false
-	}
-	return id, true
+	return round, key == want
 }
 
 // roundPRGone: the pull request that existed on a before-PR round's branch
@@ -1232,7 +1258,7 @@ func messageBranch(ctx context.Context, q queryer, stepKey string) (branch strin
 		}
 	case "audit", "check":
 		if q.QueryRowContext(ctx, `SELECT w.id FROM code_audits c JOIN work_log w
-			ON c.request_key IN ('review-round:' || w.id, 'review-round:' || w.id || ':check')
+			ON (c.request_key = 'review-round:' || w.id OR c.request_key LIKE 'review-round:' || w.id || ':%')
 			WHERE c.id = ? AND w.issue_id IS NULL LIMIT 1`, n).Scan(&roundID) != nil {
 			return "", false
 		}

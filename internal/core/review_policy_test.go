@@ -95,10 +95,10 @@ func TestAgainPolicySettle(t *testing.T) {
 			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainNoModel},
 		{name: "the model failed on a later round, a short medium's round by labels spent", findings: fixedMedium, earlier: earlier, unanswered: true,
 			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainUnscored},
-		{name: "no model on a later round, its one round by labels spent", findings: fixedHigh, earlier: earlier, absent: true,
-			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainNoModel},
-		{name: "the model failed on a later round, its round by labels spent", findings: fixedHigh, earlier: earlier, unanswered: true,
-			facts: with(func(f *againFacts) { f.spent = true }), arm: AgainUnscored},
+		{name: "no model on a later round, high defect still calls even when labels spent", findings: fixedHigh, earlier: earlier, absent: true,
+			facts: with(func(f *againFacts) { f.spent = true })},
+		{name: "the model failed on a later round, high defect still calls even when labels spent", findings: fixedHigh, earlier: earlier, unanswered: true,
+			facts: with(func(f *againFacts) { f.spent = true })},
 
 		{name: "a short yield record ends no loop", findings: fixedLow, severity: "serious", fixes: "complete",
 			facts: with(func(f *againFacts) { f.reviewYield = againYieldRead{p: 0.01, n: 9} })},
@@ -122,8 +122,14 @@ func TestAgainPolicySettle(t *testing.T) {
 			facts: with(func(f *againFacts) { f.tier, f.historyErr = StakesNormal, boom }), fails: true},
 		{name: "a probe, its record unreadable", findings: []againFinding{policyFinding(1, "medium", "fixed", "")}, severity: "minor", fixes: "complete",
 			facts: with(func(f *againFacts) { f.tier, f.probeErr = StakesNormal, boom }), fails: true},
-		{name: "a later round by labels, the loop's history unreadable", findings: fixedHigh, earlier: earlier, absent: true,
+		{name: "a later round by labels, the loop's history unreadable", findings: fixedMedium, earlier: earlier, absent: true,
 			facts: with(func(f *againFacts) { f.historyErr = boom }), fails: true},
+		// A high defect calls a round whatever the history says, so an
+		// unreadable history neither fails the decision nor opens it (Audit #2864.16).
+		{name: "a later high round by labels, the loop's history unreadable, still calls", findings: fixedHigh, earlier: earlier, absent: true,
+			facts: with(func(f *againFacts) { f.historyErr, f.spent = boom, true })},
+		{name: "a later high round, the model failed, the loop's history unreadable, still calls", findings: fixedHigh, earlier: earlier, unanswered: true,
+			facts: with(func(f *againFacts) { f.historyErr = boom })},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			facts := tc.facts
@@ -199,6 +205,26 @@ func TestNearestEarlier(t *testing.T) {
 	}
 	if earlier[0].id != 1 || earlier[39].id != 40 {
 		t.Fatal("the earlier findings were reordered in place")
+	}
+
+	// Within the same-path and other-path groups: rejected or filed first,
+	// then fixed, then the rest, each in its original order (Audit #2864.12).
+	mixed := []againFinding{
+		{id: 1, path: "pkg/o1.go", state: "open"},
+		{id: 2, path: "pkg/o2.go", state: "fixed"},
+		{id: 3, path: "pkg/o3.go", state: "rejected"},
+		{id: 4, path: "pkg/o4.go", state: "confirmed", filed: true},
+		{id: 5, path: "./pkg/here.go", state: "open"},
+		{id: 6, path: "pkg/o6.go", state: "fixed"},
+		{id: 7, path: "pkg/here.go", state: "fixed"},
+	}
+	got = nearestEarlier(mixed, []againFinding{{path: "pkg/here.go"}}, 6)
+	var ids []int64
+	for _, f := range got {
+		ids = append(ids, f.id)
+	}
+	if fmt.Sprint(ids) != fmt.Sprint([]int64{7, 5, 3, 4, 2, 6}) {
+		t.Fatalf("bucket order: %v, want [7 5 3 4 2 6]", ids)
 	}
 }
 

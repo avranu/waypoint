@@ -21,8 +21,10 @@ const (
 	maxReviewText = 12000
 	// roundTaskMax: the most of a task's description a round audit reads.
 	roundTaskMax = 4000
-	// roundEarlierMax: the most earlier findings a round audit is told of.
-	roundEarlierMax = 30
+	// roundEarlierMax: legacy floor constant kept for tests; roundContext
+	// groups and character-budgets up to roundEarlierChars instead (WP-2121).
+	roundEarlierMax   = 30
+	roundEarlierChars = 8000
 )
 
 // DefaultReviewText is the reviewer's brief until a person words their own:
@@ -261,7 +263,8 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 				key, driftEscape(strings.TrimSpace(title)), driftEscape(clipText(strings.TrimSpace(desc), roundTaskMax)))
 		}
 	}
-	if bp := roundBeforePR(ctx, s.db.R, review.id); bp != nil {
+	bp := roundBeforePR(ctx, s.db.R, review.id)
+	if bp != nil {
 		for _, ref := range bp.Also {
 			id, err := s.resolveIssueID(ctx, s.db.R, ref)
 			if err != nil {
@@ -277,40 +280,128 @@ func (s *Service) roundContext(ctx context.Context, review *roundRow) string {
 	if !review.runID.Valid && (review.issueID != 0 || review.branch == "") {
 		return b.String()
 	}
-	loop, err := s.againLoopOf(ctx, review.id, review.runID.Int64)
-	if err != nil || loop == nil {
+	ledger, unverified, checked, disputed, err := s.earlierFindingsRounds(ctx, review.id, review.runID.Int64)
+	if err != nil || ledger == nil {
 		if err != nil {
 			s.log.WarnContext(ctx, "review round: its earlier rounds couldn't be read, so its reviewer isn't told what they raised", "round", review.id, "err", err)
 		}
 		return b.String()
 	}
-	// #nosec G202 -- loop.in is a list of row IDs read from the database
-	rows, err := s.db.R.QueryContext(ctx, `SELECT f.path, f.line, f.title, f.severity, f.state, f.note FROM work_log w JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
-		WHERE w.id IN `+loop.in+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, roundEarlierMax)
+	if bp != nil {
+		prevSHA := hexSHA(bp.PrevHeadSHA)
+		if prevSHA == "" && len(ledger.earlier) > 0 {
+			prevID := ledger.earlier[len(ledger.earlier)-1]
+			if aid, aerr := s.effectiveRoundAuditID(ctx, s.db.R, prevID); aerr == nil && aid != 0 {
+				var to string
+				if s.db.R.QueryRowContext(ctx, `SELECT coalesce(to_sha, '') FROM code_audits WHERE id = ?`, aid).Scan(&to) == nil {
+					prevSHA = hexSHA(to)
+				}
+			}
+		}
+		curSHA := hexSHA(cmp(bp.ShippedHeadSHA, bp.HeadSHA))
+		if prevSHA != "" && curSHA != "" && !sameSHA(prevSHA, curSHA) {
+			fmt.Fprintf(&b, "Earlier round read commit %s; current head is %s (git diff %s..%s shows incremental changes, though rebase or amend may invalidate it — still review the full branch against its base).\n\n",
+				short(prevSHA), short(curSHA), prevSHA, curSHA)
+		}
+	}
+	// #nosec G202 -- ledger.in is a list of row IDs read from the database
+	rows, err := s.db.R.QueryContext(ctx, `SELECT w.id, f.audit_id, f.ordinal, coalesce(ca.purpose, ''), f.path, f.line, f.title, f.severity, f.state, f.note, `+findingFiledSQL+`,
+		coalesce((SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id = f.issue_id), '')
+		FROM work_log w
+		JOIN code_audit_findings f ON f.audit_id IN `+againAuditsSQL+`
+		JOIN code_audits ca ON ca.id = f.audit_id
+		WHERE w.id IN `+ledger.in+` ORDER BY w.id DESC, f.audit_id, f.ordinal LIMIT ?`, againEarlierRead)
 	if err != nil {
 		s.log.WarnContext(ctx, "review round: its earlier rounds' findings couldn't be read, so its reviewer isn't told what they raised", "round", review.id, "err", err)
 		return b.String()
 	}
 	defer func() { _ = rows.Close() }()
-	var lines []string
+	type earlierEntry struct {
+		group   int // 0: verified rejections & filed issues, 1: unverified rejections/open/confirmed, 2: fixed
+		line    string
+		compact string
+	}
+	var entries []earlierEntry
 	for rows.Next() {
-		var path, title, sev, state, note string
+		var roundID, auditID int64
+		var ordinal int
+		var purpose, path, title, sev, state, note, issueKey string
 		var line int
-		if rows.Scan(&path, &line, &title, &sev, &state, &note) != nil {
+		var filed bool
+		if rows.Scan(&roundID, &auditID, &ordinal, &purpose, &path, &line, &title, &sev, &state, &note, &filed, &issueKey) != nil {
 			continue
 		}
 		at := path
 		if line > 0 {
 			at = fmt.Sprintf("%s:%d", path, line)
 		}
-		item := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, cmp(state, "open"), driftEscape(clipText(strings.TrimSpace(title), 200)))
+		unv := unverified[roundID]
+		verifiedRej := checked[roundID] && purpose != AuditCheck && !disputed[fmt.Sprintf("%d.%d", auditID, ordinal)]
+		status := cmp(state, "open")
+		if unv && status == "open" && !filed {
+			// Audit #2865.2: never list undecided open findings from
+			// interrupted/unverified rounds under "the agent marked them as shown".
+			continue
+		}
+		group := 1
+		switch {
+		case filed && issueKey != "":
+			status = "filed as " + driftEscape(issueKey)
+			group = 0
+		case state == "rejected" && verifiedRej:
+			group = 0
+		case state == "rejected":
+			status = "rejected, unverified"
+			group = 1
+		case state == "fixed":
+			if unv {
+				status = "fixed, unverified"
+			}
+			group = 2
+		default:
+			if unv {
+				status += ", unverified"
+			}
+		}
+		trimmedTitle := strings.TrimSpace(title)
+		item := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(trimmedTitle, 200)))
+		compact := fmt.Sprintf("- %s (%s, %s): %s", driftEscape(at), sev, status, driftEscape(clipText(trimmedTitle, 80)))
 		if state == "rejected" && strings.TrimSpace(note) != "" {
 			item += " (rejected because: " + driftEscape(clipText(strings.TrimSpace(note), 200)) + ")"
+		} else if filed && issueKey != "" && strings.TrimSpace(note) != "" {
+			item += " (" + driftEscape(clipText(strings.TrimSpace(note), 120)) + ")"
 		}
-		lines = append(lines, item)
+		entries = append(entries, earlierEntry{group: group, line: item, compact: compact})
+	}
+	slices.SortStableFunc(entries, func(a, b earlierEntry) int { return a.group - b.group })
+	// Audit #2864.6: keep verified rejections and filed issues in compact form
+	// past the 8000-char soft budget (WP-2121), but bound total size by a hard
+	// ceiling so pathological multi-hundred-finding branches cannot bloat prompts.
+	const roundEarlierHardChars = 32000
+	var lines []string
+	chars := 0
+	omitted := 0
+	for _, e := range entries {
+		add := len(e.line) + 1
+		if chars > 0 && chars+add > roundEarlierChars {
+			if e.group == 0 && chars+len(e.compact)+1 <= roundEarlierHardChars {
+				// Never drop verified rejections or filed issues within the hard cap:
+				// keep a compact line past the soft budget so the next reviewer sees them (WP-2121).
+				lines = append(lines, e.compact)
+				chars += len(e.compact) + 1
+				continue
+			}
+			omitted++
+			continue
+		}
+		lines = append(lines, e.line)
+		chars += add
+	}
+	if omitted > 0 {
+		lines = append(lines, fmt.Sprintf("... (%d additional earlier findings omitted for length)", omitted))
 	}
 	if len(lines) > 0 {
-		b.WriteString("Earlier review rounds of this change raised these, and the agent marked them as shown. Don't report them again unless a fix didn't work or a rejection's reason is wrong (then say so, and why); spend this review on what they missed.\n<earlier>\n")
+		b.WriteString("Earlier review rounds of this change raised these, and the agent marked them as shown. Don't report verified rejections or filed items again unless a rejection's reason is wrong (then say so, and why); re-check any entry marked `unverified` against the code and report it if the problem still stands; spend this review on what they missed.\n<earlier>\n")
 		b.WriteString(strings.Join(lines, "\n"))
 		b.WriteString("\n</earlier>\n\n")
 	}
