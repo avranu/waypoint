@@ -647,6 +647,11 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			}
 		}
 		if len(commits) > 0 {
+			if len(in.ProtectPaths) > 0 {
+				if err := verifyExemptLockfiles(ctx, run, work, env, in.ProtectPaths, files); err != nil {
+					return p.partial(result, "%v", err)
+				}
+			}
 			result["commit"] = commits[len(commits)-1]
 			if in.Branch != "" {
 				result["branch"] = in.Branch

@@ -69,6 +69,29 @@ func (h *HeldEdit) pending() bool {
 	return h != nil && (h.State == heldJudging || h.State == heldApplying)
 }
 
+// waiting: the change is waiting on a person's approval (or waiting to file
+// the approval request).
+func (h *HeldEdit) waiting() bool {
+	return h != nil && (h.State == heldAsked || h.State == heldUnasked)
+}
+
+// heldBlocksHead reports whether r's held protected-file edit still blocks
+// starting a new round on head: always while judging or applying, and while
+// waiting on a person's approval whenever head is still the round's starting
+// SHA or the partial commit that round itself pushed (WP-2219).
+func (r *BabysitRound) heldBlocksHead(head string) bool {
+	if r == nil || r.Held == nil {
+		return false
+	}
+	if r.Held.pending() {
+		return true
+	}
+	if !r.Held.waiting() {
+		return false
+	}
+	return sameSHA(r.SHA, head) || (r.Pushed && r.PushSHA != "" && sameSHA(r.PushSHA, head))
+}
+
 // heldWait holds a babysit that has a held change on its head open: it
 // reports whether it did.
 func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) bool {
@@ -242,9 +265,14 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 		return
 	}
 	s.loadPRFiles(ctx, pr)
+	exemptLocks := depUpdateExemptLockfiles(pr)
+	allExemptLocks := len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
 	own := pr.filesKnown && !pr.tooLarge && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(pr.files, f) })
 	weak, why := true, "the pull request doesn't change "+joinAnd(h.Files)+" itself, so this adds to what CI runs"
-	if own {
+	switch {
+	case allExemptLocks:
+		weak, why = false, "dependency-update lockfile matching a manifest changed by this pull request"
+	case own:
 		weak, why = s.weakens(ctx, pr, &h)
 	}
 
