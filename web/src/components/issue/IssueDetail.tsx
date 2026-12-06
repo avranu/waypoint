@@ -289,9 +289,14 @@ function Loaded({
                         releaseSafety.mutate(
                           { key: issue.key, expectedHash: issue.safety!.hash! },
                           {
-                            onSuccess: () =>
+                            // released is false when nothing was written: the
+                            // screen had already cleared or been released, or
+                            // no screen runs and no rule holds it (c8289).
+                            onSuccess: (res) =>
                               toast(
-                                `Released safety screen on ${issue.key}: agents can take it (task remains unreviewed)`,
+                                res.released
+                                  ? `Released safety screen on ${issue.key}: agents can take it (task remains unreviewed)`
+                                  : `Nothing to release on ${issue.key}: no safety screen hold was waiting`,
                               ),
                           },
                         )

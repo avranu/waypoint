@@ -29,7 +29,7 @@ const login = async (page) => {
 // One held task per run (each run reviews its own), and one that clears.
 const runs = looks([[1440, "light"], [390, "light"], [390, "dark"]]);
 const held = [];
-let plain, released;
+let plain, released, raced;
 {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -55,9 +55,16 @@ let plain, released;
     description: "Docker on farhost needs a second runtime.\n\n```\nsudo apt-get install runsc\n```",
     agent: "claude",
   });
+  // Someone else releases it while this page still offers the release.
+  raced = await api("POST", "/issues", {
+    project: KEY,
+    title: "Add the gVisor runtime to nearhost",
+    description: "Docker on nearhost needs a second runtime.\n\n```\nsudo apt-get install runsc\n```",
+    agent: "claude",
+  });
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
-  const ids = [...held, plain, released].map((i) => i.id);
+  const ids = [...held, plain, released, raced].map((i) => i.id);
   db.prepare(`UPDATE issues SET text_agent = 'anthropic/claude-opus-5-5', reporter_agent = 'anthropic/claude-opus-5-5', reviewed_at = NULL WHERE id IN (${ids.join(",")})`).run();
   db.close();
   const q = await api("GET", `/agents/queue?project=${KEY}`);
@@ -135,6 +142,25 @@ for (const [n, [width, scheme]] of runs.entries()) {
   ok(d.safety?.verdict === "released" && d.unreviewed && !d.reviewed_at, `released, still unreviewed: ${JSON.stringify(d.safety)} unreviewed=${d.unreviewed}`);
   const q = await page.request.get(`${base}/api/v1/agents/queue?project=${KEY}`, { headers: H }).then((r) => r.json());
   ok(q.next?.some((it) => it.issue.key === released.key), "agents can take it");
+
+  // A release that writes nothing (another person released it first) says
+  // so rather than claiming this click released it (review c8289).
+  await page.goto(`${base}/issue/${raced.key}`);
+  await page.getByTestId("safety-hold").waitFor();
+  if (!(await release.count())) await readAll.click();
+  await release.waitFor();
+  const { safety } = await page.request.get(`${base}/api/v1/issues/${raced.key}`, { headers: H }).then((r) => r.json());
+  await page.route("**/safety/release", async (route) => {
+    const first = await page.request.post(`${base}/api/v1/issues/${raced.key}/safety/release`, {
+      headers: H,
+      data: { expected_hash: safety.hash },
+    });
+    ok((await first.json()).released === true, "the other person's release goes through");
+    await route.continue();
+  });
+  await release.click();
+  await page.getByText(`Nothing to release on ${raced.key}: no safety screen hold was waiting`).waitFor();
+  ok((await page.getByText(`Released safety screen on ${raced.key}`).count()) === 0, "a release that wrote nothing doesn't claim it released the screen");
   await ctx.close();
 }
 
