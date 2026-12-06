@@ -91,7 +91,9 @@ func (s *Service) schedule() []scheduled {
 			} else if n > 0 {
 				s.log.InfoContext(ctx, "expired requests the agents moved on from", "count", n)
 			}
-			s.closeStaleRequests(ctx)
+			if n := s.closeStaleRequests(ctx); n > 0 {
+				s.log.InfoContext(ctx, "closed stale requests", "count", n)
+			}
 		}),
 		hourly("expired rows", func(ctx context.Context) {
 			now := s.nowMS()

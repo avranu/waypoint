@@ -44,8 +44,9 @@ func TestCreateRequestHasNo200Cap(t *testing.T) {
 }
 
 // Babysit held protected-file approval requests auto-close on PR merge, PR
-// close, newer head commit, babysit stop, and superseding request, without
-// firing onHeldAnswered (WP-2209).
+// close, newer head commit, babysit stop, held already-decided, and an
+// authoritative superseding held request, while staying open when the round's
+// own push arrives or a later babysit round starts on that same head (WP-2209).
 func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 	openHeld := func(t *testing.T) (*bsEnv, *PullRequest, *Request) {
 		t.Helper()
@@ -64,7 +65,7 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 	}
 
 	t.Run("pr_merged", func(t *testing.T) {
-		be, pr, req := openHeld(t)
+		be, _, req := openHeld(t)
 		p := bsPR
 		p.State = "merged"
 		be.pullHook("closed", p)
@@ -76,7 +77,6 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		if len(be.heldJobs()) != 0 {
 			t.Fatalf("auto-closing triggered held jobs: %v", be.heldJobs())
 		}
-		_ = pr
 	})
 
 	t.Run("pr_closed", func(t *testing.T) {
@@ -94,18 +94,29 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		}
 	})
 
-	t.Run("own_push_stays_open_newer_head_closes", func(t *testing.T) {
+	t.Run("own_push_and_later_round_stay_open_newer_head_closes", func(t *testing.T) {
 		be, _, req := openHeld(t)
+		// Restore a valid PR-review response so the review on abc1234 finishes.
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings": []}`
 		// Round 1's own non-protected commit ("abc1234") arriving keeps the held
 		// request open so the person can still approve the protected-file patch.
-		p := bsPR
-		p.HeadSHA = "abc1234"
-		be.pullHook("synchronize", p)
-		be.s.Wait()
+		be.push("abc1234")
 		if got := be.request(req.ID); got.State != RequestOpen {
 			t.Fatalf("own push closed held request: state=%s note=%q", got.State, got.Note)
 		}
+		// Audit 2916.2 / 2917.1: CI failing on abc1234 and starting round 2 must
+		// NOT dismiss round 1's still-valid protected-file approval.
+		be.ci("abc1234", CheckFailed)
+		be.s.Wait()
+		be.s.CheckRequestWatches(be.ctx)
+		if b := be.babysit(); len(b.Rounds) < 2 {
+			t.Fatalf("expected round 2 to start on abc1234, got %d rounds (state=%s)", len(b.Rounds), b.State)
+		}
+		if got := be.request(req.ID); got.State != RequestOpen {
+			t.Fatalf("round 2 closed round 1's valid held approval: state=%s note=%q", got.State, got.Note)
+		}
 		// A brand-new commit pushed to the branch supersedes the held patch.
+		p := bsPR
 		p.HeadSHA = "9999999dddd"
 		be.pullHook("synchronize", p)
 		be.s.Wait()
@@ -127,36 +138,138 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		}
 	})
 
-	t.Run("superseded_by_newer_held_request", func(t *testing.T) {
+	t.Run("superseded_by_authoritative_newer_held_request", func(t *testing.T) {
 		be, pr, req1 := openHeld(t)
 		b := be.babysit()
-		// A second held request on the same PR supersedes the first immediately.
-		req2, _, err := be.s.CreateRequest(be.ctx, &Actor{User: be.admin.User, Agent: "waypoint/babysit"}, RequestInput{
-			Kind:      RequestQuestion,
-			Title:     fmt.Sprintf("%s#%d: push a round's change to %s?", pr.Repo, pr.Number, protHeldCI),
-			Questions: []Question{{Question: "Push?", Choices: []Choice{{Label: heldPush}, {Label: heldLeave}}}},
-			ToolUseID: heldRequestKey + strconv.FormatInt(b.ID, 10) + ":2",
-			Followup:  "never",
-			Project:   be.p.Key,
+		// A real round 2 held change filed via askHeld supersedes round 1's.
+		b.Rounds = append(b.Rounds, BabysitRound{
+			N:    2,
+			SHA:  pr.HeadSHA,
+			Held: &HeldEdit{Files: []string{protHeldCI}, Patch: "diff --git a/x b/x\n", State: heldUnasked, Why: "weakens"},
 		})
-		if err != nil {
+		if err := be.s.askHeld(be.ctx, b, be.pr(pr.Number), &b.Rounds[len(b.Rounds)-1]); err != nil {
 			t.Fatal(err)
 		}
+		req2ID := b.Rounds[len(b.Rounds)-1].Held.Request
 		be.s.Wait()
 		if got1 := be.request(req1.ID); got1.State != RequestDismissed || !strings.Contains(got1.Note, "superseded") {
 			t.Fatalf("older held request: state=%s note=%q", got1.State, got1.Note)
 		}
-		if got2 := be.request(req2.ID); got2.State != RequestOpen {
+		if got2 := be.request(req2ID); got2.State != RequestOpen {
 			t.Fatalf("newer held request should stay open: state=%s note=%q", got2.State, got2.Note)
+		}
+	})
+
+	t.Run("held_already_applied_closes_request", func(t *testing.T) {
+		be, _, req := openHeld(t)
+		b := be.babysit()
+		b.Rounds[len(b.Rounds)-1].Held.State = heldApplied
+		be.s.saveRounds(be.ctx, b)
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(req.ID); got.State != RequestDismissed || !strings.Contains(got.Note, heldApplied) {
+			t.Fatalf("already-applied held request: state=%s note=%q", got.State, got.Note)
+		}
+	})
+
+	t.Run("watch_dismissal_still_marks_held_declined", func(t *testing.T) {
+		// Audit 2916.9 / 2916.13: a human-added watch closing a held request
+		// must still run onHeldAnswered so Held.State moves to heldDeclined.
+		be, _, req := openHeld(t)
+		iss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Watch target"})
+		if _, err := be.s.AddRequestWatch(be.ctx, be.admin, req.Ref, WatchInput{Kind: WatchIssueDone, Target: iss.Key}); err != nil {
+			t.Fatal(err)
+		}
+		done := "Done"
+		if _, err := be.s.UpdateIssue(be.ctx, be.admin, iss.Key, IssuePatch{Status: &done}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		if got := be.request(req.ID); got.State != RequestDismissed {
+			t.Fatalf("watched held request: state=%s", got.State)
+		}
+		if h := be.heldOf(); h == nil || h.State != heldDeclined {
+			t.Fatalf("held state after watch dismissal = %+v, want %q", h, heldDeclined)
 		}
 	})
 }
 
+// Audit 2916.3 / 2917.3: another user or a forged babysit tool_use_id cannot
+// supersede or dismiss a real babysit held approval or parked question.
+func TestForgedBabysitKeyCannotDismissRealRequest(t *testing.T) {
+	be, pr, job := protHeldEnv(t)
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
+	be.finishHeld(job, protHeldCI, false)
+	h := be.heldOf()
+	if h == nil || h.Request == 0 {
+		t.Fatalf("expected held request, got %+v", h)
+	}
+	b := be.babysit()
+
+	// Also add a parked question on another open PR.
+	pr2 := bsPR
+	pr2.Number, pr2.Title, pr2.HeadRef, pr2.HeadSHA = 9, "Parked PR", "feat-park", "eeee111"
+	be.pullHook("opened", pr2)
+	be.s.Wait()
+	b2 := be.start(be.pr(9))
+	b2.Rounds = []BabysitRound{{N: 1, SHA: "eeee111", ParkSHA: "eeee111", Parked: "Keep legacy?", Because: "design choice"}}
+	be.s.saveRounds(be.ctx, b2)
+	be.s.askAboutPark(be.ctx, b2, be.pr(9), &b2.Rounds[0], "Keep legacy?")
+	be.s.Wait()
+	var parkReqID int64
+	if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id = ?`, parkRequestKey+strconv.FormatInt(b2.ID, 10)+":1").Scan(&parkReqID); err != nil {
+		t.Fatal(err)
+	}
+
+	// An unprivileged user (not even in the project) forges babysit keys as
+	// agent "waypoint/babysit" with no session.
+	attacker := be.user("eve", false)
+	spoofActor := &Actor{User: attacker.User, Agent: "waypoint/babysit"}
+	if _, _, err := be.s.CreateRequest(be.ctx, spoofActor, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Forged held",
+		Questions: []Question{{Question: "Forged?"}},
+		ToolUseID: heldRequestKey + strconv.FormatInt(b.ID, 10) + ":999",
+		Project:   "me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := be.s.CreateRequest(be.ctx, spoofActor, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Forged park",
+		Questions: []Question{{Question: "Forged?"}},
+		ToolUseID: parkRequestKey + strconv.FormatInt(b2.ID, 10) + ":999",
+		Project:   "me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Even the same user forging a bogus round number cannot supersede the real one.
+	sameUserSpoof := &Actor{User: be.admin.User, Agent: "waypoint/babysit"}
+	if _, _, err := be.s.CreateRequest(be.ctx, sameUserSpoof, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Bogus round",
+		Questions: []Question{{Question: "Bogus?"}},
+		ToolUseID: heldRequestKey + strconv.FormatInt(b.ID, 10) + ":998",
+		Project:   "me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	be.s.CheckRequestWatches(be.ctx)
+	if got := be.request(h.Request); got.State != RequestOpen {
+		t.Fatalf("forged key dismissed real held request: state=%s note=%q", got.State, got.Note)
+	}
+	if got := be.request(parkReqID); got.State != RequestOpen {
+		t.Fatalf("forged key dismissed real park request: state=%s note=%q", got.State, got.Note)
+	}
+	_ = pr
+}
+
 // Parked assessor questions (auto:babysit-park:) and person review-comment
 // requests (auto:babysit-person:) stay open while active and auto-close when
-// the PR merges, closes, moves to a new head, or its comments settle (WP-2209).
+// stale; person-comment requests refile if the comment is later reopened (WP-2209).
 func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
-	t.Run("park_closes_on_new_head", func(t *testing.T) {
+	t.Run("park_closes_on_new_head_reply_round_and_stop", func(t *testing.T) {
 		be := newBabysitEnv(t)
 		pr := be.open()
 		b := be.start(pr)
@@ -179,9 +292,57 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 		if got := be.request(reqID); got.State != RequestDismissed || !strings.Contains(got.Note, "newer commit") {
 			t.Fatalf("parked question after push: state=%s note=%q", got.State, got.Note)
 		}
+
+		// Round reply and round advance also close a parked question.
+		b = be.babysit()
+		b.Rounds = append(b.Rounds, BabysitRound{N: 2, SHA: "deadbeef1234", ParkSHA: "deadbeef1234", Parked: "Keep v2?", Because: "design choice"})
+		be.s.saveRounds(be.ctx, b)
+		be.s.askAboutPark(be.ctx, b, be.pr(pr.Number), &b.Rounds[len(b.Rounds)-1], "Keep v2?")
+		be.s.Wait()
+		var req2ID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id = ?`, parkRequestKey+strconv.FormatInt(b.ID, 10)+":2").Scan(&req2ID); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds[len(b.Rounds)-1].Reply = "Keep it."
+		be.s.saveRounds(be.ctx, b)
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(req2ID); got.State != RequestDismissed || !strings.Contains(got.Note, "already moved on") {
+			t.Fatalf("parked question after reply: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Moving to round 4 closes round 3's parked question; stopping babysit closes round 4's.
+		b.Rounds = append(b.Rounds, BabysitRound{N: 3, SHA: "deadbeef1234", ParkSHA: "deadbeef1234", Parked: "Keep v3?", Because: "design choice"})
+		be.s.saveRounds(be.ctx, b)
+		be.s.askAboutPark(be.ctx, b, be.pr(pr.Number), &b.Rounds[len(b.Rounds)-1], "Keep v3?")
+		be.s.Wait()
+		var req3ID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id = ?`, parkRequestKey+strconv.FormatInt(b.ID, 10)+":3").Scan(&req3ID); err != nil {
+			t.Fatal(err)
+		}
+		b.Rounds = append(b.Rounds, BabysitRound{N: 4, SHA: "deadbeef1234", ParkSHA: "deadbeef1234", Parked: "Keep v4?", Because: "design choice"})
+		be.s.saveRounds(be.ctx, b)
+		be.s.CheckRequestWatches(be.ctx)
+		if got := be.request(req3ID); got.State != RequestDismissed || !strings.Contains(got.Note, "round 4") {
+			t.Fatalf("parked question after round advance: state=%s note=%q", got.State, got.Note)
+		}
+		be.s.askAboutPark(be.ctx, b, be.pr(pr.Number), &b.Rounds[len(b.Rounds)-1], "Keep v4?")
+		be.s.Wait()
+		var req4ID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id = ?`, parkRequestKey+strconv.FormatInt(b.ID, 10)+":4").Scan(&req4ID); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := be.s.StopBabysit(be.ctx, be.admin, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		if got := be.request(req4ID); got.State != RequestDismissed || !strings.Contains(got.Note, "ended") {
+			t.Fatalf("parked question after babysit stop: state=%s note=%q", got.State, got.Note)
+		}
 	})
 
-	t.Run("person_comments_close_when_settled", func(t *testing.T) {
+	t.Run("person_comments_close_when_settled_and_refile_when_reopened", func(t *testing.T) {
+		// Audit 2917.5: settling a needs_person comment closes the request, and
+		// reopening the same comment allows askAboutPersonComments to refile it.
 		be := newBabysitEnv(t)
 		pr := be.open()
 		b := be.start(pr)
@@ -189,18 +350,14 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 			pr.ID, VerdictNeedsPerson, be.s.nowMS(), be.s.nowMS(), be.s.nowMS()); err != nil {
 			t.Fatal(err)
 		}
-		req, _, err := be.s.CreateRequest(be.ctx, &Actor{User: be.admin.User, Agent: "waypoint/babysit"}, RequestInput{
-			Kind:      RequestAction,
-			Title:     fmt.Sprintf("%s#%d needs your call on a review comment", pr.Repo, pr.Number),
-			ToolUseID: personRequestKey + strconv.FormatInt(b.ID, 10) + ":c1",
-			Followup:  "never",
-			Project:   be.p.Key,
-		})
-		if err != nil {
-			t.Fatal(err)
+		be.s.askAboutPersonComments(be.ctx, b, be.pr(pr.Number))
+		be.s.Wait()
+		var firstID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id LIKE ? AND state = 'open'`, personRequestKey+"%").Scan(&firstID); err != nil {
+			t.Fatalf("expected person-comment request: %v", err)
 		}
 		be.s.CheckRequestWatches(be.ctx)
-		if got := be.request(req.ID); got.State != RequestOpen {
+		if got := be.request(firstID); got.State != RequestOpen {
 			t.Fatalf("person comment request closed while comment still open: state=%s note=%q", got.State, got.Note)
 		}
 		// Resolving the comment closes the request on sweep.
@@ -208,14 +365,24 @@ func TestStaleBabysitParkAndPersonRequestsAutoClose(t *testing.T) {
 			t.Fatal(err)
 		}
 		be.s.CheckRequestWatches(be.ctx)
-		if got := be.request(req.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "no review comments") {
+		if got := be.request(firstID); got.State != RequestDismissed || !strings.Contains(got.Note, "no review comments") {
 			t.Fatalf("person comment request after settle: state=%s note=%q", got.State, got.Note)
+		}
+		// Reopening the comment allows askAboutPersonComments to file a fresh request.
+		if _, err := be.s.db.W.Exec(`UPDATE review_comments SET resolved = 0 WHERE pr_id = ?`, pr.ID); err != nil {
+			t.Fatal(err)
+		}
+		be.s.askAboutPersonComments(be.ctx, b, be.pr(pr.Number))
+		be.s.Wait()
+		var secondID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id LIKE ? AND state = 'open' AND id > ?`, personRequestKey+"%", firstID).Scan(&secondID); err != nil {
+			t.Fatalf("expected refiled person-comment request after reopen: %v", err)
 		}
 	})
 }
 
-// "Nothing is merging" requests expire immediately when the line has no armed
-// PRs left (e.g. PR disarmed/closed) or when a PR merges into that base branch (WP-2209).
+// "Nothing is merging" requests expire immediately with accurate reasons when
+// the line has no armed PRs left (disarm) or when a PR merges into that base (WP-2209).
 func TestStaleLineStalledRequestExpiresOnDisarmAndMerge(t *testing.T) {
 	t.Run("disarm_clears_line", func(t *testing.T) {
 		be, pr := armedBabysit(t)
@@ -232,13 +399,13 @@ func TestStaleLineStalledRequestExpiresOnDisarmAndMerge(t *testing.T) {
 		if got := be.request(reqID); got.State != RequestOpen {
 			t.Fatalf("closed while still stalled: state=%s", got.State)
 		}
-		// Disarming the last armed PR expires it via event-driven dispatch.
+		// Disarming the last armed PR expires it with lineNoArmedPRs (Audit 2916.21).
 		if err := be.s.DisarmMerge(be.ctx, be.admin, pr.ID); err != nil {
 			t.Fatal(err)
 		}
 		be.s.Wait()
 		got := be.request(reqID)
-		if got.State != RequestExpired || got.Result.Reason != lineMovingAgain {
+		if got.State != RequestExpired || got.Result.Reason != lineNoArmedPRs {
 			t.Fatalf("after disarm: state=%s reason=%q", got.State, got.Result.Reason)
 		}
 	})
@@ -267,143 +434,224 @@ func TestStaleLineStalledRequestExpiresOnDisarmAndMerge(t *testing.T) {
 
 // Issue-bound requests close on Done (questions/permissions/changes, keeping
 // post-done actions/commands open) and on Cancelled (all kinds), without waking
-// or re-prompting agents or firing session follow-ups (WP-2209).
-func TestStaleIssueRequestsCloseWithoutWakingOrFollowup(t *testing.T) {
-	f := newFUEnv(t)
-	p := f.project(f.admin, "Acme", "kanban")
-	f.queue(step("notify", map[string]any{"message": "done"}))
-	asker := *f.ag
-	asker.Session = f.sid
+// or re-prompting agents; when the last open request on a held session closes
+// as stale, the session finishes cleanly instead of staying stuck in
+// pending='requests' (Audit 2916.1 / 2917.2 / 2916.26, WP-2209).
+func TestStaleIssueRequestsCloseWithoutWakingAndReleaseHeldSession(t *testing.T) {
+	t.Run("mixed_requests_keep_unrelated_open_without_waking", func(t *testing.T) {
+		f := newFUEnv(t)
+		p := f.project(f.admin, "Acme", "kanban")
+		f.queue(step("notify", map[string]any{"message": "done"}))
+		asker := *f.ag
+		asker.Session = f.sid
 
-	// Issue 1 -> will move to Done.
-	issDone := f.issue(f.admin, IssueInput{Project: p.Key, Title: "Ship feature A"})
-	qDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:      RequestQuestion,
-		Issue:     issDone.Key,
-		Title:     "Which config format for A?",
-		Questions: []Question{{Question: "YAML or TOML?"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	permDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:      RequestPermission,
-		Issue:     issDone.Key,
-		Title:     "Allow Bash: make build?",
-		Tool:      "Bash",
-		ToolInput: json.RawMessage(`{"command":"make build"}`),
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-	actDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:  RequestAction,
-		Issue: issDone.Key,
-		Title: "Rotate prod token after feature A deploys",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Issue 2 -> will move to Cancelled.
-	issCancel := f.issue(f.admin, IssueInput{Project: p.Key, Title: "Abandoned feature B"})
-	actCancel, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:  RequestAction,
-		Issue: issCancel.Key,
-		Title: "Provision secret for abandoned feature B",
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Standalone request with no issue/PR binding -> must stay open.
-	standalone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:      RequestQuestion,
-		Title:     "Should we enable feature flags globally?",
-		Questions: []Question{{Question: "Enable globally?"}},
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	// Stop the session so it is held waiting on requests.
-	f.stop("waiting on answers", nothingPending())
-
-	// Transition Issue 1 -> Done and Issue 2 -> Cancelled.
-	f.setClock(f.clockNow().Add(time.Second))
-	doneSt := "Done"
-	if _, err := f.s.UpdateIssue(f.ctx, f.admin, issDone.Key, IssuePatch{Status: &doneSt}); err != nil {
-		t.Fatal(err)
-	}
-	cancelSt := "Won't Do"
-	var cancelName string
-	if err := f.s.db.R.QueryRow(`SELECT name FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1`, p.ID).Scan(&cancelName); err == nil && cancelName != "" {
-		cancelSt = cancelName
-	}
-	if _, err := f.s.UpdateIssue(f.ctx, f.admin, issCancel.Key, IssuePatch{Status: &cancelSt}); err != nil {
-		t.Fatal(err)
-	}
-	f.s.Wait()
-
-	read := func(id int64) *Request {
-		t.Helper()
-		list, err := f.s.loadRequests(f.ctx, f.admin, true, `r.id = ?`, id)
-		if err != nil || len(list) != 1 {
-			t.Fatalf("load request %d: %v", id, err)
+		issDone := f.issue(f.admin, IssueInput{Project: p.Key, Title: "Ship feature A"})
+		qDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:      RequestQuestion,
+			Issue:     issDone.Key,
+			Title:     "Which config format for A?",
+			Questions: []Question{{Question: "YAML or TOML?"}},
+		})
+		if err != nil {
+			t.Fatal(err)
 		}
-		return list[0]
-	}
-	if got := read(qDone.ID); got.State != RequestDismissed || got.Decision != closedByWatch || got.DeliveredAt == nil || !strings.Contains(got.Note, issDone.Key) {
-		t.Fatalf("done question: state=%s decision=%q delivered=%v note=%q", got.State, got.Decision, got.DeliveredAt, got.Note)
-	}
-	if got := read(permDone.ID); got.State != RequestDismissed || got.Decision != closedByWatch || got.DeliveredAt == nil {
-		t.Fatalf("done permission (must be dismissed, not approved): state=%s decision=%q delivered=%v", got.State, got.Decision, got.DeliveredAt)
-	}
-	if got := read(actDone.ID); got.State != RequestOpen {
-		t.Fatalf("post-done action should stay open: state=%s note=%q", got.State, got.Note)
-	}
-	if got := read(actCancel.ID); got.State != RequestDismissed || got.Decision != closedByWatch || !strings.Contains(got.Note, issCancel.Key) {
-		t.Fatalf("cancelled action should close: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
-	}
-	if got := read(standalone.ID); got.State != RequestOpen {
-		t.Fatalf("standalone request should stay open: state=%s note=%q", got.State, got.Note)
-	}
+		permDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:      RequestPermission,
+			Issue:     issDone.Key,
+			Title:     "Allow Bash: make build?",
+			Tool:      "Bash",
+			ToolInput: json.RawMessage(`{"command":"make build"}`),
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		actDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:  RequestAction,
+			Issue: issDone.Key,
+			Title: "Rotate prod token after feature A deploys",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 
-	// Filing a new question about an already-Done issue must stay open.
-	f.setClock(f.clockNow().Add(time.Minute))
-	afterDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
-		Kind:      RequestQuestion,
-		Issue:     issDone.Key,
-		Title:     "Post-release question about feature A?",
-		Questions: []Question{{Question: "Should we backport?"}},
+		issCancel := f.issue(f.admin, IssueInput{Project: p.Key, Title: "Abandoned feature B"})
+		actCancel, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:  RequestAction,
+			Issue: issCancel.Key,
+			Title: "Provision secret for abandoned feature B",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		standalone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:      RequestQuestion,
+			Title:     "Should we enable feature flags globally?",
+			Questions: []Question{{Question: "Enable globally?"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		f.stop("waiting on answers", nothingPending())
+
+		f.setClock(f.clockNow().Add(time.Second))
+		doneSt := "Done"
+		if _, err := f.s.UpdateIssue(f.ctx, f.admin, issDone.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		cancelSt := "Won't Do"
+		var cancelName string
+		if err := f.s.db.R.QueryRow(`SELECT name FROM statuses WHERE project_id = ? AND category = 'canceled' LIMIT 1`, p.ID).Scan(&cancelName); err == nil && cancelName != "" {
+			cancelSt = cancelName
+		}
+		if _, err := f.s.UpdateIssue(f.ctx, f.admin, issCancel.Key, IssuePatch{Status: &cancelSt}); err != nil {
+			t.Fatal(err)
+		}
+		f.s.Wait()
+
+		read := func(id int64) *Request {
+			t.Helper()
+			list, err := f.s.loadRequests(f.ctx, f.admin, true, `r.id = ?`, id)
+			if err != nil || len(list) != 1 {
+				t.Fatalf("load request %d: %v", id, err)
+			}
+			return list[0]
+		}
+		if got := read(qDone.ID); got.State != RequestDismissed || got.Decision != closedByWatch || got.DeliveredAt == nil || !strings.Contains(got.Note, issDone.Key) {
+			t.Fatalf("done question: state=%s decision=%q delivered=%v note=%q", got.State, got.Decision, got.DeliveredAt, got.Note)
+		}
+		if got := read(permDone.ID); got.State != RequestDismissed || got.Decision != closedByWatch || got.DeliveredAt == nil {
+			t.Fatalf("done permission (must be dismissed, not approved): state=%s decision=%q delivered=%v", got.State, got.Decision, got.DeliveredAt)
+		}
+		if got := read(actDone.ID); got.State != RequestOpen {
+			t.Fatalf("post-done action should stay open: state=%s note=%q", got.State, got.Note)
+		}
+		if got := read(actCancel.ID); got.State != RequestDismissed || got.Decision != closedByWatch || !strings.Contains(got.Note, issCancel.Key) {
+			t.Fatalf("cancelled action should close: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		}
+		if got := read(standalone.ID); got.State != RequestOpen {
+			t.Fatalf("standalone request should stay open: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Filing a new question about an already-Done issue must stay open.
+		f.setClock(f.clockNow().Add(time.Minute))
+		afterDone, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:      RequestQuestion,
+			Issue:     issDone.Key,
+			Title:     "Post-release question about feature A?",
+			Questions: []Question{{Question: "Should we backport?"}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.s.CheckRequestWatches(f.ctx)
+		if got := read(afterDone.ID); got.State != RequestOpen {
+			t.Fatalf("request filed after issue was already done closed: state=%s note=%q", got.State, got.Note)
+		}
+
+		// Still has open requests (actDone, standalone, afterDone), so session stays held and agent is not woken.
+		if x := f.session(); x.Pending != "requests" || x.FinishedAt != nil {
+			t.Fatalf("session with open requests remaining: pending=%q finished=%v", x.Pending, x.FinishedAt)
+		}
+		if n := f.s.AnsweredRequests(f.ctx, &asker); n != 0 {
+			t.Fatalf("AnsweredRequests = %d, want 0", n)
+		}
+		if res := f.stop("checking again", nothingPending()); len(res.Deliver) != 0 || res.Text != "" {
+			t.Fatalf("agent was woken at Stop: deliver=%d text=%q", len(res.Deliver), res.Text)
+		}
+		if res := f.hook("UserPromptSubmit", func(h *HookEvent) { h.Prompt = "next task" }); res.Text != "" {
+			t.Fatalf("stale closure re-prompted agent at UserPromptSubmit: %q", res.Text)
+		}
+	})
+
+	t.Run("closing_last_open_request_releases_held_session", func(t *testing.T) {
+		f := newFUEnv(t)
+		p := f.project(f.admin, "Acme", "kanban")
+		f.queue(step("notify", map[string]any{"message": "done"}))
+		asker := *f.ag
+		asker.Session = f.sid
+
+		iss := f.issue(f.admin, IssueInput{Project: p.Key, Title: "Only issue"})
+		if _, _, err := f.s.CreateRequest(f.ctx, &asker, RequestInput{
+			Kind:      RequestQuestion,
+			Issue:     iss.Key,
+			Title:     "Only open question?",
+			Questions: []Question{{Question: "Proceed?"}},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		f.stop("waiting on answer", nothingPending())
+		if x := f.session(); x.Pending != "requests" || x.FinishedAt != nil {
+			t.Fatalf("before close: pending=%q finished=%v", x.Pending, x.FinishedAt)
+		}
+
+		f.setClock(f.clockNow().Add(time.Second))
+		doneSt := "Done"
+		if _, err := f.s.UpdateIssue(f.ctx, f.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+			t.Fatal(err)
+		}
+		f.work()
+
+		if x := f.session(); x.Pending != "" || x.FinishedAt == nil {
+			t.Fatalf("held session stuck after last stale request closed: pending=%q finished=%v", x.Pending, x.FinishedAt)
+		}
+		if n := f.s.AnsweredRequests(f.ctx, &asker); n != 0 {
+			t.Fatalf("AnsweredRequests = %d, want 0", n)
+		}
+	})
+}
+
+// Audit 2916.6: request_decided automations do NOT fire on silent stale
+// auto-dismissals, while human decisions still fire them.
+func TestRequestDecidedTriggerIgnoresStaleClose(t *testing.T) {
+	r := newReqEnv(t)
+	name := "On request decided"
+	auto, err := r.s.CreateAutomation(r.ctx, r.admin, r.p.Key, AutomationInput{
+		Name: &name,
+		Rule: &Rule{
+			Trigger: Trigger{Event: "request_decided"},
+			Actions: []Action{{Type: "notify", Extra: map[string]any{"user": "ana", "message": "decided"}}},
+		},
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.s.CheckRequestWatches(f.ctx)
-	if got := read(afterDone.ID); got.State != RequestOpen {
-		t.Fatalf("request filed after issue was already done closed: state=%s note=%q", got.State, got.Note)
+	iss := r.issue(r.admin, IssueInput{Project: r.p.Key, Title: "Trigger test"})
+	r.ask(RequestInput{Kind: RequestQuestion, Issue: iss.Key, Title: "Stale Q?", Questions: choiceQ()})
+	r.setClock(r.clockNow().Add(time.Second))
+	doneSt := "Done"
+	if _, err := r.s.UpdateIssue(r.ctx, r.admin, iss.Key, IssuePatch{Status: &doneSt}); err != nil {
+		t.Fatal(err)
+	}
+	r.s.Wait()
+	var runs int
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM automation_runs WHERE automation_id = ?`, auto.ID).Scan(&runs); err != nil {
+		t.Fatal(err)
+	}
+	if runs != 0 {
+		t.Fatalf("request_decided fired %d times on stale close, want 0", runs)
 	}
 
-	// Agent must NOT be woken, re-prompted, or have its follow-up triggered.
-	if n := f.s.AnsweredRequests(f.ctx, &asker); n != 0 {
-		t.Fatalf("AnsweredRequests = %d, want 0", n)
+	// A real human decision still fires request_decided.
+	q2 := r.ask(RequestInput{Kind: RequestQuestion, Title: "Real Q?", Questions: choiceQ()})
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, q2.Ref, RequestDecision{Decision: "answer", Text: "sqlite"}); err != nil {
+		t.Fatal(err)
 	}
-	if res := f.stop("checking again", nothingPending()); len(res.Deliver) != 0 || res.Text != "" {
-		t.Fatalf("agent was woken at Stop: deliver=%d text=%q", len(res.Deliver), res.Text)
+	r.s.Wait()
+	if err := r.s.db.R.QueryRow(`SELECT count(*) FROM automation_runs WHERE automation_id = ?`, auto.ID).Scan(&runs); err != nil {
+		t.Fatal(err)
 	}
-	if res := f.hook("UserPromptSubmit", func(h *HookEvent) { h.Prompt = "next task" }); res.Text != "" {
-		t.Fatalf("stale closure re-prompted agent at UserPromptSubmit: %q", res.Text)
-	}
-	if fu := f.followUp(); fu.State != "armed" {
-		t.Fatalf("session follow-up fired on stale close: state=%s", fu.State)
+	if runs != 1 {
+		t.Fatalf("request_decided fired %d times on human answer, want 1", runs)
 	}
 }
 
 // Closing the sole PR for a session's feature branch closes open
 // question/permission/change requests on that branch, while keeping actions
-// open and never touching sessions on branches with another open PR (WP-2209).
-func TestStaleBranchRequestClosesOnClosedPR(t *testing.T) {
+// open and ignoring fork/outside PRs with the same branch name (Audit 2916.4 /
+// 2917.4, WP-2209).
+func TestStaleBranchRequestClosesOnClosedPRAndIgnoresForks(t *testing.T) {
 	be := newBabysitEnv(t)
 	pr := be.open()
 	if _, err := be.s.db.W.Exec(`UPDATE agent_sessions SET branch = ?, repo = ? WHERE id = ?`, pr.HeadRef, pr.Repo, be.agent.Session); err != nil {
@@ -412,7 +660,24 @@ func TestStaleBranchRequestClosesOnClosedPR(t *testing.T) {
 	q := be.ask(RequestInput{Kind: RequestQuestion, Title: "Keep legacy path?", Questions: choiceQ()})
 	act := be.ask(RequestInput{Kind: RequestAction, Title: "Clean up staging bucket"})
 
-	// A second PR on the same branch while still open prevents closing.
+	// A fork PR with the same branch name closing must NEVER close the session's question.
+	be.setClock(be.clockNow().Add(time.Minute))
+	if _, err := be.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_repo, head_sha, state, outside, created_at, updated_at, closed_at)
+		VALUES (?, ?, 99, 'Fork PR', 'stranger', 'https://git.example.com/me/app/pulls/99', 'main', ?, 'stranger/app', 'ff111', 'closed', 1, ?, ?, ?)`,
+		pr.ForgeID, pr.Repo, pr.HeadRef, be.s.nowMS(), be.s.nowMS(), be.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	// Close PR #7 only after verifying fork PR #99 alone does not close q when PR #7 isn't open.
+	if _, err := be.s.db.W.Exec(`DELETE FROM pull_requests WHERE id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckRequestWatches(be.ctx)
+	if got := be.request(q.ID); got.State != RequestOpen {
+		t.Fatalf("fork PR closed session question: state=%s note=%q", got.State, got.Note)
+	}
+
+	// Re-open in-repo PR #7 and a second replacement PR #8 on the same branch.
+	be.open()
 	be.setClock(be.clockNow().Add(time.Minute))
 	pr2 := bsPR
 	pr2.Number, pr2.Title, pr2.HeadSHA, pr2.State = 8, "Replacement PR", "bbbb111", "open"
@@ -445,9 +710,44 @@ func TestStaleBranchRequestClosesOnClosedPR(t *testing.T) {
 	}
 }
 
-// Periodic sweep (CheckRequestWatches) catches already-stale historical open
-// requests across merged/closed PRs, done issues, and duplicate babysit asks
-// while leaving genuinely open requests untouched (WP-2209).
+// Audit 2917.6: with the 200-request cap removed, >500 unsatisfied watches do
+// not starve watch #501+ from being evaluated in CheckRequestWatches.
+func TestCheckRequestWatchesPast500DoesNotStarve(t *testing.T) {
+	be := newBabysitEnv(t)
+	now := be.s.nowMS()
+	// Insert 505 open requests with unsatisfied pr-merged watches in a single tx for speed.
+	if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+		for i := 1; i <= 505; i++ {
+			res, err := t.ExecContext(be.ctx, `INSERT INTO requests(project_id, number, user_id, kind, title, state, payload, created_at, updated_at) VALUES (?,?,?,?,?,'open','{}',?,?)`,
+				be.p.ID, 1000+i, be.admin.User.ID, RequestAction, fmt.Sprintf("Old watch %d", i), now, now)
+			if err != nil {
+				return err
+			}
+			rid, _ := res.LastInsertId()
+			if _, err := t.ExecContext(be.ctx, `INSERT INTO request_watches(request_id, kind, target, ref_id, every_sec, next_at, created_at) VALUES (?,?,?,?,0,?,?)`,
+				rid, WatchPRMerged, fmt.Sprintf("me/app#%d", 9000+i), 0, now, now); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	iss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Watched late issue"})
+	late := be.ask(RequestInput{Kind: RequestAction, Title: "Late watch #506", ClosesWhen: []WatchInput{{Kind: WatchIssueDone, Target: iss.Key}}})
+	if _, err := be.s.db.W.Exec(`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = 'done' LIMIT 1), resolved_at = ? WHERE id = ?`,
+		be.p.ID, be.s.nowMS()+1000, iss.ID); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckRequestWatches(be.ctx)
+	if got := be.request(late.ID); got.State != RequestDone {
+		t.Fatalf("watch #506 starved behind 505 unsatisfied watches: state=%s", got.State)
+	}
+}
+
+// Periodic sweep (CheckRequestWatches) catches >200 historical stale requests
+// in one pass (verifying batch continuation, idempotency, and already-answered
+// safety) while leaving genuinely open requests untouched (WP-2209).
 func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	be := newBabysitEnv(t)
 	prMerged := be.open()
@@ -460,6 +760,7 @@ func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	bOpen := be.start(prOpen)
 
 	// Historical stale held request on a PR that is already merged in DB (bypassing events).
+	bMerged.Rounds = []BabysitRound{{N: 1, SHA: prMerged.HeadSHA, Held: &HeldEdit{Files: []string{"ci.yml"}, State: heldAsked}}}
 	staleHeld, _, err := be.s.CreateRequest(be.ctx, &Actor{User: be.admin.User, Agent: "waypoint/babysit"}, RequestInput{
 		Kind:      RequestQuestion,
 		Title:     "me/app#7: push a round's change to ci.yml?",
@@ -471,13 +772,14 @@ func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bMerged.Rounds[0].Held.Request = staleHeld.ID
+	be.s.saveRounds(be.ctx, bMerged)
 	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET state = 'merged', merged_at = ? WHERE id = ?`, be.s.nowMS()+1000, prMerged.ID); err != nil {
 		t.Fatal(err)
 	}
 
 	// Still-relevant open held request on open PR #9 (on current head).
 	bOpen.Rounds = []BabysitRound{{N: 1, SHA: prOpen.HeadSHA, Held: &HeldEdit{Files: []string{"ci.yml"}, State: heldAsked}}}
-	be.s.saveRounds(be.ctx, bOpen)
 	liveHeld, _, err := be.s.CreateRequest(be.ctx, &Actor{User: be.admin.User, Agent: "waypoint/babysit"}, RequestInput{
 		Kind:      RequestQuestion,
 		Title:     "me/app#9: push a round's change to ci.yml?",
@@ -489,10 +791,32 @@ func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	bOpen.Rounds[0].Held.Request = liveHeld.ID
+	be.s.saveRounds(be.ctx, bOpen)
 
-	// Historical done issue question (updated directly in DB bypassing events).
+	// 205 historical done-issue questions to verify >200 batch draining (Audit 2916.16)
+	// plus one already-answered request to verify state='open' guard (Audit 2916.17).
 	iss := be.issue(be.admin, IssueInput{Project: be.p.Key, Title: "Historical done task"})
-	staleIssQ := be.ask(RequestInput{Kind: RequestQuestion, Issue: iss.Key, Title: "Historical question?", Questions: choiceQ()})
+	now := be.s.nowMS()
+	var staleIDs []int64
+	if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+		for i := 1; i <= 205; i++ {
+			res, err := t.ExecContext(be.ctx, `INSERT INTO requests(project_id, number, user_id, issue_id, kind, title, state, payload, created_at, updated_at) VALUES (?,?,?,?,?,?,'open','{}',?,?)`,
+				be.p.ID, 2000+i, be.admin.User.ID, iss.ID, RequestQuestion, fmt.Sprintf("Historical Q %d", i), now, now)
+			if err != nil {
+				return err
+			}
+			id, _ := res.LastInsertId()
+			staleIDs = append(staleIDs, id)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	answeredQ := be.ask(RequestInput{Kind: RequestQuestion, Issue: iss.Key, Title: "Already answered?", Questions: choiceQ()})
+	if _, err := be.s.DecideRequest(be.ctx, be.admin, answeredQ.Ref, RequestDecision{Decision: "answer", Text: "sqlite"}); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := be.s.db.W.Exec(`UPDATE issues SET status_id = (SELECT id FROM statuses WHERE project_id = ? AND category = 'done' LIMIT 1), resolved_at = ? WHERE id = ?`,
 		be.p.ID, be.s.nowMS()+1000, iss.ID); err != nil {
 		t.Fatal(err)
@@ -506,13 +830,23 @@ func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	if got := be.request(staleHeld.ID); got.State != RequestDismissed || !strings.Contains(got.Note, "merged") {
 		t.Fatalf("historical merged PR held request: state=%s note=%q", got.State, got.Note)
 	}
-	if got := be.request(staleIssQ.ID); got.State != RequestDismissed || !strings.Contains(got.Note, iss.Key) {
-		t.Fatalf("historical done issue question: state=%s note=%q", got.State, got.Note)
+	for _, id := range staleIDs {
+		if got := be.request(id); got.State != RequestDismissed || !strings.Contains(got.Note, iss.Key) {
+			t.Fatalf("historical done issue question %d: state=%s note=%q", id, got.State, got.Note)
+		}
+	}
+	if got := be.request(answeredQ.ID); got.State != RequestAnswered || got.Answer != "sqlite" {
+		t.Fatalf("already-answered request overwritten: state=%s answer=%q", got.State, got.Answer)
 	}
 	if got := be.request(liveHeld.ID); got.State != RequestOpen {
 		t.Fatalf("live held request closed unexpectedly: state=%s note=%q", got.State, got.Note)
 	}
 	if got := be.request(relevantQ.ID); got.State != RequestOpen {
 		t.Fatalf("relevant standalone request closed unexpectedly: state=%s note=%q", got.State, got.Note)
+	}
+
+	// A repeated sweep is a no-op (closes 0).
+	if n := be.s.closeStaleRequests(be.ctx); n != 0 {
+		t.Fatalf("repeated sweep closed %d requests, want 0", n)
 	}
 }

@@ -202,9 +202,6 @@ func (s *Service) followUpEvents(ctx context.Context, e *Event) {
 		if ended, _ := e.Data["session_ended"].(bool); ended {
 			return
 		}
-		if stale, _ := e.Data["stale"].(bool); stale {
-			return
-		}
 		if id := dataInt(e, "session"); id != 0 {
 			s.releaseHeld(ctx, id)
 		}

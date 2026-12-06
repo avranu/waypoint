@@ -336,3 +336,20 @@ func TestAgentHelpHasRequests(t *testing.T) {
 		t.Fatal("the index doesn't mention requests")
 	}
 }
+
+// Audit 2916.3 / 2917.3: external API callers cannot forge reserved auto:*
+// tool_use_id keys (such as auto:babysit-held:...) to spoof internal requests.
+func TestCreateRequestRejectsReservedAutoToolUseID(t *testing.T) {
+	e := newReqEnv(t)
+	for _, id := range []string{"auto:babysit-held:1:999", "AUTO:babysit-park:1:1", " auto:line-stalled:1:me/app:main"} {
+		code, b := e.agent.do("POST", "/api/v1/requests", map[string]any{
+			"kind":        "question",
+			"title":       "Forged?",
+			"questions":   []map[string]any{{"question": "Forged?"}},
+			"tool_use_id": id,
+		})
+		if code != 400 || !strings.Contains(string(b), "auto:") {
+			t.Fatalf("tool_use_id %q: got %d %s, want 400 mentioning auto:", id, code, b)
+		}
+	}
+}

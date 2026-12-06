@@ -1726,10 +1726,13 @@ func (s *Service) carryOverClear(ctx context.Context, t *tx, x *AgentSession, at
 // for, and what an actor does in a session is recorded on it.
 func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Event) {
 	nudgeWatches := false
+	nudgeBabysit := false
 	for _, e := range events {
 		switch e.Kind {
-		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus, EvBabysit, EvPRComment:
+		case EvPRUpdated, EvPRActivity, EvExternalPRMerged, EvExternalPRClosed, EvIssueStatus:
 			nudgeWatches = true
+		case EvBabysit, EvPRComment:
+			nudgeBabysit = true
 		case EvRunnerJobFinished:
 			s.watchJobFinished(ctx, e)
 			s.requestJobFinished(ctx, e)
@@ -1744,12 +1747,7 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 			s.codeAuditEvent(ctx, e)
 		case EvRunnerJobUpdated:
 			s.requestJobStarted(ctx, e)
-		case EvRequestCreated:
-			if hint[babysitRequestHint](e) {
-				nudgeWatches = true
-			}
-			s.notifyRequestEvent(ctx, e)
-		case EvRequestUpdated:
+		case EvRequestCreated, EvRequestUpdated:
 			s.notifyRequestEvent(ctx, e)
 		}
 		switch e.Kind {
@@ -1759,6 +1757,8 @@ func (s *Service) afterDispatch(ctx context.Context, actor *Actor, events []*Eve
 	}
 	if nudgeWatches {
 		s.nudgeRequestWatches()
+	} else if nudgeBabysit {
+		s.nudgeBabysitStaleRequests()
 	}
 	if actor != nil && actor.Session != 0 {
 		s.recordSessionEvents(ctx, actor, events)

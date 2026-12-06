@@ -1158,11 +1158,7 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		t.emit(requestEvent(EvRequestUpdated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName()))
 		return id, true, nil
 	}
-	e := requestEvent(EvRequestCreated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName())
-	if !sessionID.Valid && actor.AgentName() == "waypoint/babysit" && strings.HasPrefix(in.ToolUseID, "auto:babysit-") {
-		withHint(e, babysitRequestHint(true))
-	}
-	t.emit(e)
+	t.emit(requestEvent(EvRequestCreated, id, ref, number, in.Kind, RequestOpen, actor.ID(), projectID, sessionID, in.Title, actor.AgentName()))
 	return id, true, nil
 }
 

@@ -282,7 +282,12 @@ func (s *Service) saveRounds(ctx context.Context, b *Babysit) {
 // step to try again (heldWait), and is returned.
 func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) error {
 	h := r.Held
-	defer s.saveRounds(ctx, b)
+	saved := false
+	defer func() {
+		if !saved {
+			s.saveRounds(ctx, b)
+		}
+	}()
 	if h.Request != 0 {
 		h.State = heldAsked
 		return nil
@@ -370,6 +375,9 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 		return err
 	}
 	h.State, h.Request = heldAsked, q.ID
+	s.saveRounds(ctx, b)
+	saved = true
+	s.nudgeBabysitStaleRequests()
 	return nil
 }
 
@@ -544,7 +552,7 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 	if state != RequestAnswered && state != RequestDismissed {
 		return
 	}
-	if dec, _ := e.Data["decision"].(string); dec == closedByWatch {
+	if stale, _ := e.Data["stale"].(bool); stale {
 		return
 	}
 	id, _ := e.Data["request"].(int64)

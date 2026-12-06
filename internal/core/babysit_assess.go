@@ -759,7 +759,9 @@ func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest,
 	in.Project = projectKey
 	if _, _, err := s.CreateRequest(ctx, &Actor{User: u, Agent: "waypoint/babysit"}, in); err != nil {
 		s.log.WarnContext(ctx, "ask about a parked pull request", "repo", pr.Repo, "number", pr.Number, "err", err)
+		return
 	}
+	s.nudgeBabysitStaleRequests()
 }
 
 // parkSubject are the review comments a park is about: the round's comments,
