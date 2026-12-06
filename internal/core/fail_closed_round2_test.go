@@ -103,7 +103,7 @@ func TestRunnerFaultAskedWhenProjectUnreadable(t *testing.T) {
 // failed (finding A3).
 func TestHeldChangeApprovedProjectUnreadableIsNotFailed(t *testing.T) {
 	be, pr, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "A cleaned-up command."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
 	defer be.breakTable("project_repos")()
 	be.finishHeld(job, protHeldCI, false)
 	h := be.heldOf()

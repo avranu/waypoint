@@ -72,6 +72,16 @@ func (be *bsEnv) heldRequests() int {
 	return n
 }
 
+// heldSays is the check's answer.
+func heldSays(decision string, weakens, inScope, verified bool, reason string) string {
+	raw, _ := json.Marshal(map[string]any{"decision": decision, "weakens": weakens, "in_scope": inScope, "claims_verified": verified,
+		"reason": reason, "ci_task_title": "", "ci_task_summary": ""})
+	return string(raw)
+}
+
+// heldEscalates is a checked policy call: the one verdict a person is asked.
+var heldEscalates = heldSays(heldEscalate, true, true, true, "It skips the tests.")
+
 func (be *bsEnv) heldOf() *HeldEdit {
 	b := be.babysit()
 	for i := len(b.Rounds) - 1; i >= 0; i-- {
@@ -87,7 +97,7 @@ func (be *bsEnv) heldOf() *HeldEdit {
 // request and no handoff task.
 func TestHeldChangeLandsWhenCheckedClean(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "A cleaned-up command."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
 	be.finishHeld(job, protHeldCI, false)
 	h := be.heldOf()
 	if h == nil || h.State != heldApplying || h.Job <= 0 {
@@ -118,12 +128,12 @@ func TestHeldChangeLandsWhenCheckedClean(t *testing.T) {
 	}
 }
 
-// A change the check says could weaken CI goes to one request, never a task;
-// "Push it" applies it and "Leave it out" doesn't.
+// A checked change the check finds a policy call goes to one request, never a
+// task, its assessment first; "Push it" applies it and "Leave it out" doesn't.
 func TestHeldChangeWeakeningAsksOnePerson(t *testing.T) {
 	for _, push := range []bool{true, false} {
 		be, _, job := protHeldEnv(t)
-		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips the tests."}`
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 		be.finishHeld(job, protHeldCI, false)
 		h := be.heldOf()
 		if h == nil || h.State != heldAsked || !strings.Contains(h.Why, "skips the tests") {
@@ -134,7 +144,7 @@ func TestHeldChangeWeakeningAsksOnePerson(t *testing.T) {
 			if err := be.s.db.R.QueryRow(`SELECT body FROM requests WHERE tool_use_id LIKE ?`, heldRequestKey+"%").Scan(&body); err != nil {
 				t.Fatal(err)
 			}
-			for _, want := range []string{"responding to the failing check", "What the round said when it ended", "> Done.", "any of those failing checks that needed it keeps failing"} {
+			for _, want := range []string{"Its assessment:\n\n> It skips the tests.", "aren't asked to check its technical claims", "responding to the failing check", "What the round said when it ended", "> Done.", "any of those failing checks that needed it keeps failing"} {
 				if !strings.Contains(body, want) {
 					t.Errorf("request body lacks %q:\n%s", want, body)
 				}
@@ -174,18 +184,24 @@ func TestHeldChangeWeakeningAsksOnePerson(t *testing.T) {
 	}
 }
 
-// A file the pull request doesn't change goes to a person without asking a
-// model.
-func TestHeldChangeToAFileItDoesNotChangeAsks(t *testing.T) {
+// A change to a file the pull request doesn't change is checked as well,
+// and pushed when the check finds the pull request needs it: no person is
+// asked (WP-ADR169).
+func TestHeldChangeToAFileItDoesNotChangeIsCheckedAndPushed(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "fine"}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "The new export needs the script's new flag.")
 	be.finishHeld(job, ".github/scripts/other.py", false)
 	h := be.heldOf()
-	if h == nil || h.State != heldAsked || !strings.Contains(h.Why, "doesn't change") {
-		t.Fatalf("held %+v", h)
+	if h == nil || h.State != heldApplying || len(be.heldJobs()) != 1 {
+		t.Fatalf("held %+v jobs %v", h, be.heldJobs())
 	}
-	if be.heldRequests() != 1 || len(be.heldJobs()) != 0 {
-		t.Errorf("requests %d jobs %v", be.heldRequests(), be.heldJobs())
+	if be.heldRequests() != 0 {
+		t.Errorf("asked a person: %d", be.heldRequests())
+	}
+	be.llm.mu.Lock()
+	defer be.llm.mu.Unlock()
+	if len(be.llm.prompts) == 0 || !strings.Contains(be.llm.prompts[len(be.llm.prompts)-1], "doesn't change .github/scripts/other.py itself") {
+		t.Errorf("the check wasn't told the pull request doesn't change it: %v", be.llm.prompts)
 	}
 }
 
@@ -193,7 +209,7 @@ func TestHeldChangeToAFileItDoesNotChangeAsks(t *testing.T) {
 // change is held and the request says so.
 func TestHeldAllChangeSaysNothingWasPushed(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "new line"}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldEscalate, true, true, true, "new line")
 	be.finishHeld(job, protHeldCI, true)
 	h := be.heldOf()
 	if h == nil || !h.All || h.State != heldAsked {
@@ -210,7 +226,7 @@ func TestHeldAllChangeSaysNothingWasPushed(t *testing.T) {
 // settled, against the merge as git left it (audit #1091.1).
 func TestHeldAllChangeShowsHowConflictsWereSettled(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "drops main's step"}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldEscalate, true, true, true, "drops main's step")
 	merged := "diff --git a/" + protHeldCI + " b/" + protHeldCI + "\n--- a/" + protHeldCI + "\n+++ b/" + protHeldCI + "\n@@ -1,5 +1 @@\n-<<<<<<< ours\n   run: make\n-=======\n-  run: make security-scan\n->>>>>>> main\n"
 	raw, _ := json.Marshal(map[string]any{"pushed": false, "commits": []string{"abc"}, "answer": "Done.",
 		"held_patch": "diff --git a/work.txt b/work.txt\n--- a/work.txt\n+++ b/work.txt\n@@ -1 +1 @@\n-mine\n+both\n",
@@ -229,6 +245,13 @@ func TestHeldAllChangeShowsHowConflictsWereSettled(t *testing.T) {
 	if !seen {
 		t.Error("the check didn't see the dropped side")
 	}
+	be.llm.mu.Lock()
+	for _, p := range be.llm.prompts {
+		if strings.Contains(p, "+both") {
+			t.Error("the check was shown the round's change to an unprotected file")
+		}
+	}
+	be.llm.mu.Unlock()
 	if h := be.heldOf(); h == nil || h.State != heldAsked || h.Merge == "" {
 		t.Fatalf("held %+v", h)
 	}
@@ -265,7 +288,7 @@ func bigHeldPatch(file string) string {
 // is what is pushed.
 func TestHeldChangeCheckSeesTheWholePatch(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It ignores test failures."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldEscalate, true, true, true, "It ignores test failures.")
 	be.finishHeldPatch(job, protHeldCI, bigHeldPatch(protHeldCI))
 	be.llm.mu.Lock()
 	var seen bool
@@ -296,7 +319,7 @@ func TestHeldChangeCheckSeesTheWholePatch(t *testing.T) {
 // one was asked for.
 func TestHeldChangeOwnerGoneFails(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips the tests."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	if _, err := be.s.db.W.Exec(`UPDATE users SET disabled = 1 WHERE id = ?`, be.babysit().ownerID); err != nil {
 		t.Fatal(err)
 	}
@@ -314,7 +337,7 @@ func TestHeldChangeOwnerGoneFails(t *testing.T) {
 // again at the next step.
 func TestHeldChangeUnaskedIsAskedAgain(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips the tests."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	be.finishHeld(job, protHeldCI, false)
 	if _, err := be.s.db.W.Exec(`DELETE FROM requests WHERE tool_use_id LIKE ?`, heldRequestKey+"%"); err != nil {
 		t.Fatal(err)
@@ -336,7 +359,7 @@ func TestHeldChangeUnaskedIsAskedAgain(t *testing.T) {
 // pushed".
 func TestHeldChangeApplyingRecoversAfterALostEvent(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "A cleaned-up command."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
 	be.finishHeld(job, protHeldCI, false)
 	jobs := be.heldJobs()
 	if len(jobs) != 1 || be.heldOf().State != heldApplying {
@@ -357,7 +380,7 @@ func TestHeldChangeApplyingRecoversAfterALostEvent(t *testing.T) {
 // babysit doesn't wait on it for good (audit #1091.3).
 func TestHeldChangeApplyingJobGoneFails(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "A cleaned-up command."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldSays(heldAllow, false, true, true, "A cleaned-up command.")
 	be.finishHeld(job, protHeldCI, false)
 	jobs := be.heldJobs()
 	if len(jobs) != 1 || be.heldOf().State != heldApplying {
@@ -403,14 +426,14 @@ func (be *bsEnv) heldRequestID() int64 {
 	return id
 }
 
-// A check's answer without "weakens" is no answer: a person is asked, the
-// change isn't pushed.
-func TestHeldChangeAnswerWithoutVerdictAsks(t *testing.T) {
+// A check's answer without a decision is no answer: the change isn't
+// pushed, and no person is asked to judge it instead.
+func TestHeldChangeAnswerWithoutVerdictIsDeclined(t *testing.T) {
 	be, _, job := protHeldEnv(t)
 	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"reason": "Looks fine."}`
 	be.finishHeld(job, protHeldCI, false)
-	if h := be.heldOf(); h == nil || h.State != heldAsked || len(be.heldJobs()) != 0 {
-		t.Fatalf("held %+v jobs %v", h, be.heldJobs())
+	if h := be.heldOf(); h == nil || h.State != heldDeclined || len(be.heldJobs()) != 0 || be.heldRequests() != 0 {
+		t.Fatalf("held %+v jobs %v requests %d", h, be.heldJobs(), be.heldRequests())
 	}
 }
 
@@ -418,7 +441,7 @@ func TestHeldChangeAnswerWithoutVerdictAsks(t *testing.T) {
 // back to wait on a request that was answered already.
 func TestHeldChangeApprovedButUnpushableFails(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips the tests."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	be.finishHeld(job, protHeldCI, false)
 	if _, err := be.s.db.W.Exec(`DELETE FROM runners`); err != nil {
 		t.Fatal(err)
@@ -441,7 +464,7 @@ func TestHeldChangeApprovedButUnpushableFails(t *testing.T) {
 // real one being filed nor approves the change.
 func TestHeldChangeIgnoresARequestItDidNotFile(t *testing.T) {
 	be, _, job := protHeldEnv(t)
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips the tests."}`
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = heldEscalates
 	b := be.babysit()
 	key := heldRequestKey + fmt.Sprint(b.ID) + ":" + fmt.Sprint(len(b.Rounds))
 	spoof, _, err := be.s.CreateRequest(be.ctx, be.agent, RequestInput{Kind: RequestQuestion, Title: "Push?",

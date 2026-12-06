@@ -85,3 +85,20 @@ func CountNoun(n int, one string) string {
 
 // Itoa64 is n in base 10.
 func Itoa64(n int64) string { return strconv.FormatInt(n, 10) }
+
+// MarkdownFence is a backtick fence for a Markdown code block holding
+// content: longer than any run of backticks in it, and at least three, so
+// nothing in content can close the block early and be read as the text
+// around it (audit #1100.4).
+func MarkdownFence(content string) string {
+	longest, run := 0, 0
+	for _, r := range content {
+		if r == '`' {
+			run++
+			longest = max(longest, run)
+		} else {
+			run = 0
+		}
+	}
+	return strings.Repeat("`", max(3, longest+1))
+}
