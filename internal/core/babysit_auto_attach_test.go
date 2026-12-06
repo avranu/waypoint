@@ -255,3 +255,39 @@ func TestCIDoctorGreenUnarmedDrafts(t *testing.T) {
 		t.Errorf("unexpected extra PRs flagged: %+v", flagged)
 	}
 }
+
+// Review c8365: the enrollment sweep resumes where the last one stopped and
+// wraps past the end, so a candidate before the cursor is reached even when
+// a sweep's page budget runs out on PRs it can't attach.
+func TestEnrollArmedBabysitsResumesAndWraps(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	author := be.user("claude", false)
+	if err := be.s.SetMember(be.ctx, be.admin, be.p.Key, author.User.Username, "editor"); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.open()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `DELETE FROM babysits WHERE pr_id = ?`, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = ?, armed_by = NULL, armed_agent = ?, ci_state = ?, ci_sha = head_sha WHERE id = ?`,
+		be.s.nowMS(), mergeSettingAgent, CIPassed, pr.ID); err != nil {
+		t.Fatal(err)
+	}
+	pages, size := enrollPages, enrollPageSize
+	enrollPages, enrollPageSize = 2, 1
+	t.Cleanup(func() { enrollPages, enrollPageSize = pages, size })
+	be.s.enrollCursor.Store(pr.ID) // the last sweep stopped at it, before attaching it
+	be.s.enrollArmedBabysits(be.ctx)
+	be.s.Wait()
+	if b, err := be.s.latestBabysit(be.ctx, be.s.db.R, pr.ID); err != nil || b == nil || !b.Active {
+		t.Fatalf("sweep didn't wrap to the PR before its cursor: %+v (err=%v)", b, err)
+	}
+	if c := be.s.enrollCursor.Load(); c != pr.ID {
+		t.Fatalf("cursor = %d, want %d (the last visited)", c, pr.ID)
+	}
+	be.s.enrollArmedBabysits(be.ctx)
+	if c := be.s.enrollCursor.Load(); c != 0 {
+		t.Fatalf("cursor = %d after a sweep past the end, want 0", c)
+	}
+}

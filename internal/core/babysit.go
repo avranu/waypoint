@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"math"
 	"slices"
 	"strconv"
 	"strings"
@@ -1296,14 +1297,17 @@ func (s *Service) babysitArmedWithActor(ctx context.Context, actor *Actor, pr *P
 // gave-up, fork, outside, superseded, and gate-refused pull requests are
 // never auto-enrolled.
 func (s *Service) enrollArmedBabysits(ctx context.Context) {
-	// Page by id so PRs that can't be attached (no owner or runner) never
-	// starve later ones out of a fixed window.
-	var after int64
-	for page := 0; page < 20; page++ {
+	// Page by id, a bounded number of pages a sweep, from where the last
+	// sweep stopped (s.enrollCursor), wrapping to the start once past the
+	// end: however many PRs can't be attached (no owner or runner), every
+	// candidate is reached within a few sweeps (review c8361, c8365).
+	start := s.enrollCursor.Load()
+	after, upTo := start, int64(math.MaxInt64)
+	for page := 0; page < enrollPages; page++ {
 		rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests p
 			WHERE armed_at IS NOT NULL AND state IN ('open','draft') AND superseded_at IS NULL AND outside = 0
-			  AND id > ? AND NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id)
-			ORDER BY id LIMIT 100`, after)
+			  AND id > ? AND id <= ? AND NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id)
+			ORDER BY id LIMIT ?`, after, upTo, enrollPageSize)
 		if err != nil {
 			return
 		}
@@ -1316,17 +1320,30 @@ func (s *Service) enrollArmedBabysits(ctx context.Context) {
 		}
 		rows.Close()
 		if len(ids) == 0 {
-			return
+			if start == 0 || upTo != math.MaxInt64 {
+				s.enrollCursor.Store(0) // the whole range was visited
+				return
+			}
+			after, upTo = 0, start // past the end: wrap to what this sweep skipped
+			continue
 		}
-		after = ids[len(ids)-1]
 		for _, id := range ids {
 			if ctx.Err() != nil {
 				return
 			}
 			s.enrollArmedBabysit(ctx, id)
+			after = id
+			s.enrollCursor.Store(id)
 		}
 	}
 }
+
+// enrollPages and enrollPageSize bound the work of one enrollArmedBabysits
+// sweep; the next sweep resumes where it stopped.
+var (
+	enrollPages    = 20
+	enrollPageSize = 100
+)
 
 func (s *Service) enrollArmedBabysit(ctx context.Context, id int64) {
 	pr, err := s.prByID(ctx, s.db.R, id)
