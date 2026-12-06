@@ -110,9 +110,14 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			return false
 		}
 	case heldAsked:
-		// Approved, but not pushed yet: its push couldn't be started when the
-		// answer came (a failed read), or the answer's event was missed.
-		if s.heldPushApproved(ctx, h) {
+		// Read the request's live state so a missed event (restart), a
+		// withdrawal/expiry, or a deleted request never leaves the PR stuck
+		// waiting on a closed request (audit #1100.1).
+		state, answer, err := s.heldRequestState(ctx, h)
+		switch {
+		case err != nil && !errors.Is(err, sql.ErrNoRows):
+			// Transient read failure: keep waiting and retry on the next step.
+		case state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush):
 			h.Why = "a person approved it"
 			s.applyHeld(ctx, b, pr, r, true)
 			if h.State != heldAsked {
@@ -120,6 +125,12 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			}
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
+		case state == RequestOpen:
+			// Still awaiting the owner's decision.
+		default:
+			h.State, h.Why = heldDeclined, "its request was closed without approving it ("+cmp(state, "gone")+")"
+			s.saveRounds(ctx, b)
+			return false
 		}
 		s.setState(ctx, b, pr, BabysitNeedsPerson, fmt.Sprintf("round %d's change to protected files (%s) waits for your approval: %s", r.N, files, excerpt(h.Why, 160)))
 		if pr.QueuedAt != nil {
@@ -132,19 +143,17 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 	return true
 }
 
-// heldPushApproved: the request h filed was answered "Push it".
-func (s *Service) heldPushApproved(ctx context.Context, h *HeldEdit) bool {
+// heldRequestState returns the state and answer of h's filed request, or
+// sql.ErrNoRows when h has no request or its row is gone.
+func (s *Service) heldRequestState(ctx context.Context, h *HeldEdit) (state, answer string, err error) {
 	if h.Request == 0 {
-		return false
+		return "", "", sql.ErrNoRows
 	}
-	var state, answer string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT state, answer FROM requests WHERE id = ?`, h.Request).Scan(&state, &answer); err != nil {
-		if readFault(err) {
-			s.log.WarnContext(ctx, "read a held change's request", "request", h.Request, "err", err)
-		}
-		return false
+	err = s.db.R.QueryRowContext(ctx, `SELECT state, answer FROM requests WHERE id = ?`, h.Request).Scan(&state, &answer)
+	if err != nil && readFault(err) {
+		s.log.WarnContext(ctx, "read a held change's request", "request", h.Request, "err", err)
 	}
-	return state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
+	return state, answer, err
 }
 
 // heldKey is the key of a round's request.
@@ -285,14 +294,31 @@ func (s *Service) verifyHeld(ctx context.Context, pr *PullRequest, r *BabysitRou
 	if len(chain) == 0 {
 		return reject("no model other than Claude is set up for pull request reviews, so none could check it")
 	}
-	// Only the protected files' part: with h.All the patch is the round's
-	// whole change, and the rest of it is no part of the question.
-	patch := udiff.FilterFiles(h.Patch, h.Files)
+	if n := len(h.Patch) + len(h.Merge); n > heldCheckMax {
+		return reject(fmt.Sprintf("the change is %d KB, more than the check reads whole (%d KB)", n>>10, heldCheckMax>>10))
+	}
+	// When !h.All, h.Patch already holds only the protected files' change, so
+	// show it whole (never drop a hunk the push would apply). When h.All,
+	// h.Patch is the whole round's diff: filter to h.Files and fail closed if
+	// any protected file in h.Files is missing from both the filtered patch
+	// and h.Merge (e.g. a malformed or unparseable diff header).
+	patch := h.Patch
+	if h.All {
+		var matchedPatch, matchedMerge []string
+		patch, matchedPatch = udiff.FilterFilesMatched(h.Patch, h.Files)
+		_, matchedMerge = udiff.FilterFilesMatched(h.Merge, h.Files)
+		var missing []string
+		for _, f := range h.Files {
+			if !slices.Contains(matchedPatch, f) && !slices.Contains(matchedMerge, f) {
+				missing = append(missing, f)
+			}
+		}
+		if len(missing) > 0 {
+			return reject("the held patch had no readable section for " + joinAnd(missing) + ", so it can't be verified")
+		}
+	}
 	if strings.TrimSpace(patch) == "" && strings.TrimSpace(h.Merge) == "" {
 		return reject("the held patch has no part for " + joinAnd(h.Files) + ", so there was nothing to check")
-	}
-	if n := len(patch) + len(h.Merge); n > heldCheckMax {
-		return reject(fmt.Sprintf("the change is %d KB, more than the check reads whole (%d KB)", n>>10, heldCheckMax>>10))
 	}
 	prompt := s.heldPrompt(ctx, pr, r, h, own, patch)
 	ctx = withGatewayExclude(withGatewayRouting(aiContext(ctx, "held_edit"), heldRouting(pr.ID)), []string{"*claude*", "*anthropic*"})
@@ -536,6 +562,7 @@ func (s *Service) heldCITask(ctx context.Context, b *Babysit, pr *PullRequest, r
 	writer := Actor{User: owner}
 	writer.TextAgent = "waypoint"
 	title := heldCITitle(pr.Repo, h.Files)
+	defer forgeLocks.lock(fmt.Sprintf("heldci:%d:%s:%s", pr.ForgeID, strings.ToLower(pr.Repo), title))()
 	var key string
 	err = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
 		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, projectID, title).Scan(&key)
@@ -609,14 +636,13 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 	h := r.Held
 	defer s.saveRounds(ctx, b)
 	if h.Request != 0 {
-		var state string
-		err := s.db.R.QueryRowContext(ctx, `SELECT state FROM requests WHERE id = ?`, h.Request).Scan(&state)
+		state, answer, err := s.heldRequestState(ctx, h)
 		switch {
 		case err != nil && !errors.Is(err, sql.ErrNoRows):
 			return err
 		case state == RequestOpen:
 			h.State = heldAsked
-		case state == RequestAnswered && s.heldPushApproved(ctx, h):
+		case state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush):
 			h.State = heldAsked
 		default:
 			h.State, h.Why = heldDeclined, "its request was closed without approving it ("+cmp(state, "gone")+")"
@@ -722,9 +748,10 @@ func heldStat(patch string) string {
 	for _, l := range strings.Split(patch, "\n") {
 		switch {
 		case strings.HasPrefix(l, "diff --git "):
-			f := l[len("diff --git "):]
-			if i := strings.LastIndex(f, " b/"); i >= 0 {
-				f = f[i+3:]
+			a, b := udiff.HeaderPaths(l[len("diff --git "):])
+			f := cmp(b, a)
+			if f == "" {
+				f = l[len("diff --git "):]
 			}
 			if counts[f] == nil {
 				counts[f] = &count{}
@@ -880,7 +907,7 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 		return
 	}
 	state, _ := e.Data["state"].(string)
-	if state != RequestAnswered && state != RequestDismissed {
+	if state != RequestAnswered && state != RequestDismissed && state != RequestWithdrawn && state != RequestExpired {
 		return
 	}
 	id, _ := e.Data["request"].(int64)

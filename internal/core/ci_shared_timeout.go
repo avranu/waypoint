@@ -154,7 +154,7 @@ func (s *Service) timeoutCorroboration(ctx context.Context, pr *PullRequest, kin
 // branch's (its tip, and the commits its pushes ran). It says whether the
 // base branch's was among them.
 func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds map[string]bool, since int64, note func(sha, label string)) (onBase bool) {
-	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%137%')`
+	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%exit status 137%' OR c.log LIKE '%exit code 137%')`
 	read := func(query string, args []any, label func(n int, sha string) string) bool {
 		rows, err := s.db.R.QueryContext(ctx, query, args...)
 		if err != nil {
@@ -184,8 +184,8 @@ func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds m
 	return read(`SELECT 0, h.sha, c.name, c.log FROM ci_heads h JOIN ci_checks c ON c.head_id = h.id
 		WHERE h.forge_id = ? AND h.repo = ? COLLATE NOCASE AND c.state = 'failed' AND c.updated_at >= ? AND `+mayBeKilled+`
 		  AND (h.sha IN (SELECT head_sha FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND branch = ?)
-		    OR h.sha IN (SELECT sha FROM ci_jobs WHERE forge_id = ? AND repo = ? AND ref IN (?, ?) AND sha != ''))`,
-		[]any{pr.ForgeID, pr.Repo, since, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ForgeID, pr.Repo, pr.BaseRef, "refs/heads/" + pr.BaseRef},
+		    OR h.sha IN (SELECT sha FROM ci_jobs WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND ref IN (?, ?) AND sha != '' AND started_at >= ?))`,
+		[]any{pr.ForgeID, pr.Repo, since, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ForgeID, pr.Repo, pr.BaseRef, "refs/heads/" + pr.BaseRef, since},
 		func(_ int, sha string) string { return base + " " + short(sha) })
 }
 

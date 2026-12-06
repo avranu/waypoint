@@ -1159,13 +1159,13 @@ type held struct{ commits, files []string }
 // failed; result then carries nothing of what was held.
 func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob, baseSHA string, bad []string, mc mergeCheck, result map[string]any) (*held, bool) {
 	if len(mc.conflicted) > 0 {
-		patch, err := p.gitRaw(ctx, work, nil, nil, "diff", "--binary", "--no-renames", baseSHA, "HEAD")
+		patch, err := p.gitRaw(ctx, work, nil, nil, "-c", "core.quotepath=off", "diff", "--binary", "--no-renames", baseSHA, "HEAD")
 		if err != nil || len(patch) > heldPatchMax || patch == "" {
 			return nil, false
 		}
 		result["held_patch"], result["held_files"], result["held_all"] = patch, bad, true
 		if mc.tree != "" {
-			margs := append([]string{"--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
+			margs := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--no-renames", mc.tree, "HEAD", "--"}, mc.conflicted...)
 			if m, err := p.gitRaw(ctx, work, nil, nil, margs...); err == nil && m != "" {
 				result["held_merge"] = capDiff(m, heldPatchMax)
 			}
@@ -1181,7 +1181,7 @@ func (p *runnerProc) holdProtected(ctx context.Context, work string, in agentJob
 			}
 		}
 	}
-	args := append([]string{"--literal-pathspecs", "diff", "--binary", "--no-renames", src, "HEAD", "--"}, bad...)
+	args := append([]string{"-c", "core.quotepath=off", "--literal-pathspecs", "diff", "--binary", "--no-renames", src, "HEAD", "--"}, bad...)
 	patch, err := p.gitRaw(ctx, work, nil, nil, args...)
 	if err != nil || len(patch) > heldPatchMax || patch == "" {
 		return nil, false
