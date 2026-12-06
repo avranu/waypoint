@@ -375,6 +375,7 @@ function Loaded({
               {visible('knowledge') && (
                 <KnowledgeLinks
                   at={{ type: 'issue', key: issue.key }}
+                  project={issue.project_key}
                   editable={editable}
                   title="Knowledge"
                   hideEmpty

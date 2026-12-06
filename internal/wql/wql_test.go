@@ -125,3 +125,47 @@ func TestManualOrder(t *testing.T) {
 		}
 	}
 }
+
+func TestBooleanExpressions(t *testing.T) {
+	q, err := Parse(`is:open (label:bug OR priority:>=high) ("A/B test" OR signup) -mobile`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root, ok := q.Expr.(*AndExpr)
+	if !ok || len(root.Children) != 4 {
+		t.Fatalf("expected 4-way AndExpr, got %#v", q.Expr)
+	}
+	if _, ok := root.Children[1].(*OrExpr); !ok {
+		t.Errorf("expected OrExpr for filter group, got %#v", root.Children[1])
+	}
+	textOr, ok := root.Children[2].(*OrExpr)
+	if !ok || len(textOr.Children) != 2 {
+		t.Fatalf("expected 2-way OrExpr for text group, got %#v", root.Children[2])
+	}
+	ab, ok := textOr.Children[0].(*TextExpr)
+	if !ok || ab.Text != "A/B test" || !ab.Quoted {
+		t.Errorf("expected quoted A/B test, got %#v", textOr.Children[0])
+	}
+	if _, ok := root.Children[3].(*NotExpr); !ok {
+		t.Errorf("expected NotExpr for -mobile, got %#v", root.Children[3])
+	}
+	if !q.Has("is") || !q.Has("label") || !q.Has("priority") {
+		t.Errorf("flat Terms missing keys: %+v", q.Terms)
+	}
+
+	// Lowercase "or" / "and" / "not" stay plain text words, not operators.
+	q2, err := Parse(`search and filter not working`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(q2.Text, " "); got != "search and filter not working" {
+		t.Errorf("lowercase words altered: %q", got)
+	}
+
+	// Unbalanced parens and dangling operators never error while typing.
+	for _, s := range []string{`(login OR`, `login AND`, `NOT`, `((foo`, `foo))`, `-(a OR b`} {
+		if _, err := Parse(s); err != nil {
+			t.Errorf("forgiving parse failed on %q: %v", s, err)
+		}
+	}
+}

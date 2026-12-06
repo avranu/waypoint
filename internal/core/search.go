@@ -3,11 +3,13 @@ package core
 import (
 	"context"
 	"fmt"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
 
+	"git.jmann.me/claude/waypoint/internal/core/searchquery"
 	"git.jmann.me/claude/waypoint/internal/wql"
 )
 
@@ -48,6 +50,7 @@ type compiled struct {
 	order  string
 	hasFTS bool
 	score  string
+	plan   searchquery.Plan
 }
 
 func (c *compiled) add(cond string, args ...any) {
@@ -89,44 +92,61 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 	loc := s.actorLocation(actor)
 	now := s.now().In(loc)
 	today := now.Format(dateLayout)
-	for _, t := range q.Terms {
-		cond, args, err := s.compileTerm(ctx, actor, t, now, today, loc)
-		if err != nil {
-			return nil, err
+	var textNodes []searchquery.Node
+	if q.Expr != nil {
+		parts := []wql.Expr{q.Expr}
+		if and, ok := q.Expr.(*wql.AndExpr); ok {
+			parts = and.Children
 		}
-		if cond == "" {
-			continue
-		}
-		if t.Negate {
-			cond = "coalesce((" + cond + "), 0) = 0"
-		}
-		c.add(cond, args...)
-	}
-	var words []string
-	for _, w := range q.Text {
-		if keyPattern.MatchString(w) {
-			c.add(`(p.key || '-' || i.number) = ? COLLATE NOCASE`, strings.ToUpper(w))
-			continue
-		}
-		if looksLikeKey(w) {
-			if id, err := s.resolveIssueID(ctx, s.db.R, w); err == nil {
-				c.add(`i.id = ?`, id)
+		for _, part := range parts {
+			if sqNode, ok := s.wqlToPureTextNode(part); ok {
+				textNodes = append(textNodes, sqNode)
 				continue
 			}
+			cond, args, err := s.compileExpr(ctx, actor, part, now, today, loc)
+			if err != nil {
+				return nil, err
+			}
+			if cond != "" {
+				c.add(cond, args...)
+			}
 		}
-		words = append(words, w)
 	}
-	if len(words) > 0 {
-		if m := ftsQuery(words); m != "" {
+	if len(textNodes) > 0 {
+		var root searchquery.Node
+		if len(textNodes) == 1 {
+			root = textNodes[0]
+		} else {
+			root = &searchquery.And{Children: textNodes}
+		}
+		plan := searchquery.FromExpr(q.RawText, root)
+		c.plan = plan
+		switch {
+		case plan.FTSMatch != "":
 			c.hasFTS = true
 			c.score = "f.score"
 			c.joins += ` JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
-			c.jargs = append(c.jargs, m)
-			if t := ftsTitleQuery(words); t != "" {
+			c.jargs = append(c.jargs, plan.FTSMatch)
+			if t := plan.TitleFTS("{key title}"); t != "" {
 				c.score = "f.score * (CASE WHEN ft.rid IS NULL THEN 1 ELSE 2 END)"
 				c.joins += ` LEFT JOIN (SELECT rowid AS rid FROM issue_search WHERE issue_search MATCH ?) ft ON ft.rid = i.id`
 				c.jargs = append(c.jargs, t)
 			}
+		case plan.ExcludeFTS != "":
+			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, args := plan.SQLFilter("issue_search", "i.id"); cond != "" {
+				c.add(cond, args...)
+				if plan.PositiveFTS != "" {
+					c.hasFTS = true
+					c.score = "coalesce(f.score, 0)"
+					c.joins += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+					c.jargs = append(c.jargs, plan.PositiveFTS)
+				}
+			}
+		}
+		for _, lit := range plan.LiteralRequired {
+			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0 OR EXISTS (SELECT 1 FROM comments cm WHERE cm.issue_id = i.id AND instr(lower(cm.body), ?) > 0))`, lit, lit, lit)
 		}
 	}
 	var orders []string
@@ -148,6 +168,139 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 	return c, nil
 }
 
+// wqlToPureTextNode converts a wql.Expr subtree containing only free text
+// (no filter terms and no issue-key lookups) into a searchquery.Node.
+func (s *Service) wqlToPureTextNode(e wql.Expr) (searchquery.Node, bool) {
+	switch x := e.(type) {
+	case *wql.TextExpr:
+		if !x.Quoted && (keyPattern.MatchString(x.Text) || looksLikeKey(x.Text)) {
+			return nil, false
+		}
+		return &searchquery.Term{Text: x.Text, Quoted: x.Quoted}, true
+	case *wql.NotExpr:
+		in, ok := s.wqlToPureTextNode(x.Inner)
+		if !ok {
+			return nil, false
+		}
+		return &searchquery.Not{Inner: in}, true
+	case *wql.AndExpr:
+		kids := make([]searchquery.Node, 0, len(x.Children))
+		for _, c := range x.Children {
+			sc, ok := s.wqlToPureTextNode(c)
+			if !ok {
+				return nil, false
+			}
+			kids = append(kids, sc)
+		}
+		return &searchquery.And{Children: kids}, true
+	case *wql.OrExpr:
+		kids := make([]searchquery.Node, 0, len(x.Children))
+		for _, c := range x.Children {
+			sc, ok := s.wqlToPureTextNode(c)
+			if !ok {
+				return nil, false
+			}
+			kids = append(kids, sc)
+		}
+		return &searchquery.Or{Children: kids}, true
+	default:
+		return nil, false
+	}
+}
+
+// compileExpr compiles an arbitrary boolean WQL expression (combining filter
+// terms, issue keys, and text subtrees with AND/OR/NOT) into SQL.
+func (s *Service) compileExpr(ctx context.Context, actor *Actor, e wql.Expr, now time.Time, today string, loc *time.Location) (string, []any, error) {
+	if sqNode, ok := s.wqlToPureTextNode(e); ok {
+		plan := searchquery.FromExpr("", sqNode)
+		switch {
+		case plan.FTSMatch != "":
+			return `i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.FTSMatch}, nil
+		case plan.ExcludeFTS != "":
+			return `i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.ExcludeFTS}, nil
+		case plan.NeedsSQLFilter:
+			cond, args := plan.SQLFilter("issue_search", "i.id")
+			return cond, args, nil
+		case len(plan.LiteralRequired) > 0:
+			var parts []string
+			var args []any
+			for _, lit := range plan.LiteralRequired {
+				parts = append(parts, `(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)`)
+				args = append(args, lit, lit)
+			}
+			return "(" + strings.Join(parts, " AND ") + ")", args, nil
+		default:
+			return "", nil, nil
+		}
+	}
+	switch x := e.(type) {
+	case *wql.TermExpr:
+		cond, args, err := s.compileTerm(ctx, actor, x.Term, now, today, loc)
+		if err != nil || cond == "" {
+			return cond, args, err
+		}
+		if x.Term.Negate {
+			cond = "coalesce((" + cond + "), 0) = 0"
+		}
+		return cond, args, nil
+	case *wql.TextExpr:
+		// Unquoted issue key (including moved-issue aliases).
+		if id, err := s.resolveIssueID(ctx, s.db.R, x.Text); err == nil {
+			return `i.id = ?`, []any{id}, nil
+		}
+		if keyPattern.MatchString(x.Text) {
+			return `(p.key || '-' || i.number) = ? COLLATE NOCASE`, []any{strings.ToUpper(x.Text)}, nil
+		}
+		// Fallback to FTS if looksLikeKey didn't resolve.
+		plan := searchquery.FromExpr(x.Text, &searchquery.Term{Text: x.Text, Quoted: x.Quoted})
+		if plan.FTSMatch != "" {
+			return `i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.FTSMatch}, nil
+		}
+		return "", nil, nil
+	case *wql.NotExpr:
+		cond, args, err := s.compileExpr(ctx, actor, x.Inner, now, today, loc)
+		if err != nil || cond == "" {
+			return "", nil, err
+		}
+		return "coalesce((" + cond + "), 0) = 0", args, nil
+	case *wql.AndExpr:
+		var parts []string
+		var args []any
+		for _, c := range x.Children {
+			cond, a, err := s.compileExpr(ctx, actor, c, now, today, loc)
+			if err != nil {
+				return "", nil, err
+			}
+			if cond != "" {
+				parts = append(parts, cond)
+				args = append(args, a...)
+			}
+		}
+		if len(parts) == 0 {
+			return "", nil, nil
+		}
+		return "(" + strings.Join(parts, " AND ") + ")", args, nil
+	case *wql.OrExpr:
+		var parts []string
+		var args []any
+		for _, c := range x.Children {
+			cond, a, err := s.compileExpr(ctx, actor, c, now, today, loc)
+			if err != nil {
+				return "", nil, err
+			}
+			if cond != "" {
+				parts = append(parts, cond)
+				args = append(args, a...)
+			}
+		}
+		if len(parts) == 0 {
+			return "", nil, nil
+		}
+		return "(" + strings.Join(parts, " OR ") + ")", args, nil
+	}
+	return "", nil, nil
+}
+
 var orderExprs = map[string]string{
 	"rank": "i.rank", "priority": "i.priority", "updated": "i.updated_at", "created": "i.created_at",
 	"due": "i.due_date", "start": "i.start_date", "points": "i.points", "key": "i.number", "number": "i.number",
@@ -166,13 +319,22 @@ func orderFieldNames() []string {
 // (WP-122: a code's spellings, which the word search would take for prefixes).
 const ftsRaw = "\x00fts:"
 
-// ftsMatch is the MATCH expression for a search text: the words, or the
-// expression a ftsRaw text carries.
+// ftsMatch is the MATCH expression for a search text: the parsed boolean
+// expression from searchquery, or the raw expression an ftsRaw text carries.
 func ftsMatch(text string) string {
 	if strings.HasPrefix(text, ftsRaw) {
 		return text[len(ftsRaw):]
 	}
-	return ftsQuery(strings.Fields(text))
+	return searchquery.Parse(text).FTSMatch
+}
+
+// ftsPlan parses a search text into a searchquery.Plan, honoring ftsRaw.
+func ftsPlan(text string) searchquery.Plan {
+	if strings.HasPrefix(text, ftsRaw) {
+		raw := text[len(ftsRaw):]
+		return searchquery.Plan{Raw: raw, FTSMatch: raw, PositiveFTS: raw}
+	}
+	return searchquery.Parse(text)
 }
 
 // ftsQuery builds an FTS5 MATCH expression: every word must match. A word
@@ -190,15 +352,6 @@ func ftsQuery(words []string) string {
 		q += " NOT " + t
 	}
 	return q
-}
-
-// ftsTitleQuery matches the issues whose key or title has every word.
-func ftsTitleQuery(words []string) string {
-	pos, _ := ftsTerms(words)
-	if len(pos) == 0 {
-		return ""
-	}
-	return "{key title} : (" + strings.Join(pos, " AND ") + ")"
 }
 
 // ftsTerms turns words into FTS5 terms, wanted and unwanted ("-word").
@@ -711,7 +864,11 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	}
 	score := c.score
 	if p.RawFTS != "" {
-		score = "fr.score"
+		if score != "" {
+			score = "(" + score + " + fr.score)"
+		} else {
+			score = "fr.score"
+		}
 		c.hasFTS = true
 		c.joins += ` JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) fr ON fr.rid = i.id`
 		c.jargs = append(c.jargs, p.RawFTS)
@@ -723,18 +880,39 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	if p.Offset < 0 {
 		p.Offset = 0
 	}
-	var orderArgs []any
-	if p.Near != "" && c.hasFTS && c.order == "" {
+	var nearID int64
+	if p.Near != "" {
 		if near, err := s.projectByRef(ctx, s.db.R, p.Near); err == nil {
-			score = "(" + score + ") * (CASE WHEN i.project_id = ? THEN 2 ELSE 1 END)"
-			orderArgs = append(orderArgs, near.ID)
+			nearID = near.ID
+		}
+	}
+	var orderArgs []any
+	sqlScore := score
+	if c.hasFTS && c.order == "" {
+		// Pull exact title, exact literal phrase, and exact number matches into
+		// the top SQL window before Go exact-word re-ranking.
+		var boostParts []string
+		if raw := strings.ToLower(c.plan.RawExact); len(raw) >= 2 {
+			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -200.0 ELSE 0.0 END")
+			orderArgs = append(orderArgs, raw, raw)
+		}
+		if c.plan.Key.Number > 0 && c.plan.Key.Project == "" {
+			boostParts = append(boostParts, "CASE WHEN i.number = ? THEN -400.0 ELSE 0.0 END")
+			orderArgs = append(orderArgs, c.plan.Key.Number)
+		}
+		if len(boostParts) > 0 {
+			sqlScore = "(" + sqlScore + " + " + strings.Join(boostParts, " + ") + ")"
+		}
+		if nearID != 0 {
+			sqlScore = "(" + sqlScore + ") * (CASE WHEN i.project_id = ? THEN 2 ELSE 1 END)"
+			orderArgs = append(orderArgs, nearID)
 		}
 	}
 	order := c.order
 	if order == "" {
 		switch {
 		case c.hasFTS:
-			order = score + ", i.updated_at DESC"
+			order = sqlScore + ", i.updated_at DESC"
 		case p.DefaultOrder == "updated":
 			order = "i.updated_at DESC"
 		default:
@@ -750,23 +928,85 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	if err := s.db.R.QueryRowContext(ctx, countSQL, countArgs...).Scan(&res.Total); err != nil {
 		return nil, fmt.Errorf("count: %w", err)
 	}
-	idSQL, idArgs := c.sql("SELECT i.id " + base)
-	idSQL += " ORDER BY " + order + ", i.id LIMIT ? OFFSET ?"
-	idArgs = append(append(idArgs, orderArgs...), p.Limit, p.Offset)
-	rows, err := s.db.R.QueryContext(ctx, idSQL, idArgs...)
-	if err != nil {
-		return nil, fmt.Errorf("search: %w", err)
-	}
+	// When ordering by text relevance on the first few pages, fetch a candidate
+	// window and re-rank with searchquery.ScoreCandidate so exact unstemmed
+	// words, exact phrases (including punctuation/operators), and keys reliably
+	// beat stemmed/prefix/body matches.
+	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && p.Offset+p.Limit <= 500
 	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			rows.Close()
+	if rerank {
+		winLimit := min(max((p.Offset+p.Limit)*2, 150), 500)
+		bmExpr := score
+		if bmExpr == "" {
+			bmExpr = "0.0"
+		}
+		candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, i.updated_at, " + bmExpr + " " + base)
+		candSQL += " ORDER BY " + order + ", i.id LIMIT ?"
+		candArgs = append(append(candArgs, orderArgs...), winLimit)
+		rows, err := s.db.R.QueryContext(ctx, candSQL, candArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("search: %w", err)
+		}
+		type cand struct {
+			id      int64
+			score   float64
+			updated int64
+		}
+		var list []cand
+		for rows.Next() {
+			var id, projID, updated int64
+			var key, title, desc string
+			var bm float64
+			if err := rows.Scan(&id, &key, &title, &desc, &projID, &updated, &bm); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			sc := searchquery.ScoreCandidate(c.plan, key, title, desc, bm).Score
+			if nearID != 0 && projID == nearID {
+				sc *= 1.25
+			}
+			list = append(list, cand{id: id, score: sc, updated: updated})
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
 			return nil, err
 		}
-		ids = append(ids, id)
+		sort.SliceStable(list, func(a, b int) bool {
+			if list[a].score != list[b].score {
+				return list[a].score > list[b].score
+			}
+			if list[a].updated != list[b].updated {
+				return list[a].updated > list[b].updated
+			}
+			return list[a].id < list[b].id
+		})
+		start := min(p.Offset, len(list))
+		end := min(p.Offset+p.Limit, len(list))
+		ids = make([]int64, 0, end-start)
+		for _, item := range list[start:end] {
+			ids = append(ids, item.id)
+		}
+	} else {
+		idSQL, idArgs := c.sql("SELECT i.id " + base)
+		idSQL += " ORDER BY " + order + ", i.id LIMIT ? OFFSET ?"
+		idArgs = append(append(idArgs, orderArgs...), p.Limit, p.Offset)
+		rows, err := s.db.R.QueryContext(ctx, idSQL, idArgs...)
+		if err != nil {
+			return nil, fmt.Errorf("search: %w", err)
+		}
+		for rows.Next() {
+			var id int64
+			if err := rows.Scan(&id); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			ids = append(ids, id)
+		}
+		rows.Close()
+		if err := rows.Err(); err != nil {
+			return nil, err
+		}
 	}
-	rows.Close()
 	if res.Issues, err = s.issuesByIDs(ctx, ids, p.WithDescription); err != nil {
 		return nil, err
 	}

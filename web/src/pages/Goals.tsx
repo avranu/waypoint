@@ -37,6 +37,7 @@ import {
   type DriftFlag,
   type GoalLink,
   type GoalView,
+  type GoalWorkItem,
   type GoalsOverview,
   type Grounding,
   type KItem,
@@ -46,6 +47,8 @@ import { Button, IconButton, Spinner } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Badge, Empty, Section, Skeleton } from '@/components/ui/misc'
 import { MenuList, Popover, usePopover } from '@/components/ui/popover'
+import { useHoverCard } from '@/components/ui/hovercard'
+import { IssuePeek } from '@/components/issue/IssuePeek'
 import { Explainer } from '@/components/ui/help'
 import { toast, toastError } from '@/components/ui/toast'
 import { ItemIcon, ItemTitle } from '@/components/Links'
@@ -733,10 +736,16 @@ function LinkWork({
 }) {
   const refresh = useRefresh()
   const [q, setQ] = useState('')
-  const dq = useDebounced(q.trim(), 250)
-  const list = useQuery(goalWorkQuery(goal, project, dq))
+  const [active, setActive] = useState(0)
+  const dq = useDebounced(q.trim(), 180)
+  const list = useQuery({
+    ...goalWorkQuery(goal, project, dq),
+    placeholderData: (prev) => prev,
+  })
+  const hover = useHoverCard<NonNullable<GoalWorkItem['issue']>>()
   const [picked, setPicked] = useState<Record<string, KItem>>({})
-  const n = Object.keys(picked).length
+  const pickedEntries = Object.entries(picked)
+  const n = pickedEntries.length
   const link = useMutation({
     mutationFn: async (items: [string, KItem][]) => {
       const res = await Promise.allSettled(items.map(([, it]) => goalApi.link(itemEnd(it), goal)))
@@ -766,6 +775,8 @@ function LinkWork({
       return next
     })
   const items = list.data?.items ?? []
+  const at = Math.min(active, Math.max(0, items.length - 1))
+  const searching = q.trim() !== dq || list.isPlaceholderData
   return (
     <div
       className="space-y-2 rounded-lg border border-line bg-sunken/40 p-2.5"
@@ -774,8 +785,26 @@ function LinkWork({
       <div className="flex flex-wrap items-center gap-2">
         <Input
           value={q}
-          onChange={(e) => setQ(e.target.value)}
-          placeholder="Find a task by key or words"
+          onChange={(e) => {
+            setQ(e.target.value)
+            setActive(0)
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'ArrowDown' && items.length) {
+              e.preventDefault()
+              setActive((at + 1) % items.length)
+            } else if (e.key === 'ArrowUp' && items.length) {
+              e.preventDefault()
+              setActive((at - 1 + items.length) % items.length)
+            } else if (e.key === 'Enter' && items[at] && !searching) {
+              e.preventDefault()
+              toggle(items[at].item)
+            } else if (e.key === 'Escape') {
+              e.preventDefault()
+              onClose()
+            }
+          }}
+          placeholder="Find a task by code (WP-12), phrase, or words…"
           aria-label="Find a task"
           className="h-8 w-full min-w-0 text-[13px] sm:w-auto sm:flex-1"
           autoFocus
@@ -786,7 +815,7 @@ function LinkWork({
           icon={<Link2 className="size-3" />}
           disabled={n === 0}
           loading={link.isPending}
-          onClick={() => link.mutate(Object.entries(picked))}
+          onClick={() => link.mutate(pickedEntries)}
         >
           {n ? `Link ${n} ${n === 1 ? 'task' : 'tasks'}` : 'Link'}
         </Button>
@@ -794,12 +823,33 @@ function LinkWork({
           Done
         </Button>
       </div>
+      {n > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5">
+          {pickedEntries.map(([k, it]) => (
+            <span
+              key={k}
+              className="inline-flex max-w-full items-center gap-1 rounded-md border border-line bg-panel px-1.5 py-0.5 text-xs"
+            >
+              <span className="shrink-0 font-medium text-subtle">{it.key}</span>
+              <span className="truncate">{it.title}</span>
+              <button
+                type="button"
+                aria-label={`Remove ${it.key}`}
+                onClick={() => toggle(it)}
+                className="shrink-0 rounded p-0.5 text-subtle hover:bg-hover hover:text-fg"
+              >
+                <X className="size-3" />
+              </button>
+            </span>
+          ))}
+        </div>
+      )}
       <p className="text-xs text-subtle">
         {dq
-          ? 'Open tasks matching your search.'
+          ? 'Open tasks matching your search, exact matches first. Press Enter or tick to select.'
           : 'Open tasks that share words with this goal, likeliest first. Tick the ones it covers.'}
       </p>
-      {list.isPending ? (
+      {list.isPending && !list.data ? (
         <Skeleton className="h-16" />
       ) : list.isError ? (
         <p role="alert" className="text-xs text-danger">
@@ -809,14 +859,28 @@ function LinkWork({
         <p className="text-xs text-subtle">
           {dq
             ? 'No open task matches.'
-            : 'No open task looks like it serves this goal; search for one.'}
+            : 'No open task looks like it serves this goal; search by code or words.'}
         </p>
       ) : (
-        <ul className="max-h-80 divide-y divide-line overflow-y-auto">
-          {items.map((w) => {
+        <ul
+          className={clsx(
+            'max-h-80 divide-y divide-line overflow-y-auto transition-opacity',
+            searching && 'opacity-60',
+          )}
+        >
+          {items.map((w, idx) => {
             const k = w.item.key ?? String(w.item.id)
+            const peekHandlers = w.issue ? hover.trigger(w.issue) : undefined
             return (
-              <li key={k}>
+              <li
+                key={k}
+                onMouseEnter={(e) => {
+                  setActive(idx)
+                  peekHandlers?.onMouseEnter?.(e)
+                }}
+                onMouseLeave={peekHandlers?.onMouseLeave}
+                className={clsx('rounded px-1', idx === at && 'bg-hover/70')}
+              >
                 <label className="flex cursor-pointer items-start gap-2 py-1.5 text-[13px]">
                   <input
                     type="checkbox"
@@ -827,10 +891,14 @@ function LinkWork({
                     aria-label={`${w.item.key} ${w.item.title}`}
                   />
                   <span className="min-w-0 flex-1">
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <ItemIcon item={w.item} />
-                      <span className="shrink-0 text-xs text-subtle">{w.item.key}</span>
-                      <span className="min-w-0 truncate">{w.item.title}</span>
+                    <span className="flex min-w-0 items-start gap-1.5">
+                      <span className="mt-0.5 shrink-0">
+                        <ItemIcon item={w.item} />
+                      </span>
+                      <span className="mt-0.5 shrink-0 font-mono text-xs text-subtle">
+                        {w.item.key}
+                      </span>
+                      <span className="min-w-0 break-words leading-snug">{w.item.title}</span>
                     </span>
                     {(w.reason || (w.grounding && w.grounding !== 'none')) && (
                       <span className="flex flex-wrap items-center gap-1.5 pl-5 text-xs text-subtle">
@@ -849,9 +917,12 @@ function LinkWork({
       )}
       {list.data && list.data.matched > items.length && (
         <p className="text-xs text-subtle">
-          Showing the best {items.length} of {list.data.matched}; search to find others.
+          Showing the best {items.length} of {list.data.matched}; narrow your search to see others.
         </p>
       )}
+      {hover.render((iss) => (
+        <IssuePeek issue={iss} />
+      ))}
     </div>
   )
 }

@@ -8,6 +8,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/searchquery"
 	"git.jmann.me/claude/waypoint/internal/wql"
 )
 
@@ -134,7 +135,10 @@ func (s *Service) SearchAll(ctx context.Context, actor *Actor, q AllQuery) (*All
 		return nil, invalid("%s", err.Error())
 	}
 	looseOK := strings.TrimSpace(rest) != ""
-	words := strings.Join(quoteWords(parsed.Text), " ")
+	words := strings.TrimSpace(parsed.RawText)
+	if words == "" {
+		words = strings.Join(quoteWords(parsed.Text), " ")
+	}
 	if q.Limit <= 0 {
 		q.Limit = 10
 	}
@@ -319,7 +323,7 @@ func (s *Service) searchIssuesFor(ctx context.Context, actor *Actor, parsed wql.
 	}
 	g := SearchGroup{Total: r.Total}
 	snips := map[int64]string{}
-	m := ftsQuery(parsed.Text)
+	m := searchquery.Parse(parsed.RawText).PositiveFTS
 	if raw != "" {
 		m = raw
 	}
@@ -411,7 +415,8 @@ func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words string
 }
 
 func (s *Service) searchCommentsFor(ctx context.Context, actor *Actor, words string, projects []*Project, q AllQuery) (SearchGroup, error) {
-	m := ftsMatch(words)
+	plan := ftsPlan(words)
+	m := plan.FTSMatch
 	if m == "" {
 		return SearchGroup{}, nil
 	}

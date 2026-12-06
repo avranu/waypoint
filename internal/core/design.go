@@ -313,16 +313,34 @@ func (s *Service) ListDesign(ctx context.Context, actor *Actor, q DesignQuery) (
 	order := kindOrderSQL("n.kind") + ", lower(n.title), " + rank
 	snippet := false
 	if words := strings.Fields(q.Text); len(words) > 0 {
-		m := ftsMatch(q.Text)
-		if m == "" {
+		plan := ftsPlan(q.Text)
+		exact := strings.TrimSpace(plan.RawExact)
+		if exact == "" {
+			exact = strings.TrimSpace(q.Text)
+		}
+		switch {
+		case plan.FTSMatch != "":
+			from = strings.Replace(designSelect(false), "SELECT n.id,", "SELECT snippet(design_search, 1, '⟦', '⟧', '…', 12), n.id,", 1) +
+				` JOIN design_search ds ON ds.rowid = n.id`
+			where, args = append(where, "design_search MATCH ?"), append(args, plan.FTSMatch)
+			order = `(n.title = ? COLLATE NOCASE) DESC, (instr(lower(n.title), ?) > 0) DESC, bm25(design_search, 8.0, 1.0), ` + rank
+			args = append(args, exact, strings.ToLower(exact))
+			snippet = true
+		case plan.ExcludeFTS != "":
+			where, args = append(where, "n.id NOT IN (SELECT rowid FROM design_search WHERE design_search MATCH ?)"), append(args, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("design_search", "n.id"); cond != "" {
+				where, args = append(where, cond), append(args, fa...)
+			} else {
+				return []*DesignNote{}, nil
+			}
+		case len(plan.LiteralRequired) > 0:
+			for _, lit := range plan.LiteralRequired {
+				where, args = append(where, "(instr(lower(n.title), ?) > 0 OR instr(lower(n.body), ?) > 0)"), append(args, lit, lit)
+			}
+		default:
 			return []*DesignNote{}, nil
 		}
-		from = strings.Replace(designSelect(false), "SELECT n.id,", "SELECT snippet(design_search, 1, '⟦', '⟧', '…', 12), n.id,", 1) +
-			` JOIN design_search ds ON ds.rowid = n.id`
-		where, args = append(where, "design_search MATCH ?"), append(args, m)
-		order = `(n.title = ? COLLATE NOCASE) DESC, bm25(design_search, 8.0, 1.0), ` + rank
-		args = append(args, strings.TrimSpace(q.Text))
-		snippet = true
 	}
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 500

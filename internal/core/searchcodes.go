@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"git.jmann.me/claude/waypoint/internal/core/searchquery"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -248,7 +249,9 @@ func markHits(hs []SearchHit, how string) []SearchHit {
 func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words string, projects []*Project, limit int) (SearchGroup, error) {
 	var needles []string
 	var find func(string) (int, int)
-	if strings.HasPrefix(words, ftsRaw) {
+	var plan searchquery.Plan
+	rawMode := strings.HasPrefix(words, ftsRaw)
+	if rawMode {
 		var res []*regexp.Regexp
 		for _, m := range phraseRE.FindAllStringSubmatch(words[len(ftsRaw):], -1) {
 			toks := strings.Fields(m[1])
@@ -275,24 +278,46 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 			}
 		}
 	} else {
-		for _, w := range strings.Fields(words) {
-			if !strings.HasPrefix(w, "-") {
-				needles = append(needles, strings.Trim(w, `"`))
+		plan = searchquery.Parse(words)
+		if plan.Empty() {
+			return SearchGroup{}, nil
+		}
+		for _, t := range plan.PositiveTerms {
+			if strings.TrimSpace(t.Text) != "" {
+				needles = append(needles, t.Text)
 			}
 		}
 	}
-	if len(needles) == 0 {
+	if rawMode && len(needles) == 0 {
 		return SearchGroup{}, nil
 	}
 	vis, args := requestVisible(actor, "r")
 	where := []string{vis}
-	for _, n := range needles {
-		cols := make([]string, 0, 5)
-		for _, c := range []string{"r.title", "r.body", "r.answer", "r.note", "r.payload"} {
-			cols = append(cols, c+` LIKE ? ESCAPE '\'`)
-			args = append(args, likeContains(n))
+	if rawMode {
+		for _, n := range needles {
+			cols := make([]string, 0, 5)
+			for _, c := range []string{"r.title", "r.body", "r.answer", "r.note", "r.payload"} {
+				cols = append(cols, c+` LIKE ? ESCAPE '\'`)
+				args = append(args, likeContains(n))
+			}
+			where = append(where, "("+strings.Join(cols, " OR ")+")")
 		}
-		where = append(where, "("+strings.Join(cols, " OR ")+")")
+	} else if len(needles) > 0 {
+		// Pre-filter in SQL with OR across positive terms so boolean OR queries
+		// aren't dropped before plan.MatchesText evaluates exact boolean logic.
+		var anyTerm []string
+		for _, n := range needles {
+			if !searchquery.HasIndexedRune(n) {
+				continue
+			}
+			for _, c := range []string{"r.title", "r.body", "r.answer", "r.note", "r.payload"} {
+				anyTerm = append(anyTerm, c+` LIKE ? ESCAPE '\'`)
+				args = append(args, likeContains(n))
+			}
+		}
+		if len(anyTerm) > 0 {
+			where = append(where, "("+strings.Join(anyTerm, " OR ")+")")
+		}
 	}
 	if len(projects) > 0 {
 		ids := make([]int64, len(projects))
@@ -309,8 +334,9 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 	}
 	defer rows.Close()
 	type scored struct {
-		hit  SearchHit
-		rank int
+		hit   SearchHit
+		rank  int
+		score float64
 	}
 	var list []scored
 	for rows.Next() {
@@ -324,6 +350,7 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 		}
 		text := strings.Join([]string{title, body, answer, note, payload}, "\n")
 		rank := 2
+		var sc float64
 		if find != nil {
 			has := func(t string) bool { i, _ := find(t); return i >= 0 }
 			if !has(text) {
@@ -335,32 +362,35 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 				rank = 1
 			}
 		} else {
-			low := strings.ToLower
-			all := func(t string) bool {
-				for _, n := range needles {
-					if !strings.Contains(low(t), low(n)) {
-						return false
-					}
-				}
-				return true
-			}
-			if !all(text) {
+			if !plan.MatchesText(title, body, answer, note, payload) {
 				continue
 			}
-			if all(title) {
+			sc = searchquery.ScoreCandidate(plan, requestRef(key.String, number), title, strings.Join([]string{body, answer, note}, "\n"), 0).Score
+			if plan.MatchesText(title) {
 				rank = 0
-			} else if all(body) || all(answer) || all(note) {
+			} else if plan.MatchesText(body, answer, note) {
 				rank = 1
 			}
 		}
 		snip := requestSnippet(needles, find, title, body, answer, note)
 		list = append(list, scored{SearchHit{Kind: KRequest, ID: id, Key: requestRef(key.String, number), Title: title, Snippet: snip, ProjectKey: key.String,
-			State: state, Sub: kind, UpdatedAt: msTime(upd)}, rank})
+			State: state, Sub: kind, UpdatedAt: msTime(upd)}, rank, sc})
 	}
 	if err := rows.Err(); err != nil {
 		return SearchGroup{}, err
 	}
-	slices.SortStableFunc(list, func(a, b scored) int { return a.rank - b.rank })
+	slices.SortStableFunc(list, func(a, b scored) int {
+		if a.rank != b.rank {
+			return a.rank - b.rank
+		}
+		if a.score > b.score {
+			return -1
+		}
+		if a.score < b.score {
+			return 1
+		}
+		return 0
+	})
 	g := SearchGroup{Total: len(list)}
 	for _, x := range list {
 		if len(g.Hits) >= limit {

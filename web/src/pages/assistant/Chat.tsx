@@ -51,6 +51,7 @@ import { Input, Textarea } from '@/components/ui/input'
 import { MenuList, Picker, Popover, usePopover, type MenuItem } from '@/components/ui/popover'
 import { Badge, Skeleton } from '@/components/ui/misc'
 import { toast, toastError } from '@/components/ui/toast'
+import { issueSuggestPickItem } from '@/components/issue/IssuePeek'
 import { useConversation, toRows } from './chat-state'
 import { LiveTurnView, StoredRows, TodoStrip } from './Transcript'
 import { QuestionCard } from './Questions'
@@ -503,7 +504,13 @@ function LinkDialog({
   onClose: () => void
 }) {
   const qc = useQueryClient()
-  const issues = useQuery(q.search('', { limit: 300, order: 'updated' })).data?.issues ?? []
+  const [text, setText] = useState('')
+  const debounced = useDebounced(text.trim(), 150)
+  const search = useQuery({
+    ...q.suggest({ q: debounced, mode: 'general', limit: 30 }),
+    placeholderData: (prev) => prev,
+  })
+  const items = (search.data?.items ?? []).map((it) => issueSuggestPickItem(it))
   const link = (key: string) =>
     api
       .post(`/assistants/${assistant.id}/links`, {
@@ -520,17 +527,15 @@ function LinkDialog({
   return (
     <Dialog open onClose={onClose} title="Link to an issue">
       <Picker
-        items={issues.map((i) => ({
-          value: i.key,
-          label: `${i.key} ${i.title}`,
-          keywords: i.project_key,
-        }))}
+        items={items}
         selected={[]}
         fullWidth
+        onSearch={setText}
+        searching={text.trim() !== debounced || search.isPlaceholderData}
         onPick={(k) => link(String(k))}
         onCreate={(t) => link(t.toUpperCase())}
         createLabel={(t) => `Link ${t.toUpperCase()}`}
-        placeholder="Issue key or title…"
+        placeholder="Issue code, phrase, or words…"
       />
     </Dialog>
   )

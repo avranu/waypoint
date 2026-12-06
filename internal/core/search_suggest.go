@@ -1,0 +1,1125 @@
+package core
+
+import (
+	"context"
+	"math"
+	"slices"
+	"sort"
+	"strconv"
+	"strings"
+
+	"git.jmann.me/claude/waypoint/internal/core/searchquery"
+	"git.jmann.me/claude/waypoint/internal/wql"
+)
+
+// SuggestRequest describes a generalized, context-aware suggestion query
+// across Waypoint's pickers and dropdowns (WP-840).
+type SuggestRequest struct {
+	Query   string         `json:"q"`
+	Kinds   []string       `json:"kinds,omitempty"` // default ["issue"]; also "design", "glossary", "page"
+	Context SuggestContext `json:"context,omitempty"`
+	Options SuggestOptions `json:"options,omitempty"`
+}
+
+// SuggestContext captures where the user is and what they are linking/picking.
+type SuggestContext struct {
+	// Project is the current project key. By default this acts as a soft scope:
+	// suggestions stay within the project unless the user explicitly searches a
+	// different project's key, matches another project's title exactly, or has
+	// no in-project matches. Set HardProject to restrict strictly to Project.
+	Project            string `json:"project,omitempty"`
+	HardProject        bool   `json:"hard_project,omitempty"`
+	IncludeSubprojects bool   `json:"include_subprojects,omitempty"`
+
+	// SourceIssue is the issue being edited or linked from (key, e.g. "WP-840").
+	SourceIssue string `json:"source_issue,omitempty"`
+	// SourceType / SourceID name a non-issue knowledge source (page, design, glossary).
+	SourceType string `json:"source_type,omitempty"`
+	SourceID   int64  `json:"source_id,omitempty"`
+
+	// GoalID scopes goal-linking suggestions when Mode == "goal_work".
+	GoalID int64 `json:"goal_id,omitempty"`
+
+	// Mode selects sensible context defaults for a screen while still honoring
+	// explicit options:
+	//   "" / "general" — general task/item picker
+	//   "relation"     — relating tasks to SourceIssue (excludes already-related,
+	//                    demotes 2-hop / children-of-related, suggests similar tasks)
+	//   "parent"       — choosing a parent task (hard project, open, excludes self
+	//                    and all descendants, prefers epics/stories when empty)
+	//   "link"         — knowledge links from SourceType/SourceID (excludes self &
+	//                    already-linked for RelationKind, prefers current project)
+	//   "time"         — logging time (prefers assigned-to-me & recently updated)
+	//   "queue"        — adding work to agent queue (open, not already agent-assigned)
+	Mode string `json:"mode,omitempty"`
+
+	// RelationKind / RelationSubkind specify the link/relation being added.
+	RelationKind    string `json:"relation_kind,omitempty"`
+	RelationSubkind string `json:"relation_subkind,omitempty"`
+}
+
+// SuggestOptions tailor filtering and ranking for a specific picker.
+type SuggestOptions struct {
+	Limit             int      `json:"limit,omitempty"`
+	IncludeClosed     bool     `json:"include_closed,omitempty"`
+	PreferTypes       []string `json:"prefer_types,omitempty"`
+	ExcludeKeys       []string `json:"exclude_keys,omitempty"`
+	ExcludeIDs        []int64  `json:"exclude_ids,omitempty"`
+	ExcludeAgent      bool     `json:"exclude_agent,omitempty"`
+	AllowCrossProject *bool    `json:"allow_cross_project,omitempty"`
+	PreferMine        bool     `json:"prefer_mine,omitempty"`
+}
+
+// SuggestItem is one ranked suggestion returned by Service.Suggest.
+type SuggestItem struct {
+	Kind       string  `json:"kind"` // "issue", "design", "glossary", "page"
+	ID         int64   `json:"id"`
+	Key        string  `json:"key,omitempty"`
+	Title      string  `json:"title"`
+	ProjectKey string  `json:"project_key,omitempty"`
+	State      string  `json:"state,omitempty"`
+	Sub        string  `json:"sub,omitempty"`
+	Score      float64 `json:"score"`
+	Match      string  `json:"match,omitempty"`     // exact_key, key_prefix, exact_title, exact_phrase, exact_word, text, similar, recent
+	Reason     string  `json:"reason,omitempty"`    // human-readable context hint
+	Proximity  string  `json:"proximity,omitempty"` // "" (novel) or "indirect" (2-hop / child of related)
+	Issue      *Issue  `json:"issue,omitempty"`     // populated for Kind == "issue"
+}
+
+// SuggestResult is Service.Suggest's response.
+type SuggestResult struct {
+	Query   string        `json:"query"`
+	Items   []SuggestItem `json:"items"`
+	Matched int           `json:"matched"`
+}
+
+// issueNeighborhood holds the 1-hop excluded set and 2-hop / hierarchy-close
+// demoted set for a source issue when suggesting relations or links.
+type issueNeighborhood struct {
+	directExcluded  map[int64]bool
+	indirectDemoted map[int64]string // issue ID -> why it is already closely linked
+	descendants     map[int64]bool   // all descendants of source (for cycle prevention)
+	ancestors       map[int64]bool   // all ancestors of source
+}
+
+// computeIssueNeighborhood loads 1-hop relations, hierarchy, and 2-hop /
+// children-of-related neighbors for sourceID using compact indexed SQL queries.
+func (s *Service) computeIssueNeighborhood(ctx context.Context, sourceID int64, relKind, relSubkind string, includeHierarchyInExclude bool) (*issueNeighborhood, error) {
+	nb := &issueNeighborhood{
+		directExcluded:  map[int64]bool{sourceID: true},
+		indirectDemoted: map[int64]string{},
+		descendants:     map[int64]bool{},
+		ancestors:       map[int64]bool{},
+	}
+	if sourceID == 0 {
+		return nb, nil
+	}
+
+	// 1. Ancestors & descendants of sourceID.
+	ancRows, err := s.db.R.QueryContext(ctx, `WITH RECURSIVE anc(id, pid, depth) AS (
+		SELECT id, parent_id, 0 FROM issues WHERE id = ?
+		UNION ALL SELECT i.id, i.parent_id, a.depth + 1 FROM issues i JOIN anc a ON i.id = a.pid WHERE a.pid IS NOT NULL AND a.depth < 30
+	) SELECT id, depth FROM anc WHERE id != ?`, sourceID, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	var directParent int64
+	for ancRows.Next() {
+		var id int64
+		var depth int
+		if ancRows.Scan(&id, &depth) == nil {
+			nb.ancestors[id] = true
+			if depth == 1 {
+				directParent = id
+			}
+		}
+	}
+	ancRows.Close()
+
+	descRows, err := s.db.R.QueryContext(ctx, `WITH RECURSIVE desc_tree(id, depth) AS (
+		SELECT id, 1 FROM issues WHERE parent_id = ?
+		UNION ALL SELECT i.id, d.depth + 1 FROM issues i JOIN desc_tree d ON i.parent_id = d.id WHERE d.depth < 30
+	) SELECT id, depth FROM desc_tree`, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	var directChildren []int64
+	for descRows.Next() {
+		var id int64
+		var depth int
+		if descRows.Scan(&id, &depth) == nil {
+			nb.descendants[id] = true
+			if depth == 1 {
+				directChildren = append(directChildren, id)
+			}
+		}
+	}
+	descRows.Close()
+
+	if includeHierarchyInExclude {
+		if directParent != 0 {
+			nb.directExcluded[directParent] = true
+		}
+		for _, cid := range directChildren {
+			nb.directExcluded[cid] = true
+		}
+	}
+
+	// 2. Direct issue_relations (both directions).
+	// anchorKeys tracks every 1-hop neighbor (related issue, parent, child) so we
+	// can find 2-hop neighbors and children/ancestors of already-related tasks.
+	anchors := map[int64]string{} // id -> key
+	relRows, err := s.db.R.QueryContext(ctx, `
+		SELECT r.target_id, p.key || '-' || i.number, r.kind, r.subkind, 0 AS rev
+		FROM issue_relations r JOIN issues i ON i.id = r.target_id JOIN projects p ON p.id = i.project_id
+		WHERE r.source_id = ?
+		UNION ALL
+		SELECT r.source_id, p.key || '-' || i.number, r.kind, r.subkind, 1 AS rev
+		FROM issue_relations r JOIN issues i ON i.id = r.source_id JOIN projects p ON p.id = i.project_id
+		WHERE r.target_id = ?`, sourceID, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	for relRows.Next() {
+		var oid int64
+		var okey, kind, sub string
+		var rev int
+		if relRows.Scan(&oid, &okey, &kind, &sub, &rev) != nil {
+			continue
+		}
+		anchors[oid] = okey
+		// Compute effective relation kind from source's perspective.
+		effKind := kind
+		if rev == 1 {
+			switch kind {
+			case "blocks":
+				effKind = "blocked_by"
+			case "follows":
+				effKind = "followed_by"
+			case "supersedes":
+				effKind = "superseded_by"
+			}
+		}
+		if relKind == "" || relKind == "relates" {
+			nb.directExcluded[oid] = true
+		} else if effKind == relKind && (relSubkind == "" || sub == relSubkind) {
+			nb.directExcluded[oid] = true
+		} else {
+			// Already linked with a different relation kind: de-prioritize rather
+			// than hard-exclude so a person can still upgrade e.g. relates -> blocks.
+			nb.indirectDemoted[oid] = "Already linked (" + strings.ReplaceAll(effKind, "_", " ") + ")"
+		}
+	}
+	relRows.Close()
+
+	// Also include issue<->issue knowledge_links as 1-hop anchors.
+	klRows, err := s.db.R.QueryContext(ctx, `
+		SELECT kl.dst_id, p.key || '-' || i.number, kl.rel
+		FROM knowledge_links kl JOIN issues i ON i.id = kl.dst_id JOIN projects p ON p.id = i.project_id
+		WHERE kl.src_type = 'issue' AND kl.src_id = ? AND kl.dst_type = 'issue'
+		UNION ALL
+		SELECT kl.src_id, p.key || '-' || i.number, kl.rel
+		FROM knowledge_links kl JOIN issues i ON i.id = kl.src_id JOIN projects p ON p.id = i.project_id
+		WHERE kl.dst_type = 'issue' AND kl.dst_id = ? AND kl.src_type = 'issue'`, sourceID, sourceID)
+	if err == nil {
+		for klRows.Next() {
+			var oid int64
+			var okey, rel string
+			if klRows.Scan(&oid, &okey, &rel) == nil {
+				anchors[oid] = okey
+				if relKind == "" || relKind == "relates" || relKind == rel {
+					nb.directExcluded[oid] = true
+				}
+			}
+		}
+		klRows.Close()
+	}
+
+	// Add direct parent & children to anchor lookup for sibling / grandchild demotion.
+	var hierIDs []int64
+	if directParent != 0 {
+		hierIDs = append(hierIDs, directParent)
+	}
+	hierIDs = append(hierIDs, directChildren...)
+	if len(hierIDs) > 0 {
+		// #nosec G202 -- placeholders only
+		hRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id IN (`+placeholders(len(hierIDs))+`)`, int64Args(hierIDs)...)
+		if err == nil {
+			for hRows.Next() {
+				var id int64
+				var key string
+				if hRows.Scan(&id, &key) == nil {
+					if _, exists := anchors[id]; !exists {
+						anchors[id] = key
+					}
+				}
+			}
+			hRows.Close()
+		}
+	}
+
+	if len(anchors) == 0 {
+		return nb, nil
+	}
+	anchorIDs := make([]int64, 0, len(anchors))
+	for id := range anchors {
+		anchorIDs = append(anchorIDs, id)
+	}
+
+	markIndirect := func(id int64, reason string) {
+		if id == sourceID || nb.directExcluded[id] {
+			return
+		}
+		if _, already := nb.indirectDemoted[id]; !already {
+			nb.indirectDemoted[id] = reason
+		}
+	}
+
+	// Higher ancestors & deeper descendants of sourceID itself.
+	for id := range nb.ancestors {
+		markIndirect(id, "Ancestor task")
+	}
+	for id := range nb.descendants {
+		markIndirect(id, "Descendant task")
+	}
+
+	// 3. Children (up to 2 levels deep) and parents of every anchor.
+	// #nosec G202 -- placeholders only
+	childRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.parent_id FROM issues i WHERE i.parent_id IN (`+placeholders(len(anchorIDs))+`)`, int64Args(anchorIDs)...)
+	if err == nil {
+		var lvl1 []int64
+		lvl1Anchor := map[int64]int64{}
+		for childRows.Next() {
+			var cid, pid int64
+			if childRows.Scan(&cid, &pid) == nil {
+				if cid == sourceID {
+					continue
+				}
+				if pid == directParent {
+					markIndirect(cid, "Sibling under "+anchors[pid])
+				} else {
+					markIndirect(cid, "Subtask of "+anchors[pid])
+				}
+				lvl1 = append(lvl1, cid)
+				lvl1Anchor[cid] = pid
+			}
+		}
+		childRows.Close()
+		// Grandchildren of already-related epics/stories.
+		if len(lvl1) > 0 && len(lvl1) <= 500 {
+			// #nosec G202 -- placeholders only
+			gcRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE parent_id IN (`+placeholders(len(lvl1))+`)`, int64Args(lvl1)...)
+			if err == nil {
+				for gcRows.Next() {
+					var gcid, pid int64
+					if gcRows.Scan(&gcid, &pid) == nil {
+						if aid, ok := lvl1Anchor[pid]; ok {
+							markIndirect(gcid, "Under "+anchors[aid])
+						}
+					}
+				}
+				gcRows.Close()
+			}
+		}
+	}
+
+	// Parents of already-related tasks (e.g. epic of a related subtask).
+	// #nosec G202 -- placeholders only
+	parRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+placeholders(len(anchorIDs))+`) AND parent_id IS NOT NULL`, int64Args(anchorIDs)...)
+	if err == nil {
+		for parRows.Next() {
+			var aid, pid int64
+			if parRows.Scan(&aid, &pid) == nil {
+				markIndirect(pid, "Parent of "+anchors[aid])
+			}
+		}
+		parRows.Close()
+	}
+
+	// 4. 2-hop related issues: issues directly related to any anchor.
+	ph := placeholders(len(anchorIDs))
+	hopArgs := append(int64Args(anchorIDs), int64Args(anchorIDs)...)
+	// #nosec G202 -- placeholders only
+	hopRows, err := s.db.R.QueryContext(ctx, `
+		SELECT target_id, source_id FROM issue_relations WHERE source_id IN (`+ph+`)
+		UNION ALL
+		SELECT source_id, target_id FROM issue_relations WHERE target_id IN (`+ph+`)`, hopArgs...)
+	if err == nil {
+		for hopRows.Next() {
+			var otherID, viaID int64
+			if hopRows.Scan(&otherID, &viaID) == nil {
+				if key, ok := anchors[viaID]; ok {
+					markIndirect(otherID, "Related to "+key)
+				}
+			}
+		}
+		hopRows.Close()
+	}
+
+	return nb, nil
+}
+
+// Suggest returns context-ranked suggestions across one or more entity kinds
+// using the unified searchquery engine, project affinity, and graph-proximity
+// exclusions/demotions (WP-840).
+func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest) (*SuggestResult, error) {
+	if actor == nil || actor.User == nil {
+		return nil, ErrUnauthorized
+	}
+	req.Query = strings.TrimSpace(req.Query)
+	mode := strings.ToLower(strings.TrimSpace(req.Context.Mode))
+	limit := req.Options.Limit
+	if limit <= 0 {
+		limit = 20
+	}
+	limit = min(limit, 100)
+
+	// Normalize requested kinds (default: issue).
+	var kinds []string
+	if len(req.Kinds) == 0 {
+		if mode == "link" {
+			kinds = []string{KIssue, KDesign, KGlossary, KPage}
+		} else {
+			kinds = []string{KIssue}
+		}
+	} else {
+		for _, raw := range req.Kinds {
+			for _, part := range strings.Split(raw, ",") {
+				k := strings.ToLower(strings.TrimSpace(part))
+				switch k {
+				case "", "all":
+					continue
+				case "issues", "task", "tasks", "issue":
+					k = KIssue
+				case "designs", "notes", "note", "decisions", "design":
+					k = KDesign
+				case "terms", "term", "glossary":
+					k = KGlossary
+				case "pages", "page":
+					k = KPage
+				default:
+					return nil, invalid("suggest kind must be issue, design, glossary or page")
+				}
+				if !slices.Contains(kinds, k) {
+					kinds = append(kinds, k)
+				}
+			}
+		}
+		if len(kinds) == 0 {
+			kinds = []string{KIssue}
+		}
+	}
+
+	// Apply mode defaults without clobbering explicit caller overrides.
+	if mode == "parent" {
+		req.Context.HardProject = true
+		if len(req.Options.PreferTypes) == 0 {
+			req.Options.PreferTypes = []string{"epic", "story"}
+		}
+	}
+	if mode == "queue" {
+		req.Options.ExcludeAgent = true
+	}
+	if mode == "time" {
+		req.Options.PreferMine = true
+	}
+
+	// Resolve source issue (if given) and infer Project from it when omitted.
+	var sourceIssue *Issue
+	if req.Context.SourceIssue != "" {
+		if id, err := s.resolveIssueID(ctx, s.db.R, req.Context.SourceIssue); err == nil {
+			if iss, err := s.issueByID(ctx, s.db.R, id, true); err == nil {
+				sourceIssue = iss
+				if req.Context.Project == "" {
+					req.Context.Project = iss.ProjectKey
+				}
+			}
+		}
+	}
+
+	// Resolve project scope (soft by default, hard if HardProject).
+	var projID int64
+	inProject := map[int64]bool{}
+	if req.Context.Project != "" {
+		if p, err := s.projectByRef(ctx, s.db.R, req.Context.Project); err == nil {
+			projID = p.ID
+			if req.Context.IncludeSubprojects {
+				if sub, err := s.projectSubtree(ctx, p.ID); err == nil {
+					for _, id := range sub {
+						inProject[id] = true
+					}
+				}
+			}
+			inProject[p.ID] = true
+		} else if req.Context.HardProject {
+			return nil, err
+		}
+	}
+
+	allowCross := !req.Context.HardProject
+	if req.Options.AllowCrossProject != nil {
+		allowCross = *req.Options.AllowCrossProject && !req.Context.HardProject
+	}
+
+	var allItems []SuggestItem
+	totalMatched := 0
+
+	if slices.Contains(kinds, KIssue) {
+		issueLimit := limit
+		if len(kinds) > 1 {
+			issueLimit = max(limit, 12)
+		}
+		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, projID, inProject, allowCross, issueLimit)
+		if err != nil {
+			return nil, err
+		}
+		allItems = append(allItems, items...)
+		totalMatched += matched
+	}
+
+	// Non-issue knowledge kinds (used by LinkPicker / multi-kind pickers).
+	otherLimit := max(limit/max(len(kinds), 1), 6)
+	if len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
+		alreadyLinked := s.existingKnowledgeTargets(ctx, req.Context, sourceIssue)
+		plan := searchquery.Parse(req.Query)
+		for _, k := range kinds {
+			if k == KIssue {
+				continue
+			}
+			var items []SuggestItem
+			var err error
+			switch k {
+			case KDesign:
+				items, err = s.suggestDesign(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+			case KGlossary:
+				items, err = s.suggestGlossary(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+			case KPage:
+				items, err = s.suggestPages(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+			}
+			if err != nil {
+				return nil, err
+			}
+			allItems = append(allItems, items...)
+			totalMatched += len(items)
+		}
+	}
+
+	if len(kinds) > 1 {
+		sort.SliceStable(allItems, func(a, b int) bool {
+			return allItems[a].Score > allItems[b].Score
+		})
+	}
+	if len(allItems) > limit {
+		allItems = allItems[:limit]
+	}
+	if allItems == nil {
+		allItems = []SuggestItem{}
+	}
+	return &SuggestResult{
+		Query:   req.Query,
+		Items:   allItems,
+		Matched: totalMatched,
+	}, nil
+}
+
+func (s *Service) suggestIssues(
+	ctx context.Context,
+	actor *Actor,
+	req SuggestRequest,
+	mode string,
+	sourceIssue *Issue,
+	projID int64,
+	inProject map[int64]bool,
+	allowCross bool,
+	limit int,
+) ([]SuggestItem, int, error) {
+	// Parse as WQL if it contains valid WQL filters (e.g. "type:bug A/B test");
+	// fall back cleanly to pure searchquery text if WQL rejects an unknown key
+	// like "err:timeout" so interactive pickers never error on colons!
+	var wqlQ wql.Query
+	var useWQL bool
+	if req.Query != "" {
+		if parsed, err := wql.Parse(req.Query); err == nil && len(parsed.Terms) > 0 {
+			// Verify all filter keys compile cleanly before committing to WQL mode.
+			if _, cerr := s.compileQuery(ctx, actor, parsed, 0); cerr == nil {
+				wqlQ = parsed
+				useWQL = true
+			}
+		}
+	}
+	textQuery := req.Query
+	if useWQL {
+		textQuery = wqlQ.RawText
+	}
+	plan := searchquery.Parse(textQuery)
+
+	// Build exclusion & demotion sets from source issue + explicit options.
+	excludeIDs := map[int64]bool{}
+	for _, id := range req.Options.ExcludeIDs {
+		excludeIDs[id] = true
+	}
+	for _, k := range req.Options.ExcludeKeys {
+		if id, err := s.resolveIssueID(ctx, s.db.R, strings.TrimSpace(k)); err == nil {
+			excludeIDs[id] = true
+		}
+	}
+	var nb *issueNeighborhood
+	if sourceIssue != nil {
+		excludeIDs[sourceIssue.ID] = true
+		includeHier := mode == "relation" && (req.Context.RelationKind == "" || req.Context.RelationKind == "relates")
+		if mode == "relation" || mode == "link" || mode == "parent" {
+			var err error
+			nb, err = s.computeIssueNeighborhood(ctx, sourceIssue.ID, req.Context.RelationKind, req.Context.RelationSubkind, includeHier)
+			if err != nil {
+				return nil, 0, err
+			}
+			switch mode {
+			case "parent":
+				// Prevent cycles: exclude self and all descendants.
+				for id := range nb.descendants {
+					excludeIDs[id] = true
+				}
+			case "relation", "link":
+				for id := range nb.directExcluded {
+					excludeIDs[id] = true
+				}
+			}
+		}
+	}
+
+	// Build base visibility & filter SQL.
+	c := &compiled{}
+	c.with = `WITH RECURSIVE shared(id, depth) AS (
+		SELECT issue_id, 0 FROM issue_shares WHERE user_id = ?
+		UNION ALL SELECT x.id, sh.depth + 1 FROM issues x JOIN shared sh ON x.parent_id = sh.id WHERE sh.depth < 50)`
+	c.jargs = append(c.jargs, actor.ID())
+	switch member, margs := actor.MemberProjects(RoleViewer); {
+	case actor.Scope != nil:
+		c.add(`i.project_id IN `+member, margs...)
+	case !actor.IsAdmin():
+		c.add(`(i.project_id IN `+member+` OR i.id IN (SELECT id FROM shared))`, margs...)
+	}
+	if actor.HidesDrafts() {
+		c.add(`i.draft = 0`)
+	}
+
+	// Status filter: open only unless IncludeClosed, or user typed a query in
+	// relation/link/general mode (where closed issues are still findable with a
+	// slight open-preference, unless WQL already sets status/is/category).
+	strictOpen := !req.Options.IncludeClosed && (req.Query == "" || mode == "parent" || mode == "queue" || mode == "goal_work")
+	if useWQL && (wqlQ.Has("is") || wqlQ.Has("status") || wqlQ.Has("category") || wqlQ.Has("cat") || wqlQ.Has("resolved")) {
+		strictOpen = false
+	}
+	if strictOpen {
+		c.add(`st.category NOT IN ('done', 'canceled')`)
+	}
+	if req.Options.ExcludeAgent {
+		c.add(`NOT (` + sqlDelegated + `)`)
+	}
+
+	// Hard project scope, or empty-query soft scope (stay inside project when
+	// browsing proactively, except relation mode where high-similarity cross-project
+	// candidates are considered via simIndex).
+	explicitCrossProject := (plan.Key.Project != "" && req.Context.Project != "" && !strings.EqualFold(plan.Key.Project, req.Context.Project)) ||
+		(useWQL && wqlQ.Has("project"))
+	if len(inProject) > 0 && (!allowCross || (req.Query == "" && mode != "relation")) {
+		pids := make([]int64, 0, len(inProject))
+		for id := range inProject {
+			pids = append(pids, id)
+		}
+		c.add(`i.project_id IN (`+idList(len(pids))+`)`, anyIDs(pids)...)
+	}
+
+	// Apply WQL filter terms if any.
+	if useWQL {
+		loc := s.actorLocation(actor)
+		now := s.now().In(loc)
+		today := now.Format(dateLayout)
+		for _, t := range wqlQ.Terms {
+			cond, args, err := s.compileTerm(ctx, actor, t, now, today, loc)
+			if err != nil {
+				return nil, 0, err
+			}
+			if cond == "" {
+				continue
+			}
+			if t.Negate {
+				cond = "coalesce((" + cond + "), 0) = 0"
+			}
+			c.add(cond, args...)
+		}
+	}
+
+	// Apply text / key / prefix / number / FTS matching.
+	var exactKeyID int64
+	bmExpr := "0.0"
+	if textQuery != "" {
+		if plan.Key.FullKey != "" {
+			if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
+				exactKeyID = id
+				// If exact key resolves to an issue in another project, allow it!
+				if projID != 0 {
+					explicitCrossProject = true
+				}
+			}
+		}
+		var matchOr []string
+		var matchArgs []any
+		if exactKeyID != 0 {
+			matchOr = append(matchOr, `i.id = ?`)
+			matchArgs = append(matchArgs, exactKeyID)
+		}
+		if plan.Key.PrefixKey != "" {
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)
+			matchOr = append(matchOr, `(p.key || '-' || i.number) LIKE ? ESCAPE '\' COLLATE NOCASE`)
+			matchArgs = append(matchArgs, esc+"%")
+		}
+		if plan.Key.Number > 0 && plan.Key.Project == "" {
+			matchOr = append(matchOr, `i.number = ?`, `CAST(i.number AS TEXT) LIKE ?`)
+			matchArgs = append(matchArgs, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
+		}
+		switch {
+		case plan.FTSMatch != "":
+			c.joins += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+			c.jargs = append(c.jargs, plan.FTSMatch)
+			bmExpr = `coalesce(f.score, 0.0)`
+			matchOr = append(matchOr, `f.rid IS NOT NULL`)
+		case plan.ExcludeFTS != "":
+			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("issue_search", "i.id"); cond != "" {
+				matchOr = append(matchOr, cond)
+				matchArgs = append(matchArgs, fa...)
+			}
+		}
+		for _, lit := range plan.LiteralRequired {
+			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)`, lit, lit)
+		}
+		if len(matchOr) > 0 {
+			c.add(`(`+strings.Join(matchOr, " OR ")+`)`, matchArgs...)
+		}
+	}
+
+	// Build SQL ordering to pull the best candidate window for Go scoring.
+	var orderParts []string
+	var orderArgs []any
+	if textQuery != "" {
+		if exactKeyID != 0 {
+			orderParts = append(orderParts, `(i.id = ?) DESC`)
+			orderArgs = append(orderArgs, exactKeyID)
+		}
+		if raw := strings.ToLower(plan.RawExact); len(raw) >= 2 {
+			orderParts = append(orderParts, `(lower(i.title) = ?) DESC`, `(instr(lower(i.title), ?) > 0) DESC`)
+			orderArgs = append(orderArgs, raw, raw)
+		}
+		if len(inProject) > 0 && !explicitCrossProject {
+			pids := make([]int64, 0, len(inProject))
+			for id := range inProject {
+				pids = append(pids, id)
+			}
+			orderParts = append(orderParts, `(i.project_id IN (`+idList(len(pids))+`)) DESC`)
+			orderArgs = append(orderArgs, anyIDs(pids)...)
+		}
+		if bmExpr != "0.0" {
+			orderParts = append(orderParts, bmExpr+` ASC`)
+		}
+	} else {
+		if len(inProject) > 0 {
+			pids := make([]int64, 0, len(inProject))
+			for id := range inProject {
+				pids = append(pids, id)
+			}
+			orderParts = append(orderParts, `(i.project_id IN (`+idList(len(pids))+`)) DESC`)
+			orderArgs = append(orderArgs, anyIDs(pids)...)
+		}
+		if req.Options.PreferMine {
+			orderParts = append(orderParts, `EXISTS (SELECT 1 FROM issue_assignees ia WHERE ia.issue_id = i.id AND ia.user_id = ?) DESC`)
+			orderArgs = append(orderArgs, actor.ID())
+		}
+		if len(req.Options.PreferTypes) > 0 {
+			orderParts = append(orderParts, `(i.type IN (`+placeholders(len(req.Options.PreferTypes))+`)) DESC`)
+			for _, tp := range req.Options.PreferTypes {
+				orderArgs = append(orderArgs, tp)
+			}
+		}
+	}
+	orderParts = append(orderParts, `i.updated_at DESC`, `i.id DESC`)
+
+	base := `FROM issues i
+	JOIN projects p ON p.id = i.project_id
+	JOIN statuses st ON st.id = i.status_id`
+	c.joins += ` LEFT JOIN issue_assignees mine ON mine.issue_id = i.id AND mine.user_id = ?`
+	c.jargs = append(c.jargs, actor.ID())
+	candLimit := max(limit*8, 200)
+	candLimit = min(candLimit, 500)
+	candSQL, candArgs := c.sql(`SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, p.key, i.type, st.category, st.name, i.updated_at, ` + bmExpr + `, mine.user_id IS NOT NULL ` + base)
+	candSQL += ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`
+	selectArgs := append(append(candArgs, orderArgs...), candLimit)
+
+	rows, err := s.db.R.QueryContext(ctx, candSQL, selectArgs...)
+	if err != nil {
+		return nil, 0, err
+	}
+
+	// For relation mode when query is empty, load similarity index to rank
+	// genuinely relevant tasks in the current project ahead of arbitrary recent ones.
+	var simIdx *simIndex
+	var srcVec map[string]float64
+	if mode == "relation" && sourceIssue != nil && textQuery == "" {
+		if idx, err := s.similarityIndex(ctx); err == nil && idx != nil {
+			simIdx = idx
+			srcVec = idx.vector(sourceIssue.Title, sourceIssue.Description)
+		}
+	}
+
+	preferType := map[string]bool{}
+	for _, tp := range req.Options.PreferTypes {
+		preferType[strings.ToLower(tp)] = true
+	}
+
+	type scoredCand struct {
+		id         int64
+		key        string
+		title      string
+		projID     int64
+		projKey    string
+		state      string
+		sub        string
+		score      float64
+		match      string
+		reason     string
+		proximity  string
+		inProj     bool
+		exactCross bool
+		updated    int64
+	}
+	var list []scoredCand
+	inProjCount := 0
+
+	for rows.Next() {
+		var id, pid, updated int64
+		var key, title, desc, projKey, typ, stCat, stName string
+		var bm float64
+		var assignedToMe bool
+		if err := rows.Scan(&id, &key, &title, &desc, &pid, &projKey, &typ, &stCat, &stName, &updated, &bm, &assignedToMe); err != nil {
+			rows.Close()
+			return nil, 0, err
+		}
+		if excludeIDs[id] {
+			continue
+		}
+		isInProj := len(inProject) == 0 || inProject[pid]
+		open := stCat != "done" && stCat != "canceled"
+
+		var sc float64
+		var matchKind string
+		var reason string
+		var exactCross bool
+
+		if textQuery != "" {
+			cs := searchquery.ScoreCandidate(plan, key, title, desc, bm)
+			if exactKeyID != 0 && id == exactKeyID && cs.Score < 1000 {
+				cs = searchquery.CandidateScore{Score: 1000, Tier: searchquery.MatchExactKey}
+			}
+			sc = cs.Score
+			matchKind = string(cs.Tier)
+			if cs.Tier == searchquery.MatchExactKey || cs.Tier == searchquery.MatchKeyPrefix || cs.Tier == searchquery.MatchExactTitle {
+				exactCross = true
+			}
+			// Strong project affinity when working in a project.
+			if len(inProject) > 0 && !explicitCrossProject {
+				if isInProj {
+					sc += 95
+				} else if !exactCross {
+					sc *= 0.55
+				}
+			}
+			if open {
+				sc += 18
+			}
+		} else {
+			// Proactive context scoring (query is empty).
+			matchKind = "recent"
+			sc = 10.0
+			if isInProj {
+				sc += 80.0
+			}
+			if req.Options.PreferMine && assignedToMe {
+				sc += 65.0
+				reason = "Assigned to you"
+			}
+			if preferType[strings.ToLower(typ)] {
+				if strings.EqualFold(typ, "epic") {
+					sc += 55.0
+				} else {
+					sc += 35.0
+				}
+			}
+			if simIdx != nil && srcVec != nil {
+				var cvec map[string]float64
+				if d := simIdx.docs[id]; d != nil {
+					cvec = d.vec
+				} else {
+					cvec = simIdx.vector(title, desc)
+				}
+				sim := cosine(srcVec, cvec)
+				if sim >= simLow {
+					sc += sim * 180.0
+					matchKind = "similar"
+					if shared := simIdx.shared(srcVec, cvec); shared != "." {
+						reason = "Shares " + shared
+					}
+				} else if !isInProj {
+					// Without a search query, don't suggest low-similarity tasks from other projects.
+					continue
+				}
+				if !isInProj && sim < simHigh {
+					continue
+				}
+			}
+		}
+
+		// De-prioritize tasks already closely related (2-hop, children/ancestors
+		// of already-related tasks, siblings) unless explicitly searched by exact key.
+		var prox string
+		if nb != nil {
+			if why, demoted := nb.indirectDemoted[id]; demoted {
+				prox = "indirect"
+				if reason == "" {
+					reason = why
+				}
+				if matchKind != string(searchquery.MatchExactKey) {
+					sc = sc*0.35 - 50.0
+				}
+			}
+		}
+
+		if isInProj {
+			inProjCount++
+		}
+		list = append(list, scoredCand{
+			id: id, key: key, title: title, projID: pid, projKey: projKey,
+			state: stCat, sub: stName, score: sc, match: matchKind,
+			reason: reason, proximity: prox, inProj: isInProj,
+			exactCross: exactCross, updated: updated,
+		})
+	}
+	rows.Close()
+	if err := rows.Err(); err != nil {
+		return nil, 0, err
+	}
+
+	// Smart cross-project suppression: when working inside a project and NOT
+	// explicitly searching another project's key, keep cross-project items only
+	// when there is a compelling reason (explicit key/prefix, exact match on the
+	// other project's task title, or zero in-project matches).
+	if len(inProject) > 0 && !explicitCrossProject && textQuery != "" {
+		filtered := make([]scoredCand, 0, len(list))
+		for _, c := range list {
+			if c.inProj || c.exactCross || inProjCount == 0 {
+				filtered = append(filtered, c)
+			}
+		}
+		list = filtered
+	}
+
+	sort.SliceStable(list, func(a, b int) bool {
+		if list[a].score != list[b].score {
+			return list[a].score > list[b].score
+		}
+		if list[a].updated != list[b].updated {
+			return list[a].updated > list[b].updated
+		}
+		return list[a].id > list[b].id
+	})
+
+	matched := len(list)
+	if len(list) > limit {
+		list = list[:limit]
+	}
+	ids := make([]int64, len(list))
+	for i, c := range list {
+		ids[i] = c.id
+	}
+	issues, err := s.issuesByIDs(ctx, ids, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	if len(issues) > 0 {
+		if err := s.listExtras(ctx, actor, issues); err != nil {
+			return nil, 0, err
+		}
+	}
+	byID := make(map[int64]*Issue, len(issues))
+	for _, iss := range issues {
+		byID[iss.ID] = iss
+	}
+	out := make([]SuggestItem, 0, len(list))
+	for _, c := range list {
+		out = append(out, SuggestItem{
+			Kind:       KIssue,
+			ID:         c.id,
+			Key:        c.key,
+			Title:      c.title,
+			ProjectKey: c.projKey,
+			State:      c.state,
+			Sub:        c.sub,
+			Score:      math.Round(c.score*100) / 100,
+			Match:      c.match,
+			Reason:     c.reason,
+			Proximity:  c.proximity,
+			Issue:      byID[c.id],
+		})
+	}
+	return out, matched, nil
+}
+
+func (s *Service) existingKnowledgeTargets(ctx context.Context, sc SuggestContext, sourceIssue *Issue) map[string]bool {
+	out := map[string]bool{}
+	srcType := sc.SourceType
+	srcID := sc.SourceID
+	if srcType == "" && sourceIssue != nil {
+		srcType, srcID = KIssue, sourceIssue.ID
+	}
+	if srcType == "" || srcID == 0 {
+		return out
+	}
+	out[srcType+":"+strconv.FormatInt(srcID, 10)] = true
+	query := `SELECT dst_type, dst_id FROM knowledge_links WHERE src_type = ? AND src_id = ?`
+	args := []any{srcType, srcID}
+	if sc.RelationKind != "" {
+		query += ` AND rel = ?`
+		args = append(args, sc.RelationKind)
+	}
+	rows, err := s.db.R.QueryContext(ctx, query, args...)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var dt string
+		var did int64
+		if rows.Scan(&dt, &did) == nil {
+			out[dt+":"+strconv.FormatInt(did, 10)] = true
+		}
+	}
+	return out
+}
+
+func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+	dq := DesignQuery{Text: req.Query, Limit: limit * 4}
+	if req.Context.HardProject || req.Query == "" {
+		dq.Project = req.Context.Project
+	}
+	if req.Options.IncludeClosed {
+		dq.Status = "all"
+	}
+	notes, err := s.ListDesign(ctx, actor, dq)
+	if err != nil {
+		return nil, err
+	}
+	var out []SuggestItem
+	for _, n := range notes {
+		if linked[KDesign+":"+strconv.FormatInt(n.ID, 10)] {
+			continue
+		}
+		sc := 25.0
+		match := "recent"
+		if req.Query != "" {
+			cs := searchquery.ScoreCandidate(plan, n.Code, n.Title, n.Snippet, 0)
+			sc = cs.Score
+			match = string(cs.Tier)
+		}
+		if projID != 0 && n.ProjectID != nil && *n.ProjectID == projID {
+			sc += 60.0
+		}
+		st := n.Status
+		if !n.Approved {
+			st = "proposed"
+		}
+		out = append(out, SuggestItem{
+			Kind: KDesign, ID: n.ID, Key: n.Code, Title: n.Title,
+			ProjectKey: n.ProjectKey, State: st, Sub: n.Kind,
+			Score: math.Round(sc*100) / 100, Match: match,
+		})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+	gq := GlossaryQuery{Text: req.Query, Limit: limit * 4}
+	if req.Context.HardProject || req.Query == "" {
+		gq.Project = req.Context.Project
+	}
+	entries, err := s.ListGlossary(ctx, actor, gq)
+	if err != nil {
+		return nil, err
+	}
+	var out []SuggestItem
+	for _, e := range entries {
+		if linked[KGlossary+":"+strconv.FormatInt(e.ID, 10)] {
+			continue
+		}
+		sc := 20.0
+		match := "recent"
+		if req.Query != "" {
+			cs := searchquery.ScoreCandidate(plan, "", e.Term, e.Definition, 0)
+			sc = cs.Score
+			match = string(cs.Tier)
+		}
+		if projID != 0 && e.ProjectID != nil && *e.ProjectID == projID {
+			sc += 60.0
+		}
+		out = append(out, SuggestItem{
+			Kind: KGlossary, ID: e.ID, Title: e.Term,
+			ProjectKey: e.ProjectKey, Sub: strings.Join(e.Aliases, ", "),
+			Score: math.Round(sc*100) / 100, Match: match,
+		})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}
+
+func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+	pq := PageQuery{Text: req.Query, Limit: limit * 4}
+	if req.Context.HardProject || req.Query == "" {
+		pq.Project = req.Context.Project
+	}
+	pages, err := s.ListPages(ctx, actor, pq)
+	if err != nil {
+		return nil, err
+	}
+	var out []SuggestItem
+	for _, p := range pages {
+		if linked[KPage+":"+strconv.FormatInt(p.ID, 10)] {
+			continue
+		}
+		sc := 22.0
+		match := "recent"
+		if req.Query != "" {
+			cs := searchquery.ScoreCandidate(plan, p.Code, p.Title, "", 0)
+			sc = cs.Score
+			match = string(cs.Tier)
+		}
+		if projID != 0 && p.ProjectID != nil && *p.ProjectID == projID {
+			sc += 60.0
+		}
+		out = append(out, SuggestItem{
+			Kind: KPage, ID: p.ID, Key: p.Code, Title: p.Title,
+			ProjectKey: p.ProjectKey, Sub: p.Category,
+			Score: math.Round(sc*100) / 100, Match: match,
+		})
+	}
+	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out, nil
+}

@@ -1,0 +1,196 @@
+package searchquery
+
+import (
+	"database/sql"
+	"testing"
+
+	_ "modernc.org/sqlite"
+)
+
+func openTestFTS(t *testing.T, docs []struct{ key, title, body string }) *sql.DB {
+	t.Helper()
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE VIRTUAL TABLE issue_search USING fts5(key, title, body, tokenize='porter unicode61 remove_diacritics 2')`); err != nil {
+		t.Fatal(err)
+	}
+	for i, d := range docs {
+		if _, err := db.Exec(`INSERT INTO issue_search(rowid, key, title, body) VALUES (?, ?, ?, ?)`, i+1, d.key, d.title, d.body); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return db
+}
+
+func TestParseAndFTSExecution(t *testing.T) {
+	docs := []struct{ key, title, body string }{
+		{"WP-1", "Add A/B test for onboarding", "Experiment rollout"},
+		{"WP-2", "Add A/B testing for checkout", "Experiment rollout"},
+		{"WP-3", "Fix login crash on Safari", "Auth flow"},
+		{"WP-4", "Fix signup crash on Firefox", "Registration flow"},
+		{"WP-5", "Support search AND filter operators", "Query syntax"},
+		{"WP-6", "Release notes - v2", "Changelog"},
+		{"WP-7", "Investigate proc leak", "Memory"},
+		{"WP-8", "Improve process startup", "Boot time"},
+		{"WP-9", "Draft PR template (beta)", "Checklist"},
+	}
+	db := openTestFTS(t, docs)
+
+	matchKeys := func(raw string) []string {
+		t.Helper()
+		p := Parse(raw)
+		if p.ExcludeFTS != "" {
+			rows, err := db.Query(`SELECT key FROM issue_search WHERE rowid NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?) ORDER BY rowid`, p.ExcludeFTS)
+			if err != nil {
+				t.Fatalf("exclude %q (%s): %v", raw, p.ExcludeFTS, err)
+			}
+			defer rows.Close()
+			var out []string
+			for rows.Next() {
+				var k string
+				_ = rows.Scan(&k)
+				out = append(out, k)
+			}
+			return out
+		}
+		if p.FTSMatch == "" {
+			t.Fatalf("expected FTSMatch for %q, got empty plan %+v", raw, p)
+		}
+		rows, err := db.Query(`SELECT key FROM issue_search WHERE issue_search MATCH ? ORDER BY rowid`, p.FTSMatch)
+		if err != nil {
+			t.Fatalf("query %q -> FTS %s: %v", raw, p.FTSMatch, err)
+		}
+		defer rows.Close()
+		var out []string
+		for rows.Next() {
+			var k string
+			_ = rows.Scan(&k)
+			out = append(out, k)
+		}
+		return out
+	}
+
+	assertKeys := func(raw string, want ...string) {
+		t.Helper()
+		got := matchKeys(raw)
+		if len(got) != len(want) {
+			t.Errorf("%q -> got %v, want %v (FTS=%s)", raw, got, want, Parse(raw).FTSMatch)
+			return
+		}
+		for i := range want {
+			if got[i] != want[i] {
+				t.Errorf("%q -> got %v, want %v (FTS=%s)", raw, got, want, Parse(raw).FTSMatch)
+				return
+			}
+		}
+	}
+
+	// Quoted phrase with slash.
+	assertKeys(`"A/B test"`, "WP-1", "WP-2")
+	// Unquoted A/B test.
+	assertKeys(`A/B test`, "WP-1", "WP-2")
+	// Parentheses + OR + AND.
+	assertKeys(`(login OR signup) AND crash`, "WP-3", "WP-4")
+	assertKeys(`(login OR signup) -Firefox`, "WP-3")
+	assertKeys(`(login OR signup) NOT Firefox`, "WP-3")
+	assertKeys(`crash AND (Safari OR Firefox)`, "WP-3", "WP-4")
+	// Quoted operator words stay literal, not operators.
+	assertKeys(`"search AND filter"`, "WP-5")
+	// Quoted single word disables prefix wildcard ("proc" does NOT match "process").
+	assertKeys(`"proc"`, "WP-7")
+	// Unquoted 4-letter word allows prefix ("proc" matches "proc" and "process").
+	assertKeys(`proc`, "WP-7", "WP-8")
+	// Standalone punctuation token doesn't wipe out results.
+	assertKeys(`Release notes - v2`, "WP-6")
+	// Forgiving incomplete/unbalanced queries while typing interactively.
+	assertKeys(`(login OR`, "WP-3")
+	assertKeys(`login AND`, "WP-3")
+	assertKeys(`(beta)`, "WP-9")
+	// Pure negation excludes matching rows.
+	got := matchKeys(`-crash`)
+	for _, k := range got {
+		if k == "WP-3" || k == "WP-4" {
+			t.Errorf("-crash should exclude %s, got %v", k, got)
+		}
+	}
+	if len(got) != len(docs)-2 {
+		t.Errorf("-crash returned %d rows, want %d", len(got), len(docs)-2)
+	}
+}
+
+func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
+	// 1. Exact phrase "A/B test" beats stemmed "A/B testing" and punctuation variant "A B test".
+	p := Parse(`"A/B test"`)
+	sExact := ScoreCandidate(p, "WP-1", "Add A/B test for onboarding", "", -2.0)
+	sStem := ScoreCandidate(p, "WP-2", "Add A/B testing for onboarding", "", -2.0)
+	sPunct := ScoreCandidate(p, "WP-3", "Add A B test for onboarding", "", -2.0)
+	if !(sExact.Score > sStem.Score && sStem.Score > sPunct.Score) {
+		t.Errorf("expected exact (%v) > stem (%v) > punct (%v)", sExact, sStem, sPunct)
+	}
+
+	// 2. Exact whole word beats stemmed/prefix word.
+	pWord := Parse(`test`)
+	sWhole := ScoreCandidate(pWord, "WP-1", "Fix test runner", "", -2.0)
+	sPrefix := ScoreCandidate(pWord, "WP-2", "Fix testing runner", "", -2.0)
+	sBody := ScoreCandidate(pWord, "WP-3", "Fix runner", "runs the test suite", -2.0)
+	if !(sWhole.Score > sPrefix.Score && sPrefix.Score > sBody.Score) {
+		t.Errorf("expected whole (%v) > prefix (%v) > body (%v)", sWhole, sPrefix, sBody)
+	}
+
+	// 3. Operator text appearing literally in title ranks above partial OR match.
+	pOr := Parse(`foo OR bar`)
+	sLit := ScoreCandidate(pOr, "WP-1", "Support foo OR bar syntax", "", -2.0)
+	sOne := ScoreCandidate(pOr, "WP-2", "Support foo syntax", "", -2.0)
+	if !(sLit.Score > sOne.Score) {
+		t.Errorf("expected literal operator match (%v) > single OR branch (%v)", sLit, sOne)
+	}
+
+	// 4. Exact key > partial key prefix > title mention.
+	pKey := Parse(`WP-84`)
+	sKeyExact := ScoreCandidate(pKey, "WP-84", "Old task", "", 0)
+	sKeyPref := ScoreCandidate(pKey, "WP-840", "Search task", "", 0)
+	sBodyKey := ScoreCandidate(pKey, "WP-999", "Unrelated", "mentions WP-84", -2.0)
+	if !(sKeyExact.Score > sKeyPref.Score && sKeyPref.Score > sBodyKey.Score) {
+		t.Errorf("expected exact key (%v) > prefix key (%v) > body (%v)", sKeyExact, sKeyPref, sBodyKey)
+	}
+}
+
+func TestParseKeyHint(t *testing.T) {
+	cases := []struct {
+		in     string
+		full   string
+		prefix string
+		num    int
+		proj   string
+	}{
+		{"WP-840", "WP-840", "WP-840", 840, "WP"},
+		{"wp-84", "WP-84", "WP-84", 84, "WP"},
+		{"wp-", "", "WP-", 0, "WP"},
+		{"840", "", "", 840, ""},
+		{"#840", "", "", 840, ""},
+		{`"WP-840"`, "WP-840", "WP-840", 840, "WP"},
+		{"A/B test", "", "", 0, ""},
+	}
+	for _, c := range cases {
+		got := ParseKeyHint(c.in)
+		if got.FullKey != c.full || got.PrefixKey != c.prefix || got.Number != c.num || got.Project != c.proj {
+			t.Errorf("ParseKeyHint(%q) = %+v, want full=%q prefix=%q num=%d proj=%q", c.in, got, c.full, c.prefix, c.num, c.proj)
+		}
+	}
+}
+
+func TestMatchesTextEvaluator(t *testing.T) {
+	p := Parse(`(login OR signup) -mobile "A/B test"`)
+	if !p.MatchesText("A/B test for login", "desktop only") {
+		t.Error("expected match for desktop login A/B test")
+	}
+	if p.MatchesText("A/B test for login", "mobile app") {
+		t.Error("expected exclusion for mobile")
+	}
+	if p.MatchesText("A/B test for settings", "desktop") {
+		t.Error("expected non-match without login or signup")
+	}
+}

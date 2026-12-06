@@ -1,6 +1,6 @@
 import { AvatarStack } from '@/components/ui/misc'
 import { relativeTime } from '@/lib/format'
-import { PRIORITIES, type Issue } from '@/lib/types'
+import { PRIORITIES, type Issue, type SuggestItem } from '@/lib/types'
 import { PriorityIcon, StatusIcon, TypeIcon, typeLabel } from './icons'
 
 /** What an issue is, at a glance: the hover card on search results and issue pickers (WP-610). */
@@ -55,5 +55,23 @@ export function issuePickItem(i: Issue) {
     icon: <TypeIcon type={i.type} />,
     hint: <StatusIcon category={i.status.category} color={i.status.color} />,
     peek: () => <IssuePeek issue={i} />,
+  }
+}
+
+/** A SuggestItem (kind === 'issue') as a shared picker row with hover card and context hint. */
+export function issueSuggestPickItem(item: SuggestItem, currentProject?: string) {
+  const i = item.issue
+  const crossProj =
+    currentProject && item.project_key && item.project_key !== currentProject
+      ? item.project_key
+      : undefined
+  const subParts = [crossProj, item.reason].filter(Boolean)
+  return {
+    value: item.key ?? String(item.id),
+    label: `${item.key ?? ''} ${item.title}`.trim(),
+    sub: subParts.length ? subParts.join(' · ') : undefined,
+    icon: i ? <TypeIcon type={i.type} /> : undefined,
+    hint: i ? <StatusIcon category={i.status.category} color={i.status.color} /> : item.sub,
+    peek: i ? () => <IssuePeek issue={i} /> : undefined,
   }
 }

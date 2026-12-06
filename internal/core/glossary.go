@@ -177,17 +177,34 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 	order := "lower(g.term), " + rank
 	snippet := false
 	if words := strings.Fields(q.Text); len(words) > 0 {
-		m := ftsMatch(q.Text)
-		if m == "" {
+		plan := ftsPlan(q.Text)
+		exact := strings.TrimSpace(plan.RawExact)
+		if exact == "" {
+			exact = strings.TrimSpace(q.Text)
+		}
+		switch {
+		case plan.FTSMatch != "":
+			from = strings.Replace(glossarySelect, "SELECT g.id,", "SELECT snippet(glossary_search, 2, '⟦', '⟧', '…', 12), g.id,", 1) +
+				` JOIN glossary_search fs ON fs.rowid = g.id`
+			where, args = append(where, "glossary_search MATCH ?"), append(args, plan.FTSMatch)
+			order = `(g.term = ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM json_each(g.aliases) WHERE value = ? COLLATE NOCASE)) DESC, (instr(lower(g.term), ?) > 0) DESC, ` + rank + `, bm25(glossary_search, 10.0, 6.0, 1.0)`
+			args = append(args, exact, exact, strings.ToLower(exact))
+			snippet = true
+		case plan.ExcludeFTS != "":
+			where, args = append(where, "g.id NOT IN (SELECT rowid FROM glossary_search WHERE glossary_search MATCH ?)"), append(args, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("glossary_search", "g.id"); cond != "" {
+				where, args = append(where, cond), append(args, fa...)
+			} else {
+				return []*GlossaryEntry{}, nil
+			}
+		case len(plan.LiteralRequired) > 0:
+			for _, lit := range plan.LiteralRequired {
+				where, args = append(where, "(instr(lower(g.term), ?) > 0 OR instr(lower(g.definition), ?) > 0)"), append(args, lit, lit)
+			}
+		default:
 			return []*GlossaryEntry{}, nil
 		}
-		from = strings.Replace(glossarySelect, "SELECT g.id,", "SELECT snippet(glossary_search, 2, '⟦', '⟧', '…', 12), g.id,", 1) +
-			` JOIN glossary_search fs ON fs.rowid = g.id`
-		where, args = append(where, "glossary_search MATCH ?"), append(args, m)
-		exact := strings.TrimSpace(q.Text)
-		order = `(g.term = ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM json_each(g.aliases) WHERE value = ? COLLATE NOCASE)) DESC, ` + rank + `, bm25(glossary_search, 10.0, 6.0, 1.0)`
-		args = append(args, exact, exact)
-		snippet = true
 	}
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 500

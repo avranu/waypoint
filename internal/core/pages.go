@@ -222,7 +222,12 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 	if q.Category != "" {
 		where, args = append(where, "pg.category = ?"), append(args, strings.ToLower(q.Category))
 	}
+	from := pageSelect(false)
+	order := `pg.position, lower(pg.title)`
+	var joinArgs []any
+	var orderArgs []any
 	if q.Text != "" {
+		plan := ftsPlan(q.Text)
 		var or []string
 		for _, c := range pageCodeCandidates(q.Text) {
 			cond := "pg.id IN (SELECT page_id FROM page_codes WHERE prefix = ? AND number = ?"
@@ -233,8 +238,28 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 			}
 			or = append(or, cond+")")
 		}
-		if m := ftsMatch(q.Text); m != "" {
-			or, args = append(or, "pg.id IN (SELECT rowid FROM page_search WHERE page_search MATCH ?)"), append(args, m)
+		switch {
+		case plan.FTSMatch != "":
+			from += ` LEFT JOIN (SELECT rowid AS rid, bm25(page_search, 10.0, 1.0) AS score FROM page_search WHERE page_search MATCH ?) ps ON ps.rid = pg.id`
+			joinArgs = append(joinArgs, plan.FTSMatch)
+			or = append(or, "ps.rid IS NOT NULL")
+			exact := strings.ToLower(plan.RawExact)
+			if len(exact) >= 2 {
+				order = `(lower(pg.title) = ?) DESC, (instr(lower(pg.title), ?) > 0) DESC, coalesce(ps.score, -1000.0), pg.position, lower(pg.title)`
+				orderArgs = append(orderArgs, exact, exact)
+			} else {
+				order = `coalesce(ps.score, -1000.0), pg.position, lower(pg.title)`
+			}
+		case plan.ExcludeFTS != "":
+			where, args = append(where, "pg.id NOT IN (SELECT rowid FROM page_search WHERE page_search MATCH ?)"), append(args, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("page_search", "pg.id"); cond != "" {
+				or = append(or, cond)
+				args = append(args, fa...)
+			}
+		}
+		for _, lit := range plan.LiteralRequired {
+			where, args = append(where, "(instr(lower(pg.title), ?) > 0 OR instr(lower(pg.body), ?) > 0)"), append(args, lit, lit)
 		}
 		if len(or) > 0 {
 			where = append(where, "("+strings.Join(or, " OR ")+")")
@@ -250,9 +275,11 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 200
 	}
+	allArgs := append(append(joinArgs, args...), orderArgs...)
+	allArgs = append(allArgs, q.Limit)
 	// #nosec G202 -- only fixed conditions and ? placeholders are joined in
-	rows, err := s.db.R.QueryContext(ctx, pageSelect(false)+` WHERE `+strings.Join(where, " AND ")+
-		` ORDER BY pg.position, lower(pg.title) LIMIT ?`, append(args, q.Limit)...)
+	rows, err := s.db.R.QueryContext(ctx, from+` WHERE `+strings.Join(where, " AND ")+
+		` ORDER BY `+order+` LIMIT ?`, allArgs...)
 	if err != nil {
 		return nil, err
 	}

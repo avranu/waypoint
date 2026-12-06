@@ -1,0 +1,342 @@
+/**
+ * Shared client-side search parser, boolean evaluator, and exact-match ranker
+ * (WP-840). Mirrors internal/core/searchquery so client-filtered pickers
+ * (goals, labels, statuses, assignees, projects, move targets) follow the same
+ * operators (quotes, parentheses, AND, OR, NOT, -term) and exact-match-first
+ * ranking as server-side search.
+ */
+
+type Node =
+  | { kind: 'and'; children: Node[] }
+  | { kind: 'or'; children: Node[] }
+  | { kind: 'not'; inner: Node }
+  | { kind: 'term'; text: string; quoted: boolean }
+
+type Tok =
+  | { kind: 'word' | 'quoted'; text: string }
+  | { kind: 'lparen' | 'rparen' | 'and' | 'or' | 'not' | 'minus'; text: string }
+
+function lex(raw: string): Tok[] {
+  const out: Tok[] = []
+  let i = 0
+  const n = raw.length
+  while (i < n) {
+    while (i < n && /\s/.test(raw[i])) i++
+    if (i >= n) break
+    const ch = raw[i]
+    if (ch === '(') {
+      out.push({ kind: 'lparen', text: '(' })
+      i++
+      continue
+    }
+    if (ch === ')') {
+      out.push({ kind: 'rparen', text: ')' })
+      i++
+      continue
+    }
+    if (ch === '"') {
+      let s = ''
+      i++
+      while (i < n) {
+        if (raw[i] === '\\' && i + 1 < n) {
+          s += raw[i + 1]
+          i += 2
+          continue
+        }
+        if (raw[i] === '"') {
+          i++
+          break
+        }
+        s += raw[i]
+        i++
+      }
+      if (s) out.push({ kind: 'quoted', text: s })
+      continue
+    }
+    if (ch === '-' && i + 1 < n && !/\s/.test(raw[i + 1]) && raw[i + 1] !== '-') {
+      out.push({ kind: 'minus', text: '-' })
+      i++
+      continue
+    }
+    const start = i
+    let depth = 0
+    while (i < n && !/\s/.test(raw[i])) {
+      if (raw[i] === '"') break
+      if (raw[i] === '(') depth++
+      else if (raw[i] === ')') {
+        if (depth === 0) break
+        depth--
+      }
+      i++
+    }
+    const w = raw.slice(start, i)
+    if (w === 'AND') out.push({ kind: 'and', text: w })
+    else if (w === 'OR') out.push({ kind: 'or', text: w })
+    else if (w === 'NOT') out.push({ kind: 'not', text: w })
+    else out.push({ kind: 'word', text: w })
+  }
+  return out
+}
+
+function stripOuterQuotes(s: string): string {
+  if (s.length >= 2 && s.startsWith('"') && s.endsWith('"')) {
+    const inner = s.slice(1, -1)
+    if (!inner.includes('"')) return inner
+  }
+  return s
+}
+
+export interface SearchPlan {
+  raw: string
+  rawExact: string
+  expr: Node | null
+  positives: { text: string; quoted: boolean }[]
+}
+
+export function parseSearchQuery(rawInput: string): SearchPlan {
+  const raw = rawInput.trim()
+  const rawExact = stripOuterQuotes(raw)
+  if (!raw) return { raw: '', rawExact: '', expr: null, positives: [] }
+
+  const toks = lex(raw)
+  let pos = 0
+
+  const combineAnd = (a: Node | null, b: Node | null): Node | null => {
+    if (!a) return b
+    if (!b) return a
+    return {
+      kind: 'and',
+      children: [
+        ...(a.kind === 'and' ? a.children : [a]),
+        ...(b.kind === 'and' ? b.children : [b]),
+      ],
+    }
+  }
+  const combineOr = (a: Node | null, b: Node | null): Node | null => {
+    if (!a) return b
+    if (!b) return a
+    return {
+      kind: 'or',
+      children: [...(a.kind === 'or' ? a.children : [a]), ...(b.kind === 'or' ? b.children : [b])],
+    }
+  }
+
+  const parsePrimary = (): Node | null => {
+    const tk = toks[pos]
+    if (!tk) return null
+    if (tk.kind === 'lparen') {
+      pos++
+      const inner = parseOr()
+      if (toks[pos]?.kind === 'rparen') pos++
+      return inner
+    }
+    if (tk.kind === 'quoted') {
+      pos++
+      return { kind: 'term', text: tk.text, quoted: true }
+    }
+    if (tk.kind === 'word') {
+      pos++
+      return { kind: 'term', text: tk.text, quoted: false }
+    }
+    return null
+  }
+
+  const parseNot = (): Node | null => {
+    const tk = toks[pos]
+    if (!tk) return null
+    if (tk.kind === 'not' || tk.kind === 'minus') {
+      pos++
+      const inner = parseNot()
+      if (!inner) return tk.kind === 'not' ? { kind: 'term', text: tk.text, quoted: false } : null
+      return { kind: 'not', inner }
+    }
+    return parsePrimary()
+  }
+
+  const parseAnd = (): Node | null => {
+    let left = parseNot()
+    while (pos < toks.length) {
+      const tk = toks[pos]
+      if (tk.kind === 'rparen' || tk.kind === 'or') break
+      let explicitAnd = false
+      if (tk.kind === 'and') {
+        explicitAnd = true
+        pos++
+      }
+      const right = parseNot()
+      if (!right) {
+        if (explicitAnd && !left) left = { kind: 'term', text: tk.text, quoted: false }
+        break
+      }
+      left = combineAnd(left, right)
+    }
+    return left
+  }
+
+  const parseOr = (): Node | null => {
+    let left = parseAnd()
+    while (pos < toks.length && toks[pos].kind === 'or') {
+      const tk = toks[pos]
+      pos++
+      const right = parseAnd()
+      if (!right) {
+        if (!left) left = { kind: 'term', text: tk.text, quoted: false }
+        break
+      }
+      left = combineOr(left, right)
+    }
+    return left
+  }
+
+  let expr = parseOr()
+  while (pos < toks.length) {
+    if (toks[pos].kind === 'rparen') {
+      pos++
+      continue
+    }
+    const more = parseOr()
+    if (more) expr = combineAnd(expr, more)
+    else pos++
+  }
+
+  const positives: { text: string; quoted: boolean }[] = []
+  const collect = (n: Node | null, neg: boolean) => {
+    if (!n) return
+    if (n.kind === 'term') {
+      if (!neg) positives.push({ text: n.text.toLowerCase(), quoted: n.quoted })
+    } else if (n.kind === 'not') {
+      collect(n.inner, !neg)
+    } else {
+      for (const c of n.children) collect(c, neg)
+    }
+  }
+  collect(expr, false)
+  return { raw, rawExact, expr, positives }
+}
+
+const isWordChar = (ch: string) => /[\p{L}\p{N}]/u.test(ch)
+const hasIndexed = (s: string) => /[\p{L}\p{N}]/u.test(s)
+
+function containsWordBounded(haystack: string, needle: string): boolean {
+  if (!haystack || !needle) return false
+  const needStart = isWordChar(needle[0])
+  const needEnd = isWordChar(needle[needle.length - 1])
+  let idx = haystack.indexOf(needle)
+  while (idx !== -1) {
+    const startOk = !needStart || idx === 0 || !isWordChar(haystack[idx - 1])
+    const endPos = idx + needle.length
+    const endOk = !needEnd || endPos >= haystack.length || !isWordChar(haystack[endPos])
+    if (startOk && endOk) return true
+    idx = haystack.indexOf(needle, idx + 1)
+  }
+  return false
+}
+
+function splitTokens(s: string): string[] {
+  return s.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []
+}
+
+function containsTokenPhrase(haystack: string, needle: string): boolean {
+  const ht = splitTokens(haystack)
+  const nt = splitTokens(needle)
+  if (!nt.length || nt.length > ht.length) return false
+  for (let i = 0; i <= ht.length - nt.length; i++) {
+    let ok = true
+    for (let j = 0; j < nt.length; j++) {
+      if (ht[i + j] !== nt[j]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
+  }
+  return false
+}
+
+function termMatches(text: string, quoted: boolean, lowerHaystack: string): boolean {
+  const needle = text.toLowerCase().trim()
+  if (!needle) return true
+  if (!hasIndexed(needle)) return quoted ? lowerHaystack.includes(needle) : true
+  if (quoted) {
+    return containsWordBounded(lowerHaystack, needle) || containsTokenPhrase(lowerHaystack, needle)
+  }
+  if (lowerHaystack.includes(needle)) return true
+  return containsTokenPhrase(lowerHaystack, needle)
+}
+
+function evalNode(node: Node, lowerHaystack: string): boolean {
+  switch (node.kind) {
+    case 'term':
+      return termMatches(node.text, node.quoted, lowerHaystack)
+    case 'not':
+      return !evalNode(node.inner, lowerHaystack)
+    case 'and':
+      return node.children.every((c) => evalNode(c, lowerHaystack))
+    case 'or':
+      return node.children.some((c) => evalNode(c, lowerHaystack))
+  }
+}
+
+export function scoreMatch(plan: SearchPlan, label: string, keywords = ''): number {
+  const lLabel = label.toLowerCase().trim()
+  const lAll = keywords ? `${lLabel} ${keywords.toLowerCase()}` : lLabel
+  if (!plan.expr) return 1
+  if (!evalNode(plan.expr, lAll)) return -1
+
+  const lRaw = plan.rawExact.toLowerCase()
+  const lOrig = plan.raw.toLowerCase()
+  let score = 10
+
+  if (lLabel === lRaw || lLabel === lOrig) score += 500
+  else if (lRaw && lLabel.startsWith(lRaw)) score += 260
+  else if (lRaw && containsWordBounded(lLabel, lRaw)) score += 220
+  else if (lRaw && lLabel.includes(lRaw)) score += 160
+
+  if (lOrig !== lRaw && lLabel.includes(lOrig)) score += 100
+
+  let exactCount = 0
+  let anyLabelCount = 0
+  let total = 0
+  for (const p of plan.positives) {
+    if (!hasIndexed(p.text)) continue
+    total++
+    if (containsWordBounded(lLabel, p.text)) {
+      exactCount++
+      anyLabelCount++
+    } else if (lLabel.includes(p.text)) {
+      anyLabelCount++
+    }
+  }
+  if (total > 0) {
+    score += (exactCount / total) * 140
+    score += (anyLabelCount / total) * 50
+    if (exactCount === total) score += 45
+  }
+  return score
+}
+
+/**
+ * Filters and ranks items by exact-match relevance while preserving original
+ * order on ties.
+ */
+export function filterAndRankItems<T>(
+  items: T[],
+  query: string,
+  getText: (item: T) => { label: string; keywords?: string; alwaysKeep?: boolean },
+): T[] {
+  const plan = parseSearchQuery(query)
+  if (!plan.expr) return items
+  const scored: { item: T; score: number; idx: number }[] = []
+  for (let idx = 0; idx < items.length; idx++) {
+    const item = items[idx]
+    const info = getText(item)
+    if (info.alwaysKeep) {
+      scored.push({ item, score: Number.POSITIVE_INFINITY, idx })
+      continue
+    }
+    const sc = scoreMatch(plan, info.label, info.keywords)
+    if (sc >= 0) scored.push({ item, score: sc, idx })
+  }
+  scored.sort((a, b) => (b.score !== a.score ? b.score - a.score : a.idx - b.idx))
+  return scored.map((s) => s.item)
+}
