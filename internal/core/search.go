@@ -930,12 +930,12 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	var orderArgs []any
 	sqlScore := score
 	if c.hasFTS && c.order == "" {
-		// Pull exact title, exact literal phrase, and exact number matches into
-		// the top SQL window before Go exact-word re-ranking.
+		// Pull exact title, exact literal title/body phrase, and exact number
+		// matches into the top SQL window before Go exact-word re-ranking (3049.1).
 		var boostParts []string
 		if raw := strings.ToLower(c.plan.RawExact); len(raw) >= 2 {
-			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -200.0 ELSE 0.0 END")
-			orderArgs = append(orderArgs, raw, raw)
+			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -200.0 WHEN instr(lower(i.description), ?) > 0 THEN -100.0 ELSE 0.0 END")
+			orderArgs = append(orderArgs, raw, raw, raw)
 		}
 		if c.plan.Key.Number > 0 && c.plan.Key.Project == "" {
 			boostParts = append(boostParts, "CASE WHEN i.number = ? THEN -400.0 ELSE 0.0 END")
@@ -971,12 +971,13 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	}
 	// When ordering by text relevance, partition results into two strictly
 	// disjoint segments of the deterministic SQL order (ORDER BY order, i.id):
-	//   - [0, searchRerankWindow): re-ranked in Go with searchquery.ScoreCandidate
-	//     so exact words, exact phrases, and keys beat stemmed/prefix/body matches.
+	//   - [0, searchRerankWindow): top 500 SQL-pre-boosted candidates (exact
+	//     title, literal title/body phrase, and exact number boosted ahead of
+	//     stemmed-only matches), re-ranked in Go with searchquery.ScoreCandidate.
 	//   - [searchRerankWindow, ∞): SQL continuation order (OFFSET >= 500).
 	// Because any page [Offset, Offset+Limit) slices the exact same two disjoint
-	// partitions (including pages that straddle 500 or use Limit > 500), paging
-	// never duplicates or skips rows and Limit > 500 still ranks exact matches first.
+	// partitions (including straddling pages and Limit > 500), paging never
+	// duplicates or skips rows and exact title/body matches stay in the top window.
 	const searchRerankWindow = 500
 	rerank := c.hasFTS && c.order == "" && !c.plan.Empty()
 	var ids []int64

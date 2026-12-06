@@ -807,19 +807,28 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	e := newEnv(t)
 	proj := e.project(e.admin, "BigPage", "kanban")
 
-	// Seed 540 matching issues, including exact-title and exact-word matches inserted late.
-	var exactTitleKey string
+	// Seed 540 matching issues, including exact-title, exact-word, and an exact body match
+	// (3049.1: weak-BM25 exact body match for "running" must still enter the top-500 window
+	// ahead of stemmed-only "run" matches).
+	var exactTitleKey, exactBodyRunningKey string
 	for i := range 540 {
-		title := "Running testing worker"
+		title := "Run testing worker"
+		desc := "Batch worker runs jobs."
 		switch i {
 		case 520:
 			title = "test"
 		case 525, 526, 527:
 			title = "Exact test runner"
+		case 535:
+			title = "Unrelated maintenance item"
+			desc = strings.Repeat("filler words for weak bm25 density ", 25) + "exact running check"
 		}
-		iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: title})
+		iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: title, Description: desc})
 		if i == 520 {
 			exactTitleKey = iss.Key
+		}
+		if i == 535 {
+			exactBodyRunningKey = iss.Key
 		}
 	}
 
@@ -828,11 +837,27 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(big.Issues) != 540 {
-		t.Fatalf("Limit=600 returned %d issues, want 540", len(big.Issues))
+	if len(big.Issues) != 539 {
+		t.Fatalf("Limit=600 returned %d issues, want 539", len(big.Issues))
 	}
 	if big.Issues[0].Key != exactTitleKey {
 		t.Errorf("3034.1: Limit=600 ranked %s first, want exact title %s", big.Issues[0].Key, exactTitleKey)
+	}
+	// 3049.1: Exact body match for "running" must beat 535 stemmed-only "Run"/"runs" issues
+	// on both Limit=50 Offset=0 and Limit=600 Offset=0.
+	runPage, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "running", Project: proj.Key, Limit: 50, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runPage.Issues) == 0 || runPage.Issues[0].Key != exactBodyRunningKey {
+		t.Errorf("3049.1: Search(running, Limit=50) ranked %+v first, want exact body match %s", runPage.Issues[:min(3, len(runPage.Issues))], exactBodyRunningKey)
+	}
+	runBig, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "running", Project: proj.Key, Limit: 600, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(runBig.Issues) == 0 || runBig.Issues[0].Key != exactBodyRunningKey {
+		t.Errorf("3049.1: Search(running, Limit=600) ranked %+v first, want exact body match %s", runBig.Issues[:min(3, len(runBig.Issues))], exactBodyRunningKey)
 	}
 	bigKeys := make([]string, len(big.Issues))
 	for i, iss := range big.Issues {
