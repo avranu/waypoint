@@ -737,6 +737,116 @@ func TestCheckAuditsRetriesVerifyingFollowUpOnUnarmedDraftWithoutBabysit(t *test
 	}
 }
 
+// cloneRow copies the row id of table with the columns in set replaced by
+// the SQL expressions given, and returns the new row's id.
+func (be *bsEnv) cloneRow(table string, id int64, set map[string]string) int64 {
+	be.t.Helper()
+	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT name FROM pragma_table_info(?)`, table)
+	if err != nil {
+		be.t.Fatal(err)
+	}
+	var cols, vals []string
+	for rows.Next() {
+		var c string
+		if err := rows.Scan(&c); err != nil {
+			be.t.Fatal(err)
+		}
+		cols = append(cols, c)
+		if v, ok := set[c]; ok {
+			vals = append(vals, v)
+		} else if c == "id" {
+			vals = append(vals, "NULL")
+		} else {
+			vals = append(vals, c)
+		}
+	}
+	if err := rows.Close(); err != nil {
+		be.t.Fatal(err)
+	}
+	res, err := be.s.db.W.ExecContext(be.ctx, fmt.Sprintf(`INSERT INTO %s(%s) SELECT %s FROM %s WHERE id = ?`,
+		table, strings.Join(cols, ", "), strings.Join(vals, ", "), table), id)
+	if err != nil {
+		be.t.Fatal(err)
+	}
+	newID, _ := res.LastInsertId()
+	return newID
+}
+
+// TestVerifyingRetrySweepNotStarvedByOlderSkippedAudits proves that older
+// failed canonical PR audits the sweep cannot act on (retries exhausted, or no
+// agent-marked fix to verify) do not fill the sweep's window ahead of a newer
+// pull request whose verifying follow-up audit is due for a retry (Audits
+// #2952.2, #2975.1).
+func TestVerifyingRetrySweepNotStarvedByOlderSkippedAudits(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.State = "draft"
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+
+	be.endAudit(box, "done", [2]string{"high", "Bug A"})
+	firstID := be.auditID()
+	be.setClock(be.clockNow().Add(time.Minute))
+	pushed := p
+	pushed.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "fixed in 8888888",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("agent fix did not queue verifying audit: %v", got)
+	}
+	dueID := be.auditID()
+	fin := be.clockNow()
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, dueID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), dueID))
+
+	// Seed many older failed canonical audits on other open pull requests,
+	// all finished before the due one: half have used up their retries, half
+	// have no agent-marked fix to verify.
+	prID := be.pr(7).ID
+	const filler = 2 * verifySweepBatchMax
+	for i := range filler {
+		num := 1000 + i
+		head := fmt.Sprintf("%07dcccc", num)
+		otherPR := be.cloneRow("pull_requests", prID, map[string]string{
+			"number":   itoa64(int64(num)),
+			"head_sha": "'" + head + "'",
+			"head_ref": fmt.Sprintf("'filler-%d'", num),
+		})
+		key := fmt.Sprintf("'pr-audit:%d:%s'", otherPR, head)
+		old := itoa64(fin.Add(-time.Hour - time.Duration(filler-i)*time.Minute).UnixMilli())
+		be.cloneRow("code_audits", dueID, map[string]string{
+			"pr_id": itoa64(otherPR), "ref": "'" + head + "'", "request_key": key, "finished_at": old,
+		})
+		if i%2 == 0 {
+			for r := range verifyAuditMaxRetries {
+				be.cloneRow("code_audits", dueID, map[string]string{
+					"pr_id": itoa64(otherPR), "ref": "'" + head + "'", "finished_at": old,
+					"request_key": fmt.Sprintf("%s || ':verify-retry:%d'", key, r),
+				})
+			}
+		}
+	}
+
+	be.setClock(fin.Add(verifyAuditRetryCooldown))
+	be.s.CheckAudits(be.ctx)
+	if got := be.audits(); len(got) != 3 || !strings.Contains(got[2], "8888888bbbb") {
+		t.Fatalf("older skipped audits starved the due verifying retry: %v", got)
+	}
+}
+
 // TestVerifyingRetrySkipsForkAndOutsidePRs proves that fork PRs and outside PRs
 // are excluded from automatic verifying follow-up retries (Audit #2932.22).
 func TestVerifyingRetrySkipsForkAndOutsidePRs(t *testing.T) {

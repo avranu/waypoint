@@ -1165,27 +1165,47 @@ func (s *Service) markVerifyRetryExhaustedLogged(baseKey string) bool {
 	return true
 }
 
+// verifySweepBatchMax caps how many verifying follow-up audits one
+// sweepVerifyingFollowUpAudits pass starts.
+const verifySweepBatchMax = 20
+
 // sweepVerifyingFollowUpAudits retries failed or quota-limited canonical PR
 // audits whose cooldown has elapsed, including on unarmed or draft PRs that
-// have no active babysit (called from CheckAudits).
+// have no active babysit (called from CheckAudits). Audits whose recorded
+// retries already reached verifyAuditMaxRetries are excluded in the query, and
+// the per-pass cap counts audits actually started rather than rows read, so
+// PRs that are skipped (retries exhausted in memory, an audit already going,
+// or no unverified fix to verify) never crowd out newer PRs that are due.
 func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 	cutoff := s.nowMS() - verifyAuditRetryCooldown.Milliseconds()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id FROM pull_requests p
+	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id FROM pull_requests p
 		JOIN code_audits a ON a.pr_id = p.id
 		WHERE p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
 			AND a.purpose = '' AND a.status IN (?, ?)
 			AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
 			AND coalesce(a.finished_at, a.created_at) <= ?
-		ORDER BY coalesce(a.finished_at, a.created_at) ASC
-		LIMIT 20`, AuditFailed, AuditLimited, cutoff)
+			AND (SELECT count(*) FROM code_audits r
+				WHERE r.pr_id = p.id AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?
+		ORDER BY coalesce(a.finished_at, a.created_at) ASC, p.id ASC`,
+		AuditFailed, AuditLimited, cutoff, verifyAuditMaxRetries)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
+		}
 		return
 	}
 	ids, err := scanIDs(rows)
 	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read failed verifying follow-up audits to retry", "err", err)
+		}
 		return
 	}
+	started := 0
 	for _, prID := range ids {
+		if ctx.Err() != nil {
+			return
+		}
 		pr, err := s.prByID(ctx, s.db.R, prID)
 		if err != nil {
 			continue
@@ -1193,7 +1213,15 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		if _, _, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
 			continue
 		}
-		_, _ = s.ensureVerifyingFollowUpAudit(ctx, pr)
+		if going, _, err := s.auditGoingErr(ctx, pr.ID); err != nil || going != 0 {
+			continue
+		}
+		if waiting, _ := s.ensureVerifyingFollowUpAudit(ctx, pr); waiting {
+			started++
+			if started >= verifySweepBatchMax {
+				return
+			}
+		}
 	}
 }
 
