@@ -600,6 +600,33 @@ func (s *Service) recordCheck(ctx context.Context, w *watchRow, ok bool, note st
 // Only questions, permissions and file changes go moot that way: an action
 // or a command is something a person does outside the code (set a key on a
 // server, run a migration), and a merge says nothing about whether it's done.
+// sessionBranchForgeMatchSQL ensures a session-branch PR match stays on the
+// request/session project's forge (or, when no project repo attachment exists,
+// requires that no other forge hosts the same owner/name repo).
+const sessionBranchForgeMatchSQL = `(
+		EXISTS (
+			SELECT 1 FROM project_repos rr
+			WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+			  AND rr.forge_id = pr.forge_id
+			  AND rr.repo = pr.repo COLLATE NOCASE
+		)
+		OR (
+			NOT EXISTS (
+				SELECT 1 FROM project_repos rr
+				WHERE rr.project_id = COALESCE(r.project_id, x.project_id)
+				  AND rr.repo = pr.repo COLLATE NOCASE
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM project_repos orr
+				WHERE orr.repo = pr.repo COLLATE NOCASE AND orr.forge_id != pr.forge_id
+			)
+			AND NOT EXISTS (
+				SELECT 1 FROM pull_requests ofp
+				WHERE ofp.repo = pr.repo COLLATE NOCASE AND ofp.forge_id != pr.forge_id
+			)
+		)
+	)`
+
 const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
 		SELECT r.id, pr.repo, pr.number
 		FROM requests r
@@ -617,6 +644,7 @@ const closeStaleRequestsSQL = `SELECT id, repo, number FROM (
 		  AND x.branch != pr.base_ref
 		  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
 		  AND pr.outside = 0
+		  AND ` + sessionBranchForgeMatchSQL + `
 	) ORDER BY id LIMIT 200`
 
 const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
@@ -628,9 +656,10 @@ const closeStaleClosedBranchPRsSQL = `SELECT r.id, pr.repo, pr.number
 	  AND x.branch != pr.base_ref
 	  AND (pr.head_repo = '' OR pr.head_repo = pr.repo COLLATE NOCASE)
 	  AND pr.outside = 0
+	  AND ` + sessionBranchForgeMatchSQL + `
 	  AND NOT EXISTS (
 	    SELECT 1 FROM pull_requests op
-	    WHERE op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
+	    WHERE op.forge_id = pr.forge_id AND op.repo = pr.repo COLLATE NOCASE AND op.head_ref = pr.head_ref AND op.state IN ('open', 'draft')
 	      AND (op.head_repo = '' OR op.head_repo = op.repo COLLATE NOCASE) AND op.outside = 0
 	  )
 	ORDER BY r.id LIMIT 200`

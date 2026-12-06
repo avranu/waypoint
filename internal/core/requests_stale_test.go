@@ -657,8 +657,11 @@ func TestStaleBranchRequestClosesOnClosedPRAndIgnoresForks(t *testing.T) {
 	if _, err := be.s.db.W.Exec(`UPDATE agent_sessions SET branch = ?, repo = ? WHERE id = ?`, pr.HeadRef, pr.Repo, be.agent.Session); err != nil {
 		t.Fatal(err)
 	}
-	q := be.ask(RequestInput{Kind: RequestQuestion, Title: "Keep legacy path?", Questions: choiceQ()})
-	act := be.ask(RequestInput{Kind: RequestAction, Title: "Clean up staging bucket"})
+	q := be.ask(RequestInput{Kind: RequestQuestion, Project: be.p.Key, Title: "Keep legacy path?", Questions: choiceQ()})
+	act := be.ask(RequestInput{Kind: RequestAction, Project: be.p.Key, Title: "Clean up staging bucket"})
+	// Also verify a personal (projectless) request stays safely open when two
+	// forges host the same owner/name repo.
+	ambiguousQ := be.ask(RequestInput{Kind: RequestQuestion, Title: "Unscoped question across forges?", Questions: choiceQ()})
 
 	// A fork PR with the same branch name closing must NEVER close the session's question.
 	be.setClock(be.clockNow().Add(time.Minute))
@@ -674,6 +677,32 @@ func TestStaleBranchRequestClosesOnClosedPRAndIgnoresForks(t *testing.T) {
 	be.s.CheckRequestWatches(be.ctx)
 	if got := be.request(q.ID); got.State != RequestOpen {
 		t.Fatalf("fork PR closed session question: state=%s note=%q", got.State, got.Note)
+	}
+
+	// Audit 2931.1: a closed OR merged non-fork PR on another forge with the
+	// same repo and branch name must NEVER close a session's question.
+	otherForge, err := be.s.CreateForge(be.ctx, be.admin, ForgeInput{
+		Kind:    ptr("github"),
+		Name:    ptr("Other Forge"),
+		BaseURL: ptr("https://other.example.com"),
+		Token:   ptr("tok"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_repo, head_sha, state, outside, created_at, updated_at, closed_at)
+		VALUES (?, ?, 101, 'Other forge closed PR', 'dev', 'https://other.example.com/me/app/pull/101', 'main', ?, '', 'ff222', 'closed', 0, ?, ?, ?)`,
+		otherForge.ID, pr.Repo, pr.HeadRef, be.s.nowMS(), be.s.nowMS(), be.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := be.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_repo, head_sha, state, outside, created_at, updated_at, merged_at)
+		VALUES (?, ?, 102, 'Other forge merged PR', 'dev', 'https://other.example.com/me/app/pull/102', 'main', ?, '', 'ff333', 'merged', 0, ?, ?, ?)`,
+		otherForge.ID, pr.Repo, pr.HeadRef, be.s.nowMS(), be.s.nowMS(), be.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	be.s.CheckRequestWatches(be.ctx)
+	if got := be.request(q.ID); got.State != RequestOpen {
+		t.Fatalf("other-forge PR closed session question: state=%s note=%q", got.State, got.Note)
 	}
 
 	// Re-open in-repo PR #7 and a second replacement PR #8 on the same branch.
@@ -701,6 +730,9 @@ func TestStaleBranchRequestClosesOnClosedPRAndIgnoresForks(t *testing.T) {
 	}
 	if got := be.request(act.ID); got.State != RequestOpen {
 		t.Fatalf("action closed when branch PR closed: state=%s note=%q", got.State, got.Note)
+	}
+	if got := be.request(ambiguousQ.ID); got.State != RequestOpen {
+		t.Fatalf("unscoped request closed despite ambiguous multi-forge repo: state=%s note=%q", got.State, got.Note)
 	}
 	if res := be.hookAs("Stop"); res.Text != "" {
 		t.Fatalf("agent woken on closed PR: %q", res.Text)
