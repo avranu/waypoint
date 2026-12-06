@@ -323,7 +323,7 @@ func (s *Service) keepFailedEvidence(ctx context.Context, f *Forge, repo, sha st
 	def := ""
 	defKnown := false
 	redo, pending := rerunnableRuns(runs)
-	for _, run := range append(redo, pending...) {
+	for _, run := range slices.Concat(redo, pending) {
 		jobs, err := cl.ActionJobs(ctx, f, repo, run.ID)
 		if err != nil {
 			s.log.WarnContext(ctx, "CI evidence before a re-run: list jobs", "repo", repo, "run", run.Index, "err", err)

@@ -23,6 +23,7 @@ type runForge struct {
 	runs     []ActionRun
 	jobs     map[int64][]ActionJob
 	runsErr  int
+	jobsErr  map[int64]int
 
 	mu       sync.Mutex
 	paths    []string
@@ -96,6 +97,10 @@ func (g *runForge) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = enc.Encode(map[string]any{"workflow_runs": runs})
 	case runJobsPath.MatchString(p):
 		id, _ := strconv.ParseInt(runJobsPath.FindStringSubmatch(p)[1], 10, 64)
+		if code := g.jobsErr[id]; code != 0 {
+			http.Error(w, "no jobs", code)
+			return
+		}
 		_ = enc.Encode(g.jobs[id])
 	case jobRerunPath.MatchString(p) && r.Method == http.MethodPost:
 		id, _ := strconv.ParseInt(jobRerunPath.FindStringSubmatch(p)[1], 10, 64)
@@ -483,6 +488,18 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 		got, _, _ := g.checks(t)
 		if st := ciState(got, 0, 1<<40); st != CIFailed {
 			t.Fatalf("ciState = %q, want %q (must never pass on failed upstream): %+v", st, CIFailed, got)
+		}
+	})
+
+	t.Run("unreadable running sibling does not block rerunning failed workflow", func(t *testing.T) {
+		g := &runForge{repo: "Homelab/infrastructure", jobsErr: map[int64]int{9830: http.StatusInternalServerError}}
+		g.run(3829, 9829, "failure", job(1, "validate", "failure"))
+		g.runs = append(g.runs, ActionRun{ID: 9830, Index: 3830, WorkflowID: "deploy.yml", Event: "pull_request", Status: "running",
+			HTMLURL: fmt.Sprintf("https://forge.test/%s/actions/runs/3830", g.repo)})
+		_, cl, f := g.checks(t)
+		res, err := cl.RerunJobs(context.Background(), f, g.repo, sha, "")
+		if err != nil || res.Active != 1 || !slices.Equal(res.Jobs, []string{"validate"}) || !slices.Equal(g.reruns, []int64{1}) {
+			t.Fatalf("RerunJobs with failing sibling jobs read: res=%+v err=%v reruns=%v", res, err, g.reruns)
 		}
 	})
 }

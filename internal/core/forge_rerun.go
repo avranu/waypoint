@@ -114,6 +114,7 @@ func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo
 		return nil, nil, 0, err
 	}
 	counting := countingRuns(runs)
+	var jobsErr error
 	for _, r := range runs {
 		if cr, ok := counting[runGroup(r)]; !ok || cr.ID != r.ID {
 			continue
@@ -125,7 +126,11 @@ func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo
 		default:
 			jobs, jerr := c.ActionJobs(ctx, f, repo, r.ID)
 			if jerr != nil {
-				return nil, nil, 0, jerr
+				if jobsErr == nil {
+					jobsErr = jerr
+				}
+				active++
+				continue
 			}
 			if runTerminalFailed(jobs) {
 				if jobsByRun == nil {
@@ -137,6 +142,9 @@ func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo
 				active++
 			}
 		}
+	}
+	if len(redo) == 0 && jobsErr != nil {
+		return nil, nil, active, jobsErr
 	}
 	return redo, jobsByRun, active, err
 }
