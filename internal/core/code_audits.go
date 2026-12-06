@@ -1601,10 +1601,15 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	if !ok {
 		return false
 	}
+	// A round's commit-keyed check audits re-check marks on a newer head; they
+	// are never duplicates of the round's reviewers, nor is a reviewer one of theirs.
+	if strings.Contains(a.requestKey, ":check:") {
+		return false
+	}
 	baseKey := fmt.Sprintf("review-round:%d", roundID)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot FROM code_audits
 		WHERE id != ? AND status IN ('queued','running','done')
-		  AND (request_key = ? OR request_key LIKE ?)`,
+		  AND (request_key = ? OR request_key LIKE ?) AND request_key NOT LIKE '%:check:%'`,
 		a.ID, baseKey, baseKey+":%")
 	if err != nil {
 		if readFault(err) {
