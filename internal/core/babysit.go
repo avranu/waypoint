@@ -2374,7 +2374,7 @@ func isPersonalReason(pr *PullRequest, r string) bool {
 }
 
 // onlyAuditPersonal reports whether every personal reason in reasons is an
-// audit hold (no review gate, requested changes, drift stop, stack-closed, or
+// unverified-agent-fix audit hold (no open finding, review gate, requested changes, drift stop, stack-closed, or
 // draft hold waits on a person).
 func onlyAuditPersonal(pr *PullRequest, reasons []string) bool {
 	foundAudit := false

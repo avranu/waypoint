@@ -1190,6 +1190,9 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		if err != nil {
 			continue
 		}
+		if _, _, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
+			continue
+		}
 		_, _ = s.ensureVerifyingFollowUpAudit(ctx, pr)
 	}
 }

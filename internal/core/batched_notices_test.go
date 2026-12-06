@@ -104,6 +104,10 @@ func TestNewsThatCanWaitWaitsADayOnAColdCache(t *testing.T) {
 		t.Fatalf("woke the agent for news it needn't see yet: %v", jobs)
 	}
 	be.setClock(be.clockNow().Add(batchColdWait + time.Second))
+	// The session is still alive (seen now), only its cache is cold.
+	if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE agent_sessions SET last_seen_at = ?`, be.clockNow().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
 	be.runner(be.admin, "m1", nil)
 	be.s.CheckBabysits(be.ctx)
 	be.s.releaseDueBatches(be.ctx)
