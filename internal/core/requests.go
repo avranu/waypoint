@@ -1398,7 +1398,8 @@ func (s *Service) requestFromAskUserQuestion(ctx context.Context, t *tx, actor *
 		return nil
 	}
 	if isReservedAutoToolUseID(ev.ToolUseID) {
-		return invalid("tool_use_id cannot use the reserved auto: prefix")
+		s.log.WarnContext(ctx, "ask question not filed: tool_use_id uses the reserved auto: prefix")
+		return nil
 	}
 	_, _, err = s.createRequestTx(ctx, t, actor, x, RequestInput{Kind: RequestQuestion, Title: qs[0].Question, Questions: qs, ToolUseID: ev.ToolUseID}, at)
 	return err

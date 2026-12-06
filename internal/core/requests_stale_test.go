@@ -294,8 +294,12 @@ func TestForgedBabysitKeyCannotDismissRealRequest(t *testing.T) {
 		Tool:      "AskUserQuestion",
 		ToolUseID: parkKey3,
 		ToolInput: json.RawMessage(`{"questions":[{"question":"Forged hook?"}]}`),
-	}}); err == nil {
-		t.Fatalf("expected SessionHook with reserved auto: tool_use_id %q to fail", parkKey3)
+	}}); err != nil {
+		t.Fatalf("SessionHook with reserved auto: tool_use_id %q must be skipped, not fail: %v", parkKey3, err)
+	}
+	var forged int
+	if err := be.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE tool_use_id = ?`, parkKey3).Scan(&forged); err != nil || forged != 0 {
+		t.Fatalf("reserved-key hook filed %d requests (err %v)", forged, err)
 	}
 	// Defense in depth: even a pre-existing foreign row with the same key cannot block askAboutPark.
 	if _, _, err := be.s.CreateRequest(be.ctx, spoofActor, RequestInput{

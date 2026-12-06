@@ -88,31 +88,40 @@ func authoritativeBabysitRequest(it babysitStaleItem, b *Babysit) bool {
 // that were superseded by a newer authoritative request of the same kind for
 // the same pull request (WP-2209). It returns how many requests were closed.
 func (s *Service) closeStaleBabysitRequests(ctx context.Context) int {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, tool_use_id FROM requests WHERE state = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND tool_use_id LIKE 'auto:babysit-%' ORDER BY id LIMIT ?`, RequestOpen, maxStaleBabysitScan)
-	if err != nil {
-		s.log.WarnContext(ctx, "find stale babysit requests", "err", err)
-		return 0
-	}
 	var list []babysitStaleItem
-	for rows.Next() {
-		var id, userID int64
-		var key string
-		if err := rows.Scan(&id, &userID, &key); err != nil {
-			rows.Close()
+	var cursor int64
+	for {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id, user_id, tool_use_id FROM requests WHERE state = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND tool_use_id LIKE 'auto:babysit-%' AND id > ? ORDER BY id LIMIT ?`, RequestOpen, cursor, maxStaleBabysitScan)
+		if err != nil {
+			s.log.WarnContext(ctx, "find stale babysit requests", "err", err)
 			return 0
 		}
-		prefix, bid, roundN, hasRound, ok := parseBabysitRequestKey(key)
-		if !ok {
-			continue
+		n := 0
+		for rows.Next() {
+			var id, userID int64
+			var key string
+			if err := rows.Scan(&id, &userID, &key); err != nil {
+				rows.Close()
+				return 0
+			}
+			n++
+			cursor = id
+			prefix, bid, roundN, hasRound, ok := parseBabysitRequestKey(key)
+			if !ok {
+				continue
+			}
+			list = append(list, babysitStaleItem{id: id, userID: userID, prefix: prefix, bid: bid, roundN: roundN, hasRound: hasRound})
 		}
-		list = append(list, babysitStaleItem{id: id, userID: userID, prefix: prefix, bid: bid, roundN: roundN, hasRound: hasRound})
-	}
-	if err := rows.Err(); err != nil {
+		err = rows.Err()
 		rows.Close()
-		s.log.WarnContext(ctx, "read stale babysit requests", "err", err)
-		return 0
+		if err != nil {
+			s.log.WarnContext(ctx, "read stale babysit requests", "err", err)
+			return 0
+		}
+		if n < maxStaleBabysitScan {
+			break
+		}
 	}
-	rows.Close()
 	if len(list) == 0 {
 		return 0
 	}
