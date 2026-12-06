@@ -265,7 +265,7 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 		return
 	}
 	s.loadPRFiles(ctx, pr)
-	exemptLocks := depUpdateExemptLockfiles(pr)
+	_, exemptLocks := babysitProtectPaths(pr)
 	allExemptLocks := len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
 	own := pr.filesKnown && !pr.tooLarge && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(pr.files, f) })
 	weak, why := true, "the pull request doesn't change "+joinAnd(h.Files)+" itself, so this adds to what CI runs"

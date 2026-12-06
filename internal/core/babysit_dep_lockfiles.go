@@ -166,6 +166,14 @@ func babysitProtectPaths(pr *PullRequest) (globs, exemptLocks []string) {
 	return globs, candidates
 }
 
+// babysitExemptLockfiles returns the exact capped lockfile exemption list used
+// by babysitProtectPaths, so prompts and judgeHeld stay aligned with the
+// runner's ProtectPaths cap.
+func babysitExemptLockfiles(pr *PullRequest) []string {
+	_, exempt := babysitProtectPaths(pr)
+	return exempt
+}
+
 // depLockfilePromptRule describes lockfile handling for a babysit round prompt.
 func depLockfilePromptRule(exemptLocks []string, assessor bool) string {
 	if len(exemptLocks) == 0 {
