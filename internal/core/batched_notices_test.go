@@ -335,3 +335,24 @@ func TestPostToSessionSetsFromPersonOnlyForPersonWords(t *testing.T) {
 		t.Fatalf("mixed automated job misclassified or tainted: %+v", autoJob)
 	}
 }
+
+// Only a person's words sent by no automation count as the person: a step
+// of any automation, a person's own session follow-up too, is automation
+// (c8275).
+func TestMessageFromPerson(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		m    *SessionMessage
+		want bool
+	}{
+		{"nil", nil, false},
+		{"Waypoint news", &SessionMessage{Body: "CI failed"}, false},
+		{"person, no automation", &SessionMessage{From: "jess"}, true},
+		{"agent-authored rule", &SessionMessage{From: "jess", Agent: "claude"}, false},
+		{"automation step (follow-up or project rule)", &SessionMessage{From: "jess", AutomationID: 7}, false},
+	} {
+		if got := messageFromPerson(c.m); got != c.want {
+			t.Errorf("%s: messageFromPerson = %v, want %v", c.name, got, c.want)
+		}
+	}
+}

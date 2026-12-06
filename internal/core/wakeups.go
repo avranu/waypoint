@@ -306,7 +306,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	var personMsgs, autoMsgs []*SessionMessage
 	for _, m := range msgs {
-		if s.messageFromPerson(ctx, m) {
+		if messageFromPerson(m) {
 			personMsgs = append(personMsgs, m)
 		} else {
 			autoMsgs = append(autoMsgs, m)
@@ -368,24 +368,15 @@ func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64
 	}
 }
 
-// messageFromPerson reports whether m carries a person's own words (a direct
-// message or a per-session follow-up written by a person, not Waypoint system
-// news or a project-level background automation).
-func (s *Service) messageFromPerson(ctx context.Context, m *SessionMessage) bool {
-	return messageCarriesPerson(m) && (m.AutomationID == 0 || s.isSessionFollowUp(ctx, m.AutomationID))
-}
-
-// messageCarriesPerson reports whether m holds text written by a person
-// (not Waypoint system news and not an agent-authored rule).
-func messageCarriesPerson(m *SessionMessage) bool {
-	return m != nil && m.From != "" && m.Agent == ""
-}
-
-// isSessionFollowUp reports whether automation id is a per-session follow-up
-// (as opposed to a project-level background automation).
-func (s *Service) isSessionFollowUp(ctx context.Context, id int64) bool {
-	var sid sql.NullInt64
-	return s.db.R.QueryRowContext(ctx, `SELECT session_id FROM automations WHERE id = ?`, id).Scan(&sid) == nil && sid.Valid
+// messageFromPerson reports whether m carries a person's own words, sent by
+// no automation (not Waypoint system news, not an agent-authored rule).
+// Anything an automation step sent counts as automation, a person's own
+// session follow-up too: it fires when the agent finishes, with no person
+// present, and its rendered text can carry event data a stranger wrote
+// (c8275), so it must not lift a quota-guard stop or disarm the command
+// guard.
+func messageFromPerson(m *SessionMessage) bool {
+	return m != nil && m.From != "" && m.Agent == "" && m.AutomationID == 0
 }
 
 // cancelEndedBatchedNews cancels a session's batched review:/check: news

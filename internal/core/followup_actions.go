@@ -270,7 +270,7 @@ func (c *StepCtx) tellBySocket(x *AgentSession, m *SessionMessage) error {
 	if r == nil {
 		return unqueue("no runner on " + x.Machine)
 	}
-	fromPerson := c.S.messageFromPerson(c.Ctx, m)
+	fromPerson := messageFromPerson(m)
 	raw, _ := json.Marshal(MessageJob{CLIID: x.CLIID, Body: MessagesText([]*SessionMessage{m}), FromPerson: fromPerson})
 	markPosted(c.Ctx, c.S, x.ID)
 	job, err := c.RunnerJob(1, RunnerJobInput{Kind: JobMessage, RunnerID: r.ID, Input: raw})
