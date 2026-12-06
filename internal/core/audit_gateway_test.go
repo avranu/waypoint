@@ -2143,6 +2143,85 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
 	})
+
+	t.Run("non-no_model_at_bar gateway failure at elevated bar still enforces same-family exclusion", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: elevatedAuditBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+		noMoreJobs(ae, box)
+		if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("non-no_model_at_bar server fault at elevated bar must not waive same-family exclusion: models=%v", got.Models)
+		}
+	})
+
+	t.Run("roundAuditID rejects malformed keys and sibling prefix isolates round 7 from 77", func(t *testing.T) {
+		for _, bad := range []string{"", "review-round:", "review-round:0", "review-round:-1", "review-round:abc", "pr-audit:7"} {
+			if id, ok := roundAuditID(bad); ok || id != 0 {
+				t.Errorf("roundAuditID(%q) = (%d, %v), want (0, false)", bad, id, ok)
+			}
+		}
+		for _, tc := range []struct {
+			key  string
+			want int64
+		}{
+			{"review-round:7", 7},
+			{"review-round:7:sonnet", 7},
+			{"review-round:77:family:claude", 77},
+		} {
+			if id, ok := roundAuditID(tc.key); !ok || id != tc.want {
+				t.Errorf("roundAuditID(%q) = (%d, %v), want (%d, true)", tc.key, id, ok, tc.want)
+			}
+		}
+		ae, box := setup(t, "cursor", "claude")
+		// Sibling running claude/sonnet on round 77 must NOT match round 7.
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77:sonnet", purpose: AuditReview,
+			Models: []string{"claude/sonnet"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		a7 := &CodeAudit{ID: 999999, requestKey: "review-round:7"}
+		if ae.s.roundHasSiblingModelAudit(ae.ctx, a7, "claude/sonnet") {
+			t.Fatal("round 7 falsely matched sibling audit on round 77")
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
+
+	t.Run("explicit chain skips non-claude CLI slot when sibling review-round audit already runs it", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		sib, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:80:family:xai", purpose: AuditReview,
+			Models: []string{"cursor/grok-4.7-high"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:80", purpose: AuditReview,
+			Models: []string{"cursor/grok-4.7-high", "claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Primary skips cursor/grok-4.7-high (already running in sibling #sib) and advances directly to claude/sonnet.
+		next := ae.takeOn(box)
+		if job := agentJobOf(t, next); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected primary to skip duplicate cursor/grok-4.7-high and run claude/sonnet, got %+v", job)
+		}
+		ae.finish(next.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		got := ae.audit(prim.ID)
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+			return x.Model == "cursor/grok-4.7-high" && x.Outcome == "skipped" && strings.Contains(x.Error, "sibling review-round audit")
+		}) {
+			t.Fatalf("expected skipped attempt for duplicate cursor/grok-4.7-high (sibling #%d), got %+v", sib.ID, got.Attempts)
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
 }
 
 // When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a

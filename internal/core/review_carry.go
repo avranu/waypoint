@@ -566,8 +566,12 @@ func (s *Service) codeRabbitSubstantialChanges(ctx context.Context, prID, lastAs
 		return true, nil
 	}
 	var commentRounds int
-	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT round) FROM review_comment_events
-		WHERE pr_id = ? AND round > 0 AND created_at > ?`,
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT e.round)
+		FROM review_comment_events e
+		JOIN review_comments c ON c.id = e.comment_id
+		WHERE e.pr_id = ? AND c.gone_at IS NULL
+		  AND e.round > 0 AND e.verdict IN ('fixed','verified')
+		  AND e.created_at > ?`,
 		prID, lastAskAt).Scan(&commentRounds); err != nil {
 		return false, err
 	}
@@ -603,10 +607,11 @@ func (s *Service) codeRabbitQuotaHeadroom(ctx context.Context, forgeID, prID, au
 		return false, "saving CodeRabbit quota for first reviews", nil
 	}
 	// Load every enabled dedicated CodeRabbit ask automation on this forge
-	// (by rule structure, not hard-coded name) so custom PR filters and
+	// (including global admin rules where project_id IS NULL, by rule
+	// structure rather than hard-coded name) so custom PR filters and
 	// renamed automations are honored accurately.
 	arows, err := s.db.R.QueryContext(ctx, `SELECT lower(r.repo), a.rule FROM project_repos r
-		JOIN automations a ON a.project_id = r.project_id
+		JOIN automations a ON (a.project_id = r.project_id OR a.project_id IS NULL)
 		WHERE r.forge_id = ? AND r.bots = 1 AND a.enabled = 1`, forgeID)
 	if err != nil {
 		return false, "", err

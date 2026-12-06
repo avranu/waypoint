@@ -1522,9 +1522,10 @@ func TestReviewAuditWaitAutopilotOffStopMovesTheStop(t *testing.T) {
 
 // When a round's primary audit is already running the same model that the
 // parallel beside-it reviewer would run (e.g. after falling back to
-// claude/sonnet), planReview waits for it up to patience without launching a
-// duplicate reviewer, and once past patience falls back to the session's own
-// review instead of waiting for hours.
+// When the primary audit is already running the reviewer's own model (e.g.
+// claude/sonnet), planReview keeps waiting on it without launching a duplicate
+// reviewer and without abandoning it for self-review at patience; if a council
+// sibling finished past patience, it promotes that sibling.
 func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 	a, _ := auditAPEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
@@ -1553,8 +1554,8 @@ func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.wait == "" || !strings.Contains(plan.wait, "the session reviews it itself") {
-		t.Fatalf("expected wait with patience notice before patience, got plan=%+v", plan)
+	if plan.wait == "" || plan.prompt != "" {
+		t.Fatalf("expected wait before patience, got plan=%+v", plan)
 	}
 	rv, err := a.s.roundReviewer(a.ctx, round.id)
 	if err != nil {
@@ -1563,18 +1564,122 @@ func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 	if rv != nil {
 		t.Fatalf("planReview launched a duplicate parallel %s reviewer #%d while primary audit #%d already runs claude/sonnet", rv.Models, rv.ID, ra.id)
 	}
-	// Past patience: falls back to the session's own review without launching a duplicate Sonnet audit.
+	// Past patience: keeps waiting on the running claude/sonnet audit instead of
+	// falling back to self-review or launching a duplicate Sonnet reviewer.
 	pastPatience := round.createdAt + reviewAuditPatience.Milliseconds() + 60_000
 	plan2, err := a.s.planReview(a.ctx, st, round, pastPatience)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan2.wait != "" || plan2.prompt == "" {
-		t.Fatalf("expected own-session review fallback past patience, got plan=%+v", plan2)
+	if plan2.wait == "" || plan2.prompt != "" {
+		t.Fatalf("expected continued wait on running same-model audit past patience, got plan=%+v", plan2)
 	}
 	if rv2, err := a.s.roundReviewer(a.ctx, round.id); err != nil || rv2 != nil {
 		t.Fatalf("past patience launched duplicate reviewer: %+v %v", rv2, err)
 	}
+
+	// If a council sibling finished with findings past patience while
+	// sameAsReviewer is still running, planReview promotes the finished sibling.
+	sibKey := fmt.Sprintf("review-round:%d:family:openai", round.id)
+	resSib, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, purpose, request_key, title, owner_id, summary, created_at)
+		VALUES (?, 1, 'acme/app', 'branch', 'aaa', ?, 'gateway/openai/gpt-5', '[{"cli":"gateway","model":"audit"}]', ?, ?, 'Council sibling', ?, 'Found an issue.', ?)`,
+		a.p.ID, AuditDone, AuditReview, sibKey, a.admin.User.ID, round.createdAt+1000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sibID, _ := resSib.LastInsertId()
+	if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audit_findings(audit_id, ordinal, severity, path, line, title, problem, confirm, state)
+		VALUES (?, 1, 'medium', 'a.go', 10, 'Nil deref', 'Missing nil check', 'Call with nil', 'open')`,
+		sibID); err != nil {
+		t.Fatal(err)
+	}
+	plan3, err := a.s.planReview(a.ctx, st, round, pastPatience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan3.wait != "" || plan3.prompt == "" {
+		t.Fatalf("expected finished council sibling promotion past patience, got plan=%+v", plan3)
+	}
+}
+
+// When both a primary audit and a beside-it reviewer exist for the same model,
+// planReview drops a queued reviewer while the primary runs, or cancels an
+// owned queued primary while the reviewer runs.
+func TestPlanReviewSameAsReviewerDropsOrCancelsQueuedDuplicate(t *testing.T) {
+	modelsJSON, _ := json.Marshal([]AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "claude", Model: "sonnet"}})
+	t.Run("drops queued reviewer while primary audit runs same model", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+		a.finish(first.Key)
+		a.grokPR(first.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		a.tick(61 * time.Second)
+		st := a.step()
+		round := a.round(st.reviewID.Int64)
+		ra, err := a.s.roundAuditOf(a.ctx, round.id)
+		if err != nil || ra.id == 0 {
+			t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+		}
+		if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET purpose = ?, models = ?, slot = 1, status = ? WHERE id = ?`,
+			AuditReview, string(modelsJSON), AuditRunning, ra.id); err != nil {
+			t.Fatal(err)
+		}
+		rvKey := fmt.Sprintf(reviewerAuditKey, round.id)
+		res, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, purpose, request_key, title, owner_id, created_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', ?, ?, 'Sonnet review', ?, ?)`,
+			a.p.ID, AuditQueued, AuditReview, rvKey, a.admin.User.ID, round.createdAt+1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+		rvID, _ := res.LastInsertId()
+		plan, err := a.s.planReview(a.ctx, st, round, round.createdAt+5000)
+		if err != nil || plan.wait == "" {
+			t.Fatalf("planReview = %+v, %v", plan, err)
+		}
+		var rvStatus string
+		if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT status FROM code_audits WHERE id = ?`, rvID).Scan(&rvStatus); err != nil {
+			t.Fatal(err)
+		}
+		if rvStatus != AuditCancelled {
+			t.Fatalf("queued duplicate reviewer status = %q, want %q", rvStatus, AuditCancelled)
+		}
+	})
+
+	t.Run("cancels owned queued primary while reviewer runs same model", func(t *testing.T) {
+		a, _ := auditAPEnv(t)
+		first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+		a.finish(first.Key)
+		a.grokPR(first.ID, 7, "aaa")
+		a.stopWith("Shipped as #7.")
+		a.tick(61 * time.Second)
+		st := a.step()
+		round := a.round(st.reviewID.Int64)
+		ra, err := a.s.roundAuditOf(a.ctx, round.id)
+		if err != nil || ra.id == 0 {
+			t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+		}
+		if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET purpose = ?, models = ?, slot = 1, status = ? WHERE id = ?`,
+			AuditReview, string(modelsJSON), AuditQueued, ra.id); err != nil {
+			t.Fatal(err)
+		}
+		rvKey := fmt.Sprintf(reviewerAuditKey, round.id)
+		if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, purpose, request_key, title, owner_id, created_at)
+			VALUES (?, 1, 'acme/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', ?, ?, 'Sonnet review', ?, ?)`,
+			a.p.ID, AuditRunning, AuditReview, rvKey, a.admin.User.ID, round.createdAt+1000); err != nil {
+			t.Fatal(err)
+		}
+		plan, err := a.s.planReview(a.ctx, st, round, round.createdAt+5000)
+		if err != nil || plan.wait == "" {
+			t.Fatalf("planReview = %+v, %v", plan, err)
+		}
+		var aStatus string
+		if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT status FROM code_audits WHERE id = ?`, ra.id).Scan(&aStatus); err != nil {
+			t.Fatal(err)
+		}
+		if aStatus != AuditCancelled {
+			t.Fatalf("owned queued primary status = %q, want %q", aStatus, AuditCancelled)
+		}
+	})
 }
 
 // When the beside-it reviewer finishes (AuditDone) while the primary audit is

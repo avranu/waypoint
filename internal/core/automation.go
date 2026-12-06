@@ -238,10 +238,10 @@ func (s *Service) runAction(c *StepCtx) error {
 		// The built-in "Ask CodeRabbit to review" rule (pr_updated with
 		// on="new" posting only "@coderabbitai review") asks once when a pull
 		// request opens (including drafts) and allows at most one quota-gated
-		// follow-up after substantial fixes. Custom user rules that post
-		// "@coderabbitai review" on labels, commands, manual runs, or every
-		// push keep the original once-per-head guard.
-		if isCodeRabbitAskRule(a) {
+		// follow-up after substantial fixes on live PR events. Manual runs,
+		// reruns, and custom user rules (labels, commands, or every push) keep
+		// the original once-per-head guard.
+		if isCodeRabbitAskRule(a) && (c.Run == nil || c.Run.Via == "" || c.Run.Via == "event") {
 			allow, why, err := s.codeRabbitAskAllowed(ctx, data.PR, a.ID, e.New)
 			if err != nil {
 				return err

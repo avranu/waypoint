@@ -204,9 +204,11 @@ func keptBranchKey(forgeID int64, repo, branch string) string {
 }
 
 // branchKept says, from what is recorded, whether a branch is one the repo
-// keeps (WP-ADR153): a pull request was merged into it (develop), or the
-// forge once said it is the default or a protected branch. Pull requests
-// open into such a branch aren't stacked on a parent's. No forge read.
+// keeps (WP-ADR153): mergedInto reports it as a kept integration/release
+// branch (conventional name, >=2 promotions, or a standalone PR merged outside
+// any PR from the branch), or the forge once said it is the default or a
+// protected branch. Pull requests open into such a branch aren't stacked on a
+// parent's. No forge read.
 func (s *Service) branchKept(ctx context.Context, q queryer, forgeID int64, repo, branch string) (bool, error) {
 	if merged, err := s.mergedInto(ctx, q, forgeID, repo, branch); err != nil || merged {
 		return merged, err
@@ -219,10 +221,11 @@ var longLivedVersionRE = lazyre.New(`^v?[0-9]+(?:\.[0-9]+)*(?:\.x)?$`)
 
 // isConventionalLongLivedBranch reports whether branch has a standard
 // long-lived integration, environment, release, or version-line branch name
-// (develop, integration, staging, qa, uat, production, release/*, 2.x, etc.).
-// Arbitrary unprotected feature or epic stack branches (e.g.
-// wp-2077-pipeline-foundation) must NOT be treated as permanently kept just
-// because a sub-PR merged into them before their parent PR merged into main.
+// (develop, integration, staging, qa, uat, production, release/*, release-1.0,
+// 2.x, etc.). Short-lived hotfix branches and arbitrary unprotected feature
+// or epic stack branches (e.g. hotfix-login-timeout, release-notes-cleanup,
+// wp-2077-pipeline-foundation) must NOT be treated as permanently kept by name
+// alone.
 func isConventionalLongLivedBranch(branch string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	switch b {
@@ -232,8 +235,13 @@ func isConventionalLongLivedBranch(branch string) bool {
 		"release", "next", "beta", "canary", "trunk", "stable", "lts", "maint":
 		return true
 	}
-	for _, p := range []string{"release/", "release-", "hotfix/", "hotfix-", "maint/", "maint-", "support/", "support-", "lts/", "lts-"} {
+	for _, p := range []string{"release/", "maint/", "support/", "lts/"} {
 		if strings.HasPrefix(b, p) {
+			return true
+		}
+	}
+	for _, p := range []string{"release-", "maint-", "support-", "lts-"} {
+		if rest, ok := strings.CutPrefix(b, p); ok && longLivedVersionRE.MatchString(rest) {
 			return true
 		}
 	}
@@ -303,13 +311,13 @@ type branchLister interface {
 }
 
 // longLivedBranch says whether pr's head branch is one the repo keeps, and
-// whether that is known. Kept: a pull request was merged into it, or the
-// forge says it is the default branch or a protected one that still exists;
-// that is remembered, and asked again each time, so a branch that stopped
-// being kept is forgotten. Pull requests open into a kept branch aren't
-// stacked on the merged one (a develop that merges into main keeps its own
-// pull requests; WP-760). When the forge can't say, the last answer stands,
-// and with none it isn't known: nothing is moved on a guess.
+// whether that is known. Kept: mergedInto reports it as a kept branch from PR
+// history, or the forge says it is the default branch or a protected one that
+// still exists; that is remembered, and asked again each time, so a branch
+// that stopped being kept is forgotten. Pull requests open into a kept branch
+// aren't stacked on the merged one (a develop that merges into main keeps its
+// own pull requests; WP-760). When the forge can't say, the last answer
+// stands, and with none it isn't known: nothing is moved on a guess.
 func (s *Service) longLivedBranch(ctx context.Context, f *Forge, pr *PullRequest) (kept, known bool) {
 	if m, err := s.mergedInto(ctx, s.db.R, pr.ForgeID, pr.Repo, pr.HeadRef); err != nil {
 		s.log.WarnContext(ctx, "read whether a branch is merged into", "repo", pr.Repo, "branch", pr.HeadRef, "err", err)
@@ -558,7 +566,7 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		WITH latest_parent AS (
 			SELECT forge_id, repo, head_ref, base_ref, number, coalesce(merged_at, updated_at) AS merged_at,
 			       ROW_NUMBER() OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref ORDER BY coalesce(merged_at, updated_at) DESC, id DESC) AS rn,
-			       COUNT(*) OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref) AS promotions
+			       COUNT(*) OVER (PARTITION BY forge_id, lower(repo), head_ref) AS promotions
 			FROM pull_requests
 			WHERE state = 'merged'
 			  AND head_ref != '' AND base_ref != '' AND head_ref != base_ref
@@ -682,7 +690,11 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 				}
 			}
 		}
-		if rc.failed || c.branch == rc.def || c.base != rc.def {
+		if rc.failed {
+			s.putSetting(ctx, retryKey, strconv.FormatInt(nowMS+strandedRetryBackoff.Milliseconds(), 10))
+			continue
+		}
+		if c.branch == rc.def || c.base != rc.def {
 			continue
 		}
 		var tip string
@@ -709,6 +721,7 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		}
 		ahead, err := bl.Ahead(ctx, f, c.repo, c.base, tip)
 		if err != nil {
+			s.putSetting(ctx, retryKey, strconv.FormatInt(nowMS+strandedRetryBackoff.Milliseconds(), 10))
 			s.log.WarnContext(ctx, "rescue stranded branches: check ahead", "repo", c.repo, "branch", c.branch, "err", err)
 			continue
 		}

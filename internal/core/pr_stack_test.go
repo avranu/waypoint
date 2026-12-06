@@ -317,14 +317,24 @@ type strandedForge struct {
 	branches    []ForgeBranch
 	ahead       map[string]int
 	branchCalls int
+	aheadCalls  int
+	branchesErr error
+	aheadErr    error
 	createPRErr error
 }
 
 func (f *strandedForge) Branches(context.Context, *Forge, string) ([]ForgeBranch, error) {
 	f.branchCalls++
+	if f.branchesErr != nil {
+		return nil, f.branchesErr
+	}
 	return f.branches, nil
 }
 func (f *strandedForge) Ahead(_ context.Context, _ *Forge, _, _, head string) (int, error) {
+	f.aheadCalls++
+	if f.aheadErr != nil {
+		return 0, f.aheadErr
+	}
 	return f.ahead[head], nil
 }
 func (f *strandedForge) CommitTime(context.Context, *Forge, string, string) (time.Time, error) {
@@ -531,12 +541,67 @@ func TestRescueStrandedBranchGuardsAndScheduler(t *testing.T) {
 		}
 	})
 
+	t.Run("conventional branch name rules exclude short-lived hotfix and non-versioned hyphenated feature names", func(t *testing.T) {
+		for _, br := range []string{"hotfix-login-timeout", "hotfix/1.2.1", "release-notes-cleanup", "support-oauth-pkce", "maint-docs", "lts-check"} {
+			if isConventionalLongLivedBranch(br) {
+				t.Errorf("isConventionalLongLivedBranch(%q) = true, want false", br)
+			}
+		}
+		for _, br := range []string{"release/1.0", "release-1.0", "release-v2", "maint/2.x", "maint-2.x", "support/1.x", "support-1.2", "lts/20", "lts-20"} {
+			if !isConventionalLongLivedBranch(br) {
+				t.Errorf("isConventionalLongLivedBranch(%q) = false, want true", br)
+			}
+		}
+	})
+
+	t.Run("skips branch promoted across two different bases in candidate query", func(t *testing.T) {
+		se, sf, parentAt, _ := setupStranded(t, "promo-multi", "main", false, 3, time.Hour)
+		// Add an earlier promotion of promo-multi into develop so total promotions across bases = 2.
+		se.prHook("opened", ForgePR{Number: 9, Title: "Promote to develop", Author: "sam", HeadRef: "promo-multi", HeadSHA: "0000aaaa", BaseRef: "develop", State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 9`, parentAt-20_000, parentAt-20_000, parentAt-30_000); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 || sf.branchCalls != 0 {
+			t.Fatalf("expected promotions>=2 across bases to filter out candidate: created=%d branchCalls=%d", len(sf.created), sf.branchCalls)
+		}
+	})
+
+	t.Run("backs off failed forge reads (Branches and Ahead) for strandedRetryBackoff", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-readerr", "main", false, 3, time.Hour)
+		sf.branchesErr = errors.New("forge 503")
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 || len(sf.created) != 0 {
+			t.Fatalf("first tick branchCalls=%d created=%d", sf.branchCalls, len(sf.created))
+		}
+		// Immediate retry must be suppressed by backoff.
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 {
+			t.Fatalf("Branches error was not backed off: branchCalls=%d", sf.branchCalls)
+		}
+		// After backoff, Branches succeeds but Ahead fails -> also backed off.
+		se.setClock(se.clockNow().Add(strandedRetryBackoff + time.Minute))
+		sf.branchesErr = nil
+		sf.aheadErr = errors.New("ahead 503")
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.aheadCalls != 1 || len(sf.created) != 0 {
+			t.Fatalf("ahead failure tick: aheadCalls=%d created=%d", sf.aheadCalls, len(sf.created))
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.aheadCalls != 1 {
+			t.Fatalf("Ahead error was not backed off: aheadCalls=%d", sf.aheadCalls)
+		}
+	})
+
 	t.Run("scheduler registers stranded branches sweep", func(t *testing.T) {
 		se := newShipEnv(t, "forgejo")
 		found := false
 		for _, job := range se.s.schedule() {
 			if job.name == "stranded branches" {
 				found = true
+				if job.every != 10*time.Minute {
+					t.Fatalf("stranded branches interval = %v, want 10m", job.every)
+				}
 				break
 			}
 		}

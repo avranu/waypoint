@@ -1583,7 +1583,10 @@ func roundAuditID(requestKey string) (int64, bool) {
 		rest = rest[:i]
 	}
 	id, err := strconv.ParseInt(rest, 10, 64)
-	return id, err == nil && id > 0
+	if err != nil || id <= 0 {
+		return 0, false
+	}
+	return id, true
 }
 
 // roundHasSiblingModelAudit reports whether another queued, running, or done

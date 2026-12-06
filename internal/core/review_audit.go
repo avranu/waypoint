@@ -492,14 +492,14 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 					} else if promoted != nil {
 						return s.planFromFindings(ctx, review, promoted, first, now)
 					}
-					if err := note(fmt.Sprintf("%s%s audit #%d %s; it already runs %s, so the session reviews it, and the audit goes on as the pull request's",
-						roundAuditOutwaited, who, a.ID, odds.late(now, patience), stakes.reviewerName())); err != nil {
-						return reviewPlan{}, err
-					}
-					return own, nil
 				}
-				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; the session reviews it itself in %s if the audit hasn't ended",
-					what, who, a.ID, review.label(), ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
+				// The primary audit is already running the reviewer's own model
+				// (e.g. claude/sonnet); keep waiting on it without spawning a
+				// duplicate reviewer or abandoning it for self-review at
+				// patience (reviewAuditWait and auditQueueFault bound stuck
+				// runs, matching reviewerFault for beside-it reviewers).
+				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d (%s) before the adversarial review of %s",
+					what, who, a.ID, stakes.reviewerName(), review.label())}, nil
 			}
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
 			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
