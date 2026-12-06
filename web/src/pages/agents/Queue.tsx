@@ -1097,6 +1097,7 @@ function AddWork({
       q: dq,
       mode: 'queue',
       project: project || undefined,
+      hard_project: !!project,
       exclude_agent: true,
       limit: 15,
     }),

@@ -333,7 +333,7 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 			where = append(where, `i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`)
 			args = append(args, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("issue_search", "i.id"); cond != "" {
+			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				matchOr = append(matchOr, cond)
 				args = append(args, fa...)
 			}

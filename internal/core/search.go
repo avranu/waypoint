@@ -135,7 +135,7 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 		case plan.ExcludeFTS != "":
 			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, args := plan.SQLFilter("issue_search", "i.id"); cond != "" {
+			if cond, args := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				c.add(cond, args...)
 				if plan.PositiveFTS != "" {
 					c.hasFTS = true
@@ -219,7 +219,7 @@ func (s *Service) compileExpr(ctx context.Context, actor *Actor, e wql.Expr, now
 		case plan.ExcludeFTS != "":
 			return `i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.ExcludeFTS}, nil
 		case plan.NeedsSQLFilter:
-			cond, args := plan.SQLFilter("issue_search", "i.id")
+			cond, args := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description")
 			return cond, args, nil
 		case len(plan.LiteralRequired) > 0:
 			var parts []string
@@ -928,21 +928,22 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	if err := s.db.R.QueryRowContext(ctx, countSQL, countArgs...).Scan(&res.Total); err != nil {
 		return nil, fmt.Errorf("count: %w", err)
 	}
-	// When ordering by text relevance on the first few pages, fetch a candidate
-	// window and re-rank with searchquery.ScoreCandidate so exact unstemmed
-	// words, exact phrases (including punctuation/operators), and keys reliably
-	// beat stemmed/prefix/body matches.
-	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && p.Offset+p.Limit <= 500
+	// When ordering by text relevance within the first searchRerankWindow rows,
+	// fetch a fixed candidate window and re-rank with searchquery.ScoreCandidate
+	// so exact unstemmed words, exact phrases (including punctuation/operators),
+	// and keys reliably beat stemmed/prefix/body matches while keeping pages
+	// stable (no duplicates or skips across offsets).
+	const searchRerankWindow = 500
+	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && p.Offset+p.Limit <= searchRerankWindow
 	var ids []int64
 	if rerank {
-		winLimit := min(max((p.Offset+p.Limit)*2, 150), 500)
 		bmExpr := score
 		if bmExpr == "" {
 			bmExpr = "0.0"
 		}
 		candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, i.updated_at, " + bmExpr + " " + base)
 		candSQL += " ORDER BY " + order + ", i.id LIMIT ?"
-		candArgs = append(append(candArgs, orderArgs...), winLimit)
+		candArgs = append(append(candArgs, orderArgs...), searchRerankWindow)
 		rows, err := s.db.R.QueryContext(ctx, candSQL, candArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("search: %w", err)

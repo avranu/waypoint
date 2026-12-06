@@ -121,7 +121,7 @@ func Parse(raw string) Plan {
 		return p
 	}
 
-	collectPositives(p.Expr, false, &p)
+	collectPositives(p.Expr, false, false, &p)
 	compileFTSPlan(&p)
 	return p
 }
@@ -138,7 +138,7 @@ func FromExpr(raw string, expr Node) Plan {
 	if p.Expr == nil {
 		return p
 	}
-	collectPositives(p.Expr, false, &p)
+	collectPositives(p.Expr, false, false, &p)
 	compileFTSPlan(&p)
 	return p
 }
@@ -516,7 +516,7 @@ func simplify(n Node) Node {
 	return n
 }
 
-func collectPositives(n Node, negated bool, p *Plan) {
+func collectPositives(n Node, negated, inOr bool, p *Plan) {
 	switch x := n.(type) {
 	case *Term:
 		if negated {
@@ -526,20 +526,44 @@ func collectPositives(n Node, negated bool, p *Plan) {
 		if x.Quoted {
 			p.QuotedPhrases = append(p.QuotedPhrases, strings.ToLower(x.Text))
 		}
-		if !HasIndexedRune(x.Text) && x.Quoted {
+		if !HasIndexedRune(x.Text) && x.Quoted && !inOr {
 			p.LiteralRequired = append(p.LiteralRequired, strings.ToLower(x.Text))
 		}
 	case *Not:
-		collectPositives(x.Inner, !negated, p)
+		collectPositives(x.Inner, !negated, inOr, p)
 	case *And:
 		for _, c := range x.Children {
-			collectPositives(c, negated, p)
+			collectPositives(c, negated, inOr, p)
 		}
 	case *Or:
 		for _, c := range x.Children {
-			collectPositives(c, negated, p)
+			collectPositives(c, negated, true, p)
 		}
 	}
+}
+
+// hasComplexLiteralTerm reports whether n contains a quoted punctuation-only
+// term inside an Or or Not node (where simply ANDing it in WHERE would be wrong).
+func hasComplexLiteralTerm(n Node, underOrOrNot bool) bool {
+	switch x := n.(type) {
+	case *Term:
+		return underOrOrNot && x.Quoted && !HasIndexedRune(x.Text)
+	case *Not:
+		return hasComplexLiteralTerm(x.Inner, true)
+	case *Or:
+		for _, c := range x.Children {
+			if hasComplexLiteralTerm(c, true) {
+				return true
+			}
+		}
+	case *And:
+		for _, c := range x.Children {
+			if hasComplexLiteralTerm(c, underOrOrNot) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // HasIndexedRune reports whether s has at least one letter or digit that
@@ -587,6 +611,14 @@ func FTSTerm(t Term) string {
 
 func compileFTSPlan(p *Plan) {
 	if p.Expr == nil {
+		return
+	}
+	if hasComplexLiteralTerm(p.Expr, false) {
+		p.NeedsSQLFilter = true
+		p.LiteralRequired = nil
+		if pos, _ := compileFTSPositiveOnly(p.Expr); pos != "" {
+			p.PositiveFTS = pos
+		}
 		return
 	}
 	// Check if the expression is pure negation (e.g. "-draft", "NOT (a OR b)").
@@ -745,34 +777,54 @@ func (p Plan) TitleFTS(cols string) string {
 
 // SQLFilter builds a SQL WHERE condition against an FTS5 virtual table for
 // plans that cannot be expressed as a single positive FTS5 MATCH (such as
-// "a OR NOT b"). table and idCol must be fixed SQL identifiers from the caller.
-func (p Plan) SQLFilter(table, idCol string) (string, []any) {
+// "a OR NOT b" or `foo OR "->"`). table, idCol, and literalCols must be fixed
+// SQL identifiers from the caller.
+func (p Plan) SQLFilter(table, idCol string, literalCols ...string) (string, []any) {
 	if p.Expr == nil {
 		return "", nil
 	}
 	var args []any
-	cond := buildNodeSQL(p.Expr, table, idCol, &args)
+	cond := buildNodeSQL(p.Expr, table, idCol, literalCols, &args)
 	return cond, args
 }
 
-func buildNodeSQL(n Node, table, idCol string, args *[]any) string {
-	if m, ok := compileFTSNode(n); ok {
-		if m == "" {
-			return ""
-		}
-		*args = append(*args, m)
-		return idCol + " IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
-	}
-	switch x := n.(type) {
-	case *Not:
-		if m, ok := compileFTSNode(x.Inner); ok {
+func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any) string {
+	if !hasAnyQuotedLiteralOnly(n) {
+		if m, ok := compileFTSNode(n); ok {
 			if m == "" {
 				return ""
 			}
 			*args = append(*args, m)
-			return idCol + " NOT IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
+			return idCol + " IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
 		}
-		inner := buildNodeSQL(x.Inner, table, idCol, args)
+	}
+	switch x := n.(type) {
+	case *Term:
+		if x.Quoted && !HasIndexedRune(x.Text) && len(literalCols) > 0 {
+			lit := strings.ToLower(x.Text)
+			parts := make([]string, 0, len(literalCols))
+			for _, col := range literalCols {
+				parts = append(parts, "instr(lower("+col+"), ?) > 0")
+				*args = append(*args, lit)
+			}
+			return "(" + strings.Join(parts, " OR ") + ")"
+		}
+		if m := FTSTerm(*x); m != "" {
+			*args = append(*args, m)
+			return idCol + " IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
+		}
+		return ""
+	case *Not:
+		if !hasAnyQuotedLiteralOnly(x.Inner) {
+			if m, ok := compileFTSNode(x.Inner); ok {
+				if m == "" {
+					return ""
+				}
+				*args = append(*args, m)
+				return idCol + " NOT IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
+			}
+		}
+		inner := buildNodeSQL(x.Inner, table, idCol, literalCols, args)
 		if inner == "" {
 			return ""
 		}
@@ -780,7 +832,7 @@ func buildNodeSQL(n Node, table, idCol string, args *[]any) string {
 	case *And:
 		var parts []string
 		for _, c := range x.Children {
-			if s := buildNodeSQL(c, table, idCol, args); s != "" {
+			if s := buildNodeSQL(c, table, idCol, literalCols, args); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -791,7 +843,7 @@ func buildNodeSQL(n Node, table, idCol string, args *[]any) string {
 	case *Or:
 		var parts []string
 		for _, c := range x.Children {
-			if s := buildNodeSQL(c, table, idCol, args); s != "" {
+			if s := buildNodeSQL(c, table, idCol, literalCols, args); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -801,6 +853,28 @@ func buildNodeSQL(n Node, table, idCol string, args *[]any) string {
 		return "(" + strings.Join(parts, " OR ") + ")"
 	}
 	return ""
+}
+
+func hasAnyQuotedLiteralOnly(n Node) bool {
+	switch x := n.(type) {
+	case *Term:
+		return x.Quoted && !HasIndexedRune(x.Text)
+	case *Not:
+		return hasAnyQuotedLiteralOnly(x.Inner)
+	case *And:
+		for _, c := range x.Children {
+			if hasAnyQuotedLiteralOnly(c) {
+				return true
+			}
+		}
+	case *Or:
+		for _, c := range x.Children {
+			if hasAnyQuotedLiteralOnly(c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // MatchesText evaluates the parsed boolean expression in memory against the

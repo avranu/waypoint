@@ -253,7 +253,7 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 		case plan.ExcludeFTS != "":
 			where, args = append(where, "pg.id NOT IN (SELECT rowid FROM page_search WHERE page_search MATCH ?)"), append(args, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("page_search", "pg.id"); cond != "" {
+			if cond, fa := plan.SQLFilter("page_search", "pg.id", "pg.title", "pg.body"); cond != "" {
 				or = append(or, cond)
 				args = append(args, fa...)
 			}

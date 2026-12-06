@@ -193,7 +193,7 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 		case plan.ExcludeFTS != "":
 			where, args = append(where, "g.id NOT IN (SELECT rowid FROM glossary_search WHERE glossary_search MATCH ?)"), append(args, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("glossary_search", "g.id"); cond != "" {
+			if cond, fa := plan.SQLFilter("glossary_search", "g.id", "g.term", "g.definition"); cond != "" {
 				where, args = append(where, cond), append(args, fa...)
 			} else {
 				return []*GlossaryEntry{}, nil

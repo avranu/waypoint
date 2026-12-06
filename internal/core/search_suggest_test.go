@@ -324,3 +324,220 @@ func TestSuggestContextScopingAndRelationProximity(t *testing.T) {
 		t.Errorf("outsider saw %d private issues: %+v", len(resOut.Items), resOut.Items)
 	}
 }
+
+// Audit #3011 regressions:
+//   - 3011.1: Suggest enforces viewer access on source_issue, source_type/source_id,
+//     and filters hidden anchor keys out of relation hints & exclusions.
+//   - 3011.2: Suggest compiles full boolean WQL expressions (NOT type:bug, OR).
+//   - 3011.3: Parent mode excludes descendants without demoting ancestors/siblings/related epics.
+//   - 3011.4: Search pagination over re-ranked relevance results is stable across offsets.
+//   - 3011.5: Queue mode hard-scopes to its project when one is given.
+//   - 3011.6: Quoted punctuation-only terms inside OR (e.g. `foo OR "->"`) match either branch.
+func TestAudit3011SearchAndSuggestFixes(t *testing.T) {
+	e := newEnv(t)
+	pub := e.project(e.admin, "Public", "kanban")
+	sec := e.project(e.admin, "Secret", "kanban")
+	viewer := e.user("viewer", false)
+	if err := e.s.SetMember(e.ctx, e.admin, pub.Key, "viewer", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+
+	// --- 3011.1: Access control on source_issue, hidden anchors, and source_type/source_id ---
+	pubSrc := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Public source task"})
+	pubTarget := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Public shared target"})
+	secHidden := e.issue(e.admin, IssueInput{Project: sec.Key, Title: "Secret bridge issue"})
+	if err := e.s.AddRelation(e.ctx, e.admin, pubSrc.Key, "relates", secHidden.Key); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.AddRelation(e.ctx, e.admin, secHidden.Key, "relates", pubTarget.Key); err != nil {
+		t.Fatal(err)
+	}
+	// Passing an unreadable source_issue must fail with not found.
+	if _, err := e.s.Suggest(e.ctx, viewer, SuggestRequest{
+		Query:   "Public",
+		Context: SuggestContext{Mode: "relation", SourceIssue: secHidden.Key},
+	}); err == nil {
+		t.Fatal("3011.1: expected error when non-member supplies hidden source_issue")
+	}
+	// Even with a visible source_issue related to a hidden bridge issue, the hidden
+	// key must NEVER leak into Reason strings on visible 2-hop candidates.
+	resLeak, err := e.s.Suggest(e.ctx, viewer, SuggestRequest{
+		Query:   "Public shared target",
+		Context: SuggestContext{Mode: "relation", Project: pub.Key, SourceIssue: pubSrc.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range resLeak.Items {
+		if strings.Contains(it.Reason, secHidden.Key) {
+			t.Errorf("3011.1: hidden key %s leaked into Reason %q on %s", secHidden.Key, it.Reason, it.Key)
+		}
+	}
+	// Hidden design note source_type/source_id must NOT filter out linked visible issues.
+	secTitle, secKind := "Secret design note", "note"
+	secNote, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &secTitle, Kind: &secKind, Project: &sec.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{
+		From: LinkEnd{Type: KDesign, ID: secNote.ID},
+		To:   LinkEnd{Type: KIssue, Key: pubTarget.Key},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resLinkProbe, err := e.s.Suggest(e.ctx, viewer, SuggestRequest{
+		Query:   "Public shared target",
+		Kinds:   []string{"issue", "design"},
+		Context: SuggestContext{Mode: "link", Project: pub.Key, SourceType: KDesign, SourceID: secNote.ID, RelationKind: "relates"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundTarget := false
+	for _, it := range resLinkProbe.Items {
+		if it.Key == pubTarget.Key {
+			foundTarget = true
+		}
+	}
+	if !foundTarget {
+		t.Errorf("3011.1: hidden source_type/source_id silently excluded visible linked target %s", pubTarget.Key)
+	}
+
+	// --- 3011.2: Boolean WQL filters in Suggest (NOT type:bug, type:bug OR type:epic, type:bug OR login) ---
+	bugIss := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "bug", Title: "Crash on submit"})
+	epicIss := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "epic", Title: "Platform overhaul"})
+	loginStory := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "story", Title: "Improve login flow"})
+
+	resNotBug, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "NOT type:bug",
+		Context: SuggestContext{Mode: "general", Project: pub.Key, HardProject: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range resNotBug.Items {
+		if it.Key == bugIss.Key {
+			t.Errorf("3011.2: NOT type:bug returned bug %s", bugIss.Key)
+		}
+	}
+	resOrType, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "type:bug OR type:epic",
+		Context: SuggestContext{Mode: "general", Project: pub.Key, HardProject: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	orKeys := make([]string, 0, len(resOrType.Items))
+	for _, it := range resOrType.Items {
+		orKeys = append(orKeys, it.Key)
+	}
+	if !slices.Contains(orKeys, bugIss.Key) || !slices.Contains(orKeys, epicIss.Key) || slices.Contains(orKeys, loginStory.Key) {
+		t.Errorf("3011.2: type:bug OR type:epic = %v, want %s and %s (not %s)", orKeys, bugIss.Key, epicIss.Key, loginStory.Key)
+	}
+	resMixedOr, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "type:bug OR login",
+		Context: SuggestContext{Mode: "general", Project: pub.Key, HardProject: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixedKeys := make([]string, 0, len(resMixedOr.Items))
+	for _, it := range resMixedOr.Items {
+		mixedKeys = append(mixedKeys, it.Key)
+	}
+	if !slices.Contains(mixedKeys, bugIss.Key) || !slices.Contains(mixedKeys, loginStory.Key) {
+		t.Errorf("3011.2: type:bug OR login = %v, want %s and %s", mixedKeys, bugIss.Key, loginStory.Key)
+	}
+
+	// --- 3011.3: Parent mode must NOT demote ancestors/siblings/related epics ---
+	grandEpic := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "epic", Title: "Grandparent epic"})
+	parentEpic := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "epic", Parent: grandEpic.Key, Title: "Direct parent epic"})
+	storyB := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "story", Parent: parentEpic.Key, Title: "Child story"})
+	plainTask := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "task", Title: "Unrelated plain task"})
+	resParent, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Context: SuggestContext{Mode: "parent", Project: pub.Key, SourceIssue: storyB.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	grandIdx, plainIdx := -1, -1
+	for idx, it := range resParent.Items {
+		if it.Key == grandEpic.Key {
+			grandIdx = idx
+			if it.Proximity == "indirect" {
+				t.Errorf("3011.3: grandparent epic %s was tagged indirect in parent mode", grandEpic.Key)
+			}
+		}
+		if it.Key == plainTask.Key {
+			plainIdx = idx
+		}
+	}
+	if grandIdx < 0 || (plainIdx >= 0 && grandIdx > plainIdx) {
+		t.Errorf("3011.3: grandparent epic (idx %d) should outrank plain task (idx %d)", grandIdx, plainIdx)
+	}
+
+	// --- 3011.5: Queue mode hard-scopes to its project ---
+	resQueue, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Secret bridge issue",
+		Context: SuggestContext{Mode: "queue", Project: pub.Key},
+		Options: SuggestOptions{ExcludeAgent: true},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resQueue.Items) != 0 {
+		t.Errorf("3011.5: queue mode scoped to %s leaked cross-project issues: %+v", pub.Key, resQueue.Items)
+	}
+
+	// --- 3011.6: Quoted punctuation-only term in OR (`foo OR "->"`) ---
+	arrowIss := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Redirect A -> B"})
+	fooIss := e.issue(e.admin, IssueInput{Project: pub.Key, Title: "Plain foo helper"})
+	resLitOr, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: `foo OR "->"`, Project: pub.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	litOrKeys := make([]string, 0, len(resLitOr.Issues))
+	for _, i := range resLitOr.Issues {
+		litOrKeys = append(litOrKeys, i.Key)
+	}
+	if !slices.Contains(litOrKeys, arrowIss.Key) || !slices.Contains(litOrKeys, fooIss.Key) {
+		t.Errorf(`3011.6: Search(foo OR "->") = %v, want both %s and %s`, litOrKeys, arrowIss.Key, fooIss.Key)
+	}
+
+	// --- 3011.4: Stable relevance pagination across offsets (no duplicates or skips) ---
+	pagProj := e.project(e.admin, "Paginate", "kanban")
+	for i := range 180 {
+		title := "Running testing batch worker"
+		if i >= 155 && i < 165 {
+			title = "Fix exact test runner"
+		}
+		e.issue(e.admin, IssueInput{Project: pagProj.Key, Title: title})
+	}
+	full, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: pagProj.Key, Limit: 180, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var paged []string
+	seen := map[string]bool{}
+	for off := 0; off < 180; off += 50 {
+		pg, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: pagProj.Key, Limit: 50, Offset: off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, iss := range pg.Issues {
+			if seen[iss.Key] {
+				t.Fatalf("3011.4: duplicate issue %s across pages at offset %d", iss.Key, off)
+			}
+			seen[iss.Key] = true
+			paged = append(paged, iss.Key)
+		}
+	}
+	fullKeys := make([]string, 0, len(full.Issues))
+	for _, iss := range full.Issues {
+		fullKeys = append(fullKeys, iss.Key)
+	}
+	if !slices.Equal(paged, fullKeys) {
+		t.Errorf("3011.4: paginated order (len %d) diverged from single-page order (len %d)", len(paged), len(fullKeys))
+	}
+}

@@ -329,7 +329,7 @@ func (s *Service) ListDesign(ctx context.Context, actor *Actor, q DesignQuery) (
 		case plan.ExcludeFTS != "":
 			where, args = append(where, "n.id NOT IN (SELECT rowid FROM design_search WHERE design_search MATCH ?)"), append(args, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("design_search", "n.id"); cond != "" {
+			if cond, fa := plan.SQLFilter("design_search", "n.id", "n.title", "n.body"); cond != "" {
 				where, args = append(where, cond), append(args, fa...)
 			} else {
 				return []*DesignNote{}, nil

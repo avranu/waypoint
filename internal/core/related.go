@@ -71,7 +71,7 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 		return nil, err
 	}
 	i := d.Issue
-	nb, err := s.computeIssueNeighborhood(ctx, i.ID, "", "", true)
+	nb, err := s.computeIssueNeighborhood(ctx, actor, i.ID, "", "", true)
 	if err != nil {
 		return nil, err
 	}

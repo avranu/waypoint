@@ -119,6 +119,17 @@ func TestParseAndFTSExecution(t *testing.T) {
 	if len(got) != len(docs)-2 {
 		t.Errorf("-crash returned %d rows, want %d", len(got), len(docs)-2)
 	}
+
+	// Audit 3011.6: quoted punctuation-only term inside OR must use SQLFilter
+	// rather than forcing LiteralRequired across the entire query.
+	pLitOr := Parse(`login OR "->"`)
+	if !pLitOr.NeedsSQLFilter || len(pLitOr.LiteralRequired) != 0 {
+		t.Errorf(`Parse(login OR "->") expected NeedsSQLFilter=true and empty LiteralRequired, got %+v`, pLitOr)
+	}
+	sqlCond, sqlArgs := pLitOr.SQLFilter("issue_search", "i.id", "i.title", "i.description")
+	if sqlCond == "" || len(sqlArgs) != 3 {
+		t.Errorf(`SQLFilter(login OR "->") = %q, %v`, sqlCond, sqlArgs)
+	}
 }
 
 func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {

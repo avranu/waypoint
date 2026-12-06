@@ -103,8 +103,10 @@ type issueNeighborhood struct {
 }
 
 // computeIssueNeighborhood loads 1-hop relations, hierarchy, and 2-hop /
-// children-of-related neighbors for sourceID using compact indexed SQL queries.
-func (s *Service) computeIssueNeighborhood(ctx context.Context, sourceID int64, relKind, relSubkind string, includeHierarchyInExclude bool) (*issueNeighborhood, error) {
+// children-of-related neighbors for sourceID using compact indexed SQL queries,
+// filtering every anchor through actor visibility so hidden issues never leak
+// keys or graph shape.
+func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, sourceID int64, relKind, relSubkind string, includeHierarchyInExclude bool) (*issueNeighborhood, error) {
 	nb := &issueNeighborhood{
 		directExcluded:  map[int64]bool{sourceID: true},
 		indirectDemoted: map[int64]string{},
@@ -165,33 +167,44 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, sourceID int64, 
 		}
 	}
 
-	// 2. Direct issue_relations (both directions).
-	// anchorKeys tracks every 1-hop neighbor (related issue, parent, child) so we
-	// can find 2-hop neighbors and children/ancestors of already-related tasks.
+	// 2. Direct issue_relations (both directions), visibility-filtered per actor.
+	// anchors tracks every visible 1-hop neighbor (related issue, parent, child)
+	// so we can find 2-hop neighbors and children/ancestors of already-related
+	// tasks without ever leaking hidden issue keys into Reason strings.
 	anchors := map[int64]string{} // id -> key
 	relRows, err := s.db.R.QueryContext(ctx, `
-		SELECT r.target_id, p.key || '-' || i.number, r.kind, r.subkind, 0 AS rev
+		SELECT r.target_id, i.project_id, p.key || '-' || i.number, r.kind, r.subkind, 0 AS rev
 		FROM issue_relations r JOIN issues i ON i.id = r.target_id JOIN projects p ON p.id = i.project_id
 		WHERE r.source_id = ?
 		UNION ALL
-		SELECT r.source_id, p.key || '-' || i.number, r.kind, r.subkind, 1 AS rev
+		SELECT r.source_id, i.project_id, p.key || '-' || i.number, r.kind, r.subkind, 1 AS rev
 		FROM issue_relations r JOIN issues i ON i.id = r.source_id JOIN projects p ON p.id = i.project_id
 		WHERE r.target_id = ?`, sourceID, sourceID)
 	if err != nil {
 		return nil, err
 	}
+	type relRec struct {
+		oid, pid        int64
+		okey, kind, sub string
+		rev             int
+	}
+	var rels []relRec
 	for relRows.Next() {
-		var oid int64
-		var okey, kind, sub string
-		var rev int
-		if relRows.Scan(&oid, &okey, &kind, &sub, &rev) != nil {
+		var r relRec
+		if relRows.Scan(&r.oid, &r.pid, &r.okey, &r.kind, &r.sub, &r.rev) == nil {
+			rels = append(rels, r)
+		}
+	}
+	relRows.Close()
+	for _, r := range rels {
+		if !s.canSee(ctx, s.db.R, actor, r.oid, r.pid) {
 			continue
 		}
-		anchors[oid] = okey
+		anchors[r.oid] = r.okey
 		// Compute effective relation kind from source's perspective.
-		effKind := kind
-		if rev == 1 {
-			switch kind {
+		effKind := r.kind
+		if r.rev == 1 {
+			switch r.kind {
 			case "blocks":
 				effKind = "blocked_by"
 			case "follows":
@@ -201,41 +214,50 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, sourceID int64, 
 			}
 		}
 		if relKind == "" || relKind == "relates" {
-			nb.directExcluded[oid] = true
-		} else if effKind == relKind && (relSubkind == "" || sub == relSubkind) {
-			nb.directExcluded[oid] = true
+			nb.directExcluded[r.oid] = true
+		} else if effKind == relKind && (relSubkind == "" || r.sub == relSubkind) {
+			nb.directExcluded[r.oid] = true
 		} else {
 			// Already linked with a different relation kind: de-prioritize rather
 			// than hard-exclude so a person can still upgrade e.g. relates -> blocks.
-			nb.indirectDemoted[oid] = "Already linked (" + strings.ReplaceAll(effKind, "_", " ") + ")"
+			nb.indirectDemoted[r.oid] = "Already linked (" + strings.ReplaceAll(effKind, "_", " ") + ")"
 		}
 	}
-	relRows.Close()
 
-	// Also include issue<->issue knowledge_links as 1-hop anchors.
+	// Also include visible issue<->issue knowledge_links as 1-hop anchors.
 	klRows, err := s.db.R.QueryContext(ctx, `
-		SELECT kl.dst_id, p.key || '-' || i.number, kl.rel
+		SELECT kl.dst_id, i.project_id, p.key || '-' || i.number, kl.rel
 		FROM knowledge_links kl JOIN issues i ON i.id = kl.dst_id JOIN projects p ON p.id = i.project_id
 		WHERE kl.src_type = 'issue' AND kl.src_id = ? AND kl.dst_type = 'issue'
 		UNION ALL
-		SELECT kl.src_id, p.key || '-' || i.number, kl.rel
+		SELECT kl.src_id, i.project_id, p.key || '-' || i.number, kl.rel
 		FROM knowledge_links kl JOIN issues i ON i.id = kl.src_id JOIN projects p ON p.id = i.project_id
 		WHERE kl.dst_type = 'issue' AND kl.dst_id = ? AND kl.src_type = 'issue'`, sourceID, sourceID)
 	if err == nil {
+		type klRec struct {
+			oid, pid  int64
+			okey, rel string
+		}
+		var kls []klRec
 		for klRows.Next() {
-			var oid int64
-			var okey, rel string
-			if klRows.Scan(&oid, &okey, &rel) == nil {
-				anchors[oid] = okey
-				if relKind == "" || relKind == "relates" || relKind == rel {
-					nb.directExcluded[oid] = true
-				}
+			var r klRec
+			if klRows.Scan(&r.oid, &r.pid, &r.okey, &r.rel) == nil {
+				kls = append(kls, r)
 			}
 		}
 		klRows.Close()
+		for _, r := range kls {
+			if !s.canSee(ctx, s.db.R, actor, r.oid, r.pid) {
+				continue
+			}
+			anchors[r.oid] = r.okey
+			if relKind == "" || relKind == "relates" || relKind == r.rel {
+				nb.directExcluded[r.oid] = true
+			}
+		}
 	}
 
-	// Add direct parent & children to anchor lookup for sibling / grandchild demotion.
+	// Add visible direct parent & children to anchor lookup for sibling / grandchild demotion.
 	var hierIDs []int64
 	if directParent != 0 {
 		hierIDs = append(hierIDs, directParent)
@@ -243,18 +265,28 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, sourceID int64, 
 	hierIDs = append(hierIDs, directChildren...)
 	if len(hierIDs) > 0 {
 		// #nosec G202 -- placeholders only
-		hRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id IN (`+placeholders(len(hierIDs))+`)`, int64Args(hierIDs)...)
+		hRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id IN (`+placeholders(len(hierIDs))+`)`, int64Args(hierIDs)...)
 		if err == nil {
+			type hRec struct {
+				id, pid int64
+				key     string
+			}
+			var hrs []hRec
 			for hRows.Next() {
-				var id int64
-				var key string
-				if hRows.Scan(&id, &key) == nil {
-					if _, exists := anchors[id]; !exists {
-						anchors[id] = key
-					}
+				var r hRec
+				if hRows.Scan(&r.id, &r.pid, &r.key) == nil {
+					hrs = append(hrs, r)
 				}
 			}
 			hRows.Close()
+			for _, r := range hrs {
+				if !s.canSee(ctx, s.db.R, actor, r.id, r.pid) {
+					continue
+				}
+				if _, exists := anchors[r.id]; !exists {
+					anchors[r.id] = r.key
+				}
+			}
 		}
 	}
 
@@ -419,21 +451,25 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	}
 	if mode == "queue" {
 		req.Options.ExcludeAgent = true
+		if req.Context.Project != "" {
+			req.Context.HardProject = true
+		}
 	}
 	if mode == "time" {
 		req.Options.PreferMine = true
 	}
 
-	// Resolve source issue (if given) and infer Project from it when omitted.
+	// Resolve source issue (if given) WITH viewer access check so hidden issues
+	// can never be probed via source_issue, and infer Project when omitted.
 	var sourceIssue *Issue
 	if req.Context.SourceIssue != "" {
-		if id, err := s.resolveIssueID(ctx, s.db.R, req.Context.SourceIssue); err == nil {
-			if iss, err := s.issueByID(ctx, s.db.R, id, true); err == nil {
-				sourceIssue = iss
-				if req.Context.Project == "" {
-					req.Context.Project = iss.ProjectKey
-				}
-			}
+		iss, _, err := s.getIssueFor(ctx, s.db.R, actor, req.Context.SourceIssue, RoleViewer, true)
+		if err != nil {
+			return nil, err
+		}
+		sourceIssue = iss
+		if req.Context.Project == "" {
+			req.Context.Project = iss.ProjectKey
 		}
 	}
 
@@ -480,7 +516,7 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	// Non-issue knowledge kinds (used by LinkPicker / multi-kind pickers).
 	otherLimit := max(limit/max(len(kinds), 1), 6)
 	if len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
-		alreadyLinked := s.existingKnowledgeTargets(ctx, req.Context, sourceIssue)
+		alreadyLinked := s.existingKnowledgeTargets(ctx, actor, req.Context, sourceIssue)
 		plan := searchquery.Parse(req.Query)
 		for _, k := range kinds {
 			if k == KIssue {
@@ -569,16 +605,19 @@ func (s *Service) suggestIssues(
 		includeHier := mode == "relation" && (req.Context.RelationKind == "" || req.Context.RelationKind == "relates")
 		if mode == "relation" || mode == "link" || mode == "parent" {
 			var err error
-			nb, err = s.computeIssueNeighborhood(ctx, sourceIssue.ID, req.Context.RelationKind, req.Context.RelationSubkind, includeHier)
+			nb, err = s.computeIssueNeighborhood(ctx, actor, sourceIssue.ID, req.Context.RelationKind, req.Context.RelationSubkind, includeHier)
 			if err != nil {
 				return nil, 0, err
 			}
 			switch mode {
 			case "parent":
-				// Prevent cycles: exclude self and all descendants.
+				// Prevent cycles: exclude self and all descendants, but do NOT
+				// apply relation-style indirect demotion (ancestors, siblings,
+				// and related epics are natural parent choices).
 				for id := range nb.descendants {
 					excludeIDs[id] = true
 				}
+				nb.indirectDemoted = nil
 			case "relation", "link":
 				for id := range nb.directExcluded {
 					excludeIDs[id] = true
@@ -630,30 +669,53 @@ func (s *Service) suggestIssues(
 		c.add(`i.project_id IN (`+idList(len(pids))+`)`, anyIDs(pids)...)
 	}
 
-	// Apply WQL filter terms if any.
-	if useWQL {
+	// Apply WQL boolean expression tree (identical to Service.Search) when
+	// WQL filter terms are present, extracting top-level pure-text subtrees
+	// into plan for key/prefix/FTS scoring while compiling OR/NOT/term subtrees
+	// via compileExpr.
+	applyTextFilter := textQuery != ""
+	if useWQL && wqlQ.Expr != nil {
 		loc := s.actorLocation(actor)
 		now := s.now().In(loc)
 		today := now.Format(dateLayout)
-		for _, t := range wqlQ.Terms {
-			cond, args, err := s.compileTerm(ctx, actor, t, now, today, loc)
+		parts := []wql.Expr{wqlQ.Expr}
+		if and, ok := wqlQ.Expr.(*wql.AndExpr); ok {
+			parts = and.Children
+		}
+		var pureTextNodes []searchquery.Node
+		for _, part := range parts {
+			if sqNode, ok := s.wqlToPureTextNode(part); ok {
+				pureTextNodes = append(pureTextNodes, sqNode)
+				continue
+			}
+			cond, args, err := s.compileExpr(ctx, actor, part, now, today, loc)
 			if err != nil {
 				return nil, 0, err
 			}
-			if cond == "" {
-				continue
+			if cond != "" {
+				c.add(cond, args...)
 			}
-			if t.Negate {
-				cond = "coalesce((" + cond + "), 0) = 0"
+		}
+		if len(pureTextNodes) > 0 {
+			var root searchquery.Node
+			if len(pureTextNodes) == 1 {
+				root = pureTextNodes[0]
+			} else {
+				root = &searchquery.And{Children: pureTextNodes}
 			}
-			c.add(cond, args...)
+			plan = searchquery.FromExpr(wqlQ.RawText, root)
+			applyTextFilter = true
+		} else {
+			// All text (if any) was inside a compound OR/NOT expression already
+			// compiled by compileExpr (e.g. `type:bug OR login`).
+			applyTextFilter = false
 		}
 	}
 
 	// Apply text / key / prefix / number / FTS matching.
 	var exactKeyID int64
 	bmExpr := "0.0"
-	if textQuery != "" {
+	if applyTextFilter {
 		if plan.Key.FullKey != "" {
 			if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
 				exactKeyID = id
@@ -687,7 +749,7 @@ func (s *Service) suggestIssues(
 		case plan.ExcludeFTS != "":
 			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("issue_search", "i.id"); cond != "" {
+			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				matchOr = append(matchOr, cond)
 				matchArgs = append(matchArgs, fa...)
 			}
@@ -747,7 +809,8 @@ func (s *Service) suggestIssues(
 
 	base := `FROM issues i
 	JOIN projects p ON p.id = i.project_id
-	JOIN statuses st ON st.id = i.status_id`
+	JOIN statuses st ON st.id = i.status_id
+	LEFT JOIN sprints sp ON sp.id = i.sprint_id`
 	c.joins += ` LEFT JOIN issue_assignees mine ON mine.issue_id = i.id AND mine.user_id = ?`
 	c.jargs = append(c.jargs, actor.ID())
 	candLimit := max(limit*8, 200)
@@ -974,7 +1037,7 @@ func (s *Service) suggestIssues(
 	return out, matched, nil
 }
 
-func (s *Service) existingKnowledgeTargets(ctx context.Context, sc SuggestContext, sourceIssue *Issue) map[string]bool {
+func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc SuggestContext, sourceIssue *Issue) map[string]bool {
 	out := map[string]bool{}
 	srcType := sc.SourceType
 	srcID := sc.SourceID
@@ -982,6 +1045,34 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, sc SuggestContex
 		srcType, srcID = KIssue, sourceIssue.ID
 	}
 	if srcType == "" || srcID == 0 {
+		return out
+	}
+	// Verify actor can read the source item before querying its knowledge_links
+	// so callers cannot probe links of hidden items via source_type/source_id.
+	switch srcType {
+	case KIssue:
+		if sourceIssue == nil || sourceIssue.ID != srcID {
+			var pid int64
+			if err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, srcID).Scan(&pid); err != nil {
+				return out
+			}
+			if !s.canSee(ctx, s.db.R, actor, srcID, pid) {
+				return out
+			}
+		}
+	case KDesign:
+		if _, err := s.GetDesign(ctx, actor, srcID); err != nil {
+			return out
+		}
+	case KPage:
+		if _, err := s.GetPage(ctx, actor, srcID); err != nil {
+			return out
+		}
+	case KGlossary:
+		if _, err := s.GetGlossary(ctx, actor, srcID); err != nil {
+			return out
+		}
+	default:
 		return out
 	}
 	out[srcType+":"+strconv.FormatInt(srcID, 10)] = true
