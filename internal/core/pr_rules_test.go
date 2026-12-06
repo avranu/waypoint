@@ -404,9 +404,9 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 	}
 	want, _ := json.Marshal(tpl.Rule)
 	if !strings.Contains(string(sqlText), "'"+string(want)+"'") {
-		t.Errorf("migration 0242's rule differs from the template's %s", want)
+		t.Errorf("migration 0243's rule differs from the template's %s", want)
 	}
-	// Execute migration 0242 against an untouched 0185-style row and a customized
+	// Execute migration 0243 against an untouched 0185-style row and a customized
 	// row to verify the UPDATE upgrades the default rule without clobbering edits.
 	const old0185Rule = `{"trigger":{"event":"pr_updated","on":"new"},"pr":{"skip_labels":["dependencies","autorelease: pending"],"skip_heads":["release-please--*"]},"actions":[{"type":"pr_comment","message":"@coderabbitai review"}]}`
 	const customRule = `{"trigger":{"event":"pr_updated","on":"new"},"pr":{"skip_labels":["custom"]},"actions":[{"type":"pr_comment","message":"@coderabbitai review"}]}`
@@ -422,7 +422,7 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 	}
 	custID, _ := rCust.LastInsertId()
 	if _, err := pe.s.db.W.ExecContext(pe.ctx, string(sqlText)); err != nil {
-		t.Fatalf("exec migration 0242: %v", err)
+		t.Fatalf("exec migration 0243: %v", err)
 	}
 	var gotOld, gotCust string
 	if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT rule FROM automations WHERE id = ?`, oldID).Scan(&gotOld); err != nil {
@@ -432,10 +432,10 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 		t.Fatal(err)
 	}
 	if gotOld != string(want) {
-		t.Errorf("migration 0242 did not update 0185 row: got %s, want %s", gotOld, want)
+		t.Errorf("migration 0243 did not update 0185 row: got %s, want %s", gotOld, want)
 	}
 	if gotCust != customRule {
-		t.Errorf("migration 0242 overwrote customized row: got %s, want %s", gotCust, customRule)
+		t.Errorf("migration 0243 overwrote customized row: got %s, want %s", gotCust, customRule)
 	}
 }
 

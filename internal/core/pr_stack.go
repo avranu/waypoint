@@ -219,6 +219,10 @@ func (s *Service) branchKept(ctx context.Context, q queryer, forgeID int64, repo
 
 var longLivedVersionRE = lazyre.New(`^v?[0-9]+(?:\.[0-9]+)*(?:\.x)?$`)
 
+// bareVersionBranchRE is the stricter form for a branch named only by a
+// version: a bare number ("2024") is not enough; it needs a v prefix or a dot.
+var bareVersionBranchRE = lazyre.New(`^(?:v[0-9]+(?:\.[0-9]+)*(?:\.x)?|[0-9]+(?:\.[0-9]+)*\.(?:[0-9]+|x))$`)
+
 // isConventionalLongLivedBranch reports whether branch has a standard
 // long-lived integration, environment, release, or version-line branch name
 // (develop, integration, staging, qa, uat, production, release/*, release-1.0,
@@ -245,7 +249,7 @@ func isConventionalLongLivedBranch(branch string) bool {
 			return true
 		}
 	}
-	return longLivedVersionRE.MatchString(b)
+	return bareVersionBranchRE.MatchString(b)
 }
 
 // mergedInto says whether branch is kept based on PR merge history (the
