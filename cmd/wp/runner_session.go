@@ -45,8 +45,9 @@ type messageJob struct {
 	// in one; the inbox otherwise (WP-534). Claude Code adds a long note
 	// about peers to what comes through the inbox.
 	Type bool `json:"type"`
-	// FromPerson: Body carries a person's own words (request decisions or a
-	// person-authored session follow-up), not automated news (WP-1359).
+	// FromPerson: Body carries only a person's own words (request decisions,
+	// or a message no automation sent), not automated news or a follow-up's
+	// message (WP-1359, c8275).
 	FromPerson bool `json:"from_person,omitempty"`
 }
 

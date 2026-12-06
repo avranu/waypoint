@@ -170,9 +170,9 @@ type MessageJob struct {
 	// with Compact's checks; the inbox otherwise (WP-534). What comes
 	// through the inbox gets Claude Code's long note about peers.
 	Type bool `json:"type,omitempty"`
-	// FromPerson: Body carries a person's own words (request decisions or a
-	// person-authored session follow-up message), so the quota guard treats
-	// it as the person rather than automation (WP-1359).
+	// FromPerson: Body carries only a person's own words (request decisions,
+	// or a message no automation sent; a follow-up's message is automation),
+	// so the quota guard treats it as the person (WP-1359, c8275).
 	FromPerson bool `json:"from_person,omitempty"`
 }
 
