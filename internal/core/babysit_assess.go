@@ -587,8 +587,8 @@ func (s *Service) restOver(ctx context.Context, b *Babysit, pr *PullRequest) boo
 // none).
 func (s *Service) parkAnswer(ctx context.Context, b *Babysit, r *BabysitRound) string {
 	var answer, note string
-	if s.db.R.QueryRowContext(ctx, `SELECT answer, note FROM requests WHERE tool_use_id = ? AND state = ?`,
-		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), RequestAnswered).Scan(&answer, &note) != nil {
+	if s.db.R.QueryRowContext(ctx, `SELECT answer, note FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND state = ?`,
+		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), b.ownerID, RequestAnswered).Scan(&answer, &note) != nil {
 		return ""
 	}
 	return strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{answer, note}, func(x string) bool { return strings.TrimSpace(x) == "" }), "\n\n"))
@@ -736,7 +736,7 @@ func restReply(b *Babysit, r *BabysitRound, failedAgain bool) string {
 func (s *Service) askAboutPark(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound, question string) {
 	key := parkRequestKey + strconv.FormatInt(b.ID, 10) + ":" + strconv.Itoa(r.N)
 	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? LIMIT 1`, key).Scan(&id) == nil {
+	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL LIMIT 1`, key, b.ownerID).Scan(&id) == nil {
 		return
 	}
 	u, err := s.userByID(ctx, s.db.R, b.ownerID)
@@ -930,7 +930,8 @@ func (s *Service) onParkAnswered(ctx context.Context, e *Event) {
 	}
 	id, _ := e.Data["request"].(int64)
 	var key, answer, note string
-	if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT tool_use_id, answer, note FROM requests WHERE id = ?`, id).Scan(&key, &answer, &note) != nil {
+	var reqUserID int64
+	if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT tool_use_id, user_id, answer, note FROM requests WHERE id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL`, id).Scan(&key, &reqUserID, &answer, &note) != nil {
 		return
 	}
 	rest, ok := strings.CutPrefix(key, parkRequestKey)
@@ -941,7 +942,7 @@ func (s *Service) onParkAnswered(ctx context.Context, e *Event) {
 	bid, err1 := strconv.ParseInt(bs, 10, 64)
 	n, err2 := strconv.Atoi(ns)
 	var prID int64
-	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id FROM babysits WHERE id = ? AND ended_at IS NULL`, bid).Scan(&prID) != nil {
+	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id FROM babysits WHERE id = ? AND owner_id = ? AND ended_at IS NULL`, bid, reqUserID).Scan(&prID) != nil {
 		return
 	}
 	reply := strings.TrimSpace(strings.Join(slices.DeleteFunc([]string{answer, note}, func(x string) bool { return strings.TrimSpace(x) == "" }), "\n\n"))
@@ -1238,8 +1239,8 @@ func (s *Service) parkWaitsClosed(ctx context.Context, r *BabysitRound) string {
 // withdrawParkRequest takes back a park's question nobody needs answered now.
 func (s *Service) withdrawParkRequest(ctx context.Context, b *Babysit, r *BabysitRound) {
 	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? AND state = ?`,
-		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), RequestOpen).Scan(&id) != nil {
+	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND state = ?`,
+		parkRequestKey+strconv.FormatInt(b.ID, 10)+":"+strconv.Itoa(r.N), b.ownerID, RequestOpen).Scan(&id) != nil {
 		return
 	}
 	u, err := s.userByID(ctx, s.db.R, b.ownerID)

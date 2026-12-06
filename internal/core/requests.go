@@ -917,6 +917,12 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 
 var toolNameRE = lazyre.New(`^[A-Za-z0-9_.:*-]{1,100}$`)
 
+// isReservedAutoToolUseID reports whether id uses the server-reserved "auto:"
+// namespace (babysit, merge-line, CI fault, and automation requests).
+func isReservedAutoToolUseID(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "auto:")
+}
+
 // CreateRequest files a request for the actor's person. Agents ask; people
 // may too (a note to themselves from a script). Returns the request and
 // whether it is new (a permission request repeated within ten minutes is the
@@ -1390,6 +1396,9 @@ func (s *Service) requestFromAskUserQuestion(ctx context.Context, t *tx, actor *
 	qs, err := checkQuestions(qs)
 	if err != nil {
 		return nil
+	}
+	if isReservedAutoToolUseID(ev.ToolUseID) {
+		return invalid("tool_use_id cannot use the reserved auto: prefix")
 	}
 	_, _, err = s.createRequestTx(ctx, t, actor, x, RequestInput{Kind: RequestQuestion, Title: qs[0].Question, Questions: qs, ToolUseID: ev.ToolUseID}, at)
 	return err

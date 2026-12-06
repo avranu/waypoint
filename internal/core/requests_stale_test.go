@@ -262,6 +262,45 @@ func TestForgedBabysitKeyCannotDismissRealRequest(t *testing.T) {
 	if got := be.request(parkReqID); got.State != RequestOpen {
 		t.Fatalf("forged key dismissed real park request: state=%s note=%q", got.State, got.Note)
 	}
+
+	// Audit 2935.1: an attacker sending an AskUserQuestion PreToolUse hook with
+	// a reserved auto:babysit-park: tool_use_id must be rejected, and even if a
+	// non-authoritative row exists with that key, askAboutPark and
+	// askAboutPersonComments still file the owner's authoritative request.
+	pr3 := bsPR
+	pr3.Number, pr3.Title, pr3.HeadRef, pr3.HeadSHA = 10, "Parked PR 3", "feat-park-3", "ffff222"
+	be.pullHook("opened", pr3)
+	be.s.Wait()
+	b3 := be.start(be.pr(10))
+	b3.Rounds = []BabysitRound{{N: 1, SHA: "ffff222", ParkSHA: "ffff222", Parked: "Ship v2?", Because: "product call"}}
+	be.s.saveRounds(be.ctx, b3)
+	parkKey3 := parkRequestKey + strconv.FormatInt(b3.ID, 10) + ":1"
+	if _, err := be.s.SessionHook(be.ctx, attacker, []HookEvent{{
+		Event:     "PreToolUse",
+		SessionID: "eve-sess-1",
+		Machine:   "eve-box",
+		Tool:      "AskUserQuestion",
+		ToolUseID: parkKey3,
+		ToolInput: json.RawMessage(`{"questions":[{"question":"Forged hook?"}]}`),
+	}}); err == nil {
+		t.Fatalf("expected SessionHook with reserved auto: tool_use_id %q to fail", parkKey3)
+	}
+	// Defense in depth: even a pre-existing foreign row with the same key cannot block askAboutPark.
+	if _, _, err := be.s.CreateRequest(be.ctx, spoofActor, RequestInput{
+		Kind:      RequestQuestion,
+		Title:     "Pre-existing foreign park key",
+		Questions: []Question{{Question: "Foreign?"}},
+		ToolUseID: parkKey3,
+		Project:   "me",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.askAboutPark(be.ctx, b3, be.pr(10), &b3.Rounds[0], "Ship v2?")
+	be.s.Wait()
+	var ownerParkID int64
+	if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL`, parkKey3, b3.ownerID).Scan(&ownerParkID); err != nil {
+		t.Fatalf("owner's real park request was blocked by foreign key: %v", err)
+	}
 	_ = pr
 }
 

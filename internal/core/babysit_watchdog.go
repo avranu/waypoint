@@ -375,7 +375,7 @@ func (s *Service) askAboutPersonComments(ctx context.Context, b *Babysit, pr *Pu
 	}
 	key := personRequestKey + strconv.FormatInt(b.ID, 10) + ":" + excerpt(strings.Join(refs, ", "), 120)
 	var id int64
-	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? AND NOT (state = ? AND decision = ?) LIMIT 1`, key, RequestDismissed, closedByWatch).Scan(&id) == nil {
+	if s.db.R.QueryRowContext(ctx, `SELECT id FROM requests WHERE tool_use_id = ? AND user_id = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND NOT (state = ? AND decision = ?) LIMIT 1`, key, b.ownerID, RequestDismissed, closedByWatch).Scan(&id) == nil {
 		return
 	}
 	u, err := s.userByID(ctx, s.db.R, b.ownerID)
