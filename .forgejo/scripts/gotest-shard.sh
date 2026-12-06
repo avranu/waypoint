@@ -395,20 +395,19 @@ write_pkg_summary() {
   fi
 }
 
-# Start compiling the test-augmented internal/core binary immediately. Under
-# -race, wait for it before compiling cmd/wp and rest: the -race compile of
-# internal/core takes ~4 GB and overlapping it with cmd/wp and internal/wplint
-# (~5 GB) OOM-kills the compiler on CI runners. When both cmd/wp and a rest
-# package (e.g. internal/api or cmd/waypoint) import plain internal/core,
-# pre-warm plain internal/core once into GOCACHE before launching both so they
-# don't duplicate that compile concurrently.
+# Start compiling the test-augmented internal/core binary immediately and wait
+# for it before compiling plain internal/core, cmd/wp, and rest: compiling
+# internal/core (both under -race and under -cover on draft runs) uses several
+# GB of RAM, and overlapping it with plain internal/core (on shard 2 for
+# internal/api), cmd/wp, and rest OOM-kills the Go compiler on CI runners. When
+# both cmd/wp and a rest package (e.g. internal/api or cmd/waypoint) import
+# plain internal/core, pre-warm plain internal/core once into GOCACHE before
+# launching both so they don't duplicate that compile concurrently.
 if [ -n "${run[internal/core]:-}" ] && { { [ "$core_lanes" -gt 1 ] && [ "${#core_weighted[@]}" -gt 1 ]; } || [ "$has_race" -eq 1 ]; }; then
   go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/core.test" ./internal/core >"$tmp/core-build.out" 2>&1 &
   core_build_pid=$!
-  if [ "$has_race" -eq 1 ]; then
-    wait "$core_build_pid" || core_build_status=$?
-    core_build_waited=1
-  fi
+  wait "$core_build_pid" || core_build_status=$?
+  core_build_waited=1
 fi
 
 if [ -n "${run[cmd/wp]:-}" ] && [ ${#mine[@]} -gt 0 ] &&

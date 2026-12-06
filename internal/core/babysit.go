@@ -1662,6 +1662,12 @@ func (s *Service) babysitStepHeld(ctx context.Context, prID int64, sync, periodi
 	if s.footprintStep(ctx, b, pr) {
 		return
 	}
+	// Ensure a verifying follow-up audit is queued (or cooling down for retry)
+	// before readiness evaluates unverified agent-fixed holds on moved heads.
+	if _, retryLater := s.ensureVerifyingFollowUpAudit(ctx, pr); retryLater {
+		s.setState(ctx, b, pr, BabysitWatching, "verifying follow-up audit failed; retrying after cooldown")
+		return
+	}
 	rd, err := s.readiness(ctx, pr)
 	if err != nil {
 		if readFault(err) {
@@ -1920,7 +1926,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	what := roundWork(failed, conflict, comments, findings)
-	if n := len(b.Rounds); forced == nil && n > 0 && b.Rounds[n-1].Held.pending() && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+	if r := pendingHeldRound(b, pr.HeadSHA); forced == nil && r != nil && s.heldWait(ctx, b, pr, r) {
 		return
 	}
 	stuck := false
@@ -1951,7 +1957,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 			}
 		}
 		if !recoveringSession {
-			if n := len(b.Rounds); n > 0 && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+			if r := activeHeldRound(b, pr.HeadSHA); r != nil && s.heldWait(ctx, b, pr, r) {
 				return
 			}
 			if n := len(b.Rounds); n > 0 && b.Rounds[n-1].Pushed {

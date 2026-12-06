@@ -258,12 +258,14 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		}
 	}
 	var cli, machine, state, agent string
-	var user int64
+	var user, lastSeen int64
 	var stopped sql.NullInt64
-	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, machine, state, user_id, agent, stopped_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &machine, &state, &user, &agent, &stopped); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, machine, state, user_id, agent, stopped_at, last_seen_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &machine, &state, &user, &agent, &stopped, &lastSeen); err != nil {
 		return
 	}
-	if waiting && state == SessionWorking && stopped.Valid {
+	if sessionState(state, lastSeen, s.nowMS()) == SessionEnded {
+		state = SessionEnded
+	} else if waiting && state == SessionWorking && stopped.Valid {
 		state = SessionIdle
 	}
 	if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
@@ -467,11 +469,18 @@ const repostNewsAfter = 2 * time.Minute
 
 // repostQueuedNews posts the audit and check news still queued to the idle
 // sessions that can take it now (WP-1370): the news a round waits on must
-// not depend on the one try made when it was queued.
+// not depend on the one try made when it was queued. Sessions that are still
+// actively working (no Stop recorded) or timed out as ended are skipped so
+// they neither spam logs nor fill the 50-session window ahead of idle ones.
 func (s *Service) repostQueuedNews(ctx context.Context) {
+	now := s.nowMS()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
-		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL AND x.ended_at IS NULL AND m.created_at < ?
-		AND (m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%') LIMIT 50`, s.nowMS()-repostNewsAfter.Milliseconds())
+		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
+		AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+		AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL))
+		AND m.created_at < ?
+		AND (m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%') LIMIT 50`,
+		SessionEnded, now-sessionEndedAfter.Milliseconds(), SessionIdle, SessionWorking, now-repostNewsAfter.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
 		return

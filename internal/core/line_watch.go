@@ -140,6 +140,9 @@ func (s *Service) resumable(ctx context.Context, prID int64) (*Babysit, *PullReq
 		if parkedOn(b, pr.HeadSHA) {
 			return nil, nil, false
 		}
+		if hasActiveHeldEdit(b, pr.HeadSHA) {
+			return nil, nil, false
+		}
 		if n := len(b.Rounds); n > 0 && sameSHA(b.Rounds[n-1].SHA, pr.HeadSHA) {
 			if _, refused := protectedRefusal(b.Rounds[n-1]); refused {
 				return nil, nil, false

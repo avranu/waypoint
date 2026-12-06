@@ -69,6 +69,56 @@ func (h *HeldEdit) pending() bool {
 	return h != nil && (h.State == heldJudging || h.State == heldApplying)
 }
 
+// heldActive reports whether h still needs action (judging, applying, asked,
+// or unasked) rather than being finished (applied, declined, failed).
+func (h *HeldEdit) active() bool {
+	return h != nil && (h.State == heldJudging || h.State == heldApplying || h.State == heldAsked || h.State == heldUnasked)
+}
+
+// pendingHeldRound returns the newest round of b (on headSHA, or any head if
+// headSHA is empty) whose held edit is currently judging or applying.
+func pendingHeldRound(b *Babysit, headSHA string) *BabysitRound {
+	if b == nil {
+		return nil
+	}
+	for i := len(b.Rounds) - 1; i >= 0; i-- {
+		r := &b.Rounds[i]
+		if !r.Held.pending() {
+			continue
+		}
+		if headSHA != "" && r.SHA != "" && !sameSHA(r.SHA, headSHA) {
+			continue
+		}
+		return r
+	}
+	return nil
+}
+
+// activeHeldRound returns the newest round of b on headSHA whose held edit is
+// still open (judging, applying, asked, or unasked).
+func activeHeldRound(b *Babysit, headSHA string) *BabysitRound {
+	if b == nil {
+		return nil
+	}
+	for i := len(b.Rounds) - 1; i >= 0; i-- {
+		r := &b.Rounds[i]
+		if !r.Held.active() {
+			continue
+		}
+		if headSHA != "" && r.SHA != "" && !sameSHA(r.SHA, headSHA) {
+			continue
+		}
+		return r
+	}
+	return nil
+}
+
+// hasActiveHeldEdit reports whether b has an open or in-flight held
+// protected-file change on headSHA.
+func hasActiveHeldEdit(b *Babysit, headSHA string) bool {
+	return activeHeldRound(b, headSHA) != nil
+}
+
 // heldWait holds a babysit that has a held change on its head open: it
 // reports whether it did.
 func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) bool {
@@ -496,8 +546,12 @@ func (s *Service) finishHeldJob(ctx context.Context, prID, bid, jobID int64) {
 	unlock := s.babysitLocks.lock(prID)
 	b, err := s.activeBabysit(ctx, s.db.R, prID)
 	if err != nil || b == nil || b.ID != bid {
-		unlock()
-		return
+		old, oerr := scanBabysit(s.db.R.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ? AND b.pr_id = ?`, bid, prID))
+		if oerr != nil || old == nil || old.State != BabysitStopped || old.EndReason != resumeEnded {
+			unlock()
+			return
+		}
+		b = old
 	}
 	var failed *BabysitRound
 	var ended bool
@@ -557,7 +611,15 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 	bid, err1 := strconv.ParseInt(bs, 10, 64)
 	n, err2 := strconv.Atoi(ns)
 	var prID int64
-	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id FROM babysits WHERE id = ? AND ended_at IS NULL`, bid).Scan(&prID) != nil {
+	var endedAt sql.NullInt64
+	var bState, endReason string
+	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id, ended_at, state, end_reason FROM babysits WHERE id = ?`, bid).Scan(&prID, &endedAt, &bState, &endReason) != nil {
+		return
+	}
+	// Honor approvals on active babysits, plus babysits that Waypoint itself
+	// ended during a restart resume (never ones explicitly stopped by a person).
+	resumedOld := endedAt.Valid
+	if resumedOld && (bState != BabysitStopped || endReason != resumeEnded) {
 		return
 	}
 	push := state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
@@ -565,17 +627,28 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		unlock := s.babysitLocks.lock(prID)
 		defer unlock()
-		b, err := s.activeBabysit(bg, s.db.R, prID)
-		if err != nil || b == nil || b.ID != bid {
+		pr, err := s.prByID(bg, s.db.R, prID)
+		if err != nil || (pr.State != "open" && pr.State != "draft") {
 			return
 		}
-		pr, err := s.prByID(bg, s.db.R, prID)
-		if err != nil {
-			return
+		var b *Babysit
+		if !resumedOld {
+			b, err = s.activeBabysit(bg, s.db.R, prID)
+			if err != nil || b == nil || b.ID != bid {
+				return
+			}
+		} else {
+			b, err = scanBabysit(s.db.R.QueryRowContext(bg, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, bid))
+			if err != nil || b == nil {
+				return
+			}
 		}
 		for i := range b.Rounds {
 			r := &b.Rounds[i]
 			if r.N != n || r.Held == nil || r.Held.State != heldAsked || r.Held.Request != id {
+				continue
+			}
+			if resumedOld && r.SHA != "" && !sameSHA(pr.HeadSHA, r.SHA) {
 				continue
 			}
 			if push {
