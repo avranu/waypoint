@@ -133,6 +133,14 @@ func (s *Service) resumable(ctx context.Context, prID int64) (*Babysit, *PullReq
 		if b.EndReason != resumeEnded {
 			return nil, nil, false
 		}
+		if r := activeHeldRound(b, pr.HeadSHA); r != nil {
+			if r.Held.State != heldAsked {
+				return nil, nil, false
+			}
+			if _, declined := s.heldRequestDecision(ctx, r.Held); !declined {
+				return nil, nil, false
+			}
+		}
 	case BabysitNeedsPerson:
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			return nil, nil, false

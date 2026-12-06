@@ -114,6 +114,12 @@ type Service struct {
 	syncMissMu sync.Mutex
 	syncMiss   map[int64]repoMiss
 
+	// verifyRetryFails tracks pre-transaction failures of verifying follow-up
+	// audit retries keyed by canonical pr-audit request key so repeated setup
+	// errors honor verifyAuditRetryCooldown and verifyAuditMaxRetries.
+	verifyRetryMu    sync.Mutex
+	verifyRetryFails map[string]verifyRetryFail
+
 	rnd             func() float64
 	beta            func(a, b float64) float64
 	trustSeeds      []string

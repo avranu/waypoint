@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -292,10 +293,27 @@ func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testin
 		if len(be.heldJobs()) != 1 {
 			t.Fatalf("orphaned held approval did not enqueue push job: heldJobs=%v (pr=%d)", be.heldJobs(), pr.ID)
 		}
+		// Completing the held push job must update the restart-ended babysit's
+		// round state to heldApplied (2932.14).
+		heldJobID := be.heldJobs()[0]
+		if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error {
+			return t.finishRunnerJob(be.ctx, heldJobID, "done", nil, []byte(`{}`), "")
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+		oldAfter, err := scanBabysit(be.s.db.R.QueryRowContext(be.ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, oldID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(oldAfter.Rounds) == 0 || oldAfter.Rounds[0].Held == nil || oldAfter.Rounds[0].Held.State != heldApplied {
+			t.Fatalf("orphaned babysit round after held push finished = %+v, want heldApplied", oldAfter.Rounds)
+		}
 	})
 
 	t.Run("stopped by person is not applied", func(t *testing.T) {
-		be, _, job := protHeldEnv(t)
+		be, pr, job := protHeldEnv(t)
 		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
 		be.finishHeld(job, protHeldCI, false)
 
@@ -316,6 +334,72 @@ func TestHeldApprovalStillAppliesWhenOldBabysitWasEndedByRestartResume(t *testin
 
 		if len(be.heldJobs()) != 0 {
 			t.Fatalf("manually stopped babysit unexpectedly applied held patch: heldJobs=%v", be.heldJobs())
+		}
+		// finishHeldJob must also ignore a babysit explicitly stopped by a person.
+		be.s.finishHeldJob(be.ctx, pr.ID, oldID, 999999)
+		oldAfter, err := scanBabysit(be.s.db.R.QueryRowContext(be.ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, oldID))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(oldAfter.Rounds) == 0 || oldAfter.Rounds[0].Held == nil || oldAfter.Rounds[0].Held.State != heldAsked {
+			t.Fatalf("finishHeldJob mutated person-stopped babysit: %+v", oldAfter.Rounds)
+		}
+	})
+
+	t.Run("newer babysit stopped by person blocks orphaned approval", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.finishHeld(job, protHeldCI, false)
+
+		oldID := be.babysit().ID
+		now := be.s.nowMS()
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = '%s', end_reason = '%s', ended_at = %d WHERE id = %d`,
+			BabysitStopped, resumeEnded, now-10_000, oldID))
+		// A newer babysit was started after restart and then explicitly stopped by a person.
+		be.exec(fmt.Sprintf(`INSERT INTO babysits(pr_id, owner_id, state, end_reason, rounds, created_at, updated_at, ended_at)
+			VALUES (%d, %d, '%s', 'stopped by Robin', '[]', %d, %d, %d)`,
+			pr.ID, be.admin.User.ID, BabysitStopped, now-5_000, now, now))
+
+		var reqID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id LIKE ?`, heldRequestKey+"%").Scan(&reqID); err != nil {
+			t.Fatal(err)
+		}
+		q := be.request(reqID)
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, q.Ref, RequestDecision{Decision: "answer", Text: heldPush}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+
+		if len(be.heldJobs()) != 0 {
+			t.Fatalf("orphaned approval pushed even though newer babysit was stopped by a person: heldJobs=%v", be.heldJobs())
+		}
+	})
+
+	t.Run("moved head skips orphaned approval", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It changes CI timeout."}`
+		be.finishHeld(job, protHeldCI, false)
+
+		oldID := be.babysit().ID
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = '%s', end_reason = '%s', ended_at = %d WHERE id = %d`,
+			BabysitStopped, resumeEnded, be.s.nowMS(), oldID))
+		// Move PR head to an unrelated newer commit (neither r.SHA nor r.PushSHA).
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET head_sha = '9999999ffff' WHERE id = %d`, pr.ID))
+
+		var reqID int64
+		if err := be.s.db.R.QueryRow(`SELECT id FROM requests WHERE tool_use_id LIKE ?`, heldRequestKey+"%").Scan(&reqID); err != nil {
+			t.Fatal(err)
+		}
+		q := be.request(reqID)
+		if _, err := be.s.DecideRequest(be.ctx, be.admin, q.Ref, RequestDecision{Decision: "answer", Text: heldPush}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		be.s.Wait()
+
+		if len(be.heldJobs()) != 0 {
+			t.Fatalf("orphaned approval pushed onto moved PR head: heldJobs=%v", be.heldJobs())
 		}
 	})
 }
@@ -366,10 +450,34 @@ func TestRepostQueuedNewsSkipsWorkingAndEndedSessionsAndUnblocksIdleSessions(t *
 		t.Fatalf("insert timed-out message: %v", err)
 	}
 
-	// Real idle session at the end (higher ID than all 55 stale sessions).
+	// Also seed 55 idle sessions on an offline machine + left-alone idle sessions
+	// with newer last_seen_at so repostQueuedNews must scan past skippable idle
+	// sessions instead of starving live online idle sessions behind a 50-row cap.
+	for i := range 55 {
+		machine := "offline-box"
+		var leftAlone any
+		if i%5 == 0 {
+			machine = "box"
+			leftAlone = now - time.Minute.Milliseconds()
+		}
+		res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, agent, state, started_at, last_seen_at, left_alone_at)
+			VALUES (?, ?, ?, 'claude', ?, ?, ?, ?)`,
+			e.admin.User.ID, fmt.Sprintf("skippable-idle-%03d", i), machine, SessionIdle, now, now, leftAlone)
+		if err != nil {
+			t.Fatalf("insert skippable idle session %d: %v", i, err)
+		}
+		sid, _ := res.LastInsertId()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent)
+			VALUES (?, 'Offline audit news', ?, ?, 0, '')`, sid, fmt.Sprintf("audit:skip:%d", i), oldMsg); err != nil {
+			t.Fatalf("insert skippable idle message %d: %v", i, err)
+		}
+	}
+
+	// Real idle session at the end (older last_seen_at and higher ID than the
+	// 55 skippable idle sessions).
 	res, err = e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, agent, state, started_at, last_seen_at)
 		VALUES (?, 'idle-live-session', 'box', 'claude', ?, ?, ?)`,
-		e.admin.User.ID, SessionIdle, now-time.Minute.Milliseconds(), now-time.Minute.Milliseconds())
+		e.admin.User.ID, SessionIdle, now-2*time.Minute.Milliseconds(), now-2*time.Minute.Milliseconds())
 	if err != nil {
 		t.Fatalf("insert idle session: %v", err)
 	}
@@ -398,4 +506,407 @@ func TestRepostQueuedNewsSkipsWorkingAndEndedSessionsAndUnblocksIdleSessions(t *
 	if len(a.jobs) != jobsBefore {
 		t.Fatalf("postToSession posted to a >24h timed-out session: %+v", a.jobs[jobsBefore:])
 	}
+}
+
+// TestVerifyingCooldownDoesNotBlockBabysitWorkOrHidePersonWaits proves that a
+// verifying-audit retry cooldown never blocks normal babysit rounds (e.g. CI
+// failure) and never overwrites a non-audit person wait (e.g. requested
+// changes) with BabysitWatching (Audits #2933.1, #2932.9).
+func TestVerifyingCooldownDoesNotBlockBabysitWorkOrHidePersonWaits(t *testing.T) {
+	setupCooldown := func(t *testing.T, ciState string) *bsEnv {
+		t.Helper()
+		be := newBabysitEnv(t)
+		be.runnerOnline()
+		box := be.auditBox()
+		be.auditOn()
+		pr := be.openMine()
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+			be.s.nowMS(), be.admin.User.ID, pr.ID))
+		be.start(be.pr(7))
+
+		be.endAudit(box, "done", [2]string{"high", "Carried bug"})
+		carriedID := be.auditID()
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:91' WHERE id = %d`, carriedID))
+
+		be.setClock(be.clockNow().Add(time.Minute))
+		be.pushMine("8888888bbbb")
+		agentActor := *be.admin
+		agentActor.Agent = "anthropic/sonnet"
+		if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+			IDs: []string{itoa64(carriedID) + ".1"}, State: "fixed", Note: "fixed",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		be.s.Wait()
+		secondID := be.auditID()
+		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, be.s.nowMS(), secondID))
+		be.ci("8888888bbbb", ciState)
+		return be
+	}
+
+	t.Run("ci failure starts round during cooldown", func(t *testing.T) {
+		be := setupCooldown(t, CheckFailed)
+		be.step()
+		if len(be.jobs()) != 1 {
+			t.Fatalf("expected babysit round job on CI failure during cooldown, got %d jobs (state=%s wait=%q)", len(be.jobs()), be.babysit().State, be.babysit().Wait)
+		}
+	})
+
+	t.Run("person requested changes stays needs_person during cooldown", func(t *testing.T) {
+		be := setupCooldown(t, CheckSuccess)
+		pr := be.pr(7)
+		be.exec(fmt.Sprintf(`INSERT INTO pr_events(pr_id, kind, actor, bot, created_at) VALUES (%d, 'changes_requested', 'robin', 0, %d)`, pr.ID, be.s.nowMS()))
+		be.step()
+		b := be.babysit()
+		if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "robin asked for changes") {
+			t.Fatalf("babysit during cooldown with changes_requested = %s %q, want needs_person for robin", b.State, b.Wait)
+		}
+	})
+}
+
+// TestVerifyingRetryBoundaryCapExhaustedMessageAndCouncilPreserved proves:
+//   - exact cooldown boundary (< vs ==),
+//   - council primary targetFamily and custom models are preserved across retry,
+//   - verifyAuditMaxRetries caps automatic retries, and
+//   - auditHolds replaces "wait for the follow-up audit" with an actionable
+//     exhausted-retries message (Audits #2932.4, #2932.13, #2932.15, #2932.22).
+func TestVerifyingRetryBoundaryCapExhaustedMessageAndCouncilPreserved(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runnerOnline()
+	box := be.auditBox()
+	be.auditOn()
+	pr := be.openMine()
+	be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+		be.s.nowMS(), be.admin.User.ID, pr.ID))
+	be.start(be.pr(7))
+
+	be.endAudit(box, "done", [2]string{"high", "Carried security bug"})
+	carriedID := be.auditID()
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET request_key = 'review-round:92' WHERE id = %d`, carriedID))
+
+	be.setClock(be.clockNow().Add(time.Minute))
+	be.pushMine("8888888bbbb")
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(carriedID) + ".1"}, State: "fixed", Note: "fixed",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	be.ci("8888888bbbb", CheckSuccess)
+
+	// Mark the queued verifying audit #2 as a council primary with target_family
+	// and a custom model chain, then end it as AuditLimited.
+	secondID := be.auditID()
+	finishedAt := be.clockNow()
+	customModels := `[{"cli":"cursor","model":"grok-4.7-medium"}]`
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d, target_family = 'grok', models = '%s' WHERE id = %d`,
+		AuditLimited, finishedAt.UnixMilli(), customModels, secondID))
+
+	// Exact boundary -1ms: must NOT retry yet.
+	be.setClock(finishedAt.Add(verifyAuditRetryCooldown - time.Millisecond))
+	be.step()
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("retried 1ms before cooldown boundary: %v", got)
+	}
+
+	// Exact boundary == verifyAuditRetryCooldown: MUST retry and preserve
+	// target_family and custom models.
+	be.setClock(finishedAt.Add(verifyAuditRetryCooldown))
+	be.step()
+	if got := be.audits(); len(got) != 3 {
+		t.Fatalf("did not retry at exact cooldown boundary: %v", got)
+	}
+	thirdID := be.auditID()
+	var gotFam, gotModels string
+	if err := be.s.db.R.QueryRow(`SELECT coalesce(target_family, ''), coalesce(models, '') FROM code_audits WHERE id = ?`, thirdID).Scan(&gotFam, &gotModels); err != nil {
+		t.Fatal(err)
+	}
+	if gotFam != "grok" || !strings.Contains(gotModels, `"grok-4.7-medium"`) {
+		t.Fatalf("retry audit #%d lost council target_family/models: target_family=%q models=%q", thirdID, gotFam, gotModels)
+	}
+
+	// Exhaust the remaining retries up to verifyAuditMaxRetries.
+	curID := thirdID
+	for attempt := 2; attempt <= verifyAuditMaxRetries; attempt++ {
+		fin := be.clockNow()
+		be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, curID))
+		be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), curID))
+		be.setClock(fin.Add(verifyAuditRetryCooldown))
+		be.step()
+		if got := be.audits(); len(got) != 2+attempt {
+			t.Fatalf("retry attempt %d not queued: %v", attempt, got)
+		}
+		curID = be.auditID()
+	}
+
+	// Fail the final retry, advance past cooldown, and confirm the cap stops
+	// further retries and auditHolds reports the exhausted-retries guidance.
+	fin := be.clockNow()
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, curID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), curID))
+	be.setClock(fin.Add(verifyAuditRetryCooldown + time.Minute))
+	be.step()
+	if got := be.audits(); len(got) != 2+verifyAuditMaxRetries {
+		t.Fatalf("exceeded verifyAuditMaxRetries (%d): %v", verifyAuditMaxRetries, got)
+	}
+	reasons := be.reasons(7)
+	if !strings.Contains(reasons, fmt.Sprintf("failed after %d retries", verifyAuditMaxRetries)) || !strings.Contains(reasons, "wp audit rerun") {
+		t.Fatalf("exhausted hold message = %q, want retries-exhausted guidance with wp audit rerun", reasons)
+	}
+}
+
+// TestCheckAuditsRetriesVerifyingFollowUpOnUnarmedDraftWithoutBabysit proves:
+//   - a person's fixed mark queues NO verifying audit,
+//   - an agent's fixed mark on a moved head queues a verifying audit via the
+//     EvCodeAudit findings trigger alone (no babysit),
+//   - duplicate push/mark triggers do not duplicate the verifying audit, and
+//   - CheckAudits retries a failed verifying audit after cooldown even with no
+//     active babysit (Audits #2932.6, #2932.18, #2932.20).
+func TestCheckAuditsRetriesVerifyingFollowUpOnUnarmedDraftWithoutBabysit(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.State = "draft"
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+
+	// Audit #1 finds two high findings on initial head 7777777aaaa.
+	be.endAudit(box, "done", [2]string{"high", "Bug A"}, [2]string{"high", "Bug B"})
+	firstID := be.auditID()
+
+	// Push new head BEFORE any finding is marked fixed: no verifying audit yet.
+	be.setClock(be.clockNow().Add(time.Minute))
+	pushed := p
+	pushed.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("push without fixed findings queued extra audit: %v", got)
+	}
+
+	// Person marks 1.1 fixed: must NOT queue a verifying audit.
+	if _, err := be.s.MarkAuditFindings(be.ctx, be.admin, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "verified by person",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 1 {
+		t.Fatalf("person fixed mark unexpectedly queued verifying audit: %v", got)
+	}
+
+	// Agent marks 1.2 fixed with NO babysit open: EvCodeAudit(findings) trigger
+	// alone must queue verifying audit #2.
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".2"}, State: "fixed", Note: "fixed in 8888888",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 2 || !strings.Contains(got[1], "8888888bbbb") {
+		t.Fatalf("agent finding mark without babysit did not queue verifying audit: %v", got)
+	}
+
+	// Duplicate push event on the same head must NOT duplicate audit #2.
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("duplicate push created duplicate verifying audit: %v", got)
+	}
+
+	// Fail verifying audit #2; advance clock past cooldown; CheckAudits must
+	// retry it automatically even though there is NO babysit on the PR.
+	secondID := be.auditID()
+	fin := be.clockNow()
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), secondID))
+	be.setClock(fin.Add(verifyAuditRetryCooldown))
+	be.s.CheckAudits(be.ctx)
+	if got := be.audits(); len(got) != 3 || !strings.Contains(got[2], "8888888bbbb") {
+		t.Fatalf("CheckAudits did not retry failed verifying audit on unarmed draft PR: %v", got)
+	}
+}
+
+// TestVerifyingRetrySkipsForkAndOutsidePRs proves that fork PRs and outside PRs
+// are excluded from automatic verifying follow-up retries (Audit #2932.22).
+func TestVerifyingRetrySkipsForkAndOutsidePRs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"fork PR", `UPDATE pull_requests SET head_repo = 'someone/fork' WHERE number = 7`},
+		{"outside PR", `UPDATE pull_requests SET outside = 1 WHERE number = 7`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			be := newBabysitEnv(t)
+			box := be.auditBox()
+			be.auditOn()
+			pr := be.openMine()
+			be.endAudit(box, "done", [2]string{"high", "Carried bug"})
+			firstID := be.auditID()
+
+			be.setClock(be.clockNow().Add(time.Minute))
+			be.pushMine("8888888bbbb")
+			agentActor := *be.admin
+			agentActor.Agent = "anthropic/sonnet"
+			if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+				IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "fixed",
+			}); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			secondID := be.auditID()
+			fin := be.clockNow()
+			be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, secondID))
+			be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditLimited, fin.UnixMilli(), secondID))
+			be.exec(tc.sql)
+
+			be.setClock(fin.Add(verifyAuditRetryCooldown + time.Minute))
+			gotPR := be.pr(7)
+			if waiting, retryLater := be.s.ensureVerifyingFollowUpAudit(be.ctx, gotPR); waiting || retryLater {
+				t.Fatalf("%s: ensureVerifyingFollowUpAudit = (%v, %v), want (false, false) for pr=%d", tc.name, waiting, retryLater, pr.ID)
+			}
+			if got := be.audits(); len(got) != 2 {
+				t.Fatalf("%s: unexpectedly queued retry audit: %v", tc.name, got)
+			}
+		})
+	}
+}
+
+// TestHeldEditPushAndApplyingHeadHandling proves:
+//   - a round that both pushed (r.PushSHA) and held a protected-file patch waits
+//     for approval and is protected across ResumeBabysits,
+//   - an applying held edit still blocks a new round after its push moves
+//     pr.HeadSHA, and
+//   - head scoping & multi-round scans behave properly (Audits #2932.1, #2932.19).
+func TestHeldEditPushAndApplyingHeadHandling(t *testing.T) {
+	t.Run("round that pushed and held still waits for approval on PushSHA", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+			be.s.nowMS(), be.admin.User.ID, pr.ID))
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		// finishHeld sets Pushed=true, PushSHA="abc1234", and Held=heldAsked on r.SHA="7777777aaaa".
+		be.finishHeld(job, protHeldCI, false)
+
+		// Forge now reports the pushed head abc1234 with failing CI (clear any
+		// queued review bot run triggered by the push so step reaches babysitRoundBy).
+		be.push("abc1234")
+		be.exec(`DELETE FROM bot_runs`)
+		be.ci("abc1234", CheckFailed)
+		be.step()
+
+		if b := be.babysit(); b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
+			t.Fatalf("babysit on PushSHA with pending held approval = %s %q, want needs_person waiting for approval", b.State, b.Wait)
+		}
+		if len(be.jobs()) != 1 {
+			t.Fatalf("started a second round while push+hold round waited for approval: %d jobs", len(be.jobs()))
+		}
+		be.s.ResumeBabysits(be.ctx)
+		if be.babysitCount() != 1 {
+			t.Fatalf("ResumeBabysits ended babysit with push+hold approval on PushSHA: %d babysits", be.babysitCount())
+		}
+	})
+
+	t.Run("applying held edit blocks new round after head moves", func(t *testing.T) {
+		be, _, job := protHeldEnv(t)
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": false, "reason": "Safe cleanup."}`
+		be.finishHeld(job, protHeldCI, false)
+		if h := be.heldOf(); h == nil || h.State != heldApplying {
+			t.Fatalf("expected heldApplying, got %+v", h)
+		}
+
+		// Simulate the applying push job moving pr.HeadSHA to a new commit while
+		// the held job is still running (before finishHeldJob runs).
+		be.push("fedcba98765")
+		be.exec(`DELETE FROM bot_runs`)
+		be.ci("fedcba98765", CheckFailed)
+		be.step()
+
+		if b := be.babysit(); b.State != BabysitWatching || !strings.Contains(b.Wait, "is being pushed") {
+			t.Fatalf("babysit while held push applying on moved head = %s %q, want watching/is being pushed", b.State, b.Wait)
+		}
+		if len(be.jobs()) != 1 {
+			t.Fatalf("started a new round while held push was still applying: %d jobs", len(be.jobs()))
+		}
+	})
+
+	t.Run("multi-round and older-head scoping", func(t *testing.T) {
+		b := &Babysit{
+			Rounds: []BabysitRound{
+				{N: 1, SHA: "aaaa1111", Held: &HeldEdit{State: heldJudging, Files: []string{protHeldCI}}},
+				{N: 2, SHA: "bbbb2222", Held: &HeldEdit{State: heldAsked, Files: []string{protHeldCI}}},
+				{N: 3, SHA: "bbbb2222"},
+			},
+		}
+		// Older-head heldJudging must not hold new head bbbb2222.
+		if r := pendingHeldRound(b, "bbbb2222"); r != nil {
+			t.Fatalf("pendingHeldRound matched older-head judging round: %+v", r)
+		}
+		// Earlier current-head heldAsked must hold even when round 3 has no Held.
+		if r := activeHeldRound(b, "bbbb2222"); r == nil || r.N != 2 {
+			t.Fatalf("activeHeldRound on bbbb2222 = %+v, want round 2", r)
+		}
+		// Completely new head cccc3333 has no active held edit (so resume proceeds).
+		if hasActiveHeldEdit(b, "cccc3333") {
+			t.Fatalf("hasActiveHeldEdit unexpectedly true for unrelated newer head cccc3333")
+		}
+	})
+}
+
+// TestLostDeclinedOrDismissedHeldRequestRecoversOnStep proves:
+//   - when a held-edit request is dismissed/declined directly in DB (lost event),
+//     heldWait transitions it to heldDeclined instead of parking forever (#2933.2),
+//   - a resumeEnded stopped babysit with an open heldAsked is not replaced by
+//     ResumeBabysits (#2932.5).
+func TestLostDeclinedOrDismissedHeldRequestRecoversOnStep(t *testing.T) {
+	t.Run("lost dismissed answer recovers in heldWait", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+			be.s.nowMS(), be.admin.User.ID, pr.ID))
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		be.finishHeld(job, protHeldCI, true)
+		if h := be.heldOf(); h == nil || h.State != heldAsked {
+			t.Fatalf("expected heldAsked, got %+v", h)
+		}
+
+		// Dismiss the request directly in DB, simulating a lost event on restart.
+		be.exec(fmt.Sprintf(`UPDATE requests SET state = '%s' WHERE id = %d`, RequestDismissed, be.heldOf().Request))
+		be.s.ResumeBabysits(be.ctx)
+		be.step()
+
+		if h := be.heldOf(); h == nil || h.State != heldDeclined {
+			t.Fatalf("held state after lost dismiss + step = %+v, want heldDeclined", h)
+		}
+		if b := be.babysit(); strings.Contains(b.Wait, "waits for your approval") {
+			t.Fatalf("babysit still parked waiting for approval after request dismissed: %s %q", b.State, b.Wait)
+		}
+	})
+
+	t.Run("resumeEnded stopped babysit with open heldAsked is not replaced", func(t *testing.T) {
+		be, pr, job := protHeldEnv(t)
+		be.exec(fmt.Sprintf(`UPDATE pull_requests SET armed_at = %d, armed_by = %d, armed_style = 'merge' WHERE id = %d`,
+			be.s.nowMS(), be.admin.User.ID, pr.ID))
+		be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "Changes CI."}`
+		be.finishHeld(job, protHeldCI, true)
+
+		old := be.babysit()
+		rawRounds, _ := json.Marshal(old.Rounds)
+		be.exec(fmt.Sprintf(`UPDATE babysits SET state = '%s', end_reason = '%s', ended_at = %d, rounds = '%s' WHERE id = %d`,
+			BabysitStopped, resumeEnded, be.s.nowMS(), strings.ReplaceAll(string(rawRounds), "'", "''"), old.ID))
+
+		be.s.ResumeBabysits(be.ctx)
+		if be.babysitCount() != 1 {
+			t.Fatalf("ResumeBabysits replaced resumeEnded babysit with open heldAsked: %d babysits", be.babysitCount())
+		}
+	})
 }

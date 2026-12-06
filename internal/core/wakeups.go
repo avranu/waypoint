@@ -250,7 +250,8 @@ func (s *Service) postToIdleSession(ctx context.Context, sessionID int64) {
 // postToSession is postToIdleSession; waiting also posts to a session that
 // stopped while its background work runs (stored as working, since that
 // work's report starts its next turn), as news about that work must (WP-605).
-func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bool) {
+// It reports whether a runner job was enqueued for the session.
+func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bool) bool {
 	skip := func(why string) {
 		var n int
 		if s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM session_messages WHERE session_id = ? AND state = 'queued' AND passive = 0 AND batch_until IS NULL`, sessionID).Scan(&n) == nil && n > 0 {
@@ -261,7 +262,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	var user, lastSeen int64
 	var stopped sql.NullInt64
 	if err := s.db.R.QueryRowContext(ctx, `SELECT cli_id, machine, state, user_id, agent, stopped_at, last_seen_at FROM agent_sessions WHERE id = ?`, sessionID).Scan(&cli, &machine, &state, &user, &agent, &stopped, &lastSeen); err != nil {
-		return
+		return false
 	}
 	if sessionState(state, lastSeen, s.nowMS()) == SessionEnded {
 		state = SessionEnded
@@ -270,24 +271,24 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	}
 	if state != SessionIdle || cli == "" || !cliSessionRE.MatchString(cli) {
 		skip("the session is " + state + " (a working agent reads it at its next stop; an ended one at its next start)")
-		return
+		return false
 	}
 	if p, err := s.sessionPause(ctx, user, agent); err != nil || p != nil {
 		skip("the agent is paused")
-		return
+		return false
 	}
 	if sessionLeftAlone(ctx, s.db.R, sessionID) {
 		skip("its person stopped Waypoint in the session")
-		return
+		return false
 	}
 	if !runnerOnline(ctx, s, user, machine) {
 		skip("no runner is online on " + machine)
-		return
+		return false
 	}
 	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 		WHERE m.session_id = ? AND m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL ORDER BY m.id`, sessionID)
 	if err != nil {
-		return
+		return false
 	}
 	var msgs []*SessionMessage
 	for rows.Next() {
@@ -300,19 +301,19 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	msgs = s.cancelEndedRoundMessages(ctx, sessionID, msgs)
 	reqs, err := s.loadRequests(ctx, SystemActor(), true, `r.session_id = ? AND r.user_id = ? AND r.delivered_at IS NULL AND r.batch_until IS NULL AND r.state IN ('`+strings.Join(decidedStates, "','")+`') ORDER BY r.id`, sessionID, user)
 	if err != nil {
-		return
+		return false
 	}
 	reqs = slices.DeleteFunc(reqs, func(r *Request) bool { return r.Via != "" || !r.wakes() })
 	if len(msgs) == 0 && len(reqs) == 0 {
-		return
+		return false
 	}
 	res, err := s.db.W.ExecContext(ctx, `INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, sessionID, s.nowMS())
 	if err != nil {
-		return
+		return false
 	}
 	batch, err := res.LastInsertId()
 	if err != nil {
-		return
+		return false
 	}
 	var sentMsgs []*SessionMessage
 	for _, m := range msgs {
@@ -335,7 +336,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		}
 	}
 	if len(sentMsgs) == 0 && len(sentReqs) == 0 {
-		return
+		return false
 	}
 	s.log.InfoContext(ctx, "session messages posted", "session", sessionID, "batch", batch, "messages", len(sentMsgs), "requests", len(sentReqs))
 	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs))})
@@ -347,7 +348,9 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		if marked {
 			restorePosted(ctx, s, sessionID, previousPostedAt, postedAt)
 		}
+		return false
 	}
+	return true
 }
 
 // cancelEndedBatchedNews cancels a session's batched review:/check: news
@@ -467,19 +470,26 @@ func (s *Service) sessionMessageJobFinished(ctx context.Context, e *Event) {
 // and nothing else comes back for it while the session stays idle.
 const repostNewsAfter = 2 * time.Minute
 
+const repostNewsBatchMax = 50
+
 // repostQueuedNews posts the audit and check news still queued to the idle
 // sessions that can take it now (WP-1370): the news a round waits on must
 // not depend on the one try made when it was queued. Sessions that are still
-// actively working (no Stop recorded) or timed out as ended are skipped so
-// they neither spam logs nor fill the 50-session window ahead of idle ones.
+// actively working (no Stop recorded), left alone, missing a CLI id, or timed
+// out as ended are filtered out up front, and paused/offline sessions are
+// skipped past in most-recently-seen order so they cannot fill the per-sweep
+// post cap ahead of live idle sessions.
 func (s *Service) repostQueuedNews(ctx context.Context) {
 	now := s.nowMS()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
+	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
 		WHERE m.state = 'queued' AND m.passive = 0 AND m.batch_until IS NULL
 		AND x.ended_at IS NULL AND x.state != ? AND x.last_seen_at > ?
+		AND x.cli_id != '' AND x.left_alone_at IS NULL
 		AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL))
 		AND m.created_at < ?
-		AND (m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%') LIMIT 50`,
+		AND (m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		GROUP BY m.session_id
+		ORDER BY x.last_seen_at DESC, m.session_id DESC`,
 		SessionEnded, now-sessionEndedAfter.Milliseconds(), SessionIdle, SessionWorking, now-repostNewsAfter.Milliseconds())
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
@@ -490,7 +500,13 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		s.log.WarnContext(ctx, "queued news to post again: read them", "err", err)
 		return
 	}
+	posted := 0
 	for _, id := range ids {
-		s.postToSession(ctx, id, true)
+		if s.postToSession(ctx, id, true) {
+			posted++
+			if posted >= repostNewsBatchMax {
+				break
+			}
+		}
 	}
 }

@@ -415,8 +415,8 @@ if [ -n "${run[cmd/wp]:-}" ] && [ ${#mine[@]} -gt 0 ] &&
   go build ${plain_build_flags[@]+"${plain_build_flags[@]}"} ./internal/core >/dev/null 2>&1 || true
 fi
 
-# Compile cmd/wp in the background once internal/core's -race compile has
-# finished so it overlaps with run_rest and internal/core test execution.
+# Compile cmd/wp in the background once internal/core's test-binary compile
+# has finished so it overlaps with run_rest and internal/core test execution.
 if [ -n "${run[cmd/wp]:-}" ] && [ "$wp_lanes" -gt 1 ] && [ "${#wp_weighted[@]}" -gt 1 ]; then
   go test -c ${build_flags[@]+"${build_flags[@]}"} -o "$tmp/wp.test" ./cmd/wp >"$tmp/wp-build.out" 2>&1 &
   wp_build_pid=$!

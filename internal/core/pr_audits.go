@@ -1005,10 +1005,34 @@ func (s *Service) unverifiedFollowUpNeeded(ctx context.Context, pr *PullRequest)
 	}
 	seen := map[int64]bool{}
 	var ids []int64
+	hasFailedNewest := false
 	for _, a := range newest {
 		if a.status == AuditDone && !seen[a.id] {
 			seen[a.id] = true
 			ids = append(ids, a.id)
+		} else if a.status == AuditFailed || a.status == AuditLimited {
+			hasFailedNewest = true
+		}
+	}
+	if hasFailedNewest {
+		// A failed or quota-limited follow-up audit on the current head must
+		// not hide the earlier done PR audit whose agent-marked fix still
+		// awaits verification.
+		rows, qerr := s.db.R.QueryContext(ctx, `SELECT id FROM code_audits
+			WHERE pr_id = ? AND purpose = '' AND status = ?
+			ORDER BY coalesce(finished_at, created_at) DESC, id DESC LIMIT 2`, pr.ID, AuditDone)
+		if qerr != nil {
+			return false, qerr
+		}
+		prevDone, serr := scanIDs(rows)
+		if serr != nil {
+			return false, serr
+		}
+		for _, did := range prevDone {
+			if !seen[did] {
+				seen[did] = true
+				ids = append(ids, did)
+			}
 		}
 	}
 	for _, cid := range carried {
@@ -1093,6 +1117,110 @@ func (s *Service) ensureVerifyingFollowUpAudit(ctx context.Context, pr *PullRequ
 	return s.retryFailedVerifyingAudit(ctx, pr)
 }
 
+type verifyRetryFail struct {
+	count           int
+	lastAt          int64
+	loggedExhausted bool
+}
+
+func (s *Service) getVerifyRetryFail(baseKey string) verifyRetryFail {
+	s.verifyRetryMu.Lock()
+	defer s.verifyRetryMu.Unlock()
+	if s.verifyRetryFails == nil {
+		return verifyRetryFail{}
+	}
+	return s.verifyRetryFails[baseKey]
+}
+
+func (s *Service) noteVerifyRetryFail(baseKey string) {
+	s.verifyRetryMu.Lock()
+	defer s.verifyRetryMu.Unlock()
+	if s.verifyRetryFails == nil {
+		s.verifyRetryFails = map[string]verifyRetryFail{}
+	}
+	f := s.verifyRetryFails[baseKey]
+	f.count++
+	f.lastAt = s.nowMS()
+	s.verifyRetryFails[baseKey] = f
+}
+
+func (s *Service) clearVerifyRetryFail(baseKey string) {
+	s.verifyRetryMu.Lock()
+	defer s.verifyRetryMu.Unlock()
+	delete(s.verifyRetryFails, baseKey)
+}
+
+func (s *Service) markVerifyRetryExhaustedLogged(baseKey string) bool {
+	s.verifyRetryMu.Lock()
+	defer s.verifyRetryMu.Unlock()
+	if s.verifyRetryFails == nil {
+		s.verifyRetryFails = map[string]verifyRetryFail{}
+	}
+	f := s.verifyRetryFails[baseKey]
+	if f.loggedExhausted {
+		return false
+	}
+	f.loggedExhausted = true
+	s.verifyRetryFails[baseKey] = f
+	return true
+}
+
+// sweepVerifyingFollowUpAudits retries failed or quota-limited canonical PR
+// audits whose cooldown has elapsed, including on unarmed or draft PRs that
+// have no active babysit (called from CheckAudits).
+func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
+	cutoff := s.nowMS() - verifyAuditRetryCooldown.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id FROM pull_requests p
+		JOIN code_audits a ON a.pr_id = p.id
+		WHERE p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
+			AND a.purpose = '' AND a.status IN (?, ?)
+			AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
+			AND coalesce(a.finished_at, a.created_at) <= ?
+		ORDER BY coalesce(a.finished_at, a.created_at) ASC
+		LIMIT 20`, AuditFailed, AuditLimited, cutoff)
+	if err != nil {
+		return
+	}
+	ids, err := scanIDs(rows)
+	if err != nil {
+		return
+	}
+	for _, prID := range ids {
+		pr, err := s.prByID(ctx, s.db.R, prID)
+		if err != nil {
+			continue
+		}
+		_, _ = s.ensureVerifyingFollowUpAudit(ctx, pr)
+	}
+}
+
+// verifyingAuditRetriesExhausted reports whether the canonical PR audit on
+// pr.HeadSHA has ended failed/limited and already reached verifyAuditMaxRetries
+// automatic retries (counting both recorded verify-retry rows and in-memory
+// pre-transaction retry failures).
+func (s *Service) verifyingAuditRetriesExhausted(ctx context.Context, pr *PullRequest) (failedID int64, totalRetries int, ok bool) {
+	if pr == nil || pr.HeadSHA == "" {
+		return 0, 0, false
+	}
+	baseKey := fmt.Sprintf(prAuditKey, pr.ID, strings.ToLower(pr.HeadSHA))
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM code_audits
+		WHERE request_key = ? AND pr_id = ? AND purpose = '' AND status IN (?, ?)`,
+		baseKey, pr.ID, AuditFailed, AuditLimited).Scan(&failedID); err != nil {
+		return 0, 0, false
+	}
+	var priorRetries int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM code_audits WHERE pr_id = ? AND request_key LIKE ?`,
+		pr.ID, baseKey+":verify-retry:%").Scan(&priorRetries); err != nil {
+		return 0, 0, false
+	}
+	fail := s.getVerifyRetryFail(baseKey)
+	totalRetries = priorRetries + fail.count
+	if totalRetries < verifyAuditMaxRetries {
+		return 0, 0, false
+	}
+	return failedID, totalRetries, true
+}
+
 // retryFailedVerifyingAudit retries a failed or quota-limited canonical
 // pr-audit on pr.HeadSHA when an earlier audit's agent-marked fix still waits
 // for verification, bounded by verifyAuditRetryCooldown and
@@ -1125,16 +1253,27 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 	}
 	for rows.Next() {
 		var ref, st string
-		if rows.Scan(&ref, &st) != nil {
-			continue
+		if err := rows.Scan(&ref, &st); err != nil {
+			_ = rows.Close()
+			if readFault(err) {
+				s.log.WarnContext(ctx, "scan pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+			}
+			return false, false
 		}
-		if !slices.ContainsFunc(heads, func(h string) bool { return sameSHA(ref, h) }) {
+		if !slices.ContainsFunc(heads, func(h string) bool { return kernel.SameSHA(ref, h) }) {
 			continue
 		}
 		if st != AuditFailed && st != AuditLimited {
 			_ = rows.Close()
 			return st == AuditQueued || st == AuditRunning, false
 		}
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read pull request audits before verifying retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		}
+		return false, false
 	}
 	_ = rows.Close()
 
@@ -1152,42 +1291,97 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		pr.ID, baseKey+":verify-retry:%").Scan(&priorRetries); err != nil {
 		return false, false
 	}
-	if priorRetries >= verifyAuditMaxRetries {
+	fail := s.getVerifyRetryFail(baseKey)
+	totalRetries := priorRetries + fail.count
+	if totalRetries >= verifyAuditMaxRetries {
+		if s.markVerifyRetryExhaustedLogged(baseKey) {
+			s.log.InfoContext(ctx, "verifying follow-up audit retries exhausted", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "status", failedStatus, "retries", totalRetries)
+		}
 		return false, false
 	}
-	if s.nowMS()-finishedAt < verifyAuditRetryCooldown.Milliseconds() {
+	lastAttemptAt := max(finishedAt, fail.lastAt)
+	if s.nowMS()-lastAttemptAt < verifyAuditRetryCooldown.Milliseconds() {
 		return false, true
 	}
 
+	failed, err := s.auditRow(ctx, failedID)
+	if err != nil {
+		if readFault(err) {
+			s.log.WarnContext(ctx, "read failed verifying audit for retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
+		}
+		s.noteVerifyRetryFail(baseKey)
+		return false, false
+	}
 	ledger, err := s.auditLedger(ctx, pr)
 	if err != nil {
+		s.log.WarnContext(ctx, "build ledger for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
+		s.noteVerifyRetryFail(baseKey)
 		return false, false
 	}
 	over, err := s.auditedBefore(ctx, pr)
 	if err != nil {
+		s.log.WarnContext(ctx, "read prior audited head for verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
+		s.noteVerifyRetryFail(baseKey)
 		return false, false
 	}
 	in := AuditInput{
-		PRID:           pr.ID,
-		Via:            "system",
-		owner:          owner,
-		head:           pr.HeadSHA,
-		ledger:         ledger,
-		over:           over,
-		requestKey:     baseKey,
-		replaceAuditID: failedID,
+		PRID:               pr.ID,
+		Via:                "system",
+		owner:              owner,
+		head:               pr.HeadSHA,
+		ledger:             ledger,
+		over:               over,
+		requestKey:         baseKey,
+		replaceAuditID:     failedID,
+		weakest:            failed.Weakest,
+		targetFamily:       failed.targetFamily,
+		noOpenLLMsFeedback: failed.noOpenLLMsFeedback,
 	}
-	if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil && pid != 0 {
-		if mm, _, hasMM := s.councilConfigFor(ctx, owner, pid, pr.Repo); hasMM && !mm.ReportOpenLLMs {
-			in.noOpenLLMsFeedback = true
+	if len(failed.chain) > 0 && (failed.targetFamily != "" || !s.isDefaultAuditModels(ctx, askedModels(failed))) {
+		in.chain = slices.Clone(failed.chain)
+	}
+	if !in.noOpenLLMsFeedback {
+		if pid, perr := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo); perr == nil && pid != 0 {
+			if mm, _, hasMM := s.councilConfigFor(ctx, owner, pid, pr.Repo); hasMM && !mm.ReportOpenLLMs {
+				in.noOpenLLMsFeedback = true
+			}
 		}
 	}
 	prep, existing, err := s.prepareAudit(ctx, SystemActor(), in)
-	if err != nil || existing != nil || prep == nil {
+	if err != nil {
+		s.log.WarnContext(ctx, "prepare verifying follow-up audit retry", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
+		s.noteVerifyRetryFail(baseKey)
 		return false, false
 	}
+	if existing != nil || prep == nil {
+		return false, false
+	}
+
+	unlock := s.auditLocks.lock(failedID)
+	cur, err := s.auditRow(ctx, failedID)
+	if err != nil || cur.requestKey != baseKey || (cur.Status != AuditFailed && cur.Status != AuditLimited) {
+		unlock()
+		return false, false
+	}
+	var newID int64
 	var inserted bool
 	err = s.write(ctx, SystemActor(), func(t *tx) error {
+		var prState, prHead string
+		if qerr := t.QueryRowContext(ctx, `SELECT state, head_sha FROM pull_requests WHERE id = ?`, pr.ID).Scan(&prState, &prHead); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				return nil
+			}
+			return qerr
+		}
+		if (prState != "open" && prState != "draft") || !kernel.SameSHA(prHead, prep.audit.Ref) {
+			return nil
+		}
+		var clashID int64
+		if qerr := t.QueryRowContext(ctx, `SELECT id FROM code_audits WHERE request_key = ? AND id != ?`, prep.requestKey, failedID).Scan(&clashID); qerr == nil {
+			return nil
+		} else if !errors.Is(qerr, sql.ErrNoRows) {
+			return qerr
+		}
 		res, err := t.ExecContext(ctx, `UPDATE code_audits
 			SET request_key = request_key || ':verify-retry:' || id
 			WHERE id = ? AND request_key = ? AND status IN (?, ?)`,
@@ -1198,19 +1392,24 @@ func (s *Service) retryFailedVerifyingAudit(ctx context.Context, pr *PullRequest
 		if n, _ := res.RowsAffected(); n == 0 {
 			return nil
 		}
-		if _, err := s.insertAuditTx(ctx, t, prep); err != nil {
+		newID, err = s.insertAuditTx(ctx, t, prep)
+		if err != nil {
 			return err
 		}
 		inserted = true
 		return nil
 	})
+	unlock()
 	if err != nil {
-		s.log.WarnContext(ctx, "retry verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "err", err)
+		s.log.WarnContext(ctx, "retry verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "audit", failedID, "err", err)
+		s.noteVerifyRetryFail(baseKey)
 		return false, false
 	}
 	if inserted {
+		s.clearVerifyRetryFail(baseKey)
 		s.clearPRAuditDeferred(ctx, pr.ID)
 		s.noteAuditHeadDiff(ctx, pr)
+		s.log.InfoContext(ctx, "retrying verifying follow-up audit", "repo", pr.Repo, "number", pr.Number, "pr", pr.ID, "replaced", failedID, "audit", newID, "attempt", totalRetries+1)
 		return true, false
 	}
 	return false, false
@@ -2327,8 +2526,13 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
-				a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+			if failedID, retries, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
+				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d failed after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, retries, failedID))
+			} else {
+				held = append(held, fmt.Sprintf("audit #%d has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
+					a.id, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+			}
 		}
 	}
 	carried, err := s.carriedAudits(ctx, prID)
@@ -2359,8 +2563,13 @@ func (s *Service) auditHolds(ctx context.Context, prID, going int64) ([]string, 
 			return nil, "", err
 		}
 		if len(unverified) > 0 {
-			held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
-				cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+			if failedID, retries, exhausted := s.verifyingAuditRetriesExhausted(ctx, pr); exhausted {
+				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s); automatic follow-up audit #%d failed after %d retries: re-run with wp audit rerun %d, push a new commit, or have a person confirm",
+					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", "), failedID, retries, failedID))
+			} else {
+				held = append(held, fmt.Sprintf("audit #%d, carried from the review before the pull request opened, has %d finding%s marked fixed by an agent without a verifying follow-up audit (%s): push the fix and wait for the follow-up audit, or have a person confirm",
+					cid, len(unverified), plural(len(unverified)), strings.Join(unverified, ", ")))
+			}
 		}
 	}
 	switch {
