@@ -136,7 +136,7 @@ func (s *Service) fileSummaryAsks(ctx context.Context, t *tx, actor *Actor, x *A
 	}
 	reqID, _, err := s.createRequestTx(ctx, t, actor, x, RequestInput{Kind: RequestQuestion, Title: title, Source: requestAuto, Body: b.String(), Questions: qs}, at)
 	if IsInvalid(err) {
-		s.log.WarnContext(ctx, "summary asks refused", "session", x.ID, "summary", summaryID, "full", errors.Is(err, errRequestsFull), "err", err)
+		s.log.WarnContext(ctx, "summary asks refused", "session", x.ID, "summary", summaryID, "err", err)
 		return nil
 	}
 	if err != nil {

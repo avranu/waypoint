@@ -153,9 +153,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			return false
 		}
 	case heldAsked:
-		// Decided, but not yet reflected in the round (e.g., an event lost in a
-		// restart or a transient read failure when pushing).
-		approved, declined := s.heldRequestDecision(ctx, h)
+		// Approved, but not pushed yet: its push couldn't be started when the
+		// answer came (a failed read), or the answer's event was missed.
+		reqState, approved := s.heldRequestStatus(ctx, h)
 		if approved {
 			h.Why = "a person approved it"
 			s.applyHeld(ctx, b, pr, r, true)
@@ -165,7 +165,9 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 			s.setState(ctx, b, pr, BabysitWatching, fmt.Sprintf("round %d's change to protected files (%s) was approved, and pushing it waits until its owner's access can be read (the next step tries again)", r.N, files))
 			return true
 		}
-		if declined {
+		if reqState != "" && reqState != RequestOpen {
+			// The request was already closed (answered "Leave it", dismissed,
+			// withdrawn, or expired), so the round is no longer waiting on it.
 			h.State = heldDeclined
 			s.saveRounds(ctx, b)
 			return false
@@ -182,29 +184,26 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 }
 
 // heldRequestDecision reads whether the request h filed was already answered
-// "Push it" (approved) or answered otherwise / dismissed (declined).
+// "Push it" (approved) or closed any other way (declined: answered otherwise,
+// dismissed, withdrawn, or expired).
 func (s *Service) heldRequestDecision(ctx context.Context, h *HeldEdit) (approved, declined bool) {
+	state, approved := s.heldRequestStatus(ctx, h)
+	return approved, !approved && state != "" && state != RequestOpen
+}
+
+// heldRequestStatus reads h's request state and whether it was answered "Push it".
+func (s *Service) heldRequestStatus(ctx context.Context, h *HeldEdit) (state string, approved bool) {
 	if h == nil || h.Request == 0 {
-		return false, false
+		return "", false
 	}
-	var state, answer string
+	var answer string
 	if err := s.db.R.QueryRowContext(ctx, `SELECT state, answer FROM requests WHERE id = ?`, h.Request).Scan(&state, &answer); err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "read a held change's request", "request", h.Request, "err", err)
 		}
-		return false, false
+		return "", false
 	}
-	switch state {
-	case RequestAnswered:
-		if strings.EqualFold(strings.TrimSpace(answer), heldPush) {
-			return true, false
-		}
-		return false, true
-	case RequestDismissed:
-		return false, true
-	default:
-		return false, false
-	}
+	return state, state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
 }
 
 // heldKey is the key of a round's request.
@@ -354,7 +353,12 @@ func (s *Service) saveRounds(ctx context.Context, b *Babysit) {
 // step to try again (heldWait), and is returned.
 func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *BabysitRound) error {
 	h := r.Held
-	defer s.saveRounds(ctx, b)
+	saved := false
+	defer func() {
+		if !saved {
+			s.saveRounds(ctx, b)
+		}
+	}()
 	if h.Request != 0 {
 		h.State = heldAsked
 		return nil
@@ -442,6 +446,9 @@ func (s *Service) askHeld(ctx context.Context, b *Babysit, pr *PullRequest, r *B
 		return err
 	}
 	h.State, h.Request = heldAsked, q.ID
+	s.saveRounds(ctx, b)
+	saved = true
+	s.nudgeBabysitStaleRequests()
 	return nil
 }
 
@@ -621,6 +628,7 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 	if state != RequestAnswered && state != RequestDismissed {
 		return
 	}
+	stale, _ := e.Data["stale"].(bool)
 	id, _ := e.Data["request"].(int64)
 	var key, answer string
 	if id == 0 || s.db.R.QueryRowContext(ctx, `SELECT tool_use_id, answer FROM requests WHERE id = ?`, id).Scan(&key, &answer) != nil {
@@ -646,7 +654,7 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 		s.log.InfoContext(ctx, "held approval skipped: babysit already ended", "pr", prID, "babysit", bid, "request", id, "state", bState, "end_reason", endReason)
 		return
 	}
-	push := state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
+	push := !stale && state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
 	s.goBG(func() {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		unlock := s.babysitLocks.lock(prID)
@@ -690,7 +698,9 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 				r.Held.State = heldDeclined
 				s.saveRounds(bg, b)
 			}
-			s.nudgeBabysit(prID, true)
+			if !stale {
+				s.nudgeBabysit(prID, true)
+			}
 		}
 	})
 }
