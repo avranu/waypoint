@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { Link, useNavigate, useParams } from '@tanstack/react-router'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import clsx from 'clsx'
@@ -737,6 +737,7 @@ function LinkWork({
   const refresh = useRefresh()
   const [q, setQ] = useState('')
   const [active, setActive] = useState(0)
+  const listRef = useRef<HTMLUListElement>(null)
   const dq = useDebounced(q.trim(), 180)
   const list = useQuery({
     ...goalWorkQuery(goal, project, dq),
@@ -777,6 +778,9 @@ function LinkWork({
   const items = list.data?.items ?? []
   const at = Math.min(active, Math.max(0, items.length - 1))
   const searching = q.trim() !== dq || list.isPlaceholderData
+  useEffect(() => {
+    listRef.current?.querySelector(`[data-idx="${at}"]`)?.scrollIntoView({ block: 'nearest' })
+  }, [at])
   return (
     <div
       className="space-y-2 rounded-lg border border-line bg-sunken/40 p-2.5"
@@ -863,6 +867,7 @@ function LinkWork({
         </p>
       ) : (
         <ul
+          ref={listRef}
           className={clsx(
             'max-h-80 divide-y divide-line overflow-y-auto transition-opacity',
             searching && 'opacity-60',
@@ -874,6 +879,7 @@ function LinkWork({
             return (
               <li
                 key={k}
+                data-idx={idx}
                 onMouseEnter={(e) => {
                   setActive(idx)
                   peekHandlers?.onMouseEnter?.(e)

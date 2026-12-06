@@ -348,9 +348,6 @@ func (s *Server) suggest(w http.ResponseWriter, r *http.Request) (any, error) {
 	if id, err := strconv.ParseInt(v.Get("source_id"), 10, 64); err == nil && id > 0 {
 		req.Context.SourceID = id
 	}
-	if id, err := strconv.ParseInt(v.Get("goal_id"), 10, 64); err == nil && id > 0 {
-		req.Context.GoalID = id
-	}
 	if k := v.Get("kinds"); k != "" {
 		req.Kinds = []string{k}
 	}

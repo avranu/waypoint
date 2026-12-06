@@ -292,36 +292,48 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 	args = append(args, vargs...)
 	args = append(args, n.ID)
 
-	// Allow an explicit cross-project key lookup (e.g. OTHER-42) when the user
-	// types a full issue key; otherwise stay scoped to the goal's project subtree.
+	// Allow an explicit cross-project key lookup (e.g. OTHER-42) or exact title
+	// match on another visible project (consistent with Service.Suggest);
+	// otherwise stay scoped to the goal's project subtree.
 	var exactKeyID int64
 	if plan.Key.FullKey != "" {
 		if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
 			exactKeyID = id
 		}
 	}
+	var scopeOr []string
+	scopeOr = append(scopeOr, `i.project_id IN (`+idList(len(subtree))+`)`)
+	args = append(args, anyIDs(subtree)...)
 	if exactKeyID != 0 {
-		where = append(where, `(i.project_id IN (`+idList(len(subtree))+`) OR i.id = ?)`)
-		args = append(args, anyIDs(subtree)...)
+		scopeOr = append(scopeOr, `i.id = ?`)
 		args = append(args, exactKeyID)
+	}
+	if q != "" && len(plan.RawExact) >= 2 {
+		scopeOr = append(scopeOr, `lower(i.title) = ?`)
+		args = append(args, strings.ToLower(plan.RawExact))
+	}
+	if len(scopeOr) == 1 {
+		where = append(where, scopeOr[0])
 	} else {
-		where = append(where, `i.project_id IN (`+idList(len(subtree))+`)`)
-		args = append(args, anyIDs(subtree)...)
+		where = append(where, `(`+strings.Join(scopeOr, " OR ")+`)`)
 	}
 
+	var orderParts []string
+	var orderArgs []any
 	if q != "" {
 		var matchOr []string
+		var matchArgs []any
 		if exactKeyID != 0 {
 			matchOr = append(matchOr, `i.id = ?`)
-			args = append(args, exactKeyID)
+			matchArgs = append(matchArgs, exactKeyID)
 		}
 		if plan.Key.PrefixKey != "" {
 			matchOr = append(matchOr, `(p.key || '-' || i.number) LIKE ? ESCAPE '\' COLLATE NOCASE`)
-			args = append(args, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)+"%")
+			matchArgs = append(matchArgs, strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)+"%")
 		}
 		if plan.Key.Number > 0 && plan.Key.Project == "" {
 			matchOr = append(matchOr, `i.number = ?`, `CAST(i.number AS TEXT) LIKE ?`)
-			args = append(args, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
+			matchArgs = append(matchArgs, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
 		}
 		switch {
 		case plan.FTSMatch != "":
@@ -335,7 +347,7 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 		case plan.NeedsSQLFilter:
 			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				matchOr = append(matchOr, cond)
-				args = append(args, fa...)
+				matchArgs = append(matchArgs, fa...)
 			}
 		}
 		for _, lit := range plan.LiteralRequired {
@@ -344,18 +356,37 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 		}
 		if len(matchOr) > 0 {
 			where = append(where, `(`+strings.Join(matchOr, " OR ")+`)`)
+			args = append(args, matchArgs...)
+		} else if plan.ExcludeFTS == "" && len(plan.LiteralRequired) == 0 {
+			// Punctuation-only query with no matchable term (e.g. "(", "/", "-"):
+			// return no matches rather than dumping the open backlog (3010.7).
+			return out, nil
+		}
+		// Order SQL candidate window by relevance before LIMIT goalWorkScan so
+		// older exact matches are never cut off ahead of Go scoring (3010.15).
+		if exactKeyID != 0 {
+			orderParts = append(orderParts, `(i.id = ?) DESC`)
+			orderArgs = append(orderArgs, exactKeyID)
+		}
+		if raw := strings.ToLower(plan.RawExact); len(raw) >= 2 {
+			orderParts = append(orderParts, `(lower(i.title) = ?) DESC`, `(instr(lower(i.title), ?) > 0) DESC`)
+			orderArgs = append(orderArgs, raw, raw)
+		}
+		if bmExpr != "0.0" {
+			orderParts = append(orderParts, bmExpr+` ASC`)
 		}
 	} else {
 		where = append(where, `NOT EXISTS (SELECT 1 FROM goal_dismissals d WHERE d.src_type = 'issue' AND d.src_id = i.id AND d.goal_id = ?)`)
 		args = append(args, n.ID)
 	}
+	orderParts = append(orderParts, `i.id DESC`)
 
 	// #nosec G202 -- vis, draftsHidden, and idList are fixed SQL fragments with bound ? placeholders
 	query := `SELECT i.id, p.key || '-' || i.number, i.title, i.description, coalesce(gt.grounding, ''), ` + bmExpr + ` FROM issues i
 		JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
 		LEFT JOIN goal_traces gt ON gt.item_type = 'issue' AND gt.item_id = i.id` + joinSQL + `
-		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY i.id DESC LIMIT ?`
-	allArgs := append(append(joinArgs, args...), goalWorkScan)
+		WHERE ` + strings.Join(where, " AND ") + ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`
+	allArgs := append(append(append(joinArgs, args...), orderArgs...), goalWorkScan)
 	rows, err := s.db.R.QueryContext(ctx, query, allArgs...)
 	if err != nil {
 		return nil, err

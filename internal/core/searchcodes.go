@@ -326,9 +326,14 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 		}
 		where, args = append(where, "r.project_id IN ("+placeholders(len(ids))+")"), append(args, int64Args(ids)...)
 	}
+	orderSQL := `r.id DESC`
+	if !rawMode && len(plan.RawExact) >= 2 {
+		orderSQL = `(instr(lower(r.title), ?) > 0) DESC, r.id DESC`
+		args = append(args, strings.ToLower(plan.RawExact))
+	}
 	// #nosec G202 -- fixed conditions and ? placeholders
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.number, p.key, r.title, r.body, r.answer, r.note, r.kind, r.state, r.updated_at, r.payload
-		FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE `+strings.Join(where, " AND ")+` ORDER BY r.id DESC LIMIT 300`, args...)
+		FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderSQL+` LIMIT 300`, args...)
 	if err != nil {
 		return SearchGroup{}, err
 	}

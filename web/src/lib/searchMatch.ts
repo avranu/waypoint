@@ -217,6 +217,22 @@ export function parseSearchQuery(rawInput: string): SearchPlan {
 const isWordChar = (ch: string) => /[\p{L}\p{N}]/u.test(ch)
 const hasIndexed = (s: string) => /[\p{L}\p{N}]/u.test(s)
 
+/** Mirrors searchquery.ShortWord: <= 2 letters/digits and no CJK/Thai runes. */
+function isShortWord(w: string): boolean {
+  let n = 0
+  for (const ch of w) {
+    if (
+      /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}\p{Script=Thai}]/u.test(
+        ch,
+      )
+    ) {
+      return false
+    }
+    if (isWordChar(ch)) n++
+  }
+  return n <= 2
+}
+
 function containsWordBounded(haystack: string, needle: string): boolean {
   if (!haystack || !needle) return false
   const needStart = isWordChar(needle[0])
@@ -253,15 +269,31 @@ function containsTokenPhrase(haystack: string, needle: string): boolean {
   return false
 }
 
+function containsTokenPrefix(haystack: string, needle: string): boolean {
+  const ht = splitTokens(haystack)
+  const nt = splitTokens(needle)
+  if (!nt.length || nt.length > ht.length) return false
+  for (let i = 0; i <= ht.length - nt.length; i++) {
+    let ok = true
+    for (let j = 0; j < nt.length; j++) {
+      if (j === nt.length - 1 ? !ht[i + j].startsWith(nt[j]) : ht[i + j] !== nt[j]) {
+        ok = false
+        break
+      }
+    }
+    if (ok) return true
+  }
+  return false
+}
+
 function termMatches(text: string, quoted: boolean, lowerHaystack: string): boolean {
   const needle = text.toLowerCase().trim()
   if (!needle) return true
   if (!hasIndexed(needle)) return quoted ? lowerHaystack.includes(needle) : true
-  if (quoted) {
+  if (quoted || isShortWord(needle)) {
     return containsWordBounded(lowerHaystack, needle) || containsTokenPhrase(lowerHaystack, needle)
   }
-  if (lowerHaystack.includes(needle)) return true
-  return containsTokenPhrase(lowerHaystack, needle)
+  return lowerHaystack.includes(needle) || containsTokenPrefix(lowerHaystack, needle)
 }
 
 function evalNode(node: Node, lowerHaystack: string): boolean {
@@ -285,32 +317,37 @@ export function scoreMatch(plan: SearchPlan, label: string, keywords = ''): numb
 
   const lRaw = plan.rawExact.toLowerCase()
   const lOrig = plan.raw.toLowerCase()
-  let score = 10
+  let score = 0
 
-  if (lLabel === lRaw || lLabel === lOrig) score += 500
-  else if (lRaw && lLabel.startsWith(lRaw)) score += 260
-  else if (lRaw && containsWordBounded(lLabel, lRaw)) score += 220
-  else if (lRaw && lLabel.includes(lRaw)) score += 160
-
-  if (lOrig !== lRaw && lLabel.includes(lOrig)) score += 100
+  // Mirror Go searchquery.ScoreCandidate weights so client-filtered pickers
+  // produce the same ranking as server-side search (3010.16).
+  if (lLabel && (lLabel === lRaw || lLabel === lOrig)) score += 500
+  if (lRaw.length >= 2 && lLabel) {
+    if (containsWordBounded(lLabel, lRaw)) score += 260
+    else if (lLabel.includes(lRaw)) score += 180
+    if (lOrig !== lRaw && lLabel.includes(lOrig)) score += 120
+  }
 
   let exactCount = 0
-  let anyLabelCount = 0
+  let prefixCount = 0
   let total = 0
   for (const p of plan.positives) {
     if (!hasIndexed(p.text)) continue
     total++
+    if (p.quoted) {
+      if (containsWordBounded(lLabel, p.text)) score += 200
+      else if (lLabel.includes(p.text)) score += 140
+    }
     if (containsWordBounded(lLabel, p.text)) {
       exactCount++
-      anyLabelCount++
-    } else if (lLabel.includes(p.text)) {
-      anyLabelCount++
+    } else if (lLabel.includes(p.text) || containsTokenPrefix(lLabel, p.text)) {
+      prefixCount++
     }
   }
   if (total > 0) {
-    score += (exactCount / total) * 140
-    score += (anyLabelCount / total) * 50
-    if (exactCount === total) score += 45
+    score += (exactCount / total) * 150
+    score += ((exactCount + prefixCount) / total) * 55
+    if (exactCount === total) score += 50
   }
   return score
 }

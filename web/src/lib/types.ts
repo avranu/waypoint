@@ -1816,7 +1816,6 @@ export interface SuggestParams {
   source_issue?: string
   source_type?: string
   source_id?: number
-  goal_id?: number
   rel?: string
   subkind?: string
   exclude?: string[]

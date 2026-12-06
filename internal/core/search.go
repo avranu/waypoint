@@ -144,6 +144,10 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 					c.jargs = append(c.jargs, plan.PositiveFTS)
 				}
 			}
+		default:
+			if len(plan.LiteralRequired) == 0 {
+				c.add(`0`)
+			}
 		}
 		for _, lit := range plan.LiteralRequired {
 			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0 OR EXISTS (SELECT 1 FROM comments cm WHERE cm.issue_id = i.id AND instr(lower(cm.body), ?) > 0))`, lit, lit, lit)
@@ -734,10 +738,30 @@ func (s *Service) compileTerm(ctx context.Context, actor *Actor, t wql.Term, now
 		}
 		return "(" + strings.Join(parts, " OR ") + ")", args, nil
 	case "text":
-		if m := ftsQuery(vals); m != "" {
-			return "i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)", []any{m}, nil
+		plan := searchquery.Parse(strings.Join(vals, " "))
+		var parts []string
+		var args []any
+		switch {
+		case plan.FTSMatch != "":
+			parts = append(parts, "i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
+			args = append(args, plan.FTSMatch)
+		case plan.ExcludeFTS != "":
+			parts = append(parts, "i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
+			args = append(args, plan.ExcludeFTS)
+		case plan.NeedsSQLFilter:
+			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+				parts = append(parts, cond)
+				args = append(args, fa...)
+			}
 		}
-		return "", nil, nil
+		for _, lit := range plan.LiteralRequired {
+			parts = append(parts, "(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)")
+			args = append(args, lit, lit)
+		}
+		if len(parts) == 0 {
+			return "0", nil, nil
+		}
+		return "(" + strings.Join(parts, " AND ") + ")", args, nil
 	}
 	return "", nil, invalid("unknown filter %q (see /api/v1/help/query)", t.Key)
 }
@@ -861,6 +885,9 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	c, err := s.compileQuery(ctx, actor, q, projectID)
 	if err != nil {
 		return nil, err
+	}
+	if strings.TrimSpace(p.Query) != "" && q.Expr == nil && len(q.Order) == 0 && p.RawFTS == "" {
+		c.add(`0`)
 	}
 	score := c.score
 	if p.RawFTS != "" {

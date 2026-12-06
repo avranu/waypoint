@@ -384,26 +384,14 @@ func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words string
 	for i, p := range pages {
 		ids[i] = p.ID
 	}
-	rank := map[int64]int{}
 	snips := map[int64]string{}
 	if m != "" && len(ids) > 0 {
+		// Preserve ListPages's exact-title > exact-phrase > BM25 > position
+		// ordering; only fetch snippets here (3010.1).
 		// #nosec G202 -- only ? placeholders are joined in
-		rows, err := s.db.R.QueryContext(ctx, `SELECT rowid, snippet(page_search, 1, '⟦', '⟧', '…', 12) FROM page_search
-			WHERE page_search MATCH ? AND rowid IN (`+placeholders(len(ids))+`) ORDER BY bm25(page_search, 10.0, 1.0)`, append([]any{m}, int64Args(ids)...)...)
-		if err == nil {
-			n := 0
-			for rows.Next() {
-				var id int64
-				var snip string
-				if rows.Scan(&id, &snip) == nil {
-					rank[id], snips[id] = n, cleanSnippet(snip)
-					n++
-				}
-			}
-			rows.Close()
-		}
+		snips = s.snippets(ctx, `SELECT rowid, snippet(page_search, 1, '⟦', '⟧', '…', 12) FROM page_search
+			WHERE page_search MATCH ? AND rowid IN (`+placeholders(len(ids))+`)`, append([]any{m}, int64Args(ids)...)...)
 	}
-	slices.SortStableFunc(pages, func(a, b *Page) int { return rank[a.ID] - rank[b.ID] })
 	g := SearchGroup{Total: len(pages)}
 	for _, p := range pages {
 		if len(g.Hits) >= limit {

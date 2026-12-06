@@ -79,12 +79,6 @@ func (s *Service) suggestRelations(ctx context.Context, actor *Actor, ref string
 	for id := range nb.directExcluded {
 		skip[id] = true
 	}
-	for id := range nb.ancestors {
-		skip[id] = true
-	}
-	for id := range nb.descendants {
-		skip[id] = true
-	}
 	named := map[int64]bool{}
 	for _, r := range d.Relations {
 		skip[r.Issue.ID] = true

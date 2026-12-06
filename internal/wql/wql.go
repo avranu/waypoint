@@ -174,14 +174,41 @@ func Parse(s string) (Query, error) {
 }
 
 func buildRawText(toks []token) string {
-	// Include tokens that aren't key:value terms; drop leading/trailing orphan
-	// boolean operators left behind when filter terms were removed.
+	// Keep non-filter tokens, then prune empty parenthesized groups and orphan
+	// boolean operators left behind when key:value terms were removed (e.g.
+	// `type:bug AND "A/B test"` -> `"A/B test"`, `(type:bug OR type:epic) login` -> `login`).
 	var kept []token
 	for _, tk := range toks {
 		if tk.kind == tokTerm {
 			continue
 		}
 		kept = append(kept, tk)
+	}
+	isBinOp := func(k tokKind) bool { return k == tokAnd || k == tokOr }
+	for changed := true; changed; {
+		changed = false
+		var next []token
+		for i := 0; i < len(kept); i++ {
+			tk := kept[i]
+			// Drop empty parens "()" left by removed filter groups.
+			if tk.kind == tokLParen && i+1 < len(kept) && kept[i+1].kind == tokRParen {
+				i++
+				changed = true
+				continue
+			}
+			// Drop leading binary op or binary op immediately after "(".
+			if isBinOp(tk.kind) && (len(next) == 0 || next[len(next)-1].kind == tokLParen || isBinOp(next[len(next)-1].kind)) {
+				changed = true
+				continue
+			}
+			// Drop binary op or unary NOT/- right before ")" or at the very end.
+			if (isBinOp(tk.kind) || tk.kind == tokNot || tk.kind == tokMinus) && (i+1 >= len(kept) || kept[i+1].kind == tokRParen) {
+				changed = true
+				continue
+			}
+			next = append(next, tk)
+		}
+		kept = next
 	}
 	hasText := false
 	for _, tk := range kept {
@@ -193,7 +220,6 @@ func buildRawText(toks []token) string {
 	if !hasText {
 		return ""
 	}
-	// Rejoin preserving spacing cleanly.
 	var b strings.Builder
 	for i, tk := range kept {
 		if tk.raw == "" {
@@ -345,6 +371,28 @@ func tokenize(s string) ([]token, error) {
 						tk.values = append(tk.values, v)
 					}
 					k = n
+				} else if k < len(rs) && rs[k] == '(' {
+					// Read balanced parenthesized value (e.g. text:(a OR b)) so spaces
+					// inside parens stay part of the value and outer OR/AND stays intact.
+					m := k + 1
+					depth := 1
+					for m < len(rs) && depth > 0 {
+						if rs[m] == '"' {
+							_, m = readQuoted(rs, m)
+							continue
+						}
+						switch rs[m] {
+						case '(':
+							depth++
+						case ')':
+							depth--
+						}
+						m++
+					}
+					if v := strings.TrimSpace(string(rs[k:m])); v != "" {
+						tk.values = append(tk.values, v)
+					}
+					k = m
 				} else {
 					m := k
 					parenDepth := 0

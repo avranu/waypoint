@@ -268,7 +268,6 @@ export const q = {
             source_issue: params.source_issue,
             source_type: params.source_type,
             source_id: params.source_id,
-            goal_id: params.goal_id,
             rel: params.rel,
             subkind: params.subkind,
             exclude: params.exclude?.length ? params.exclude.join(',') : undefined,

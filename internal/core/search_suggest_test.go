@@ -238,8 +238,8 @@ func TestSuggestContextScopingAndRelationProximity(t *testing.T) {
 	idxNovel := slices.Index(gotKeys, novel.Key)
 	idxChild := slices.Index(gotKeys, relChild.Key)
 	idxHop2 := slices.Index(gotKeys, hop2.Key)
-	if idxNovel < 0 || (idxChild >= 0 && idxNovel > idxChild) || (idxHop2 >= 0 && idxNovel > idxHop2) {
-		t.Errorf("novel %s (idx %d) must rank above child-of-related %s (idx %d) and 2-hop %s (idx %d): %v",
+	if idxNovel < 0 || idxChild < 0 || idxHop2 < 0 || idxNovel > idxChild || idxNovel > idxHop2 {
+		t.Errorf("novel %s (idx %d) must appear and rank above child-of-related %s (idx %d) and 2-hop %s (idx %d): %v",
 			novel.Key, idxNovel, relChild.Key, idxChild, hop2.Key, idxHop2, gotKeys)
 	}
 	if idxChild >= 0 && byKey[relChild.Key].Proximity != "indirect" {
@@ -298,6 +298,7 @@ func TestSuggestContextScopingAndRelationProximity(t *testing.T) {
 
 	// 5. Parent mode excludes self AND deeper descendants (grandchildren), hard-scopes to project,
 	//    and puts epics before plain tasks.
+	topEpic := e.issue(e.admin, IssueInput{Project: projA.Key, Type: "epic", Title: "Top-level Billing Epic"})
 	grandChild := e.issue(e.admin, IssueInput{Project: projA.Key, Parent: relChild.Key, Title: "Grandchild subtask"})
 	resParent, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
 		Context: SuggestContext{Mode: "parent", Project: projA.Key, SourceIssue: relEpic.Key},
@@ -305,13 +306,26 @@ func TestSuggestContextScopingAndRelationProximity(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, it := range resParent.Items {
+	if len(resParent.Items) == 0 {
+		t.Fatalf("parent mode returned 0 items, expected at least %s", topEpic.Key)
+	}
+	topEpicIdx, novelParentIdx := -1, -1
+	for idx, it := range resParent.Items {
 		if it.Key == relEpic.Key || it.Key == relChild.Key || it.Key == grandChild.Key {
 			t.Errorf("parent suggestions must exclude self/descendants, found %s", it.Key)
 		}
 		if it.ProjectKey != projA.Key {
 			t.Errorf("parent mode must hard-scope to %s, found %s (%s)", projA.Key, it.Key, it.ProjectKey)
 		}
+		if it.Key == topEpic.Key {
+			topEpicIdx = idx
+		}
+		if it.Key == novel.Key {
+			novelParentIdx = idx
+		}
+	}
+	if topEpicIdx < 0 || (novelParentIdx >= 0 && topEpicIdx > novelParentIdx) {
+		t.Errorf("parent mode should include epic %s (idx %d) ahead of plain task %s (idx %d)", topEpic.Key, topEpicIdx, novel.Key, novelParentIdx)
 	}
 
 	// 6. Access control: an outsider cannot see Alpha tasks via Suggest.
@@ -539,5 +553,249 @@ func TestAudit3011SearchAndSuggestFixes(t *testing.T) {
 	}
 	if !slices.Equal(paged, fullKeys) {
 		t.Errorf("3011.4: paginated order (len %d) diverged from single-page order (len %d)", len(paged), len(fullKeys))
+	}
+}
+
+// Audit #3010 regressions:
+//   - 3010.1: SearchAll pages preserves exact-title-first order instead of BM25-only re-sort.
+//   - 3010.2: Bare number query ("1") does NOT promote cross-project #1 as exactCross.
+//   - 3010.4: Design/glossary/page suggestions honor soft/hard project scoping & AllowCrossProject.
+//   - 3010.5: SuggestRelations keeps explicit stated dependency on a grandparent ancestor.
+//   - 3010.6/3010.7: Punctuation-only queries ("/", "(", "-") return empty consistently.
+//   - 3010.9: GoalWork with NeedsSQLFilter + LiteralRequired executes cleanly with exact arg binding.
+//   - 3010.11: ListDesign/ListGlossary with mixed FTS + punctuation literal (`foo "->"`) enforces both.
+//   - 3010.12: WQL filter + operator (`type:bug AND "A/B test"`) strips dangling operator cleanly.
+//   - 3010.13: In-project exact key does not flip explicitCrossProject for other results.
+//   - 3010.20: GoalWork surfaces cross-project exact title match.
+//   - 3010.22: WQL grouped `text:(a OR b) OR c` parses and executes cleanly.
+func TestAudit3010Fixes(t *testing.T) {
+	e := newEnv(t)
+	projA := e.project(e.admin, "Alpha", "kanban")
+	projB := e.project(e.admin, "Beta", "kanban")
+
+	// --- 3010.1: SearchAll pages preserves exact-title-first ranking ---
+	cat := "reference"
+	exactTitle, exactBody := "test", "Short summary."
+	pgExact, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &exactTitle, Body: &exactBody, Category: &cat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	denseTitle, denseBody := "testing guide", "testing testing testing testing testing testing testing testing"
+	pgDense, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &denseTitle, Body: &denseBody, Category: &cat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allPages, err := e.s.SearchAll(e.ctx, e.admin, AllQuery{Text: "test", Kinds: []string{"pages"}, Projects: []string{projA.Key}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(allPages.Groups) != 1 || len(allPages.Groups[0].Hits) < 2 || allPages.Groups[0].Hits[0].ID != pgExact.ID {
+		t.Errorf("3010.1: SearchAll pages(\"test\") = %+v, want exact title %d before dense %d", allPages.Groups, pgExact.ID, pgDense.ID)
+	}
+
+	// --- 3010.2: Bare number stays scoped to current project ---
+	a1 := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Alpha first task"})
+	b1 := e.issue(e.admin, IssueInput{Project: projB.Key, Title: "Beta first task"})
+	resBareNum, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "1",
+		Context: SuggestContext{Mode: "general", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resBareNum.Items) == 0 || resBareNum.Items[0].Key != a1.Key {
+		t.Fatalf("3010.2: Suggest(1, project=%s) = %+v, want %s first", projA.Key, resBareNum.Items, a1.Key)
+	}
+	for _, it := range resBareNum.Items {
+		if it.Key == b1.Key {
+			t.Errorf("3010.2: bare number '1' in %s leaked cross-project %s", projA.Key, b1.Key)
+		}
+	}
+
+	// --- 3010.4: Design / glossary / page suggestions honor AllowCrossProject=false & project scope ---
+	dTitleA, dKind := "Retry Strategy", "note"
+	dNoteA, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dTitleA, Kind: &dKind, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dTitleB := "Retry Strategy Beta"
+	dNoteB, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dTitleB, Kind: &dKind, Project: &projB.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	allowFalse := false
+	resDesignNoCross, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Retry Strategy",
+		Kinds:   []string{KDesign},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+		Options: SuggestOptions{AllowCrossProject: &allowFalse},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, it := range resDesignNoCross.Items {
+		if it.ID == dNoteB.ID {
+			t.Errorf("3010.4: design suggestion leaked cross-project note %d when AllowCrossProject=false", dNoteB.ID)
+		}
+	}
+	if len(resDesignNoCross.Items) == 0 || resDesignNoCross.Items[0].ID != dNoteA.ID {
+		t.Errorf("3010.4: expected in-project design %d first, got %+v", dNoteA.ID, resDesignNoCross.Items)
+	}
+	// Exact title cross-project escape hatch still works when AllowCrossProject is not false.
+	resDesignCrossExact, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   dTitleB,
+		Kinds:   []string{KDesign},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resDesignCrossExact.Items) == 0 || resDesignCrossExact.Items[0].ID != dNoteB.ID {
+		t.Errorf("3010.4: exact cross-project design title should surface %d, got %+v", dNoteB.ID, resDesignCrossExact.Items)
+	}
+
+	// --- 3010.5: SuggestRelations keeps explicit stated dependency on a grandparent ancestor ---
+	gp := e.issue(e.admin, IssueInput{Project: projA.Key, Type: "epic", Title: "Grandparent foundation"})
+	par := e.issue(e.admin, IssueInput{Project: projA.Key, Type: "story", Parent: gp.Key, Title: "Middle layer"})
+	leaf := e.issue(e.admin, IssueInput{
+		Project:     projA.Key,
+		Parent:      par.Key,
+		Title:       "Leaf rollout",
+		Description: "Blocked by " + gp.Key + " before rollout.",
+	})
+	sugs, err := e.s.SuggestRelations(e.ctx, e.admin, leaf.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundGP := false
+	for _, sg := range sugs.Suggestions {
+		if sg.Key == gp.Key {
+			foundGP = true
+		}
+	}
+	if !foundGP {
+		t.Errorf("3010.5: SuggestRelations dropped explicit stated dependency on grandparent %s: %+v", gp.Key, sugs.Suggestions)
+	}
+
+	// --- 3010.6 & 3010.7: Punctuation-only queries return empty consistently ---
+	goal := e.goal(e.admin, projA.Key, "Ship reliable search")
+	for _, punctQ := range []string{"/", "(", "-"} {
+		if res, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: punctQ, Project: projA.Key}); err != nil {
+			t.Errorf("3010.6: Search(%q) err: %v", punctQ, err)
+		} else if len(res.Issues) != 0 {
+			t.Errorf("3010.6: Search(%q) returned %d issues, want 0", punctQ, len(res.Issues))
+		}
+		if pages, err := e.s.ListPages(e.ctx, e.admin, PageQuery{Project: projA.Key, Text: punctQ}); err != nil {
+			t.Errorf("3010.6: ListPages(%q) err: %v", punctQ, err)
+		} else if len(pages) != 0 {
+			t.Errorf("3010.6: ListPages(%q) returned %d pages, want 0", punctQ, len(pages))
+		}
+		if gw, err := e.s.GoalWork(e.ctx, e.admin, goal.ID, projA.Key, punctQ); err != nil {
+			t.Errorf("3010.7: GoalWork(%q) err: %v", punctQ, err)
+		} else if len(gw.Items) != 0 {
+			t.Errorf("3010.7: GoalWork(%q) returned %d items, want 0", punctQ, len(gw.Items))
+		}
+		if sg, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{Query: punctQ, Context: SuggestContext{Mode: "general", Project: projA.Key}}); err != nil {
+			t.Errorf("3010.7: Suggest(%q) err: %v", punctQ, err)
+		} else if len(sg.Items) != 0 {
+			t.Errorf("3010.7: Suggest(%q) returned %d items, want 0", punctQ, len(sg.Items))
+		}
+	}
+
+	// --- 3010.9 & 3010.20: GoalWork SQL arg alignment (NeedsSQLFilter + LiteralRequired) + cross-project exact title ---
+	arrowLogin := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "login flow A -> B"})
+	_ = e.issue(e.admin, IssueInput{Project: projA.Key, Title: "login flow plain"})
+	betaExactGoal := e.issue(e.admin, IssueInput{Project: projB.Key, Title: "Exact Cross Goal Title"})
+
+	gwMixed, err := e.s.GoalWork(e.ctx, e.admin, goal.ID, projA.Key, `(login OR NOT mobile) "->"`)
+	if err != nil {
+		t.Fatalf("3010.9: GoalWork NeedsSQLFilter+LiteralRequired failed: %v", err)
+	}
+	if len(gwMixed.Items) != 1 || gwMixed.Items[0].Item.Key != arrowLogin.Key {
+		t.Errorf("3010.9: GoalWork((login OR NOT mobile) \"->\") = %+v, want only %s", gwMixed.Items, arrowLogin.Key)
+	}
+	gwCross, err := e.s.GoalWork(e.ctx, e.admin, goal.ID, projA.Key, "Exact Cross Goal Title")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gwCross.Items) == 0 || gwCross.Items[0].Item.Key != betaExactGoal.Key {
+		t.Errorf("3010.20: GoalWork cross-project exact title = %+v, want %s first", gwCross.Items, betaExactGoal.Key)
+	}
+
+	// --- 3010.11: ListDesign & ListGlossary enforce both FTS and punctuation literal ---
+	dArrowTitle, dPlainTitle := "foo A -> B pipeline", "foo plain pipeline"
+	dArrow, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dArrowTitle, Kind: &dKind, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dPlainTitle, Kind: &dKind, Project: &projA.Key}); err != nil {
+		t.Fatal(err)
+	}
+	dList, err := e.s.ListDesign(e.ctx, e.admin, DesignQuery{Project: projA.Key, Text: `foo "->"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dList) != 1 || dList[0].ID != dArrow.ID {
+		t.Errorf(`3010.11: ListDesign(foo "->") = %+v, want only %d`, dList, dArrow.ID)
+	}
+	gTermA, gDefA := "foo -> bar", "Arrow mapping term"
+	gTermB, gDefB := "foo plain", "Plain term"
+	gArrow, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &gTermA, Definition: &gDefA, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &gTermB, Definition: &gDefB, Project: &projA.Key}); err != nil {
+		t.Fatal(err)
+	}
+	gList, err := e.s.ListGlossary(e.ctx, e.admin, GlossaryQuery{Project: projA.Key, Text: `foo "->"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gList) != 1 || gList[0].ID != gArrow.ID {
+		t.Errorf(`3010.11: ListGlossary(foo "->") = %+v, want only %d`, gList, gArrow.ID)
+	}
+
+	// --- 3010.12 & 3010.22: WQL `type:bug AND "A/B test"` and `text:(a OR b) OR c` ---
+	bugAB := e.issue(e.admin, IssueInput{Project: projA.Key, Type: "bug", Title: "Fix A/B test crash"})
+	bugABStem := e.issue(e.admin, IssueInput{Project: projA.Key, Type: "bug", Title: "Fix A/B testing crash"})
+	resWQLAnd, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: `type:bug AND "A/B test"`, Project: projA.Key})
+	if err != nil {
+		t.Fatalf("3010.12: Search(type:bug AND \"A/B test\"): %v", err)
+	}
+	if len(resWQLAnd.Issues) < 2 || resWQLAnd.Issues[0].Key != bugAB.Key || resWQLAnd.Issues[1].Key != bugABStem.Key {
+		t.Errorf("3010.12: Search(type:bug AND \"A/B test\") = %+v, want %s before %s", resWQLAnd.Issues, bugAB.Key, bugABStem.Key)
+	}
+
+	alphaA := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "zebraAlpha task"})
+	alphaB := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "zebraBeta task"})
+	alphaC := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "zebraGamma task"})
+	resTextGroup, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: `text:(zebraAlpha OR zebraBeta) OR zebraGamma`, Project: projA.Key})
+	if err != nil {
+		t.Fatalf("3010.22: Search(text:(zebraAlpha OR zebraBeta) OR zebraGamma): %v", err)
+	}
+	tgKeys := make([]string, 0, len(resTextGroup.Issues))
+	for _, iss := range resTextGroup.Issues {
+		tgKeys = append(tgKeys, iss.Key)
+	}
+	if !slices.Contains(tgKeys, alphaA.Key) || !slices.Contains(tgKeys, alphaB.Key) || !slices.Contains(tgKeys, alphaC.Key) {
+		t.Errorf("3010.22: text:(a OR b) OR c = %v, want %s, %s, %s", tgKeys, alphaA.Key, alphaB.Key, alphaC.Key)
+	}
+
+	// --- 3010.13: In-project exact key does not flip explicitCrossProject for other results ---
+	_ = e.issue(e.admin, IssueInput{Project: projB.Key, Title: "Mention " + a1.Key + " in Beta"})
+	resInProjKey, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   a1.Key,
+		Context: SuggestContext{Mode: "general", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resInProjKey.Items) == 0 || resInProjKey.Items[0].Key != a1.Key {
+		t.Fatalf("3010.13: Suggest(%s) = %+v, want %s first", a1.Key, resInProjKey.Items, a1.Key)
+	}
+	for _, it := range resInProjKey.Items {
+		if it.ProjectKey == projB.Key {
+			t.Errorf("3010.13: in-project key %s leaked cross-project mention %s", a1.Key, it.Key)
+		}
 	}
 }

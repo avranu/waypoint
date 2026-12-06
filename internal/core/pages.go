@@ -263,6 +263,8 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 		}
 		if len(or) > 0 {
 			where = append(where, "("+strings.Join(or, " OR ")+")")
+		} else if plan.ExcludeFTS == "" && len(plan.LiteralRequired) == 0 {
+			return []*Page{}, nil
 		}
 	}
 	if q.Issue != "" {

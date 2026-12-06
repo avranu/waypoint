@@ -37,9 +37,6 @@ type SuggestContext struct {
 	SourceType string `json:"source_type,omitempty"`
 	SourceID   int64  `json:"source_id,omitempty"`
 
-	// GoalID scopes goal-linking suggestions when Mode == "goal_work".
-	GoalID int64 `json:"goal_id,omitempty"`
-
 	// Mode selects sensible context defaults for a screen while still honoring
 	// explicit options:
 	//   "" / "general" — general task/item picker
@@ -474,11 +471,9 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	}
 
 	// Resolve project scope (soft by default, hard if HardProject).
-	var projID int64
 	inProject := map[int64]bool{}
 	if req.Context.Project != "" {
 		if p, err := s.projectByRef(ctx, s.db.R, req.Context.Project); err == nil {
-			projID = p.ID
 			if req.Context.IncludeSubprojects {
 				if sub, err := s.projectSubtree(ctx, p.ID); err == nil {
 					for _, id := range sub {
@@ -505,7 +500,7 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 		if len(kinds) > 1 {
 			issueLimit = max(limit, 12)
 		}
-		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, projID, inProject, allowCross, issueLimit)
+		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, inProject, allowCross, issueLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -516,21 +511,23 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	// Non-issue knowledge kinds (used by LinkPicker / multi-kind pickers).
 	otherLimit := max(limit/max(len(kinds), 1), 6)
 	if len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
-		alreadyLinked := s.existingKnowledgeTargets(ctx, actor, req.Context, sourceIssue)
+		alreadyLinked, err := s.existingKnowledgeTargets(ctx, actor, req.Context, sourceIssue)
+		if err != nil {
+			return nil, err
+		}
 		plan := searchquery.Parse(req.Query)
 		for _, k := range kinds {
 			if k == KIssue {
 				continue
 			}
 			var items []SuggestItem
-			var err error
 			switch k {
 			case KDesign:
-				items, err = s.suggestDesign(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+				items, err = s.suggestDesign(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KGlossary:
-				items, err = s.suggestGlossary(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+				items, err = s.suggestGlossary(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KPage:
-				items, err = s.suggestPages(ctx, actor, req, plan, projID, alreadyLinked, otherLimit)
+				items, err = s.suggestPages(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			}
 			if err != nil {
 				return nil, err
@@ -564,7 +561,6 @@ func (s *Service) suggestIssues(
 	req SuggestRequest,
 	mode string,
 	sourceIssue *Issue,
-	projID int64,
 	inProject map[int64]bool,
 	allowCross bool,
 	limit int,
@@ -645,7 +641,7 @@ func (s *Service) suggestIssues(
 	// Status filter: open only unless IncludeClosed, or user typed a query in
 	// relation/link/general mode (where closed issues are still findable with a
 	// slight open-preference, unless WQL already sets status/is/category).
-	strictOpen := !req.Options.IncludeClosed && (req.Query == "" || mode == "parent" || mode == "queue" || mode == "goal_work")
+	strictOpen := !req.Options.IncludeClosed && (req.Query == "" || mode == "parent" || mode == "queue")
 	if useWQL && (wqlQ.Has("is") || wqlQ.Has("status") || wqlQ.Has("category") || wqlQ.Has("cat") || wqlQ.Has("resolved")) {
 		strictOpen = false
 	}
@@ -719,9 +715,13 @@ func (s *Service) suggestIssues(
 		if plan.Key.FullKey != "" {
 			if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
 				exactKeyID = id
-				// If exact key resolves to an issue in another project, allow it!
-				if projID != 0 {
-					explicitCrossProject = true
+				// Only mark explicitCrossProject if the resolved issue is actually
+				// outside the current project (e.g. OTHER-42 or a moved alias, 3010.13).
+				if len(inProject) > 0 {
+					var resolvedPID int64
+					if s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, id).Scan(&resolvedPID) == nil && !inProject[resolvedPID] {
+						explicitCrossProject = true
+					}
 				}
 			}
 		}
@@ -759,6 +759,10 @@ func (s *Service) suggestIssues(
 		}
 		if len(matchOr) > 0 {
 			c.add(`(`+strings.Join(matchOr, " OR ")+`)`, matchArgs...)
+		} else if plan.ExcludeFTS == "" && len(plan.LiteralRequired) == 0 {
+			// Punctuation-only query with no matchable term (e.g. "(", "/", "-"):
+			// return no matches rather than dumping the entire open list (3010.7).
+			return []SuggestItem{}, 0, nil
 		}
 	}
 
@@ -886,7 +890,12 @@ func (s *Service) suggestIssues(
 			}
 			sc = cs.Score
 			matchKind = string(cs.Tier)
-			if cs.Tier == searchquery.MatchExactKey || cs.Tier == searchquery.MatchKeyPrefix || cs.Tier == searchquery.MatchExactTitle {
+			// Cross-project escape hatch applies ONLY on an explicit project-prefixed
+			// key/prefix (e.g. OTHER-840, OTHER-84) or exact title match — NEVER on a
+			// bare number like "840" when working inside a project (3010.2).
+			hasExplicitKeyPrefix := plan.Key.Project != "" || (exactKeyID != 0 && id == exactKeyID)
+			if cs.Tier == searchquery.MatchExactTitle ||
+				((cs.Tier == searchquery.MatchExactKey || cs.Tier == searchquery.MatchKeyPrefix) && hasExplicitKeyPrefix) {
 				exactCross = true
 			}
 			// Strong project affinity when working in a project.
@@ -1037,7 +1046,7 @@ func (s *Service) suggestIssues(
 	return out, matched, nil
 }
 
-func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc SuggestContext, sourceIssue *Issue) map[string]bool {
+func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc SuggestContext, sourceIssue *Issue) (map[string]bool, error) {
 	out := map[string]bool{}
 	srcType := sc.SourceType
 	srcID := sc.SourceID
@@ -1045,7 +1054,7 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 		srcType, srcID = KIssue, sourceIssue.ID
 	}
 	if srcType == "" || srcID == 0 {
-		return out
+		return out, nil
 	}
 	// Verify actor can read the source item before querying its knowledge_links
 	// so callers cannot probe links of hidden items via source_type/source_id.
@@ -1054,26 +1063,26 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 		if sourceIssue == nil || sourceIssue.ID != srcID {
 			var pid int64
 			if err := s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, srcID).Scan(&pid); err != nil {
-				return out
+				return out, nil
 			}
 			if !s.canSee(ctx, s.db.R, actor, srcID, pid) {
-				return out
+				return out, nil
 			}
 		}
 	case KDesign:
 		if _, err := s.GetDesign(ctx, actor, srcID); err != nil {
-			return out
+			return out, nil
 		}
 	case KPage:
 		if _, err := s.GetPage(ctx, actor, srcID); err != nil {
-			return out
+			return out, nil
 		}
 	case KGlossary:
 		if _, err := s.GetGlossary(ctx, actor, srcID); err != nil {
-			return out
+			return out, nil
 		}
 	default:
-		return out
+		return out, nil
 	}
 	out[srcType+":"+strconv.FormatInt(srcID, 10)] = true
 	query := `SELECT dst_type, dst_id FROM knowledge_links WHERE src_type = ? AND src_id = ?`
@@ -1084,22 +1093,79 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 	}
 	rows, err := s.db.R.QueryContext(ctx, query, args...)
 	if err != nil {
-		return out
+		return nil, err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var dt string
 		var did int64
-		if rows.Scan(&dt, &did) == nil {
-			out[dt+":"+strconv.FormatInt(did, 10)] = true
+		if err := rows.Scan(&dt, &did); err != nil {
+			return nil, err
 		}
+		out[dt+":"+strconv.FormatInt(did, 10)] = true
 	}
-	return out
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
-func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+// applyKnowledgeProjectScope applies the same soft project scoping and score
+// scale used by suggestIssues to design, glossary, and page suggestions (3010.4).
+func applyKnowledgeProjectScope(items []SuggestItem, itemProjIDs map[int64]*int64, inProject map[int64]bool, allowGlobal bool, hasQuery bool) []SuggestItem {
+	if len(inProject) == 0 {
+		return items
+	}
+	inCount := 0
+	isIn := func(pid *int64) bool {
+		if pid == nil {
+			return allowGlobal
+		}
+		return inProject[*pid]
+	}
+	for i := range items {
+		pid := itemProjIDs[items[i].ID]
+		in := isIn(pid)
+		exactCross := items[i].Match == string(searchquery.MatchExactTitle) || items[i].Match == string(searchquery.MatchExactKey)
+		if hasQuery {
+			if in {
+				if pid != nil {
+					items[i].Score += 95
+				} else {
+					items[i].Score += 45
+				}
+			} else if !exactCross {
+				items[i].Score *= 0.55
+			}
+		} else if in {
+			if pid != nil {
+				items[i].Score += 80
+			} else {
+				items[i].Score += 40
+			}
+		}
+		items[i].Score = math.Round(items[i].Score*100) / 100
+		if in {
+			inCount++
+		}
+	}
+	if !hasQuery {
+		return items
+	}
+	filtered := make([]SuggestItem, 0, len(items))
+	for _, it := range items {
+		pid := itemProjIDs[it.ID]
+		exactCross := it.Match == string(searchquery.MatchExactTitle) || it.Match == string(searchquery.MatchExactKey)
+		if isIn(pid) || exactCross || inCount == 0 {
+			filtered = append(filtered, it)
+		}
+	}
+	return filtered
+}
+
+func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
 	dq := DesignQuery{Text: req.Query, Limit: limit * 4}
-	if req.Context.HardProject || req.Query == "" {
+	if !allowCross || req.Query == "" {
 		dq.Project = req.Context.Project
 	}
 	if req.Options.IncludeClosed {
@@ -1110,30 +1176,30 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 		return nil, err
 	}
 	var out []SuggestItem
+	pids := map[int64]*int64{}
 	for _, n := range notes {
 		if linked[KDesign+":"+strconv.FormatInt(n.ID, 10)] {
 			continue
 		}
-		sc := 25.0
+		sc := 10.0
 		match := "recent"
 		if req.Query != "" {
 			cs := searchquery.ScoreCandidate(plan, n.Code, n.Title, n.Snippet, 0)
 			sc = cs.Score
 			match = string(cs.Tier)
 		}
-		if projID != 0 && n.ProjectID != nil && *n.ProjectID == projID {
-			sc += 60.0
-		}
 		st := n.Status
 		if !n.Approved {
 			st = "proposed"
 		}
+		pids[n.ID] = n.ProjectID
 		out = append(out, SuggestItem{
 			Kind: KDesign, ID: n.ID, Key: n.Code, Title: n.Title,
 			ProjectKey: n.ProjectKey, State: st, Sub: n.Kind,
-			Score: math.Round(sc*100) / 100, Match: match,
+			Score: sc, Match: match,
 		})
 	}
+	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
 	if len(out) > limit {
 		out = out[:limit]
@@ -1141,9 +1207,9 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 	return out, nil
 }
 
-func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
 	gq := GlossaryQuery{Text: req.Query, Limit: limit * 4}
-	if req.Context.HardProject || req.Query == "" {
+	if !allowCross || req.Query == "" {
 		gq.Project = req.Context.Project
 	}
 	entries, err := s.ListGlossary(ctx, actor, gq)
@@ -1151,26 +1217,26 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 		return nil, err
 	}
 	var out []SuggestItem
+	pids := map[int64]*int64{}
 	for _, e := range entries {
 		if linked[KGlossary+":"+strconv.FormatInt(e.ID, 10)] {
 			continue
 		}
-		sc := 20.0
+		sc := 10.0
 		match := "recent"
 		if req.Query != "" {
 			cs := searchquery.ScoreCandidate(plan, "", e.Term, e.Definition, 0)
 			sc = cs.Score
 			match = string(cs.Tier)
 		}
-		if projID != 0 && e.ProjectID != nil && *e.ProjectID == projID {
-			sc += 60.0
-		}
+		pids[e.ID] = e.ProjectID
 		out = append(out, SuggestItem{
 			Kind: KGlossary, ID: e.ID, Title: e.Term,
 			ProjectKey: e.ProjectKey, Sub: strings.Join(e.Aliases, ", "),
-			Score: math.Round(sc*100) / 100, Match: match,
+			Score: sc, Match: match,
 		})
 	}
+	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
 	if len(out) > limit {
 		out = out[:limit]
@@ -1178,9 +1244,9 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 	return out, nil
 }
 
-func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, projID int64, linked map[string]bool, limit int) ([]SuggestItem, error) {
+func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
 	pq := PageQuery{Text: req.Query, Limit: limit * 4}
-	if req.Context.HardProject || req.Query == "" {
+	if !allowCross || req.Query == "" {
 		pq.Project = req.Context.Project
 	}
 	pages, err := s.ListPages(ctx, actor, pq)
@@ -1188,26 +1254,26 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		return nil, err
 	}
 	var out []SuggestItem
+	pids := map[int64]*int64{}
 	for _, p := range pages {
 		if linked[KPage+":"+strconv.FormatInt(p.ID, 10)] {
 			continue
 		}
-		sc := 22.0
+		sc := 10.0
 		match := "recent"
 		if req.Query != "" {
 			cs := searchquery.ScoreCandidate(plan, p.Code, p.Title, "", 0)
 			sc = cs.Score
 			match = string(cs.Tier)
 		}
-		if projID != 0 && p.ProjectID != nil && *p.ProjectID == projID {
-			sc += 60.0
-		}
+		pids[p.ID] = p.ProjectID
 		out = append(out, SuggestItem{
 			Kind: KPage, ID: p.ID, Key: p.Code, Title: p.Title,
 			ProjectKey: p.ProjectKey, Sub: p.Category,
-			Score: math.Round(sc*100) / 100, Match: match,
+			Score: sc, Match: match,
 		})
 	}
+	out = applyKnowledgeProjectScope(out, pids, inProject, false, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
 	if len(out) > limit {
 		out = out[:limit]

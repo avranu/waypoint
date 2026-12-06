@@ -175,42 +175,51 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 	}
 	from := glossarySelect
 	order := "lower(g.term), " + rank
+	var orderArgs []any
 	snippet := false
 	if words := strings.Fields(q.Text); len(words) > 0 {
 		plan := ftsPlan(q.Text)
 		exact := strings.TrimSpace(plan.RawExact)
-		if exact == "" {
+		if exact == "" && !strings.HasPrefix(q.Text, ftsRaw) {
 			exact = strings.TrimSpace(q.Text)
 		}
+		matched := false
 		switch {
 		case plan.FTSMatch != "":
 			from = strings.Replace(glossarySelect, "SELECT g.id,", "SELECT snippet(glossary_search, 2, '⟦', '⟧', '…', 12), g.id,", 1) +
 				` JOIN glossary_search fs ON fs.rowid = g.id`
 			where, args = append(where, "glossary_search MATCH ?"), append(args, plan.FTSMatch)
-			order = `(g.term = ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM json_each(g.aliases) WHERE value = ? COLLATE NOCASE)) DESC, (instr(lower(g.term), ?) > 0) DESC, ` + rank + `, bm25(glossary_search, 10.0, 6.0, 1.0)`
-			args = append(args, exact, exact, strings.ToLower(exact))
+			if exact != "" {
+				order = `(g.term = ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM json_each(g.aliases) WHERE value = ? COLLATE NOCASE)) DESC, (instr(lower(g.term), ?) > 0) DESC, ` + rank + `, bm25(glossary_search, 10.0, 6.0, 1.0)`
+				orderArgs = append(orderArgs, exact, exact, strings.ToLower(exact))
+			} else {
+				order = rank + `, bm25(glossary_search, 10.0, 6.0, 1.0)`
+			}
 			snippet = true
+			matched = true
 		case plan.ExcludeFTS != "":
 			where, args = append(where, "g.id NOT IN (SELECT rowid FROM glossary_search WHERE glossary_search MATCH ?)"), append(args, plan.ExcludeFTS)
+			matched = true
 		case plan.NeedsSQLFilter:
 			if cond, fa := plan.SQLFilter("glossary_search", "g.id", "g.term", "g.definition"); cond != "" {
 				where, args = append(where, cond), append(args, fa...)
-			} else {
-				return []*GlossaryEntry{}, nil
+				matched = true
 			}
-		case len(plan.LiteralRequired) > 0:
-			for _, lit := range plan.LiteralRequired {
-				where, args = append(where, "(instr(lower(g.term), ?) > 0 OR instr(lower(g.definition), ?) > 0)"), append(args, lit, lit)
-			}
-		default:
+		}
+		for _, lit := range plan.LiteralRequired {
+			where, args = append(where, "(instr(lower(g.term), ?) > 0 OR instr(lower(g.definition), ?) > 0)"), append(args, lit, lit)
+			matched = true
+		}
+		if !matched {
 			return []*GlossaryEntry{}, nil
 		}
 	}
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 500
 	}
+	allArgs := append(append(args, orderArgs...), q.Limit)
 	// #nosec G202 -- fixed conditions, an integer-built rank and ? placeholders
-	rows, err := s.db.R.QueryContext(ctx, from+` WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+` LIMIT ?`, append(args, q.Limit)...)
+	rows, err := s.db.R.QueryContext(ctx, from+` WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+` LIMIT ?`, allArgs...)
 	if err != nil {
 		return nil, err
 	}
