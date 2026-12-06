@@ -9,14 +9,15 @@ import (
 	"testing"
 )
 
-// TestGoTypeScriptSearchMatchParity feeds the exact same corpus of queries and
-// items to Go's searchquery (Parse + MatchesText + ScoreCandidate) and the
-// frontend's web/src/lib/searchMatch.ts (filterAndRankItems), verifying
-// identical match sets and rankings (Audit #3010.16, #3010.17, #3010.25, #3010.26).
+// TestGoTypeScriptSearchMatchParity feeds a shared corpus of queries and items
+// to Go's searchquery (Parse + MatchesText + ScoreCandidate) and the frontend's
+// web/src/lib/searchMatch.ts (filterAndRankItems) via node, verifying identical
+// match sets and rankings across the corpus (including operators, punctuation,
+// short words, and non-BMP Unicode boundaries).
 func TestGoTypeScriptSearchMatchParity(t *testing.T) {
 	nodeBin, err := exec.LookPath("node")
 	if err != nil {
-		t.Skip("node not installed; skipping TS parity test")
+		t.Fatalf("node binary required for Go/TS searchMatch parity test: %v", err)
 	}
 	tsPath, err := filepath.Abs(filepath.Join("..", "..", "..", "web", "src", "lib", "searchMatch.ts"))
 	if err != nil {
@@ -40,19 +41,29 @@ func TestGoTypeScriptSearchMatchParity(t *testing.T) {
 		{10, "Consider improvements to our PR process"},
 		{11, "Investigate proc leak"},
 		{12, "Improve process startup"},
+		{13, "Redirect A -> B flow"},
+		{14, "\U00020000foo non-BMP boundary"},
+		{15, "Update café menu"},
 	}
 	queries := []string{
+		``,
 		`"A/B test"`,
 		`A/B test`,
 		`pr`,
 		`"proc"`,
 		`proc`,
 		`foo`,
+		`"foo"`,
 		`foo OR bar`,
 		`"foo OR bar"`,
 		`(foo OR login) -mobile`,
 		`Release notes - v2`,
 		`(login OR`,
+		`/`,
+		`-`,
+		`(`,
+		`"->"`,
+		`café`,
 	}
 
 	payload, err := json.Marshal(map[string]any{

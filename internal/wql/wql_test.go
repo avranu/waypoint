@@ -2,6 +2,7 @@ package wql
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -162,10 +163,25 @@ func TestBooleanExpressions(t *testing.T) {
 		t.Errorf("lowercase words altered: %q", got)
 	}
 
-	// Unbalanced parens and dangling operators never error while typing.
-	for _, s := range []string{`(login OR`, `login AND`, `NOT`, `((foo`, `foo))`, `-(a OR b`} {
-		if _, err := Parse(s); err != nil {
-			t.Errorf("forgiving parse failed on %q: %v", s, err)
+	// Unbalanced parens and dangling operators never error while typing and keep parsed terms.
+	for _, tc := range []struct {
+		in       string
+		wantText []string
+	}{
+		{`(login OR`, []string{"login"}},
+		{`login AND`, []string{"login"}},
+		{`NOT`, []string{"NOT"}},
+		{`((foo`, []string{"foo"}},
+		{`foo))`, []string{"foo"}},
+		{`-(a OR b`, []string{"-a", "-b"}},
+	} {
+		parsed, err := Parse(tc.in)
+		if err != nil {
+			t.Errorf("forgiving parse failed on %q: %v", tc.in, err)
+			continue
+		}
+		if parsed.Expr == nil || !slices.Equal(parsed.Text, tc.wantText) {
+			t.Errorf("forgiving parse(%q) expr=%v text=%v, want non-nil expr and text=%v", tc.in, parsed.Expr, parsed.Text, tc.wantText)
 		}
 	}
 }

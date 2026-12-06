@@ -204,6 +204,8 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 			switch r.kind {
 			case "blocks":
 				effKind = "blocked_by"
+			case "duplicates":
+				effKind = "duplicated_by"
 			case "follows":
 				effKind = "followed_by"
 			case "supersedes":
@@ -365,14 +367,24 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		parRows.Close()
 	}
 
-	// 4. 2-hop related issues: issues directly related to any anchor.
+	// 4. 2-hop related issues: issues directly related to any anchor via
+	//    issue_relations OR issue<->issue knowledge_links (3033.15).
 	ph := placeholders(len(anchorIDs))
-	hopArgs := append(int64Args(anchorIDs), int64Args(anchorIDs)...)
+	aArgs := int64Args(anchorIDs)
+	hopArgs := make([]any, 0, len(aArgs)*4)
+	hopArgs = append(hopArgs, aArgs...)
+	hopArgs = append(hopArgs, aArgs...)
+	hopArgs = append(hopArgs, aArgs...)
+	hopArgs = append(hopArgs, aArgs...)
 	// #nosec G202 -- placeholders only
 	hopRows, err := s.db.R.QueryContext(ctx, `
 		SELECT target_id, source_id FROM issue_relations WHERE source_id IN (`+ph+`)
 		UNION ALL
-		SELECT source_id, target_id FROM issue_relations WHERE target_id IN (`+ph+`)`, hopArgs...)
+		SELECT source_id, target_id FROM issue_relations WHERE target_id IN (`+ph+`)
+		UNION ALL
+		SELECT dst_id, src_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND src_id IN (`+ph+`)
+		UNION ALL
+		SELECT src_id, dst_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND dst_id IN (`+ph+`)`, hopArgs...)
 	if err == nil {
 		for hopRows.Next() {
 			var otherID, viaID int64
@@ -495,12 +507,24 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	var allItems []SuggestItem
 	totalMatched := 0
 
+	// Compute existing knowledge links once up front so both issue suggestions
+	// (when the source is a page/design/glossary entry, 3033.1) and non-issue
+	// knowledge kinds exclude already-linked targets consistently.
+	var alreadyLinked map[string]bool
+	if mode == "link" || (req.Context.SourceType != "" && req.Context.SourceID > 0) || len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
+		var err error
+		alreadyLinked, err = s.existingKnowledgeTargets(ctx, actor, req.Context, sourceIssue)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if slices.Contains(kinds, KIssue) {
 		issueLimit := limit
 		if len(kinds) > 1 {
 			issueLimit = max(limit, 12)
 		}
-		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, inProject, allowCross, issueLimit)
+		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, inProject, allowCross, alreadyLinked, issueLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -511,16 +535,13 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	// Non-issue knowledge kinds (used by LinkPicker / multi-kind pickers).
 	otherLimit := max(limit/max(len(kinds), 1), 6)
 	if len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
-		alreadyLinked, err := s.existingKnowledgeTargets(ctx, actor, req.Context, sourceIssue)
-		if err != nil {
-			return nil, err
-		}
 		plan := searchquery.Parse(req.Query)
 		for _, k := range kinds {
 			if k == KIssue {
 				continue
 			}
 			var items []SuggestItem
+			var err error
 			switch k {
 			case KDesign:
 				items, err = s.suggestDesign(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
@@ -563,6 +584,7 @@ func (s *Service) suggestIssues(
 	sourceIssue *Issue,
 	inProject map[int64]bool,
 	allowCross bool,
+	alreadyLinked map[string]bool,
 	limit int,
 ) ([]SuggestItem, int, error) {
 	// Parse as WQL if it contains valid WQL filters (e.g. "type:bug A/B test");
@@ -593,6 +615,14 @@ func (s *Service) suggestIssues(
 	for _, k := range req.Options.ExcludeKeys {
 		if id, err := s.resolveIssueID(ctx, s.db.R, strings.TrimSpace(k)); err == nil {
 			excludeIDs[id] = true
+		}
+	}
+	// Exclude issues already linked to a non-issue (or issue) link source (3033.1).
+	for k := range alreadyLinked {
+		if idStr, ok := strings.CutPrefix(k, KIssue+":"); ok {
+			if id, err := strconv.ParseInt(idStr, 10, 64); err == nil && id > 0 {
+				excludeIDs[id] = true
+			}
 		}
 	}
 	var nb *issueNeighborhood
@@ -752,6 +782,11 @@ func (s *Service) suggestIssues(
 			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				matchOr = append(matchOr, cond)
 				matchArgs = append(matchArgs, fa...)
+				if plan.PositiveFTS != "" {
+					c.joins += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+					c.jargs = append(c.jargs, plan.PositiveFTS)
+					bmExpr = `coalesce(f.score, 0.0)`
+				}
 			}
 		}
 		for _, lit := range plan.LiteralRequired {
@@ -763,6 +798,34 @@ func (s *Service) suggestIssues(
 			// Punctuation-only query with no matchable term (e.g. "(", "/", "-"):
 			// return no matches rather than dumping the entire open list (3010.7).
 			return []SuggestItem{}, 0, nil
+		}
+	} else if plan.PositiveFTS != "" {
+		// Compound WQL OR/NOT containing text (e.g. `type:bug OR login`, 3033.11):
+		// compileExpr already filtered rows, so attach PositiveFTS BM25 for ranking.
+		c.joins += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+		c.jargs = append(c.jargs, plan.PositiveFTS)
+		bmExpr = `coalesce(f.score, 0.0)`
+	}
+
+	// For relation mode when query is empty, load similarity index before the
+	// SQL candidate cut so older high-similarity tasks never fall outside
+	// candLimit (3033.13).
+	var simIdx *simIndex
+	var srcVec map[string]float64
+	var topSimIDs []int64
+	if mode == "relation" && sourceIssue != nil && textQuery == "" {
+		if idx, err := s.similarityIndex(ctx); err == nil && idx != nil {
+			simIdx = idx
+			srcVec = idx.vector(sourceIssue.Title, sourceIssue.Description)
+			for _, m := range idx.related(srcVec, nil, sourceIssue.ID) {
+				if excludeIDs[m.id] {
+					continue
+				}
+				topSimIDs = append(topSimIDs, m.id)
+				if len(topSimIDs) >= 60 {
+					break
+				}
+			}
 		}
 	}
 
@@ -790,6 +853,10 @@ func (s *Service) suggestIssues(
 			orderParts = append(orderParts, bmExpr+` ASC`)
 		}
 	} else {
+		if len(topSimIDs) > 0 {
+			orderParts = append(orderParts, `(i.id IN (`+idList(len(topSimIDs))+`)) DESC`)
+			orderArgs = append(orderArgs, anyIDs(topSimIDs)...)
+		}
 		if len(inProject) > 0 {
 			pids := make([]int64, 0, len(inProject))
 			for id := range inProject {
@@ -826,17 +893,6 @@ func (s *Service) suggestIssues(
 	rows, err := s.db.R.QueryContext(ctx, candSQL, selectArgs...)
 	if err != nil {
 		return nil, 0, err
-	}
-
-	// For relation mode when query is empty, load similarity index to rank
-	// genuinely relevant tasks in the current project ahead of arbitrary recent ones.
-	var simIdx *simIndex
-	var srcVec map[string]float64
-	if mode == "relation" && sourceIssue != nil && textQuery == "" {
-		if idx, err := s.similarityIndex(ctx); err == nil && idx != nil {
-			simIdx = idx
-			srcVec = idx.vector(sourceIssue.Title, sourceIssue.Description)
-		}
 	}
 
 	preferType := map[string]bool{}
@@ -1091,6 +1147,12 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 		query += ` AND rel = ?`
 		args = append(args, sc.RelationKind)
 	}
+	query += ` UNION SELECT src_type, src_id FROM knowledge_links WHERE dst_type = ? AND dst_id = ?`
+	args = append(args, srcType, srcID)
+	if sc.RelationKind != "" {
+		query += ` AND rel = ?`
+		args = append(args, sc.RelationKind)
+	}
 	rows, err := s.db.R.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, err
@@ -1106,6 +1168,44 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	// Page<->issue links are stored in page_issues rather than knowledge_links
+	// (see Service.AddItemLink); include them so linked pages/issues are excluded too.
+	if sc.RelationKind == "" || sc.RelationKind == "relates" {
+		switch srcType {
+		case KPage:
+			piRows, err := s.db.R.QueryContext(ctx, `SELECT issue_id FROM page_issues WHERE page_id = ?`, srcID)
+			if err != nil {
+				return nil, err
+			}
+			defer piRows.Close()
+			for piRows.Next() {
+				var iid int64
+				if err := piRows.Scan(&iid); err != nil {
+					return nil, err
+				}
+				out[KIssue+":"+strconv.FormatInt(iid, 10)] = true
+			}
+			if err := piRows.Err(); err != nil {
+				return nil, err
+			}
+		case KIssue:
+			piRows, err := s.db.R.QueryContext(ctx, `SELECT page_id FROM page_issues WHERE issue_id = ?`, srcID)
+			if err != nil {
+				return nil, err
+			}
+			defer piRows.Close()
+			for piRows.Next() {
+				var pid int64
+				if err := piRows.Scan(&pid); err != nil {
+					return nil, err
+				}
+				out[KPage+":"+strconv.FormatInt(pid, 10)] = true
+			}
+			if err := piRows.Err(); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return out, nil
 }
@@ -1164,16 +1264,43 @@ func applyKnowledgeProjectScope(items []SuggestItem, itemProjIDs map[int64]*int6
 }
 
 func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
-	dq := DesignQuery{Text: req.Query, Limit: limit * 4}
-	if !allowCross || req.Query == "" {
-		dq.Project = req.Context.Project
-	}
+	baseQ := DesignQuery{Text: req.Query, Limit: limit * 4}
 	if req.Options.IncludeClosed {
-		dq.Status = "all"
+		baseQ.Status = "all"
 	}
-	notes, err := s.ListDesign(ctx, actor, dq)
-	if err != nil {
-		return nil, err
+	var notes []*DesignNote
+	if len(inProject) > 0 && req.Context.Project != "" && allowCross && req.Query != "" {
+		// Fetch in-project candidates first so they are never cut off ahead of
+		// project-affinity scoring by cross-project FTS hits (3033.14).
+		inQ := baseQ
+		inQ.Project = req.Context.Project
+		inNotes, err := s.ListDesign(ctx, actor, inQ)
+		if err != nil {
+			return nil, err
+		}
+		allNotes, err := s.ListDesign(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[int64]bool, len(inNotes))
+		for _, n := range inNotes {
+			seen[n.ID] = true
+			notes = append(notes, n)
+		}
+		for _, n := range allNotes {
+			if !seen[n.ID] {
+				notes = append(notes, n)
+			}
+		}
+	} else {
+		if !allowCross || req.Query == "" {
+			baseQ.Project = req.Context.Project
+		}
+		var err error
+		notes, err = s.ListDesign(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var out []SuggestItem
 	pids := map[int64]*int64{}
@@ -1208,13 +1335,38 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 }
 
 func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
-	gq := GlossaryQuery{Text: req.Query, Limit: limit * 4}
-	if !allowCross || req.Query == "" {
-		gq.Project = req.Context.Project
-	}
-	entries, err := s.ListGlossary(ctx, actor, gq)
-	if err != nil {
-		return nil, err
+	baseQ := GlossaryQuery{Text: req.Query, Limit: limit * 4}
+	var entries []*GlossaryEntry
+	if len(inProject) > 0 && req.Context.Project != "" && allowCross && req.Query != "" {
+		inQ := baseQ
+		inQ.Project = req.Context.Project
+		inEntries, err := s.ListGlossary(ctx, actor, inQ)
+		if err != nil {
+			return nil, err
+		}
+		allEntries, err := s.ListGlossary(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[int64]bool, len(inEntries))
+		for _, e := range inEntries {
+			seen[e.ID] = true
+			entries = append(entries, e)
+		}
+		for _, e := range allEntries {
+			if !seen[e.ID] {
+				entries = append(entries, e)
+			}
+		}
+	} else {
+		if !allowCross || req.Query == "" {
+			baseQ.Project = req.Context.Project
+		}
+		var err error
+		entries, err = s.ListGlossary(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var out []SuggestItem
 	pids := map[int64]*int64{}
@@ -1245,13 +1397,38 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 }
 
 func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
-	pq := PageQuery{Text: req.Query, Limit: limit * 4}
-	if !allowCross || req.Query == "" {
-		pq.Project = req.Context.Project
-	}
-	pages, err := s.ListPages(ctx, actor, pq)
-	if err != nil {
-		return nil, err
+	baseQ := PageQuery{Text: req.Query, Limit: limit * 4}
+	var pages []*Page
+	if len(inProject) > 0 && req.Context.Project != "" && allowCross && req.Query != "" {
+		inQ := baseQ
+		inQ.Project = req.Context.Project
+		inPages, err := s.ListPages(ctx, actor, inQ)
+		if err != nil {
+			return nil, err
+		}
+		allPages, err := s.ListPages(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
+		seen := make(map[int64]bool, len(inPages))
+		for _, p := range inPages {
+			seen[p.ID] = true
+			pages = append(pages, p)
+		}
+		for _, p := range allPages {
+			if !seen[p.ID] {
+				pages = append(pages, p)
+			}
+		}
+	} else {
+		if !allowCross || req.Query == "" {
+			baseQ.Project = req.Context.Project
+		}
+		var err error
+		pages, err = s.ListPages(ctx, actor, baseQ)
+		if err != nil {
+			return nil, err
+		}
 	}
 	var out []SuggestItem
 	pids := map[int64]*int64{}
@@ -1273,7 +1450,7 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 			Score: sc, Match: match,
 		})
 	}
-	out = applyKnowledgeProjectScope(out, pids, inProject, false, req.Query != "")
+	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
 	if len(out) > limit {
 		out = out[:limit]

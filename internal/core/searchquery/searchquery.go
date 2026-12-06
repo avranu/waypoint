@@ -879,16 +879,46 @@ func hasAnyQuotedLiteralOnly(n Node) bool {
 
 // MatchesText evaluates the parsed boolean expression in memory against the
 // concatenation of fields (used for non-FTS tables like requests and client/in-Go
-// filtering).
+// filtering). Non-empty queries that contain no matchable term (e.g. "/", "(",
+// lone "-") return false so in-memory matching agrees with SQL/FTS surfaces (3033.7).
 func (p Plan) MatchesText(fields ...string) bool {
-	if p.Expr == nil {
+	if strings.TrimSpace(p.Raw) == "" {
 		return true
+	}
+	if p.Expr == nil || !hasMatchableNode(p.Expr) {
+		return false
 	}
 	lower := make([]string, len(fields))
 	for i, f := range fields {
 		lower[i] = strings.ToLower(f)
 	}
 	return evalNode(p.Expr, lower)
+}
+
+func hasMatchableNode(n Node) bool {
+	switch x := n.(type) {
+	case *Term:
+		t := strings.TrimSpace(x.Text)
+		if t == "" {
+			return false
+		}
+		return x.Quoted || HasIndexedRune(t)
+	case *Not:
+		return hasMatchableNode(x.Inner)
+	case *And:
+		for _, c := range x.Children {
+			if hasMatchableNode(c) {
+				return true
+			}
+		}
+	case *Or:
+		for _, c := range x.Children {
+			if hasMatchableNode(c) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func evalNode(n Node, lowerFields []string) bool {

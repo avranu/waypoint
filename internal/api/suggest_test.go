@@ -56,4 +56,59 @@ func TestSuggestAPI(t *testing.T) {
 	if len(postRes.Items) == 0 || postRes.Items[0].Key != iss1["key"] {
 		t.Errorf("POST /api/v1/suggest = %+v, want %v first", postRes.Items, iss1["key"])
 	}
+
+	// Audit #3033.10 & #3033.21: unauthenticated 401, malformed POST 400, and GET query parameters.
+	anon := &client{t: t, base: ts.URL, http: http.DefaultClient}
+	if code, _ := anon.do("GET", "/api/v1/suggest?q=test", nil); code != 401 {
+		t.Errorf("unauthenticated GET /api/v1/suggest = %d, want 401", code)
+	}
+	reqBad, _ := http.NewRequest("POST", ts.URL+"/api/v1/suggest", http.NoBody)
+	reqBad.Header.Set("Authorization", "Bearer "+tok)
+	respBad, err := http.DefaultClient.Do(reqBad)
+	if err != nil {
+		t.Fatal(err)
+	}
+	respBad.Body.Close()
+	if respBad.StatusCode != 400 {
+		t.Errorf("malformed POST /api/v1/suggest = %d, want 400", respBad.StatusCode)
+	}
+
+	if code, b := human.do("POST", "/api/v1/projects", map[string]any{"name": "Beta", "key": "BET"}); code != 200 {
+		t.Fatalf("create Beta: %d %s", code, b)
+	}
+	var betaIss map[string]any
+	human.json("POST", "/api/v1/issues", map[string]any{"project": "BET", "title": "Unique Beta Target"}, &betaIss)
+
+	// allow_cross_project=no (3033.10) must be treated as false, suppressing cross-project exact title.
+	var noCross core.SuggestResult
+	qNoCross := url.Values{
+		"q":                   {"Unique Beta Target"},
+		"project":             {"ALP"},
+		"allow_cross_project": {"no"},
+		"limit":               {"5"},
+	}
+	if code := ro.json("GET", "/api/v1/suggest?"+qNoCross.Encode(), nil, &noCross); code != 200 {
+		t.Fatalf("GET /api/v1/suggest allow_cross_project=no: status %d", code)
+	}
+	if len(noCross.Items) != 0 {
+		t.Errorf("3033.10: allow_cross_project=no leaked cross-project items: %+v", noCross.Items)
+	}
+
+	// exclude + hard_project + kinds + limit parameters on GET.
+	var exclRes core.SuggestResult
+	qExcl := url.Values{
+		"q":            {"A/B"},
+		"project":      {"ALP"},
+		"hard_project": {"1"},
+		"kinds":        {"issue"},
+		"exclude":      {iss1["key"].(string)},
+		"prefer_types": {"epic,story"},
+		"limit":        {"1"},
+	}
+	if code := ro.json("GET", "/api/v1/suggest?"+qExcl.Encode(), nil, &exclRes); code != 200 {
+		t.Fatalf("GET /api/v1/suggest exclude: status %d", code)
+	}
+	if len(exclRes.Items) != 1 || exclRes.Items[0].Key != iss2["key"] {
+		t.Errorf("GET /api/v1/suggest exclude/limit = %+v, want only %v", exclRes.Items, iss2["key"])
+	}
 }

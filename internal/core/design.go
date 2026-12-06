@@ -311,6 +311,7 @@ func (s *Service) ListDesign(ctx context.Context, actor *Actor, q DesignQuery) (
 	}
 	from := designSelect(false)
 	order := kindOrderSQL("n.kind") + ", lower(n.title), " + rank
+	var joinArgs []any
 	var orderArgs []any
 	snippet := false
 	if words := strings.Fields(q.Text); len(words) > 0 {
@@ -339,6 +340,16 @@ func (s *Service) ListDesign(ctx context.Context, actor *Actor, q DesignQuery) (
 		case plan.NeedsSQLFilter:
 			if cond, fa := plan.SQLFilter("design_search", "n.id", "n.title", "n.body"); cond != "" {
 				where, args = append(where, cond), append(args, fa...)
+				if plan.PositiveFTS != "" {
+					from += ` LEFT JOIN (SELECT rowid AS rid, bm25(design_search, 8.0, 1.0) AS score FROM design_search WHERE design_search MATCH ?) ds ON ds.rid = n.id`
+					joinArgs = append(joinArgs, plan.PositiveFTS)
+					if exact != "" {
+						order = `(n.title = ? COLLATE NOCASE) DESC, (instr(lower(n.title), ?) > 0) DESC, coalesce(ds.score, 0.0), ` + rank
+						orderArgs = append(orderArgs, exact, strings.ToLower(exact))
+					} else {
+						order = `coalesce(ds.score, 0.0), ` + rank
+					}
+				}
 				matched = true
 			}
 		}
@@ -353,7 +364,7 @@ func (s *Service) ListDesign(ctx context.Context, actor *Actor, q DesignQuery) (
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 500
 	}
-	allArgs := append(append(args, orderArgs...), q.Limit)
+	allArgs := append(append(append(joinArgs, args...), orderArgs...), q.Limit)
 	// #nosec G202 -- fixed conditions, an integer-built rank and ? placeholders
 	rows, err := s.db.R.QueryContext(ctx, from+` WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+` LIMIT ?`, allArgs...)
 	if err != nil {

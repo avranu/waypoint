@@ -233,15 +233,34 @@ function isShortWord(w: string): boolean {
   return n <= 2
 }
 
+function charAtCP(s: string, pos: number): string {
+  if (pos < 0 || pos >= s.length) return ''
+  const cp = s.codePointAt(pos)
+  return cp === undefined ? '' : String.fromCodePoint(cp)
+}
+
+function prevCharCP(s: string, pos: number): string {
+  if (pos <= 0) return ''
+  const lo = s.charCodeAt(pos - 1)
+  if (lo >= 0xdc00 && lo <= 0xdfff && pos >= 2) {
+    const hi = s.charCodeAt(pos - 2)
+    if (hi >= 0xd800 && hi <= 0xdbff) {
+      const cp = s.codePointAt(pos - 2)
+      return cp === undefined ? s[pos - 1] : String.fromCodePoint(cp)
+    }
+  }
+  return s[pos - 1]
+}
+
 function containsWordBounded(haystack: string, needle: string): boolean {
   if (!haystack || !needle) return false
-  const needStart = isWordChar(needle[0])
-  const needEnd = isWordChar(needle[needle.length - 1])
+  const needStart = isWordChar(charAtCP(needle, 0))
+  const needEnd = isWordChar(prevCharCP(needle, needle.length))
   let idx = haystack.indexOf(needle)
   while (idx !== -1) {
-    const startOk = !needStart || idx === 0 || !isWordChar(haystack[idx - 1])
+    const startOk = !needStart || idx === 0 || !isWordChar(prevCharCP(haystack, idx))
     const endPos = idx + needle.length
-    const endOk = !needEnd || endPos >= haystack.length || !isWordChar(haystack[endPos])
+    const endOk = !needEnd || endPos >= haystack.length || !isWordChar(charAtCP(haystack, endPos))
     if (startOk && endOk) return true
     idx = haystack.indexOf(needle, idx + 1)
   }
@@ -309,10 +328,26 @@ function evalNode(node: Node, lowerHaystack: string): boolean {
   }
 }
 
+function hasMatchableNode(node: Node | null): boolean {
+  if (!node) return false
+  switch (node.kind) {
+    case 'term': {
+      const t = node.text.trim()
+      return t !== '' && (node.quoted || hasIndexed(t))
+    }
+    case 'not':
+      return hasMatchableNode(node.inner)
+    case 'and':
+    case 'or':
+      return node.children.some(hasMatchableNode)
+  }
+}
+
 export function scoreMatch(plan: SearchPlan, label: string, keywords = ''): number {
   const lLabel = label.toLowerCase().trim()
   const lAll = keywords ? `${lLabel} ${keywords.toLowerCase()}` : lLabel
-  if (!plan.expr) return 1
+  if (!plan.raw) return 1
+  if (!plan.expr || !hasMatchableNode(plan.expr)) return -1
   if (!evalNode(plan.expr, lAll)) return -1
 
   const lRaw = plan.rawExact.toLowerCase()
@@ -362,7 +397,10 @@ export function filterAndRankItems<T>(
   getText: (item: T) => { label: string; keywords?: string; alwaysKeep?: boolean },
 ): T[] {
   const plan = parseSearchQuery(query)
-  if (!plan.expr) return items
+  if (!plan.raw) return items
+  if (!plan.expr || !hasMatchableNode(plan.expr)) {
+    return items.filter((item) => getText(item).alwaysKeep)
+  }
   const scored: { item: T; score: number; idx: number }[] = []
   for (let idx = 0; idx < items.length; idx++) {
     const item = items[idx]

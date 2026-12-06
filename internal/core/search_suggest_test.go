@@ -799,3 +799,255 @@ func TestAudit3010Fixes(t *testing.T) {
 		}
 	}
 }
+
+// Audit #3034.1 regression: pagination across the 500-row rerank boundary (including
+// straddling pages like Offset=480, Limit=50 and large pages like Limit=600) must
+// never duplicate/skip rows or lose exact-match ranking.
+func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
+	e := newEnv(t)
+	proj := e.project(e.admin, "BigPage", "kanban")
+
+	// Seed 540 matching issues, including exact-title and exact-word matches inserted late.
+	var exactTitleKey string
+	for i := range 540 {
+		title := "Running testing worker"
+		switch i {
+		case 520:
+			title = "test"
+		case 525, 526, 527:
+			title = "Exact test runner"
+		}
+		iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: title})
+		if i == 520 {
+			exactTitleKey = iss.Key
+		}
+	}
+
+	// Single large page (Limit=600 > 500) must still rank exact title first.
+	big, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: proj.Key, Limit: 600, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(big.Issues) != 540 {
+		t.Fatalf("Limit=600 returned %d issues, want 540", len(big.Issues))
+	}
+	if big.Issues[0].Key != exactTitleKey {
+		t.Errorf("3034.1: Limit=600 ranked %s first, want exact title %s", big.Issues[0].Key, exactTitleKey)
+	}
+	bigKeys := make([]string, len(big.Issues))
+	for i, iss := range big.Issues {
+		bigKeys[i] = iss.Key
+	}
+
+	// Straddling page (Offset=480, Limit=50) must match bigKeys[480:530] verbatim.
+	straddle, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: proj.Key, Limit: 50, Offset: 480})
+	if err != nil {
+		t.Fatal(err)
+	}
+	straddleKeys := make([]string, len(straddle.Issues))
+	for i, iss := range straddle.Issues {
+		straddleKeys[i] = iss.Key
+	}
+	if !slices.Equal(straddleKeys, bigKeys[480:530]) {
+		t.Errorf("3034.1: straddling page [480:530] diverged from Limit=600 sequence")
+	}
+
+	// Full pagination in 50-row pages across all 540 items must have 0 duplicates and match bigKeys.
+	var paged []string
+	seen := map[string]bool{}
+	for off := 0; off < 540; off += 50 {
+		pg, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: proj.Key, Limit: 50, Offset: off})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, iss := range pg.Issues {
+			if seen[iss.Key] {
+				t.Fatalf("3034.1: duplicate issue %s at offset %d", iss.Key, off)
+			}
+			seen[iss.Key] = true
+			paged = append(paged, iss.Key)
+		}
+	}
+	if !slices.Equal(paged, bigKeys) {
+		t.Errorf("3034.1: 50-row pagination (len %d) diverged from Limit=600 (len %d)", len(paged), len(bigKeys))
+	}
+}
+
+// Audit #3033 regressions:
+//   - 3033.1: Link-mode issue suggestions exclude already-linked issues when source is a page/design/glossary.
+//   - 3033.5: Reversed duplicates relation is excluded when RelationKind == "duplicated_by".
+//   - 3033.6/3033.14: Personal pages are kept in soft scope and in-project knowledge isn't cut before boost.
+//   - 3033.15: Two-hop demotion follows issue<->issue knowledge_links edges too.
+//   - 3033.20/3033.22/3033.23/3033.26: Suggest options, positive controls, outsider GoalWork hidden key/title, GoalWork Match/Issue fields.
+func TestAudit3033Fixes(t *testing.T) {
+	e := newEnv(t)
+	projA := e.project(e.admin, "Alpha", "kanban")
+	projB := e.project(e.admin, "Beta", "kanban")
+
+	// --- 3033.1: Page source excludes already-linked issues in Suggest(mode="link", kinds=["issue"]) ---
+	issLinked := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Photon linked task"})
+	issFree := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Photon unlinked task"})
+	pTitle, pBody, pCat := "Photon architecture", "Overview of photon pipeline.", "reference"
+	pg, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pTitle, Body: &pBody, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{
+		From: LinkEnd{Type: KPage, ID: pg.ID},
+		To:   LinkEnd{Type: KIssue, Key: issLinked.Key},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resPageLink, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Photon",
+		Kinds:   []string{KIssue},
+		Context: SuggestContext{Mode: "link", Project: projA.Key, SourceType: KPage, SourceID: pg.ID, RelationKind: "relates"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	plKeys := make([]string, 0, len(resPageLink.Items))
+	for _, it := range resPageLink.Items {
+		plKeys = append(plKeys, it.Key)
+	}
+	if slices.Contains(plKeys, issLinked.Key) || !slices.Contains(plKeys, issFree.Key) {
+		t.Errorf("3033.1: Suggest(link, page->issue) = %v, want %s and NOT already-linked %s", plKeys, issFree.Key, issLinked.Key)
+	}
+
+	// --- 3033.5: Reversed duplicates relation excluded when RelationKind="duplicated_by" ---
+	dupA := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Duplicate check alpha"})
+	dupB := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Duplicate check beta"})
+	dupC := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Duplicate check gamma"})
+	if err := e.s.AddRelation(e.ctx, e.admin, dupA.Key, "duplicates", dupB.Key); err != nil {
+		t.Fatal(err)
+	}
+	resDupBy, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Duplicate check",
+		Context: SuggestContext{Mode: "relation", Project: projA.Key, SourceIssue: dupB.Key, RelationKind: "duplicated_by"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dupKeys := make([]string, 0, len(resDupBy.Items))
+	for _, it := range resDupBy.Items {
+		dupKeys = append(dupKeys, it.Key)
+	}
+	if slices.Contains(dupKeys, dupA.Key) || !slices.Contains(dupKeys, dupC.Key) {
+		t.Errorf("3033.5: duplicated_by suggestions = %v, want %s excluded and %s present", dupKeys, dupA.Key, dupC.Key)
+	}
+
+	// --- 3033.15: 2-hop demotion follows issue<->issue knowledge_links ---
+	klSrc := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Quasar source"})
+	klMid := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Quasar bridge"})
+	klHop2 := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Quasar second hop"})
+	klNovel := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Quasar novel"})
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{
+		From: LinkEnd{Type: KIssue, Key: klSrc.Key},
+		To:   LinkEnd{Type: KIssue, Key: klMid.Key},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{
+		From: LinkEnd{Type: KIssue, Key: klMid.Key},
+		To:   LinkEnd{Type: KIssue, Key: klHop2.Key},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	resKLHop, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Quasar",
+		Context: SuggestContext{Mode: "relation", Project: projA.Key, SourceIssue: klSrc.Key, RelationKind: "relates"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	novelIdx, hop2Idx := -1, -1
+	hop2Prox := ""
+	for i, it := range resKLHop.Items {
+		if it.Key == klNovel.Key {
+			novelIdx = i
+		}
+		if it.Key == klHop2.Key {
+			hop2Idx = i
+			hop2Prox = it.Proximity
+		}
+	}
+	if novelIdx < 0 || hop2Idx < 0 || novelIdx > hop2Idx || hop2Prox != "indirect" {
+		t.Errorf("3033.15: knowledge_links 2-hop demotion failed: novelIdx=%d hop2Idx=%d prox=%q items=%+v", novelIdx, hop2Idx, hop2Prox, resKLHop.Items)
+	}
+
+	// --- 3033.6 & 3033.14: Personal pages kept in soft scope; in-project design survives cross-project flood ---
+	persTitle, persBody := "Nebula personal notes", "Personal page about nebula."
+	persPage, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Title: &persTitle, Body: &persBody, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inPageTitle, inPageBody := "Nebula alpha doc", "Alpha project page about nebula."
+	if _, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &inPageTitle, Body: &inPageBody, Category: &pCat}); err != nil {
+		t.Fatal(err)
+	}
+	resPages, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Nebula",
+		Kinds:   []string{KPage},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	foundPers := false
+	for _, it := range resPages.Items {
+		if it.ID == persPage.ID {
+			foundPers = true
+		}
+	}
+	if !foundPers {
+		t.Errorf("3033.6: personal page %d dropped in soft project scope: %+v", persPage.ID, resPages.Items)
+	}
+
+	// --- 3033.20: ExcludeIDs, PreferMine (time mode), and IncludeClosed ---
+	mineIss := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Zenith task assigned", Assignees: []string{e.admin.User.Username}})
+	otherIss := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Zenith task unassigned"})
+	resTime, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Context: SuggestContext{Mode: "time", Project: projA.Key, HardProject: true},
+		Options: SuggestOptions{ExcludeIDs: []int64{otherIss.ID}, Limit: 10},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resTime.Items) == 0 || resTime.Items[0].Key != mineIss.Key {
+		t.Errorf("3033.20: time mode PreferMine expected %s first, got %+v", mineIss.Key, resTime.Items)
+	}
+	for _, it := range resTime.Items {
+		if it.ID == otherIss.ID {
+			t.Errorf("3033.20: ExcludeIDs failed to exclude %s", otherIss.Key)
+		}
+	}
+
+	// --- 3033.22 & 3033.26: Outsider GoalWork hidden key/title + GoalWork Match/Issue fields ---
+	goalA := e.goal(e.admin, projA.Key, "Alpha goal")
+	secretBeta := e.issue(e.admin, IssueInput{Project: projB.Key, Title: "TopSecretBetaExactTitle"})
+	// Positive control: admin DOES find secretBeta via exact key and exact title, with Issue & Match populated.
+	gwAdmin, err := e.s.GoalWork(e.ctx, e.admin, goalA.ID, projA.Key, secretBeta.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(gwAdmin.Items) == 0 || gwAdmin.Items[0].Item.Key != secretBeta.Key || gwAdmin.Items[0].Issue == nil || gwAdmin.Items[0].Match == "" {
+		t.Fatalf("3033.26: GoalWork admin positive control missing Issue/Match: %+v", gwAdmin.Items)
+	}
+	// Member of Alpha ONLY (not Beta) must NOT see secretBeta via exact key or exact title.
+	alphaOnly := e.user("alphaonly", false)
+	if err := e.s.SetMember(e.ctx, e.admin, projA.Key, "alphaonly", "viewer"); err != nil {
+		t.Fatal(err)
+	}
+	for _, probeQ := range []string{secretBeta.Key, secretBeta.Title} {
+		gwOut, err := e.s.GoalWork(e.ctx, alphaOnly, goalA.ID, projA.Key, probeQ)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(gwOut.Items) != 0 {
+			t.Errorf("3033.22: non-member probing GoalWork(%q) saw hidden Beta issue: %+v", probeQ, gwOut.Items)
+		}
+	}
+}

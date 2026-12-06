@@ -175,6 +175,7 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 	}
 	from := glossarySelect
 	order := "lower(g.term), " + rank
+	var joinArgs []any
 	var orderArgs []any
 	snippet := false
 	if words := strings.Fields(q.Text); len(words) > 0 {
@@ -203,6 +204,16 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 		case plan.NeedsSQLFilter:
 			if cond, fa := plan.SQLFilter("glossary_search", "g.id", "g.term", "g.definition"); cond != "" {
 				where, args = append(where, cond), append(args, fa...)
+				if plan.PositiveFTS != "" {
+					from += ` LEFT JOIN (SELECT rowid AS rid, bm25(glossary_search, 10.0, 6.0, 1.0) AS score FROM glossary_search WHERE glossary_search MATCH ?) fs ON fs.rid = g.id`
+					joinArgs = append(joinArgs, plan.PositiveFTS)
+					if exact != "" {
+						order = `(g.term = ? COLLATE NOCASE OR EXISTS (SELECT 1 FROM json_each(g.aliases) WHERE value = ? COLLATE NOCASE)) DESC, (instr(lower(g.term), ?) > 0) DESC, ` + rank + `, coalesce(fs.score, 0.0)`
+						orderArgs = append(orderArgs, exact, exact, strings.ToLower(exact))
+					} else {
+						order = rank + `, coalesce(fs.score, 0.0)`
+					}
+				}
 				matched = true
 			}
 		}
@@ -217,7 +228,7 @@ func (s *Service) ListGlossary(ctx context.Context, actor *Actor, q GlossaryQuer
 	if q.Limit <= 0 || q.Limit > 1000 {
 		q.Limit = 500
 	}
-	allArgs := append(append(args, orderArgs...), q.Limit)
+	allArgs := append(append(append(joinArgs, args...), orderArgs...), q.Limit)
 	// #nosec G202 -- fixed conditions, an integer-built rank and ? placeholders
 	rows, err := s.db.R.QueryContext(ctx, from+` WHERE `+strings.Join(where, " AND ")+` ORDER BY `+order+` LIMIT ?`, allArgs...)
 	if err != nil {

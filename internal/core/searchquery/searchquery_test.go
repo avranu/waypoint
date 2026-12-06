@@ -127,9 +127,21 @@ func TestParseAndFTSExecution(t *testing.T) {
 		t.Errorf(`Parse(login OR "->") expected NeedsSQLFilter=true and empty LiteralRequired, got %+v`, pLitOr)
 	}
 	sqlCond, sqlArgs := pLitOr.SQLFilter("issue_search", "i.id", "i.title", "i.description")
-	if sqlCond == "" || len(sqlArgs) != 3 {
+	if sqlCond == "" || len(sqlArgs) != 3 || sqlArgs[0] != `("login" OR "login"*)` || sqlArgs[1] != "->" || sqlArgs[2] != "->" {
 		t.Errorf(`SQLFilter(login OR "->") = %q, %v`, sqlCond, sqlArgs)
 	}
+
+	// Empty, whitespace, accented, and invalid UTF-8 inputs never panic and handle empty cleanly.
+	for _, emptyQ := range []string{"", "   ", "\t\n"} {
+		ep := Parse(emptyQ)
+		if !ep.Empty() || !ep.MatchesText("anything") {
+			t.Errorf("Parse(%q) expected Empty()=true and MatchesText=true, got %+v", emptyQ, ep)
+		}
+	}
+	if acc := Parse("café"); acc.Empty() || !acc.MatchesText("Update café menu") {
+		t.Errorf("Parse(café) = %+v", acc)
+	}
+	_ = Parse(string([]byte{0xff, 0xfe, 'a'}))
 }
 
 func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
@@ -180,6 +192,10 @@ func TestParseKeyHint(t *testing.T) {
 		{"WP-840", "WP-840", "WP-840", 840, "WP"},
 		{"wp-84", "WP-84", "WP-84", 84, "WP"},
 		{"wp-", "", "WP-", 0, "WP"},
+		{"wp-0", "", "WP-0", 0, "WP"},
+		{"WP-00840", "WP-00840", "WP-00840", 840, "WP"},
+		{"ABCDEFGHIJ-1", "ABCDEFGHIJ-1", "ABCDEFGHIJ-1", 1, "ABCDEFGHIJ"},
+		{"ABCDEFGHIJK-1", "", "", 0, ""},
 		{"840", "", "", 840, ""},
 		{"#840", "", "", 840, ""},
 		{`"WP-840"`, "WP-840", "WP-840", 840, "WP"},

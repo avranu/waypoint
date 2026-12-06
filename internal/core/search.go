@@ -152,6 +152,20 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 		for _, lit := range plan.LiteralRequired {
 			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0 OR EXISTS (SELECT 1 FROM comments cm WHERE cm.issue_id = i.id AND instr(lower(cm.body), ?) > 0))`, lit, lit, lit)
 		}
+	} else if q.RawText != "" {
+		// Compound WQL OR/NOT mixing filter terms and text (e.g. `type:bug OR login`,
+		// 3033.11): compileExpr already filtered rows, so attach PositiveFTS BM25 and
+		// c.plan so relevance ranking still applies.
+		plan := searchquery.Parse(q.RawText)
+		if !plan.Empty() {
+			c.plan = plan
+			if plan.PositiveFTS != "" {
+				c.hasFTS = true
+				c.score = "coalesce(f.score, 0)"
+				c.joins += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+				c.jargs = append(c.jargs, plan.PositiveFTS)
+			}
+		}
 	}
 	var orders []string
 	for _, o := range q.Order {
@@ -955,83 +969,104 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	if err := s.db.R.QueryRowContext(ctx, countSQL, countArgs...).Scan(&res.Total); err != nil {
 		return nil, fmt.Errorf("count: %w", err)
 	}
-	// When ordering by text relevance within the first searchRerankWindow rows,
-	// fetch a fixed candidate window and re-rank with searchquery.ScoreCandidate
-	// so exact unstemmed words, exact phrases (including punctuation/operators),
-	// and keys reliably beat stemmed/prefix/body matches while keeping pages
-	// stable (no duplicates or skips across offsets).
+	// When ordering by text relevance, partition results into two strictly
+	// disjoint segments of the deterministic SQL order (ORDER BY order, i.id):
+	//   - [0, searchRerankWindow): re-ranked in Go with searchquery.ScoreCandidate
+	//     so exact words, exact phrases, and keys beat stemmed/prefix/body matches.
+	//   - [searchRerankWindow, ∞): SQL continuation order (OFFSET >= 500).
+	// Because any page [Offset, Offset+Limit) slices the exact same two disjoint
+	// partitions (including pages that straddle 500 or use Limit > 500), paging
+	// never duplicates or skips rows and Limit > 500 still ranks exact matches first.
 	const searchRerankWindow = 500
-	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && p.Offset+p.Limit <= searchRerankWindow
+	rerank := c.hasFTS && c.order == "" && !c.plan.Empty()
 	var ids []int64
-	if rerank {
-		bmExpr := score
-		if bmExpr == "" {
-			bmExpr = "0.0"
-		}
-		candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, i.updated_at, " + bmExpr + " " + base)
-		candSQL += " ORDER BY " + order + ", i.id LIMIT ?"
-		candArgs = append(append(candArgs, orderArgs...), searchRerankWindow)
-		rows, err := s.db.R.QueryContext(ctx, candSQL, candArgs...)
-		if err != nil {
-			return nil, fmt.Errorf("search: %w", err)
-		}
-		type cand struct {
-			id      int64
-			score   float64
-			updated int64
-		}
-		var list []cand
-		for rows.Next() {
-			var id, projID, updated int64
-			var key, title, desc string
-			var bm float64
-			if err := rows.Scan(&id, &key, &title, &desc, &projID, &updated, &bm); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			sc := searchquery.ScoreCandidate(c.plan, key, title, desc, bm).Score
-			if nearID != 0 && projID == nearID {
-				sc *= 1.25
-			}
-			list = append(list, cand{id: id, score: sc, updated: updated})
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-		sort.SliceStable(list, func(a, b int) bool {
-			if list[a].score != list[b].score {
-				return list[a].score > list[b].score
-			}
-			if list[a].updated != list[b].updated {
-				return list[a].updated > list[b].updated
-			}
-			return list[a].id < list[b].id
-		})
-		start := min(p.Offset, len(list))
-		end := min(p.Offset+p.Limit, len(list))
-		ids = make([]int64, 0, end-start)
-		for _, item := range list[start:end] {
-			ids = append(ids, item.id)
-		}
-	} else {
+	fetchTail := func(tailLimit, tailOffset int) error {
 		idSQL, idArgs := c.sql("SELECT i.id " + base)
 		idSQL += " ORDER BY " + order + ", i.id LIMIT ? OFFSET ?"
-		idArgs = append(append(idArgs, orderArgs...), p.Limit, p.Offset)
+		idArgs = append(append(idArgs, orderArgs...), tailLimit, tailOffset)
 		rows, err := s.db.R.QueryContext(ctx, idSQL, idArgs...)
 		if err != nil {
-			return nil, fmt.Errorf("search: %w", err)
+			return fmt.Errorf("search: %w", err)
 		}
 		for rows.Next() {
 			var id int64
 			if err := rows.Scan(&id); err != nil {
 				rows.Close()
-				return nil, err
+				return err
 			}
 			ids = append(ids, id)
 		}
 		rows.Close()
-		if err := rows.Err(); err != nil {
+		return rows.Err()
+	}
+	if rerank {
+		needTail := p.Offset+p.Limit > searchRerankWindow
+		if p.Offset < searchRerankWindow {
+			bmExpr := score
+			if bmExpr == "" {
+				bmExpr = "0.0"
+			}
+			candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, i.updated_at, " + bmExpr + " " + base)
+			candSQL += " ORDER BY " + order + ", i.id LIMIT ?"
+			candArgs = append(append(candArgs, orderArgs...), searchRerankWindow)
+			rows, err := s.db.R.QueryContext(ctx, candSQL, candArgs...)
+			if err != nil {
+				return nil, fmt.Errorf("search: %w", err)
+			}
+			type cand struct {
+				id      int64
+				score   float64
+				updated int64
+			}
+			var list []cand
+			for rows.Next() {
+				var id, projID, updated int64
+				var key, title, desc string
+				var bm float64
+				if err := rows.Scan(&id, &key, &title, &desc, &projID, &updated, &bm); err != nil {
+					rows.Close()
+					return nil, err
+				}
+				sc := searchquery.ScoreCandidate(c.plan, key, title, desc, bm).Score
+				if nearID != 0 && projID == nearID {
+					sc *= 1.25
+				}
+				list = append(list, cand{id: id, score: sc, updated: updated})
+			}
+			rows.Close()
+			if err := rows.Err(); err != nil {
+				return nil, err
+			}
+			sort.SliceStable(list, func(a, b int) bool {
+				if list[a].score != list[b].score {
+					return list[a].score > list[b].score
+				}
+				if list[a].updated != list[b].updated {
+					return list[a].updated > list[b].updated
+				}
+				return list[a].id < list[b].id
+			})
+			start := min(p.Offset, len(list))
+			end := min(p.Offset+p.Limit, len(list))
+			ids = make([]int64, 0, p.Limit)
+			for _, item := range list[start:end] {
+				ids = append(ids, item.id)
+			}
+			if len(list) < searchRerankWindow {
+				needTail = false
+			}
+		}
+		if needTail {
+			tailOffset := max(p.Offset, searchRerankWindow)
+			tailLimit := (p.Offset + p.Limit) - tailOffset
+			if tailLimit > 0 {
+				if err := fetchTail(tailLimit, tailOffset); err != nil {
+					return nil, err
+				}
+			}
+		}
+	} else {
+		if err := fetchTail(p.Limit, p.Offset); err != nil {
 			return nil, err
 		}
 	}

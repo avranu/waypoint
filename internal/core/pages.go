@@ -256,6 +256,17 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 			if cond, fa := plan.SQLFilter("page_search", "pg.id", "pg.title", "pg.body"); cond != "" {
 				or = append(or, cond)
 				args = append(args, fa...)
+				if plan.PositiveFTS != "" {
+					from += ` LEFT JOIN (SELECT rowid AS rid, bm25(page_search, 10.0, 1.0) AS score FROM page_search WHERE page_search MATCH ?) ps ON ps.rid = pg.id`
+					joinArgs = append(joinArgs, plan.PositiveFTS)
+					exact := strings.ToLower(plan.RawExact)
+					if len(exact) >= 2 {
+						order = `(lower(pg.title) = ?) DESC, (instr(lower(pg.title), ?) > 0) DESC, coalesce(ps.score, 0.0), pg.position, lower(pg.title)`
+						orderArgs = append(orderArgs, exact, exact)
+					} else {
+						order = `coalesce(ps.score, 0.0), pg.position, lower(pg.title)`
+					}
+				}
 			}
 		}
 		for _, lit := range plan.LiteralRequired {

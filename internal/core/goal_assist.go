@@ -348,6 +348,11 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
 				matchOr = append(matchOr, cond)
 				matchArgs = append(matchArgs, fa...)
+				if plan.PositiveFTS != "" {
+					joinSQL += ` LEFT JOIN (SELECT rowid AS rid, bm25(issue_search, 10.0, 5.0, 1.0) AS score FROM issue_search WHERE issue_search MATCH ?) f ON f.rid = i.id`
+					joinArgs = append(joinArgs, plan.PositiveFTS)
+					bmExpr = `coalesce(f.score, 0.0)`
+				}
 			}
 		}
 		for _, lit := range plan.LiteralRequired {
@@ -363,10 +368,20 @@ func (s *Service) GoalWork(ctx context.Context, actor *Actor, goalID int64, proj
 			return out, nil
 		}
 		// Order SQL candidate window by relevance before LIMIT goalWorkScan so
-		// older exact matches are never cut off ahead of Go scoring (3010.15).
+		// older exact, key-prefix, and bare-number matches are never cut off ahead
+		// of Go scoring (3010.15, 3033.9).
 		if exactKeyID != 0 {
 			orderParts = append(orderParts, `(i.id = ?) DESC`)
 			orderArgs = append(orderArgs, exactKeyID)
+		}
+		if plan.Key.PrefixKey != "" {
+			esc := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(plan.Key.PrefixKey)
+			orderParts = append(orderParts, `((p.key || '-' || i.number) LIKE ? ESCAPE '\' COLLATE NOCASE) DESC`)
+			orderArgs = append(orderArgs, esc+"%")
+		}
+		if plan.Key.Number > 0 && plan.Key.Project == "" {
+			orderParts = append(orderParts, `(i.number = ?) DESC`, `(CAST(i.number AS TEXT) LIKE ?) DESC`)
+			orderArgs = append(orderArgs, plan.Key.Number, strconv.Itoa(plan.Key.Number)+"%")
 		}
 		if raw := strings.ToLower(plan.RawExact); len(raw) >= 2 {
 			orderParts = append(orderParts, `(lower(i.title) = ?) DESC`, `(instr(lower(i.title), ?) > 0) DESC`)

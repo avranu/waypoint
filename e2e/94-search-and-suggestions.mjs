@@ -174,7 +174,11 @@ async function run(width, scheme) {
     (mob) => ![...document.querySelectorAll('[data-testid="goal-work"] ul li')].some((el) => el.textContent.includes(mob)),
     mobileSignup.title,
   );
-  ok(true, `${tag} goals boolean (login OR signup) -mobile excluded mobile task`);
+  const boolRows = await goalBox.locator("ul li").allInnerTexts();
+  ok(
+    boolRows.some((r) => r.includes(loginTask.key)) && !boolRows.some((r) => r.includes(mobileSignup.key)),
+    `${tag} goals boolean (login OR signup) -mobile kept ${loginTask.key} and excluded ${mobileSignup.key} (${boolRows.length} rows)`,
+  );
 
   // Tick loginTask too and verify "Link 2 tasks" chip bar works across queries.
   await goalBox.getByRole("checkbox", { name: new RegExp(loginTask.key) }).check();
@@ -221,15 +225,17 @@ async function run(width, scheme) {
 
   // --- 4. Knowledge Links Picker: proactive suggestions on open (not blank!) ---
   await page.getByRole("button", { name: "Done adding" }).click();
+  const addKnowledgeBtn = page.getByRole("button", { name: "Add knowledge" });
+  await addKnowledgeBtn.waitFor({ state: "visible", timeout: 8000 });
+  await addKnowledgeBtn.click();
   const addLinkBtn = page.getByRole("button", { name: "Add a link" });
-  if (await addLinkBtn.isVisible().catch(() => false)) {
-    await addLinkBtn.click();
-    const linkList = page.getByRole("listbox", { name: "Matches" });
-    await linkList.getByRole("option").first().waitFor();
-    const linkCount = await linkList.getByRole("option").count();
-    ok(linkCount > 0, `${tag} knowledge link picker: shows ${linkCount} proactive suggestions before typing`);
-    await page.keyboard.press("Escape");
-  }
+  await addLinkBtn.waitFor({ state: "visible", timeout: 8000 });
+  await addLinkBtn.click();
+  const linkList = page.getByRole("listbox", { name: "Matches" });
+  await linkList.getByRole("option").first().waitFor({ timeout: 8000 });
+  const linkCount = await linkList.getByRole("option").count();
+  ok(linkCount > 0, `${tag} knowledge link picker: shows ${linkCount} proactive suggestions before typing`);
+  await page.keyboard.press("Escape");
 
   await ctx.close();
 }

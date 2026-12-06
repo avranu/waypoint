@@ -362,7 +362,7 @@ func (s *Server) suggest(w http.ResponseWriter, r *http.Request) (any, error) {
 		}
 	}
 	if raw := strings.TrimSpace(v.Get("allow_cross_project")); raw != "" {
-		allow := raw != "0" && !strings.EqualFold(raw, "false")
+		allow := queryBool(r, "allow_cross_project")
 		req.Options.AllowCrossProject = &allow
 	}
 	return s.svc.Suggest(r.Context(), actorFrom(r), req)
