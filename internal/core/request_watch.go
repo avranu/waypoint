@@ -317,12 +317,19 @@ func (s *Service) finishAutoCloseTx(ctx context.Context, t *tx, id int64, forceS
 	e := requestEvent(EvRequestUpdated, id, ref, number, kind, state, user, project, session, title, agent)
 	e.Data["decision"] = how
 	e.Data["note"] = note
+	entry := AuditEntry{Action: "request." + how, Category: AuditApproval, ProjectID: derefInt(ptrInt(project)), TargetType: "request", TargetID: id,
+		Target: ref + " " + title, URL: "/requests/" + ref, Detail: kernel.Excerpt(note, 200), About: agent}
 	if stale {
 		e.Data["stale"] = true
+		// Its own action, so the audit log tells stale closures (WP-2209)
+		// from other watch-driven ones without parsing the note; and Waypoint
+		// as the actor, so the periodic sweep (the system actor) is audited
+		// at all.
+		entry.Action = "request.stale"
+		entry.Actor = "Waypoint"
 	}
 	t.emit(e)
-	t.audit(AuditEntry{Action: "request." + how, Category: AuditApproval, ProjectID: derefInt(ptrInt(project)), TargetType: "request", TargetID: id,
-		Target: ref + " " + title, URL: "/requests/" + ref, Detail: kernel.Excerpt(note, 200), About: agent})
+	t.audit(entry)
 	return true, nil
 }
 

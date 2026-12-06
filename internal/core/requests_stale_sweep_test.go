@@ -91,6 +91,11 @@ func TestStaleSweepCancelledIssueClosesEveryKind(t *testing.T) {
 			t.Fatalf("%s on a cancelled issue: state=%s note=%q", kinds[i], got.State, got.Note)
 		}
 	}
+	// Audit 2938.24: stale closures are their own audit action.
+	var audited int
+	if err := be.s.db.R.QueryRow(`SELECT count(*) FROM audit_log WHERE action = 'request.stale'`).Scan(&audited); err != nil || audited != len(kinds) {
+		t.Fatalf("request.stale audit rows: %d (err %v), want %d", audited, err, len(kinds))
+	}
 }
 
 // Audit 2938.10(c): a request a person decided after the sweep read it is not
