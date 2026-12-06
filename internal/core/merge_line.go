@@ -792,12 +792,8 @@ func (s *Service) pollCand(ctx context.Context, f *Forge, st *queueStack) candPo
 		for _, r := range runs {
 			if !runDone(r.Status) {
 				// WP-2218: a failed run whose rest is stuck "blocked" never ends.
-				if jl, ok := s.Forges.(interface {
-					ActionJobs(ctx context.Context, f *Forge, repo string, runID int64) ([]ActionJob, error)
-				}); ok {
-					if jobs, jerr := jl.ActionJobs(ctx, f, st.Repo, r.ID); jerr == nil && runTerminalFailed(jobs) {
-						continue
-					}
+				if jobs, jerr := al.ActionJobs(ctx, f, st.Repo, r.ID); jerr == nil && runTerminalFailed(jobs) {
+					continue
 				}
 				return overdue("its run hasn't ended")
 			}

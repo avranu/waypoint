@@ -585,6 +585,45 @@ func TestLineCandidateWithUnreadableRunsDoesNotPass(t *testing.T) {
 	}
 }
 
+// WP-2218: a run Forgejo still calls running whose upstream job failed and
+// whose rest is stuck "blocked" never ends, so it doesn't hold a candidate
+// with green checks; one with a job still waiting does.
+func TestLineCandidateIsNotHeldByAStuckBlockedRun(t *testing.T) {
+	for _, c := range []struct {
+		name string
+		jobs []string
+		held bool
+	}{
+		{"failed and blocked", []string{"failure", "blocked"}, false},
+		{"failed and waiting", []string{"failure", "waiting"}, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			se := newStackEnv(t)
+			fg := newRunsAtForge(se.sg)
+			se.s.Forges = fg
+			se.draftGreen(head7s, 5)
+			se.step()
+			se.line()
+			if len(se.made) == 0 {
+				t.Fatal("no candidate")
+			}
+			se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
+			se.sg.trees = map[string]string{"3e7000000": treeA}
+			st := se.stacks()[0]
+			fg.mu.Lock()
+			fg.runs = []ActionRun{{ID: 90, Index: 1, Status: "running", CommitSHA: st.CommitSHA, WorkflowID: "other.yml"}}
+			for i, s := range c.jobs {
+				fg.jobs[90] = append(fg.jobs[90], ActionJob{ID: int64(900 + i), Status: s})
+			}
+			fg.mu.Unlock()
+			got := se.s.pollCand(se.ctx, se.f, st)
+			if held := got.state == candRunning; held != c.held {
+				t.Errorf("poll %+v, held by the run = %v, want %v", got, held, c.held)
+			}
+		})
+	}
+}
+
 // F7: a policy that can't be read leaves the candidate running, and lost at
 // the run limit.
 func TestLineCandidateWithUnreadablePolicyIsLostAtTheLimit(t *testing.T) {
