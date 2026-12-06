@@ -29,7 +29,7 @@ const login = async (page) => {
 // One held task per run (each run reviews its own), and one that clears.
 const runs = looks([[1440, "light"], [390, "light"], [390, "dark"]]);
 const held = [];
-let plain;
+let plain, released;
 {
   const ctx = await browser.newContext();
   const page = await ctx.newPage();
@@ -47,9 +47,17 @@ let plain;
       }),
     );
   plain = await api("POST", "/issues", { project: KEY, title: "Tidy the queue code", agent: "claude" });
+  // Its risky part is a code block after a harmless opening paragraph, so the
+  // Summary tab's clamp of the description doesn't show it (audit 2912.1).
+  released = await api("POST", "/issues", {
+    project: KEY,
+    title: "Add the gVisor runtime to farhost",
+    description: "Docker on farhost needs a second runtime.\n\n```\nsudo apt-get install runsc\n```",
+    agent: "claude",
+  });
   const db = new DatabaseSync(`${process.env.DIR}/wp.db`);
   db.exec("PRAGMA busy_timeout = 5000");
-  const ids = [...held, plain].map((i) => i.id);
+  const ids = [...held, plain, released].map((i) => i.id);
   db.prepare(`UPDATE issues SET text_agent = 'anthropic/claude-opus-5-5', reporter_agent = 'anthropic/claude-opus-5-5', reviewed_at = NULL WHERE id IN (${ids.join(",")})`).run();
   db.close();
   const q = await api("GET", `/agents/queue?project=${KEY}`);
@@ -92,6 +100,41 @@ for (const [n, [width, scheme]] of runs.entries()) {
   await page.getByText(`${task.key} is reviewed: agents can take it`).waitFor();
   await page.locator("li.cursor-grab", { hasText: task.title }).waitFor();
   ok(true, `${tag} reviewing releases it`);
+  await ctx.close();
+}
+
+// Releasing the safety screen says a person read what the agent wrote, so the
+// issue page offers it only while the whole description and the comments are
+// on screen; it lets agents take the task and leaves it unreviewed (WP-1361).
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await ctx.newPage();
+  page.setDefaultTimeout(15000);
+  page.on("pageerror", (e) => fail(`release pageerror: ${e.message}`));
+  await login(page);
+  await page.goto(`${base}/issue/${released.key}`);
+  const readAll = page.getByRole("button", { name: "Read it all to release" });
+  const release = page.getByRole("button", { name: "Release safety screen" });
+  // The description's code block (the banner quotes the command as text).
+  const risky = page.locator("pre", { hasText: "sudo apt-get install runsc" });
+  // The e2e guard opens tasks on Details; a person's default is Summary.
+  await page.getByTestId("safety-hold").waitFor();
+  await page.getByRole("tab", { name: "Summary" }).click();
+  await readAll.waitFor();
+  ok((await release.count()) === 0 && (await risky.count()) === 0, "on Summary the page offers no release and doesn't show the code block");
+  await readAll.click();
+  await release.waitFor();
+  ok(await risky.isVisible(), "reading it all shows the whole description beside the release");
+  await page.getByRole("button", { name: "History", exact: true }).click();
+  await readAll.waitFor();
+  ok((await release.count()) === 0, "with the comments off screen the release is gone again");
+  await readAll.click();
+  await release.click();
+  await page.getByText(`Released safety screen on ${released.key}`).waitFor();
+  const d = await page.request.get(`${base}/api/v1/issues/${released.key}`, { headers: H }).then((r) => r.json());
+  ok(d.safety?.verdict === "released" && d.unreviewed && !d.reviewed_at, `released, still unreviewed: ${JSON.stringify(d.safety)} unreviewed=${d.unreviewed}`);
+  const q = await page.request.get(`${base}/api/v1/agents/queue?project=${KEY}`, { headers: H }).then((r) => r.json());
+  ok(q.next?.some((it) => it.issue.key === released.key), "agents can take it");
   await ctx.close();
 }
 
