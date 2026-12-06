@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -29,16 +30,24 @@ import (
 // Fewer than warmEvidenceMin, and the rules in decideWarm stand.
 const (
 	warmEvidenceDays = 28
-	warmEvidenceMin  = 10
+	// warmRecentDays is the short window checked alongside warmEvidenceDays so
+	// a sudden collapse in reuse turns off pings or compactions within days
+	// instead of waiting weeks for old hits to age out (WP-1183).
+	warmRecentDays  = 7
+	warmEvidenceMin = 10
+	// warmConfidenceZ is the one-sided Wilson score z (90% confidence) required
+	// before a class's observed 1h reuse counts as provably above ping break-even.
+	warmConfidenceZ = 1.28
 	// warmOpenAfter: a decision this old with no prompt or end since counts
 	// as one the session wasn't used again after.
 	warmOpenAfter = 3 * 24 * time.Hour
-	// warmCompactKeeps is the context a compaction leaves (the first cache
-	// write after one, 32–40k tokens, measured in X16 on 2026-11-12), and
-	// warmCompactOut the summary it writes (untested: the summary's share
-	// of what's left, the rest being the system prompt and tools).
-	warmCompactKeeps = 36_000
-	warmCompactOut   = 8_000
+	// warmCompactKeeps is the fallback context a compaction leaves when
+	// fact_compactions has fewer than warmEvidenceMin manual compactions;
+	// measuredCompactKeeps replaces it with the user's actual median post_tokens.
+	warmCompactKeeps    = 36_000
+	warmCompactKeepsMin = 15_000
+	warmCompactKeepsMax = 150_000
+	warmCompactOut      = 8_000
 )
 
 // Warm classes: the kind of wait a keep-warm decision named.
@@ -133,21 +142,95 @@ func (w warmWeights) pingNeeds() float64 {
 // compactNeeds is the share of sessions used again at which compacting
 // ctxTokens of context pays for itself (above 1: never).
 func (w warmWeights) compactNeeds(ctxTokens int64) float64 {
-	saved := float64(ctxTokens - warmCompactKeeps)
+	return w.compactNeedsWith(ctxTokens, warmCompactKeeps, warmCompactOut)
+}
+
+func (w warmWeights) compactNeedsWith(ctxTokens, keeps, out int64) float64 {
+	saved := float64(ctxTokens - keeps)
 	if saved <= 0 {
 		return math.Inf(1)
 	}
-	return (w.Read*float64(ctxTokens) + w.Output*warmCompactOut) / (w.Write * saved)
+	return (w.Read*float64(ctxTokens) + w.Output*float64(out)) / (w.Write * saved)
 }
 
 // compactFrom is the context from which a compaction pays at a use rate
 // (0: at no size).
 func (w warmWeights) compactFrom(rate float64) int64 {
+	return w.compactFromWith(rate, warmCompactKeeps, warmCompactOut)
+}
+
+func (w warmWeights) compactFromWith(rate float64, keeps, out int64) int64 {
 	d := rate*w.Write - w.Read
 	if d <= 0 {
 		return 0
 	}
-	return int64(math.Ceil((rate*w.Write*warmCompactKeeps + w.Output*warmCompactOut) / d))
+	return int64(math.Ceil((rate*w.Write*float64(keeps) + w.Output*float64(out)) / d))
+}
+
+// warmWilsonLower is the lower bound of a one-sided Wilson score interval at z,
+// so marginal or single-hit samples don't count as provably above break-even.
+func warmWilsonLower(k, n int, z float64) float64 {
+	if n <= 0 || k <= 0 {
+		return 0
+	}
+	nf := float64(n)
+	p := float64(k) / nf
+	z2 := z * z
+	denom := 1 + z2/nf
+	center := p + z2/(2*nf)
+	margin := z * math.Sqrt((p*(1-p)+z2/(4*nf))/nf)
+	if v := (center - margin) / denom; v > 0 {
+		return v
+	}
+	return 0
+}
+
+// measuredCompactKeeps returns the median post-compaction context size from
+// recent manual compactions in fact_compactions (for userID, or all users when
+// userID == 0), falling back to warmCompactKeeps when fewer than
+// warmEvidenceMin samples exist.
+func (s *Service) measuredCompactKeeps(ctx context.Context, userID int64) int64 {
+	since := s.nowMS() - warmEvidenceDays*24*time.Hour.Milliseconds()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT post_tokens FROM fact_compactions
+		WHERE (? = 0 OR user_id = ?) AND trigger = 'manual' AND post_tokens > 0 AND at >= ?
+		ORDER BY at DESC LIMIT 200`, userID, userID, since)
+	if err != nil {
+		return warmCompactKeeps
+	}
+	defer rows.Close()
+	var vals []int64
+	for rows.Next() {
+		var v int64
+		if err := rows.Scan(&v); err == nil && v > 0 {
+			vals = append(vals, v)
+		}
+	}
+	if len(vals) < warmEvidenceMin {
+		return warmCompactKeeps
+	}
+	sort.Slice(vals, func(i, j int) bool { return vals[i] < vals[j] })
+	med := vals[len(vals)/2]
+	if med < warmCompactKeepsMin {
+		return warmCompactKeepsMin
+	}
+	if med > warmCompactKeepsMax {
+		return warmCompactKeepsMax
+	}
+	return med
+}
+
+// reviewCompactThreshold is the minimum context tokens at which compacting a
+// session for an adversarial review is cost-effective: at least
+// DefaultReviewCompactMin, at least measured post-compaction context plus
+// reviewCompactMinDrop, and at least the 100%-reuse compaction break-even.
+func (s *Service) reviewCompactThreshold(ctx context.Context, userID int64, model string) int64 {
+	keeps := s.measuredCompactKeeps(ctx, userID)
+	w := s.warmWeightsFor(ctx, model)
+	floor := max(int64(DefaultReviewCompactMin), keeps+reviewCompactMinDrop)
+	if be := w.compactFromWith(1, keeps, warmCompactOut); be > floor {
+		floor = be
+	}
+	return floor
 }
 
 // warmEvidence is what a class's past decisions say.
@@ -181,19 +264,59 @@ func (s *Service) warmEvidenceArgs() []any {
 	return []any{soon, soon, cacheWarm.Milliseconds(), now - warmOpenAfter.Milliseconds()}
 }
 
-// warmEvidenceFor counts the person's decisions of a class.
-func (s *Service) warmEvidenceFor(ctx context.Context, userID int64, class string) (warmEvidence, error) {
+// warmEvidenceFor counts the person's decisions of a class over days.
+func (s *Service) warmEvidenceForDays(ctx context.Context, userID int64, class string, days int) (warmEvidence, error) {
 	var ev warmEvidence
-	args := append(s.warmEvidenceArgs(), userID, class, s.nowMS()-warmEvidenceDays*24*time.Hour.Milliseconds())
+	args := append(s.warmEvidenceArgs(), userID, class, s.nowMS()-int64(days)*24*time.Hour.Milliseconds())
 	err := s.db.R.QueryRowContext(ctx, `SELECT `+warmEvidenceSQL+` FROM warm_decisions WHERE user_id = ? AND class = ? AND decided_at >= ? AND action != 'news'`,
 		args...).Scan(&ev.SoonOf, &ev.Soon, &ev.LaterOf, &ev.Later)
 	return ev, err
 }
 
+// warmEvidenceFor counts the person's decisions of a class over warmEvidenceDays.
+func (s *Service) warmEvidenceFor(ctx context.Context, userID int64, class string) (warmEvidence, error) {
+	return s.warmEvidenceForDays(ctx, userID, class, warmEvidenceDays)
+}
+
+// warmPingVerdict decides whether a class's evidence proves pings pay:
+// requires both a 90% Wilson lower bound above pingNeeds over the full window
+// and (when the recent 7-day window has enough decisions) a recent share at
+// least pingNeeds, so a sudden collapse in reuse stops pings within days.
+func warmPingVerdict(ev, recent warmEvidence, w warmWeights) (known, pays bool, used, of, days int) {
+	if ev.SoonOf < warmEvidenceMin {
+		return false, false, 0, 0, 0
+	}
+	need := w.pingNeeds()
+	if recent.SoonOf >= warmEvidenceMin && warmShare(recent.Soon, recent.SoonOf) < need {
+		return true, false, recent.Soon, recent.SoonOf, warmRecentDays
+	}
+	if warmWilsonLower(ev.Soon, ev.SoonOf, warmConfidenceZ) < need {
+		return true, false, ev.Soon, ev.SoonOf, warmEvidenceDays
+	}
+	return true, true, ev.Soon, ev.SoonOf, warmEvidenceDays
+}
+
+// warmCompactRate returns the conservative used-again rate for a class: the
+// lesser of the full window and (when it has enough decisions) the recent
+// 7-day window, so a sudden drop in reuse adapts within days.
+func warmCompactRate(ev, recent warmEvidence) (known bool, rate float64, used, of, days int) {
+	if ev.LaterOf < warmEvidenceMin {
+		return false, 0, 0, 0, 0
+	}
+	rate, used, of, days = warmShare(ev.Later, ev.LaterOf), ev.Later, ev.LaterOf, warmEvidenceDays
+	if recent.LaterOf >= warmEvidenceMin {
+		if r := warmShare(recent.Later, recent.LaterOf); r < rate {
+			return true, r, recent.Later, recent.LaterOf, warmRecentDays
+		}
+	}
+	return true, rate, used, of, days
+}
+
 // weighWarm checks the rule's ping or compaction against its class's
 // evidence: a ping that doesn't pay becomes a compaction, and a compaction
-// that doesn't pay lets the cache cool.
-func (s *Service) weighWarm(ctx context.Context, userID int64, model string, ctxTokens int64, c warmChoice) warmChoice {
+// that doesn't pay falls back to a ping when provably profitable for a small
+// warm wait, or otherwise lets the cache cool.
+func (s *Service) weighWarm(ctx context.Context, userID int64, model string, f warmFacts, c warmChoice) warmChoice {
 	if c.Action == warmCool || c.Class == "" {
 		return c
 	}
@@ -202,26 +325,64 @@ func (s *Service) weighWarm(ctx context.Context, userID int64, model string, ctx
 		s.log.WarnContext(ctx, "keep-warm evidence", "user", userID, "err", err)
 		return c
 	}
+	recent, err := s.warmEvidenceForDays(ctx, userID, c.Class, warmRecentDays)
+	if err != nil {
+		s.log.WarnContext(ctx, "keep-warm recent evidence", "user", userID, "err", err)
+	}
 	w := s.warmWeightsFor(ctx, model)
+	keeps := s.measuredCompactKeeps(ctx, userID)
+	ctxTokens := f.ContextTokens
+	canFallbackPing := c.Warm && f.Pings == 0 && !f.CompactInstead && ctxTokens < pingBelow
+	pingKnown, pingPays, pUsed, pOf, pDays := warmPingVerdict(ev, recent, w)
 	if c.Action == warmPinged {
-		if ev.SoonOf < warmEvidenceMin || warmShare(ev.Soon, ev.SoonOf) >= w.pingNeeds() {
+		if !pingKnown || pingPays {
 			return c
 		}
 		c.Action = warmCompacting
+		canFallbackPing = false
 		c.Why += fmt.Sprintf("; compacted instead of a ping: in %d days %d of %d such waits were used within the hour (a ping pays from %s)",
-			warmEvidenceDays, ev.Soon, ev.SoonOf, pctText(w.pingNeeds()))
+			pDays, pUsed, pOf, pctText(w.pingNeeds()))
 	}
-	if ev.LaterOf < warmEvidenceMin {
+	need := w.compactNeedsWith(ctxTokens, keeps, warmCompactOut)
+	if ctxTokens > 0 && need > 1 {
+		if canFallbackPing && pingKnown && pingPays {
+			why, _, _ := strings.Cut(c.Why, "; compacted instead")
+			return warmChoice{
+				Action: warmPinged,
+				Why:    fmt.Sprintf("%s; pinged instead of compacting: %dk is too small to compact (compaction leaves ~%dk) and pings pay (%d of %d used within the hour)", why, ctxTokens/1000, keeps/1000, pUsed, pOf),
+				Warm:   true,
+				Class:  c.Class,
+			}
+		}
+		c.Action, c.Warm = warmCool, false
+		c.Why += fmt.Sprintf("; let cool, not compacted: %dk is too small for compaction to pay (leaves ~%dk)", ctxTokens/1000, keeps/1000)
 		return c
 	}
-	if need := w.compactNeeds(ctxTokens); warmShare(ev.Later, ev.LaterOf) < need {
+	cKnown, cRate, cUsed, cOf, cDays := warmCompactRate(ev, recent)
+	if !cKnown {
+		return c
+	}
+	if cRate < need {
+		if canFallbackPing && pingKnown && pingPays {
+			why, _, _ := strings.Cut(c.Why, "; compacted instead")
+			from := "at no size"
+			if n := w.compactFromWith(cRate, keeps, warmCompactOut); n > 0 {
+				from = fmt.Sprintf("from %dk of context", n/1000)
+			}
+			return warmChoice{
+				Action: warmPinged,
+				Why:    fmt.Sprintf("%s; pinged instead of compacting: in %d days %d of %d were used again (compaction pays %s), while pings pay (%d of %d within the hour)", why, cDays, cUsed, cOf, from, pUsed, pOf),
+				Warm:   true,
+				Class:  c.Class,
+			}
+		}
 		c.Action, c.Warm = warmCool, false
 		from := "at no size"
-		if n := w.compactFrom(warmShare(ev.Later, ev.LaterOf)); n > 0 {
+		if n := w.compactFromWith(cRate, keeps, warmCompactOut); n > 0 {
 			from = fmt.Sprintf("from %dk of context", n/1000)
 		}
 		c.Why += fmt.Sprintf("; let cool, not compacted: in %d days %d of %d such waits were used again (a compaction pays %s)",
-			warmEvidenceDays, ev.Later, ev.LaterOf, from)
+			cDays, cUsed, cOf, from)
 	}
 	return c
 }
@@ -288,15 +449,18 @@ func (s *Service) WarmDecisions(ctx context.Context, actor *Actor, q UsageQuery)
 	}
 	q.Days = min(q.Days, 365)
 	who, whoArgs := "1", []any{}
+	var keepsUser int64
 	if !everyone {
 		who, whoArgs = "user_id = ?", []any{uids[0]}
+		keepsUser = uids[0]
 	}
 	since := s.nowMS() - int64(q.Days)*24*time.Hour.Milliseconds()
 	where := who + " AND decided_at >= ?"
 	args := append(whoArgs, since)
-	rep := &WarmReport{Who: label, Days: q.Days, CompactKeeps: warmCompactKeeps, CompactOut: warmCompactOut, MinSample: warmEvidenceMin, Classes: []WarmClassFigure{}}
+	keeps := s.measuredCompactKeeps(ctx, keepsUser)
+	rep := &WarmReport{Who: label, Days: q.Days, CompactKeeps: int(keeps), CompactOut: warmCompactOut, MinSample: warmEvidenceMin, Classes: []WarmClassFigure{}}
 	// #nosec G202 -- where is built from fixed conditions; values are bound
-	_ = s.db.R.QueryRowContext(ctx, `SELECT model FROM warm_decisions WHERE `+where+` GROUP BY model ORDER BY count(*) DESC LIMIT 1`, args...).Scan(&rep.Model)
+	_ = s.db.R.QueryRowContext(ctx, `SELECT model FROM warm_decisions WHERE `+where+` AND model != '' GROUP BY model ORDER BY count(*) DESC LIMIT 1`, args...).Scan(&rep.Model)
 	w := s.warmWeightsFor(ctx, rep.Model)
 	rep.PingNeeds = w.pingNeeds()
 	// #nosec G202 -- where is built from fixed conditions; values are bound
@@ -342,13 +506,38 @@ func (s *Service) WarmDecisions(ctx context.Context, actor *Actor, q UsageQuery)
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	recentByClass := map[string]warmEvidence{}
+	if q.Days > warmRecentDays {
+		recentSince := s.nowMS() - warmRecentDays*24*time.Hour.Milliseconds()
+		recentArgs := append(append([]any{}, whoArgs...), recentSince)
+		// #nosec G202 -- where is built from fixed conditions; values are bound
+		rrows, err := s.db.R.QueryContext(ctx, `SELECT class, `+warmEvidenceSQL+` FROM warm_decisions WHERE `+where+` AND action != 'news' GROUP BY class`,
+			append(s.warmEvidenceArgs(), recentArgs...)...)
+		if err != nil {
+			return nil, err
+		}
+		for rrows.Next() {
+			var class string
+			var ev warmEvidence
+			if err := rrows.Scan(&class, &ev.SoonOf, &ev.Soon, &ev.LaterOf, &ev.Later); err != nil {
+				rrows.Close()
+				return nil, err
+			}
+			recentByClass[class] = ev
+		}
+		rrows.Close()
+		if err := rrows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	for _, f := range byClass {
-		if f.SoonOf >= warmEvidenceMin {
-			pays := warmShare(f.Soon, f.SoonOf) >= rep.PingNeeds
+		ev := warmEvidence{Soon: f.Soon, SoonOf: f.SoonOf, Later: f.Later, LaterOf: f.LaterOf}
+		recent := recentByClass[f.Class]
+		if known, pays, _, _, _ := warmPingVerdict(ev, recent, w); known {
 			f.PingPays = &pays
 		}
-		if f.LaterOf >= warmEvidenceMin {
-			if f.CompactFrom = w.compactFrom(warmShare(f.Later, f.LaterOf)); f.CompactFrom == 0 {
+		if known, rate, _, _, _ := warmCompactRate(ev, recent); known {
+			if f.CompactFrom = w.compactFromWith(rate, keeps, warmCompactOut); f.CompactFrom == 0 {
 				f.CompactFrom = -1
 			}
 		}

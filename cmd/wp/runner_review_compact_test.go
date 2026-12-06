@@ -23,6 +23,8 @@ const (
 	tlCommand   = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<command-name>/compact</command-name>"}}`
 	tlSynthetic = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_x","model":"<synthetic>","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
 	tlTask      = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>"}}`
+	tlReply40k  = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_40k","role":"assistant","usage":{"input_tokens":1000,"cache_creation_input_tokens":5000,"cache_read_input_tokens":34000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply150k = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_150k","role":"assistant","usage":{"input_tokens":2000,"cache_creation_input_tokens":8000,"cache_read_input_tokens":140000},"content":[{"type":"text","text":"done"}]}}`
 )
 
 func writeCompactTranscript(t *testing.T, dir string, lines ...string) string {
@@ -79,7 +81,7 @@ func TestReviewCompaction(t *testing.T) {
 		{never, true, true, "shows no compaction"},
 		{never, false, true, "never been compacted"},
 	} {
-		got, why := reviewCompaction(c.path, c.server)
+		got, why := reviewCompaction(c.path, c.server, 0, 0)
 		if got != c.want || !strings.Contains(why, c.why) {
 			t.Errorf("%s server=%v: %v %q, want %v %q", filepath.Base(c.path), c.server, got, why, c.want, c.why)
 		}
@@ -211,5 +213,37 @@ func TestAutopilotStartHoldsAShellSession(t *testing.T) {
 	}
 	if !strings.Contains(r.Detail, "background shell") || strings.Contains(r.Detail, "not idle") {
 		t.Errorf("detail = %q", r.Detail)
+	}
+}
+
+// WP-1183: a small-context (40k) session is not compacted before typing the
+// review prompt, while a 150k session is compacted.
+func TestReviewCompactionRespectsContextFloor(t *testing.T) {
+	dir := t.TempDir()
+	small := writeCompactTranscript(t, filepath.Join(dir, "small"), tlUser, tlReply40k)
+	large := writeCompactTranscript(t, filepath.Join(dir, "large"), tlUser, tlReply150k)
+	if got, why := reviewCompaction(small, false, 80_000, 0); got || !strings.Contains(why, "40k") {
+		t.Errorf("40k transcript: compact=%v why=%q, want false", got, why)
+	}
+	if got, why := reviewCompaction(large, false, 80_000, 0); !got {
+		t.Errorf("150k transcript: compact=%v why=%q, want true", got, why)
+	}
+	if got, why := reviewCompaction("", false, 80_000, 40_000); got || !strings.Contains(why, "40k") {
+		t.Errorf("no transcript with 40k server context: compact=%v why=%q, want false", got, why)
+	}
+}
+
+func TestAutopilotReviewSkipsCompactForSmallContext(t *testing.T) {
+	f, _, cfg := reviewJobEnv(t, "idle")
+	writeCompactTranscript(t, cfg, tlUser, tlReply40k)
+	dir := t.TempDir()
+	prompt := autopilotReviewMark + "APP-1: Grok's findings."
+	o := newTestProc(t, dir).execAutopilot(context.Background(), newRun(time.Minute),
+		autopilotJob{CLIID: "old-123", Dir: dir, Done: "APP-1", ReviewOf: "APP-1", Review: prompt, CompactMin: 80_000, ContextTokens: 40_000})
+	if r, _ := o.Result.(autopilotResult); o.State != "done" || r.Outcome != "reviewing" {
+		t.Fatalf("outcome %+v", o)
+	}
+	if strings.Join(f.typed, " ") != "Enter" || f.pasted != prompt {
+		t.Errorf("compacted a 40k session: typed %q, pasted %q", f.typed, f.pasted)
 	}
 }

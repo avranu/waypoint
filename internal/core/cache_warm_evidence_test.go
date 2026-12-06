@@ -114,7 +114,7 @@ func TestWarmEvidenceLetsAPingCool(t *testing.T) {
 		t.Fatalf("acted: %+v", jobs)
 	}
 	x := be.session()
-	want := "waiting on a background task; compacted instead of a ping: in 28 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%); let cool, not compacted: in 28 days 0 of 12 such waits were used again (a compaction pays at no size)"
+	want := "waiting on a background task; compacted instead of a ping: in 7 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%); let cool, not compacted: 50k is too small for compaction to pay (leaves ~36k)"
 	if x.Cache.Decision != warmCool || x.Cache.Note != want {
 		t.Fatalf("cache = %+v", x.Cache)
 	}
@@ -132,7 +132,7 @@ func TestWarmEvidenceCompactsInsteadOfAPing(t *testing.T) {
 	if jobs := be.warmJobs(); len(jobs) != 1 || !jobs[0].Compact {
 		t.Fatalf("want a compaction: %+v", jobs)
 	}
-	if x := be.session(); !strings.HasSuffix(x.Cache.Note, "; compacted instead of a ping: in 28 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%)") {
+	if x := be.session(); !strings.HasSuffix(x.Cache.Note, "; compacted instead of a ping: in 7 days 0 of 12 such waits were used within the hour (a ping pays from 5.3%)") {
 		t.Fatalf("cache = %+v", x.Cache)
 	}
 	if got := be.warmDecisions(); len(got) != 1 || got[0].Action != "compact" || got[0].Rule != "ping" || got[0].Context != 90_000 {
@@ -142,10 +142,10 @@ func TestWarmEvidenceCompactsInsteadOfAPing(t *testing.T) {
 
 func TestWarmEvidenceKeepsTheRule(t *testing.T) {
 	for name, seed := range map[string]func(be *bsEnv){
-		"used soon":       func(be *bsEnv) { be.warmRows(12, warmClassWork, 10*time.Minute) },
-		"too few":         func(be *bsEnv) { be.warmRows(warmEvidenceMin-1, warmClassWork, 0) },
-		"another class":   func(be *bsEnv) { be.warmRows(20, warmClassChat, 0) },
-		"one in the hour": func(be *bsEnv) { be.warmRows(1, warmClassWork, 30*time.Minute); be.warmRows(11, warmClassWork, 0) },
+		"used soon":         func(be *bsEnv) { be.warmRows(12, warmClassWork, 10*time.Minute) },
+		"too few":           func(be *bsEnv) { be.warmRows(warmEvidenceMin-1, warmClassWork, 0) },
+		"another class":     func(be *bsEnv) { be.warmRows(20, warmClassChat, 0) },
+		"three in the hour": func(be *bsEnv) { be.warmRows(3, warmClassWork, 30*time.Minute); be.warmRows(9, warmClassWork, 0) },
 		"older than a month": func(be *bsEnv) {
 			be.warmRows(12, warmClassWork, 0)
 			_, _ = be.s.db.W.Exec(`UPDATE warm_decisions SET decided_at = decided_at - ?`, (30 * 24 * time.Hour).Milliseconds())
@@ -157,6 +157,95 @@ func TestWarmEvidenceKeepsTheRule(t *testing.T) {
 		if jobs := be.warmJobs(); len(jobs) != 1 || jobs[0].Body != keepWarmBody {
 			t.Errorf("%s: want the ping: %+v %+v", name, jobs, be.session().Cache)
 		}
+	}
+}
+
+// WP-1183: marginal single-hit samples and classes whose 7-day hit rate has
+// collapsed must not keep pinging on old 28-day hits.
+func TestWarmEvidenceRejectsMarginalAndStaleHits(t *testing.T) {
+	t.Run("single lucky hit in 12", func(t *testing.T) {
+		be := warmEnv(t)
+		be.warmRows(1, warmClassWork, 30*time.Minute)
+		be.warmRows(11, warmClassWork, 0)
+		be.warmSweep(55 * time.Minute)
+		if jobs := be.warmJobs(); len(jobs) != 0 {
+			t.Fatalf("pinged on 1/12 noise: %+v %+v", jobs, be.session().Cache)
+		}
+	})
+	t.Run("recent 7d collapse overrides old 28d hits", func(t *testing.T) {
+		be := warmEnv(t)
+		// 10 hits 20 days ago, 12 misses 2 days ago: 28d rate is 10/22 (45%),
+		// but recent 7d rate is 0/12 (0%), so pings stop immediately.
+		be.warmRows(10, warmClassWork, 20*time.Minute)
+		if _, err := be.s.db.W.Exec(`UPDATE warm_decisions SET decided_at = decided_at - ?, next_at = next_at - ?`,
+			(18 * 24 * time.Hour).Milliseconds(), (18 * 24 * time.Hour).Milliseconds()); err != nil {
+			t.Fatal(err)
+		}
+		be.warmRows(12, warmClassWork, 0)
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool || !strings.Contains(x.Cache.Note, "in 7 days 0 of 12") {
+			t.Fatalf("want 7d collapse to stop pings: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+}
+
+// WP-1183: when a warm wait is too small for compaction to pay on the class's
+// evidence (or measured post-compaction size), fall back to a keep-warm ping if
+// pings provably pay instead of dropping to cool.
+func TestWarmEvidenceFallsBackToPingWhenTooSmallToCompact(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runner(be.admin, "m1", nil)
+	be.typed(TypedKickoff, AutopilotPromptMark+" started this session")
+	// 8/12 used within 1h (67% >> 5.3%): pings clearly pay.
+	be.warmRows(8, warmClassWork, 20*time.Minute)
+	be.warmRows(4, warmClassWork, 0)
+	// Context is 65k: unattended decideWarm chooses compact (>=60k), but at 67%
+	// reuse compactFrom is ~72k, so weighWarm falls back to a ping instead of cooling.
+	be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 65_000})
+	be.warmSweep(55 * time.Minute)
+	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged || !strings.Contains(x.Cache.Note, "pinged instead of compacting") {
+		t.Fatalf("want ping fallback: jobs=%+v cache=%+v", jobs, x.Cache)
+	}
+}
+
+// WP-1183: measured manual post_tokens from fact_compactions adapt both
+// WarmReport.CompactKeeps and reviewCompactThreshold automatically, and empty
+// model rows don't mask the real model in WarmDecisions.
+func TestWarmMeasuredCompactKeepsAndReportModel(t *testing.T) {
+	be := warmEnv(t)
+	at := be.clockNow().Add(-24 * time.Hour).UnixMilli()
+	for i := 0; i < warmEvidenceMin; i++ {
+		if _, err := be.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+			VALUES (?, 'm1', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 140000, 55000)`,
+			be.admin.User.ID, "u"+strings.Repeat("x", i+1), i, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := be.s.reviewCompactThreshold(be.ctx, be.admin.User.ID, ""); got != 85_000 {
+		t.Fatalf("reviewCompactThreshold = %d, want 85000 (55k + 30k)", got)
+	}
+	// 15 empty-model rows + 3 claude-opus-5-5 rows: report must pick claude-opus-5-5.
+	for i := 0; i < 15; i++ {
+		if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', '')`,
+			be.agent.Session, be.admin.User.ID, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', 'claude-opus-5-5')`,
+			be.agent.Session, be.admin.User.ID, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := be.s.WarmDecisions(be.ctx, be.admin, UsageQuery{Days: 7})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.CompactKeeps != 55_000 {
+		t.Errorf("CompactKeeps = %d, want 55000", rep.CompactKeeps)
+	}
+	if rep.Model != "claude-opus-5-5" {
+		t.Errorf("Model = %q, want claude-opus-5-5", rep.Model)
 	}
 }
 

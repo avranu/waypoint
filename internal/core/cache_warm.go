@@ -75,9 +75,11 @@ const (
 	// pingBelow: a session whose context is at least this big is compacted
 	// rather than pinged, and unattendedPingBelow the same for a session
 	// autopilot runs (WP-644). A ping reads the whole context at 0.1x each
-	// hour; a compaction reads it once and leaves a summary.
+	// hour; a compaction reads it once and leaves a summary. Unattended
+	// sessions align at unmergedCompactFrom (60k) because below ~59k
+	// compaction cannot pay even at 100% reuse (WP-1183).
 	pingBelow           = 100_000
-	unattendedPingBelow = 40_000
+	unattendedPingBelow = 60_000
 	// unmergedCompactFrom: a session whose task isn't merged yet is compacted
 	// before its cache cools from this much context (WP-1306). Below it a
 	// compaction can't pay even if every such session is used again:
@@ -85,6 +87,14 @@ const (
 	// (2·36k + 5·8k) / (2 − 0.1) ≈ 59k. Above it, the class's evidence
 	// decides once there is enough (weighWarm).
 	unmergedCompactFrom = 60_000
+	// DefaultReviewCompactMin is the floor below which compacting a session
+	// for an adversarial review doesn't pay (e.g. compacting 40k to 33k);
+	// below it, the session keeps its warm cache and gets a ping if the
+	// audit runs long enough to near expiry (WP-1183).
+	DefaultReviewCompactMin = 80_000
+	// reviewCompactMinDrop is the minimum tokens a review compaction must
+	// shed above measured post-compaction context to be worthwhile.
+	reviewCompactMinDrop = 30_000
 	// unmergedWithin: how recently the session must have worked on the task
 	// for its being unmerged to count (a pull request waits days at most).
 	unmergedWithin = 3 * 24 * time.Hour
@@ -153,6 +163,12 @@ type warmFacts struct {
 	// Unmerged: a task it worked on isn't merged or closed yet, and no
 	// other session has taken it since (WP-1306).
 	Unmerged bool
+	// PendingReview: an adversarial review round for this session is pending
+	// (waiting on an audit or about to be typed, WP-1183).
+	PendingReview bool
+	// ReviewCompactMin is the minimum context at which compacting for a
+	// pending review pays; 0 defaults to DefaultReviewCompactMin.
+	ReviewCompactMin int64
 }
 
 // warmChoice is what to do with a session's cache, and why (for its
@@ -177,8 +193,19 @@ func decideWarm(f warmFacts) warmChoice {
 	if f.LeftAlone {
 		return warmChoice{Action: warmCool, Why: "its person stopped Waypoint in it (/wp stop)", Class: warmClassPaused}
 	}
-	if f.Clearable && !f.Unmerged {
-		return warmChoice{Action: warmCool, Why: "it said it can be cleared", Class: warmClassClearable}
+	orUnmerged := func(c warmChoice) warmChoice {
+		if f.Unmerged && c.Action == warmCool && f.ContextTokens >= unmergedCompactFrom {
+			c.Action, c.Class = warmCompacting, warmClassUnmerged
+			c.Why += "; its task isn't merged yet, so compacted before its cache cools"
+		}
+		return c
+	}
+	// Clearable sessions (including ones ended by wp ship) are never pinged,
+	// even if their PR is still unmerged and babysat; only an unmerged session
+	// big enough to justify compaction is compacted before cooling (WP-ADR52,
+	// WP-1306, WP-1183). A pending adversarial review overrides clearable.
+	if f.Clearable && !f.PendingReview {
+		return orUnmerged(warmChoice{Action: warmCool, Why: "it said it can be cleared", Class: warmClassClearable})
 	}
 	limit := f.Limit
 	if limit <= 0 {
@@ -195,36 +222,48 @@ func decideWarm(f warmFacts) warmChoice {
 	if f.Unattended {
 		pingMax = unattendedPingBelow
 	}
+	compactFloor := int64(unmergedCompactFrom)
+	if f.PendingReview {
+		reviewMin := f.ReviewCompactMin
+		if reviewMin <= 0 {
+			reviewMin = DefaultReviewCompactMin
+		}
+		compactFloor = max(compactFloor, reviewMin)
+		if pingMax < reviewMin {
+			pingMax = reviewMin
+		}
+	}
 	warm := func(class, why string) warmChoice {
+		compact := func(reason string) warmChoice {
+			if f.ContextTokens > 0 && f.ContextTokens < compactFloor {
+				return warmChoice{Action: warmCool, Why: fmt.Sprintf("%s; too small to compact (%dk)", why, f.ContextTokens/1000), Class: class}
+			}
+			return warmChoice{Action: warmCompacting, Why: why + reason, Warm: true, Class: class}
+		}
 		switch {
 		case f.ContextTokens >= limit:
-			why += fmt.Sprintf("; compacted instead of a ping, its context being over the %dk limit", limit/1000)
+			return compact(fmt.Sprintf("; compacted instead of a ping, its context being over the %dk limit", limit/1000))
 		case f.CompactInstead:
-			why += "; compacted instead of a ping, as its person asks"
+			return compact("; compacted instead of a ping, as its person asks")
 		case f.Pings > 0:
-			why += "; compacted instead of a second ping"
+			return compact("; compacted instead of a second ping")
 		case f.ContextTokens >= pingMax:
-			why += fmt.Sprintf("; compacted instead of a ping, its context being over %dk", pingMax/1000)
+			return compact(fmt.Sprintf("; compacted instead of a ping, its context being over %dk", pingMax/1000))
 		default:
 			return warmChoice{Action: warmPinged, Why: why, Warm: true, Class: class}
 		}
-		return warmChoice{Action: warmCompacting, Why: why, Warm: true, Class: class}
 	}
-	orUnmerged := func(c warmChoice) warmChoice {
-		if f.Unmerged && c.Action == warmCool && f.ContextTokens >= unmergedCompactFrom {
-			c.Action, c.Class = warmCompacting, warmClassUnmerged
-			c.Why += "; its task isn't merged yet, so compacted before its cache cools"
-		}
-		return c
+	babysits := f.Babysits
+	if f.Unattended && f.Finished {
+		// Completed autopilot sessions are done with their task; a PR babysit
+		// must not keep them warm with pings (WP-1183).
+		babysits = 0
 	}
-	if work := waitedWork(f.Pending, f.Babysits); work != "" {
+	if work := waitedWork(f.Pending, babysits, f.PendingReview); work != "" {
 		if since < warmWorkFor {
 			return warm(warmClassWork, "waiting on "+work)
 		}
 		return orUnmerged(cool(warmClassWorkCap, fmt.Sprintf("waited over %s on %s", roundHours(warmWorkFor), work), true))
-	}
-	if f.Clearable {
-		return orUnmerged(warmChoice{Action: warmCool, Why: "it said it can be cleared", Class: warmClassClearable})
 	}
 	if f.Unattended {
 		return orUnmerged(cool(warmClassUnattended, "autopilot runs it, and no work of its own is running", false))
@@ -255,14 +294,18 @@ func decideWarm(f warmFacts) warmChoice {
 }
 
 // waitedWork names the session's own work that will wake it: background
-// tasks and wakeups its last Stop reported, and babysits still moving.
-func waitedWork(pending string, babysits int) string {
+// tasks and wakeups its last Stop reported, moving babysits, and a pending
+// adversarial review.
+func waitedWork(pending string, babysits int, pendingReview bool) string {
 	var parts []string
 	if pending != "" && pending != "?" && pending != "requests" {
 		parts = append(parts, pending)
 	}
 	if babysits > 0 {
 		parts = append(parts, countNoun(babysits, "babysat pull request"))
+	}
+	if pendingReview {
+		parts = append(parts, "an adversarial review")
 	}
 	return strings.Join(parts, " and ")
 }
@@ -309,9 +352,13 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 	if !since.Valid {
 		since = stopped
 	}
+	if model == "" {
+		model = s.sessionWarmModel(ctx, user, machine, cli)
+	}
 	f := warmFacts{Now: now, WarmSince: msTime(since.Int64), Kind: kind, Finished: finished.Valid, Pending: pending,
 		TypedLast: typed, ContextTokens: ctxTokens, Clearable: clearable, LeftAlone: left, Limit: s.contextLimit(ctx), Pings: pings,
-		Unattended: s.unattendedSession(ctx, id), Unmerged: s.holdsUnmerged(ctx, id)}
+		Unattended: s.unattendedSession(ctx, id), Unmerged: s.holdsUnmerged(ctx, id), PendingReview: s.hasPendingReview(ctx, id),
+		ReviewCompactMin: s.reviewCompactThreshold(ctx, user, model)}
 	if u, err := s.userByID(ctx, s.db.R, user); err == nil {
 		f.CompactInstead = u.Prefs.CacheWarm == CacheWarmCompact
 	}
@@ -330,7 +377,7 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 	f.Paused = paused != nil
 	c := decideWarm(f)
 	rule := c.Action
-	c = s.weighWarm(ctx, user, model, ctxTokens, c)
+	c = s.weighWarm(ctx, user, model, f, c)
 	evidenceChanged := rule != c.Action
 	if c.Action != warmCool && !runnerOnline(ctx, s, user, machine) {
 		c = warmChoice{Action: warmCool, Why: c.Why + "; no runner of its person's is online on " + machine + " to keep it warm", Class: c.Class}
@@ -381,6 +428,29 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 		s.warmFailed(ctx, id, err.Error())
 	}
 	return nil
+}
+
+// hasPendingReview reports whether an adversarial review round for this
+// session is still pending (waiting on its audit or about to be typed, WP-1183).
+func (s *Service) hasPendingReview(ctx context.Context, id int64) bool {
+	var pending bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE session_id = ? AND kind = 'review' AND state = ?)`,
+		id, RoundPending).Scan(&pending); err != nil {
+		s.log.WarnContext(ctx, "has pending review", "session", id, "err", err)
+		return false
+	}
+	return pending
+}
+
+// sessionWarmModel looks up the session's model from parsed transcript facts
+// when agent_sessions.model is empty, so cache pricing uses the actual model.
+func (s *Service) sessionWarmModel(ctx context.Context, userID int64, machine, cliID string) string {
+	var m string
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model FROM fact_model_calls WHERE session = ? AND user_id = ? AND machine = ? AND model IS NOT NULL AND model != '' ORDER BY seq DESC LIMIT 1`,
+		cliID, userID, machine).Scan(&m); err != nil {
+		return ""
+	}
+	return m
 }
 
 // holdsUnmerged: a task the session worked on in the last unmergedWithin
@@ -654,7 +724,7 @@ func (s *Service) warmStop(ctx context.Context, t *tx, x *AgentSession, ev *Hook
 	quiet = !ev.StopHookActive && (state == warmInPing || state == warmCompacting || state == warmCompacted || state == warmReview)
 	q := `UPDATE agent_sessions SET stopped_at = ?, warm_since = ?, warm_pings = 0, warm_state = '', warm_note = '', warm_at = NULL, cache_ttl = coalesce(nullif(?, ''), cache_ttl),
 		said_clearable = ? WHERE id = ?`
-	args := []any{at, at, ttl, saysClearable(ev.LastMessage), x.ID}
+	args := []any{at, at, ttl, saysClearable(ev.LastMessage) || ev.Reason == StopEndedByShip, x.ID}
 	if quiet {
 		next := warmNone
 		switch state {
