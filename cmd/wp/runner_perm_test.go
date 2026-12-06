@@ -250,6 +250,161 @@ printf 'on: push\njobs:\n  a: one\n  b: two\n  d: 4\n  d: FOUR\n' > .github/work
 	}
 }
 
+// protectedMergeRepo is a remote with a protected CI file the target changed
+// since the PR branch left it: main's CI file and an unrelated protected file
+// are there, fix/x holds work only, and main has moved on with a change to
+// the CI file (WP-2082).
+func protectedMergeRepo(t *testing.T) string {
+	t.Helper()
+	remote := newGitRepo(t)
+	gitOut(t, remote, "config", "receive.denyCurrentBranch", "ignore")
+	write := func(name, body string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(remote, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(remote, name), []byte(body), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	commit := func(msg string) {
+		t.Helper()
+		gitOut(t, remote, "add", "-A")
+		gitOut(t, remote, "commit", "-q", "-m", msg)
+	}
+	write(".forgejo/workflows/ci.yml", "on: push\njobs:\n  a: one\n")
+	write(".forgejo/workflows/other.yml", "on: pull_request\n")
+	commit("CI")
+	gitOut(t, remote, "checkout", "-q", "-b", "fix/x")
+	write("work.txt", "mine\n")
+	commit("Work")
+	gitOut(t, remote, "checkout", "-q", "main")
+	write(".forgejo/workflows/ci.yml", "on: push\njobs:\n  a: one\n  b: two\n")
+	write("theirs.txt", "theirs\n")
+	commit("Main moves")
+	return remote
+}
+
+const gitAs = "git -c user.name=a -c user.email=a@example.com "
+
+// agentMergesMain is what an agent does to bring in main: fetch and merge it.
+const agentMergesMain = "git fetch -q origin main && " + gitAs + "merge -q --no-edit FETCH_HEAD\n"
+
+// mainMovesAgain moves main on in remote with another change to the CI file
+// and fetches it into the round's clone, as a later fetch of the round's own
+// would.
+func mainMovesAgain(remote string) string {
+	return "(cd '" + remote + "' && echo '  c: three' >> .forgejo/workflows/ci.yml && " + gitAs + "commit -qam 'Main moves again')\n" +
+		"git fetch -q origin +refs/heads/main:refs/remotes/origin/main\n"
+}
+
+// A round that merged main, whose CI file changed, is judged against the
+// main commit it merged: main moving on again before the round is delivered
+// doesn't make the merged CI file the agent's, and the merge is pushed with
+// both its parents (WP-2082).
+func TestAgentJobProtectedMergeSurvivesMainMoving(t *testing.T) {
+	done := `printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'` + "\n"
+	for _, tc := range []struct {
+		name   string
+		moves  bool
+		own    string
+		held   bool
+		wantCI string
+	}{
+		{"main stays", false, "", false, "  b: two"},
+		{"main moves again", true, "", false, "  b: two"},
+		{"main moves again, agent edits another protected file", true, "echo edited >> .forgejo/workflows/other.yml\n" + gitAs + "commit -qam edit\n", true, "  b: two"},
+		{"main stays, agent edits another protected file", false, "echo edited >> .forgejo/workflows/other.yml\n" + gitAs + "commit -qam edit\n", true, "  b: two"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			remote := protectedMergeRepo(t)
+			script := agentMergesMain + "echo fixed > fix.txt\n" + gitAs + "add fix.txt\n" + gitAs + "commit -qm 'Fix'\n" + tc.own
+			if tc.moves {
+				script += mainMovesAgain(remote)
+			}
+			fakeCLI(t, "claude", "#!/bin/sh\ncat > /dev/null\n"+script+done)
+			p := newTestProc(t)
+			job := agentJob{CLI: "claude", Prompt: "fix", Repo: remote, Base: "fix/x", Branch: "fix/x", Push: true, Permission: "edit_run",
+				CommitMessage: "Fix", ProtectPaths: []string{".forgejo/**"}, Target: "main"}
+			o := p.execAgent(context.Background(), newRun(time.Minute), "agent", job)
+			if o.State != "done" {
+				t.Fatalf("the round failed: %+v", o)
+			}
+			res := resultOf(o)
+			if res["pushed"] != true {
+				t.Fatalf("not pushed: %+v", res)
+			}
+			patch, held := res["held_patch"].(string)
+			if held != tc.held {
+				t.Fatalf("held = %v: %+v", held, res)
+			}
+			if tc.held {
+				if !strings.Contains(patch, "+edited") || strings.Contains(patch, "ci.yml") {
+					t.Errorf("held patch is not just the agent's own edit:\n%s", patch)
+				}
+				if got := res["held_files"].([]string); !slices.Equal(got, []string{".forgejo/workflows/other.yml"}) {
+					t.Errorf("held files %v", got)
+				}
+				if got := gitOut(t, remote, "show", "fix/x:.forgejo/workflows/other.yml"); strings.Contains(got, "edited") {
+					t.Errorf("the held edit was pushed:\n%s", got)
+				}
+			}
+			// The merge is still there, its parents the branch's start and main's commit.
+			start := gitOut(t, remote, "rev-list", "-1", "--grep=^Work$", "fix/x")
+			merges := strings.Fields(gitOut(t, remote, "rev-list", "--merges", "fix/x", "^"+start))
+			if len(merges) != 1 {
+				t.Fatalf("merges on the branch: %v", merges)
+			}
+			if parents := strings.Fields(gitOut(t, remote, "rev-list", "--parents", "-n", "1", merges[0])); len(parents) != 3 || parents[1] != start {
+				t.Errorf("the merge has parents %v, want %s and main's", parents[1:], start)
+			}
+			if tc.held && merges[0] != gitOut(t, remote, "rev-parse", "fix/x") {
+				t.Errorf("the held round's tip isn't the merge")
+			}
+			if got := gitOut(t, remote, "show", "fix/x:.forgejo/workflows/ci.yml"); !strings.HasSuffix(got, tc.wantCI) || strings.Contains(got, "three") {
+				t.Errorf("ci.yml pushed as\n%s", got)
+			}
+			for f, want := range map[string]string{"work.txt": "mine", "fix.txt": "fixed", "theirs.txt": "theirs"} {
+				if got := gitOut(t, remote, "show", "fix/x:"+f); got != want {
+					t.Errorf("%s is %q, want %q", f, got, want)
+				}
+			}
+			if mainTip := gitOut(t, remote, "rev-parse", "main~"+map[bool]string{false: "0", true: "1"}[tc.moves]); gitOut(t, remote, "merge-base", "--is-ancestor", mainTip, "fix/x") != "" {
+				t.Errorf("fix/x doesn't hold main's commit %s", mainTip)
+			}
+		})
+	}
+}
+
+// A git step failing while protected files are held leaves nothing of what
+// was to be held in the result (WP-1373 finding 1100.3): the round is
+// refused whole and the result never offers a patch for a change that wasn't
+// held.
+func TestAgentJobHoldFailureLeavesNoHeldPatch(t *testing.T) {
+	remote := protectedMergeRepo(t)
+	// The index is locked once the agent is done, so restoring files into it fails.
+	script := "echo edited >> .forgejo/workflows/other.yml\n" + gitAs + "commit -qam edit\n" +
+		"touch \"$(git rev-parse --absolute-git-dir)/index.lock\"\n" +
+		`printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'` + "\n"
+	fakeCLI(t, "claude", "#!/bin/sh\ncat > /dev/null\n"+script)
+	p := newTestProc(t)
+	job := agentJob{CLI: "claude", Prompt: "fix", Repo: remote, Base: "fix/x", Branch: "fix/x", Push: true, Permission: "edit_run",
+		CommitMessage: "Fix", ProtectPaths: []string{".forgejo/**"}, Target: "main"}
+	o := p.execAgent(context.Background(), newRun(time.Minute), "agent", job)
+	if o.State != "failed" || !strings.Contains(o.Error, "protected files") {
+		t.Fatalf("the round wasn't refused: %+v", o)
+	}
+	res := resultOf(o)
+	for _, k := range []string{"held_patch", "held_files", "held_all", "held_merge"} {
+		if _, ok := res[k]; ok {
+			t.Errorf("result carries %s: %+v", k, res)
+		}
+	}
+	if res["pushed"] == true || strings.Contains(gitOut(t, remote, "show", "fix/x:.forgejo/workflows/other.yml"), "edited") {
+		t.Errorf("something was pushed: %+v", res)
+	}
+}
+
 func TestAgentJobPermissionArguments(t *testing.T) {
 	remote := newGitRepo(t)
 	p := newTestProc(t)
