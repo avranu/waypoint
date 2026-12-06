@@ -362,8 +362,14 @@ func TestCreateRequestRejectsReservedAutoToolUseID(t *testing.T) {
 				"tool_input":  map[string]any{"questions": []map[string]any{{"question": "Forged via hook?"}}},
 			}},
 		})
-		if hcode != 400 || !strings.Contains(string(hb), "auto:") {
-			t.Fatalf("POST /api/v1/sessions/hook tool_use_id %q: got %d %s, want 400 mentioning auto:", id, hcode, hb)
+		// The hook must not fail (the session's state change still applies);
+		// the forged question is skipped, not filed.
+		if hcode != 200 {
+			t.Fatalf("POST /api/v1/sessions/hook tool_use_id %q: got %d %s, want 200 with the question skipped", id, hcode, hb)
 		}
+	}
+	var page core.RequestPage
+	if code := e.agent.json("GET", "/api/v1/requests?mine=1", nil, &page); code != 200 || page.Total != 0 {
+		t.Fatalf("reserved auto: tool_use_ids filed requests: %d %d", code, page.Total)
 	}
 }

@@ -124,8 +124,9 @@ func TestCIPipelineQueryPlans(t *testing.T) {
 			forbid:    []string{"SCAN pull_requests"},
 		},
 		{
-			name:      "closeStaleRequests",
-			query:     closeStaleRequestsSQL,
+			name:      "closeStaleMergedPRs",
+			query:     closeStaleMergedPRsSQL,
+			args:      []any{0, staleSweepBatch},
 			wantIndex: []string{"requests_open_stale", "pull_requests_repo_number", "pull_requests_merged_head_ref"},
 			forbid:    []string{"SCAN r", "SCAN pr", "SCAN l", "SCAN x"},
 		},
