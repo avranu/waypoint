@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -123,6 +125,16 @@ func TestStaleBabysitHeldRequestsAutoClose(t *testing.T) {
 		got := be.request(req.ID)
 		if got.State != RequestDismissed || got.Decision != closedByWatch || !strings.Contains(got.Note, "newer commit") {
 			t.Fatalf("after newer head: state=%s decision=%q note=%q", got.State, got.Decision, got.Note)
+		}
+		// Audit 2939.1: closing a held request as stale must also move the
+		// round's Held.State out of heldAsked so the babysit is never left
+		// pointing at a dead request, without queuing any held apply job.
+		be.s.Wait()
+		if h := be.heldOf(); h == nil || h.State != heldDeclined {
+			t.Fatalf("held state after stale head-move dismissal = %+v, want %q", h, heldDeclined)
+		}
+		if len(be.heldJobs()) != 0 {
+			t.Fatalf("stale head-move dismissal queued held jobs: %v", be.heldJobs())
 		}
 	})
 
@@ -919,5 +931,52 @@ func TestPeriodicSweepClosesHistoricalStaleRequests(t *testing.T) {
 	// A repeated sweep is a no-op (closes 0).
 	if n := be.s.closeStaleRequests(be.ctx); n != 0 {
 		t.Fatalf("repeated sweep closed %d requests, want 0", n)
+	}
+}
+
+// Audit 2939.2: a burst of sweep nudges never runs overlapping scans and
+// collapses concurrent triggers into at most one follow-up pass.
+func TestStaleSweepNudgeCoalescesBurst(t *testing.T) {
+	var c bgCoalescer
+	var wg sync.WaitGroup
+	spawn := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var running, maxRunning, runs atomic.Int32
+	fn := func() {
+		cur := running.Add(1)
+		for {
+			prev := maxRunning.Load()
+			if cur <= prev || maxRunning.CompareAndSwap(prev, cur) {
+				break
+			}
+		}
+		if runs.Add(1) == 1 {
+			close(entered)
+			<-release
+		}
+		running.Add(-1)
+	}
+
+	c.trigger(spawn, fn)
+	<-entered
+	for range 25 {
+		c.trigger(spawn, fn)
+	}
+	close(release)
+	wg.Wait()
+
+	if got := maxRunning.Load(); got != 1 {
+		t.Fatalf("max concurrent sweeps = %d, want 1", got)
+	}
+	if got := runs.Load(); got != 2 {
+		t.Fatalf("total sweep runs after 25 queued nudges = %d, want 2 (initial + 1 coalesced follow-up)", got)
 	}
 }

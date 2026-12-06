@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/core/kernel"
@@ -408,11 +409,44 @@ func (s *Service) closeRanInSession(ctx context.Context, t *tx, x *AgentSession,
 	return nil
 }
 
+// bgCoalescer serializes background sweep nudges so a burst of events never
+// spawns overlapping full scans: at most one run is in flight, and any nudge
+// arriving while it runs collapses into a single follow-up pass.
+type bgCoalescer struct {
+	mu    sync.Mutex
+	busy  bool
+	again bool
+}
+
+func (c *bgCoalescer) trigger(spawn func(func()), fn func()) {
+	c.mu.Lock()
+	if c.busy {
+		c.again = true
+		c.mu.Unlock()
+		return
+	}
+	c.busy = true
+	c.mu.Unlock()
+	spawn(func() {
+		for {
+			fn()
+			c.mu.Lock()
+			if !c.again {
+				c.busy = false
+				c.mu.Unlock()
+				return
+			}
+			c.again = false
+			c.mu.Unlock()
+		}
+	})
+}
+
 // nudgeRequestWatches checks the conditions that need no network (a pull
 // request merged or closed, an issue done or cancelled, a babysit or line
 // request superseded) soon, after something changed.
 func (s *Service) nudgeRequestWatches() {
-	s.goBG(func() {
+	s.watchSweep.trigger(s.goBG, func() {
 		ctx := context.Background()
 		s.checkRequestWatches(ctx, false)
 		s.closeStaleRequests(ctx)

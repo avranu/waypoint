@@ -41,7 +41,9 @@ func parseBabysitRequestKey(key string) (prefix string, bid int64, roundN int, h
 // nudgeBabysitStaleRequests closes stale babysit-filed requests in the
 // background after a babysit, review-comment, or babysit-request change.
 func (s *Service) nudgeBabysitStaleRequests() {
-	s.goBG(func() { s.closeStaleBabysitRequests(context.Background()) })
+	s.babysitStaleSweep.trigger(s.goBG, func() {
+		s.closeStaleBabysitRequests(context.Background())
+	})
 }
 
 type babysitStaleItem struct {
