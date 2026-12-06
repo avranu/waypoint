@@ -1430,9 +1430,9 @@ func terminalAnswer(raw json.RawMessage) string {
 }
 
 // takeDecisions returns the session's undelivered decided requests and marks
-// them delivered: those of this session at Stop; at SessionStart also those of
-// earlier sessions in the same worktree (re-homing any overflow to x so later
-// hooks on x deliver them).
+// them delivered: those of this session and of ended earlier sessions in the
+// same worktree (preserving each request's original session_id attribution and
+// never stealing from live sibling sessions).
 //
 // A decision that needs no follow-up (WP-176: the request said never, or only
 // for other answers) is left for bundled calls, the start of a turn (SessionStart,
@@ -1446,18 +1446,6 @@ func terminalAnswer(raw json.RawMessage) string {
 // ones are delivered as a bounded excerpt with a `wp request show` pointer so
 // they are never stranded.
 func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool, room int) ([]*Request, error) {
-	if start && x.Cwd != "" {
-		// Re-home undelivered decided requests from earlier sessions in this
-		// worktree to x.ID before fitting the SessionStart budget so overflow
-		// stays owned by x and is delivered by x's next bundle/prompt/Stop.
-		rehomeWhere, rehomeArgs := decisionsWhere(actor, x, true)
-		rehomeArgs = append([]any{x.ID}, rehomeArgs...)
-		rehomeArgs = append(rehomeArgs, x.ID)
-		// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
-		if _, err := t.ExecContext(ctx, `UPDATE requests SET session_id = ? WHERE id IN (SELECT r.id FROM requests r WHERE `+rehomeWhere+` AND r.session_id != ?)`, rehomeArgs...); err != nil {
-			return nil, err
-		}
-	}
 	where, args := decisionsWhere(actor, x, start)
 	ids, err := queryIDs(ctx, t, `SELECT r.id FROM requests r WHERE `+where+` ORDER BY r.id LIMIT 50`, args...)
 	if err != nil || len(ids) == 0 {
@@ -1502,21 +1490,31 @@ func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *Age
 	return list, nil
 }
 
-// decisionsWhere selects the decisions takeDecisions gives: the session's
-// (at a start, also those of earlier sessions in its worktree) not told yet.
-func decisionsWhere(actor *Actor, x *AgentSession, start bool) (string, []any) {
+// decisionSessionScopeSQL matches requests owned by sessionID or by an ended
+// earlier session of the same user in the same worktree (machine + cwd), so
+// SessionStart overflow from an ended session stays deliverable by later hooks
+// without rewriting requests.session_id or stealing from live sibling sessions.
+func decisionSessionScopeSQL(col string, sessionID, userID int64) (string, []any) {
+	return `(` + col + ` = ? OR ` + col + ` IN (` +
+		`SELECT prev.id FROM agent_sessions prev ` +
+		`JOIN agent_sessions cur ON cur.id = ? ` +
+		`WHERE prev.user_id = ? AND cur.user_id = ? ` +
+		`AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd ` +
+		`AND prev.state = 'ended'))`, []any{sessionID, sessionID, userID, userID}
+}
+
+// decisionsWhere selects the decisions takeDecisions, SessionBundle, and
+// SessionOutstanding give: the session's own undelivered decided requests plus
+// those of ended earlier sessions in the same worktree.
+func decisionsWhere(actor *Actor, x *AgentSession, _ bool) (string, []any) {
 	where := `r.user_id = ? AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = '' AND r.state IN (` + placeholders(len(decidedStates)) + `)`
 	args := []any{actor.ID()}
 	for _, st := range decidedStates {
 		args = append(args, st)
 	}
-	if start && x.Cwd != "" {
-		where += ` AND (r.session_id = ? OR r.session_id IN (SELECT id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cwd = ?))`
-		args = append(args, x.ID, actor.ID(), x.Machine, x.Cwd)
-	} else {
-		where += ` AND r.session_id = ?`
-		args = append(args, x.ID)
-	}
+	scopeSQL, scopeArgs := decisionSessionScopeSQL("r.session_id", x.ID, actor.ID())
+	where += ` AND ` + scopeSQL
+	args = append(args, scopeArgs...)
 	return where, args
 }
 

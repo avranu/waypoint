@@ -984,6 +984,31 @@ func TestSessionStartRehomesOverflowDecisionsAndOrphanMessages(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Add a LIVE sibling session C in the same worktree with its own decided request:
+	// session B starting must NOT steal or rewrite session C's decision (c8295).
+	agentC := &Actor{User: r.ana.User, Agent: "anthropic/claude-code"}
+	cRes, err := r.s.SessionHook(r.ctx, agentC, []HookEvent{{
+		Event: "SessionStart", SessionID: "cli-c", Machine: "box", Cwd: "/work/app",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	agentC.Session = cRes.Session
+	siblingReq, _, err := r.s.CreateRequest(r.ctx, agentC, RequestInput{
+		Project: r.p.Key, Kind: RequestAction, Title: "Live sibling action",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.DecideRequest(r.ctx, r.ana, siblingReq.Ref, RequestDecision{Decision: "done", Note: "for C"}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reset session A's delivered_at (in case C's SessionStart delivered any) so B sees all 8 from A.
+	if _, err := r.s.db.W.Exec(`UPDATE requests SET delivered_at = NULL WHERE session_id = ?`, r.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+
 	agentB := &Actor{User: r.ana.User, Agent: "anthropic/claude-code"}
 	startRes, err := r.s.SessionHook(r.ctx, agentB, []HookEvent{{
 		Event: "SessionStart", SessionID: "cli-b", Machine: "box", Cwd: "/work/app",
@@ -995,26 +1020,51 @@ func TestSessionStartRehomesOverflowDecisionsAndOrphanMessages(t *testing.T) {
 	if len(startRes.Text) > sessionStartDecisionRoom {
 		t.Fatalf("SessionStart text = %d, exceeds %d", len(startRes.Text), sessionStartDecisionRoom)
 	}
+	if strings.Contains(startRes.Text, "Live sibling action") {
+		t.Fatalf("SessionStart stole live sibling C's decision: %q", startRes.Text)
+	}
 	if !startRes.BundlePending {
-		t.Fatalf("expected BundlePending=true for session B with re-homed overflow")
+		t.Fatalf("expected BundlePending=true for session B with ended session A's overflow")
 	}
 
-	// Verify both overflow decisions and the orphaned message were re-homed to session B.
-	var strandedReqs, strandedMsgs int
-	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE delivered_at IS NULL AND session_id != ?`, startRes.Session).Scan(&strandedReqs); err != nil {
+	// Original session_id attribution on session A's requests and sibling C's request is preserved (never rewritten).
+	var aOwned, cOwned int
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE session_id = ?`, r.agent.Session).Scan(&aOwned); err != nil {
 		t.Fatal(err)
 	}
-	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE state = 'queued' AND session_id != ?`, startRes.Session).Scan(&strandedMsgs); err != nil {
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM requests WHERE id = ? AND session_id = ? AND delivered_at IS NULL`, siblingReq.ID, agentC.Session).Scan(&cOwned); err != nil {
 		t.Fatal(err)
 	}
-	if strandedReqs != 0 || strandedMsgs != 0 {
-		t.Fatalf("items left on ended session A: reqs=%d msgs=%d", strandedReqs, strandedMsgs)
+	if aOwned != 8 || cOwned != 1 {
+		t.Fatalf("session attribution mutated: aOwned=%d (want 8) cOwned=%d (want 1)", aOwned, cOwned)
 	}
 
-	// Session B's SessionBundle receives the re-homed overflow decisions and orphaned message.
+	// Orphaned message from ended session A was moved to session C or B (not left on A).
+	var strandedMsgs int
+	if err := r.s.db.R.QueryRow(`SELECT COUNT(*) FROM session_messages WHERE state = 'queued' AND session_id = ?`, r.agent.Session).Scan(&strandedMsgs); err != nil {
+		t.Fatal(err)
+	}
+	if strandedMsgs != 0 {
+		t.Fatalf("orphaned message left on ended session A: %d", strandedMsgs)
+	}
+
+	// Session B's SessionBundle delivers session A's overflow decisions (excluding live sibling C)
+	// and SessionBundleAck marks them delivered while leaving sibling C untouched.
 	b, err := r.s.SessionBundle(r.ctx, agentB)
-	if err != nil || len(b.RequestIDs) == 0 || len(b.MessageIDs) != 1 || !strings.Contains(b.Text, "Orphaned news from session A") {
-		t.Fatalf("session B bundle missed re-homed work: %+v %v", b, err)
+	if err != nil || len(b.RequestIDs) == 0 {
+		t.Fatalf("session B bundle missed ended session A's overflow: %+v %v", b, err)
+	}
+	if strings.Contains(b.Text, "Live sibling action") {
+		t.Fatalf("session B bundle stole live sibling C's decision: %q", b.Text)
+	}
+	if err := r.s.SessionBundleAck(r.ctx, agentB, b.RequestIDs, b.MessageIDs); err != nil {
+		t.Fatal(err)
+	}
+	if after, err := r.s.SessionBundle(r.ctx, agentB); err != nil || len(after.RequestIDs) != 0 {
+		t.Fatalf("session B still had unacked overflow requests after ack: %+v %v", after, err)
+	}
+	if sibBundle, err := r.s.SessionBundle(r.ctx, agentC); err != nil || !slices.Equal(sibBundle.RequestIDs, []int64{siblingReq.ID}) {
+		t.Fatalf("live sibling C lost its own decision: %+v %v", sibBundle, err)
 	}
 }
 

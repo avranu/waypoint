@@ -296,9 +296,11 @@ func (s *Service) SessionBundleAck(ctx context.Context, actor *Actor, reqIDs, ms
 		now := s.nowMS()
 		var reqDelivered, msgDelivered int64
 		if len(reqIDs) > 0 {
-			// #nosec G202 -- only ? placeholders are joined in
-			res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(reqIDs))+`)`,
-				append([]any{now, actor.Session, actor.ID()}, int64Args(reqIDs)...)...)
+			scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+			args := append([]any{now, actor.ID()}, scopeArgs...)
+			args = append(args, int64Args(reqIDs)...)
+			// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
+			res, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE user_id = ? AND `+scopeSQL+` AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(reqIDs))+`)`, args...)
 			if err != nil {
 				return err
 			}
@@ -398,7 +400,11 @@ func (s *Service) pendingSessionsForMachine(ctx context.Context, actor *Actor, m
 		AND (
 			EXISTS (
 				SELECT 1 FROM requests r
-				WHERE r.session_id = s.id AND r.user_id = s.user_id
+				WHERE r.user_id = s.user_id
+					AND (r.session_id = s.id OR (s.cwd != '' AND r.session_id IN (
+						SELECT prev.id FROM agent_sessions prev
+						WHERE prev.user_id = s.user_id AND prev.machine = s.machine AND prev.cwd = s.cwd AND prev.state = 'ended'
+					)))
 					AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = ''
 					AND r.state IN (`+placeholders(len(decidedStates))+`)
 					AND NOT (r.state = 'dismissed' AND r.decision = 'dismiss' AND (r.note = '' OR r.note = ?) AND r.blocking = 0 AND r.followup != 'on')

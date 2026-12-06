@@ -413,9 +413,11 @@ func (s *Service) SessionDecisionsTold(ctx context.Context, actor *Actor, ids []
 		return nil
 	}
 	return s.write(ctx, actor, func(t *tx) error {
-		// #nosec G202 -- only ? placeholders are joined in
-		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`,
-			append([]any{s.nowMS(), actor.Session, actor.ID()}, int64Args(ids)...)...)
+		scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+		args := append([]any{s.nowMS(), actor.ID()}, scopeArgs...)
+		args = append(args, int64Args(ids)...)
+		// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
+		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE user_id = ? AND `+scopeSQL+` AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`, args...)
 		return err
 	})
 }
