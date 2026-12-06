@@ -398,7 +398,7 @@ func TestAskCodeRabbitOncePerPullRequest(t *testing.T) {
 		t.Fatalf("marked ready without substantial fixes asked again: %d asks", n)
 	}
 
-	sqlText, err := os.ReadFile("../db/migrations/0242_coderabbit_drafts.sql")
+	sqlText, err := os.ReadFile("../db/migrations/0243_coderabbit_drafts.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
