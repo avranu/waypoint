@@ -54,18 +54,20 @@ func (c *httpForgeClient) RerunJobs(ctx context.Context, f *Forge, repo, sha, on
 		n, err := c.RetryChecks(ctx, f, repo, sha)
 		return &RerunResult{Runs: n}, err
 	}
-	redo, active, unread := c.forgejoRunsToRerun(ctx, f, repo, sha)
+	redo, jobsByRun, active, unread := c.forgejoRunsToRerun(ctx, f, repo, sha)
 	if unread != nil && !errors.Is(unread, errTooManyRuns) {
 		return nil, unread
 	}
 	res := &RerunResult{Active: active}
 	var failed []string
 	for _, r := range redo {
-		var jobs []ActionJob // read here for a named job, and picked from as read
-		if only != "" {      // the failed names, for a name that matches none
-			var err error
-			if jobs, err = c.ActionJobs(ctx, f, repo, r.ID); err != nil {
-				return res, err
+		jobs := jobsByRun[r.ID]
+		if only != "" { // the failed names, for a name that matches none
+			if jobs == nil {
+				var err error
+				if jobs, err = c.ActionJobs(ctx, f, repo, r.ID); err != nil {
+					return res, err
+				}
 			}
 			for _, j := range jobs {
 				if actionJobFailed(j) {
@@ -99,26 +101,18 @@ func (c *httpForgeClient) RerunJobs(ctx context.Context, f *Forge, repo, sha, on
 }
 
 // forgejoRunsToRerun is the runs of sha (every page) that a re-run runs
-// again (rerunnableRuns), and how many that count haven't finished. On a
-// commit with more runs than are read, the newest are judged and the error
-// says older ones weren't (errTooManyRuns): a failed run that counts among
-// them would not be re-run, so the answer is not "nothing failed".
-func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo, sha string) (redo []ActionRun, active int, err error) {
+// again, any jobs already read while checking them, and how many counting
+// runs are still actively running. A run Forgejo still calls non-terminal
+// whose jobs show an upstream failure and only blocked/terminal jobs left
+// (runTerminalFailed, WP-2218) is treated as failed and rerunnable, not
+// active. On a commit with more runs than are read, the newest are judged and
+// the error says older ones weren't (errTooManyRuns): a failed run that counts
+// among them would not be re-run, so the answer is not "nothing failed".
+func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo, sha string) (redo []ActionRun, jobsByRun map[int64][]ActionJob, active int, err error) {
 	runs, err := c.ActionRunsAt(ctx, f, repo, sha)
 	if err != nil && !errors.Is(err, errTooManyRuns) {
-		return nil, 0, err
+		return nil, nil, 0, err
 	}
-	redo, active = rerunnableRuns(runs)
-	return redo, active, err
-}
-
-// rerunnableRuns is the runs that count for their workflow (countingRuns,
-// WP-ADR48) and ended failed or cancelled, in the order given, and how many
-// that count haven't finished: a run a newer one replaced is never re-run
-// (WP-591). A fail-fast run ends "cancelled": its first failure cancelled the
-// rest, and its failed and cancelled jobs both go again. The re-run and the
-// evidence kept before it (keepFailedEvidence) both choose with it.
-func rerunnableRuns(runs []ActionRun) (redo []ActionRun, active int) {
 	counting := countingRuns(runs)
 	for _, r := range runs {
 		if cr, ok := counting[runGroup(r)]; !ok || cr.ID != r.ID {
@@ -129,10 +123,46 @@ func rerunnableRuns(runs []ActionRun) (redo []ActionRun, active int) {
 			redo = append(redo, r)
 		case "success", "skipped":
 		default:
-			active++
+			jobs, jerr := c.ActionJobs(ctx, f, repo, r.ID)
+			if jerr != nil {
+				return nil, nil, 0, jerr
+			}
+			if runTerminalFailed(jobs) {
+				if jobsByRun == nil {
+					jobsByRun = map[int64][]ActionJob{}
+				}
+				jobsByRun[r.ID] = jobs
+				redo = append(redo, r)
+			} else {
+				active++
+			}
 		}
 	}
-	return redo, active
+	return redo, jobsByRun, active, err
+}
+
+// rerunnableRuns splits the runs that count for their workflow (countingRuns,
+// WP-ADR48) into those that ended failed or cancelled and those Forgejo still
+// reports non-terminal, in the order given: a run a newer one replaced is
+// never re-run (WP-591). A fail-fast run ends "cancelled": its first failure
+// cancelled the rest, and its failed and cancelled jobs both go again.
+// Non-terminal runs may still be terminally failed if downstream jobs are
+// stuck in "blocked" (runTerminalFailed, WP-2218).
+func rerunnableRuns(runs []ActionRun) (redo, pending []ActionRun) {
+	counting := countingRuns(runs)
+	for _, r := range runs {
+		if cr, ok := counting[runGroup(r)]; !ok || cr.ID != r.ID {
+			continue
+		}
+		switch r.Status {
+		case "failure", "cancelled":
+			redo = append(redo, r)
+		case "success", "skipped":
+		default:
+			pending = append(pending, r)
+		}
+	}
+	return redo, pending
 }
 
 // actionJobFailed: a job ended failed or cancelled, which a re-run runs again.

@@ -1182,6 +1182,9 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 		fid := d.ref.forge.ID
 		for _, run := range d.active {
 			jobs := d.jobs[run.ID]
+			if runTerminalFailed(jobs) {
+				continue
+			}
 			ref := s.ciRef(snap, d, v.ok, v.key, run, true, ActionTask{})
 			runIx := len(b.Runs)
 			cr := CIRun{CIRef: ref, Jobs: len(jobs), Status: run.Status}
