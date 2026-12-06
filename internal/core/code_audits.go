@@ -2024,6 +2024,7 @@ func (s *Service) CheckAudits(ctx context.Context) {
 			s.passQueuedAudit(ctx, r.id, r.job)
 		}
 	}
+	s.sweepVerifyingFollowUpAudits(ctx)
 	if s.supersededSweeping.CompareAndSwap(false, true) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		s.goBG(func() {

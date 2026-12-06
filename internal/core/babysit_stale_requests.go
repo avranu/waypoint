@@ -235,7 +235,9 @@ func (s *Service) staleBabysitRequestReason(ctx context.Context, it babysitStale
 	}
 	switch it.prefix {
 	case heldRequestKey:
-		if b.EndedAt != nil {
+		// A babysit Waypoint itself ended on a restart (resumeEnded) still
+		// honors its held approvals (onHeldAnswered), so its request stays open.
+		if b.EndedAt != nil && (b.State != BabysitStopped || b.EndReason != resumeEnded) {
 			if b.EndReason != "" {
 				return fmt.Sprintf("Closed automatically: babysitting on %s ended (%s).", prLabel, b.EndReason)
 			}

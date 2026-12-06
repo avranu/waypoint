@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"git.jmann.me/claude/waypoint/internal/core/kernel"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
@@ -67,6 +68,60 @@ type HeldEdit struct {
 // waits for that instead of starting another round on the same head.
 func (h *HeldEdit) pending() bool {
 	return h != nil && (h.State == heldJudging || h.State == heldApplying)
+}
+
+// active reports whether h still needs action (judging, applying, asked,
+// or unasked) rather than being finished (applied, declined, failed).
+func (h *HeldEdit) active() bool {
+	return h != nil && (h.State == heldJudging || h.State == heldApplying || h.State == heldAsked || h.State == heldUnasked)
+}
+
+// roundMatchesHead reports whether round r applies to headSHA: either r ran on
+// headSHA (r.SHA) or r itself pushed headSHA (r.PushSHA) alongside a held edit.
+func roundMatchesHead(r *BabysitRound, headSHA string) bool {
+	if headSHA == "" || (r.SHA == "" && r.PushSHA == "") {
+		return true
+	}
+	return (r.SHA != "" && kernel.SameSHA(r.SHA, headSHA)) ||
+		(r.PushSHA != "" && kernel.SameSHA(r.PushSHA, headSHA))
+}
+
+func findHeldRound(b *Babysit, headSHA string, match func(*HeldEdit) bool) *BabysitRound {
+	if b == nil {
+		return nil
+	}
+	for i := len(b.Rounds) - 1; i >= 0; i-- {
+		r := &b.Rounds[i]
+		if !match(r.Held) {
+			continue
+		}
+		// An applying held edit moves pr.HeadSHA itself before finishHeldJob
+		// marks it applied, so it must still match regardless of headSHA.
+		if r.Held.State != heldApplying && !roundMatchesHead(r, headSHA) {
+			continue
+		}
+		return r
+	}
+	return nil
+}
+
+// pendingHeldRound returns the newest round of b (on headSHA, or any head when
+// headSHA is empty or the held push is applying) whose held edit is judging or
+// applying.
+func pendingHeldRound(b *Babysit, headSHA string) *BabysitRound {
+	return findHeldRound(b, headSHA, (*HeldEdit).pending)
+}
+
+// activeHeldRound returns the newest round of b on headSHA (or applying) whose
+// held edit is still open (judging, applying, asked, or unasked).
+func activeHeldRound(b *Babysit, headSHA string) *BabysitRound {
+	return findHeldRound(b, headSHA, (*HeldEdit).active)
+}
+
+// hasActiveHeldEdit reports whether b has an open or in-flight held
+// protected-file change on headSHA.
+func hasActiveHeldEdit(b *Babysit, headSHA string) bool {
+	return activeHeldRound(b, headSHA) != nil
 }
 
 // heldWait holds a babysit that has a held change on its head open: it
@@ -128,9 +183,17 @@ func (s *Service) heldWait(ctx context.Context, b *Babysit, pr *PullRequest, r *
 	return true
 }
 
+// heldRequestDecision reads whether the request h filed was already answered
+// "Push it" (approved) or closed any other way (declined: answered otherwise,
+// dismissed, withdrawn, or expired).
+func (s *Service) heldRequestDecision(ctx context.Context, h *HeldEdit) (approved, declined bool) {
+	state, approved := s.heldRequestStatus(ctx, h)
+	return approved, !approved && state != "" && state != RequestOpen
+}
+
 // heldRequestStatus reads h's request state and whether it was answered "Push it".
 func (s *Service) heldRequestStatus(ctx context.Context, h *HeldEdit) (state string, approved bool) {
-	if h.Request == 0 {
+	if h == nil || h.Request == 0 {
 		return "", false
 	}
 	var answer string
@@ -512,8 +575,13 @@ func (s *Service) finishHeldJob(ctx context.Context, prID, bid, jobID int64) {
 	unlock := s.babysitLocks.lock(prID)
 	b, err := s.activeBabysit(ctx, s.db.R, prID)
 	if err != nil || b == nil || b.ID != bid {
-		unlock()
-		return
+		old, oerr := scanBabysit(s.db.R.QueryRowContext(ctx, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ? AND b.pr_id = ?`, bid, prID))
+		if oerr != nil || old == nil || old.State != BabysitStopped || old.EndReason != resumeEnded {
+			unlock()
+			s.log.InfoContext(ctx, "held job finish skipped: babysit no longer active", "pr", prID, "babysit", bid, "job", jobID)
+			return
+		}
+		b = old
 	}
 	var failed *BabysitRound
 	var ended bool
@@ -574,7 +642,16 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 	bid, err1 := strconv.ParseInt(bs, 10, 64)
 	n, err2 := strconv.Atoi(ns)
 	var prID int64
-	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id FROM babysits WHERE id = ? AND ended_at IS NULL`, bid).Scan(&prID) != nil {
+	var endedAt sql.NullInt64
+	var bState, endReason string
+	if err1 != nil || err2 != nil || s.db.R.QueryRowContext(ctx, `SELECT pr_id, ended_at, state, end_reason FROM babysits WHERE id = ?`, bid).Scan(&prID, &endedAt, &bState, &endReason) != nil {
+		return
+	}
+	// Honor approvals on active babysits, plus babysits that Waypoint itself
+	// ended during a restart resume (never ones explicitly stopped by a person).
+	resumedOld := endedAt.Valid
+	if resumedOld && (bState != BabysitStopped || endReason != resumeEnded) {
+		s.log.InfoContext(ctx, "held approval skipped: babysit already ended", "pr", prID, "babysit", bid, "request", id, "state", bState, "end_reason", endReason)
 		return
 	}
 	push := !stale && state == RequestAnswered && strings.EqualFold(strings.TrimSpace(answer), heldPush)
@@ -582,17 +659,36 @@ func (s *Service) onHeldAnswered(ctx context.Context, e *Event) {
 		bg := withoutLineLocks(context.WithoutCancel(ctx))
 		unlock := s.babysitLocks.lock(prID)
 		defer unlock()
-		b, err := s.activeBabysit(bg, s.db.R, prID)
-		if err != nil || b == nil || b.ID != bid {
+		pr, err := s.prByID(bg, s.db.R, prID)
+		if err != nil || (pr.State != "open" && pr.State != "draft") {
 			return
 		}
-		pr, err := s.prByID(bg, s.db.R, prID)
-		if err != nil {
-			return
+		var b *Babysit
+		if !resumedOld {
+			b, err = s.activeBabysit(bg, s.db.R, prID)
+			if err != nil || b == nil || b.ID != bid {
+				return
+			}
+		} else {
+			// If a newer babysit on this PR was explicitly stopped by a person
+			// (or ended for any reason other than restart resume), do not push.
+			latest, lerr := s.latestBabysit(bg, s.db.R, prID)
+			if lerr != nil || (latest != nil && latest.ID != bid && latest.EndedAt != nil && (latest.State != BabysitStopped || latest.EndReason != resumeEnded)) {
+				s.log.InfoContext(bg, "held approval skipped: newer babysit ended", "pr", prID, "babysit", bid, "request", id)
+				return
+			}
+			b, err = scanBabysit(s.db.R.QueryRowContext(bg, `SELECT `+babysitCols+babysitFrom+` WHERE b.id = ?`, bid))
+			if err != nil || b == nil {
+				return
+			}
 		}
 		for i := range b.Rounds {
 			r := &b.Rounds[i]
 			if r.N != n || r.Held == nil || r.Held.State != heldAsked || r.Held.Request != id {
+				continue
+			}
+			if resumedOld && !roundMatchesHead(r, pr.HeadSHA) {
+				s.log.InfoContext(bg, "held approval skipped: pull request head moved", "pr", prID, "babysit", bid, "round", r.N, "request", id, "head", short(pr.HeadSHA))
 				continue
 			}
 			if push {
