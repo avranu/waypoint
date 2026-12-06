@@ -57,18 +57,8 @@ const (
 	maxRequestTotal     = 1 << 20
 	maxCellOutput       = 256 << 10
 	permissionDedupe    = 10 * time.Minute
-	maxRequestsOpenIn   = 200
 	maxRequestQuestions = 8
 )
-
-// errRequestsFull is what a request refused for the open cap matches (errors.Is),
-// so a caller that must not fail on that can tell it from any other invalid input.
-var errRequestsFull = errors.New("too many open requests")
-
-type requestsFullError struct{ invalid error }
-
-func (e *requestsFullError) Error() string   { return e.invalid.Error() }
-func (e *requestsFullError) Unwrap() []error { return []error{errRequestsFull, e.invalid} }
 
 // Question is one thing asked: free text, or one or several choices.
 type Question struct {
@@ -927,6 +917,12 @@ func (s *Service) fillRunner(ctx context.Context, actor *Actor, r *Request) {
 
 var toolNameRE = lazyre.New(`^[A-Za-z0-9_.:*-]{1,100}$`)
 
+// isReservedAutoToolUseID reports whether id uses the server-reserved "auto:"
+// namespace (babysit, merge-line, CI fault, and automation requests).
+func isReservedAutoToolUseID(id string) bool {
+	return strings.HasPrefix(strings.ToLower(strings.TrimSpace(id)), "auto:")
+}
+
 // CreateRequest files a request for the actor's person. Agents ask; people
 // may too (a note to themselves from a script). Returns the request and
 // whether it is new (a permission request repeated within ten minutes is the
@@ -1100,13 +1096,6 @@ func (s *Service) createRequestTx(ctx context.Context, t *tx, actor *Actor, sess
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			return 0, false, err
 		}
-	}
-	var open int
-	if err := t.QueryRowContext(ctx, `SELECT count(*) FROM requests WHERE user_id = ? AND state = 'open'`, actor.ID()).Scan(&open); err != nil {
-		return 0, false, err
-	}
-	if open >= maxRequestsOpenIn {
-		return 0, false, &requestsFullError{invalid("%d requests are already waiting; decide or dismiss some first", open)}
 	}
 	var number int
 	scope := actor.ID()
@@ -1406,6 +1395,10 @@ func (s *Service) requestFromAskUserQuestion(ctx context.Context, t *tx, actor *
 	}
 	qs, err := checkQuestions(qs)
 	if err != nil {
+		return nil
+	}
+	if isReservedAutoToolUseID(ev.ToolUseID) {
+		s.log.WarnContext(ctx, "ask question not filed: tool_use_id uses the reserved auto: prefix")
 		return nil
 	}
 	_, _, err = s.createRequestTx(ctx, t, actor, x, RequestInput{Kind: RequestQuestion, Title: qs[0].Question, Questions: qs, ToolUseID: ev.ToolUseID}, at)

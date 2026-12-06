@@ -221,7 +221,9 @@ func init() {
 		Params: []ParamDef{{Name: "kind", Label: "Kind", Type: PSelect, Options: requestKinds}}, Match: kindMatch})
 	registerTrigger(TriggerDef{Name: "request_decided", Label: "Request decided", Group: "Agents", Phrase: "a request is decided", Event: EvRequestUpdated,
 		Params: []ParamDef{{Name: "kind", Label: "Kind", Type: PSelect, Options: requestKinds}},
-		Match:  func(tr Trigger, e *Event) bool { return dataStr(e, "decision") != "" && kindMatch(tr, e) }})
+		Match: func(tr Trigger, e *Event) bool {
+			return dataStr(e, "decision") != "" && !anyBool(e.Data["stale"]) && kindMatch(tr, e)
+		}})
 	registerTrigger(TriggerDef{Name: "request_waiting", Label: "Request waiting too long", Group: "Agents", Phrase: "a request has waited more than {after}", Event: EvRequestCreated,
 		Doc:    "Starts when a request is created; runs if nobody has decided it after the time.",
 		Params: []ParamDef{{Name: "after", Label: "Waits more than", Type: PDuration, Required: true, Default: "15m", Min: f64(60), Max: f64(30 * 24 * 3600)}, {Name: "kind", Label: "Kind", Type: PSelect, Options: requestKinds}},
