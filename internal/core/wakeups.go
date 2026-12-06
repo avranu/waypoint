@@ -470,15 +470,22 @@ func (s *Service) sessionMessageJobFinished(ctx context.Context, e *Event) {
 // and nothing else comes back for it while the session stays idle.
 const repostNewsAfter = 2 * time.Minute
 
+// repostNewsBatchMax caps how many sessions one repostQueuedNews pass posts to.
 const repostNewsBatchMax = 50
+
+// repostNewsScanMax caps how many sessions one repostQueuedNews pass reads and
+// tries, posted to or not.
+const repostNewsScanMax = 200
 
 // repostQueuedNews posts the audit and check news still queued to the idle
 // sessions that can take it now (WP-1370): the news a round waits on must
 // not depend on the one try made when it was queued. Sessions that are still
 // actively working (no Stop recorded), left alone, missing a CLI id, or timed
-// out as ended are filtered out up front, and paused/offline sessions are
-// skipped past in most-recently-seen order so they cannot fill the per-sweep
-// post cap ahead of live idle sessions.
+// out as ended are filtered out up front. Each pass then tries at most
+// repostNewsScanMax sessions, resuming after the last session the previous
+// pass tried (repostNewsAfterID) and wrapping at the end, and posts to at most
+// repostNewsBatchMax: paused or offline sessions cannot make a pass's work
+// grow without bound, nor keep live idle sessions after them from their news.
 func (s *Service) repostQueuedNews(ctx context.Context) {
 	now := s.nowMS()
 	rows, err := s.db.R.QueryContext(ctx, `SELECT m.session_id FROM session_messages m JOIN agent_sessions x ON x.id = m.session_id
@@ -488,9 +495,11 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		AND (x.state = ? OR (x.state = ? AND x.stopped_at IS NOT NULL))
 		AND m.created_at < ?
 		AND (m.step_key LIKE 'check:%' OR m.step_key LIKE 'audit:%' OR m.step_key LIKE 'stage:%')
+		AND m.session_id > ?
 		GROUP BY m.session_id
-		ORDER BY x.last_seen_at DESC, m.session_id DESC`,
-		SessionEnded, now-sessionEndedAfter.Milliseconds(), SessionIdle, SessionWorking, now-repostNewsAfter.Milliseconds())
+		ORDER BY m.session_id ASC LIMIT ?`,
+		SessionEnded, now-sessionEndedAfter.Milliseconds(), SessionIdle, SessionWorking, now-repostNewsAfter.Milliseconds(),
+		s.repostNewsAfterID.Load(), repostNewsScanMax)
 	if err != nil {
 		s.log.WarnContext(ctx, "queued news to post again", "err", err)
 		return
@@ -500,13 +509,21 @@ func (s *Service) repostQueuedNews(ctx context.Context) {
 		s.log.WarnContext(ctx, "queued news to post again: read them", "err", err)
 		return
 	}
+	if len(ids) < repostNewsScanMax {
+		// The end of the list: the next pass starts again from the first session.
+		s.repostNewsAfterID.Store(0)
+	} else {
+		s.repostNewsAfterID.Store(ids[len(ids)-1])
+	}
 	posted := 0
-	for _, id := range ids {
+	for i, id := range ids {
+		if posted >= repostNewsBatchMax {
+			// Resume after the last session this pass tried.
+			s.repostNewsAfterID.Store(ids[i-1])
+			return
+		}
 		if s.postToSession(ctx, id, true) {
 			posted++
-			if posted >= repostNewsBatchMax {
-				break
-			}
 		}
 	}
 }

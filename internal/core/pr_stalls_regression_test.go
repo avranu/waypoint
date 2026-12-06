@@ -508,6 +508,59 @@ func TestRepostQueuedNewsSkipsWorkingAndEndedSessionsAndUnblocksIdleSessions(t *
 	}
 }
 
+// TestRepostQueuedNewsBoundsWorkPerPass proves that idle sessions which can't
+// be posted to (no runner online) cost each repostQueuedNews pass at most
+// repostNewsScanMax tries, and a live idle session after them still gets its
+// news once the sweep resumes where the last pass stopped (audit 2980.1).
+func TestRepostQueuedNewsBoundsWorkPerPass(t *testing.T) {
+	a := newAPEnv(t)
+	e := a.env
+	now := e.s.nowMS()
+	oldMsg := now - repostNewsAfter.Milliseconds() - 60_000
+	addIdle := func(cli, machine string) int64 {
+		t.Helper()
+		res, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO agent_sessions(user_id, cli_id, machine, agent, state, started_at, last_seen_at)
+			VALUES (?, ?, ?, 'claude', ?, ?, ?)`, e.admin.User.ID, cli, machine, SessionIdle, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		sid, _ := res.LastInsertId()
+		if _, err := e.s.db.W.ExecContext(e.ctx, `INSERT INTO session_messages(session_id, body, step_key, created_at, passive, agent)
+			VALUES (?, 'Audit news', ?, ?, 0, '')`, sid, fmt.Sprintf("audit:bound:%d", sid), oldMsg); err != nil {
+			t.Fatal(err)
+		}
+		return sid
+	}
+	var offline []int64
+	for i := range repostNewsScanMax + 5 {
+		offline = append(offline, addIdle(fmt.Sprintf("offline-%03d", i), "offline-box"))
+	}
+	live := addIdle("idle-live-session", "box")
+
+	messages := func() (n int) {
+		for _, j := range a.jobs {
+			if j.Kind == JobMessage && strings.Contains(string(j.Input), "idle-live-session") {
+				n++
+			}
+		}
+		return n
+	}
+	e.s.repostQueuedNews(e.ctx)
+	if got := e.s.repostNewsAfterID.Load(); got != offline[repostNewsScanMax-1] {
+		t.Fatalf("after pass 1 the sweep resumes after session %d, want %d (the %dth tried)", got, offline[repostNewsScanMax-1], repostNewsScanMax)
+	}
+	if messages() != 0 {
+		t.Fatalf("pass 1 reached session %d beyond its scan cap", live)
+	}
+	e.s.repostQueuedNews(e.ctx)
+	if messages() != 1 {
+		t.Fatalf("pass 2 did not post the live idle session's news: jobs %+v", a.jobs)
+	}
+	if got := e.s.repostNewsAfterID.Load(); got != 0 {
+		t.Fatalf("after pass 2 the sweep resumes after session %d, want 0 (wrapped)", got)
+	}
+}
+
 // TestVerifyingCooldownDoesNotBlockBabysitWorkOrHidePersonWaits proves that a
 // verifying-audit retry cooldown never blocks normal babysit rounds (e.g. CI
 // failure) and never overwrites a non-audit person wait (e.g. requested
@@ -844,6 +897,103 @@ func TestVerifyingRetrySweepNotStarvedByOlderSkippedAudits(t *testing.T) {
 	be.s.CheckAudits(be.ctx)
 	if got := be.audits(); len(got) != 3 || !strings.Contains(got[2], "8888888bbbb") {
 		t.Fatalf("older skipped audits starved the due verifying retry: %v", got)
+	}
+}
+
+// TestVerifyingRetrySweepBoundsWorkPerPass proves that PRs sitting on a failed
+// canonical audit that never start a verifying retry (here: the agent-marked
+// fix is on the current head, so nothing is unverified) cost each
+// CheckAudits pass at most verifySweepScanMax checks, and still cannot keep a
+// due PR from its retry: the sweep resumes where the last pass stopped and
+// wraps around (audit 2980.1).
+func TestVerifyingRetrySweepBoundsWorkPerPass(t *testing.T) {
+	be := newBabysitEnv(t)
+	box := be.auditBox()
+	be.auditOn()
+	p := bsPR
+	p.Author = be.admin.User.Username
+	p.State = "draft"
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.drain()
+
+	be.endAudit(box, "done", [2]string{"high", "Bug A"})
+	firstID := be.auditID()
+	be.setClock(be.clockNow().Add(time.Minute))
+	pushed := p
+	pushed.HeadSHA = "8888888bbbb"
+	be.pullHook("synchronize", pushed)
+	be.s.Wait()
+	be.drain()
+	agentActor := *be.admin
+	agentActor.Agent = "anthropic/sonnet"
+	if _, err := be.s.MarkAuditFindings(be.ctx, &agentActor, MarkFindings{
+		IDs: []string{itoa64(firstID) + ".1"}, State: "fixed", Note: "fixed in 8888888",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("agent fix did not queue verifying audit: %v", got)
+	}
+	dueID := be.auditID()
+	fin := be.clockNow()
+	be.exec(fmt.Sprintf(`UPDATE runner_jobs SET state = 'failed' WHERE source = 'audit' AND source_id = %d`, dueID))
+	be.exec(fmt.Sprintf(`UPDATE code_audits SET status = '%s', finished_at = %d WHERE id = %d`, AuditFailed, fin.UnixMilli(), dueID))
+	var findingID int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM code_audit_findings WHERE audit_id = ?`, firstID).Scan(&findingID); err != nil {
+		t.Fatal(err)
+	}
+
+	// Filler PRs, all after the due one by id, each with a failed canonical
+	// audit past its cooldown and an agent-fixed finding on an audit of its
+	// current head: the query keeps them, but none ever starts a retry.
+	prID := be.pr(7).ID
+	const filler = verifySweepScanMax + 10
+	for i := range filler {
+		num := 1000 + i
+		head := fmt.Sprintf("%07dcccc", num)
+		otherPR := be.cloneRow("pull_requests", prID, map[string]string{
+			"number":   itoa64(int64(num)),
+			"head_sha": "'" + head + "'",
+			"head_ref": fmt.Sprintf("'filler-%d'", num),
+		})
+		old := itoa64(fin.Add(-time.Hour).UnixMilli())
+		done := be.cloneRow("code_audits", firstID, map[string]string{
+			"pr_id": itoa64(otherPR), "ref": "'" + head + "'", "to_sha": "'" + head + "'",
+			"request_key": fmt.Sprintf("'filler-done:%d'", otherPR), "finished_at": old,
+		})
+		be.cloneRow("code_audit_findings", findingID, map[string]string{"audit_id": itoa64(done)})
+		be.cloneRow("code_audits", dueID, map[string]string{
+			"pr_id": itoa64(otherPR), "ref": "'" + head + "'",
+			"request_key": fmt.Sprintf("'pr-audit:%d:%s'", otherPR, head), "finished_at": old,
+		})
+	}
+
+	// Start the pass just after the due PR, as if an earlier pass stopped there.
+	be.s.verifySweepAfter.Store(prID)
+	be.setClock(fin.Add(verifyAuditRetryCooldown))
+	be.s.CheckAudits(be.ctx)
+	if got := be.audits(); len(got) != 2 {
+		t.Fatalf("filler PRs started audits: %v", got)
+	}
+	// One pass checked exactly verifySweepScanMax filler PRs, no more.
+	var nth int64
+	if err := be.s.db.R.QueryRowContext(be.ctx, `SELECT id FROM pull_requests WHERE id > ? ORDER BY id LIMIT 1 OFFSET ?`,
+		prID, verifySweepScanMax-1).Scan(&nth); err != nil {
+		t.Fatal(err)
+	}
+	if got := be.s.verifySweepAfter.Load(); got != nth {
+		t.Fatalf("after pass 1 the sweep resumes after PR %d, want %d (the %dth filler)", got, nth, verifySweepScanMax)
+	}
+	// The second pass reads the last fillers and wraps; the third reaches the due PR.
+	be.s.CheckAudits(be.ctx)
+	if got := be.s.verifySweepAfter.Load(); got != 0 {
+		t.Fatalf("after pass 2 the sweep resumes after PR %d, want 0 (wrapped)", got)
+	}
+	be.s.CheckAudits(be.ctx)
+	if got := be.audits(); len(got) != 3 || !strings.Contains(got[2], "8888888bbbb") {
+		t.Fatalf("due verifying retry not started after the sweep wrapped: %v", got)
 	}
 }
 

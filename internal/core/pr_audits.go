@@ -1169,25 +1169,36 @@ func (s *Service) markVerifyRetryExhaustedLogged(baseKey string) bool {
 // sweepVerifyingFollowUpAudits pass starts.
 const verifySweepBatchMax = 20
 
+// verifySweepScanMax caps how many pull requests one
+// sweepVerifyingFollowUpAudits pass reads and checks, started or not.
+const verifySweepScanMax = 50
+
 // sweepVerifyingFollowUpAudits retries failed or quota-limited canonical PR
 // audits whose cooldown has elapsed, including on unarmed or draft PRs that
-// have no active babysit (called from CheckAudits). Audits whose recorded
-// retries already reached verifyAuditMaxRetries are excluded in the query, and
-// the per-pass cap counts audits actually started rather than rows read, so
-// PRs that are skipped (retries exhausted in memory, an audit already going,
-// or no unverified fix to verify) never crowd out newer PRs that are due.
+// have no active babysit (called from CheckAudits). The query keeps only PRs
+// that could need one: the audit's recorded retries are below
+// verifyAuditMaxRetries and some finding on the PR was marked fixed. Each pass
+// then checks at most verifySweepScanMax of them, resuming after the last PR
+// the previous pass checked (verifySweepAfter) and wrapping at the end, and
+// starts at most verifySweepBatchMax audits. A pass's work stays bounded however
+// many PRs sit on a failed audit, and PRs that are skipped (no babysit owner,
+// audits off, retries exhausted in memory, nothing unverified) cannot starve
+// the ones after them: every due PR is reached within a few passes.
 func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 	cutoff := s.nowMS() - verifyAuditRetryCooldown.Milliseconds()
-	rows, err := s.db.R.QueryContext(ctx, `SELECT p.id FROM pull_requests p
+	after := s.verifySweepAfter.Load()
+	rows, err := s.db.R.QueryContext(ctx, `SELECT DISTINCT p.id FROM pull_requests p
 		JOIN code_audits a ON a.pr_id = p.id
-		WHERE p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
+		WHERE p.id > ? AND p.state IN ('open', 'draft') AND p.outside = 0 AND p.superseded_at IS NULL AND p.head_sha != ''
 			AND a.purpose = '' AND a.status IN (?, ?)
 			AND a.request_key = 'pr-audit:' || p.id || ':' || lower(p.head_sha)
 			AND coalesce(a.finished_at, a.created_at) <= ?
 			AND (SELECT count(*) FROM code_audits r
 				WHERE r.pr_id = p.id AND r.request_key LIKE a.request_key || ':verify-retry:%') < ?
-		ORDER BY coalesce(a.finished_at, a.created_at) ASC, p.id ASC`,
-		AuditFailed, AuditLimited, cutoff, verifyAuditMaxRetries)
+			AND EXISTS (SELECT 1 FROM code_audits d JOIN code_audit_findings f ON f.audit_id = d.id
+				WHERE d.pr_id = p.id AND f.state = 'fixed')
+		ORDER BY p.id ASC LIMIT ?`,
+		after, AuditFailed, AuditLimited, cutoff, verifyAuditMaxRetries, verifySweepScanMax)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "list failed verifying follow-up audits to retry", "err", err)
@@ -1201,9 +1212,20 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		}
 		return
 	}
+	if len(ids) < verifySweepScanMax {
+		// The end of the list: the next pass starts again from the first PR.
+		s.verifySweepAfter.Store(0)
+	} else {
+		s.verifySweepAfter.Store(ids[len(ids)-1])
+	}
 	started := 0
-	for _, prID := range ids {
+	for i, prID := range ids {
 		if ctx.Err() != nil {
+			return
+		}
+		if started >= verifySweepBatchMax {
+			// Resume after the last PR this pass checked.
+			s.verifySweepAfter.Store(ids[i-1])
 			return
 		}
 		pr, err := s.prByID(ctx, s.db.R, prID)
@@ -1218,9 +1240,6 @@ func (s *Service) sweepVerifyingFollowUpAudits(ctx context.Context) {
 		}
 		if waiting, _ := s.ensureVerifyingFollowUpAudit(ctx, pr); waiting {
 			started++
-			if started >= verifySweepBatchMax {
-				return
-			}
 		}
 	}
 }
