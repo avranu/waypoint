@@ -998,6 +998,34 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		}
 	})
 
+	t.Run("deferred prompts keep submission order across equal or regressed timestamps", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			c := &cli{dir: t.TempDir()}
+			sess := "s-order-" + strconv.Itoa(i)
+			c.withBurnState(sess, func(st *burnState) bool {
+				st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+				return true
+			})
+			// Person lifts the stop, then automation resumes on the same timestamp
+			// (or even a slightly earlier timestamp after a clock step back, or in a
+			// fresh hook subprocess whose in-process sequence starts back at 0).
+			c.deferGuardPrompt(sess, guardDeferred{At: guardT0, ByAuto: false, Apply: true})
+			secondAt := guardT0
+			if i%2 == 1 {
+				secondAt = guardT0.Add(-time.Second)
+			}
+			if i%3 == 0 {
+				guardDeferredSeq.Store(0)
+			}
+			c.deferGuardPrompt(sess, guardDeferred{At: secondAt, ByAuto: true, Apply: true})
+			c.withBurnState(sess, func(*burnState) bool { return false })
+			var st burnState
+			if err := readJSON(c.burnPath(sess), &st); err != nil || st.Guard == nil || st.Guard.Stopped != "" || st.Guard.Person {
+				t.Fatalf("iter %d: deferred prompts applied out of order: %+v (%v)", i, st.Guard, err)
+			}
+		}
+	})
+
 	t.Run("cron pruning age boundary, far-future one-shot retention, and 64-entry cap", func(t *testing.T) {
 		// pruneGuardCrons keeps at exact cronMaxAge, drops past cronMaxAge, and retains far-future FireAt (2902.9 / 2902.12).
 		crons := []guardCron{

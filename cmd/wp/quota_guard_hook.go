@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -699,6 +701,51 @@ type guardDeferred struct {
 
 const guardDeferredMark = ".deferred."
 
+var guardDeferredSeq atomic.Uint64
+
+// nextGuardDeferredKey chooses a (stamp, seq) pair strictly greater than any
+// pending deferred prompt file beside path and monotonic within this process,
+// so pendingGuardPrompts applies outcomes in submission order even when two
+// prompts share the same timestamp (frozen clock, coarse timer, or NTP step).
+func nextGuardDeferredKey(path string, at time.Time) (int64, uint64) {
+	stamp := max(at.UnixNano(), 0)
+	seq := guardDeferredSeq.Add(1)
+	prefix := path + guardDeferredMark
+	files, _ := filepath.Glob(prefix + "*")
+	var maxStamp int64
+	var maxSeq uint64
+	var haveExisting bool
+	for _, f := range files {
+		rest := strings.TrimPrefix(f, prefix)
+		parts := strings.SplitN(rest, "-", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		fStamp, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		var fSeq uint64
+		if len(parts) == 3 {
+			fSeq, _ = strconv.ParseUint(parts[1], 10, 64)
+		}
+		if !haveExisting || fStamp > maxStamp || (fStamp == maxStamp && fSeq > maxSeq) {
+			maxStamp, maxSeq, haveExisting = fStamp, fSeq, true
+		}
+	}
+	if haveExisting {
+		if stamp < maxStamp {
+			stamp = maxStamp
+			if seq <= maxSeq {
+				seq = maxSeq + 1
+			}
+		} else if stamp == maxStamp && seq <= maxSeq {
+			seq = maxSeq + 1
+		}
+	}
+	return stamp, seq
+}
+
 // deferGuardPrompt leaves d for the next holder of the session's burn lock.
 func (c *cli) deferGuardPrompt(session string, d guardDeferred) {
 	path := c.burnPath(session)
@@ -709,9 +756,11 @@ func (c *cli) deferGuardPrompt(session string, d guardDeferred) {
 	if err != nil {
 		return
 	}
-	name := fmt.Sprintf("%s%s%020d-%s", path, guardDeferredMark, d.At.UnixNano(), newNonce())
+	stamp, seq := nextGuardDeferredKey(path, d.At)
+	name := fmt.Sprintf("%s%s%020d-%020d-%s", path, guardDeferredMark, stamp, seq, newNonce())
 	// The temporary name sits outside the glob pendingGuardPrompts reads, so
 	// a reader never sees a half-written outcome.
+	_ = os.MkdirAll(filepath.Dir(name), 0o700)
 	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
 	if os.WriteFile(tmp, b, 0o600) == nil {
 		_ = os.Rename(tmp, name)

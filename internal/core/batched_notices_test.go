@@ -347,9 +347,9 @@ func TestMessageFromPerson(t *testing.T) {
 	}{
 		{"nil", nil, false},
 		{"Waypoint news", &SessionMessage{Body: "CI failed"}, false},
-		{"person, no automation", &SessionMessage{From: "jess"}, true},
-		{"agent-authored rule", &SessionMessage{From: "jess", Agent: "claude"}, false},
-		{"automation step (follow-up or project rule)", &SessionMessage{From: "jess", AutomationID: 7}, false},
+		{"person, no automation", &SessionMessage{From: "robin"}, true},
+		{"agent-authored rule", &SessionMessage{From: "robin", Agent: "claude"}, false},
+		{"automation step (follow-up or project rule)", &SessionMessage{From: "robin", AutomationID: 7}, false},
 	} {
 		if got := messageFromPerson(c.m); got != c.want {
 			t.Errorf("%s: messageFromPerson = %v, want %v", c.name, got, c.want)
