@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -160,37 +161,47 @@ func TestDepUpdateBabysitExemptsMatchingLockfiles(t *testing.T) {
 	})
 }
 
-// WP-2219: If a held lockfile patch reaches judgeHeld on a dependency-update
-// PR that modifies the matching manifest, it lands directly without a human
-// push gate or LLM weakening check.
-func TestHeldLockfileOnDepUpdatePRAppliesWithoutHumanGate(t *testing.T) {
-	be := newBabysitEnvOn(t, "forgejo")
-	be.runnerOnline()
-	fp := bsPR
-	fp.HeadRef = "renovate/release/v_0_9_0-all"
-	be.diffs = map[string]string{"7777777aaaa": renovatePyprojectDiff}
-	be.pullHook("opened", fp)
-	be.s.Wait()
-	be.drain()
-	pr := be.pr(7)
-	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET files_sha = '' WHERE id = ?`, pr.ID); err != nil {
-		t.Fatal(err)
-	}
-	be.start(pr)
-	be.ci("7777777aaaa", CheckFailed)
-	jobs := be.jobs()
-	if len(jobs) != 1 {
-		t.Fatalf("jobs = %v", jobs)
-	}
-	// Even if an LLM would have refused (or wasn't configured), judgeHeld
-	// approves the matching lockfile deterministically without filing a request.
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "too large to judge"}`
-	be.finishHeld(jobs[0], "uv.lock", false)
-	h := be.heldOf()
-	if h == nil || h.State != heldApplying || h.Job <= 0 {
-		t.Fatalf("expected held uv.lock on renovate PR to apply automatically, got %+v", h)
-	}
-	if be.heldRequests() != 0 {
-		t.Errorf("expected 0 human requests, got %d", be.heldRequests())
+// WP-2219, review c8366: a matching lockfile on a dependency-update PR is
+// held only when its package manager's check didn't pass on the runner. It
+// is judged by another model as a file the pull request changes: landed
+// without a person when the model finds nothing, asked about when it does,
+// never landed unchecked.
+func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
+	for _, weakens := range []bool{false, true} {
+		t.Run(map[bool]string{false: "clean_lands", true: "weakening_asks"}[weakens], func(t *testing.T) {
+			be := newBabysitEnvOn(t, "forgejo")
+			be.runnerOnline()
+			fp := bsPR
+			fp.HeadRef = "renovate/release/v_0_9_0-all"
+			be.diffs = map[string]string{"7777777aaaa": renovatePyprojectDiff}
+			be.pullHook("opened", fp)
+			be.s.Wait()
+			be.drain()
+			pr := be.pr(7)
+			if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET files_sha = '' WHERE id = ?`, pr.ID); err != nil {
+				t.Fatal(err)
+			}
+			be.start(pr)
+			be.ci("7777777aaaa", CheckFailed)
+			jobs := be.jobs()
+			if len(jobs) != 1 {
+				t.Fatalf("jobs = %v", jobs)
+			}
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = fmt.Sprintf(`{"weakens": %t, "reason": "checked"}`, weakens)
+			be.finishHeld(jobs[0], "uv.lock", false)
+			h := be.heldOf()
+			if !weakens {
+				if h == nil || h.State != heldApplying || h.Job <= 0 || be.heldRequests() != 0 {
+					t.Fatalf("expected the checked lockfile to apply without a person: %+v, %d requests", h, be.heldRequests())
+				}
+				if in := be.jobInput(h.Job); len(in.ProtectPaths) != 0 {
+					t.Errorf("the apply job re-protects paths: %v", in.ProtectPaths)
+				}
+				return
+			}
+			if h == nil || h.State != heldAsked || be.heldRequests() != 1 {
+				t.Fatalf("expected a person to be asked: %+v, %d requests", h, be.heldRequests())
+			}
+		})
 	}
 }

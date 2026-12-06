@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -62,80 +61,55 @@ func exemptedLockfiles(globs, modified []string) []string {
 	return out
 }
 
-// verifyExemptLockfiles verifies each modified dependency lockfile that was
-// exempted from ProtectPaths before pushing (WP-2219): structural checks
-// always run offline, and CLI lockfile checks (uv lock --check, cargo
-// metadata --locked) run when the tool is installed on the runner.
-func verifyExemptLockfiles(ctx context.Context, run *jobRun, work string, env []string, globs, files []string) error {
-	locks := exemptedLockfiles(globs, files)
-	if len(locks) == 0 {
-		return nil
-	}
-	for _, rel := range locks {
-		if strings.HasPrefix(rel, "/") || slices.Contains(strings.Split(rel, "/"), "..") {
-			continue
-		}
-		full := filepath.Join(work, filepath.FromSlash(rel))
-		data, err := os.ReadFile(full) // #nosec G304 -- repo-relative path from git diff
-		if err != nil {
-			if os.IsNotExist(err) {
-				continue
-			}
-			return fmt.Errorf("lockfile check for %s: %v", rel, err)
-		}
-		dir := filepath.Dir(full)
-		switch filepath.Base(rel) {
-		case "uv.lock":
-			if !strings.Contains(string(data), "version =") {
-				return fmt.Errorf("lockfile check failed for %s: file does not look like a valid uv.lock", rel)
-			}
-			if _, err := exec.LookPath("uv"); err == nil {
-				if err := runLockfileCheck(ctx, run, dir, env, rel, "uv", "lock", "--check"); err != nil {
-					return err
-				}
-			}
-		case "Cargo.lock":
-			s := string(data)
-			if !strings.Contains(s, "[[package]]") && !strings.Contains(s, "version =") {
-				return fmt.Errorf("lockfile check failed for %s: file does not look like a valid Cargo.lock", rel)
-			}
-			if _, err := exec.LookPath("cargo"); err == nil {
-				if err := runLockfileCheck(ctx, run, dir, env, rel, "cargo", "metadata", "--locked", "--format-version", "1", "--no-deps"); err != nil {
-					return err
-				}
-			}
-		case "package-lock.json":
-			var parsed struct {
-				LockfileVersion int `json:"lockfileVersion"`
-			}
-			if err := json.Unmarshal(data, &parsed); err != nil || parsed.LockfileVersion <= 0 {
-				return fmt.Errorf("lockfile check failed for %s: invalid package-lock.json (missing or invalid lockfileVersion)", rel)
-			}
-		case "pnpm-lock.yaml":
-			if !strings.Contains(string(data), "lockfileVersion:") {
-				return fmt.Errorf("lockfile check failed for %s: missing lockfileVersion in pnpm-lock.yaml", rel)
-			}
-		case "go.sum":
-			if err := verifyGoSum(rel, string(data)); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+// lockfileChecks is, for each dependency lockfile a "!" exemption can let
+// through, the package manager's own check that it matches its manifest,
+// run in the lockfile's directory. A lockfile with none here (npm's and
+// pnpm's checks don't verify where a lockfile points) is never verified
+// (review c8366).
+var lockfileChecks = map[string][]string{
+	"uv.lock":    {"uv", "lock", "--check"},
+	"Cargo.lock": {"cargo", "metadata", "--locked", "--format-version", "1"},
+	"go.sum":     {"go", "mod", "verify"},
 }
 
-func verifyGoSum(rel, content string) error {
-	for i, line := range strings.Split(content, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		fields := strings.Fields(line)
-		if len(fields) != 3 || !strings.HasPrefix(fields[2], "h1:") {
-			return fmt.Errorf("lockfile check failed for %s: malformed go.sum line %d", rel, i+1)
+// unverifiedLockfiles is the exempted dependency lockfiles among files
+// (exemptedLockfiles) that their package manager's own check doesn't pass
+// before the push (WP-2219): they are held like any protected file rather
+// than pushed, and so are those with no check, or whose tool isn't on the
+// runner. What failed is written to the job's output.
+func unverifiedLockfiles(ctx context.Context, run *jobRun, work string, env []string, globs, files []string) []string {
+	var out []string
+	for _, rel := range exemptedLockfiles(globs, files) {
+		if err := verifyLockfile(ctx, run, work, env, rel); err != nil {
+			if run != nil && run.out != nil {
+				fmt.Fprintf(run.out, "Holding %s: %v\n", rel, err)
+			}
+			out = append(out, rel)
 		}
 	}
-	return nil
+	return out
+}
+
+// verifyLockfile runs rel's package-manager check in work.
+func verifyLockfile(ctx context.Context, run *jobRun, work string, env []string, rel string) error {
+	if strings.HasPrefix(rel, "/") || slices.Contains(strings.Split(rel, "/"), "..") {
+		return fmt.Errorf("%s is outside the checkout", rel)
+	}
+	full := filepath.Join(work, filepath.FromSlash(rel))
+	if _, err := os.Stat(full); err != nil {
+		if os.IsNotExist(err) {
+			return nil // deleted: nothing of it is pushed
+		}
+		return fmt.Errorf("lockfile check for %s: %v", rel, err)
+	}
+	check, ok := lockfileChecks[filepath.Base(rel)]
+	if !ok {
+		return fmt.Errorf("no package-manager check verifies %s against its manifest", filepath.Base(rel))
+	}
+	if _, err := exec.LookPath(check[0]); err != nil {
+		return fmt.Errorf("%s isn't installed on this runner to check %s", check[0], rel)
+	}
+	return runLockfileCheck(ctx, run, filepath.Dir(full), env, rel, check[0], check[1:]...)
 }
 
 func runLockfileCheck(ctx context.Context, run *jobRun, dir string, env []string, rel, bin string, args ...string) error {

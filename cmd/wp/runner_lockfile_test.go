@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -11,8 +13,8 @@ import (
 
 // WP-2219: On a dependency-update PR where uv.lock is explicitly exempted in
 // ProtectPaths, the runner allows pushing pyproject.toml + uv.lock when
-// `uv lock --check` passes, refuses the push when `uv lock --check` fails,
-// and still holds CI workflow edits.
+// `uv lock --check` passes, holds uv.lock like any protected file when it
+// fails (review c8366), and still holds CI workflow edits.
 func TestAgentJobDepUpdateLockfileAllowedAndVerified(t *testing.T) {
 	done := `printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"done"}'` + "\n"
 	setup := func(t *testing.T) string {
@@ -58,7 +60,7 @@ func TestAgentJobDepUpdateLockfileAllowedAndVerified(t *testing.T) {
 		}
 	})
 
-	t.Run("uv lock --check failure refuses push", func(t *testing.T) {
+	t.Run("uv lock --check failure holds the lockfile", func(t *testing.T) {
 		fakeCLI(t, "uv", "#!/bin/sh\necho 'The lockfile at uv.lock needs to be updated' >&2\nexit 1\n")
 		fakeCLI(t, "claude", "#!/bin/sh\ncat > /dev/null\necho 'version = 1\n# drifted' > uv.lock\ngit add uv.lock && git -c user.name=a -c user.email=a@example.com commit -qm 'Hand-edit uv.lock'\n"+done)
 		remote := setup(t)
@@ -66,8 +68,15 @@ func TestAgentJobDepUpdateLockfileAllowedAndVerified(t *testing.T) {
 		job := agentJob{CLI: "claude", Prompt: "fix", Repo: remote, Base: "renovate/deps", Branch: "renovate/deps",
 			Push: true, Permission: "edit_run", CommitMessage: "Fix", ProtectPaths: protectWithUVExempt}
 		o := p.execAgent(context.Background(), newRun(time.Minute), "agent", job)
-		if o.State != "failed" || !strings.Contains(o.Error, "lockfile check failed for uv.lock") {
-			t.Fatalf("expected lockfile check failure, got state=%q err=%q", o.State, o.Error)
+		if o.State != "done" {
+			t.Fatalf("job failed: %+v", o)
+		}
+		res := resultOf(o)
+		if _, held := res["held_patch"]; !held {
+			t.Fatalf("expected the unverified uv.lock to be held: %+v", res)
+		}
+		if got := fmt.Sprint(res["unverified_lockfiles"]); got != "[uv.lock]" {
+			t.Errorf("unverified_lockfiles = %v, want [uv.lock]", res["unverified_lockfiles"])
 		}
 		if got := gitOut(t, remote, "show", "renovate/deps:uv.lock"); strings.Contains(got, "# drifted") {
 			t.Errorf("drifted uv.lock was pushed to remote:\n%s", got)
@@ -95,7 +104,10 @@ func TestAgentJobDepUpdateLockfileAllowedAndVerified(t *testing.T) {
 	})
 }
 
-func TestVerifyExemptLockfilesFormats(t *testing.T) {
+// Review c8366: an exempted lockfile is verified only by its package
+// manager's own check. One with no such check (package-lock.json,
+// pnpm-lock.yaml), or whose tool fails or is missing, stays unverified.
+func TestUnverifiedLockfiles(t *testing.T) {
 	dir := t.TempDir()
 	write := func(rel, body string) {
 		t.Helper()
@@ -107,22 +119,21 @@ func TestVerifyExemptLockfilesFormats(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	globs := []string{"**/package-lock.json", "**/pnpm-lock.yaml", "**/go.sum", "!web/package-lock.json", "!pnpm-lock.yaml", "!go.sum"}
-
+	globs := []string{"**/package-lock.json", "**/pnpm-lock.yaml", "**/Cargo.lock", "**/uv.lock", "!web/package-lock.json", "!pnpm-lock.yaml", "!Cargo.lock", "!my app/uv.lock"}
 	write("web/package-lock.json", `{"lockfileVersion": 3, "packages": {}}`)
 	write("pnpm-lock.yaml", "lockfileVersion: '9.0'\n")
-	write("go.sum", "example.com/a v1.0.0 h1:abc=\n")
-	if err := verifyExemptLockfiles(context.Background(), nil, dir, nil, globs, []string{"web/package-lock.json", "pnpm-lock.yaml", "go.sum"}); err != nil {
-		t.Fatalf("valid lockfiles failed: %v", err)
+	write("Cargo.lock", "version = 3\n")
+	write("my app/uv.lock", "version = 1\n")
+	fakeCLI(t, "uv", "#!/bin/sh\nexit 0\n")
+	fakeCLI(t, "cargo", "#!/bin/sh\necho 'the lock file needs to be updated' >&2\nexit 101\n")
+	files := []string{"web/package-lock.json", "pnpm-lock.yaml", "Cargo.lock", "my app/uv.lock", "gone/uv.lock"}
+	got := unverifiedLockfiles(context.Background(), nil, dir, nil, globs, files)
+	want := []string{"web/package-lock.json", "pnpm-lock.yaml", "Cargo.lock"}
+	if !slices.Equal(got, want) {
+		t.Fatalf("unverified = %v, want %v", got, want)
 	}
-
-	write("web/package-lock.json", `{not json`)
-	if err := verifyExemptLockfiles(context.Background(), nil, dir, nil, globs, []string{"web/package-lock.json"}); err == nil {
-		t.Error("invalid package-lock.json passed")
-	}
-
-	write("go.sum", "not-a-valid-gosum-line\n")
-	if err := verifyExemptLockfiles(context.Background(), nil, dir, nil, globs, []string{"go.sum"}); err == nil {
-		t.Error("malformed go.sum passed")
+	t.Setenv("PATH", t.TempDir())
+	if got := unverifiedLockfiles(context.Background(), nil, dir, nil, globs, []string{"my app/uv.lock"}); !slices.Equal(got, []string{"my app/uv.lock"}) {
+		t.Errorf("with no uv installed, unverified = %v, want [my app/uv.lock]", got)
 	}
 }

@@ -289,10 +289,11 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 	allExemptLocks := !h.All && len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
 	own := pr.filesKnown && !pr.tooLarge && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(pr.files, f) })
 	weak, why := true, "the pull request doesn't change "+joinAnd(h.Files)+" itself, so this adds to what CI runs"
-	switch {
-	case allExemptLocks:
-		weak, why = false, "dependency-update lockfile matching a manifest changed by this pull request"
-	case own:
+	// An exempted dependency lockfile is held only when its package
+	// manager's check didn't pass on the runner (review c8366): it is the
+	// pull request's to change, so another model judges it as it would a
+	// file the pull request changes, never landing it unchecked.
+	if own || allExemptLocks {
 		weak, why = s.weakens(ctx, pr, &h)
 	}
 
@@ -495,12 +496,7 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		return
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	// Exempt lockfiles in the patch are verified by the runner before the push.
-	protect, exempt := babysitProtectPaths(pr)
-	if len(exempt) == 0 || h.All {
-		protect = nil
-	}
-	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch, ProtectPaths: protect,
+	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch,
 		CommitMessage: fmt.Sprintf("Protected-file changes from babysitting round %d", r.N)}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

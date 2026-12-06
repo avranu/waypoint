@@ -597,6 +597,16 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		}
 		result["files"] = files
 		bad := protectedFiles(in.ProtectPaths, files)
+		// An exempted lockfile its package manager's check doesn't pass is
+		// held like any protected file (WP-2219, review c8366).
+		if locks := unverifiedLockfiles(ctx, run, work, env, in.ProtectPaths, files); len(locks) > 0 {
+			result["unverified_lockfiles"] = locks
+			for _, f := range locks {
+				if !slices.Contains(bad, f) {
+					bad = append(bad, f)
+				}
+			}
+		}
 		var mc mergeCheck
 		if len(bad) > 0 {
 			bad = p.notOnBase(ctx, bare, work, env, "", bad)
@@ -647,11 +657,6 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 			}
 		}
 		if len(commits) > 0 {
-			if len(in.ProtectPaths) > 0 {
-				if err := verifyExemptLockfiles(ctx, run, work, env, in.ProtectPaths, files); err != nil {
-					return p.partial(result, "%v", err)
-				}
-			}
 			result["commit"] = commits[len(commits)-1]
 			if in.Branch != "" {
 				result["branch"] = in.Branch
@@ -1010,15 +1015,6 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	sha, err := p.commit(ctx, work, msg, true)
 	if err != nil {
 		return failed("committing the held change failed: %v", err)
-	}
-	if len(in.ProtectPaths) > 0 {
-		out, err := p.git(ctx, work, "diff", "--name-only", sha+"^", sha)
-		if err != nil {
-			return failed("listing the held change's files failed: %v", err)
-		}
-		if err := verifyExemptLockfiles(ctx, run, work, env, in.ProtectPaths, strings.Fields(out)); err != nil {
-			return failed("%v", err)
-		}
 	}
 	ref := "refs/heads/" + in.Branch
 	if _, err := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); err != nil {
