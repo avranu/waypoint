@@ -40,7 +40,7 @@ func readJobTool(name string) bool {
 func hookAntigravityEvent(c *cli, stdin io.Reader, stdout io.Writer, noPrompts bool) {
 	raw, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
 	if err != nil {
-		_, _ = stdout.Write([]byte("{}\n"))
+		_, _ = stdout.Write([]byte("{\"decision\":\"allow\"}\n")) // valid for PreToolUse and Stop; never a bare {}
 		return
 	}
 	var head struct {
@@ -67,7 +67,7 @@ func hookAntigravityGuard(c *cli, stdin io.Reader, stdout io.Writer) {
 
 func hookAntigravityNudge(_ *cli, _ io.Reader, stdout io.Writer) {
 	// PreToolUse nudges and auto-allows run inside hookAntigravityGuard / KindPreTool.
-	_, _ = stdout.Write([]byte("{}\n"))
+	writeAdapterReply(stdout, harness.ByName("antigravity"), harness.Reply{Event: harness.EventPreToolUse})
 }
 
 func hookAntigravityBurn(c *cli, stdin io.Reader, stdout io.Writer) {
@@ -75,7 +75,9 @@ func hookAntigravityBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 }
 
 func hookAntigravityReport(c *cli, stdin io.Reader, stdout io.Writer) {
-	defer func() { _, _ = stdout.Write([]byte("{}\n")) }()
+	defer func() {
+		writeAdapterReply(stdout, harness.ByName("antigravity"), harness.Reply{Event: harness.EventStop})
+	}()
 	raw, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
 	if err != nil {
 		return
@@ -105,7 +107,9 @@ func hookAntigravityResume(c *cli, stdin io.Reader, stdout io.Writer) {
 }
 
 func hookAntigravitySync(c *cli, stdin io.Reader, stdout io.Writer) {
-	defer func() { _, _ = stdout.Write([]byte("{}\n")) }()
+	defer func() {
+		writeAdapterReply(stdout, harness.ByName("antigravity"), harness.Reply{Event: harness.EventStop})
+	}()
 	raw, err := io.ReadAll(io.LimitReader(stdin, 4<<20))
 	if err != nil {
 		return
