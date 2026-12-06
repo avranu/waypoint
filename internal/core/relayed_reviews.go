@@ -31,8 +31,14 @@ var (
 	// posted inline ("Nitpick comments (1)", lately "Nitpick comments: 1").
 	coderabbitOwnRE = lazyre.New(`(?i)(outside diff range|nitpick|duplicate) comments(?: \(\d+\)|:\s*\d+)`)
 	// coderabbitRateLimitMarkerRE matches CodeRabbit's explicit rate-limit
-	// status marker.
-	coderabbitRateLimitMarkerRE = lazyre.New(`(?i)<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->`)
+	// status marker at the start of a status comment (anchored so quoting the
+	// literal marker inside a walkthrough or review comment does not trip
+	// rate-limit detection).
+	coderabbitRateLimitMarkerRE = lazyre.New(`(?i)^\s*<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->`)
+	// coderabbitLeadingStatusRE matches any CodeRabbit auto-generated status
+	// comment header at the start of a comment (excluding review/inline bodies
+	// that quote rate-limit headings from a diff).
+	coderabbitLeadingStatusRE = lazyre.New(`(?i)^\s*(?:<!-- This is an auto-generated comment: [^>]*by coderabbit\.ai -->|<!-- coderabbit-ai-generated\b)`)
 	// coderabbitSummaryMarkerRE matches CodeRabbit's ordinary walkthrough
 	// comment so a PR that changes rate-limiting code doesn't trip detection.
 	coderabbitSummaryMarkerRE = lazyre.New(`(?i)<!-- This is an auto-generated comment: summarize by coderabbit\.ai -->`)
@@ -47,17 +53,20 @@ func isCodeRabbitBotLogin(login string) bool {
 	return strings.EqualFold(login, "coderabbitai") || strings.EqualFold(login, "coderabbitai[bot]")
 }
 
-// isCodeRabbitAuthor reports whether a comment authored by author on f with
-// body genuinely came from CodeRabbit (directly or relayed by f.MirrorAccount).
-func isCodeRabbitAuthor(f *Forge, author, body string) bool {
+// codeRabbitCommentText returns the unwrapped CodeRabbit comment text when a
+// comment authored by author on f genuinely came from CodeRabbit (directly or
+// relayed by f.MirrorAccount as a top-level comment).
+func codeRabbitCommentText(f *Forge, author, body string) (string, bool) {
 	if isCodeRabbitBotLogin(author) {
-		return true
+		return body, true
 	}
 	if f != nil && f.MirrorAccount != "" && strings.EqualFold(author, f.MirrorAccount) {
 		r, ok := parseRelay(body)
-		return ok && isCodeRabbitBotLogin(r.author)
+		if ok && isCodeRabbitBotLogin(r.author) && r.path == "" {
+			return r.text, true
+		}
 	}
-	return false
+	return "", false
 }
 
 // codeRabbitRateLimitWait reports whether text is a CodeRabbit rate-limit
@@ -65,10 +74,11 @@ func isCodeRabbitAuthor(f *Forge, author, body string) bool {
 // 60 minutes when no explicit duration is stated; explicit reports whether a
 // duration was parsed from the text).
 func codeRabbitRateLimitWait(text string) (wait time.Duration, limited, explicit bool) {
+	if coderabbitSummaryMarkerRE.MatchString(text) {
+		return 0, false, false
+	}
 	isLimit := coderabbitRateLimitMarkerRE.MatchString(text) ||
-		((coderabbitStatusRE.MatchString(text) || coderabbitRE.MatchString(text)) &&
-			!coderabbitSummaryMarkerRE.MatchString(text) &&
-			coderabbitRateLimitHeadingRE.MatchString(text))
+		(coderabbitLeadingStatusRE.MatchString(text) && coderabbitRateLimitHeadingRE.MatchString(text))
 	if !isLimit {
 		return 0, false, false
 	}

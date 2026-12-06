@@ -392,10 +392,14 @@ func codeRabbitLimitedKey(forgeID int64) string {
 // forge f is a genuine CodeRabbit rate-limit status notice and records the
 // cooldown window so optional follow-up reviews hold off until quota resets.
 func (s *Service) maybeNoteCodeRabbitRateLimit(ctx context.Context, f *Forge, prID int64, author, body string, at time.Time) {
-	if f == nil || !isCodeRabbitAuthor(f, author, body) {
+	if f == nil {
 		return
 	}
-	wait, limited, explicit := codeRabbitRateLimitWait(body)
+	text, ok := codeRabbitCommentText(f, author, body)
+	if !ok {
+		return
+	}
+	wait, limited, explicit := codeRabbitRateLimitWait(text)
 	if !limited {
 		return
 	}

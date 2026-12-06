@@ -584,6 +584,15 @@ func TestCodeRabbitFollowupOnOpenPRPushAndQuotaStarvation(t *testing.T) {
 	if _, ok, _ := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nReturns 429 when rate limit exceeded after 5 hours."); ok {
 		t.Fatal("ordinary CodeRabbit walkthrough mentioning rate limit exceeded falsely detected as rate limit")
 	}
+	if _, ok, _ := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nTests `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->` followed by Please wait 5 hours."); ok {
+		t.Fatal("ordinary CodeRabbit walkthrough quoting rate-limit marker falsely detected as rate limit")
+	}
+	if _, ok, _ := codeRabbitRateLimitWait("**Actionable comments posted: 1**\n\n```go\nconst rl = \"<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\\nPlease wait 5 hours.\"\n```"); ok {
+		t.Fatal("ordinary CodeRabbit review quoting rate-limit marker falsely detected as rate limit")
+	}
+	if _, ok, _ := codeRabbitRateLimitWait("_Potential issue_\n\nQuotes `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->` and Please wait 5 hours."); ok {
+		t.Fatal("ordinary CodeRabbit inline comment quoting rate-limit marker falsely detected as rate limit")
+	}
 }
 
 func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
@@ -724,6 +733,43 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v != "" {
 			t.Fatalf("impersonator set rate limit: %q", v)
 		}
+		// Genuine coderabbitai[bot] walkthrough or review quoting the literal
+		// rate-limit marker must NOT mark the forge rate-limited.
+		be.s.onPRComment(be.ctx, be.f, "me/app", 50, ForgeComment{
+			ID: "walk1", Author: "coderabbitai[bot]",
+			Body:      "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nAdds a test containing `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->` and Please wait 5 hours.",
+			UpdatedAt: be.s.now(),
+		})
+		be.s.onPRComment(be.ctx, be.f, "me/app", 50, ForgeComment{
+			ID: "rev1", Author: "coderabbitai[bot]",
+			Body:      "**Actionable comments posted: 1**\n\nQuotes `<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->`\nPlease wait 5 hours.",
+			UpdatedAt: be.s.now(),
+		})
+		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v != "" {
+			t.Fatalf("walkthrough/review quoting rate-limit marker set rate limit: %q", v)
+		}
+		// Relayed genuine rate-limit notice from MirrorAccount must unwrap and record cooldown,
+		// while a relayed inline comment quoting the marker must not.
+		mirrorForge := *be.f
+		mirrorForge.MirrorAccount = "mirrorbot"
+		be.s.onPRComment(be.ctx, &mirrorForge, "me/app", 50, ForgeComment{
+			ID: "relayed-inline", Author: "mirrorbot",
+			Body:      "**coderabbitai[bot]** commented on `internal/core/pr_rules_test.go` line 568 on GitHub:\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **5 hours**.\n<!-- mirrorbot:comment github 776 -->",
+			UpdatedAt: be.s.now(),
+		})
+		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v != "" {
+			t.Fatalf("relayed inline comment quoting rate-limit marker set rate limit: %q", v)
+		}
+		be.s.onPRComment(be.ctx, &mirrorForge, "me/app", 50, ForgeComment{
+			ID: "relayed-rl", Author: "mirrorbot",
+			Body:      "**coderabbitai[bot]** commented on GitHub:\n<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **12 minutes**.\n<!-- mirrorbot:comment github 777 -->",
+			UpdatedAt: be.s.now(),
+		})
+		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v == "" {
+			t.Fatal("relayed genuine rate-limit notice from MirrorAccount was not recorded")
+		}
+		// Advance past the 12m relayed cooldown before testing the 30m edited comment below.
+		be.setClock(be.clockNow().Add(15 * time.Minute))
 		// Genuine coderabbitai[bot] comment created 2 hours ago and EDITED now to
 		// report a 30m rate limit must use UpdatedAt and record the cooldown.
 		be.sg.setNotes(PRNote{
