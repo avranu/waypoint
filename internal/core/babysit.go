@@ -1950,7 +1950,7 @@ func (s *Service) babysitRoundBy(ctx context.Context, b *Babysit, pr *PullReques
 		return
 	}
 	what := roundWork(failed, conflict, comments, findings)
-	if n := len(b.Rounds); forced == nil && n > 0 && b.Rounds[n-1].heldBlocksHead(pr.HeadSHA) && s.heldWait(ctx, b, pr, &b.Rounds[n-1]) {
+	if r := b.heldBlocking(pr.HeadSHA); forced == nil && r != nil && s.heldWait(ctx, b, pr, r) {
 		return
 	}
 	stuck := false

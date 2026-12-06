@@ -75,22 +75,41 @@ func (h *HeldEdit) waiting() bool {
 	return h != nil && (h.State == heldAsked || h.State == heldUnasked)
 }
 
-// heldBlocksHead reports whether r's held protected-file edit still blocks
-// starting a new round on head: always while judging or applying, and while
-// waiting on a person's approval while head is still the round's starting SHA.
-// The round's own partial push does not block: CI failing on it starts the
-// next round without dismissing the still-valid approval (audits 2916.2, 2917.1).
-func (r *BabysitRound) heldBlocksHead(head string) bool {
-	if r == nil || r.Held == nil {
-		return false
+// heldBlocking is the round whose held protected-file edit keeps a new round
+// from starting on head, or nil. The last round's edit blocks while it is
+// being judged or applied, and while it waits on a person with head still
+// where the round started. A round's own partial push lets one more round
+// start on it without dismissing the approval (WP-2209, audits 2916.2,
+// 2917.1). That round holding again a change to files an earlier round held
+// and that never landed is a stall the rounds can't fix without a person
+// (WP-2219: a lockfile out of step with its manifest): babysitting waits for
+// the approval instead of looping to its round limit. A later round's push
+// makes the earlier approval stale (it is closed), so only the last round's
+// edit can block.
+func (b *Babysit) heldBlocking(head string) *BabysitRound {
+	n := len(b.Rounds)
+	if n == 0 {
+		return nil
 	}
-	if r.Held.pending() {
-		return true
+	last := &b.Rounds[n-1]
+	switch {
+	case last.Held.pending():
+		return last
+	case last.Held.waiting() && (sameSHA(last.SHA, head) || heldBefore(b.Rounds[:n-1], last.Held.Files)):
+		return last
 	}
-	if !r.Held.waiting() {
-		return false
+	return nil
+}
+
+// heldBefore reports whether one of rounds held a change to one of files
+// that never landed.
+func heldBefore(rounds []BabysitRound, files []string) bool {
+	for _, r := range rounds {
+		if h := r.Held; h != nil && h.State != heldApplied && slices.ContainsFunc(h.Files, func(f string) bool { return slices.Contains(files, f) }) {
+			return true
+		}
 	}
-	return sameSHA(r.SHA, head)
+	return false
 }
 
 // heldWait holds a babysit that has a held change on its head open: it
