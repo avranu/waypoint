@@ -1,7 +1,6 @@
 package core
 
 import (
-	"encoding/json"
 	"slices"
 	"strings"
 	"testing"
@@ -193,67 +192,5 @@ func TestHeldLockfileOnDepUpdatePRAppliesWithoutHumanGate(t *testing.T) {
 	}
 	if be.heldRequests() != 0 {
 		t.Errorf("expected 0 human requests, got %d", be.heldRequests())
-	}
-}
-
-// WP-2219: When a round pushes non-protected changes (PushSHA) while holding a
-// protected file for human approval (heldAsked), and the forge advances
-// HeadSHA to PushSHA with failing CI, babysitting MUST pause on round 1
-// waiting for that approval instead of launching round 2..30 on PushSHA.
-func TestHeldProtectedEditStopsLoopOnPushedHead(t *testing.T) {
-	be := newBabysitEnvOn(t, "forgejo")
-	be.runnerOnline()
-	pr := be.open() // non-dependency branch "add-export"
-	be.sg.mu.Lock()
-	be.sg.diffs["7777777aaaa"] = renovatePyprojectDiff
-	be.sg.mu.Unlock()
-	if _, err := be.s.db.W.Exec(`UPDATE pull_requests SET files_sha = '' WHERE id = ?`, pr.ID); err != nil {
-		t.Fatal(err)
-	}
-	be.start(pr)
-	be.ci("7777777aaaa", CheckFailed)
-	jobs := be.jobs()
-	if len(jobs) != 1 {
-		t.Fatalf("jobs = %v", jobs)
-	}
-	// Round 1 pushes non-protected commit "abc1234" and holds uv.lock.
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "lockfile change needs human approval"}`
-	raw, _ := json.Marshal(map[string]any{
-		"pushed":     true,
-		"commits":    []string{"abc1234"},
-		"commit":     "abc1234",
-		"answer":     "Updated pyproject.toml and uv.lock.",
-		"diff":       "+dep\n",
-		"held_patch": "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -1 +1 @@\n-v1\n+v2\n",
-		"held_files": []string{"uv.lock"},
-	})
-	if err := be.s.write(be.ctx, SystemActor(), func(tx *tx) error {
-		return tx.finishRunnerJob(be.ctx, jobs[0], "done", nil, raw, "")
-	}); err != nil {
-		t.Fatal(err)
-	}
-	be.s.Wait()
-	be.s.Wait()
-
-	h := be.heldOf()
-	if h == nil || h.State != heldAsked {
-		t.Fatalf("expected heldAsked after round 1, got %+v", h)
-	}
-
-	// Now the forge reports the partial push commit abc1234 and CI fails on it
-	// because uv.lock was stripped out. Babysitting MUST stay in needs_person
-	// waiting on round 1's approval request and NOT launch round 2!
-	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
-	be.push("abc1234")
-	be.ci("abc1234", CheckFailed)
-	be.step()
-	be.step()
-
-	b := be.babysit()
-	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
-		t.Fatalf("expected babysit to wait on round 1 approval at PushSHA, got state=%q wait=%q", b.State, b.Wait)
-	}
-	if b.Round != 1 || len(be.jobs()) != 1 {
-		t.Fatalf("looped past round 1 while held edit awaited approval: round=%d jobs=%v", b.Round, be.jobs())
 	}
 }

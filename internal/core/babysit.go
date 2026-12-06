@@ -1296,44 +1296,56 @@ func (s *Service) babysitArmedWithActor(ctx context.Context, actor *Actor, pr *P
 // gave-up, fork, outside, superseded, and gate-refused pull requests are
 // never auto-enrolled.
 func (s *Service) enrollArmedBabysits(ctx context.Context) {
-	rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests p
-		WHERE armed_at IS NOT NULL AND state IN ('open','draft') AND superseded_at IS NULL AND outside = 0
-		  AND NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id)
-		ORDER BY id LIMIT 100`)
+	// Page by id so PRs that can't be attached (no owner or runner) never
+	// starve later ones out of a fixed window.
+	var after int64
+	for page := 0; page < 20; page++ {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id FROM pull_requests p
+			WHERE armed_at IS NOT NULL AND state IN ('open','draft') AND superseded_at IS NULL AND outside = 0
+			  AND id > ? AND NOT EXISTS (SELECT 1 FROM babysits b WHERE b.pr_id = p.id)
+			ORDER BY id LIMIT 100`, after)
+		if err != nil {
+			return
+		}
+		var ids []int64
+		for rows.Next() {
+			var id int64
+			if rows.Scan(&id) == nil {
+				ids = append(ids, id)
+			}
+		}
+		rows.Close()
+		if len(ids) == 0 {
+			return
+		}
+		after = ids[len(ids)-1]
+		for _, id := range ids {
+			if ctx.Err() != nil {
+				return
+			}
+			s.enrollArmedBabysit(ctx, id)
+		}
+	}
+}
+
+func (s *Service) enrollArmedBabysit(ctx context.Context, id int64) {
+	pr, err := s.prByID(ctx, s.db.R, id)
 	if err != nil {
 		return
 	}
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if rows.Scan(&id) == nil {
-			ids = append(ids, id)
-		}
+	owner := s.babysitOwnerFor(ctx, pr)
+	if owner == 0 {
+		return
 	}
-	rows.Close()
-	for _, id := range ids {
-		if ctx.Err() != nil {
+	if ownerProject, err := s.babysitOwnerProject(ctx, s.db.R, pr, owner); err == nil && ownerProject != 0 {
+		if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject); denied != "" {
 			return
 		}
-		pr, err := s.prByID(ctx, s.db.R, id)
-		if err != nil {
-			continue
-		}
-		owner := s.babysitOwnerFor(ctx, pr)
-		if owner == 0 {
-			continue
-		}
-		if ownerProject, err := s.babysitOwnerProject(ctx, s.db.R, pr, owner); err == nil && ownerProject != 0 {
-			if _, denied, _ := s.runnerOwnerAccess(ctx, owner, ownerProject); denied != "" {
-				continue
-			}
-		}
-		hasRunner, err := s.ownerHasClaudeRunner(ctx, owner)
-		if err != nil || !hasRunner {
-			continue
-		}
-		s.babysitArmedAs(ctx, pr, owner)
 	}
+	if hasRunner, err := s.ownerHasClaudeRunner(ctx, owner); err != nil || !hasRunner {
+		return
+	}
+	s.babysitArmedAs(ctx, pr, owner)
 }
 
 // babysitStep looks at a babysat pull request and does what is due: end it

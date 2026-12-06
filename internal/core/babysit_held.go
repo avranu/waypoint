@@ -77,8 +77,9 @@ func (h *HeldEdit) waiting() bool {
 
 // heldBlocksHead reports whether r's held protected-file edit still blocks
 // starting a new round on head: always while judging or applying, and while
-// waiting on a person's approval whenever head is still the round's starting
-// SHA or the partial commit that round itself pushed (WP-2219).
+// waiting on a person's approval while head is still the round's starting SHA.
+// The round's own partial push does not block: CI failing on it starts the
+// next round without dismissing the still-valid approval (audits 2916.2, 2917.1).
 func (r *BabysitRound) heldBlocksHead(head string) bool {
 	if r == nil || r.Held == nil {
 		return false
@@ -89,7 +90,7 @@ func (r *BabysitRound) heldBlocksHead(head string) bool {
 	if !r.Held.waiting() {
 		return false
 	}
-	return sameSHA(r.SHA, head) || (r.Pushed && r.PushSHA != "" && sameSHA(r.PushSHA, head))
+	return sameSHA(r.SHA, head)
 }
 
 // heldWait holds a babysit that has a held change on its head open: it
@@ -266,7 +267,7 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 	}
 	s.loadPRFiles(ctx, pr)
 	_, exemptLocks := babysitProtectPaths(pr)
-	allExemptLocks := len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
+	allExemptLocks := !h.All && len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
 	own := pr.filesKnown && !pr.tooLarge && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(pr.files, f) })
 	weak, why := true, "the pull request doesn't change "+joinAnd(h.Files)+" itself, so this adds to what CI runs"
 	switch {
@@ -475,7 +476,12 @@ func (s *Service) applyHeld(ctx context.Context, b *Babysit, pr *PullRequest, r 
 		return
 	}
 	repo := &stepRepo{Forge: f, Repo: pr.Repo}
-	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch,
+	// Exempt lockfiles in the patch are verified by the runner before the push.
+	protect, exempt := babysitProtectPaths(pr)
+	if len(exempt) == 0 || h.All {
+		protect = nil
+	}
+	in := AgentJob{Repo: repo.cloneURL(), Base: pr.HeadRef, Branch: pr.HeadRef, Push: true, Patch: h.Patch, ProtectPaths: protect,
 		CommitMessage: fmt.Sprintf("Protected-file changes from babysitting round %d", r.N)}
 	raw, _ := json.Marshal(in)
 	projectID, err := s.attachedProject(ctx, s.db.R, pr.ForgeID, pr.Repo)

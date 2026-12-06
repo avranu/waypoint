@@ -1011,6 +1011,15 @@ func (p *runnerProc) execPatch(ctx context.Context, run *jobRun, in agentJob) ou
 	if err != nil {
 		return failed("committing the held change failed: %v", err)
 	}
+	if len(in.ProtectPaths) > 0 {
+		out, err := p.git(ctx, work, "diff", "--name-only", sha+"^", sha)
+		if err != nil {
+			return failed("listing the held change's files failed: %v", err)
+		}
+		if err := verifyExemptLockfiles(ctx, run, work, env, in.ProtectPaths, strings.Fields(out)); err != nil {
+			return failed("%v", err)
+		}
+	}
 	ref := "refs/heads/" + in.Branch
 	if _, err := p.gitIn(ctx, work, nil, env, "push", "origin", ref+":"+ref); err != nil {
 		return failed("pushing %s failed: %v", in.Branch, err)
