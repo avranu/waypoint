@@ -378,8 +378,10 @@ const (
 	// required to count as substantial changes worth a follow-up review.
 	codeRabbitFollowupMinFixes = 2
 	// codeRabbitWaitingWindow is how long an asked-but-unreviewed eligible PR
-	// holds priority over optional follow-up reviews on the forge.
-	codeRabbitWaitingWindow = 2 * time.Hour
+	// holds priority over optional follow-up reviews on the forge (must exceed
+	// codeRabbitRateLimitWait's 6h max cooldown so rate-limited first reviews
+	// stay prioritized after the limit lifts).
+	codeRabbitWaitingWindow = 24 * time.Hour
 )
 
 func codeRabbitLimitedKey(forgeID int64) string {

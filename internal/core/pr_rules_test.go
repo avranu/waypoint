@@ -634,9 +634,13 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 			t.Fatalf("partial verdicts unlocked ready_for_review follow-up: asks=%d", got)
 		}
 
+		// Record that CodeRabbit reviewed PR #30 so #30 is no longer waiting for its first review.
+		if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO pr_events(pr_id, kind, actor, bot, sha, created_at) VALUES (?, 'reviewed', 'coderabbitai[bot]', 1, 'aaa111', ?)`, pr30, pe.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
 		// Draft PR #31 with 2 completed CI-only babysit runner_jobs (no review comments)
-		// qualifies for follow-up on ready_for_review once #30 is past the waiting window.
-		pe.setClock(pe.clockNow().Add(3 * time.Hour))
+		// qualifies for follow-up on ready_for_review once hourly cap has room.
+		pe.setClock(pe.clockNow().Add(2 * time.Hour))
 		pe.prHook("opened", ForgePR{Number: 31, Title: "CI reworked", Author: "sam", HeadRef: "d31", HeadSHA: "ccc111", State: "draft"}, sampleDiff, nil)
 		pe.settle()
 		var pr31 int64
@@ -741,8 +745,9 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 			t.Fatalf("after cooldown expiry: ok=%v why=%q err=%v", ok, why, err)
 		}
 
-		// Another PR asked recently (under a renamed CodeRabbit rule) that still
-		// has no CodeRabbit review blocks follow-ups.
+		// Another PR asked recently (under a renamed CodeRabbit rule) that got
+		// rate-limited for 3 hours MUST still hold priority over optional
+		// follow-ups even after the 3-hour rate limit expires while unreviewed.
 		pe := newPREnv(t, "github")
 		var tpl *AutomationTemplate
 		for i := range AutomationTemplates {
@@ -753,10 +758,12 @@ func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
 		pe.onlyRule("Renamed CodeRabbit rule", tpl.Rule)
 		pe.prHook("opened", ForgePR{Number: 51, Title: "Waiting PR", Author: "alex", HeadRef: "w51", HeadSHA: "111aaa", State: "open"}, sampleDiff, nil)
 		pe.settle()
-		pe.setClock(pe.clockNow().Add(65 * time.Minute)) // past hourly cap, still within 2h waiting window
+		pe.s.noteCodeRabbitRateLimit(pe.ctx, pe.f.ID, pe.s.now(), 3*time.Hour)
+		// Advance past the 3-hour rate limit: #51 is still unreviewed and must keep blocking follow-ups.
+		pe.setClock(pe.clockNow().Add(3*time.Hour + 5*time.Minute))
 		ok2, why2, err := pe.s.codeRabbitQuotaHeadroom(pe.ctx, pe.f.ID, 999, 1)
 		if err != nil || ok2 || !strings.Contains(why2, "waiting for their first CodeRabbit review") {
-			t.Fatalf("asked-but-unreviewed PR should block follow-up: ok=%v why=%q err=%v", ok2, why2, err)
+			t.Fatalf("rate-limited asked-but-unreviewed PR should block follow-up after 3h cooldown lifts: ok=%v why=%q err=%v", ok2, why2, err)
 		}
 	})
 }
