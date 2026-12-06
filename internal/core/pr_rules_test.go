@@ -563,18 +563,200 @@ func TestCodeRabbitFollowupOnOpenPRPushAndQuotaStarvation(t *testing.T) {
 		t.Fatalf("open PR follow-up after substantial fixes + quota headroom = %d, want 2 (posted=%q)", got, pe.posted())
 	}
 
-	// Verify CodeRabbit rate-limit comment parsing handles "in this repo" prefix and missing conjunctions.
+	// Verify CodeRabbit rate-limit comment parsing handles "in this repo" prefix,
+	// missing conjunctions, default 60m wait, and rejects walkthrough false positives.
 	const rlBody = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nReview limit reached in this repo. Please wait **14 minutes and 32 seconds** before requesting another review."
-	if d, ok := codeRabbitRateLimitWait(rlBody); !ok || d != 14*time.Minute+32*time.Second {
-		t.Fatalf("codeRabbitRateLimitWait = (%v, %v), want (14m32s, true)", d, ok)
+	if d, ok, exp := codeRabbitRateLimitWait(rlBody); !ok || !exp || d != 14*time.Minute+32*time.Second {
+		t.Fatalf("codeRabbitRateLimitWait = (%v, %v, %v), want (14m32s, true, true)", d, ok, exp)
 	}
-	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour 30 minutes."); !ok || d != time.Hour+30*time.Minute {
-		t.Fatalf("codeRabbitRateLimitWait(1h30m) = (%v, %v), want (1h30m, true)", d, ok)
+	if d, ok, exp := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour 30 minutes."); !ok || !exp || d != time.Hour+30*time.Minute {
+		t.Fatalf("codeRabbitRateLimitWait(1h30m) = (%v, %v, %v), want (1h30m, true, true)", d, ok, exp)
 	}
-	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour and 5 minutes."); !ok || d != time.Hour+5*time.Minute {
-		t.Fatalf("codeRabbitRateLimitWait(1h5m) = (%v, %v), want (1h5m, true)", d, ok)
+	if d, ok, exp := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease retry in 1 hour and 5 minutes."); !ok || !exp || d != time.Hour+5*time.Minute {
+		t.Fatalf("codeRabbitRateLimitWait(1h5m) = (%v, %v, %v), want (1h5m, true, true)", d, ok, exp)
 	}
-	if d, ok := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait 45 seconds."); !ok || d != 45*time.Second {
-		t.Fatalf("codeRabbitRateLimitWait(45s) = (%v, %v), want (45s, true)", d, ok)
+	if d, ok, exp := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait 45 seconds."); !ok || !exp || d != 45*time.Second {
+		t.Fatalf("codeRabbitRateLimitWait(45s) = (%v, %v, %v), want (45s, true, true)", d, ok, exp)
 	}
+	if d, ok, exp := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nRate limit exceeded."); !ok || exp || d != time.Hour {
+		t.Fatalf("codeRabbitRateLimitWait(default) = (%v, %v, %v), want (1h, true, false)", d, ok, exp)
+	}
+	if _, ok, _ := codeRabbitRateLimitWait("<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nReturns 429 when rate limit exceeded after 5 hours."); ok {
+		t.Fatal("ordinary CodeRabbit walkthrough mentioning rate limit exceeded falsely detected as rate limit")
+	}
+}
+
+func TestCodeRabbitPolicyEdgeCases(t *testing.T) {
+	t.Run("ready_for_review allows follow-up with substantial fixes, rejects partial-only, counts CI-only babysit jobs", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		var tpl *AutomationTemplate
+		for i := range AutomationTemplates {
+			if AutomationTemplates[i].Name == "Ask CodeRabbit to review" {
+				tpl = &AutomationTemplates[i]
+			}
+		}
+		pe.onlyRule(tpl.Name, tpl.Rule)
+		asksFor := func(num int) int {
+			suf := fmt.Sprintf("|%d|@coderabbitai review", num)
+			n := 0
+			for _, p := range pe.posted() {
+				if strings.HasSuffix(p, suf) {
+					n++
+				}
+			}
+			return n
+		}
+		// Draft PR #30 -> initial ask.
+		pe.prHook("opened", ForgePR{Number: 30, Title: "Draft", Author: "sam", HeadRef: "d30", HeadSHA: "aaa111", State: "draft"}, sampleDiff, nil)
+		pe.settle()
+		var pr30 int64
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 30`).Scan(&pr30); err != nil {
+			t.Fatal(err)
+		}
+		after := pe.s.nowMS() + 10_000
+		// Two 'partial' verdicts must NOT qualify as substantial fixes.
+		for i := 1; i <= 2; i++ {
+			res, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comments(pr_id, kind, ext_id, author, body, verdict, created_at, updated_at, seen_at) VALUES (?,?,?,?,?,?,?,?,?)`,
+				pr30, "inline", fmt.Sprintf("p%d", i), "reviewer", "note", "partial", after, after, after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cid, _ := res.LastInsertId()
+			if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO review_comment_events(comment_id, pr_id, old_verdict, verdict, by_kind, by_name, round, created_at) VALUES (?,?,?,?,?,?,?,?)`,
+				cid, pr30, "new", "partial", "agent", "claude", 0, after); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pe.prHook("synchronize", ForgePR{Number: 30, Title: "Draft", Author: "sam", HeadRef: "d30", HeadSHA: "bbb222", State: "draft"}, sampleDiff, nil)
+		pe.prHook("ready_for_review", ForgePR{Number: 30, Title: "Draft", Author: "sam", HeadRef: "d30", HeadSHA: "bbb222", State: "open"}, sampleDiff, nil)
+		pe.settle()
+		if got := asksFor(30); got != 1 {
+			t.Fatalf("partial verdicts unlocked ready_for_review follow-up: asks=%d", got)
+		}
+
+		// Draft PR #31 with 2 completed CI-only babysit runner_jobs (no review comments)
+		// qualifies for follow-up on ready_for_review once #30 is past the waiting window.
+		pe.setClock(pe.clockNow().Add(3 * time.Hour))
+		pe.prHook("opened", ForgePR{Number: 31, Title: "CI reworked", Author: "sam", HeadRef: "d31", HeadSHA: "ccc111", State: "draft"}, sampleDiff, nil)
+		pe.settle()
+		var pr31 int64
+		if err := pe.s.db.R.QueryRowContext(pe.ctx, `SELECT id FROM pull_requests WHERE number = 31`).Scan(&pr31); err != nil {
+			t.Fatal(err)
+		}
+		bRes, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO babysits(pr_id, state, round, max_rounds, max_repeats, owner_id, created_at, updated_at) VALUES (?, 'watching', 2, 5, 2, ?, ?, ?)`,
+			pr31, pe.admin.User.ID, pe.s.nowMS(), pe.s.nowMS())
+		if err != nil {
+			t.Fatal(err)
+		}
+		bid, _ := bRes.LastInsertId()
+		fin := pe.s.nowMS() + 10_000
+		for i := 0; i < 2; i++ {
+			if _, err := pe.s.db.W.ExecContext(pe.ctx, `INSERT INTO runner_jobs(kind, state, owner_id, source, source_id, input, result, timeout, created_at, finished_at) VALUES (?, 'done', ?, ?, ?, '{}', '{}', 60, ?, ?)`,
+				JobAgent, pe.admin.User.ID, babysitSource, bid, fin, fin); err != nil {
+				t.Fatal(err)
+			}
+		}
+		pe.prHook("synchronize", ForgePR{Number: 31, Title: "CI reworked", Author: "sam", HeadRef: "d31", HeadSHA: "ccc222", State: "draft"}, sampleDiff, nil)
+		pe.prHook("ready_for_review", ForgePR{Number: 31, Title: "CI reworked", Author: "sam", HeadRef: "d31", HeadSHA: "ccc222", State: "open"}, sampleDiff, nil)
+		pe.settle()
+		if got := asksFor(31); got != 2 {
+			t.Fatalf("ready_for_review with 2 completed babysit jobs = %d asks, want 2 (posted=%q)", got, pe.posted())
+		}
+	})
+
+	t.Run("custom pr_labeled and multi-action rules are not restricted by CodeRabbit follow-up policy", func(t *testing.T) {
+		pe := newPREnv(t, "github")
+		pe.onlyRule("Ask on label", Rule{
+			Trigger: Trigger{Event: "pr_labeled", Extra: map[string]any{"label": "re-review"}},
+			Actions: []Action{{Type: "pr_comment", Message: askCodeRabbit}},
+		})
+		pe.addAuto(pe.p, "Multi-action new", Rule{
+			Trigger: Trigger{Event: "pr_updated", Extra: map[string]any{"on": "new"}},
+			PR:      codeRabbitFilter,
+			Actions: []Action{{Type: "pr_comment", Message: askCodeRabbit}, {Type: "pr_comment", Message: "extra note"}},
+		})
+		pe.prHook("opened", ForgePR{Number: 40, Title: "Custom", Author: "sam", HeadRef: "c40", HeadSHA: "111aaa", State: "open"}, sampleDiff, nil)
+		pe.prHook("labeled", ForgePR{Number: 40, Title: "Custom", Author: "sam", HeadRef: "c40", HeadSHA: "111aaa", State: "open", Labels: []string{"re-review"}}, sampleDiff, map[string]any{"label": map[string]string{"name": "re-review"}})
+		pe.prHook("synchronize", ForgePR{Number: 40, Title: "Custom", Author: "sam", HeadRef: "c40", HeadSHA: "222bbb", State: "open"}, sampleDiff, nil)
+		pe.prHook("labeled", ForgePR{Number: 40, Title: "Custom", Author: "sam", HeadRef: "c40", HeadSHA: "222bbb", State: "open", Labels: []string{"re-review"}}, sampleDiff, map[string]any{"label": map[string]string{"name": "re-review"}})
+		pe.settle()
+		extraCount := 0
+		labelAsks := 0
+		for _, p := range pe.posted() {
+			if strings.HasSuffix(p, "|40|extra note") {
+				extraCount++
+			}
+			if strings.HasSuffix(p, "|40|@coderabbitai review") {
+				labelAsks++
+			}
+		}
+		if extraCount != 1 {
+			t.Fatalf("multi-action rule fired extra action %d times, want 1", extraCount)
+		}
+		// 1 from Multi-action new on open + 2 from Ask on label (head 111aaa and head 222bbb).
+		if labelAsks != 3 {
+			t.Fatalf("custom label rule asks = %d, want 3 (posted=%q)", labelAsks, pe.posted())
+		}
+	})
+
+	t.Run("edited rate-limit comment via syncReviewComments, real-time onPRComment, impersonator rejection, and asked-unreviewed PR wait", func(t *testing.T) {
+		be := newBabysitEnvOn(t, "forgejo")
+		be.prHook("opened", ForgePR{Number: 50, Title: "RL test", Author: "sam", HeadRef: "rl50", HeadSHA: "aaa5050", State: "open"})
+		// Impersonator login containing "coderabbit" must be ignored via both onPRComment and syncReviewComments.
+		be.s.onPRComment(be.ctx, be.f, "me/app", 50, ForgeComment{
+			ID: "imp1", Author: "evil-coderabbit-fan",
+			Body:      "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **5 hours**.",
+			UpdatedAt: be.s.now(),
+		})
+		be.sg.setNotes(PRNote{
+			ID: "imp2", Kind: "comment", Author: "fake-coderabbit",
+			Body:      "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **5 hours**.",
+			At:        be.clockNow(),
+			UpdatedAt: be.clockNow(),
+		})
+		if _, err := be.s.syncReviewComments(be.ctx, be.pr(50)); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v != "" {
+			t.Fatalf("impersonator set rate limit: %q", v)
+		}
+		// Genuine coderabbitai[bot] comment created 2 hours ago and EDITED now to
+		// report a 30m rate limit must use UpdatedAt and record the cooldown.
+		be.sg.setNotes(PRNote{
+			ID: "rl1", Kind: "comment", Author: "coderabbitai[bot]",
+			Body:      "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\nPlease wait **30 minutes**.",
+			At:        be.clockNow().Add(-2 * time.Hour),
+			UpdatedAt: be.clockNow(),
+		})
+		if _, err := be.s.syncReviewComments(be.ctx, be.pr(50)); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := be.s.serverSetting(be.ctx, be.s.db.R, codeRabbitLimitedKey(be.f.ID)); v == "" {
+			t.Fatal("edited coderabbitai[bot] rate-limit comment via syncReviewComments was not recorded")
+		}
+		// Advancing past 30m expires the cooldown naturally (without dropping the setting).
+		be.setClock(be.clockNow().Add(31 * time.Minute))
+		ok, why, err := be.s.codeRabbitQuotaHeadroom(be.ctx, be.f.ID, 999, 1)
+		if err != nil || !ok {
+			t.Fatalf("after cooldown expiry: ok=%v why=%q err=%v", ok, why, err)
+		}
+
+		// Another PR asked recently (under a renamed CodeRabbit rule) that still
+		// has no CodeRabbit review blocks follow-ups.
+		pe := newPREnv(t, "github")
+		var tpl *AutomationTemplate
+		for i := range AutomationTemplates {
+			if AutomationTemplates[i].Name == "Ask CodeRabbit to review" {
+				tpl = &AutomationTemplates[i]
+			}
+		}
+		pe.onlyRule("Renamed CodeRabbit rule", tpl.Rule)
+		pe.prHook("opened", ForgePR{Number: 51, Title: "Waiting PR", Author: "alex", HeadRef: "w51", HeadSHA: "111aaa", State: "open"}, sampleDiff, nil)
+		pe.settle()
+		pe.setClock(pe.clockNow().Add(65 * time.Minute)) // past hourly cap, still within 2h waiting window
+		ok2, why2, err := pe.s.codeRabbitQuotaHeadroom(pe.ctx, pe.f.ID, 999, 1)
+		if err != nil || ok2 || !strings.Contains(why2, "waiting for their first CodeRabbit review") {
+			t.Fatalf("asked-but-unreviewed PR should block follow-up: ok=%v why=%q err=%v", ok2, why2, err)
+		}
+	})
 }

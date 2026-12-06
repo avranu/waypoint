@@ -30,19 +30,47 @@ var (
 	// coderabbitOwnRE: findings a CodeRabbit review body holds itself, not
 	// posted inline ("Nitpick comments (1)", lately "Nitpick comments: 1").
 	coderabbitOwnRE = lazyre.New(`(?i)(outside diff range|nitpick|duplicate) comments(?: \(\d+\)|:\s*\d+)`)
-	// coderabbitRateLimitRE matches CodeRabbit's rate-limit status comments
-	// ("Review limit reached", "Review rate limited", "rate limit exceeded",
-	// or the auto-generated rate limited marker).
-	coderabbitRateLimitRE     = lazyre.New(`(?i)(?:rate limited by coderabbit\.ai|\b(?:review (?:limit reached|rate limited)|rate limit exceeded)\b)`)
-	coderabbitRateLimitWaitRE = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
+	// coderabbitRateLimitMarkerRE matches CodeRabbit's explicit rate-limit
+	// status marker.
+	coderabbitRateLimitMarkerRE = lazyre.New(`(?i)<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->`)
+	// coderabbitSummaryMarkerRE matches CodeRabbit's ordinary walkthrough
+	// comment so a PR that changes rate-limiting code doesn't trip detection.
+	coderabbitSummaryMarkerRE = lazyre.New(`(?i)<!-- This is an auto-generated comment: summarize by coderabbit\.ai -->`)
+	// coderabbitRateLimitHeadingRE matches CodeRabbit's explicit rate-limit
+	// section headings inside status comments.
+	coderabbitRateLimitHeadingRE = lazyre.New(`(?im)^>?\s*#{1,3}\s*(?:rate limit exceeded|review limit reached|review rate limited)\b`)
+	coderabbitRateLimitWaitRE    = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
+
+// isCodeRabbitBotLogin reports whether login is CodeRabbit's exact bot account.
+func isCodeRabbitBotLogin(login string) bool {
+	return strings.EqualFold(login, "coderabbitai") || strings.EqualFold(login, "coderabbitai[bot]")
+}
+
+// isCodeRabbitAuthor reports whether a comment authored by author on f with
+// body genuinely came from CodeRabbit (directly or relayed by f.MirrorAccount).
+func isCodeRabbitAuthor(f *Forge, author, body string) bool {
+	if isCodeRabbitBotLogin(author) {
+		return true
+	}
+	if f != nil && f.MirrorAccount != "" && strings.EqualFold(author, f.MirrorAccount) {
+		r, ok := parseRelay(body)
+		return ok && isCodeRabbitBotLogin(r.author)
+	}
+	return false
+}
 
 // codeRabbitRateLimitWait reports whether text is a CodeRabbit rate-limit
 // status comment and, if so, how long CodeRabbit asked to wait (defaulting to
-// 60 minutes when no explicit duration is stated).
-func codeRabbitRateLimitWait(text string) (time.Duration, bool) {
-	if (!coderabbitStatusRE.MatchString(text) && !coderabbitRE.MatchString(text)) || !coderabbitRateLimitRE.MatchString(text) {
-		return 0, false
+// 60 minutes when no explicit duration is stated; explicit reports whether a
+// duration was parsed from the text).
+func codeRabbitRateLimitWait(text string) (wait time.Duration, limited, explicit bool) {
+	isLimit := coderabbitRateLimitMarkerRE.MatchString(text) ||
+		((coderabbitStatusRE.MatchString(text) || coderabbitRE.MatchString(text)) &&
+			!coderabbitSummaryMarkerRE.MatchString(text) &&
+			coderabbitRateLimitHeadingRE.MatchString(text))
+	if !isLimit {
+		return 0, false, false
 	}
 	const defaultWait = time.Hour
 	const maxWait = 6 * time.Hour
@@ -62,12 +90,12 @@ func codeRabbitRateLimitWait(text string) (time.Duration, bool) {
 		d := time.Duration(h)*time.Hour + time.Duration(min)*time.Minute + time.Duration(sec)*time.Second
 		if d > 0 {
 			if d > maxWait {
-				return maxWait, true
+				return maxWait, true, true
 			}
-			return d, true
+			return d, true, true
 		}
 	}
-	return defaultWait, true
+	return defaultWait, true, false
 }
 
 // relayed is a mirror's copy of a comment made on the other forge.

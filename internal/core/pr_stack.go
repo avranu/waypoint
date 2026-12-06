@@ -5,8 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"strconv"
 	"strings"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/lazyre"
 )
 
 // otherTasks are the tasks of the pull request already open, when task
@@ -212,36 +215,56 @@ func (s *Service) branchKept(ctx context.Context, q queryer, forgeID int64, repo
 	return v != "", err
 }
 
+var longLivedVersionRE = lazyre.New(`^v?[0-9]+(?:\.[0-9]+)*(?:\.x)?$`)
+
 // isConventionalLongLivedBranch reports whether branch has a standard
-// long-lived integration or release branch name (develop, staging, release/*).
+// long-lived integration, environment, release, or version-line branch name
+// (develop, integration, staging, qa, uat, production, release/*, 2.x, etc.).
 // Arbitrary unprotected feature or epic stack branches (e.g.
 // wp-2077-pipeline-foundation) must NOT be treated as permanently kept just
 // because a sub-PR merged into them before their parent PR merged into main.
 func isConventionalLongLivedBranch(branch string) bool {
 	b := strings.ToLower(strings.TrimSpace(branch))
 	switch b {
-	case "develop", "dev", "development", "staging", "stage", "next", "beta", "canary", "trunk", "stable", "lts", "maint":
+	case "main", "master", "develop", "dev", "development",
+		"integration", "integ", "staging", "stage",
+		"preprod", "pre-prod", "qa", "uat", "prod", "production",
+		"release", "next", "beta", "canary", "trunk", "stable", "lts", "maint":
 		return true
 	}
-	return strings.HasPrefix(b, "release/") || strings.HasPrefix(b, "release-") ||
-		strings.HasPrefix(b, "hotfix/") || strings.HasPrefix(b, "maint/") ||
-		strings.HasPrefix(b, "support/") || strings.HasPrefix(b, "lts/")
+	for _, p := range []string{"release/", "release-", "hotfix/", "hotfix-", "maint/", "maint-", "support/", "support-", "lts/", "lts-"} {
+		if strings.HasPrefix(b, p) {
+			return true
+		}
+	}
+	return longLivedVersionRE.MatchString(b)
 }
 
-// mergedInto says whether a pull request was merged into a conventional
-// long-lived branch: the record's half of branchKept. Protected and default
-// branches are detected via the forge regardless of name; unprotected feature
-// branches with sub-PRs merged into them are NOT treated as kept, so merging
-// their parent PR into main still retargets open child PRs onto main instead
-// of stranding them on the merged feature branch.
+// mergedInto says whether branch is kept based on PR merge history (the
+// record's half of branchKept). Protected and default branches are detected
+// via the forge regardless of name. From PR records alone, a branch with PRs
+// merged into it counts as kept when either:
+//   - it has a conventional long-lived integration/release/version name, OR
+//   - it has been promoted (merged as head_ref into another base) at least
+//     twice, distinguishing custom-named promotion branches from one-off
+//     stacked feature/epic branches (e.g. wp-2077-pipeline-foundation).
 func (s *Service) mergedInto(ctx context.Context, q queryer, forgeID int64, repo, branch string) (bool, error) {
-	if !isConventionalLongLivedBranch(branch) {
-		return false, nil
-	}
 	var merged bool
-	err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged')`,
-		forgeID, repo, branch).Scan(&merged)
-	return merged, err
+	if err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged')`,
+		forgeID, repo, branch).Scan(&merged); err != nil || !merged {
+		return merged, err
+	}
+	if isConventionalLongLivedBranch(branch) {
+		return true, nil
+	}
+	var promotions int
+	err := q.QueryRowContext(ctx, `SELECT count(*) FROM pull_requests
+		WHERE forge_id = ? AND repo = ? COLLATE NOCASE
+		  AND head_ref = ? AND base_ref != '' AND base_ref != ?
+		  AND (head_repo = '' OR head_repo = repo COLLATE NOCASE)
+		  AND state = 'merged'`,
+		forgeID, repo, branch, branch).Scan(&promotions)
+	return promotions >= 2, err
 }
 
 // branchLister lists a repo's branches (the part of ForgeBranches this
@@ -456,24 +479,46 @@ func (s *Service) onStackParentMerged(ctx context.Context, e *Event) {
 	})
 }
 
+const (
+	// strandedLookback bounds RescueStrandedBranches to recent stranded merges
+	// so deploying or running the sweep never floods ancient abandoned history
+	// and settled candidates naturally age out of the candidate query.
+	strandedLookback = 30 * 24 * time.Hour
+	// strandedReusedGrace distinguishes stacked PRs opened before or shortly
+	// after a parent merged from a branch name reused weeks later.
+	strandedReusedGrace = 7 * 24 * time.Hour
+	// strandedRetryBackoff spaces out retries after CreatePR errors (including
+	// transient failures or an unrecorded already-existing PR) without locking
+	// out the branch permanently if that PR is later closed without merging.
+	strandedRetryBackoff = time.Hour
+)
+
 func strandedRescueKey(forgeID int64, repo, branch, sha string) string {
 	return fmt.Sprintf("stranded_rescue:%d:%s:%s:%s", forgeID, strings.ToLower(repo), branch, sha)
 }
 
-func strandedGoneKey(forgeID int64, repo, branch string, latestChildMergedAt int64) string {
-	return fmt.Sprintf("stranded_gone:%d:%s:%s:%d", forgeID, strings.ToLower(repo), branch, latestChildMergedAt)
+func strandedSettledKey(forgeID int64, repo, branch string, latestChildMergedAt int64) string {
+	return fmt.Sprintf("stranded_settled:%d:%s:%s:%d", forgeID, strings.ToLower(repo), branch, latestChildMergedAt)
 }
 
-// RescueStrandedBranches detects unprotected, non-default branches that had
-// PRs merged into them AFTER their own PR into the base branch had already
-// merged, leaving commits stranded with no open PR to the base branch, and
-// automatically opens a rescue PR so those commits are never silently lost.
+func strandedRetryKey(forgeID int64, repo, branch string, latestChildMergedAt int64) string {
+	return fmt.Sprintf("stranded_retry:%d:%s:%s:%d", forgeID, strings.ToLower(repo), branch, latestChildMergedAt)
+}
+
+// RescueStrandedBranches detects unprotected, non-default, non-long-lived
+// feature/stack branches in bots-enabled repos that had stacked PRs merged
+// into them AFTER their own PR into the default branch had already merged,
+// leaving commits stranded with no open PR to the default branch, and opens a
+// draft rescue PR so those commits are surfaced without auto-merging.
 func (s *Service) RescueStrandedBranches(ctx context.Context) {
 	bl, hasBranches := s.Forges.(ForgeBranches)
 	dc, hasCommitter := s.Forges.(ForgeCommitter)
 	if !hasBranches || !hasCommitter {
 		return
 	}
+	nowMS := s.nowMS()
+	cutoff := nowMS - strandedLookback.Milliseconds()
+	reusedGrace := strandedReusedGrace.Milliseconds()
 	type candidate struct {
 		forgeID             int64
 		repo                string
@@ -486,7 +531,8 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 	rows, err := s.db.R.QueryContext(ctx, `
 		WITH latest_parent AS (
 			SELECT forge_id, repo, head_ref, base_ref, number, coalesce(merged_at, updated_at) AS merged_at,
-			       ROW_NUMBER() OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref ORDER BY coalesce(merged_at, updated_at) DESC, id DESC) AS rn
+			       ROW_NUMBER() OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref ORDER BY coalesce(merged_at, updated_at) DESC, id DESC) AS rn,
+			       COUNT(*) OVER (PARTITION BY forge_id, lower(repo), head_ref, base_ref) AS promotions
 			FROM pull_requests
 			WHERE state = 'merged'
 			  AND head_ref != '' AND base_ref != '' AND head_ref != base_ref
@@ -496,14 +542,23 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		       (SELECT max(coalesce(c.merged_at, c.updated_at)) FROM pull_requests c
 		        WHERE c.forge_id = p.forge_id AND c.repo = p.repo COLLATE NOCASE
 		          AND c.base_ref = p.head_ref AND c.state = 'merged'
-		          AND coalesce(c.merged_at, c.updated_at) > p.merged_at) AS latest_child
+		          AND coalesce(c.merged_at, c.updated_at) > p.merged_at
+		          AND coalesce(c.merged_at, c.updated_at) >= ?
+		          AND coalesce(c.opened_at, c.created_at) <= p.merged_at + ?) AS latest_child
 		FROM latest_parent p
 		WHERE p.rn = 1
+		  AND p.promotions < 2
+		  AND EXISTS (
+			SELECT 1 FROM project_repos r
+			WHERE r.forge_id = p.forge_id AND r.repo = p.repo COLLATE NOCASE AND r.bots = 1
+		  )
 		  AND EXISTS (
 			SELECT 1 FROM pull_requests c
 			WHERE c.forge_id = p.forge_id AND c.repo = p.repo COLLATE NOCASE
 			  AND c.base_ref = p.head_ref AND c.state = 'merged'
 			  AND coalesce(c.merged_at, c.updated_at) > p.merged_at
+			  AND coalesce(c.merged_at, c.updated_at) >= ?
+			  AND coalesce(c.opened_at, c.created_at) <= p.merged_at + ?
 		  )
 		  AND NOT EXISTS (
 			SELECT 1 FROM pull_requests o
@@ -512,7 +567,16 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 			  AND (o.head_repo = '' OR o.head_repo = o.repo COLLATE NOCASE)
 			  AND o.state IN ('open','draft')
 		  )
-		ORDER BY p.forge_id, p.repo, p.head_ref`)
+		  AND NOT EXISTS (
+			SELECT 1 FROM pull_requests cl
+			WHERE cl.forge_id = p.forge_id AND cl.repo = p.repo COLLATE NOCASE
+			  AND cl.head_ref = p.head_ref AND cl.base_ref = p.base_ref
+			  AND (cl.head_repo = '' OR cl.head_repo = cl.repo COLLATE NOCASE)
+			  AND cl.state = 'closed'
+			  AND cl.title LIKE 'Rescue stranded PRs on %'
+			  AND cl.created_at > p.merged_at
+		  )
+		ORDER BY p.forge_id, p.repo, p.head_ref`, cutoff, reusedGrace, cutoff, reusedGrace)
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "rescue stranded branches: query candidates", "err", err)
@@ -546,12 +610,23 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
+		// Conventional integration/release branches (develop, staging, qa,
+		// release/*, 2.x, etc.) intentionally accumulate PRs between releases
+		// rather than being accidentally stranded stack branches.
 		if isConventionalLongLivedBranch(c.branch) {
 			continue
 		}
-		goneKey := strandedGoneKey(c.forgeID, c.repo, c.branch, c.latestChildMergedAt)
-		if v, err := s.serverSetting(ctx, s.db.R, goneKey); err == nil && v != "" {
+		// Cheap settled-state and retry-backoff checks run before any forge
+		// API calls so already-handled candidates cost zero forge requests.
+		settledKey := strandedSettledKey(c.forgeID, c.repo, c.branch, c.latestChildMergedAt)
+		if v, err := s.serverSetting(ctx, s.db.R, settledKey); err == nil && v != "" {
 			continue
+		}
+		retryKey := strandedRetryKey(c.forgeID, c.repo, c.branch, c.latestChildMergedAt)
+		if v, err := s.serverSetting(ctx, s.db.R, retryKey); err == nil && v != "" {
+			if until, err := strconv.ParseInt(v, 10, 64); err == nil && until > nowMS {
+				continue
+			}
 		}
 		projectID, err := s.attachedProject(ctx, s.db.R, c.forgeID, c.repo)
 		if err != nil || projectID == 0 {
@@ -594,7 +669,7 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		}
 		if !found {
 			if len(rc.branches) < maxForgeBranches {
-				s.putSetting(ctx, goneKey, "1")
+				s.putSetting(ctx, settledKey, "gone")
 			}
 			continue
 		}
@@ -603,6 +678,7 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		}
 		key := strandedRescueKey(c.forgeID, c.repo, c.branch, tip)
 		if v, err := s.serverSetting(ctx, s.db.R, key); err == nil && v != "" {
+			s.putSetting(ctx, settledKey, v)
 			continue
 		}
 		ahead, err := bl.Ahead(ctx, f, c.repo, c.base, tip)
@@ -612,11 +688,15 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		}
 		if ahead <= 0 {
 			s.putSetting(ctx, key, "0")
+			s.putSetting(ctx, settledKey, "0")
 			continue
 		}
 		crows, err := s.db.R.QueryContext(ctx, `SELECT number, title FROM pull_requests
 			WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged'
-			  AND coalesce(merged_at, updated_at) > ? ORDER BY number`, c.forgeID, c.repo, c.branch, c.parentMergedAt)
+			  AND coalesce(merged_at, updated_at) > ?
+			  AND coalesce(merged_at, updated_at) >= ?
+			  AND coalesce(opened_at, created_at) <= ? + ?
+			ORDER BY number`, c.forgeID, c.repo, c.branch, c.parentMergedAt, cutoff, c.parentMergedAt, reusedGrace)
 		if err != nil {
 			continue
 		}
@@ -633,18 +713,18 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 			continue
 		}
 		title := fmt.Sprintf("Rescue stranded PRs on %s (merged after #%d)", c.branch, c.parentNum)
-		body := fmt.Sprintf("Branch `%s` was already merged into `%s` in #%d, but %d pull request(s) subsequently merged into `%s`, leaving %d commit(s) stranded with no open PR to `%s`:\n\n%s\n\nOpened automatically by Waypoint so these merged changes are not lost.",
-			c.branch, c.base, c.parentNum, len(strandedLines), c.branch, ahead, c.base, strings.Join(strandedLines, "\n"))
-		fp, err := dc.CreatePR(ctx, botForge(f), c.repo, NewPR{Title: title, Body: body, Head: c.branch, Base: c.base})
+		body := fmt.Sprintf("Branch `%s` was already merged into `%s` in #%d, but %d pull request(s) subsequently merged into `%s` with no open PR to `%s` (`%s` is %d commit(s) ahead of `%s`, which may include pre-squash commits if #%d was squash-merged):\n\n%s\n\nOpened automatically as a draft by Waypoint so these merged changes are not lost. Close this PR if the branch is intentionally kept separate.",
+			c.branch, c.base, c.parentNum, len(strandedLines), c.branch, c.base, c.branch, ahead, c.base, c.parentNum, strings.Join(strandedLines, "\n"))
+		fp, err := dc.CreatePR(ctx, botForge(f), c.repo, NewPR{Title: title, Body: body, Head: c.branch, Base: c.base, Draft: true})
 		if err != nil {
-			low := strings.ToLower(err.Error())
-			if strings.Contains(low, "already exists") || strings.Contains(low, "pull request exists") {
-				s.putSetting(ctx, key, "exists")
-			}
+			s.putSetting(ctx, retryKey, strconv.FormatInt(nowMS+strandedRetryBackoff.Milliseconds(), 10))
 			s.log.WarnContext(ctx, "rescue stranded branches: create rescue PR", "repo", c.repo, "branch", c.branch, "err", err)
 			continue
 		}
-		s.putSetting(ctx, key, fmt.Sprintf("#%d", fp.Number))
+		ref := fmt.Sprintf("#%d", fp.Number)
+		s.putSetting(ctx, key, ref)
+		s.putSetting(ctx, settledKey, ref)
+		s.dropSetting(ctx, retryKey)
 		if _, err := s.recordPR(ctx, f, c.repo, fp, true); err != nil {
 			s.log.WarnContext(ctx, "rescue stranded branches: record rescue PR", "repo", c.repo, "number", fp.Number, "err", err)
 		}
@@ -652,7 +732,7 @@ func (s *Service) RescueStrandedBranches(ctx context.Context) {
 		s.audit(ctx, SystemActor(), AuditEntry{
 			Action: "pr.rescue_stranded", Category: AuditControl, ProjectID: projectID,
 			TargetType: "repo", Target: fmt.Sprintf("%s#%d", c.repo, fp.Number), URL: fp.URL, Actor: "stranded branches",
-			Detail: fmt.Sprintf("opened rescue PR #%d from stranded branch %s to %s (%d commit(s) from %d PR(s) merged after #%d)",
+			Detail: fmt.Sprintf("opened draft rescue PR #%d from stranded branch %s to %s (%d commit(s) ahead from %d PR(s) merged after #%d)",
 				fp.Number, c.branch, c.base, ahead, len(strandedLines), c.parentNum),
 		})
 	}

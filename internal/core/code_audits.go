@@ -1109,6 +1109,11 @@ func (s *Service) advanceAuditNow(ctx context.Context, id int64) {
 	ran := false
 	for a.Slot < len(a.chain) {
 		m := a.chain[a.Slot]
+		if m.CLI != GatewayCLI && s.roundHasSiblingModelAudit(ctx, a, auditModelName(m)) {
+			a.Attempts = append(a.Attempts, AuditAttempt{Model: auditModelName(m), Round: a.Retries, Outcome: "skipped", Error: "sibling review-round audit already runs " + auditModelName(m), At: s.nowMS()})
+			a.Slot++
+			continue
+		}
 		if a.Purpose == "" && prAuditPeerKey(a.requestKey) != "" && (m.CLI != GatewayCLI || m.Model != gatewayAuditModel) {
 			if slotFam := modelFamilyOf(auditModelName(m)); slotFam != "" {
 				peer := s.prAuditPeerState(ctx, a)
@@ -1522,11 +1527,12 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 	}
 	gwErr := anyString(j.Result["gateway_error"])
 	_, isRound := roundAuditID(a.requestKey)
-	noBar := gwErr == gatewayNoModelAtBar && !isRound
-	// Standalone/PR audits fall back to local claude/sonnet on no_model_at_bar
-	// instead of skipping review; autopilot review-round audits hand off to
-	// planReview's dedicated Sonnet reviewer (review-round:<id>:sonnet).
-	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || !isRound)) || j.State == "expired")
+	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)
+	// Standalone/PR audits at a bar claude/sonnet satisfies fall back to local
+	// claude/sonnet on no_model_at_bar instead of skipping review; autopilot
+	// review-round audits hand off to planReview's dedicated Claude reviewer
+	// (or the session's own review).
+	gatewayFault := m.CLI == GatewayCLI && ((gwErr != "" && (gwErr != gatewayNoModelAtBar || noBar)) || j.State == "expired")
 	switch {
 	case (j.State == "expired" && j.StartedAt == 0 || att.Outcome == "error" && (next >= len(a.chain) || !rounds)) && otherCLIIdx < 0:
 		if gatewayFault && s.tryLocalAuditFallback(ctx, a, nil, noBar) {
@@ -1553,6 +1559,19 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 	s.endAuditChain(ctx, a, att.Error)
 }
 
+// sonnetMeetsBar reports whether claude/sonnet satisfies the requested weakest
+// bar: all built-in bars (empty, reviewFloorBar, elevatedAuditBar,
+// trustedAuditBar) and any haiku/sonnet bar, but NOT custom bars explicitly
+// demanding a stronger model (e.g. Opus or o3).
+func sonnetMeetsBar(weakest string) bool {
+	w := strings.ToLower(strings.TrimSpace(weakest))
+	switch w {
+	case "", strings.ToLower(reviewFloorBar), strings.ToLower(elevatedAuditBar), strings.ToLower(trustedAuditBar):
+		return true
+	}
+	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")
+}
+
 // roundAuditID extracts the review round id from a review-round audit's
 // request_key ("review-round:<id>" or "review-round:<id>:<suffix>").
 func roundAuditID(requestKey string) (int64, bool) {
@@ -1568,8 +1587,9 @@ func roundAuditID(requestKey string) (int64, bool) {
 }
 
 // roundHasSiblingModelAudit reports whether another queued, running, or done
-// audit for the same review round already runs (or ran) wantModel, preventing
-// wasteful duplicate same-model reviews in parallel.
+// audit for the same review round actively runs (or completed with) wantModel,
+// preventing wasteful duplicate same-model reviews in parallel. Unused later
+// slots in a sibling's chain do not count as running wantModel.
 func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, wantModel string) bool {
 	if a == nil || wantModel == "" {
 		return false
@@ -1579,7 +1599,7 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 		return false
 	}
 	baseKey := fmt.Sprintf("review-round:%d", roundID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models FROM code_audits
+	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot FROM code_audits
 		WHERE id != ? AND status IN ('queued','running','done')
 		  AND (request_key = ? OR request_key LIKE ?)`,
 		a.ID, baseKey, baseKey+":%")
@@ -1592,18 +1612,20 @@ func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, w
 	defer rows.Close()
 	for rows.Next() {
 		var model, modelsJSON string
-		if rows.Scan(&model, &modelsJSON) != nil {
+		var slot int
+		if rows.Scan(&model, &modelsJSON, &slot) != nil {
 			continue
 		}
-		if strings.EqualFold(model, wantModel) {
-			return true
+		if model != "" {
+			if strings.EqualFold(model, wantModel) {
+				return true
+			}
+			continue
 		}
 		var chain []AgentModel
-		if json.Unmarshal([]byte(modelsJSON), &chain) == nil {
-			for _, cm := range chain {
-				if strings.EqualFold(auditModelName(cm), wantModel) {
-					return true
-				}
+		if json.Unmarshal([]byte(modelsJSON), &chain) == nil && slot >= 0 && slot < len(chain) {
+			if strings.EqualFold(auditModelName(chain[slot]), wantModel) {
+				return true
 			}
 		}
 	}
@@ -1635,6 +1657,7 @@ func (s *Service) localAuditFallbackAllowed(ctx context.Context, a *CodeAudit, r
 	}
 	fallbackName := auditModelName(claudeSonnetAuditModel)
 	if s.roundHasSiblingModelAudit(ctx, a, fallbackName) {
+		s.log.InfoContext(ctx, "skipping duplicate local audit fallback: sibling review-round audit already runs model", "audit", a.ID, "model", fallbackName)
 		return false
 	}
 	if !allowSameFamily && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), fallbackName) {
@@ -1680,11 +1703,20 @@ func (s *Service) tryLocalAuditFallback(ctx context.Context, a *CodeAudit, repo 
 		return false
 	}
 	name := auditModelName(claudeSonnetAuditModel)
-	a.Attempts[len(a.Attempts)-1].FellBackTo = name
+	waivedFamily := allowSameFamily && gatewayExcludes(auditFamilyExclude(a.Weakest, a.authorModel), name)
+	last := &a.Attempts[len(a.Attempts)-1]
+	last.FellBackTo = name
+	if waivedFamily {
+		if last.Error != "" {
+			last.Error += " (same-family exclusion waived on no_model_at_bar)"
+		} else {
+			last.Error = "same-family exclusion waived on no_model_at_bar"
+		}
+	}
 	slot := len(a.chain)
 	a.chain = append(a.chain, claudeSonnetAuditModel)
 	a.Models = append(a.Models, name)
-	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name)
+	s.log.InfoContext(ctx, "gateway audit failed; falling back to a local model", "audit", a.ID, "fallback", name, "family_waiver", waivedFamily)
 	s.requeueAudit(ctx, a, slot, a.Retries, nil)
 	return true
 }

@@ -1522,8 +1522,9 @@ func TestReviewAuditWaitAutopilotOffStopMovesTheStop(t *testing.T) {
 
 // When a round's primary audit is already running the same model that the
 // parallel beside-it reviewer would run (e.g. after falling back to
-// claude/sonnet), planReview must wait for it instead of launching a second
-// simultaneous claude/sonnet audit in parallel.
+// claude/sonnet), planReview waits for it up to patience without launching a
+// duplicate reviewer, and once past patience falls back to the session's own
+// review instead of waiting for hours.
 func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 	a, _ := auditAPEnv(t)
 	first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
@@ -1546,14 +1547,14 @@ func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 		string(modelsJSON), AuditRunning, ra.id); err != nil {
 		t.Fatal(err)
 	}
-	// Even past the patience window, planReview must NOT spawn a duplicate review-round:N:sonnet audit.
-	pastPatience := round.createdAt + reviewAuditPatience.Milliseconds() + 60_000
-	plan, err := a.s.planReview(a.ctx, st, round, pastPatience)
+	// Before patience: waits cleanly without spawning a duplicate review-round:N:sonnet audit.
+	beforePatience := round.createdAt + reviewAuditPatience.Milliseconds() - 60_000
+	plan, err := a.s.planReview(a.ctx, st, round, beforePatience)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if plan.wait == "" {
-		t.Fatalf("expected wait on active claude/sonnet primary audit, got plan=%+v", plan)
+	if plan.wait == "" || !strings.Contains(plan.wait, "the session reviews it itself") {
+		t.Fatalf("expected wait with patience notice before patience, got plan=%+v", plan)
 	}
 	rv, err := a.s.roundReviewer(a.ctx, round.id)
 	if err != nil {
@@ -1561,5 +1562,79 @@ func TestPlanReviewDoesNotDuplicateActiveSonnetAudit(t *testing.T) {
 	}
 	if rv != nil {
 		t.Fatalf("planReview launched a duplicate parallel %s reviewer #%d while primary audit #%d already runs claude/sonnet", rv.Models, rv.ID, ra.id)
+	}
+	// Past patience: falls back to the session's own review without launching a duplicate Sonnet audit.
+	pastPatience := round.createdAt + reviewAuditPatience.Milliseconds() + 60_000
+	plan2, err := a.s.planReview(a.ctx, st, round, pastPatience)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if plan2.wait != "" || plan2.prompt == "" {
+		t.Fatalf("expected own-session review fallback past patience, got plan=%+v", plan2)
+	}
+	if rv2, err := a.s.roundReviewer(a.ctx, round.id); err != nil || rv2 != nil {
+		t.Fatalf("past patience launched duplicate reviewer: %+v %v", rv2, err)
+	}
+}
+
+// When the beside-it reviewer finishes (AuditDone) while the primary audit is
+// still running the same model, planReview cancels the primary audit only when
+// it belongs to the round (AuditReview), never cancelling a shared PR audit.
+func TestPlanReviewCancelsDuplicateOwnedAuditOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		purpose    string
+		wantCancel bool
+	}{
+		{"owned round audit cancelled", AuditReview, true},
+		{"shared PR audit preserved", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _ := auditAPEnv(t)
+			first := a.issue(a.admin, IssueInput{Project: a.p.Key, Title: "First", Agent: "claude", Priority: "urgent"})
+			a.finish(first.Key)
+			a.grokPR(first.ID, 7, "aaa")
+			a.stopWith("Shipped as #7.")
+			a.tick(61 * time.Second)
+			st := a.step()
+			round := a.round(st.reviewID.Int64)
+			ra, err := a.s.roundAuditOf(a.ctx, round.id)
+			if err != nil || ra.id == 0 {
+				t.Fatalf("roundAuditOf = %+v, %v", ra, err)
+			}
+			modelsJSON, _ := json.Marshal([]AgentModel{{CLI: "cursor", Model: "grok-4.7-high"}, {CLI: "claude", Model: "sonnet"}})
+			if _, err := a.s.db.W.ExecContext(a.ctx, `UPDATE code_audits SET purpose = ?, models = ?, slot = 1, status = ? WHERE id = ?`,
+				tc.purpose, string(modelsJSON), AuditRunning, ra.id); err != nil {
+				t.Fatal(err)
+			}
+			// Insert a completed sibling Sonnet reviewer for this round.
+			rvKey := fmt.Sprintf(reviewerAuditKey, round.id)
+			if _, err := a.s.db.W.ExecContext(a.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, purpose, request_key, title, owner_id, created_at)
+				VALUES (?, 1, 'acme/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', ?, ?, 'Sonnet review', ?, ?)`,
+				a.p.ID, AuditDone, AuditReview, rvKey, a.admin.User.ID, round.createdAt+1000); err != nil {
+				t.Fatal(err)
+			}
+			now := round.createdAt + 5000
+			if _, err := a.s.planReview(a.ctx, st, round, now); err != nil {
+				t.Fatal(err)
+			}
+			var gotStatus string
+			if err := a.s.db.R.QueryRowContext(a.ctx, `SELECT status FROM code_audits WHERE id = ?`, ra.id).Scan(&gotStatus); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wantCancel && gotStatus != AuditCancelled {
+				t.Fatalf("owned duplicate audit status = %q, want %q", gotStatus, AuditCancelled)
+			}
+			if !tc.wantCancel && gotStatus != AuditRunning {
+				t.Fatalf("shared PR audit was unexpectedly modified: status = %q, want %q", gotStatus, AuditRunning)
+			}
+			ra2, _ := a.roundAuditRow(round.id)
+			if tc.wantCancel && !strings.Contains(ra2.note, "the duplicate audit was cancelled") {
+				t.Errorf("note = %q, want 'the duplicate audit was cancelled'", ra2.note)
+			}
+			if !tc.wantCancel && !strings.Contains(ra2.note, "the audit goes on as the pull request's") {
+				t.Errorf("note = %q, want 'the audit goes on as the pull request's'", ra2.note)
+			}
+		})
 	}
 }

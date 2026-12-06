@@ -484,8 +484,22 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		if rv == nil {
 			if sameAsReviewer {
-				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s",
-					what, who, a.ID, review.label())}, nil
+				if now >= patience {
+					if promoted, waitCouncil, perr := s.promoteFinishedCouncilSibling(ctx, st, review, first, ra.at, now); perr != nil {
+						return reviewPlan{}, perr
+					} else if waitCouncil != "" {
+						return reviewPlan{wait: waitCouncil}, nil
+					} else if promoted != nil {
+						return s.planFromFindings(ctx, review, promoted, first, now)
+					}
+					if err := note(fmt.Sprintf("%s%s audit #%d %s; it already runs %s, so the session reviews it, and the audit goes on as the pull request's",
+						roundAuditOutwaited, who, a.ID, odds.late(now, patience), stakes.reviewerName())); err != nil {
+						return reviewPlan{}, err
+					}
+					return own, nil
+				}
+				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; the session reviews it itself in %s if the audit hasn't ended",
+					what, who, a.ID, review.label(), ShortDuration(time.Duration(patience-now)*time.Millisecond))}, nil
 			}
 			then := "a " + stakes.reviewerName() + " in a new session starts beside it"
 			wait := fmt.Sprintf("%s %s audit #%d before the adversarial review of %s; %s in %s, or sooner once the audit likely won't end by then",
@@ -497,6 +511,18 @@ func (s *Service) planReview(ctx context.Context, st *stepRow, review *roundRow,
 		}
 		ended := "ended first"
 		if rv.Status == AuditQueued || rv.Status == AuditRunning {
+			if sameAsReviewer {
+				if a.Status == AuditRunning && rv.Status == AuditQueued {
+					s.dropReviewer(ctx, rv)
+					return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d before the adversarial review of %s",
+						what, who, a.ID, review.label())}, nil
+				}
+				if rv.Status == AuditRunning && a.Status == AuditQueued && ours {
+					cancelAudit()
+					return reviewPlan{wait: fmt.Sprintf("waiting for %s (a new Claude Code session) of %s",
+						reviewerLabel(rv), review.label())}, nil
+				}
+			}
 			fault, err := s.reviewerFault(ctx, rv, review.createdAt, now)
 			if err != nil || fault == "" {
 				return reviewPlan{wait: fmt.Sprintf("%s %s audit #%d and for %s (a new Claude Code session) of %s; the round uses whichever ends first",

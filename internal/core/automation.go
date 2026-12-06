@@ -235,11 +235,13 @@ func (s *Service) runAction(c *StepCtx) error {
 		if err != nil || strings.TrimSpace(msg) == "" {
 			return cmpErr(err, invalid("pr_comment needs a message"))
 		}
-		// "Ask CodeRabbit to review" asks once when a pull request opens
-		// (including drafts) and allows at most one quota-gated follow-up on
-		// ready_for_review/reopened after substantial fixes. Other comments
-		// post as they always did.
-		if msg == askCodeRabbit {
+		// The built-in "Ask CodeRabbit to review" rule (pr_updated with
+		// on="new" posting only "@coderabbitai review") asks once when a pull
+		// request opens (including drafts) and allows at most one quota-gated
+		// follow-up after substantial fixes. Custom user rules that post
+		// "@coderabbitai review" on labels, commands, manual runs, or every
+		// push keep the original once-per-head guard.
+		if isCodeRabbitAskRule(a) {
 			allow, why, err := s.codeRabbitAskAllowed(ctx, data.PR, a.ID, e.New)
 			if err != nil {
 				return err
@@ -247,6 +249,16 @@ func (s *Service) runAction(c *StepCtx) error {
 			if !allow {
 				c.note("skipped", why)
 				s.log.InfoContext(ctx, "not asking CodeRabbit again", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID, "why", why)
+				return nil
+			}
+		} else if msg == askCodeRabbit {
+			asked, err := s.askedOnHead(ctx, data.PR.ID, a.ID, data.PR.HeadSHA, msg)
+			if err != nil {
+				return err
+			}
+			if asked {
+				c.note("skipped", "already asked on "+short(data.PR.HeadSHA))
+				s.log.InfoContext(ctx, "not asking CodeRabbit again", "pr", data.PR.ID, "head", short(data.PR.HeadSHA), "automation", a.ID)
 				return nil
 			}
 		}

@@ -351,7 +351,9 @@ func (s *Service) sampleEvent(ctx context.Context, actor *Actor, a *Automation, 
 			rows.Close()
 			for _, e := range found {
 				if !a.Rule.Trigger.matches(e) {
-					continue
+					if ok, err := s.codeRabbitFollowupDue(ctx, e, a); err != nil || !ok {
+						continue
+					}
 				}
 				if e.IssueID != 0 && a.Rule.If != "" {
 					if ok, err := s.issueMatches(ctx, actor.User, e.IssueID, a.Rule.If); err != nil || !ok {
