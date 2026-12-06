@@ -31,6 +31,14 @@ func (be *bsEnv) otherTimeout(task int64, sha, ref string, ago time.Duration) {
 // backend job, as it timed out lately on the commits others names.
 func timeoutAtFront(t *testing.T, others func(be *bsEnv)) (be *bsEnv, head7, head8 string) {
 	t.Helper()
+	return failAtFront(t, timeoutLog, false, others)
+}
+
+// failAtFront queues #7 and #8 and fails #7's full run in the backend job
+// with log, after others made the lately-failed commits. With unarmed, #7 is
+// a draft in work: not armed, in no queue, still babysat.
+func failAtFront(t *testing.T, log string, unarmed bool, others func(be *bsEnv)) (be *bsEnv, head7, head8 string) {
+	t.Helper()
 	be = newBabysitEnvOn(t, "forgejo")
 	be.sg.files[".forgejo/workflows/ci.yml"] = ciOnEdit
 	be.sg.noRetry = true
@@ -43,12 +51,17 @@ func timeoutAtFront(t *testing.T, others func(be *bsEnv)) (be *bsEnv, head7, hea
 	if pr := be.pr(7); pr.ReadyAt == nil || pr.QueuedAt == nil {
 		t.Fatalf("#7 isn't the front: %+v", pr)
 	}
+	if unarmed {
+		if _, err := be.s.db.W.ExecContext(be.ctx, `UPDATE pull_requests SET armed_at = NULL, queued_at = NULL, ready_at = NULL WHERE id = ?`, be.pr(7).ID); err != nil {
+			t.Fatal(err)
+		}
+	}
 	others(be)
 	if b := be.babysitOf(7); b.sessionID != be.agent.Session {
 		t.Fatalf("#7's babysit has session %d, not the shipper's", b.sessionID)
 	}
 	be.sg.sm.Lock()
-	be.sg.logs["ci / backend (pull_request)"] = timeoutLog
+	be.sg.logs["ci / backend (pull_request)"] = log
 	be.sg.sm.Unlock()
 	be.draftChecks(head7, CommitCheck{State: CheckFailed, ID: 9, Description: "Failing after 31m"}, CommitCheck{State: CheckSuccess, ID: 10, Description: "Successful in 18m"})
 	return be, head7, head8
@@ -340,5 +353,261 @@ func TestSharedTimeoutRetryTakesItsPlaceByArming(t *testing.T) {
 				t.Fatalf("updates %v, wait %q", u, be.babysitOf(7).Wait)
 			}
 		})
+	}
+}
+
+// oomLog is a backend job whose compiler the kernel killed for want of
+// memory, as go test reports it, and the wrapper job that says so.
+const oomLog = "# git.example.com/me/app/internal/core\n" +
+	"/opt/hostedtoolcache/go/1.27.4/x64/pkg/tool/linux_amd64/compile: signal: killed\n" +
+	"FAIL\tgit.example.com/me/app/internal/core [build failed]\nFAIL\n"
+
+// otherOOMPR opens pull request n at sha and fails its backend job's build
+// with log, ago before now.
+func (be *bsEnv) otherOOMPR(n int, sha string, ago time.Duration) {
+	be.t.Helper()
+	p := bsPR
+	p.Number, p.HeadRef, p.HeadSHA, p.BaseRef = n, fmt.Sprintf("other-%d", n), sha, "main"
+	be.pullHook("opened", p)
+	be.s.Wait()
+	be.failedHead(sha, "ci / backend (pull_request)", oomLog, ago)
+}
+
+// failedHead stores a failed check of a commit.
+func (be *bsEnv) failedHead(sha, check, log string, ago time.Duration) {
+	be.t.Helper()
+	at := be.clockNow().Add(-ago).UnixMilli()
+	res, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_heads(forge_id, repo, sha, state, seen_at) VALUES (?, 'me/app', ?, 'failed', ?)
+		ON CONFLICT(forge_id, repo, sha) DO UPDATE SET state = 'failed'`, be.f.ID, sha, at)
+	if err != nil {
+		be.t.Fatal(err)
+	}
+	var head int64
+	if err := be.s.db.W.QueryRowContext(be.ctx, `SELECT id FROM ci_heads WHERE forge_id = ? AND repo = 'me/app' AND sha = ?`, be.f.ID, sha).Scan(&head); err != nil {
+		be.t.Fatal(err, res)
+	}
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_checks(head_id, name, state, log, updated_at) VALUES (?, ?, 'failed', ?, ?)
+		ON CONFLICT(head_id, name) DO UPDATE SET log = excluded.log, state = 'failed', updated_at = excluded.updated_at`, head, check, log, at); err != nil {
+		be.t.Fatal(err)
+	}
+}
+
+// baseOOM fails the build of a push to main, ago before now.
+func (be *bsEnv) baseOOM(sha string, ago time.Duration) {
+	be.t.Helper()
+	be.failedHead(sha, "ci / backend (push)", oomLog, ago)
+	end := be.clockNow().Add(-ago).UnixMilli()
+	if _, err := be.s.db.W.ExecContext(be.ctx, `INSERT INTO ci_jobs(forge_id, repo, task_id, run_number, workflow, name, event, ref, sha, tier, status, started_at, ended_at)
+		VALUES (?, 'me/app', ?, ?, 'ci.yml', 'backend', 'push', 'main', ?, '', 'failure', ?, ?)`, be.f.ID, 900+int(end%1000), 900, sha, end-60_000, end); err != nil {
+		be.t.Fatal(err)
+	}
+}
+
+// oomTasks counts the open OOM tasks of me/app and joins their text.
+func (be *bsEnv) oomTasks() (n int, key, text string) {
+	be.t.Helper()
+	rows, err := be.s.db.R.QueryContext(be.ctx, `SELECT p.key || '-' || i.number, i.priority, i.description || coalesce((SELECT group_concat(c.body, char(10)) FROM comments c WHERE c.issue_id = i.id), '')
+		FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.title = ?`, sharedOOMTitle("me/app"))
+	if err != nil {
+		be.t.Fatal(err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var prio string
+		if err := rows.Scan(&key, &prio, &text); err != nil {
+			be.t.Fatal(err)
+		}
+		n++
+	}
+	return n, key, text
+}
+
+// addDerived stores the wrapper job that fails to say the shards did.
+func (be *bsEnv) addDerived(sha string) {
+	be.t.Helper()
+	be.failedHead(sha, "ci / backend gate (pull_request)", "the backend shards ended as 'failure'\n", 0)
+}
+
+// A build killed for want of memory on two other pull requests is CI's: an
+// armed pull request leaves the merge line and no round starts; one task
+// tracks it, however many pull requests it holds.
+func TestSharedOOMGivesUpTheFront(t *testing.T) {
+	be, head7, _ := failAtFront(t, oomLog, false, func(be *bsEnv) {
+		be.otherOOMPR(20, "2020202aaaa", 2*time.Hour)
+		be.otherOOMPR(21, "2121212bbbb", time.Hour)
+	})
+	be.addDerived(head7)
+	be.step()
+	b := be.babysitOf(7)
+	if b.State != BabysitWatching || b.Round != 0 || len(be.jobs()) != 0 ||
+		!strings.Contains(b.Wait, "the build was killed for want of memory (OOM) in ci / backend (pull_request), as it was lately on #20 and #21: CI is short of memory, not this change") ||
+		!strings.Contains(b.Wait, "out of the merge line until main moves on") {
+		t.Fatalf("#7 after a shared OOM: %+v jobs %v", b, be.jobs())
+	}
+	if pr := be.pr(7); pr.QueuedAt != nil {
+		t.Fatalf("#7 still holds the line: %+v", pr)
+	}
+	if pr := be.pr(8); pr.ReadyAt == nil || pr.QueuedAt == nil {
+		t.Fatalf("#8 didn't get the front: %+v", pr)
+	}
+	n, key, text := be.oomTasks()
+	if n != 1 || !strings.Contains(text, "`me/app#7` held by it: `ci / backend (pull_request)` was killed for want of memory on 7777777") ||
+		!strings.Contains(text, "own pull request") || !strings.Contains(b.Wait, "("+key+" tracks the memory kills)") {
+		t.Fatalf("tasks %d %s:\n%s\nwait %q", n, key, text, b.Wait)
+	}
+	if k, _, _ := be.limitTask(); k != "" {
+		t.Errorf("filed a limits task %s for an OOM", k)
+	}
+	if m := lastOf(be.told()); !strings.Contains(m, "Waypoint starts no round for it") || !strings.Contains(m, key+" tracks the memory kills") {
+		t.Errorf("told %q", m)
+	}
+	// A second pull request hit by it adds to the task.
+	if got, err := be.s.fileSharedOOM(be.ctx, be.f.ID, "me/app", "`me/app#8` held by it too.\n"); err != nil || got != key {
+		t.Fatalf("second sighting: %q %v", got, err)
+	}
+	if n, _, text := be.oomTasks(); n != 1 || !strings.Contains(text, "`me/app#8` held by it too.") {
+		t.Fatalf("tasks %d:\n%s", n, text)
+	}
+	told := len(be.told())
+	be.step()
+	if len(be.jobs()) != 0 || be.pr(7).QueuedAt != nil || len(be.told()) != told {
+		t.Fatalf("held twice")
+	}
+	if st := be.s.sharedTimeoutState(be.ctx, be.babysitOf(7)); st.SHA != head7 {
+		t.Fatalf("state %+v", st)
+	}
+}
+
+// A draft in work (not armed) is held too: no round, one task; it goes the
+// usual way once the base has moved, and isn't updated by Waypoint.
+func TestSharedOOMHoldsAnUnarmedDraft(t *testing.T) {
+	be, head7, _ := failAtFront(t, oomLog, true, func(be *bsEnv) {
+		be.otherOOMPR(20, "2020202aaaa", 2*time.Hour)
+		be.otherOOMPR(21, "2121212bbbb", time.Hour)
+		be.sg.baseTip = "tip-1"
+		be.sg.behind = map[string]bool{"7777777aaaa": true}
+	})
+	if pr := be.pr(7); pr.ArmedAt != nil || pr.QueuedAt != nil {
+		t.Fatalf("#7 is armed: %+v", pr)
+	}
+	b := be.babysitOf(7)
+	if b.State != BabysitWatching || b.Round != 0 || len(be.jobs()) != 0 ||
+		!strings.Contains(b.Wait, "CI is short of memory, not this change; with no round started until main moves on") {
+		t.Fatalf("#7 after a shared OOM: %+v jobs %v", b, be.jobs())
+	}
+	n, key, _ := be.oomTasks()
+	if n != 1 || !strings.Contains(b.Wait, key) {
+		t.Fatalf("tasks %d %s, wait %q", n, key, b.Wait)
+	}
+	be.step()
+	if len(be.jobs()) != 0 || len(be.sg.updatedPRs()) != 0 {
+		t.Fatalf("held twice: jobs %v updates %v", be.jobs(), be.sg.updatedPRs())
+	}
+
+	be.sg.baseTip = "tip-2"
+	// Released: babysitting goes on as usual (a round for the failure),
+	// and Waypoint doesn't merge the base into a draft in work.
+	if be.s.waitOnSharedTimeout(be.ctx, be.babysitOf(7), be.pr(7)) {
+		t.Fatalf("still held after the base moved: %q", be.babysitOf(7).Wait)
+	}
+	if u := be.sg.updatedPRs(); len(u) != 0 {
+		t.Fatalf("updated an unarmed draft: %v", u)
+	}
+	if st := be.s.sharedTimeoutState(be.ctx, be.babysitOf(7)); st.Tries != 1 || st.Tip != "tip-2" || st.SHA != head7 {
+		t.Fatalf("state %+v", st)
+	}
+	if n, _, _ := be.oomTasks(); n != 1 {
+		t.Fatalf("%d tasks", n)
+	}
+}
+
+// One failure of the base branch's own is enough to take it as CI's.
+func TestSharedOOMOnTheBase(t *testing.T) {
+	be, _, _ := failAtFront(t, oomLog, false, func(be *bsEnv) {
+		be.baseOOM("d145047aaaa", 2*time.Hour)
+	})
+	if w := be.babysitOf(7).Wait; !strings.Contains(w, "as it was lately on main d145047") || len(be.jobs()) != 0 {
+		t.Fatalf("not held: %q", w)
+	}
+	if n, _, _ := be.oomTasks(); n != 1 {
+		t.Fatalf("%d tasks", n)
+	}
+}
+
+// An OOM no other commit saw, or only one other pull request, or the
+// others too long ago, is the change's own and goes the usual way.
+func TestSharedOOMNeedsOthers(t *testing.T) {
+	for name, others := range map[string]func(be *bsEnv){
+		"alone":     func(be *bsEnv) {},
+		"one other": func(be *bsEnv) { be.otherOOMPR(20, "2020202aaaa", time.Hour) },
+		"too old": func(be *bsEnv) {
+			be.otherOOMPR(20, "2020202aaaa", 7*time.Hour)
+			be.otherOOMPR(21, "2121212bbbb", 8*time.Hour)
+			be.baseOOM("d145047aaaa", 9*time.Hour)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			be, _, _ := failAtFront(t, oomLog, false, others)
+			if w := be.babysitOf(7).Wait; strings.Contains(w, "short of memory") {
+				t.Fatalf("held: %q", w)
+			}
+			if n, _, _ := be.oomTasks(); n != 0 {
+				t.Fatalf("filed %d tasks", n)
+			}
+			if ev := be.s.sharedTimeoutOf(be.ctx, be.pr(7)); ev != nil {
+				t.Fatalf("evidence %+v", ev)
+			}
+		})
+	}
+}
+
+// A real failure beside the kill, or a line a test passed on, is not a
+// shared OOM, however many others were killed.
+func TestSharedOOMNotWithRealFailures(t *testing.T) {
+	for name, log := range map[string]string{
+		"failed test":   "--- FAIL: TestFoo (0.01s)\nFAIL\tgit.example.com/me/app/internal/api\t1.0s\n" + oomLog,
+		"compile error": "internal/core/x.go:12:3: undefined: foo\n" + oomLog,
+		"passed test":   "TestKill ... ok\ncompile: signal: killed ... ok\nFAIL\tgit.example.com/me/app/internal/core [build failed]\n",
+		"build failed":  "FAIL\tgit.example.com/me/app/internal/core [build failed]\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			be, _, _ := failAtFront(t, log, false, func(be *bsEnv) {
+				be.otherOOMPR(20, "2020202aaaa", 2*time.Hour)
+				be.otherOOMPR(21, "2121212bbbb", time.Hour)
+				be.baseOOM("d145047aaaa", time.Hour)
+			})
+			if ev := be.s.sharedTimeoutOf(be.ctx, be.pr(7)); ev != nil {
+				t.Fatalf("evidence %+v", ev)
+			}
+			if n, _, _ := be.oomTasks(); n != 0 {
+				t.Fatalf("filed %d tasks", n)
+			}
+		})
+	}
+}
+
+func TestOnlyOOMFailures(t *testing.T) {
+	const kill = "/usr/local/go/pkg/tool/linux_amd64/compile: signal: killed\n"
+	for name, tc := range map[string]struct {
+		log  string
+		want bool
+	}{
+		"compile killed":         {oomLog, true},
+		"link killed":            {"/go/pkg/tool/linux_amd64/link: signal: killed\nFAIL\tx/y [build failed]\n", true},
+		"runtime oom":            {"fatal error: runtime: out of memory\n", true},
+		"oomkilled":              {"container state: OOMKilled\n", true},
+		"exit 137":               {"exit status 137\n", true},
+		"bare Killed":            {"Killed\n", true},
+		"build failed, no kill":  {"FAIL\tx/y [build failed]\n", false},
+		"failed test":            {"--- FAIL: TestFoo (0.1s)\n" + kill, false},
+		"package failed":         {"FAIL\tx/y\t2.0s\n" + kill, false},
+		"compile error":          {"x/y/z.go:3:4: syntax error\n" + kill, false},
+		"passed line":            {"compile: signal: killed ... ok\n", false},
+		"passed line plus build": {"compile: signal: killed ... ok\nFAIL\tx/y [build failed]\n", false},
+		"nothing":                {"ok  \tx/y\t1.0s\n", false},
+	} {
+		if got := onlyOOMFailures(cleanLog(tc.log)); got != tc.want {
+			t.Errorf("%s: onlyOOMFailures(%q) = %v, want %v", name, tc.log, got, tc.want)
+		}
 	}
 }

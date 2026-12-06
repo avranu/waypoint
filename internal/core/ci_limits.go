@@ -549,10 +549,16 @@ func ciLimitTitle(repo string) string {
 // ciLimitsTask is the open CI limits task of repo, in the project the repo
 // is attached to, or "".
 func (s *Service) ciLimitsTask(ctx context.Context, forgeID int64, repo string) string {
+	return s.repoTask(ctx, forgeID, repo, ciLimitTitle(repo))
+}
+
+// repoTask is the open task of that title in the project repo is attached
+// to, or "".
+func (s *Service) repoTask(ctx context.Context, forgeID int64, repo, title string) string {
 	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
 	if err != nil {
 		if readFault(err) {
-			s.log.WarnContext(ctx, "read the project of a repo's CI limits task", "repo", repo, "err", err)
+			s.log.WarnContext(ctx, "read the project of a repo's CI task", "repo", repo, "err", err)
 		}
 		return ""
 	}
@@ -561,7 +567,7 @@ func (s *Service) ciLimitsTask(ctx context.Context, forgeID int64, repo string) 
 	}
 	var key string
 	_ = s.db.R.QueryRowContext(ctx, `SELECT p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id JOIN statuses st ON st.id = i.status_id
-		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, project, ciLimitTitle(repo)).Scan(&key)
+		WHERE i.project_id = ? AND i.title = ? AND st.category NOT IN ('done','canceled') ORDER BY i.id DESC LIMIT 1`, project, title).Scan(&key)
 	return key
 }
 

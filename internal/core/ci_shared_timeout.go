@@ -23,15 +23,26 @@ const (
 	sharedTimeoutRetries = 3
 )
 
-// sharedTimeoutEvidence is why a head's timeouts are taken as the suite's.
+// The kinds of shared failure: go test's -timeout stopped a package, or
+// the toolchain was killed for want of memory (WP-ADR169).
+const (
+	sharedTimeout = "timeout"
+	sharedOOM     = "oom"
+)
+
+// sharedTimeoutEvidence is why a head's timeouts or OOM kills are taken as
+// the suite's, or the runner's.
 type sharedTimeoutEvidence struct {
+	kind   string // sharedTimeout or sharedOOM
 	checks []string
 	others []string
 }
 
 // sharedTimeoutOf reads whether every failed check of pr's head is a go
 // test timeout, on jobs that timed out on at least sharedTimeoutOthers other
-// commits in the last sharedTimeoutWindow; nil when not.
+// commits in the last sharedTimeoutWindow; or every one an OOM kill of the
+// build (onlyOOMFailures) seen on the base branch, or on at least
+// sharedTimeoutOthers other commits, in that window. nil when not.
 func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedTimeoutEvidence {
 	rows, err := s.db.R.QueryContext(ctx, `SELECT c.name, c.log FROM ci_checks c JOIN ci_heads h ON h.id = c.head_id
 		WHERE h.forge_id = ? AND h.repo = ? COLLATE NOCASE AND h.sha = ? AND c.state = 'failed'`, pr.ForgeID, pr.Repo, pr.HeadSHA)
@@ -46,17 +57,22 @@ func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedT
 			rows.Close()
 			return nil
 		}
-		if !goTimeoutRE.MatchString(log) {
-			if derivedFailure(log) {
-				continue
+		kind := ""
+		switch {
+		case goTimeoutRE.MatchString(log):
+			if onlyGoTimeouts(cleanLog(log)) {
+				kind = sharedTimeout
 			}
+		case derivedFailure(log):
+			continue
+		case onlyOOMFailures(cleanLog(log)):
+			kind = sharedOOM
+		}
+		if kind == "" || ev.kind != "" && ev.kind != kind {
 			rows.Close()
 			return nil
 		}
-		if !onlyGoTimeouts(cleanLog(log)) {
-			rows.Close()
-			return nil
-		}
+		ev.kind = kind
 		ev.checks = append(ev.checks, name)
 		kinds[evidenceKind(checkJobName(name))] = true
 	}
@@ -74,6 +90,22 @@ func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedT
 		seen[short(sha)] = true
 		ev.others = append(ev.others, label)
 	}
+	onBase := false
+	if ev.kind == sharedOOM {
+		onBase = s.oomCorroboration(ctx, pr, kinds, since, note)
+	} else {
+		s.timeoutCorroboration(ctx, pr, kinds, since, note)
+	}
+	if len(ev.others) < sharedTimeoutOthers && !onBase {
+		return nil
+	}
+	return ev
+}
+
+// timeoutCorroboration notes the other commits whose go test timed out in
+// the jobs of kinds in the window: other pull requests' heads, and the
+// forge's job packages.
+func (s *Service) timeoutCorroboration(ctx context.Context, pr *PullRequest, kinds map[string]bool, since int64, note func(sha, label string)) {
 	other, err := s.db.R.QueryContext(ctx, `SELECT p.number, h.sha, c.name FROM pull_requests p
 		JOIN ci_heads h ON h.forge_id = p.forge_id AND h.repo = p.repo COLLATE NOCASE AND h.sha = p.head_sha
 		JOIN ci_checks c ON c.head_id = h.id
@@ -115,10 +147,81 @@ func (s *Service) sharedTimeoutOf(ctx context.Context, pr *PullRequest) *sharedT
 		}
 		jobs.Close()
 	}
-	if len(ev.others) < sharedTimeoutOthers {
-		return nil
+}
+
+// oomCorroboration notes the other commits that a job of kinds was
+// OOM-killed on in the window: other pull requests' heads, and the base
+// branch's (its tip, and the commits its pushes ran). It says whether the
+// base branch's was among them.
+func (s *Service) oomCorroboration(ctx context.Context, pr *PullRequest, kinds map[string]bool, since int64, note func(sha, label string)) (onBase bool) {
+	const mayBeKilled = `(c.log LIKE '%killed%' OR c.log LIKE '%out of memory%' OR c.log LIKE '%137%')`
+	read := func(query string, args []any, label func(n int, sha string) string) bool {
+		rows, err := s.db.R.QueryContext(ctx, query, args...)
+		if err != nil {
+			s.log.Debug("read the OOM kills of other commits", "pr", pr.ID, "err", err)
+			return false
+		}
+		defer rows.Close()
+		found := false
+		for rows.Next() {
+			var n int
+			var sha, name, log string
+			if rows.Scan(&n, &sha, &name, &log) != nil || !kinds[evidenceKind(checkJobName(name))] || !onlyOOMFailures(cleanLog(log)) {
+				continue
+			}
+			note(sha, label(n, sha))
+			found = found || !sameSHA(sha, pr.HeadSHA)
+		}
+		return found
 	}
-	return ev
+	read(`SELECT p.number, h.sha, c.name, c.log FROM pull_requests p
+		JOIN ci_heads h ON h.forge_id = p.forge_id AND h.repo = p.repo COLLATE NOCASE AND h.sha = p.head_sha
+		JOIN ci_checks c ON c.head_id = h.id
+		WHERE p.forge_id = ? AND p.repo = ? COLLATE NOCASE AND p.id != ? AND p.state IN ('open','draft')
+		  AND c.state = 'failed' AND c.updated_at >= ? AND `+mayBeKilled,
+		[]any{pr.ForgeID, pr.Repo, pr.ID, since}, func(n int, _ string) string { return fmt.Sprintf("#%d", n) })
+	base := cmp(pr.BaseRef, "main")
+	return read(`SELECT 0, h.sha, c.name, c.log FROM ci_heads h JOIN ci_checks c ON c.head_id = h.id
+		WHERE h.forge_id = ? AND h.repo = ? COLLATE NOCASE AND c.state = 'failed' AND c.updated_at >= ? AND `+mayBeKilled+`
+		  AND (h.sha IN (SELECT head_sha FROM branch_activity WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND branch = ?)
+		    OR h.sha IN (SELECT sha FROM ci_jobs WHERE forge_id = ? AND repo = ? AND ref IN (?, ?) AND sha != ''))`,
+		[]any{pr.ForgeID, pr.Repo, since, pr.ForgeID, pr.Repo, pr.BaseRef, pr.ForgeID, pr.Repo, pr.BaseRef, "refs/heads/" + pr.BaseRef},
+		func(_ int, sha string) string { return base + " " + short(sha) })
+}
+
+// oomKillRE is what says a build or job was killed for want of memory: the
+// Go toolchain's "compile: signal: killed" (the kernel's OOM killer), the
+// runtime's own "out of memory", a container's OOMKilled, or a process
+// killed with 137.
+var oomKillRE = lazyre.New(`(?i)\b(?:compile|link|asm|cgo|vet|go build)(?:\.exe)?: signal: killed\b|fatal error: (?:runtime: )?out of memory|\bOOMKilled\b|\bout of memory: kill(?:ed)? process|^(?:exit status|(?:error: )?process completed with exit code) 137\b|^killed$`)
+
+// goSourceErrorRE is a compiler's error in a source file: "x.go:12:3: undefined: y".
+var goSourceErrorRE = lazyre.New(`^\S+\.go:\d+(?::\d+)?: `)
+
+// onlyOOMFailures: a check's cleaned log says the toolchain or the job was
+// killed for want of memory, and nothing else failed. A failed test, a
+// package that failed on its own, a compile error, or a build that failed
+// without a kill beside it is the change's. A line a test passed on says
+// what the test printed, not what happened.
+func onlyOOMFailures(lines []string) bool {
+	killed := false
+	for _, l := range lines {
+		t := strings.TrimSpace(l)
+		if passedTestRE.MatchString(l) {
+			continue
+		}
+		switch {
+		case strings.HasPrefix(t, "--- FAIL:"), goSourceErrorRE.MatchString(t):
+			return false
+		case oomKillRE.MatchString(t):
+			killed = true
+		case strings.HasPrefix(t, "FAIL\t"), strings.HasPrefix(t, "FAIL "):
+			if !goBuildFailedRE.MatchString(t) {
+				return false
+			}
+		}
+	}
+	return killed
 }
 
 // onlyGoTimeouts: every failure in a check's cleaned log is a package go
@@ -184,12 +287,15 @@ func (s *Service) sharedTimeoutOver(ctx context.Context, b *Babysit) {
 	}
 }
 
-// waitOnSharedTimeout is the step of an armed pull request whose head
-// failed only on go test timeouts the suite shares (sharedTimeoutOf): out of
-// the merge line while its base stays, back in it to be tried again when
-// the base moves. false when its failure goes the usual way.
+// waitOnSharedTimeout is the step of a pull request whose head failed only
+// on go test timeouts, or OOM kills of the build, that CI shares
+// (sharedTimeoutOf). An armed one is out of the merge line while its base
+// stays, back in it to be tried again when the base moves. One not armed (a
+// draft in work) just waits, with no round and no merge of the base into it,
+// and goes the usual way once the base has moved, where a fix may have
+// landed. false when its failure goes the usual way.
 func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullRequest) bool {
-	if pr.ArmedAt == nil || pr.Outside {
+	if pr.Outside {
 		return false
 	}
 	st := s.sharedTimeoutState(ctx, b)
@@ -202,8 +308,17 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 	}
 	base := cmp(pr.BaseRef, "its base")
 	tip, behind, stale := s.behindBase(ctx, pr)
-	what := fmt.Sprintf("go test timed out in %s, as it did lately on %s: the suite is slow, not this change", joinAnd(ev.checks), joinAnd(ev.others))
-	if behind && !stale && tip != "" && (st.Retry || st.Tip != "" && !sameSHA(tip, st.Tip)) {
+	armed := pr.ArmedAt != nil
+	what := ev.what()
+	if !armed && behind && !stale && tip != "" && st.Tip != "" && !sameSHA(tip, st.Tip) {
+		// The base moved on while it waited: what broke the suite may be
+		// fixed there, so it goes the usual way again (tried, like an armed
+		// one's retry, only so often).
+		st.Tip, st.Tries = tip, st.Tries+1
+		s.saveSharedTimeout(ctx, b, st)
+		return false
+	}
+	if armed && behind && !stale && tip != "" && (st.Retry || st.Tip != "" && !sameSHA(tip, st.Tip)) {
 		if !st.Retry {
 			st.Retry = true
 			s.saveSharedTimeout(ctx, b, st)
@@ -258,13 +373,13 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 		s.saveSharedTimeout(ctx, b, st)
 	}
 	if pr.QueuedAt != nil {
-		s.leaveQueueWhy(ctx, pr, "its tests timed out like the others'")
+		s.leaveQueueWhy(ctx, pr, ev.leaveWhy())
 		pr.QueuedAt = nil
-		s.log.Info("a pull request whose tests timed out like the others' gave up its turn in the merge queue", "pr", pr.ID, "head", pr.HeadSHA)
+		s.log.Info("a pull request whose CI failed like the others' gave up its turn in the merge queue", "pr", pr.ID, "head", pr.HeadSHA, "kind", ev.kind)
 		s.nudgeLine(ctx, pr)
 	}
-	key := "timeout@" + pr.HeadSHA
-	task := s.ciLimitsTask(ctx, pr.ForgeID, pr.Repo)
+	key := ev.kind + "@" + pr.HeadSHA
+	task := s.sharedTask(ctx, ev, pr)
 	if b.told != key {
 		if err := s.setBabysit(ctx, b, map[string]any{"told": key}); err != nil {
 			if readFault(err) {
@@ -272,37 +387,166 @@ func (s *Service) waitOnSharedTimeout(ctx context.Context, b *Babysit, pr *PullR
 			}
 		}
 		b.told = key
-		seen := fmt.Sprintf("%s held by it: %s timed out on %s (%s), as on %s; it waits out of the merge line for %s to move on.\n",
-			faultCode(fmt.Sprintf("%s#%d", pr.Repo, pr.Number)), faultCode(joinAnd(ev.checks)), short(pr.HeadSHA), faultCode(pr.URL), faultCode(joinAnd(ev.others)), base)
-		ls, err := s.ciLimitsForPR(ctx, pr)
-		if err != nil {
-			s.log.Debug("CI limits for a shared timeout", "pr", pr.ID, "err", err)
-		}
+		seen := fmt.Sprintf("%s held by it: %s %s on %s (%s), as on %s; it waits %s for %s to move on.\n",
+			faultCode(fmt.Sprintf("%s#%d", pr.Repo, pr.Number)), faultCode(joinAnd(ev.checks)), ev.failed(), short(pr.HeadSHA), faultCode(pr.URL), faultCode(joinAnd(ev.others)), waitsWhere(armed), base)
 		var rerr error
-		task, rerr = s.fileCILimits(ctx, pr.ForgeID, pr.Repo, "problem", ls, seen)
+		if ev.kind == sharedOOM {
+			task, rerr = s.fileSharedOOM(ctx, pr.ForgeID, pr.Repo, seen)
+		} else {
+			ls, err := s.ciLimitsForPR(ctx, pr)
+			if err != nil {
+				s.log.Debug("CI limits for a shared timeout", "pr", pr.ID, "err", err)
+			}
+			task, rerr = s.fileCILimits(ctx, pr.ForgeID, pr.Repo, "problem", ls, seen)
+		}
 		if rerr != nil {
 			if readFault(rerr) {
-				s.log.WarnContext(ctx, "file cilimits failed", "forgeid", pr.ForgeID, "err", rerr)
+				s.log.WarnContext(ctx, "file the task of a shared CI failure failed", "forgeid", pr.ForgeID, "kind", ev.kind, "err", rerr)
 			}
 		}
 		if b.sessionID != 0 {
 			tracked := ""
 			if task != "" {
-				tracked = " " + task + " tracks the slow suite."
+				tracked = " " + task + " tracks " + ev.tracks() + "."
 			}
-			text := fmt.Sprintf("%s#%d: go test timed out in %s, as it did lately on %s: the suite is slow, not this change. Waypoint starts no round for it and it waits out of the merge line until %s moves on; don't push to re-run it.%s",
-				pr.Repo, pr.Number, faultCode(joinAnd(ev.checks)), faultCode(joinAnd(ev.others)), base, tracked)
+			text := fmt.Sprintf("%s#%d: %s in %s, as it %s lately on %s: %s. Waypoint starts no round for it and it waits %s until %s moves on; don't push to re-run it.%s",
+				pr.Repo, pr.Number, ev.failedPhrase(), faultCode(joinAnd(ev.checks)), ev.asBefore(), faultCode(joinAnd(ev.others)), ev.blame(), waitsWhere(armed), base, tracked)
 			if _, err := s.queueMessage(ctx, b.sessionID, text, "babysit:"+strconv.FormatInt(b.ID, 10)+":"+key, messageFrom{}, true); err != nil {
 				s.log.WarnContext(ctx, "tell a session about its babysit", "babysit", b.ID, "err", err)
 			}
 		}
 	}
-	wait := what + "; out of the merge line until " + base + " moves on"
+	wait := what + "; " + waitsWhere(armed) + " until " + base + " moves on"
 	if task != "" {
-		wait += " (" + task + " tracks the slow suite)"
+		wait += " (" + task + " tracks " + ev.tracks() + ")"
 	}
 	s.setState(ctx, b, pr, BabysitWatching, wait)
 	return true
+}
+
+func (ev *sharedTimeoutEvidence) oom() bool { return ev.kind == sharedOOM }
+
+// failedPhrase is what happened, as a clause.
+func (ev *sharedTimeoutEvidence) failedPhrase() string {
+	if ev.oom() {
+		return "the build was killed for want of memory (OOM)"
+	}
+	return "go test timed out"
+}
+
+// failed is what happened to the checks.
+func (ev *sharedTimeoutEvidence) failed() string {
+	if ev.oom() {
+		return "was killed for want of memory"
+	}
+	return "timed out"
+}
+
+// blame is whose fault it is.
+func (ev *sharedTimeoutEvidence) blame() string {
+	if ev.oom() {
+		return "CI is short of memory, not this change"
+	}
+	return "the suite is slow, not this change"
+}
+
+// tracks is what the CI task is about.
+func (ev *sharedTimeoutEvidence) tracks() string {
+	if ev.oom() {
+		return "the memory kills"
+	}
+	return "the slow suite"
+}
+
+func (ev *sharedTimeoutEvidence) leaveWhy() string {
+	if ev.oom() {
+		return "its build was killed for want of memory like the others'"
+	}
+	return "its tests timed out like the others'"
+}
+
+// what is the wait's first words.
+func (ev *sharedTimeoutEvidence) what() string {
+	return fmt.Sprintf("%s in %s, as it %s lately on %s: %s", ev.failedPhrase(), joinAnd(ev.checks), ev.asBefore(), joinAnd(ev.others), ev.blame())
+}
+
+// asBefore is "did" or "was" for what happened to the others too.
+func (ev *sharedTimeoutEvidence) asBefore() string {
+	if ev.oom() {
+		return "was"
+	}
+	return "did"
+}
+
+// waitsWhere is where a held pull request waits: an armed one out of the
+// merge line, one in work with no round started for it.
+func waitsWhere(armed bool) string {
+	if armed {
+		return "out of the merge line"
+	}
+	return "with no round started"
+}
+
+// sharedTask is the open CI task of what ev found, or "".
+func (s *Service) sharedTask(ctx context.Context, ev *sharedTimeoutEvidence, pr *PullRequest) string {
+	if ev.oom() {
+		return s.repoTask(ctx, pr.ForgeID, pr.Repo, sharedOOMTitle(pr.Repo))
+	}
+	return s.ciLimitsTask(ctx, pr.ForgeID, pr.Repo)
+}
+
+// sharedOOMTitle is the one task per repo about its CI being killed for
+// want of memory.
+func sharedOOMTitle(repo string) string {
+	return excerpt("CI jobs of "+repo+" are OOM-killed (signal: killed)", 200)
+}
+
+// sharedOOMTaskText is what the task is for, and what an agent could do.
+func sharedOOMTaskText(repo string) string {
+	return "Jobs of " + repo + "'s CI are killed for want of memory (`compile: signal: killed`, `fatal error: runtime: out of memory`, exit 137), " +
+		"on more than one pull request or on the base branch, so the cause is CI's, not a change's (WP-ADR169). " +
+		"Waypoint holds the pull requests it hits and starts no round for them; they wait for the base branch to move on.\n\n" +
+		"What would help, for whoever takes this to weigh:\n\n" +
+		"1. **Read the failing jobs' logs** (`wp ci log --run N`, the sightings below) and find what ran at the time: how many packages compile or link at once, `go test -p`, `GOMAXPROCS`, `GOFLAGS`, the jobs sharing the runner's memory.\n" +
+		"2. **Lower the memory**: fewer concurrent compiles in the shard scripts (`.forgejo/scripts/`), a different shard split for the package that is large to compile, a runner with more memory, or the runner's job concurrency in `.forgejo/workflows/`.\n" +
+		"3. **Ship it as its own pull request against the base branch**, never on an unrelated change. Files under `.forgejo/` are protected: send changes to them as `wp request change`.\n\n" +
+		"Each pull request held by it is added here as a comment.\n\n"
+}
+
+// fileSharedOOM files repo's OOM kills as a task for an agent, or adds the
+// sighting to the open one (one per repo, however many pull requests it
+// hits). It returns the task's key, "" when there is no project or owner to
+// file it; err when adding to the open task failed.
+func (s *Service) fileSharedOOM(ctx context.Context, forgeID int64, repo, seen string) (string, error) {
+	defer forgeLocks.lock(fmt.Sprintf("sharedoom:%d:%s", forgeID, strings.ToLower(repo)))()
+	owner := s.repoProjectOwner(ctx, forgeID, repo)
+	project, err := s.attachedProject(ctx, s.db.R, forgeID, repo)
+	if err != nil {
+		return "", err
+	}
+	if owner == 0 || project == 0 {
+		return "", nil
+	}
+	u, err := s.userByID(ctx, s.db.R, owner)
+	if err != nil || u.Disabled {
+		return "", nil
+	}
+	writer := Actor{User: u}
+	writer.TextAgent = "waypoint"
+	if open := s.repoTask(ctx, forgeID, repo, sharedOOMTitle(repo)); open != "" {
+		if _, err := s.AddComment(ctx, &writer, open, seen); err != nil {
+			s.log.WarnContext(ctx, "add to the shared OOM task", "task", open, "err", err)
+			return open, err
+		}
+		return open, nil
+	}
+	made, err := s.CreateIssue(ctx, &writer, IssueInput{Project: itoa64(project), Type: "bug", Agent: "claude", Priority: "high", Labels: []string{"ci"},
+		Title: sharedOOMTitle(repo), Description: sharedOOMTaskText(repo) + seen})
+	if err != nil {
+		s.log.WarnContext(ctx, "file the shared OOM task", "repo", repo, "err", err)
+		return "", err
+	}
+	return made.Key, nil
 }
 
 // ciLimitsForPR is the limits of pr's repo, for the task's comment.
