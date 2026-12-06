@@ -44,7 +44,7 @@ func TestStaleSweepMergedBranchPRPagesAndIgnoresForks(t *testing.T) {
 	})
 	later := be.s.nowMS() + 1000
 	for _, c := range []struct {
-		name, headRepo string
+		name, headRepo  string
 		number, outside int
 	}{{"fork", "stranger/app", 98, 0}, {"outside", "", 97, 1}} {
 		if _, err := be.s.db.W.Exec(`INSERT INTO pull_requests(forge_id, repo, number, title, author, url, base_ref, head_ref, head_repo, head_sha, state, outside, created_at, updated_at, merged_at)
