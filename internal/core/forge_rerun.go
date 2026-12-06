@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"slices"
 	"strings"
 
@@ -143,8 +144,10 @@ func (c *httpForgeClient) forgejoRunsToRerun(ctx context.Context, f *Forge, repo
 			}
 		}
 	}
-	if len(redo) == 0 && jobsErr != nil {
-		return nil, nil, active, jobsErr
+	if jobsErr != nil {
+		// A sibling whose jobs can't be read counts as still running, so a
+		// transient read error is not mistaken for a failed re-run.
+		slog.WarnContext(ctx, "re-run: list the jobs of a running run", "repo", repo, "sha", short(sha), "err", jobsErr)
 	}
 	return redo, jobsByRun, active, err
 }

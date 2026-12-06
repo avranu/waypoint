@@ -553,3 +553,29 @@ func TestBlockedDownstreamAfterFailureUnblocksPRWaitAndRerun(t *testing.T) {
 		t.Fatalf("RerunPullRequest = %+v, want validate re-run count=1", r)
 	}
 }
+
+func TestRunTerminalFailedStatuses(t *testing.T) {
+	j := func(st ...string) []ActionJob {
+		var out []ActionJob
+		for _, s := range st {
+			out = append(out, ActionJob{Status: s})
+		}
+		return out
+	}
+	for _, c := range []struct {
+		jobs []ActionJob
+		want bool
+	}{
+		{j("failure", "blocked"), true},
+		{j("canceled", "blocked", "success"), true},
+		{j("Failure", "skipped"), true},
+		{j("failure", "waiting"), false},
+		{j("failure", "running"), false},
+		{j("blocked"), false},
+		{nil, false},
+	} {
+		if got := runTerminalFailed(c.jobs); got != c.want {
+			t.Errorf("runTerminalFailed(%+v) = %v, want %v", c.jobs, got, c.want)
+		}
+	}
+}
