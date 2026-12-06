@@ -158,6 +158,22 @@ func TestSessionOutstandingWithMessagesFindingsOnlyAndTold(t *testing.T) {
 		t.Fatalf("findings_only leaked decisions/messages: %+v", findOnly)
 	}
 
+	// Tight room bounds what /outstanding includes so hooks with existing context fit.
+	var tight core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true, "room": 100}, &tight); code != 200 {
+		t.Fatalf("outstanding tight room=100: %d", code)
+	}
+	if len(tight.Lines) > 100 || len(tight.MessageIDs) != 0 {
+		t.Fatalf("outstanding ignored room=100: len=%d reqs=%v msgs=%v", len(tight.Lines), tight.RequestIDs, tight.MessageIDs)
+	}
+	var tiny core.SessionOutstanding
+	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true, "room": 20}, &tiny); code != 200 {
+		t.Fatalf("outstanding tiny room=20: %d", code)
+	}
+	if !tiny.Empty() {
+		t.Fatalf("outstanding ignored room=20: %+v", tiny)
+	}
+
 	// New wait hook (with_messages:true) gets both decisions and messages.
 	var bundled core.SessionOutstanding
 	if code := e.agent.json("POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true}, &bundled); code != 200 {

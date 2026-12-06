@@ -63,6 +63,7 @@ func (s *Server) sessionOutstanding(w http.ResponseWriter, r *http.Request) (any
 	var in struct {
 		WithMessages bool `json:"with_messages"`
 		FindingsOnly bool `json:"findings_only"`
+		Room         int  `json:"room"`
 	}
 	if err := decodeOptional(r, &in); err != nil {
 		return nil, err
@@ -74,7 +75,7 @@ func (s *Server) sessionOutstanding(w http.ResponseWriter, r *http.Request) (any
 	case in.WithMessages:
 		via = core.OutstandingAtWaitBundled
 	}
-	return s.svc.SessionOutstanding(r.Context(), actorFrom(r), via)
+	return s.svc.SessionOutstandingWithRoom(r.Context(), actorFrom(r), via, in.Room)
 }
 
 // sessionOutstandingTold: the wait hook has given the decisions, findings, and

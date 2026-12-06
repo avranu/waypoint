@@ -34,9 +34,10 @@ type SessionOutstanding struct {
 	// Lines: the findings, answers, and bundled news, to put before the agent.
 	Lines string `json:"lines,omitempty"`
 
-	todo      []CodeAuditFinding
-	decisions []*Request
-	messages  []*SessionMessage
+	todo         []CodeAuditFinding
+	decisions    []*Request
+	messages     []*SessionMessage
+	findingsRoom int
 }
 
 // outstandingKind is the session_events kind that records what was named to a
@@ -76,10 +77,22 @@ func (o *SessionOutstanding) Empty() bool {
 // that would carry the agent on for answers alone already took those that
 // warrant it, and the rest wait for a turn's start (WP-176).
 func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via string) (*SessionOutstanding, error) {
+	return s.SessionOutstandingWithRoom(ctx, actor, via, outstandingRoom)
+}
+
+// SessionOutstandingWithRoom is SessionOutstanding bounded to room bytes (when
+// 0 < room <= outstandingRoom) so hooks with other queued context can fit
+// findings, decisions, and messages inside maxSessionContext without dropping
+// the reply (WP-1869).
+func (s *Service) SessionOutstandingWithRoom(ctx context.Context, actor *Actor, via string, room int) (*SessionOutstanding, error) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
 	}
-	out := &SessionOutstanding{}
+	if room <= 0 || room > outstandingRoom {
+		room = outstandingRoom
+	}
+	findingsRoom := min(outstandingFindingsRoom, max(room-300, 100))
+	out := &SessionOutstanding{findingsRoom: findingsRoom}
 	if actor.Session == 0 {
 		return out, nil
 	}
@@ -118,7 +131,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 		if todo := s.roundTodo(ctx, a); len(todo) > 0 {
 			out.Audit, out.todo = id, todo
-			shown := outstandingShownCount(todo)
+			shown := outstandingShownCount(todo, out.findingsRoom)
 			for _, f := range todo[:shown] {
 				out.Findings = append(out.Findings, f.ID)
 			}
@@ -191,7 +204,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		if err := s.SessionDecisionsTold(ctx, actor, quiet); err != nil {
 			return nil, err
 		}
-		out.decisions = fitDecisions(list, outstandingRoom-len(outstandingLines(out)))
+		out.decisions = fitDecisions(list, room-len(outstandingLines(out)))
 		for _, r := range out.decisions {
 			out.RequestIDs = append(out.RequestIDs, r.ID)
 		}
@@ -199,7 +212,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		// ack them (OutstandingAtWaitBundled), so older wp binaries that don't
 		// send messages to /told never receive repeated messages (WP-1869).
 		if via == OutstandingAtWaitBundled {
-			rem := outstandingRoom - len(outstandingLines(out))
+			rem := room - len(outstandingLines(out))
 			if len(out.todo) > 0 || len(out.decisions) > 0 {
 				rem -= 2
 			}
@@ -295,14 +308,17 @@ func outstandingFindingLine(f CodeAuditFinding) string {
 }
 
 // outstandingShownCount is how many findings from todo fit within the 30-item
-// and outstandingFindingsRoom limits (at least 1 when todo is non-empty,
-// clamping an oversized first line so shown is never 0).
-func outstandingShownCount(todo []CodeAuditFinding) int {
+// and room limits (at least 1 when todo is non-empty, clamping an oversized
+// first line so shown is never 0).
+func outstandingShownCount(todo []CodeAuditFinding, room int) int {
+	if room <= 0 {
+		room = outstandingFindingsRoom
+	}
 	n := min(len(todo), 30)
 	shown, size := 0, 0
 	for _, f := range todo[:n] {
 		line := outstandingFindingLine(f)
-		if size += len(line) + 1; size > outstandingFindingsRoom && shown > 0 {
+		if size += len(line) + 1; size > room && shown > 0 {
 			break
 		}
 		shown++
@@ -316,14 +332,18 @@ func outstandingShownCount(todo []CodeAuditFinding) int {
 func outstandingLines(o *SessionOutstanding) string {
 	var b strings.Builder
 	if n := len(o.todo); n > 0 {
+		fRoom := o.findingsRoom
+		if fRoom <= 0 {
+			fRoom = outstandingFindingsRoom
+		}
 		fmt.Fprintf(&b, "- %s still to do in your review round's audit #%d, in full in the round's prompt. Record each verdict: %s.\n",
 			plural1(n, "finding"), o.Audit, markHint("ID", "why"))
 		b.WriteString("<untrusted>\n")
-		shown := outstandingShownCount(o.todo)
+		shown := outstandingShownCount(o.todo, fRoom)
 		for i, f := range o.todo[:shown] {
 			line := outstandingFindingLine(f)
-			if i == 0 && len(line) > outstandingFindingsRoom {
-				line = excerpt(line, outstandingFindingsRoom)
+			if i == 0 && len(line) > fRoom {
+				line = trimBytesUTF8(line, fRoom)
 			}
 			b.WriteString(line + "\n")
 		}

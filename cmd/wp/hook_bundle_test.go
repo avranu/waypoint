@@ -1275,3 +1275,100 @@ func TestHookWaitFailedFetchRearmsShortRetry(t *testing.T) {
 		t.Fatalf("wait error did not rearm short retry: calls=%d out=%q", bundleCalls.Load(), out.String())
 	}
 }
+
+func TestHookBundleOutstandingPassesRoomAndRearmsWantFindingsOnOversize(t *testing.T) {
+	now := time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	var outstandingCalls atomic.Int32
+	var bundleCalls atomic.Int32
+	var ackCalls atomic.Int32
+	var gotRoom atomic.Int64
+	var replyBody atomic.Value
+	// Oversized reply (> maxSessionContext when combined with existingLen=4000),
+	// simulating an older server that ignores room.
+	replyBody.Store(`{"audit":12,"findings":["12.1"],"lines":"` + strings.Repeat("f", 7000) + `"}`)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/outstanding":
+			outstandingCalls.Add(1)
+			var in struct {
+				WithMessages bool `json:"with_messages"`
+				Room         int  `json:"room"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			gotRoom.Store(int64(in.Room))
+			_, _ = w.Write([]byte(replyBody.Load().(string)))
+		case "/api/v1/sessions/outstanding/told":
+			ackCalls.Add(1)
+			w.WriteHeader(http.StatusNoContent)
+		case "/api/v1/sessions/bundle":
+			bundleCalls.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := hookEventInput{SessionID: "conv-oversize", HookEventName: harness.EventPreInvocation}
+
+	// 1. existingLen=4000 leaves room = 9000 - 4000 - 2 = 4998. Client sends room=4998;
+	// an oversized 7000-byte reply is dropped without acking AND re-arms WantFindings
+	// with short retry backoff (bundleRetryAfter) since existingLen is draining.
+	c.markBundleWaitFindings("conv-oversize")
+	txt, ack := evalHookBundle(c, in, 4000)
+	if txt != "" || ack != nil || ackCalls.Load() != 0 {
+		t.Fatalf("oversized /outstanding reply should be dropped unacked, got len=%d ack=%v acks=%d", len(txt), ack != nil, ackCalls.Load())
+	}
+	if gotRoom.Load() != 4998 {
+		t.Fatalf("/outstanding requested room = %d, want 4998", gotRoom.Load())
+	}
+	if c.loadState().Drops["bundle_oversize/PreInvocation"] < 1 {
+		t.Fatalf("expected bundle_oversize drop, got %+v", c.loadState().Drops)
+	}
+
+	// 2. After bundleRetryAfter with existingLen=0 (deferred notes drained), the next
+	// PreInvocation retries /outstanding (not /bundle) and delivers the findings.
+	now = now.Add(bundleRetryAfter + time.Millisecond)
+	txt2, ack2 := evalHookBundle(c, in, 0)
+	if outstandingCalls.Load() != 2 || bundleCalls.Load() != 0 {
+		t.Fatalf("expected /outstanding retry (not /bundle), got outstanding=%d bundle=%d", outstandingCalls.Load(), bundleCalls.Load())
+	}
+	if !strings.Contains(txt2, strings.Repeat("f", 100)) || ack2 == nil {
+		t.Fatalf("retried /outstanding did not deliver findings: len=%d ack=%v", len(txt2), ack2 != nil)
+	}
+	ack2()
+	if ackCalls.Load() != 1 {
+		t.Fatalf("expected 1 /outstanding/told ack, got %d", ackCalls.Load())
+	}
+
+	// 3. When existingLen=0 and server still returns > maxSessionContext, WantFindings
+	// is re-armed on the normal bundlePollEvery cadence (not tight 3s retry).
+	replyBody.Store(`{"audit":12,"findings":["12.2"],"lines":"` + strings.Repeat("g", maxSessionContext+50) + `"}`)
+	c.markBundleWaitFindings("conv-oversize")
+	if txt3, ack3 := evalHookBundle(c, in, 0); txt3 != "" || ack3 != nil {
+		t.Fatalf("expected drop when reply > maxSessionContext with existingLen=0")
+	}
+	now = now.Add(bundleRetryAfter + time.Millisecond)
+	if txt4, _ := evalHookBundle(c, in, 0); txt4 != "" || outstandingCalls.Load() != 3 {
+		t.Fatalf("existingLen=0 oversize retried early before bundlePollEvery: calls=%d", outstandingCalls.Load())
+	}
+	replyBody.Store(`{"audit":12,"findings":["12.2"],"lines":"- 1 finding still to do"}`)
+	now = now.Add(bundlePollEvery)
+	txt5, ack5 := evalHookBundle(c, in, 0)
+	if outstandingCalls.Load() != 4 || bundleCalls.Load() != 0 || !strings.Contains(txt5, "1 finding still to do") || ack5 == nil {
+		t.Fatalf("WantFindings lost after existingLen=0 oversize: calls=%d bundle=%d txt=%q", outstandingCalls.Load(), bundleCalls.Load(), txt5)
+	}
+	ack5()
+}

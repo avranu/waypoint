@@ -362,7 +362,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 	}
 	eventName := cmpStr(in.HookEventName, harness.EventPostToolUse)
 	if wantFindings {
-		return evalHookBundleOutstanding(c, in.SessionID, eventName, wasPending, existingLen)
+		return evalHookBundleOutstanding(c, in.SessionID, eventName, wasPending, existingLen, room)
 	}
 	raw, err := c.callForSession(in.SessionID, bundleHTTPTimeout, "POST", "/api/v1/sessions/bundle", map[string]any{"room": room})
 	if err != nil {
@@ -416,8 +416,8 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 // decisions + messages) on PreInvocation for harnesses that cannot emit
 // PostToolUse context directly (Antigravity) after a background command starts,
 // acking /outstanding/told only after stdout write succeeds.
-func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, existingLen int) (string, func()) {
-	raw, err := c.callForSession(sid, bundleHTTPTimeout, "POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true})
+func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, existingLen, room int) (string, func()) {
+	raw, err := c.callForSession(sid, bundleHTTPTimeout, "POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true, "room": room})
 	if err != nil {
 		c.clearBundleInFlight(sid)
 		var ae *apiError
@@ -431,6 +431,7 @@ func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, e
 	if json.Unmarshal(raw, &o) != nil {
 		c.clearBundleInFlight(sid)
 		c.countDrop("bundle_decode", eventName, 1)
+		c.rearmBundleRetry(sid, wasPending, true)
 		return "", nil
 	}
 	lines := strings.TrimSpace(o.Lines)
@@ -451,6 +452,11 @@ func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, e
 	if total > maxSessionContext {
 		c.clearBundleInFlight(sid)
 		c.countDrop("bundle_oversize", eventName, 1)
+		// Re-arm WantFindings so findings aren't permanently lost when an
+		// older server ignores room or existingLen on this invocation pushed
+		// the reply over the cap. Short retry backoff applies when existingLen
+		// is draining on this reply; otherwise keep the normal poll cadence.
+		c.rearmBundleRetry(sid, existingLen > 0, true)
 		return "", nil
 	}
 	reqIDs, msgIDs, findings := o.RequestIDs, o.MessageIDs, o.Findings
