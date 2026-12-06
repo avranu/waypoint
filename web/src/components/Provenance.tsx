@@ -22,12 +22,30 @@ export function useReview() {
       for (const key of type === 'glossary'
         ? ['glossary', 'unreviewed']
         : type === 'page'
-          ? ['page', 'pages', 'unreviewed']
-          : ['issue', 'comments', 'unreviewed', 'waiting'])
+          ? ['page', 'pages', 'unreviewed', 'trace', 'goals']
+          : ['issue', 'comments', 'unreviewed', 'waiting', 'agents', 'trace', 'goals'])
         qc.invalidateQueries({ queryKey: [key] })
       if (type === 'issue' || type === 'close') {
         invalidateProject(qc)
       }
+    },
+    onError: toastError,
+  })
+}
+
+/** Releases an issue's safety screen without marking the task reviewed (WP-1361). */
+export function useReleaseSafetyScreen() {
+  const qc = useQueryClient()
+  return useMutation({
+    mutationFn: ({ key, expectedHash }: { key: string; expectedHash: string }) =>
+      api.post<{ released: boolean }>(`/issues/${enc(key)}/safety/release`, {
+        expected_hash: expectedHash,
+      }),
+    onSuccess: () => {
+      for (const key of ['issue', 'agents', 'waiting']) {
+        qc.invalidateQueries({ queryKey: [key] })
+      }
+      invalidateProject(qc)
     },
     onError: toastError,
   })

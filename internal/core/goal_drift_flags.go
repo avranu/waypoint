@@ -158,7 +158,7 @@ func (in *driftInput) personBehind() bool {
 }
 
 func personAsked(grounding string, person bool) bool {
-	return person || grounding == GroundPersonGoal || grounding == GroundPersonRequest
+	return person || grounding == GroundPersonGoal || grounding == GroundPersonRequest || grounding == GroundPersonReviewed
 }
 
 // driftPrompt lays the change out for the models.

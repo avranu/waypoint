@@ -211,7 +211,9 @@ func agentTaskText(t *core.AgentTask, o taskText) string {
 		b.WriteString(core.AutopilotSessionNote + "\n")
 	}
 	b.WriteString(writtenLine(d, true, time.Now()))
-	b.WriteString(safetyLine(d))
+	// No release hash here: this answer clips the description and comments,
+	// and the hash says a person read all of them (WP-1361).
+	b.WriteString(safetyLine(d, false))
 	b.WriteString(riskLine(d, true))
 	b.WriteString(goalLine(d))
 	b.WriteString(crossLine(d))

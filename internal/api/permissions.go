@@ -245,6 +245,7 @@ var routePermissions = map[string]core.Permission{
 	"GET /api/v1/risk/{kind}/{ref}":                core.PermIssuesRead,
 	"POST /api/v1/review/{type}/{ref}":             core.PermKnowledgeApprove,
 	"POST /api/v1/review/closes":                   core.PermKnowledgeApprove,
+	"POST /api/v1/issues/{key}/safety/release":     core.PermKnowledgeApprove,
 	"GET /api/v1/catch-up":                         core.PermIssuesRead,
 	"POST /api/v1/issues/{key}/try-links":          core.PermIssuesEdit,
 	"POST /api/v1/issues/{key}/not-finished":       core.PermIssuesEdit,
