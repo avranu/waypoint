@@ -201,7 +201,10 @@ func (c *cli) markBundleChecked(session string) {
 	}
 	c.withBundleCache(func(cache *bundleCache) bool {
 		now := bundleNow()
-		cache.Sessions[session] = &bundleEntry{Checked: now, Updated: now}
+		// Findings aren't part of what the hooks report as pending, so a
+		// hint armed for them stays until /outstanding has been read.
+		want := cache.Sessions[session] != nil && cache.Sessions[session].WantFindings
+		cache.Sessions[session] = &bundleEntry{Checked: now, Updated: now, WantFindings: want}
 		return true
 	})
 }
@@ -288,10 +291,11 @@ func (c *cli) noteBundlePulse(sent, pending []string, startedAt time.Time) {
 				continue
 			}
 			var inFlight time.Time
+			want := false
 			if e != nil {
-				inFlight = e.InFlight
+				inFlight, want = e.InFlight, e.WantFindings // findings aren't in the pulse's view
 			}
-			cache.Sessions[sid] = &bundleEntry{Checked: now, Updated: now, InFlight: inFlight}
+			cache.Sessions[sid] = &bundleEntry{Checked: now, Updated: now, InFlight: inFlight, WantFindings: want}
 			changed = true
 		}
 		for sid := range pendSet {
@@ -352,7 +356,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 	}
 	eventName := cmpStr(in.HookEventName, harness.EventPostToolUse)
 	if wantFindings {
-		return evalHookBundleOutstanding(c, in.SessionID, eventName, wasPending)
+		return evalHookBundleOutstanding(c, in.SessionID, eventName, wasPending, existingLen)
 	}
 	raw, err := c.callForSession(in.SessionID, bundleHTTPTimeout, "POST", "/api/v1/sessions/bundle", map[string]any{"room": room})
 	if err != nil {
@@ -406,7 +410,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 // decisions + messages) on PreInvocation for harnesses that cannot emit
 // PostToolUse context directly (Antigravity) after a background command starts,
 // acking /outstanding/told only after stdout write succeeds.
-func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool) (string, func()) {
+func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, existingLen int) (string, func()) {
 	raw, err := c.callForSession(sid, bundleHTTPTimeout, "POST", "/api/v1/sessions/outstanding", map[string]any{"with_messages": true})
 	if err != nil {
 		c.clearBundleInFlight(sid)
@@ -433,6 +437,17 @@ func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool) (
 	head := "Work of yours to do while it runs (leave anything that needs its result):\n"
 	if len(o.Findings) == 0 && len(o.RequestIDs) == 0 && len(o.MessageIDs) > 0 {
 		head = "Updates from Waypoint while it runs:\n"
+	}
+	// Nothing is acked that Claude Code would cut off: the reply plus the
+	// context already queued for this hook must fit its cap.
+	total := len(head) + len(lines)
+	if existingLen > 0 {
+		total += existingLen + 2
+	}
+	if total > maxSessionContext {
+		c.clearBundleInFlight(sid)
+		c.countDrop("bundle_oversize", eventName, 1)
+		return "", nil
 	}
 	reqIDs, msgIDs, findings := o.RequestIDs, o.MessageIDs, o.Findings
 	ack := func() {

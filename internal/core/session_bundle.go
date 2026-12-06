@@ -451,35 +451,59 @@ func (s *Service) pendingSessionsForMachine(ctx context.Context, actor *Actor, m
 // shipWait-held, ended-round, or oversized items.
 func (s *Service) sessionHasDeliverableBundle(ctx context.Context, actor *Actor, sessionID int64) bool {
 	where, args := decisionsWhere(actor, &AgentSession{ID: sessionID}, false)
-	reqs, err := s.loadRequests(ctx, actor, true, where+` ORDER BY r.id LIMIT 50`, args...)
-	if err != nil {
-		s.log.WarnContext(ctx, "pulse deliverable check: requests", "session", sessionID, "err", err)
-	} else {
+	// Page by id so quiet dismissals sorting first cannot hide a deliverable
+	// request behind them.
+	for after, more := int64(0), true; more; {
+		reqs, err := s.loadRequests(ctx, actor, true, where+` AND r.id > ? ORDER BY r.id LIMIT ?`, append(slices.Clone(args), after, hookTakePage)...)
+		if err != nil {
+			s.log.WarnContext(ctx, "pulse deliverable check: requests", "session", sessionID, "err", err)
+			break
+		}
+		more = len(reqs) == hookTakePage
+		for _, r := range reqs {
+			after = r.ID
+		}
 		reqs = slices.DeleteFunc(reqs, func(r *Request) bool { return r.quiet() })
 		if len(fitDecisions(reqs, bundleRoom)) > 0 {
 			return true
 		}
 	}
 	held := s.shipWaits.holder(ctx, s.db.R, s.now(), sessionID)
-	rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
-		WHERE m.session_id = ? AND m.state = 'queued' AND `+bundleMessageSQL+` ORDER BY m.id LIMIT ?`, sessionID, hookTakeMax)
-	if err != nil {
-		s.log.WarnContext(ctx, "pulse deliverable check: messages", "session", sessionID, "err", err)
-		return false
-	}
-	defer rows.Close()
-	for rows.Next() {
-		m, err := scanMessage(rows)
+	// Page by id so held or ended-round rows sorting first cannot hide an
+	// eligible message behind them.
+	for after, more := int64(0), true; more; {
+		rows, err := s.db.R.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
+			WHERE m.session_id = ? AND m.state = 'queued' AND `+bundleMessageSQL+` AND m.id > ? ORDER BY m.id LIMIT ?`, sessionID, after, hookTakePage)
 		if err != nil {
-			s.log.WarnContext(ctx, "pulse deliverable check: scan message", "session", sessionID, "err", err)
+			s.log.WarnContext(ctx, "pulse deliverable check: messages", "session", sessionID, "err", err)
 			return false
 		}
-		if !s.bundleMessageEligible(ctx, sessionID, m, held, false) {
-			continue
+		var page []*SessionMessage
+		for rows.Next() {
+			m, err := scanMessage(rows)
+			if err != nil {
+				_ = rows.Close()
+				s.log.WarnContext(ctx, "pulse deliverable check: scan message", "session", sessionID, "err", err)
+				return false
+			}
+			page = append(page, m)
 		}
-		if len(MessagesText([]*SessionMessage{m})) <= bundleRoom {
-			return true
+		err = rows.Err()
+		_ = rows.Close()
+		if err != nil {
+			s.log.WarnContext(ctx, "pulse deliverable check: rows", "session", sessionID, "err", err)
+			return false
 		}
+		for _, m := range page {
+			after = m.ID
+			if !s.bundleMessageEligible(ctx, sessionID, m, held, false) {
+				continue
+			}
+			if len(MessagesText([]*SessionMessage{m})) <= bundleRoom {
+				return true
+			}
+		}
+		more = len(page) == hookTakePage
 	}
 	return false
 }

@@ -1021,16 +1021,24 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 			}
 			held := pausedStop || leftStop || ev.GuardStopped
 			hookRoom := 0
+			startFull := false // SessionStart's context room is used up: leave them queued
 			switch ev.Event {
 			case "SessionStart":
-				hookRoom = sessionStartDecisionRoom
+				// The instructions go out ahead of the decisions in the
+				// same context, so they come out of its room.
+				hookRoom = sessionStartDecisionRoom - len(res.Instructions) - 2
+				if hookRoom <= 0 {
+					startFull = true
+				}
 			case "UserPromptSubmit":
 				hookRoom = bundleRoom
 			}
 			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !ev.StopHookActive && !held)) {
-				res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", hookRoom)
-				if err != nil {
-					return err
+				if !startFull {
+					res.Deliver, err = s.takeDecisions(ctx, t, actor, x, ev.Event == "SessionStart", ev.Event != "Stop", hookRoom)
+					if err != nil {
+						return err
+					}
 				}
 			}
 			if last && (ev.Event == "SessionStart" || ev.Event == "UserPromptSubmit" || (ev.Event == "Stop" && !held)) {
@@ -1042,7 +1050,9 @@ func (s *Service) SessionHook(ctx context.Context, actor *Actor, evs []HookEvent
 					via = "prompt"
 				}
 				msgRoom := -1
-				if hookRoom > 0 {
+				if startFull {
+					msgRoom = 0
+				} else if hookRoom > 0 {
 					msgRoom = hookRoom - len(DecisionsText(res.Deliver))
 					if len(res.Deliver) > 0 {
 						msgRoom -= 2
