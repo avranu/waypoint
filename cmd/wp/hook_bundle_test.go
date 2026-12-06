@@ -1163,6 +1163,70 @@ func TestHookBundlePulsePreservesInFlightPendingAndClearsStalePending(t *testing
 	}
 }
 
+// A WantFindings retry survives consecutive /outstanding failures: the first
+// (Pending) failure retries soon, later ones keep the hint at normal cadence.
+func TestHookBundleOutstandingFailuresKeepWantFindings(t *testing.T) {
+	now := time.Date(2026, 12, 6, 1, 0, 0, 0, time.UTC)
+	prevNow := bundleNow
+	bundleNow = func() time.Time { return now }
+	t.Cleanup(func() { bundleNow = prevNow })
+
+	var fail atomic.Bool
+	fail.Store(true)
+	var outstanding, bundle atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/api/v1/sessions/outstanding":
+			outstanding.Add(1)
+			if fail.Load() {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte(`{"audit":12,"findings":["12.1"],"lines":"### 12.1 [high] Fix race"}`))
+		case "/api/v1/sessions/bundle":
+			bundle.Add(1)
+			_, _ = w.Write([]byte(`{}`))
+		default:
+			w.WriteHeader(http.StatusNoContent)
+		}
+	}))
+	defer srv.Close()
+
+	t.Setenv("WAYPOINT_CONFIG_DIR", t.TempDir())
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "tok")
+	t.Setenv("WAYPOINT_AGENT", "google/antigravity")
+	t.Setenv("WAYPOINT_SLOT_DIR", t.TempDir())
+	c, err := newCLI(&bytes.Buffer{}, &bytes.Buffer{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	in := hookEventInput{SessionID: "conv-ag", HookEventName: harness.EventPreInvocation}
+	c.markBundleWaitFindings("conv-ag")
+
+	// 1st failure (Pending): short retry, findings kept.
+	if txt, _ := evalHookBundle(c, in, 0); txt != "" {
+		t.Fatalf("failed fetch returned %q", txt)
+	}
+	now = now.Add(bundleRetryAfter + time.Millisecond)
+	// 2nd failure (no longer Pending): findings must still be kept.
+	if txt, _ := evalHookBundle(c, in, 0); txt != "" || outstanding.Load() != 2 {
+		t.Fatalf("short retry did not refetch /outstanding: hits=%d txt=%q", outstanding.Load(), txt)
+	}
+	// Not Pending, so the next try waits the normal cadence.
+	now = now.Add(bundleRetryAfter + time.Millisecond)
+	if txt, _ := evalHookBundle(c, in, 0); txt != "" || outstanding.Load() != 2 {
+		t.Fatalf("non-pending failure retried early: hits=%d", outstanding.Load())
+	}
+	fail.Store(false)
+	now = now.Add(bundlePollEvery)
+	txt, ack := evalHookBundle(c, in, 0)
+	if !strings.Contains(txt, "12.1 [high] Fix race") || bundle.Load() != 0 {
+		t.Fatalf("findings hint lost after second failure: txt=%q bundle=%d", txt, bundle.Load())
+	}
+	ack()
+}
+
 func TestHookWaitFailedFetchRearmsShortRetry(t *testing.T) {
 	now := time.Date(2026, 12, 6, 0, 0, 0, 0, time.UTC)
 	prevNow := bundleNow

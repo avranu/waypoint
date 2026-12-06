@@ -246,7 +246,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 				c.clearBundleInFlight(in.SessionID)
 				c.countDrop("wait_error", "PostToolUse", 1)
 				if wasPending {
-					c.rearmBundleRetry(in.SessionID, false)
+					c.rearmBundleRetry(in.SessionID, true, false)
 				}
 			}
 		} else {
@@ -256,7 +256,7 @@ func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Repl
 					c.clearBundleInFlight(in.SessionID)
 					c.countDrop("wait_decode", "PostToolUse", 1)
 					if wasPending {
-						c.rearmBundleRetry(in.SessionID, false)
+						c.rearmBundleRetry(in.SessionID, true, false)
 					}
 				}
 			} else {

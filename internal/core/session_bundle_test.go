@@ -437,6 +437,30 @@ func TestSessionBundleOversizedItemDoesNotLoopPulseAndRespectsRoom(t *testing.T)
 	if wide, err := r.s.SessionBundleWithRoom(r.ctx, r.agent, 2000); err != nil || len(wide.MessageIDs) != 1 {
 		t.Fatalf("expected 1 message for 2000-byte room, got %+v %v", wide, err)
 	}
+
+	// An oversized passive message is truncated to fit when bundled, so the
+	// pulse must hint it rather than leave it for the next poll.
+	if wide, err := r.s.SessionBundleWithRoom(r.ctx, r.agent, 2000); err != nil {
+		t.Fatal(err)
+	} else if err := r.s.SessionBundleAck(r.ctx, r.agent, nil, wide.MessageIDs); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := r.s.storeMessage(r.ctx, r.agent.Session, big, "babysit:57:merged", messageFrom{}, true); err != nil {
+		t.Fatal(err)
+	}
+	pr, err = r.s.SessionPulse(r.ctx, r.agent, PulseInput{
+		Machine:  "box",
+		Sessions: []SessionPulse{{Session: "cli-1"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Equal(pr.Pending, []string{"cli-1"}) {
+		t.Fatalf("oversized passive message was not hinted: %v", pr.Pending)
+	}
+	if b, err := r.s.SessionBundle(r.ctx, r.agent); err != nil || len(b.MessageIDs) != 1 {
+		t.Fatalf("oversized passive message not bundled: %+v %v", b, err)
+	}
 }
 
 func TestDecisionsTextIncludesRichContext(t *testing.T) {

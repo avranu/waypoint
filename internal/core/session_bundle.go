@@ -499,7 +499,9 @@ func (s *Service) sessionHasDeliverableBundle(ctx context.Context, actor *Actor,
 			if !s.bundleMessageEligible(ctx, sessionID, m, held, false) {
 				continue
 			}
-			if len(MessagesText([]*SessionMessage{m})) <= bundleRoom {
+			// fitMessages is what delivery uses, so a lone passive message
+			// too long for the room still counts: it is truncated to fit.
+			if len(fitMessages([]*SessionMessage{m}, bundleRoom)) > 0 {
 				return true
 			}
 		}

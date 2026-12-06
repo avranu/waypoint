@@ -170,10 +170,13 @@ func (c *cli) clearBundleInFlight(session string) {
 	})
 }
 
-// rearmBundleRetry schedules a short retry backoff (bundleRetryAfter) after a
-// transient fetch failure on a session that had a Pending hint or awaited
-// findings, so one timeout does not stall delivery for the full bundlePollEvery.
-func (c *cli) rearmBundleRetry(session string, wantFindings bool) {
+// rearmBundleRetry re-arms a session after a transient fetch failure. soon
+// schedules a short retry backoff (bundleRetryAfter) for a session that had a
+// Pending hint, so one timeout does not stall delivery for the full
+// bundlePollEvery; otherwise the next poll keeps its normal cadence.
+// wantFindings re-arms awaited findings either way: claimBundleCheck cleared
+// that hint, and nothing else sets it again.
+func (c *cli) rearmBundleRetry(session string, soon, wantFindings bool) {
 	if session == "" || c.dir == "" {
 		return
 	}
@@ -186,8 +189,11 @@ func (c *cli) rearmBundleRetry(session string, wantFindings bool) {
 			}
 			return false
 		}
-		backoff := max(bundlePollEvery-bundleRetryAfter, 0)
-		cache.Sessions[session] = &bundleEntry{Checked: now.Add(-backoff), Updated: now, WantFindings: wantFindings}
+		checked := now
+		if soon {
+			checked = now.Add(-max(bundlePollEvery-bundleRetryAfter, 0))
+		}
+		cache.Sessions[session] = &bundleEntry{Checked: checked, Updated: now, WantFindings: wantFindings}
 		return true
 	})
 }
@@ -365,7 +371,7 @@ func evalHookBundle(c *cli, in hookEventInput, existingLen int) (string, func())
 		if !errors.As(err, &ae) || ae.status != http.StatusNotFound {
 			c.countDrop("bundle_error", eventName, 1)
 			if wasPending {
-				c.rearmBundleRetry(in.SessionID, false)
+				c.rearmBundleRetry(in.SessionID, true, false)
 			}
 		}
 		return "", nil
@@ -417,9 +423,7 @@ func evalHookBundleOutstanding(c *cli, sid, eventName string, wasPending bool, e
 		var ae *apiError
 		if !errors.As(err, &ae) || ae.status != http.StatusNotFound {
 			c.countDrop("bundle_error", eventName, 1)
-			if wasPending {
-				c.rearmBundleRetry(sid, true)
-			}
+			c.rearmBundleRetry(sid, wasPending, true)
 		}
 		return "", nil
 	}
