@@ -2157,10 +2157,13 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}
 	})
 
-	t.Run("roundAuditID rejects malformed keys and sibling prefix isolates round 7 from 77", func(t *testing.T) {
-		for _, bad := range []string{"", "review-round:", "review-round:0", "review-round:-1", "review-round:abc", "pr-audit:7"} {
-			if id, ok := roundAuditID(bad); ok || id != 0 {
-				t.Errorf("roundAuditID(%q) = (%d, %v), want (0, false)", bad, id, ok)
+	t.Run("sibling dedup reads only reviewer keys and isolates round 7 from 77", func(t *testing.T) {
+		// Malformed keys and a round's non-reviewer audits (mark checks, the
+		// session's own report) never take part in sibling dedup.
+		for _, bad := range []string{"", "review-round:", "review-round:0", "review-round:-1", "review-round:abc", "pr-audit:7",
+			"review-round:7:check", "review-round:7:check:abc1234", "review-round:7:check:abc1234-2", "review-round:7:own"} {
+			if id := roundOfKey(bad); id != 0 {
+				t.Errorf("roundOfKey(%q) = %d, want 0", bad, id)
 			}
 		}
 		for _, tc := range []struct {
@@ -2169,10 +2172,12 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		}{
 			{"review-round:7", 7},
 			{"review-round:7:sonnet", 7},
+			{"review-round:7:other", 7},
 			{"review-round:77:family:claude", 77},
+			{"review-round:77:family:claude:floor", 77},
 		} {
-			if id, ok := roundAuditID(tc.key); !ok || id != tc.want {
-				t.Errorf("roundAuditID(%q) = (%d, %v), want (%d, true)", tc.key, id, ok, tc.want)
+			if id := roundOfKey(tc.key); id != tc.want {
+				t.Errorf("roundOfKey(%q) = %d, want %d", tc.key, id, tc.want)
 			}
 		}
 		ae, box := setup(t, "cursor", "claude")
@@ -2188,7 +2193,30 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 		if ae.s.roundHasSiblingModelAudit(ae.ctx, a7, "claude/sonnet") {
 			t.Fatal("round 7 falsely matched sibling audit on round 77")
 		}
+		// The round's reviewer #sib runs claude/sonnet on round 77: that makes it
+		// a sibling of the round's other reviewers, but not of the round's
+		// initial mark check, a commit-keyed check, or the own report.
+		if !ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: "review-round:77"}, "claude/sonnet") {
+			t.Fatal("primary of round 77 missed its running claude/sonnet reviewer")
+		}
+		for _, key := range []string{"review-round:77:check", "review-round:77:check:abc1234", "review-round:77:own"} {
+			if ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: key}, "claude/sonnet") {
+				t.Errorf("%s treated round 77's reviewer as a duplicate of itself", key)
+			}
+		}
 		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		// Done check and own-report rows of round 76 that ran claude/sonnet never
+		// block a round 76 reviewer from running (or falling back to) it.
+		for _, key := range []string{"review-round:76:check", "review-round:76:check:abc1234", "review-round:76:own"} {
+			if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, slot, purpose, request_key, title, owner_id, created_at)
+				VALUES (?, ?, 'me/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', 0, ?, ?, 'Not a reviewer', ?, ?)`,
+				ae.p.ID, ae.f.ID, AuditDone, AuditCheck, key, ae.admin.User.ID, ae.s.nowMS()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: "review-round:76"}, "claude/sonnet") {
+			t.Fatal("round 76's mark checks or own report counted as a duplicate reviewer")
+		}
 	})
 
 	t.Run("explicit chain skips non-claude CLI slot when sibling review-round audit already runs it", func(t *testing.T) {

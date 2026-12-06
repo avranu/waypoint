@@ -1526,7 +1526,7 @@ func (s *Service) settleAudit(ctx context.Context, id, jobID int64) {
 		}
 	}
 	gwErr := anyString(j.Result["gateway_error"])
-	_, isRound := roundAuditID(a.requestKey)
+	isRound := roundOfKey(a.requestKey) != 0
 	noBar := gwErr == gatewayNoModelAtBar && !isRound && sonnetMeetsBar(a.Weakest)
 	// Standalone/PR audits at a bar claude/sonnet satisfies fall back to local
 	// claude/sonnet on no_model_at_bar instead of skipping review; autopilot
@@ -1572,45 +1572,27 @@ func sonnetMeetsBar(weakest string) bool {
 	return strings.Contains(w, "haiku") || strings.Contains(w, "sonnet")
 }
 
-// roundAuditID extracts the review round id from a review-round audit's
-// request_key ("review-round:<id>" or "review-round:<id>:<suffix>").
-func roundAuditID(requestKey string) (int64, bool) {
-	rest, ok := strings.CutPrefix(requestKey, "review-round:")
-	if !ok || rest == "" {
-		return 0, false
-	}
-	if i := strings.IndexByte(rest, ':'); i >= 0 {
-		rest = rest[:i]
-	}
-	id, err := strconv.ParseInt(rest, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
-	}
-	return id, true
-}
-
 // roundHasSiblingModelAudit reports whether another queued, running, or done
-// audit for the same review round actively runs (or completed with) wantModel,
-// preventing wasteful duplicate same-model reviews in parallel. Unused later
-// slots in a sibling's chain do not count as running wantModel.
+// reviewer audit of the same review round actively runs (or completed with)
+// wantModel, preventing wasteful duplicate same-model reviews in parallel.
+// Unused later slots in a sibling's chain do not count as running wantModel.
+// Only a round's reviewer audits (roundOfKey: the primary, :sonnet, :other and
+// :family:* keys) are siblings: its mark checks (:check, :check:<sha>) and the
+// session's own report (:own) are never duplicates of a reviewer, nor is a
+// reviewer one of theirs.
 func (s *Service) roundHasSiblingModelAudit(ctx context.Context, a *CodeAudit, wantModel string) bool {
 	if a == nil || wantModel == "" {
 		return false
 	}
-	roundID, ok := roundAuditID(a.requestKey)
-	if !ok {
+	roundID := roundOfKey(a.requestKey)
+	if roundID == 0 {
 		return false
 	}
-	// A round's commit-keyed check audits re-check marks on a newer head; they
-	// are never duplicates of the round's reviewers, nor is a reviewer one of theirs.
-	if strings.Contains(a.requestKey, ":check:") {
-		return false
-	}
-	baseKey := fmt.Sprintf("review-round:%d", roundID)
+	k1, k2, k3 := roundAuditKeys(roundID)
 	rows, err := s.db.R.QueryContext(ctx, `SELECT model, models, slot FROM code_audits
 		WHERE id != ? AND status IN ('queued','running','done')
-		  AND (request_key = ? OR request_key LIKE ?) AND request_key NOT LIKE '%:check:%'`,
-		a.ID, baseKey, baseKey+":%")
+		  AND (request_key IN (?, ?, ?) OR request_key LIKE ?)`,
+		a.ID, k1, k2, k3, roundFamilyPrefix(roundID))
 	if err != nil {
 		if readFault(err) {
 			s.log.WarnContext(ctx, "check sibling review-round audits", "audit", a.ID, "round", roundID, "err", err)
