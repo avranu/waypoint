@@ -14,14 +14,14 @@ func TestSuggestAPI(t *testing.T) {
 	ts, svc := setup(t)
 	ctx := context.Background()
 	u, err := svc.CreateUser(ctx, core.SystemActor(), core.CreateUserInput{
-		Username: "jess", Email: "jess@example.com", Password: "correct-horse-battery", IsAdmin: true,
+		Username: "robin", Email: "robin@example.com", Password: "correct-horse-battery", IsAdmin: true,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	me := &core.Actor{User: u}
-	tok, _, _ := svc.CreateAPIToken(ctx, me, "jess", false, 0)
-	roTok, _, _ := svc.CreateAPIToken(ctx, me, "jess-ro", true, 0)
+	tok, _, _ := svc.CreateAPIToken(ctx, me, "robin", false, 0)
+	roTok, _, _ := svc.CreateAPIToken(ctx, me, "robin-ro", true, 0)
 	human := &client{t: t, base: ts.URL, http: http.DefaultClient, token: tok}
 	ro := &client{t: t, base: ts.URL, http: http.DefaultClient, token: roTok}
 
