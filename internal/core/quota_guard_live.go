@@ -288,10 +288,11 @@ type PulseInput struct {
 	Trips    []GuardTripInput `json:"trips"`
 }
 
-// PulseResult is the pause and the guard, for the hooks' local copy.
+// PulseResult is the pause, guard, and pending-bundle hints for the hooks' local copy.
 type PulseResult struct {
-	Pause *AgentPause `json:"pause"`
-	Guard *GuardState `json:"guard"`
+	Pause   *AgentPause `json:"pause"`
+	Guard   *GuardState `json:"guard"`
+	Pending []string    `json:"pending"`
 }
 
 // SessionPulse records a machine's sessions' spend and the guard's trips,
@@ -338,6 +339,13 @@ func (s *Service) SessionPulse(ctx context.Context, actor *Actor, in PulseInput)
 	if res.Pause, err = s.sessionPause(ctx, uid, pausedAgent(actor)); err != nil {
 		return nil, err
 	}
+	var cliIDs []string
+	for _, p := range in.Sessions {
+		if p.Session != "" && len(p.Session) <= 200 {
+			cliIDs = append(cliIDs, p.Session)
+		}
+	}
+	res.Pending = s.pendingSessionsForMachine(ctx, actor, machine, cliIDs, res.Pause != nil)
 	return res, nil
 }
 

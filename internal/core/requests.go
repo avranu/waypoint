@@ -258,11 +258,14 @@ type Request struct {
 	UpdatedAt    time.Time      `json:"updated_at"`
 	URL          string         `json:"url"`
 
-	userID    int64
-	projectID sql.NullInt64
-	sessionID sql.NullInt64
-	issueID   sql.NullInt64
-	files     []storedFile
+	userID              int64
+	projectID           sql.NullInt64
+	sessionID           sql.NullInt64
+	issueID             sql.NullInt64
+	files               []storedFile
+	omitDecisionDetails bool // fitDecisions sheds Details/context before dropping a decision (WP-1869)
+	omitDecisionContext bool
+	truncateDecisionTo  int // fitDecisions bounds lone oversized non-waking decisions with a `wp request show` pointer
 }
 
 func (r *Request) snoozed(now int64) bool {
@@ -1482,14 +1485,23 @@ func terminalAnswer(raw json.RawMessage) string {
 	return excerpt(strings.Join(parts, "\n"), 1500)
 }
 
-// takeDecisions returns the decisions the agent hasn't been told yet and
-// marks them delivered: those of this session at Stop; at SessionStart also
-// those of earlier sessions in the same worktree.
+// takeDecisions returns the session's undelivered decided requests and marks
+// them delivered: those of this session and of ended earlier sessions in the
+// same worktree (preserving each request's original session_id attribution and
+// never stealing from live sibling sessions).
 //
 // A decision that needs no follow-up (WP-176: the request said never, or only
 // for other answers) is left for bundled calls, the start of a turn (SessionStart,
 // UserPromptSubmit), and not used to continue an agent at a Stop.
-func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool) ([]*Request, error) {
+//
+// When room > 0 (hooks with Claude Code's 10k additionalContext cap, WP-1869),
+// fitDecisions keeps as many decisions as fit within room bytes of
+// DecisionsText; overflow decisions remain undelivered for the next tool call
+// or turn. If a lone decision still exceeds room after shedding Details and
+// Context, waking ones wait for Stop (which has no 10k cap) while non-waking
+// ones are delivered as a bounded excerpt with a `wp request show` pointer so
+// they are never stranded.
+func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *AgentSession, start, bundled bool, room int) ([]*Request, error) {
 	where, args := decisionsWhere(actor, x, start)
 	ids, err := queryIDs(ctx, t, `SELECT r.id FROM requests r WHERE `+where+` ORDER BY r.id LIMIT 50`, args...)
 	if err != nil || len(ids) == 0 {
@@ -1500,52 +1512,65 @@ func (s *Service) takeDecisions(ctx context.Context, t *tx, actor *Actor, x *Age
 	if err != nil {
 		return nil, err
 	}
+	var quiet []int64
+	for _, r := range list {
+		if r.quiet() {
+			quiet = append(quiet, r.ID)
+		}
+	}
+	if len(quiet) > 0 {
+		// #nosec G202 -- only ? placeholders are joined in
+		if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id IN (`+placeholders(len(quiet))+`)`, append([]any{s.nowMS()}, int64Args(quiet)...)...); err != nil {
+			return nil, err
+		}
+	}
 	if !bundled {
-		var quiet []int64
-		for _, r := range list {
-			if r.quiet() {
-				quiet = append(quiet, r.ID)
-			}
-		}
-		if len(quiet) > 0 {
-			// #nosec G202 -- only ? placeholders are joined in
-			if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE id IN (`+placeholders(len(quiet))+`)`, append([]any{s.nowMS()}, int64Args(quiet)...)...); err != nil {
-				return nil, err
-			}
-		}
 		list = slices.DeleteFunc(list, func(r *Request) bool { return !r.wakes() })
-		ids = ids[:0]
-		for _, r := range list {
-			ids = append(ids, r.ID)
-		}
-		if len(ids) == 0 {
-			return nil, nil
-		}
 	} else {
 		list = slices.DeleteFunc(list, func(r *Request) bool { return r.quiet() })
 	}
+	if room > 0 && len(list) > 0 {
+		list = fitDecisions(list, room)
+	}
+	ids = ids[:0]
+	for _, r := range list {
+		ids = append(ids, r.ID)
+	}
+	if len(ids) == 0 {
+		return nil, nil
+	}
 	// #nosec G202 -- only ? placeholders are joined in
-	if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE id IN (`+placeholders(len(ids))+`)`, append([]any{s.nowMS()}, int64Args(ids)...)...); err != nil {
+	if _, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE id IN (`+placeholders(len(ids))+`)`, append([]any{s.nowMS()}, int64Args(ids)...)...); err != nil {
 		return nil, err
 	}
 	return list, nil
 }
 
-// decisionsWhere selects the decisions takeDecisions gives: the session's
-// (at a start, also those of earlier sessions in its worktree) not told yet.
-func decisionsWhere(actor *Actor, x *AgentSession, start bool) (string, []any) {
+// decisionSessionScopeSQL matches requests owned by sessionID or by an ended
+// earlier session of the same user in the same worktree (machine + cwd), so
+// SessionStart overflow from an ended session stays deliverable by later hooks
+// without rewriting requests.session_id or stealing from live sibling sessions.
+func decisionSessionScopeSQL(col string, sessionID, userID int64) (string, []any) {
+	return `(` + col + ` = ? OR ` + col + ` IN (` +
+		`SELECT prev.id FROM agent_sessions prev ` +
+		`JOIN agent_sessions cur ON cur.id = ? ` +
+		`WHERE prev.user_id = ? AND cur.user_id = ? ` +
+		`AND cur.cwd != '' AND prev.machine = cur.machine AND prev.cwd = cur.cwd ` +
+		`AND prev.state = 'ended'))`, []any{sessionID, sessionID, userID, userID}
+}
+
+// decisionsWhere selects the decisions takeDecisions, SessionBundle, and
+// SessionOutstanding give: the session's own undelivered decided requests plus
+// those of ended earlier sessions in the same worktree.
+func decisionsWhere(actor *Actor, x *AgentSession, _ bool) (string, []any) {
 	where := `r.user_id = ? AND r.decided_at IS NOT NULL AND r.delivered_at IS NULL AND r.via = '' AND r.state IN (` + placeholders(len(decidedStates)) + `)`
 	args := []any{actor.ID()}
 	for _, st := range decidedStates {
 		args = append(args, st)
 	}
-	if start && x.Cwd != "" {
-		where += ` AND (r.session_id = ? OR r.session_id IN (SELECT id FROM agent_sessions WHERE user_id = ? AND machine = ? AND cwd = ?))`
-		args = append(args, x.ID, actor.ID(), x.Machine, x.Cwd)
-	} else {
-		where += ` AND r.session_id = ?`
-		args = append(args, x.ID)
-	}
+	scopeSQL, scopeArgs := decisionSessionScopeSQL("r.session_id", x.ID, actor.ID())
+	where += ` AND ` + scopeSQL
+	args = append(args, scopeArgs...)
 	return where, args
 }
 
@@ -1723,6 +1748,8 @@ func DecisionsText(list []*Request) string {
 		if r.Note != "" {
 			fmt.Fprintf(&b, "Their note: %s\n", r.Note)
 		}
+		writeDecisionContext(&b, r)
+		ranCells := false
 		if r.Kind == RequestCommand || r.Kind == RequestAction {
 			for _, c := range r.Cells {
 				if len(c.Runs) == 0 {
@@ -1732,6 +1759,7 @@ func DecisionsText(list []*Request) string {
 				if run.State == "queued" || run.State == "running" {
 					continue
 				}
+				ranCells = true
 				code := "?"
 				if run.ExitCode != nil {
 					code = strconv.Itoa(*run.ExitCode)
@@ -1739,8 +1767,79 @@ func DecisionsText(list []*Request) string {
 				fmt.Fprintf(&b, "$ %s  (exit %s)\n%s\n", excerpt(run.Command, 200), code, tail(run.Output, 1500))
 			}
 		}
+		if !ranCells && (r.Kind == RequestCommand || r.Kind == RequestAction) && len(r.Cells) > 0 {
+			for _, c := range r.Cells[:min(len(r.Cells), 5)] {
+				if cmd := strings.TrimSpace(c.Command); cmd != "" {
+					fmt.Fprintf(&b, "Command: %s\n", excerpt(cmd, 200))
+				}
+			}
+		}
 	}
-	return b.String()
+	out := b.String()
+	if len(list) == 1 && list[0].truncateDecisionTo > 0 && len(out) > list[0].truncateDecisionTo {
+		ref := cmp(list[0].Code, list[0].Ref)
+		suffix := fmt.Sprintf("\n... (truncated to fit hook context; run `wp request show %s` for the full decision)\n", ref)
+		if keep := list[0].truncateDecisionTo - len(suffix); keep > 0 {
+			out = trimBytesUTF8(out, keep) + suffix
+		}
+	}
+	return out
+}
+
+// decisionDetailsMax bounds the request body included in DecisionsText so the
+// agent has the context it filed (saving a follow-up `wp request show` turn,
+// WP-1869) while multiple decisions still fit comfortably within hook context
+// limits.
+const decisionDetailsMax = 1200
+
+// writeDecisionContext appends concise request context (linked task, session
+// branch/worktree, request body details, and changed file paths) so the agent
+// can act on a decision without spending a turn calling `wp request show`.
+func writeDecisionContext(b *strings.Builder, r *Request) {
+	if r.omitDecisionContext {
+		return
+	}
+	var meta []string
+	if r.Issue != nil && r.Issue.Key != "" {
+		meta = append(meta, "task "+r.Issue.Key)
+	}
+	if r.Session != nil {
+		if r.Session.Branch != "" {
+			meta = append(meta, "branch "+r.Session.Branch)
+		}
+		if r.Session.Cwd != "" {
+			meta = append(meta, r.Session.Cwd)
+		}
+	}
+	if len(meta) > 0 {
+		fmt.Fprintf(b, "Context: %s\n", strings.Join(meta, " · "))
+	}
+	if !r.Auto && !r.omitDecisionDetails {
+		if body := strings.TrimSpace(r.Body); body != "" {
+			fmt.Fprintf(b, "Details: %s\n", excerpt(body, decisionDetailsMax))
+		}
+	}
+	if r.Kind == RequestChange && len(r.Files) > 0 {
+		shown := min(len(r.Files), 10)
+		paths := make([]string, 0, shown)
+		for _, f := range r.Files[:shown] {
+			tag := ""
+			switch {
+			case f.Delete:
+				tag = " (delete)"
+			case f.New:
+				tag = " (new)"
+			case f.Additions > 0 || f.Deletions > 0:
+				tag = fmt.Sprintf(" (+%d/-%d)", f.Additions, f.Deletions)
+			}
+			paths = append(paths, f.Path+tag)
+		}
+		line := strings.Join(paths, ", ")
+		if len(r.Files) > shown {
+			line += fmt.Sprintf(" and %d more", len(r.Files)-shown)
+		}
+		fmt.Fprintf(b, "Files: %s\n", line)
+	}
 }
 
 // tail is the last n bytes of s, on a line boundary where possible.
