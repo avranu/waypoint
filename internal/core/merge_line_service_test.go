@@ -586,16 +586,23 @@ func TestLineCandidateWithUnreadableRunsDoesNotPass(t *testing.T) {
 }
 
 // WP-2218: a run Forgejo still calls running whose upstream job failed and
-// whose rest is stuck "blocked" never ends, so it doesn't hold a candidate
-// with green checks; one with a job still waiting does.
-func TestLineCandidateIsNotHeldByAStuckBlockedRun(t *testing.T) {
+// whose rest is stuck "blocked" never ends: it fails the candidate even when
+// every check is green (the failed job's runner died before posting one),
+// unless a newer run of its workflow replaced it or the line just re-ran it.
+// One with a job still waiting holds the candidate.
+func TestLineCandidateFailsOnAStuckBlockedRun(t *testing.T) {
 	for _, c := range []struct {
-		name string
-		jobs []string
-		held bool
+		name     string
+		jobs     []string
+		newer    bool
+		rerun    bool
+		want     string
+		wantNote string
 	}{
-		{"failed and blocked", []string{"failure", "blocked"}, false},
-		{"failed and waiting", []string{"failure", "waiting"}, true},
+		{name: "failed and blocked", jobs: []string{"failure", "blocked"}, want: candFailed, wantNote: "validate failed in run #1"},
+		{name: "failed and waiting", jobs: []string{"failure", "waiting"}, want: candRunning},
+		{name: "just re-run", jobs: []string{"failure", "blocked"}, rerun: true, want: candRunning},
+		{name: "replaced by a newer run", jobs: []string{"failure", "blocked"}, newer: true, want: candPassed},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			se := newStackEnv(t)
@@ -610,15 +617,25 @@ func TestLineCandidateIsNotHeldByAStuckBlockedRun(t *testing.T) {
 			se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
 			se.sg.trees = map[string]string{"3e7000000": treeA}
 			st := se.stacks()[0]
+			if c.rerun {
+				st.RerunAt = se.s.nowMS()
+			}
 			fg.mu.Lock()
 			fg.runs = []ActionRun{{ID: 90, Index: 1, Status: "running", CommitSHA: st.CommitSHA, WorkflowID: "other.yml"}}
+			if c.newer {
+				fg.runs = append(fg.runs, ActionRun{ID: 91, Index: 2, Status: "success", CommitSHA: st.CommitSHA, WorkflowID: "other.yml"})
+			}
 			for i, s := range c.jobs {
-				fg.jobs[90] = append(fg.jobs[90], ActionJob{ID: int64(900 + i), Status: s})
+				name := "gate"
+				if i == 0 {
+					name = "validate"
+				}
+				fg.jobs[90] = append(fg.jobs[90], ActionJob{ID: int64(900 + i), Name: name, Status: s})
 			}
 			fg.mu.Unlock()
 			got := se.s.pollCand(se.ctx, se.f, st)
-			if held := got.state == candRunning; held != c.held {
-				t.Errorf("poll %+v, held by the run = %v, want %v", got, held, c.held)
+			if got.state != c.want || !strings.Contains(got.note, c.wantNote) {
+				t.Errorf("poll %+v, want state %s with note %q", got, c.want, c.wantNote)
 			}
 		})
 	}

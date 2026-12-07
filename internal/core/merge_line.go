@@ -789,14 +789,26 @@ func (s *Service) pollCand(ctx context.Context, f *Forge, st *queueStack) candPo
 			s.log.WarnContext(ctx, "read the runs of a candidate", "candidate", st.ID, "err", err)
 			return overdue("its runs couldn't be read")
 		}
+		counting := countingRuns(runs)
 		for _, r := range runs {
-			if !runDone(r.Status) {
-				// WP-2218: a failed run whose rest is stuck "blocked" never ends.
-				if jobs, jerr := al.ActionJobs(ctx, f, st.Repo, r.ID); jerr == nil && runTerminalFailed(jobs) {
+			if runDone(r.Status) {
+				continue
+			}
+			// WP-2218: a run whose upstream job failed and whose rest is
+			// stuck "blocked" never ends, and it failed: the candidate fails
+			// with it even when no check stands for the failed job (its
+			// runner died before posting one). A run a newer one of its
+			// workflow replaced doesn't count.
+			if jobs, jerr := al.ActionJobs(ctx, f, st.Repo, r.ID); jerr == nil && runTerminalFailed(jobs) {
+				if cr, ok := counting[runGroup(r)]; ok && cr.ID != r.ID {
 					continue
 				}
-				return overdue("its run hasn't ended")
+				if rerunning {
+					return running
+				}
+				return candPoll{state: candFailed, note: stuckRunNote(r, jobs), check: CommitCheck{URL: r.HTMLURL}}
 			}
+			return overdue("its run hasn't ended")
 		}
 	}
 	if !ran {
@@ -833,6 +845,25 @@ func (s *Service) pollCand(ctx context.Context, f *Forge, st *queueStack) candPo
 	st.Tree, st.RunURL = tree, runURL
 	s.log.InfoContext(ctx, "candidate passed", "repo", st.Repo, "base", st.BaseRef, "candidate", st.ID, "heads", headNumbers(st.Heads))
 	return candPoll{state: candPassed}
+}
+
+// stuckRunNote says why a candidate failed on run r, which failed with its
+// other jobs stuck "blocked" (WP-2218): the jobs that failed, by name.
+func stuckRunNote(r ActionRun, jobs []ActionJob) string {
+	var failed []string
+	for _, j := range jobs {
+		switch strings.ToLower(j.Status) {
+		case "failure", "cancelled", "canceled":
+			if j.Name != "" {
+				failed = append(failed, j.Name)
+			}
+		}
+	}
+	note := fmt.Sprintf("run #%d failed and its other jobs can't start", r.Index)
+	if len(failed) > 0 {
+		note = strings.Join(failed, ", ") + " failed in run #" + strconv.FormatInt(r.Index, 10) + " and its other jobs can't start"
+	}
+	return note
 }
 
 func headNumbers(heads []stackHead) string {
