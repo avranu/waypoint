@@ -99,6 +99,9 @@ func (s *Service) compactForReview(ctx context.Context, st *stepRow, x *AgentSes
 				if now-last.finishedAt < reviewCompactWait.Milliseconds() {
 					return
 				}
+				if len(prior) >= reviewCompactMaxTries {
+					return
+				}
 				// The previous /compact was typed over reviewCompactWait ago
 				// and never produced a SessionStart(compact); clear stale
 				// warmReview so we can retry (or let KeepCachesWarm act).

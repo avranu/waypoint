@@ -511,7 +511,7 @@ func (s *Service) hasPendingReview(ctx context.Context, id int64) bool {
 // when agent_sessions.model is empty, so cache pricing uses the actual model.
 func (s *Service) sessionWarmModel(ctx context.Context, userID int64, machine, cliID string) string {
 	var m string
-	if err := s.db.R.QueryRowContext(ctx, `SELECT model FROM fact_model_calls WHERE session = ? AND user_id = ? AND machine = ? AND model IS NOT NULL AND model != '' ORDER BY seq DESC LIMIT 1`,
+	if err := s.db.R.QueryRowContext(ctx, `SELECT model FROM fact_model_calls WHERE session = ? AND user_id = ? AND machine = ? AND sidechain = 0 AND model IS NOT NULL AND model NOT IN ('', '<synthetic>') ORDER BY coalesce(at, 0) DESC, seq DESC LIMIT 1`,
 		cliID, userID, machine).Scan(&m); err != nil {
 		return ""
 	}

@@ -350,8 +350,10 @@ func (s *Service) weighWarm(ctx context.Context, userID int64, w warmWeights, ke
 	}
 	ev, err := s.warmEvidenceFor(ctx, userID, c.Class)
 	if err != nil {
+		// No evidence: pings stay as the rule chose them, but the size checks
+		// below need none, so a too-small compaction still cools.
 		s.log.WarnContext(ctx, "keep-warm evidence", "user", userID, "err", err)
-		return c
+		ev = warmEvidence{}
 	}
 	recent, err := s.warmEvidenceForDays(ctx, userID, c.Class, warmRecentDays)
 	if err != nil {
