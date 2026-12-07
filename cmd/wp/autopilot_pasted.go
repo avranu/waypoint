@@ -1,6 +1,11 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -92,20 +97,18 @@ const (
 	postedKeep          = 24 * time.Hour
 )
 
-// takeRunnerRetry is how long takeRunnerMessage waits again for a busy
-// state lock: past staleLockAge, so an abandoned lock is taken over (a test
-// shortens it).
-var takeRunnerRetry = staleLockAge + time.Second
-
 // noteRunnerMessage records that the runner is about to deliver body to
 // session via inbox or tmux, so UserPromptSubmit does not treat it as a
-// person typing.
-func (c *cli) noteRunnerMessage(session, body string) {
+// person typing. An error means nothing was recorded: the caller must not
+// deliver body, or the hook would take it for a person's prompt and lift a
+// quota guard stop (3081.1).
+func (c *cli) noteRunnerMessage(session, body string) error {
 	if session == "" || strings.TrimSpace(body) == "" || core.IsKeepWarmPing(body) {
-		return
+		return nil
 	}
 	sum := promptSum(body)
-	_ = c.updateState(func(s *State) {
+	return c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
 		if s.Posted == nil {
 			s.Posted = map[string][]postedMessage{}
 		}
@@ -140,6 +143,7 @@ func (c *cli) unnoteRunnerMessage(session, body string) {
 	}
 	sum := promptSum(body)
 	_ = c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
 		list := s.Posted[session]
 		for i := len(list) - 1; i >= 0; i-- {
 			if list[i].Sum == sum {
@@ -155,6 +159,73 @@ func (c *cli) unnoteRunnerMessage(session, body string) {
 	})
 }
 
+// postedTaken is a runner message a prompt hook matched while the state lock
+// was busy, left as a file in postedTakenDir for the next holder of the lock
+// to use up (3081.2): the hook runs before the prompt reaches the model, so it
+// doesn't wait out a busy lock, and until the record is used up matching
+// counts the file as having used it.
+type postedTaken struct {
+	Session string    `json:"session"`
+	Sum     string    `json:"sum"`
+	At      time.Time `json:"at"`
+}
+
+func (c *cli) postedTakenDir() string { return filepath.Join(c.dir, "posted-taken") }
+
+// pendingPostedTaken lists the runner messages hooks matched and couldn't
+// use up: files are every one found (an unreadable one too, so it is
+// cleared), ts the readable ones.
+func (c *cli) pendingPostedTaken() (files []string, ts []postedTaken) {
+	if c.dir == "" {
+		return nil, nil
+	}
+	files, _ = filepath.Glob(filepath.Join(c.postedTakenDir(), "*.json"))
+	slices.Sort(files)
+	for _, f := range files {
+		var t postedTaken
+		if readJSON(f, &t) == nil {
+			ts = append(ts, t)
+		}
+	}
+	return files, ts
+}
+
+// usePosted removes the oldest of session's records matching sum, if one is
+// still kept.
+func usePosted(s *State, session, sum string, now time.Time) {
+	removed := false
+	var kept []postedMessage
+	for _, m := range s.Posted[session] {
+		if now.Sub(m.At) > postedKeep {
+			continue
+		}
+		if !removed && m.Sum == sum {
+			removed = true
+			continue
+		}
+		kept = append(kept, m)
+	}
+	if len(kept) == 0 {
+		delete(s.Posted, session)
+	} else {
+		s.Posted[session] = kept
+	}
+}
+
+// applyPostedTaken uses up the records pending postedTaken files name and
+// removes the files. It runs under the state lock, so no other holder applies
+// the same file twice.
+func (c *cli) applyPostedTaken(s *State) {
+	files, ts := c.pendingPostedTaken()
+	now := time.Now()
+	for _, t := range ts {
+		usePosted(s, t.Session, t.Sum, now)
+	}
+	for _, f := range files {
+		_ = os.Remove(f)
+	}
+}
+
 // takeRunnerMessage reports whether prompt matches a message the runner
 // posted to session and consumes that record.
 func (c *cli) takeRunnerMessage(session, prompt string) bool {
@@ -165,49 +236,53 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if c.dir != "" {
 		st = c.loadState()
 	}
-	list := st.Posted[session]
-	if len(list) == 0 {
+	if len(st.Posted[session]) == 0 {
 		return false
 	}
 	sum := promptSum(prompt)
 	now := time.Now()
-	found := false
-	for _, m := range list {
-		if now.Sub(m.At) <= postedKeep && m.Sum == sum {
-			found = true
-			break
+	// Records a hook already matched behind a busy lock are used up.
+	_, ts := c.pendingPostedTaken()
+	for _, t := range ts {
+		if t.Session == session {
+			usePosted(&st, session, t.Sum, now)
 		}
 	}
-	if !found {
+	if !slices.ContainsFunc(st.Posted[session], func(m postedMessage) bool {
+		return now.Sub(m.At) <= postedKeep && m.Sum == sum
+	}) {
 		return false
 	}
-	take := func(s *State) {
-		cur := s.Posted[session]
-		now := time.Now()
-		removed := false
-		var kept []postedMessage
-		for _, m := range cur {
-			if now.Sub(m.At) > postedKeep {
-				continue
-			}
-			if !removed && m.Sum == sum {
-				removed = true
-				continue
-			}
-			kept = append(kept, m)
-		}
-		if len(kept) == 0 {
-			delete(s.Posted, session)
-		} else {
-			s.Posted[session] = kept
-		}
-	}
 	// The unlocked read matched, so this is the runner's message whether or
-	// not the record can be used up. Wait out a busy state lock (a holder
-	// past staleLockAge is taken over) rather than leave the record for a
-	// person typing the same text later to match (c8273).
-	if c.updateState(take) != nil {
-		_ = c.updateStateWithin(takeRunnerRetry, take)
+	// not the record can be used up now: behind a busy state lock, leave
+	// that to the next holder rather than hold up the prompt (c8273, 3081.2).
+	if c.updateState(func(s *State) {
+		c.applyPostedTaken(s)
+		usePosted(s, session, sum, time.Now())
+	}) != nil {
+		c.notePostedTaken(postedTaken{Session: session, Sum: sum, At: now})
 	}
 	return true
+}
+
+// notePostedTaken leaves t for the next holder of the state lock.
+func (c *cli) notePostedTaken(t postedTaken) {
+	if c.dir == "" {
+		return
+	}
+	b, err := json.Marshal(t)
+	if err != nil {
+		return
+	}
+	dir := c.postedTakenDir()
+	if os.MkdirAll(dir, 0o700) != nil {
+		return
+	}
+	name := fmt.Sprintf("%020d-%s.json", max(t.At.UnixNano(), 0), newNonce())
+	// The temporary name sits outside the glob pendingPostedTaken reads, so
+	// a reader never sees a half-written file.
+	tmp := filepath.Join(dir, ".tmp-"+name)
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, filepath.Join(dir, name))
+	}
 }

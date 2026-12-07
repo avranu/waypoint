@@ -125,6 +125,22 @@ func TestMessageJobPostsToTheSessionsInbox(t *testing.T) {
 	if p.c.takeRunnerMessage("abc-fail", "undelivered news") {
 		t.Error("failed execMessage left Posted digest recorded")
 	}
+	// A message that can't be noted as Waypoint's is not sent: the hook would
+	// take it for a person typing and lift a quota guard stop (3081.1).
+	write(strconv.Itoa(os.Getpid())+".json", map[string]any{"pid": os.Getpid(), "sessionId": "abc-lock", "messagingSocketPath": sock, "status": "idle"})
+	oldWait := stateLockWait
+	stateLockWait = 50 * time.Millisecond
+	t.Cleanup(func() { stateLockWait = oldWait })
+	p4 := newTestProc(t)
+	p4.c.dir = t.TempDir()
+	lock := filepath.Join(p4.c.dir, "state.lock")
+	if err := os.WriteFile(lock, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if o4 := p4.execMessage(context.Background(), newRun(time.Minute), messageJob{CLIID: "abc-lock", Body: "news behind a busy lock"}); o4.State != "failed" || !strings.Contains(o4.Error, "couldn't note") {
+		t.Fatalf("message sent though it couldn't be noted as Waypoint's: %+v", o4)
+	}
+	_ = os.Remove(lock)
 	var msg struct {
 		Type    string `json:"type"`
 		Message struct {

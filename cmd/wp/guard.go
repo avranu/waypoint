@@ -74,6 +74,9 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 	switch {
 	case strings.HasPrefix(p, autopilotPromptMark) || c.isPastedPrompt(id, p):
 		if refusal = c.guardPrompt(id, true); refusal != "" {
+			if !strings.HasPrefix(p, autopilotPromptMark) {
+				refusal = guardMatchRefusal(refusal)
+			}
 			return refusal
 		}
 		_ = c.updateState(func(s *State) {
@@ -92,7 +95,7 @@ func (c *cli) noteAttendanceKind(in hookEventInput, typedKind string, answered b
 	case c.takeRunnerMessage(id, p):
 		if c.guardActive(id) || c.guardStopped(id) != "" {
 			if refusal = c.guardPrompt(id, true); refusal != "" {
-				return refusal
+				return guardMatchRefusal(refusal)
 			}
 		}
 	default:

@@ -371,6 +371,7 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 	t.Setenv("WAYPOINT_SLOT_WAITS", "")
 	t.Setenv("WAYPOINT_HEADLESS", "")
 	t.Setenv("WAYPOINT_START_PROMPT_SUM", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	t.Setenv("TMUX", "")
 	t.Setenv("TMUX_PANE", "")
 
@@ -396,11 +397,11 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
 			return true
 		})
-		if out := submit(c, "s-stop", autopilotReviewMark+"WP-1: findings"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-stop") != "hours" {
+		if out := submit(c, "s-stop", autopilotReviewMark+"WP-1: findings"); !strings.Contains(out, "takes no prompts from automation") || strings.Contains(out, "other words") || c.guardStopped("s-stop") != "hours" {
 			t.Fatalf("autopilot review on stopped session: %q, stopped %q", out, c.guardStopped("s-stop"))
 		}
 		c.notePastedPrompt("s-stop", "WP-2", "Handle WP-2.")
-		if out := submit(c, "s-stop", "Handle WP-2."); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-stop") != "hours" {
+		if out := submit(c, "s-stop", "Handle WP-2."); !strings.Contains(out, "takes no prompts from automation") || !strings.Contains(out, "other words") || c.guardStopped("s-stop") != "hours" {
 			t.Fatalf("autopilot task prompt on stopped session: %q, stopped %q", out, c.guardStopped("s-stop"))
 		}
 		if out := submit(c, "s-stop", "...did you stop? What happened?"); out != "" || c.guardStopped("s-stop") != "" {
@@ -458,25 +459,33 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		}
 	})
 
-	t.Run("legacy followup session without start prompt sum", func(t *testing.T) {
-		t.Setenv("WAYPOINT_UNATTENDED", "1")
-		t.Setenv("WAYPOINT_FOLLOWUP", "42")
-		c := &cli{dir: t.TempDir()}
-
-		if out := submit(c, "s-leg", "Initial automated prompt"); out != "" {
-			t.Fatalf("legacy turn 1 refused: %q", out)
-		}
-		var st burnState
-		if err := readJSON(c.burnPath("s-leg"), &st); err != nil || st.Guard == nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
-			t.Fatalf("legacy turn 1 not counted as automation: %+v (%v)", st.Guard, err)
-		}
-		c.withBurnState("s-leg", func(st *burnState) bool {
-			st.Guard.Stopped = "hours"
-			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
-			return true
-		})
-		if out := submit(c, "s-leg", "...did you stop? What happened?"); out != "" || c.guardStopped("s-leg") != "" {
-			t.Fatalf("attached person refused in legacy followup session: %q, stopped %q", out, c.guardStopped("s-leg"))
+	t.Run("person's first prompt into a fresh autopilot or follow-up session is theirs (3081.4)", func(t *testing.T) {
+		for _, tc := range []struct{ name, followup, session string }{
+			{"autopilot tmux", "", "s-first-ap"},
+			{"attached follow-up", "42", "s-first-fu"},
+			{"legacy follow-up without start prompt sum", "42", "s-first-leg"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("WAYPOINT_UNATTENDED", "1")
+				t.Setenv("WAYPOINT_FOLLOWUP", tc.followup)
+				// autopilotEnv gives the session its own id; a background
+				// session's hooks see none.
+				if tc.followup == "" {
+					t.Setenv("WAYPOINT_SESSION", tc.session)
+				}
+				c := &cli{dir: t.TempDir()}
+				_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{tc.session: guardT0} })
+				if out := submit(c, tc.session, "...did you stop? What happened?"); out != "" {
+					t.Fatalf("person's first prompt refused: %q", out)
+				}
+				var st burnState
+				if err := readJSON(c.burnPath(tc.session), &st); err != nil || st.Guard == nil || !st.Guard.Person || !st.Guard.AutoAt.IsZero() {
+					t.Fatalf("person's first prompt counted as automation: %+v (%v)", st.Guard, err)
+				}
+				if _, ok := c.loadState().Unattended[tc.session]; ok {
+					t.Fatal("person's first prompt kept the Unattended mark")
+				}
+			})
 		}
 	})
 
@@ -512,6 +521,8 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		t.Setenv("WAYPOINT_UNATTENDED", "1")
 		t.Setenv("WAYPOINT_FOLLOWUP", "42")
 		t.Setenv("WAYPOINT_START_PROMPT_SUM", promptSum("parent prompt"))
+		// The parent's commands carry its id (CLAUDE_ENV_FILE), and so does the child.
+		t.Setenv("WAYPOINT_SESSION", "s-parent")
 		c := &cli{dir: t.TempDir()}
 		if out := submit(c, "s-child", "child automated prompt"); out != "" {
 			t.Fatalf("nested turn 1 refused: %q", out)
@@ -535,7 +546,7 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		})
 		news := "Waypoint, news: PR #721 checks failed."
 		c.noteRunnerMessage("s-inbox-stop", news)
-		if out := submit(c, "s-inbox-stop", news); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-inbox-stop") != "hours" {
+		if out := submit(c, "s-inbox-stop", news); !strings.Contains(out, "takes no prompts from automation") || !strings.Contains(out, "other words") || c.guardStopped("s-inbox-stop") != "hours" {
 			t.Fatalf("inbox message lifted stop: %q, stopped %q", out, c.guardStopped("s-inbox-stop"))
 		}
 
@@ -615,6 +626,11 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if out := submit(c, "s-cron", cronPrompt); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-cron") != "hours" {
 			t.Fatalf("cron prompt lifted stop: %q, stopped %q", out, c.guardStopped("s-cron"))
 		}
+		// A person may have typed those words: the refusal says how to get
+		// through, since the record stays (3081.3).
+		if out := submit(c, "s-cron", cronPrompt); !strings.Contains(out, "put it in other words") {
+			t.Fatalf("refusal of a prompt matching a scheduled one does not tell a person what to do: %q", out)
+		}
 
 		// A real typed question from a person still lifts the stop.
 		if out := submit(c, "s-cron", "...did you stop? What happened?"); out != "" || c.guardStopped("s-cron") != "" {
@@ -628,10 +644,13 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		t.Setenv("TMUX_PANE", "%7")
 		c := &cli{dir: t.TempDir()}
 
-		// Fresh child session spawned inside an autopilot tmux pane stays guarded on Turn 1.
+		// Fresh child session spawned inside an autopilot tmux pane (it
+		// inherits the parent's CLAUDE_CODE_SESSION_ID) stays guarded on Turn 1.
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "s-tmux-parent")
 		if out := submit(c, "s-tmux-child", "automated child prompt"); out != "" {
 			t.Fatalf("fresh tmux child refused: %q", out)
 		}
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 		var childSt burnState
 		if err := readJSON(c.burnPath("s-tmux-child"), &childSt); err != nil || childSt.Guard == nil || childSt.Guard.Person || childSt.Guard.AutoAt.IsZero() {
 			t.Fatalf("fresh tmux child counted as person: %+v (%v)", childSt.Guard, err)
@@ -864,28 +883,76 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 	})
 
 	t.Run("lock failure paths in guardUserPrompt and takeRunnerMessage", func(t *testing.T) {
-		// Unopenable lock path (a directory) forces lockFile to fail immediately.
+		// Hold the lock changeState takes (state.lock; a fresh one is never
+		// taken over), so the busy-lock path really runs (3081.5).
 		c := &cli{dir: t.TempDir()}
 		news := "automated notice"
-		c.noteRunnerMessage("s-lock", news)
-		stateLock := filepath.Join(c.dir, "state.json.lock")
-		_ = os.Remove(stateLock)
-		if err := os.MkdirAll(stateLock, 0o700); err != nil {
+		if err := c.noteRunnerMessage("s-lock", news); err != nil {
 			t.Fatal(err)
 		}
-		oldRetry := takeRunnerRetry
-		takeRunnerRetry = 0
-		t.Cleanup(func() { takeRunnerRetry = oldRetry })
-		if !c.takeRunnerMessage("s-lock", news) {
-			t.Fatal("takeRunnerMessage failed open when state.json.lock could not be acquired")
+		oldWait := stateLockWait
+		stateLockWait = 50 * time.Millisecond
+		t.Cleanup(func() { stateLockWait = oldWait })
+		stateLock := filepath.Join(c.dir, "state.lock")
+		if err := os.WriteFile(stateLock, nil, 0o600); err != nil {
+			t.Fatal(err)
 		}
-		// Once the lock frees, the retry uses the record up (c8273).
+		if c.updateState(func(*State) {}) == nil {
+			t.Fatal("state.lock held, yet updateState took it")
+		}
+		// Nothing can be noted behind the busy lock, and the runner is told (3081.1).
+		if err := c.noteRunnerMessage("s-lock-note", news); err == nil {
+			t.Fatal("noteRunnerMessage reported success behind a held state lock")
+		}
+		// The hook matches the record without waiting out the lock (3081.2)...
+		start := time.Now()
+		if !c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("takeRunnerMessage failed open when state.lock could not be acquired")
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("takeRunnerMessage held up the prompt %v behind a busy lock", d)
+		}
+		// ...and counts it used up: the same words again are a person's (c8273).
+		if c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("a runner message matched twice behind a busy lock")
+		}
+		if files, _ := c.pendingPostedTaken(); len(files) != 1 {
+			t.Fatalf("pending taken files = %v, want one", files)
+		}
+		// The next holder of the lock uses the record up and clears the file.
 		_ = os.Remove(stateLock)
-		takeRunnerRetry = time.Second
-		c.noteRunnerMessage("s-lock2", news)
+		if err := c.noteRunnerMessage("s-other", "other news"); err != nil {
+			t.Fatal(err)
+		}
+		if list := c.loadState().Posted["s-lock"]; len(list) != 0 {
+			t.Fatalf("matched record left after the lock freed: %+v", list)
+		}
+		if files, _ := c.pendingPostedTaken(); len(files) != 0 {
+			t.Fatalf("pending taken files left after the lock holder applied them: %v", files)
+		}
+		// With the lock free, the record is used up at once.
+		if err := c.noteRunnerMessage("s-lock2", news); err != nil {
+			t.Fatal(err)
+		}
 		if !c.takeRunnerMessage("s-lock2", news) || len(c.loadState().Posted["s-lock2"]) != 0 {
 			t.Fatalf("takeRunnerMessage left its record: %+v", c.loadState().Posted["s-lock2"])
 		}
+		// Through the hook: news on a stopped session is refused behind a busy
+		// state lock too, and the stop stands.
+		c.withBurnState("s-lock3", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		if err := c.noteRunnerMessage("s-lock3", news); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateLock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c, "s-lock3", news); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-lock3") != "hours" {
+			t.Fatalf("news behind a busy state lock lifted the stop: %q, stopped %q", out, c.guardStopped("s-lock3"))
+		}
+		_ = os.Remove(stateLock)
 
 		c2 := &cli{dir: t.TempDir()}
 		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock": guardT0} })
@@ -900,10 +967,11 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		if _, ok := c2.loadState().Unattended["s-burnlock"]; ok {
 			t.Fatal("plain person prompt did not clear Unattended on burn lock error")
 		}
-		// A fresh unattended session preserves Unattended when burn lock fails
+		// A fresh nested session preserves Unattended when burn lock fails
 		// (a session a person already typed in would not: their prompt,
 		// deferred past the lock, counts).
 		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_SESSION", "s-parent")
 		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock2": guardT0} })
 		if err := os.MkdirAll(c2.burnPath("s-burnlock2")+".lock", 0o700); err != nil {
 			t.Fatal(err)
@@ -913,6 +981,19 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		}
 		if _, ok := c2.loadState().Unattended["s-burnlock2"]; !ok {
 			t.Fatal("unattended prompt cleared Unattended when burn lock failed")
+		}
+		// A person's first prompt into a fresh autopilot session is theirs
+		// behind a held burn lock too (3081.4).
+		t.Setenv("WAYPOINT_SESSION", "")
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock3": guardT0} })
+		if err := os.MkdirAll(c2.burnPath("s-burnlock3")+".lock", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c2, "s-burnlock3", "what are you doing?"); out != "" {
+			t.Fatalf("person's first prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock3"]; ok {
+			t.Fatal("person's first prompt behind a held burn lock kept the Unattended mark")
 		}
 
 		// Stopped session with held burn lock still refuses definite automation (startSum & due cron)

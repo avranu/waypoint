@@ -745,7 +745,9 @@ func TestGuardAutopilotMark(t *testing.T) {
 	_, repo := guardTestSite(t)
 	cfg := t.TempDir()
 	t.Setenv("WAYPOINT_CONFIG_DIR", cfg)
-	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD"} {
+	// A runner job's own markers (the test may run in one) would make every
+	// prompt automation's (personCanType).
+	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD", runnerJobEnv, slotWaitsEnv, headlessJobEnv, startPromptSumEnv} {
 		t.Setenv(k, "")
 	}
 	fresh := func() *cli { c := &cli{dir: cfg}; c.state = c.loadState(); return c }

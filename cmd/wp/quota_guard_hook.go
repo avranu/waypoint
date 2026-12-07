@@ -842,20 +842,22 @@ func guardCronDue(cr guardCron, sum string, now time.Time) bool {
 // inRunnerJob or WAYPOINT_HEADLESS) no person can type, so every prompt is
 // automation's. Scheduled wake-ups (CronCreate / ScheduleWakeup) and any
 // prompt matching startPromptSumEnv (including a resubmitted launch prompt)
-// also stay automation's. In a fresh WAYPOINT_UNATTENDED / WAYPOINT_FOLLOWUP
-// session with no prior guard state, the first non-matching prompt is treated
-// as automation so a headless child (`claude -p`) started inside an autopilot
-// pane cannot slip past the guard; once active or stopped, any non-matching
-// prompt is treated as a person typing — including into an autopilot
-// tmux/--rc session or an attached background session — taking the session
-// back and lifting any stop.
+// also stay automation's; when that refuses one on a stopped session, the
+// refusal says so (guardMatchRefusal), since a person may have typed the same
+// words. A nested session (nestedSession: a `claude -p` an agent ran) under
+// WAYPOINT_UNATTENDED / WAYPOINT_FOLLOWUP keeps its first prompt automation's. Any other prompt is a person typing,
+// including the first one into an autopilot tmux/--rc session or an attached
+// background session (2902.11 / 3081.4): it takes the session back and lifts
+// any stop.
 func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bool) {
 	if !personCanType() {
 		return c.guardPrompt(session, true), true
 	}
 	sum := promptSum(prompt)
 	startSum := os.Getenv(startPromptSumEnv)
-	unattendedEnv := os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1"
+	// A fresh nested session that inherited the unattended marks keeps its
+	// first prompt automation's; nobody types into it.
+	nested := (os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1") && nestedSession(session)
 	now := burnNow()
 	policy, hold := c.guardNow(now)
 	ran := false
@@ -876,6 +878,9 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 			if c.guardActive(session) || g.Stopped != "" {
 				changed = applyGuardPrompt(g, policy, hold, now, cost, true, &refusal)
 			}
+			if refusal != "" {
+				refusal = guardMatchRefusal(refusal)
+			}
 			// Only consume a one-shot once it is actually delivered (refusal == "");
 			// while a stop refuses it, keep the record so a person typing the same
 			// text cannot delete it and let the real wake-up later lift the stop
@@ -889,10 +894,14 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		switch {
 		case startSum != "" && startSum == sum:
 			byAuto = true
-		case unattendedEnv:
+		case nested:
 			byAuto = g.AutoAt.IsZero() && !g.Person && g.Stopped == ""
 		}
-		return applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal) || cronMutated
+		changed := applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal)
+		if refusal != "" {
+			refusal = guardMatchRefusal(refusal)
+		}
+		return changed || cronMutated
 	})
 	if !ran && c.burnPath(session) != "" {
 		// Burn lock timed out: decide from an unlocked snapshot, as the locked
@@ -909,7 +918,7 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 		switch {
 		case idx >= 0 || (startSum != "" && startSum == sum):
 			if rule := burnStopRule(&st, policy, hold, now); rule != "" {
-				return guardStopRefusal(rule), true
+				return guardMatchRefusal(guardStopRefusal(rule)), true
 			}
 			d.ByAuto = true
 			if idx >= 0 {
@@ -919,13 +928,40 @@ func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bo
 					d.CronSum, d.CronAt = cr.Sum, cr.At
 				}
 			}
-		case unattendedEnv:
+		case nested:
 			d.ByAuto = !readOK || st.Guard == nil || (st.Guard.AutoAt.IsZero() && !st.Guard.Person && st.Guard.Stopped == "")
 		}
 		c.deferGuardPrompt(session, d)
 		return "", d.ByAuto
 	}
 	return refusal, byAuto
+}
+
+// nestedSession: session was started from a command another Claude Code
+// session ran (a `claude -p` an agent started), so nobody types into it. Every
+// command a session runs carries its id (WAYPOINT_SESSION, which
+// rememberSession writes to CLAUDE_ENV_FILE, and CLAUDE_CODE_SESSION_ID), and a
+// child inherits it, while a session's own hooks see neither, or their own id:
+// Waypoint's launchers drop both (sessionEnv, bgSessionEnv) or set the new
+// session's (autopilotEnv). This is what lets a person's first prompt into an
+// autopilot or attached session count as theirs (2902.11 / 3081.4). A session
+// autopilot cleared (/clear: a new id under the old WAYPOINT_SESSION) reads as
+// nested until its first prompt, as every fresh unattended session used to.
+func nestedSession(session string) bool {
+	for _, k := range []string{"WAYPOINT_SESSION", "CLAUDE_CODE_SESSION_ID"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session {
+			return true
+		}
+	}
+	return false
+}
+
+// guardMatchRefusal is refusal for a prompt that counted as automation's only
+// because its words match a prompt the session scheduled, was started with or
+// was sent: a person may have typed the same words, and other words get
+// through (3081.3).
+func guardMatchRefusal(refusal string) string {
+	return refusal + " If you typed this yourself, put it in other words: it has the same words as a prompt this session scheduled, was started with or was sent by Waypoint, so it counted as automation's."
 }
 
 // personCanType: a person can type into this session — their own (including

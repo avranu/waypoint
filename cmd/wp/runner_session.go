@@ -272,7 +272,11 @@ func (p *runnerProc) execMessage(ctx context.Context, run *jobRun, in messageJob
 		return failed("the session published no peer key (%s), which its inbox needs here", filepath.Join(dir, "sessions", strconv.Itoa(s.PID)+".*.key"))
 	}
 	if !in.FromPerson {
-		p.c.noteRunnerMessage(in.CLIID, in.Body)
+		// Unrecorded, the session's hook would take it for a person typing
+		// and lift a quota guard stop (3081.1): fail, and the batch is sent again.
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before sending it: %v", err)
+		}
 	}
 	reply, err := postInbox(ctx, s.Socket, inboxLines(token, in.Body))
 	if err != nil {
@@ -329,7 +333,9 @@ func (p *runnerProc) execTypeBody(ctx context.Context, run *jobRun, in messageJo
 		return *held
 	}
 	if !in.FromPerson {
-		p.c.noteRunnerMessage(in.CLIID, in.Body)
+		if err := p.c.noteRunnerMessage(in.CLIID, in.Body); err != nil {
+			return failed("couldn't note the message as Waypoint's before typing it: %v", err)
+		}
 	}
 	undo := func() {
 		if !in.FromPerson {

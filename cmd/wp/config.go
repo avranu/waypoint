@@ -449,8 +449,12 @@ func (c *cli) loadState() State {
 // updateState re-reads the state, applies change and saves it, under a
 // lock file so concurrent hooks and commands don't overwrite each other.
 func (c *cli) updateState(change func(*State)) error {
-	return c.updateStateWithin(5*time.Second, change)
+	return c.updateStateWithin(stateLockWait, change)
 }
+
+// stateLockWait is how long updateState waits for the state lock (a test
+// shortens it).
+var stateLockWait = 5 * time.Second
 
 // updateStateWithin is updateState waiting at most wait for the lock; wait <= 0
 // tries once.
