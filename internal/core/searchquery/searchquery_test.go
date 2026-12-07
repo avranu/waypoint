@@ -234,3 +234,56 @@ func TestMatchesTextEvaluator(t *testing.T) {
 		t.Error("expected non-match without login or signup")
 	}
 }
+
+// c8381: a negated or OR'd term with nothing matchable (unquoted "/") is
+// skipped in memory as buildNodeSQL drops it, instead of flipping the result.
+func TestMatchesTextSkipsUnmatchableTerms(t *testing.T) {
+	if !Parse(`foo -/`).MatchesText("foo bar") {
+		t.Error(`foo -/ should match "foo bar" like foo does`)
+	}
+	if Parse(`foo OR /`).MatchesText("bar baz") {
+		t.Error(`foo OR / should not match text without foo`)
+	}
+	if !Parse(`foo OR /`).MatchesText("foo") {
+		t.Error(`foo OR / should match foo`)
+	}
+}
+
+// c8382: a pure-negation query keeps nested NOTs, so -(a -b) excludes only
+// rows with a and without b.
+func TestPureNegationKeepsNestedNot(t *testing.T) {
+	docs := []struct{ key, title, body string }{
+		{"WP-1", "alpha only", ""},
+		{"WP-2", "alpha beta", ""},
+		{"WP-3", "gamma", ""},
+	}
+	db := openTestFTS(t, docs)
+	p := Parse(`-(alpha -beta)`)
+	var rows *sql.Rows
+	var err error
+	switch {
+	case p.ExcludeFTS != "":
+		rows, err = db.Query(`SELECT key FROM issue_search WHERE rowid NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?) ORDER BY rowid`, p.ExcludeFTS)
+	case p.NeedsSQLFilter:
+		cond, args := p.SQLFilter("issue_search", "rowid")
+		rows, err = db.Query(`SELECT key FROM issue_search WHERE `+cond+` ORDER BY rowid`, args...)
+	default:
+		t.Fatalf("no filter for pure negation: %+v", p)
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var got []string
+	for rows.Next() {
+		var k string
+		_ = rows.Scan(&k)
+		got = append(got, k)
+	}
+	if len(got) != 2 || got[0] != "WP-2" || got[1] != "WP-3" {
+		t.Errorf("-(alpha -beta) = %v, want [WP-2 WP-3] (ExcludeFTS=%q)", got, p.ExcludeFTS)
+	}
+	if !p.MatchesText("alpha beta") || p.MatchesText("alpha only") {
+		t.Error("MatchesText disagrees with the FTS exclusion")
+	}
+}

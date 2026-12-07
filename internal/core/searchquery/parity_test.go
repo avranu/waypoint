@@ -64,6 +64,9 @@ func TestGoTypeScriptSearchMatchParity(t *testing.T) {
 		`(`,
 		`"->"`,
 		`café`,
+		`foo -/`,
+		`foo OR /`,
+		`-(foo -zzz)`,
 	}
 
 	payload, err := json.Marshal(map[string]any{

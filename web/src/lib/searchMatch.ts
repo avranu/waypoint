@@ -315,16 +315,38 @@ function termMatches(text: string, quoted: boolean, lowerHaystack: string): bool
   return lowerHaystack.includes(needle) || containsTokenPrefix(lowerHaystack, needle)
 }
 
-function evalNode(node: Node, lowerHaystack: string): boolean {
+// evalNode mirrors Go searchquery.evalNode: it returns null for a node with no
+// matchable term (an unquoted "/" or "-"), which parents skip, so `foo -/`
+// means `foo` here as it does on the server.
+function evalNode(node: Node, lowerHaystack: string): boolean | null {
   switch (node.kind) {
     case 'term':
+      if (!hasMatchableNode(node)) return null
       return termMatches(node.text, node.quoted, lowerHaystack)
-    case 'not':
-      return !evalNode(node.inner, lowerHaystack)
-    case 'and':
-      return node.children.every((c) => evalNode(c, lowerHaystack))
-    case 'or':
-      return node.children.some((c) => evalNode(c, lowerHaystack))
+    case 'not': {
+      const inner = evalNode(node.inner, lowerHaystack)
+      return inner === null ? null : !inner
+    }
+    case 'and': {
+      let counted = false
+      for (const c of node.children) {
+        const m = evalNode(c, lowerHaystack)
+        if (m === null) continue
+        counted = true
+        if (!m) return false
+      }
+      return counted ? true : null
+    }
+    case 'or': {
+      let counted = false
+      for (const c of node.children) {
+        const m = evalNode(c, lowerHaystack)
+        if (m === null) continue
+        counted = true
+        if (m) return true
+      }
+      return counted ? false : null
+    }
   }
 }
 
@@ -348,7 +370,7 @@ export function scoreMatch(plan: SearchPlan, label: string, keywords = ''): numb
   const lAll = keywords ? `${lLabel} ${keywords.toLowerCase()}` : lLabel
   if (!plan.raw) return 1
   if (!plan.expr || !hasMatchableNode(plan.expr)) return -1
-  if (!evalNode(plan.expr, lAll)) return -1
+  if (evalNode(plan.expr, lAll) !== true) return -1
 
   const lRaw = plan.rawExact.toLowerCase()
   const lOrig = plan.raw.toLowerCase()

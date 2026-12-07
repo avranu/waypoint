@@ -623,8 +623,15 @@ func compileFTSPlan(p *Plan) {
 		return
 	}
 	// Check if the expression is pure negation (e.g. "-draft", "NOT (a OR b)").
+	// The excluded expression keeps its own nested NOTs: `-(a -b)` excludes
+	// "a without b", not every "a". When FTS5 cannot express the inner
+	// expression, fall back to SQL boolean composition.
 	if neg, ok := pureNegationInner(p.Expr); ok {
-		if m, valid := compileFTSPositiveOnly(neg); valid && m != "" {
+		m, valid := compileFTSNode(neg)
+		switch {
+		case !valid:
+			p.NeedsSQLFilter = true
+		case m != "":
 			p.ExcludeFTS = m
 		}
 		return
@@ -893,7 +900,8 @@ func (p Plan) MatchesText(fields ...string) bool {
 	for i, f := range fields {
 		lower[i] = strings.ToLower(f)
 	}
-	return evalNode(p.Expr, lower)
+	ok, _ := evalNode(p.Expr, lower)
+	return ok
 }
 
 func hasMatchableNode(n Node) bool {
@@ -922,28 +930,49 @@ func hasMatchableNode(n Node) bool {
 	return false
 }
 
-func evalNode(n Node, lowerFields []string) bool {
+// evalNode evaluates n against lowerFields. counted is false when n has no
+// matchable term (an unquoted "/" or "-"), which the SQL/FTS surfaces drop
+// rather than treat as true or false; such nodes are skipped by their parent,
+// so `foo -/` means `foo` here as it does in buildNodeSQL (c8381).
+func evalNode(n Node, lowerFields []string) (match, counted bool) {
 	switch x := n.(type) {
 	case *Term:
-		return termMatchesAny(x, lowerFields)
+		if !hasMatchableNode(x) {
+			return false, false
+		}
+		return termMatchesAny(x, lowerFields), true
 	case *Not:
-		return !evalNode(x.Inner, lowerFields)
+		m, c := evalNode(x.Inner, lowerFields)
+		if !c {
+			return false, false
+		}
+		return !m, true
 	case *And:
-		for _, c := range x.Children {
-			if !evalNode(c, lowerFields) {
-				return false
+		for _, ch := range x.Children {
+			m, c := evalNode(ch, lowerFields)
+			if !c {
+				continue
+			}
+			counted = true
+			if !m {
+				return false, true
 			}
 		}
-		return true
+		return counted, counted
 	case *Or:
-		for _, c := range x.Children {
-			if evalNode(c, lowerFields) {
-				return true
+		for _, ch := range x.Children {
+			m, c := evalNode(ch, lowerFields)
+			if !c {
+				continue
+			}
+			counted = true
+			if m {
+				return true, true
 			}
 		}
-		return false
+		return false, counted
 	}
-	return true
+	return false, false
 }
 
 func termMatchesAny(t *Term, lowerFields []string) bool {
