@@ -98,6 +98,15 @@ func reviewCompaction(transcript string, serverSaysCompacted bool, compactMin, s
 	}
 	c, err := readCompaction(transcript)
 	if err == nil {
+		// A transcript that already shows a fresh compaction with no replies
+		// since doesn't need compaction, and its reset contextTokens=0 must
+		// not fall back to the server's pre-compaction size (audit 3042.11).
+		if c.compacted && c.replies == 0 {
+			if serverSaysCompacted {
+				return false, "it was compacted while its review waited for the audit, and its transcript shows nothing since"
+			}
+			return false, "its transcript shows it compacted with nothing since"
+		}
 		if ok, reason := small(c.contextTokens); ok {
 			return false, reason
 		}

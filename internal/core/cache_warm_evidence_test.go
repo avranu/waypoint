@@ -196,11 +196,11 @@ func TestWarmEvidenceFallsBackToPingWhenTooSmallToCompact(t *testing.T) {
 	be := newBabysitEnv(t)
 	be.runner(be.admin, "m1", nil)
 	be.typed(TypedKickoff, AutopilotPromptMark+" started this session")
-	// 8/12 used within 1h (67% >> 5.3%): pings clearly pay.
+	// 8/12 used within 1h (Wilson lower bound 48% >> 5.3%): pings clearly pay.
 	be.warmRows(8, warmClassWork, 20*time.Minute)
 	be.warmRows(4, warmClassWork, 0)
-	// Context is 65k: unattended decideWarm chooses compact (>=60k), but at 67%
-	// reuse compactFrom is ~72k, so weighWarm falls back to a ping instead of cooling.
+	// Context is 65k: unattended decideWarm chooses compact (>=40k), but at 48%
+	// Wilson reuse compactFrom is ~87k, so weighWarm falls back to a ping.
 	be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 65_000})
 	be.warmSweep(55 * time.Minute)
 	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged || !strings.Contains(x.Cache.Note, "pinged instead of compacting") {
@@ -208,45 +208,175 @@ func TestWarmEvidenceFallsBackToPingWhenTooSmallToCompact(t *testing.T) {
 	}
 }
 
-// WP-1183: measured manual post_tokens from fact_compactions adapt both
-// WarmReport.CompactKeeps and reviewCompactThreshold automatically, and empty
-// model rows don't mask the real model in WarmDecisions.
+// Audits 3042.5 & 3042.12: compaction verdict uses the 90% Wilson lower bound
+// and respects a 7-day recent-window collapse in reuse.
+func TestWarmCompactUsesWilsonLowerAndRecentWindow(t *testing.T) {
+	t.Run("marginal 6/10 cooled under Wilson lower bound", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		// 6/10 used after 3h: raw 60% clears 90k need (45.4%), Wilson lower 40.2% does not.
+		be.warmRows(6, warmClassWork, 3*time.Hour)
+		be.warmRows(4, warmClassWork, 0)
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 90_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool {
+			t.Fatalf("6/10 at 90k should cool under Wilson bound: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+	t.Run("7-day reuse collapse cools compaction despite old 28-day reuse", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		// 12/12 used 20 days ago, 0/10 used in the last 7 days -> 7d window cools 90k compaction.
+		be.warmRows(12, warmClassWork, 3*time.Hour)
+		if _, err := be.s.db.W.Exec(`UPDATE warm_decisions SET decided_at = decided_at - ?, next_at = next_at - ?`,
+			(18 * 24 * time.Hour).Milliseconds(), (18 * 24 * time.Hour).Milliseconds()); err != nil {
+			t.Fatal(err)
+		}
+		be.warmRows(10, warmClassWork, 0)
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 90_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool || !strings.Contains(x.Cache.Note, "in 7 days 0 of 10") {
+			t.Fatalf("7d reuse collapse should cool 90k compaction: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+}
+
+// Audits 3042.4 & 3042.10: over-limit compactions are never cooled by measured
+// break-even, and unmerged sessions cooled by evidence have non-contradictory notes.
+func TestWarmOverLimitAndUnmergedCoolNote(t *testing.T) {
+	t.Run("over-limit compaction preserved even with high measured keeps", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		at := be.clockNow().Add(-24 * time.Hour).UnixMilli()
+		for i := 0; i < warmEvidenceMin; i++ {
+			if _, err := be.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+				VALUES (?, 'm1', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 220000, 145000)`,
+				be.admin.User.ID, "ov"+strings.Repeat("x", i+1), i, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Big.", ContextTokens: 210_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || !jobs[0].Compact || x.Cache.Decision != warmCompacting {
+			t.Fatalf("over-limit session should still compact: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+	t.Run("cooled unmerged note does not say both compacted and not compacted", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		task, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Unmerged"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id)
+			VALUES (?, 'claude', 'work', ?, ?, ?, 'done', ?)`, task.ID, be.admin.User.ID, now-time.Hour.Milliseconds(), now, be.agent.Session); err != nil {
+			t.Fatal(err)
+		}
+		at := be.clockNow().Add(-24 * time.Hour).UnixMilli()
+		for i := 0; i < warmEvidenceMin; i++ {
+			if _, err := be.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+				VALUES (?, 'm1', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 140000, 50000)`,
+				be.admin.User.ID, "um"+strings.Repeat("x", i+1), i, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		be.hookEv(HookEvent{Event: "Stop", CacheTTL: "1h", Reason: StopEndedByShip, LastMessage: "Shipped.", ContextTokens: 65_000})
+		be.warmSweep(55 * time.Minute)
+		x := be.session()
+		if x.Cache.Decision != warmCool || strings.Contains(x.Cache.Note, "so compacted before its cache cools") {
+			t.Fatalf("contradictory unmerged cool note: %+v", x.Cache)
+		}
+	})
+}
+
+// Audit 3042.14: direct bounds checks on warmWilsonLower.
+func TestWarmWilsonLower(t *testing.T) {
+	if got := warmWilsonLower(0, 0, warmConfidenceZ); got != 0 {
+		t.Errorf("n=0: %v", got)
+	}
+	if got := warmWilsonLower(0, 20, warmConfidenceZ); got != 0 {
+		t.Errorf("k=0: %v", got)
+	}
+	if got := warmWilsonLower(1, 1, warmConfidenceZ); got <= 0 || got >= 1 {
+		t.Errorf("k=n=1: %v", got)
+	}
+	if got := warmWilsonLower(10, 10, warmConfidenceZ); got <= 0.8 || got >= 1 {
+		t.Errorf("k=n=10: %v", got)
+	}
+	if a, b := warmWilsonLower(2, 10, warmConfidenceZ), warmWilsonLower(5, 10, warmConfidenceZ); a >= b {
+		t.Errorf("not monotonic: 2/10=%v >= 5/10=%v", a, b)
+	}
+}
+
+// Audits 3042.13 & 3042.20: measured manual post_tokens from fact_compactions
+// (clamps, <10 fallback, trigger/window filters, user=all) and non-empty model
+// selection tested through WarmDecisions.
 func TestWarmMeasuredCompactKeepsAndReportModel(t *testing.T) {
-	be := warmEnv(t)
-	at := be.clockNow().Add(-24 * time.Hour).UnixMilli()
-	for i := 0; i < warmEvidenceMin; i++ {
-		if _, err := be.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
-			VALUES (?, 'm1', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 140000, 55000)`,
-			be.admin.User.ID, "u"+strings.Repeat("x", i+1), i, at); err != nil {
-			t.Fatal(err)
+	seedCompact := func(be *bsEnv, uid int64, n int, trigger string, postTokens int64, age time.Duration, pfx string) {
+		at := be.clockNow().Add(-age).UnixMilli()
+		for i := 0; i < n; i++ {
+			if _, err := be.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+				VALUES (?, 'm1', 's', 'f', 1, 1, ?, ?, ?, 'main', ?, 200000, ?)`,
+				uid, pfx+strings.Repeat("x", i+1), i, at, trigger, postTokens); err != nil {
+				t.Fatal(err)
+			}
 		}
 	}
-	if got := be.s.reviewCompactThreshold(be.ctx, be.admin.User.ID, ""); got != 85_000 {
-		t.Fatalf("reviewCompactThreshold = %d, want 85000 (55k + 30k)", got)
-	}
-	// 15 empty-model rows + 3 claude-opus-5-5 rows: report must pick claude-opus-5-5.
-	for i := 0; i < 15; i++ {
-		if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', '')`,
-			be.agent.Session, be.admin.User.ID, at); err != nil {
+	t.Run("fewer than 10 manual rows, auto trigger, and expired rows fall back to 36k", func(t *testing.T) {
+		be := warmEnv(t)
+		seedCompact(be, be.admin.User.ID, warmEvidenceMin-1, "manual", 55_000, 24*time.Hour, "m")
+		seedCompact(be, be.admin.User.ID, 15, "auto", 90_000, 24*time.Hour, "a")
+		seedCompact(be, be.admin.User.ID, 15, "manual", 90_000, 40*24*time.Hour, "old")
+		rep, err := be.s.WarmDecisions(be.ctx, be.admin, UsageQuery{Days: 7})
+		if err != nil {
 			t.Fatal(err)
 		}
-	}
-	for i := 0; i < 3; i++ {
-		if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', 'claude-opus-5-5')`,
-			be.agent.Session, be.admin.User.ID, at); err != nil {
-			t.Fatal(err)
+		if rep.CompactKeeps != warmCompactKeeps || rep.CompactKeepsMeasured {
+			t.Errorf("want fallback 36000 (unmeasured), got %d measured=%v", rep.CompactKeeps, rep.CompactKeepsMeasured)
 		}
-	}
-	rep, err := be.s.WarmDecisions(be.ctx, be.admin, UsageQuery{Days: 7})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if rep.CompactKeeps != 55_000 {
-		t.Errorf("CompactKeeps = %d, want 55000", rep.CompactKeeps)
-	}
-	if rep.Model != "claude-opus-5-5" {
-		t.Errorf("Model = %q, want claude-opus-5-5", rep.Model)
-	}
+	})
+	t.Run("clamps low (15k) and high (150k), user=all, and ignores empty model", func(t *testing.T) {
+		for _, tc := range []struct {
+			name string
+			post int64
+			want int
+		}{
+			{"measured 55k", 55_000, 55_000},
+			{"clamped low 15k", 5_000, warmCompactKeepsMin},
+			{"clamped high 150k", 250_000, warmCompactKeepsMax},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				be := warmEnv(t)
+				seedCompact(be, be.admin.User.ID, warmEvidenceMin, "manual", tc.post, 24*time.Hour, "c")
+				at := be.clockNow().Add(-24 * time.Hour).UnixMilli()
+				for i := 0; i < 15; i++ {
+					if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', '')`,
+						be.agent.Session, be.admin.User.ID, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for i := 0; i < 3; i++ {
+					if _, err := be.s.db.W.Exec(`INSERT INTO warm_decisions(session_id, user_id, decided_at, action, class, model) VALUES (?, ?, ?, 'cool', 'chat', 'claude-opus-5-5')`,
+						be.agent.Session, be.admin.User.ID, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				for _, user := range []string{"", "all"} {
+					rep, err := be.s.WarmDecisions(be.ctx, be.admin, UsageQuery{Days: 7, User: user})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if rep.CompactKeeps != tc.want || !rep.CompactKeepsMeasured {
+						t.Errorf("user=%q CompactKeeps=%d measured=%v, want %d true", user, rep.CompactKeeps, rep.CompactKeepsMeasured, tc.want)
+					}
+					if rep.Model != "claude-opus-5-5" {
+						t.Errorf("user=%q Model=%q, want claude-opus-5-5", user, rep.Model)
+					}
+				}
+			})
+		}
+	})
 }
 
 func TestWarmDecisionsReport(t *testing.T) {
@@ -264,7 +394,7 @@ func TestWarmDecisionsReport(t *testing.T) {
 	}
 	chat, work := rep.Classes[0], rep.Classes[1]
 	if chat.Class != warmClassChat || chat.Decisions != 15 || chat.Pings != 15 || chat.Soon != 3 || chat.SoonOf != 15 || chat.Later != 3 || chat.LaterOf != 15 ||
-		chat.Cleared != 12 || chat.PingPays == nil || !*chat.PingPays || chat.CompactFrom != defaultWarmWeights.compactFrom(0.2) {
+		chat.Cleared != 12 || chat.PingPays == nil || !*chat.PingPays || chat.CompactFrom != defaultWarmWeights.compactFrom(warmWilsonLower(3, 15, warmConfidenceZ)) {
 		t.Errorf("chat %+v", chat)
 	}
 	if work.Class != warmClassWork || work.Decisions != 5 || work.Open != 1 || work.SoonOf != 4 || work.Later != 4 || work.LaterOf != 4 || work.PingPays != nil || work.CompactFrom != 0 {

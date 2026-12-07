@@ -75,11 +75,9 @@ const (
 	// pingBelow: a session whose context is at least this big is compacted
 	// rather than pinged, and unattendedPingBelow the same for a session
 	// autopilot runs (WP-644). A ping reads the whole context at 0.1x each
-	// hour; a compaction reads it once and leaves a summary. Unattended
-	// sessions align at unmergedCompactFrom (60k) because below ~59k
-	// compaction cannot pay even at 100% reuse (WP-1183).
+	// hour; a compaction reads it once and leaves a summary.
 	pingBelow           = 100_000
-	unattendedPingBelow = 60_000
+	unattendedPingBelow = 40_000
 	// unmergedCompactFrom: a session whose task isn't merged yet is compacted
 	// before its cache cools from this much context (WP-1306). Below it a
 	// compaction can't pay even if every such session is used again:
@@ -88,9 +86,9 @@ const (
 	// decides once there is enough (weighWarm).
 	unmergedCompactFrom = 60_000
 	// DefaultReviewCompactMin is the floor below which compacting a session
-	// for an adversarial review doesn't pay (e.g. compacting 40k to 33k);
-	// below it, the session keeps its warm cache and gets a ping if the
-	// audit runs long enough to near expiry (WP-1183).
+	// for an adversarial review doesn't pay (e.g. a ~40k session whose
+	// post-compaction size is ~33–50k); below it, the session skips review
+	// compaction so its warm cache can survive the audit (WP-1183).
 	DefaultReviewCompactMin = 80_000
 	// reviewCompactMinDrop is the minimum tokens a review compaction must
 	// shed above measured post-compaction context to be worthwhile.
@@ -163,6 +161,10 @@ type warmFacts struct {
 	// Unmerged: a task it worked on isn't merged or closed yet, and no
 	// other session has taken it since (WP-1306).
 	Unmerged bool
+	// TaskDone: the session's latest task run ended with outcome 'done' and
+	// no open run or newer prompt followed it (covers completed autopilot
+	// sessions whose Stop omitted pending info, leaving Finished false; WP-1183).
+	TaskDone bool
 	// PendingReview: an adversarial review round for this session is pending
 	// (waiting on an audit or about to be typed, WP-1183).
 	PendingReview bool
@@ -222,44 +224,59 @@ func decideWarm(f warmFacts) warmChoice {
 	if f.Unattended {
 		pingMax = unattendedPingBelow
 	}
-	compactFloor := int64(unmergedCompactFrom)
-	if f.PendingReview {
-		reviewMin := f.ReviewCompactMin
-		if reviewMin <= 0 {
-			reviewMin = DefaultReviewCompactMin
-		}
-		compactFloor = max(compactFloor, reviewMin)
-		if pingMax < reviewMin {
-			pingMax = reviewMin
-		}
+	reviewMin := f.ReviewCompactMin
+	if reviewMin <= 0 {
+		reviewMin = DefaultReviewCompactMin
 	}
 	warm := func(class, why string) warmChoice {
-		compact := func(reason string) warmChoice {
+		compactFloor := int64(unmergedCompactFrom)
+		pMax := pingMax
+		if class == warmClassReview {
+			compactFloor = max(compactFloor, reviewMin)
+			if !f.Unattended && pMax > reviewMin {
+				pMax = reviewMin
+			}
+		}
+		compactNoFallback := func(reason string) warmChoice {
 			if f.ContextTokens > 0 && f.ContextTokens < compactFloor {
 				return warmChoice{Action: warmCool, Why: fmt.Sprintf("%s; too small to compact (%dk)", why, f.ContextTokens/1000), Class: class}
 			}
 			return warmChoice{Action: warmCompacting, Why: why + reason, Warm: true, Class: class}
 		}
+		overPingMax := f.ContextTokens >= pMax
+		if class == warmClassReview && f.Unattended && f.ContextTokens <= unattendedPingBelow {
+			// A 40k unattended session waiting on a pending review gets a ping
+			// rather than an unprofitable compaction (WP-1183).
+			overPingMax = false
+		}
 		switch {
 		case f.ContextTokens >= limit:
-			return compact(fmt.Sprintf("; compacted instead of a ping, its context being over the %dk limit", limit/1000))
+			return warmChoice{Action: warmCompacting, Why: why + fmt.Sprintf("; compacted instead of a ping, its context being over the %dk limit", limit/1000), Warm: true, Class: class}
 		case f.CompactInstead:
-			return compact("; compacted instead of a ping, as its person asks")
+			return compactNoFallback("; compacted instead of a ping, as its person asks")
 		case f.Pings > 0:
-			return compact("; compacted instead of a second ping")
-		case f.ContextTokens >= pingMax:
-			return compact(fmt.Sprintf("; compacted instead of a ping, its context being over %dk", pingMax/1000))
+			return compactNoFallback("; compacted instead of a second ping")
+		case overPingMax:
+			// Between pMax and compactFloor (e.g. 40k–59k unattended), returning
+			// warmCompacting lets weighWarm cool it when unproven or fall back
+			// to a ping only when evidence proves pings pay for this class.
+			return warmChoice{Action: warmCompacting, Why: why + fmt.Sprintf("; compacted instead of a ping, its context being over %dk", pMax/1000), Warm: true, Class: class}
 		default:
 			return warmChoice{Action: warmPinged, Why: why, Warm: true, Class: class}
 		}
 	}
-	babysits := f.Babysits
-	if f.Unattended && f.Finished {
-		// Completed autopilot sessions are done with their task; a PR babysit
-		// must not keep them warm with pings (WP-1183).
-		babysits = 0
+	if f.PendingReview {
+		if since < warmWorkFor {
+			return warm(warmClassReview, "waiting on an adversarial review")
+		}
+		return orUnmerged(cool(warmClassWorkCap, fmt.Sprintf("waited over %s on an adversarial review", roundHours(warmWorkFor)), true))
 	}
-	if work := waitedWork(f.Pending, babysits, f.PendingReview); work != "" {
+	if f.Unattended && (f.Finished || f.TaskDone) {
+		// Completed autopilot sessions are done with their task; stale pending
+		// state or PR babysits must not keep them warm with pings (WP-1183).
+		return orUnmerged(cool(warmClassUnattended, "autopilot runs it, and no work of its own is running", false))
+	}
+	if work := waitedWork(f.Pending, f.Babysits); work != "" {
 		if since < warmWorkFor {
 			return warm(warmClassWork, "waiting on "+work)
 		}
@@ -294,18 +311,14 @@ func decideWarm(f warmFacts) warmChoice {
 }
 
 // waitedWork names the session's own work that will wake it: background
-// tasks and wakeups its last Stop reported, moving babysits, and a pending
-// adversarial review.
-func waitedWork(pending string, babysits int, pendingReview bool) string {
+// tasks and wakeups its last Stop reported, and babysits still moving.
+func waitedWork(pending string, babysits int) string {
 	var parts []string
 	if pending != "" && pending != "?" && pending != "requests" {
 		parts = append(parts, pending)
 	}
 	if babysits > 0 {
 		parts = append(parts, countNoun(babysits, "babysat pull request"))
-	}
-	if pendingReview {
-		parts = append(parts, "an adversarial review")
 	}
 	return strings.Join(parts, " and ")
 }
@@ -355,10 +368,12 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 	if model == "" {
 		model = s.sessionWarmModel(ctx, user, machine, cli)
 	}
+	w := s.warmWeightsFor(ctx, model)
+	keeps, _ := s.measuredCompactKeeps(ctx, user)
 	f := warmFacts{Now: now, WarmSince: msTime(since.Int64), Kind: kind, Finished: finished.Valid, Pending: pending,
 		TypedLast: typed, ContextTokens: ctxTokens, Clearable: clearable, LeftAlone: left, Limit: s.contextLimit(ctx), Pings: pings,
-		Unattended: s.unattendedSession(ctx, id), Unmerged: s.holdsUnmerged(ctx, id), PendingReview: s.hasPendingReview(ctx, id),
-		ReviewCompactMin: s.reviewCompactThreshold(ctx, user, model)}
+		Unattended: s.unattendedSession(ctx, id), Unmerged: s.holdsUnmerged(ctx, id), TaskDone: s.taskDoneSession(ctx, id),
+		PendingReview: s.hasPendingReview(ctx, id), ReviewCompactMin: reviewCompactThresholdFor(w, keeps)}
 	if u, err := s.userByID(ctx, s.db.R, user); err == nil {
 		f.CompactInstead = u.Prefs.CacheWarm == CacheWarmCompact
 	}
@@ -377,7 +392,7 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 	f.Paused = paused != nil
 	c := decideWarm(f)
 	rule := c.Action
-	c = s.weighWarm(ctx, user, model, f, c)
+	c = s.weighWarm(ctx, user, w, keeps, f, c)
 	evidenceChanged := rule != c.Action
 	if c.Action != warmCool && !runnerOnline(ctx, s, user, machine) {
 		c = warmChoice{Action: warmCool, Why: c.Why + "; no runner of its person's is online on " + machine + " to keep it warm", Class: c.Class}
@@ -428,6 +443,33 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 		s.warmFailed(ctx, id, err.Error())
 	}
 	return nil
+}
+
+// taskDoneSession reports whether the session's latest task run ended with
+// outcome 'done' and no open run or real prompt has followed it. This catches
+// completed autopilot sessions whose Stop omitted pending info (leaving
+// finished_at NULL; WP-1183, audit 3042.9).
+func (s *Service) taskDoneSession(ctx context.Context, id int64) bool {
+	var outcome string
+	var ended sql.NullInt64
+	err := s.db.R.QueryRowContext(ctx, `SELECT outcome, ended_at FROM agent_runs WHERE session_id = ? ORDER BY id DESC LIMIT 1`, id).Scan(&outcome, &ended)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false
+	}
+	if err != nil {
+		s.log.WarnContext(ctx, "read session's latest run", "session", id, "err", err)
+		return false
+	}
+	if outcome != "done" || !ended.Valid {
+		return false
+	}
+	var newerPrompt bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?)`,
+		id, ended.Int64).Scan(&newerPrompt); err != nil {
+		s.log.WarnContext(ctx, "read prompts after completed run", "session", id, "err", err)
+		return false
+	}
+	return !newerPrompt
 }
 
 // hasPendingReview reports whether an adversarial review round for this
@@ -722,9 +764,18 @@ func (s *Service) warmStop(ctx context.Context, t *tx, x *AgentSession, ev *Hook
 		ttl = ""
 	}
 	quiet = !ev.StopHookActive && (state == warmInPing || state == warmCompacting || state == warmCompacted || state == warmReview)
+	clearable := saysClearable(ev.LastMessage)
+	if !clearable && ev.Reason == StopEndedByShip {
+		var pendingReview bool
+		if err := t.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE session_id = ? AND kind = 'review' AND state = ?)`,
+			x.ID, RoundPending).Scan(&pendingReview); err != nil {
+			return false, err
+		}
+		clearable = !pendingReview
+	}
 	q := `UPDATE agent_sessions SET stopped_at = ?, warm_since = ?, warm_pings = 0, warm_state = '', warm_note = '', warm_at = NULL, cache_ttl = coalesce(nullif(?, ''), cache_ttl),
 		said_clearable = ? WHERE id = ?`
-	args := []any{at, at, ttl, saysClearable(ev.LastMessage) || ev.Reason == StopEndedByShip, x.ID}
+	args := []any{at, at, ttl, clearable, x.ID}
 	if quiet {
 		next := warmNone
 		switch state {

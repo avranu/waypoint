@@ -15,56 +15,61 @@ func TestDecideWarm(t *testing.T) {
 		action string
 		why    string
 	}{
-		"background task":             {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task"}, warmPinged, "waiting on a background task"},
-		"paused":                      {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 300_000, Paused: true}, warmCool, "its person paused agents"},
-		"babysits":                    {warmFacts{WarmSince: ago(time.Hour), Babysits: 2}, warmPinged, "waiting on 2 babysat pull requests"},
-		"work too long":               {warmFacts{WarmSince: ago(3 * time.Hour), Pending: "a background task"}, warmCool, "waited over 3 hours on a background task"},
-		"work too long and big":       {warmFacts{WarmSince: ago(3 * time.Hour), Babysits: 1, ContextTokens: 250_000}, warmCompacting, "waited over 3 hours on a babysat pull request"},
-		"requests, active":            {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 1, PersonActive: true}, warmPinged, "an open request while its person is active"},
-		"requests, away":              {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 2}, warmCool, "2 open requests, and its person is away"},
-		"requests, away, big":         {warmFacts{WarmSince: ago(time.Hour), Requests: 1, ContextTokens: 300_000}, warmCompacting, "an open request, and its person is away"},
-		"requests too long":           {warmFacts{WarmSince: ago(8 * time.Hour), Requests: 1, PersonActive: true}, warmCool, "an open request, unanswered for over 8 hours"},
-		"chat":                        {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true, PersonActive: true}, warmPinged, "its person was working with it and is active"},
-		"chat, big":                   {warmFacts{WarmSince: ago(3 * time.Hour), Finished: true, TypedLast: true, PersonActive: true, ContextTokens: 400_000}, warmCool, "its person hasn't come back to it in 2 hours"},
-		"chat, away":                  {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true}, warmCool, "finished, nothing waits on it"},
-		"autopilot's prompt":          {warmFacts{WarmSince: ago(time.Hour), Finished: true, PersonActive: true}, warmCool, "finished, nothing waits on it"},
-		"task session":                {warmFacts{WarmSince: ago(time.Hour), Kind: SessionTask, Finished: true, TypedLast: true, PersonActive: true}, warmCool, "finished, nothing waits on it"},
-		"unknown":                     {warmFacts{WarmSince: ago(time.Hour), Pending: "?", ContextTokens: 500_000}, warmCool, "nothing it waits on is known"},
-		"said it can be cleared":      {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 300_000, Clearable: true}, warmCool, "it said it can be cleared"},
-		"compact instead":             {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", CompactInstead: true}, warmCompacting, "waiting on a background task; compacted instead of a ping, as its person asks"},
-		"over the limit":              {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 210_000}, warmCompacting, "waiting on a background task; compacted instead of a ping, its context being over the 200k limit"},
-		"over the kit's limit":        {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 160_000, Limit: 150_000, CompactInstead: true}, warmCompacting, "waiting on a babysat pull request; compacted instead of a ping, its context being over the 150k limit"},
-		"compact instead, cools":      {warmFacts{WarmSince: ago(3 * time.Hour), Pending: "a background task", CompactInstead: true}, warmCool, "waited over 3 hours on a background task"},
-		"second ping":                 {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", Pings: 1, ContextTokens: 80_000}, warmCompacting, "waiting on a background task; compacted instead of a second ping"},
-		"second ping, too small":      {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", Pings: 1, ContextTokens: 20_000}, warmCool, "waiting on a background task; too small to compact (20k)"},
-		"too big to ping":             {warmFacts{WarmSince: ago(time.Hour), Requests: 1, PersonActive: true, ContextTokens: 101_292}, warmCompacting, "an open request while its person is active; compacted instead of a ping, its context being over 100k"},
-		"chat, second ping":           {warmFacts{WarmSince: ago(time.Hour + 55*time.Minute), Finished: true, TypedLast: true, PersonActive: true, Pings: 1}, warmCompacting, "its person was working with it and is active; compacted instead of a second ping"},
-		"autopilot, small, working":   {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 45_000, Unattended: true}, warmPinged, "waiting on a background task"},
-		"autopilot, working":          {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 60_000, Unattended: true}, warmCompacting, "waiting on a babysat pull request; compacted instead of a ping, its context being over 60k"},
-		"autopilot, second ping":      {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", ContextTokens: 70_000, Pings: 1, Unattended: true}, warmCompacting, "waiting on a background task; compacted instead of a second ping"},
-		"autopilot, second small":     {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", ContextTokens: 30_000, Pings: 1, Unattended: true}, warmCool, "waiting on a background task; too small to compact (30k)"},
-		"autopilot, finished babysit": {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 30_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
-		"clearable unmerged babysit":  {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 30_000, Clearable: true, Unmerged: true}, warmCool, "it said it can be cleared"},
-		"clearable unmerged big":      {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 120_000, Clearable: true, Unmerged: true}, warmCompacting, "it said it can be cleared; its task isn't merged yet, so compacted before its cache cools"},
-		"pending review, 40k":         {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Clearable: true, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
-		"pending review, 40k 2nd":     {warmFacts{WarmSince: ago(2 * time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Pings: 1, PendingReview: true}, warmCool, "waiting on an adversarial review; too small to compact (40k)"},
-		"pending review, 150k":        {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 150_000, Unattended: true, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 80k"},
-		"autopilot, requests":         {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 1, PersonActive: true, ContextTokens: 300_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
-		"autopilot, finished, typed":  {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true, PersonActive: true, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
-		"unmerged":                    {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 120_000, Unattended: true, Clearable: true, Unmerged: true}, warmCompacting, "it said it can be cleared; its task isn't merged yet, so compacted before its cache cools"},
-		"unmerged, clearable small":   {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Clearable: true, Unmerged: true}, warmCool, "it said it can be cleared"},
-		"unmerged, unattended":        {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 120_000, Unattended: true, Unmerged: true}, warmCompacting, "autopilot runs it, and no work of its own is running; its task isn't merged yet, so compacted before its cache cools"},
-		"unmerged, unattended small":  {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Unattended: true, Unmerged: true}, warmCool, "autopilot runs it, and no work of its own is running"},
-		"unmerged, work too long":     {warmFacts{WarmSince: ago(3 * time.Hour), Babysits: 1, ContextTokens: 120_000, Unmerged: true}, warmCompacting, "waited over 3 hours on a babysat pull request; its task isn't merged yet, so compacted before its cache cools"},
-		"unmerged, small":             {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Unmerged: true}, warmCool, "finished, nothing waits on it"},
-		"unmerged, working":           {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 30_000, Unattended: true, Unmerged: true}, warmPinged, "waiting on a background task"},
-		"unmerged, asking":            {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, ContextTokens: 30_000, Requests: 1, PersonActive: true, Unmerged: true}, warmPinged, "an open request while its person is active"},
-		"unmerged, chat":              {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, Kind: SessionYours, TypedLast: true, ContextTokens: 30_000, PersonActive: true, Unmerged: true}, warmPinged, "its person was working with it and is active"},
-		"unmerged, asking away":       {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, ContextTokens: 120_000, Requests: 1, Unmerged: true}, warmCompacting, "an open request, and its person is away; its task isn't merged yet, so compacted before its cache cools"},
-		"unmerged, paused":            {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Paused: true, Unmerged: true}, warmCool, "its person paused agents"},
-		"merged, clearable":           {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Clearable: true}, warmCool, "it said it can be cleared"},
-		"merged, unattended":          {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
-		"unmerged, left alone":        {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, LeftAlone: true, Unmerged: true}, warmCool, "its person stopped Waypoint in it (/wp stop)"},
+		"background task":                {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task"}, warmPinged, "waiting on a background task"},
+		"paused":                         {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 300_000, Paused: true}, warmCool, "its person paused agents"},
+		"babysits":                       {warmFacts{WarmSince: ago(time.Hour), Babysits: 2}, warmPinged, "waiting on 2 babysat pull requests"},
+		"work too long":                  {warmFacts{WarmSince: ago(3 * time.Hour), Pending: "a background task"}, warmCool, "waited over 3 hours on a background task"},
+		"work too long and big":          {warmFacts{WarmSince: ago(3 * time.Hour), Babysits: 1, ContextTokens: 250_000}, warmCompacting, "waited over 3 hours on a babysat pull request"},
+		"requests, active":               {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 1, PersonActive: true}, warmPinged, "an open request while its person is active"},
+		"requests, away":                 {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 2}, warmCool, "2 open requests, and its person is away"},
+		"requests, away, big":            {warmFacts{WarmSince: ago(time.Hour), Requests: 1, ContextTokens: 300_000}, warmCompacting, "an open request, and its person is away"},
+		"requests too long":              {warmFacts{WarmSince: ago(8 * time.Hour), Requests: 1, PersonActive: true}, warmCool, "an open request, unanswered for over 8 hours"},
+		"chat":                           {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true, PersonActive: true}, warmPinged, "its person was working with it and is active"},
+		"chat, big":                      {warmFacts{WarmSince: ago(3 * time.Hour), Finished: true, TypedLast: true, PersonActive: true, ContextTokens: 400_000}, warmCool, "its person hasn't come back to it in 2 hours"},
+		"chat, away":                     {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true}, warmCool, "finished, nothing waits on it"},
+		"autopilot's prompt":             {warmFacts{WarmSince: ago(time.Hour), Finished: true, PersonActive: true}, warmCool, "finished, nothing waits on it"},
+		"task session":                   {warmFacts{WarmSince: ago(time.Hour), Kind: SessionTask, Finished: true, TypedLast: true, PersonActive: true}, warmCool, "finished, nothing waits on it"},
+		"unknown":                        {warmFacts{WarmSince: ago(time.Hour), Pending: "?", ContextTokens: 500_000}, warmCool, "nothing it waits on is known"},
+		"said it can be cleared":         {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 300_000, Clearable: true}, warmCool, "it said it can be cleared"},
+		"compact instead":                {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", CompactInstead: true}, warmCompacting, "waiting on a background task; compacted instead of a ping, as its person asks"},
+		"over the limit":                 {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 210_000}, warmCompacting, "waiting on a background task; compacted instead of a ping, its context being over the 200k limit"},
+		"over the kit's limit":           {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 160_000, Limit: 150_000, CompactInstead: true}, warmCompacting, "waiting on a babysat pull request; compacted instead of a ping, its context being over the 150k limit"},
+		"compact instead, cools":         {warmFacts{WarmSince: ago(3 * time.Hour), Pending: "a background task", CompactInstead: true}, warmCool, "waited over 3 hours on a background task"},
+		"second ping":                    {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", Pings: 1, ContextTokens: 80_000}, warmCompacting, "waiting on a background task; compacted instead of a second ping"},
+		"second ping, too small":         {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", Pings: 1, ContextTokens: 20_000}, warmCool, "waiting on a background task; too small to compact (20k)"},
+		"too big to ping":                {warmFacts{WarmSince: ago(time.Hour), Requests: 1, PersonActive: true, ContextTokens: 101_292}, warmCompacting, "an open request while its person is active; compacted instead of a ping, its context being over 100k"},
+		"chat, second ping":              {warmFacts{WarmSince: ago(time.Hour + 55*time.Minute), Finished: true, TypedLast: true, PersonActive: true, Pings: 1}, warmCompacting, "its person was working with it and is active; compacted instead of a second ping"},
+		"autopilot, small, working":      {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 30_000, Unattended: true}, warmPinged, "waiting on a background task"},
+		"autopilot, 50k defers to weigh": {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 50_000, Unattended: true}, warmCompacting, "waiting on a background task; compacted instead of a ping, its context being over 40k"},
+		"autopilot, working":             {warmFacts{WarmSince: ago(time.Hour), Babysits: 1, ContextTokens: 60_000, Unattended: true}, warmCompacting, "waiting on a babysat pull request; compacted instead of a ping, its context being over 40k"},
+		"autopilot, second ping":         {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", ContextTokens: 70_000, Pings: 1, Unattended: true}, warmCompacting, "waiting on a background task; compacted instead of a second ping"},
+		"autopilot, second small":        {warmFacts{WarmSince: ago(2 * time.Hour), Pending: "a background task", ContextTokens: 30_000, Pings: 1, Unattended: true}, warmCool, "waiting on a background task; too small to compact (30k)"},
+		"autopilot, finished babysit":    {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 30_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"autopilot, finished stale pend": {warmFacts{WarmSince: ago(time.Hour), Finished: true, Pending: "a background task", ContextTokens: 30_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"autopilot, task done babysit":   {warmFacts{WarmSince: ago(time.Hour), TaskDone: true, Babysits: 1, ContextTokens: 30_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"clearable unmerged babysit":     {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 30_000, Clearable: true, Unmerged: true}, warmCool, "it said it can be cleared"},
+		"clearable unmerged big":         {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 120_000, Clearable: true, Unmerged: true}, warmCompacting, "it said it can be cleared; its task isn't merged yet, so compacted before its cache cools"},
+		"pending review, 40k":            {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Clearable: true, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
+		"pending review, 70k unattended": {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 70_000, Unattended: true, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 40k"},
+		"pending review, 70k attended":   {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 70_000, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
+		"pending review, 40k 2nd":        {warmFacts{WarmSince: ago(2 * time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Pings: 1, PendingReview: true}, warmCool, "waiting on an adversarial review; too small to compact (40k)"},
+		"pending review, 150k":           {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 150_000, Unattended: true, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 40k"},
+		"autopilot, requests":            {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 1, PersonActive: true, ContextTokens: 300_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"autopilot, finished, typed":     {warmFacts{WarmSince: ago(time.Hour), Finished: true, TypedLast: true, PersonActive: true, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"unmerged":                       {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 120_000, Unattended: true, Clearable: true, Unmerged: true}, warmCompacting, "it said it can be cleared; its task isn't merged yet, so compacted before its cache cools"},
+		"unmerged, clearable small":      {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Clearable: true, Unmerged: true}, warmCool, "it said it can be cleared"},
+		"unmerged, unattended":           {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 120_000, Unattended: true, Unmerged: true}, warmCompacting, "autopilot runs it, and no work of its own is running; its task isn't merged yet, so compacted before its cache cools"},
+		"unmerged, unattended small":     {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Unattended: true, Unmerged: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"unmerged, work too long":        {warmFacts{WarmSince: ago(3 * time.Hour), Babysits: 1, ContextTokens: 120_000, Unmerged: true}, warmCompacting, "waited over 3 hours on a babysat pull request; its task isn't merged yet, so compacted before its cache cools"},
+		"unmerged, small":                {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 59_000, Unmerged: true}, warmCool, "finished, nothing waits on it"},
+		"unmerged, working":              {warmFacts{WarmSince: ago(time.Hour), Pending: "a background task", ContextTokens: 30_000, Unattended: true, Unmerged: true}, warmPinged, "waiting on a background task"},
+		"unmerged, asking":               {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, ContextTokens: 30_000, Requests: 1, PersonActive: true, Unmerged: true}, warmPinged, "an open request while its person is active"},
+		"unmerged, chat":                 {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, Kind: SessionYours, TypedLast: true, ContextTokens: 30_000, PersonActive: true, Unmerged: true}, warmPinged, "its person was working with it and is active"},
+		"unmerged, asking away":          {warmFacts{WarmSince: ago(10 * time.Minute), Finished: true, ContextTokens: 120_000, Requests: 1, Unmerged: true}, warmCompacting, "an open request, and its person is away; its task isn't merged yet, so compacted before its cache cools"},
+		"unmerged, paused":               {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Paused: true, Unmerged: true}, warmCool, "its person paused agents"},
+		"merged, clearable":              {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Clearable: true}, warmCool, "it said it can be cleared"},
+		"merged, unattended":             {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
+		"unmerged, left alone":           {warmFacts{WarmSince: ago(time.Hour), ContextTokens: 120_000, LeftAlone: true, Unmerged: true}, warmCool, "its person stopped Waypoint in it (/wp stop)"},
 	} {
 		c.f.Now = now
 		got := decideWarm(c.f)
@@ -633,5 +638,95 @@ func TestKeepWarmPingsSmallSessionWaitingOnReview(t *testing.T) {
 	be.warmSweep(55 * time.Minute)
 	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged || !strings.Contains(x.Cache.Note, "an adversarial review") {
 		t.Fatalf("40k session waiting on review: jobs=%+v cache=%+v", jobs, x.Cache)
+	}
+	if got := be.warmDecisions(); len(got) != 1 || got[0].Class != warmClassReview {
+		t.Fatalf("review wait class = %+v, want %q", got, warmClassReview)
+	}
+}
+
+// Audits 3043.1 & 3042.2: unattended 50k work sessions and 70k pending-review
+// sessions must not get unproven pings when the class has no evidence yet;
+// once review-class evidence proves pings pay, a 70k review wait falls back to ping.
+func TestKeepWarmUnattendedRequiresEvidenceAbove40k(t *testing.T) {
+	t.Run("50k unattended work cools without evidence", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		be.typed(TypedKickoff, AutopilotPromptMark+" started this session")
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{Tasks: []PendingTask{{Type: "shell", Status: "running"}}}, CacheTTL: "1h", LastMessage: "Building.", ContextTokens: 50_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool {
+			t.Fatalf("unproven 50k unattended work: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+	t.Run("70k unattended pending review cools without evidence and pings with evidence", func(t *testing.T) {
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		task, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Mid review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, ?, ?, ?)`, task.ID, be.p.ID, RoundPending, be.agent.Session, now, now); err != nil {
+			t.Fatal(err)
+		}
+		be.typed(TypedKickoff, AutopilotPromptMark+" started this session")
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{}, CacheTTL: "1h", Reason: StopEndedByShip, LastMessage: "Ready.", ContextTokens: 70_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool {
+			t.Fatalf("unproven 70k unattended review: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+		// Once review class has >=10 decisions proving pings pay, 70k falls back to ping.
+		be.warmRows(10, warmClassReview, 20*time.Minute)
+		be.warmRows(2, warmClassReview, 0)
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{}, CacheTTL: "1h", Reason: StopEndedByShip, LastMessage: "Ready.", ContextTokens: 70_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged {
+			t.Fatalf("proven 70k unattended review: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+}
+
+// Audits 3042.9 & 3042.17: completed autopilot session whose Stop omitted
+// pending info (finished_at NULL) cools instead of pinging for babysits;
+// non-pending reviews don't trigger PendingReview; empty model falls back to
+// fact_model_calls.
+func TestKeepWarmCompletedAutopilotWithoutPendingAndModelFallback(t *testing.T) {
+	be := newBabysitEnv(t)
+	be.runner(be.admin, "m1", nil)
+	be.typed(TypedKickoff, AutopilotPromptMark+" started this session")
+	task, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Done task"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := be.clockNow().UnixMilli()
+	if _, err := be.s.db.W.Exec(`INSERT INTO agent_runs(issue_id, agent, step, user_id, started_at, ended_at, outcome, session_id)
+		VALUES (?, 'claude', 'work', ?, ?, ?, 'done', ?)`, task.ID, be.admin.User.ID, now-time.Hour.Milliseconds(), now, be.agent.Session); err != nil {
+		t.Fatal(err)
+	}
+	// Completed (non-pending) review round must not count as PendingReview.
+	if _, err := be.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, created_at, updated_at)
+		VALUES (?, ?, 'review', ?, ?, ?, ?)`, task.ID, be.p.ID, RoundDone, be.agent.Session, now, now); err != nil {
+		t.Fatal(err)
+	}
+	// Model in fact_model_calls fills empty agent_sessions.model.
+	if _, err := be.s.db.W.Exec(`INSERT INTO fact_model_calls(user_id, machine, session, file, gen, parser_version, uid, seq, thread, sidechain, model)
+		VALUES (?, 'm1', 'cli-1', 'f', 1, 1, 'm1', 1, 'main', 0, 'claude-opus-5-5')`, be.admin.User.ID); err != nil {
+		t.Fatal(err)
+	}
+	pr := be.open()
+	be.start(pr)
+	// Stop with Pending: nil leaves finished_at NULL; TaskDone still suppresses babysit pings.
+	be.hookEv(HookEvent{Event: "Stop", CacheTTL: "1h", LastMessage: "Done.", ContextTokens: 35_000})
+	be.warmSweep(55 * time.Minute)
+	if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool {
+		t.Fatalf("completed autopilot without pending info: jobs=%+v cache=%+v", jobs, x.Cache)
+	}
+	var recordedModel string
+	if err := be.s.db.R.QueryRow(`SELECT model FROM warm_decisions WHERE session_id = ? ORDER BY id DESC LIMIT 1`, be.agent.Session).Scan(&recordedModel); err != nil {
+		t.Fatal(err)
+	}
+	if recordedModel != "claude-opus-5-5" {
+		t.Errorf("recorded model = %q, want claude-opus-5-5 from fact_model_calls", recordedModel)
 	}
 }

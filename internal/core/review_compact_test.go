@@ -382,3 +382,80 @@ func TestReviewCompactRetriesAfterTransientHold(t *testing.T) {
 		}
 	})
 }
+
+// Audit 3042.3: if a delivered review_compact finished and the session then
+// worked (clearing warm_state), compactForReview must not re-compact it on
+// every autopilot tick.
+func TestReviewCompactDoesNotRecompactAfterCompletedTurn(t *testing.T) {
+	a, _, round := grokRound(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(61 * time.Second)
+	a.compacted(round)
+	// Simulate a person prompt clearing warm_state while keeping warm_at >= created_at,
+	// then stopping with large context while the audit still runs.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET warm_state = '', context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewCompactWait + reviewAuditRecheck)
+	if n, _ := a.reviewCompacts(round); n != 1 {
+		t.Fatalf("re-compacted after completed compaction + turn: %d", n)
+	}
+}
+
+// Audits 3042.19 & 3042.20: measured manual post_tokens in fact_compactions
+// and high-output model pricing break-even adapt the review compaction
+// threshold through RunAutopilot, and startReviewJob sets step detail to
+// "starting" rather than "compacting" for small sessions.
+func TestReviewCompactAdaptsToMeasuredPostTokens(t *testing.T) {
+	t.Run("measured keeps raises floor and smallCtx sets starting detail", func(t *testing.T) {
+		a, box, round := grokRound(t)
+		at := a.clockNow().Add(-24 * time.Hour).UnixMilli()
+		for i := 0; i < warmEvidenceMin; i++ {
+			if _, err := a.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+				VALUES (?, 'box', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 180000, 55000)`,
+				a.admin.User.ID, "rc"+strings.Repeat("x", i+1), i, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 55k + 30k = 85k threshold: 82k skips early compaction and marks detail "starting".
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 82000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if n, _ := a.reviewCompacts(round); n != 0 {
+			t.Fatalf("82k compacted under 85k measured threshold: %d", n)
+		}
+		a.endAudit(box, "done", "Merges twice")
+		a.tick(time.Second)
+		if len(a.jobs) != 1 || !strings.Contains(string(a.jobs[0].Input), `"compact_min":85000`) {
+			t.Fatalf("review job = %+v, want compact_min 85000", a.jobs)
+		}
+		if detail := a.step().detail; !strings.HasPrefix(detail, "starting the adversarial review") {
+			t.Errorf("step detail = %q, want starting...", detail)
+		}
+	})
+	t.Run("break-even exceeds floor for high-output model", func(t *testing.T) {
+		a, box, round := grokRound(t)
+		// Output/input ratio 20x with default 36k keeps:
+		// break-even = ceil((2*36k + 20*8k) / 1.9) = 122106 > 80k floor.
+		if _, err := a.s.SetModelPrice(a.ctx, a.admin, ModelPrice{
+			Model: "claude-expensive-out", Input: 5, Output: 100, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-expensive-out', context_tokens = 110000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if n, _ := a.reviewCompacts(round); n != 0 {
+			t.Fatalf("110k compacted below 122106 break-even threshold: %d", n)
+		}
+		a.endAudit(box, "done", "Merges twice")
+		a.tick(time.Second)
+		if len(a.jobs) != 1 || !strings.Contains(string(a.jobs[0].Input), `"compact_min":122106`) {
+			t.Fatalf("review job = %+v, want compact_min 122106", a.jobs)
+		}
+	})
+}

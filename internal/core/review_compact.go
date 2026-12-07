@@ -84,7 +84,19 @@ func (s *Service) compactForReview(ctx context.Context, st *stepRow, x *AgentSes
 			}
 			_ = json.Unmarshal([]byte(last.result), &r)
 			if r.Delivered == nil || *r.Delivered {
-				if s.compactedForReview(ctx, x.ID, review.id) || s.compactingForReview(ctx, x.ID, review.id, now) {
+				var curWarm string
+				var curWarmAt sql.NullInt64
+				if err := s.db.R.QueryRowContext(ctx, `SELECT warm_state, warm_at FROM agent_sessions WHERE id = ?`, x.ID).Scan(&curWarm, &curWarmAt); err != nil {
+					s.log.WarnContext(ctx, "review compaction: read warm state", "session", x.ID, "err", err)
+					return
+				}
+				// If warm_state moved off warmReview (e.g. compaction finished
+				// and a person or news took a turn) or warm_at already stamped
+				// this compaction, do not re-compact on every tick (audit 3042.3).
+				if curWarm != warmReview || (curWarmAt.Valid && curWarmAt.Int64 >= last.createdAt) {
+					return
+				}
+				if now-last.finishedAt < reviewCompactWait.Milliseconds() {
 					return
 				}
 				// The previous /compact was typed over reviewCompactWait ago

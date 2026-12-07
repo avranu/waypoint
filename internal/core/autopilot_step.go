@@ -179,7 +179,7 @@ type AutopilotJob struct {
 	Compacted bool `json:"compacted,omitempty"`
 	// CompactMin is the minimum context tokens at which compacting before a
 	// review pays; ContextTokens is the server's last observed context size
-	// for when the transcript isn't readable (WP-1183).
+	// for when the transcript isn't readable or has no usage data (WP-1183).
 	CompactMin    int64 `json:"compact_min,omitempty"`
 	ContextTokens int64 `json:"context_tokens,omitempty"`
 	// Held is the work other sessions on the machine still have, so the
