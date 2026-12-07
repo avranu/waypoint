@@ -194,6 +194,8 @@ var routePermissions = map[string]core.Permission{
 	"DELETE /api/v1/issues/{key}":                                     core.PermIssuesDelete,
 
 	"GET /api/v1/search/all":                       core.PermSearch,
+	"GET /api/v1/suggest":                          core.PermSearch,
+	"POST /api/v1/suggest":                         core.PermSearch,
 	"GET /api/v1/resolve":                          core.PermSearch,
 	"GET /api/v1/graph":                            core.PermSearch,
 	"GET /api/v1/graph/path":                       core.PermSearch,

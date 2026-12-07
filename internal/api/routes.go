@@ -161,6 +161,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/graph/path", a(s.graphPath))
 	mux.HandleFunc("POST /api/v1/refs", a(s.resolveRefs))
 	mux.HandleFunc("GET /api/v1/search/all", a(s.searchAll))
+	mux.HandleFunc("GET /api/v1/suggest", a(s.suggest))
+	mux.HandleFunc("POST /api/v1/suggest", a(s.suggest))
 	mux.HandleFunc("GET /api/v1/workflows", a(s.listWorkflows))
 	mux.HandleFunc("POST /api/v1/workflows", a(s.createWorkflow))
 	mux.HandleFunc("PATCH /api/v1/workflows/{id}", a(s.updateWorkflow))

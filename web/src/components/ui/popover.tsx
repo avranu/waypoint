@@ -15,6 +15,7 @@ import { createPortal } from 'react-dom'
 import clsx from 'clsx'
 import { Check, Plus, Search } from 'lucide-react'
 import { useMediaQuery } from '@/lib/hooks'
+import { filterAndRankItems } from '@/lib/searchMatch'
 import { useEscapeLayer } from './layers'
 import { useHoverCard } from './hovercard'
 
@@ -232,6 +233,8 @@ export function MenuList({ items, onClose }: { items: MenuItem[]; onClose: () =>
 export interface PickItem<V> {
   value: V
   label: string
+  /** optional muted second line (e.g. context reason or cross-project badge) */
+  sub?: ReactNode
   icon?: ReactNode
   hint?: ReactNode
   keywords?: string
@@ -287,12 +290,21 @@ export function Picker<V extends string | number | null>({
   const mobile = useMediaQuery('(max-width: 639px)')
   const parentSized = useContext(PopoverSized)
   const filtered = useMemo(() => {
-    const t = text.trim().toLowerCase()
+    const t = text.trim()
     if (!t) return items
-    return items.filter(
-      (i) =>
-        (onSearch && !i.fixed) || (i.label + ' ' + (i.keywords ?? '')).toLowerCase().includes(t),
-    )
+    if (onSearch) {
+      // Server already ranked non-fixed results; filter fixed actions with the
+      // shared matcher so Enter never picks "Remove parent" while searching.
+      const fixedMatches = new Set(
+        filterAndRankItems(
+          items.filter((i) => i.fixed),
+          t,
+          (i) => ({ label: i.label, keywords: i.keywords }),
+        ),
+      )
+      return items.filter((i) => !i.fixed || fixedMatches.has(i))
+    }
+    return filterAndRankItems(items, t, (i) => ({ label: i.label, keywords: i.keywords }))
   }, [items, text, onSearch])
   const canCreate =
     onCreate &&
@@ -391,7 +403,9 @@ export function Picker<V extends string | number | null>({
               onClick={() => choose(idx)}
               className={clsx(
                 'flex w-full gap-2.5 rounded-lg px-2.5 text-left text-[13px]',
-                wrap ? 'min-h-9 items-start py-1.5 sm:min-h-8' : 'h-9 items-center sm:h-8',
+                wrap || it.sub
+                  ? 'min-h-9 items-start py-1.5 sm:min-h-8'
+                  : 'h-9 items-center sm:h-8',
                 idx === active && 'bg-hover',
               )}
             >
@@ -399,30 +413,39 @@ export function Picker<V extends string | number | null>({
                 <span
                   className={clsx(
                     'flex size-5 shrink-0 items-center justify-center',
-                    wrap && 'mt-0.5',
+                    (wrap || it.sub) && 'mt-0.5',
                   )}
                 >
                   {it.icon}
                 </span>
               )}
-              <span
-                title={!wrap && !it.peek ? it.label : undefined}
-                className={clsx(
-                  'min-w-0 flex-1',
-                  wrap ? 'whitespace-normal break-words leading-snug' : 'truncate',
+              <span className="min-w-0 flex-1">
+                <span
+                  title={!wrap && !it.peek ? it.label : undefined}
+                  className={clsx(
+                    'block',
+                    wrap ? 'whitespace-normal break-words leading-snug' : 'truncate',
+                  )}
+                >
+                  {it.label}
+                </span>
+                {it.sub && (
+                  <span className="block truncate text-[11px] leading-snug text-subtle">
+                    {it.sub}
+                  </span>
                 )}
-              >
-                {it.label}
               </span>
               {it.hint && (
-                <span className={clsx('shrink-0 text-xs text-subtle', wrap && 'mt-0.5')}>
+                <span
+                  className={clsx('shrink-0 text-xs text-subtle', (wrap || it.sub) && 'mt-0.5')}
+                >
                   {it.hint}
                 </span>
               )}
               <Check
                 className={clsx(
                   'size-3.5 shrink-0 text-accent',
-                  wrap && 'mt-0.5',
+                  (wrap || it.sub) && 'mt-0.5',
                   on ? 'opacity-100' : 'opacity-0',
                 )}
               />
