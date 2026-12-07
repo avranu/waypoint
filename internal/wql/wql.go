@@ -167,70 +167,109 @@ func Parse(s string) (Query, error) {
 	}
 	q.Expr = simplifyExpr(expr)
 	collectFlatText(q.Expr, false, &q.Text)
-	// Build RawText only from text-bearing tokens (strip parens/operators that
-	// belonged solely to key:value terms).
-	q.RawText = buildRawText(exprToks)
+	// Build RawText from the parsed text projection so filter-only subtrees
+	// (including any NOT/- wrapping them) drop structurally and can never
+	// attach their negation to a following text word (c8594).
+	q.RawText = buildRawText(q.Expr)
 	return q, nil
 }
 
-func buildRawText(toks []token) string {
-	// Keep non-filter tokens, then prune empty parenthesized groups and orphan
-	// boolean operators left behind when key:value terms were removed (e.g.
-	// `type:bug AND "A/B test"` -> `"A/B test"`, `(type:bug OR type:epic) login` -> `login`).
-	var kept []token
-	for _, tk := range toks {
-		if tk.kind == tokTerm {
-			continue
+var rawQuoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
+func buildRawText(e Expr) string {
+	return formatTextExpr(projectTextExpr(e), false)
+}
+
+func projectTextExpr(e Expr) Expr {
+	switch x := e.(type) {
+	case nil, *TermExpr:
+		return nil
+	case *TextExpr:
+		if x.Text == "" {
+			return nil
 		}
-		kept = append(kept, tk)
-	}
-	isBinOp := func(k tokKind) bool { return k == tokAnd || k == tokOr }
-	for changed := true; changed; {
-		changed = false
-		var next []token
-		for i := 0; i < len(kept); i++ {
-			tk := kept[i]
-			// Drop empty parens "()" left by removed filter groups.
-			if tk.kind == tokLParen && i+1 < len(kept) && kept[i+1].kind == tokRParen {
-				i++
-				changed = true
-				continue
-			}
-			// Drop leading binary op or binary op immediately after "(".
-			if isBinOp(tk.kind) && (len(next) == 0 || next[len(next)-1].kind == tokLParen || isBinOp(next[len(next)-1].kind)) {
-				changed = true
-				continue
-			}
-			// Drop binary op or unary NOT/- right before ")" or at the very end.
-			if (isBinOp(tk.kind) || tk.kind == tokNot || tk.kind == tokMinus) && (i+1 >= len(kept) || kept[i+1].kind == tokRParen) {
-				changed = true
-				continue
-			}
-			next = append(next, tk)
+		return x
+	case *NotExpr:
+		inner := projectTextExpr(x.Inner)
+		if inner == nil {
+			return nil
 		}
-		kept = next
-	}
-	hasText := false
-	for _, tk := range kept {
-		if tk.kind == tokWord || tk.kind == tokQuoted {
-			hasText = true
-			break
+		return &NotExpr{Inner: inner}
+	case *AndExpr:
+		var kids []Expr
+		for _, c := range x.Children {
+			if p := projectTextExpr(c); p != nil {
+				kids = append(kids, p)
+			}
+		}
+		switch len(kids) {
+		case 0:
+			return nil
+		case 1:
+			return kids[0]
+		default:
+			return &AndExpr{Children: kids}
+		}
+	case *OrExpr:
+		var kids []Expr
+		for _, c := range x.Children {
+			if p := projectTextExpr(c); p != nil {
+				kids = append(kids, p)
+			}
+		}
+		switch len(kids) {
+		case 0:
+			return nil
+		case 1:
+			return kids[0]
+		default:
+			return &OrExpr{Children: kids}
 		}
 	}
-	if !hasText {
+	return nil
+}
+
+func formatTextExpr(e Expr, parenCompound bool) string {
+	switch x := e.(type) {
+	case nil:
 		return ""
-	}
-	var b strings.Builder
-	for i, tk := range kept {
-		if tk.raw == "" {
-			continue
+	case *TextExpr:
+		if x.Quoted {
+			return `"` + rawQuoteEscaper.Replace(x.Text) + `"`
 		}
-		if b.Len() > 0 && tk.kind != tokRParen && (i == 0 || kept[i-1].kind != tokLParen && kept[i-1].kind != tokMinus) {
-			b.WriteByte(' ')
+		return x.Text
+	case *NotExpr:
+		if inner, ok := x.Inner.(*TextExpr); ok && (inner.Quoted || !strings.HasPrefix(inner.Text, "-")) {
+			return "-" + formatTextExpr(inner, false)
 		}
-		b.WriteString(tk.raw)
+		if _, ok := x.Inner.(*NotExpr); ok {
+			return "NOT " + formatTextExpr(x.Inner, false)
+		}
+		return "-(" + formatTextExpr(x.Inner, false) + ")"
+	case *AndExpr:
+		parts := make([]string, 0, len(x.Children))
+		for _, c := range x.Children {
+			_, isOr := c.(*OrExpr)
+			parts = append(parts, formatTextExpr(c, isOr))
+		}
+		s := strings.Join(parts, " ")
+		if parenCompound {
+			return "(" + s + ")"
+		}
+		return s
+	case *OrExpr:
+		parts := make([]string, 0, len(x.Children))
+		for _, c := range x.Children {
+			_, isAnd := c.(*AndExpr)
+			parts = append(parts, formatTextExpr(c, isAnd))
+		}
+		s := strings.Join(parts, " OR ")
+		if parenCompound {
+			return "(" + s + ")"
+		}
+		return s
 	}
-	return strings.TrimSpace(b.String())
+	return ""
 }
 
 func collectFlatText(e Expr, negated bool, out *[]string) {

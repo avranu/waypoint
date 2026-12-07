@@ -197,3 +197,33 @@ func TestBooleanExpressions(t *testing.T) {
 		}
 	}
 }
+
+// c8594: Removing negated filter terms or filter groups must also remove their
+// negation so RawText never attaches `-` or `NOT` to a following text word.
+func TestRawTextDropsNegatedFilterGroups(t *testing.T) {
+	for _, tc := range []struct {
+		in   string
+		want string
+	}{
+		{`-(type:bug) login`, `login`},
+		{`NOT type:bug login`, `login`},
+		{`NOT (type:bug OR type:epic) login`, `login`},
+		{`-(type:bug) OR login`, `login`},
+		{`-(type:bug) -mobile`, `-mobile`},
+		{`-(type:bug) "A/B test"`, `"A/B test"`},
+		{`-(login OR type:bug)`, `-login`},
+		{`-(login OR signup) type:bug`, `-(login OR signup)`},
+		{`type:bug AND (login OR signup) -mobile`, `(login OR signup) -mobile`},
+		{`-(type:bug)`, ``},
+		{`NOT type:bug`, ``},
+		{`"a\\b \"c\"" type:bug`, `"a\\b \"c\""`},
+	} {
+		q, err := Parse(tc.in)
+		if err != nil {
+			t.Fatalf("Parse(%q): %v", tc.in, err)
+		}
+		if q.RawText != tc.want {
+			t.Errorf("c8594: Parse(%q).RawText = %q, want %q", tc.in, q.RawText, tc.want)
+		}
+	}
+}
