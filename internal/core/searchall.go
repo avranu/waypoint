@@ -201,12 +201,13 @@ func (s *Service) SearchAll(ctx context.Context, actor *Actor, q AllQuery) (*All
 		})
 	}
 	mention := mentionExpr(spelled)
+	mentionRank := mentionWords(spelled)
 	coded := len(codes) > 0 || len(numbered) > 0
 	res := &AllResult{Query: text, Kinds: kinds, Archived: q.Archived, Exact: mergeTiers(100, exact), Groups: []SearchGroup{}}
 	if res.Exact == nil {
 		res.Exact = []SearchHit{}
 	}
-	run := func(kind string, w string, raw bool) (SearchGroup, error) {
+	run := func(kind string, w string, rankQuery string, raw bool) (SearchGroup, error) {
 		if raw {
 			w = ftsRaw + w
 		}
@@ -219,13 +220,13 @@ func (s *Service) SearchAll(ctx context.Context, actor *Actor, q AllQuery) (*All
 		case KRequest:
 			return s.searchRequestsFor(ctx, actor, w, projects, q.Limit)
 		case KPage:
-			return s.searchPagesFor(ctx, actor, w, projects, q.Limit)
+			return s.searchPagesFor(ctx, actor, w, rankQuery, projects, q.Limit)
 		case "comment":
 			return s.searchCommentsFor(ctx, actor, w, projects, q)
 		case KGlossary:
-			return s.searchGlossaryFor(ctx, actor, w, projects, q.Limit)
+			return s.searchGlossaryFor(ctx, actor, w, rankQuery, projects, q.Limit)
 		case KDesign:
-			return s.searchDesignFor(ctx, actor, w, projects, q)
+			return s.searchDesignFor(ctx, actor, w, rankQuery, projects, q)
 		}
 		return SearchGroup{}, nil
 	}
@@ -233,14 +234,14 @@ func (s *Service) SearchAll(ctx context.Context, actor *Actor, q AllQuery) (*All
 		var g SearchGroup
 		var err error
 		if looseOK {
-			if g, err = run(kind, words, false); err != nil {
+			if g, err = run(kind, words, words, false); err != nil {
 				return nil, err
 			}
 		}
 		if coded {
 			var ment SearchGroup
 			if mention != "" {
-				if ment, err = run(kind, mention, true); err != nil {
+				if ment, err = run(kind, mention, mentionRank, true); err != nil {
 					return nil, err
 				}
 			}
@@ -361,7 +362,7 @@ func (s *Service) snippets(ctx context.Context, query string, args ...any) map[i
 	return out
 }
 
-func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words string, projects []*Project, limit int) (SearchGroup, error) {
+func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words, rankQuery string, projects []*Project, limit int) (SearchGroup, error) {
 	if words == "" {
 		return SearchGroup{}, nil
 	}
@@ -380,7 +381,7 @@ func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words string
 		pages = append(pages, list...)
 	}
 	if len(projects) > 1 {
-		if err := rankMerged(s, ctx, words, `pages`, pages, func(p *Page) (int64, string, string, string) { return p.ID, p.Code, p.Title, "" }); err != nil {
+		if err := rankMerged(s, ctx, rankQuery, `pages`, pages, func(p *Page) (int64, string, string, string) { return p.ID, p.Code, p.Title, "" }); err != nil {
 			return SearchGroup{}, err
 		}
 	}
@@ -483,7 +484,7 @@ func (s *Service) searchCommentsFor(ctx context.Context, actor *Actor, words str
 	return g, nil
 }
 
-func (s *Service) searchGlossaryFor(ctx context.Context, actor *Actor, words string, projects []*Project, limit int) (SearchGroup, error) {
+func (s *Service) searchGlossaryFor(ctx context.Context, actor *Actor, words, rankQuery string, projects []*Project, limit int) (SearchGroup, error) {
 	if words == "" {
 		return SearchGroup{}, nil
 	}
@@ -512,7 +513,7 @@ func (s *Service) searchGlossaryFor(ctx context.Context, actor *Actor, words str
 		add(list)
 	}
 	if len(projects) > 1 {
-		if err := rankMerged(s, ctx, words, "", entries, func(e *GlossaryEntry) (int64, string, string, string) { return e.ID, "", e.Term, e.Definition }); err != nil {
+		if err := rankMerged(s, ctx, rankQuery, "", entries, func(e *GlossaryEntry) (int64, string, string, string) { return e.ID, "", e.Term, e.Definition }); err != nil {
 			return SearchGroup{}, err
 		}
 	}
@@ -535,7 +536,7 @@ func (s *Service) searchGlossaryFor(ctx context.Context, actor *Actor, words str
 	return g, nil
 }
 
-func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words string, projects []*Project, q AllQuery) (SearchGroup, error) {
+func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words, rankQuery string, projects []*Project, q AllQuery) (SearchGroup, error) {
 	if words == "" {
 		return SearchGroup{}, nil
 	}
@@ -568,7 +569,7 @@ func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words strin
 		add(list)
 	}
 	if len(projects) > 1 {
-		if err := rankMerged(s, ctx, words, `design_notes`, notes, func(n *DesignNote) (int64, string, string, string) { return n.ID, n.Code, n.Title, "" }); err != nil {
+		if err := rankMerged(s, ctx, rankQuery, `design_notes`, notes, func(n *DesignNote) (int64, string, string, string) { return n.ID, n.Code, n.Title, "" }); err != nil {
 			return SearchGroup{}, err
 		}
 	}
@@ -587,6 +588,18 @@ func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words strin
 	return g, nil
 }
 
+// mentionWords returns the user-typed code words joined with OR for ranking
+// merged mention results without FTS syntax or the ftsRaw sentinel (c8578).
+func mentionWords(codes []searchCode) string {
+	var parts []string
+	for _, c := range codes {
+		if w := strings.TrimSpace(c.Word); w != "" && !slices.Contains(parts, w) {
+			parts = append(parts, w)
+		}
+	}
+	return strings.Join(parts, " OR ")
+}
+
 // rankMerged orders items gathered from several per-project lists by one
 // searchquery.ScoreCandidate score, so a strong match in a later project is
 // not ranked behind every hit of an earlier one, nor cut by the hit limit
@@ -594,6 +607,7 @@ func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words strin
 // id, code, title and body; when bodyTable is set (a fixed table name with
 // id and body columns), bodies are read from it instead.
 func rankMerged[T any](s *Service, ctx context.Context, words, bodyTable string, items []T, fields func(T) (int64, string, string, string)) error {
+	words = strings.TrimPrefix(words, ftsRaw)
 	plan := searchquery.Parse(words)
 	if plan.Empty() || len(items) < 2 {
 		return nil

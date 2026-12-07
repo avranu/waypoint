@@ -522,12 +522,34 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 		}
 	}
 
+	// Parse as WQL once for the whole Suggest call if req.Query contains valid
+	// WQL filters (e.g. "type:bug A/B test"); fall back cleanly to pure
+	// searchquery text if WQL rejects an unknown key like "err:timeout" so
+	// interactive pickers never error on colons. Both issue and non-issue kinds
+	// share textQuery so WQL filter tokens are never sent to design, glossary,
+	// or page matchers as literal text (c8577).
+	var wqlQ wql.Query
+	var useWQL bool
+	if req.Query != "" {
+		if parsed, err := wql.Parse(req.Query); err == nil && len(parsed.Terms) > 0 {
+			// Verify all filter keys compile cleanly before committing to WQL mode.
+			if _, cerr := s.compileQuery(ctx, actor, parsed, 0); cerr == nil {
+				wqlQ = parsed
+				useWQL = true
+			}
+		}
+	}
+	textQuery := req.Query
+	if useWQL {
+		textQuery = wqlQ.RawText
+	}
+
 	if slices.Contains(kinds, KIssue) {
 		issueLimit := limit
 		if len(kinds) > 1 {
 			issueLimit = max(limit, 12)
 		}
-		items, matched, err := s.suggestIssues(ctx, actor, req, mode, sourceIssue, inProject, allowCross, alreadyLinked, issueLimit)
+		items, matched, err := s.suggestIssues(ctx, actor, req, wqlQ, useWQL, textQuery, mode, sourceIssue, inProject, allowCross, alreadyLinked, issueLimit)
 		if err != nil {
 			return nil, err
 		}
@@ -536,9 +558,15 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 	}
 
 	// Non-issue knowledge kinds (used by LinkPicker / multi-kind pickers).
+	// When the query is pure WQL issue filters with no free text (e.g.
+	// "type:bug"), skip non-issue kinds rather than returning unrelated recent
+	// notes; otherwise filter and score them on the same WQL-stripped textQuery
+	// as the issue path (c8577).
 	otherLimit := max(limit/max(len(kinds), 1), 6)
-	if len(kinds) > 1 || !slices.Contains(kinds, KIssue) {
-		plan := searchquery.Parse(req.Query)
+	if (len(kinds) > 1 || !slices.Contains(kinds, KIssue)) && (!useWQL || textQuery != "") {
+		nonIssueReq := req
+		nonIssueReq.Query = textQuery
+		plan := searchquery.Parse(textQuery)
 		for _, k := range kinds {
 			if k == KIssue {
 				continue
@@ -548,11 +576,11 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 			var err error
 			switch k {
 			case KDesign:
-				items, matched, err = s.suggestDesign(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestDesign(ctx, actor, nonIssueReq, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KGlossary:
-				items, matched, err = s.suggestGlossary(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestGlossary(ctx, actor, nonIssueReq, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KPage:
-				items, matched, err = s.suggestPages(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestPages(ctx, actor, nonIssueReq, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			}
 			if err != nil {
 				return nil, err
@@ -584,6 +612,9 @@ func (s *Service) suggestIssues(
 	ctx context.Context,
 	actor *Actor,
 	req SuggestRequest,
+	wqlQ wql.Query,
+	useWQL bool,
+	textQuery string,
 	mode string,
 	sourceIssue *Issue,
 	inProject map[int64]bool,
@@ -591,24 +622,6 @@ func (s *Service) suggestIssues(
 	alreadyLinked map[string]bool,
 	limit int,
 ) ([]SuggestItem, int, error) {
-	// Parse as WQL if it contains valid WQL filters (e.g. "type:bug A/B test");
-	// fall back cleanly to pure searchquery text if WQL rejects an unknown key
-	// like "err:timeout" so interactive pickers never error on colons!
-	var wqlQ wql.Query
-	var useWQL bool
-	if req.Query != "" {
-		if parsed, err := wql.Parse(req.Query); err == nil && len(parsed.Terms) > 0 {
-			// Verify all filter keys compile cleanly before committing to WQL mode.
-			if _, cerr := s.compileQuery(ctx, actor, parsed, 0); cerr == nil {
-				wqlQ = parsed
-				useWQL = true
-			}
-		}
-	}
-	textQuery := req.Query
-	if useWQL {
-		textQuery = wqlQ.RawText
-	}
 	plan := searchquery.Parse(textQuery)
 
 	// Build exclusion & demotion sets from source issue + explicit options.

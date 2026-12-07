@@ -1516,3 +1516,141 @@ func TestSearchBooleanLiteralRequiredMatchesComments(t *testing.T) {
 		t.Errorf(`c8527: text:("->") = %v, want %s only`, got, withComment.Key)
 	}
 }
+
+// c8577: When Suggest receives a query with WQL filters (e.g. "type:bug A/B test"),
+// non-issue kinds (design, glossary, page) must use the same WQL-stripped text
+// as the issue path rather than searching for "type:bug" as literal words.
+func TestSuggestWQLStripsFilterForNonIssueKinds(t *testing.T) {
+	e := newEnv(t)
+	proj := e.project(e.admin, "WqlSug", "kanban")
+
+	bug := e.issue(e.admin, IssueInput{Project: proj.Key, Type: "bug", Title: "A/B test crash"})
+	dKind, dTitle := "feature", "A/B test architecture"
+	dn, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dTitle, Kind: &dKind, Project: &proj.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gTerm, gDef := "A/B test", "Controlled experiment comparing two variants."
+	gl, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &gTerm, Definition: &gDef, Project: &proj.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pCat, pTitle, pBody := "reference", "A/B test playbook", "How we run experiments."
+	pg, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(proj.Key), Title: &pTitle, Body: &pBody, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   `type:bug "A/B test"`,
+		Kinds:   []string{KIssue, KDesign, KGlossary, KPage},
+		Context: SuggestContext{Mode: "link", Project: proj.Key},
+		Options: SuggestOptions{Limit: 20},
+	})
+	if err != nil {
+		t.Fatalf("Suggest(type:bug \"A/B test\"): %v", err)
+	}
+	seen := map[string]bool{}
+	for _, it := range res.Items {
+		seen[fmt.Sprintf("%s:%d", it.Kind, it.ID)] = true
+	}
+	for _, want := range []string{
+		fmt.Sprintf("%s:%d", KIssue, bug.ID),
+		fmt.Sprintf("%s:%d", KDesign, dn.ID),
+		fmt.Sprintf("%s:%d", KGlossary, gl.ID),
+		fmt.Sprintf("%s:%d", KPage, pg.ID),
+	} {
+		if !seen[want] {
+			t.Errorf("c8577: Suggest(type:bug \"A/B test\") missed %s (got %+v)", want, res.Items)
+		}
+	}
+
+	// Pure WQL filter with no free text should not dump unrelated non-issue items.
+	pure, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   `type:bug`,
+		Kinds:   []string{KIssue, KDesign, KGlossary, KPage},
+		Context: SuggestContext{Mode: "link", Project: proj.Key},
+		Options: SuggestOptions{Limit: 20},
+	})
+	if err != nil {
+		t.Fatalf("Suggest(type:bug): %v", err)
+	}
+	for _, it := range pure.Items {
+		if it.Kind != KIssue {
+			t.Errorf("c8577: pure WQL filter Suggest(type:bug) unexpectedly returned non-issue %+v", it)
+		}
+	}
+}
+
+// c8578: In mention mode across multiple projects, SearchAll must pass the
+// user's typed code words (not the ftsRaw-prefixed FTS expression) to
+// rankMerged so title matches in a later project outrank body-only mentions in
+// an earlier project.
+func TestSearchAllMultiProjectMentionRanksByTypedCode(t *testing.T) {
+	e := newEnv(t)
+	projA := e.project(e.admin, "MentA", "kanban")
+	projB := e.project(e.admin, "MentB", "kanban")
+
+	target := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Target issue for mentions"})
+	code := target.Key
+
+	pCat, dKind := "reference", "note"
+	bodyOnly := "Background context referencing " + code + " in passing."
+
+	// First project (projA): body-only mentions with "fts" in the title, which
+	// previously got boosted when rankMerged parsed the ftsRaw sentinel ("\x00fts:").
+	pATitle := "General fts runbook"
+	if _, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pATitle, Body: &bodyOnly, Category: &pCat}); err != nil {
+		t.Fatal(err)
+	}
+	dATitle := "General fts design note"
+	if _, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Project: &projA.Key, Title: &dATitle, Body: &bodyOnly, Kind: &dKind}); err != nil {
+		t.Fatal(err)
+	}
+	gATerm := "Unrelated fts glossary entry"
+	if _, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Project: &projA.Key, Term: &gATerm, Definition: &bodyOnly}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Second project (projB): exact title/term matches for the searched code.
+	pBTitle, pBBody := code, "Dedicated rollout page."
+	pageB, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projB.Key), Title: &pBTitle, Body: &pBBody, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dBTitle, dBBody := code, "Dedicated design doc."
+	designB, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Project: &projB.Key, Title: &dBTitle, Body: &dBBody, Kind: &dKind})
+	if err != nil {
+		t.Fatal(err)
+	}
+	gBTerm, gBDef := code, "Dedicated glossary term."
+	glossB, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Project: &projB.Key, Term: &gBTerm, Definition: &gBDef})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := e.s.SearchAll(e.ctx, e.admin, AllQuery{
+		Text:     code,
+		Kinds:    []string{KPage, KDesign, KGlossary},
+		Projects: []string{projA.Key, projB.Key},
+		Limit:    10,
+	})
+	if err != nil {
+		t.Fatalf("SearchAll(%q): %v", code, err)
+	}
+	wantFirst := map[string]int64{
+		KPage:     pageB.ID,
+		KDesign:   designB.ID,
+		KGlossary: glossB.ID,
+	}
+	for _, g := range res.Groups {
+		wantID, ok := wantFirst[g.Kind]
+		if !ok {
+			continue
+		}
+		if len(g.Hits) < 2 || g.Hits[0].ID != wantID {
+			t.Errorf("c8578: SearchAll(%q) group %s ranked %+v first, want exact-title %s item id=%d first",
+				code, g.Kind, g.Hits, projB.Key, wantID)
+		}
+	}
+}
