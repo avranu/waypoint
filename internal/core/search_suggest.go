@@ -383,9 +383,9 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		UNION ALL
 		SELECT source_id, target_id FROM issue_relations WHERE target_id IN `+jsonIDSet+`
 		UNION ALL
-		SELECT dst_id, src_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND src_id IN `+jsonIDSet+`
+		SELECT dst_id, src_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND dst_id IS NOT NULL AND src_id IN `+jsonIDSet+`
 		UNION ALL
-		SELECT src_id, dst_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND dst_id IN `+jsonIDSet, anchorSet, anchorSet, anchorSet, anchorSet)
+		SELECT src_id, dst_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND src_id IS NOT NULL AND dst_id IN `+jsonIDSet, anchorSet, anchorSet, anchorSet, anchorSet)
 	if err != nil {
 		return nil, err
 	}
@@ -544,20 +544,21 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 				continue
 			}
 			var items []SuggestItem
+			var matched int
 			var err error
 			switch k {
 			case KDesign:
-				items, err = s.suggestDesign(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestDesign(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KGlossary:
-				items, err = s.suggestGlossary(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestGlossary(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			case KPage:
-				items, err = s.suggestPages(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
+				items, matched, err = s.suggestPages(ctx, actor, req, plan, inProject, allowCross, alreadyLinked, otherLimit)
 			}
 			if err != nil {
 				return nil, err
 			}
 			allItems = append(allItems, items...)
-			totalMatched += len(items)
+			totalMatched += matched
 		}
 	}
 
@@ -1217,13 +1218,13 @@ func (s *Service) existingKnowledgeTargets(ctx context.Context, actor *Actor, sc
 		return out, nil
 	}
 	out[srcType+":"+strconv.FormatInt(srcID, 10)] = true
-	query := `SELECT dst_type, dst_id FROM knowledge_links WHERE src_type = ? AND src_id = ?`
+	query := `SELECT dst_type, dst_id FROM knowledge_links WHERE src_type = ? AND src_id = ? AND dst_id IS NOT NULL`
 	args := []any{srcType, srcID}
 	if sc.RelationKind != "" {
 		query += ` AND rel = ?`
 		args = append(args, sc.RelationKind)
 	}
-	query += ` UNION SELECT src_type, src_id FROM knowledge_links WHERE dst_type = ? AND dst_id = ?`
+	query += ` UNION SELECT src_type, src_id FROM knowledge_links WHERE dst_type = ? AND dst_id = ? AND src_id IS NOT NULL`
 	args = append(args, srcType, srcID)
 	if sc.RelationKind != "" {
 		query += ` AND rel = ?`
@@ -1339,7 +1340,7 @@ func applyKnowledgeProjectScope(items []SuggestItem, itemProjIDs map[int64]*int6
 	return filtered
 }
 
-func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
+func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, int, error) {
 	baseQ := DesignQuery{Text: req.Query, Limit: limit * 4}
 	if req.Options.IncludeClosed {
 		baseQ.Status = "all"
@@ -1352,11 +1353,11 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 		inQ.Project = req.Context.Project
 		inNotes, err := s.ListDesign(ctx, actor, inQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		allNotes, err := s.ListDesign(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		seen := make(map[int64]bool, len(inNotes))
 		for _, n := range inNotes {
@@ -1375,7 +1376,7 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 		var err error
 		notes, err = s.ListDesign(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	// Fetch clean body text for candidate design notes so ScoreCandidate evaluates
@@ -1389,20 +1390,20 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 		// #nosec G202 -- placeholders only
 		bRows, err := s.db.R.QueryContext(ctx, `SELECT id, body FROM design_notes WHERE id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for bRows.Next() {
 			var id int64
 			var body string
 			if err := bRows.Scan(&id, &body); err != nil {
 				bRows.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			designBody[id] = body
 		}
 		bRows.Close()
 		if err := bRows.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	var out []SuggestItem
@@ -1431,13 +1432,14 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 	}
 	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	matched := len(out)
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, matched, nil
 }
 
-func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
+func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, int, error) {
 	baseQ := GlossaryQuery{Text: req.Query, Limit: limit * 4}
 	var entries []*GlossaryEntry
 	if len(inProject) > 0 && req.Context.Project != "" && allowCross && req.Query != "" {
@@ -1445,11 +1447,11 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 		inQ.Project = req.Context.Project
 		inEntries, err := s.ListGlossary(ctx, actor, inQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		allEntries, err := s.ListGlossary(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		seen := make(map[int64]bool, len(inEntries))
 		for _, e := range inEntries {
@@ -1468,7 +1470,7 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 		var err error
 		entries, err = s.ListGlossary(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	var out []SuggestItem
@@ -1493,13 +1495,14 @@ func (s *Service) suggestGlossary(ctx context.Context, actor *Actor, req Suggest
 	}
 	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	matched := len(out)
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, matched, nil
 }
 
-func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, error) {
+func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestRequest, plan searchquery.Plan, inProject map[int64]bool, allowCross bool, linked map[string]bool, limit int) ([]SuggestItem, int, error) {
 	baseQ := PageQuery{Text: req.Query, Limit: limit * 4}
 	var pages []*Page
 	if len(inProject) > 0 && req.Context.Project != "" && allowCross && req.Query != "" {
@@ -1507,11 +1510,11 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		inQ.Project = req.Context.Project
 		inPages, err := s.ListPages(ctx, actor, inQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		allPages, err := s.ListPages(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		seen := make(map[int64]bool, len(inPages))
 		for _, p := range inPages {
@@ -1530,7 +1533,7 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		var err error
 		pages, err = s.ListPages(ctx, actor, baseQ)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	// Fetch clean body text for candidate pages so body-only matches are scored
@@ -1544,20 +1547,20 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		// #nosec G202 -- placeholders only
 		bRows, err := s.db.R.QueryContext(ctx, `SELECT id, body FROM pages WHERE id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		for bRows.Next() {
 			var id int64
 			var body string
 			if err := bRows.Scan(&id, &body); err != nil {
 				bRows.Close()
-				return nil, err
+				return nil, 0, err
 			}
 			pageBody[id] = body
 		}
 		bRows.Close()
 		if err := bRows.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 	var out []SuggestItem
@@ -1582,10 +1585,11 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 	}
 	out = applyKnowledgeProjectScope(out, pids, inProject, true, req.Query != "")
 	sort.SliceStable(out, func(a, b int) bool { return out[a].Score > out[b].Score })
+	matched := len(out)
 	if len(out) > limit {
 		out = out[:limit]
 	}
-	return out, nil
+	return out, matched, nil
 }
 
 // jsonIDSet is a SQL set over one bound argument made by jsonIDs, so an id

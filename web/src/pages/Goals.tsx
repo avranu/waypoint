@@ -821,7 +821,7 @@ function LinkWork({
               onClose()
             }
           }}
-          placeholder="Find a task by code (WP-12), phrase, or words…"
+          placeholder="Find a task by key or words"
           aria-label="Find a task"
           className="h-8 w-full min-w-0 text-[13px] sm:w-auto sm:flex-1"
           autoFocus

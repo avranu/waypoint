@@ -1,6 +1,7 @@
 package core
 
 import (
+	"fmt"
 	"math"
 	"slices"
 	"strings"
@@ -1369,5 +1370,101 @@ func TestSuggestHiddenMovedKeyDoesNotLeakCrossProject(t *testing.T) {
 	}
 	if len(resAdmin.Items) == 0 || resAdmin.Items[0].Key != movedNew.Key {
 		t.Errorf("c8397: admin Suggest(%s) = %+v, want visible moved target %s first", movedAlias, resAdmin.Items, movedNew.Key)
+	}
+}
+
+// 16-knowledge.mjs regression: design/page/glossary items with external PR/URL
+// knowledge_links have dst_id IS NULL; existingKnowledgeTargets must ignore
+// NULL ids instead of failing sql.Scan with HTTP 500.
+func TestSuggestLinkModeIgnoresNullTargetKnowledgeLinks(t *testing.T) {
+	e := newEnv(t)
+	proj := e.project(e.admin, "KnowNull", "kanban")
+	dKind := "feature"
+	t1, t2 := "Lease architecture", "Retry architecture"
+	n1, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &t1, Kind: &dKind, Project: &proj.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n2, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &t2, Kind: &dKind, Project: &proj.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: "Implement lease renewal"})
+	if _, err := e.s.AddItemLink(e.ctx, e.admin, LinkInput{
+		From: LinkEnd{Type: KDesign, ID: n1.ID},
+		To:   LinkEnd{Type: KURL, Ref: "https://example.com/org/repo/pull/42"},
+		Rel:  "relates",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Kinds: []string{KIssue, KDesign, KGlossary, KPage},
+		Context: SuggestContext{
+			Mode:         "link",
+			Project:      proj.Key,
+			SourceType:   KDesign,
+			SourceID:     n1.ID,
+			RelationKind: "relates",
+		},
+		Options: SuggestOptions{Limit: 22},
+	})
+	if err != nil {
+		t.Fatalf("Suggest with external PR link (dst_id IS NULL) failed: %v", err)
+	}
+	var sawIss, sawN2 bool
+	for _, it := range res.Items {
+		if it.Kind == KDesign && it.ID == n1.ID {
+			t.Errorf("source design note %d should be excluded", n1.ID)
+		}
+		if it.Kind == KIssue && it.ID == iss.ID {
+			sawIss = true
+		}
+		if it.Kind == KDesign && it.ID == n2.ID {
+			sawN2 = true
+		}
+	}
+	if !sawIss || !sawN2 {
+		t.Errorf("expected unlinked issue (%v) and design note (%v) in %+v", sawIss, sawN2, res.Items)
+	}
+}
+
+// c8400: Matched for non-issue kinds (design, glossary, page) must report the
+// pre-limit match count rather than the post-truncation len(items).
+func TestSuggestNonIssueMatchedCountsPreLimit(t *testing.T) {
+	e := newEnv(t)
+	proj := e.project(e.admin, "MatchCnt", "kanban")
+	dKind, pCat := "note", "reference"
+	for i := range 8 {
+		title := fmt.Sprintf("Beacon design %d", i)
+		if _, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &title, Kind: &dKind, Project: &proj.Key}); err != nil {
+			t.Fatal(err)
+		}
+		term := fmt.Sprintf("BeaconTerm%d", i)
+		def := "Beacon glossary definition."
+		if _, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &term, Definition: &def, Project: &proj.Key}); err != nil {
+			t.Fatal(err)
+		}
+		pTitle := fmt.Sprintf("Beacon page %d", i)
+		pBody := "Beacon reference page."
+		if _, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(proj.Key), Title: &pTitle, Body: &pBody, Category: &pCat}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, kind := range []string{KDesign, KGlossary, KPage} {
+		res, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+			Query:   "Beacon",
+			Kinds:   []string{kind},
+			Context: SuggestContext{Mode: "general", Project: proj.Key},
+			Options: SuggestOptions{Limit: 2},
+		})
+		if err != nil {
+			t.Fatalf("Suggest(%s): %v", kind, err)
+		}
+		if len(res.Items) != 2 {
+			t.Errorf("c8400: Suggest(%s, limit=2) len(Items)=%d, want 2", kind, len(res.Items))
+		}
+		if res.Matched != 8 {
+			t.Errorf("c8400: Suggest(%s, limit=2) Matched=%d, want 8 (pre-limit)", kind, res.Matched)
+		}
 	}
 }
