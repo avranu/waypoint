@@ -863,6 +863,110 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 	return ""
 }
 
+// LikeSuperset builds a SQL condition over cols (fixed identifiers from the
+// caller) that every row MatchesText(cols...) accepts also satisfies, so it
+// can narrow a non-FTS table in SQL before the exact in-Go evaluation without
+// dropping a true match. It follows the boolean shape of the query: AND stays
+// AND, an OR is constrained only when every branch is, and a NOT constrains
+// nothing (the negation of a superset is not one). Terms with non-ASCII
+// letters are unconstrained because SQLite LIKE folds only ASCII case. It
+// returns "" when nothing can be narrowed.
+func (p Plan) LikeSuperset(cols ...string) (string, []any) {
+	if p.Expr == nil || len(cols) == 0 {
+		return "", nil
+	}
+	var args []any
+	cond, _ := likeNode(p.Expr, cols, &args)
+	if cond == "" {
+		return "", nil
+	}
+	return cond, args
+}
+
+// likeNode returns the superset condition for n; cond is "" when n is
+// unconstrained, and counted is false when n has nothing matchable (skipped
+// by its parent, as evalNode does).
+func likeNode(n Node, cols []string, args *[]any) (cond string, counted bool) {
+	switch x := n.(type) {
+	case *Term:
+		if !hasMatchableNode(x) {
+			return "", false
+		}
+		text := strings.ToLower(strings.TrimSpace(x.Text))
+		var pieces []string
+		if HasIndexedRune(text) {
+			// Every match (substring, word-bounded, token phrase or token
+			// prefix) holds each alphanumeric token of the term in one field.
+			pieces = splitAlphaNumTokens(text)
+		} else {
+			pieces = []string{text}
+		}
+		var parts []string
+		for _, piece := range pieces {
+			if piece == "" || !isASCII(piece) {
+				continue
+			}
+			ors := make([]string, 0, len(cols))
+			for _, c := range cols {
+				ors = append(ors, c+` LIKE ? ESCAPE '\'`)
+				*args = append(*args, "%"+likeEscaper.Replace(piece)+"%")
+			}
+			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
+		}
+		if len(parts) == 0 {
+			return "", true
+		}
+		return "(" + strings.Join(parts, " AND ") + ")", true
+	case *Not:
+		_, counted := likeNode(x.Inner, cols, new([]any))
+		return "", counted
+	case *And:
+		var parts []string
+		for _, c := range x.Children {
+			sub, ok := likeNode(c, cols, args)
+			counted = counted || ok
+			if sub != "" {
+				parts = append(parts, sub)
+			}
+		}
+		if len(parts) == 0 {
+			return "", counted
+		}
+		return "(" + strings.Join(parts, " AND ") + ")", counted
+	case *Or:
+		var parts []string
+		var local []any
+		for _, c := range x.Children {
+			sub, ok := likeNode(c, cols, &local)
+			if !ok {
+				continue
+			}
+			counted = true
+			if sub == "" {
+				return "", true
+			}
+			parts = append(parts, sub)
+		}
+		if len(parts) == 0 {
+			return "", counted
+		}
+		*args = append(*args, local...)
+		return "(" + strings.Join(parts, " OR ") + ")", counted
+	}
+	return "", false
+}
+
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
+func isASCII(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= 0x80 {
+			return false
+		}
+	}
+	return true
+}
+
 func hasAnyQuotedLiteralOnly(n Node) bool {
 	switch x := n.(type) {
 	case *Term:

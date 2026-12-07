@@ -243,6 +243,9 @@ func markHits(hs []SearchHit, how string) []SearchHit {
 	return hs
 }
 
+// requestSearchCap is how many matching requests searchRequestsFor ranks.
+const requestSearchCap = 300
+
 // searchRequestsFor finds requests whose title, body, answer, note or asked
 // questions have the words (or, for a ftsRaw text, write one of its
 // phrases), the ones with the words in their title first.
@@ -302,22 +305,12 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 			}
 			where = append(where, "("+strings.Join(cols, " OR ")+")")
 		}
-	} else if len(needles) > 0 {
-		// Pre-filter in SQL with OR across positive terms so boolean OR queries
-		// aren't dropped before plan.MatchesText evaluates exact boolean logic.
-		var anyTerm []string
-		for _, n := range needles {
-			if !searchquery.HasIndexedRune(n) {
-				continue
-			}
-			for _, c := range []string{"r.title", "r.body", "r.answer", "r.note", "r.payload"} {
-				anyTerm = append(anyTerm, c+` LIKE ? ESCAPE '\'`)
-				args = append(args, likeContains(n))
-			}
-		}
-		if len(anyTerm) > 0 {
-			where = append(where, "("+strings.Join(anyTerm, " OR ")+")")
-		}
+	} else if cond, likeArgs := plan.LikeSuperset("r.title", "r.body", "r.answer", "r.note", "r.payload"); cond != "" {
+		// Narrow in SQL with a condition that follows the query's boolean
+		// shape (AND stays AND; OR or NOT branches it cannot express are left
+		// open), so no row plan.MatchesText accepts is dropped here (c8379,
+		// c8384) and conjunctive queries stay as tight as the old AND filter.
+		where, args = append(where, cond), append(args, likeArgs...)
 	}
 	if len(projects) > 0 {
 		ids := make([]int64, len(projects))
@@ -331,9 +324,13 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 		orderSQL = `(instr(lower(r.title), ?) > 0) DESC, r.id DESC`
 		args = append(args, strings.ToLower(plan.RawExact))
 	}
+	// The window is the first requestSearchCap rows that really match: the
+	// exact match runs in Go, so a SQL LIMIT before it would fill the window
+	// with rows the SQL narrowing could not rule out (pure negation, OR with
+	// NOT) and drop older true matches (c8380, 3091.1).
 	// #nosec G202 -- fixed conditions and ? placeholders
 	rows, err := s.db.R.QueryContext(ctx, `SELECT r.id, r.number, p.key, r.title, r.body, r.answer, r.note, r.kind, r.state, r.updated_at, r.payload
-		FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderSQL+` LIMIT 300`, args...)
+		FROM requests r LEFT JOIN projects p ON p.id = r.project_id WHERE `+strings.Join(where, " AND ")+` ORDER BY `+orderSQL, args...)
 	if err != nil {
 		return SearchGroup{}, err
 	}
@@ -344,7 +341,7 @@ func (s *Service) searchRequestsFor(ctx context.Context, actor *Actor, words str
 		score float64
 	}
 	var list []scored
-	for rows.Next() {
+	for len(list) < requestSearchCap && rows.Next() {
 		var id int64
 		var number int
 		var key sql.NullString
