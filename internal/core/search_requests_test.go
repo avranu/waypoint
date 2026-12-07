@@ -2,7 +2,9 @@ package core
 
 import (
 	"fmt"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 // Request search ranks the first matches after the exact in-Go evaluation,
@@ -76,6 +78,58 @@ func TestSearchRequestsUnicodeCaseFold(t *testing.T) {
 	for _, q := range []string{"kelvin", "Kelvin"} {
 		if !has(q, kelvin.ID) {
 			t.Errorf("c8396: searchRequestsFor(%q) missed %q", q, kelvin.Title)
+		}
+	}
+}
+
+// c8525: Non-FTS request snippet highlighting must map case-folded matches
+// back to valid UTF-8 byte offsets in the original string so ToLower byte
+// length changes (e.g. U+212A 'K' 3B->1B, U+0130 'İ' 2B->1B, U+023A 'Ⱥ' 2B->3B)
+// never panic or corrupt UTF-8.
+func TestSearchRequestsSnippetUnicodeFoldOffsets(t *testing.T) {
+	r := newReqEnv(t)
+	asciiK := r.ask(RequestInput{Kind: RequestAction, Title: "end k"})
+	asciiTask := r.ask(RequestInput{Kind: RequestAction, Title: "task"})
+	kelvin := r.ask(RequestInput{Kind: RequestAction, Title: "Kelvin"})
+	dotI := r.ask(RequestInput{Kind: RequestAction, Title: "İstanbul ok"})
+	growA := r.ask(RequestInput{Kind: RequestAction, Title: "Ⱥ ok"})
+
+	cases := []struct {
+		query  string
+		wantID int64
+		marked string
+	}{
+		// 3-byte Kelvin sign U+212A matching 1-byte ASCII 'k' at the very end of "end k".
+		{"K", asciiK.ID, MarkStart + "k" + MarkEnd},
+		// Multi-char query containing U+212A (6 bytes) matching 4-byte ASCII "task".
+		{"tasK", asciiTask.ID, MarkStart + "task" + MarkEnd},
+		// ASCII "kelvin" matching 3-byte 'K' in "Kelvin".
+		{"kelvin", kelvin.ID, MarkStart + "Kelvin" + MarkEnd},
+		// 2B->1B prefix ('İ' -> 'i') before "ok": snippet must highlight exact "ok".
+		{"ok", dotI.ID, MarkStart + "ok" + MarkEnd},
+		// 2B->3B prefix ('Ⱥ' -> 'ⱥ') before "ok": snippet must highlight exact "ok".
+		{"ok", growA.ID, MarkStart + "ok" + MarkEnd},
+	}
+	for _, tc := range cases {
+		g, err := r.s.searchRequestsFor(r.ctx, r.admin, tc.query, nil, 100)
+		if err != nil {
+			t.Fatalf("searchRequestsFor(%q): %v", tc.query, err)
+		}
+		var hit *SearchHit
+		for i := range g.Hits {
+			if g.Hits[i].ID == tc.wantID {
+				hit = &g.Hits[i]
+				break
+			}
+		}
+		if hit == nil {
+			t.Fatalf("c8525: searchRequestsFor(%q) missed request %d (got %+v)", tc.query, tc.wantID, g.Hits)
+		}
+		if !utf8.ValidString(hit.Snippet) {
+			t.Errorf("c8525: searchRequestsFor(%q) produced invalid UTF-8 snippet %q", tc.query, hit.Snippet)
+		}
+		if !strings.Contains(hit.Snippet, tc.marked) {
+			t.Errorf("c8525: searchRequestsFor(%q) snippet = %q, want substring %q", tc.query, hit.Snippet, tc.marked)
 		}
 	}
 }

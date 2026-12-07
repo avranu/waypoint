@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/core/searchquery"
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -412,8 +413,8 @@ func requestSnippet(needles []string, find func(string) (int, int), texts ...str
 			start, end = find(t)
 		} else {
 			for _, n := range needles {
-				if i := strings.Index(strings.ToLower(t), strings.ToLower(n)); i >= 0 {
-					start, end = i, i+len(n)
+				if s, e := findFoldedSpan(t, n); s >= 0 {
+					start, end = s, e
 					break
 				}
 			}
@@ -431,6 +432,44 @@ func requestSnippet(needles []string, find func(string) (int, int), texts ...str
 		return cleanSnippet("…" + t[from:start] + MarkStart + t[start:end] + MarkEnd + t[end:to] + "…")
 	}
 	return ""
+}
+
+// findFoldedSpan returns the byte range [start, end) in text of the first
+// rune-for-rune case-folded match of needle (matching strings.ToLower), or
+// (-1, -1) if not found. Mapping through rune indices avoids panicking or
+// splitting UTF-8 runes when unicode.ToLower changes a rune's byte length
+// (e.g. U+212A 'K' 3B -> 'k' 1B, U+0130 'İ' 2B -> 'i' 1B, U+023A 'Ⱥ' 2B -> 'ⱥ' 3B).
+func findFoldedSpan(text, needle string) (int, int) {
+	if needle == "" {
+		return -1, -1
+	}
+	lowText := strings.ToLower(text)
+	lowNeedle := strings.ToLower(needle)
+	idx := strings.Index(lowText, lowNeedle)
+	if idx < 0 {
+		return -1, -1
+	}
+	startRune := utf8.RuneCountInString(lowText[:idx])
+	endRune := startRune + utf8.RuneCountInString(lowNeedle)
+	start, end := -1, -1
+	rIdx := 0
+	for byteOff := range text {
+		if rIdx == startRune {
+			start = byteOff
+		}
+		if rIdx == endRune {
+			end = byteOff
+			break
+		}
+		rIdx++
+	}
+	if start >= 0 && end < 0 && rIdx == endRune {
+		end = len(text)
+	}
+	if start < 0 || end < start || end > len(text) {
+		return -1, -1
+	}
+	return start, end
 }
 
 func isRuneStart(b byte) bool { return b&0xC0 != 0x80 }
