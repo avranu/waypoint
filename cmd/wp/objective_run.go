@@ -93,7 +93,7 @@ func (p *runnerProc) execObjective(ctx context.Context, run *jobRun, in core.Obj
 		budget = run.timeout / 2
 	}
 	spec := measureSpec{Check: in.Check, Setup: in.Setup, Measure: in.Measure, Unit: in.Unit, Timeout: budget, Budget: budget, MinRuns: objectiveMinTimed,
-		Env: append(jobEnv(os.Environ(), nil, false), "GIT_TERMINAL_PROMPT=0")}
+		Env: append(jobEnv(os.Environ(), nil, false), "GIT_TERMINAL_PROMPT=0", headlessJobEnv+"=1")}
 
 	bare, err := p.ensureClone(ctx, run, in.Repo)
 	if err != nil {

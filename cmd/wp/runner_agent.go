@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"os/exec"
@@ -426,7 +427,10 @@ func (p *runnerProc) execAgent(ctx context.Context, run *jobRun, kind string, in
 	defer stop(nil)
 	cmd := procCommand(runCtx, path, drv.args...)
 	cmd.Dir = work
-	cmd.Env = append(jobEnv(os.Environ(), drv.env, drv.keepKeys), p.jobTokenEnv(run, in)...)
+	drvEnv := make(map[string]string, len(drv.env)+1)
+	maps.Copy(drvEnv, drv.env)
+	drvEnv[runnerJobEnv] = "1"
+	cmd.Env = append(jobEnv(os.Environ(), drvEnv, drv.keepKeys), p.jobTokenEnv(run, in)...)
 	cmd.Env = append(cmd.Env, clock.env()...)
 	if drv.stdin != "" {
 		cmd.Stdin = strings.NewReader(drv.stdin)

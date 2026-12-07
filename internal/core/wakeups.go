@@ -307,6 +307,28 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	if len(msgs) == 0 && len(reqs) == 0 {
 		return false
 	}
+	var personMsgs, autoMsgs []*SessionMessage
+	for _, m := range msgs {
+		if messageFromPerson(m) {
+			personMsgs = append(personMsgs, m)
+		} else {
+			autoMsgs = append(autoMsgs, m)
+		}
+	}
+	// Keep person words/decisions and automated news in separate batches so
+	// automated news never piggybacks on FromPerson=true and cannot lift a
+	// quota-guard stop or disarm the command guard (2902.1 / 2903.2).
+	posted := false
+	if len(reqs) > 0 || len(personMsgs) > 0 {
+		posted = s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, personMsgs, reqs, true)
+	}
+	if len(autoMsgs) > 0 {
+		posted = s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, autoMsgs, nil, false) || posted
+	}
+	return posted
+}
+
+func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64, cli, machine string, msgs []*SessionMessage, reqs []*Request, fromPerson bool) bool {
 	res, err := s.db.W.ExecContext(ctx, `INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, sessionID, s.nowMS())
 	if err != nil {
 		return false
@@ -339,7 +361,7 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		return false
 	}
 	s.log.InfoContext(ctx, "session messages posted", "session", sessionID, "batch", batch, "messages", len(sentMsgs), "requests", len(sentReqs))
-	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs))})
+	raw, _ := json.Marshal(MessageJob{CLIID: cli, Body: joinText(DecisionsText(sentReqs), MessagesText(sentMsgs)), FromPerson: fromPerson})
 	previousPostedAt, postedAt, marked := markPosted(ctx, s, sessionID)
 	if _, err := enqueueRunnerJob(ctx, s, &Actor{User: &User{ID: user}}, RunnerJobInput{Kind: JobMessage, OwnerID: user, Label: machine, Input: raw,
 		Source: sessionBatchSource, SourceID: batch}); err != nil {
@@ -351,6 +373,17 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 		return false
 	}
 	return true
+}
+
+// messageFromPerson reports whether m carries a person's own words, sent by
+// no automation (not Waypoint system news, not an agent-authored rule).
+// Anything an automation step sent counts as automation, a person's own
+// session follow-up too: it fires when the agent finishes, with no person
+// present, and its rendered text can carry event data a stranger wrote
+// (c8275), so it must not lift a quota-guard stop or disarm the command
+// guard.
+func messageFromPerson(m *SessionMessage) bool {
+	return m != nil && m.From != "" && m.Agent == "" && m.AutomationID == 0
 }
 
 // cancelEndedBatchedNews cancels a session's batched review:/check: news

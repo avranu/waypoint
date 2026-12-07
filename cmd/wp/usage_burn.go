@@ -616,6 +616,10 @@ type burnState struct {
 	BudgetStopped bool `json:"budget_stopped,omitempty"`
 	// Guard: the live quota guard's counts (WP-932).
 	Guard *guardLocal `json:"guard,omitempty"`
+	// Crons: prompts scheduled by CronCreate / ScheduleWakeup in this session
+	// (stored outside Guard so recording a cron before the first transcript
+	// read never initializes Guard.LastCost prematurely).
+	Crons []guardCron `json:"crons,omitempty"`
 }
 
 var reSafeID = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
@@ -644,15 +648,24 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	if st.Tree == nil {
 		st.Tree = newBurnTree()
 	}
-	if change(st) {
+	// Prompt outcomes a prompt hook left while this lock was held go in
+	// first, so change sees the state those prompts made.
+	drained, deferred := pendingGuardPrompts(path)
+	if len(drained) > 0 {
+		policy, hold := c.guardNow(burnNow())
+		applyGuardDeferred(st, deferred, policy, hold)
+	}
+	if change(st) || len(drained) > 0 {
 		b, err := json.Marshal(st)
 		if err != nil {
 			return
 		}
 		_ = os.MkdirAll(filepath.Dir(path), 0o700)
 		tmp := path + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			_ = os.Rename(tmp, path)
+		if os.WriteFile(tmp, b, 0o600) == nil && os.Rename(tmp, path) == nil {
+			for _, f := range drained {
+				_ = os.Remove(f)
+			}
 		}
 	}
 }
@@ -756,17 +769,26 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // rules and the .live file for its pulse need no prices.
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
-	if in.SessionID == "" || !filepath.IsAbs(in.TranscriptPath) {
+	if in.SessionID == "" {
+		return "", ""
+	}
+	if !filepath.IsAbs(in.TranscriptPath) {
+		if in.ToolName == "CronCreate" || in.ToolName == "ScheduleWakeup" || in.ToolName == "CronDelete" {
+			c.withBurnState(in.SessionID, func(st *burnState) bool {
+				return guardNoteScheduledTool(in, st, burnNow())
+			})
+		}
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		schedChanged := guardNoteScheduledTool(in, st, burnNow())
 		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false
 		if st.Tree.behind(files) {
-			return changed
+			return changed || schedChanged
 		}
 		var mutated bool
 		if !quiet {
@@ -784,7 +806,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 			guardText = strings.TrimSpace(guardText + "\n" + guardStop)
 		}
 		text = strings.TrimSpace(text + "\n" + guardText)
-		return changed || mutated || budgetChanged || guardChanged
+		return changed || schedChanged || mutated || budgetChanged || guardChanged
 	})
 	return text, stop
 }

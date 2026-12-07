@@ -243,8 +243,10 @@ func TestTellAgentThroughTheRunnersSocket(t *testing.T) {
 		t.Fatalf("job: %+v", w.Job)
 	}
 	var in MessageJob
-	if err := json.Unmarshal(w.Job.Input, &in); err != nil || in.CLIID != "cli-1" || !strings.Contains(in.Body, "Open a PR.") {
-		t.Fatalf("message job: %+v %v", in, err)
+	if err := json.Unmarshal(w.Job.Input, &in); err != nil || in.CLIID != "cli-1" || !strings.Contains(in.Body, "Open a PR.") || in.FromPerson {
+		// A follow-up fires with no person present and may render a
+		// stranger's text: it is automation, not the person (c8275).
+		t.Fatalf("message job (want FromPerson=false for session follow-up): %+v %v", in, err)
 	}
 	if res := f.stop("still going", running("x")); strings.Contains(res.Text, "Open a PR") {
 		t.Fatal("delivered twice")

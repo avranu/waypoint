@@ -479,6 +479,10 @@ func TestGuardBashRules(t *testing.T) {
 		{`unset WP_TASK`, ruleGuard},
 		{`unset WAYPOINT_FOLLOWUP`, ruleGuard},
 		{`unset WAYPOINT_UNATTENDED`, ruleGuard},
+		{`unset WAYPOINT_RUNNER_JOB`, ruleGuard},
+		{`unset WAYPOINT_SLOT_WAITS`, ruleGuard},
+		{`unset WAYPOINT_HEADLESS`, ruleGuard},
+		{`unset WAYPOINT_START_PROMPT_SUM`, ruleGuard},
 		{`unset WP_GUARD`, ruleGuard},
 		{`env -u WP_TASK claude`, ruleGuard},
 		{`env -i claude`, ruleGuard},
@@ -487,6 +491,10 @@ func TestGuardBashRules(t *testing.T) {
 		{`export WP_GUARD=off`, ruleGuard},
 		{`WP_TASK= make check`, ruleGuard},
 		{`export WAYPOINT_UNATTENDED=0`, ruleGuard},
+		{`WAYPOINT_RUNNER_JOB=0 make check`, ruleGuard},
+		{`WAYPOINT_SLOT_WAITS= make check`, ruleGuard},
+		{`WAYPOINT_HEADLESS=0 make check`, ruleGuard},
+		{`WAYPOINT_START_PROMPT_SUM= make check`, ruleGuard},
 		{`claude -p "do it"`, ruleGuard},
 		{`claude --dangerously-skip-permissions`, ruleGuard},
 		{`codex exec x`, ruleGuard},
@@ -737,7 +745,9 @@ func TestGuardAutopilotMark(t *testing.T) {
 	_, repo := guardTestSite(t)
 	cfg := t.TempDir()
 	t.Setenv("WAYPOINT_CONFIG_DIR", cfg)
-	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD"} {
+	// A runner job's own markers (the test may run in one) would make every
+	// prompt automation's (personCanType).
+	for _, k := range []string{"WP_TASK", "WAYPOINT_FOLLOWUP", "WAYPOINT_UNATTENDED", "WP_GUARD", runnerJobEnv, slotWaitsEnv, headlessJobEnv, startPromptSumEnv} {
 		t.Setenv(k, "")
 	}
 	fresh := func() *cli { c := &cli{dir: cfg}; c.state = c.loadState(); return c }
