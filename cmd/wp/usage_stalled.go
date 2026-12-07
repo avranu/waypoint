@@ -45,22 +45,26 @@ type stallPolicyJSON struct {
 }
 
 type stalledUsageReport struct {
-	Who       string               `json:"who"`
-	Days      int                  `json:"days"`
-	Policy    stallPolicyJSON      `json:"policy"`
-	MinSample int                  `json:"min_sample"`
-	Needs     float64              `json:"precision_needs"`
-	ColdNeeds float64              `json:"cold_needs"`
-	Classes   []stalledClassFigure `json:"classes"`
-	ColdWakes int                  `json:"cold_wakes"`
-	ColdActed int                  `json:"cold_acted"`
-	ColdWake  *bool                `json:"cold_wake"`
-	ColdWhy   string               `json:"cold_why"`
+	Who          string               `json:"who"`
+	Days         int                  `json:"days"`
+	Policy       stallPolicyJSON      `json:"policy"`
+	MinSample    int                  `json:"min_sample"`
+	Needs        float64              `json:"precision_needs"`
+	ColdNeeds    float64              `json:"cold_needs"`
+	Classes      []stalledClassFigure `json:"classes"`
+	ColdWakes    int                  `json:"cold_wakes"`
+	ColdActed    int                  `json:"cold_acted"`
+	Overruns     int                  `json:"overruns"`
+	OverrunTold  int                  `json:"overrun_told"`
+	OverrunActed int                  `json:"overrun_acted"`
+	ColdWake     *bool                `json:"cold_wake"`
+	ColdWhy      string               `json:"cold_why"`
 }
 
 type stalledClassFigure struct {
 	Class       string `json:"class"`
 	Spells      int    `json:"spells"`
+	Overruns    int    `json:"overruns"`
 	Told        int    `json:"told"`
 	Woke        int    `json:"woke"`
 	AtStop      int    `json:"at_stop"`
@@ -128,6 +132,9 @@ func stalledReportText(r *stalledUsageReport) string {
 		fmt.Fprintf(&b, "; cold sessions aren't woken now (%s)", r.ColdWhy)
 	}
 	b.WriteString(".\n")
+	if r.Overruns > 0 {
+		fmt.Fprintf(&b, "Runtime overruns: %d (%d told, %d acted on).\n", r.Overruns, r.OverrunTold, r.OverrunActed)
+	}
 	if n == 0 {
 		return b.String()
 	}

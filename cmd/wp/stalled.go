@@ -32,6 +32,7 @@ type procEntry struct {
 	pid, ppid, pgrp int
 	comm            string
 	args            []string
+	cwd             string
 	start           uint64
 	own             uint64
 	cpu             uint64
@@ -135,6 +136,9 @@ func readProc(dir string, pid int) *procEntry {
 	fdDir := filepath.Join(dir, "fd")
 	if fds, err := os.ReadDir(fdDir); err == nil {
 		p.mine = true
+		if cwd, err := os.Readlink(filepath.Join(dir, "cwd")); err == nil {
+			p.cwd = cwd
+		}
 		for _, fd := range fds {
 			if l, err := os.Readlink(filepath.Join(fdDir, fd.Name())); err == nil && taskOutputRE.MatchString(l) && !slices.Contains(p.outs, l) {
 				p.outs = append(p.outs, l)
@@ -549,6 +553,7 @@ type stallWatch struct {
 	watched  int
 	reported bool
 	sent     bool
+	overrun  bool
 	due      time.Time
 	said     string
 }
@@ -566,8 +571,52 @@ type stalledJob struct {
 	Evidence  []string  `json:"evidence"`
 	Running   []string  `json:"running"`
 	// Timeout: the timeout its whole command runs under, in minutes (policy
-	// 2 only: older Waypoints refuse fields they don't know).
+	// 2+ only: older Waypoints refuse fields they don't know).
 	Timeout int `json:"timeout_minutes,omitempty"`
+	// ExpectedSecs, ElapsedSecs, Overrun: runtime overrun evidence from local
+	// test-slot history (policy 3+ only, WP-1158).
+	ExpectedSecs int  `json:"expected_seconds,omitempty"`
+	ElapsedSecs  int  `json:"elapsed_seconds,omitempty"`
+	Overrun      bool `json:"overrun,omitempty"`
+}
+
+// stallRuntimeLookup provides test-slot history and active holders for one
+// /proc scan pass so overrun detection avoids repeated disk/git reads.
+type stallRuntimeLookup struct {
+	runs    []slotRunRec
+	holders []slotHolder
+	repoOf  func(dir string) string
+	repos   map[string]string
+}
+
+func (l *stallRuntimeLookup) repo(dir string) string {
+	if dir == "" {
+		return ""
+	}
+	if l.repos == nil {
+		l.repos = map[string]string{}
+	}
+	if r, ok := l.repos[dir]; ok {
+		return r
+	}
+	r := ""
+	if l.repoOf != nil {
+		r = l.repoOf(dir)
+	}
+	l.repos[dir] = r
+	return r
+}
+
+func realStallRuntimeLookup() stallRuntimeLookup {
+	dir, err := slotDir()
+	if err != nil {
+		return stallRuntimeLookup{}
+	}
+	return stallRuntimeLookup{
+		runs:    slotRuns(dir),
+		holders: slotHolders(dir, "tests"),
+		repoOf:  slotRepoKeyIn,
+	}
 }
 
 // settledJob is a reported job that moved again or ended (policy 2).
@@ -583,6 +632,9 @@ type stallWatcher struct {
 	policy  int
 	probed  time.Time
 	settled []settledJob
+	// lookup provides slot history and active holders for expected-runtime
+	// overrun checks; nil uses realStallRuntimeLookup.
+	lookup func() stallRuntimeLookup
 }
 
 func newStallWatcher() *stallWatcher { return &stallWatcher{jobs: map[string]*stallWatch{}} }
@@ -592,7 +644,120 @@ func (w *stallWatcher) settle(sw *stallWatch, how string) {
 	if sw.sent && len(w.settled) < 200 {
 		w.settled = append(w.settled, settledJob{Session: sw.session, Task: sw.task, How: how})
 	}
-	sw.sent, sw.reported, sw.due, sw.said = false, false, time.Time{}, ""
+	sw.sent, sw.reported, sw.overrun, sw.due, sw.said = false, false, false, time.Time{}, ""
+}
+
+// stallOverrunInfo is expected-runtime data matched for a running background job.
+type stallOverrunInfo struct {
+	expected time.Duration
+	p95      time.Duration
+	elapsed  time.Duration
+	runs     int
+	overrun  bool
+}
+
+// wpTestHistoryKey returns the waits.jsonl command key when cmd invokes
+// `wp test`, `wp test --all`, or `wp test go` (matching cmd/wp/test.go).
+func wpTestHistoryKey(cmd string) string {
+	cmds, plain := shellCommandsQuoted(cmd)
+	for k, words := range cmds {
+		rest, _ := skipWrappers(words)
+		if len(rest) < 2 || !isWp(rest[0]) {
+			continue
+		}
+		args := dropRedirections(rest[1:], plain[k][len(words)-len(rest)+1:])
+		if len(args) == 0 || args[0] != "test" {
+			continue
+		}
+		if len(args) >= 2 && args[1] == "go" {
+			return "wp test go"
+		}
+		for _, a := range args[1:] {
+			if a == "--all" {
+				return "wp test --all"
+			}
+		}
+		return "wp test"
+	}
+	return ""
+}
+
+// bareTestHistoryKey extracts the primary command from a shell snippet after
+// skipping leading cd/wrappers and trailing redirections, so a raw test run
+// (e.g. `cd backend && uv run pytest -q 2>&1 | tail -15`) still matches its
+// waits.jsonl history.
+func bareTestHistoryKey(cmd string) string {
+	cmds, plain := shellCommandsQuoted(cmd)
+	for k, words := range cmds {
+		rest, _ := skipWrappers(words)
+		if len(rest) == 0 {
+			continue
+		}
+		args := dropRedirections(rest, plain[k][len(words)-len(rest):])
+		if len(args) == 0 {
+			continue
+		}
+		head := filepath.Base(args[0])
+		if head == "cd" || head == "export" || head == "source" || head == "." || head == "tail" || head == "head" || head == "tee" {
+			continue
+		}
+		return slotRunKey(nil, goTestJSON(args))
+	}
+	return ""
+}
+
+// jobOverrun checks whether job j matches a recorded test command in rt and
+// whether its actual execution time has far exceeded its historical runtime.
+func jobOverrun(t *procTable, j *bgJob, cmd string, started time.Time, tree []*procEntry, holder *slotHolder, rt *stallRuntimeLookup) (stallOverrunInfo, bool) {
+	if rt == nil || len(rt.runs) == 0 {
+		return stallOverrunInfo{}, false
+	}
+	var lookupCmd, repo string
+	var elapsed time.Duration
+	if holder != nil {
+		lookupCmd = holder.Cmd
+		repo = rt.repo(holder.WD)
+		if !holder.Since.IsZero() {
+			elapsed = max(t.at.Sub(holder.Since), 0)
+		} else {
+			elapsed = max(t.at.Sub(started), 0)
+		}
+	} else {
+		if name, etaCmd, _, ok := waitETACommand(cmd); ok && name == "tests" {
+			lookupCmd = etaCmd
+		} else if k := wpTestHistoryKey(cmd); k != "" {
+			lookupCmd = k
+		} else {
+			lookupCmd = bareTestHistoryKey(cmd)
+		}
+		if lookupCmd == "" {
+			return stallOverrunInfo{}, false
+		}
+		cwd := j.root.cwd
+		for i := len(tree) - 1; i >= 1; i-- {
+			if tree[i].cwd != "" && !tree[i].shell() {
+				cwd = tree[i].cwd
+				break
+			}
+		}
+		repo = rt.repo(cwd)
+		elapsed = max(t.at.Sub(started), 0)
+	}
+	if lookupCmd == "" || repo == "" {
+		return stallOverrunInfo{}, false
+	}
+	median, p95, n := slotRunStats(rt.runs, "tests", lookupCmd, repo)
+	if n == 0 {
+		return stallOverrunInfo{}, false
+	}
+	limit := slotOverrunThreshold(median, p95)
+	return stallOverrunInfo{
+		expected: median,
+		p95:      p95,
+		elapsed:  elapsed,
+		runs:     n,
+		overrun:  elapsed >= limit,
+	}, true
 }
 
 // look takes one look at the table and returns the jobs newly stalled.
@@ -609,8 +774,25 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 			panic(r)
 		}
 	}()
+	jobs := findJobs(t)
+	var rt *stallRuntimeLookup
+	holderByPID := map[int]*slotHolder{}
+	if len(jobs) > 0 {
+		var l stallRuntimeLookup
+		if w.lookup != nil {
+			l = w.lookup()
+		} else {
+			l = realStallRuntimeLookup()
+		}
+		rt = &l
+		for i := range rt.holders {
+			if rt.holders[i].Pid > 0 {
+				holderByPID[rt.holders[i].Pid] = &rt.holders[i]
+			}
+		}
+	}
 	seen := map[string]bool{}
-	for _, j := range findJobs(t) {
+	for _, j := range jobs {
 		id := fmt.Sprintf("%s|%d|%d", j.out, j.root.pid, j.root.start)
 		seen[id] = true
 		started := t.startedAt(j.root)
@@ -629,9 +811,13 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 		tree := t.subtree(j.root.pid)
 		cur := &jobSample{at: t.at, procs: map[procKey]uint64{}, io: map[procKey]uint64{}, outLen: fi.Size(), outMod: fi.ModTime()}
 		waiter := ""
+		var holder *slotHolder
 		for _, p := range tree {
 			cur.cpu += p.cpu
-			if w := wpWaiter(p); w != "" && len(t.kids[p.pid]) == 0 {
+			if h := holderByPID[p.pid]; h != nil && holder == nil {
+				holder = h
+			}
+			if w := wpWaiter(p); w != "" && len(t.kids[p.pid]) == 0 && holderByPID[p.pid] == nil {
 				waiter = w
 			}
 			if p != j.root && !p.shell() && !pollerNames[p.comm] {
@@ -641,16 +827,32 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 				}
 			}
 		}
+		var overInfo stallOverrunInfo
+		overOK := false
+		if waiter == "" {
+			overInfo, overOK = jobOverrun(t, j, cmd, started, tree, holder, rt)
+		}
 		sw := w.jobs[id]
 		if sw == nil {
 			sw = &stallWatch{session: j.session, task: j.task, first: t.at, comeback: map[string]int{}}
 			w.jobs[id] = sw
 		} else {
 			sw.watched++
-			if progressed(sw.prev, cur) || waiter != "" {
+			switch {
+			case waiter != "":
 				sw.moved = t.at
 				if w.policy >= 2 && (sw.reported || sw.sent) {
 					w.settle(sw, "progress")
+				}
+			case progressed(sw.prev, cur):
+				// A command already past its overrun threshold must not clear
+				// its overrun spell on low-CPU spinning or pipe heartbeats
+				// (WP-1158); only exiting settles it.
+				if !overInfo.overrun && !sw.overrun {
+					sw.moved = t.at
+					if w.policy >= 2 && (sw.reported || sw.sent) {
+						w.settle(sw, "progress")
+					}
 				}
 			}
 			for _, p := range tree {
@@ -659,6 +861,7 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 				}
 			}
 		}
+		prevSample := sw.prev
 		sw.prev = cur
 		quietFrom := sw.first
 		if sw.moved.After(quietFrom) {
@@ -668,14 +871,27 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 		if w.policy >= 2 {
 			minAge, quiet, again = stallFloor, stallFloor, !t.at.Before(sw.due)
 		}
-		if !again || waiter != "" || t.at.Sub(started) < minAge || t.at.Sub(quietFrom) < quiet || t.at.Sub(cur.outMod) < quiet {
+		isOverrun := overOK && overInfo.overrun && waiter == ""
+		if isOverrun {
+			if !again {
+				continue
+			}
+		} else if !again || waiter != "" || t.at.Sub(started) < minAge || t.at.Sub(quietFrom) < quiet || t.at.Sub(cur.outMod) < quiet {
 			continue
 		}
-		r := stalledReport(t, j, sw, cmd, started, tree)
+		r := stalledReport(t, j, sw, prevSample, cmd, started, tree, overInfo, overOK)
 		sw.reported = true
+		if isOverrun {
+			sw.overrun = true
+		}
 		if w.policy >= 2 {
 			if bound > 0 {
 				r.Timeout = max(int(bound.Minutes()), 1)
+			}
+			if w.policy >= 3 && overOK {
+				r.ExpectedSecs = max(int(overInfo.expected.Round(time.Second)/time.Second), 1)
+				r.ElapsedSecs = max(int(overInfo.elapsed.Round(time.Second)/time.Second), 1)
+				r.Overrun = isOverrun
 			}
 			sw.sent, sw.due = true, t.at.Add(stallAgainMax)
 		}
@@ -730,7 +946,7 @@ func progressed(prev, cur *jobSample) bool {
 }
 
 // stalledReport puts the evidence into words.
-func stalledReport(t *procTable, j *bgJob, sw *stallWatch, cmd string, started time.Time, tree []*procEntry) stalledJob {
+func stalledReport(t *procTable, j *bgJob, sw *stallWatch, prev *jobSample, cmd string, started time.Time, tree []*procEntry, over stallOverrunInfo, overOK bool) stalledJob {
 	now := t.at
 	quietFrom := sw.first
 	if sw.moved.After(quietFrom) {
@@ -742,8 +958,21 @@ func stalledReport(t *procTable, j *bgJob, sw *stallWatch, cmd string, started t
 	if sw.prev.outLen == 0 {
 		out = "no output at all"
 	}
-	r.Evidence = append(r.Evidence, fmt.Sprintf("Running %s; %s.", minutes(now.Sub(started)), out))
-	var work, idle []string
+	if overOK && over.overrun {
+		exp := approxDur(max(over.expected, time.Second))
+		mult := ""
+		if over.expected > 0 {
+			mult = fmt.Sprintf(", %.1fx usual", over.elapsed.Seconds()/over.expected.Seconds())
+		}
+		r.Evidence = append(r.Evidence, fmt.Sprintf("Running %s (expected %s from %s%s); %s.", minutes(over.elapsed), exp, plural1(over.runs, "prior run"), mult, out))
+	} else {
+		r.Evidence = append(r.Evidence, fmt.Sprintf("Running %s; %s.", minutes(now.Sub(started)), out))
+	}
+	var work, idle, active []string
+	dtSecs := 0.0
+	if prev != nil {
+		dtSecs = now.Sub(prev.at).Seconds()
+	}
 	for _, p := range tree[1:] {
 		if p.shell() || pollerNames[p.comm] {
 			continue
@@ -752,9 +981,17 @@ func stalledReport(t *procTable, j *bgJob, sw *stallWatch, cmd string, started t
 		if !t.startedAt(p).After(quietFrom) {
 			idle = append(idle, fmt.Sprintf("%s (pid %d)", p.comm, p.pid))
 		}
+		if overOK && over.overrun && prev != nil && dtSecs > 0 {
+			if was, ok := prev.procs[p.key()]; ok && p.own >= was {
+				pct := float64(p.own-was) / clockTicks / dtSecs * 100
+				active = append(active, fmt.Sprintf("%s (pid %d, ~%.0f%% CPU)", p.comm, p.pid, pct))
+			}
+		}
 	}
 	watched := minutes(now.Sub(quietFrom))
 	switch {
+	case overOK && over.overrun && len(active) > 0:
+		r.Evidence = append(r.Evidence, fmt.Sprintf("Still running under it: %s.", strings.Join(active[:min(len(active), 4)], ", ")))
 	case len(work) == 0:
 		r.Evidence = append(r.Evidence, fmt.Sprintf("In the %s watched, nothing under it but shells and %s; its processes used too little CPU for work.", watched, pollerList(tree)))
 	case len(idle) > 0:

@@ -57,7 +57,7 @@ func (p *runnerProc) lookStalled(ctx context.Context, w *stallWatcher, lastErr *
 			}
 		}
 	}()
-	if w.policy < 2 && time.Since(w.probed) >= stallProbeEvery {
+	if w.policy < 3 && time.Since(w.probed) >= stallProbeEvery {
 		p.probeStallPolicy(ctx, w)
 	}
 	t, err := readProcTable("/proc", time.Now())
@@ -85,7 +85,7 @@ func (p *runnerProc) lookStalled(ctx context.Context, w *stallWatcher, lastErr *
 	}
 	body := map[string]any{"runner": p.id, "jobs": jobs}
 	if w.policy >= 2 {
-		body["v"] = 2
+		body["v"] = min(w.policy, 3)
 		if len(settled) > 0 {
 			body["settled"] = settled
 		}

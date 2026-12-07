@@ -312,10 +312,107 @@ func TestJobClass(t *testing.T) {
 		`/usr/bin/curl -s http://x`:                                "curl",
 		`npm run build`:                                            "npm run",
 		`sleep 300`:                                                "sleep",
-		``:                                                         "",
+		`timeout -s KILL 30m pytest -q`:                            "pytest",
+		`timeout --kill-after 5 10m go test ./...`:                 "go test",
+		`cd backend && wp testsum -- uv run pytest -q`:             "wp testsum",
+		``: "",
 	} {
 		if got := jobClass(cmd); got != want {
 			t.Errorf("jobClass(%q) = %q, want %q", cmd, got, want)
 		}
+	}
+}
+
+// Runtime overruns (WP-1158) notify promptly even when age < MinAge, when
+// unrelated bash/loop spells pushed the learned quiet time to 60 min, and when
+// the session's prompt cache is cold (while still respecting ColdWake=0 and Off).
+func TestStalledOverrunNotifiesPromptlyAndTracksUsage(t *testing.T) {
+	be := warmEnv(t)
+	now := be.s.nowMS()
+	// Seed 15 unrelated bash spells that push the generic fallback quiet time to 60m.
+	for i := range 15 {
+		if _, err := be.s.db.W.Exec(`INSERT INTO stalled_jobs (user_id, cli_session, task, class, started_at, quiet_from, seen_at, settled_at, settled, outcome)
+			VALUES (?, 'cli-old', ?, 'bash', ?, ?, ?, ?, 'ended', 'self')`,
+			be.admin.User.ID, fmt.Sprintf("b%d", i), now-3_600_000, now-3_000_000, now-1_800_000, now-1_800_000); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if th := be.s.stallThreshold(be.ctx, be.admin.User.ID, "wp testsum", DefaultStallPolicy); th.Quiet != 60 {
+		t.Fatalf("prerequisite: generic quiet time = %d, want 60", th.Quiet)
+	}
+
+	r := be.runner(be.admin, "m1", nil)
+	overJob := StalledJob{
+		Session: "cli-1", Task: "over1", PID: 5150, Group: true,
+		Command:      "cd backend && wp testsum -- uv run pytest -q",
+		StartedAt:    be.clockNow().Add(-16 * time.Minute), // well under MinAge (30m)
+		Quiet:        1,                                    // workers at 2% CPU kept quiet small
+		ExpectedSecs: 313,
+		ElapsedSecs:  960,
+		Overrun:      true,
+		Evidence:     []string{"Running 16 min (expected about 5 minutes from 3 prior runs, 3.1x usual); no output at all."},
+		Running:      []string{"pid 5150: bash (the job's shell)", "pid 5151: pytest -q"},
+	}
+	out, err := be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{overJob}, V: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if len(out) != 1 || out[0].Outcome != "woke its session (its prompt cache is warm)" {
+		t.Fatalf("warm overrun outcome: %+v", out)
+	}
+	msgs := be.stalledMessages()
+	if len(msgs) != 1 || !strings.Contains(msgs[0].body, "running for 16 minutes, far past its typical runtime of 5 min") {
+		t.Fatalf("warm overrun message: %+v", msgs)
+	}
+	// Mark delivered and end the job within 15 min -> counts as acted overrun.
+	if _, err := be.s.db.W.Exec(`UPDATE session_messages SET state = 'delivered', delivered_at = ?`, be.s.nowMS()); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(2 * time.Minute))
+	if _, err := be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{
+		Runner: r.ID, Settled: []SettledJob{{Session: "cli-1", Task: "over1", How: "ended"}}, V: 3,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	usage, err := be.s.StalledUsage(be.ctx, be.admin, UsageQuery{Days: 28})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage.Overruns != 1 || usage.OverrunTold != 1 || usage.OverrunActed != 1 {
+		t.Errorf("usage overruns = (%d, %d, %d), want (1, 1, 1)", usage.Overruns, usage.OverrunTold, usage.OverrunActed)
+	}
+
+	// Cold session: an overrun wakes immediately when ColdWake > 0 (instead of waiting 60m).
+	be.setClock(be.clockNow().Add(2 * time.Hour))
+	be.runner(be.admin, "m1", nil)
+	coldOver := overJob
+	coldOver.Task = "over2"
+	coldOver.StartedAt = be.clockNow().Add(-16 * time.Minute)
+	out, err = be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{coldOver}, V: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if len(out) != 1 || !strings.Contains(out[0].Outcome, "woke its session after 16 minutes (typical runtime 5 min; its prompt cache is cold)") {
+		t.Fatalf("cold overrun outcome: %+v", out)
+	}
+
+	// ColdWake=0 must still keep a cold session passive even on overrun.
+	noCold := DefaultStallPolicy
+	noCold.ColdWake = 0
+	if _, err := be.s.SetStallPolicy(be.ctx, be.admin, &noCold); err != nil {
+		t.Fatal(err)
+	}
+	coldOver3 := overJob
+	coldOver3.Task = "over3"
+	coldOver3.StartedAt = be.clockNow().Add(-16 * time.Minute)
+	out, err = be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{coldOver3}, V: 3})
+	if err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	if len(out) != 1 || !strings.Contains(out[0].Outcome, "its prompt cache is cold, so it wasn't woken") {
+		t.Fatalf("ColdWake=0 overrun outcome: %+v", out)
 	}
 }

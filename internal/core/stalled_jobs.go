@@ -24,6 +24,13 @@ type StalledJob struct {
 	// Timeout is the timeout its whole command runs under, in minutes (0:
 	// none). Runners before WP-1045 skip one under an hour themselves.
 	Timeout int `json:"timeout_minutes,omitempty"`
+	// ExpectedSecs is the command's typical runtime from local slot history,
+	// ElapsedSecs is how long it has been running (excluding slot queue wait
+	// when holding a slot), and Overrun is true when it has far exceeded its
+	// expected runtime (policy 3, WP-1158).
+	ExpectedSecs int  `json:"expected_seconds,omitempty"`
+	ElapsedSecs  int  `json:"elapsed_seconds,omitempty"`
+	Overrun      bool `json:"overrun,omitempty"`
 }
 
 // SettledJob is a job the runner reported that moved again or ended.
@@ -57,8 +64,9 @@ type StalledJobOutcome struct {
 }
 
 // StallPolicyVersion is what the report's answer says Waypoint does: 2 when
-// it applies the policy to jobs from the runner's floor.
-const StallPolicyVersion = 2
+// it applies the policy to jobs from the runner's floor, 3 when it also takes
+// expected-runtime overrun fields (WP-1158).
+const StallPolicyVersion = 3
 
 const (
 	// stallAgainMax: a quiet job is reported at least this often, so a
@@ -112,7 +120,7 @@ func (s *Service) ReportStalledJobs(ctx context.Context, actor *Actor, in Stalle
 		if !cliSessionRE.MatchString(j.Session) || !cliSessionRE.MatchString(j.Task) {
 			continue
 		}
-		o, err := s.quietJob(ctx, user, r.Name, j, in.V >= StallPolicyVersion)
+		o, err := s.quietJob(ctx, user, r.Name, j, in.V >= 2)
 		if err != nil {
 			s.log.WarnContext(ctx, "tell a session its background job stalled", "session", j.Session, "task", j.Task, "err", err)
 			o = StalledJobOutcome{Task: j.Task, Session: j.Session, Outcome: "not told: " + err.Error(), Retry: true}
@@ -130,6 +138,23 @@ type stallSpell struct {
 	ToldHow              string
 	Message              sql.NullInt64
 	Class                string
+	Overrun              bool
+}
+
+// stallTimeoutEndingSoon reports whether a job's own timeout is short enough
+// that Waypoint does not need to interrupt the session. Overrunning jobs are
+// skipped only when their own timeout will fire within 5 minutes.
+func stallTimeoutEndingSoon(j StalledJob, pol StallPolicy) bool {
+	if j.Timeout <= 0 {
+		return false
+	}
+	if j.Overrun {
+		if j.ElapsedSecs > 0 {
+			return j.Timeout*60-j.ElapsedSecs <= 300
+		}
+		return j.Timeout < pol.SkipTimeout
+	}
+	return j.Timeout < pol.SkipTimeout
 }
 
 // quietJob records one report of a quiet job and decides about its
@@ -175,21 +200,23 @@ func (s *Service) quietJob(ctx context.Context, userID int64, machine string, j 
 	case pol.Off:
 		skip("off")
 		return later(stallAgainMax, "not told: stalled jobs aren't told in its project", false)
-	case j.Timeout > 0 && j.Timeout < pol.SkipTimeout:
+	case stallTimeoutEndingSoon(j, pol):
 		skip("timeout")
 		return later(stallAgainMax, fmt.Sprintf("not told: its %d-minute timeout ends it soon enough", j.Timeout), false)
 	case sp.ToldAt.Valid:
 		return s.toldAgain(ctx, userID, sp, pol, quiet, later)
 	}
 	th := s.stallThreshold(ctx, userID, sp.Class, pol)
-	age := now.Sub(sp.StartedAt)
-	if j.StartedAt.IsZero() {
-		age = quiet
-	}
-	minAge := time.Duration(pol.MinAge) * time.Minute
-	need := time.Duration(th.Quiet) * time.Minute
-	if age < minAge || quiet < need {
-		return later(min(max(minAge-age, need-quiet), stallAgainSoon), "quiet, not stalled yet", true)
+	if !j.Overrun {
+		age := now.Sub(sp.StartedAt)
+		if j.StartedAt.IsZero() {
+			age = quiet
+		}
+		minAge := time.Duration(pol.MinAge) * time.Minute
+		need := time.Duration(th.Quiet) * time.Minute
+		if age < minAge || quiet < need {
+			return later(min(max(minAge-age, need-quiet), stallAgainSoon), "quiet, not stalled yet", true)
+		}
 	}
 	how, outcome, err := s.tellStalled(ctx, userID, id, sp, pol, th, j, quiet)
 	if err != nil {
@@ -221,9 +248,9 @@ func (s *Service) recordQuiet(ctx context.Context, userID, sessionID, project in
 				userID, j.Session, j.Task); err != nil {
 				return err
 			}
-			res, err := t.ExecContext(ctx, `INSERT INTO stalled_jobs (user_id, session_id, project_id, cli_session, task, class, command, report, started_at, quiet_from, seen_at)
-				VALUES (?,?,?,?,?,?,?,?,?,?,?)`, userID, sessionID, nullID(project), j.Session, j.Task, jobClass(j.Command), excerpt(j.Command, 300), string(raw),
-				started.UnixMilli(), quietFrom.UnixMilli(), now.UnixMilli())
+			res, err := t.ExecContext(ctx, `INSERT INTO stalled_jobs (user_id, session_id, project_id, cli_session, task, class, command, report, started_at, quiet_from, seen_at, expected_secs, elapsed_secs, overrun)
+				VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)`, userID, sessionID, nullID(project), j.Session, j.Task, jobClass(j.Command), excerpt(j.Command, 300), string(raw),
+				started.UnixMilli(), quietFrom.UnixMilli(), now.UnixMilli(), max(j.ExpectedSecs, 0), max(j.ElapsedSecs, 0), boolInt(j.Overrun))
 			if err != nil {
 				return err
 			}
@@ -231,19 +258,22 @@ func (s *Service) recordQuiet(ctx context.Context, userID, sessionID, project in
 		case err != nil:
 			return err
 		default:
-			_, err = t.ExecContext(ctx, `UPDATE stalled_jobs SET seen_at = ?, report = ?, session_id = ?, project_id = ?, quiet_from = min(quiet_from, ?) WHERE id = ?`,
-				now.UnixMilli(), string(raw), sessionID, nullID(project), quietFrom.UnixMilli(), sp.ID)
+			_, err = t.ExecContext(ctx, `UPDATE stalled_jobs SET seen_at = ?, report = ?, session_id = ?, project_id = ?, quiet_from = min(quiet_from, ?),
+				expected_secs = CASE WHEN ? > 0 THEN ? ELSE expected_secs END, elapsed_secs = max(elapsed_secs, ?), overrun = max(overrun, ?) WHERE id = ?`,
+				now.UnixMilli(), string(raw), sessionID, nullID(project), quietFrom.UnixMilli(),
+				max(j.ExpectedSecs, 0), max(j.ExpectedSecs, 0), max(j.ElapsedSecs, 0), boolInt(j.Overrun), sp.ID)
 			if err != nil {
 				return err
 			}
 		}
 		var from2, started2 int64
 		var sess, proj sql.NullInt64
-		if err := t.QueryRowContext(ctx, `SELECT session_id, coalesce(project_id, 0), quiet_from, started_at, told_at, told_how, message_id, class FROM stalled_jobs WHERE id = ?`, sp.ID).
-			Scan(&sess, &proj, &from2, &started2, &sp.ToldAt, &sp.ToldHow, &sp.Message, &sp.Class); err != nil {
+		var over int
+		if err := t.QueryRowContext(ctx, `SELECT session_id, coalesce(project_id, 0), quiet_from, started_at, told_at, told_how, message_id, class, overrun FROM stalled_jobs WHERE id = ?`, sp.ID).
+			Scan(&sess, &proj, &from2, &started2, &sp.ToldAt, &sp.ToldHow, &sp.Message, &sp.Class, &over); err != nil {
 			return err
 		}
-		sp.Session, sp.Project = sess.Int64, proj.Int64
+		sp.Session, sp.Project, sp.Overrun = sess.Int64, proj.Int64, over != 0
 		sp.QuietFrom, sp.StartedAt = msTime(from2), msTime(started2)
 		return nil
 	})
@@ -261,7 +291,7 @@ func (s *Service) toldAgain(ctx context.Context, userID int64, sp *stallSpell, p
 	}
 	th := s.stallThreshold(ctx, userID, sp.Class, pol)
 	wakeAt := time.Duration(max(pol.ColdWake, th.Quiet)) * time.Minute
-	if quiet < wakeAt {
+	if !sp.Overrun && quiet < wakeAt {
 		return later(wakeAt-quiet, told+"; it waits for its next turn", true)
 	}
 	if !th.ColdWake {
@@ -300,7 +330,7 @@ func (s *Service) tellStalled(ctx context.Context, userID, id int64, sp *stallSp
 		how = stallAtStop
 	case warm && held == "":
 		how = stallWoke
-	case !warm && held == "" && pol.ColdWake > 0 && th.ColdWake && quiet >= time.Duration(max(pol.ColdWake, th.Quiet))*time.Minute:
+	case !warm && held == "" && pol.ColdWake > 0 && th.ColdWake && (j.Overrun || quiet >= time.Duration(max(pol.ColdWake, th.Quiet))*time.Minute):
 		how = stallColdWake
 	}
 	j.Quiet = int(quiet.Minutes())
@@ -330,7 +360,11 @@ func (s *Service) tellStalled(ctx context.Context, userID, id int64, sp *stallSp
 		if m, err := s.messageByID(ctx, m.ID); err == nil && m.State != MessageQueued {
 			outcome = "woke its session (its prompt cache is warm)"
 			if how == stallColdWake {
-				outcome = fmt.Sprintf("woke its session after %d minutes without progress (its prompt cache is cold)", j.Quiet)
+				if j.Overrun && j.ExpectedSecs > 0 {
+					outcome = fmt.Sprintf("woke its session after %d minutes (typical runtime %s; its prompt cache is cold)", max(j.ElapsedSecs/60, j.Quiet, 1), stallDurText(j.ExpectedSecs))
+				} else {
+					outcome = fmt.Sprintf("woke its session after %d minutes without progress (its prompt cache is cold)", j.Quiet)
+				}
 			}
 		}
 	}
@@ -340,7 +374,9 @@ func (s *Service) tellStalled(ctx context.Context, userID, id int64, sp *stallSp
 		return "", "", err
 	}
 	line := fmt.Sprintf("No progress for %d min; %s. `%s`", j.Quiet, outcome, excerpt(j.Command, 120))
-	if th.Why != "" {
+	if j.Overrun && j.ExpectedSecs > 0 {
+		line = fmt.Sprintf("Running %d min (typical %s); %s. `%s`", max(j.ElapsedSecs/60, j.Quiet, 1), stallDurText(j.ExpectedSecs), outcome, excerpt(j.Command, 120))
+	} else if th.Why != "" {
 		line += " (" + th.Why + ")"
 	}
 	if len(j.Evidence) > 0 {
@@ -532,10 +568,22 @@ func (s *Service) tellEarly(ctx context.Context, sessionID, userID int64) string
 	return ""
 }
 
+// stallDurText formats seconds concisely for notices ("45s", "5 min").
+func stallDurText(secs int) string {
+	if secs < 90 {
+		return fmt.Sprintf("%ds", max(secs, 1))
+	}
+	return fmt.Sprintf("%d min", (secs+30)/60)
+}
+
 // stalledText is what the session is told.
 func stalledText(j StalledJob) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "Waypoint: your background job %s has made no progress for %d minutes. Waypoint only watches it from /proc; it hasn't touched it.\n", j.Task, j.Quiet)
+	if j.Overrun && j.ExpectedSecs > 0 {
+		fmt.Fprintf(&b, "Waypoint: your background job %s has been running for %d minutes, far past its typical runtime of %s. Waypoint only watches it from /proc; it hasn't touched it.\n", j.Task, max(j.ElapsedSecs/60, j.Quiet, 1), stallDurText(j.ExpectedSecs))
+	} else {
+		fmt.Fprintf(&b, "Waypoint: your background job %s has made no progress for %d minutes. Waypoint only watches it from /proc; it hasn't touched it.\n", j.Task, j.Quiet)
+	}
 	fmt.Fprintf(&b, "Command: `%s`\n", excerpt(j.Command, 300))
 	for _, e := range j.Evidence {
 		fmt.Fprintf(&b, "- %s\n", e)

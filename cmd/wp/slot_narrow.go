@@ -318,6 +318,9 @@ type slotOpts struct {
 	// nothing, when not nil, is set when the run was narrowed to nothing: no
 	// command ran, so the caller has no output to read and no evidence to keep.
 	nothing *bool
+	// onOverrun, when not nil, supplies extra diagnostic context if the run
+	// exceeds its historical overrun threshold (WP-1158).
+	onOverrun func() string
 }
 
 // shownArgv is argv as the caller wrote it, without the -json goTestJSON adds.
@@ -330,8 +333,13 @@ func shownArgv(argv []string) []string {
 
 // narrowNotice is what the slot says, on stderr, about a narrowed run: what
 // runs and the command that runs everything. median is the recorded time of
-// the whole command, 0 when there is none.
+// the whole command, 0 when there is none; when positive, the suggested command
+// includes an appropriate timeout from that history (WP-1158).
 func narrowNotice(who, allCmd string, argv []string, p goTestPlan, median time.Duration) []string {
+	return narrowNoticeStats(who, allCmd, argv, p, median, median)
+}
+
+func narrowNoticeStats(who, allCmd string, argv []string, p goTestPlan, median, p95 time.Duration) []string {
 	var heavy, whole []string
 	var tests []string
 	for _, h := range p.Sel.Heavy {
@@ -373,14 +381,16 @@ func narrowNotice(who, allCmd string, argv []string, p goTestPlan, median time.D
 		lines = append(lines, "  "+l)
 	}
 	bracket := "CI runs the whole suite on the pull request"
+	suggested := allCmd + " " + shellJoin(shownArgv(argv))
 	if median > 0 {
 		bracket = approxDur(median) + " here; " + bracket
+		suggested = wrapWithTimeout(suggested, slotSuggestedTimeout(median, max(p95, median)))
 	}
 	label := "The whole package"
 	if asked != "the whole package" {
 		label = "Everything asked for"
 	}
-	return append(lines, fmt.Sprintf("  %s: %s %s   (%s)", label, allCmd, shellJoin(shownArgv(argv)), bracket))
+	return append(lines, fmt.Sprintf("  %s: %s   (%s)", label, suggested, bracket))
 }
 
 // listFiles lists up to max of files, then how many more.
@@ -447,6 +457,15 @@ func (c *cli) runInSlotWith(name string, n int, argv []string, out, errw io.Writ
 	if opts.who == "" {
 		opts.who, opts.allCmd = "wp slot", "wp slot run tests --all --"
 	}
+	origErr := c.err
+	if errw == origErr && origErr != nil {
+		if _, ok := origErr.(*syncWriter); !ok {
+			sw := &syncWriter{w: origErr}
+			c.err = sw
+			errw = sw
+			defer func() { c.err = origErr }()
+		}
+	}
 	do := func(ctx context.Context, env []string) (int, error) {
 		if envf != nil {
 			env = envf(env)
@@ -457,11 +476,11 @@ func (c *cli) runInSlotWith(name string, n int, argv []string, out, errw io.Writ
 		_, _ = fmt.Fprintf(c.err, "%s: not narrowing this go test to your changes: %s\n", opts.who, plan.Why)
 	}
 	if plan.Narrow {
-		var median time.Duration
+		var median, p95 time.Duration
 		if dir, err := slotDir(); err == nil {
-			median, _ = slotMedianRun(slotRuns(dir), name, slotRunKey(os.Args, argv), slotRepoKey())
+			median, p95, _ = slotRunStats(slotRuns(dir), name, slotRunKey(os.Args, argv), slotRepoKey())
 		}
-		for _, l := range narrowNotice(opts.who, opts.allCmd, argv, plan, median) {
+		for _, l := range narrowNoticeStats(opts.who, opts.allCmd, argv, plan, median, p95) {
 			_, _ = fmt.Fprintln(c.err, l)
 		}
 		if len(plan.Cmds) == 0 {
@@ -502,5 +521,5 @@ func (c *cli) runInSlotWith(name string, n int, argv []string, out, errw io.Writ
 			return code, nil
 		}
 	}
-	return c.runInSlotDo(name, n, run, cmd, started, do)
+	return c.runInSlotDoWith(name, n, run, cmd, started, opts.onOverrun, do)
 }

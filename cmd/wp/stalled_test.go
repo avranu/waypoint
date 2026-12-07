@@ -497,3 +497,145 @@ func stalledPolicy2(t *testing.T, failed bool) {
 		t.Errorf("policy %d", w.policy)
 	}
 }
+
+// Reproduces the JobHunt pytest stall (WP-1158): `wp testsum -- uv run pytest -q`
+// normally finishes in ~5 min (313s median, 472s p95), then stalls with 4 xdist
+// workers burning ~2% CPU and exchanging pipe/faulthandler I/O while stdout
+// stays buffered inside wp testsum. The watcher must catch it around 3x usual
+// (~16 min) once holding its slot, without false-alarming on a slow passing run
+// or while waiting queued for a slot.
+func TestStalledTestRunOverrunWithLowCPU(t *testing.T) {
+	const jobCmd = `cd backend && wp testsum -- uv run pytest -q 2>&1 | tail -15`
+	m := newStallMachine(jobCmd)
+	repo := "/repos/jobhunt/.git"
+	runs := []slotRunRec{
+		{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 1, Secs: 313},
+		{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 2, Secs: 310},
+		{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 3, Secs: 472},
+	}
+
+	// Phase 1: queued for a slot for 20 minutes (no children under wp, no lock held).
+	// Must NEVER report as stalled or overrunning while legitimately waiting for a slot.
+	wQueued := newStallWatcher()
+	wQueued.policy = 3
+	wQueued.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{runs: runs, repoOf: func(string) string { return repo }}
+	}
+	mQueued := newStallMachine(jobCmd)
+	mQueued.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		return []*procEntry{
+			{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "testsum", "--", "uv", "run", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(mQueued.boot, mQueued.start)},
+		}
+	}
+	for i := 0; i <= 25; i++ {
+		now := mQueued.start.Add(time.Duration(i) * time.Minute)
+		if got := wQueued.look(mQueued.table(i, now), func(string) (os.FileInfo, error) { return mQueued.out, nil }); len(got) != 0 {
+			t.Fatalf("queued minute %d: falsely reported %+v", i, got)
+		}
+	}
+
+	// Phase 2: holds slot from minute 0; workers burn 2% CPU (120 ticks/min)
+	// and write pipe/heartbeat I/O every minute while output file stays empty.
+	m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		return []*procEntry{
+			{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "testsum", "--", "uv", "run", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), io: uint64(i) * 512, ioKnown: true},
+			{pid: 201, ppid: 200, pgrp: 200, comm: "pytest", args: []string{"python3", "-m", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: uint64(i) * 120, cpu: uint64(i) * 120, io: uint64(i) * 1024, ioKnown: true},
+			{pid: 202, ppid: 201, pgrp: 200, comm: "chrome-headless", args: []string{"chrome-headless-shell"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: uint64(i) * 30, cpu: uint64(i) * 30},
+		}
+	}
+	w := newStallWatcher()
+	w.policy = 3
+	w.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{
+			runs: runs,
+			holders: []slotHolder{{
+				Slot: 0, Pid: 200, WD: "/repos/jobhunt/backend", Cmd: "uv run pytest -q", Since: m.start,
+			}},
+			repoOf: func(string) string { return repo },
+		}
+	}
+	var reports []struct {
+		min int
+		job stalledJob
+	}
+	for i := 0; i <= 25; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		for _, j := range w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }) {
+			reports = append(reports, struct {
+				min int
+				job stalledJob
+			}{i, j})
+		}
+		if len(w.settled) != 0 {
+			t.Fatalf("minute %d: overrun spell settled prematurely on low-CPU ticks: %+v", i, w.settled)
+		}
+	}
+	// median=313s, p95=472s -> threshold = max(939s, 708s, 913s, 600s) = 939s -> first caught at minute 16.
+	if len(reports) != 1 || reports[0].min != 16 {
+		t.Fatalf("reports %+v, want single overrun report at minute 16 (not during slow 8m passing window)", reports)
+	}
+	j := reports[0].job
+	if !j.Overrun || j.ExpectedSecs != 313 || j.ElapsedSecs != 960 {
+		t.Errorf("job overrun fields: %+v", j)
+	}
+	ev := strings.Join(j.Evidence, "\n")
+	for _, want := range []string{"Running 16 min (expected about 5 minutes from 3 prior runs, 3.1x usual)", "Still running under it:", "pytest (pid 201, ~2% CPU)"} {
+		if !strings.Contains(ev, want) {
+			t.Errorf("evidence lacks %q:\n%s", want, ev)
+		}
+	}
+	// When the job exits, the overrun spell settles as ended.
+	empty := &procTable{at: m.start.Add(26 * time.Minute), boot: m.boot, procs: map[int]*procEntry{}, kids: map[int][]int{}}
+	w.look(empty, func(string) (os.FileInfo, error) { return m.out, nil })
+	if len(w.settled) != 1 || w.settled[0].How != "ended" {
+		t.Errorf("settled on exit = %+v, want ended", w.settled)
+	}
+
+	// Policy v2 runner talking to an older server must omit v3-only fields.
+	w2 := newStallWatcher()
+	w2.policy = 2
+	w2.lookup = w.lookup
+	var gotV2 []stalledJob
+	for i := 0; i <= 16; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		gotV2 = append(gotV2, w2.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil })...)
+	}
+	if len(gotV2) != 1 || gotV2[0].Overrun || gotV2[0].ExpectedSecs != 0 || gotV2[0].ElapsedSecs != 0 {
+		t.Errorf("policy 2 emitted v3 fields: %+v", gotV2)
+	}
+}
+
+// A raw test command without `wp testsum` (e.g. `cd backend && uv run pytest -q`)
+// still matches its repository's waits.jsonl history via /proc/PID/cwd.
+func TestStalledBareTestRunOverrun(t *testing.T) {
+	m := newStallMachine(`cd backend && uv run pytest -q 2>&1 | tail -15`)
+	repo := "/repos/jobhunt/.git"
+	m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		return []*procEntry{
+			{pid: 201, ppid: 100, pgrp: 100, comm: "pytest", args: []string{"uv", "run", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: uint64(i) * 120, cpu: uint64(i) * 120},
+		}
+	}
+	w := newStallWatcher()
+	w.policy = 3
+	w.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{
+			runs:   []slotRunRec{{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 1, Secs: 300}},
+			repoOf: func(dir string) string { return repo },
+		}
+	}
+	var caughtAt int
+	for i := 0; i <= 20; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		if got := w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }); len(got) > 0 {
+			if !got[0].Overrun || got[0].ExpectedSecs != 300 {
+				t.Fatalf("minute %d: got %+v", i, got[0])
+			}
+			caughtAt = i
+			break
+		}
+	}
+	// median=300s (5m) -> threshold=15m -> caught at minute 15.
+	if caughtAt != 15 {
+		t.Errorf("caught bare test overrun at minute %d, want 15", caughtAt)
+	}
+}

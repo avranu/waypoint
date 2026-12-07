@@ -1229,12 +1229,16 @@ an agent). Only the owner's work runs on a runner. Jobs: `command`, `apply`, `ag
     POST /runner/jobs/{id}/gateway/cancel  stop the job's task at the gateway
     POST /runner/jobs/{id}/cancel  (people) same as POST /runner-jobs/{id}/cancel
     POST /runner/stalled-jobs    {runner, v, jobs[{session, task, pid, group, command, started_at,
-        quiet_minutes, timeout_minutes, evidence[], running[]}], settled[{session, task, how}]}
+        quiet_minutes, timeout_minutes, expected_seconds, elapsed_seconds, overrun, evidence[],
+        running[]}], settled[{session, task, how}]}
         → {jobs[{task, session, outcome, retry, again_in}], policy}: Claude Code background jobs
-        on the runner's machine that made no progress (WP-605). With v 2 (policy 2 in the answer):
-        every job quiet 5 minutes, again in again_in seconds while it stays quiet, and in settled
-        once it moved again (how "progress") or ended; Waypoint applies the project's stall
-        policy (GET /stalled-jobs/policy) and tells each quiet spell's session once (WP-1045)
+        on the runner's machine that made no progress (WP-605) or far exceeded their expected
+        runtime (WP-1158). With v 2 (policy 2): every job quiet 5 minutes, again in again_in
+        seconds while it stays quiet, and in settled once it moved again (how "progress") or
+        ended; Waypoint applies the project's stall policy (GET /stalled-jobs/policy) and tells
+        each quiet spell's session once (WP-1045). With v 3 (policy 3): adds expected_seconds,
+        elapsed_seconds and overrun from local test-slot history so hung test runs notify promptly
+        even when workers burn low CPU or exchange pipe I/O (WP-1158)
 
     GET /runners[?all=1]         yours (admins: everyone's with all=1): name, hostname, os, arch,
                                  version, labels, allowed_dirs, clis, online, last_seen_at, running

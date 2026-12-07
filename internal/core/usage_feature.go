@@ -348,7 +348,7 @@ func (s *Service) UsageFeature(ctx context.Context, actor *Actor, uq UsageQuery,
 		o.Tasks = append(o.Tasks, UsageFeatureTask{Key: info.key, Title: info.title, State: state, FirstAt: msTime(first), CostUSD: u.acc.cost,
 			Tokens: u.acc.in + u.acc.out + u.acc.cw5 + u.acc.cw1, ToolCalls: u.tools})
 	}
-	o.Stats = compareStats(sides, []compareMeasure{cmCost, cmTokens, cmTools, cmSubagents, cmSessions, cmContext, cmHours})
+	o.Stats = compareStats(sides, []compareMeasure{cmCost, cmTokens, cmTools, cmErrors, cmSubagents, cmSessions, cmContext, cmHitRate, cmHours})
 	slices.SortFunc(o.Tasks, func(a, b UsageFeatureTask) int {
 		if c := a.FirstAt.Compare(b.FirstAt); c != 0 {
 			return c

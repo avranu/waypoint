@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,14 +30,22 @@ type slotRunRec struct {
 type slotHolder struct {
 	Slot    int // slot index from NAME.IDX.lock
 	Pid     int // the wp holding it; 0 when the lock file doesn't say
+	WD      string
 	Cmd     string
 	Session string // the Claude Code session it runs in; "" when the lock file doesn't say
+	Since   time.Time
 	Elapsed time.Duration
 }
 
 const (
 	slotRunsRecent = 10
 	slotETAPad     = 1.2
+)
+
+// Variables so tests can shorten overrun detection thresholds.
+var (
+	slotOverrunFloor     = 10 * time.Minute
+	slotOverrunMinMargin = 10 * time.Minute
 )
 
 // slotCmdKey is the command as the record knows it: what follows "--" in wp's
@@ -91,9 +100,9 @@ func slotRepoKeyIn(dir string) string {
 	return wd
 }
 
-// slotMedianRun is the median duration of the latest runs of the command in
-// the repo (repo "": anywhere); ok says there are any.
-func slotMedianRun(recs []slotRunRec, name, cmd, repo string) (time.Duration, bool) {
+// slotRunStats is the median, 95th percentile and count of the latest
+// completed successful runs of the command in the repo (repo "": anywhere).
+func slotRunStats(recs []slotRunRec, name, cmd, repo string) (median, p95 time.Duration, count int) {
 	want := slotHistoryKey(cmd)
 	var secs []float64
 	for _, r := range recs {
@@ -101,18 +110,116 @@ func slotMedianRun(recs []slotRunRec, name, cmd, repo string) (time.Duration, bo
 			secs = append(secs, r.Secs)
 		}
 	}
+	return runSliceStats(secs)
+}
+
+// slotRepoRunStats is the median, 95th percentile and count of the latest
+// completed successful runs of any command in repo under slot name. Used only
+// as a conservative fallback for suggested command timeouts when a specific
+// command has no history of its own yet.
+func slotRepoRunStats(recs []slotRunRec, name, repo string) (median, p95 time.Duration, count int) {
+	if repo == "" {
+		return 0, 0, 0
+	}
+	var secs []float64
+	for _, r := range recs {
+		if r.Name == name && r.Repo == repo {
+			secs = append(secs, r.Secs)
+		}
+	}
+	return runSliceStats(secs)
+}
+
+func runSliceStats(secs []float64) (median, p95 time.Duration, count int) {
 	if len(secs) == 0 {
-		return 0, false
+		return 0, 0, 0
 	}
 	if len(secs) > slotRunsRecent {
 		secs = secs[len(secs)-slotRunsRecent:]
 	}
 	sort.Float64s(secs)
-	m := secs[len(secs)/2]
-	if len(secs)%2 == 0 {
-		m = (secs[len(secs)/2-1] + secs[len(secs)/2]) / 2
+	n := len(secs)
+	m := secs[n/2]
+	if n%2 == 0 {
+		m = (secs[n/2-1] + secs[n/2]) / 2
 	}
-	return time.Duration(m * float64(time.Second)), true
+	pIdx := min(max(int(math.Ceil(0.95*float64(n)))-1, 0), n-1)
+	return time.Duration(m * float64(time.Second)), time.Duration(secs[pIdx] * float64(time.Second)), n
+}
+
+// slotMedianRun is the median duration of the latest runs of the command in
+// the repo (repo "": anywhere); ok says there are any.
+func slotMedianRun(recs []slotRunRec, name, cmd, repo string) (time.Duration, bool) {
+	m, _, n := slotRunStats(recs, name, cmd, repo)
+	return m, n > 0
+}
+
+// slotOverrunThreshold is how long a command may run past its typical history
+// before it is flagged as overrunning (WP-1158): at least 3× median, 1.5× p95,
+// median + margin, and the floor, so busy-host variance never false-alarms
+// while multi-hour hangs are caught promptly.
+func slotOverrunThreshold(median, p95 time.Duration) time.Duration {
+	return max(median*3, p95*3/2, median+slotOverrunMinMargin, slotOverrunFloor)
+}
+
+// slotSuggestedTimeout is an appropriate shell timeout(1) duration for a
+// suggested test command based on its typical runtime (WP-1158), rounded up to
+// whole minutes (at least 5 minutes).
+func slotSuggestedTimeout(median, p95 time.Duration) time.Duration {
+	d := max(median*3, p95*2, median+5*time.Minute, 5*time.Minute)
+	mins := max(int((d+time.Minute-1)/time.Minute), 5)
+	return time.Duration(mins) * time.Minute
+}
+
+// formatTimeoutArg formats a positive timeout duration for timeout(1), e.g. "16m".
+func formatTimeoutArg(d time.Duration) string {
+	mins := max(int((d+time.Minute-1)/time.Minute), 1)
+	return fmt.Sprintf("%dm", mins)
+}
+
+// slotCommandTimeout returns a history-based timeout for running cmd in repo
+// (exact command history first, then repo-wide test history); 0 without history.
+func slotCommandTimeout(dir, name, cmd, repo string) time.Duration {
+	if dir == "" {
+		return 0
+	}
+	recs := slotRuns(dir)
+	if len(recs) == 0 {
+		return 0
+	}
+	if cmd != "" {
+		if m, p95, n := slotRunStats(recs, name, cmd, repo); n > 0 {
+			return slotSuggestedTimeout(m, p95)
+		}
+	}
+	if m, p95, n := slotRepoRunStats(recs, name, repo); n > 0 {
+		return slotSuggestedTimeout(m, p95)
+	}
+	return 0
+}
+
+// slotCommandTimeoutHere is slotCommandTimeout for the current working repo.
+func slotCommandTimeoutHere(name, cmd string) time.Duration {
+	return slotCommandTimeoutIn("", name, cmd)
+}
+
+// slotCommandTimeoutIn is slotCommandTimeout for dir ("": cwd).
+func slotCommandTimeoutIn(cwd, name, cmd string) time.Duration {
+	dir, err := slotDir()
+	if err != nil {
+		return 0
+	}
+	return slotCommandTimeout(dir, name, cmd, slotRepoKeyIn(cwd))
+}
+
+// wrapWithTimeout prefixes command with `timeout <N>m ` when d > 0 and command
+// does not already begin with a timeout wrapper.
+func wrapWithTimeout(command string, d time.Duration) string {
+	trimmed := strings.TrimSpace(command)
+	if d <= 0 || trimmed == "" || strings.HasPrefix(trimmed, "timeout ") {
+		return command
+	}
+	return "timeout " + formatTimeoutArg(d) + " " + trimmed
 }
 
 // slotWaitETA is how long until a slot is free for a new arrival: holders
@@ -359,7 +466,8 @@ func slotHolders(dir, name string) []slotHolder {
 			continue
 		}
 		pid, _ := strconv.Atoi(parts[0])
-		out = append(out, slotHolder{Slot: idx, Pid: pid, Cmd: cmd, Session: session, Elapsed: time.Since(time.Unix(ts, 0))})
+		since := time.Unix(ts, 0)
+		out = append(out, slotHolder{Slot: idx, Pid: pid, WD: parts[2], Cmd: cmd, Session: session, Since: since, Elapsed: time.Since(since)})
 	}
 	return out
 }
@@ -701,13 +809,4 @@ func slotQueuedNoteFor(dir, name, cmd string, n int, allowed []int) string {
 		wait = -1
 	}
 	return slotETAMessage(name, true, wait, run, false)
-}
-
-// slotRunningNote is the ETA line for a command that has started.
-func slotRunningNote(dir, name, cmd string) string {
-	run, ok := slotMedianRun(slotRuns(dir), name, cmd, slotRepoKey())
-	if !ok {
-		return ""
-	}
-	return slotETAMessage(name, false, 0, run, false)
 }

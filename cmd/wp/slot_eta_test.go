@@ -693,3 +693,77 @@ func TestSlotRunsFallsBackToLegacyRunsJSONL(t *testing.T) {
 		t.Errorf("merged slotRuns = %+v, want [old cmd@100, shared cmd@200(360s)]", got)
 	}
 }
+
+func TestSlotOverrunAndSuggestedTimeout(t *testing.T) {
+	dir := t.TempDir()
+	zero := 0
+	for _, secs := range []int64{310, 313, 472} {
+		appendWaitRec(dir, waitRec{Name: "tests", Repo: "/r/jobhunt/.git", Cmd: "uv run pytest -q", Class: slotClassLong, At: secs, Secs: secs, Exit: &zero})
+	}
+	recs := slotRuns(dir)
+	med, p95, n := slotRunStats(recs, "tests", "uv run pytest -q", "/r/jobhunt/.git")
+	if n != 3 || med != 313*time.Second || p95 != 472*time.Second {
+		t.Fatalf("stats = (%v, %v, %d), want (313s, 472s, 3)", med, p95, n)
+	}
+	if got := slotOverrunThreshold(med, p95); got != 939*time.Second {
+		t.Errorf("overrun threshold = %v, want 939s", got)
+	}
+	// Exact command history: max(3*313s=939s, 2*472s=944s, 313+300=613s) = 944s -> 16m.
+	if got := slotCommandTimeout(dir, "tests", "uv run pytest -q", "/r/jobhunt/.git"); got != 16*time.Minute {
+		t.Errorf("exact timeout = %v, want 16m", got)
+	}
+	// Unknown command in the same repo falls back to repo-level test history.
+	if got := slotCommandTimeout(dir, "tests", "uv run pytest tests/test_new.py", "/r/jobhunt/.git"); got != 16*time.Minute {
+		t.Errorf("repo fallback timeout = %v, want 16m", got)
+	}
+	// Repo with no history gets 0 (no invented timeout).
+	if got := slotCommandTimeout(dir, "tests", "pytest", "/r/other/.git"); got != 0 {
+		t.Errorf("no history timeout = %v, want 0", got)
+	}
+	if got := wrapWithTimeout("wp testsum -- pytest -q", 16*time.Minute); got != "timeout 16m wp testsum -- pytest -q" {
+		t.Errorf("wrapWithTimeout = %q", got)
+	}
+	if got := wrapWithTimeout("timeout 10m wp testsum -- pytest -q", 16*time.Minute); got != "timeout 10m wp testsum -- pytest -q" {
+		t.Errorf("double-wrapped timeout: %q", got)
+	}
+}
+
+// End-to-end behavioral test: when a command run through `wp testsum` far
+// exceeds its recorded runtime, wp testsum emits a live overrun diagnostic to
+// stderr naming the last started test and any faulthandler dump in buffered
+// output (WP-1158).
+func TestTestsumOverrunWarningInProcess(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("WAYPOINT_SLOT_DIR", dir)
+	t.Setenv("WAYPOINT_SLOT_CPU", "off")
+	t.Setenv("WAYPOINT_SLOT_SEND", "off")
+	repo := slotRepoKey()
+	script := "printf '%s\\n%s\\n' '=== RUN TestStuck' 'Current thread 0x00007f (most recent call first):'; sleep 1.2; printf '%s\\n%s\\n%s\\n' '--- PASS: TestStuck (1.20s)' 'PASS' 'ok  \tm\t1.20s'"
+	cmdKey := slotRunKey(nil, []string{"sh", "-c", script})
+	zero := 0
+	appendWaitRec(dir, waitRec{Name: "tests", Repo: repo, Cmd: cmdKey, Class: slotClassShort, At: 1, Secs: 0, Exit: &zero})
+
+	origFloor, origMargin := slotOverrunFloor, slotOverrunMinMargin
+	slotOverrunFloor = 400 * time.Millisecond
+	slotOverrunMinMargin = 400 * time.Millisecond
+	t.Cleanup(func() {
+		slotOverrunFloor, slotOverrunMinMargin = origFloor, origMargin
+	})
+
+	var out, errb strings.Builder
+	code := run([]string{"testsum", "--", "sh", "-c", script}, &out, &errb)
+	if code != 0 {
+		t.Fatalf("exit %d\nout:\n%s\nerr:\n%s", code, out.String(), errb.String())
+	}
+	gotErr := errb.String()
+	for _, want := range []string{
+		"wp slot:",
+		"it may be stalled.",
+		"faulthandler dump seen in buffered output",
+		"last test started: TestStuck",
+	} {
+		if !strings.Contains(gotErr, want) {
+			t.Errorf("stderr lacks %q:\n%s", want, gotErr)
+		}
+	}
+}
