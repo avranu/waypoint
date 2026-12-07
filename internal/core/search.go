@@ -930,12 +930,30 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	var orderArgs []any
 	sqlScore := score
 	if c.hasFTS && c.order == "" {
-		// Pull exact title, exact literal title/body phrase, and exact number
-		// matches into the top SQL window before Go exact-word re-ranking (3049.1).
+		// Pull exact title, exact literal title/body phrase, exact-word title/body
+		// matches (single- or multi-word), and exact number matches into the top
+		// SQL window before Go exact-word re-ranking (3049.1, 3053.1).
 		var boostParts []string
 		if raw := strings.ToLower(c.plan.RawExact); len(raw) >= 2 {
 			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -200.0 WHEN instr(lower(i.description), ?) > 0 THEN -100.0 ELSE 0.0 END")
 			orderArgs = append(orderArgs, raw, raw, raw)
+		}
+		if len(c.plan.PositiveTerms) > 1 {
+			seenTerm := map[string]bool{}
+			added := 0
+			for _, pt := range c.plan.PositiveTerms {
+				w := strings.ToLower(strings.TrimSpace(pt.Text))
+				if len(w) < 2 || seenTerm[w] || !searchquery.HasIndexedRune(w) {
+					continue
+				}
+				seenTerm[w] = true
+				boostParts = append(boostParts, "CASE WHEN instr(lower(i.title), ?) > 0 THEN -40.0 WHEN instr(lower(i.description), ?) > 0 THEN -15.0 ELSE 0.0 END")
+				orderArgs = append(orderArgs, w, w)
+				added++
+				if added >= 6 {
+					break
+				}
+			}
 		}
 		if c.plan.Key.Number > 0 && c.plan.Key.Project == "" {
 			boostParts = append(boostParts, "CASE WHEN i.number = ? THEN -400.0 ELSE 0.0 END")
