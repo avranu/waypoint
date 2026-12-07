@@ -676,3 +676,110 @@ func TestStalledBareTestRunOverrun(t *testing.T) {
 		t.Errorf("caught bare test overrun at minute %d, want 15", caughtAt)
 	}
 }
+
+// A `wp test` / `wp test --all` waiting for a free test slot has no child
+// processes and no holder; it must be treated as a wpWaiter and never trigger
+// an overrun alarm while queued.
+func TestStalledQueuedWPTestDoesNotOverrun(t *testing.T) {
+	m := newStallMachine(`wp test --all`)
+	repo := "/repos/waypoint/.git"
+	m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		return []*procEntry{
+			{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "test", "--all"}, cwd: "/repos/waypoint", start: ticksAt(m.boot, m.start), own: 1, cpu: 1},
+		}
+	}
+	w := newStallWatcher()
+	w.policy = 3
+	w.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{
+			runs:   []slotRunRec{{Name: "tests", Cmd: "wp test --all", Repo: repo, At: 1, Secs: 120}},
+			repoOf: func(string) string { return repo },
+		}
+	}
+	for i := 0; i <= 25; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		if got := w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }); len(got) != 0 {
+			t.Fatalf("minute %d: queued wp test falsely reported: %+v", i, got)
+		}
+	}
+}
+
+// Compound shell commands where the test step already finished and a subsequent
+// build step is actively running must not trigger false test overrun alarms.
+func TestStalledCompoundCommandAfterTestFinishedDoesNotOverrun(t *testing.T) {
+	repo := "/repos/jobhunt/.git"
+	runs := []slotRunRec{{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 1, Secs: 300}}
+	for _, tc := range []struct {
+		name string
+		cmd  string
+	}{
+		{"testsum then docker", `wp testsum -- uv run pytest -q && docker build .`},
+		{"bare pytest then npm", `cd backend && uv run pytest -q && cd ../frontend && npm run build`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := newStallMachine(tc.cmd)
+			m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+				// Test step already finished; only the subsequent build command is active.
+				return []*procEntry{
+					{pid: 205, ppid: 100, pgrp: 100, comm: "docker", args: []string{"docker", "build", "."}, cwd: "/repos/jobhunt", start: ticksAt(m.boot, m.start.Add(5*time.Minute)), own: uint64(i) * 200, cpu: uint64(i) * 200},
+				}
+			}
+			w := newStallWatcher()
+			w.policy = 3
+			w.lookup = func() stallRuntimeLookup {
+				return stallRuntimeLookup{runs: runs, repoOf: func(string) string { return repo }}
+			}
+			for i := 0; i <= 20; i++ {
+				now := m.start.Add(time.Duration(i) * time.Minute)
+				if got := w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }); len(got) != 0 {
+					t.Fatalf("minute %d: active post-test stage falsely reported as overrun: %+v", i, got)
+				}
+			}
+		})
+	}
+}
+
+// Crossing from a normal quiet/timeout-skipped spell into an overrun must
+// report immediately on the overrun minute rather than waiting up to 15 min
+// for sw.due to expire.
+func TestStalledQuietToOverrunTransitionReportsImmediately(t *testing.T) {
+	m := newStallMachine(`timeout 45m wp testsum -- uv run pytest -q`)
+	repo := "/repos/jobhunt/.git"
+	m.minute = func(i int, _ time.Time, _ *procEntry) []*procEntry {
+		// Active through minute 8, then completely quiet from minute 9 onward.
+		ticks := uint64(min(i, 8)) * 120
+		return []*procEntry{
+			{pid: 200, ppid: 100, pgrp: 100, comm: "wp", args: []string{"wp", "testsum", "--", "uv", "run", "pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: 1, cpu: 1},
+			{pid: 201, ppid: 200, pgrp: 100, comm: "pytest", args: []string{"pytest", "-q"}, cwd: "/repos/jobhunt/backend", start: ticksAt(m.boot, m.start), own: ticks, cpu: ticks},
+		}
+	}
+	w := newStallWatcher()
+	w.policy = 3
+	w.lookup = func() stallRuntimeLookup {
+		return stallRuntimeLookup{
+			runs:    []slotRunRec{{Name: "tests", Cmd: "uv run pytest -q", Repo: repo, At: 1, Secs: 300}},
+			holders: []slotHolder{{Slot: 0, Pid: 200, WD: "/repos/jobhunt/backend", Cmd: "uv run pytest -q", Since: m.start}},
+			repoOf:  func(string) string { return repo },
+		}
+	}
+	var quietAt, overrunAt int
+	for i := 0; i <= 20; i++ {
+		now := m.start.Add(time.Duration(i) * time.Minute)
+		for _, j := range w.look(m.table(i, now), func(string) (os.FileInfo, error) { return m.out, nil }) {
+			if !j.Overrun && quietAt == 0 {
+				quietAt = i
+			}
+			if j.Overrun && overrunAt == 0 {
+				overrunAt = i
+			}
+		}
+	}
+	// Active through minute 8 (last moved at 8m), so quiet>=5m fires at 13m (setting
+	// sw.due to 28m); crossing into overrun at 15m must report immediately at 15m.
+	if quietAt != 13 {
+		t.Errorf("initial quiet report at minute %d, want 13", quietAt)
+	}
+	if overrunAt != 15 {
+		t.Errorf("overrun transition report at minute %d, want 15 (not delayed until sw.due at 28)", overrunAt)
+	}
+}

@@ -369,7 +369,7 @@ func (s *Service) tellStalled(ctx context.Context, userID, id int64, sp *stallSp
 		}
 	}
 	now := s.nowMS()
-	if _, err := s.db.W.ExecContext(ctx, `UPDATE stalled_jobs SET told_at = ?, told_how = ?, told_quiet = ?, threshold = ?, warm = ?, message_id = ?, woke_at = CASE WHEN ? THEN ? END WHERE id = ?`,
+	if _, err := s.db.W.ExecContext(ctx, `UPDATE stalled_jobs SET told_at = ?, told_how = ?, told_quiet = ?, threshold = ?, warm = ?, message_id = ?, skipped = '', woke_at = CASE WHEN ? THEN ? END WHERE id = ?`,
 		now, how, j.Quiet, th.Quiet, warm, m.ID, how == stallColdWake, now, sp.ID); err != nil {
 		return "", "", err
 	}

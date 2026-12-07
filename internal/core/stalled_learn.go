@@ -298,7 +298,7 @@ func (s *Service) StalledUsage(ctx context.Context, actor *Actor, q UsageQuery) 
 			byClass[class] = f
 		}
 		f.Spells++
-		if skipped == "timeout" {
+		if skipped == "timeout" && !told {
 			rep.TimeoutSkipped++
 		}
 		if overrun {

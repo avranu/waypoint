@@ -296,6 +296,23 @@ func slotHeld(name string) bool {
 	return false
 }
 
+// wrapSyncWriter wraps non-file writers in syncWriter so an overrun warning
+// goroutine can safely share them with a running child without replacing an
+// *os.File (which is already concurrency-safe and must keep direct fd
+// inheritance for isatty(2) and detached grandchildren, WP-1158).
+func wrapSyncWriter(w io.Writer) io.Writer {
+	if w == nil {
+		return nil
+	}
+	if _, ok := w.(*os.File); ok {
+		return w
+	}
+	if _, ok := w.(*syncWriter); ok {
+		return w
+	}
+	return &syncWriter{w: w}
+}
+
 // syncWriter serializes concurrent writes to a shared io.Writer (e.g. a
 // running command's stderr and the slot overrun watchdog).
 type syncWriter struct {
@@ -336,8 +353,8 @@ func (c *cli) runInSlotDoWith(name string, n int, run slotRun, cmd string, start
 	ran.set = taken.setBound
 	defer taken.release()
 	origErr := c.err
-	if _, ok := origErr.(*syncWriter); !ok && origErr != nil {
-		c.err = &syncWriter{w: origErr}
+	if sw := wrapSyncWriter(origErr); sw != origErr {
+		c.err = sw
 		defer func() { c.err = origErr }()
 	}
 	errOut := c.err

@@ -384,6 +384,9 @@ func (s *Service) enrichFeatureUnits(ctx context.Context, sc *usageScope, attr *
 	default:
 		rWhere += ` AND 0`
 	}
+	if sc.machine != "" {
+		rWhere, rArgs = rWhere+` AND s.machine = ?`, append(rArgs, sc.machine)
+	}
 	if sc.repoFilter {
 		rWhere += ` AND (coalesce(s.repo, '') = ''`
 		if len(sc.repos) > 0 {
@@ -427,102 +430,136 @@ func (s *Service) enrichFeatureUnits(ctx context.Context, sc *usageScope, attr *
 	default:
 		return nil
 	}
-	winArgs := append(append([]any{}, userArgs...), sc.from, sc.to)
 
-	// 2. User prompts from fact_turns.
-	// #nosec G202 -- userCond is a fixed condition; values are bound
-	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, coalesce(origin, '') FROM fact_turns WHERE `+userCond+` AND at >= ? AND at < ?`, winArgs...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var machine, session, origin string
-		var at int64
-		if err := rows.Scan(&machine, &session, &at, &origin); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
-			u.hasFacts = true
-			if origin == "human" {
-				u.userPrompts++
+	// Scope fact and stalled_jobs queries to the exact sessions present in
+	// units so SQLite uses the leading `session` column of fact_*_uid indexes
+	// rather than scanning full lifetime tables.
+	sessSet := map[string]struct{}{}
+	for _, u := range units {
+		for sk := range u.sessions {
+			if sk.session != "" {
+				sessSet[sk.session] = struct{}{}
 			}
 		}
 	}
-	if err := closeRows(rows); err != nil {
-		return err
+	if len(sessSet) == 0 {
+		return nil
 	}
+	sessions := make([]string, 0, len(sessSet))
+	for id := range sessSet {
+		sessions = append(sessions, id)
+	}
+	slices.Sort(sessions)
 
-	// 3. Compactions from fact_compactions.
-	// #nosec G202 -- userCond is a fixed condition; values are bound
-	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at FROM fact_compactions WHERE `+userCond+` AND at >= ? AND at < ?`, winArgs...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var machine, session string
-		var at int64
-		if err := rows.Scan(&machine, &session, &at); err != nil {
-			_ = rows.Close()
+	const sessionChunk = 400
+	for start := 0; start < len(sessions); start += sessionChunk {
+		chunk := sessions[start:min(start+sessionChunk, len(sessions))]
+		ph := placeholders(len(chunk))
+		chunkArgs := make([]any, 0, len(chunk)+len(userArgs)+2)
+		for _, id := range chunk {
+			chunkArgs = append(chunkArgs, id)
+		}
+		chunkArgs = append(chunkArgs, userArgs...)
+		chunkArgs = append(chunkArgs, sc.from, sc.to)
+
+		// 2. User prompts from fact_turns.
+		// #nosec G202 -- ph and userCond are fixed templates; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, coalesce(origin, '') FROM fact_turns WHERE session IN (`+ph+`) AND `+userCond+` AND at >= ? AND at < ?`, chunkArgs...)
+		if err != nil {
 			return err
 		}
-		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
-			u.hasFacts = true
-			u.compactions++
-		}
-	}
-	if err := closeRows(rows); err != nil {
-		return err
-	}
-
-	// 4. Cold-cache turns from fact_model_calls.
-	// #nosec G202 -- userCond is a fixed condition; values are bound
-	rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, cold_inferred FROM fact_model_calls WHERE `+userCond+` AND at >= ? AND at < ? AND cold_inferred IS NOT NULL`, winArgs...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var machine, session string
-		var at, cold int64
-		if err := rows.Scan(&machine, &session, &at, &cold); err != nil {
-			_ = rows.Close()
-			return err
-		}
-		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
-			u.hasCold = true
-			if cold == 1 {
-				u.coldTurns++
+		for rows.Next() {
+			var machine, session, origin string
+			var at int64
+			if err := rows.Scan(&machine, &session, &at, &origin); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+				u.hasFacts = true
+				if origin == "human" {
+					u.userPrompts++
+				}
 			}
 		}
-	}
-	if err := closeRows(rows); err != nil {
-		return err
-	}
-
-	// 5. Stalled / restarted background tasks from stalled_jobs.
-	sjCond := `1`
-	if !sc.everyone {
-		sjCond = `sj.user_id = ?`
-	}
-	// #nosec G202 -- sjCond is a fixed condition; values are bound
-	rows, err = s.db.R.QueryContext(ctx, `SELECT coalesce(s.machine, ''), sj.cli_session, sj.seen_at
-		FROM stalled_jobs sj LEFT JOIN agent_sessions s ON s.id = sj.session_id
-		WHERE `+sjCond+` AND sj.seen_at >= ? AND sj.seen_at < ? AND (sj.told_at IS NOT NULL OR sj.outcome = 'acted')`, winArgs...)
-	if err != nil {
-		return err
-	}
-	for rows.Next() {
-		var machine, session string
-		var at int64
-		if err := rows.Scan(&machine, &session, &at); err != nil {
-			_ = rows.Close()
+		if err := closeRows(rows); err != nil {
 			return err
 		}
-		if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
-			u.stalledBG++
+
+		// 3. Compactions from fact_compactions.
+		// #nosec G202 -- ph and userCond are fixed templates; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at FROM fact_compactions WHERE session IN (`+ph+`) AND `+userCond+` AND at >= ? AND at < ?`, chunkArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var machine, session string
+			var at int64
+			if err := rows.Scan(&machine, &session, &at); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+				u.hasFacts = true
+				u.compactions++
+			}
+		}
+		if err := closeRows(rows); err != nil {
+			return err
+		}
+
+		// 4. Cold-cache turns from fact_model_calls.
+		// #nosec G202 -- ph and userCond are fixed templates; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT machine, session, at, cold_inferred FROM fact_model_calls WHERE session IN (`+ph+`) AND `+userCond+` AND at >= ? AND at < ? AND cold_inferred IS NOT NULL`, chunkArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var machine, session string
+			var at, cold int64
+			if err := rows.Scan(&machine, &session, &at, &cold); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+				u.hasCold = true
+				if cold == 1 {
+					u.coldTurns++
+				}
+			}
+		}
+		if err := closeRows(rows); err != nil {
+			return err
+		}
+
+		// 5. Stalled / restarted background tasks from stalled_jobs.
+		sjCond := `1`
+		if !sc.everyone {
+			sjCond = `sj.user_id = ?`
+		}
+		// #nosec G202 -- ph and sjCond are fixed templates; values are bound
+		rows, err = s.db.R.QueryContext(ctx, `SELECT coalesce(s.machine, ''), sj.cli_session, sj.seen_at
+			FROM stalled_jobs sj LEFT JOIN agent_sessions s ON s.id = sj.session_id
+			WHERE sj.cli_session IN (`+ph+`) AND `+sjCond+` AND sj.seen_at >= ? AND sj.seen_at < ? AND (sj.told_at IS NOT NULL OR sj.outcome = 'acted')`, chunkArgs...)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var machine, session string
+			var at int64
+			if err := rows.Scan(&machine, &session, &at); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			if u := units[attr.taskOf(sessKeyAt{machine, session}, at-at%hourMillis)]; u != nil {
+				u.stalledBG++
+			}
+		}
+		if err := closeRows(rows); err != nil {
+			return err
 		}
 	}
-	return closeRows(rows)
+	return nil
 }
 
 // TaskUsageRun is one run on a task and what it had.

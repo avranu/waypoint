@@ -408,6 +408,43 @@ func TestStalledOverrunNotifiesPromptlyAndTracksUsage(t *testing.T) {
 		t.Errorf("usage timeouts = (skipped=%d, runs=%d, timedOut=%d), want (1, 2, 1)", usage.TimeoutSkipped, usage.SlotRuns, usage.SlotTimedOut)
 	}
 
+	// Transition from timeout-skipped quiet spell to told overrun must clear
+	// skipped so the spell is not double-counted in TimeoutSkipped.
+	be.setClock(be.clockNow().Add(5 * time.Minute))
+	trans := overJob
+	trans.Task = "trans1"
+	trans.Command = "timeout 45m wp testsum -- uv run pytest -q"
+	trans.Timeout = 45
+	trans.StartedAt = be.clockNow().Add(-14 * time.Minute)
+	trans.Quiet = 5
+	trans.ElapsedSecs = 840
+	trans.Overrun = false
+	if _, err := be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{trans}, V: 3}); err != nil {
+		t.Fatal(err)
+	}
+	be.setClock(be.clockNow().Add(1 * time.Minute))
+	trans.Quiet = 6
+	trans.ElapsedSecs = 900
+	trans.Overrun = true
+	if _, err := be.s.ReportStalledJobs(be.ctx, be.admin, StalledJobsReport{Runner: r.ID, Jobs: []StalledJob{trans}, V: 3}); err != nil {
+		t.Fatal(err)
+	}
+	be.s.Wait()
+	var skippedAfter string
+	if err := be.s.db.R.QueryRow(`SELECT skipped FROM stalled_jobs WHERE task = 'trans1'`).Scan(&skippedAfter); err != nil {
+		t.Fatal(err)
+	}
+	if skippedAfter != "" {
+		t.Errorf("trans1 skipped after telling overrun = %q, want empty", skippedAfter)
+	}
+	usage2, err := be.s.StalledUsage(be.ctx, be.admin, UsageQuery{Days: 28})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if usage2.TimeoutSkipped != 1 {
+		t.Errorf("TimeoutSkipped after quiet->overrun transition = %d, want 1 (no double-count)", usage2.TimeoutSkipped)
+	}
+
 	// Cold session: an overrun wakes immediately when ColdWake > 0 (instead of waiting 60m).
 	be.setClock(be.clockNow().Add(2 * time.Hour))
 	be.runner(be.admin, "m1", nil)

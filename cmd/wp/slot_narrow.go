@@ -459,8 +459,7 @@ func (c *cli) runInSlotWith(name string, n int, argv []string, out, errw io.Writ
 	}
 	origErr := c.err
 	if errw == origErr && origErr != nil {
-		if _, ok := origErr.(*syncWriter); !ok {
-			sw := &syncWriter{w: origErr}
+		if sw := wrapSyncWriter(origErr); sw != origErr {
 			c.err = sw
 			errw = sw
 			defer func() { c.err = origErr }()

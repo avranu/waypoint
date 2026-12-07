@@ -301,7 +301,7 @@ func wpWaiter(p *procEntry) string {
 		two += " " + words[1]
 	}
 	switch {
-	case words[0] == "slot", words[0] == "testsum", two == "pr wait", two == "request wait", two == "ci wait":
+	case words[0] == "slot", words[0] == "testsum", words[0] == "test", two == "pr wait", two == "request wait", two == "ci wait":
 		return excerpt(strings.Join(append([]string{"wp"}, p.args[1:]...), " "), 80)
 	}
 	return ""
@@ -695,12 +695,15 @@ func wpTestHistoryKey(cmd string) string {
 	return ""
 }
 
-// bareTestHistoryKey extracts the primary command from a shell snippet after
-// skipping leading cd/wrappers and trailing redirections, so a raw test run
-// (e.g. `cd backend && uv run pytest -q 2>&1 | tail -15`) still matches its
-// waits.jsonl history.
+// bareTestHistoryKey extracts the single primary command from a shell snippet
+// after skipping leading setup (cd/export/source/.) and trailing stream filters
+// (tail/head/tee), so a raw test run (e.g. `cd backend && uv run pytest -q 2>&1 | tail -15`)
+// matches its waits.jsonl history without misclassifying compound multi-stage
+// commands (e.g. `cd backend && uv run pytest -q && docker build .`) after the
+// test step has already finished.
 func bareTestHistoryKey(cmd string) string {
 	cmds, plain := shellCommandsQuoted(cmd)
+	var key string
 	for k, words := range cmds {
 		rest, _ := skipWrappers(words)
 		if len(rest) == 0 {
@@ -711,12 +714,34 @@ func bareTestHistoryKey(cmd string) string {
 			continue
 		}
 		head := filepath.Base(args[0])
-		if head == "cd" || head == "export" || head == "source" || head == "." || head == "tail" || head == "head" || head == "tee" {
+		if key == "" {
+			if head == "cd" || head == "export" || head == "source" || head == "." {
+				continue
+			}
+			if head == "tail" || head == "head" || head == "tee" {
+				return ""
+			}
+			key = slotRunKey(nil, goTestJSON(args))
 			continue
 		}
-		return slotRunKey(nil, goTestJSON(args))
+		if head == "tail" || head == "head" || head == "tee" {
+			continue
+		}
+		return ""
 	}
-	return ""
+	return key
+}
+
+func hasWPInTree(tree []*procEntry) bool {
+	for _, p := range tree {
+		if len(p.args) > 0 && isWp(p.args[0]) {
+			return true
+		}
+		if p.comm == "wp" {
+			return true
+		}
+	}
+	return false
 }
 
 // jobOverrun checks whether job j matches a recorded test command in rt and
@@ -737,8 +762,14 @@ func jobOverrun(t *procTable, j *bgJob, cmd string, started time.Time, tree []*p
 		}
 	} else {
 		if name, etaCmd, _, ok := waitETACommand(cmd); ok && name == "tests" {
+			if !hasWPInTree(tree) {
+				return stallOverrunInfo{}, false
+			}
 			lookupCmd = etaCmd
 		} else if k := wpTestHistoryKey(cmd); k != "" {
+			if !hasWPInTree(tree) {
+				return stallOverrunInfo{}, false
+			}
 			lookupCmd = k
 		} else {
 			lookupCmd = bareTestHistoryKey(cmd)
@@ -888,7 +919,9 @@ func (w *stallWatcher) look(t *procTable, stat func(string) (os.FileInfo, error)
 		}
 		isOverrun := w.policy >= 3 && overOK && overInfo.overrun && waiter == ""
 		if isOverrun {
-			if !again {
+			// Report immediately on the first transition into an overrun even
+			// if an earlier quiet/timeout-skipped report set sw.due in the future.
+			if sw.overrun && !again {
 				continue
 			}
 		} else if !again || waiter != "" || t.at.Sub(started) < minAge || t.at.Sub(quietFrom) < quiet || t.at.Sub(cur.outMod) < quiet {

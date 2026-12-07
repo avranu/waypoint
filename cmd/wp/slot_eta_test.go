@@ -794,3 +794,31 @@ func TestTestsumOverrunWarningInProcess(t *testing.T) {
 		}
 	}
 }
+
+// Behavioral test: passing an *os.File as stderr keeps direct fd inheritance
+// (not wrapped in syncWriter -> no OS pipe), so a detached grandchild that
+// keeps stderr open does not stall cmd.Wait() after the direct child exits.
+func TestSlotRunPreservesFileStderrInheritance(t *testing.T) {
+	slotEnv(t)
+	f, err := os.CreateTemp(t.TempDir(), "stderr-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = f.Close() }()
+	if wrapSyncWriter(f) != f {
+		t.Fatal("wrapSyncWriter wrapped an *os.File")
+	}
+	if _, ok := wrapSyncWriter(&bytes.Buffer{}).(*syncWriter); !ok {
+		t.Fatal("wrapSyncWriter did not wrap a *bytes.Buffer")
+	}
+	c := &cli{out: f, err: f}
+	start := time.Now()
+	code, err := c.runInSlotWith("tests", 1, []string{"sh", "-c", "(sleep 5 </dev/null >/dev/null &) ; exit 0"}, f, f, nil, nil, slotOpts{who: "wp slot"})
+	elapsed := time.Since(start)
+	if err != nil || code != 0 {
+		t.Fatalf("runInSlotWith: code=%d err=%v", code, err)
+	}
+	if elapsed >= 3*time.Second {
+		t.Errorf("runInSlotWith blocked %v waiting on detached grandchild stderr pipe", elapsed)
+	}
+}

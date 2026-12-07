@@ -2,6 +2,7 @@ package core
 
 import (
 	"fmt"
+	"strings"
 	"testing"
 )
 
@@ -849,5 +850,30 @@ func TestUsageFeatureBehavioralEfficacyStats(t *testing.T) {
 	hr := stat(t, o, "hit_rate")
 	if hr.Before.N != 5 || hr.After.N != 5 || hr.After.Median <= hr.Before.Median {
 		t.Errorf("hit_rate = before %+v, after %+v; want higher hit rate after", hr.Before, hr.After)
+	}
+
+	// Machine filter must scope agent_runs runtime too: add a 90m run on m2 for
+	// the first after-task and verify machine=m1 still reports 12m (not 102m).
+	var firstAfterIssue int64
+	if err := f.s.db.R.QueryRowContext(f.ctx, `SELECT id FROM issues WHERE title = 'Eff 2'`).Scan(&firstAfterIssue); err != nil {
+		t.Fatal(err)
+	}
+	sM2 := f.session(f.me, "m2", "s-m2", 0)
+	f.run(sM2, firstAfterIssue, f.hour(-40), f.hour(-40)+90*60_000)
+	f.mark(firstAfterIssue, featureServer, "v0.80.0", featureSessionServer, "v0.80.0", featureSessionWP, "v0.80.0")
+	m1Only, err := f.s.UsageFeature(f.ctx, f.me, UsageQuery{Machine: "m1"}, FeatureQuery{Ref: "0.80.0"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rm := stat(t, m1Only, "run_minutes"); rm.After.Mean != 12 || rm.After.Total != 60 {
+		t.Errorf("machine=m1 run_minutes.After = %+v, want mean=12 total=60 (m2 run excluded)", rm.After)
+	}
+	// Verify fact queries use the session-leading unique index instead of full table scans.
+	var detail string
+	if err := f.s.db.R.QueryRowContext(f.ctx, `EXPLAIN QUERY PLAN SELECT machine, session, at, cold_inferred FROM fact_model_calls WHERE session IN ('s1', 's2') AND user_id = ? AND at >= 0 AND at < 9999999999999 AND cold_inferred IS NOT NULL`, f.me.ID()).Scan(new(int), new(int), new(int), &detail); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(detail, "fact_model_calls_uid") {
+		t.Errorf("expected fact_model_calls_uid index plan, got: %s", detail)
 	}
 }
