@@ -117,6 +117,12 @@ func (c *cli) newRequest(ctx context.Context, method, path, contentType string, 
 }
 
 func (c *cli) send(ctx context.Context, method, path, contentType string, rd io.Reader) ([]byte, error) {
+	return c.sendTimeout(ctx, 0, method, path, contentType, rd)
+}
+
+// sendTimeout is send with an explicit per-request HTTP timeout, without
+// mutating or copying c, so concurrent runner goroutines can share *cli.
+func (c *cli) sendTimeout(ctx context.Context, timeout time.Duration, method, path, contentType string, rd io.Reader) ([]byte, error) {
 	server := c.server()
 	if server == "" {
 		return nil, errors.New("no server set: wp config server https://your-waypoint")
@@ -127,6 +133,8 @@ func (c *cli) send(ctx context.Context, method, path, contentType string, rd io.
 	}
 	hc := httpClient
 	switch {
+	case timeout > 0:
+		hc = &http.Client{Timeout: timeout}
 	case c.hookTimeout > 0:
 		hc = &http.Client{Timeout: c.hookTimeout}
 	case c.longPoll > 0:

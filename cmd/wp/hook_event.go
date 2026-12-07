@@ -356,7 +356,9 @@ func (c *cli) addSessionHeaders(req *http.Request) {
 	}
 	cwd, _ := os.Getwd()
 	if id == "" && cwd != "" {
+		c.stateMu.Lock()
 		id = c.state.sessionIn(cwd)
+		c.stateMu.Unlock()
 	}
 	hcli := ""
 	if id == "" {

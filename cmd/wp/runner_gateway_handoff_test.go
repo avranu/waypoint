@@ -325,6 +325,7 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 		panelDone := make(chan struct{})
 		hx := &helperEnv{run: run, pj: &panelJob{done: panelDone, cancel: func() {}, runs: []helperRun{{Check: "sec", State: "done"}}}}
 
+		setVersion(t, "v1.1.0")
 		var wg sync.WaitGroup
 		wg.Add(1)
 		var out outcome
@@ -343,7 +344,6 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 			_, asked, _ := relay.counts()
 			return asked >= 2
 		})
-		setVersion(t, "v1.1.0")
 		if !p.hasBlockingJobs("v1.2.0") {
 			t.Fatal("in-flight panel must keep gateway job blocking restart")
 		}
@@ -544,4 +544,87 @@ func TestGatewayAuditHandoffGuardsAndInterruptedResend(t *testing.T) {
 			t.Fatalf("checkpoint file = %s (%v)", raw, err)
 		}
 	})
+}
+
+// WP-2226: gatewayUpload and concurrent runner HTTP/state calls share *cli;
+// gatewayUpload must not shallow-copy *p.c (which races with cli.send writing
+// sawVersion and concurrent updateState calls writing c.state).
+func TestGatewayUploadConcurrentWithPoll(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set(serverVersionHeader, "v1.2.0")
+		w.Header().Set("Content-Type", "application/json")
+		if strings.HasSuffix(r.URL.Path, "/gateway") {
+			_, _ = io.Copy(io.Discard, r.Body)
+			_ = json.NewEncoder(w).Encode(gatewayTaskView{ID: "task_race", Status: "running"})
+			return
+		}
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer srv.Close()
+	t.Setenv("WAYPOINT_SERVER", srv.URL)
+	t.Setenv("WAYPOINT_TOKEN", "wp_test")
+
+	p := newTestProc(t)
+	p.c.dir = t.TempDir()
+	p.c.agent = "none"
+
+	archive, err := os.CreateTemp(t.TempDir(), "repo-*.tar.gz")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer archive.Close()
+	if _, err := archive.WriteString("fake-archive-bytes"); err != nil {
+		t.Fatal(err)
+	}
+	size := int64(len("fake-archive-bytes"))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	var wg sync.WaitGroup
+	// Simulate runnerProc.poll() concurrently calling p.c.callInto -> cli.send -> seeServerVersion.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		var a pollAnswer
+		for ctx.Err() == nil {
+			_ = p.c.callInto(ctx, "POST", "/api/v1/runner/poll", map[string]any{"runner": 1}, &a)
+		}
+	}()
+	// Simulate concurrent state updates from updateStep / job goroutines sharing *cli.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			_ = p.c.updateState(func(s *State) {
+				if s.Unattended == nil {
+					s.Unattended = map[string]time.Time{}
+				}
+				s.Unattended["sess"] = time.Now()
+			})
+		}
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 10 && ctx.Err() == nil; i++ {
+			p.c.recordUpdate("v1.2.0", "ok", false)
+		}
+	}()
+
+	for i := 0; i < 20; i++ {
+		v, err := p.gatewayUpload(ctx, "/api/v1/runner/jobs/1/gateway", "Audit.", archive, size)
+		if err != nil {
+			cancel()
+			wg.Wait()
+			t.Fatalf("gatewayUpload %d: %v", i, err)
+		}
+		if v.ID != "task_race" {
+			cancel()
+			wg.Wait()
+			t.Fatalf("gatewayUpload %d: got view %+v", i, v)
+		}
+	}
+	cancel()
+	wg.Wait()
 }

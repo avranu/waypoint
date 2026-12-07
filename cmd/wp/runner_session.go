@@ -83,7 +83,11 @@ func (p *runnerProc) execSession(ctx context.Context, run *jobRun, in sessionJob
 			kenv = append(kenv, "WAYPOINT_SERVER="+p.c.server(), "WAYPOINT_TOKEN="+run.token)
 		}
 		l.prompt = startKickoff(ctx, dir, kenv, tasks[0], in.Title, in.Kickoff)
-		warnTypedStart(p.c.err, p.c.noteTypedStart(ctx, l.prompt))
+		if err := p.c.noteTypedStart(ctx, l.prompt); err != nil {
+			p.logMu.Lock()
+			warnTypedStart(p.c.err, err)
+			p.logMu.Unlock()
+		}
 	}
 	args := l.claudeArgs()
 	cmd := procCommand(ctx, cliBinaries["claude"], args...)

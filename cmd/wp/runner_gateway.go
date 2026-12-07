@@ -471,9 +471,7 @@ func (p *runnerProc) gatewayUpload(ctx context.Context, path, prompt string, arc
 		return nil, err
 	}
 	body := io.MultiReader(&head, io.LimitReader(archive, size), strings.NewReader("\r\n--"+mw.Boundary()+"--\r\n"))
-	c := *p.c
-	c.longPoll = gatewayUploadTimeout
-	raw, err := c.send(ctx, "POST", path, mw.FormDataContentType(), body)
+	raw, err := p.c.sendTimeout(ctx, gatewayUploadTimeout, "POST", path, mw.FormDataContentType(), body)
 	if err != nil {
 		return nil, err
 	}

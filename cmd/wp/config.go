@@ -401,6 +401,7 @@ func writeJSON(path string, v any) error {
 type cli struct {
 	dir           string
 	cfg           Config
+	stateMu       sync.Mutex
 	state         State
 	out           io.Writer
 	err           io.Writer
@@ -470,6 +471,8 @@ func (c *cli) claimStateWithin(wait time.Duration, change func(*State)) error {
 
 func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)) error {
 	if c.dir == "" {
+		c.stateMu.Lock()
+		defer c.stateMu.Unlock()
 		change(&c.state)
 		return nil
 	}
@@ -496,7 +499,9 @@ func (c *cli) changeState(wait time.Duration, mustRead bool, change func(*State)
 	}
 	change(&s)
 	s.pruneGoneClaims()
+	c.stateMu.Lock()
 	c.state = s
+	c.stateMu.Unlock()
 	return writeJSON(path, s)
 }
 

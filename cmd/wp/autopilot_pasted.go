@@ -50,9 +50,13 @@ func (c *cli) isPastedPrompt(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	st := c.state
+	var st State
 	if c.dir != "" {
 		st = c.loadState()
+	} else {
+		c.stateMu.Lock()
+		st = c.state
+		c.stateMu.Unlock()
 	}
 	p := st.Pasted[session]
 	return p != nil && p.Sum == promptSum(prompt) && time.Since(p.At) <= pastedKeep
@@ -64,9 +68,13 @@ func (c *cli) pastedPromptKey(session, prompt string) (string, bool) {
 	if session == "" {
 		return "", false
 	}
-	st := c.state
+	var st State
 	if c.dir != "" {
 		st = c.loadState()
+	} else {
+		c.stateMu.Lock()
+		st = c.state
+		c.stateMu.Unlock()
 	}
 	if st.Pasted[session] == nil {
 		return "", false
@@ -232,9 +240,13 @@ func (c *cli) takeRunnerMessage(session, prompt string) bool {
 	if session == "" {
 		return false
 	}
-	st := c.state
+	var st State
 	if c.dir != "" {
 		st = c.loadState()
+	} else {
+		c.stateMu.Lock()
+		st = c.state
+		c.stateMu.Unlock()
 	}
 	if len(st.Posted[session]) == 0 {
 		return false
