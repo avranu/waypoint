@@ -379,6 +379,11 @@ func (s *Service) searchPagesFor(ctx context.Context, actor *Actor, words string
 		}
 		pages = append(pages, list...)
 	}
+	if len(projects) > 1 {
+		if err := rankMerged(s, ctx, words, `pages`, pages, func(p *Page) (int64, string, string, string) { return p.ID, p.Code, p.Title, "" }); err != nil {
+			return SearchGroup{}, err
+		}
+	}
 	m := ftsMatch(words)
 	ids := make([]int64, len(pages))
 	for i, p := range pages {
@@ -506,6 +511,11 @@ func (s *Service) searchGlossaryFor(ctx context.Context, actor *Actor, words str
 		}
 		add(list)
 	}
+	if len(projects) > 1 {
+		if err := rankMerged(s, ctx, words, "", entries, func(e *GlossaryEntry) (int64, string, string, string) { return e.ID, "", e.Term, e.Definition }); err != nil {
+			return SearchGroup{}, err
+		}
+	}
 	g := SearchGroup{Total: len(entries)}
 	for _, e := range entries {
 		if len(g.Hits) >= limit {
@@ -557,6 +567,11 @@ func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words strin
 		}
 		add(list)
 	}
+	if len(projects) > 1 {
+		if err := rankMerged(s, ctx, words, `design_notes`, notes, func(n *DesignNote) (int64, string, string, string) { return n.ID, n.Code, n.Title, "" }); err != nil {
+			return SearchGroup{}, err
+		}
+	}
 	g := SearchGroup{Total: len(notes)}
 	for _, n := range notes {
 		if len(g.Hits) >= q.Limit {
@@ -570,4 +585,62 @@ func (s *Service) searchDesignFor(ctx context.Context, actor *Actor, words strin
 			State: st, Sub: n.Kind, UpdatedAt: n.UpdatedAt})
 	}
 	return g, nil
+}
+
+// rankMerged orders items gathered from several per-project lists by one
+// searchquery.ScoreCandidate score, so a strong match in a later project is
+// not ranked behind every hit of an earlier one, nor cut by the hit limit
+// (3091.2). Equal scores keep each list's own order. fields gives an item's
+// id, code, title and body; when bodyTable is set (a fixed table name with
+// id and body columns), bodies are read from it instead.
+func rankMerged[T any](s *Service, ctx context.Context, words, bodyTable string, items []T, fields func(T) (int64, string, string, string)) error {
+	plan := searchquery.Parse(words)
+	if plan.Empty() || len(items) < 2 {
+		return nil
+	}
+	var bodies map[int64]string
+	if bodyTable != "" {
+		ids := make([]int64, len(items))
+		for i, it := range items {
+			ids[i], _, _, _ = fields(it)
+		}
+		bodies = map[int64]string{}
+		// #nosec G202 -- bodyTable is a fixed identifier from the caller
+		rows, err := s.db.R.QueryContext(ctx, `SELECT id, body FROM `+bodyTable+` WHERE id IN `+jsonIDSet, jsonIDs(ids))
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var id int64
+			var body string
+			if err := rows.Scan(&id, &body); err != nil {
+				return err
+			}
+			bodies[id] = body
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+	}
+	score := make(map[int64]float64, len(items))
+	for _, it := range items {
+		id, code, title, body := fields(it)
+		if bodies != nil {
+			body = bodies[id]
+		}
+		score[id] = searchquery.ScoreCandidate(plan, code, title, body, 0).Score
+	}
+	slices.SortStableFunc(items, func(a, b T) int {
+		ia, _, _, _ := fields(a)
+		ib, _, _, _ := fields(b)
+		switch sa, sb := score[ia], score[ib]; {
+		case sa > sb:
+			return -1
+		case sa < sb:
+			return 1
+		}
+		return 0
+	})
+	return nil
 }

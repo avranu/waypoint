@@ -124,3 +124,50 @@ func TestSuggestExcludesManyRelatedInSQL(t *testing.T) {
 		t.Errorf("suggestions %v miss %s behind 520 already-related tasks", keys, other.Key)
 	}
 }
+
+// Pages, design notes and glossary entries found in several projects are
+// ranked together, not project by project (3091.2).
+func TestSearchAllRanksAcrossProjects(t *testing.T) {
+	e := newEnv(t)
+	a := e.project(e.admin, "Alpha", "kanban")
+	b := e.project(e.admin, "Beta", "kanban")
+	cat := "note"
+	weakTitle, weakBody := "Release checklist", "Mentions zebracorn once in passing."
+	strongTitle, strongBody := "Zebracorn", "All about it."
+	weak, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Title: &weakTitle, Body: &weakBody, Category: &cat, Project: Some(a.Key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strong, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Title: &strongTitle, Body: &strongBody, Category: &cat, Project: Some(b.Key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	dn := "decision"
+	weakD, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &weakTitle, Kind: &dn, Body: &weakBody, Project: &a.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	strongD, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &strongTitle, Kind: &dn, Body: &strongBody, Project: &b.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.s.SearchAll(e.ctx, e.admin, AllQuery{Text: "zebracorn", Projects: []string{a.Key, b.Key}, Kinds: []string{KPage, KDesign}, Limit: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]int64{KPage: strong.ID, KDesign: strongD.ID}
+	weakIDs := map[string]int64{KPage: weak.ID, KDesign: weakD.ID}
+	for _, g := range res.Groups {
+		w, ok := want[g.Kind]
+		if !ok {
+			continue
+		}
+		delete(want, g.Kind)
+		if len(g.Hits) != 1 || g.Hits[0].ID != w {
+			t.Errorf("%s group = %+v, want the exact-title hit %d before body hit %d", g.Kind, g.Hits, w, weakIDs[g.Kind])
+		}
+	}
+	if len(want) != 0 {
+		t.Errorf("groups missing: %v", want)
+	}
+}
