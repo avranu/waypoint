@@ -601,6 +601,21 @@ func (p *runnerProc) deliver(ctx context.Context, run *jobRun, in agentJob, bare
 		}
 		result["files"] = files
 		bad := protectedFiles(in.ProtectPaths, files)
+		// An exempted lockfile its package manager's check doesn't pass is
+		// held like any protected file (WP-2219, review c8366).
+		// One whose check failed, or that the round deleted, is reported as
+		// such: the server asks a person about it (review c8378).
+		if locks := unverifiedLockfiles(ctx, run, work, env, in.ProtectPaths, files); len(locks.Unverified) > 0 {
+			result["unverified_lockfiles"] = locks.Unverified
+			if len(locks.Failed) > 0 {
+				result["failed_lockfiles"] = locks.Failed
+			}
+			for _, f := range locks.Unverified {
+				if !slices.Contains(bad, f) {
+					bad = append(bad, f)
+				}
+			}
+		}
 		var mc mergeCheck
 		if len(bad) > 0 {
 			bad = p.notOnBase(ctx, bare, work, env, "", bad)
