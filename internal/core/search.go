@@ -984,6 +984,7 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 			bm, mult   float64
 		}
 		maxBody := c.plan.MaxBodyBonus()
+		// res.Total <= searchRerankCap here, so this capacity is bounded.
 		list := make([]bodyRanked, 0, res.Total)
 		metas := make([]meta, 0, res.Total)
 		for rows.Next() {
@@ -1006,8 +1007,13 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 		if err := rows.Err(); err != nil {
 			return nil, err
 		}
+		// p.Offset comes from the request with no upper bound, so clamp it to
+		// the list before adding p.Limit: Offset+Limit could overflow to a
+		// negative page end and panic in the slice below.
+		start := min(p.Offset, len(list))
+		end := start + min(p.Limit, len(list)-start)
 		if maxBody > 0 {
-			if err := resolveBodyScores(list, p.Offset+p.Limit, s.issueDescriptions(ctx), func(i int, body string) float64 {
+			if err := resolveBodyScores(list, end, s.issueDescriptions(ctx), func(i int, body string) float64 {
 				m := metas[i]
 				return searchquery.ScoreCandidate(c.plan, m.key, m.title, body, m.bm).Score * m.mult
 			}); err != nil {
@@ -1028,8 +1034,6 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 			}
 			return list[a].id < list[b].id
 		})
-		start := min(p.Offset, len(list))
-		end := min(p.Offset+p.Limit, len(list))
 		ids = make([]int64, 0, end-start)
 		for _, item := range list[start:end] {
 			ids = append(ids, item.id)

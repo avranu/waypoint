@@ -1,6 +1,7 @@
 package core
 
 import (
+	"math"
 	"slices"
 	"strings"
 	"testing"
@@ -553,6 +554,15 @@ func TestAudit3011SearchAndSuggestFixes(t *testing.T) {
 	}
 	if !slices.Equal(paged, fullKeys) {
 		t.Errorf("3011.4: paginated order (len %d) diverged from single-page order (len %d)", len(paged), len(fullKeys))
+	}
+	// The request's offset has no upper bound: one near MaxInt must not
+	// overflow Offset+Limit into a negative page end (a panic) in the rerank.
+	far, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: pagProj.Key, Limit: 50, Offset: math.MaxInt})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(far.Issues) != 0 || far.Total != 180 {
+		t.Errorf("Offset=MaxInt returned %d issues (Total=%d), want 0 (Total=180)", len(far.Issues), far.Total)
 	}
 }
 
