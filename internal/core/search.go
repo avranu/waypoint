@@ -983,7 +983,7 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 			}
 			sc := searchquery.ScoreCandidate(c.plan, key, title, desc, bm).Score
 			if nearID != 0 && projID == nearID {
-				sc *= 1.25
+				sc *= 2
 			}
 			list = append(list, cand{id: id, score: sc, updated: updated})
 		}

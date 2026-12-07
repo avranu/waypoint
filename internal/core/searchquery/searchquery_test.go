@@ -141,7 +141,16 @@ func TestParseAndFTSExecution(t *testing.T) {
 	if acc := Parse("café"); acc.Empty() || !acc.MatchesText("Update café menu") {
 		t.Errorf("Parse(café) = %+v", acc)
 	}
-	_ = Parse(string([]byte{0xff, 0xfe, 'a'}))
+	// Escaped quote inside quoted phrase doubles quotes cleanly in FTS5 output (3072.15).
+	escQ := Parse(`"say\"hi"`)
+	if escQ.FTSMatch != `"say""hi"` {
+		t.Errorf(`Parse("say\"hi").FTSMatch = %q, want "say""hi"`, escQ.FTSMatch)
+	}
+	// Malformed UTF-8 bytes never panic and preserve valid ASCII term 'a' (3072.18).
+	badUTF := Parse(string([]byte{0xff, 0xfe, ' ', 'a', 'l', 'p', 'h', 'a'}))
+	if badUTF.Expr == nil || !badUTF.MatchesText("alpha task") {
+		t.Errorf("Parse(malformed UTF-8 + alpha) = %+v", badUTF)
+	}
 }
 
 func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
@@ -150,8 +159,8 @@ func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
 	sExact := ScoreCandidate(p, "WP-1", "Add A/B test for onboarding", "", -2.0)
 	sStem := ScoreCandidate(p, "WP-2", "Add A/B testing for onboarding", "", -2.0)
 	sPunct := ScoreCandidate(p, "WP-3", "Add A B test for onboarding", "", -2.0)
-	if !(sExact.Score > sStem.Score && sStem.Score > sPunct.Score) {
-		t.Errorf("expected exact (%v) > stem (%v) > punct (%v)", sExact, sStem, sPunct)
+	if !(sExact.Score > sStem.Score && sStem.Score > sPunct.Score) || sExact.Tier != MatchExactPhrase {
+		t.Errorf("expected exact (%v, tier %q) > stem (%v) > punct (%v)", sExact, sExact.Tier, sStem, sPunct)
 	}
 
 	// 2. Exact whole word beats stemmed/prefix word.
@@ -159,8 +168,12 @@ func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
 	sWhole := ScoreCandidate(pWord, "WP-1", "Fix test runner", "", -2.0)
 	sPrefix := ScoreCandidate(pWord, "WP-2", "Fix testing runner", "", -2.0)
 	sBody := ScoreCandidate(pWord, "WP-3", "Fix runner", "runs the test suite", -2.0)
-	if !(sWhole.Score > sPrefix.Score && sPrefix.Score > sBody.Score) {
+	if !(sWhole.Score > sPrefix.Score && sPrefix.Score > sBody.Score) || sBody.Tier != MatchText {
 		t.Errorf("expected whole (%v) > prefix (%v) > body (%v)", sWhole, sPrefix, sBody)
+	}
+	sTitleExact := ScoreCandidate(pWord, "WP-4", "test", "", -2.0)
+	if sTitleExact.Tier != MatchExactTitle {
+		t.Errorf("expected MatchExactTitle for title == query, got %q", sTitleExact.Tier)
 	}
 
 	// 3. Operator text appearing literally in title ranks above partial OR match.
@@ -176,7 +189,7 @@ func TestScoreCandidateExactBeatsFuzzy(t *testing.T) {
 	sKeyExact := ScoreCandidate(pKey, "WP-84", "Old task", "", 0)
 	sKeyPref := ScoreCandidate(pKey, "WP-840", "Search task", "", 0)
 	sBodyKey := ScoreCandidate(pKey, "WP-999", "Unrelated", "mentions WP-84", -2.0)
-	if !(sKeyExact.Score > sKeyPref.Score && sKeyPref.Score > sBodyKey.Score) {
+	if !(sKeyExact.Score > sKeyPref.Score && sKeyPref.Score > sBodyKey.Score) || sKeyExact.Tier != MatchExactKey || sKeyPref.Tier != MatchKeyPrefix {
 		t.Errorf("expected exact key (%v) > prefix key (%v) > body (%v)", sKeyExact, sKeyPref, sBodyKey)
 	}
 }

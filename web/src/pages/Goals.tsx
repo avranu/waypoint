@@ -778,9 +778,16 @@ function LinkWork({
   const items = list.data?.items ?? []
   const at = Math.min(active, Math.max(0, items.length - 1))
   const searching = q.trim() !== dq || list.isPlaceholderData
+  const pendingEnter = useRef(false)
   useEffect(() => {
     listRef.current?.querySelector(`[data-idx="${at}"]`)?.scrollIntoView({ block: 'nearest' })
   }, [at])
+  useEffect(() => {
+    if (!pendingEnter.current || searching || list.isFetching) return
+    pendingEnter.current = false
+    const hit = items[Math.min(active, Math.max(0, items.length - 1))]
+    if (hit) toggle(hit.item)
+  }, [searching, list.isFetching, items, active])
   return (
     <div
       className="space-y-2 rounded-lg border border-line bg-sunken/40 p-2.5"
@@ -790,6 +797,7 @@ function LinkWork({
         <Input
           value={q}
           onChange={(e) => {
+            pendingEnter.current = false
             setQ(e.target.value)
             setActive(0)
           }}
@@ -800,11 +808,16 @@ function LinkWork({
             } else if (e.key === 'ArrowUp' && items.length) {
               e.preventDefault()
               setActive((at - 1 + items.length) % items.length)
-            } else if (e.key === 'Enter' && items[at] && !searching) {
+            } else if (e.key === 'Enter') {
               e.preventDefault()
-              toggle(items[at].item)
+              if (searching || list.isFetching) {
+                pendingEnter.current = true
+              } else if (items[at]) {
+                toggle(items[at].item)
+              }
             } else if (e.key === 'Escape') {
               e.preventDefault()
+              pendingEnter.current = false
               onClose()
             }
           }}

@@ -800,17 +800,16 @@ func TestAudit3010Fixes(t *testing.T) {
 	}
 }
 
-// Audit #3034.1 regression: pagination across the 500-row rerank boundary (including
-// straddling pages like Offset=480, Limit=50 and large pages like Limit=600) must
-// never duplicate/skip rows or lose exact-match ranking.
+// Relevance pagination regression (Audits #3034.1, #3049.1, #3053.1, #3056.1, #3063.1):
+// scoring the full FTS match set in Go keeps every page (straddling 500, Limit=600,
+// 50-row pages) identical with zero duplicates/skips and exact-over-fuzzy ranking
+// for exact titles, whole-word titles, non-adjacent title words, and exact body matches.
 func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	e := newEnv(t)
 	proj := e.project(e.admin, "BigPage", "kanban")
 
-	// Seed 540 matching issues, including exact-title, exact-word, and exact body matches
-	// (3049.1 & 3053.1: weak-BM25 exact body matches — both single-word "running" and
-	// multi-word non-adjacent "running caching" — must enter the top-500 window ahead of
-	// stemmed-only "run"/"cache" matches).
+	// Seed 540 matching issues covering exact title, whole-word title, non-adjacent
+	// title words, and weak-BM25 single/multi-word exact body matches.
 	var exactTitleKey, exactBodyRunningKey, titleWordsLoginKey string
 	var exactWordKeys []string
 	for i := range 540 {
@@ -843,15 +842,15 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 		}
 	}
 
-	// Single large page (Limit=600 > 500) must rank exact title #0 AND all three
-	// whole-word "Exact test runner" issues at indices 1..3 ahead of 534 substring
-	// "Run testing worker" rows (3063.1).
+	// Single large page (Limit=600 > 500) must rank exact title #0, report Total=538
+	// (3072.14), and rank all three whole-word "Exact test runner" issues at indices
+	// 1..3 ahead of 534 substring "Run testing worker" rows (3063.1).
 	big, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: proj.Key, Limit: 600, Offset: 0})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(big.Issues) != 538 {
-		t.Fatalf("Limit=600 returned %d issues, want 538", len(big.Issues))
+	if len(big.Issues) != 538 || big.Total != 538 {
+		t.Fatalf("Limit=600 returned %d issues (Total=%d), want 538", len(big.Issues), big.Total)
 	}
 	if big.Issues[0].Key != exactTitleKey {
 		t.Errorf("3034.1: Limit=600 ranked %s first, want exact title %s", big.Issues[0].Key, exactTitleKey)
@@ -1094,8 +1093,8 @@ func TestAudit3033Fixes(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(gwAdmin.Items) == 0 || gwAdmin.Items[0].Item.Key != secretBeta.Key || gwAdmin.Items[0].Issue == nil || gwAdmin.Items[0].Match == "" {
-		t.Fatalf("3033.26: GoalWork admin positive control missing Issue/Match: %+v", gwAdmin.Items)
+	if len(gwAdmin.Items) == 0 || gwAdmin.Items[0].Item.Key != secretBeta.Key || gwAdmin.Items[0].Issue == nil || gwAdmin.Items[0].Match != "exact_key" {
+		t.Fatalf("3033.26/3072.17: GoalWork admin positive control missing Issue/Match=exact_key: %+v", gwAdmin.Items)
 	}
 	// Member of Alpha ONLY (not Beta) must NOT see secretBeta via exact key or exact title.
 	alphaOnly := e.user("alphaonly", false)
@@ -1110,5 +1109,147 @@ func TestAudit3033Fixes(t *testing.T) {
 		if len(gwOut.Items) != 0 {
 			t.Errorf("3033.22: non-member probing GoalWork(%q) saw hidden Beta issue: %+v", probeQ, gwOut.Items)
 		}
+	}
+}
+
+// Audit #3073 regressions:
+//   - 3073.2: suggestDesign scores full body text rather than marker-wrapped FTS snippets.
+//   - 3073.3: AllowCrossProject=false / HardProject=true fails closed on missing/unresolvable project.
+func TestAudit3073Fixes(t *testing.T) {
+	e := newEnv(t)
+	projA := e.project(e.admin, "Alpha", "kanban")
+
+	// --- 3073.2: Exact phrase in design body scores higher than split/stemmed body ---
+	dKind := "note"
+	tExact, bExact := "Architecture memo", "We should run an A/B test on the pricing flow before launch."
+	nExact, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &tExact, Body: &bExact, Kind: &dKind, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tStem, bStem := "Architecture memo two", "We should run A/B testing on the pricing flow before launch."
+	nStem, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &tStem, Body: &bStem, Kind: &dKind, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resDesign, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   `A/B test`,
+		Kinds:   []string{KDesign},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resDesign.Items) < 2 || resDesign.Items[0].ID != nExact.ID || resDesign.Items[0].Score <= resDesign.Items[1].Score {
+		t.Errorf("3073.2: exact body phrase design %d should outscore stemmed %d: %+v", nExact.ID, nStem.ID, resDesign.Items)
+	}
+	resQuoted, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   `"A/B test"`,
+		Kinds:   []string{KDesign},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resQuoted.Items) == 0 || resQuoted.Items[0].ID != nExact.ID || resQuoted.Items[0].Score <= 150 {
+		t.Errorf("3073.2: quoted exact body phrase design %d should score >150 (got %+v)", nExact.ID, resQuoted.Items)
+	}
+
+	// --- 3073.3: AllowCrossProject=false fails closed when project is unresolvable or omitted ---
+	e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Visible Alpha task"})
+	allowFalse := false
+	if _, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Visible",
+		Context: SuggestContext{Mode: "general", Project: "NOSUCH"},
+		Options: SuggestOptions{AllowCrossProject: &allowFalse},
+	}); err == nil {
+		t.Errorf("3073.3: expected error for unresolvable project with AllowCrossProject=false")
+	}
+	resEmptyProj, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "Visible",
+		Context: SuggestContext{Mode: "general"},
+		Options: SuggestOptions{AllowCrossProject: &allowFalse},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resEmptyProj.Items) != 0 {
+		t.Errorf("3073.3: AllowCrossProject=false with empty project returned %d items, want 0", len(resEmptyProj.Items))
+	}
+
+	// --- 3072.6: suggestPages scores full page body (exact body phrase beats stemmed body) ---
+	pCat := "reference"
+	pTitle1, pBody1 := "Runbook one", "Follow the A/B test checklist before shipping."
+	pgExact, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pTitle1, Body: &pBody1, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	pTitle2, pBody2 := "Runbook two", "Follow the A/B testing checklist before shipping."
+	pgStem, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pTitle2, Body: &pBody2, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resPages, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "A/B test",
+		Kinds:   []string{KPage},
+		Context: SuggestContext{Mode: "link", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resPages.Items) < 2 || resPages.Items[0].ID != pgExact.ID || resPages.Items[0].Score <= resPages.Items[1].Score {
+		t.Errorf("3072.6: exact body phrase page %d should outscore stemmed %d: %+v", pgExact.ID, pgStem.ID, resPages.Items)
+	}
+
+	// --- 3072.2: Search Near project doubles relevance score ---
+	projB := e.project(e.admin, "Beta", "kanban")
+	nearIss := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Quantum sync worker"})
+	farIss := e.issue(e.admin, IssueInput{Project: projB.Key, Title: "Quantum sync worker", Description: "Quantum sync worker quantum sync worker"})
+	resNear, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "quantum sync", Near: projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resNear.Issues) < 2 || resNear.Issues[0].Key != nearIss.Key || resNear.Issues[1].Key != farIss.Key {
+		t.Errorf("3072.2: Search(Near=%s) = %+v, want %s before %s", projA.Key, resNear.Issues, nearIss.Key, farIss.Key)
+	}
+
+	// --- 3072.13: Exact-title-first ordering in ListDesign, ListGlossary, and ListPages ---
+	dExactTitle, dExactBody := "canary", "Short note."
+	dDenseTitle, dDenseBody := "canarying guide", "canarying canarying canarying canarying canarying"
+	dEx, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dExactTitle, Body: &dExactBody, Kind: &dKind, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateDesign(e.ctx, e.admin, DesignInput{Title: &dDenseTitle, Body: &dDenseBody, Kind: &dKind, Project: &projA.Key}); err != nil {
+		t.Fatal(err)
+	}
+	dOrd, err := e.s.ListDesign(e.ctx, e.admin, DesignQuery{Project: projA.Key, Text: "canary"})
+	if err != nil || len(dOrd) < 2 || dOrd[0].ID != dEx.ID {
+		t.Errorf("3072.13: ListDesign exact title %d not first: %+v (err=%v)", dEx.ID, dOrd, err)
+	}
+	gExactTerm, gExactDef := "shard", "One partition."
+	gDenseTerm, gDenseDef := "sharding guide", "sharding sharding sharding sharding sharding"
+	gEx, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &gExactTerm, Definition: &gExactDef, Project: &projA.Key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreateGlossary(e.ctx, e.admin, GlossaryInput{Term: &gDenseTerm, Definition: &gDenseDef, Project: &projA.Key}); err != nil {
+		t.Fatal(err)
+	}
+	gOrd, err := e.s.ListGlossary(e.ctx, e.admin, GlossaryQuery{Project: projA.Key, Text: "shard"})
+	if err != nil || len(gOrd) < 2 || gOrd[0].ID != gEx.ID {
+		t.Errorf("3072.13: ListGlossary exact term %d not first: %+v (err=%v)", gEx.ID, gOrd, err)
+	}
+	pExTitle, pExBody := "deploy", "Short."
+	pDnTitle, pDnBody := "deploying guide", "deploying deploying deploying deploying deploying"
+	pEx, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pExTitle, Body: &pExBody, Category: &pCat})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.s.CreatePage(e.ctx, e.admin, PageInput{Project: Some(projA.Key), Title: &pDnTitle, Body: &pDnBody, Category: &pCat}); err != nil {
+		t.Fatal(err)
+	}
+	pOrd, err := e.s.ListPages(e.ctx, e.admin, PageQuery{Project: projA.Key, Text: "deploy"})
+	if err != nil || len(pOrd) < 2 || pOrd[0].ID != pEx.ID {
+		t.Errorf("3072.13: ListPages exact title %d not first: %+v (err=%v)", pEx.ID, pOrd, err)
 	}
 }

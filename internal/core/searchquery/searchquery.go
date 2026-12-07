@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // Node is one node in a parsed boolean text query.
@@ -1173,34 +1174,38 @@ func ScoreCandidate(p Plan, key, title, body string, bm25 float64) CandidateScor
 // alphanumeric rune. So needle "test" matches "A/B test", "(test)", "test:",
 // and "test", but NOT "testing" or "attest".
 func containsWordBounded(haystack, needle string) bool {
-	if haystack == "" || needle == "" {
+	if haystack == "" || needle == "" || len(needle) > len(haystack) {
 		return false
 	}
-	rsH := []rune(haystack)
-	rsN := []rune(needle)
-	if len(rsN) > len(rsH) {
-		return false
-	}
-	needStartBoundary := isWordRune(rsN[0])
-	needEndBoundary := isWordRune(rsN[len(rsN)-1])
-	for i := 0; i <= len(rsH)-len(rsN); i++ {
-		match := true
-		for j := range rsN {
-			if rsH[i+j] != rsN[j] {
-				match = false
-				break
-			}
+	firstN, _ := utf8.DecodeRuneInString(needle)
+	lastN, _ := utf8.DecodeLastRuneInString(needle)
+	needStart := isWordRune(firstN)
+	needEnd := isWordRune(lastN)
+	for off := 0; off <= len(haystack)-len(needle); {
+		idx := strings.Index(haystack[off:], needle)
+		if idx < 0 {
+			return false
 		}
-		if !match {
-			continue
+		pos := off + idx
+		startOK := true
+		if needStart && pos > 0 {
+			prev, _ := utf8.DecodeLastRuneInString(haystack[:pos])
+			startOK = !isWordRune(prev)
 		}
-		if needStartBoundary && i > 0 && isWordRune(rsH[i-1]) {
-			continue
+		endPos := pos + len(needle)
+		endOK := true
+		if needEnd && endPos < len(haystack) {
+			next, _ := utf8.DecodeRuneInString(haystack[endPos:])
+			endOK = !isWordRune(next)
 		}
-		if needEndBoundary && i+len(rsN) < len(rsH) && isWordRune(rsH[i+len(rsN)]) {
-			continue
+		if startOK && endOK {
+			return true
 		}
-		return true
+		_, step := utf8.DecodeRuneInString(haystack[pos:])
+		if step <= 0 {
+			step = 1
+		}
+		off = pos + step
 	}
 	return false
 }

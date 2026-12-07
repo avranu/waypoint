@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"git.jmann.me/claude/waypoint/internal/core"
@@ -57,13 +58,14 @@ func TestSuggestAPI(t *testing.T) {
 		t.Errorf("POST /api/v1/suggest = %+v, want %v first", postRes.Items, iss1["key"])
 	}
 
-	// Audit #3033.10 & #3033.21: unauthenticated 401, malformed POST 400, and GET query parameters.
+	// Audit #3033.10, #3033.21 & #3072.16: unauthenticated 401, malformed JSON POST 400, and GET query parameters.
 	anon := &client{t: t, base: ts.URL, http: http.DefaultClient}
 	if code, _ := anon.do("GET", "/api/v1/suggest?q=test", nil); code != 401 {
 		t.Errorf("unauthenticated GET /api/v1/suggest = %d, want 401", code)
 	}
-	reqBad, _ := http.NewRequest("POST", ts.URL+"/api/v1/suggest", http.NoBody)
+	reqBad, _ := http.NewRequest("POST", ts.URL+"/api/v1/suggest", strings.NewReader("{bad json"))
 	reqBad.Header.Set("Authorization", "Bearer "+tok)
+	reqBad.Header.Set("Content-Type", "application/json")
 	respBad, err := http.DefaultClient.Do(reqBad)
 	if err != nil {
 		t.Fatal(err)
@@ -78,6 +80,20 @@ func TestSuggestAPI(t *testing.T) {
 	}
 	var betaIss map[string]any
 	human.json("POST", "/api/v1/issues", map[string]any{"project": "BET", "title": "Unique Beta Target"}, &betaIss)
+
+	// Positive control (3072.16): omitted allow_cross_project DOES return exact-title Beta target.
+	var withCross core.SuggestResult
+	qWithCross := url.Values{
+		"q":       {"Unique Beta Target"},
+		"project": {"ALP"},
+		"limit":   {"5"},
+	}
+	if code := ro.json("GET", "/api/v1/suggest?"+qWithCross.Encode(), nil, &withCross); code != 200 {
+		t.Fatalf("GET /api/v1/suggest cross positive control: status %d", code)
+	}
+	if len(withCross.Items) == 0 || withCross.Items[0].Key != betaIss["key"] {
+		t.Fatalf("3072.16 positive control: expected %v, got %+v", betaIss["key"], withCross.Items)
+	}
 
 	// allow_cross_project=no (3033.10) must be treated as false, suppressing cross-project exact title.
 	var noCross core.SuggestResult

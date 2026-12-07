@@ -188,11 +188,16 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 	var rels []relRec
 	for relRows.Next() {
 		var r relRec
-		if relRows.Scan(&r.oid, &r.pid, &r.okey, &r.kind, &r.sub, &r.rev) == nil {
-			rels = append(rels, r)
+		if err := relRows.Scan(&r.oid, &r.pid, &r.okey, &r.kind, &r.sub, &r.rev); err != nil {
+			relRows.Close()
+			return nil, err
 		}
+		rels = append(rels, r)
 	}
 	relRows.Close()
+	if err := relRows.Err(); err != nil {
+		return nil, err
+	}
 	for _, r := range rels {
 		if !s.canSee(ctx, s.db.R, actor, r.oid, r.pid) {
 			continue
@@ -223,7 +228,7 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		}
 	}
 
-	// Also include visible issue<->issue knowledge_links as 1-hop anchors.
+	// Also include visible issue<->issue knowledge_links as 1-hop anchors (3072.5).
 	klRows, err := s.db.R.QueryContext(ctx, `
 		SELECT kl.dst_id, i.project_id, p.key || '-' || i.number, kl.rel
 		FROM knowledge_links kl JOIN issues i ON i.id = kl.dst_id JOIN projects p ON p.id = i.project_id
@@ -232,27 +237,33 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		SELECT kl.src_id, i.project_id, p.key || '-' || i.number, kl.rel
 		FROM knowledge_links kl JOIN issues i ON i.id = kl.src_id JOIN projects p ON p.id = i.project_id
 		WHERE kl.dst_type = 'issue' AND kl.dst_id = ? AND kl.src_type = 'issue'`, sourceID, sourceID)
-	if err == nil {
-		type klRec struct {
-			oid, pid  int64
-			okey, rel string
+	if err != nil {
+		return nil, err
+	}
+	type klRec struct {
+		oid, pid  int64
+		okey, rel string
+	}
+	var kls []klRec
+	for klRows.Next() {
+		var r klRec
+		if err := klRows.Scan(&r.oid, &r.pid, &r.okey, &r.rel); err != nil {
+			klRows.Close()
+			return nil, err
 		}
-		var kls []klRec
-		for klRows.Next() {
-			var r klRec
-			if klRows.Scan(&r.oid, &r.pid, &r.okey, &r.rel) == nil {
-				kls = append(kls, r)
-			}
+		kls = append(kls, r)
+	}
+	klRows.Close()
+	if err := klRows.Err(); err != nil {
+		return nil, err
+	}
+	for _, r := range kls {
+		if !s.canSee(ctx, s.db.R, actor, r.oid, r.pid) {
+			continue
 		}
-		klRows.Close()
-		for _, r := range kls {
-			if !s.canSee(ctx, s.db.R, actor, r.oid, r.pid) {
-				continue
-			}
-			anchors[r.oid] = r.okey
-			if relKind == "" || relKind == "relates" || relKind == r.rel {
-				nb.directExcluded[r.oid] = true
-			}
+		anchors[r.oid] = r.okey
+		if relKind == "" || relKind == "relates" || relKind == r.rel {
+			nb.directExcluded[r.oid] = true
 		}
 	}
 
@@ -482,7 +493,11 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 		}
 	}
 
-	// Resolve project scope (soft by default, hard if HardProject).
+	// Resolve project scope (soft by default, hard if HardProject or AllowCrossProject=false).
+	allowCross := !req.Context.HardProject
+	if req.Options.AllowCrossProject != nil {
+		allowCross = *req.Options.AllowCrossProject && !req.Context.HardProject
+	}
 	inProject := map[int64]bool{}
 	if req.Context.Project != "" {
 		if p, err := s.projectByRef(ctx, s.db.R, req.Context.Project); err == nil {
@@ -494,14 +509,13 @@ func (s *Service) Suggest(ctx context.Context, actor *Actor, req SuggestRequest)
 				}
 			}
 			inProject[p.ID] = true
-		} else if req.Context.HardProject {
+		} else if !allowCross {
 			return nil, err
 		}
-	}
-
-	allowCross := !req.Context.HardProject
-	if req.Options.AllowCrossProject != nil {
-		allowCross = *req.Options.AllowCrossProject && !req.Context.HardProject
+	} else if !allowCross {
+		// Caller explicitly disallowed cross-project suggestions without naming
+		// a project to scope to; fail closed with empty results (3073.3).
+		return &SuggestResult{Query: req.Query, Items: []SuggestItem{}}, nil
 	}
 
 	var allItems []SuggestItem
@@ -1302,6 +1316,33 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 			return nil, err
 		}
 	}
+	// Fetch clean body text for candidate design notes so ScoreCandidate evaluates
+	// exact body phrases/words without FTS snippet truncation or ⟦⟧ markers (3073.2).
+	designBody := map[int64]string{}
+	if req.Query != "" && len(notes) > 0 {
+		ids := make([]int64, 0, len(notes))
+		for _, n := range notes {
+			ids = append(ids, n.ID)
+		}
+		// #nosec G202 -- placeholders only
+		bRows, err := s.db.R.QueryContext(ctx, `SELECT id, body FROM design_notes WHERE id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+		if err != nil {
+			return nil, err
+		}
+		for bRows.Next() {
+			var id int64
+			var body string
+			if err := bRows.Scan(&id, &body); err != nil {
+				bRows.Close()
+				return nil, err
+			}
+			designBody[id] = body
+		}
+		bRows.Close()
+		if err := bRows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	var out []SuggestItem
 	pids := map[int64]*int64{}
 	for _, n := range notes {
@@ -1311,7 +1352,7 @@ func (s *Service) suggestDesign(ctx context.Context, actor *Actor, req SuggestRe
 		sc := 10.0
 		match := "recent"
 		if req.Query != "" {
-			cs := searchquery.ScoreCandidate(plan, n.Code, n.Title, n.Snippet, 0)
+			cs := searchquery.ScoreCandidate(plan, n.Code, n.Title, designBody[n.ID], 0)
 			sc = cs.Score
 			match = string(cs.Tier)
 		}
@@ -1430,6 +1471,33 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 			return nil, err
 		}
 	}
+	// Fetch clean body text for candidate pages so body-only matches are scored
+	// identically to issues and design notes (3072.6).
+	pageBody := map[int64]string{}
+	if req.Query != "" && len(pages) > 0 {
+		ids := make([]int64, 0, len(pages))
+		for _, p := range pages {
+			ids = append(ids, p.ID)
+		}
+		// #nosec G202 -- placeholders only
+		bRows, err := s.db.R.QueryContext(ctx, `SELECT id, body FROM pages WHERE id IN (`+placeholders(len(ids))+`)`, int64Args(ids)...)
+		if err != nil {
+			return nil, err
+		}
+		for bRows.Next() {
+			var id int64
+			var body string
+			if err := bRows.Scan(&id, &body); err != nil {
+				bRows.Close()
+				return nil, err
+			}
+			pageBody[id] = body
+		}
+		bRows.Close()
+		if err := bRows.Err(); err != nil {
+			return nil, err
+		}
+	}
 	var out []SuggestItem
 	pids := map[int64]*int64{}
 	for _, p := range pages {
@@ -1439,7 +1507,7 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		sc := 10.0
 		match := "recent"
 		if req.Query != "" {
-			cs := searchquery.ScoreCandidate(plan, p.Code, p.Title, "", 0)
+			cs := searchquery.ScoreCandidate(plan, p.Code, p.Title, pageBody[p.ID], 0)
 			sc = cs.Score
 			match = string(cs.Tier)
 		}

@@ -229,12 +229,13 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 	if q.Text != "" {
 		plan := ftsPlan(q.Text)
 		var or []string
+		var orArgs []any
 		for _, c := range pageCodeCandidates(q.Text) {
 			cond := "pg.id IN (SELECT page_id FROM page_codes WHERE prefix = ? AND number = ?"
-			args = append(args, c.Prefix, c.Number)
+			orArgs = append(orArgs, c.Prefix, c.Number)
 			if c.Project != "" {
 				cond += " AND scope = (SELECT id FROM projects WHERE key = ? COLLATE NOCASE)"
-				args = append(args, c.Project)
+				orArgs = append(orArgs, c.Project)
 			}
 			or = append(or, cond+")")
 		}
@@ -255,7 +256,7 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 		case plan.NeedsSQLFilter:
 			if cond, fa := plan.SQLFilter("page_search", "pg.id", "pg.title", "pg.body"); cond != "" {
 				or = append(or, cond)
-				args = append(args, fa...)
+				orArgs = append(orArgs, fa...)
 				if plan.PositiveFTS != "" {
 					from += ` LEFT JOIN (SELECT rowid AS rid, bm25(page_search, 10.0, 1.0) AS score FROM page_search WHERE page_search MATCH ?) ps ON ps.rid = pg.id`
 					joinArgs = append(joinArgs, plan.PositiveFTS)
@@ -274,6 +275,7 @@ func (s *Service) ListPages(ctx context.Context, actor *Actor, q PageQuery) ([]*
 		}
 		if len(or) > 0 {
 			where = append(where, "("+strings.Join(or, " OR ")+")")
+			args = append(args, orArgs...)
 		} else if plan.ExcludeFTS == "" && len(plan.LiteralRequired) == 0 {
 			return []*Page{}, nil
 		}
