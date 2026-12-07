@@ -233,9 +233,11 @@ func decideWarm(f warmFacts) warmChoice {
 		pMax := pingMax
 		if class == warmClassReview {
 			compactFloor = max(compactFloor, reviewMin)
-			if !f.Unattended && pMax > reviewMin {
-				pMax = reviewMin
-			}
+			// Pending adversarial reviews only ping without evidence at or
+			// below 40k (WP-1183 #3672); 41k–reviewMin (both attended and
+			// unattended) routes through warmCompacting so weighWarm cools it
+			// unless review-class evidence proves pings pay.
+			pMax = unattendedPingBelow
 		}
 		compactNoFallback := func(reason string) warmChoice {
 			if f.ContextTokens > 0 && f.ContextTokens < compactFloor {
@@ -244,9 +246,9 @@ func decideWarm(f warmFacts) warmChoice {
 			return warmChoice{Action: warmCompacting, Why: why + reason, Warm: true, Class: class}
 		}
 		overPingMax := f.ContextTokens >= pMax
-		if class == warmClassReview && f.Unattended && f.ContextTokens <= unattendedPingBelow {
-			// A 40k unattended session waiting on a pending review gets a ping
-			// rather than an unprofitable compaction (WP-1183).
+		if class == warmClassReview && f.ContextTokens <= unattendedPingBelow {
+			// A <=40k session waiting on a pending review gets a ping rather
+			// than an unprofitable compaction (WP-1183).
 			overPingMax = false
 		}
 		switch {

@@ -51,7 +51,8 @@ func TestDecideWarm(t *testing.T) {
 		"clearable unmerged big":         {warmFacts{WarmSince: ago(time.Hour), Finished: true, Babysits: 1, ContextTokens: 120_000, Clearable: true, Unmerged: true}, warmCompacting, "it said it can be cleared; its task isn't merged yet, so compacted before its cache cools"},
 		"pending review, 40k":            {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Clearable: true, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
 		"pending review, 70k unattended": {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 70_000, Unattended: true, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 40k"},
-		"pending review, 70k attended":   {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 70_000, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
+		"pending review, 70k attended":   {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 70_000, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 40k"},
+		"pending review, 40k attended":   {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 40_000, PendingReview: true}, warmPinged, "waiting on an adversarial review"},
 		"pending review, 40k 2nd":        {warmFacts{WarmSince: ago(2 * time.Hour), Finished: true, ContextTokens: 40_000, Unattended: true, Pings: 1, PendingReview: true}, warmCool, "waiting on an adversarial review; too small to compact (40k)"},
 		"pending review, 150k":           {warmFacts{WarmSince: ago(time.Hour), Finished: true, ContextTokens: 150_000, Unattended: true, PendingReview: true}, warmCompacting, "waiting on an adversarial review; compacted instead of a ping, its context being over 40k"},
 		"autopilot, requests":            {warmFacts{WarmSince: ago(time.Hour), Pending: "requests", Requests: 1, PersonActive: true, ContextTokens: 300_000, Unattended: true}, warmCool, "autopilot runs it, and no work of its own is running"},
@@ -683,6 +684,34 @@ func TestKeepWarmUnattendedRequiresEvidenceAbove40k(t *testing.T) {
 		be.warmSweep(55 * time.Minute)
 		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged {
 			t.Fatalf("proven 70k unattended review: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+	})
+	t.Run("70k attended pending review cools without evidence and pings with evidence", func(t *testing.T) {
+		// Audit 3061.1: an attended Finished session waiting on a pending
+		// review at 70k must also cool without review-class evidence rather
+		// than getting an unproven ping.
+		be := newBabysitEnv(t)
+		be.runner(be.admin, "m1", nil)
+		task, err := be.s.CreateIssue(be.ctx, be.admin, IssueInput{Project: be.p.Key, Title: "Attended review"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		now := be.clockNow().UnixMilli()
+		if _, err := be.s.db.W.Exec(`INSERT INTO work_log(issue_id, project_id, kind, state, session_id, created_at, updated_at)
+			VALUES (?, ?, 'review', ?, ?, ?, ?)`, task.ID, be.p.ID, RoundPending, be.agent.Session, now, now); err != nil {
+			t.Fatal(err)
+		}
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{}, CacheTTL: "1h", LastMessage: "Ready.", ContextTokens: 70_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 0 || x.Cache.Decision != warmCool {
+			t.Fatalf("unproven 70k attended review: jobs=%+v cache=%+v", jobs, x.Cache)
+		}
+		be.warmRows(10, warmClassReview, 20*time.Minute)
+		be.warmRows(2, warmClassReview, 0)
+		be.hookEv(HookEvent{Event: "Stop", Pending: &HookPending{}, CacheTTL: "1h", LastMessage: "Ready.", ContextTokens: 70_000})
+		be.warmSweep(55 * time.Minute)
+		if jobs, x := be.warmJobs(), be.session(); len(jobs) != 1 || jobs[0].Body != keepWarmBody || x.Cache.Decision != warmPinged {
+			t.Fatalf("proven 70k attended review: jobs=%+v cache=%+v", jobs, x.Cache)
 		}
 	})
 }
