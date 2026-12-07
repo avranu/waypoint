@@ -774,6 +774,7 @@ func (p *runnerProc) runPreTaskCustomCommand(ctx context.Context, dir, localRepo
 		"WP_PRETASK_PROJECT": pl.ProjectKey,
 		"WP_PRETASK_REPO":    localRepo,
 		"WP_PRETASK_PHASE":   blk.EffectivePhase(),
+		headlessJobEnv:       "1",
 	}
 	if stackBase != "" {
 		extra["WP_PRETASK_BASE"] = stackBase

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -249,22 +253,33 @@ func TestGuardPrompt(t *testing.T) {
 	t.Setenv("WP_TASK", "")
 	t.Setenv("WAYPOINT_FOLLOWUP", "")
 	t.Setenv("WAYPOINT_UNATTENDED", "1")
+	t.Setenv("WAYPOINT_RUNNER_JOB", "1")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "")
 	if personCanType() {
 		t.Error("a runner job counted as typed into")
 	}
-	t.Setenv("WAYPOINT_SESSION", "auto-1")
-	if !personCanType() {
-		t.Error("an autopilot tmux session counted as untyped")
+	t.Setenv("WAYPOINT_RUNNER_JOB", "")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "/tmp/waits")
+	if personCanType() {
+		t.Error("a runner job with slot waits counted as typed into")
 	}
-	t.Setenv("WAYPOINT_SESSION", "")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "")
+	t.Setenv("WAYPOINT_HEADLESS", "1")
+	if personCanType() || inRunnerJob() {
+		t.Errorf("headless job: personCanType=%v inRunnerJob=%v", personCanType(), inRunnerJob())
+	}
+	t.Setenv("WAYPOINT_HEADLESS", "")
+	if !personCanType() {
+		t.Error("an autopilot tmux session without WAYPOINT_SESSION counted as untyped")
+	}
 	t.Setenv("WAYPOINT_UNATTENDED", "")
 	t.Setenv("WP_TASK", "WP-12")
 	if !personCanType() {
 		t.Error("a person's wp start session counted as untyped")
 	}
 	t.Setenv("WAYPOINT_FOLLOWUP", "7")
-	if personCanType() {
-		t.Error("a runner follow-up counted as typed into")
+	if !personCanType() {
+		t.Error("an attachable follow-up session counted as untyped")
 	}
 }
 
@@ -337,4 +352,789 @@ func TestGuardPulse(t *testing.T) {
 	if tr, _ := c.takeGuardTrips(); len(tr) != 1 {
 		t.Fatalf("a failed pulse lost its trips: %v", tr)
 	}
+}
+
+// WP-1359: Claude Code hooks do not inherit CLAUDE_ENV_FILE, so WAYPOINT_SESSION
+// is unset in hook subprocesses. A person typing into an autopilot tmux/--rc
+// session (WAYPOINT_UNATTENDED=1, TMUX set) or an attached background follow-up
+// session must take the session back and lift a quota guard stop instead of
+// being refused as automation, while automation's own prompts and headless
+// runner jobs remain guarded.
+func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
+	t.Setenv("WAYPOINT_SERVER", "")
+	t.Setenv("WAYPOINT_TOKEN", "")
+	t.Setenv("WAYPOINT_SESSION", "")
+	t.Setenv("WP_TASK", "")
+	t.Setenv("WAYPOINT_FOLLOWUP", "")
+	t.Setenv("WAYPOINT_UNATTENDED", "")
+	t.Setenv("WAYPOINT_RUNNER_JOB", "")
+	t.Setenv("WAYPOINT_SLOT_WAITS", "")
+	t.Setenv("WAYPOINT_HEADLESS", "")
+	t.Setenv("WAYPOINT_START_PROMPT_SUM", "")
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("TMUX", "")
+	t.Setenv("TMUX_PANE", "")
+
+	old := burnNow
+	burnNow = func() time.Time { return guardT0 }
+	defer func() { burnNow = old }()
+
+	submit := func(c *cli, sid, prompt string) string {
+		b, _ := json.Marshal(map[string]any{"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": "/x", "prompt": prompt})
+		var out bytes.Buffer
+		hookClaudeEvent(c, bytes.NewReader(b), &out, false)
+		return out.String()
+	}
+
+	t.Run("autopilot tmux session without WAYPOINT_SESSION", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+		t.Setenv("TMUX_PANE", "%7")
+		c := &cli{dir: t.TempDir()}
+
+		// Stopped session still refuses autopilot prompts, but a person's typed question lifts the stop.
+		c.withBurnState("s-stop", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour), Told: map[string]float64{"hours": 0}}
+			return true
+		})
+		if out := submit(c, "s-stop", autopilotReviewMark+"WP-1: findings"); !strings.Contains(out, "takes no prompts from automation") || strings.Contains(out, "other words") || c.guardStopped("s-stop") != "hours" {
+			t.Fatalf("autopilot review on stopped session: %q, stopped %q", out, c.guardStopped("s-stop"))
+		}
+		c.notePastedPrompt("s-stop", "WP-2", "Handle WP-2.")
+		if out := submit(c, "s-stop", "Handle WP-2."); !strings.Contains(out, "takes no prompts from automation") || !strings.Contains(out, "other words") || c.guardStopped("s-stop") != "hours" {
+			t.Fatalf("autopilot task prompt on stopped session: %q, stopped %q", out, c.guardStopped("s-stop"))
+		}
+		if out := submit(c, "s-stop", "...did you stop? What happened?"); out != "" || c.guardStopped("s-stop") != "" {
+			t.Fatalf("person's question refused or stop stayed: %q, stopped %q", out, c.guardStopped("s-stop"))
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-stop"), &st); err != nil || st.Guard == nil || !st.Guard.Person {
+			t.Fatalf("person's question did not mark session as person's: %+v (%v)", st.Guard, err)
+		}
+
+		// Session over the 18h hours line before any stop: person's prompt claims it so the next tool call does not stop it.
+		c.withBurnState("s-live", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		if out := submit(c, "s-live", "OpenLLMs purpose and feedback..."); out != "" {
+			t.Fatalf("person's first prompt refused: %q", out)
+		}
+		tr := filepath.Join(t.TempDir(), "t.jsonl")
+		if err := os.WriteFile(tr, []byte(`{"type":"assistant","timestamp":"2026-11-15T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":50}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		burnIn, _ := json.Marshal(map[string]any{"session_id": "s-live", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": map[string]any{"command": "echo hi"}, "transcript_path": tr})
+		var burnOut bytes.Buffer
+		hookClaudeBurn(c, bytes.NewReader(burnIn), &burnOut)
+		if strings.Contains(burnOut.String(), "Quota guard") || c.guardStopped("s-live") != "" {
+			t.Fatalf("tool call after person's prompt was stopped: %q, stopped %q", burnOut.String(), c.guardStopped("s-live"))
+		}
+	})
+
+	t.Run("followup background session keeps turn 1 guarded and lets attached person type", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_FOLLOWUP", "42")
+		launchPrompt := "Review the last agent's work"
+		t.Setenv("WAYPOINT_START_PROMPT_SUM", promptSum(launchPrompt))
+		c := &cli{dir: t.TempDir()}
+
+		if out := submit(c, "s-bg", launchPrompt); out != "" {
+			t.Fatalf("turn 1 launch prompt refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-bg"), &st); err != nil || st.Guard == nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
+			t.Fatalf("turn 1 of followup session was not counted as automation: %+v (%v)", st.Guard, err)
+		}
+		c.withBurnState("s-bg", func(st *burnState) bool {
+			st.Guard.Stopped = "hours"
+			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
+			return true
+		})
+		if out := submit(c, "s-bg", "...did you stop? What happened?"); out != "" || c.guardStopped("s-bg") != "" {
+			t.Fatalf("attached person refused in followup session: %q, stopped %q", out, c.guardStopped("s-bg"))
+		}
+		if err := readJSON(c.burnPath("s-bg"), &st); err != nil || !st.Guard.Person {
+			t.Fatalf("attached person did not take followup session back: %+v", st.Guard)
+		}
+	})
+
+	t.Run("person's first prompt into a fresh autopilot or follow-up session is theirs (3081.4)", func(t *testing.T) {
+		for _, tc := range []struct{ name, followup, session string }{
+			{"autopilot tmux", "", "s-first-ap"},
+			{"attached follow-up", "42", "s-first-fu"},
+			{"legacy follow-up without start prompt sum", "42", "s-first-leg"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				t.Setenv("WAYPOINT_UNATTENDED", "1")
+				t.Setenv("WAYPOINT_FOLLOWUP", tc.followup)
+				// autopilotEnv gives the session its own id; a background
+				// session's hooks see none.
+				if tc.followup == "" {
+					t.Setenv("WAYPOINT_SESSION", tc.session)
+				}
+				c := &cli{dir: t.TempDir()}
+				_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{tc.session: guardT0} })
+				if out := submit(c, tc.session, "...did you stop? What happened?"); out != "" {
+					t.Fatalf("person's first prompt refused: %q", out)
+				}
+				var st burnState
+				if err := readJSON(c.burnPath(tc.session), &st); err != nil || st.Guard == nil || !st.Guard.Person || !st.Guard.AutoAt.IsZero() {
+					t.Fatalf("person's first prompt counted as automation: %+v (%v)", st.Guard, err)
+				}
+				if _, ok := c.loadState().Unattended[tc.session]; ok {
+					t.Fatal("person's first prompt kept the Unattended mark")
+				}
+			})
+		}
+	})
+
+	t.Run("headless runner job never lets prompts lift a stop", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_RUNNER_JOB", "1")
+		c := &cli{dir: t.TempDir()}
+		c.withBurnState("s-job", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		if out := submit(c, "s-job", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-job") != "hours" {
+			t.Fatalf("runner job prompt lifted stop: %q, stopped %q", out, c.guardStopped("s-job"))
+		}
+	})
+
+	t.Run("resubmitting launch prompt never lifts a stop", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_FOLLOWUP", "42")
+		launchPrompt := "Review the last agent's work"
+		t.Setenv("WAYPOINT_START_PROMPT_SUM", promptSum(launchPrompt))
+		c := &cli{dir: t.TempDir()}
+		c.withBurnState("s-resub", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		if out := submit(c, "s-resub", launchPrompt); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-resub") != "hours" {
+			t.Fatalf("resubmitted launch prompt lifted stop: %q, stopped %q", out, c.guardStopped("s-resub"))
+		}
+	})
+
+	t.Run("nested session inheriting start prompt sum stays guarded on turn 1", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_FOLLOWUP", "42")
+		t.Setenv("WAYPOINT_START_PROMPT_SUM", promptSum("parent prompt"))
+		// The parent's commands carry its id (CLAUDE_ENV_FILE), and so does the child.
+		t.Setenv("WAYPOINT_SESSION", "s-parent")
+		c := &cli{dir: t.TempDir()}
+		if out := submit(c, "s-child", "child automated prompt"); out != "" {
+			t.Fatalf("nested turn 1 refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-child"), &st); err != nil || st.Guard == nil || st.Guard.Person || st.Guard.AutoAt.IsZero() {
+			t.Fatalf("nested session turn 1 was counted as person: %+v (%v)", st.Guard, err)
+		}
+	})
+
+	t.Run("runner inbox message cannot lift stop or disarm guard or mark person session unattended", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+		t.Setenv("TMUX_PANE", "%7")
+		c := &cli{dir: t.TempDir()}
+
+		// Stopped autopilot session: inbox news is refused and stop stands.
+		c.withBurnState("s-inbox-stop", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		news := "Waypoint, news: PR #721 checks failed."
+		c.noteRunnerMessage("s-inbox-stop", news)
+		if out := submit(c, "s-inbox-stop", news); !strings.Contains(out, "takes no prompts from automation") || !strings.Contains(out, "other words") || c.guardStopped("s-inbox-stop") != "hours" {
+			t.Fatalf("inbox message lifted stop: %q, stopped %q", out, c.guardStopped("s-inbox-stop"))
+		}
+
+		// Running autopilot session: inbox news leaves Person=false and Unattended intact.
+		c.withBurnState("s-inbox-run", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour)}
+			return true
+		})
+		_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-inbox-run": guardT0} })
+		c.noteRunnerMessage("s-inbox-run", news)
+		if out := submit(c, "s-inbox-run", news); out != "" {
+			t.Fatalf("inbox message on running session refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-inbox-run"), &st); err != nil || st.Guard.Person {
+			t.Fatalf("inbox message marked automation session as person's: %+v (%v)", st.Guard, err)
+		}
+		if _, ok := c.loadState().Unattended["s-inbox-run"]; !ok {
+			t.Fatal("inbox message cleared Unattended mark")
+		}
+
+		// Person's own session: inbox news does not mark it unattended.
+		t.Setenv("WAYPOINT_UNATTENDED", "")
+		c.noteRunnerMessage("s-person", news)
+		if out := submit(c, "s-person", news); out != "" {
+			t.Fatalf("inbox message on person's session refused: %q", out)
+		}
+		if _, ok := c.loadState().Unattended["s-person"]; ok {
+			t.Fatal("inbox message marked person's session unattended")
+		}
+	})
+
+	t.Run("scheduled CronCreate wakeup cannot lift stop or disarm guard", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+		t.Setenv("TMUX_PANE", "%7")
+		c := &cli{dir: t.TempDir()}
+		tr := filepath.Join(t.TempDir(), "t.jsonl")
+		if err := os.WriteFile(tr, []byte(`{"type":"assistant","timestamp":"2026-11-15T09:00:00Z","message":{"id":"m1","model":"claude-sonnet-5-5","usage":{"input_tokens":100,"output_tokens":50}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.withBurnState("s-cron", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour)}
+			return true
+		})
+		_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-cron": guardT0} })
+
+		cronPrompt := "zz-cron-fired reply ok"
+		cronIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-cron",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "*/5 * * * *", "prompt": cronPrompt, "recurring": true},
+			"transcript_path": tr,
+		})
+		var burnOut bytes.Buffer
+		hookClaudeBurn(c, bytes.NewReader(cronIn), &burnOut)
+
+		// Cron firing on running automation session keeps Person=false and Unattended set.
+		if out := submit(c, "s-cron", cronPrompt); out != "" {
+			t.Fatalf("cron prompt on running session refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-cron"), &st); err != nil || st.Guard.Person {
+			t.Fatalf("cron prompt turned automation session into person's: %+v (%v)", st.Guard, err)
+		}
+		if _, ok := c.loadState().Unattended["s-cron"]; !ok {
+			t.Fatal("cron prompt cleared Unattended mark")
+		}
+
+		// Cron firing on stopped session is refused and stop stands.
+		c.withBurnState("s-cron", func(st *burnState) bool {
+			st.Guard.Stopped = "hours"
+			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
+			return true
+		})
+		if out := submit(c, "s-cron", cronPrompt); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-cron") != "hours" {
+			t.Fatalf("cron prompt lifted stop: %q, stopped %q", out, c.guardStopped("s-cron"))
+		}
+		// A person may have typed those words: the refusal says how to get
+		// through, since the record stays (3081.3).
+		if out := submit(c, "s-cron", cronPrompt); !strings.Contains(out, "put it in other words") {
+			t.Fatalf("refusal of a prompt matching a scheduled one does not tell a person what to do: %q", out)
+		}
+
+		// A real typed question from a person still lifts the stop.
+		if out := submit(c, "s-cron", "...did you stop? What happened?"); out != "" || c.guardStopped("s-cron") != "" {
+			t.Fatalf("person's question refused after cron: %q, stopped %q", out, c.guardStopped("s-cron"))
+		}
+	})
+
+	t.Run("one-shot cron consumed, CronDelete removes recurring, partial transcript still records cron, and fresh tmux child stays guarded", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("TMUX", "/tmp/tmux-1000/default,123,0")
+		t.Setenv("TMUX_PANE", "%7")
+		c := &cli{dir: t.TempDir()}
+
+		// Fresh child session spawned inside an autopilot tmux pane (it
+		// inherits the parent's CLAUDE_CODE_SESSION_ID) stays guarded on Turn 1.
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "s-tmux-parent")
+		if out := submit(c, "s-tmux-child", "automated child prompt"); out != "" {
+			t.Fatalf("fresh tmux child refused: %q", out)
+		}
+		t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+		var childSt burnState
+		if err := readJSON(c.burnPath("s-tmux-child"), &childSt); err != nil || childSt.Guard == nil || childSt.Guard.Person || childSt.Guard.AutoAt.IsZero() {
+			t.Fatalf("fresh tmux child counted as person: %+v (%v)", childSt.Guard, err)
+		}
+
+		// Partial (unterminated) transcript: CronCreate is still recorded before st.Tree.behind.
+		tr := filepath.Join(t.TempDir(), "partial.jsonl")
+		if err := os.WriteFile(tr, []byte(`{"type":"assistant","timestamp":"2026-11-15T09:00:00Z"`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		c.withBurnState("s-partial", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		oneShotIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-partial",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "3 6 5 12 *", "prompt": "continue", "recurring": false},
+			"tool_response":   map[string]any{"id": "oneshot1", "recurring": false, "nextFireAt": guardT0.Add(time.Minute).UnixMilli()},
+			"transcript_path": tr,
+		})
+		var burnOut bytes.Buffer
+		hookClaudeBurn(c, bytes.NewReader(oneShotIn), &burnOut)
+		// Before nextFireAt - cronFireSkew, a person typing "continue" is not matched and does not consume the pending wake-up (2895.1 / 2902.12).
+		burnNow = func() time.Time { return guardT0.Add(time.Minute - cronFireSkew - time.Millisecond) }
+		if out := submit(c, "s-partial", "continue"); out != "" || c.guardStopped("s-partial") != "" {
+			t.Fatalf("person typing just before nextFireAt-skew was refused: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		// Re-stop the session and advance clock to nextFireAt - cronFireSkew: the one-shot matches, is refused,
+		// and stays retained while stopped so a typed match in the skew window cannot consume it before the real wake-up (2902.8 / 2902.12).
+		c.withBurnState("s-partial", func(st *burnState) bool {
+			st.Guard.Stopped = "hours"
+			st.Guard.AutoAt = guardT0.Add(-20 * time.Hour)
+			return true
+		})
+		burnNow = func() time.Time { return guardT0.Add(time.Minute - cronFireSkew) }
+		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
+			t.Fatalf("one-shot cron at nextFireAt-skew lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		// Real wake-up at nextFireAt is still refused (not lifted by earlier typed match in skew window: 2902.8).
+		burnNow = func() time.Time { return guardT0.Add(time.Minute) }
+		if out := submit(c, "s-partial", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-partial") != "hours" {
+			t.Fatalf("real wake-up at nextFireAt lifted stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		// Person lifts the stop with another prompt; once running, matching "continue" consumes the one-shot (2902.12).
+		if out := submit(c, "s-partial", "different person prompt"); out != "" || c.guardStopped("s-partial") != "" {
+			t.Fatalf("person prompt did not lift stop: %q, stopped %q", out, c.guardStopped("s-partial"))
+		}
+		if out := submit(c, "s-partial", "continue"); out != "" {
+			t.Fatalf("one-shot on running session refused: %q", out)
+		}
+		var partialSt burnState
+		if err := readJSON(c.burnPath("s-partial"), &partialSt); err != nil || len(partialSt.Crons) != 0 {
+			t.Fatalf("one-shot was not consumed after running delivery: crons=%+v err=%v", partialSt.Crons, err)
+		}
+		burnNow = func() time.Time { return guardT0 }
+
+		// Without nextFireAt (2895.1 exact repro), a refused match on a stopped session does not delete the record so a subsequent wake-up cannot lift the stop;
+		// after the stop is lifted by a person, delivering the prompt on the running session consumes it (2902.12).
+		c.withBurnState("s-nofire", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		noFireIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-nofire",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "3 6 5 12 *", "prompt": "continue", "recurring": false},
+			"tool_response":   map[string]any{"id": "oneshot2", "recurring": false},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(noFireIn), &burnOut)
+		if out := submit(c, "s-nofire", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-nofire") != "hours" {
+			t.Fatalf("first submit on no-FireAt stopped session: %q, stopped %q", out, c.guardStopped("s-nofire"))
+		}
+		if out := submit(c, "s-nofire", "continue"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-nofire") != "hours" {
+			t.Fatalf("second submit (real wake-up) on no-FireAt stopped session lifted stop: %q, stopped %q", out, c.guardStopped("s-nofire"))
+		}
+		if out := submit(c, "s-nofire", "let's resume"); out != "" || c.guardStopped("s-nofire") != "" {
+			t.Fatalf("person prompt did not lift stop on s-nofire: %q", out)
+		}
+		if out := submit(c, "s-nofire", "continue"); out != "" {
+			t.Fatalf("no-FireAt one-shot on running session refused: %q", out)
+		}
+		var noFireSt burnState
+		if err := readJSON(c.burnPath("s-nofire"), &noFireSt); err != nil || len(noFireSt.Crons) != 0 {
+			t.Fatalf("retained no-FireAt one-shot was not consumed once running: crons=%+v err=%v", noFireSt.Crons, err)
+		}
+
+		// ScheduleWakeup with delaySeconds=7200 (clamped by Claude Code to 3600s) firing at 3600s must still be refused (2902.3 / 2903.3).
+		c.withBurnState("s-clamp", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		clampIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-clamp",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "ScheduleWakeup",
+			"tool_input":      map[string]any{"delaySeconds": 7200, "prompt": "check long job"},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(clampIn), &burnOut)
+		burnNow = func() time.Time { return guardT0.Add(3600 * time.Second) }
+		if out := submit(c, "s-clamp", "check long job"); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-clamp") != "hours" {
+			t.Fatalf("clamped ScheduleWakeup firing at 3600s lifted stop: %q, stopped %q", out, c.guardStopped("s-clamp"))
+		}
+		burnNow = func() time.Time { return guardT0 }
+
+		// Recurring cron removed by CronDelete no longer blocks a person typing the same text.
+		c.withBurnState("s-del", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		recIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-del",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "*/5 * * * *", "prompt": "status check"},
+			"tool_response":   map[string]any{"id": "rec42", "recurring": true},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(recIn), &burnOut)
+		delIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-del",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronDelete",
+			"tool_input":      map[string]any{"id": "rec42"},
+			"transcript_path": tr,
+		})
+		hookClaudeBurn(c, bytes.NewReader(delIn), &burnOut)
+		if out := submit(c, "s-del", "status check"); out != "" || c.guardStopped("s-del") != "" {
+			t.Fatalf("person typing after CronDelete was refused: %q, stopped %q", out, c.guardStopped("s-del"))
+		}
+	})
+
+	t.Run("cron and automated runner message re-arm limits after person typed once", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		c := &cli{dir: t.TempDir()}
+
+		// Autopilot session without TMUX, wrapped prompt matches too.
+		c.withBurnState("s-rearm", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour), Person: true, PersonAt: guardT0.Add(-5 * time.Minute)}
+			return true
+		})
+		// Automated runner message restores Person=false and re-arms AutoAt.
+		news := "Waypoint's babysitter: checks failed on o/r#7."
+		c.noteRunnerMessage("s-rearm", news)
+		if out := submit(c, "s-rearm", wrapPaste(news)); out != "" {
+			t.Fatalf("automated runner message refused: %q", out)
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-rearm"), &st); err != nil || st.Guard.Person || !st.Guard.AutoAt.Equal(guardT0) {
+			t.Fatalf("automated runner message did not re-arm guard: %+v (%v)", st.Guard, err)
+		}
+
+		// Person types again (Person=true), then ScheduleWakeup fires -> clears Person and re-arms AutoAt.
+		if out := submit(c, "s-rearm", "what's the status?"); out != "" {
+			t.Fatalf("person prompt refused: %q", out)
+		}
+		// ScheduleWakeup with empty transcript_path is still recorded (2888.9) and malformed tool_input is ignored (2888.14 / 2902.15).
+		var burnOut bytes.Buffer
+		badIn := []byte(`{"session_id":"s-rearm","hook_event_name":"PostToolUse","tool_name":"ScheduleWakeup","tool_input":"not-an-object","transcript_path":""}`)
+		hookClaudeBurn(c, bytes.NewReader(badIn), &burnOut)
+		var badSt burnState
+		if err := readJSON(c.burnPath("s-rearm"), &badSt); err != nil || len(badSt.Crons) != 0 {
+			t.Fatalf("malformed tool_input recorded cron: crons=%+v err=%v", badSt.Crons, err)
+		}
+		wakeIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-rearm",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "ScheduleWakeup",
+			"tool_input":      map[string]any{"delaySeconds": 60, "prompt": "check CI again"},
+			"transcript_path": "",
+		})
+		hookClaudeBurn(c, bytes.NewReader(wakeIn), &burnOut)
+		burnNow = func() time.Time { return guardT0.Add(time.Minute) }
+		if out := submit(c, "s-rearm", "check CI again"); out != "" {
+			t.Fatalf("wakeup on running session refused: %q", out)
+		}
+		burnNow = func() time.Time { return guardT0 }
+		var afterWake burnState
+		if err := readJSON(c.burnPath("s-rearm"), &afterWake); err != nil || afterWake.Guard.Person || afterWake.Guard.AutoAt.IsZero() {
+			t.Fatalf("wakeup did not clear Person and re-arm AutoAt: %+v (%v)", afterWake.Guard, err)
+		}
+	})
+
+	t.Run("first burn hook CronCreate does not count pre-existing spend as ModelCost delta", func(t *testing.T) {
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		c := &cli{dir: t.TempDir()}
+		c.saveGuard(json.RawMessage(`{"policy":{"churn_usd":20,"session_usd":60,"hours":12,"idle_hours":8,"model_usd":3,"models":["claude-sonnet-5-5"],"burst_usd":60,"pace":true}}`))
+		tr := filepath.Join(t.TempDir(), "preexisting.jsonl")
+		// Pre-existing expensive opus spend (~$15 output at $25/MTok).
+		if err := os.WriteFile(tr, []byte(`{"type":"assistant","timestamp":"2026-11-15T09:00:00Z","message":{"id":"m1","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":600000}}}`+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cronIn, _ := json.Marshal(map[string]any{
+			"session_id":      "s-model",
+			"hook_event_name": "PostToolUse",
+			"tool_name":       "CronCreate",
+			"tool_input":      map[string]any{"cron": "*/5 * * * *", "prompt": "poll"},
+			"tool_response":   map[string]any{"id": "c1", "recurring": false},
+			"transcript_path": tr,
+		})
+		var burnOut bytes.Buffer
+		hookClaudeBurn(c, bytes.NewReader(cronIn), &burnOut)
+		if strings.Contains(burnOut.String(), "Quota guard") || c.guardStopped("s-model") != "" {
+			t.Fatalf("first burn hook CronCreate falsely stopped on pre-existing spend: %q, stopped %q", burnOut.String(), c.guardStopped("s-model"))
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-model"), &st); err != nil || st.Guard == nil || st.Guard.ModelCost != 0 || len(st.Crons) != 1 || st.Crons[0].Recurring {
+			t.Fatalf("unexpected state after first CronCreate: guard=%+v crons=%+v err=%v", st.Guard, st.Crons, err)
+		}
+	})
+
+	t.Run("person message relayed via Waypoint lifts idle stop and resets PersonAt", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		c.withBurnState("s-idle", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "idle", Person: true, PersonAt: guardT0.Add(-10 * time.Hour), PersonCost: 0}
+			return true
+		})
+		// FromPerson messages are not recorded in State.Posted by execMessage.
+		if out := submit(c, "s-idle", "Waypoint: your request was answered: yes, go ahead"); out != "" || c.guardStopped("s-idle") != "" {
+			t.Fatalf("relayed person decision refused or stop stayed: %q, stopped %q", out, c.guardStopped("s-idle"))
+		}
+		var st burnState
+		if err := readJSON(c.burnPath("s-idle"), &st); err != nil || !st.Guard.PersonAt.Equal(guardT0) {
+			t.Fatalf("relayed person decision did not reset PersonAt: %+v (%v)", st.Guard, err)
+		}
+	})
+
+	t.Run("lock failure paths in guardUserPrompt and takeRunnerMessage", func(t *testing.T) {
+		// Hold the lock changeState takes (state.lock; a fresh one is never
+		// taken over), so the busy-lock path really runs (3081.5).
+		c := &cli{dir: t.TempDir()}
+		news := "automated notice"
+		if err := c.noteRunnerMessage("s-lock", news); err != nil {
+			t.Fatal(err)
+		}
+		oldWait := stateLockWait
+		stateLockWait = 50 * time.Millisecond
+		t.Cleanup(func() { stateLockWait = oldWait })
+		stateLock := filepath.Join(c.dir, "state.lock")
+		if err := os.WriteFile(stateLock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if c.updateState(func(*State) {}) == nil {
+			t.Fatal("state.lock held, yet updateState took it")
+		}
+		// Nothing can be noted behind the busy lock, and the runner is told (3081.1).
+		if err := c.noteRunnerMessage("s-lock-note", news); err == nil {
+			t.Fatal("noteRunnerMessage reported success behind a held state lock")
+		}
+		// The hook matches the record without waiting out the lock (3081.2)...
+		start := time.Now()
+		if !c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("takeRunnerMessage failed open when state.lock could not be acquired")
+		}
+		if d := time.Since(start); d > 2*time.Second {
+			t.Fatalf("takeRunnerMessage held up the prompt %v behind a busy lock", d)
+		}
+		// ...and counts it used up: the same words again are a person's (c8273).
+		if c.takeRunnerMessage("s-lock", news) {
+			t.Fatal("a runner message matched twice behind a busy lock")
+		}
+		if files, _ := c.pendingPostedTaken(); len(files) != 1 {
+			t.Fatalf("pending taken files = %v, want one", files)
+		}
+		// The next holder of the lock uses the record up and clears the file.
+		_ = os.Remove(stateLock)
+		if err := c.noteRunnerMessage("s-other", "other news"); err != nil {
+			t.Fatal(err)
+		}
+		if list := c.loadState().Posted["s-lock"]; len(list) != 0 {
+			t.Fatalf("matched record left after the lock freed: %+v", list)
+		}
+		if files, _ := c.pendingPostedTaken(); len(files) != 0 {
+			t.Fatalf("pending taken files left after the lock holder applied them: %v", files)
+		}
+		// With the lock free, the record is used up at once.
+		if err := c.noteRunnerMessage("s-lock2", news); err != nil {
+			t.Fatal(err)
+		}
+		if !c.takeRunnerMessage("s-lock2", news) || len(c.loadState().Posted["s-lock2"]) != 0 {
+			t.Fatalf("takeRunnerMessage left its record: %+v", c.loadState().Posted["s-lock2"])
+		}
+		// Through the hook: news on a stopped session is refused behind a busy
+		// state lock too, and the stop stands.
+		c.withBurnState("s-lock3", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			return true
+		})
+		if err := c.noteRunnerMessage("s-lock3", news); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(stateLock, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c, "s-lock3", news); !strings.Contains(out, "takes no prompts from automation") || c.guardStopped("s-lock3") != "hours" {
+			t.Fatalf("news behind a busy state lock lifted the stop: %q, stopped %q", out, c.guardStopped("s-lock3"))
+		}
+		_ = os.Remove(stateLock)
+
+		c2 := &cli{dir: t.TempDir()}
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock": guardT0} })
+		burnLock := c2.burnPath("s-burnlock") + ".lock"
+		if err := os.MkdirAll(burnLock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		// Plain person session clears Unattended even if burn lock fails.
+		if out := submit(c2, "s-burnlock", "my prompt"); out != "" {
+			t.Fatalf("person prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock"]; ok {
+			t.Fatal("plain person prompt did not clear Unattended on burn lock error")
+		}
+		// A fresh nested session preserves Unattended when burn lock fails
+		// (a session a person already typed in would not: their prompt,
+		// deferred past the lock, counts).
+		t.Setenv("WAYPOINT_UNATTENDED", "1")
+		t.Setenv("WAYPOINT_SESSION", "s-parent")
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock2": guardT0} })
+		if err := os.MkdirAll(c2.burnPath("s-burnlock2")+".lock", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c2, "s-burnlock2", "prompt while locked"); out != "" {
+			t.Fatalf("unattended prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock2"]; !ok {
+			t.Fatal("unattended prompt cleared Unattended when burn lock failed")
+		}
+		// A person's first prompt into a fresh autopilot session is theirs
+		// behind a held burn lock too (3081.4).
+		t.Setenv("WAYPOINT_SESSION", "")
+		_ = c2.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-burnlock3": guardT0} })
+		if err := os.MkdirAll(c2.burnPath("s-burnlock3")+".lock", 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c2, "s-burnlock3", "what are you doing?"); out != "" {
+			t.Fatalf("person's first prompt refused on burn lock error: %q", out)
+		}
+		if _, ok := c2.loadState().Unattended["s-burnlock3"]; ok {
+			t.Fatal("person's first prompt behind a held burn lock kept the Unattended mark")
+		}
+
+		// Stopped session with held burn lock still refuses definite automation (startSum & due cron)
+		// while still allowing a person typing a different prompt (2902.4).
+		c3 := &cli{dir: t.TempDir()}
+		c3.withBurnState("s-stop-lock", func(st *burnState) bool {
+			st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+			st.Crons = []guardCron{{ID: "c-lock", Sum: promptSum("scheduled ping"), At: guardT0, Recurring: true}}
+			return true
+		})
+		stopLock := c3.burnPath("s-stop-lock") + ".lock"
+		_ = os.Remove(stopLock)
+		if err := os.MkdirAll(stopLock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(startPromptSumEnv, promptSum("launch prompt"))
+		if out := submit(c3, "s-stop-lock", "launch prompt"); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("resubmitted start prompt not refused on stopped session with held burn lock: %q", out)
+		}
+		if out := submit(c3, "s-stop-lock", "scheduled ping"); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("scheduled cron not refused on stopped session with held burn lock: %q", out)
+		}
+		if out := c3.guardPrompt("s-stop-lock", true); !strings.Contains(out, "takes no prompts from automation") {
+			t.Fatalf("autopilot prompt not refused on stopped session with held burn lock: %q", out)
+		}
+		if out := submit(c3, "s-stop-lock", "person asking what happened"); out != "" {
+			t.Fatalf("person prompt refused on stopped session with held burn lock: %q", out)
+		}
+		// The person's prompt, deferred past the lock, has lifted the stop for
+		// the Stop hook and the next automation prompt (c8273).
+		if rule := c3.guardStopped("s-stop-lock"); rule != "" {
+			t.Fatalf("person prompt behind a held burn lock left the stop standing: %q", rule)
+		}
+		if out := submit(c3, "s-stop-lock", "launch prompt"); out != "" {
+			t.Fatalf("start prompt refused after a person's deferred prompt lifted the stop: %q", out)
+		}
+		// The next lock holder writes the deferred outcomes and clears them.
+		_ = os.Remove(stopLock)
+		c3.withBurnState("s-stop-lock", func(*burnState) bool { return false })
+		var st burnState
+		if err := readJSON(c3.burnPath("s-stop-lock"), &st); err != nil || st.Guard == nil || st.Guard.Stopped != "" || st.Guard.Person {
+			t.Fatalf("deferred prompts not applied in order (person, then automation): %+v (%v)", st.Guard, err)
+		}
+		if files, _ := pendingGuardPrompts(c3.burnPath("s-stop-lock")); len(files) != 0 {
+			t.Fatalf("deferred prompt files left after the lock holder applied them: %v", files)
+		}
+	})
+
+	t.Run("lock timeout uses up a delivered one-shot cron (c8273)", func(t *testing.T) {
+		c := &cli{dir: t.TempDir()}
+		wake := "wake up and check CI"
+		c.withBurnState("s-oneshot", func(st *burnState) bool {
+			st.Guard = &guardLocal{AutoAt: guardT0.Add(-time.Hour)}
+			st.Crons = []guardCron{{ID: "c1", Sum: promptSum(wake), At: guardT0.Add(-time.Minute)}}
+			return true
+		})
+		_ = c.updateState(func(s *State) { s.Unattended = map[string]time.Time{"s-oneshot": guardT0} })
+		lock := c.burnPath("s-oneshot") + ".lock"
+		if err := os.MkdirAll(lock, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if out := submit(c, "s-oneshot", wake); out != "" {
+			t.Fatalf("due one-shot refused behind a held burn lock: %q", out)
+		}
+		if _, ok := c.loadState().Unattended["s-oneshot"]; !ok {
+			t.Fatal("due one-shot behind a held burn lock was taken for a person's prompt")
+		}
+		if st, _ := c.readBurnSnapshot("s-oneshot", nil, nil); len(st.Crons) != 0 {
+			t.Fatalf("delivered one-shot still pending in the snapshot: %+v", st.Crons)
+		}
+		// The same text again is a person typing: the one-shot was used up.
+		if out := submit(c, "s-oneshot", wake); out != "" {
+			t.Fatalf("person retyping a delivered one-shot's text refused: %q", out)
+		}
+		if _, ok := c.loadState().Unattended["s-oneshot"]; ok {
+			t.Fatal("person retyping a delivered one-shot's text was taken for automation")
+		}
+		_ = os.Remove(lock)
+		c.withBurnState("s-oneshot", func(*burnState) bool { return false })
+		var st burnState
+		if err := readJSON(c.burnPath("s-oneshot"), &st); err != nil || len(st.Crons) != 0 || st.Guard == nil || !st.Guard.Person {
+			t.Fatalf("deferred one-shot use and person prompt not written: crons=%+v guard=%+v (%v)", st.Crons, st.Guard, err)
+		}
+	})
+
+	t.Run("deferred prompts keep submission order across equal or regressed timestamps", func(t *testing.T) {
+		for i := 0; i < 20; i++ {
+			c := &cli{dir: t.TempDir()}
+			sess := "s-order-" + strconv.Itoa(i)
+			c.withBurnState(sess, func(st *burnState) bool {
+				st.Guard = &guardLocal{Stopped: "hours", AutoAt: guardT0.Add(-20 * time.Hour)}
+				return true
+			})
+			// Person lifts the stop, then automation resumes on the same timestamp
+			// (or even a slightly earlier timestamp after a clock step back, or in a
+			// fresh hook subprocess whose in-process sequence starts back at 0).
+			c.deferGuardPrompt(sess, guardDeferred{At: guardT0, ByAuto: false, Apply: true})
+			secondAt := guardT0
+			if i%2 == 1 {
+				secondAt = guardT0.Add(-time.Second)
+			}
+			if i%3 == 0 {
+				guardDeferredSeq.Store(0)
+			}
+			c.deferGuardPrompt(sess, guardDeferred{At: secondAt, ByAuto: true, Apply: true})
+			c.withBurnState(sess, func(*burnState) bool { return false })
+			var st burnState
+			if err := readJSON(c.burnPath(sess), &st); err != nil || st.Guard == nil || st.Guard.Stopped != "" || st.Guard.Person {
+				t.Fatalf("iter %d: deferred prompts applied out of order: %+v (%v)", i, st.Guard, err)
+			}
+		}
+	})
+
+	t.Run("cron pruning age boundary, far-future one-shot retention, and 64-entry cap", func(t *testing.T) {
+		// pruneGuardCrons keeps at exact cronMaxAge, drops past cronMaxAge, and retains far-future FireAt (2902.9 / 2902.12).
+		crons := []guardCron{
+			{ID: "exact", Sum: "a", At: guardT0.Add(-cronMaxAge), Recurring: true},
+			{ID: "expired", Sum: "b", At: guardT0.Add(-cronMaxAge - time.Second), Recurring: true},
+			{ID: "future", Sum: "c", At: guardT0.Add(-cronMaxAge - 2*24*time.Hour), FireAt: guardT0.Add(4 * 24 * time.Hour)},
+		}
+		got := pruneGuardCrons(crons, guardT0)
+		if len(got) != 2 || got[0].ID != "exact" || got[1].ID != "future" {
+			t.Fatalf("pruneGuardCrons = %+v, want [exact future]", got)
+		}
+		// Far-future one-shot is finally pruned once now > FireAt + cronMaxAge.
+		if got2 := pruneGuardCrons(got[1:], guardT0.Add(4*24*time.Hour+cronMaxAge+time.Second)); len(got2) != 0 {
+			t.Fatalf("far-future one-shot not pruned after FireAt+cronMaxAge: %+v", got2)
+		}
+
+		// guardNoteScheduledTool caps st.Crons at maxGuardCrons (64), keeping the newest (2902.12).
+		st := &burnState{}
+		for i := 0; i < maxGuardCrons+6; i++ {
+			ti, _ := json.Marshal(map[string]any{"prompt": "p-" + strconv.Itoa(i), "recurring": true})
+			tr, _ := json.Marshal(map[string]any{"id": "id-" + strconv.Itoa(i), "recurring": true})
+			guardNoteScheduledTool(&hookEventInput{ToolName: "CronCreate", ToolInput: ti, ToolResponse: tr}, st, guardT0)
+		}
+		if len(st.Crons) != maxGuardCrons {
+			t.Fatalf("len(st.Crons) = %d, want %d", len(st.Crons), maxGuardCrons)
+		}
+		if st.Crons[0].ID != "id-6" || st.Crons[maxGuardCrons-1].ID != "id-"+strconv.Itoa(maxGuardCrons+5) {
+			t.Fatalf("st.Crons kept [%s .. %s], want [id-6 .. id-%d]", st.Crons[0].ID, st.Crons[maxGuardCrons-1].ID, maxGuardCrons+5)
+		}
+	})
 }

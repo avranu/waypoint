@@ -111,7 +111,7 @@ func TestObjectiveJobPassIsAnAnswerEitherWay(t *testing.T) {
 	r.commit(map[string]string{"ok": ""})
 	p := newTestProc(t)
 
-	j := r.job(core.ObjectiveJob{Check: "echo checking; test -f ok", Measure: core.MeasurePass})
+	j := r.job(core.ObjectiveJob{Check: `echo checking; test -f ok && test "$WAYPOINT_HEADLESS" = 1`, Measure: core.MeasurePass})
 	o, res := readObjective(t, p, newRun(time.Minute), j)
 	if res == nil || !res.Reading.OK || res.Reading.Exit != 0 || res.Reading.Runs != 1 {
 		t.Fatalf("%+v %+v", o, res)

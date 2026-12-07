@@ -9,20 +9,28 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"git.jmann.me/claude/waypoint/internal/core"
 )
 
 // Transcript lines as Claude Code writes them (2.1.x).
 const (
-	tlUser      = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"do the task"}}`
-	tlReplyA1   = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_a","role":"assistant","content":[{"type":"text","text":"on it"}]}}`
-	tlReplyA2   = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_a","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
-	tlReplyB    = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_b","role":"assistant","content":[{"type":"text","text":"done"}]}}`
-	tlSideB     = `{"type":"assistant","isSidechain":true,"message":{"id":"msg_s","role":"assistant","content":[{"type":"text","text":"subagent"}]}}`
-	tlBoundary  = `{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"manual","preTokens":150000}}`
-	tlSummary   = `{"type":"user","isSidechain":false,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}`
-	tlCommand   = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<command-name>/compact</command-name>"}}`
-	tlSynthetic = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_x","model":"<synthetic>","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
-	tlTask      = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>"}}`
+	tlUser          = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"do the task"}}`
+	tlReplyA1       = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_a","role":"assistant","content":[{"type":"text","text":"on it"}]}}`
+	tlReplyA2       = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_a","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
+	tlReplyB        = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_b","role":"assistant","content":[{"type":"text","text":"done"}]}}`
+	tlSideB         = `{"type":"assistant","isSidechain":true,"message":{"id":"msg_s","role":"assistant","content":[{"type":"text","text":"subagent"}]}}`
+	tlBoundary      = `{"type":"system","subtype":"compact_boundary","isSidechain":false,"compactMetadata":{"trigger":"manual","preTokens":150000}}`
+	tlSummary       = `{"type":"user","isSidechain":false,"isCompactSummary":true,"message":{"role":"user","content":"This session is being continued from a previous conversation that ran out of context."}}`
+	tlCommand       = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<command-name>/compact</command-name>"}}`
+	tlSynthetic     = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_x","model":"<synthetic>","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
+	tlTask          = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>"}}`
+	tlReply40k      = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_40k","role":"assistant","usage":{"input_tokens":1000,"cache_creation_input_tokens":5000,"cache_read_input_tokens":34000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply79999    = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_79999","role":"assistant","usage":{"input_tokens":999,"cache_creation_input_tokens":5000,"cache_read_input_tokens":74000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply80k      = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_80k","role":"assistant","usage":{"input_tokens":1000,"cache_creation_input_tokens":5000,"cache_read_input_tokens":74000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply150k     = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_150k","role":"assistant","usage":{"input_tokens":2000,"cache_creation_input_tokens":8000,"cache_read_input_tokens":140000},"content":[{"type":"text","text":"done"}]}}`
+	tlSide150k      = `{"type":"assistant","isSidechain":true,"message":{"id":"msg_s150","role":"assistant","usage":{"input_tokens":150000},"content":[{"type":"text","text":"subagent"}]}}`
+	tlSynthetic150k = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_u","model":"<synthetic>","role":"assistant","usage":{"input_tokens":150000},"content":[{"type":"tool_use","name":"Bash"}]}}`
 )
 
 func writeCompactTranscript(t *testing.T, dir string, lines ...string) string {
@@ -42,13 +50,16 @@ func TestReadCompaction(t *testing.T) {
 		lines []string
 		want  transcriptCompaction
 	}{
-		"never compacted":  {[]string{tlUser, tlReplyA1, tlReplyA2}, transcriptCompaction{replies: 1}},
-		"nothing since":    {[]string{tlUser, tlReplyA1, tlBoundary, tlSummary, tlCommand}, transcriptCompaction{compacted: true}},
-		"a report since":   {[]string{tlUser, tlReplyA1, tlBoundary, tlSummary, tlCommand, tlTask, tlReplyB}, transcriptCompaction{compacted: true, replies: 1}},
-		"one reply, split": {[]string{tlBoundary, tlSummary, tlUser, tlReplyA1, tlReplyA2, tlReplyB}, transcriptCompaction{compacted: true, replies: 2}},
-		"subagent's only":  {[]string{tlBoundary, tlSummary, tlSideB}, transcriptCompaction{compacted: true}},
-		"script run only":  {[]string{tlBoundary, tlSummary, tlSynthetic}, transcriptCompaction{compacted: true}},
-		"the last counts":  {[]string{tlBoundary, tlUser, tlReplyA1, tlBoundary, tlSummary}, transcriptCompaction{compacted: true}},
+		"never compacted":      {[]string{tlUser, tlReplyA1, tlReplyA2}, transcriptCompaction{replies: 1}},
+		"nothing since":        {[]string{tlUser, tlReplyA1, tlBoundary, tlSummary, tlCommand}, transcriptCompaction{compacted: true}},
+		"a report since":       {[]string{tlUser, tlReplyA1, tlBoundary, tlSummary, tlCommand, tlTask, tlReplyB}, transcriptCompaction{compacted: true, replies: 1}},
+		"one reply, split":     {[]string{tlBoundary, tlSummary, tlUser, tlReplyA1, tlReplyA2, tlReplyB}, transcriptCompaction{compacted: true, replies: 2}},
+		"subagent's only":      {[]string{tlBoundary, tlSummary, tlSideB}, transcriptCompaction{compacted: true}},
+		"script run only":      {[]string{tlBoundary, tlSummary, tlSynthetic}, transcriptCompaction{compacted: true}},
+		"the last counts":      {[]string{tlBoundary, tlUser, tlReplyA1, tlBoundary, tlSummary}, transcriptCompaction{compacted: true}},
+		"reset after boundary": {[]string{tlUser, tlReply150k, tlBoundary, tlSummary}, transcriptCompaction{compacted: true, contextTokens: 0}},
+		"last non-zero usage":  {[]string{tlUser, tlReply150k, tlReply40k, tlReplyA1}, transcriptCompaction{replies: 3, contextTokens: 40_000}},
+		"ignores side/synth":   {[]string{tlUser, tlReply40k, tlSide150k, tlSynthetic150k}, transcriptCompaction{replies: 1, contextTokens: 40_000}},
 	} {
 		got, err := readCompaction(writeCompactTranscript(t, t.TempDir(), c.lines...))
 		if err != nil || got != c.want {
@@ -79,7 +90,7 @@ func TestReviewCompaction(t *testing.T) {
 		{never, true, true, "shows no compaction"},
 		{never, false, true, "never been compacted"},
 	} {
-		got, why := reviewCompaction(c.path, c.server)
+		got, why := reviewCompaction(c.path, c.server, 0, 0)
 		if got != c.want || !strings.Contains(why, c.why) {
 			t.Errorf("%s server=%v: %v %q, want %v %q", filepath.Base(c.path), c.server, got, why, c.want, c.why)
 		}
@@ -211,5 +222,78 @@ func TestAutopilotStartHoldsAShellSession(t *testing.T) {
 	}
 	if !strings.Contains(r.Detail, "background shell") || strings.Contains(r.Detail, "not idle") {
 		t.Errorf("detail = %q", r.Detail)
+	}
+}
+
+// WP-1183: small-context sessions below compactMin (default 80k) are not
+// compacted before typing the review prompt, fresh compact boundaries ignore
+// stale serverContextTokens, readable transcripts take precedence over server
+// size, unreadable/zero-usage transcripts fall back to serverContextTokens,
+// and core/runner JSON tags stay aligned.
+func TestReviewCompactionRespectsContextFloor(t *testing.T) {
+	dir := t.TempDir()
+	small := writeCompactTranscript(t, filepath.Join(dir, "small"), tlUser, tlReply40k)
+	under := writeCompactTranscript(t, filepath.Join(dir, "under"), tlUser, tlReply79999)
+	atFloor := writeCompactTranscript(t, filepath.Join(dir, "atfloor"), tlUser, tlReply80k)
+	large := writeCompactTranscript(t, filepath.Join(dir, "large"), tlUser, tlReply150k)
+	fresh := writeCompactTranscript(t, filepath.Join(dir, "fresh"), tlUser, tlReply150k, tlBoundary, tlSummary)
+	noUsage := writeCompactTranscript(t, filepath.Join(dir, "nousage"), tlUser, tlReplyA1)
+	if got, why := reviewCompaction(small, false, 80_000, 0); got || !strings.Contains(why, "40k") {
+		t.Errorf("40k transcript: compact=%v why=%q, want false", got, why)
+	}
+	// Boundary checks at compactMin=80k and default compactMin=0 (-> 80k).
+	for _, min := range []int64{80_000, 0} {
+		if got, why := reviewCompaction(under, false, min, 0); got {
+			t.Errorf("79999 transcript (min=%d): compact=%v why=%q, want false", min, got, why)
+		}
+		if got, why := reviewCompaction(atFloor, false, min, 0); !got {
+			t.Errorf("80000 transcript (min=%d): compact=%v why=%q, want true", min, got, why)
+		}
+	}
+	// Readable transcript takes precedence over a smaller serverContextTokens.
+	if got, why := reviewCompaction(large, false, 80_000, 40_000); !got {
+		t.Errorf("150k transcript with 40k server context: compact=%v why=%q, want true", got, why)
+	}
+	if got, why := reviewCompaction("", false, 80_000, 40_000); got || !strings.Contains(why, "40k") {
+		t.Errorf("no transcript with 40k server context: compact=%v why=%q, want false", got, why)
+	}
+	if got, why := reviewCompaction(filepath.Join(dir, "missing.jsonl"), false, 80_000, 40_000); got || !strings.Contains(why, "40k") {
+		t.Errorf("unreadable transcript with 40k server context: compact=%v why=%q, want false", got, why)
+	}
+	if got, why := reviewCompaction(noUsage, false, 80_000, 40_000); got || !strings.Contains(why, "40k") {
+		t.Errorf("zero-usage transcript with 40k server context: compact=%v why=%q, want false", got, why)
+	}
+	// Fresh compact_boundary with 0 replies ignores stale serverContextTokens.
+	for _, srv := range []int64{40_000, 150_000} {
+		if got, why := reviewCompaction(fresh, false, 80_000, srv); got || !strings.Contains(why, "nothing since") {
+			t.Errorf("fresh boundary with server=%d: compact=%v why=%q, want false 'nothing since'", srv, got, why)
+		}
+	}
+	// Pin JSON tags between core.AutopilotJob and runner autopilotJob.
+	raw, err := json.Marshal(core.AutopilotJob{CLIID: "c1", ReviewOf: "WP-1", Review: "r", CompactMin: 85_000, ContextTokens: 40_000})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var dst autopilotJob
+	if err := json.Unmarshal(raw, &dst); err != nil {
+		t.Fatal(err)
+	}
+	if dst.CompactMin != 85_000 || dst.ContextTokens != 40_000 {
+		t.Errorf("round-trip core->runner AutopilotJob: %+v", dst)
+	}
+}
+
+func TestAutopilotReviewSkipsCompactForSmallContext(t *testing.T) {
+	f, _, cfg := reviewJobEnv(t, "idle")
+	writeCompactTranscript(t, cfg, tlUser, tlReply40k)
+	dir := t.TempDir()
+	prompt := autopilotReviewMark + "APP-1: Grok's findings."
+	o := newTestProc(t, dir).execAutopilot(context.Background(), newRun(time.Minute),
+		autopilotJob{CLIID: "old-123", Dir: dir, Done: "APP-1", ReviewOf: "APP-1", Review: prompt, CompactMin: 80_000, ContextTokens: 40_000})
+	if r, _ := o.Result.(autopilotResult); o.State != "done" || r.Outcome != "reviewing" {
+		t.Fatalf("outcome %+v", o)
+	}
+	if strings.Join(f.typed, " ") != "Enter" || f.pasted != prompt {
+		t.Errorf("compacted a 40k session: typed %q, pasted %q", f.typed, f.pasted)
 	}
 }

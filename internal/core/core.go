@@ -165,6 +165,7 @@ type Service struct {
 	renumberingPR        map[int64]int
 	supersededSweeping   atomic.Bool
 	supersededCursor     atomic.Int64 // last pr_id the superseded sweep visited
+	enrollCursor         atomic.Int64 // last pr_id enrollArmedBabysits visited
 	supersessionChecking sync.Map     // audit id -> a background safety-net check is under way (advanceAudit)
 	poolSat              sync.Map
 	poolSatReading       atomic.Bool

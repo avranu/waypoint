@@ -108,8 +108,8 @@ func slotBoundKind() (kind string, quota int) {
 	return chooseCPUBound(slotCPUProbeFn(), on), q
 }
 
-// inRunnerJob says whether this is a command of a runner's job: the
-// runner marks a Claude Code job (runnerJobEnv) and gives an agent job its
+// inRunnerJob says whether this is a command of a runner's agent job: the
+// runner marks its agent jobs (runnerJobEnv) and gives an agent job its
 // slot-waits file (slotWaitsEnv).
 func inRunnerJob() bool {
 	return os.Getenv(runnerJobEnv) != "" || os.Getenv(slotWaitsEnv) != ""

@@ -70,7 +70,7 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 	bindFakeOriginSlug(t, x.repo, repoSlug)
 
 	// Custom command writes env and a marker file inside the worktree.
-	customCmd := `printf '%s\n' "WT=$(pwd)" "UNATTENDED=$WAYPOINT_UNATTENDED" "ISSUE=$WP_PRETASK_ISSUE" "BASE=$WP_PRETASK_BASE" "TOKEN=$WAYPOINT_TOKEN" "APIKEY=$ANTHROPIC_API_KEY" "SSH=$SSH_AUTH_SOCK" > .pretask-proof`
+	customCmd := `printf '%s\n' "WT=$(pwd)" "UNATTENDED=$WAYPOINT_UNATTENDED" "HEADLESS=$WAYPOINT_HEADLESS" "ISSUE=$WP_PRETASK_ISSUE" "BASE=$WP_PRETASK_BASE" "TOKEN=$WAYPOINT_TOKEN" "APIKEY=$ANTHROPIC_API_KEY" "SSH=$SSH_AUTH_SOCK" > .pretask-proof`
 	digest := core.PipelineCommandDigest(customCmd)
 
 	var mu sync.Mutex
@@ -160,7 +160,7 @@ func TestPreTaskEndToEndStackBaseOrderingBaselineNotesAndTrust(t *testing.T) {
 		t.Fatal(err)
 	}
 	proof := string(proofBytes)
-	if !strings.Contains(proof, "UNATTENDED=1") || !strings.Contains(proof, "ISSUE=APP-2") || !strings.Contains(proof, "BASE=origin/feat/stack-parent") {
+	if !strings.Contains(proof, "UNATTENDED=1") || !strings.Contains(proof, "HEADLESS=1") || !strings.Contains(proof, "ISSUE=APP-2") || !strings.Contains(proof, "BASE=origin/feat/stack-parent") {
 		t.Fatalf("missing expected safe env vars in proof:\n%s", proof)
 	}
 	for _, secret := range []string{"wpt_secret_must_not_leak", "sk-secret-must-not-leak", "/tmp/ssh-secret-sock"} {
