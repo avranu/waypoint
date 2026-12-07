@@ -16,8 +16,8 @@ const (
 	antigravityHookSchema = 2
 	// Match every tool on PreToolUse so read-only runner jobs deny MCP tools,
 	// subagents, and future tools too (non-read-only sessions fast-path
-	// unwatched tools to {}). Match every tool on PostToolUse so the burn
-	// meter and pause pull see every tool completion.
+	// unwatched tools to {"decision":"allow"}). Match every tool on
+	// PostToolUse so the burn meter and pause pull see every tool completion.
 	antigravityPreToolMatcher  = "*"
 	antigravityPostToolMatcher = "*"
 )
@@ -191,22 +191,29 @@ func (antigravityAdapter) Encode(r Reply) []byte {
 		// Antigravity PostToolUse contract requires an empty JSON object.
 		return []byte("{}\n")
 	case EventPreToolUse:
-		if r.Decision == "deny" {
+		// Antigravity requires `decision` on every PreToolUse reply and fails
+		// closed (denying the tool call with an empty reason) on `{}`.
+		// Per Antigravity's PreToolUse contract:
+		//   - "allow": pass-through, delegating to the next hook or default policy
+		//   - "auto_approve": skip default user confirmation (e.g. WP-1137 picture reads)
+		//   - "deny": hard block immediately
+		switch r.Decision {
+		case "deny":
 			b, _ := json.Marshal(map[string]any{
 				"decision": "deny",
 				"reason":   r.Reason,
 			})
 			return append(b, '\n')
-		}
-		if r.Decision == "allow" {
-			out := map[string]any{"decision": "allow"}
+		case "allow":
+			out := map[string]any{"decision": "auto_approve"}
 			if r.Reason != "" {
 				out["reason"] = r.Reason
 			}
 			b, _ := json.Marshal(out)
 			return append(b, '\n')
+		default:
+			return []byte(`{"decision":"allow"}` + "\n")
 		}
-		return []byte("{}\n")
 	case EventSessionStart:
 		if r.Context == "" {
 			return []byte("{}\n")
@@ -256,7 +263,9 @@ func (antigravityAdapter) Encode(r Reply) []byte {
 			})
 			return append(b, '\n')
 		}
-		return []byte("{}\n")
+		// Antigravity requires `decision` on Stop; any value other than
+		// "continue" allows the loop to stop cleanly.
+		return []byte(`{"decision":"allow"}` + "\n")
 	default:
 		return []byte("{}\n")
 	}

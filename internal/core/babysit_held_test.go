@@ -483,64 +483,33 @@ func TestPatchJobOnlyFromWaypoint(t *testing.T) {
 	}
 }
 
-// WP-2219 with WP-2209: a round that pushes part of its work and holds a
-// protected file for a person's approval lets one more round start on its
-// own push. When that round holds the same file again (a lockfile out of
-// step with its manifest), babysitting waits on the approval instead of
-// looping to its round limit; one that holds nothing makes the earlier
-// approval stale, and the rounds go on.
-func TestHeldApprovalStopsRoundsAfterOneFollowUp(t *testing.T) {
-	finishRound := func(be *bsEnv, id int64, commit string, held bool) {
-		be.t.Helper()
-		res := map[string]any{"pushed": true, "commits": []string{commit}, "commit": commit, "answer": "Done.", "diff": "+x\n"}
-		if held {
-			res["held_patch"] = "diff --git a/" + protHeldCI + " b/" + protHeldCI + "\n--- a/" + protHeldCI + "\n+++ b/" + protHeldCI + "\n@@ -1 +1 @@\n-run: make\n+run: make check\n"
-			res["held_files"] = []string{protHeldCI}
-		}
-		raw, _ := json.Marshal(res)
-		if err := be.s.write(be.ctx, SystemActor(), func(t *tx) error { return t.finishRunnerJob(be.ctx, id, "done", nil, raw, "") }); err != nil {
-			be.t.Fatal(err)
-		}
-		be.s.Wait()
-		be.s.Wait()
+// WP-2219 with WP-2213: a round that pushes part of its work and holds a
+// protected file for a person's approval doesn't start another round on its
+// own push when CI fails there (a lockfile out of step with its manifest
+// fails CI until the held change lands): babysitting waits on the approval
+// on round 1 instead of looping to its round limit, and the approval stays
+// open for the person.
+func TestHeldApprovalStopsRoundsOnOwnPush(t *testing.T) {
+	be, _, job := protHeldEnv(t)
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
+	be.finishHeld(job, protHeldCI, false)
+	h := be.heldOf()
+	if h == nil || h.State != heldAsked {
+		t.Fatalf("held %+v", h)
 	}
-	for _, again := range []bool{false, true} {
-		t.Run(map[bool]string{false: "later_round", true: "held_again"}[again], func(t *testing.T) {
-			be, _, job := protHeldEnv(t)
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
-			be.finishHeld(job, protHeldCI, false)
-			if h := be.heldOf(); h == nil || h.State != heldAsked {
-				t.Fatalf("held %+v", h)
-			}
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings": []}`
-			be.push("abc1234")
-			be.ci("abc1234", CheckFailed)
-			jobs := be.jobs()
-			if len(jobs) != 2 {
-				t.Fatalf("round 2 didn't start on round 1's own push: jobs %v", jobs)
-			}
-			if again {
-				be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"weakens": true, "reason": "It skips tests."}`
-			}
-			finishRound(be, jobs[1], "bcd2345", again)
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings": []}`
-			be.push("bcd2345")
-			be.ci("bcd2345", CheckFailed)
-			be.step()
-			be.step()
-			b := be.babysit()
-			if !again {
-				if len(be.jobs()) != 3 {
-					t.Fatalf("round 3 didn't start once round 1's approval went stale: round=%d jobs=%v state=%q wait=%q", b.Round, be.jobs(), b.State, b.Wait)
-				}
-				return
-			}
-			if len(be.jobs()) != 2 || b.Round != 2 {
-				t.Fatalf("looped past round 2 while a held change awaited approval: round=%d jobs=%v", b.Round, be.jobs())
-			}
-			if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
-				t.Fatalf("state=%q wait=%q, want waiting for the approval", b.State, b.Wait)
-			}
-		})
+	be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = `{"findings": []}`
+	be.push("abc1234")
+	be.ci("abc1234", CheckFailed)
+	be.step()
+	be.step()
+	b := be.babysit()
+	if jobs := be.jobs(); len(jobs) != 1 || b.Round != 1 {
+		t.Fatalf("started another round on round 1's own push while its held change awaited approval: round=%d jobs=%v", b.Round, jobs)
+	}
+	if b.State != BabysitNeedsPerson || !strings.Contains(b.Wait, "waits for your approval") {
+		t.Fatalf("state=%q wait=%q, want waiting for the approval", b.State, b.Wait)
+	}
+	if got := be.request(h.Request); got.State != RequestOpen {
+		t.Fatalf("approval request closed: state=%s note=%q", got.State, got.Note)
 	}
 }

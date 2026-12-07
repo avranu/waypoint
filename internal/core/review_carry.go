@@ -3,7 +3,9 @@ package core
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"strconv"
 	"strings"
 	"time"
@@ -364,4 +366,321 @@ func (s *Service) askedOnHead(ctx context.Context, prID, automationID int64, hea
 	err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM own_comments WHERE pr_id = ? AND automation_id = ? AND head_sha = ? AND body = ?`,
 		prID, automationID, head, body).Scan(&n)
 	return n > 0, err
+}
+
+const (
+	// codeRabbitFollowupHourlyCap is a conservative policy cap counting all
+	// "@coderabbitai review" asks (initial + follow-up) on a forge in the past
+	// hour so optional follow-ups yield when the forge is busy.
+	codeRabbitFollowupHourlyCap = 2
+	// codeRabbitFollowupMinFixes is the minimum number of fixed/verified review
+	// comments or completed babysitting rounds since the initial CodeRabbit ask
+	// required to count as substantial changes worth a follow-up review.
+	codeRabbitFollowupMinFixes = 2
+	// codeRabbitWaitingWindow is how long an asked-but-unreviewed eligible PR
+	// holds priority over optional follow-up reviews on the forge (must exceed
+	// codeRabbitRateLimitWait's 6h max cooldown so rate-limited first reviews
+	// stay prioritized after the limit lifts).
+	codeRabbitWaitingWindow = 24 * time.Hour
+)
+
+func codeRabbitLimitedKey(forgeID int64) string {
+	return fmt.Sprintf("coderabbit_limited_until:%d", forgeID)
+}
+
+// maybeNoteCodeRabbitRateLimit checks whether a comment authored by author on
+// forge f is a genuine CodeRabbit rate-limit status notice and records the
+// cooldown window so optional follow-up reviews hold off until quota resets.
+func (s *Service) maybeNoteCodeRabbitRateLimit(ctx context.Context, f *Forge, prID int64, author, body string, at time.Time) {
+	if f == nil {
+		return
+	}
+	text, ok := codeRabbitCommentText(f, author, body)
+	if !ok {
+		return
+	}
+	wait, limited, explicit := codeRabbitRateLimitWait(text)
+	if !limited {
+		return
+	}
+	if !explicit {
+		s.log.InfoContext(ctx, "CodeRabbit rate limit detected without explicit wait; using default", "forge", f.ID, "pr", prID, "wait", wait)
+	}
+	s.noteCodeRabbitRateLimit(ctx, f.ID, at, wait)
+}
+
+// noteCodeRabbitRateLimit remembers when CodeRabbit reported a rate limit on
+// forgeID so Waypoint holds back optional follow-up reviews until quota resets.
+func (s *Service) noteCodeRabbitRateLimit(ctx context.Context, forgeID int64, at time.Time, wait time.Duration) {
+	if forgeID == 0 || wait <= 0 {
+		return
+	}
+	until := at.Add(wait)
+	if until.Before(s.now()) {
+		return
+	}
+	key := codeRabbitLimitedKey(forgeID)
+	untilMS := until.UnixMilli()
+	if cur, err := s.serverSetting(ctx, s.db.R, key); err == nil && cur != "" {
+		if prev, err := strconv.ParseInt(cur, 10, 64); err == nil && prev >= untilMS {
+			return
+		}
+	}
+	s.putSetting(ctx, key, strconv.FormatInt(untilMS, 10))
+}
+
+// isCodeRabbitAskRule reports whether a is a dedicated "Ask CodeRabbit to
+// review" automation (pr_updated with on="new" whose sole action posts
+// askCodeRabbit). Multi-action rules and custom triggers (labels, commands,
+// every-push rules) stay on their own trigger and per-head guard.
+func isCodeRabbitAskRule(a *Automation) bool {
+	if a == nil || a.Rule.Trigger.Event != "pr_updated" || a.Rule.Trigger.str("on") != "new" {
+		return false
+	}
+	return len(a.Rule.Actions) == 1 && a.Rule.Actions[0].Type == "pr_comment" && a.Rule.Actions[0].Message == askCodeRabbit
+}
+
+// codeRabbitFollowupDue reports whether a "pushed" PR update should wake an
+// on="new" CodeRabbit ask automation for a one-time quota-gated follow-up.
+// Keeping ordinary pushes out of runAutomation avoids noisy skipped runs.
+func (s *Service) codeRabbitFollowupDue(ctx context.Context, e *Event, a *Automation) (bool, error) {
+	if e == nil || e.Kind != EvPRUpdated || e.New != "pushed" || !isCodeRabbitAskRule(a) {
+		return false, nil
+	}
+	prID := dataInt(e, "pr_id")
+	if prID == 0 {
+		return false, nil
+	}
+	pr, err := s.prByID(ctx, s.db.R, prID)
+	if err != nil {
+		return false, err
+	}
+	if pr.State != "open" {
+		return false, nil
+	}
+	if a.Rule.PR != nil && a.Rule.PR.skip(pr, e.Kind) != "" {
+		return false, nil
+	}
+	ok, why, err := s.codeRabbitAskAllowed(ctx, pr, a.ID, e.New)
+	if err == nil && !ok && why != "" &&
+		!strings.HasPrefix(why, "already asked") &&
+		!strings.HasPrefix(why, "initial CodeRabbit") {
+		s.log.InfoContext(ctx, "deferring CodeRabbit follow-up on push", "pr", pr.ID, "head", short(pr.HeadSHA), "automation", a.ID, "why", why)
+	}
+	return ok, err
+}
+
+// codeRabbitAskAllowed decides whether "Ask CodeRabbit to review" should post
+// "@coderabbitai review" for pr on this trigger event.
+//
+// Policy:
+//  1. Every PR (including drafts) gets its first "@coderabbitai review" once
+//     when opened; subsequent pushes do not re-ask by default.
+//  2. A PR that has already been asked gets at most one follow-up review (when
+//     marked ready, reopened while open, or pushed while open on a newer head)
+//     and ONLY when:
+//     - it has substantial changes/fixes since the initial ask (>= 2 fixed or
+//     verified review comments, or >= 2 completed babysitting rounds), AND
+//     - CodeRabbit quota has headroom (not currently rate-limited, recent hourly
+//     asks on this forge are below codeRabbitFollowupHourlyCap, and no other
+//     eligible PR on this forge is waiting for its first CodeRabbit review).
+func (s *Service) codeRabbitAskAllowed(ctx context.Context, pr *PullRequest, automationID int64, eventAction string) (bool, string, error) {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT head_sha, created_at FROM own_comments WHERE pr_id = ? AND automation_id = ? AND body = ? ORDER BY created_at DESC`,
+		pr.ID, automationID, askCodeRabbit)
+	if err != nil {
+		return false, "", err
+	}
+	var count int
+	var lastHead string
+	var lastAt int64
+	for rows.Next() {
+		var h string
+		var at int64
+		if err := rows.Scan(&h, &at); err != nil {
+			rows.Close()
+			return false, "", err
+		}
+		if count == 0 {
+			lastHead, lastAt = h, at
+		}
+		count++
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return false, "", err
+	}
+	rows.Close()
+
+	if count == 0 {
+		if eventAction == "pushed" {
+			return false, "initial CodeRabbit review is requested on open, not push", nil
+		}
+		return true, "", nil
+	}
+	if count >= 2 {
+		return false, "already asked twice on this pull request", nil
+	}
+	if pr.HeadSHA != "" && sameSHA(lastHead, pr.HeadSHA) {
+		return false, "already asked on " + short(pr.HeadSHA), nil
+	}
+	switch eventAction {
+	case "ready":
+	case "reopened", "pushed":
+		if pr.State != "open" {
+			return false, "already asked on this draft pull request", nil
+		}
+	default:
+		return false, "already asked on this pull request", nil
+	}
+	substantial, err := s.codeRabbitSubstantialChanges(ctx, pr.ID, lastAt)
+	if err != nil {
+		return false, "", err
+	}
+	if !substantial {
+		return false, "already asked on this pull request; no substantial fixes since initial review", nil
+	}
+	ok, why, err := s.codeRabbitQuotaHeadroom(ctx, pr.ForgeID, pr.ID, automationID)
+	if err != nil {
+		return false, "", err
+	}
+	if !ok {
+		return false, why, nil
+	}
+	return true, "", nil
+}
+
+// codeRabbitSubstantialChanges reports whether pr has accumulated substantial
+// fixes or completed babysitting rounds since lastAskAt (epoch ms).
+func (s *Service) codeRabbitSubstantialChanges(ctx context.Context, prID, lastAskAt int64) (bool, error) {
+	var fixed int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT e.comment_id)
+		FROM review_comment_events e
+		JOIN review_comments c ON c.id = e.comment_id
+		WHERE e.pr_id = ? AND c.gone_at IS NULL
+		  AND e.verdict IN ('fixed','verified')
+		  AND e.created_at > ?`,
+		prID, lastAskAt).Scan(&fixed); err != nil {
+		return false, err
+	}
+	if fixed >= codeRabbitFollowupMinFixes {
+		return true, nil
+	}
+	var commentRounds int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(DISTINCT e.round)
+		FROM review_comment_events e
+		JOIN review_comments c ON c.id = e.comment_id
+		WHERE e.pr_id = ? AND c.gone_at IS NULL
+		  AND e.round > 0 AND e.verdict IN ('fixed','verified')
+		  AND e.created_at > ?`,
+		prID, lastAskAt).Scan(&commentRounds); err != nil {
+		return false, err
+	}
+	if commentRounds >= codeRabbitFollowupMinFixes {
+		return true, nil
+	}
+	var jobRounds int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM runner_jobs
+		WHERE source = ? AND state = 'done' AND finished_at > ?
+		  AND source_id IN (SELECT id FROM babysits WHERE pr_id = ?)`,
+		babysitSource, lastAskAt, prID).Scan(&jobRounds); err != nil {
+		return false, err
+	}
+	return jobRounds >= codeRabbitFollowupMinFixes, nil
+}
+
+// codeRabbitQuotaHeadroom reports whether the forge has spare CodeRabbit quota
+// for an optional follow-up review without starving first reviews of other PRs.
+func (s *Service) codeRabbitQuotaHeadroom(ctx context.Context, forgeID, prID, automationID int64) (bool, string, error) {
+	nowMS := s.nowMS()
+	if cur, err := s.serverSetting(ctx, s.db.R, codeRabbitLimitedKey(forgeID)); err == nil && cur != "" {
+		if until, err := strconv.ParseInt(cur, 10, 64); err == nil && until > nowMS {
+			return false, "CodeRabbit is rate-limited; saving quota for first reviews", nil
+		}
+	}
+	hourAgo := nowMS - time.Hour.Milliseconds()
+	var recentAsks int
+	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*) FROM own_comments oc JOIN pull_requests p ON p.id = oc.pr_id
+		WHERE p.forge_id = ? AND oc.body = ? AND oc.created_at >= ?`, forgeID, askCodeRabbit, hourAgo).Scan(&recentAsks); err != nil {
+		return false, "", err
+	}
+	if recentAsks >= codeRabbitFollowupHourlyCap {
+		return false, "saving CodeRabbit quota for first reviews", nil
+	}
+	// Load every enabled dedicated CodeRabbit ask automation on this forge
+	// (including global admin rules where project_id IS NULL, by rule
+	// structure rather than hard-coded name) so custom PR filters and
+	// renamed automations are honored accurately.
+	arows, err := s.db.R.QueryContext(ctx, `SELECT lower(r.repo), a.rule FROM project_repos r
+		JOIN automations a ON (a.project_id = r.project_id OR a.project_id IS NULL)
+		WHERE r.forge_id = ? AND r.bots = 1 AND a.enabled = 1`, forgeID)
+	if err != nil {
+		return false, "", err
+	}
+	repoRules := map[string][]*Automation{}
+	for arows.Next() {
+		var repo, raw string
+		if err := arows.Scan(&repo, &raw); err != nil {
+			arows.Close()
+			return false, "", err
+		}
+		var rule Rule
+		if json.Unmarshal([]byte(raw), &rule) != nil {
+			continue
+		}
+		auto := &Automation{Rule: rule}
+		if isCodeRabbitAskRule(auto) {
+			repoRules[repo] = append(repoRules[repo], auto)
+		}
+	}
+	if err := arows.Err(); err != nil {
+		arows.Close()
+		return false, "", err
+	}
+	arows.Close()
+	if len(repoRules) == 0 {
+		return true, "", nil
+	}
+	dayAgo := nowMS - 24*time.Hour.Milliseconds()
+	waitSince := nowMS - codeRabbitWaitingWindow.Milliseconds()
+	// Another eligible open/draft PR is waiting for its first CodeRabbit review
+	// if CodeRabbit has not reviewed it yet AND either:
+	//   - it was opened recently and has not even been asked yet, OR
+	//   - it was asked recently and still awaits CodeRabbit's response.
+	rows, err := s.db.R.QueryContext(ctx, `SELECT `+prCols+` FROM pull_requests
+		WHERE forge_id = ? AND id != ? AND state IN ('open','draft') AND updated_at >= ?
+		  AND NOT EXISTS (
+		      SELECT 1 FROM review_comments rc
+		      WHERE rc.pr_id = pull_requests.id
+		        AND (lower(rc.author) IN ('coderabbitai','coderabbitai[bot]')
+		             OR lower(rc.relay_author) IN ('coderabbitai','coderabbitai[bot]'))
+		  )
+		  AND NOT EXISTS (
+		      SELECT 1 FROM pr_events pe
+		      WHERE pe.pr_id = pull_requests.id
+		        AND lower(pe.actor) IN ('coderabbitai','coderabbitai[bot]')
+		  )
+		  AND (
+		      (created_at >= ? AND NOT EXISTS (SELECT 1 FROM own_comments oc WHERE oc.pr_id = pull_requests.id AND oc.body = ?))
+		      OR EXISTS (SELECT 1 FROM own_comments oc WHERE oc.pr_id = pull_requests.id AND oc.body = ? AND oc.created_at >= ?)
+		  )`,
+		forgeID, prID, dayAgo, dayAgo, askCodeRabbit, askCodeRabbit, waitSince)
+	if err != nil {
+		return false, "", err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		other, err := scanPR(rows)
+		if err != nil {
+			return false, "", err
+		}
+		for _, auto := range repoRules[strings.ToLower(other.Repo)] {
+			if auto.Rule.PR == nil || auto.Rule.PR.skip(other, EvPRUpdated) == "" {
+				return false, "other pull requests are waiting for their first CodeRabbit review", nil
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return false, "", err
+	}
+	return true, "", nil
 }

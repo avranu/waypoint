@@ -34,8 +34,8 @@ func TestAntigravityStopKeepsPromptMarkerWhenContinuing(t *testing.T) {
 		t.Errorf("continuing Stop reply = %s (%v)", cont, err)
 	}
 	done := a.Encode(harness.Reply{Event: harness.EventStop})
-	if strings.TrimSpace(string(done)) != "{}" {
-		t.Errorf("empty Stop reply = %s, want {}", done)
+	if strings.TrimSpace(string(done)) != `{"decision":"allow"}` {
+		t.Errorf("empty Stop reply = %s, want {\"decision\":\"allow\"}", done)
 	}
 }
 

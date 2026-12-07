@@ -36,6 +36,7 @@ export const GROUNDING_COLOR: Record<Grounding, string> = {
   inferred_goal: 'color-mix(in oklab, var(--viz-1) 45%, var(--wp-sunken))',
   proposed_goal: 'var(--wp-warn)',
   person_request: 'color-mix(in oklab, var(--wp-ok) 45%, var(--wp-sunken))',
+  person_reviewed: 'color-mix(in oklab, var(--wp-ok) 55%, var(--viz-1))',
   none: 'var(--wp-danger)',
 }
 
@@ -77,6 +78,7 @@ export function GroundingChip({
 export const GROUP_COLOR: Record<GroundGroupId, string> = {
   approved: GROUNDING_COLOR.person_goal,
   asked: GROUNDING_COLOR.person_request,
+  reviewed: GROUNDING_COLOR.person_reviewed,
   agent: GROUNDING_COLOR.agent_goal,
   none: GROUNDING_COLOR.none,
 }
@@ -330,7 +332,9 @@ export function GoalTrace({
           ))}
           <li>
             {t.person
-              ? 'A person wrote or approved this task.'
+              ? t.grounding === 'person_reviewed'
+                ? 'A person reviewed this task.'
+                : 'A person wrote or approved this task.'
               : t.person_hops !== null
                 ? `Nearest person: ${t.person_hops} ${t.person_hops === 1 ? 'step' : 'steps'} up.`
                 : 'No person anywhere on the way.'}{' '}

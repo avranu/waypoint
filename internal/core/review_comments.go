@@ -355,6 +355,11 @@ func (s *Service) syncReviewComments(ctx context.Context, pr *PullRequest) (int,
 			if n.Kind == "comment" && (own[n.ID] || (strings.TrimSpace(n.Body) == askCodeRabbit && ours.ours(n.Author))) {
 				continue
 			}
+			noteTime := n.At
+			if n.UpdatedAt.After(noteTime) {
+				noteTime = n.UpdatedAt
+			}
+			s.maybeNoteCodeRabbitRateLimit(ctx, f, pr.ID, n.Author, n.Body, noteTime)
 			for _, p := range noteParts(n, whole[n.Kind+"|"+n.ID], f.MirrorAccount, ours) {
 				if !isReviewComment(pr, n.Author, p.body, p.kind, n.State) {
 					continue

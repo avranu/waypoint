@@ -217,26 +217,398 @@ func TestMergeOfKeptBranchLeavesPullRequestsWhereTheyAre(t *testing.T) {
 	}
 }
 
-// A branch a pull request was merged into is kept (develop): a pull request
-// into it isn't stacked, and merging develop into main doesn't move it
-// (the kept rule, finding 12).
+// Conventional long-lived branches (develop, integration, qa, production, 2.x,
+// etc.) and custom-named branches that have been promoted repeatedly (>= 2
+// merged PRs) are kept: PRs open into them aren't stacked, and merging them
+// into main neither moves their children nor deletes the branch.
 func TestBranchMergedIntoIsKept(t *testing.T) {
+	for _, branch := range []string{"develop", "integration", "qa", "uat", "production", "release", "2.x", "live-train", "team-staging-2"} {
+		t.Run(branch, func(t *testing.T) {
+			se := newShipEnv(t, "forgejo")
+			se.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
+			se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+			// #4 merges into branch BEFORE #5 (branch -> main) is opened.
+			old := ForgePR{Number: 4, Title: "Earlier", Author: "sam", HeadRef: "old-work", HeadSHA: "4444444ddd", BaseRef: branch, State: "open"}
+			se.prHook("opened", old)
+			oldAt := se.s.nowMS() - 60_000
+			if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', opened_at = ?, merged_at = ?, updated_at = ? WHERE number = 4`, oldAt-10_000, oldAt, oldAt); err != nil {
+				t.Fatal(err)
+			}
+			parent := ForgePR{Number: 5, Title: "Release " + branch, Author: "sam", HeadRef: branch, HeadSHA: "1111111aaaa", BaseRef: "main", State: "open"}
+			child := ForgePR{Number: 6, Title: "Feature on " + branch, Author: "sam", HeadRef: "feat-dev", HeadSHA: "2222222bbbb", BaseRef: branch, State: "open"}
+			se.prHook("opened", parent)
+			se.prHook("opened", child)
+			se.sg.setChecks(parent.HeadSHA, CommitCheck{Name: "ci / web", State: CheckSuccess})
+			se.sg.setChecks(child.HeadSHA, CommitCheck{Name: "ci / web", State: CheckSuccess})
+			se.poll()
+			if r := se.reasonsOf(6, true); slices.ContainsFunc(r, isStackWait) {
+				t.Fatalf("a stack wait on a kept branch %q: %q", branch, r)
+			}
+			if _, err := se.s.MergePR(se.ctx, se.admin, se.pr(5).ID, MergeInput{}); err != nil {
+				t.Fatal(err)
+			}
+			se.s.Wait()
+			if c := se.pr(6); c.BaseRef != branch || len(se.sg.baseEdits) != 0 || len(se.sg.deleted) != 0 {
+				t.Errorf("%s moved/deleted: base %q edits %v deleted %v", branch, c.BaseRef, se.sg.baseEdits, se.sg.deleted)
+			}
+		})
+	}
+
+	t.Run("custom-named branch promoted twice is kept", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		se.policy(MergePolicyInput{AutoMerge: ptr(false), ReviewWaitMinutes: ptr(0), QuietMinutes: ptr(0)})
+		se.llm.answers["opencode/muse-spark-1.3-contributor-free"] = noFindings
+		for _, num := range []int{1, 2} {
+			se.prHook("opened", ForgePR{Number: num, Title: fmt.Sprintf("Promo %d", num), Author: "sam", HeadRef: "custom-promo", HeadSHA: fmt.Sprintf("aaa000%d", num), BaseRef: "main", State: "open"})
+		}
+		se.prHook("opened", ForgePR{Number: 4, Title: "Earlier", Author: "sam", HeadRef: "old-work", HeadSHA: "4444444ddd", BaseRef: "custom-promo", State: "open"})
+		se.prHook("opened", ForgePR{Number: 5, Title: "Promo 3", Author: "sam", HeadRef: "custom-promo", HeadSHA: "1111111aaaa", BaseRef: "main", State: "open"})
+		se.prHook("opened", ForgePR{Number: 6, Title: "Feature", Author: "sam", HeadRef: "feat-p", HeadSHA: "2222222bbbb", BaseRef: "custom-promo", State: "open"})
+		se.sg.setChecks("1111111aaaa", CommitCheck{Name: "ci / web", State: CheckSuccess})
+		se.poll()
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE number IN (1, 2, 4)`); err != nil {
+			t.Fatal(err)
+		}
+		if r := se.reasonsOf(6, true); slices.ContainsFunc(r, isStackWait) {
+			t.Fatalf("stack wait on repeatedly promoted custom branch: %q", r)
+		}
+		if _, err := se.s.MergePR(se.ctx, se.admin, se.pr(5).ID, MergeInput{}); err != nil {
+			t.Fatal(err)
+		}
+		se.s.Wait()
+		if c := se.pr(6); c.BaseRef != "custom-promo" || len(se.sg.baseEdits) != 0 || len(se.sg.deleted) != 0 {
+			t.Errorf("custom-promo moved/deleted: base %q edits %v deleted %v", c.BaseRef, se.sg.baseEdits, se.sg.deleted)
+		}
+	})
+}
+
+// An unprotected feature/stack branch (e.g. wp-2077-pipeline-foundation) that
+// had a sub-PR merged into it before its parent PR merged into main is NOT a
+// permanent kept branch: open children wait for the parent and are retargeted
+// onto main when the parent merges instead of stranding commits on the dead
+// feature branch.
+func TestFeatureBranchWithMergedSubPRStillRetargetsChildrenOnMerge(t *testing.T) {
 	se, _, _ := stackedPair(t)
-	old := ForgePR{Number: 4, Title: "Earlier", Author: "sam", HeadRef: "old-work", HeadSHA: "4444444ddd", BaseRef: "fix-login", State: "open"}
-	se.prHook("opened", old)
-	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged' WHERE number = 4`); err != nil {
+	// Sub-PR #7 opens and merges into fix-login WHILE parent PR #5 (fix-login -> main)
+	// is already open (matching #676 merging into wp-2077-pipeline-foundation during #674).
+	se.setClock(se.clockNow().Add(time.Minute))
+	sub := ForgePR{Number: 7, Title: "Sub PR folded into feature branch", Author: "sam", HeadRef: "sub-work", HeadSHA: "4444444ddd", BaseRef: "fix-login", State: "open"}
+	se.prHook("opened", sub)
+	subAt := se.s.nowMS() + 1000
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ? WHERE number = 7`, subAt, subAt); err != nil {
 		t.Fatal(err)
 	}
-	if r := se.reasonsOf(6, true); slices.ContainsFunc(r, isStackWait) {
-		t.Fatalf("a stack wait on a kept branch: %q", r)
+	// Child #6 MUST still wait on parent #5 while #5 is open.
+	if r := se.reasonsOf(6, true); !slices.ContainsFunc(r, isStackWait) {
+		t.Fatalf("expected stack wait on unprotected feature branch, got %q", r)
 	}
+	// Merging #5 into main MUST retarget #6 onto main.
 	if _, err := se.s.MergePR(se.ctx, se.admin, se.pr(5).ID, MergeInput{}); err != nil {
 		t.Fatal(err)
 	}
 	se.s.Wait()
-	if c := se.pr(6); c.BaseRef != "fix-login" || len(se.sg.baseEdits) != 0 {
-		t.Errorf("moved: base %q edits %v", c.BaseRef, se.sg.baseEdits)
+	if c := se.pr(6); c.BaseRef != "main" || !slices.Equal(se.sg.baseEdits, []string{"6:main"}) {
+		t.Errorf("child not retargeted to main: base=%q edits=%v", c.BaseRef, se.sg.baseEdits)
 	}
+}
+
+type strandedForge struct {
+	*shipForge
+	branches    []ForgeBranch
+	ahead       map[string]int
+	branchCalls int
+	aheadCalls  int
+	branchesErr error
+	aheadErr    error
+	createPRErr error
+}
+
+func (f *strandedForge) Branches(context.Context, *Forge, string) ([]ForgeBranch, error) {
+	f.branchCalls++
+	if f.branchesErr != nil {
+		return nil, f.branchesErr
+	}
+	return f.branches, nil
+}
+func (f *strandedForge) Ahead(_ context.Context, _ *Forge, _, _, head string) (int, error) {
+	f.aheadCalls++
+	if f.aheadErr != nil {
+		return 0, f.aheadErr
+	}
+	return f.ahead[head], nil
+}
+func (f *strandedForge) CommitTime(context.Context, *Forge, string, string) (time.Time, error) {
+	return time.Now(), nil
+}
+func (f *strandedForge) MarkMerged(context.Context, *Forge, string, int, string) error { return nil }
+func (f *strandedForge) ClosePR(context.Context, *Forge, string, int) error            { return nil }
+func (f *strandedForge) CreatePR(ctx context.Context, fg *Forge, repo string, in NewPR) (*ForgePR, error) {
+	if f.createPRErr != nil {
+		return nil, f.createPRErr
+	}
+	return f.shipForge.CreatePR(ctx, fg, repo, in)
+}
+
+// When PRs merge into an unprotected non-default branch AFTER its own PR into
+// main has already merged, RescueStrandedBranches detects the stranded commits
+// and automatically opens a draft rescue PR into main (idempotently with zero
+// repeat forge calls once settled).
+func TestRescueStrandedBranchOpensPRAutomatically(t *testing.T) {
+	se := newShipEnv(t, "forgejo")
+	sf := &strandedForge{
+		shipForge: se.sg,
+		branches:  []ForgeBranch{{Name: "wp-2077-pipeline-foundation", SHA: "deadbeef1234", Protected: false}},
+		ahead:     map[string]int{"deadbeef1234": 55},
+	}
+	se.s.Forges = sf
+	baseTime := se.s.nowMS() - int64(2*time.Hour/time.Millisecond)
+	parent := ForgePR{Number: 674, Title: "Pipeline foundation", Author: "sam", HeadRef: "wp-2077-pipeline-foundation", HeadSHA: "1111111aaaa", BaseRef: "main", State: "open"}
+	child1 := ForgePR{Number: 680, Title: "Implement multi-model adversarial reviews", Author: "sam", HeadRef: "wp-2067-council", HeadSHA: "2222222bbbb", BaseRef: "wp-2077-pipeline-foundation", State: "open"}
+	child2 := ForgePR{Number: 694, Title: "Build pipeline UI", Author: "sam", HeadRef: "wp-2078-ui", HeadSHA: "3333333cccc", BaseRef: "wp-2077-pipeline-foundation", State: "open"}
+	se.prHook("opened", parent)
+	se.prHook("opened", child1)
+	se.prHook("opened", child2)
+	// #674 merged first; #680 and #694 merged into its branch afterwards.
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 674`, baseTime, baseTime, baseTime-10_000); err != nil {
+		t.Fatal(err)
+	}
+	later := baseTime + int64(time.Hour/time.Millisecond)
+	if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number IN (680, 694)`, later, later, baseTime-5_000); err != nil {
+		t.Fatal(err)
+	}
+
+	se.s.RescueStrandedBranches(se.ctx)
+	if len(sf.created) != 1 {
+		t.Fatalf("created rescue PRs = %d (%+v), want 1", len(sf.created), sf.created)
+	}
+	got := sf.created[0]
+	if got.Head != "wp-2077-pipeline-foundation" || got.Base != "main" || !got.Draft {
+		t.Fatalf("rescue PR head=%q base=%q draft=%v, want wp-2077-pipeline-foundation -> main draft=true", got.Head, got.Base, got.Draft)
+	}
+	if !strings.Contains(got.Body, "#680") || !strings.Contains(got.Body, "#694") {
+		t.Errorf("rescue PR body missing stranded PR numbers: %q", got.Body)
+	}
+	// Second run must be idempotent and make zero forge calls once settled.
+	callsBefore := sf.branchCalls
+	se.s.RescueStrandedBranches(se.ctx)
+	if len(sf.created) != 1 || sf.branchCalls != callsBefore {
+		t.Fatalf("second sweep: created=%d branchCalls=%d (before=%d)", len(sf.created), sf.branchCalls, callsBefore)
+	}
+}
+
+func TestRescueStrandedBranchGuardsAndScheduler(t *testing.T) {
+	setupStranded := func(t *testing.T, branch, base string, protected bool, ahead int, age time.Duration) (*shipEnv, *strandedForge, int64, int64) {
+		t.Helper()
+		se := newShipEnv(t, "forgejo")
+		sf := &strandedForge{
+			shipForge: se.sg,
+			branches:  []ForgeBranch{{Name: branch, SHA: "deadbeef1234", Protected: protected}},
+			ahead:     map[string]int{"deadbeef1234": ahead},
+		}
+		se.s.Forges = sf
+		parentAt := se.s.nowMS() - age.Milliseconds() - int64(time.Hour/time.Millisecond)
+		childAt := se.s.nowMS() - age.Milliseconds()
+		se.prHook("opened", ForgePR{Number: 10, Title: "Parent", Author: "sam", HeadRef: branch, HeadSHA: "1111aaaa", BaseRef: base, State: "open"})
+		se.prHook("opened", ForgePR{Number: 11, Title: "Child", Author: "sam", HeadRef: "child", HeadSHA: "2222bbbb", BaseRef: branch, State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 10`, parentAt, parentAt, parentAt-1000); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 11`, childAt, childAt, parentAt-500); err != nil {
+			t.Fatal(err)
+		}
+		return se, sf, parentAt, childAt
+	}
+
+	t.Run("skips bots-disabled repo", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-x", "main", false, 3, time.Hour)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE project_repos SET bots = 0`); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("opened rescue PR on bots=0 repo: %+v", sf.created)
+		}
+	})
+
+	t.Run("skips merges older than 30 days", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-old", "main", false, 3, 45*24*time.Hour)
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("opened rescue PR for ancient merge: %+v", sf.created)
+		}
+	})
+
+	t.Run("skips conventional integration branches", func(t *testing.T) {
+		for _, br := range []string{"integration", "qa", "develop", "release/1.0"} {
+			se, sf, _, _ := setupStranded(t, br, "main", false, 3, time.Hour)
+			se.s.RescueStrandedBranches(se.ctx)
+			if len(sf.created) != 0 {
+				t.Fatalf("opened rescue PR on conventional branch %q: %+v", br, sf.created)
+			}
+		}
+	})
+
+	t.Run("skips protected, non-default base, and zero ahead", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-prot", "main", true, 3, time.Hour)
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("opened rescue PR on protected branch")
+		}
+		se2, sf2, _, _ := setupStranded(t, "feat-nondef", "develop", false, 3, time.Hour)
+		se2.s.RescueStrandedBranches(se2.ctx)
+		if len(sf2.created) != 0 {
+			t.Fatalf("opened rescue PR on non-default base")
+		}
+		se3, sf3, _, _ := setupStranded(t, "feat-zero", "main", false, 0, time.Hour)
+		se3.s.RescueStrandedBranches(se3.ctx)
+		if len(sf3.created) != 0 {
+			t.Fatalf("opened rescue PR when ahead=0")
+		}
+	})
+
+	t.Run("skips after person closed a rescue PR", func(t *testing.T) {
+		se, sf, parentAt, _ := setupStranded(t, "feat-closed", "main", false, 3, time.Hour)
+		if _, err := se.s.db.W.ExecContext(se.ctx, `INSERT INTO pull_requests(forge_id, repo, number, title, state, author, base_ref, head_ref, head_sha, created_at, updated_at)
+			VALUES (?, 'me/app', 99, 'Rescue stranded PRs on feat-closed (merged after #10)', 'closed', 'bot', 'main', 'feat-closed', 'deadbeef1234', ?, ?)`,
+			se.f.ID, parentAt+1000, parentAt+2000); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("reopened rescue PR after human closed one")
+		}
+	})
+
+	t.Run("memoizes gone branch so second sweep makes zero forge calls", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-gone", "main", false, 3, time.Hour)
+		sf.branches = nil
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 {
+			t.Fatalf("first sweep branchCalls = %d, want 1", sf.branchCalls)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 {
+			t.Fatalf("second sweep re-polled gone branch: branchCalls = %d", sf.branchCalls)
+		}
+	})
+
+	t.Run("backs off on CreatePR already-exists error and recovers after backoff", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-retry", "main", false, 3, time.Hour)
+		sf.createPRErr = errors.New("pull request already exists")
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("unexpected create on error")
+		}
+		// Immediately after, backoff prevents hammering forge.
+		calls := sf.branchCalls
+		sf.createPRErr = nil
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != calls || len(sf.created) != 0 {
+			t.Fatalf("backoff did not suppress immediate retry: calls=%d/%d created=%d", sf.branchCalls, calls, len(sf.created))
+		}
+		// Once backoff expires (simulating existing PR closed without merging), rescue succeeds.
+		se.setClock(se.clockNow().Add(strandedRetryBackoff + time.Minute))
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 1 {
+			t.Fatalf("failed to recover after retry backoff expired: created=%d", len(sf.created))
+		}
+	})
+
+	t.Run("skips custom-named long-lived branch with one promotion receiving post-release PRs", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		sf := &strandedForge{
+			shipForge: se.sg,
+			branches:  []ForgeBranch{{Name: "live-train", SHA: "deadbeef1234", Protected: false}},
+			ahead:     map[string]int{"deadbeef1234": 3},
+		}
+		se.s.Forges = sf
+		releaseAt := se.s.nowMS() - int64(2*time.Hour/time.Millisecond)
+		// First release PR live-train -> main merged at releaseAt.
+		se.prHook("opened", ForgePR{Number: 10, Title: "Release 1", Author: "sam", HeadRef: "live-train", HeadSHA: "1111aaaa", BaseRef: "main", State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', opened_at = ?, merged_at = ?, updated_at = ? WHERE number = 10`, releaseAt-60_000, releaseAt, releaseAt); err != nil {
+			t.Fatal(err)
+		}
+		// Next feature PR for release 2 opens AND merges into live-train AFTER release 1 merged.
+		nextOpen := releaseAt + int64(30*time.Minute/time.Millisecond)
+		nextMerge := releaseAt + int64(time.Hour/time.Millisecond)
+		se.prHook("opened", ForgePR{Number: 11, Title: "Feature for release 2", Author: "sam", HeadRef: "feat-r2", HeadSHA: "2222bbbb", BaseRef: "live-train", State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', opened_at = ?, merged_at = ?, updated_at = ? WHERE number = 11`, nextOpen, nextMerge, nextMerge); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 {
+			t.Fatalf("opened rescue PR on custom-named long-lived branch live-train: %+v", sf.created)
+		}
+	})
+
+	t.Run("conventional branch name rules exclude short-lived hotfix and non-versioned hyphenated feature names", func(t *testing.T) {
+		for _, br := range []string{"hotfix-login-timeout", "hotfix/1.2.1", "release-notes-cleanup", "support-oauth-pkce", "maint-docs", "lts-check"} {
+			if isConventionalLongLivedBranch(br) {
+				t.Errorf("isConventionalLongLivedBranch(%q) = true, want false", br)
+			}
+		}
+		for _, br := range []string{"release/1.0", "release-1.0", "release-v2", "maint/2.x", "maint-2.x", "support/1.x", "support-1.2", "lts/20", "lts-20"} {
+			if !isConventionalLongLivedBranch(br) {
+				t.Errorf("isConventionalLongLivedBranch(%q) = false, want true", br)
+			}
+		}
+	})
+
+	t.Run("skips branch promoted across two different bases in candidate query", func(t *testing.T) {
+		se, sf, parentAt, _ := setupStranded(t, "promo-multi", "main", false, 3, time.Hour)
+		// Add an earlier promotion of promo-multi into develop so total promotions across bases = 2.
+		se.prHook("opened", ForgePR{Number: 9, Title: "Promote to develop", Author: "sam", HeadRef: "promo-multi", HeadSHA: "0000aaaa", BaseRef: "develop", State: "open"})
+		if _, err := se.s.db.W.ExecContext(se.ctx, `UPDATE pull_requests SET state = 'merged', merged_at = ?, updated_at = ?, opened_at = ? WHERE number = 9`, parentAt-20_000, parentAt-20_000, parentAt-30_000); err != nil {
+			t.Fatal(err)
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if len(sf.created) != 0 || sf.branchCalls != 0 {
+			t.Fatalf("expected promotions>=2 across bases to filter out candidate: created=%d branchCalls=%d", len(sf.created), sf.branchCalls)
+		}
+	})
+
+	t.Run("backs off failed forge reads (Branches and Ahead) for strandedRetryBackoff", func(t *testing.T) {
+		se, sf, _, _ := setupStranded(t, "feat-readerr", "main", false, 3, time.Hour)
+		sf.branchesErr = errors.New("forge 503")
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 || len(sf.created) != 0 {
+			t.Fatalf("first tick branchCalls=%d created=%d", sf.branchCalls, len(sf.created))
+		}
+		// Immediate retry must be suppressed by backoff.
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.branchCalls != 1 {
+			t.Fatalf("Branches error was not backed off: branchCalls=%d", sf.branchCalls)
+		}
+		// After backoff, Branches succeeds but Ahead fails -> also backed off.
+		se.setClock(se.clockNow().Add(strandedRetryBackoff + time.Minute))
+		sf.branchesErr = nil
+		sf.aheadErr = errors.New("ahead 503")
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.aheadCalls != 1 || len(sf.created) != 0 {
+			t.Fatalf("ahead failure tick: aheadCalls=%d created=%d", sf.aheadCalls, len(sf.created))
+		}
+		se.s.RescueStrandedBranches(se.ctx)
+		if sf.aheadCalls != 1 {
+			t.Fatalf("Ahead error was not backed off: aheadCalls=%d", sf.aheadCalls)
+		}
+	})
+
+	t.Run("scheduler registers stranded branches sweep", func(t *testing.T) {
+		se := newShipEnv(t, "forgejo")
+		found := false
+		for _, job := range se.s.schedule() {
+			if job.name == "stranded branches" {
+				found = true
+				if job.every != 10*time.Minute {
+					t.Fatalf("stranded branches interval = %v, want 10m", job.every)
+				}
+				break
+			}
+		}
+		if !found {
+			t.Fatal("scheduler does not register 'stranded branches'")
+		}
+	})
 }
 
 // A fork's pull request whose branch has the child's base for its name
