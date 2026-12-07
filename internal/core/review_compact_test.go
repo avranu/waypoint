@@ -280,3 +280,182 @@ func TestSessionReviewSaysQueuedOrAuditing(t *testing.T) {
 	}
 	_ = round
 }
+
+// WP-1183: a small-context (40k) session waiting on an adversarial review must
+// not be compacted while the audit runs, leaves warm_state clear so keep-warm
+// can ping it if the cache nears expiry, and passes CompactMin/ContextTokens on
+// the review job so the runner also skips compaction.
+func TestReviewCompactSkipsSmallContext(t *testing.T) {
+	a, box, round := grokRound(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 40000 WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(61 * time.Second)
+	if n, _ := a.reviewCompacts(round); n != 0 || a.warmState() != "" {
+		t.Fatalf("compacted 40k session: jobs=%d warm=%q", n, a.warmState())
+	}
+	a.endAudit(box, "done", "Merges twice")
+	a.tick(time.Second)
+	if len(a.jobs) != 1 {
+		t.Fatalf("jobs = %+v", a.jobs)
+	}
+	in := string(a.jobs[0].Input)
+	if !strings.Contains(in, `"compact_min":80000`) || !strings.Contains(in, `"context_tokens":40000`) {
+		t.Errorf("review job missing compact bounds: %s", in)
+	}
+}
+
+// WP-1183: a large-context (150k) session waiting on an adversarial review
+// retries compaction after a transient held/failed attempt instead of sitting
+// uncompacted for the entire audit, while permanent non-tmux holds stop retrying.
+func TestReviewCompactRetriesAfterTransientHold(t *testing.T) {
+	t.Run("transient busy retries after backoff", func(t *testing.T) {
+		a, _, round := grokRound(t)
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if n, _ := a.reviewCompacts(round); n != 1 {
+			t.Fatalf("initial compactions = %d, want 1", n)
+		}
+		now := a.clockNow().UnixMilli()
+		if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', finished_at = ?, result = '{"delivered":false,"held":"the session is busy, not idle"}' WHERE source = ? AND source_id = ?`,
+			now, reviewCompactSource, round); err != nil {
+			t.Fatal(err)
+		}
+		var job int64
+		_ = a.s.db.R.QueryRow(`SELECT id FROM runner_jobs WHERE source = ? AND source_id = ?`, reviewCompactSource, round).Scan(&job)
+		a.s.reviewCompactFinished(a.ctx, &Event{Kind: EvRunnerJobFinished, Data: map[string]any{"job": job, "source": reviewCompactSource, "source_id": round, "state": "done"}})
+		// Too soon (under reviewCompactRetry): doesn't spam yet.
+		if _, err := a.s.db.W.Exec(`UPDATE autopilot_steps SET due_at = ? WHERE session_id = ?`, now+time.Minute.Milliseconds(), a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(time.Minute)
+		if n, _ := a.reviewCompacts(round); n != 1 {
+			t.Fatalf("retried before backoff: %d", n)
+		}
+		// After reviewCompactRetry: retries and marks warmReview again.
+		a.tick(reviewAuditRecheck + time.Second)
+		if n, _ := a.reviewCompacts(round); n != 2 || a.warmState() != warmReview {
+			t.Fatalf("after retry: compactions=%d warm=%q, want 2 %q", n, a.warmState(), warmReview)
+		}
+	})
+	t.Run("permanent no-tmux hold does not retry", func(t *testing.T) {
+		a, _, round := grokRound(t)
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		now := a.clockNow().UnixMilli()
+		if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', finished_at = ?, result = ? WHERE source = ? AND source_id = ?`,
+			now, `{"delivered":false,"held":"it doesn't run inside tmux, so nothing can be typed into it"}`, reviewCompactSource, round); err != nil {
+			t.Fatal(err)
+		}
+		var job int64
+		_ = a.s.db.R.QueryRow(`SELECT id FROM runner_jobs WHERE source = ? AND source_id = ?`, reviewCompactSource, round).Scan(&job)
+		a.s.reviewCompactFinished(a.ctx, &Event{Kind: EvRunnerJobFinished, Data: map[string]any{"job": job, "source": reviewCompactSource, "source_id": round, "state": "done"}})
+		a.tick(reviewCompactRetry + reviewAuditRecheck)
+		if n, _ := a.reviewCompacts(round); n != 1 {
+			t.Fatalf("retried permanent no-tmux hold: %d", n)
+		}
+	})
+	t.Run("unreported delivered compaction clears stale warmReview and retries", func(t *testing.T) {
+		a, _, round := grokRound(t)
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		now := a.clockNow().UnixMilli()
+		if _, err := a.s.db.W.Exec(`UPDATE runner_jobs SET state = 'done', finished_at = ?, result = '{"delivered":true,"compact":true}' WHERE source = ? AND source_id = ?`,
+			now, reviewCompactSource, round); err != nil {
+			t.Fatal(err)
+		}
+		// While within reviewCompactWait, don't duplicate.
+		a.tick(5 * time.Minute)
+		if n, _ := a.reviewCompacts(round); n != 1 {
+			t.Fatalf("duplicated while still compacting: %d", n)
+		}
+		// After reviewCompactWait with no SessionStart(compact), retry.
+		a.tick(reviewCompactWait + time.Minute)
+		if n, _ := a.reviewCompacts(round); n != 2 || a.warmState() != warmReview {
+			t.Fatalf("after timeout: compactions=%d warm=%q, want 2 %q", n, a.warmState(), warmReview)
+		}
+	})
+}
+
+// WP-1183: if a delivered review_compact finished and the session then worked
+// (clearing warm_state), compactForReview must not re-compact it on every
+// autopilot tick.
+func TestReviewCompactDoesNotRecompactAfterCompletedTurn(t *testing.T) {
+	a, _, round := grokRound(t)
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(61 * time.Second)
+	a.compacted(round)
+	// Simulate a person prompt clearing warm_state while keeping warm_at >= created_at,
+	// then stopping with large context while the audit still runs.
+	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET warm_state = '', context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
+		t.Fatal(err)
+	}
+	a.tick(reviewCompactWait + reviewAuditRecheck)
+	if n, _ := a.reviewCompacts(round); n != 1 {
+		t.Fatalf("re-compacted after completed compaction + turn: %d", n)
+	}
+}
+
+// WP-1183: measured manual post_tokens in fact_compactions and high-output
+// model pricing break-even adapt the review compaction threshold through
+// RunAutopilot, and startReviewJob sets step detail to "starting" rather than
+// "compacting" for small sessions.
+func TestReviewCompactAdaptsToMeasuredPostTokens(t *testing.T) {
+	t.Run("measured keeps raises floor and smallCtx sets starting detail", func(t *testing.T) {
+		a, box, round := grokRound(t)
+		at := a.clockNow().Add(-24 * time.Hour).UnixMilli()
+		for i := 0; i < warmEvidenceMin; i++ {
+			if _, err := a.s.db.W.Exec(`INSERT INTO fact_compactions(user_id, machine, session, file, gen, parser_version, uid, seq, at, thread, trigger, pre_tokens, post_tokens)
+				VALUES (?, 'box', 's', 'f', 1, 1, ?, ?, ?, 'main', 'manual', 180000, 55000)`,
+				a.admin.User.ID, "rc"+strings.Repeat("x", i+1), i, at); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// 55k + 30k = 85k threshold: 82k skips early compaction and marks detail "starting".
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 82000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if n, _ := a.reviewCompacts(round); n != 0 {
+			t.Fatalf("82k compacted under 85k measured threshold: %d", n)
+		}
+		a.endAudit(box, "done", "Merges twice")
+		a.tick(time.Second)
+		if len(a.jobs) != 1 || !strings.Contains(string(a.jobs[0].Input), `"compact_min":85000`) {
+			t.Fatalf("review job = %+v, want compact_min 85000", a.jobs)
+		}
+		if detail := a.step().detail; !strings.HasPrefix(detail, "starting the adversarial review") {
+			t.Errorf("step detail = %q, want starting...", detail)
+		}
+	})
+	t.Run("break-even exceeds floor for high-output model", func(t *testing.T) {
+		a, box, round := grokRound(t)
+		// Output/input ratio 20x with default 36k keeps:
+		// break-even = ceil((2*36k + 20*8k) / 1.9) = 122106 > 80k floor.
+		if _, err := a.s.SetModelPrice(a.ctx, a.admin, ModelPrice{
+			Model: "claude-expensive-out", Input: 5, Output: 100, CacheWrite5m: 6.25, CacheWrite1h: 10, CacheRead: 0.5,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET model = 'claude-expensive-out', context_tokens = 110000 WHERE id = ?`, a.session); err != nil {
+			t.Fatal(err)
+		}
+		a.tick(61 * time.Second)
+		if n, _ := a.reviewCompacts(round); n != 0 {
+			t.Fatalf("110k compacted below 122106 break-even threshold: %d", n)
+		}
+		a.endAudit(box, "done", "Merges twice")
+		a.tick(time.Second)
+		if len(a.jobs) != 1 || !strings.Contains(string(a.jobs[0].Input), `"compact_min":122106`) {
+			t.Fatalf("review job = %+v, want compact_min 122106", a.jobs)
+		}
+	})
+}

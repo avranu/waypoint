@@ -40,6 +40,10 @@ type autopilotJob struct {
 	// Compacted: compacted already, while the review waited for its audit
 	// (WP-761).
 	Compacted bool `json:"compacted,omitempty"`
+	// CompactMin and ContextTokens skip unprofitable review compactions when
+	// context is small (WP-1183).
+	CompactMin    int64 `json:"compact_min,omitempty"`
+	ContextTokens int64 `json:"context_tokens,omitempty"`
 	// Held is the work other sessions on this machine still have, which keeps
 	// their worktrees from the sweep (WP-ADR57).
 	Held []autopilotHeld `json:"held,omitempty"`
@@ -253,7 +257,7 @@ func (p *runnerProc) reviewSession(ctx context.Context, run *jobRun, in autopilo
 		return outcome{State: "done", Result: autopilotResult{Outcome: "held", Reason: reason, Detail: d}}
 	}
 	ccDir := claudeConfigDir()
-	compact, why := reviewCompaction(transcriptOfSession(in.CLIID), in.Compacted)
+	compact, why := reviewCompaction(transcriptOfSession(in.CLIID), in.Compacted, in.CompactMin, in.ContextTokens)
 	if !compact {
 		say("session %s isn't compacted again before the review of %s: %s", in.CLIID, in.ReviewOf, why)
 	} else {
