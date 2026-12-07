@@ -933,9 +933,12 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 		// Pull exact title, exact literal title/body phrase, exact-word title/body
 		// matches (single- or multi-word), and exact number matches into the top
 		// SQL window before Go exact-word re-ranking (3049.1, 3053.1).
+		// SQL pre-boost weights mirror searchquery.ScoreCandidate's tier hierarchy
+		// so exact title > title phrase > title words (-150 each) > body phrase (-36)
+		// + body words (-12 each, max -108) > stem-only (0) (3049.1, 3053.1, 3056.1).
 		var boostParts []string
 		if raw := strings.ToLower(c.plan.RawExact); len(raw) >= 2 {
-			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -200.0 WHEN instr(lower(i.description), ?) > 0 THEN -100.0 ELSE 0.0 END")
+			boostParts = append(boostParts, "CASE WHEN lower(i.title) = ? THEN -500.0 WHEN instr(lower(i.title), ?) > 0 THEN -260.0 WHEN instr(lower(i.description), ?) > 0 THEN -36.0 ELSE 0.0 END")
 			orderArgs = append(orderArgs, raw, raw, raw)
 		}
 		if len(c.plan.PositiveTerms) > 1 {
@@ -947,7 +950,7 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 					continue
 				}
 				seenTerm[w] = true
-				boostParts = append(boostParts, "CASE WHEN instr(lower(i.title), ?) > 0 THEN -40.0 WHEN instr(lower(i.description), ?) > 0 THEN -15.0 ELSE 0.0 END")
+				boostParts = append(boostParts, "CASE WHEN instr(lower(i.title), ?) > 0 THEN -150.0 WHEN instr(lower(i.description), ?) > 0 THEN -12.0 ELSE 0.0 END")
 				orderArgs = append(orderArgs, w, w)
 				added++
 				if added >= 6 {

@@ -811,15 +811,18 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	// (3049.1 & 3053.1: weak-BM25 exact body matches — both single-word "running" and
 	// multi-word non-adjacent "running caching" — must enter the top-500 window ahead of
 	// stemmed-only "run"/"cache" matches).
-	var exactTitleKey, exactBodyRunningKey string
+	var exactTitleKey, exactBodyRunningKey, titleWordsLoginKey string
 	for i := range 540 {
 		title := "Run testing worker"
-		desc := "Batch worker runs cache jobs."
+		desc := "Batch worker runs cache jobs. Repro: login timeout on save."
 		switch i {
 		case 520:
 			title = "test"
 		case 525, 526, 527:
 			title = "Exact test runner"
+		case 534:
+			title = "Timeout on login screen"
+			desc = "No phrase match in description."
 		case 535:
 			title = "Unrelated maintenance item"
 			desc = "exact running " + strings.Repeat("filler words for weak bm25 density ", 25) + "and caching check"
@@ -827,6 +830,9 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 		iss := e.issue(e.admin, IssueInput{Project: proj.Key, Title: title, Description: desc})
 		if i == 520 {
 			exactTitleKey = iss.Key
+		}
+		if i == 534 {
+			titleWordsLoginKey = iss.Key
 		}
 		if i == 535 {
 			exactBodyRunningKey = iss.Key
@@ -838,11 +844,27 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(big.Issues) != 539 {
-		t.Fatalf("Limit=600 returned %d issues, want 539", len(big.Issues))
+	if len(big.Issues) != 538 {
+		t.Fatalf("Limit=600 returned %d issues, want 538", len(big.Issues))
 	}
 	if big.Issues[0].Key != exactTitleKey {
 		t.Errorf("3034.1: Limit=600 ranked %s first, want exact title %s", big.Issues[0].Key, exactTitleKey)
+	}
+	// 3056.1: Non-adjacent exact title words ("Timeout on login screen" for "login timeout")
+	// must outrank 538 body-phrase ("Repro: login timeout on save") rows on both Limit=50 and Limit=600.
+	loginPage, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "login timeout", Project: proj.Key, Limit: 50, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loginPage.Issues) == 0 || loginPage.Issues[0].Key != titleWordsLoginKey {
+		t.Errorf("3056.1: Search(login timeout, Limit=50) ranked %+v first, want title-words %s", loginPage.Issues[:min(3, len(loginPage.Issues))], titleWordsLoginKey)
+	}
+	loginBig, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "login timeout", Project: proj.Key, Limit: 600, Offset: 0})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(loginBig.Issues) == 0 || loginBig.Issues[0].Key != titleWordsLoginKey {
+		t.Errorf("3056.1: Search(login timeout, Limit=600) ranked %+v first, want title-words %s", loginBig.Issues[:min(3, len(loginBig.Issues))], titleWordsLoginKey)
 	}
 	// 3049.1 & 3053.1: Exact body matches (single-word "running" AND multi-word
 	// separate-words "running caching") must beat 535 stemmed-only "Run"/"cache"
