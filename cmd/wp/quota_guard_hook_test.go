@@ -893,6 +893,9 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 		oldWait := stateLockWait
 		stateLockWait = 50 * time.Millisecond
 		t.Cleanup(func() { stateLockWait = oldWait })
+		oldBurnWait := burnLockWait
+		burnLockWait = 50 * time.Millisecond
+		t.Cleanup(func() { burnLockWait = oldBurnWait })
 		stateLock := filepath.Join(c.dir, "state.lock")
 		if err := os.WriteFile(stateLock, nil, 0o600); err != nil {
 			t.Fatal(err)
@@ -1043,6 +1046,9 @@ func TestGuardPersonPromptInAutopilotAndAttachedSessions(t *testing.T) {
 	})
 
 	t.Run("lock timeout uses up a delivered one-shot cron (c8273)", func(t *testing.T) {
+		oldBurnWait := burnLockWait
+		burnLockWait = 50 * time.Millisecond
+		t.Cleanup(func() { burnLockWait = oldBurnWait })
 		c := &cli{dir: t.TempDir()}
 		wake := "wake up and check CI"
 		c.withBurnState("s-oneshot", func(st *burnState) bool {

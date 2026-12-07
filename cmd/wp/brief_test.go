@@ -56,6 +56,7 @@ func TestBriefQuestionOffline(t *testing.T) {
 func TestNextPrintsCompactBriefAndBriefIsFull(t *testing.T) {
 	s := newSessionEnv(t)
 	s.asAgent()
+	t.Setenv("WP_NO_BRIEF", "")
 	t.Setenv("WP_TASK", "")
 	t.Setenv("CLAUDECODE", "")
 	commitFiles(t, s.repo, map[string]string{"core/merge.go": briefMergeGo, "README.md": "# App\n"})
@@ -94,6 +95,7 @@ func TestNextPrintsCompactBriefAndBriefIsFull(t *testing.T) {
 func TestBriefListsALinkedAndNamedNoteOnce(t *testing.T) {
 	s := newSessionEnv(t)
 	s.asAgent()
+	t.Setenv("WP_NO_BRIEF", "")
 	t.Setenv("WP_TASK", "")
 	t.Setenv("CLAUDECODE", "")
 	ctx := context.Background()

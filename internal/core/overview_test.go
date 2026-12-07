@@ -345,12 +345,16 @@ func TestAgentOverviewIsQuickOnABusyDatabase(t *testing.T) {
 	for n := 0; n < 150; n++ {
 		o.session(fmt.Sprintf("box%d", n%5), fmt.Sprintf("cli-%d", n), fmt.Sprintf("feat/b%d", n%20), "UserPromptSubmit")
 	}
-	for n := 0; n < 300; n++ {
-		spec := ""
-		if n%2 == 0 {
-			spec = "claude"
-		}
-		o.issue(o.admin, IssueInput{Project: o.p.Key, Title: fmt.Sprintf("Issue %d", n), Agent: spec})
+	var todoStatus int64
+	if err := s.db.R.QueryRowContext(ctx, `SELECT id FROM statuses WHERE project_id = ? ORDER BY position LIMIT 1`, o.p.ID).Scan(&todoStatus); err != nil {
+		t.Fatal(err)
+	}
+	nowMS := o.clockNow().UnixMilli()
+	if _, err := s.db.W.ExecContext(ctx, `WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x < 300)
+		INSERT INTO issues(project_id, number, type, title, status_id, reporter_id, agent, created_at, updated_at)
+		SELECT ?, x, 'task', 'Issue ' || (x - 1), ?, ?, CASE WHEN (x - 1) % 2 = 0 THEN 'claude' ELSE '' END, ?, ? FROM n`,
+		o.p.ID, todoStatus, o.admin.ID(), nowMS, nowMS); err != nil {
+		t.Fatal(err)
 	}
 	if _, err := s.AgentOverview(ctx, o.ana, OverviewQuery{Days: 30}); err != nil {
 		t.Fatal(err)

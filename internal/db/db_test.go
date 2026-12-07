@@ -17,6 +17,11 @@ func TestOpenOddPathAndBackup(t *testing.T) {
 	ctx := context.Background()
 	dir := t.TempDir()
 	path := filepath.Join(dir, "my #1 db?.sqlite")
+	if fresh, err := OpenFresh(ctx, path); err != nil {
+		t.Fatal(err)
+	} else if err := fresh.Close(); err != nil {
+		t.Fatal(err)
+	}
 	d, err := Open(ctx, path)
 	if err != nil {
 		t.Fatal(err)

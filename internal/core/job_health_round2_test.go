@@ -39,7 +39,7 @@ func TestPersistenceRule(t *testing.T) {
 			start := e.clockNow()
 			told := time.Duration(-1)
 			next := time.Duration(0)
-			for at := time.Duration(0); at <= c.until; at += 10 * time.Minute {
+			for at := time.Duration(0); at <= c.until; {
 				e.setClock(start.Add(at))
 				if at == next && int(at/c.step) < c.fails {
 					next += c.step
@@ -61,6 +61,11 @@ func TestPersistenceRule(t *testing.T) {
 						}
 					}
 				}
+				step := min(c.step, 12*h)
+				if int(at/c.step) >= c.fails {
+					step = 6 * h
+				}
+				at += step
 			}
 			if told != c.told {
 				t.Errorf("told after %v, want %v", told, c.told)

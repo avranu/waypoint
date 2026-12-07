@@ -606,8 +606,21 @@ func (s *Service) onGoalEvent(e *Event) {
 		return
 	}
 	s.goals.mu.Lock()
-	has := s.goals.hasGoals || !s.goals.checked
+	checked, has := s.goals.checked, s.goals.hasGoals
 	s.goals.mu.Unlock()
+	if !checked && (e.Kind != EvKnowledge || e.Data["type"] != KDesign) {
+		var any bool
+		if err := s.db.R.QueryRowContext(s.bgCtx, `SELECT EXISTS(SELECT 1 FROM design_notes WHERE kind = 'goal') OR EXISTS(SELECT 1 FROM goal_traces)`).Scan(&any); err == nil {
+			s.goals.mu.Lock()
+			if !s.goals.checked {
+				s.goals.hasGoals, s.goals.checked = any, true
+			}
+			has = s.goals.hasGoals
+			s.goals.mu.Unlock()
+		} else {
+			has = true
+		}
+	}
 	if !has && (e.Kind != EvKnowledge || e.Data["type"] != KDesign) {
 		return
 	}
@@ -635,14 +648,21 @@ func (s *Service) goalsChanged() {
 				s.goals.mu.Unlock()
 				return
 			}
+			var changed int
 			s.job(s.bgCtx, jobGoalTraces, goalTracesEvery, func(ctx context.Context) {
 				if n, err := s.RecomputeGoalTraces(ctx); err != nil && ctx.Err() == nil {
 					s.log.WarnContext(ctx, "goal traces", "err", err)
 				} else if n > 0 {
+					changed = n
 					s.Hub.Publish(&Event{Kind: EvGoalsTraced})
 				}
 			})
-			s.judgementsChanged()
+			s.goals.mu.Lock()
+			hasGoals := s.goals.hasGoals
+			s.goals.mu.Unlock()
+			if hasGoals || changed > 0 {
+				s.judgementsChanged()
+			}
 			s.goals.mu.Lock()
 			if !s.goals.dirty {
 				s.goals.running = false
@@ -663,6 +683,12 @@ func (s *Service) RecomputeGoalTraces(ctx context.Context) (int, error) {
 	n, err := s.storeGoalTraces(ctx)
 	if err != nil {
 		return n, err
+	}
+	s.goals.mu.Lock()
+	hasGoals := s.goals.hasGoals
+	s.goals.mu.Unlock()
+	if !hasGoals {
+		return n, nil
 	}
 	guessed, err := s.matchGoals(ctx)
 	if err != nil {

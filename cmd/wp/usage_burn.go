@@ -631,6 +631,10 @@ func (c *cli) burnPath(session string) string {
 	return filepath.Join(c.dir, "burn", session+".json")
 }
 
+// burnLockWait is how long burn/guard state locks wait before giving up;
+// tests lower it when exercising lock-timeout fallback paths.
+var burnLockWait = 5 * time.Second
+
 // withBurnState runs change on the session's burn state under a lock, and
 // saves it when change says so.
 func (c *cli) withBurnState(session string, change func(*burnState) bool) {
@@ -638,7 +642,7 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	if path == "" {
 		return
 	}
-	unlock, err := lockFile(path + ".lock")
+	unlock, err := lockFileWithin(path+".lock", burnLockWait)
 	if err != nil {
 		return
 	}

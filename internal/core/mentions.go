@@ -183,7 +183,7 @@ func (s *Service) mentionTargets(ctx context.Context, q queryer, projectID, issu
 	}
 	if idx, err := s.glossaryWords(ctx, q); err != nil {
 		s.log.WarnContext(ctx, "read glossary words", "err", err)
-	} else {
+	} else if len(idx.first) > 0 {
 		chain, rerr := s.projectChainIDs(ctx, q, projectID)
 		if rerr != nil {
 			if readFault(rerr) {
