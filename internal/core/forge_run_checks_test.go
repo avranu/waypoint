@@ -379,7 +379,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	sha := strings.Repeat("a", 40)
 
 	t.Run("validate failed and gate blocked settles as failed and reruns", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure"}
+		g := &runForge{repo: "Robin/infra"}
 		g.run(3824, 9824, "running",
 			job(1, "validate", "failure"),
 			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
@@ -411,7 +411,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	})
 
 	t.Run("cancelled upstream with blocked downstream settles as failed and reruns", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure"}
+		g := &runForge{repo: "Robin/infra"}
 		g.run(3825, 9825, "blocked",
 			job(1, "validate", "cancelled"),
 			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
@@ -431,7 +431,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	})
 
 	t.Run("sibling still running stays pending and active", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure"}
+		g := &runForge{repo: "Robin/infra"}
 		g.run(3826, 9826, "running",
 			job(1, "validate", "failure"),
 			job(2, "lint", "running"),
@@ -456,7 +456,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	})
 
 	t.Run("upstream passed and downstream blocked stays pending", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure"}
+		g := &runForge{repo: "Robin/infra"}
 		g.run(3827, 9827, "running",
 			job(1, "validate", "success"),
 			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
@@ -476,7 +476,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	})
 
 	t.Run("blocked job without failed status in combined never passes", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure"}
+		g := &runForge{repo: "Robin/infra"}
 		g.run(3828, 9828, "running",
 			job(1, "validate", "failure"),
 			ActionJob{ID: 2, Name: "gate", Status: "blocked", Needs: []string{"validate"}},
@@ -492,7 +492,7 @@ func TestRunThatCountsBlockedAfterFailedUpstream(t *testing.T) {
 	})
 
 	t.Run("unreadable running sibling does not block rerunning failed workflow", func(t *testing.T) {
-		g := &runForge{repo: "Homelab/infrastructure", jobsErr: map[int64]int{9830: http.StatusInternalServerError}}
+		g := &runForge{repo: "Robin/infra", jobsErr: map[int64]int{9830: http.StatusInternalServerError}}
 		g.run(3829, 9829, "failure", job(1, "validate", "failure"))
 		g.runs = append(g.runs, ActionRun{ID: 9830, Index: 3830, WorkflowID: "deploy.yml", Event: "pull_request", Status: "running",
 			HTMLURL: fmt.Sprintf("https://forge.test/%s/actions/runs/3830", g.repo)})
