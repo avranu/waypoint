@@ -78,6 +78,15 @@ func (p EgressPolicy) streamClient(headers time.Duration) *http.Client {
 	return p.newClient(0, headers)
 }
 
+// HTTP/2 health check timers for outbound clients (WP-2217): if a peer or
+// intermediate NAT/conntrack drops state without TCP FIN/RST, PING frames
+// detect and close the half-open socket within ~45s rather than pinning
+// pooled requests for ~15m (Linux tcp_retries2).
+const (
+	egressHTTP2ReadIdleTimeout = 30 * time.Second
+	egressHTTP2PingTimeout     = 15 * time.Second
+)
+
 func (p EgressPolicy) newClient(timeout, headers time.Duration) *http.Client {
 	d := &net.Dialer{
 		Timeout: 10 * time.Second,
@@ -97,6 +106,10 @@ func (p EgressPolicy) newClient(timeout, headers time.Duration) *http.Client {
 		IdleConnTimeout:       90 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,
 		ResponseHeaderTimeout: headers,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: egressHTTP2ReadIdleTimeout,
+			PingTimeout:     egressHTTP2PingTimeout,
+		},
 	}
 	var rt http.RoundTripper = tr
 	if tracing.Enabled() {
