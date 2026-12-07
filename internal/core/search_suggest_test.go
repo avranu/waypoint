@@ -812,6 +812,7 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	// multi-word non-adjacent "running caching" — must enter the top-500 window ahead of
 	// stemmed-only "run"/"cache" matches).
 	var exactTitleKey, exactBodyRunningKey, titleWordsLoginKey string
+	var exactWordKeys []string
 	for i := range 540 {
 		title := "Run testing worker"
 		desc := "Batch worker runs cache jobs. Repro: login timeout on save."
@@ -831,6 +832,9 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 		if i == 520 {
 			exactTitleKey = iss.Key
 		}
+		if i == 525 || i == 526 || i == 527 {
+			exactWordKeys = append(exactWordKeys, iss.Key)
+		}
 		if i == 534 {
 			titleWordsLoginKey = iss.Key
 		}
@@ -839,7 +843,9 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 		}
 	}
 
-	// Single large page (Limit=600 > 500) must still rank exact title first.
+	// Single large page (Limit=600 > 500) must rank exact title #0 AND all three
+	// whole-word "Exact test runner" issues at indices 1..3 ahead of 534 substring
+	// "Run testing worker" rows (3063.1).
 	big, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "test", Project: proj.Key, Limit: 600, Offset: 0})
 	if err != nil {
 		t.Fatal(err)
@@ -849,6 +855,10 @@ func TestSearchPaginationAcrossRerankBoundary(t *testing.T) {
 	}
 	if big.Issues[0].Key != exactTitleKey {
 		t.Errorf("3034.1: Limit=600 ranked %s first, want exact title %s", big.Issues[0].Key, exactTitleKey)
+	}
+	topWordKeys := []string{big.Issues[1].Key, big.Issues[2].Key, big.Issues[3].Key}
+	if !slices.Equal(topWordKeys, exactWordKeys) {
+		t.Errorf("3063.1: exact-word title rows at indices 1..3 = %v, want %v", topWordKeys, exactWordKeys)
 	}
 	// 3056.1: Non-adjacent exact title words ("Timeout on login screen" for "login timeout")
 	// must outrank 538 body-phrase ("Repro: login timeout on save") rows on both Limit=50 and Limit=600.
