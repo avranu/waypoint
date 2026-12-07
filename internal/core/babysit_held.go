@@ -62,6 +62,23 @@ type HeldEdit struct {
 	// Request is the request askHeld filed: only its answer approves the
 	// change. The key alone can be had by anyone who files a request.
 	Request int64 `json:"request,omitempty"`
+	// LockFailed is, of the exempted dependency lockfiles the runner held
+	// (WP-2219), each one its package manager's check failed on or the round
+	// deleted, with what failed: a person decides those, never a model
+	// (review c8378).
+	LockFailed map[string]string `json:"lock_failed,omitempty"`
+}
+
+// failedLocks is the held files whose lockfile check failed, with why.
+func (h *HeldEdit) failedLocks() (files []string, why string) {
+	var whys []string
+	for _, f := range h.Files {
+		if w, ok := h.LockFailed[f]; ok {
+			files = append(files, f)
+			whys = append(whys, excerpt(w, 300))
+		}
+	}
+	return files, strings.Join(whys, "; ")
 }
 
 // heldPending: the change is being decided or applied, so the babysit
@@ -305,15 +322,15 @@ func (s *Service) judgeHeld(ctx context.Context, prID int64) {
 		return
 	}
 	s.loadPRFiles(ctx, pr)
-	_, exemptLocks := babysitProtectPaths(pr)
-	allExemptLocks := !h.All && len(exemptLocks) > 0 && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(exemptLocks, f) })
 	own := pr.filesKnown && !pr.tooLarge && len(h.Files) > 0 && !slices.ContainsFunc(h.Files, func(f string) bool { return !slices.Contains(pr.files, f) })
 	weak, why := true, "the pull request doesn't change "+joinAnd(h.Files)+" itself, so this adds to what CI runs"
-	// An exempted dependency lockfile is held only when its package
-	// manager's check didn't pass on the runner (review c8366): it is the
-	// pull request's to change, so another model judges it as it would a
-	// file the pull request changes, never landing it unchecked.
-	if own || allExemptLocks {
+	// A dependency lockfile a "!" exemption let through is held only when
+	// the runner couldn't verify it (WP-2219), and that grants it nothing
+	// here: it is judged as any held file. One whose package manager's
+	// check failed is never landed on a model's word (review c8378).
+	if locks, failed := h.failedLocks(); len(locks) > 0 {
+		why = "its package manager's check didn't pass for " + joinAnd(locks) + ": " + failed
+	} else if own {
 		weak, why = s.weakens(ctx, pr, &h)
 	}
 

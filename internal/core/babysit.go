@@ -858,6 +858,8 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 		HeldFiles []string `json:"held_files"`
 		HeldAll   bool     `json:"held_all"`
 		HeldMerge string   `json:"held_merge"`
+		// Held exempted lockfiles whose check failed (WP-2219).
+		FailedLockfiles map[string]string `json:"failed_lockfiles"`
 		// The agent ran out of time; the runner delivered the commits it had
 		// made and dropped these files it left uncommitted (WP-1597).
 		TimedOut    bool     `json:"timed_out"`
@@ -902,7 +904,7 @@ func (s *Service) recordRoundOutcome(ctx context.Context, bid, jobID int64) {
 				b.Rounds[i].Question, b.Rounds[i].Because, b.Rounds[i].Waiting = closingLines(res.Answer)
 			}
 			if res.HeldPatch != "" && delivered {
-				b.Rounds[i].Held = &HeldEdit{Files: res.HeldFiles, Patch: res.HeldPatch, All: res.HeldAll, Merge: res.HeldMerge, State: heldJudging}
+				b.Rounds[i].Held = &HeldEdit{Files: res.HeldFiles, Patch: res.HeldPatch, All: res.HeldAll, Merge: res.HeldMerge, LockFailed: res.FailedLockfiles, State: heldJudging}
 			}
 			if b.Rounds[i].Pushed {
 				b.Rounds[i].Diff, b.Rounds[i].PushSHA = res.Diff, res.Commit

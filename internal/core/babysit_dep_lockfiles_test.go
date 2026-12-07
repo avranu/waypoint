@@ -1,6 +1,7 @@
 package core
 
 import (
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -161,19 +162,40 @@ func TestDepUpdateBabysitExemptsMatchingLockfiles(t *testing.T) {
 	})
 }
 
-// WP-2219, review c8366: a matching lockfile on a dependency-update PR is
-// held only when its package manager's check didn't pass on the runner. It
-// is judged by another model as a file the pull request changes: landed
-// without a person when the model finds nothing, asked about when it does,
-// never landed unchecked.
+const renovatePyprojectLockDiff = renovatePyprojectDiff + `diff --git a/uv.lock b/uv.lock
+--- a/uv.lock
++++ b/uv.lock
+@@ -1 +1 @@
+-httpx 0.27.0
++httpx 0.28.0
+`
+
+// WP-2219, reviews c8366, c8377, c8378: a matching lockfile on a
+// dependency-update PR is held only when the runner couldn't verify it, and
+// its exemption grants it nothing in judgeHeld. One the pull request itself
+// changes is judged by another model as on main; one it doesn't is a
+// person's; and one whose package manager's check failed (or that the round
+// deleted) is always a person's, whatever a model would say.
 func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
-	for _, weakens := range []bool{false, true} {
-		t.Run(map[bool]string{false: "clean_lands", true: "weakening_asks"}[weakens], func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		diff    string
+		failed  bool
+		weakens bool
+		asked   bool
+	}{
+		{name: "own_unchecked_clean_lands", diff: renovatePyprojectLockDiff},
+		{name: "own_unchecked_weakening_asks", diff: renovatePyprojectLockDiff, weakens: true, asked: true},
+		{name: "not_own_unchecked_asks", diff: renovatePyprojectDiff, asked: true},
+		{name: "own_check_failed_asks", diff: renovatePyprojectLockDiff, failed: true, asked: true},
+		{name: "not_own_check_failed_asks", diff: renovatePyprojectDiff, failed: true, asked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			be := newBabysitEnvOn(t, "forgejo")
 			be.runnerOnline()
 			fp := bsPR
 			fp.HeadRef = "renovate/release/v_0_9_0-all"
-			be.diffs = map[string]string{"7777777aaaa": renovatePyprojectDiff}
+			be.diffs = map[string]string{"7777777aaaa": tc.diff}
 			be.pullHook("opened", fp)
 			be.s.Wait()
 			be.drain()
@@ -187,20 +209,34 @@ func TestHeldLockfileOnDepUpdatePRIsJudged(t *testing.T) {
 			if len(jobs) != 1 {
 				t.Fatalf("jobs = %v", jobs)
 			}
-			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = fmt.Sprintf(`{"weakens": %t, "reason": "checked"}`, weakens)
-			be.finishHeld(jobs[0], "uv.lock", false)
+			if in := be.jobInput(jobs[0]); !slices.Contains(in.ProtectPaths, "!uv.lock") {
+				t.Fatalf("the round doesn't exempt uv.lock: %v", in.ProtectPaths)
+			}
+			be.llm.answers["opencode/muse-spark-1.3-contributor-free"] = fmt.Sprintf(`{"weakens": %t, "reason": "checked"}`, tc.weakens)
+			res := map[string]any{"pushed": true, "commits": []string{"abc"}, "commit": "abc1234", "answer": "Done.", "diff": "+x\n",
+				"held_patch": "diff --git a/uv.lock b/uv.lock\n--- a/uv.lock\n+++ b/uv.lock\n@@ -1 +1 @@\n-httpx 0.27.0\n+httpx 0.28.1\n", "held_files": []string{"uv.lock"},
+				"unverified_lockfiles": []string{"uv.lock"}}
+			if tc.failed {
+				res["failed_lockfiles"] = map[string]string{"uv.lock": "lockfile check failed for uv.lock (uv lock --check): The lockfile needs to be updated"}
+			}
+			raw, _ := json.Marshal(res)
+			if err := be.s.write(be.ctx, SystemActor(), func(tx *tx) error { return tx.finishRunnerJob(be.ctx, jobs[0], "done", nil, raw, "") }); err != nil {
+				t.Fatal(err)
+			}
+			be.s.Wait()
+			be.s.Wait()
 			h := be.heldOf()
-			if !weakens {
+			if !tc.asked {
 				if h == nil || h.State != heldApplying || h.Job <= 0 || be.heldRequests() != 0 {
 					t.Fatalf("expected the checked lockfile to apply without a person: %+v, %d requests", h, be.heldRequests())
-				}
-				if in := be.jobInput(h.Job); len(in.ProtectPaths) != 0 {
-					t.Errorf("the apply job re-protects paths: %v", in.ProtectPaths)
 				}
 				return
 			}
 			if h == nil || h.State != heldAsked || be.heldRequests() != 1 {
 				t.Fatalf("expected a person to be asked: %+v, %d requests", h, be.heldRequests())
+			}
+			if tc.failed && !strings.Contains(h.Why, "package manager's check didn't pass for uv.lock") {
+				t.Errorf("why = %q, want the failed check", h.Why)
 			}
 		})
 	}
