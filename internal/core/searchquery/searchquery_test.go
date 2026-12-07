@@ -328,3 +328,81 @@ func TestMaxBodyBonusBoundsBodyScore(t *testing.T) {
 		}
 	}
 }
+
+// c8396: LikeSuperset must remain a true superset of MatchesText against real
+// SQLite LIKE even when Go's strings.ToLower folds non-ASCII runes to ASCII
+// (U+0130 'İ' -> 'i', U+212A 'K' -> 'k') on either the query or the row side.
+func TestLikeSupersetUnicodeCaseFold(t *testing.T) {
+	db, err := sql.Open("sqlite", ":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.Exec(`CREATE TABLE docs(id INTEGER PRIMARY KEY, title TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	rows := []string{
+		"İstanbul deployment",
+		"İzmir release",
+		"izmir release",
+		"Kelvin scale",
+		"kelvin scale",
+		"İ",
+		"i",
+		"K",
+		"k",
+		"unrelated note",
+	}
+	for i, r := range rows {
+		if _, err := db.Exec(`INSERT INTO docs(id, title) VALUES (?, ?)`, i+1, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	queries := []string{
+		"istanbul",
+		"İstanbul",
+		"izmir",
+		"İzmir",
+		"kelvin",
+		"Kelvin",
+		"İ",
+		"i",
+		"K",
+		"k",
+		"istanbul OR kelvin",
+		"İzmir OR Kelvin",
+		"deployment",
+	}
+	for _, q := range queries {
+		p := Parse(q)
+		cond, args := p.LikeSuperset("title")
+		sqlMatched := map[string]bool{}
+		var sqlRows *sql.Rows
+		if cond == "" {
+			sqlRows, err = db.Query(`SELECT title FROM docs`)
+		} else {
+			sqlRows, err = db.Query(`SELECT title FROM docs WHERE `+cond, args...)
+		}
+		if err != nil {
+			t.Fatalf("query %q (cond=%q): %v", q, cond, err)
+		}
+		for sqlRows.Next() {
+			var title string
+			if err := sqlRows.Scan(&title); err != nil {
+				t.Fatal(err)
+			}
+			sqlMatched[title] = true
+		}
+		sqlRows.Close()
+		for _, r := range rows {
+			if p.MatchesText(r) && !sqlMatched[r] {
+				t.Errorf("c8396: query %q MatchesText(%q)=true, but LikeSuperset(%q, %v) dropped it", q, r, cond, args)
+			}
+		}
+		if q == "istanbul" || q == "İzmir" || q == "kelvin" || q == "deployment" {
+			if sqlMatched["unrelated note"] {
+				t.Errorf("query %q did not narrow out unrelated row (cond=%q, args=%v)", q, cond, args)
+			}
+		}
+	}
+}

@@ -1307,3 +1307,67 @@ func TestAudit3073Fixes(t *testing.T) {
 		t.Errorf("3084.1: Suggest(test, limit=8) ranked %+v first, want exact-word %s", resSugBig.Items[:min(3, len(resSugBig.Items))], exactSug.Key)
 	}
 }
+
+// c8397: A typed key that resolves to an issue in an inaccessible project
+// (for example a moved-issue alias from a visible project into a private one)
+// must not flip explicitCrossProject and leak existence via other projects'
+// results being unsuppressed.
+func TestSuggestHiddenMovedKeyDoesNotLeakCrossProject(t *testing.T) {
+	e := newEnv(t)
+	projA := e.project(e.admin, "VisAlpha", "kanban")
+	projC := e.project(e.admin, "VisGamma", "kanban")
+	secretProj := e.project(e.admin, "SecVault", "kanban")
+	member := e.user("suggest-member", false)
+	if err := e.s.SetMember(e.ctx, e.admin, projA.Key, "suggest-member", "editor"); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.s.SetMember(e.ctx, e.admin, projC.Key, "suggest-member", "editor"); err != nil {
+		t.Fatal(err)
+	}
+
+	moved := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Classified vault task"})
+	movedAlias := moved.Key // e.g. VA-1 (same prefix as projA)
+	movedNew, err := e.s.MoveToProject(e.ctx, e.admin, movedAlias, secretProj.Key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inA := e.issue(e.admin, IssueInput{Project: projA.Key, Title: "Follow up on " + movedAlias})
+	inC := e.issue(e.admin, IssueInput{Project: projC.Key, Title: "Cross-project note about " + movedAlias})
+
+	// Member cannot see secretProj, so typing movedAlias while scoped to projA
+	// must NOT flip explicitCrossProject: inA stays returned, and inC must stay
+	// suppressed just like an unknown key.
+	resMember, err := e.s.Suggest(e.ctx, member, SuggestRequest{
+		Query:   movedAlias,
+		Context: SuggestContext{Mode: "general", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gotKeys []string
+	for _, it := range resMember.Items {
+		gotKeys = append(gotKeys, it.Key)
+	}
+	if !slices.Contains(gotKeys, inA.Key) {
+		t.Errorf("c8397: member Suggest(%s) = %v, want in-project %s", movedAlias, gotKeys, inA.Key)
+	}
+	if slices.Contains(gotKeys, movedNew.Key) {
+		t.Errorf("c8397: member Suggest(%s) leaked hidden issue %s", movedAlias, movedNew.Key)
+	}
+	if slices.Contains(gotKeys, inC.Key) {
+		t.Errorf("c8397: member Suggest(%s) leaked hidden moved alias by unsuppressing cross-project %s (got %v)", movedAlias, inC.Key, gotKeys)
+	}
+
+	// Admin CAN see secretProj, so the moved-alias exact-key escape hatch still
+	// surfaces movedNew first.
+	resAdmin, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   movedAlias,
+		Context: SuggestContext{Mode: "general", Project: projA.Key},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resAdmin.Items) == 0 || resAdmin.Items[0].Key != movedNew.Key {
+		t.Errorf("c8397: admin Suggest(%s) = %+v, want visible moved target %s first", movedAlias, resAdmin.Items, movedNew.Key)
+	}
+}

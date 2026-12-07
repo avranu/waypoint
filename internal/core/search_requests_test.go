@@ -48,3 +48,34 @@ func TestSearchRequestsWindowKeepsTrueMatches(t *testing.T) {
 		t.Error(`OR "->": request matching only the literal term is missing`)
 	}
 }
+
+// c8396: Request search finds rows whose U+0130 ('İ') or U+212A ('K') folds
+// onto ASCII 'i'/'k' in Go when searching with either ASCII or Unicode form.
+func TestSearchRequestsUnicodeCaseFold(t *testing.T) {
+	r := newReqEnv(t)
+	istanbul := r.ask(RequestInput{Kind: RequestAction, Title: "İstanbul migration plan"})
+	kelvin := r.ask(RequestInput{Kind: RequestAction, Title: "Kelvin sensor calibration"})
+	has := func(q string, id int64) bool {
+		t.Helper()
+		g, err := r.s.searchRequestsFor(r.ctx, r.admin, q, nil, 100)
+		if err != nil {
+			t.Fatalf("%q: %v", q, err)
+		}
+		for _, h := range g.Hits {
+			if h.ID == id {
+				return true
+			}
+		}
+		return false
+	}
+	for _, q := range []string{"istanbul", "İstanbul"} {
+		if !has(q, istanbul.ID) {
+			t.Errorf("c8396: searchRequestsFor(%q) missed %q", q, istanbul.Title)
+		}
+	}
+	for _, q := range []string{"kelvin", "Kelvin"} {
+		if !has(q, kelvin.ID) {
+			t.Errorf("c8396: searchRequestsFor(%q) missed %q", q, kelvin.Title)
+		}
+	}
+}

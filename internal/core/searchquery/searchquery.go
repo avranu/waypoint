@@ -880,7 +880,9 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 // dropping a true match. It follows the boolean shape of the query: AND stays
 // AND, an OR is constrained only when every branch is, and a NOT constrains
 // nothing (the negation of a superset is not one). Terms with non-ASCII
-// letters are unconstrained because SQLite LIKE folds only ASCII case. It
+// letters are unconstrained because SQLite LIKE folds only ASCII case, and
+// ASCII 'i'/'k' become single-character '_' wildcards because Go's
+// strings.ToLower folds U+0130 ('İ') -> 'i' and U+212A ('K') -> 'k'. It
 // returns "" when nothing can be narrowed.
 func (p Plan) LikeSuperset(cols ...string) (string, []any) {
 	if p.Expr == nil || len(cols) == 0 {
@@ -917,10 +919,14 @@ func likeNode(n Node, cols []string, args *[]any) (cond string, counted bool) {
 			if piece == "" || !isASCII(piece) {
 				continue
 			}
+			pat := likePattern(piece)
+			if pat == "" {
+				continue
+			}
 			ors := make([]string, 0, len(cols))
 			for _, c := range cols {
 				ors = append(ors, c+` LIKE ? ESCAPE '\'`)
-				*args = append(*args, "%"+likeEscaper.Replace(piece)+"%")
+				*args = append(*args, pat)
 			}
 			parts = append(parts, "("+strings.Join(ors, " OR ")+")")
 		}
@@ -967,7 +973,36 @@ func likeNode(n Node, cols []string, args *[]any) (cond string, counted bool) {
 	return "", false
 }
 
-var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+// likePattern builds a SQLite LIKE pattern (ESCAPE '\') for a lowercased
+// ASCII piece that still matches any row Go's strings.ToLower folds onto it.
+// Because SQLite LIKE only folds ASCII case while Go's strings.ToLower maps
+// U+0130 ('İ') -> 'i' and U+212A ('K') -> 'k', those two bytes become the
+// single-character wildcard '_'. Returns "" when no literal character remains.
+func likePattern(piece string) string {
+	var b strings.Builder
+	b.Grow(len(piece) + 2)
+	b.WriteByte('%')
+	hasLiteral := false
+	for i := 0; i < len(piece); i++ {
+		c := piece[i]
+		switch c {
+		case '\\', '%', '_':
+			b.WriteByte('\\')
+			b.WriteByte(c)
+			hasLiteral = true
+		case 'i', 'k':
+			b.WriteByte('_')
+		default:
+			b.WriteByte(c)
+			hasLiteral = true
+		}
+	}
+	if !hasLiteral {
+		return ""
+	}
+	b.WriteByte('%')
+	return b.String()
+}
 
 func isASCII(s string) bool {
 	for i := 0; i < len(s); i++ {

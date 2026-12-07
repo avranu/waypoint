@@ -757,12 +757,14 @@ func (s *Service) suggestIssues(
 	if applyTextFilter {
 		if plan.Key.FullKey != "" {
 			if id, err := s.resolveIssueID(ctx, s.db.R, plan.Key.FullKey); err == nil {
-				exactKeyID = id
-				// Only mark explicitCrossProject if the resolved issue is actually
-				// outside the current project (e.g. OTHER-42 or a moved alias, 3010.13).
-				if len(inProject) > 0 {
-					var resolvedPID int64
-					if s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, id).Scan(&resolvedPID) == nil && !inProject[resolvedPID] {
+				var resolvedPID int64
+				if s.db.R.QueryRowContext(ctx, `SELECT project_id FROM issues WHERE id = ?`, id).Scan(&resolvedPID) == nil &&
+					s.canSee(ctx, s.db.R, actor, id, resolvedPID) {
+					exactKeyID = id
+					// Only mark explicitCrossProject if the resolved visible issue is
+					// actually outside the current project (e.g. OTHER-42 or a moved
+					// alias, 3010.13, c8397).
+					if len(inProject) > 0 && !inProject[resolvedPID] {
 						explicitCrossProject = true
 					}
 				}
