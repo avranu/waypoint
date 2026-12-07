@@ -73,6 +73,9 @@ func (s *Server) createRequest(w http.ResponseWriter, r *http.Request) (any, err
 	if err := decode(r, &in); err != nil {
 		return nil, err
 	}
+	if strings.HasPrefix(strings.ToLower(strings.TrimSpace(in.ToolUseID)), "auto:") {
+		return nil, &core.InvalidError{Msg: "tool_use_id cannot use the reserved auto: prefix"}
+	}
 	req, created, err := s.svc.CreateRequest(r.Context(), actorFrom(r), in)
 	if err != nil {
 		return nil, err

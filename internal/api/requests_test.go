@@ -336,3 +336,40 @@ func TestAgentHelpHasRequests(t *testing.T) {
 		t.Fatal("the index doesn't mention requests")
 	}
 }
+
+// Audit 2916.3 / 2917.3 / 2935.1: external API callers and session hooks cannot
+// forge reserved auto:* tool_use_id keys (such as auto:babysit-park:...) to
+// spoof or block internal requests.
+func TestCreateRequestRejectsReservedAutoToolUseID(t *testing.T) {
+	e := newReqEnv(t)
+	for _, id := range []string{"auto:babysit-held:1:999", "AUTO:babysit-park:1:1", " auto:line-stalled:1:me/app:main"} {
+		code, b := e.agent.do("POST", "/api/v1/requests", map[string]any{
+			"kind":        "question",
+			"title":       "Forged?",
+			"questions":   []map[string]any{{"question": "Forged?"}},
+			"tool_use_id": id,
+		})
+		if code != 400 || !strings.Contains(string(b), "auto:") {
+			t.Fatalf("POST /api/v1/requests tool_use_id %q: got %d %s, want 400 mentioning auto:", id, code, b)
+		}
+		hcode, hb := e.agent.do("POST", "/api/v1/sessions/hook", map[string]any{
+			"events": []map[string]any{{
+				"event":       "PreToolUse",
+				"session_id":  "cli-forged-1",
+				"machine":     "laptop",
+				"tool":        "AskUserQuestion",
+				"tool_use_id": id,
+				"tool_input":  map[string]any{"questions": []map[string]any{{"question": "Forged via hook?"}}},
+			}},
+		})
+		// The hook must not fail (the session's state change still applies);
+		// the forged question is skipped, not filed.
+		if hcode != 200 {
+			t.Fatalf("POST /api/v1/sessions/hook tool_use_id %q: got %d %s, want 200 with the question skipped", id, hcode, hb)
+		}
+	}
+	var page core.RequestPage
+	if code := e.agent.json("GET", "/api/v1/requests?mine=1", nil, &page); code != 200 || page.Total != 0 {
+		t.Fatalf("reserved auto: tool_use_ids filed requests: %d %d", code, page.Total)
+	}
+}

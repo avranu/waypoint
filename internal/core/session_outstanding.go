@@ -28,11 +28,16 @@ type SessionOutstanding struct {
 	// told them, can give an answer twice.
 	Requests   []string `json:"requests,omitempty"`
 	RequestIDs []int64  `json:"request_ids,omitempty"`
-	// Lines: the findings and the answers, to put before the agent.
+	// MessageIDs: queued session_messages bundled into Lines at the wait,
+	// marked delivered once the hook confirms it gave them (WP-1869).
+	MessageIDs []int64 `json:"message_ids,omitempty"`
+	// Lines: the findings, answers, and bundled news, to put before the agent.
 	Lines string `json:"lines,omitempty"`
 
-	todo      []CodeAuditFinding
-	decisions []*Request
+	todo         []CodeAuditFinding
+	decisions    []*Request
+	messages     []*SessionMessage
+	findingsRoom int
 }
 
 // outstandingKind is the session_events kind that records what was named to a
@@ -48,13 +53,15 @@ const outstandingKind = "outstanding"
 // the whole list. Claude Code can drop the hook's answer after it is written,
 // and then the Stop stays quiet too: the cost WP-1861 accepts.
 const (
-	OutstandingAtWait = "wait"
-	OutstandingAtStop = "stop"
+	OutstandingAtWait         = "wait"
+	OutstandingAtWaitBundled  = "wait_bundle"
+	OutstandingAtWaitFindings = "wait_findings"
+	OutstandingAtStop         = "stop"
 )
 
 // Empty says there is nothing to name.
 func (o *SessionOutstanding) Empty() bool {
-	return o == nil || (len(o.Findings) == 0 && len(o.Requests) == 0)
+	return o == nil || (len(o.Findings) == 0 && len(o.Requests) == 0 && len(o.MessageIDs) == 0)
 }
 
 // SessionOutstanding is what the actor's session can do while it waits, to
@@ -70,10 +77,22 @@ func (o *SessionOutstanding) Empty() bool {
 // that would carry the agent on for answers alone already took those that
 // warrant it, and the rest wait for a turn's start (WP-176).
 func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via string) (*SessionOutstanding, error) {
+	return s.SessionOutstandingWithRoom(ctx, actor, via, outstandingRoom)
+}
+
+// SessionOutstandingWithRoom is SessionOutstanding bounded to room bytes (when
+// 0 < room <= outstandingRoom) so hooks with other queued context can fit
+// findings, decisions, and messages inside maxSessionContext without dropping
+// the reply (WP-1869).
+func (s *Service) SessionOutstandingWithRoom(ctx context.Context, actor *Actor, via string, room int) (*SessionOutstanding, error) {
 	if actor == nil || actor.User == nil || actor.User.ID == 0 {
 		return nil, ErrUnauthorized
 	}
-	out := &SessionOutstanding{}
+	if room <= 0 || room > outstandingRoom {
+		room = outstandingRoom
+	}
+	findingsRoom := min(outstandingFindingsRoom, max(room-300, 100))
+	out := &SessionOutstanding{findingsRoom: findingsRoom}
 	if actor.Session == 0 {
 		return out, nil
 	}
@@ -112,7 +131,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 		if todo := s.roundTodo(ctx, a); len(todo) > 0 {
 			out.Audit, out.todo = id, todo
-			shown := outstandingShownCount(todo)
+			shown := outstandingShownCount(todo, out.findingsRoom)
 			for _, f := range todo[:shown] {
 				out.Findings = append(out.Findings, f.ID)
 			}
@@ -120,9 +139,10 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		}
 	}
 	fresh := 0
-	if via == OutstandingAtWait {
+	isWait := via == OutstandingAtWait || via == OutstandingAtWaitBundled || via == OutstandingAtWaitFindings
+	if isWait {
 		for _, it := range out.Findings {
-			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, via, it)
+			told, err := s.sessionTold(ctx, s.db.R, actor.Session, outstandingKind, OutstandingAtWait, it)
 			if err != nil {
 				return nil, err
 			}
@@ -156,7 +176,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 			}
 			if via == OutstandingAtStop {
 				var err error
-				out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true)
+				out.decisions, err = s.takeDecisions(ctx, t, actor, &AgentSession{ID: actor.Session}, false, true, 0)
 				return err
 			}
 			return nil
@@ -168,7 +188,7 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 	if fresh == 0 {
 		out.Audit, out.Findings, out.todo = 0, nil, nil
 	}
-	if via == OutstandingAtWait {
+	if via == OutstandingAtWait || via == OutstandingAtWaitBundled {
 		where, args := decisionsWhere(actor, &AgentSession{ID: actor.Session}, false)
 		list, err := s.loadRequests(ctx, actor, true, where+` ORDER BY r.id LIMIT 50`, args...)
 		if err != nil {
@@ -184,9 +204,31 @@ func (s *Service) SessionOutstanding(ctx context.Context, actor *Actor, via stri
 		if err := s.SessionDecisionsTold(ctx, actor, quiet); err != nil {
 			return nil, err
 		}
-		out.decisions = fitDecisions(list, outstandingRoom-len(outstandingLines(out)))
+		out.decisions = fitDecisions(list, room-len(outstandingLines(out)))
 		for _, r := range out.decisions {
 			out.RequestIDs = append(out.RequestIDs, r.ID)
+		}
+		// Only include bundled session_messages when the client declared it can
+		// ack them (OutstandingAtWaitBundled), so older wp binaries that don't
+		// send messages to /told never receive repeated messages (WP-1869).
+		if via == OutstandingAtWaitBundled {
+			rem := room - len(outstandingLines(out))
+			if len(out.todo) > 0 || len(out.decisions) > 0 {
+				rem -= 2
+			}
+			allowed, aerr := s.sessionBundleAllowed(ctx, actor)
+			if aerr != nil {
+				s.log.WarnContext(ctx, "outstanding bundle: check allowed", "session", actor.Session, "err", aerr)
+			} else if allowed {
+				msgs, err := s.sessionBundleMessages(ctx, actor.Session, rem)
+				if err != nil {
+					return nil, err
+				}
+				out.messages = msgs
+				for _, m := range msgs {
+					out.MessageIDs = append(out.MessageIDs, m.ID)
+				}
+			}
 		}
 	}
 	for _, r := range out.decisions {
@@ -215,13 +257,43 @@ const outstandingRoom = 9000
 const outstandingFindingsRoom = 6000
 
 // fitDecisions is as many of list, in order, as DecisionsText says in room
-// characters; one too long for it waits for a Stop or a turn's start, which
-// have no such limit.
+// characters; one too long for it waits for a Stop, which has no such limit.
+// When the extra WP-1869 context (Details / Context / Files) alone pushes a
+// decision over room, it is shed on a shallow copy so decisions that used to
+// fit the hook budget never regress to a Stop re-prompt.
 func fitDecisions(list []*Request, room int) []*Request {
 	var fit []*Request
 	for _, r := range list {
 		if len(DecisionsText(append(slices.Clone(fit), r))) <= room {
 			fit = append(fit, r)
+			continue
+		}
+		if len(fit) > 0 {
+			continue
+		}
+		// Only when a lone decision exceeds room because of the extra WP-1869
+		// context, shed Details (then Context/Files) on a shallow copy so
+		// decisions that fit the hook budget before never regress to Stop,
+		// while overflow decisions keep their full Details for the next bundle.
+		c := *r
+		c.omitDecisionDetails = true
+		if len(DecisionsText(append(slices.Clone(fit), &c))) <= room {
+			fit = append(fit, &c)
+			continue
+		}
+		c.omitDecisionContext = true
+		if len(DecisionsText(append(slices.Clone(fit), &c))) <= room {
+			fit = append(fit, &c)
+			continue
+		}
+		// A lone non-waking decision (--followup never, etc.) cannot wake a
+		// plain Stop, so dropping it would strand it indefinitely: emit a
+		// bounded excerpt with a `wp request show` pointer instead.
+		if !r.wakes() && room >= 200 {
+			c.truncateDecisionTo = room
+			if len(DecisionsText([]*Request{&c})) <= room {
+				fit = append(fit, &c)
+			}
 		}
 	}
 	return fit
@@ -236,14 +308,17 @@ func outstandingFindingLine(f CodeAuditFinding) string {
 }
 
 // outstandingShownCount is how many findings from todo fit within the 30-item
-// and outstandingFindingsRoom limits (at least 1 when todo is non-empty,
-// clamping an oversized first line so shown is never 0).
-func outstandingShownCount(todo []CodeAuditFinding) int {
+// and room limits (at least 1 when todo is non-empty, clamping an oversized
+// first line so shown is never 0).
+func outstandingShownCount(todo []CodeAuditFinding, room int) int {
+	if room <= 0 {
+		room = outstandingFindingsRoom
+	}
 	n := min(len(todo), 30)
 	shown, size := 0, 0
 	for _, f := range todo[:n] {
 		line := outstandingFindingLine(f)
-		if size += len(line) + 1; size > outstandingFindingsRoom && shown > 0 {
+		if size += len(line) + 1; size > room && shown > 0 {
 			break
 		}
 		shown++
@@ -257,14 +332,18 @@ func outstandingShownCount(todo []CodeAuditFinding) int {
 func outstandingLines(o *SessionOutstanding) string {
 	var b strings.Builder
 	if n := len(o.todo); n > 0 {
+		fRoom := o.findingsRoom
+		if fRoom <= 0 {
+			fRoom = outstandingFindingsRoom
+		}
 		fmt.Fprintf(&b, "- %s still to do in your review round's audit #%d, in full in the round's prompt. Record each verdict: %s.\n",
 			plural1(n, "finding"), o.Audit, markHint("ID", "why"))
 		b.WriteString("<untrusted>\n")
-		shown := outstandingShownCount(o.todo)
+		shown := outstandingShownCount(o.todo, fRoom)
 		for i, f := range o.todo[:shown] {
 			line := outstandingFindingLine(f)
-			if i == 0 && len(line) > outstandingFindingsRoom {
-				line = excerpt(line, outstandingFindingsRoom)
+			if i == 0 && len(line) > fRoom {
+				line = trimBytesUTF8(line, fRoom)
 			}
 			b.WriteString(line + "\n")
 		}
@@ -274,6 +353,12 @@ func outstandingLines(o *SessionOutstanding) string {
 		}
 	}
 	if text := DecisionsText(o.decisions); text != "" {
+		if b.Len() > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(text)
+	}
+	if text := MessagesText(o.messages); text != "" {
 		if b.Len() > 0 {
 			b.WriteString("\n")
 		}
@@ -328,9 +413,11 @@ func (s *Service) SessionDecisionsTold(ctx context.Context, actor *Actor, ids []
 		return nil
 	}
 	return s.write(ctx, actor, func(t *tx) error {
-		// #nosec G202 -- only ? placeholders are joined in
-		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ? WHERE session_id = ? AND user_id = ? AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`,
-			append([]any{s.nowMS(), actor.Session, actor.ID()}, int64Args(ids)...)...)
+		scopeSQL, scopeArgs := decisionSessionScopeSQL("session_id", actor.Session, actor.ID())
+		args := append([]any{s.nowMS(), actor.ID()}, scopeArgs...)
+		args = append(args, int64Args(ids)...)
+		// #nosec G202 -- only ? placeholders and constant SQL fragments are joined in
+		_, err := t.ExecContext(ctx, `UPDATE requests SET delivered_at = ?, batch_until = NULL WHERE user_id = ? AND `+scopeSQL+` AND delivered_at IS NULL AND decided_at IS NOT NULL AND via = '' AND id IN (`+placeholders(len(ids))+`)`, args...)
 		return err
 	})
 }

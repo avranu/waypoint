@@ -1182,6 +1182,10 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 		fid := d.ref.forge.ID
 		for _, run := range d.active {
 			jobs := d.jobs[run.ID]
+			// A run that failed and has only blocked jobs left (WP-2218) is
+			// shown with its failure, but its blocked jobs can never start:
+			// they are neither waiting nor scheduled.
+			stuck := runTerminalFailed(jobs)
 			ref := s.ciRef(snap, d, v.ok, v.key, run, true, ActionTask{})
 			runIx := len(b.Runs)
 			cr := CIRun{CIRef: ref, Jobs: len(jobs), Status: run.Status}
@@ -1190,6 +1194,8 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 				switch {
 				case j.Status == "running":
 					cr.Running++
+				case stuck && j.Status == "blocked":
+					cr.Done++
 				case j.Status == "waiting" || j.Status == "blocked":
 					cr.Waiting++
 				case j.Status == "failure":
@@ -1198,7 +1204,7 @@ func (s *Service) layoutCIBoard(ctx context.Context, actor *Actor, snap *ciSnaps
 				case !ciPending(j.Status):
 					cr.Done++
 				}
-				if !ciPending(j.Status) || j.Status == "unknown" {
+				if !ciPending(j.Status) || j.Status == "unknown" || stuck {
 					continue
 				}
 				tier := run.tier()

@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -29,7 +30,83 @@ var (
 	// coderabbitOwnRE: findings a CodeRabbit review body holds itself, not
 	// posted inline ("Nitpick comments (1)", lately "Nitpick comments: 1").
 	coderabbitOwnRE = lazyre.New(`(?i)(outside diff range|nitpick|duplicate) comments(?: \(\d+\)|:\s*\d+)`)
+	// coderabbitRateLimitMarkerRE matches CodeRabbit's explicit rate-limit
+	// status marker at the start of a status comment (anchored so quoting the
+	// literal marker inside a walkthrough or review comment does not trip
+	// rate-limit detection).
+	coderabbitRateLimitMarkerRE = lazyre.New(`(?i)^\s*<!-- This is an auto-generated comment: rate limited by coderabbit\.ai -->`)
+	// coderabbitLeadingStatusRE matches any CodeRabbit auto-generated status
+	// comment header at the start of a comment (excluding review/inline bodies
+	// that quote rate-limit headings from a diff).
+	coderabbitLeadingStatusRE = lazyre.New(`(?i)^\s*(?:<!-- This is an auto-generated comment: [^>]*by coderabbit\.ai -->|<!-- coderabbit-ai-generated\b)`)
+	// coderabbitSummaryMarkerRE matches CodeRabbit's ordinary walkthrough
+	// comment so a PR that changes rate-limiting code doesn't trip detection.
+	coderabbitSummaryMarkerRE = lazyre.New(`(?i)<!-- This is an auto-generated comment: summarize by coderabbit\.ai -->`)
+	// coderabbitRateLimitHeadingRE matches CodeRabbit's explicit rate-limit
+	// section headings inside status comments.
+	coderabbitRateLimitHeadingRE = lazyre.New(`(?im)^>?\s*#{1,3}\s*(?:rate limit exceeded|review limit reached|review rate limited)\b`)
+	coderabbitRateLimitWaitRE    = lazyre.New(`(?i)\b(?:wait|in|after)\s+\*{0,2}(?:(\d+)\s+hours?(?:\s*(?:,|and)?\s*(\d+)\s+minutes?)?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+minutes?(?:\s*(?:,|and)?\s*(\d+)\s+seconds?)?|(\d+)\s+seconds?)\*{0,2}`)
 )
+
+// isCodeRabbitBotLogin reports whether login is CodeRabbit's exact bot account.
+func isCodeRabbitBotLogin(login string) bool {
+	return strings.EqualFold(login, "coderabbitai") || strings.EqualFold(login, "coderabbitai[bot]")
+}
+
+// codeRabbitCommentText returns the unwrapped CodeRabbit comment text when a
+// comment authored by author on f genuinely came from CodeRabbit (directly or
+// relayed by f.MirrorAccount as a top-level comment).
+func codeRabbitCommentText(f *Forge, author, body string) (string, bool) {
+	if isCodeRabbitBotLogin(author) {
+		return body, true
+	}
+	if f != nil && f.MirrorAccount != "" && strings.EqualFold(author, f.MirrorAccount) {
+		r, ok := parseRelay(body)
+		if ok && isCodeRabbitBotLogin(r.author) && r.path == "" {
+			return r.text, true
+		}
+	}
+	return "", false
+}
+
+// codeRabbitRateLimitWait reports whether text is a CodeRabbit rate-limit
+// status comment and, if so, how long CodeRabbit asked to wait (defaulting to
+// 60 minutes when no explicit duration is stated; explicit reports whether a
+// duration was parsed from the text).
+func codeRabbitRateLimitWait(text string) (wait time.Duration, limited, explicit bool) {
+	if coderabbitSummaryMarkerRE.MatchString(text) {
+		return 0, false, false
+	}
+	isLimit := coderabbitRateLimitMarkerRE.MatchString(text) ||
+		(coderabbitLeadingStatusRE.MatchString(text) && coderabbitRateLimitHeadingRE.MatchString(text))
+	if !isLimit {
+		return 0, false, false
+	}
+	const defaultWait = time.Hour
+	const maxWait = 6 * time.Hour
+	if m := coderabbitRateLimitWaitRE.FindStringSubmatch(text); m != nil {
+		var h, min, sec int
+		switch {
+		case m[1] != "":
+			h, _ = strconv.Atoi(m[1])
+			min, _ = strconv.Atoi(m[2])
+			sec, _ = strconv.Atoi(m[3])
+		case m[4] != "":
+			min, _ = strconv.Atoi(m[4])
+			sec, _ = strconv.Atoi(m[5])
+		case m[6] != "":
+			sec, _ = strconv.Atoi(m[6])
+		}
+		d := time.Duration(h)*time.Hour + time.Duration(min)*time.Minute + time.Duration(sec)*time.Second
+		if d > 0 {
+			if d > maxWait {
+				return maxWait, true, true
+			}
+			return d, true, true
+		}
+	}
+	return defaultWait, true, false
+}
 
 // relayed is a mirror's copy of a comment made on the other forge.
 type relayed struct {

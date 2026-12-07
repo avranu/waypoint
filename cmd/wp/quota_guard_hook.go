@@ -7,7 +7,9 @@ import (
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"git.jmann.me/claude/waypoint/internal/lazyre"
@@ -119,6 +121,15 @@ type guardLocal struct {
 	// session they attached to, say), so it is theirs: only the idle rule
 	// applies until automation prompts it again.
 	Person bool `json:"person,omitempty"`
+}
+
+// guardCron is one prompt scheduled by CronCreate or ScheduleWakeup.
+type guardCron struct {
+	ID        string    `json:"id,omitempty"`
+	Sum       string    `json:"sum"`
+	At        time.Time `json:"at"`
+	FireAt    time.Time `json:"fire_at,omitzero"`
+	Recurring bool      `json:"recurring,omitempty"`
 }
 
 // guardTrip is one tell or stop, queued for the next pulse.
@@ -345,6 +356,90 @@ func guardUnusualModel(model string, usual []string, prices []burnPrice) bool {
 	return known && p.Output > top
 }
 
+// maxGuardCrons bounds the per-session scheduled-prompt list in burn state
+// (same bounded-list pattern as guardTrips); cronMaxAge gives 1 day of slack
+// past Claude Code's 7-day cron expiry; cronFireSkew allows small clock/timer
+// skew when matching a one-shot's scheduled FireAt.
+const (
+	maxGuardCrons = 64
+	cronMaxAge    = 8 * 24 * time.Hour
+	cronFireSkew  = 5 * time.Second
+)
+
+// guardNoteScheduledTool records CronCreate / ScheduleWakeup prompts and
+// removes CronDelete ids on st.Crons so scheduled wake-ups are recognised
+// even when the transcript read is behind its budget or unavailable, without
+// touching st.Guard or its LastCost baseline.
+func guardNoteScheduledTool(in *hookEventInput, st *burnState, now time.Time) bool {
+	switch in.ToolName {
+	case "CronCreate", "ScheduleWakeup":
+		var ti struct {
+			Prompt    string `json:"prompt"`
+			Recurring *bool  `json:"recurring"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) != nil || strings.TrimSpace(ti.Prompt) == "" {
+			return false
+		}
+		recurring := in.ToolName == "CronCreate"
+		if ti.Recurring != nil {
+			recurring = *ti.Recurring
+		}
+		var tr struct {
+			ID         string `json:"id"`
+			Recurring  *bool  `json:"recurring"`
+			NextFireAt int64  `json:"nextFireAt"`
+		}
+		if len(in.ToolResponse) > 0 && json.Unmarshal(in.ToolResponse, &tr) == nil && tr.Recurring != nil && in.ToolName == "CronCreate" {
+			recurring = *tr.Recurring
+		}
+		var fireAt time.Time
+		// Only record FireAt when the tool reports nextFireAt directly:
+		// ScheduleWakeup clamps delaySeconds (e.g. [60, 3600]s) and can align
+		// or jitter wake-ups, so computing FireAt from requested delaySeconds
+		// would miss an earlier fire and treat it as a person typing (2902.3 / 2903.3).
+		if !recurring && tr.NextFireAt > 0 {
+			fireAt = time.UnixMilli(tr.NextFireAt)
+		}
+		st.Crons = pruneGuardCrons(st.Crons, now)
+		st.Crons = append(st.Crons, guardCron{ID: tr.ID, Sum: promptSum(ti.Prompt), At: now, FireAt: fireAt, Recurring: recurring})
+		if len(st.Crons) > maxGuardCrons {
+			st.Crons = st.Crons[len(st.Crons)-maxGuardCrons:]
+		}
+		return true
+	case "CronDelete":
+		if len(st.Crons) == 0 {
+			return false
+		}
+		var ti struct {
+			ID string `json:"id"`
+		}
+		if json.Unmarshal(in.ToolInput, &ti) != nil || ti.ID == "" {
+			return false
+		}
+		before := len(st.Crons)
+		st.Crons = slices.DeleteFunc(st.Crons, func(cr guardCron) bool { return cr.ID == ti.ID })
+		return len(st.Crons) != before
+	}
+	return false
+}
+
+func pruneGuardCrons(crons []guardCron, now time.Time) []guardCron {
+	if len(crons) == 0 {
+		return nil
+	}
+	var kept []guardCron
+	for _, cr := range crons {
+		ref := cr.At
+		if !cr.FireAt.IsZero() && cr.FireAt.After(ref) {
+			ref = cr.FireAt
+		}
+		if now.Sub(ref) <= cronMaxAge {
+			kept = append(kept, cr)
+		}
+	}
+	return kept
+}
+
 // guardBurn is the guard's part of the burn hook, under the burn state's
 // lock: text to tell, stop to stop now. It writes the session's pulse file
 // and queues the trip.
@@ -370,7 +465,7 @@ func (c *cli) guardBurn(in *hookEventInput, st *burnState, prices []burnPrice) (
 	before, _ := json.Marshal(st.Guard)
 	defer func() {
 		after, _ := json.Marshal(st.Guard)
-		changed = string(before) != string(after)
+		changed = fresh || string(before) != string(after)
 	}()
 	keys := splitKeys(os.Getenv("WP_TASK"))
 	task := ""
@@ -483,15 +578,18 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 // server doesn't take pulses (the caller pulls the pause instead).
 func (c *cli) pulse() bool {
 	trips, putBack := c.takeGuardTrips()
-	body := map[string]any{"machine": machineName(), "sessions": c.guardSessions(time.Now()), "trips": trips}
+	startedAt := bundleNow()
+	sessions := c.guardSessions(time.Now())
+	body := map[string]any{"machine": machineName(), "sessions": sessions, "trips": trips}
 	b, err := c.call("POST", "/api/v1/sessions/pulse", body)
 	if err != nil {
 		putBack()
 		return false
 	}
 	var r struct {
-		Pause json.RawMessage `json:"pause"`
-		Guard json.RawMessage `json:"guard"`
+		Pause   json.RawMessage `json:"pause"`
+		Guard   json.RawMessage `json:"guard"`
+		Pending []string        `json:"pending"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -500,6 +598,15 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
+	if r.Pending != nil {
+		sent := make([]string, 0, len(sessions))
+		for _, s := range sessions {
+			if sid, _ := s["session"].(string); sid != "" {
+				sent = append(sent, sid)
+			}
+		}
+		c.noteBundlePulse(sent, r.Pending, startedAt)
+	}
 	return true
 }
 
@@ -516,6 +623,40 @@ func spawnGuardPulse() {
 	}
 }
 
+// startPromptSumEnv carries the PromptSum of an unattended background
+// session's CLI launch prompt (claude --bg -- PROMPT). Any prompt matching
+// this digest stays automation's (including if resubmitted on a stopped
+// session), while a person who attaches (claude attach / --rc) and types a
+// new prompt carries the session on.
+// headlessJobEnv marks headless non-agent runner jobs (command, pre-task,
+// objective) where nobody can type without altering slot_cpu / slot_narrow's
+// inRunnerJob semantics.
+const (
+	startPromptSumEnv = "WAYPOINT_START_PROMPT_SUM"
+	headlessJobEnv    = "WAYPOINT_HEADLESS"
+)
+
+// applyGuardPrompt updates g for one prompt and writes any refusal.
+func applyGuardPrompt(g *guardLocal, policy *guardPolicyCopy, hold *guardHoldCopy, now time.Time, cost float64, byAutomation bool, refusal *string) bool {
+	if byAutomation {
+		if g.Stopped != "" {
+			if g.stopStands(policy, hold, now, cost) {
+				*refusal = guardStopRefusal(g.Stopped)
+				return false
+			}
+			g.Stopped, g.StopModel = "", ""
+		}
+		if g.AutoAt.IsZero() || g.Person {
+			g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost, g.Told = now, cost, now, cost, 0, nil
+		}
+		g.Person = false
+		return true
+	}
+	g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Told, g.Person = now, cost, "", "", nil, true
+	g.AutoAt, g.AutoCost, g.ModelCost = time.Time{}, 0, 0
+	return true
+}
+
 // guardPrompt notes a prompt for the guard's counts: an autopilot prompt
 // gives the session new work (the counts start again), a person's prompt
 // takes it back (and lifts a stop). The refusal: a prompt automation
@@ -523,57 +664,340 @@ func spawnGuardPulse() {
 func (c *cli) guardPrompt(session string, byAutomation bool) (refusal string) {
 	now := burnNow()
 	policy, hold := c.guardNow(now)
+	ran := false
 	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
+		cost := st.Tree.totals().Cost
+		if st.Guard == nil {
+			st.Guard = &guardLocal{LastCost: cost}
+		}
+		return applyGuardPrompt(st.Guard, policy, hold, now, cost, byAutomation, &refusal)
+	})
+	if !ran && c.burnPath(session) != "" {
+		// Burn lock timed out: refuse from an unlocked snapshot and leave the
+		// prompt's outcome for the next lock holder (see guardDeferred).
+		st, _ := c.readBurnSnapshot(session, policy, hold)
+		if byAutomation {
+			if rule := burnStopRule(&st, policy, hold, now); rule != "" {
+				return guardStopRefusal(rule)
+			}
+		}
+		c.deferGuardPrompt(session, guardDeferred{At: now, ByAuto: byAutomation, Apply: true})
+	}
+	return refusal
+}
+
+// guardStopRefusal is what a prompt from automation is told when the guard
+// stopped the session under rule.
+func guardStopRefusal(rule string) string {
+	return "Quota guard: this session was stopped (" + rule + "), so it takes no prompts from automation." + guardStopTail
+}
+
+// guardDeferred is one prompt's outcome that the prompt hook decided while
+// another hook held the session's burn lock (the burn hook holds it while it
+// reads the transcript). It is left beside the burn state as
+// <id>.json.deferred.<nanos>-<nonce> and applied by the next lock holder
+// (withBurnState) and by unlocked readers (readBurnSnapshot), so a delivered
+// one-shot cron is still used up and the guard's counts still move: a
+// person's prompt lifts a stop, automation's starts the counts again
+// (2888.5 / c8273).
+type guardDeferred struct {
+	At     time.Time `json:"at"`
+	ByAuto bool      `json:"by_auto,omitempty"`
+	// Apply: run applyGuardPrompt for this prompt, as the locked path would.
+	Apply bool `json:"apply,omitempty"`
+	// CronSum / CronAt: the one-shot cron this prompt delivered, to use up.
+	CronSum string    `json:"cron_sum,omitempty"`
+	CronAt  time.Time `json:"cron_at,omitzero"`
+}
+
+const guardDeferredMark = ".deferred."
+
+var guardDeferredSeq atomic.Uint64
+
+// nextGuardDeferredKey chooses a (stamp, seq) pair strictly greater than any
+// pending deferred prompt file beside path and monotonic within this process,
+// so pendingGuardPrompts applies outcomes in submission order even when two
+// prompts share the same timestamp (frozen clock, coarse timer, or NTP step).
+func nextGuardDeferredKey(path string, at time.Time) (int64, uint64) {
+	stamp := max(at.UnixNano(), 0)
+	seq := guardDeferredSeq.Add(1)
+	prefix := path + guardDeferredMark
+	files, _ := filepath.Glob(prefix + "*")
+	var maxStamp int64
+	var maxSeq uint64
+	var haveExisting bool
+	for _, f := range files {
+		rest := strings.TrimPrefix(f, prefix)
+		parts := strings.SplitN(rest, "-", 3)
+		if len(parts) < 2 {
+			continue
+		}
+		fStamp, err := strconv.ParseInt(parts[0], 10, 64)
+		if err != nil {
+			continue
+		}
+		var fSeq uint64
+		if len(parts) == 3 {
+			fSeq, _ = strconv.ParseUint(parts[1], 10, 64)
+		}
+		if !haveExisting || fStamp > maxStamp || (fStamp == maxStamp && fSeq > maxSeq) {
+			maxStamp, maxSeq, haveExisting = fStamp, fSeq, true
+		}
+	}
+	if haveExisting {
+		if stamp < maxStamp {
+			stamp = maxStamp
+			if seq <= maxSeq {
+				seq = maxSeq + 1
+			}
+		} else if stamp == maxStamp && seq <= maxSeq {
+			seq = maxSeq + 1
+		}
+	}
+	return stamp, seq
+}
+
+// deferGuardPrompt leaves d for the next holder of the session's burn lock.
+func (c *cli) deferGuardPrompt(session string, d guardDeferred) {
+	path := c.burnPath(session)
+	if path == "" {
+		return
+	}
+	b, err := json.Marshal(d)
+	if err != nil {
+		return
+	}
+	stamp, seq := nextGuardDeferredKey(path, d.At)
+	name := fmt.Sprintf("%s%s%020d-%020d-%s", path, guardDeferredMark, stamp, seq, newNonce())
+	// The temporary name sits outside the glob pendingGuardPrompts reads, so
+	// a reader never sees a half-written outcome.
+	_ = os.MkdirAll(filepath.Dir(name), 0o700)
+	tmp := filepath.Join(filepath.Dir(name), ".tmp-"+filepath.Base(name))
+	if os.WriteFile(tmp, b, 0o600) == nil {
+		_ = os.Rename(tmp, name)
+	}
+}
+
+// pendingGuardPrompts lists the deferred prompt outcomes beside the burn
+// state at path, oldest first: files are every one found (an unreadable one
+// too, so it is cleared), ds the readable outcomes.
+func pendingGuardPrompts(path string) (files []string, ds []guardDeferred) {
+	files, _ = filepath.Glob(path + guardDeferredMark + "*")
+	slices.Sort(files)
+	for _, f := range files {
+		var d guardDeferred
+		if readJSON(f, &d) == nil {
+			ds = append(ds, d)
+		}
+	}
+	return files, ds
+}
+
+// applyGuardDeferred applies deferred prompt outcomes to st, in order.
+func applyGuardDeferred(st *burnState, ds []guardDeferred, policy *guardPolicyCopy, hold *guardHoldCopy) {
+	for _, d := range ds {
+		if d.CronSum != "" {
+			if i := slices.IndexFunc(st.Crons, func(cr guardCron) bool {
+				return !cr.Recurring && cr.Sum == d.CronSum && cr.At.Equal(d.CronAt)
+			}); i >= 0 {
+				st.Crons = slices.Delete(st.Crons, i, i+1)
+			}
+		}
+		if d.Apply {
+			cost := st.Tree.totals().Cost
+			if st.Guard == nil {
+				st.Guard = &guardLocal{LastCost: cost}
+			}
+			var refusal string
+			applyGuardPrompt(st.Guard, policy, hold, d.At, cost, d.ByAuto, &refusal)
+		}
+	}
+}
+
+// readBurnSnapshot reads the session's burn state without its lock, with
+// any deferred prompt outcomes applied; ok is false when the state file
+// can't be read.
+func (c *cli) readBurnSnapshot(session string, policy *guardPolicyCopy, hold *guardHoldCopy) (st burnState, ok bool) {
+	path := c.burnPath(session)
+	if path == "" {
+		return st, false
+	}
+	ok = readJSON(path, &st) == nil
+	if st.Tree == nil {
+		st.Tree = newBurnTree()
+	}
+	if _, ds := pendingGuardPrompts(path); len(ds) > 0 {
+		applyGuardDeferred(&st, ds, policy, hold)
+	}
+	return st, ok
+}
+
+// burnStopRule is the rule that stopped st's session, if one did and the
+// guard as it is now still calls for it.
+func burnStopRule(st *burnState, policy *guardPolicyCopy, hold *guardHoldCopy, now time.Time) string {
+	if st.Guard == nil || st.Guard.Stopped == "" || !st.Guard.stopStands(policy, hold, now, st.Tree.totals().Cost) {
+		return ""
+	}
+	return st.Guard.Stopped
+}
+
+// guardCronDue: cr is a scheduled prompt with digest sum that may be firing
+// at now. A one-shot with a known FireAt cannot fire early, so an earlier
+// prompt with the same text is a person typing and must not consume it.
+func guardCronDue(cr guardCron, sum string, now time.Time) bool {
+	return cr.Sum == sum && (cr.Recurring || cr.FireAt.IsZero() || !now.Before(cr.FireAt.Add(-cronFireSkew)))
+}
+
+// guardUserPrompt notes a prompt that was neither an autopilot prompt nor
+// Waypoint's own housekeeping. Inside a headless runner job (!personCanType:
+// inRunnerJob or WAYPOINT_HEADLESS) no person can type, so every prompt is
+// automation's. Scheduled wake-ups (CronCreate / ScheduleWakeup) and any
+// prompt matching startPromptSumEnv (including a resubmitted launch prompt)
+// also stay automation's; when that refuses one on a stopped session, the
+// refusal says so (guardMatchRefusal), since a person may have typed the same
+// words. A nested session (nestedSession: a `claude -p` an agent ran) under
+// WAYPOINT_UNATTENDED / WAYPOINT_FOLLOWUP keeps its first prompt automation's. Any other prompt is a person typing,
+// including the first one into an autopilot tmux/--rc session or an attached
+// background session (2902.11 / 3081.4): it takes the session back and lifts
+// any stop.
+func (c *cli) guardUserPrompt(session, prompt string) (refusal string, byAuto bool) {
+	if !personCanType() {
+		return c.guardPrompt(session, true), true
+	}
+	sum := promptSum(prompt)
+	startSum := os.Getenv(startPromptSumEnv)
+	// A fresh nested session that inherited the unattended marks keeps its
+	// first prompt automation's; nobody types into it.
+	nested := (os.Getenv("WAYPOINT_FOLLOWUP") != "" || os.Getenv("WAYPOINT_UNATTENDED") == "1") && nestedSession(session)
+	now := burnNow()
+	policy, hold := c.guardNow(now)
+	ran := false
+	c.withBurnState(session, func(st *burnState) bool {
+		ran = true
 		cost := st.Tree.totals().Cost
 		if st.Guard == nil {
 			st.Guard = &guardLocal{LastCost: cost}
 		}
 		g := st.Guard
-		if byAutomation {
-			if g.Stopped != "" {
-				if g.stopStands(policy, hold, now, cost) {
-					refusal = "Quota guard: this session was stopped (" + g.Stopped + "), so it takes no prompts from automation." + guardStopTail
-					return false
-				}
-				g.Stopped, g.StopModel = "", ""
+		pruned := pruneGuardCrons(st.Crons, now)
+		cronMutated := len(pruned) != len(st.Crons)
+		st.Crons = pruned
+		if idx := slices.IndexFunc(st.Crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) }); idx >= 0 {
+			byAuto = true
+			cr := st.Crons[idx]
+			changed := false
+			if c.guardActive(session) || g.Stopped != "" {
+				changed = applyGuardPrompt(g, policy, hold, now, cost, true, &refusal)
 			}
-			if g.AutoAt.IsZero() || g.Person {
-				g.AutoAt, g.AutoCost, g.ProgAt, g.ProgCost, g.ModelCost, g.Told = now, cost, now, cost, 0, nil
+			if refusal != "" {
+				refusal = guardMatchRefusal(refusal)
 			}
-			g.Person = false
-			return true
+			// Only consume a one-shot once it is actually delivered (refusal == "");
+			// while a stop refuses it, keep the record so a person typing the same
+			// text cannot delete it and let the real wake-up later lift the stop
+			// (2895.1 / 2902.8).
+			if !cr.Recurring && refusal == "" {
+				st.Crons = slices.Delete(st.Crons, idx, idx+1)
+				cronMutated = true
+			}
+			return changed || cronMutated
 		}
-		g.PersonAt, g.PersonCost, g.Stopped, g.StopModel, g.Told, g.Person = now, cost, "", "", nil, true
-		g.AutoAt, g.AutoCost, g.ModelCost = time.Time{}, 0, 0
-		return true
+		switch {
+		case startSum != "" && startSum == sum:
+			byAuto = true
+		case nested:
+			byAuto = g.AutoAt.IsZero() && !g.Person && g.Stopped == ""
+		}
+		changed := applyGuardPrompt(g, policy, hold, now, cost, byAuto, &refusal)
+		if refusal != "" {
+			refusal = guardMatchRefusal(refusal)
+		}
+		return changed || cronMutated
 	})
-	return refusal
+	if !ran && c.burnPath(session) != "" {
+		// Burn lock timed out: decide from an unlocked snapshot, as the locked
+		// path above would, so definite automation (resubmitted launch prompt
+		// or due scheduled cron) is still refused on a stopped session and a
+		// fresh unattended session keeps its Unattended mark (2902.4). What
+		// the locked path would have written (the delivered one-shot used up,
+		// the guard's counts moved, a person's prompt lifting a stop) is left
+		// for the next lock holder (guardDeferred, c8273).
+		st, readOK := c.readBurnSnapshot(session, policy, hold)
+		d := guardDeferred{At: now, Apply: true}
+		crons := pruneGuardCrons(st.Crons, now)
+		idx := slices.IndexFunc(crons, func(cr guardCron) bool { return guardCronDue(cr, sum, now) })
+		switch {
+		case idx >= 0 || (startSum != "" && startSum == sum):
+			if rule := burnStopRule(&st, policy, hold, now); rule != "" {
+				return guardMatchRefusal(guardStopRefusal(rule)), true
+			}
+			d.ByAuto = true
+			if idx >= 0 {
+				cr := crons[idx]
+				d.Apply = c.guardActive(session) || (st.Guard != nil && st.Guard.Stopped != "")
+				if !cr.Recurring {
+					d.CronSum, d.CronAt = cr.Sum, cr.At
+				}
+			}
+		case nested:
+			d.ByAuto = !readOK || st.Guard == nil || (st.Guard.AutoAt.IsZero() && !st.Guard.Person && st.Guard.Stopped == "")
+		}
+		c.deferGuardPrompt(session, d)
+		return "", d.ByAuto
+	}
+	return refusal, byAuto
 }
 
-// personCanType: a person can type into this session — their own (a task
-// session they started with wp start has WP_TASK, and is still theirs), or
-// an autopilot session in tmux (WAYPOINT_SESSION) they may attach to. Into
-// a runner's job (claude -p: unattended or a follow-up, no
-// WAYPOINT_SESSION) nobody types: its prompts are all automation's.
-func personCanType() bool {
-	if os.Getenv("WAYPOINT_SESSION") != "" {
-		return true
+// nestedSession: session was started from a command another Claude Code
+// session ran (a `claude -p` an agent started), so nobody types into it. Every
+// command a session runs carries its id (WAYPOINT_SESSION, which
+// rememberSession writes to CLAUDE_ENV_FILE, and CLAUDE_CODE_SESSION_ID), and a
+// child inherits it, while a session's own hooks see neither, or their own id:
+// Waypoint's launchers drop both (sessionEnv, bgSessionEnv) or set the new
+// session's (autopilotEnv). This is what lets a person's first prompt into an
+// autopilot or attached session count as theirs (2902.11 / 3081.4). A session
+// autopilot cleared (/clear: a new id under the old WAYPOINT_SESSION) reads as
+// nested until its first prompt, as every fresh unattended session used to.
+func nestedSession(session string) bool {
+	for _, k := range []string{"WAYPOINT_SESSION", "CLAUDE_CODE_SESSION_ID"} {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" && v != session {
+			return true
+		}
 	}
-	return os.Getenv("WAYPOINT_FOLLOWUP") == "" && os.Getenv("WAYPOINT_UNATTENDED") != "1"
+	return false
+}
+
+// guardMatchRefusal is refusal for a prompt that counted as automation's only
+// because its words match a prompt the session scheduled, was started with or
+// was sent: a person may have typed the same words, and other words get
+// through (3081.3).
+func guardMatchRefusal(refusal string) string {
+	return refusal + " If you typed this yourself, put it in other words: it has the same words as a prompt this session scheduled, was started with or was sent by Waypoint, so it counted as automation's."
+}
+
+// personCanType: a person can type into this session — their own (including
+// a wp start task session), an autopilot session in tmux or Remote Control,
+// or a background session they attached to. Into a headless runner job
+// (WAYPOINT_RUNNER_JOB / WAYPOINT_SLOT_WAITS / WAYPOINT_HEADLESS) nobody
+// types: its prompts are all automation's.
+func personCanType() bool {
+	return !inRunnerJob() && os.Getenv(headlessJobEnv) == ""
 }
 
 // guardStopped is the rule that stopped the session, if one did and the
 // guard as it is now still calls for it.
+// Prompt outcomes still waiting for the burn lock count: a person's prompt
+// the lock held up has already lifted the stop.
 func (c *cli) guardStopped(session string) string {
-	path := c.burnPath(session)
-	var st burnState
-	if path == "" || readJSON(path, &st) != nil || st.Guard == nil || st.Guard.Stopped == "" {
+	if c.burnPath(session) == "" {
 		return ""
 	}
 	now := burnNow()
 	policy, hold := c.guardNow(now)
-	if !st.Guard.stopStands(policy, hold, now, st.Tree.totals().Cost) {
+	st, ok := c.readBurnSnapshot(session, policy, hold)
+	if !ok {
 		return ""
 	}
-	return st.Guard.Stopped
+	return burnStopRule(&st, policy, hold, now)
 }

@@ -151,7 +151,14 @@ func (p *runnerProc) execCommand(ctx context.Context, run *jobRun, in commandJob
 	defer cancel()
 	cmd := shellCommand(ctx, in.Command)
 	cmd.Dir = dir
-	cmd.Env = append(jobEnv(os.Environ(), in.Env, in.KeepKeys), runnerSelfEnv(p.allowed)...)
+	extra := make(map[string]string, len(in.Env)+1)
+	for k, v := range in.Env {
+		if !strings.EqualFold(k, headlessJobEnv) {
+			extra[k] = v
+		}
+	}
+	extra[headlessJobEnv] = "1"
+	cmd.Env = append(jobEnv(os.Environ(), extra, in.KeepKeys), runnerSelfEnv(p.allowed)...)
 	cmd.Stdout, cmd.Stderr = run.out, run.out
 	cmd.Stdin = nil
 	setProcGroup(cmd)

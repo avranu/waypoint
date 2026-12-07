@@ -22,6 +22,8 @@ func (s *Server) sessionRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/sessions/current", a(s.currentAgentSession))
 	mux.HandleFunc("POST /api/v1/sessions/outstanding", a(s.sessionOutstanding))
 	mux.HandleFunc("POST /api/v1/sessions/outstanding/told", a(s.sessionOutstandingTold))
+	mux.HandleFunc("POST /api/v1/sessions/bundle", a(s.sessionBundle))
+	mux.HandleFunc("POST /api/v1/sessions/bundle/ack", a(s.sessionBundleAck))
 	mux.HandleFunc("GET /api/v1/sessions/{id}", a(s.getAgentSession))
 	mux.HandleFunc("GET /api/v1/sessions/{id}/follow-up", a(s.getFollowUp))
 	mux.HandleFunc("PUT /api/v1/sessions/{id}/follow-up", a(s.saveFollowUp))
@@ -53,17 +55,36 @@ func (s *Server) currentAgentSession(w http.ResponseWriter, r *http.Request) (an
 }
 
 // sessionOutstanding is the work the calling session can do while it waits on
-// something slow (WP-1571): the PostToolUse hook asks for it.
+// something slow (WP-1571): the PostToolUse hook asks for it. Clients that send
+// {"with_messages":true} also receive bundled session_messages (WP-1869);
+// {"findings_only":true} omits decisions and messages when a parallel hook
+// already claimed the session's bundle.
 func (s *Server) sessionOutstanding(w http.ResponseWriter, r *http.Request) (any, error) {
-	return s.svc.SessionOutstanding(r.Context(), actorFrom(r), core.OutstandingAtWait)
+	var in struct {
+		WithMessages bool `json:"with_messages"`
+		FindingsOnly bool `json:"findings_only"`
+		Room         int  `json:"room"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	via := core.OutstandingAtWait
+	switch {
+	case in.FindingsOnly:
+		via = core.OutstandingAtWaitFindings
+	case in.WithMessages:
+		via = core.OutstandingAtWaitBundled
+	}
+	return s.svc.SessionOutstandingWithRoom(r.Context(), actorFrom(r), via, in.Room)
 }
 
-// sessionOutstandingTold: the wait hook has given the decisions it was sent
-// (request_ids), so they are marked told.
+// sessionOutstandingTold: the wait hook has given the decisions, findings, and
+// bundled messages it was sent, so they are marked told.
 func (s *Server) sessionOutstandingTold(w http.ResponseWriter, r *http.Request) (any, error) {
 	var in struct {
 		Requests []int64  `json:"requests"`
 		Findings []string `json:"findings"`
+		Messages []int64  `json:"messages"`
 	}
 	if err := decode(r, &in); err != nil {
 		return nil, err
@@ -71,7 +92,35 @@ func (s *Server) sessionOutstandingTold(w http.ResponseWriter, r *http.Request) 
 	if err := s.svc.SessionFindingsNamed(r.Context(), actorFrom(r), in.Findings); err != nil {
 		return nil, err
 	}
-	return nil, s.svc.SessionDecisionsTold(r.Context(), actorFrom(r), in.Requests)
+	// SessionBundleAck marks both decided requests and bundled session_messages
+	// delivered under one ownership-checked transaction (shared with /bundle/ack).
+	return nil, s.svc.SessionBundleAck(r.Context(), actorFrom(r), in.Requests, in.Messages)
+}
+
+// sessionBundle returns pending decided requests and unheld Waypoint news for
+// the calling session so active-session hooks can bundle them into tool or
+// pre-invocation context instead of re-prompting at Stop (WP-1869).
+func (s *Server) sessionBundle(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		Room int `json:"room"`
+	}
+	if err := decodeOptional(r, &in); err != nil {
+		return nil, err
+	}
+	return s.svc.SessionBundleWithRoom(r.Context(), actorFrom(r), in.Room)
+}
+
+// sessionBundleAck marks the bundled decisions and messages as delivered once
+// the hook has emitted them to the agent.
+func (s *Server) sessionBundleAck(w http.ResponseWriter, r *http.Request) (any, error) {
+	var in struct {
+		Requests []int64 `json:"requests"`
+		Messages []int64 `json:"messages"`
+	}
+	if err := decode(r, &in); err != nil {
+		return nil, err
+	}
+	return nil, s.svc.SessionBundleAck(r.Context(), actorFrom(r), in.Requests, in.Messages)
 }
 
 // sessionHook takes the events an agent's CLI hooks report, one call for a

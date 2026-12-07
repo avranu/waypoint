@@ -2016,6 +2016,240 @@ func TestGatewayAuditLocalFallbackLimits(t *testing.T) {
 			t.Fatalf("rerun asks %v, want %v", again.Models, asked)
 		}
 	})
+
+	t.Run("no_model_at_bar falls back to local claude/sonnet at elevated bar with Claude author", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		// elevatedAuditBar excludes the Claude author's family normally, so this
+		// exercises the allowSameFamily waiver on no_model_at_bar.
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: elevatedAuditBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "HTTP 503: no model at the quality bar")
+		local := ae.takeOn(box)
+		if job := agentJobOf(t, local); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected claude/sonnet fallback after no_model_at_bar, got %+v", job)
+		}
+		ae.finish(local.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		got := ae.audit(a.ID)
+		if got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q, want done claude/sonnet", got.Status, got.Model)
+		}
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool { return strings.Contains(x.Error, "same-family exclusion waived") }) {
+			t.Errorf("expected same-family waiver note in attempts, got %+v", got.Attempts)
+		}
+	})
+
+	t.Run("no_model_at_bar does not downgrade an explicit bar above Sonnet", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: "claude-opus-5-5"})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": gatewayNoModelAtBar}, "HTTP 503: no model at the quality bar")
+		noMoreJobs(ae, box)
+		if got := ae.audit(a.ID); got.Status == AuditDone || slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("custom bar above sonnet should not downgrade to claude/sonnet: status=%s models=%v", got.Status, got.Models)
+		}
+	})
+
+	t.Run("does not duplicate claude/sonnet when sibling review-round reviewer already runs it", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		// Sibling beside-it Sonnet reviewer already running for round 77.
+		sib, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77:sonnet", purpose: AuditReview,
+			Models: []string{"claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		if job := agentJobOf(t, sibClaim); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected sibling claude/sonnet job, got %+v", job)
+		}
+		// Primary audit for the same round 77 hits a real gateway server fault
+		// (which reaches localAuditFallbackAllowed -> roundHasSiblingModelAudit).
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77", purpose: AuditReview,
+			weakest: trustedAuditBar,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+		// Must NOT queue a second claude/sonnet job while sibling #sib already runs it.
+		noMoreJobs(ae, box)
+		if got := ae.audit(prim.ID); slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("primary audit duplicated claude/sonnet while sibling #%d is running: models=%v", sib.ID, got.Models)
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
+
+	t.Run("sibling with unused claude/sonnet later in chain does not block primary fallback", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		// Sibling finished through the gateway on slot 0 even though claude/sonnet was later in its chain.
+		if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, slot, purpose, request_key, title, owner_id, created_at)
+			VALUES (?, ?, 'me/app', 'branch', 'aaa', ?, 'gateway/deepseek/deepseek-v4.1-flash', '[{"cli":"gateway","model":"audit"},{"cli":"claude","model":"sonnet"}]', 0, ?, 'review-round:78:family:claude', 'Council sibling', ?, ?)`,
+			ae.p.ID, ae.f.ID, AuditDone, AuditReview, ae.admin.User.ID, ae.s.nowMS()); err != nil {
+			t.Fatal(err)
+		}
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:78", purpose: AuditReview,
+			weakest: trustedAuditBar,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+		local := ae.takeOn(box)
+		if job := agentJobOf(t, local); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected claude/sonnet fallback when sibling only ran gateway, got %+v", job)
+		}
+		ae.finish(local.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		if got := ae.audit(prim.ID); got.Status != AuditDone || got.Model != "claude/sonnet" {
+			t.Fatalf("audit = %s model=%q", got.Status, got.Model)
+		}
+	})
+
+	t.Run("explicit chain skips claude/sonnet slot when sibling review-round reviewer already runs it", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		sib, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:79:sonnet", purpose: AuditReview,
+			Models: []string{"claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:79", purpose: AuditReview,
+			Models: []string{"cursor/grok-4.7-high", "claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		c := ae.takeOn(box)
+		if job := agentJobOf(t, c); job.CLI != "cursor" {
+			t.Fatalf("expected cursor first, got %+v", job)
+		}
+		ae.finish(c.ID, "failed", map[string]any{}, "cursor error")
+		// Advancing to slot 1 (claude/sonnet) must skip because sibling #sib already runs claude/sonnet.
+		noMoreJobs(ae, box)
+		got := ae.audit(prim.ID)
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+			return x.Outcome == "skipped" && strings.Contains(x.Error, "sibling review-round audit")
+		}) {
+			t.Fatalf("expected skipped attempt for duplicated claude/sonnet slot (sibling #%d), got %+v", sib.ID, got.Attempts)
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
+
+	t.Run("non-no_model_at_bar gateway failure at elevated bar still enforces same-family exclusion", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		a, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{Project: ae.p.Key, authorModel: "claude-opus-5-5", weakest: elevatedAuditBar})
+		if err != nil {
+			t.Fatal(err)
+		}
+		ae.finish(gatewayJob(ae, box).ID, "failed", map[string]any{"gateway_error": "server"}, "HTTP 503: upstream error")
+		noMoreJobs(ae, box)
+		if got := ae.audit(a.ID); slices.Contains(got.Models, "claude/sonnet") {
+			t.Fatalf("non-no_model_at_bar server fault at elevated bar must not waive same-family exclusion: models=%v", got.Models)
+		}
+	})
+
+	t.Run("sibling dedup reads only reviewer keys and isolates round 7 from 77", func(t *testing.T) {
+		// Malformed keys and a round's non-reviewer audits (mark checks, the
+		// session's own report) never take part in sibling dedup.
+		for _, bad := range []string{"", "review-round:", "review-round:0", "review-round:-1", "review-round:abc", "pr-audit:7",
+			"review-round:7:check", "review-round:7:check:abc1234", "review-round:7:check:abc1234-2", "review-round:7:own"} {
+			if id := roundOfKey(bad); id != 0 {
+				t.Errorf("roundOfKey(%q) = %d, want 0", bad, id)
+			}
+		}
+		for _, tc := range []struct {
+			key  string
+			want int64
+		}{
+			{"review-round:7", 7},
+			{"review-round:7:sonnet", 7},
+			{"review-round:7:other", 7},
+			{"review-round:77:family:claude", 77},
+			{"review-round:77:family:claude:floor", 77},
+		} {
+			if id := roundOfKey(tc.key); id != tc.want {
+				t.Errorf("roundOfKey(%q) = %d, want %d", tc.key, id, tc.want)
+			}
+		}
+		ae, box := setup(t, "cursor", "claude")
+		// Sibling running claude/sonnet on round 77 must NOT match round 7.
+		if _, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:77:sonnet", purpose: AuditReview,
+			Models: []string{"claude/sonnet"},
+		}); err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		a7 := &CodeAudit{ID: 999999, requestKey: "review-round:7"}
+		if ae.s.roundHasSiblingModelAudit(ae.ctx, a7, "claude/sonnet") {
+			t.Fatal("round 7 falsely matched sibling audit on round 77")
+		}
+		// The round's reviewer #sib runs claude/sonnet on round 77: that makes it
+		// a sibling of the round's other reviewers, but not of the round's
+		// initial mark check, a commit-keyed check, or the own report.
+		if !ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: "review-round:77"}, "claude/sonnet") {
+			t.Fatal("primary of round 77 missed its running claude/sonnet reviewer")
+		}
+		for _, key := range []string{"review-round:77:check", "review-round:77:check:abc1234", "review-round:77:own"} {
+			if ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: key}, "claude/sonnet") {
+				t.Errorf("%s treated round 77's reviewer as a duplicate of itself", key)
+			}
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		// Done check and own-report rows of round 76 that ran claude/sonnet never
+		// block a round 76 reviewer from running (or falling back to) it.
+		for _, key := range []string{"review-round:76:check", "review-round:76:check:abc1234", "review-round:76:own"} {
+			if _, err := ae.s.db.W.ExecContext(ae.ctx, `INSERT INTO code_audits(project_id, forge_id, repo, target, ref, status, model, models, slot, purpose, request_key, title, owner_id, created_at)
+				VALUES (?, ?, 'me/app', 'branch', 'aaa', ?, 'claude/sonnet', '[{"cli":"claude","model":"sonnet"}]', 0, ?, ?, 'Not a reviewer', ?, ?)`,
+				ae.p.ID, ae.f.ID, AuditDone, AuditCheck, key, ae.admin.User.ID, ae.s.nowMS()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if ae.s.roundHasSiblingModelAudit(ae.ctx, &CodeAudit{ID: 999999, requestKey: "review-round:76"}, "claude/sonnet") {
+			t.Fatal("round 76's mark checks or own report counted as a duplicate reviewer")
+		}
+	})
+
+	t.Run("explicit chain skips non-claude CLI slot when sibling review-round audit already runs it", func(t *testing.T) {
+		ae, box := setup(t, "cursor", "claude")
+		sib, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:80:family:xai", purpose: AuditReview,
+			Models: []string{"cursor/grok-4.7-high"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		sibClaim := ae.takeOn(box)
+		prim, err := ae.s.RequestAudit(ae.ctx, ae.admin, AuditInput{
+			Project: ae.p.Key, requestKey: "review-round:80", purpose: AuditReview,
+			Models: []string{"cursor/grok-4.7-high", "claude/sonnet"},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Primary skips cursor/grok-4.7-high (already running in sibling #sib) and advances directly to claude/sonnet.
+		next := ae.takeOn(box)
+		if job := agentJobOf(t, next); job.CLI != "claude" || job.Model != "sonnet" {
+			t.Fatalf("expected primary to skip duplicate cursor/grok-4.7-high and run claude/sonnet, got %+v", job)
+		}
+		ae.finish(next.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+		got := ae.audit(prim.ID)
+		if !slices.ContainsFunc(got.Attempts, func(x AuditAttempt) bool {
+			return x.Model == "cursor/grok-4.7-high" && x.Outcome == "skipped" && strings.Contains(x.Error, "sibling review-round audit")
+		}) {
+			t.Fatalf("expected skipped attempt for duplicate cursor/grok-4.7-high (sibling #%d), got %+v", sib.ID, got.Attempts)
+		}
+		ae.finish(sibClaim.ID, "done", map[string]any{"answer": "Clean.", "structured": map[string]any{"summary": "Clean.", "findings": []any{}}}, "")
+	})
 }
 
 // When a non-gateway CLI model (e.g. cursor/grok-4.7-high and medium) hits a

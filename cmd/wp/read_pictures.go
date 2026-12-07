@@ -10,9 +10,10 @@ import (
 const (
 	shotsDirName = "wp-shots"
 	filesDirName = "wp-files"
-	// runnerJobEnv marks a runner's Claude Code job (claudeDriver): its
-	// grants are the job's, and other jobs' checkouts and downloads share
-	// its machine, so no picture is let through for it.
+	// runnerJobEnv marks a runner's agent job (execAgent / claudeDriver /
+	// antigravityDriver): its grants are the job's, nobody can type into it,
+	// and other jobs' checkouts and downloads share its machine, so no picture
+	// is let through for it.
 	runnerJobEnv = "WAYPOINT_RUNNER_JOB"
 	// runnerReadOnlyEnv marks a runner's read job on a CLI whose own flags
 	// don't stop writes (antigravityDriver): wp's guard hook refuses them.

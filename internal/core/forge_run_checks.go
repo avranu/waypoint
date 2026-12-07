@@ -96,6 +96,12 @@ func (c *httpForgeClient) fgRunChecks(ctx context.Context, f *Forge, repo, sha s
 	jobs := map[int64][]ActionJob{}
 	var history []CommitCheck
 	historyRead := false
+	type orphanedEntry struct {
+		idx   int
+		runID int64
+	}
+	var orphaned []orphanedEntry
+	runFailedCheck := map[int64]bool{}
 	out := make([]CommitCheck, 0, len(combined))
 	for _, ch := range combined {
 		at, ok := fgStatusRun(ch.URL, repo)
@@ -135,17 +141,58 @@ func (c *httpForgeClient) fgRunChecks(ctx context.Context, f *Forge, repo, sha s
 		if j < 0 {
 			continue
 		}
-		state := checkState(js[j].Status)
+		jobStatus := js[j].Status
+		// WP-2218: when an upstream job failed/cancelled and nothing in the run
+		// is actively queued or running, Forgejo can leave downstream needs:
+		// jobs stuck in "blocked". Treat them as skipped (not pending) so the
+		// head settles as failed rather than stalling forever.
+		orphanedBlocked := strings.EqualFold(jobStatus, "blocked") && runTerminalFailed(js)
+		if orphanedBlocked {
+			jobStatus = "skipped"
+		}
+		state := checkState(jobStatus)
 		if !posted {
 			st = CommitCheck{ID: ch.ID, Created: ch.Created, Name: ch.Name, Source: ch.Source, URL: fmt.Sprintf("%s/jobs/%d", strings.TrimRight(cr.HTMLURL, "/"), j)}
 		}
-		if !posted || st.State != state {
-			st.Description = jobDescription(js[j].Status)
+		if !posted || st.State != state || orphanedBlocked {
+			st.Description = jobDescription(jobStatus)
 		}
 		st.State = state
+		if state == CheckFailed {
+			runFailedCheck[cr.ID] = true
+		}
+		if orphanedBlocked {
+			orphaned = append(orphaned, orphanedEntry{idx: len(out), runID: cr.ID})
+		}
 		out = append(out, st)
 	}
+	// If a terminally failed run had no failed job represented in combined,
+	// keep its orphaned blocked check(s) failed so the head can never pass.
+	for _, o := range orphaned {
+		if !runFailedCheck[o.runID] {
+			out[o.idx].State = CheckFailed
+			out[o.idx].Description = "Blocked by failed upstream job"
+		}
+	}
 	return out, nil
+}
+
+// runTerminalFailed reports whether a Forgejo Actions run's jobs show the run
+// has failed and can make no further progress: at least one job failed or was
+// cancelled, and every remaining job is terminal or stuck in "blocked" with no
+// job actively queued or running to unblock it (WP-2218).
+func runTerminalFailed(jobs []ActionJob) bool {
+	failed := false
+	for _, j := range jobs {
+		switch strings.ToLower(j.Status) {
+		case "failure", "cancelled", "canceled":
+			failed = true
+		case "success", "skipped", "blocked":
+		default:
+			return false
+		}
+	}
+	return failed
 }
 
 // newestStatusIn is the newest status of context name that run number run

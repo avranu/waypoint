@@ -370,7 +370,7 @@ func (s *Service) dashCounts(ctx context.Context, actor *Actor, p *Project, d *D
 			return fmt.Sprintf("%d %s waiting on other unfinished work", n, plural(n, "task is", "tasks are"))
 		}},
 		{"held", "warn", "is:open is:held", "", func(n int) string {
-			return fmt.Sprintf("%d %s for a person to review before agents may take %s", n, plural(n, "task waits", "tasks wait"), plural(n, "it", "them"))
+			return fmt.Sprintf("%d %s for a person to release or review before agents may take %s", n, plural(n, "task waits", "tasks wait"), plural(n, "it", "them"))
 		}},
 	}
 	for _, c := range checks {
@@ -529,7 +529,7 @@ func (s *Service) dashShare(ctx context.Context, actor *Actor, p *Project, d *Da
 		switch k {
 		case GroundPersonGoal, GroundAgentGoal:
 			d.OnGoal += n
-		case GroundNone, GroundPersonRequest, GroundProposedGoal:
+		case GroundNone, GroundPersonRequest, GroundPersonReviewed, GroundProposedGoal:
 			untraced += n
 		}
 	}

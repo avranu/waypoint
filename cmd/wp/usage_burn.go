@@ -616,6 +616,10 @@ type burnState struct {
 	BudgetStopped bool `json:"budget_stopped,omitempty"`
 	// Guard: the live quota guard's counts (WP-932).
 	Guard *guardLocal `json:"guard,omitempty"`
+	// Crons: prompts scheduled by CronCreate / ScheduleWakeup in this session
+	// (stored outside Guard so recording a cron before the first transcript
+	// read never initializes Guard.LastCost prematurely).
+	Crons []guardCron `json:"crons,omitempty"`
 }
 
 var reSafeID = lazyre.New(`^[A-Za-z0-9._-]{1,128}$`)
@@ -644,23 +648,44 @@ func (c *cli) withBurnState(session string, change func(*burnState) bool) {
 	if st.Tree == nil {
 		st.Tree = newBurnTree()
 	}
-	if change(st) {
+	// Prompt outcomes a prompt hook left while this lock was held go in
+	// first, so change sees the state those prompts made.
+	drained, deferred := pendingGuardPrompts(path)
+	if len(drained) > 0 {
+		policy, hold := c.guardNow(burnNow())
+		applyGuardDeferred(st, deferred, policy, hold)
+	}
+	if change(st) || len(drained) > 0 {
 		b, err := json.Marshal(st)
 		if err != nil {
 			return
 		}
 		_ = os.MkdirAll(filepath.Dir(path), 0o700)
 		tmp := path + ".tmp"
-		if os.WriteFile(tmp, b, 0o600) == nil {
-			_ = os.Rename(tmp, path)
+		if os.WriteFile(tmp, b, 0o600) == nil && os.Rename(tmp, path) == nil {
+			for _, f := range drained {
+				_ = os.Remove(f)
+			}
 		}
 	}
 }
 
+// burnHookOpts configures evalHookBurnOpts for a harness's PostToolUse path.
+type burnHookOpts struct {
+	bundle          bool
+	extraContextLen int
+}
+
 // evalHookBurn evaluates one PostToolUse event for burn-rate alerts, CI lint
-// feedback, /wp btw/exe notes, and wp ship turn-end checks, returning a
-// canonical Reply plus an optional postWrite callback for background cleanup.
-func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
+// feedback, /wp btw/exe notes, wp ship turn-end checks, and active-session
+// bundled messages/decisions (WP-1869), returning a canonical Reply, an
+// optional postWrite callback for background cleanup, and an optional ack
+// callback that MUST run only after the reply is emitted.
+func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func(), func()) {
+	return evalHookBurnOpts(c, in, burnHookOpts{bundle: true})
+}
+
+func evalHookBurnOpts(c *cli, in hookEventInput, opts burnHookOpts) (harness.Reply, func(), func()) {
 	burn, stop := c.burnText(&in)
 	if stop != "" {
 		post := func() {
@@ -671,12 +696,13 @@ func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 			}
 			fanoutEnded("budget", in.TranscriptPath, c.sessionCost(in.SessionID))
 		}
-		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: stop}, post, nil
 	}
 	text := strings.TrimSpace(c.hookCILint(&in) + "\n" + burn)
 	if in.AgentID == "" {
 		text = strings.TrimSpace(text + "\n\n" + c.takeNotes(in.SessionID, in.TranscriptPath))
 	}
+	shipHandled := false
 	if in.AgentID == "" && in.ToolName == "Bash" && isShipCall(bashCommand(in.ToolInput)) {
 		if id := bashBackground(in.ToolResponse); id != "" {
 			c.noteShipBackground(in.SessionID, id)
@@ -687,27 +713,48 @@ func evalHookBurn(c *cli, in hookEventInput) (harness.Reply, func()) {
 					StopReason string `json:"stopReason"`
 				}
 				_ = json.Unmarshal(stopBytes, &sr)
-				return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil
+				return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, StopTurn: true, StopReason: sr.StopReason}, nil, nil
 			}
-			text = more
+			if more != "" {
+				text = more
+				shipHandled = true
+			}
 		}
 	} else if in.AgentID == "" {
 		c.dropUnusedShipEnd(in.SessionID)
 	}
-	if text != "" {
-		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, nil
+	var ack func()
+	if opts.bundle && in.AgentID == "" && !shipHandled {
+		if in.HookEventName == "" {
+			in.HookEventName = harness.EventPostToolUse
+		}
+		existingLen := opts.extraContextLen + len(text)
+		if opts.extraContextLen > 0 && len(text) > 0 {
+			existingLen += 2
+		}
+		var bundled string
+		bundled, ack = evalHookBundle(c, in, existingLen)
+		if bundled != "" {
+			text = joinParts(text, bundled)
+		}
 	}
-	return harness.Reply{}, nil
+	if text != "" {
+		return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, nil, ack
+	}
+	return harness.Reply{}, nil, nil
 }
 
-// hookClaudeBurn is the PostToolUse hook: local only, never blocks.
+// hookClaudeBurn is the PostToolUse hook: never blocks, emits burn/lint/notes/
+// bundled messages and acks bundled delivery only after stdout write succeeds.
 func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 	var in hookEventInput
 	if json.NewDecoder(io.LimitReader(stdin, 4<<20)).Decode(&in) != nil {
 		return
 	}
-	rep, post := evalHookBurn(c, in)
-	writeClaudeReply(stdout, rep)
+	rep, post, ack := evalHookBurn(c, in)
+	if writeClaudeReply(stdout, rep) && ack != nil {
+		ack()
+	}
 	if post != nil {
 		post()
 	}
@@ -722,17 +769,26 @@ func hookClaudeBurn(c *cli, stdin io.Reader, stdout io.Writer) {
 // rules and the .live file for its pulse need no prices.
 func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 	quiet := os.Getenv("WAYPOINT_NO_BURN") != ""
-	if in.SessionID == "" || !filepath.IsAbs(in.TranscriptPath) {
+	if in.SessionID == "" {
+		return "", ""
+	}
+	if !filepath.IsAbs(in.TranscriptPath) {
+		if in.ToolName == "CronCreate" || in.ToolName == "ScheduleWakeup" || in.ToolName == "CronDelete" {
+			c.withBurnState(in.SessionID, func(st *burnState) bool {
+				return guardNoteScheduledTool(in, st, burnNow())
+			})
+		}
 		return "", ""
 	}
 	prices := c.loadBurnPrices(false)
 	c.withBurnState(in.SessionID, func(st *burnState) bool {
+		schedChanged := guardNoteScheduledTool(in, st, burnNow())
 		files := burnFiles(in.TranscriptPath)
 		st.Tree.bounded, st.Tree.budget = true, burnHookBudget
 		changed := st.Tree.update(files, prices)
 		st.Tree.bounded = false
 		if st.Tree.behind(files) {
-			return changed
+			return changed || schedChanged
 		}
 		var mutated bool
 		if !quiet {
@@ -750,7 +806,7 @@ func (c *cli) burnText(in *hookEventInput) (text, stop string) {
 			guardText = strings.TrimSpace(guardText + "\n" + guardStop)
 		}
 		text = strings.TrimSpace(text + "\n" + guardText)
-		return changed || mutated || budgetChanged || guardChanged
+		return changed || schedChanged || mutated || budgetChanged || guardChanged
 	})
 	return text, stop
 }

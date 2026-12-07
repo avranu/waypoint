@@ -327,6 +327,7 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /api/v1/issues/{key}/draft", a(s.draftIssue))
 	mux.HandleFunc("PUT /api/v1/issues/{key}/hold", a(s.holdIssue))
 	mux.HandleFunc("DELETE /api/v1/issues/{key}/hold", a(s.liftHold))
+	mux.HandleFunc("POST /api/v1/issues/{key}/safety/release", a(s.releaseSafetyScreen))
 	mux.HandleFunc("GET /api/v1/issues/{key}/outside", a(s.listOutside))
 	mux.HandleFunc("POST /api/v1/outside/{id}/approve", a(s.approveOutside))
 	mux.HandleFunc("POST /api/v1/outside/{id}/discard", a(s.discardOutside))

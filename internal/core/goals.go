@@ -248,7 +248,7 @@ func (s *Service) matchGoals(ctx context.Context) (int, error) {
 	since := s.nowMS() - goalRecentDays*24*3600*1000
 	rows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.project_id, i.title, i.description FROM goal_traces gt
 		JOIN issues i ON i.id = gt.item_id JOIN statuses st ON st.id = i.status_id
-		WHERE gt.item_type = 'issue' AND gt.scoped = 1 AND gt.grounding IN ('person_request', 'none', 'proposed_goal')
+		WHERE gt.item_type = 'issue' AND gt.scoped = 1 AND gt.grounding IN ('person_request', 'person_reviewed', 'none', 'proposed_goal')
 		AND i.draft = 0 AND i.outside = 0 AND (st.category NOT IN ('done', 'canceled') OR i.resolved_at >= ?)
 		ORDER BY i.id`, since)
 	if err != nil {
@@ -849,7 +849,7 @@ func (s *Service) untracedWork(ctx context.Context, actor *Actor, subtree []int6
 	args := append(anyIDs(subtree), vargs...)
 	// #nosec G202 -- vis is a fixed condition and the rest placeholders; values are bound
 	from := ` FROM goal_traces gt JOIN issues i ON i.id = gt.item_id JOIN statuses st ON st.id = i.status_id
-		WHERE gt.item_type = 'issue' AND gt.grounding IN ('none', 'person_request', 'proposed_goal')
+		WHERE gt.item_type = 'issue' AND gt.grounding IN ('none', 'person_request', 'person_reviewed', 'proposed_goal')
 		AND st.category NOT IN ('done', 'canceled') AND i.project_id IN (` + idList(len(subtree)) + `) AND ` + vis + ` AND ` + draftsHidden(actor, "i")
 	// #nosec G202 -- as above
 	if err := s.db.R.QueryRowContext(ctx, `SELECT count(*)`+from, args...).Scan(&out.UntracedAll); err != nil {
@@ -1291,7 +1291,15 @@ func (tr *tracer) item(ctx context.Context, n gnode) (*ItemTrace, error) {
 		return out, nil
 	}
 	t := tr.ground[n]
-	out.Grounding, out.Words, out.Scoped, out.Person, out.PersonTouches = t.grounding, GroundingWords(t.grounding), t.scoped, it.person, t.touches
+	words := GroundingWords(t.grounding)
+	if t.grounding == GroundPersonReviewed {
+		// The shared wording covers both; one item knows which it is.
+		words = "traces to no goal, but hangs from work a person reviewed"
+		if it.person {
+			words = "traces to no goal, but a person reviewed it"
+		}
+	}
+	out.Grounding, out.Words, out.Scoped, out.Person, out.PersonTouches = t.grounding, words, t.scoped, it.person, t.touches
 	if t.personHops >= 0 {
 		ph := t.personHops
 		out.PersonHops = &ph
@@ -1331,7 +1339,7 @@ func (tr *tracer) item(ctx context.Context, n gnode) (*ItemTrace, error) {
 			}
 		}
 	}
-	if n.typ == KIssue && t.scoped && (t.grounding == GroundNone || t.grounding == GroundPersonRequest || t.grounding == GroundProposedGoal) {
+	if n.typ == KIssue && t.scoped && (t.grounding == GroundNone || t.grounding == GroundPersonRequest || t.grounding == GroundPersonReviewed || t.grounding == GroundProposedGoal) {
 		if tr.m == nil {
 			m, err := tr.s.newGoalMatcher(ctx)
 			if err != nil {

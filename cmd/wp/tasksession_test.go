@@ -79,11 +79,11 @@ func TestLaunchArgsAndEnvironment(t *testing.T) {
 		t.Errorf("foreground args = %s", got)
 	}
 	l.bg = true
-	env := strings.Join(l.sessionEnv([]string{"PATH=/bin", "CLAUDE_ENV_FILE=/outer/env", "CLAUDE_PROJECT_DIR=/p", "WP_TASK=WP-1", "WAYPOINT_SESSION=s", "WAYPOINT_TRANSCRIPT=/t", "CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=x", "HOME=/h"}), " ")
+	env := strings.Join(l.sessionEnv([]string{"PATH=/bin", "CLAUDE_ENV_FILE=/outer/env", "CLAUDE_PROJECT_DIR=/p", "WP_TASK=WP-1", "WAYPOINT_SESSION=s", "WAYPOINT_TRANSCRIPT=/t", "WAYPOINT_RUNNER_JOB=1", "WAYPOINT_SLOT_WAITS=/w", "WAYPOINT_HEADLESS=1", "WAYPOINT_START_PROMPT_SUM=abc", "CLAUDECODE=1", "CLAUDE_CODE_SESSION_ID=x", "HOME=/h"}), " ")
 	if env != "PATH=/bin HOME=/h WP_TASK=WP-12" {
 		t.Errorf("env = %s", env)
 	}
-	if got := l.sessionEnv([]string{"PATH=/bin", "WAYPOINT_UNATTENDED=1"}); strings.Join(got, " ") != "PATH=/bin WAYPOINT_UNATTENDED=1 WP_TASK=WP-12" {
+	if got := l.sessionEnv([]string{"PATH=/bin", "WAYPOINT_UNATTENDED=1", "WAYPOINT_RUNNER_JOB=1", "WAYPOINT_SLOT_WAITS=/w"}); strings.Join(got, " ") != "PATH=/bin WAYPOINT_UNATTENDED=1 WP_TASK=WP-12" {
 		t.Errorf("unattended env = %v", got)
 	}
 	if got := splitKeys("wp-1, WP-2\tjunk\nWP-1"); strings.Join(got, ",") != "WP-1,WP-2" {

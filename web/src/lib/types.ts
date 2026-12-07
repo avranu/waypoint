@@ -647,7 +647,7 @@ export interface FiledFrom {
 
 /** What the safety screen says about agent-written text before agents take it. */
 export interface TaskSafety {
-  verdict: 'pending' | 'clear' | 'hold'
+  verdict: 'pending' | 'clear' | 'hold' | 'released'
   flags?: string[]
   rules?: string[]
   /** what a person must check */
@@ -655,6 +655,11 @@ export interface TaskSafety {
   model?: string
   at: string
   current: boolean
+  /** hash of the unreviewed agent text this screen covers (WP-1361) */
+  hash?: string
+  /** the person who released the safety screen without marking the task reviewed (WP-1361) */
+  released_by?: UserRef
+  released_at?: string
 }
 
 /** One claim of an issue by an agent. */
@@ -1744,6 +1749,7 @@ export const GROUNDINGS = [
   'inferred_goal',
   'proposed_goal',
   'person_request',
+  'person_reviewed',
   'none',
 ] as const
 export type Grounding = (typeof GROUNDINGS)[number]
