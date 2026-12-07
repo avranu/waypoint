@@ -948,14 +948,19 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	JOIN projects p ON p.id = i.project_id
 	JOIN statuses st ON st.id = i.status_id
 	LEFT JOIN sprints sp ON sp.id = i.sprint_id`
+	countSQL, countArgs := c.sql("SELECT count(*) " + base)
 	res := &SearchResult{Limit: p.Limit, Offset: p.Offset}
-	// When ordering by text relevance, score every FTS-matched row with
-	// searchquery.ScoreCandidate (keeping only a 24-byte {id, score, updated}
-	// record per row in memory), sort by a deterministic total order, and slice
-	// [Offset, Offset+Limit). Scoring the full matched set eliminates any
-	// window-boundary seam, SQL-vs-Go tier inversion, or pagination drift
-	// across arbitrary offsets and limits (3034.1, 3049.1, 3053.1, 3056.1, 3063.1).
-	rerank := c.hasFTS && c.order == "" && !c.plan.Empty()
+	if err := s.db.R.QueryRowContext(ctx, countSQL, countArgs...).Scan(&res.Total); err != nil {
+		return nil, fmt.Errorf("count: %w", err)
+	}
+	// When ordering by text relevance and total matches fit within searchRerankCap,
+	// score every FTS-matched row with searchquery.ScoreCandidate (retaining only
+	// a 24-byte {id, score, updated} record per row), sort by deterministic total
+	// order, and slice [Offset, Offset+Limit). Checking res.Total <= searchRerankCap
+	// up front keeps CPU/I/O bounded on huge instances (3084.2) while ensuring every
+	// page of a query uses one consistent ordering with zero seams (3034.1-3063.1).
+	const searchRerankCap = 5000
+	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && res.Total <= searchRerankCap
 	var ids []int64
 	if rerank {
 		bmExpr := score
@@ -972,7 +977,7 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 			score   float64
 			updated int64
 		}
-		var list []cand
+		list := make([]cand, 0, res.Total)
 		for rows.Next() {
 			var id, projID, updated int64
 			var key, title, desc string
@@ -1008,10 +1013,6 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 			ids = append(ids, item.id)
 		}
 	} else {
-		countSQL, countArgs := c.sql("SELECT count(*) " + base)
-		if err := s.db.R.QueryRowContext(ctx, countSQL, countArgs...).Scan(&res.Total); err != nil {
-			return nil, fmt.Errorf("count: %w", err)
-		}
 		idSQL, idArgs := c.sql("SELECT i.id " + base)
 		idSQL += " ORDER BY " + order + ", i.id LIMIT ? OFFSET ?"
 		idArgs = append(append(idArgs, orderArgs...), p.Limit, p.Offset)

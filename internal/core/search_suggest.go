@@ -681,6 +681,13 @@ func (s *Service) suggestIssues(
 	if actor.HidesDrafts() {
 		c.add(`i.draft = 0`)
 	}
+	if len(excludeIDs) > 0 && len(excludeIDs) <= 200 {
+		ex := make([]int64, 0, len(excludeIDs))
+		for id := range excludeIDs {
+			ex = append(ex, id)
+		}
+		c.add(`i.id NOT IN (`+idList(len(ex))+`)`, anyIDs(ex)...)
+	}
 
 	// Status filter: open only unless IncludeClosed, or user typed a query in
 	// relation/link/general mode (where closed issues are still findable with a
@@ -900,6 +907,12 @@ func (s *Service) suggestIssues(
 	c.jargs = append(c.jargs, actor.ID())
 	candLimit := max(limit*8, 200)
 	candLimit = min(candLimit, 500)
+	if textQuery != "" {
+		// Wider candidate window for typed searches so exact-word title/phrase
+		// matches with weaker bm25 still reach ScoreCandidate ahead of 200+
+		// stemmed matches in large projects (3084.1).
+		candLimit = max(candLimit, 2000)
+	}
 	candSQL, candArgs := c.sql(`SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, p.key, i.type, st.category, st.name, i.updated_at, ` + bmExpr + `, mine.user_id IS NOT NULL ` + base)
 	candSQL += ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`
 	selectArgs := append(append(candArgs, orderArgs...), candLimit)

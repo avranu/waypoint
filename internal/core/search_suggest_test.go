@@ -1252,4 +1252,26 @@ func TestAudit3073Fixes(t *testing.T) {
 	if err != nil || len(pOrd) < 2 || pOrd[0].ID != pEx.ID {
 		t.Errorf("3072.13: ListPages exact title %d not first: %+v (err=%v)", pEx.ID, pOrd, err)
 	}
+
+	// --- 3084.1: Suggest text search ranks exact-word title above 220+ stemmed matches ---
+	bigSugProj := e.project(e.admin, "SugBig", "kanban")
+	for range 220 {
+		e.issue(e.admin, IssueInput{Project: bigSugProj.Key, Title: "Run testing check", Description: "testing"})
+	}
+	exactSug := e.issue(e.admin, IssueInput{
+		Project:     bigSugProj.Key,
+		Title:       "Run test plan",
+		Description: strings.Repeat("unrelated long filler description words ", 30),
+	})
+	resSugBig, err := e.s.Suggest(e.ctx, e.admin, SuggestRequest{
+		Query:   "test",
+		Context: SuggestContext{Mode: "general", Project: bigSugProj.Key},
+		Options: SuggestOptions{Limit: 8},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(resSugBig.Items) == 0 || resSugBig.Items[0].Key != exactSug.Key {
+		t.Errorf("3084.1: Suggest(test, limit=8) ranked %+v first, want exact-word %s", resSugBig.Items[:min(3, len(resSugBig.Items))], exactSug.Key)
+	}
 }
