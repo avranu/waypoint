@@ -102,6 +102,10 @@ func New(cfg Config) (*Client, error) {
 		MaxIdleConnsPerHost:   8,
 		IdleConnTimeout:       90 * time.Second,
 		ForceAttemptHTTP2:     true,
+		HTTP2: &http.HTTP2Config{
+			SendPingTimeout: 30 * time.Second,
+			PingTimeout:     15 * time.Second,
+		},
 	}
 	if pem := strings.TrimSpace(cfg.CAPEM); pem != "" {
 		pool := x509.NewCertPool()

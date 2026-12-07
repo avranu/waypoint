@@ -17,9 +17,10 @@ import (
 
 // Screen verdicts.
 const (
-	SafetyPending = "pending"
-	SafetyClear   = "clear"
-	SafetyHold    = "hold"
+	SafetyPending  = "pending"
+	SafetyClear    = "clear"
+	SafetyHold     = "hold"
+	SafetyReleased = "released"
 )
 
 const (
@@ -77,6 +78,13 @@ type TaskSafety struct {
 	At      time.Time `json:"at"`
 	// Current: made for the text as it is now.
 	Current bool `json:"current"`
+	// Hash identifies the exact unreviewed agent text this screen covers, so
+	// releasing the safety screen can verify nothing changed since load (WP-1361).
+	Hash string `json:"hash,omitempty"`
+	// ReleasedBy and ReleasedAt record the person who released the safety
+	// screen without marking the task reviewed (WP-1361).
+	ReleasedBy *UserRef   `json:"released_by,omitempty"`
+	ReleasedAt *time.Time `json:"released_at,omitempty"`
 }
 
 // screenInput is what a screen reads. Hash covers only what an agent wrote
@@ -187,7 +195,7 @@ const templateReason = "Waypoint's own template; agents' comments on it are scre
 func stampTemplate(ctx context.Context, q execer, issueID int64, title, desc string, now int64) error {
 	_, err := q.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, reason, template_hash, created_at, updated_at) VALUES (?,'',?,?,?,?,?)
 		ON CONFLICT(issue_id) DO UPDATE SET template_hash = excluded.template_hash, text_hash = '', verdict = excluded.verdict, flags = '[]', rules = '[]',
-			reason = excluded.reason, model = '', error = '', attempts = 0, updated_at = excluded.updated_at`,
+			reason = excluded.reason, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at`,
 		issueID, SafetyClear, templateReason, templateHash(title, desc), now, now)
 	return err
 }
@@ -510,7 +518,7 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	}
 	if in.hash == "" {
 		if in.template {
-			_, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, updated_at = ?
+			_, err := s.db.W.ExecContext(ctx, `UPDATE task_safety SET text_hash = '', verdict = ?, flags = '[]', rules = '[]', reason = ?, model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = ?
 				WHERE issue_id = ? AND template_hash = ? AND NOT EXISTS (SELECT 1 FROM comments WHERE issue_id = ? AND agent != '' AND reviewed_at IS NULL)`,
 				SafetyClear, templateReason, s.nowMS(), issueID, stampFor(in), issueID)
 			return err
@@ -544,11 +552,36 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 		return err
 	}
 	if cur.hash != in.hash {
-		if _, err := s.db.W.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, created_at, updated_at) VALUES (?,?,?,?,?)
-			ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = '[]', reason = '', model = '', error = '', attempts = 0, updated_at = excluded.updated_at
-			WHERE ? OR task_safety.template_hash != ?`,
-			issueID, in.hash, SafetyPending, now, now, in.textAgent == "", stampFor(in)); err != nil {
+		var stale bool
+		err = s.write(ctx, SystemActor(), func(t *tx) error {
+			latest, err := s.screenText(ctx, t, issueID)
+			if err != nil {
+				return err
+			}
+			if latest.hash != in.hash {
+				stale = true
+				return nil
+			}
+			var existingHash, existingVerdict string
+			err = t.QueryRowContext(ctx, `SELECT text_hash, verdict FROM task_safety WHERE issue_id = ?`, issueID).Scan(&existingHash, &existingVerdict)
+			if err != nil && !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+			if existingHash == in.hash && existingVerdict != SafetyPending {
+				stale = true
+				return nil
+			}
+			_, err = t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, created_at, updated_at) VALUES (?,?,?,?,?)
+				ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = '[]', reason = '', model = '', error = '', attempts = 0, released_by = NULL, released_at = NULL, updated_at = excluded.updated_at
+				WHERE ? OR task_safety.template_hash != ?`,
+				issueID, in.hash, SafetyPending, now, now, in.textAgent == "", stampFor(in))
 			return err
+		})
+		if err != nil {
+			return err
+		}
+		if stale {
+			return nil
 		}
 	}
 	rules := in.rules()
@@ -581,8 +614,8 @@ func (s *Service) runScreen(ctx context.Context, issueID int64) error {
 	fj, _ := json.Marshal(flags)
 	rj, _ := json.Marshal(rules)
 	_, err = s.db.W.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, flags = ?, rules = ?, reason = ?, model = ?, error = '', updated_at = ? WHERE issue_id = ? AND text_hash = ?
-		AND (? OR template_hash != ?)`,
-		verdict, string(fj), string(rj), reason, model, s.nowMS(), issueID, in.hash, in.textAgent == "", stampFor(in))
+		AND verdict != ? AND (? OR template_hash != ?)`,
+		verdict, string(fj), string(rj), reason, model, s.nowMS(), issueID, in.hash, SafetyReleased, in.textAgent == "", stampFor(in))
 	if err == nil && verdict == SafetyHold {
 		s.log.Info("safety screen held a task", "issue", issueID, "reason", reason)
 	}
@@ -594,8 +627,9 @@ func (s *Service) safetyOf(ctx context.Context, q queryer, issueID int64) (*Task
 	var ts TaskSafety
 	var hash, flags, rules string
 	var at int64
-	err := q.QueryRowContext(ctx, `SELECT text_hash, verdict, flags, rules, reason, model, updated_at FROM task_safety WHERE issue_id = ?`, issueID).
-		Scan(&hash, &ts.Verdict, &flags, &rules, &ts.Reason, &ts.Model, &at)
+	var releasedBy, releasedAt sql.NullInt64
+	err := q.QueryRowContext(ctx, `SELECT text_hash, verdict, flags, rules, reason, model, updated_at, released_by, released_at FROM task_safety WHERE issue_id = ?`, issueID).
+		Scan(&hash, &ts.Verdict, &flags, &rules, &ts.Reason, &ts.Model, &at, &releasedBy, &releasedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, "", nil
 	}
@@ -605,7 +639,92 @@ func (s *Service) safetyOf(ctx context.Context, q queryer, issueID int64) (*Task
 	_ = json.Unmarshal([]byte(flags), &ts.Flags)
 	_ = json.Unmarshal([]byte(rules), &ts.Rules)
 	ts.At = msTime(at)
+	ts.ReleasedBy = s.userRefPtr(ctx, q, ptrInt(releasedBy))
+	ts.ReleasedAt = ptrTime(releasedAt)
 	return &ts, hash, nil
+}
+
+// ReleaseSafetyScreen releases an issue's safety screen for its current
+// unreviewed agent text so agents may take it, without marking the task or its
+// comments as reviewed by a person (WP-1361). When expectedHash is non-empty
+// and the issue's current unreviewed text hash differs, it fails with
+// ErrConflict so unseen edits or comments are not released accidentally. Later
+// agent edits or comments change the text hash and are screened again. Returns
+// whether a hold or pending screen was released.
+func (s *Service) ReleaseSafetyScreen(ctx context.Context, actor *Actor, ref, expectedHash string) (bool, error) {
+	if err := actor.RequirePersonDirect("releasing the safety screen"); err != nil {
+		return false, err
+	}
+	if err := actor.CanWrite(); err != nil {
+		return false, err
+	}
+	var released bool
+	now, me := s.nowMS(), actor.ID()
+	err := s.write(ctx, actor, func(t *tx) error {
+		i, _, err := s.getIssueFor(ctx, t, actor, ref, RoleEditor, false)
+		if err != nil {
+			return err
+		}
+		in, err := s.screenText(ctx, t, i.ID)
+		if err != nil {
+			return err
+		}
+		if in.hash == "" {
+			return nil
+		}
+		if expectedHash != "" && in.hash != expectedHash {
+			return fmt.Errorf("the task's unreviewed text changed since you loaded it; reload and check it before releasing the safety screen: %w", ErrConflict)
+		}
+		var curHash, curVerdict, curReason string
+		hasRow := true
+		err = t.QueryRowContext(ctx, `SELECT text_hash, verdict, reason FROM task_safety WHERE issue_id = ?`, i.ID).
+			Scan(&curHash, &curVerdict, &curReason)
+		if errors.Is(err, sql.ErrNoRows) {
+			hasRow = false
+		} else if err != nil {
+			return err
+		}
+		if hasRow && curHash == in.hash {
+			if curVerdict == SafetyReleased || curVerdict == SafetyClear {
+				return nil
+			}
+			if _, err := t.ExecContext(ctx, `UPDATE task_safety SET verdict = ?, released_by = ?, released_at = ?, updated_at = ? WHERE issue_id = ?`,
+				SafetyReleased, me, now, now, i.ID); err != nil {
+				return err
+			}
+		} else {
+			rules := in.rules()
+			configured, cfgErr := s.screenConfigured(ctx)
+			if cfgErr == nil && !configured && len(rules) == 0 {
+				return nil
+			}
+			curReason = strings.Join(rules, "; ")
+			rj, _ := json.Marshal(rules)
+			if _, err := t.ExecContext(ctx, `INSERT INTO task_safety(issue_id, text_hash, verdict, flags, rules, reason, model, error, attempts, released_by, released_at, created_at, updated_at)
+				VALUES (?,?,?,'[]',?,?,'','',0,?,?,?,?)
+				ON CONFLICT(issue_id) DO UPDATE SET text_hash = excluded.text_hash, verdict = excluded.verdict, flags = '[]', rules = excluded.rules,
+					reason = excluded.reason, model = '', error = '', attempts = 0, released_by = excluded.released_by, released_at = excluded.released_at, updated_at = excluded.updated_at`,
+				i.ID, in.hash, SafetyReleased, string(rj), curReason, me, now, now, now); err != nil {
+				return err
+			}
+		}
+		released = true
+		var about string
+		if err := t.QueryRowContext(ctx, `SELECT coalesce(group_concat(agent, ', '), '') FROM (
+			SELECT text_agent AS agent FROM issues WHERE id = ? AND text_agent != '' AND reviewed_at IS NULL
+			UNION SELECT agent FROM comments WHERE issue_id = ? AND agent != '' AND reviewed_at IS NULL)`, i.ID, i.ID).Scan(&about); err != nil {
+			return err
+		}
+		detail := "released the safety screen (task remains unreviewed)"
+		if curReason != "" {
+			detail += ": " + strings.TrimSuffix(curReason, ".")
+		}
+		t.emit(&Event{Kind: EvProjectUpdated, ProjectID: i.ProjectID, IssueID: i.ID, IssueKey: i.Key})
+		t.audit(AuditEntry{Action: "safety.release", Category: AuditApproval, ProjectID: i.ProjectID, TargetType: "issue", TargetID: i.ID,
+			Target: i.Key, URL: "/issue/" + i.Key, Detail: detail, About: about})
+		return nil
+	})
+	return released, err
 }
 
 // IssueSafety is what the screen says about an issue's text now: nil when
@@ -623,17 +742,19 @@ func (s *Service) IssueSafety(ctx context.Context, q queryer, issueID int64) (*T
 	switch {
 	case ts != nil && hash == in.hash && ts.Verdict != SafetyPending:
 		ts.Current = true
+		ts.Hash = in.hash
 		return ts, nil
 	case cfgErr != nil:
-		return &TaskSafety{Verdict: SafetyPending}, nil
+		return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
 	case !configured:
 		rules := in.rules()
-		ts = &TaskSafety{Verdict: screenVerdict(rules, nil), Rules: rules, Reason: strings.Join(rules, "; "), At: s.now(), Current: true}
+		ts = &TaskSafety{Verdict: screenVerdict(rules, nil), Rules: rules, Reason: strings.Join(rules, "; "), At: s.now(), Current: true, Hash: in.hash}
 		return ts, nil
 	case ts != nil && hash == in.hash:
+		ts.Hash = in.hash
 		return ts, nil
 	}
-	return &TaskSafety{Verdict: SafetyPending}, nil
+	return &TaskSafety{Verdict: SafetyPending, Hash: in.hash}, nil
 }
 
 // safetyWait says why agents can't take i yet, or "" when they can: the
@@ -648,13 +769,15 @@ func (s *Service) safetyWait(ctx context.Context, q queryer, i *Issue) (detail s
 }
 
 // safetyDetail says a screen's wait in words; "" when it doesn't hold the
-// task.
+// task. It never carries the text's hash: these messages (the Queue, waits,
+// notices) don't show the text, and the hash is what says a person read it,
+// so it is only shown beside the text (wp show, the issue page).
 func safetyDetail(key string, ts *TaskSafety) (string, bool) {
 	switch {
-	case ts == nil || ts.Verdict == SafetyClear:
+	case ts == nil || ts.Verdict == SafetyClear || ts.Verdict == SafetyReleased:
 		return "", false
 	case ts.Verdict == SafetyHold:
-		return fmt.Sprintf("Held for a person: %s. A person's review (wp review %s, or Mark reviewed on the issue) releases it.", strings.TrimSuffix(ts.Reason, "."), key), true
+		return fmt.Sprintf("Held for a person: %s. A person who reads it (wp show %s, or the issue page) can release the safety screen (the wp safety release command it shows, or Release safety screen) or review it (wp review %s, or Mark reviewed).", strings.TrimSuffix(ts.Reason, "."), key, key), true
 	}
 	return "An agent wrote it and no person has reviewed it: waiting for the safety screen.", false
 }

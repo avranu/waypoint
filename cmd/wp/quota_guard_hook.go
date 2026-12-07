@@ -578,15 +578,18 @@ func (c *cli) guardSessions(now time.Time) []map[string]any {
 // server doesn't take pulses (the caller pulls the pause instead).
 func (c *cli) pulse() bool {
 	trips, putBack := c.takeGuardTrips()
-	body := map[string]any{"machine": machineName(), "sessions": c.guardSessions(time.Now()), "trips": trips}
+	startedAt := bundleNow()
+	sessions := c.guardSessions(time.Now())
+	body := map[string]any{"machine": machineName(), "sessions": sessions, "trips": trips}
 	b, err := c.call("POST", "/api/v1/sessions/pulse", body)
 	if err != nil {
 		putBack()
 		return false
 	}
 	var r struct {
-		Pause json.RawMessage `json:"pause"`
-		Guard json.RawMessage `json:"guard"`
+		Pause   json.RawMessage `json:"pause"`
+		Guard   json.RawMessage `json:"guard"`
+		Pending []string        `json:"pending"`
 	}
 	if json.Unmarshal(b, &r) != nil {
 		return true
@@ -595,6 +598,15 @@ func (c *cli) pulse() bool {
 		c.savePause(r.Pause)
 	}
 	c.saveGuard(r.Guard)
+	if r.Pending != nil {
+		sent := make([]string, 0, len(sessions))
+		for _, s := range sessions {
+			if sid, _ := s["session"].(string); sid != "" {
+				sent = append(sent, sid)
+			}
+		}
+		c.noteBundlePulse(sent, r.Pending, startedAt)
+	}
 	return true
 }
 

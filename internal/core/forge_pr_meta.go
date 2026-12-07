@@ -208,14 +208,14 @@ func (c *httpForgeClient) retryForgejo(ctx context.Context, f *Forge, repo, sha 
 	if !ok {
 		return 0, errForgejoNoRerun
 	}
-	redo, _, unread := c.forgejoRunsToRerun(ctx, f, repo, sha)
+	redo, jobsByRun, _, unread := c.forgejoRunsToRerun(ctx, f, repo, sha)
 	if unread != nil && !errors.Is(unread, errTooManyRuns) {
 		return 0, unread
 	}
 	n := 0
 	for _, r := range redo {
-		m, err := c.rerunForgejoJobs(ctx, f, repo, r.ID)
-		n += m
+		names, err := c.rerunForgejoNamed(ctx, f, repo, r.ID, "", jobsByRun[r.ID])
+		n += len(names)
 		if err != nil {
 			return n, err
 		}

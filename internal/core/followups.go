@@ -762,27 +762,38 @@ func roundPRGone(ctx context.Context, q queryer, bp *beforePR, created int64) (b
 // marked delivered by being returned (without waiting for AckShipNews), and
 // the agent counts as working. Passive ones (news) are taken when the agent
 // starts a turn (via start or prompt), never to continue a stop by themselves,
-// but along with what does continue it (WP-209): that turn is paid for anyway.
-// Work for the agent ("tell it what's next") waits for its start or its stop,
-// not a prompt it is already answering — except unheld review: and check:
-// findings for non-Claude CLI-polled harnesses whose hooks send
-// UserPromptSubmit (Antigravity today; others as their prompt hooks land),
-// unless the session is paused or left alone via /wp stop (WP-2139).
-// Batched news goes with any of them, but news held because the agent needn't
-// see it quickly doesn't continue a stop alone.
-func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused bool) ([]*SessionMessage, error) {
+// but along with what does continue it (WP-209, or when continuing is true
+// because a decided request already continues the stop, WP-1869): that turn is
+// paid for anyway. Active Waypoint news/notifications (promptNewsSQL: babysit,
+// stalled, crossrepo, fanout, ci, deferred, stage) also bundle into
+// UserPromptSubmit across all harnesses when the session is not paused or left
+// alone via /wp stop, and unheld review:/check: findings bundle on prompt for
+// CLI-polled harnesses (WP-2139). Explicit "tell it what's next" work still
+// waits for start or stop, not a prompt the agent is already answering.
+// room < 0 means unlimited (Stop); room >= 0 caps MessagesText(out) to room
+// bytes so SessionStart and UserPromptSubmit never exceed Claude Code's 10k
+// additionalContext cap and silently lose messages marked delivered (WP-1869).
+func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via string, paused, continuing bool, room int) ([]*SessionMessage, error) {
+	// Always re-home orphaned messages at SessionStart even when decisions
+	// filled the start budget (room == 0), so they belong to x for later hooks.
 	if via == "start" && x.Cwd != "" {
 		if err := s.moveOrphanMessages(ctx, t, x); err != nil {
 			return nil, err
 		}
 	}
+	if room == 0 && (via != "prompt" || !cliPolledSession(x)) {
+		return nil, nil
+	}
 	passiveOK, activeOK := true, via != "prompt"
-	promptReviewNews := via == "prompt" && cliPolledSession(x) && !paused
-	if promptReviewNews {
-		// /wp stop holds this news: a read that fails can't tell, so it holds
+	promptNews, promptReviewNews := false, false
+	if via == "prompt" && !paused {
+		// /wp stop holds active news: a read that fails can't tell, so it holds
 		// it too (2680.2).
 		left, err := sessionLeftAloneErr(ctx, t, x.ID)
-		promptReviewNews = err == nil && !left
+		if err == nil && !left {
+			promptNews = true
+			promptReviewNews = cliPolledSession(x)
+		}
 	}
 	// The round's news a wp ship waits for is that wait's (WP-1669), and is
 	// left out before the count, so what a wait holds doesn't keep the
@@ -793,8 +804,8 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	for after, more := int64(0), true; more && len(out) < hookTakeMax; {
 		rows, err := t.QueryContext(ctx, `SELECT `+messageCols+` FROM session_messages m LEFT JOIN users u ON u.id = m.created_by
 			WHERE m.session_id = ? AND m.state = 'queued'
-			AND ((m.passive = 0 AND (? OR (? AND `+promptReviewNewsSQL+`))) OR (m.passive = 1 AND ?))
-			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, promptReviewNews, passiveOK, after, hookTakePage)
+			AND ((m.passive = 0 AND (? OR (? AND `+promptNewsSQL+`) OR (? AND `+promptReviewNewsSQL+`))) OR (m.passive = 1 AND ?))
+			AND m.id > ? ORDER BY m.id LIMIT ?`, x.ID, activeOK, promptNews, promptReviewNews, passiveOK, after, hookTakePage)
 		if err != nil {
 			return nil, err
 		}
@@ -835,7 +846,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	if len(out) == 0 {
 		return nil, nil
 	}
-	if via == "stop" {
+	if via == "stop" && !continuing {
 		wakes := func(m *SessionMessage) bool { return !m.passive && !heldToWait(ctx, t, m) }
 		if !slices.ContainsFunc(out, wakes) {
 			if len(out) < hookTakeMax {
@@ -846,6 +857,32 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 				return nil, err
 			}
 			out[len(out)-1] = m
+		}
+	}
+	if room >= 0 {
+		fitted := fitMessages(out, room)
+		// CLI-polled harnesses (Antigravity, Codex, OpenCode, Gemini CLI) use
+		// injectSteps rather than Claude Code's 10k additionalContext cap, so
+		// oversized review:/check: findings messages still arrive on prompt
+		// even when other messages are queued ahead of them (WP-2139).
+		if via == "prompt" && cliPolledSession(x) {
+			byID := make(map[int64]*SessionMessage, len(fitted))
+			for _, m := range fitted {
+				byID[m.ID] = m
+			}
+			merged := make([]*SessionMessage, 0, len(fitted))
+			for _, m := range out {
+				if fm, ok := byID[m.ID]; ok {
+					merged = append(merged, fm)
+				} else if !m.passive && (strings.HasPrefix(m.stepKey, "review:") || strings.HasPrefix(m.stepKey, "check:")) {
+					merged = append(merged, m)
+				}
+			}
+			fitted = merged
+		}
+		out = fitted
+		if len(out) == 0 {
+			return nil, nil
 		}
 	}
 	now := s.nowMS()
@@ -860,7 +897,7 @@ func (s *Service) takeMessages(ctx context.Context, t *tx, x *AgentSession, via 
 	}
 	// Tasks the session filed after its ship ride along with work it is being
 	// handed anyway (WP-1858); they never make a turn by themselves.
-	if via != "prompt" && slices.ContainsFunc(out, func(m *SessionMessage) bool { return !m.passive }) {
+	if via != "prompt" && (room < 0 || room-len(MessagesText(out)) >= 1500) && slices.ContainsFunc(out, func(m *SessionMessage) bool { return !m.passive }) {
 		if m, err := s.deferredBundle(ctx, t, x); err != nil {
 			s.log.WarnContext(ctx, "deferred offer: bundle it with a message", "session", x.ID, "err", err)
 		} else if m != nil {
@@ -1089,7 +1126,7 @@ func (s *Service) AwaitMessage(ctx context.Context, actor *Actor, cliID, machine
 			if err != nil {
 				return err
 			}
-			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false)
+			res.Messages, err = s.takeMessages(ctx, t, x, "stop", false, false, -1)
 			return err
 		})
 		if err != nil {

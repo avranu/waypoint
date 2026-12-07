@@ -435,7 +435,8 @@ func (s *Server) authenticate(r *http.Request) (*core.Actor, error) {
 				a.Session = s.svc.SessionForHeader(r.Context(), a.User.ID, sid, machine)
 			}
 			if a.Session == 0 && r.Method != http.MethodGet && r.Method != http.MethodHead && !strings.HasPrefix(r.URL.Path, "/api/v1/sessions/hook") &&
-				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") {
+				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/outstanding") &&
+				!strings.HasPrefix(r.URL.Path, "/api/v1/sessions/bundle") {
 				if n := noteFrom(r); n != nil {
 					n.unregistered = &unregisteredWrite{user: a.User.ID, machine: machine}
 				}

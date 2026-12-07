@@ -585,6 +585,62 @@ func TestLineCandidateWithUnreadableRunsDoesNotPass(t *testing.T) {
 	}
 }
 
+// WP-2218: a run Forgejo still calls running whose upstream job failed and
+// whose rest is stuck "blocked" never ends: it fails the candidate even when
+// every check is green (the failed job's runner died before posting one),
+// unless a newer run of its workflow replaced it or the line just re-ran it.
+// One with a job still waiting holds the candidate.
+func TestLineCandidateFailsOnAStuckBlockedRun(t *testing.T) {
+	for _, c := range []struct {
+		name     string
+		jobs     []string
+		newer    bool
+		rerun    bool
+		want     string
+		wantNote string
+	}{
+		{name: "failed and blocked", jobs: []string{"failure", "blocked"}, want: candFailed, wantNote: "validate failed in run #1"},
+		{name: "failed and waiting", jobs: []string{"failure", "waiting"}, want: candRunning},
+		{name: "just re-run", jobs: []string{"failure", "blocked"}, rerun: true, want: candRunning},
+		{name: "replaced by a newer run", jobs: []string{"failure", "blocked"}, newer: true, want: candPassed},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			se := newStackEnv(t)
+			fg := newRunsAtForge(se.sg)
+			se.s.Forges = fg
+			se.draftGreen(head7s, 5)
+			se.step()
+			se.line()
+			if len(se.made) == 0 {
+				t.Fatal("no candidate")
+			}
+			se.stackRun(0, CheckSuccess, treeA, "7 "+head7s)
+			se.sg.trees = map[string]string{"3e7000000": treeA}
+			st := se.stacks()[0]
+			if c.rerun {
+				st.RerunAt = se.s.nowMS()
+			}
+			fg.mu.Lock()
+			fg.runs = []ActionRun{{ID: 90, Index: 1, Status: "running", CommitSHA: st.CommitSHA, WorkflowID: "other.yml"}}
+			if c.newer {
+				fg.runs = append(fg.runs, ActionRun{ID: 91, Index: 2, Status: "success", CommitSHA: st.CommitSHA, WorkflowID: "other.yml"})
+			}
+			for i, s := range c.jobs {
+				name := "gate"
+				if i == 0 {
+					name = "validate"
+				}
+				fg.jobs[90] = append(fg.jobs[90], ActionJob{ID: int64(900 + i), Name: name, Status: s})
+			}
+			fg.mu.Unlock()
+			got := se.s.pollCand(se.ctx, se.f, st)
+			if got.state != c.want || !strings.Contains(got.note, c.wantNote) {
+				t.Errorf("poll %+v, want state %s with note %q", got, c.want, c.wantNote)
+			}
+		})
+	}
+}
+
 // F7: a policy that can't be read leaves the candidate running, and lost at
 // the run limit.
 func TestLineCandidateWithUnreadablePolicyIsLostAtTheLimit(t *testing.T) {

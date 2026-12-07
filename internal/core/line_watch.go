@@ -3,6 +3,7 @@ package core
 import (
 	"context"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -15,6 +16,7 @@ const (
 	lineStalledKey     = "auto:line-stalled:"
 	viaResume          = "resume"
 	lineMovingAgain    = "The merge line is moving again."
+	lineNoArmedPRs     = "No armed pull requests remain on this merge line."
 	resumeEnded        = "started again after Waypoint restarted"
 )
 
@@ -133,11 +135,22 @@ func (s *Service) resumable(ctx context.Context, prID int64) (*Babysit, *PullReq
 		if b.EndReason != resumeEnded {
 			return nil, nil, false
 		}
+		if r := activeHeldRound(b, pr.HeadSHA); r != nil {
+			if r.Held.State != heldAsked {
+				return nil, nil, false
+			}
+			if _, declined := s.heldRequestDecision(ctx, r.Held); !declined {
+				return nil, nil, false
+			}
+		}
 	case BabysitNeedsPerson:
 		if n := len(b.Rounds); n > 0 && b.Rounds[n-1].To == "session" {
 			return nil, nil, false
 		}
 		if parkedOn(b, pr.HeadSHA) {
+			return nil, nil, false
+		}
+		if hasActiveHeldEdit(b, pr.HeadSHA) {
 			return nil, nil, false
 		}
 		if n := len(b.Rounds); n > 0 && sameSHA(b.Rounds[n-1].SHA, pr.HeadSHA) {
@@ -176,6 +189,90 @@ type lineRef struct {
 
 func (l lineRef) key() string {
 	return fmt.Sprintf("%s%d:%s:%s", lineStalledKey, l.forge, strings.ToLower(l.repo), l.base)
+}
+
+func parseLineStalledKey(key string) (lineRef, bool) {
+	rest, ok := strings.CutPrefix(key, lineStalledKey)
+	if !ok {
+		return lineRef{}, false
+	}
+	fs, afterForge, ok := strings.Cut(rest, ":")
+	if !ok {
+		return lineRef{}, false
+	}
+	forge, err := strconv.ParseInt(fs, 10, 64)
+	if err != nil || forge <= 0 {
+		return lineRef{}, false
+	}
+	repo, base, ok := strings.Cut(afterForge, ":")
+	if !ok || repo == "" || base == "" {
+		return lineRef{}, false
+	}
+	return lineRef{forge: forge, repo: repo, base: base}, true
+}
+
+// expireClearedLines expires open "Nothing is merging" requests whose merge
+// line no longer has any armed open/draft pull requests or has merged a pull
+// request since the alert was filed (WP-2209). It returns how many expired.
+func (s *Service) expireClearedLines(ctx context.Context) int {
+	rows, err := s.db.R.QueryContext(ctx, `SELECT id, tool_use_id, created_at FROM requests WHERE state = ? AND agent = 'waypoint/babysit' AND session_id IS NULL AND tool_use_id LIKE ? ORDER BY id`, RequestOpen, lineStalledKey+"%")
+	if err != nil {
+		s.log.WarnContext(ctx, "find stalled line requests", "err", err)
+		return 0
+	}
+	type item struct {
+		id        int64
+		key       string
+		createdAt int64
+	}
+	var list []item
+	for rows.Next() {
+		var x item
+		if rows.Scan(&x.id, &x.key, &x.createdAt) == nil {
+			list = append(list, x)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		s.log.WarnContext(ctx, "read stalled line requests", "err", err)
+		return 0
+	}
+	rows.Close()
+	expired := 0
+	for _, x := range list {
+		ref, ok := parseLineStalledKey(x.key)
+		if !ok {
+			continue
+		}
+		var hasArmed bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND armed_at IS NOT NULL AND state IN ('open','draft'))`,
+			ref.forge, ref.repo, ref.base).Scan(&hasArmed); err != nil {
+			continue
+		}
+		var mergedSince bool
+		if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pull_requests WHERE forge_id = ? AND repo = ? COLLATE NOCASE AND base_ref = ? AND state = 'merged' AND merged_at IS NOT NULL AND merged_at > ?)`,
+			ref.forge, ref.repo, ref.base, x.createdAt).Scan(&mergedSince); err != nil {
+			continue
+		}
+		if hasArmed && !mergedSince {
+			continue
+		}
+		reason := lineNoArmedPRs
+		if mergedSince {
+			reason = lineMovingAgain
+		}
+		var n int
+		if err := s.write(ctx, SystemActor(), func(t *tx) error {
+			var err error
+			n, err = s.expireRequests(ctx, t, `r.id = ?`, []any{x.id}, reason, false, s.nowMS())
+			return err
+		}); err != nil {
+			s.log.WarnContext(ctx, "expire a cleared line's request", "request", x.id, "line", x.key, "err", err)
+		} else {
+			expired += n
+		}
+	}
+	return expired
 }
 
 // watchLines frees the merge lines that have armed pull requests and none of

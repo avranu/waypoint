@@ -22,14 +22,14 @@ const hookWaitTimeout = 5
 
 const waitHTTPTimeout = 3 * time.Second
 
-// waitToldMin is the least time left in the hook's timeout worth saying it
-// told answers in; with less they stay untold and come again.
-const waitToldMin = 200 * time.Millisecond
-
-// waitBudget is how long the hook takes at most, inside hookWaitTimeout;
-// waitETAFor works out the ETA (variables so tests set them).
+// Variables so tests can override wait-hook timings and ETA lookup.
 var (
+	// waitToldMin is the least time left in the hook's timeout worth saying it
+	// told answers in; with less they stay untold and come again.
+	waitToldMin = 200 * time.Millisecond
+	// waitBudget is how long the hook takes at most, inside hookWaitTimeout.
 	waitBudget = 4 * time.Second
+	// waitETAFor works out the ETA for a background command.
 	waitETAFor = waitETA
 )
 
@@ -205,6 +205,14 @@ func waitETA(command, cwd, session string) string {
 // command ETAs and outstanding work, returning a canonical harness.Reply and
 // an optional callback to mark items told after the output is emitted.
 func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
+	return evalHookWaitOpts(c, in, true)
+}
+
+// evalHookWaitOpts is evalHookWait; allowServer is false on harnesses that
+// cannot emit PostToolUse context directly (Antigravity), so wait hooks never
+// fetch or ack server items into DeferredNotes where eviction or turn-end
+// could drop them (WP-1869); PreInvocation delivers them instead.
+func evalHookWaitOpts(c *cli, in hookEventInput, allowServer bool) (harness.Reply, func()) {
 	if in.HookEventName != "PostToolUse" || in.ToolName != "Bash" || in.SessionID == "" || !waitStarts(in.ToolInput, in.ToolResponse) {
 		return harness.Reply{}, nil
 	}
@@ -219,14 +227,52 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 	go func() { eta <- etaFor(call.Command, in.Cwd, in.SessionID) }()
 	var lines string
 	var told []int64
+	var msgIDs []int64
 	var named []string
-	if c.server() != "" && c.token() != "" {
-		c.session = in.SessionID
-		c.hookTimeout = waitHTTPTimeout
-		if b, err := c.call("POST", "/api/v1/sessions/outstanding", struct{}{}); err == nil {
+	var claimBundle bool
+	// Subagents share the parent's session_id; only the main thread fetches
+	// outstanding work and bundled messages (WP-1869). Guard-stopped or paused
+	// sessions stay quiet until resumed/typed.
+	canFetch := in.AgentID == "" && c.server() != "" && c.token() != "" && c.activePause() == nil && c.guardStopped(in.SessionID) == ""
+	if !allowServer {
+		// Harnesses without PostToolContext (Antigravity) cannot emit context
+		// here without risking DeferredNotes eviction; arm WantFindings so the
+		// next PreInvocation fetches /outstanding (findings + decisions + news)
+		// and acks only after stdout write succeeds.
+		if canFetch {
+			c.markBundleWaitFindings(in.SessionID)
+		}
+	} else if canFetch {
+		var wasPending bool
+		claimBundle, wasPending = c.claimWaitBundle(in.SessionID)
+		reqBody := map[string]any{"findings_only": true}
+		if claimBundle {
+			reqBody = map[string]any{"with_messages": true}
+		}
+		b, err := c.callForSession(in.SessionID, waitHTTPTimeout, "POST", "/api/v1/sessions/outstanding", reqBody)
+		if err != nil {
+			if claimBundle {
+				c.clearBundleInFlight(in.SessionID)
+				c.countDrop("wait_error", "PostToolUse", 1)
+				if wasPending {
+					c.rearmBundleRetry(in.SessionID, true, false)
+				}
+			}
+		} else {
 			var o core.SessionOutstanding
-			if json.Unmarshal(b, &o) == nil {
-				lines, told, named = strings.TrimSpace(o.Lines), o.RequestIDs, o.Findings
+			if json.Unmarshal(b, &o) != nil {
+				if claimBundle {
+					c.clearBundleInFlight(in.SessionID)
+					c.countDrop("wait_decode", "PostToolUse", 1)
+					if wasPending {
+						c.rearmBundleRetry(in.SessionID, true, false)
+					}
+				}
+			} else {
+				lines, told, msgIDs, named = strings.TrimSpace(o.Lines), o.RequestIDs, o.MessageIDs, o.Findings
+				if lines == "" && claimBundle {
+					c.clearBundleInFlight(in.SessionID)
+				}
 			}
 		}
 	}
@@ -239,24 +285,32 @@ func evalHookWait(c *cli, in hookEventInput) (harness.Reply, func()) {
 		if text != "" {
 			text += "\n\n"
 		}
-		text += "Work of yours to do while it runs (leave anything that needs its result):\n" + lines
+		head := "Work of yours to do while it runs (leave anything that needs its result):\n"
+		if len(named) == 0 && len(told) == 0 && len(msgIDs) > 0 {
+			head = "Updates from Waypoint while it runs:\n"
+		}
+		text += head + lines
 	}
 	if text == "" {
 		return harness.Reply{}, nil
 	}
+	sid := in.SessionID
 	ack := func() {
-		if lines == "" || len(told)+len(named) == 0 {
+		if claimBundle {
+			defer c.clearBundleInFlight(sid)
+		}
+		if lines == "" || len(told)+len(msgIDs)+len(named) == 0 {
 			return
 		}
 		left := time.Duration(hookWaitTimeout)*time.Second - 500*time.Millisecond - time.Since(start)
 		if left < waitToldMin {
 			return
 		}
-		c.hookTimeout = min(left, waitHTTPTimeout)
-		_, _ = c.call("POST", "/api/v1/sessions/outstanding/told", struct {
+		_, _ = c.callForSession(sid, min(left, waitHTTPTimeout), "POST", "/api/v1/sessions/outstanding/told", struct {
 			Requests []int64  `json:"requests"`
 			Findings []string `json:"findings"`
-		}{told, named})
+			Messages []int64  `json:"messages,omitempty"`
+		}{told, named, msgIDs})
 	}
 	return harness.Reply{Event: harness.EventPostToolUse, RawEvent: in.RawEvent, Context: text}, ack
 }
