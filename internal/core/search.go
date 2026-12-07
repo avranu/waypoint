@@ -879,8 +879,9 @@ func (s *Service) isCond(actor *Actor, v, today, key string) (string, []any, err
 
 // searchRerankCap bounds how many FTS-matched rows Service.Search and
 // Service.Suggest score in Go with searchquery.ScoreCandidate. Matches up to
-// this cap are scored in full; ultra-broad queries matching more than
-// searchRerankCap rows fall back to SQL pre-ordering to bound interactive CPU/I/O.
+// this cap are scored on key and title, with descriptions read only where
+// they can change the returned rows (resolveBodyScores); ultra-broad queries
+// matching more than searchRerankCap rows fall back to SQL pre-ordering.
 const searchRerankCap = 5000
 
 // Search finds issues with a query.
@@ -960,11 +961,12 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 		return nil, fmt.Errorf("count: %w", err)
 	}
 	// When ordering by text relevance and total matches fit within searchRerankCap,
-	// score every FTS-matched row with searchquery.ScoreCandidate (retaining only
-	// a 24-byte {id, score, updated} record per row), sort by deterministic total
-	// order, and slice [Offset, Offset+Limit). Checking res.Total <= searchRerankCap
-	// up front keeps CPU/I/O bounded on huge instances (3084.2) while ensuring every
-	// page of a query uses one consistent ordering with zero seams (3034.1-3063.1).
+	// score every FTS-matched row with searchquery.ScoreCandidate, sort by a
+	// deterministic total order, and slice [Offset, Offset+Limit), so every page
+	// of a query uses one consistent ordering with no seams (3034.1-3063.1).
+	// The candidate query reads keys and titles only; descriptions are read just
+	// for the rows whose body bonus could move them into the requested page
+	// (resolveBodyScores), not for every match on every page (3091.3).
 	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && res.Total <= searchRerankCap
 	var ids []int64
 	if rerank {
@@ -972,34 +974,49 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 		if bmExpr == "" {
 			bmExpr = "0.0"
 		}
-		candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, i.updated_at, " + bmExpr + " " + base)
+		candSQL, candArgs := c.sql("SELECT i.id, p.key || '-' || i.number, i.title, i.project_id, i.updated_at, " + bmExpr + " " + base)
 		rows, err := s.db.R.QueryContext(ctx, candSQL, candArgs...)
 		if err != nil {
 			return nil, fmt.Errorf("search: %w", err)
 		}
-		type cand struct {
-			id      int64
-			score   float64
-			updated int64
+		type meta struct {
+			key, title string
+			bm, mult   float64
 		}
-		list := make([]cand, 0, res.Total)
+		maxBody := c.plan.MaxBodyBonus()
+		list := make([]bodyRanked, 0, res.Total)
+		metas := make([]meta, 0, res.Total)
 		for rows.Next() {
 			var id, projID, updated int64
-			var key, title, desc string
+			var key, title string
 			var bm float64
-			if err := rows.Scan(&id, &key, &title, &desc, &projID, &updated, &bm); err != nil {
+			if err := rows.Scan(&id, &key, &title, &projID, &updated, &bm); err != nil {
 				rows.Close()
 				return nil, err
 			}
-			sc := searchquery.ScoreCandidate(c.plan, key, title, desc, bm).Score
+			mult := 1.0
 			if nearID != 0 && projID == nearID {
-				sc *= 2
+				mult = 2
 			}
-			list = append(list, cand{id: id, score: sc, updated: updated})
+			lo := searchquery.ScoreCandidate(c.plan, key, title, "", bm).Score
+			list = append(list, bodyRanked{id: id, lo: lo * mult, hi: (lo + maxBody) * mult, updated: updated})
+			metas = append(metas, meta{key: key, title: title, bm: bm, mult: mult})
 		}
 		rows.Close()
 		if err := rows.Err(); err != nil {
 			return nil, err
+		}
+		if maxBody > 0 {
+			if err := resolveBodyScores(list, p.Offset+p.Limit, s.issueDescriptions(ctx), func(i int, body string) float64 {
+				m := metas[i]
+				return searchquery.ScoreCandidate(c.plan, m.key, m.title, body, m.bm).Score * m.mult
+			}); err != nil {
+				return nil, fmt.Errorf("search: %w", err)
+			}
+		} else {
+			for i := range list {
+				list[i].score = list[i].lo
+			}
 		}
 		res.Total = len(list)
 		sort.SliceStable(list, func(a, b int) bool {

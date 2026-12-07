@@ -1302,6 +1302,32 @@ func ScoreCandidate(p Plan, key, title, body string, bm25 float64) CandidateScor
 	return CandidateScore{Score: score, Tier: tier}
 }
 
+// MaxBodyBonus is the most a body can add to ScoreCandidate for p: the
+// score with a body is the score with "" plus a value in [0, MaxBodyBonus].
+// Callers rank on title-only scores and read a body only when this bound
+// says it could change the order of the rows they return.
+func (p Plan) MaxBodyBonus() float64 {
+	if p.Raw == "" {
+		return 0
+	}
+	var b float64
+	for _, phrase := range p.QuotedPhrases {
+		if phrase != "" {
+			b += 45
+		}
+	}
+	for _, t := range p.PositiveTerms {
+		if w := strings.TrimSpace(t.Text); w != "" && HasIndexedRune(w) {
+			b += 24
+			break
+		}
+	}
+	if len(strings.ToLower(p.RawExact)) >= 2 {
+		b += 36
+	}
+	return b
+}
+
 // containsWordBounded reports whether needle appears in haystack with
 // non-alphanumeric boundaries on any edge where needle starts/ends with an
 // alphanumeric rune. So needle "test" matches "A/B test", "(test)", "test:",

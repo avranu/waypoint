@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"database/sql"
 	"math"
 	"slices"
 	"sort"
@@ -123,17 +124,14 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		return nil, err
 	}
 	var directParent int64
-	for ancRows.Next() {
-		var id int64
-		var depth int
-		if ancRows.Scan(&id, &depth) == nil {
-			nb.ancestors[id] = true
-			if depth == 1 {
-				directParent = id
-			}
+	if err := scanIDPairs(ancRows, func(id, depth int64) {
+		nb.ancestors[id] = true
+		if depth == 1 {
+			directParent = id
 		}
+	}); err != nil {
+		return nil, err
 	}
-	ancRows.Close()
 
 	descRows, err := s.db.R.QueryContext(ctx, `WITH RECURSIVE desc_tree(id, depth) AS (
 		SELECT id, 1 FROM issues WHERE parent_id = ?
@@ -143,17 +141,14 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		return nil, err
 	}
 	var directChildren []int64
-	for descRows.Next() {
-		var id int64
-		var depth int
-		if descRows.Scan(&id, &depth) == nil {
-			nb.descendants[id] = true
-			if depth == 1 {
-				directChildren = append(directChildren, id)
-			}
+	if err := scanIDPairs(descRows, func(id, depth int64) {
+		nb.descendants[id] = true
+		if depth == 1 {
+			directChildren = append(directChildren, id)
 		}
+	}); err != nil {
+		return nil, err
 	}
-	descRows.Close()
 
 	if includeHierarchyInExclude {
 		if directParent != 0 {
@@ -274,28 +269,33 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 	}
 	hierIDs = append(hierIDs, directChildren...)
 	if len(hierIDs) > 0 {
-		// #nosec G202 -- placeholders only
-		hRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id IN (`+placeholders(len(hierIDs))+`)`, int64Args(hierIDs)...)
-		if err == nil {
-			type hRec struct {
-				id, pid int64
-				key     string
+		hRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.project_id, p.key || '-' || i.number FROM issues i JOIN projects p ON p.id = i.project_id WHERE i.id IN `+jsonIDSet, jsonIDs(hierIDs))
+		if err != nil {
+			return nil, err
+		}
+		type hRec struct {
+			id, pid int64
+			key     string
+		}
+		var hrs []hRec
+		for hRows.Next() {
+			var r hRec
+			if err := hRows.Scan(&r.id, &r.pid, &r.key); err != nil {
+				hRows.Close()
+				return nil, err
 			}
-			var hrs []hRec
-			for hRows.Next() {
-				var r hRec
-				if hRows.Scan(&r.id, &r.pid, &r.key) == nil {
-					hrs = append(hrs, r)
-				}
+			hrs = append(hrs, r)
+		}
+		hRows.Close()
+		if err := hRows.Err(); err != nil {
+			return nil, err
+		}
+		for _, r := range hrs {
+			if !s.canSee(ctx, s.db.R, actor, r.id, r.pid) {
+				continue
 			}
-			hRows.Close()
-			for _, r := range hrs {
-				if !s.canSee(ctx, s.db.R, actor, r.id, r.pid) {
-					continue
-				}
-				if _, exists := anchors[r.id]; !exists {
-					anchors[r.id] = r.key
-				}
+			if _, exists := anchors[r.id]; !exists {
+				anchors[r.id] = r.key
 			}
 		}
 	}
@@ -325,87 +325,76 @@ func (s *Service) computeIssueNeighborhood(ctx context.Context, actor *Actor, so
 		markIndirect(id, "Descendant task")
 	}
 
-	// 3. Children (up to 2 levels deep) and parents of every anchor.
-	// #nosec G202 -- placeholders only
-	childRows, err := s.db.R.QueryContext(ctx, `SELECT i.id, i.parent_id FROM issues i WHERE i.parent_id IN (`+placeholders(len(anchorIDs))+`)`, int64Args(anchorIDs)...)
-	if err == nil {
-		var lvl1 []int64
-		lvl1Anchor := map[int64]int64{}
-		for childRows.Next() {
-			var cid, pid int64
-			if childRows.Scan(&cid, &pid) == nil {
-				if cid == sourceID {
-					continue
-				}
-				if pid == directParent {
-					markIndirect(cid, "Sibling under "+anchors[pid])
-				} else {
-					markIndirect(cid, "Subtask of "+anchors[pid])
-				}
-				lvl1 = append(lvl1, cid)
-				lvl1Anchor[cid] = pid
-			}
+	// 3. Children (up to 2 levels deep) and parents of every anchor. Id lists
+	// are bound as one JSON array, so a heavily linked issue never runs into
+	// SQLite's bind-variable limit, and a failed query is an error rather than
+	// silently dropped demotions (3091.5).
+	anchorSet := jsonIDs(anchorIDs)
+	childRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE parent_id IN `+jsonIDSet, anchorSet)
+	if err != nil {
+		return nil, err
+	}
+	var lvl1 []int64
+	lvl1Anchor := map[int64]int64{}
+	if err := scanIDPairs(childRows, func(cid, pid int64) {
+		if cid == sourceID {
+			return
 		}
-		childRows.Close()
-		// Grandchildren of already-related epics/stories.
-		if len(lvl1) > 0 && len(lvl1) <= 500 {
-			// #nosec G202 -- placeholders only
-			gcRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE parent_id IN (`+placeholders(len(lvl1))+`)`, int64Args(lvl1)...)
-			if err == nil {
-				for gcRows.Next() {
-					var gcid, pid int64
-					if gcRows.Scan(&gcid, &pid) == nil {
-						if aid, ok := lvl1Anchor[pid]; ok {
-							markIndirect(gcid, "Under "+anchors[aid])
-						}
-					}
-				}
-				gcRows.Close()
+		if pid == directParent {
+			markIndirect(cid, "Sibling under "+anchors[pid])
+		} else {
+			markIndirect(cid, "Subtask of "+anchors[pid])
+		}
+		lvl1 = append(lvl1, cid)
+		lvl1Anchor[cid] = pid
+	}); err != nil {
+		return nil, err
+	}
+	// Grandchildren of already-related epics/stories.
+	if len(lvl1) > 0 {
+		gcRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE parent_id IN `+jsonIDSet, jsonIDs(lvl1))
+		if err != nil {
+			return nil, err
+		}
+		if err := scanIDPairs(gcRows, func(gcid, pid int64) {
+			if aid, ok := lvl1Anchor[pid]; ok {
+				markIndirect(gcid, "Under "+anchors[aid])
 			}
+		}); err != nil {
+			return nil, err
 		}
 	}
 
 	// Parents of already-related tasks (e.g. epic of a related subtask).
-	// #nosec G202 -- placeholders only
-	parRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN (`+placeholders(len(anchorIDs))+`) AND parent_id IS NOT NULL`, int64Args(anchorIDs)...)
-	if err == nil {
-		for parRows.Next() {
-			var aid, pid int64
-			if parRows.Scan(&aid, &pid) == nil {
-				markIndirect(pid, "Parent of "+anchors[aid])
-			}
-		}
-		parRows.Close()
+	parRows, err := s.db.R.QueryContext(ctx, `SELECT id, parent_id FROM issues WHERE id IN `+jsonIDSet+` AND parent_id IS NOT NULL`, anchorSet)
+	if err != nil {
+		return nil, err
+	}
+	if err := scanIDPairs(parRows, func(aid, pid int64) {
+		markIndirect(pid, "Parent of "+anchors[aid])
+	}); err != nil {
+		return nil, err
 	}
 
 	// 4. 2-hop related issues: issues directly related to any anchor via
 	//    issue_relations OR issue<->issue knowledge_links (3033.15).
-	ph := placeholders(len(anchorIDs))
-	aArgs := int64Args(anchorIDs)
-	hopArgs := make([]any, 0, len(aArgs)*4)
-	hopArgs = append(hopArgs, aArgs...)
-	hopArgs = append(hopArgs, aArgs...)
-	hopArgs = append(hopArgs, aArgs...)
-	hopArgs = append(hopArgs, aArgs...)
-	// #nosec G202 -- placeholders only
 	hopRows, err := s.db.R.QueryContext(ctx, `
-		SELECT target_id, source_id FROM issue_relations WHERE source_id IN (`+ph+`)
+		SELECT target_id, source_id FROM issue_relations WHERE source_id IN `+jsonIDSet+`
 		UNION ALL
-		SELECT source_id, target_id FROM issue_relations WHERE target_id IN (`+ph+`)
+		SELECT source_id, target_id FROM issue_relations WHERE target_id IN `+jsonIDSet+`
 		UNION ALL
-		SELECT dst_id, src_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND src_id IN (`+ph+`)
+		SELECT dst_id, src_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND src_id IN `+jsonIDSet+`
 		UNION ALL
-		SELECT src_id, dst_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND dst_id IN (`+ph+`)`, hopArgs...)
-	if err == nil {
-		for hopRows.Next() {
-			var otherID, viaID int64
-			if hopRows.Scan(&otherID, &viaID) == nil {
-				if key, ok := anchors[viaID]; ok {
-					markIndirect(otherID, "Related to "+key)
-				}
-			}
+		SELECT src_id, dst_id FROM knowledge_links WHERE src_type = 'issue' AND dst_type = 'issue' AND dst_id IN `+jsonIDSet, anchorSet, anchorSet, anchorSet, anchorSet)
+	if err != nil {
+		return nil, err
+	}
+	if err := scanIDPairs(hopRows, func(otherID, viaID int64) {
+		if key, ok := anchors[viaID]; ok {
+			markIndirect(otherID, "Related to "+key)
 		}
-		hopRows.Close()
+	}); err != nil {
+		return nil, err
 	}
 
 	return nb, nil
@@ -681,12 +670,15 @@ func (s *Service) suggestIssues(
 	if actor.HidesDrafts() {
 		c.add(`i.draft = 0`)
 	}
-	if len(excludeIDs) > 0 && len(excludeIDs) <= 200 {
+	if len(excludeIDs) > 0 {
+		// Every exclusion goes into SQL, however many there are (one JSON bind
+		// argument), so excluded rows never take candidate-window slots
+		// (3084.1, c8383, 3091.4).
 		ex := make([]int64, 0, len(excludeIDs))
 		for id := range excludeIDs {
 			ex = append(ex, id)
 		}
-		c.add(`i.id NOT IN (`+idList(len(ex))+`)`, anyIDs(ex)...)
+		c.add(`i.id NOT IN `+jsonIDSet, jsonIDs(ex))
 	}
 
 	// Status filter: open only unless IncludeClosed, or user typed a query in
@@ -907,15 +899,19 @@ func (s *Service) suggestIssues(
 	c.jargs = append(c.jargs, actor.ID())
 	candLimit := max(limit*8, 200)
 	candLimit = min(candLimit, 500)
+	descCol := `i.description`
 	if textQuery != "" {
 		// Share searchRerankCap (5000) with Service.Search: scores all typed
-		// query matches up to 5000 rows in Go via ScoreCandidate while bounding
-		// worst-case picker CPU/I/O; ultra-broad queries exceeding 5000 matches
-		// rely on SQL pre-ordering (exact key, title match, in-project, bm25)
-		// to select the 5000 candidates (3084.1, 3088.1).
+		// query matches up to 5000 rows in Go via ScoreCandidate; ultra-broad
+		// queries exceeding 5000 matches rely on SQL pre-ordering (exact key,
+		// title match, in-project, bm25) to select the 5000 candidates (3084.1,
+		// 3088.1). The window reads keys and titles only: descriptions are read
+		// just for rows whose body bonus could move them into the first limit
+		// (resolveBodyScores), not for every candidate on every keystroke (3091.3).
 		candLimit = max(candLimit, searchRerankCap)
+		descCol = `''`
 	}
-	candSQL, candArgs := c.sql(`SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, p.key, i.type, st.category, st.name, i.updated_at, ` + bmExpr + `, mine.user_id IS NOT NULL ` + base)
+	candSQL, candArgs := c.sql(`SELECT i.id, p.key || '-' || i.number, i.title, ` + descCol + `, i.project_id, p.key, i.type, st.category, st.name, i.updated_at, ` + bmExpr + `, mine.user_id IS NOT NULL ` + base)
 	candSQL += ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`
 	selectArgs := append(append(candArgs, orderArgs...), candLimit)
 
@@ -944,7 +940,30 @@ func (s *Service) suggestIssues(
 		inProj     bool
 		exactCross bool
 		updated    int64
+		// Text queries: what ScoreCandidate needs again once the body is read,
+		// and the steps that turn its score into sc (see final).
+		bm        float64
+		keyFloor  bool
+		inProjAdd float64
+		crossMul  float64
+		openAdd   float64
+		demote    bool
+		hi        float64
 	}
+	// final turns a ScoreCandidate score into the candidate's ranking score.
+	// It only adds, multiplies by positive factors and takes a floor, so a
+	// higher ScoreCandidate score never gives a lower final score.
+	final := func(c *scoredCand, x float64) float64 {
+		if c.keyFloor {
+			x = max(x, 1000)
+		}
+		x = x*c.crossMul + c.inProjAdd + c.openAdd
+		if c.demote {
+			x = x*0.35 - 50.0
+		}
+		return x
+	}
+	maxBody := plan.MaxBodyBonus()
 	var list []scoredCand
 	inProjCount := 0
 
@@ -967,11 +986,15 @@ func (s *Service) suggestIssues(
 		var matchKind string
 		var reason string
 		var exactCross bool
+		cand := scoredCand{bm: bm, crossMul: 1}
 
 		if textQuery != "" {
+			// Scored on key and title (desc is '' here); the body can only add
+			// up to maxBody, applied below for the rows where it matters.
 			cs := searchquery.ScoreCandidate(plan, key, title, desc, bm)
 			if exactKeyID != 0 && id == exactKeyID && cs.Score < 1000 {
 				cs = searchquery.CandidateScore{Score: 1000, Tier: searchquery.MatchExactKey}
+				cand.keyFloor = true
 			}
 			sc = cs.Score
 			matchKind = string(cs.Tier)
@@ -986,14 +1009,15 @@ func (s *Service) suggestIssues(
 			// Strong project affinity when working in a project.
 			if len(inProject) > 0 && !explicitCrossProject {
 				if isInProj {
-					sc += 95
+					cand.inProjAdd = 95
 				} else if !exactCross {
-					sc *= 0.55
+					cand.crossMul = 0.55
 				}
 			}
 			if open {
-				sc += 18
+				cand.openAdd = 18
 			}
+			sc = sc*cand.crossMul + cand.inProjAdd + cand.openAdd
 		} else {
 			// Proactive context scoring (query is empty).
 			matchKind = "recent"
@@ -1047,6 +1071,7 @@ func (s *Service) suggestIssues(
 				}
 				if matchKind != string(searchquery.MatchExactKey) {
 					sc = sc*0.35 - 50.0
+					cand.demote = true
 				}
 			}
 		}
@@ -1054,12 +1079,16 @@ func (s *Service) suggestIssues(
 		if isInProj {
 			inProjCount++
 		}
-		list = append(list, scoredCand{
-			id: id, key: key, title: title, projID: pid, projKey: projKey,
-			state: stCat, sub: stName, score: sc, match: matchKind,
-			reason: reason, proximity: prox, inProj: isInProj,
-			exactCross: exactCross, updated: updated,
-		})
+		cand.id, cand.key, cand.title, cand.projID, cand.projKey = id, key, title, pid, projKey
+		cand.state, cand.sub, cand.score, cand.match = stCat, stName, sc, matchKind
+		cand.reason, cand.proximity, cand.inProj = reason, prox, isInProj
+		cand.exactCross, cand.updated = exactCross, updated
+		if textQuery != "" {
+			// keyFloor already applied above, so the bound starts from the
+			// unfloored title score plus the body's most.
+			cand.hi = final(&cand, searchquery.ScoreCandidate(plan, key, title, "", bm).Score+maxBody)
+		}
+		list = append(list, cand)
 	}
 	rows.Close()
 	if err := rows.Err(); err != nil {
@@ -1078,6 +1107,22 @@ func (s *Service) suggestIssues(
 			}
 		}
 		list = filtered
+	}
+
+	if textQuery != "" && maxBody > 0 {
+		ranked := make([]bodyRanked, len(list))
+		for i := range list {
+			ranked[i] = bodyRanked{id: list[i].id, lo: list[i].score, hi: list[i].hi, updated: list[i].updated}
+		}
+		if err := resolveBodyScores(ranked, limit, s.issueDescriptions(ctx), func(i int, body string) float64 {
+			c := &list[i]
+			return final(c, searchquery.ScoreCandidate(plan, c.key, c.title, body, c.bm).Score)
+		}); err != nil {
+			return nil, 0, err
+		}
+		for i := range list {
+			list[i].score = ranked[i].score
+		}
 	}
 
 	sort.SliceStable(list, func(a, b int) bool {
@@ -1539,4 +1584,35 @@ func (s *Service) suggestPages(ctx context.Context, actor *Actor, req SuggestReq
 		out = out[:limit]
 	}
 	return out, nil
+}
+
+// jsonIDSet is a SQL set over one bound argument made by jsonIDs, so an id
+// list of any length uses a single bind variable.
+const jsonIDSet = `(SELECT value FROM json_each(?))`
+
+// jsonIDs encodes ids as a JSON array for jsonIDSet.
+func jsonIDs(ids []int64) string {
+	b := make([]byte, 0, len(ids)*8+2)
+	b = append(b, '[')
+	for i, id := range ids {
+		if i > 0 {
+			b = append(b, ',')
+		}
+		b = strconv.AppendInt(b, id, 10)
+	}
+	return string(append(b, ']'))
+}
+
+// scanIDPairs reads two integer columns from every row, then closes rows and
+// reports any scan or iteration error.
+func scanIDPairs(rows *sql.Rows, fn func(a, b int64)) error {
+	defer rows.Close()
+	for rows.Next() {
+		var a, b int64
+		if err := rows.Scan(&a, &b); err != nil {
+			return err
+		}
+		fn(a, b)
+	}
+	return rows.Err()
 }

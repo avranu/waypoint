@@ -287,3 +287,24 @@ func TestPureNegationKeepsNestedNot(t *testing.T) {
 		t.Error("MatchesText disagrees with the FTS exclusion")
 	}
 }
+
+// MaxBodyBonus bounds what a body adds to ScoreCandidate, which is what lets
+// Search and Suggest skip reading bodies that cannot change a page (3091.3).
+func TestMaxBodyBonusBoundsBodyScore(t *testing.T) {
+	queries := []string{`test`, `"A/B test"`, `A/B test`, `foo OR bar`, `"x" "y z" w`, `-draft`, `login -mobile`, `->`, `café`}
+	titles := []string{"", "Run test", "A/B testing", "foo", "unrelated"}
+	bodies := []string{"", "test", "a/b test x y z w", "foo bar café", "testing attest", "-> draft login"}
+	for _, q := range queries {
+		p := Parse(q)
+		maxB := p.MaxBodyBonus()
+		for _, title := range titles {
+			base := ScoreCandidate(p, "WP-1", title, "", -1)
+			for _, body := range bodies {
+				got := ScoreCandidate(p, "WP-1", title, body, -1)
+				if d := got.Score - base.Score; d < 0 || d > maxB+1e-9 || got.Tier != base.Tier {
+					t.Errorf("%q title %q body %q: body adds %v (tier %q vs %q), bound %v", q, title, body, d, got.Tier, base.Tier, maxB)
+				}
+			}
+		}
+	}
+}
