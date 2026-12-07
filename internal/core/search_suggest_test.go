@@ -465,6 +465,28 @@ func TestAudit3011SearchAndSuggestFixes(t *testing.T) {
 		t.Errorf("3011.2: type:bug OR login = %v, want %s and %s", mixedKeys, bugIss.Key, loginStory.Key)
 	}
 
+	// c8389: text with nothing matchable ("/") matches nothing, whether it is
+	// the top-level text, a text: filter, or a text operand nested in a
+	// boolean expression, so all three spellings find the epic and no bug.
+	for _, q := range []string{"type:epic OR (type:bug text:/)", "type:epic OR (type:bug /)"} {
+		res, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: q, Project: pub.Key})
+		if err != nil {
+			t.Fatal(err)
+		}
+		var keys []string
+		for _, iss := range res.Issues {
+			keys = append(keys, iss.Key)
+		}
+		if !slices.Contains(keys, epicIss.Key) || slices.Contains(keys, bugIss.Key) {
+			t.Errorf("c8389: Search(%q) = %v, want %s and not %s", q, keys, epicIss.Key, bugIss.Key)
+		}
+	}
+	if res, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: "type:bug /", Project: pub.Key}); err != nil {
+		t.Fatal(err)
+	} else if len(res.Issues) != 0 {
+		t.Errorf("c8389: Search(type:bug /) returned %d issues, want none", len(res.Issues))
+	}
+
 	// --- 3011.3: Parent mode must NOT demote ancestors/siblings/related epics ---
 	grandEpic := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "epic", Title: "Grandparent epic"})
 	parentEpic := e.issue(e.admin, IssueInput{Project: pub.Key, Type: "epic", Parent: grandEpic.Key, Title: "Direct parent epic"})

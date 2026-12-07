@@ -230,26 +230,8 @@ func (s *Service) wqlToPureTextNode(e wql.Expr) (searchquery.Node, bool) {
 // terms, issue keys, and text subtrees with AND/OR/NOT) into SQL.
 func (s *Service) compileExpr(ctx context.Context, actor *Actor, e wql.Expr, now time.Time, today string, loc *time.Location) (string, []any, error) {
 	if sqNode, ok := s.wqlToPureTextNode(e); ok {
-		plan := searchquery.FromExpr("", sqNode)
-		switch {
-		case plan.FTSMatch != "":
-			return `i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.FTSMatch}, nil
-		case plan.ExcludeFTS != "":
-			return `i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, []any{plan.ExcludeFTS}, nil
-		case plan.NeedsSQLFilter:
-			cond, args := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description")
-			return cond, args, nil
-		case len(plan.LiteralRequired) > 0:
-			var parts []string
-			var args []any
-			for _, lit := range plan.LiteralRequired {
-				parts = append(parts, `(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)`)
-				args = append(args, lit, lit)
-			}
-			return "(" + strings.Join(parts, " AND ") + ")", args, nil
-		default:
-			return "", nil, nil
-		}
+		cond, args := textPlanCond(searchquery.FromExpr("", sqNode))
+		return cond, args, nil
 	}
 	switch x := e.(type) {
 	case *wql.TermExpr:
@@ -752,32 +734,41 @@ func (s *Service) compileTerm(ctx context.Context, actor *Actor, t wql.Term, now
 		}
 		return "(" + strings.Join(parts, " OR ") + ")", args, nil
 	case "text":
-		plan := searchquery.Parse(strings.Join(vals, " "))
-		var parts []string
-		var args []any
-		switch {
-		case plan.FTSMatch != "":
-			parts = append(parts, "i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
-			args = append(args, plan.FTSMatch)
-		case plan.ExcludeFTS != "":
-			parts = append(parts, "i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
-			args = append(args, plan.ExcludeFTS)
-		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
-				parts = append(parts, cond)
-				args = append(args, fa...)
-			}
-		}
-		for _, lit := range plan.LiteralRequired {
-			parts = append(parts, "(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)")
-			args = append(args, lit, lit)
-		}
-		if len(parts) == 0 {
-			return "0", nil, nil
-		}
-		return "(" + strings.Join(parts, " AND ") + ")", args, nil
+		cond, args := textPlanCond(searchquery.Parse(strings.Join(vals, " ")))
+		return cond, args, nil
 	}
 	return "", nil, invalid("unknown filter %q (see /api/v1/help/query)", t.Key)
+}
+
+// textPlanCond compiles a text plan into one condition on issue titles and
+// descriptions. The text: filter and a text subtree inside a boolean WQL
+// expression both use it, so the same words filter the same way in either.
+// Like the top-level query in compileQuery, text with nothing matchable
+// (punctuation only, say) matches nothing rather than being ignored (c8389).
+func textPlanCond(plan searchquery.Plan) (string, []any) {
+	var parts []string
+	var args []any
+	switch {
+	case plan.FTSMatch != "":
+		parts = append(parts, "i.id IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
+		args = append(args, plan.FTSMatch)
+	case plan.ExcludeFTS != "":
+		parts = append(parts, "i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
+		args = append(args, plan.ExcludeFTS)
+	case plan.NeedsSQLFilter:
+		if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+			parts = append(parts, cond)
+			args = append(args, fa...)
+		}
+	}
+	for _, lit := range plan.LiteralRequired {
+		parts = append(parts, "(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)")
+		args = append(args, lit, lit)
+	}
+	if len(parts) == 0 {
+		return "0", nil
+	}
+	return "(" + strings.Join(parts, " AND ") + ")", args
 }
 
 // isCond handles is:/has:/no: values.
