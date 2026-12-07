@@ -318,15 +318,17 @@ func (s *Service) postToSession(ctx context.Context, sessionID int64, waiting bo
 	// Keep person words/decisions and automated news in separate batches so
 	// automated news never piggybacks on FromPerson=true and cannot lift a
 	// quota-guard stop or disarm the command guard (2902.1 / 2903.2).
+	posted := false
 	if len(reqs) > 0 || len(personMsgs) > 0 {
-		s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, personMsgs, reqs, true)
+		posted = s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, personMsgs, reqs, true)
 	}
 	if len(autoMsgs) > 0 {
-		s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, autoMsgs, nil, false)
+		posted = s.enqueueSessionBatch(ctx, sessionID, user, cli, machine, autoMsgs, nil, false) || posted
 	}
+	return posted
 }
 
-func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64, cli, machine string, msgs []*SessionMessage, reqs []*Request, fromPerson bool) {
+func (s *Service) enqueueSessionBatch(ctx context.Context, sessionID, user int64, cli, machine string, msgs []*SessionMessage, reqs []*Request, fromPerson bool) bool {
 	res, err := s.db.W.ExecContext(ctx, `INSERT INTO message_batches(session_id, created_at) VALUES (?,?)`, sessionID, s.nowMS())
 	if err != nil {
 		return false
