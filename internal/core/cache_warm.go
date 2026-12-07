@@ -206,11 +206,11 @@ func decideWarm(f warmFacts) warmChoice {
 		}
 		return c
 	}
-	// Clearable sessions (including ones ended by wp ship) are never pinged,
-	// even if their PR is still unmerged and babysat; only an unmerged session
-	// big enough to justify compaction is compacted before cooling (WP-ADR52,
-	// WP-1306, WP-1183). A pending adversarial review overrides clearable.
-	if f.Clearable && !f.PendingReview {
+	// Clearable sessions (including ones ended by wp ship when no adversarial
+	// review is pending) are never pinged, even if their PR is still unmerged
+	// and babysat; only an unmerged session big enough to justify compaction is
+	// compacted before cooling (WP-ADR52, WP-1306, WP-1183).
+	if f.Clearable {
 		return orUnmerged(warmChoice{Action: warmCool, Why: "it said it can be cleared", Class: warmClassClearable})
 	}
 	limit := f.Limit
@@ -242,12 +242,6 @@ func decideWarm(f warmFacts) warmChoice {
 			if f.ContextTokens <= 0 {
 				return warmChoice{Action: warmCool, Why: why + "; context size unknown", Class: class}
 			}
-			// Known small contexts (<=40k) waiting on a pending review get at
-			// most one ping by rule instead of an unprofitable compaction;
-			// 41k–reviewMin (both attended and unattended) routes through
-			// warmCompacting so weighWarm cools it unless review-class
-			// evidence proves pings pay (WP-1183, WP-ADR95).
-			pMax = unattendedPingBelow
 		}
 		// Never compact below compactFloor (even when CompactInstead is set):
 		// below the break-even floor compaction loses tokens even at 100% reuse.
@@ -257,10 +251,6 @@ func decideWarm(f warmFacts) warmChoice {
 			}
 			return warmChoice{Action: warmCompacting, Why: why + reason, Warm: true, Class: class}
 		}
-		overPingMax := f.ContextTokens >= pMax
-		if class == warmClassReview {
-			overPingMax = f.ContextTokens > unattendedPingBelow
-		}
 		switch {
 		case f.ContextTokens >= limit:
 			return warmChoice{Action: warmCompacting, Why: why + fmt.Sprintf("; compacted instead of a ping, its context being over the %dk limit", limit/1000), Warm: true, Class: class}
@@ -268,7 +258,14 @@ func decideWarm(f warmFacts) warmChoice {
 			return compactNoFallback("; compacted instead of a ping, as its person asks")
 		case f.Pings > 0:
 			return compactNoFallback("; compacted instead of a second ping")
-		case overPingMax:
+		case class == warmClassReview:
+			// Pending adversarial reviews never send an unproven ping by rule:
+			// below reviewMin they route through warmCompacting so weighWarm
+			// cools them while collecting review-class evidence and falls back
+			// to a ping only once that evidence proves pings pay (WP-1183,
+			// WP-ADR95).
+			return warmChoice{Action: warmCompacting, Why: why + "; compacted instead of a ping", Warm: true, Class: class}
+		case f.ContextTokens >= pMax:
 			// Between pMax and compactFloor (e.g. 40k–59k unattended), returning
 			// warmCompacting lets weighWarm cool it when unproven or fall back
 			// to a ping only when evidence proves pings pay for this class.
@@ -462,7 +459,8 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 }
 
 // taskDoneSession reports whether the session's latest task run ended with
-// outcome 'done', no non-review prompt has followed it, and no review round is
+// outcome 'done', no real/kickoff prompt has followed it (ignoring Waypoint's
+// own review, compact, keep-warm, and exit prompts), and no review round is
 // actively running. This catches completed autopilot sessions whose Stop
 // omitted pending info (leaving finished_at NULL; WP-1183).
 func (s *Service) taskDoneSession(ctx context.Context, id int64) bool {
@@ -480,8 +478,8 @@ func (s *Service) taskDoneSession(ctx context.Context, id int64) bool {
 		return false
 	}
 	var newerPrompt bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND coalesce(typed_kind, '') != ? AND created_at > ?)`,
-		id, TypedReview, ended.Int64).Scan(&newerPrompt); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND coalesce(typed_kind, '') NOT IN (?, ?, ?, ?) AND created_at > ?)`,
+		id, TypedReview, TypedCompact, TypedKeepWarm, TypedExit, ended.Int64).Scan(&newerPrompt); err != nil {
 		s.log.WarnContext(ctx, "read prompts after completed run", "session", id, "err", err)
 		return false
 	}
