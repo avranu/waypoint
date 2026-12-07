@@ -37,9 +37,12 @@ import (
 // at most once per wait, and only while its context is small; a second
 // keep-warm decision, or a bigger context, compacts it instead. A session
 // autopilot runs (no person has typed into it since autopilot's prompt) is
-// kept warm only while its own work runs (background tasks, wakeups,
-// babysits): nobody is expected to answer it or come back to it, so its
-// requests and its person's activity count for nothing (WP-ADR61).
+// kept warm only while it is still unfinished and its own work runs
+// (background tasks, wakeups, babysits), or while an adversarial review round
+// is pending: nobody is expected to answer it or come back to it, so once
+// autopilot finishes its task it cools regardless of PR babysits or stale
+// pending state, and its requests and its person's activity count for nothing
+// (WP-ADR61, WP-1183).
 const (
 	// KeepWarmMark starts every keep-warm ping, so the hooks know it from a
 	// prompt: it is no turn of the session's work.
@@ -86,8 +89,9 @@ const (
 	// decides once there is enough (weighWarm).
 	unmergedCompactFrom = 60_000
 	// DefaultReviewCompactMin is the floor below which compacting a session
-	// for an adversarial review doesn't pay (e.g. a ~40k session whose
-	// post-compaction size is ~33–50k); below it, the session skips review
+	// for an adversarial review doesn't pay (at default Opus prices and 36k
+	// post-compaction keeps, break-even at ~60% reuse is ~78k, and a ~40k
+	// session compacts down to ~33–50k); below it, the session skips review
 	// compaction so its warm cache can survive the audit (WP-1183).
 	DefaultReviewCompactMin = 80_000
 	// reviewCompactMinDrop is the minimum tokens a review compaction must
@@ -233,12 +237,20 @@ func decideWarm(f warmFacts) warmChoice {
 		pMax := pingMax
 		if class == warmClassReview {
 			compactFloor = max(compactFloor, reviewMin)
-			// Pending adversarial reviews only ping without evidence at or
-			// below 40k (WP-1183 #3672); 41k–reviewMin (both attended and
-			// unattended) routes through warmCompacting so weighWarm cools it
-			// unless review-class evidence proves pings pay.
+			// Unknown context size (0) must not get an unproven ping or a
+			// blind compaction while waiting on a review (WP-1183).
+			if f.ContextTokens <= 0 {
+				return warmChoice{Action: warmCool, Why: why + "; context size unknown", Class: class}
+			}
+			// Known small contexts (<=40k) waiting on a pending review get at
+			// most one ping by rule instead of an unprofitable compaction;
+			// 41k–reviewMin (both attended and unattended) routes through
+			// warmCompacting so weighWarm cools it unless review-class
+			// evidence proves pings pay (WP-1183, WP-ADR95).
 			pMax = unattendedPingBelow
 		}
+		// Never compact below compactFloor (even when CompactInstead is set):
+		// below the break-even floor compaction loses tokens even at 100% reuse.
 		compactNoFallback := func(reason string) warmChoice {
 			if f.ContextTokens > 0 && f.ContextTokens < compactFloor {
 				return warmChoice{Action: warmCool, Why: fmt.Sprintf("%s; too small to compact (%dk)", why, f.ContextTokens/1000), Class: class}
@@ -246,10 +258,8 @@ func decideWarm(f warmFacts) warmChoice {
 			return warmChoice{Action: warmCompacting, Why: why + reason, Warm: true, Class: class}
 		}
 		overPingMax := f.ContextTokens >= pMax
-		if class == warmClassReview && f.ContextTokens <= unattendedPingBelow {
-			// A <=40k session waiting on a pending review gets a ping rather
-			// than an unprofitable compaction (WP-1183).
-			overPingMax = false
+		if class == warmClassReview {
+			overPingMax = f.ContextTokens > unattendedPingBelow
 		}
 		switch {
 		case f.ContextTokens >= limit:
@@ -276,7 +286,11 @@ func decideWarm(f warmFacts) warmChoice {
 	if f.Unattended && (f.Finished || f.TaskDone) {
 		// Completed autopilot sessions are done with their task; stale pending
 		// state or PR babysits must not keep them warm with pings (WP-1183).
-		return orUnmerged(cool(warmClassUnattended, "autopilot runs it, and no work of its own is running", false))
+		why := "autopilot runs it, and no work of its own is running"
+		if waitedWork(f.Pending, f.Babysits) != "" {
+			why = "autopilot finished its task"
+		}
+		return orUnmerged(cool(warmClassUnattended, why, false))
 	}
 	if work := waitedWork(f.Pending, f.Babysits); work != "" {
 		if since < warmWorkFor {
@@ -448,9 +462,9 @@ func (s *Service) warmSession(ctx context.Context, id int64) error {
 }
 
 // taskDoneSession reports whether the session's latest task run ended with
-// outcome 'done' and no open run or real prompt has followed it. This catches
-// completed autopilot sessions whose Stop omitted pending info (leaving
-// finished_at NULL; WP-1183, audit 3042.9).
+// outcome 'done', no non-review prompt has followed it, and no review round is
+// actively running. This catches completed autopilot sessions whose Stop
+// omitted pending info (leaving finished_at NULL; WP-1183).
 func (s *Service) taskDoneSession(ctx context.Context, id int64) bool {
 	var outcome string
 	var ended sql.NullInt64
@@ -466,12 +480,21 @@ func (s *Service) taskDoneSession(ctx context.Context, id int64) bool {
 		return false
 	}
 	var newerPrompt bool
-	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND created_at > ?)`,
-		id, ended.Int64).Scan(&newerPrompt); err != nil {
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM session_events WHERE session_id = ? AND kind = 'prompt' AND coalesce(typed_kind, '') != ? AND created_at > ?)`,
+		id, TypedReview, ended.Int64).Scan(&newerPrompt); err != nil {
 		s.log.WarnContext(ctx, "read prompts after completed run", "session", id, "err", err)
 		return false
 	}
-	return !newerPrompt
+	if newerPrompt {
+		return false
+	}
+	var runningReview bool
+	if err := s.db.R.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM work_log WHERE session_id = ? AND kind = 'review' AND state = ?)`,
+		id, RoundRunning).Scan(&runningReview); err != nil {
+		s.log.WarnContext(ctx, "read running review after completed run", "session", id, "err", err)
+		return false
+	}
+	return !runningReview
 }
 
 // hasPendingReview reports whether an adversarial review round for this

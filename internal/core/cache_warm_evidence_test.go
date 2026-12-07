@@ -208,8 +208,8 @@ func TestWarmEvidenceFallsBackToPingWhenTooSmallToCompact(t *testing.T) {
 	}
 }
 
-// Audits 3042.5 & 3042.12: compaction verdict uses the 90% Wilson lower bound
-// and respects a 7-day recent-window collapse in reuse.
+// WP-1183: compaction verdict uses the 90% Wilson lower bound and respects a
+// 7-day recent-window collapse in reuse.
 func TestWarmCompactUsesWilsonLowerAndRecentWindow(t *testing.T) {
 	t.Run("marginal 6/10 cooled under Wilson lower bound", func(t *testing.T) {
 		be := newBabysitEnv(t)
@@ -241,8 +241,8 @@ func TestWarmCompactUsesWilsonLowerAndRecentWindow(t *testing.T) {
 	})
 }
 
-// Audits 3042.4 & 3042.10: over-limit compactions are never cooled by measured
-// break-even, and unmerged sessions cooled by evidence have non-contradictory notes.
+// WP-1183: over-limit compactions are never cooled by measured break-even,
+// and unmerged sessions cooled by evidence have non-contradictory notes.
 func TestWarmOverLimitAndUnmergedCoolNote(t *testing.T) {
 	t.Run("over-limit compaction preserved even with high measured keeps", func(t *testing.T) {
 		be := newBabysitEnv(t)
@@ -290,7 +290,7 @@ func TestWarmOverLimitAndUnmergedCoolNote(t *testing.T) {
 	})
 }
 
-// Audit 3042.14: direct bounds checks on warmWilsonLower.
+// WP-1183: direct bounds checks on warmWilsonLower.
 func TestWarmWilsonLower(t *testing.T) {
 	if got := warmWilsonLower(0, 0, warmConfidenceZ); got != 0 {
 		t.Errorf("n=0: %v", got)
@@ -309,9 +309,9 @@ func TestWarmWilsonLower(t *testing.T) {
 	}
 }
 
-// Audits 3042.13 & 3042.20: measured manual post_tokens from fact_compactions
-// (clamps, <10 fallback, trigger/window filters, user=all) and non-empty model
-// selection tested through WarmDecisions.
+// WP-1183: measured manual post_tokens from fact_compactions (clamps, <10
+// fallback, trigger/window filters, user=all) and non-empty model selection
+// tested through WarmDecisions.
 func TestWarmMeasuredCompactKeepsAndReportModel(t *testing.T) {
 	seedCompact := func(be *bsEnv, uid int64, n int, trigger string, postTokens int64, age time.Duration, pfx string) {
 		at := be.clockNow().Add(-age).UnixMilli()
@@ -402,6 +402,21 @@ func TestWarmDecisionsReport(t *testing.T) {
 	}
 	if _, err := be.s.WarmDecisions(be.ctx, be.agent, UsageQuery{User: "all"}); err == nil {
 		t.Error("an agent read everyone's")
+	}
+	// Recent 7-day collapse overrides older 28-day hits in report verdicts too.
+	be2 := warmEnv(t)
+	be2.warmRows(12, warmClassChat, 20*time.Minute)
+	if _, err := be2.s.db.W.Exec(`UPDATE warm_decisions SET decided_at = decided_at - ?, next_at = next_at - ?`,
+		(18 * 24 * time.Hour).Milliseconds(), (18 * 24 * time.Hour).Milliseconds()); err != nil {
+		t.Fatal(err)
+	}
+	be2.warmRows(10, warmClassChat, 0)
+	rep2, err := be2.s.WarmDecisions(be2.ctx, be2.admin, UsageQuery{Days: 28})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep2.Classes) != 1 || rep2.Classes[0].PingPays == nil || *rep2.Classes[0].PingPays || rep2.Classes[0].CompactFrom != -1 {
+		t.Errorf("recent collapse report = %+v, want PingPays=false CompactFrom=-1", rep2.Classes)
 	}
 }
 

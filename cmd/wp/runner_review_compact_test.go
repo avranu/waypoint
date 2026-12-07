@@ -26,6 +26,8 @@ const (
 	tlSynthetic     = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_x","model":"<synthetic>","role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}`
 	tlTask          = `{"type":"user","isSidechain":false,"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>"}}`
 	tlReply40k      = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_40k","role":"assistant","usage":{"input_tokens":1000,"cache_creation_input_tokens":5000,"cache_read_input_tokens":34000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply79999    = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_79999","role":"assistant","usage":{"input_tokens":999,"cache_creation_input_tokens":5000,"cache_read_input_tokens":74000},"content":[{"type":"text","text":"done"}]}}`
+	tlReply80k      = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_80k","role":"assistant","usage":{"input_tokens":1000,"cache_creation_input_tokens":5000,"cache_read_input_tokens":74000},"content":[{"type":"text","text":"done"}]}}`
 	tlReply150k     = `{"type":"assistant","isSidechain":false,"message":{"id":"msg_150k","role":"assistant","usage":{"input_tokens":2000,"cache_creation_input_tokens":8000,"cache_read_input_tokens":140000},"content":[{"type":"text","text":"done"}]}}`
 	tlSide150k      = `{"type":"assistant","isSidechain":true,"message":{"id":"msg_s150","role":"assistant","usage":{"input_tokens":150000},"content":[{"type":"text","text":"subagent"}]}}`
 	tlSynthetic150k = `{"type":"assistant","isSidechain":false,"isVirtual":true,"message":{"id":"repl_u","model":"<synthetic>","role":"assistant","usage":{"input_tokens":150000},"content":[{"type":"tool_use","name":"Bash"}]}}`
@@ -223,21 +225,34 @@ func TestAutopilotStartHoldsAShellSession(t *testing.T) {
 	}
 }
 
-// WP-1183 (and audits 3042.11, 3042.15, 3042.18): small-context (40k) sessions
-// are not compacted before typing the review prompt, fresh compact boundaries
-// ignore stale serverContextTokens, unreadable/zero-usage transcripts fall back
-// to serverContextTokens, and core/runner JSON tags stay aligned.
+// WP-1183: small-context sessions below compactMin (default 80k) are not
+// compacted before typing the review prompt, fresh compact boundaries ignore
+// stale serverContextTokens, readable transcripts take precedence over server
+// size, unreadable/zero-usage transcripts fall back to serverContextTokens,
+// and core/runner JSON tags stay aligned.
 func TestReviewCompactionRespectsContextFloor(t *testing.T) {
 	dir := t.TempDir()
 	small := writeCompactTranscript(t, filepath.Join(dir, "small"), tlUser, tlReply40k)
+	under := writeCompactTranscript(t, filepath.Join(dir, "under"), tlUser, tlReply79999)
+	atFloor := writeCompactTranscript(t, filepath.Join(dir, "atfloor"), tlUser, tlReply80k)
 	large := writeCompactTranscript(t, filepath.Join(dir, "large"), tlUser, tlReply150k)
 	fresh := writeCompactTranscript(t, filepath.Join(dir, "fresh"), tlUser, tlReply150k, tlBoundary, tlSummary)
 	noUsage := writeCompactTranscript(t, filepath.Join(dir, "nousage"), tlUser, tlReplyA1)
 	if got, why := reviewCompaction(small, false, 80_000, 0); got || !strings.Contains(why, "40k") {
 		t.Errorf("40k transcript: compact=%v why=%q, want false", got, why)
 	}
-	if got, why := reviewCompaction(large, false, 80_000, 0); !got {
-		t.Errorf("150k transcript: compact=%v why=%q, want true", got, why)
+	// Boundary checks at compactMin=80k and default compactMin=0 (-> 80k).
+	for _, min := range []int64{80_000, 0} {
+		if got, why := reviewCompaction(under, false, min, 0); got {
+			t.Errorf("79999 transcript (min=%d): compact=%v why=%q, want false", min, got, why)
+		}
+		if got, why := reviewCompaction(atFloor, false, min, 0); !got {
+			t.Errorf("80000 transcript (min=%d): compact=%v why=%q, want true", min, got, why)
+		}
+	}
+	// Readable transcript takes precedence over a smaller serverContextTokens.
+	if got, why := reviewCompaction(large, false, 80_000, 40_000); !got {
+		t.Errorf("150k transcript with 40k server context: compact=%v why=%q, want true", got, why)
 	}
 	if got, why := reviewCompaction("", false, 80_000, 40_000); got || !strings.Contains(why, "40k") {
 		t.Errorf("no transcript with 40k server context: compact=%v why=%q, want false", got, why)

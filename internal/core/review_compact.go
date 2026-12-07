@@ -92,7 +92,7 @@ func (s *Service) compactForReview(ctx context.Context, st *stepRow, x *AgentSes
 				}
 				// If warm_state moved off warmReview (e.g. compaction finished
 				// and a person or news took a turn) or warm_at already stamped
-				// this compaction, do not re-compact on every tick (audit 3042.3).
+				// this compaction, do not re-compact on every tick (WP-1183).
 				if curWarm != warmReview || (curWarmAt.Valid && curWarmAt.Int64 >= last.createdAt) {
 					return
 				}

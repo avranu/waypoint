@@ -383,9 +383,9 @@ func TestReviewCompactRetriesAfterTransientHold(t *testing.T) {
 	})
 }
 
-// Audit 3042.3: if a delivered review_compact finished and the session then
-// worked (clearing warm_state), compactForReview must not re-compact it on
-// every autopilot tick.
+// WP-1183: if a delivered review_compact finished and the session then worked
+// (clearing warm_state), compactForReview must not re-compact it on every
+// autopilot tick.
 func TestReviewCompactDoesNotRecompactAfterCompletedTurn(t *testing.T) {
 	a, _, round := grokRound(t)
 	if _, err := a.s.db.W.Exec(`UPDATE agent_sessions SET context_tokens = 150000 WHERE id = ?`, a.session); err != nil {
@@ -404,10 +404,10 @@ func TestReviewCompactDoesNotRecompactAfterCompletedTurn(t *testing.T) {
 	}
 }
 
-// Audits 3042.19 & 3042.20: measured manual post_tokens in fact_compactions
-// and high-output model pricing break-even adapt the review compaction
-// threshold through RunAutopilot, and startReviewJob sets step detail to
-// "starting" rather than "compacting" for small sessions.
+// WP-1183: measured manual post_tokens in fact_compactions and high-output
+// model pricing break-even adapt the review compaction threshold through
+// RunAutopilot, and startReviewJob sets step detail to "starting" rather than
+// "compacting" for small sessions.
 func TestReviewCompactAdaptsToMeasuredPostTokens(t *testing.T) {
 	t.Run("measured keeps raises floor and smallCtx sets starting detail", func(t *testing.T) {
 		a, box, round := grokRound(t)

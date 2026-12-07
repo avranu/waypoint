@@ -100,7 +100,7 @@ func reviewCompaction(transcript string, serverSaysCompacted bool, compactMin, s
 	if err == nil {
 		// A transcript that already shows a fresh compaction with no replies
 		// since doesn't need compaction, and its reset contextTokens=0 must
-		// not fall back to the server's pre-compaction size (audit 3042.11).
+		// not fall back to the server's pre-compaction size (WP-1183).
 		if c.compacted && c.replies == 0 {
 			if serverSaysCompacted {
 				return false, "it was compacted while its review waited for the audit, and its transcript shows nothing since"

@@ -48,7 +48,9 @@ const (
 	warmCompactKeeps    = 36_000
 	warmCompactKeepsMin = 15_000
 	warmCompactKeepsMax = 150_000
-	warmCompactOut      = 8_000
+	// warmCompactOut is the estimated output tokens of a compaction summary;
+	// fact_compactions records no output tokens, so this stays an unmeasured estimate.
+	warmCompactOut = 8_000
 )
 
 // Warm classes: the kind of wait a keep-warm decision named.
