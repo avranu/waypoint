@@ -908,10 +908,12 @@ func (s *Service) suggestIssues(
 	candLimit := max(limit*8, 200)
 	candLimit = min(candLimit, 500)
 	if textQuery != "" {
-		// Wider candidate window for typed searches so exact-word title/phrase
-		// matches with weaker bm25 still reach ScoreCandidate ahead of 200+
-		// stemmed matches in large projects (3084.1).
-		candLimit = max(candLimit, 2000)
+		// Share searchRerankCap (5000) with Service.Search: scores all typed
+		// query matches up to 5000 rows in Go via ScoreCandidate while bounding
+		// worst-case picker CPU/I/O; ultra-broad queries exceeding 5000 matches
+		// rely on SQL pre-ordering (exact key, title match, in-project, bm25)
+		// to select the 5000 candidates (3084.1, 3088.1).
+		candLimit = max(candLimit, searchRerankCap)
 	}
 	candSQL, candArgs := c.sql(`SELECT i.id, p.key || '-' || i.number, i.title, i.description, i.project_id, p.key, i.type, st.category, st.name, i.updated_at, ` + bmExpr + `, mine.user_id IS NOT NULL ` + base)
 	candSQL += ` ORDER BY ` + strings.Join(orderParts, ", ") + ` LIMIT ?`

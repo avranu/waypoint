@@ -877,6 +877,12 @@ func (s *Service) isCond(actor *Actor, v, today, key string) (string, []any, err
 	return "", nil, invalid("unknown value %s:%s", key, v)
 }
 
+// searchRerankCap bounds how many FTS-matched rows Service.Search and
+// Service.Suggest score in Go with searchquery.ScoreCandidate. Matches up to
+// this cap are scored in full; ultra-broad queries matching more than
+// searchRerankCap rows fall back to SQL pre-ordering to bound interactive CPU/I/O.
+const searchRerankCap = 5000
+
 // Search finds issues with a query.
 func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*SearchResult, error) {
 	if p.RawFTS == "" {
@@ -959,7 +965,6 @@ func (s *Service) Search(ctx context.Context, actor *Actor, p SearchParams) (*Se
 	// order, and slice [Offset, Offset+Limit). Checking res.Total <= searchRerankCap
 	// up front keeps CPU/I/O bounded on huge instances (3084.2) while ensuring every
 	// page of a query uses one consistent ordering with zero seams (3034.1-3063.1).
-	const searchRerankCap = 5000
 	rerank := c.hasFTS && c.order == "" && !c.plan.Empty() && res.Total <= searchRerankCap
 	var ids []int64
 	if rerank {
