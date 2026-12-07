@@ -135,7 +135,7 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 		case plan.ExcludeFTS != "":
 			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, args := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+			if cond, args := plan.SQLFilterWithLiteral("issue_search", "i.id", issueLiteralCond); cond != "" {
 				c.add(cond, args...)
 				if plan.PositiveFTS != "" {
 					c.hasFTS = true
@@ -150,7 +150,7 @@ func (s *Service) compileQuery(ctx context.Context, actor *Actor, q wql.Query, p
 			}
 		}
 		for _, lit := range plan.LiteralRequired {
-			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0 OR EXISTS (SELECT 1 FROM comments cm WHERE cm.issue_id = i.id AND instr(lower(cm.body), ?) > 0))`, lit, lit, lit)
+			c.add(issueLiteralMatchSQL, lit, lit, lit)
 		}
 	} else if q.RawText != "" {
 		// Compound WQL OR/NOT mixing filter terms and text (e.g. `type:bug OR login`,
@@ -740,11 +740,16 @@ func (s *Service) compileTerm(ctx context.Context, actor *Actor, t wql.Term, now
 	return "", nil, invalid("unknown filter %q (see /api/v1/help/query)", t.Key)
 }
 
-// textPlanCond compiles a text plan into one condition on issue titles and
-// descriptions. The text: filter and a text subtree inside a boolean WQL
-// expression both use it, so the same words filter the same way in either.
-// Like the top-level query in compileQuery, text with nothing matchable
-// (punctuation only, say) matches nothing rather than being ignored (c8389).
+const issueLiteralMatchSQL = `(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0 OR EXISTS (SELECT 1 FROM comments cm WHERE cm.issue_id = i.id AND instr(lower(cm.body), ?) > 0))`
+
+func issueLiteralCond(lit string) (string, []any) {
+	return issueLiteralMatchSQL, []any{lit, lit, lit}
+}
+
+// textPlanCond compiles a text plan into one condition on issue titles,
+// descriptions, and comments. The text: filter and a text subtree inside a
+// boolean WQL expression both use it, so the same words and punctuation
+// literals filter the same way in either (c8389, c8527).
 func textPlanCond(plan searchquery.Plan) (string, []any) {
 	var parts []string
 	var args []any
@@ -756,14 +761,14 @@ func textPlanCond(plan searchquery.Plan) (string, []any) {
 		parts = append(parts, "i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)")
 		args = append(args, plan.ExcludeFTS)
 	case plan.NeedsSQLFilter:
-		if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+		if cond, fa := plan.SQLFilterWithLiteral("issue_search", "i.id", issueLiteralCond); cond != "" {
 			parts = append(parts, cond)
 			args = append(args, fa...)
 		}
 	}
 	for _, lit := range plan.LiteralRequired {
-		parts = append(parts, "(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)")
-		args = append(args, lit, lit)
+		parts = append(parts, issueLiteralMatchSQL)
+		args = append(args, lit, lit, lit)
 	}
 	if len(parts) == 0 {
 		return "0", nil

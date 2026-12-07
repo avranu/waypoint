@@ -799,15 +799,33 @@ func (p Plan) TitleFTS(cols string) string {
 // "a OR NOT b" or `foo OR "->"`). table, idCol, and literalCols must be fixed
 // SQL identifiers from the caller.
 func (p Plan) SQLFilter(table, idCol string, literalCols ...string) (string, []any) {
+	if len(literalCols) == 0 {
+		return p.SQLFilterWithLiteral(table, idCol, nil)
+	}
+	return p.SQLFilterWithLiteral(table, idCol, func(lit string) (string, []any) {
+		parts := make([]string, 0, len(literalCols))
+		args := make([]any, 0, len(literalCols))
+		for _, col := range literalCols {
+			parts = append(parts, "instr(lower("+col+"), ?) > 0")
+			args = append(args, lit)
+		}
+		return "(" + strings.Join(parts, " OR ") + ")", args
+	})
+}
+
+// SQLFilterWithLiteral is like SQLFilter, delegating quoted punctuation-only
+// terms to literalCond so callers can match across related tables too (for
+// example, issue titles, descriptions, and comments).
+func (p Plan) SQLFilterWithLiteral(table, idCol string, literalCond func(lit string) (string, []any)) (string, []any) {
 	if p.Expr == nil {
 		return "", nil
 	}
 	var args []any
-	cond := buildNodeSQL(p.Expr, table, idCol, literalCols, &args)
+	cond := buildNodeSQL(p.Expr, table, idCol, literalCond, &args)
 	return cond, args
 }
 
-func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any) string {
+func buildNodeSQL(n Node, table, idCol string, literalCond func(lit string) (string, []any), args *[]any) string {
 	if !hasAnyQuotedLiteralOnly(n) {
 		if m, ok := compileFTSNode(n); ok {
 			if m == "" {
@@ -819,14 +837,12 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 	}
 	switch x := n.(type) {
 	case *Term:
-		if x.Quoted && !HasIndexedRune(x.Text) && len(literalCols) > 0 {
-			lit := strings.ToLower(x.Text)
-			parts := make([]string, 0, len(literalCols))
-			for _, col := range literalCols {
-				parts = append(parts, "instr(lower("+col+"), ?) > 0")
-				*args = append(*args, lit)
+		if x.Quoted && !HasIndexedRune(x.Text) && literalCond != nil {
+			cond, la := literalCond(strings.ToLower(x.Text))
+			if cond != "" {
+				*args = append(*args, la...)
+				return cond
 			}
-			return "(" + strings.Join(parts, " OR ") + ")"
 		}
 		if m := FTSTerm(*x); m != "" {
 			*args = append(*args, m)
@@ -843,7 +859,7 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 				return idCol + " NOT IN (SELECT rowid FROM " + table + " WHERE " + table + " MATCH ?)"
 			}
 		}
-		inner := buildNodeSQL(x.Inner, table, idCol, literalCols, args)
+		inner := buildNodeSQL(x.Inner, table, idCol, literalCond, args)
 		if inner == "" {
 			return ""
 		}
@@ -851,7 +867,7 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 	case *And:
 		var parts []string
 		for _, c := range x.Children {
-			if s := buildNodeSQL(c, table, idCol, literalCols, args); s != "" {
+			if s := buildNodeSQL(c, table, idCol, literalCond, args); s != "" {
 				parts = append(parts, s)
 			}
 		}
@@ -862,7 +878,7 @@ func buildNodeSQL(n Node, table, idCol string, literalCols []string, args *[]any
 	case *Or:
 		var parts []string
 		for _, c := range x.Children {
-			if s := buildNodeSQL(c, table, idCol, literalCols, args); s != "" {
+			if s := buildNodeSQL(c, table, idCol, literalCond, args); s != "" {
 				parts = append(parts, s)
 			}
 		}

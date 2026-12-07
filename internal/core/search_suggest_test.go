@@ -1468,3 +1468,51 @@ func TestSuggestNonIssueMatchedCountsPreLimit(t *testing.T) {
 		}
 	}
 }
+
+// c8527: Punctuation-only literals (LiteralRequired) inside boolean OR/NOT or
+// text: expressions must match comment bodies just like top-level queries do.
+func TestSearchBooleanLiteralRequiredMatchesComments(t *testing.T) {
+	e := newEnv(t)
+	proj := e.project(e.admin, "LitCom", "kanban")
+
+	bug := e.issue(e.admin, IssueInput{Project: proj.Key, Type: "bug", Title: "Crash on save"})
+	withComment := e.issue(e.admin, IssueInput{Project: proj.Key, Type: "task", Title: "Redirect flow", Description: "Plain description"})
+	plain := e.issue(e.admin, IssueInput{Project: proj.Key, Type: "task", Title: "Unrelated cleanup", Description: "No arrow anywhere"})
+	if _, err := e.s.AddComment(e.ctx, e.admin, withComment.Key, "Map state A -> B here"); err != nil {
+		t.Fatal(err)
+	}
+
+	keys := func(q string) []string {
+		t.Helper()
+		res, err := e.s.Search(e.ctx, e.admin, SearchParams{Query: q, Project: proj.Key, Limit: 50})
+		if err != nil {
+			t.Fatalf("Search(%q): %v", q, err)
+		}
+		out := make([]string, 0, len(res.Issues))
+		for _, iss := range res.Issues {
+			out = append(out, iss.Key)
+		}
+		return out
+	}
+
+	// Top-level literal matches comment-only issue.
+	if got := keys(`"->"`); !slices.Contains(got, withComment.Key) || slices.Contains(got, plain.Key) {
+		t.Errorf(`c8527: top-level "->" = %v, want %s only`, got, withComment.Key)
+	}
+	// Boolean OR matches both the bug and the comment-only task.
+	if got := keys(`type:bug OR "->"`); !slices.Contains(got, bug.Key) || !slices.Contains(got, withComment.Key) || slices.Contains(got, plain.Key) {
+		t.Errorf(`c8527: type:bug OR "->" = %v, want %s and %s (not %s)`, got, bug.Key, withComment.Key, plain.Key)
+	}
+	// Boolean NOT excludes the comment-only task while keeping plain tasks.
+	if got := keys(`type:task AND NOT "->"`); slices.Contains(got, withComment.Key) || !slices.Contains(got, plain.Key) {
+		t.Errorf(`c8527: type:task AND NOT "->" = %v, want %s without %s`, got, plain.Key, withComment.Key)
+	}
+	// Pure-text OR with punctuation literal matches comment-only issue too.
+	if got := keys(`crash OR "->"`); !slices.Contains(got, bug.Key) || !slices.Contains(got, withComment.Key) || slices.Contains(got, plain.Key) {
+		t.Errorf(`c8527: crash OR "->" = %v, want %s and %s (not %s)`, got, bug.Key, withComment.Key, plain.Key)
+	}
+	// Explicit text: filter with quoted literal matches comment-only issue too.
+	if got := keys(`text:("->")`); !slices.Contains(got, withComment.Key) || slices.Contains(got, plain.Key) {
+		t.Errorf(`c8527: text:("->") = %v, want %s only`, got, withComment.Key)
+	}
+}

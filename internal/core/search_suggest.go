@@ -795,7 +795,7 @@ func (s *Service) suggestIssues(
 		case plan.ExcludeFTS != "":
 			c.add(`i.id NOT IN (SELECT rowid FROM issue_search WHERE issue_search MATCH ?)`, plan.ExcludeFTS)
 		case plan.NeedsSQLFilter:
-			if cond, fa := plan.SQLFilter("issue_search", "i.id", "i.title", "i.description"); cond != "" {
+			if cond, fa := plan.SQLFilterWithLiteral("issue_search", "i.id", issueLiteralCond); cond != "" {
 				matchOr = append(matchOr, cond)
 				matchArgs = append(matchArgs, fa...)
 				if plan.PositiveFTS != "" {
@@ -806,7 +806,7 @@ func (s *Service) suggestIssues(
 			}
 		}
 		for _, lit := range plan.LiteralRequired {
-			c.add(`(instr(lower(i.title), ?) > 0 OR instr(lower(i.description), ?) > 0)`, lit, lit)
+			c.add(issueLiteralMatchSQL, lit, lit, lit)
 		}
 		if len(matchOr) > 0 {
 			c.add(`(`+strings.Join(matchOr, " OR ")+`)`, matchArgs...)
